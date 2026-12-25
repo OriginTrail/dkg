@@ -318,6 +318,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // wallet `opts.from`, the Hub self-heal retry and the revert decoding. The
   // writes it sends are mirrored on MockChainAdapter (mock-adapter-marketplace.ts).
   'marketplaceSend',
+  // Behind that one and a receipt batch's send: the hooks around the signature;
+  // and the time of an extension's block, read for its epoch.
+  'sendRecorded', 'epochPaidIn',
   // Identity read-cache helpers are EVM-only: the mock's identity registry is
   // in-memory and its writes are already immediately visible.
   'invalidateIdentityStorageBinding',

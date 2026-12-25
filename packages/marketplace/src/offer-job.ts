@@ -11,7 +11,9 @@
  *      never published again.
  *   2. The asset's end epoch is read from the chain, and with two epochs or
  *      fewer left the asset is extended by `TERM_EPOCHS`, from the wallet
- *      that pays for the node's publishes.
+ *      that pays for the node's publishes. The extension is kept before it is
+ *      sent, until what it paid is in the earnings: while one whose answer was
+ *      lost can still be mined, no second one is sent.
  *   3. The offer the seller would sign now: its settings, this epoch's price
  *      and the next's, and the asset's end epoch (for a new asset,
  *      `TERM_EPOCHS` from now). The schedule published is kept while it
@@ -41,6 +43,7 @@ import {
   enrichEvmError,
   type MarketplaceChainAdapter,
   type MarketplaceDomain,
+  type SentKnowledgeAssetExtension,
 } from '@origintrail-official/dkg-chain';
 import { KeyedLock, writeDurably } from './journal.js';
 import { OfferingStates } from './seller-state.js';
@@ -57,7 +60,7 @@ import {
   type ServiceOffer,
   type ServiceOfferWire,
 } from './offers.js';
-import { keepOfferExtension, offerExtensionsIn } from './offer-extensions.js';
+import { keepOfferExtension, offerExtensionsIn, type OfferExtension } from './offer-extensions.js';
 
 /** The epochs a new offer asset is stored for, and an extension adds. */
 export const TERM_EPOCHS = 12;
@@ -171,7 +174,11 @@ interface AssetRecord {
   kaId: string;
   offer: unknown;
   pending?: unknown;
+  /** An extension of the asset that was signed, and the epoch it was: here until what it paid is kept, or it can't be mined. Older releases leave it out. */
+  extending?: SentExtension;
 }
+
+type SentExtension = SentKnowledgeAssetExtension & { epoch: number };
 
 const MODEL_TERMS = ['seller', 'serviceId', 'serviceClass', 'unit', 'model', 'provenance', 'tokenizerBundle', 'capacity', 'peerId',
   'pricePerUnit', 'priceEpoch', 'nextPricePerUnit', 'validUntilEpoch', 'withdrawn'] as const;
@@ -219,12 +226,12 @@ function recordsOf<O extends SignedOffer>(kind: OfferKind<{ serviceId: string },
   if (!isObject(value)) throw new Error(`${where} holds no offers by service`);
   const records: Record<string, AssetRecord> = {};
   for (const [serviceId, record] of Object.entries(value)) {
-    const { kaId, offer, pending } = isObject(record) ? record : ({} as Record<string, unknown>);
+    const { kaId, offer, pending, extending } = isObject(record) ? record : ({} as Record<string, unknown>);
     const read = kind.readBack(offer);
     if (typeof kaId !== 'string' || !/^[1-9]\d*$/.test(kaId) || !read || read.serviceId !== serviceId) {
       throw new Error(`${where} holds no published offer for ${serviceId}`);
     }
-    records[serviceId] = { kaId, offer: kind.toWire(read), ...(pending === undefined ? {} : { pending }) };
+    records[serviceId] = { kaId, offer: kind.toWire(read), ...(pending === undefined ? {} : { pending }), ...(extending === undefined ? {} : { extending: extending as SentExtension }) };
   }
   return records;
 }
@@ -406,6 +413,8 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
     times: { epoch: number; now: number },
   ): Promise<void> {
     const kind = this.kind;
+    const sent = this.records[serviceId]?.extending;
+    const extended = sent && await this.settleExtension(serviceId, sent, !!service && sent.endEpoch >= times.epoch);
     let record = this.records[serviceId];
     if (record?.pending !== undefined) {
       await this.deps.assets.recover(record.pending);
@@ -419,20 +428,25 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
     if (record) {
       const kaId = BigInt(record.kaId);
       validUntilEpoch = Number((await this.deps.chain.getKnowledgeAssetUpdateContext(kaId)).endEpoch);
+      // An endpoint behind the one with the receipt still has the old end epoch.
+      if (typeof extended === 'number') validUntilEpoch = Math.max(validUntilEpoch, extended);
       if (validUntilEpoch < times.epoch) {
         // Buyers drop it already; one the settings still name is stuck there.
         if (!service) return;
         throw Object.assign(new Error(`the asset of ${serviceId}'s offer expired after epoch ${validUntilEpoch}`), { code: 'OFFER_EXPIRED' });
       }
-      if (service && validUntilEpoch - times.epoch <= EXTEND_WITHIN_EPOCHS) {
-        const extension = await this.deps.chain.extendKnowledgeAssetLifetime(kaId, TERM_EPOCHS);
+      if (service && extended !== 'open' && validUntilEpoch - times.epoch <= EXTEND_WITHIN_EPOCHS) {
+        const extension = await this.deps.chain.extendKnowledgeAssetLifetime(kaId, TERM_EPOCHS, {
+          onBroadcast: (signed) => this.save(serviceId, this.records[serviceId]!, { ...signed, epoch: times.epoch }),
+          onBeforeReplacementBroadcast: async ({ txHash }) => {
+            const { extending } = this.records[serviceId]!;
+            await this.save(serviceId, this.records[serviceId]!, { ...extending!, txHashes: [...extending!.txHashes, txHash] });
+          },
+        });
         validUntilEpoch = extension.endEpoch;
-        this.deps.log?.(`[marketplace] the asset of ${serviceId}'s offer is stored through epoch ${validUntilEpoch}`);
-        // What it paid, for the earnings, in the epoch it was paid in (the run's when the chain cannot tell): a record
-        // that cannot be kept is logged, and the run goes on.
-        await keepOfferExtension(this.deps.dir, {
-          epoch: extension.epoch ?? times.epoch, serviceId, kaId: record.kaId, tokenAmount: extension.tokenAmount.toString(), endEpoch: extension.endEpoch, txHash: extension.hash,
-        }).catch((err: unknown) => this.deps.log?.(`[marketplace] what extending ${serviceId}'s offer paid was not kept: ${err instanceof Error ? err.message : String(err)}`));
+        await this.keepPaid(serviceId, {
+          epoch: extension.epoch ?? times.epoch, kaId: record.kaId, tokenAmount: extension.tokenAmount.toString(), endEpoch: extension.endEpoch, txHash: extension.hash,
+        });
       }
     }
     // A withdrawal keeps the schedule published; otherwise it is kept while it prices this epoch and the next as the seller does.
@@ -460,6 +474,46 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
     this.deps.log?.(`[marketplace] ${offer.withdrawn ? 'withdrew' : 'published'} the offer of ${serviceId}, valid through epoch ${offer.validUntilEpoch}`);
   }
 
+  /**
+   * What became of an extension sent before: the asset's end epoch once it is mined, what it paid then kept; `open`
+   * while it can still be mined, sent again as it was signed with `again`, in case it was dropped; `undefined` once it
+   * can't be, so a new one may go.
+   */
+  private async settleExtension(serviceId: string, sent: SentExtension, again: boolean): Promise<number | 'open' | undefined> {
+    const outcome = await this.deps.chain.getKnowledgeAssetExtensionOutcome(sent);
+    if (outcome === null) {
+      if (again) {
+        await this.deps.chain.rebroadcastReceiptBatch(sent.signedTx)
+          .catch((err: unknown) => this.deps.log?.(`[marketplace] the extension of ${serviceId}'s offer was not sent again: ${messageOf(err)}`));
+      }
+      return 'open';
+    }
+    if ('never' in outcome) {
+      await this.save(serviceId, this.records[serviceId]!, null);
+      return undefined;
+    }
+    const { hash, epoch = sent.epoch } = outcome.mined;
+    const endEpoch = sent.endEpoch + TERM_EPOCHS;
+    const shown = Number((await this.deps.chain.getKnowledgeAssetUpdateContext(BigInt(sent.kaId))).endEpoch);
+    await this.keepPaid(serviceId, { epoch, kaId: sent.kaId, tokenAmount: sent.tokenAmount, endEpoch, txHash: hash }, shown);
+    return endEpoch;
+  }
+
+  /**
+   * Keep what a mined extension paid, for the earnings, in the epoch it was paid in (the one it was sent in when the
+   * chain cannot tell). One that cannot be kept is logged, tried again at the next run, and the run goes on. It is
+   * settled once the chain shows the new end epoch: an endpoint that is behind would have the next run extend again.
+   */
+  private async keepPaid(serviceId: string, extension: Omit<OfferExtension, 'serviceId'>, shown = extension.endEpoch): Promise<void> {
+    this.deps.log?.(`[marketplace] the asset of ${serviceId}'s offer is stored through epoch ${extension.endEpoch}`);
+    try {
+      await keepOfferExtension(this.deps.dir, { ...extension, serviceId });
+      if (shown > (this.records[serviceId]!.extending?.endEpoch ?? 0)) await this.save(serviceId, this.records[serviceId]!, null);
+    } catch (err) {
+      this.deps.log?.(`[marketplace] what extending ${serviceId}'s offer paid was not kept: ${messageOf(err)}`);
+    }
+  }
+
   /** A failed run: why, logged when the reason changes, and when it is tried again. */
   private failed(serviceId: string, err: unknown, now: number): void {
     const problem = listingProblemOf(err);
@@ -470,9 +524,12 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
     if (before?.problem !== problem) this.deps.log?.(`[marketplace] the offer of ${serviceId} was not kept (${problem}), tried again in ${wait} s: ${messageOf(err)}`);
   }
 
-  /** Keep one service's record on disk, under its graph: written beside the file, synced, then renamed over it. */
-  private async save(serviceId: string, record: AssetRecord): Promise<void> {
-    const records = { ...this.records, [serviceId]: record };
+  /**
+   * Keep one service's record on disk, under its graph: written beside the file, synced, then renamed over it. An
+   * extension sent stays in it until `extending` is another one, or `null`.
+   */
+  private async save(serviceId: string, record: AssetRecord, extending: SentExtension | null = this.records[serviceId]?.extending ?? null): Promise<void> {
+    const records = { ...this.records, [serviceId]: { ...record, extending: extending ?? undefined } };
     await writeDurably(this.file, `${JSON.stringify({ ...this.others, [this.deps.assets.contextGraphId]: records }, null, 2)}\n`);
     this.records = records;
   }
