@@ -17,7 +17,7 @@
  * old one, which a member with a longer time limit still serves. The later
  * share is the newer one then, as long as its content is in the store.
  */
-import { assertSafeIri } from '@origintrail-official/dkg-core';
+import { assertSafeIri, isSafeIri } from '@origintrail-official/dkg-core';
 import {
   earliestWorkspaceOperationTimestamp,
   isKnowledgeAssetWorkspaceHeadCorruptError,
@@ -27,7 +27,6 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
-import { stripMetadataLiteral } from '../metadata-literal.js';
 import type { StoredWorkspaceHeadState } from './swm-snapshot-materializer.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -60,32 +59,30 @@ export async function storedHeadOutranksDescriptor(
 export async function laterShareOfSameVersionIsHeld(
   stored: StoredHeadIdentity, descriptor: GraphScopedSwmRecoveryDescriptor, isNewerHeld: () => Promise<boolean>,
 ): Promise<boolean> {
-  return stored.version === descriptor.assertionVersion && stored.shareOperationId !== null
+  // Without an operation id the head names several, such as the share and the copy that a Core signed of it.
+  return stored.version === descriptor.assertionVersion
     && stored.shareOperationId !== descriptor.shareOperationId && await isNewerHeld();
 }
 
-/** Whether the head and the descriptor say, each of them itself, that different peers may read the asset. */
-function accessDiffers(head: KnowledgeAssetWorkspaceHead, descriptor: GraphScopedSwmRecoveryDescriptor): boolean {
-  const served = (field: string) => descriptor.metadataQuads
-    .filter(row => row.subject === descriptor.operationSubject && row.predicate === `${DKG}${field}`)
-    .map(row => stripMetadataLiteral(row.object)).sort().join();
-  return head.accessPolicyExplicit && served('accessPolicy') !== ''
-    && (served('accessPolicy') !== head.accessPolicy || served('allowedPeer') !== [...head.allowedPeers].sort().join());
-}
+/** What a share contains, the same on every node and in every copy of it. */
+const contentOf = ({ publicQuadsDigest, privateMerkleRoot }: Pick<KnowledgeAssetWorkspaceHead, 'publicQuadsDigest' | 'privateMerkleRoot'>) =>
+  `${publicQuadsDigest} ${privateMerkleRoot ?? ''}`.toLowerCase();
 
-/** A newer version, or a later share under the same version, with other content or for other peers. */
+/** A newer version, or a later share under the same version. */
 function headIsNewer(head: KnowledgeAssetWorkspaceHead, descriptor: GraphScopedSwmRecoveryDescriptor): boolean {
   const [stored, served] = [BigInt(head.assertionVersion), BigInt(descriptor.assertionVersion)];
   if (stored !== served) return stored > served;
-  // Operations of the same content, such as the copies that Cores sign, are one share.
-  if (head.publicQuadsDigest.toLowerCase() === descriptor.publicQuadsDigest.toLowerCase()
-    && head.privateMerkleRoot?.toLowerCase() === descriptor.privateMerkleRoot?.toLowerCase()
-    && !accessDiffers(head, descriptor)) return false;
-  // Such a copy can be signed long after the share was made, so the earliest stamp dates each side.
+  // Cores sign copies of a share, some of them long after it was made, so the earliest stamp dates each side.
   const storedAt = Math.min(...head.operationAliases.map(alias => Number(alias.publishedAt ?? Number.NaN)));
   const servedAt = earliestWorkspaceOperationTimestamp(
     descriptor.metadataQuads.filter(row => row.predicate === `${DKG}publishedAt`).map(row => row.object));
-  return servedAt !== undefined && storedAt > servedAt;
+  if (servedAt === undefined) return false;
+  const [storedContent, servedContent] = [contentOf(head), contentOf(descriptor)];
+  // Of two shares made at the same instant, every node keeps the same one.
+  if (storedContent !== servedContent) return storedAt > servedAt || (storedAt === servedAt && storedContent > servedContent);
+  // The clean-up goes by the time of the share that the head names, so the later one stays for the same content too. A
+  // publish needs to know who may read it, though: a head that does not say so is replaced.
+  return head.accessPolicyExplicit && storedAt > servedAt;
 }
 
 /**
@@ -117,9 +114,20 @@ export async function newerStoredHeadIsMaterialized(
     throw error;
   }
   if (head === undefined || !headIsNewer(head, descriptor)) return false;
+  // For the same content, a copy that this node could not serve is replaced by the one that the peer serves.
+  if (head.assertionVersion === descriptor.assertionVersion && contentOf(head) === contentOf(descriptor)) {
+    for (const { snapshotLocator } of head.operationAliases) {
+      if (snapshotLocator.kind === 'store' ? snapshotLocator.ref !== head.publicQuadsDigest
+        : !isSafeIri(snapshotLocator.graph) || !await graphHoldsContent(store, snapshotLocator.graph, head)) return false;
+    }
+  }
+  return graphHoldsContent(store, head.assertionGraph, head);
+}
+
+async function graphHoldsContent(store: TripleStore, graph: string, head: KnowledgeAssetWorkspaceHead): Promise<boolean> {
   // Bounded by one KA's graph: the same read `isGraphAssetMaterialized` makes.
   const content = await store.query(
-    `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(head.assertionGraph)}> { ?s ?p ?o } }`,
+    `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`,
     { priority: 'background', source: 'agent.sharedMemorySync.storedHeadProof.readGraph' },
   );
   if (content.type !== 'quads' || content.quads.length !== head.publicTripleCount) return false;
