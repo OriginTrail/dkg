@@ -2122,7 +2122,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
 
     const liveTriggered: string[] = [];
     const scheduling = new VmReconcileSchedulingRuntime(async () => ({}), () => undefined);
-    vi.spyOn(scheduling, 'triggerLive').mockImplementation(
+    vi.spyOn(scheduling, 'continueLive').mockImplementation(
       (contextGraphId: string) => { liveTriggered.push(contextGraphId); },
     );
     internals.vmReconcileScheduling = scheduling;

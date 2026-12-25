@@ -55,6 +55,7 @@ import type {
   ContextGraphStorageRangeOptions,
 } from './chain-adapter.js';
 import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
+import type { IndexedContextGraphCount } from './indexed-context-graph-count.js';
 import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
 
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
@@ -965,9 +966,10 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
    * node's own tick followed — and `verifyContextGraphBinding` still
    * cross-checks the local id on the admission path this reaches.
    *
-   * Negative bindings and counts never use the log: unlike a durable positive
-   * binding or already-known ordinal, they may change in the block immediately
-   * after the tick's head observation. Every other refusal — a cold log, a
+   * Negative bindings and the unpinned count never use the log: unlike a durable
+   * positive binding or already-known ordinal, they may change in the block right
+   * after the tick's head observation (`getIndexedContextGraphKCCount` answers
+   * with that block instead). Every other refusal — a cold log, a
    * stalled tick, a held fork suspicion, a backfill that has not reached the
    * graph's creation block, an ordinal past what the log holds — runs the
    * `eth_call` exactly as it did before the log existed.
@@ -1024,20 +1026,32 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     return BigInt(count);
   }
 
-  async getContextGraphKCAt(contextGraphId: bigint, index: bigint): Promise<bigint> {
+  /** The list's end as of the index's last pass, with that pass's block. Never a chain request. */
+  async getIndexedContextGraphKCCount(
+    contextGraphId: bigint,
+  ): Promise<IndexedContextGraphCount | undefined> {
+    await this.init();
+    const fromLog = await this.knowledgeAssetsFromLogFor(this.requireContextGraphStorage());
+    const end = await fromLog?.readModel.readContextGraphKaListEnd(contextGraphId, { view: 'latest' });
+    return fromLog !== undefined && this.chainEventLogBindingIsCurrent(fromLog.binding) ? end : undefined;
+  }
+
+  async getContextGraphKCAt(
+    contextGraphId: bigint, index: bigint, listed?: IndexedContextGraphCount,
+  ): Promise<bigint> {
     await this.init();
     const cgs = this.requireContextGraphStorage();
-    const knowledgeAssetsFromLog = await this.knowledgeAssetsFromLogFor(cgs);
-    // One ordinal, not the list: the read model answers it from its per-graph
-    // ordinal cache, so a walk over a graph's ordinals costs one fold per log
-    // revision instead of one per ordinal (scalar read from PR #2784).
+    // A log that misses one registration has every later asset a position too
+    // early. So it answers only for a caller that found the end of its list on
+    // chain, and only while that end is still where it was.
+    const knowledgeAssetsFromLog = listed && await this.knowledgeAssetsFromLogFor(cgs);
+    // One ordinal, not the list: a walk costs one fold per log revision.
     const logged = await knowledgeAssetsFromLog?.readModel.readContextGraphKaAt(
       contextGraphId,
       index,
-      { view: 'latest' },
+      { view: 'latest', listed },
     );
-    // Position IS the ordinal — the on-chain list only ever appends. An index
-    // the log does not hold is NOT an out-of-range answer to invent: the chain
+    // An index past that end is NOT an out-of-range answer to invent: the chain
     // reverts on one, and callers read that revert, so the call below must be
     // the thing that produces it. The read model returns `undefined` for it.
     if (logged !== undefined
