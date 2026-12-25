@@ -218,7 +218,10 @@ export function registerSetupTools(
           return ok(`Context graph '${cgId}' is already registered on-chain.`);
         }
         return ok(
-          `Registered context graph '${result.registered}' on-chain.` +
+          (result.alreadyOnChain
+            ? `Context graph '${result.registered}' was on chain already. This node now uses its owner's ` +
+              'earlier registration, with the settings it has on chain. No transaction was sent.'
+            : `Registered context graph '${result.registered}' on-chain.`) +
             (result.onChainId ? `\nOn-chain ID: ${result.onChainId}` : '') +
             (result.txHash ? `\nTransaction: ${result.txHash}` : ''),
         );
