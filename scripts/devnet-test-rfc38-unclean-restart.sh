@@ -2,13 +2,15 @@
 # RFC-38 unclean Core restart under the release-native RFC-64 catalog.
 # Private graph data stays off Cores. Kill a Core after a large member
 # delivery, then prove the member retains history, new shares still arrive,
-# and the Core remains free of the graph's private ciphertext.
+# the Core remains free of the graph's private data, and the Core still holds
+# its own data from before the kill.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
 source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
+source "$SCRIPT_DIR/devnet-observation-helpers.sh"
 DEVNET_DIR=${DEVNET_DIR:-$REPO_ROOT/.devnet}
 API_PORT_BASE=9201
 CURATOR_NODE=5
@@ -144,6 +146,23 @@ require_core_zero_custody() {
   log "✓ $stage: Core holds zero private host-mode entries"
 }
 
+stored_subjects() {
+  devnet_storage_query "$DEVNET_DIR" "$(node_port "$1")" \
+    "SELECT DISTINCT ?s WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"$2\")) }" s rows ||
+    fail "node $1's store gave no valid answer"
+}
+
+# The counters above are what the Core says about itself; this is its store.
+# The curator's store shows that the same look finds the graph's triples.
+require_core_store_clean() {
+  local stage="$1" expected="$2" seeded found
+  seeded=$(stored_subjects "$CURATOR_NODE" "urn:urr:$STAMP/")
+  [ "$seeded" -ge "$expected" ] || fail "$stage: the curator's store shows $seeded of $expected private triples"
+  found=$(stored_subjects "$CORE_NODE" "urn:urr:$STAMP/")
+  [ "$found" = 0 ] || fail "$stage: the Core stores $found private triples"
+  log "✓ $stage: the Core's store has none of the $seeded private triples"
+}
+
 kill_core_managed_store_process() {
   local port pids pid comm
   port=$(jq -r 'if .store.backend=="oxigraph-server" then .store.options.port // empty else empty end' \
@@ -213,6 +232,16 @@ log "✓ wrote $TOTAL_WRITTEN triples"
 M1_PRE=$(wait_for_member_count "$WRITES_COUNT")
 log "✓ member holds $M1_PRE triples before Core loss"
 require_core_zero_custody "after writes"
+require_core_store_clean "after writes" "$WRITES_COUNT"
+# What the Core itself wrote before the kill must be there after it.
+OWN_CREATE=$(api_call "$CORE_NODE" POST /api/context-graph/create "$(jq -nc --arg id "urr-own-$STAMP" '{id:$id,name:$id}')")
+[ "$(parse_json "$OWN_CREATE" '.created')" = "urr-own-$STAMP" ] || fail "the Core could not create its own graph: $OWN_CREATE"
+OWN_PAYLOAD=$(jq -nc --arg cg "urr-own-$STAMP" --arg s "urn:urrown:$STAMP/" '{contextGraphId:$cg,
+  quads:[range(20)|{subject:($s+"t-"+tostring),predicate:"http://schema.org/note",object:"\"own\"",graph:""}]}')
+OWN_WRITE=$(devnet_create_shared_ka "$CORE_NODE" "$OWN_PAYLOAD")
+[ "$(parse_json "$OWN_WRITE" '.triplesWritten')" = 20 ] || fail "the Core's own write failed: $OWN_WRITE"
+OWN_BEFORE=$(stored_subjects "$CORE_NODE" "urn:urrown:$STAMP/")
+[ "$OWN_BEFORE" = 20 ] || fail "the Core's store shows $OWN_BEFORE of its 20 own triples before the kill"
 
 act "3. Force-stop the Core and restart it"
 SUPERVISOR_PID=$(tr -d '[:space:]' < "$(node_dir "$CORE_NODE")/devnet.pid")
@@ -238,7 +267,14 @@ bash "$SCRIPT_DIR/devnet.sh" restart-node "$CORE_NODE" >/dev/null 2>&1 ||
   fail "Core did not restart after SIGKILL"
 NEW_CORE_PEER=$(api_call "$CORE_NODE" GET /api/status | jq -r '.peerId // empty')
 [ "$NEW_CORE_PEER" = "$ORIGINAL_CORE_PEER" ] || fail "restarted Core changed peer identity"
-log "✓ Core forcibly stopped, then restarted"
+OWN_AFTER=""
+for _ in $(seq 1 30); do
+  OWN_AFTER=$(stored_subjects "$CORE_NODE" "urn:urrown:$STAMP/" 2>/dev/null || true)
+  [ "$OWN_AFTER" != 20 ] || break
+  sleep 2
+done
+[ "$OWN_AFTER" = 20 ] || fail "the Core's store held its 20 own triples before the kill, ${OWN_AFTER:-no readable number} a minute after the restart"
+log "✓ Core forcibly stopped, then restarted with its own 20 triples"
 
 act "4. Recover through the curator and prove new delivery"
 CURATOR_MULTIADDR=$(cat "$(node_dir "$CURATOR_NODE")/multiaddr")
@@ -272,4 +308,5 @@ POST_RESPONSE=$(devnet_create_shared_ka "$CURATOR_NODE" "$POST_PAYLOAD")
   fail "post-restart write failed: $POST_RESPONSE"
 M1_FINAL=$(wait_for_member_count "$((WRITES_COUNT+1))")
 require_core_zero_custody "after restart and new share"
+require_core_store_clean "after restart and new share" "$((WRITES_COUNT+1))"
 log "RFC-38 unclean Core restart: PASS (member=$M1_FINAL; private Core custody=0)"
