@@ -126,13 +126,10 @@ describe.each(backends)('graphs that the events query reads through the $name qu
     }
   }
 
-  // The response has no event ID, so every event carries its own as an extension field.
-  const named = (quads: Quad[]) => quads.flatMap((quad) => quad.predicate === `${EPCIS}epcList`
-    ? [quad, { ...quad, predicate: 'https://example.org/shipmentId', object: `"${quad.subject}"` }] : [quad]);
-  const ids = (pages: Record<string, unknown>[][]) => pages.flat().map((row) => row.shipmentId).sort();
+  const ids = (pages: Record<string, unknown>[][]) => pages.flat().map((row) => row.eventID).sort();
 
   it.each(['engine and query', 'query'] as const)('returns only events of the graph and layer that was asked, limited by the %s', async (limitedBy) => {
-    await withEvents(named(SCOPES.flatMap((scope, index) => everywhere(scope, 10 * index + 1))), async (read) => {
+    await withEvents(SCOPES.flatMap((scope, index) => everywhere(scope, 10 * index + 1)), async (read) => {
       for (const scope of SCOPES) {
         for (const [finalized, places] of [['true', FINALIZED], ['false', SHARED]] as const) {
           const expected = places.map((place) => idOf(scope, place)).sort();
@@ -146,7 +143,7 @@ describe.each(backends)('graphs that the events query reads through the $name qu
 
   it('finds an event by its ID only where the caller asked for it', async () => {
     const scopes = SCOPES.slice(0, 2);
-    await withEvents(named(scopes.flatMap((scope, index) => everywhere(scope, 10 * index + 1))), async (read) => {
+    await withEvents(scopes.flatMap((scope, index) => everywhere(scope, 10 * index + 1)), async (read) => {
       for (const [finalized, places] of [['true', FINALIZED], ['false', SHARED]] as const) {
         for (const scope of scopes) {
           for (const place of PLACES) {
@@ -167,7 +164,7 @@ describe.each(backends)('graphs that the events query reads through the $name qu
       ...event('urn:event:a', assetGraph(scope, MemoryLayer.SharedWorkingMemory, 1), undefined, fields), ...shared(scope, 1),
     ], async (read) => {
       const row = {
-        type: 'ObjectEvent', eventTime: '2024-03-01T08:00:00Z', action: 'ADD',
+        eventID: 'urn:event:a', type: 'ObjectEvent', eventTime: '2024-03-01T08:00:00Z', action: 'ADD',
         bizStep: 'https://ref.gs1.org/cbv/BizStep-shipping', epcList: [EPC], 'dkg:ual': ualOf(1),
       };
       for (const finalized of ['true', 'false']) expect(await read(scope, { finalized })).toEqual([[row]]);
@@ -188,7 +185,8 @@ describe.each(backends)('graphs that the events query reads through the $name qu
         { subject: `${ual}/1`, predicate: `${DKG}partOf`, object: ual, graph: meta },
       ]),
     ], async (read) => {
-      const rows = [1, 2].map((number) => ({ type: 'ObjectEvent', eventTime: '2024-03-01T08:00:00Z', epcList: [EPC], 'dkg:ual': ualOf(number) }));
+      const rows = ['urn:event:a', 'urn:event:b'].map((eventID, index) => (
+        { eventID, type: 'ObjectEvent', eventTime: '2024-03-01T08:00:00Z', epcList: [EPC], 'dkg:ual': ualOf(index + 1) }));
       expect(await read(scope)).toEqual([rows]);
       expect(await read(scope, { eventID: 'urn:event:a' })).toEqual([[rows[0]]]);
     });
@@ -199,7 +197,7 @@ describe.each(backends)('graphs that the events query reads through the $name qu
     await withEvents([1, 2].flatMap((number) => [
       ...event('urn:event:a', assetGraph(scope, MemoryLayer.VerifiableMemory, number)), ...published(scope, number),
     ]), async (read) => {
-      const row = { type: 'ObjectEvent', eventTime: '2024-03-01T08:00:00Z', epcList: [EPC] };
+      const row = { eventID: 'urn:event:a', type: 'ObjectEvent', eventTime: '2024-03-01T08:00:00Z', epcList: [EPC] };
       const rows = [1, 2].map((number) => ({ ...row, 'dkg:ual': ualOf(number) }));
       expect(await read(scope)).toEqual([rows]);
       expect(await read(scope, { perPage: '1' })).toEqual(rows.map((one) => [one]));

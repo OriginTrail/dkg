@@ -10,7 +10,7 @@ import { readEpcisEventPage } from '../src/event-page.js';
 import { handleCaptureAsync, handleEventsQuery, toEpcisEvent } from '../src/handlers.js';
 import type { EpcisQueryParams } from '../src/types.js';
 import { encodePageToken } from '../src/utils.js';
-import { ALL_ROWS, FILTERED_ROWS, PAGE_ROWS, pageFixture, type PageGraphs, type PageRow } from './fixtures/event-pages.js';
+import { ALL_ROWS, answeredEvents, FILTERED_ROWS, PAGE_ROWS, pageFixture, type PageGraphs, type PageRow } from './fixtures/event-pages.js';
 
 const CG = 'external-epcis-type';
 const EPCIS = 'https://gs1.github.io/EPCIS/';
@@ -826,7 +826,7 @@ describe('pages of events', { timeout: 120_000 }, () => {
         pages.push(body.epcisBody.queryResults.resultsBody.eventList.map(sortLists));
         next = headers?.link ? new URL(headers.link.slice(1, headers.link.indexOf('>')), 'http://localhost').searchParams : undefined;
       }
-      expect(pages.flat()).toEqual(expectedEvents(ALL_ROWS));
+      expect(pages.flat()).toEqual(answeredEvents(ALL_ROWS));
       expect(pages.map((page) => page.length)).toEqual(
         Array.from({ length: Math.ceil(ALL_ROWS.length / perPage) }, (_, page) => Math.min(perPage, ALL_ROWS.length - page * perPage)));
       // Unchanged data never needs the single query.
@@ -883,7 +883,7 @@ describe('pages of events', { timeout: 120_000 }, () => {
         } },
       });
       // Without the second try these two rows would come without a next link.
-      expect(body.epcisBody.queryResults.resultsBody.eventList).toEqual(expectedEvents(['tie-c', 'private']));
+      expect(body.epcisBody.queryResults.resultsBody.eventList).toEqual(answeredEvents(['tie-c', 'private']));
       expect(headers?.link).toContain('nextPageToken=');
       expect(queries).toBe(3);
     });

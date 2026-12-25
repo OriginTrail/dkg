@@ -100,7 +100,7 @@ it('finds a captured event in shared memory, and after its publication in the fi
   const captured = await publisher.getStatus(captureID);
   if (captured?.request.jobType !== 'knowledge-asset-vm-publish') throw new Error('Expected a queued KA publication');
   const row = {
-    type: 'ObjectEvent', eventTime: '2024-03-01T08:00:00Z', eventTimeZoneOffset: '+00:00', action: 'OBSERVE',
+    eventID: EVENT_ID, type: 'ObjectEvent', eventTime: '2024-03-01T08:00:00Z', eventTimeZoneOffset: '+00:00', action: 'OBSERVE',
     epcList: [EPC], bizStep: 'https://ref.gs1.org/cbv/BizStep-shipping', 'dkg:ual': captured.request.knowledgeAssetVmPublish.kaUal,
   };
 
@@ -117,4 +117,19 @@ it('finds a captured event in shared memory, and after its publication in the fi
     // The publication takes the asset out of shared memory.
     expect(await events({ ...filter, finalized: 'false' }), JSON.stringify(filter)).toEqual([]);
   }
+}, 120_000);
+
+it('gives an event captured without an eventID one that finds it again', async () => {
+  const epc = 'urn:epc:id:sgtin:4012345.011111.1002';
+  await request('POST', '/api/epcis/capture', { epcisDocument: { public: {
+    '@context': { '@vocab': 'https://gs1.github.io/EPCIS/', type: '@type', eventID: '@id' },
+    type: 'EPCISDocument', schemaVersion: '2.0', creationDate: '2024-03-02T08:00:00Z',
+    epcisBody: { eventList: [{
+      type: 'ObjectEvent', eventTime: '2024-03-02T08:00:00Z', eventTimeZoneOffset: '+00:00', action: 'OBSERVE', epcList: [epc],
+    }] },
+  } } });
+
+  const [row] = await events({ epc, finalized: 'false' });
+  expect(row.eventID).toMatch(/^uuid:/);
+  expect(await events({ eventID: row.eventID, finalized: 'false' })).toEqual([row]);
 }, 120_000);
