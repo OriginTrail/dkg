@@ -135,7 +135,9 @@ export interface ChainReconcilerDeps {
    * chain) — the agent reuses it as the materialization version AND echoes it
    * back as the completion's observation block, so the watermark only commits
    * after `confirmationDepth` blocks of real chain progress past observation
-   * (reorg-safe without a per-ordinal registration-block lookup).
+   * (reorg-safe without a per-ordinal registration-block lookup). Where it is
+   * the chain index's block, a copy the agent still has to verify is verified
+   * at a head read from the chain, and completes at the later of the two.
    */
   reconcileOrdinal: (
     localCgId: string,
@@ -157,6 +159,11 @@ export interface ChainReconcilerDeps {
    * make the current head useful quickly without starving durable history.
    */
   recentOrdinalsPerPass?: number;
+  /**
+   * The outstanding ordinals that no asked peer has and that wait for their next
+   * round. A pass leaves them out, so they cost no look and slow down no other.
+   */
+  restingOrdinals?: (localCgId: string, onChainCgId: bigint) => (ordinal: number) => boolean;
   /**
    * Fetch one exact batch containing only locally-missing KAs, then re-run
    * local verification for those ordinals. Undefined preserves scan-only
@@ -411,7 +418,8 @@ export async function reconcileContextGraph(
   let processed = 0;
   let staleTarget = false;
   let recovery: PendingOrdinalRecoveryDisposition = { kind: 'not-attempted' };
-  const outstandingBefore = ordinalsToReconcile(state, head);
+  const rests = deps.restingOrdinals?.(localCgId, onChainCgId);
+  const outstandingBefore = ordinalsToReconcile(state, head).filter((ordinal) => !rests?.(ordinal));
   const configuredLimit = deps.maxOrdinalsPerPass;
   const passLimit = configuredLimit === undefined
     ? Number.POSITIVE_INFINITY

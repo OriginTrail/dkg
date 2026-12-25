@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 interface CandidateOrderContext {
   /** Already capped curator membership, in the current uncredited rotation. */
   readonly candidatePeerIds: readonly string[];
@@ -8,6 +10,8 @@ interface CandidateOrderContext {
   readonly lastAttemptedPeerId?: string;
   readonly hasSetback: (peerId: string) => boolean;
   readonly isHeldOff: (peerId: string) => boolean;
+  /** This node. Nodes that leave a busy stream peer go on to different ones. */
+  readonly localPeerId?: string;
 }
 
 /** Classify once, then retain rotation/preference order inside fixed transport tiers. */
@@ -31,8 +35,12 @@ export function orderVmRecoveryCandidates(context: CandidateOrderContext): {
   const tier = (candidate: typeof candidates[number]): number => afterSetback
     ? candidate.setback ? 2 : candidate.stream ? 0 : 1
     : candidate.stream ? candidate.setback ? 1 : 0 : 2;
-  candidates.sort((a, b) => tier(a) - tier(b)
-    || Number(b.preferred) - Number(a.preferred) || a.index - b.index);
+  const spread = context.localPeerId !== undefined
+    && candidates.some((candidate) => candidate.stream && (candidate.setback || candidate.heldOff));
+  const share = new Map(candidates.map(({ peerId, stream, setback }) => [peerId, spread && stream && !setback
+    ? createHash('sha256').update(`${context.localPeerId}\0${peerId}`).digest().readUInt32BE() : 0]));
+  candidates.sort((a, b) => tier(a) - tier(b) || Number(b.preferred) - Number(a.preferred)
+    || share.get(a.peerId)! - share.get(b.peerId)! || a.index - b.index);
   return {
     order: candidates.map((candidate) => candidate.peerId),
     heldOffPeerIds: new Set(candidates.filter((candidate) => candidate.heldOff)

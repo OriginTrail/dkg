@@ -69,6 +69,7 @@ import {
   type UpdateOptions,
 } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
+import type { VmReconcileSchedulingRuntime } from '../src/vm-reconcile-dispatcher.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
 import type { ContextGraphSubscriptionRecord } from '../src/dkg-agent-types.js';
 import type { RollingSubscriptionChecks } from '../src/context-graph-subscription-rolling-checks.js';
@@ -141,6 +142,7 @@ interface Internals {
     onChainId?: string;
   }>;
   vmReconcileScheduling: unknown;
+  ensureVmReconcileScheduling(): VmReconcileSchedulingRuntime<unknown>;
   recordCoreHostedPublicCg(cgId: string, swmGraphId?: string, options?: { durable?: boolean }): Promise<string>;
   ensureStorageAckVmPromotion(request: {
     contextGraphId: string;
@@ -799,6 +801,27 @@ describe('core VM-promotion guarantees', () => {
       expect(status).toMatchObject({ staleUnpromotedCopies: 1, stalledOnChain: 1, retriesTriggered: 1 });
       expect(reconciled).toEqual([ual(10)]);
       expect(await ledgerHas(internals.store, stalled.op, LEDGER.registeredAt)).toBe(true);
+    });
+
+    it('has the sweep count the graph\'s assets on the chain, since the index may have missed one', async () => {
+      const internals = await boot({ sharedMemoryTtlMs: DAY });
+      await internals.ensureStorageAckLedgerReady();
+      await internals.recordCoreHostedPublicCg('55', 'watched-cg');
+      internals.chain.getKAContextGraphId = async () => 55n;
+      internals.chain.getMerkleRootCount = async () => 1n;
+      (internals as any).reconcileStorageAckCopy = async () => false;
+      await seedCopy(internals.store, { namespace: 'watched-cg', n: 10, ageMs: 2 * HOUR });
+      const scheduling = internals.ensureVmReconcileScheduling();
+      const listed = { count: 1n, lastKaId: 10n, blockNumber: 100 };
+      const agreed = () => scheduling.liveCounts.agreedOn('watched-cg', 55n, listed);
+      scheduling.liveCounts.compare('watched-cg', 55n)(listed);
+      expect(agreed()).toBe(true);
+      const swept: unknown[] = [];
+      vi.spyOn(scheduling, 'triggerPeriodic').mockImplementation((key) => { swept.push([key, agreed()]); });
+
+      await internals.runVmPromotionAudit();
+
+      expect(swept).toEqual([['watched-cg', false]]);
     });
 
     it('stamps a copy chain-absent only on a second observation, past the TTL', async () => {
