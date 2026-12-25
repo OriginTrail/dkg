@@ -10,7 +10,7 @@
 #    suite. The devnet's health is checked before each round: when it can't be
 #    reached, the loop ends instead of running on a dead devnet.
 #
-# It doesn't start devnet-comprehensive.sh, which restarts nodes and takes about four
+# It doesn't start devnet-comprehensive.sh, which restarts nodes and takes over three
 # hours: run that on a devnet of its own.
 #
 # Sequential. pr1386-term-canon compares two backends, so nodes 3-4 need Blazegraph

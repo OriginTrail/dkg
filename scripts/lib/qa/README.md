@@ -236,7 +236,7 @@ acceptance profile or release receipt system.
 
 `devnet/suites.json` holds the suites: `comprehensive` is what
 `scripts/devnet-comprehensive.sh` runs, in this order, and `networkExtras` are
-suites that only run when somebody names them. The runner and the workflow below
+suites that it runs only when somebody names them; the nightly runs all of them. The runner and the workflow below
 read the same list (`devnet-suites.mjs`). A new suite needs one entry there.
 
 `ONLY_SUITES="rfc49-catalog devnet-soak-rs" ./scripts/devnet-comprehensive.sh`
@@ -274,8 +274,8 @@ SUITES=all TIMES=1 IN_A_ROW=true node scripts/lib/qa/devnet-suites.mjs jobs \
   table says how often it passed. One run starts at most as many networks as `MAX_JOBS`
   in `scripts/lib/qa/devnet-suites.mjs` says: enough for all suites once and the run in
   a row, or for the suites of a release run three times.
-- **In a row** (`in_a_row`) runs all suites on one network: first
-  `devnet-comprehensive.sh` with everything but the upgrade suite, then the extras
+- **In a row** (`in_a_row`) runs the suites of a release run and a few more on one
+  network: first `devnet-comprehensive.sh` with everything but the upgrade suite, then the extras
   marked `inARow`, and the upgrade suite last: it replaces the network, and the extras
   are there to meet the used one. Some defects only show on a network that has been
   used for a while, so the side-by-side run does not replace it.
