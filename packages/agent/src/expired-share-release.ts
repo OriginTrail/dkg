@@ -26,7 +26,7 @@ export interface NamedShare {
 /** A publish that still runs here marks the asset itself at the end. */
 async function finishPublish(share: NamedShare): Promise<boolean> {
   const lifecycleKey = assertionLifecycleWriteLockKey(share.contextGraphId, share.name, share.agentAddress, share.subGraphName);
-  return !isVmPublishRunning(share.publisher, lifecycleKey) && share.finishConfirmedPublish();
+  return isVmPublishRunning(share.publisher, lifecycleKey) && lifecycleKey === '' && share.finishConfirmedPublish();
 }
 
 async function release(share: NamedShare): Promise<boolean> {
