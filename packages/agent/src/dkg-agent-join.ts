@@ -241,20 +241,7 @@ import { GossipPublishHandler } from './gossip-publish-handler.js';
 import { FinalizationHandler } from './finalization-handler.js';
 import { reconcileContextGraph, RecentUalSet, type ChainReconcilerDeps, type OrdinalOutcome } from './chain-reconciler.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
-// rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
-type JoinApprovalRetryEntry = {
-  contextGraphId: string;
-  agentAddress: string;
-  attempts: number;
-  firstFailureAt: number;
-  nextAttemptAt: number;
-  lastError: string;
-};
+import { listQueuedJoinApprovals, noteJoinMessageDelivered, type JoinApprovalRetryEntry } from './pending-join-approvals.js';
 import { multiaddr } from '@multiformats/multiaddr';
 import {
   requesterHasDirectLoopbackConnection,
@@ -1679,6 +1666,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       response: Uint8Array;
     },
   ): Promise<void> {
+    noteJoinMessageDelivered(this.messenger, input.requestPayload);
     let responseBody: { ok?: unknown; error?: unknown };
     try {
       responseBody = JSON.parse(new TextDecoder().decode(input.response));
@@ -2850,18 +2838,25 @@ export class JoinRequestMethods extends DKGAgentBase {
   }
 
   /**
-   * Snapshot of pending approval retries. Surfaced via the daemon for
-   * operator-facing diagnostics ("how many approvals are stuck on
-   * transport, and how long since the first failure?").
-   *
-   * rc.9 PR-10: stubbed to return [] until PR-12 rebuilds the
-   * operator diagnostic surface on top of the substrate outbox.
-   * The substrate is now driving retries durably and transparently;
-   * operators who need raw state can inspect the
-   * `protocol_outbox` SQLite table directly in the interim.
+   * Join approvals that wait in the messenger's outbox, of the graphs whose
+   * join requests the caller may list ({@link listPendingJoinRequests}).
    */
-  listPendingJoinApprovalRetries(this: DKGAgent): JoinApprovalRetryEntry[] {
-    return [];
+  async listPendingJoinApprovalRetries(
+    this: DKGAgent,
+    callerAgentAddress?: string,
+  ): Promise<JoinApprovalRetryEntry[]> {
+    const own = new Map<string, boolean>();
+    const entries: JoinApprovalRetryEntry[] = [];
+    for (const entry of this.messenger ? listQueuedJoinApprovals(this.messenger) : []) {
+      let isOwn = own.get(entry.contextGraphId);
+      if (isOwn === undefined) {
+        const owner = await this.getContextGraphOwner(entry.contextGraphId);
+        isOwn = owner !== null && this.isCallerOrNodeOwner(owner, callerAgentAddress);
+        own.set(entry.contextGraphId, isOwn);
+      }
+      if (isOwn) entries.push(entry);
+    }
+    return entries;
   }
 
   /**
@@ -3235,6 +3230,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       // The join request is finalised now — forget the origin peer so
       // the map doesn't grow unbounded over the curator's lifetime.
       this.joinRequestOriginPeers.delete(originKey);
+      noteJoinMessageDelivered(this.messenger, payloadBytes);
       return { delivered: true, peerId: targetPeerId, error: null };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
