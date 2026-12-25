@@ -1,7 +1,7 @@
 /**
  * The node can refuse a share with 503 and complete it by itself. `dkg ka create --share` and `dkg ka share` printed
  * only the error text then, as if nothing had been created or shared. They now say what is done, which job completes
- * the share, and what confirms it. The exit code stays 1: a script must not go on to publish.
+ * the share, and what confirms it; for a create whose share is missing, the command that shares the asset. The exit code stays 1: a script must not go on to publish.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -65,8 +65,16 @@ describe('a share that the node completes by itself', () => {
     ]);
   });
 
-  it.each(oneShotShare.filter((outcome) => !outcome.running))('keeps the error when $case', async ({ httpStatus, answer }) => {
-    expect(await refused('createKnowledgeAsset', httpStatus, answer, ['create', 'notes', '-c', 'team', '--input-file', input, '--share']))
-      .toEqual([answer.error]);
+  it.each(oneShotShare.filter((outcome) => !outcome.running))('ka create --share says that only the share is missing when $case', async ({ httpStatus, answer }) => {
+    expect(await refused('createKnowledgeAsset', httpStatus, answer, ['create', 'notes', '-c', 'team', '--input-file', input, '--share'])).toEqual([
+      `Created and sealed Knowledge Asset "notes", but the node could not confirm its share to SWM (${answer.error}).`,
+      ...(answer.recoveryJobId ? [`  Follow:  dkg ka share-job ${String(answer.recoveryJobId)}`] : []),
+      '  Next:    dkg ka share notes --context-graph-id team shares it; publish after that, and do not create the asset again',
+    ]);
+  });
+
+  it('keeps the error of a refusal that created nothing', async () => {
+    expect(await refused('createKnowledgeAsset', 409, { error: 'The name is taken' }, ['create', 'notes', '-c', 'team', '--input-file', input, '--share']))
+      .toEqual(['The name is taken']);
   });
 });
