@@ -1472,8 +1472,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       // up by the fan-out at once; every later `sendReliable` then
       // fails as recoverable and is queued again, each retry eating
       // the next circuit (`swm-update: d=0 q=2031` in the 2026-05-18
-      // soak, both peers behind NAT). A relayed connection with enough
-      // allowance left, as Core nodes grant, does carry the fan-out:
+      // soak, both peers behind NAT). A relayed connection that was granted
+      // enough, as Core nodes grant, does carry the fan-out:
       // see `swm/relayed-connection-allowance.ts`.
       const conns = this.node.libp2p.getConnections(pid);
       if (conns.length > 0) {
