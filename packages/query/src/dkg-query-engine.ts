@@ -889,7 +889,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       return { bindings: result.bindings };
     }
     if (result.type === 'quads') {
-      return { bindings: [], quads: result.quads };
+      return { bindings: [], quads: dedupeQuads(result.quads) };
     }
     if (result.type === 'boolean') {
       return { bindings: [{ result: String(result.value) }] };
@@ -1115,16 +1115,15 @@ function bindingKey(row: Record<string, string>): string {
   return JSON.stringify(entries);
 }
 
+// `CONSTRUCT` and `DESCRIBE` answer with a set of statements, but a store can give one statement for every
+// match, and one that is in several graphs matches in each. Blank nodes go by the label the store gave them.
 function dedupeQuads(quads: Quad[]): Quad[] {
-  const seen = new Set<string>();
-  const out: Quad[] = [];
+  const distinct = new Map<string, Quad>();
   for (const q of quads) {
     const key = `${q.subject}\u0000${q.predicate}\u0000${q.object}\u0000${q.graph}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(q);
+    if (!distinct.has(key)) distinct.set(key, q);
   }
-  return out;
+  return [...distinct.values()];
 }
 
 /** Route visibility is derived from inventory, independently of content authority. */
