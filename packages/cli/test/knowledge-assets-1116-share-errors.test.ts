@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TripleStoreAsyncPromoteQueue, CuratorRejectedError, PromoteStaleAdmissionError } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
+import { LegacyKnowledgeAssetReadOnlyError } from '@origintrail-official/dkg-core';
 import { createPromotePostCommitFailure, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { daemonState } from '../src/daemon/state.js';
@@ -259,6 +260,18 @@ describe('knowledge asset share-errors', () => {
     expect(await queue.getStatus(res.body.recoveryJobId)).toMatchObject({ state: 'failed_retrying',
       attempt: { lastError: { diagnosticCode: 'PROMOTE_POST_COMMIT_FAILURE', retryable: true } } });
     expect(await queue.clearTerminalJob(res.body.recoveryJobId)).toEqual({ outcome: 'rejected', reason: 'nonterminal' });
+  });
+
+  it.each(['create', 'wm/write', 'wm/finalize', 'swm/share'])('%s answers 409 for an asset of the old kind', async (verb) => {
+    const refuse = async () => { throw new LegacyKnowledgeAssetReadOnlyError(); };
+    await startWith({ history: async () => null, create: refuse, write: refuse, finalize: refuse, promote: refuse });
+
+    const res = verb === 'create'
+      ? await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME })
+      : await post(verb, { contextGraphId: CG_ID, quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'LEGACY_KA_READ_ONLY', error: new LegacyKnowledgeAssetReadOnlyError().message });
   });
 
   it('wm/finalize (layer:swm): rejects read-only before invoking the engine', async () => {
