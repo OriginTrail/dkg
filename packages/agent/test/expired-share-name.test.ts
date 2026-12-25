@@ -213,18 +213,28 @@ describe('the name of an expired share', () => {
     expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM' });
   });
 
-  it('is freed by a reopening of the share, which says that the share has expired', async () => {
+  it('is left as it is by a fetch that has nothing to give back, which says that the share has expired', async () => {
     const node = await open();
     await node.create();
-    await node.share('first');
+    await node.write('first');
+    const first = await node.sharePrivate('the only copy');
+    const privateGraph = node.publisher.privateStore.knowledgeAssetPrivateGraphUri(CG, createGraphKnowledgeAssetScope(first.kaUal, '1'));
     later(31);
     await node.expire();
+    const before = [await node.record(), await node.rows(privateGraph)];
+    expect(before[1]).toEqual(['urn:secret "the only copy"']);
 
-    await expect(node.agent.assertion.pullFrom(CG, NAME, 'swm', node.opts)).rejects.toMatchObject({
-      code: 'PULL_FROM_EMPTY_SOURCE', message: expect.stringContaining('has expired'),
-    });
+    // A call that fails changes nothing, however often it is made.
+    for (const layer of ['swm', 'vm', 'swm'] as const) {
+      await expect(node.agent.assertion.pullFrom(CG, NAME, layer, node.opts)).rejects.toMatchObject({
+        code: 'PULL_FROM_EMPTY_SOURCE', message: expect.stringContaining('has expired'),
+      });
+    }
+    expect([await node.record(), await node.rows(privateGraph)]).toEqual(before);
+
     await node.create();
     await node.share('second');
+    expect(await node.rows(privateGraph)).toEqual([]);
   });
 
   it('goes back to the published version when the share of a newer one expires', async () => {
@@ -372,19 +382,36 @@ describe('the name of an expired share', () => {
     expect(await node.history()).toMatchObject({ state: 'promoted', memoryLayer: 'SWM' });
   });
 
-  it('is not freed by fetching private content only back from shared memory, which sharing it again still allows', async () => {
+  it('is not freed by fetching private content only back, which sharing it again still allows', async () => {
     const node = await open();
     await node.create();
     await node.sharePrivate('the only copy');
     later(31);
     await node.expire();
-    const pull = () => node.agent.assertion.pullFrom(CG, NAME, 'swm', node.opts);
+    const pull = (layer: 'swm' | 'vm') => node.agent.assertion.pullFrom(CG, NAME, layer, node.opts);
 
-    await expect(pull()).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
+    for (const layer of ['swm', 'vm'] as const) await expect(pull(layer)).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
 
     await node.publisher.assertionPromote(CG, NAME, AUTHOR, node.opts);
-    await pull();
+    await pull('swm');
     expect(await node.publisher.assertionQueryPrivate(CG, NAME, AUTHOR)).toMatchObject([{ object: '"the only copy"' }]);
+  });
+
+  it('is freed by fetching the published version, also when the newer share had private content only', async () => {
+    const node = await open();
+    await node.create();
+    await node.publish(await node.share('one'));
+    await node.agent.assertion.reopenEmpty(CG, NAME);
+    await node.sharePrivate('two');
+    later(31);
+    await node.expire();
+    await expect(node.agent.assertion.releaseExpiredShare(CG, NAME, { ...node.opts, onlyTell: true })).resolves.toBe(true);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    await node.agent.assertion.pullFrom(CG, NAME, 'vm', node.opts);
+
+    expect(await node.agent.assertion.query(CG, NAME, node.opts)).toMatchObject([{ object: '"one"' }]);
+    expect(await node.publisher.assertionQueryPrivate(CG, NAME, AUTHOR)).toEqual([]);
   });
 
   it('is not freed when private content only is shared again after it expired, until that share expires', async () => {

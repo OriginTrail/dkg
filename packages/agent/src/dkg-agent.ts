@@ -3735,12 +3735,13 @@ export class DKGAgent extends DKGAgentBase {
 
       /**
        * Free the name of a share that is no longer in shared memory because its
-       * time was up. `create`, `pullFrom` and `discard` do this themselves; a
+       * time was up. `create`, `discard` and `pullFrom` the published version do this themselves; a
        * caller that decides by the state of `history` calls it for a name that
-       * is `promoted`. Returns whether the name was freed.
+       * is `promoted`. Returns whether the name was freed, or with `onlyTell`
+       * whether it could be.
        */
-      async releaseExpiredShare(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<boolean> {
-        return releaseExpiredShare(namedShare(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName));
+      async releaseExpiredShare(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string; onlyTell?: boolean }): Promise<boolean> {
+        return releaseExpiredShare({ ...namedShare(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName), onlyTell: opts?.onlyTell });
       },
 
       async migrateLegacyRootScopedWorkingMemory(
@@ -3825,8 +3826,10 @@ export class DKGAgent extends DKGAgentBase {
           ...(opts?.recoverExact !== undefined ? { recoverExact: opts.recoverExact } : {}),
           ...(opts?.onConflict !== undefined ? { onConflict: opts.onConflict } : {}),
         });
-        return withExpiredShareReleased({ ...namedShare(contextGraphId, name, pullAgentAddress, opts?.subGraphName), keepPrivateOnly: sourceLayer === 'swm' },
-          pull, sourceLayer === 'vm' ? pull : async () => {
+        // An expired share is given up only for a published version to go back to. Without one the call fails, and must leave what is left alone.
+        const share = namedShare(contextGraphId, name, pullAgentAddress, opts?.subGraphName);
+        return withExpiredShareReleased({ ...share, keepPrivateOnly: true, onlyTell: true },
+          sourceLayer === 'swm' ? pull : () => withExpiredShareReleased({ ...share, onlyIfPublished: true }, pull), async () => {
             throw Object.assign(
               new Error(`The share of "${name}" in context graph "${contextGraphId}" has expired and is no longer in shared memory. Its name can be used again.`),
               { code: 'PULL_FROM_EMPTY_SOURCE' },

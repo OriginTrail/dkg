@@ -70,6 +70,18 @@ describe('releasing the name of an expired share', () => {
       expect(again.kaUal).toBe(asset.shared.kaUal);
     });
 
+  it('only tells that a share has expired when it is asked to', async () => {
+    const asset = await sharedOnce();
+    expect(await release(asset, { onlyTell: true })).toBe(false);
+    await expire(asset);
+    const before = await allRows(asset.store);
+
+    expect(await release(asset, { onlyTell: true })).toBe(true);
+
+    expect(await allRows(asset.store)).toEqual(before);
+    expect(await release(asset)).toBe(true);
+  });
+
   it.each([true, false])('goes back to the published version when a newer share expired (in one step: %s)', async (oneStep) => {
     const asset = await newerThanPublished();
     await expire(asset);
@@ -82,6 +94,18 @@ describe('releasing the name of an expired share', () => {
     expect(record).toEqual(expect.arrayContaining(['state "published"', 'memoryLayer "VM"', `assertionVersion "1"${integer}`]));
     expect(record.filter(row => /^(state|memoryLayer|assertionVersion|vmCurrentAssertion) /.test(row))).toHaveLength(4);
     expect(await asset.publisher.assertionReopenEmpty(CG, NAME, AGENT)).toEqual({ kaUal: asset.shared.kaUal, assertionVersion: '1' });
+  });
+
+  it('leaves an asset without a published version as it is when asked to', async () => {
+    for (const [arrange, freed] of [[sharedOnce, false], [newerThanPublished, true]] as const) {
+      const asset = await arrange();
+      await expire(asset);
+      const before = await allRows(asset.store);
+      for (const onlyTell of [true, false]) {
+        expect(await release(asset, { onlyIfPublished: true, onlyTell })).toBe(freed);
+        if (onlyTell || !freed) expect(await allRows(asset.store)).toEqual(before);
+      }
+    }
   });
 
   it('needs the completion marker only for an asset without public content', async () => {

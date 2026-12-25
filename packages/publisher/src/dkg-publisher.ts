@@ -8660,7 +8660,9 @@ export class DKGPublisher implements Publisher {
    * asset, and its lifecycle record alone would refuse every change of it. The
    * name keeps its asset number. If a version is published, the record goes
    * back to that version. Returns false, with nothing changed, unless
-   * `readExpiredShare` finds every sign of an expired share.
+   * `readExpiredShare` finds every sign of an expired share. With `onlyTell`
+   * nothing changes in either case, and with `onlyIfPublished` nothing changes
+   * for an asset without a published version.
    */
   async releaseExpiredShare(
     contextGraphId: string,
@@ -8668,7 +8670,7 @@ export class DKGPublisher implements Publisher {
     agentAddress: string,
     sharedBefore: Date,
     subGraphName?: string,
-    conditions: Pick<ExpiredShareInput, 'hasOpenTransaction' | 'keepPrivateOnly'> = {},
+    conditions: Pick<ExpiredShareInput, 'hasOpenTransaction' | 'keepPrivateOnly'> & { readonly onlyTell?: boolean; readonly onlyIfPublished?: boolean } = {},
   ): Promise<boolean> {
     DKGPublisher.validateOptionalSubGraph(subGraphName);
     const share: ExpiredShareInput = {
@@ -8681,7 +8683,8 @@ export class DKGPublisher implements Publisher {
       if (isVmPublishRunning(this, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName))
         || await this.promoteOwnershipReader({ contextGraphId, assertionName: name, agentAddress, subGraphName })) return false;
       const expired = await readExpiredShare(share);
-      if (!expired) return false;
+      if (!expired || (conditions.onlyIfPublished && expired.publishedRows.length === 0)) return false;
+      if (conditions.onlyTell) return true;
       // The marker can be missing here, and the discard removes the seal that stood in for it.
       if (!await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName)) {
         await this.markSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
