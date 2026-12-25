@@ -128,6 +128,7 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
+import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
 import { verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
@@ -4449,7 +4450,8 @@ export class DKGPublisher implements Publisher {
    * that omitted policy options flipped a private KA public (PR #1712 review,
    * otReviewAgent 3586192289). Resolution order per field: explicit update
    * option → existing stored `_meta` row → the same private-content default
-   * `publish()` applies. Conflicting or invalid stored policy rows (e.g. an
+   * `publish()` applies (`inheritedAccessPolicy` has the exact rule for the
+   * policy). Conflicting or invalid stored policy rows (e.g. an
    * interrupted converge) fail closed to 'ownerOnly' — mirroring the access
    * handler, which denies on invalid explicit policy rather than serving.
    */
@@ -4466,19 +4468,23 @@ export class DKGPublisher implements Publisher {
     const DKG_ONT = 'http://dkg.io/ontology/';
     const safeUal = assertSafeIri(kaUal);
     const existing = await this.store.query(
-      `SELECT ?policy ?peer ?allowed WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
+      `SELECT ?policy ?privateCount ?peer ?allowed WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
         { <${safeUal}> <${DKG_ONT}accessPolicy> ?policy }
+        UNION { <${safeUal}> <${DKG_ONT}privateTripleCount> ?privateCount }
         UNION { <${safeUal}> <${DKG_ONT}publisherPeerId> ?peer }
         UNION { <${safeUal}> <${DKG_ONT}allowedPeer> ?allowed }
       } }`,
     );
     const storedPolicies = new Set<string>();
+    const storedPrivateCounts: string[] = [];
     const storedPeerIds = new Set<string>();
     const storedAllowedPeers = new Set<string>();
     if (existing.type === 'bindings') {
       for (const row of existing.bindings) {
         const policy = stripSparqlLiteral(row['policy']);
         if (policy) storedPolicies.add(policy);
+        const privateCount = stripSparqlLiteral(row['privateCount']);
+        if (privateCount) storedPrivateCounts.push(privateCount);
         const peer = stripSparqlLiteral(row['peer']);
         if (peer && peer !== 'unknown') storedPeerIds.add(peer);
         const allowed = stripSparqlLiteral(row['allowed']);
@@ -4503,9 +4509,10 @@ export class DKGPublisher implements Publisher {
       ? undefined
       : [...new Set(options.allowedPeers.map((p) => p.trim()).filter(Boolean))];
 
-    const accessPolicy = options.accessPolicy
-      ?? storedPolicy
-      ?? (hasPrivateContent ? 'ownerOnly' : 'public');
+    const accessPolicy = options.accessPolicy ?? inheritedAccessPolicy(
+      { accessPolicy: storedPolicy, hasPrivateContent: storedPrivateContent(storedPrivateCounts) },
+      hasPrivateContent,
+    );
     const publisherPeerId = explicitPeerId ?? storedPeerId ?? '';
     const allowedPeers = explicitAllowedPeers
       ?? (accessPolicy === 'allowList' ? [...storedAllowedPeers] : []);
@@ -4821,17 +4828,6 @@ export class DKGPublisher implements Publisher {
                 `${inherited.subGraphName ?? '(root)'} to ${options.subGraphName ?? '(root)'}`,
             );
           }
-          await this.replaceExactKnowledgeAssetGraph(
-            dataGraph,
-            allSkolemizedQuads,
-            'Graph-scoped KA update',
-          );
-          await this.privateStore.replaceKnowledgeAssetPrivateTriples(
-            contextGraphId,
-            graphUpdate.scope,
-            canonicalPrivateQuads,
-            options.subGraphName,
-          );
           // 🔴 PR #1712 review (3586192289): the converge below replaces the
           // KA's entire access row set, so passing raw update options here let
           // an update that omitted `accessPolicy` rewrite a private KA to the
@@ -4867,10 +4863,22 @@ export class DKGPublisher implements Publisher {
                 }
               : { status: 'tentative' },
           );
+          // Before the content, as in a first publish: a record that arrives after a stop in between finds them.
           await replaceLocallyTrustedKnowledgeAssetControls(
             this.store,
             graphUpdate.scope.ual,
             metadata,
+          );
+          await this.replaceExactKnowledgeAssetGraph(
+            dataGraph,
+            allSkolemizedQuads,
+            'Graph-scoped KA update',
+          );
+          await this.privateStore.replaceKnowledgeAssetPrivateTriples(
+            contextGraphId,
+            graphUpdate.scope,
+            canonicalPrivateQuads,
+            options.subGraphName,
           );
           await this.convergeKnowledgeAssetMetadataRows(
             labelMeta,
