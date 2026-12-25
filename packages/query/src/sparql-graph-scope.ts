@@ -13,8 +13,9 @@ import {
   type SparqlRewriteResult,
 } from './sparql-rewrite-result.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { applyGraphDataset, applyEmptyGraphDataset, hasNestedSelect, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
+import { applyGraphDataset, applyEmptyGraphDataset, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
+import { equalRowsAreOneMatch } from './sparql-dedup-pattern.js';
 import { buildDeduplicatedGraphPattern } from './sparql-dedup-graph-pattern.js';
 import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
 import { createGraphAccess, type GraphAccess } from './sparql-graph-access.js';
@@ -242,7 +243,7 @@ export function wrapWithGraphValues(
 
 export type GraphSetRoutingPolicy =
   | 'deduplicated-values-union'
-  /** As above, and a pattern that strategy declines still reads a match held by several graphs once. */
+  /** As above, and a pattern that strategy declines still reads a match held by several graphs once, where equal rows are one match. */
   | 'distinct-values-union'
   | 'values-union'
   | 'union-only';
@@ -260,8 +261,7 @@ export function rewriteGraphSet(
     const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate, engine);
     const strategies = [wrapWithGraphUnion];
     if (policy !== 'union-only') {
-      // A nested SELECT may hide variables, so its equal rows can be different matches.
-      const distinct = policy === 'distinct-values-union' && !hasNestedSelect(scope);
+      const distinct = policy === 'distinct-values-union' && equalRowsAreOneMatch(scope);
       strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, inner => ({ pattern: access.fallback(inner), distinct })));
       if (policy !== 'values-union') {
         strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));

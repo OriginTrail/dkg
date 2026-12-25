@@ -54,9 +54,9 @@ export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
 }
 
 /**
- * Read published data and shared memory in one query, for a query without GRAPH whose modifiers cover
- * the whole answer. It reads the graphs that the two separate reads cover, and takes a match that
- * several of them hold once. A pattern still matches inside one graph at a time.
+ * Read published data and shared memory in one query, for a query without GRAPH that aggregates. It
+ * reads the graphs that the two separate reads cover, and takes a match that several of them hold once
+ * where equal rows are known to be one match. A pattern still matches inside one graph at a time.
  */
 export async function resolveCombinedRouteScope(
   scope: PreparedGraphScope, targets: readonly RouteTarget[], options: RouteGraphOptions,
@@ -64,9 +64,9 @@ export async function resolveCombinedRouteScope(
   const rewritten = rewriteGraphSet(scope, await selectRouteGraphs(targets, options), 'distinct-values-union', options.engine);
   if (rewritten.kind === 'unsupported' && rewritten.reason === 'nested-union') {
     throw new ScopedQueryViolationError(
-      'includeSharedMemory cannot be combined with a UNION at the top level of a query that counts, groups, orders '
-        + 'or limits its answer. Write the alternatives without UNION, for example with VALUES or a property path '
-        + '(<a>|<b>), or ask for each alternative in a query of its own.',
+      'includeSharedMemory cannot be combined with a UNION at the top level of a query that counts or groups. '
+        + 'Put one more pair of braces around the whole UNION, as in WHERE { { { ... } UNION { ... } } }, or write '
+        + 'the alternatives with VALUES or a property path (<a>|<b>).',
     );
   }
   return reportGraphScopeRewrite(rewritten);

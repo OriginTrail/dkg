@@ -1,44 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
+const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
+
 /**
- * True when a query carries a solution-set modifier whose semantics
- * cannot be reconstructed from separately read result slices: DISTINCT,
- * ORDER BY, LIMIT, OFFSET, GROUP BY, HAVING, or an aggregate function.
- * The per-graph fallback of a view rejects these shapes, and the combined
- * route reads published data and shared memory in one query for them.
- *
- * With `removesEqualRows` the caller removes equal rows after putting its
- * slices together, which is all that DISTINCT asks for.
+ * True when a query, or a SELECT nested in it, makes one row out of several:
+ * GROUP BY, HAVING, or an aggregate function. Its answer over several parts
+ * cannot be put together from the answers for each part.
  *
  * Consume the canonical prepared token stream so active UCHAR spellings are
  * decoded exactly as they will be for execution while strings, comments, and
  * IRI bodies remain opaque. The aggregate check is intentionally broad — any
  * standard aggregate invalidates naive concatenation because per-graph
- * partial aggregates cannot be combined post-hoc. A modifier of a nested
- * SELECT counts too.
+ * partial aggregates cannot be combined post-hoc.
  */
-export function hasCrossGraphUnsafeModifier(
-  scope: PreparedSparqlQuery, { removesEqualRows = false }: { removesEqualRows?: boolean } = {},
-): boolean {
-  const tokens = scope.prepared.tokens;
-  const singleWordModifiers = new Set(['HAVING', 'LIMIT', 'OFFSET', ...(removesEqualRows ? [] : ['DISTINCT'])]);
-  const aggregates = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
-  for (let index = 0; index < tokens.length; index++) {
-    const token = tokens[index];
-    if (token?.kind !== 'word') continue;
-    if (singleWordModifiers.has(token.upper)) return true;
+export function hasAggregation(scope: PreparedSparqlQuery): boolean {
+  const { tokens } = scope.prepared;
+  return tokens.some((token, index) => {
+    if (token.kind !== 'word') return false;
     const next = tokens[index + 1];
-    if (
-      (token.upper === 'ORDER' || token.upper === 'GROUP')
-      && next?.kind === 'word'
-      && next.upper === 'BY'
-    ) return true;
-    if (
-      aggregates.has(token.upper)
-      && next?.kind === 'symbol'
-      && next.logicalValue === '('
-    ) return true;
-  }
-  return false;
+    return token.upper === 'HAVING'
+      || (token.upper === 'GROUP' && next?.kind === 'word' && next.upper === 'BY')
+      || (AGGREGATES.has(token.upper) && next?.kind === 'symbol' && next.logicalValue === '(');
+  });
+}
+
+/**
+ * True when a SELECT carries a solution-set modifier whose semantics
+ * cannot be reconstructed from per-graph result slices: DISTINCT,
+ * ORDER BY, LIMIT, OFFSET, or an aggregation. Used by the per-graph
+ * multi-graph fallback (the inner-UNION case in `queryMultipleGraphs`) to
+ * reject shapes that would otherwise return duplicate / mis-ordered /
+ * over-limit rows.
+ */
+export function hasCrossGraphUnsafeModifier(scope: PreparedSparqlQuery): boolean {
+  const { tokens } = scope.prepared;
+  return hasAggregation(scope) || tokens.some((token, index) => {
+    if (token.kind !== 'word') return false;
+    const next = tokens[index + 1];
+    return token.upper === 'DISTINCT' || token.upper === 'LIMIT' || token.upper === 'OFFSET'
+      || (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY');
+  });
 }

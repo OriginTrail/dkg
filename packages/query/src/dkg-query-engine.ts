@@ -14,7 +14,7 @@ import { classifyScopedContentGraph, isKnownChildContextGraphPartition, queryOpt
 import { stripSparqlLiteralValue } from './query-binding.js';
 import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority } from './scoped-content-graph-catalog.js';
 import { resolveCombinedRouteScope, resolveLegacyRouteScope } from './legacy-route-scope.js';
-import { hasCrossGraphUnsafeModifier } from './sparql-solution-set-modifiers.js';
+import { hasAggregation, hasCrossGraphUnsafeModifier } from './sparql-solution-set-modifiers.js';
 import { resolveQueryReadPlan, type QueryReadPlan } from './query-read-plan.js';
 import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, reportGraphScopeRewrite, startRoutedRead } from './query-scope-meters.js';
 import { storeOptions } from './query-store-options.js';
@@ -297,8 +297,9 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       routedScope, { ...target, ...routeOptions, fallbackPolicy: plan.fallbackPolicy, authorizedDataset: datasetGraphs });
     const route = plan.policy.execution;
     if (route.kind === 'combined') {
-      // A count, group, order or limit covers both parts, so it cannot be put together from two answers.
-      if (!routedScope.hasGraphClause && hasCrossGraphUnsafeModifier(routedScope, { removesEqualRows: true })) {
+      // A count or a group covers both parts, so it cannot be put together from two answers. ORDER BY, LIMIT
+      // and OFFSET alone still apply to each part: callers rely on getting rows of both.
+      if (!routedScope.hasGraphClause && hasAggregation(routedScope)) {
         return this.execAndNormalize(await resolveCombinedRouteScope(routedScope, [route.data, route.sharedMemory], routeOptions), reads);
       }
       const dataScope = await resolve(route.data);

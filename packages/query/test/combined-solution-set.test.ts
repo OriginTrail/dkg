@@ -12,11 +12,15 @@ if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Bl
 const ID = `combined-${randomUUID()}`;
 const ONLY_SHARED = `${ID}-only-shared`;
 const EVEN = `${ID}-even`;
+const HIDDEN = `${ID}-hidden`;
+const BUSY = `${ID}-busy`;
 const uri = (id: string) => `did:dkg:context-graph:${id}`;
 const VM = `${uri(ID)}/_verifiable_memory/a/1`;
 const SWM = `${uri(ID)}/_shared_memory/a`;
 const [NAME, KIND, NEXT, SIZE, NOTE] = ['urn:p:name', 'urn:p:kind', 'urn:p:next', 'urn:p:size', 'urn:p:note'];
 const quad = (subject: string, predicate: string, object: string, graph: string): Quad => ({ subject, predicate, object, graph });
+const [HAS, VIA, TO, LIST] = ['urn:p:has', 'urn:p:via', 'urn:p:to', 'urn:p:list'];
+const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
 const integer = (n: number) => `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
 const item = (name: string, kind: string, graph: string) => [
   quad(`urn:item:${name}`, NAME, `"${name}"`, graph), quad(`urn:item:${name}`, KIND, `urn:kind:${kind}`, graph),
@@ -35,6 +39,18 @@ const data: Quad[] = [
   // The same number of different statements in each part.
   ...[0, 1, 2].map(n => quad(`urn:vm:${n}`, NAME, `"${n}"`, uri(EVEN))),
   ...[0, 1, 2].map(n => quad(`urn:swm:${n}`, NAME, `"${n}"`, `${uri(EVEN)}/_shared_memory/a/1`)),
+  // One published graph in which three different matches look the same without their hidden terms.
+  ...[1, 2, 3].flatMap(n => [
+    quad('urn:h', HAS, `urn:hidden:${n}`, uri(HIDDEN)),
+    quad('urn:h', VIA, `urn:hop:${n}`, uri(HIDDEN)), quad(`urn:hop:${n}`, TO, 'urn:end', uri(HIDDEN)),
+    quad('urn:h', LIST, `urn:cell:${n}`, uri(HIDDEN)),
+    quad(`urn:cell:${n}`, `${RDF}first`, 'urn:end', uri(HIDDEN)), quad(`urn:cell:${n}`, `${RDF}rest`, `${RDF}nil`, uri(HIDDEN)),
+  ]),
+  quad('urn:h', NAME, '"same"', uri(HIDDEN)), quad('urn:h', KIND, '"same"', uri(HIDDEN)),
+  quad('urn:elsewhere', SIZE, integer(1), `${uri(HIDDEN)}/_shared_memory/a/1`),
+  // More published than shared.
+  ...Array.from({ length: 12 }, (_, n) => quad(`urn:busy:${n}`, NAME, '"published"', uri(BUSY))),
+  quad('urn:busy:shared', NAME, '"shared"', `${uri(BUSY)}/_shared_memory/a/1`),
 ];
 
 const value = (term: string | undefined) => /^"([^"]*)"/.exec(term ?? '')?.[1] ?? term;
@@ -88,37 +104,83 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(`SELECT ?kind WHERE { ?s <${KIND}> ?kind } GROUP BY ?kind HAVING(COUNT(?s) > 2)`)).toEqual([{ kind: 'urn:kind:x' }]);
   });
 
-  it('sorts, limits and skips over both parts', async () => {
-    const ordered = `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name`;
-    expect(await names(ordered)).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
-    expect(await names(`${ordered} LIMIT 3`)).toEqual(['a', 'b', 'c']);
-    expect(await names(`${ordered} LIMIT 2 OFFSET 3`)).toEqual(['d', 'e']);
-    expect(await names(`${ordered} OFFSET 4`)).toEqual(['e', 'f']);
-    expect(new Set(await names(`SELECT ?name WHERE { ?s <${NAME}> ?name } LIMIT 4`)).size).toBe(4);
-    expect(await names(`SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind } } ORDER BY DESC(?name) LIMIT 2`)).toEqual(['f', 'e']);
+  it('sorts, limits and skips groups over both parts', async () => {
+    const groups = `SELECT ?kind (COUNT(?s) AS ?n) WHERE { ?s <${KIND}> ?kind } GROUP BY ?kind ORDER BY DESC(?n)`;
+    const kinds = async (sparql: string) => (await rows(sparql)).map(row => row.kind);
+    expect(await kinds(`${groups} LIMIT 2`)).toEqual(['urn:kind:x', 'urn:kind:y']);
+    expect(await kinds(`${groups} LIMIT 1 OFFSET 1`)).toEqual(['urn:kind:y']);
   });
 
-  it('counts, sorts and limits in a nested SELECT over both parts', async () => {
+  it('applies ORDER BY, LIMIT and OFFSET alone to each part, published first', async () => {
+    const ordered = `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name`;
+    expect(await names(ordered)).toEqual(['a', 'c', 'e', 'b', 'd', 'f']);
+    expect(await names(`${ordered} LIMIT 1`)).toEqual(['a', 'b']);
+    expect(await names(`${ordered} LIMIT 1 OFFSET 1`)).toEqual(['c', 'd']);
+    // A limit that the published rows fill leaves room for the shared ones, and the first row is a published one.
+    const some = await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY });
+    expect(some.map(row => row.name)).toEqual([...Array(5).fill('published'), 'shared']);
+    // A nested SELECT with a limit and no aggregate, likewise.
+    const nested = await rows(`SELECT ?s ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5 } }`, { contextGraphId: BUSY });
+    expect(nested.filter(row => row.name === 'shared')).toHaveLength(1);
+  });
+
+  it.each([
+    ['an anonymous blank node', `?s <${HAS}> [] OPTIONAL { ?s <${NOTE}> ?n }`, 3],
+    ['a named blank node', `?s <${HAS}> _:b OPTIONAL { ?s <${NOTE}> ?n }`, 3],
+    ['a property list', `?s <${VIA}> [ <${TO}> ?o ] OPTIONAL { ?s <${NOTE}> ?n }`, 3],
+    ['a sequence path', `?s <${VIA}>/<${TO}> ?o OPTIONAL { ?s <${NOTE}> ?n }`, 3],
+    ['an alternative path', `?s <${NAME}>|<${KIND}> ?o OPTIONAL { ?s <${NOTE}> ?n }`, null],
+    ['a path inside OPTIONAL', `?s <${NAME}> ?name OPTIONAL { ?s <${VIA}>/<${TO}> ?o }`, 3],
+    ['a collection', `?s <${LIST}> (?o) OPTIONAL { ?s <${NOTE}> ?n }`, 3],
+    ['a UNION in one more pair of braces', `{ { ?s <${NAME}> ?o } UNION { ?s <${KIND}> ?o } }`, 2],
+    ['a UNION beside a triple', `?s <${NAME}> ?name { { ?s <${NAME}> ?o } UNION { ?s <${KIND}> ?o } }`, 2],
+    ['VALUES that repeat a row', `VALUES ?v { 1 1 } ?s <${NAME}> ?name`, 2],
+    ['VALUES that repeat an IRI', `VALUES ?p { <${NAME}> p:name } ?s ?p ?o`, 2],
+    ['VALUES that leave a row open', `VALUES ?p { UNDEF <${NAME}> } ?s ?p "same"`, 3],
+    ['BIND of a random number', `?s <${HAS}> ?o BIND(RAND() AS ?r)`, 3],
+    ['BIND of a new blank node', `?s <${HAS}> ?o BIND(BNODE() AS ?r)`, 3],
+    ['EXISTS with a path', `?s <${HAS}> ?o FILTER EXISTS { ?s <${VIA}>/<${TO}> ?end }`, 3],
+  ] as const)('counts every match of %s in one graph', async (_name, pattern, expected) => {
+    const prefix = 'PREFIX p: <urn:p:>';
+    const alone = await store.query(`${prefix} SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${uri(HIDDEN)}> { ${pattern} } }`);
+    const n = alone.type === 'bindings' ? value(alone.bindings[0]?.n) : undefined;
+    // The stores differ on whether equal matches of an alternative path count once or twice.
+    if (expected !== null) expect(n).toBe(String(expected));
+    expect(await rows(`${prefix} SELECT (COUNT(*) AS ?n) WHERE { ${pattern} }`, { contextGraphId: HIDDEN })).toEqual([{ n }]);
+    expect(await rows(`${prefix} SELECT ?s (COUNT(*) AS ?n) WHERE { ${pattern} } GROUP BY ?s`, { contextGraphId: HIDDEN }))
+      .toEqual([{ s: 'urn:h', n }]);
+  });
+
+  it('counts a match that both parts hold twice where equal rows can be different matches', async () => {
+    // Only e is held by both.
+    expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${KIND}> [] OPTIONAL { ?s <${NOTE}> ?note } }`)).toEqual([{ n: '7' }]);
+  });
+
+  it('counts in a nested SELECT over both parts', async () => {
     expect(await rows('SELECT ?n WHERE { { SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o } } }', { contextGraphId: EVEN })).toEqual([{ n: '6' }]);
     // The nested SELECT hides ?s, and each of its rows still counts.
     expect(await rows('SELECT (COUNT(*) AS ?n) WHERE { { SELECT ?p WHERE { ?s ?p ?o } } }', { contextGraphId: EVEN })).toEqual([{ n: '6' }]);
   });
 
-  it('answers ASK and CONSTRUCT with modifiers over both parts', async () => {
+  it('answers ASK and CONSTRUCT with a count over both parts', async () => {
     const holds = async (count: number) => (await query(
       `ASK { { SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o } } FILTER(?n = ${count}) }`, { contextGraphId: EVEN })).bindings;
     expect(await holds(6)).toEqual([{ result: 'true' }]);
     expect(await holds(3)).toEqual([{ result: 'false' }]);
-    const built = await query(`CONSTRUCT { ?s <${NAME}> ?name } WHERE { ?s <${NAME}> ?name } ORDER BY ?name LIMIT 3`);
-    expect(built.quads?.map(({ object }) => value(object)).sort()).toEqual(['a', 'b', 'c']);
+    const built = await query(`CONSTRUCT { ?s <urn:p:total> ?n } WHERE { { SELECT ?s (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s } }`, { contextGraphId: EVEN });
+    expect(built.quads).toHaveLength(6);
     expect(built.bindings).toEqual([]);
   });
 
-  it('refuses a UNION that it cannot count, sort or limit over both parts', async () => {
+  it('refuses to count a top-level UNION over both parts, and answers what the refusal suggests', async () => {
     const union = `{ ?s <${NAME}> ?o } UNION { ?s <${KIND}> ?o }`;
     await expect(query(`SELECT (COUNT(*) AS ?n) WHERE { ${union} }`)).rejects.toThrow(/^Scoped query violation: includeSharedMemory cannot be combined with a UNION/);
-    await expect(query(`SELECT ?s WHERE { ${union} } LIMIT 3`)).rejects.toThrow(/VALUES or a property path/);
-    // What the refusal suggests.
+    await expect(query(`SELECT ?s WHERE { ${union} } GROUP BY ?s`)).rejects.toThrow(/one more pair of braces around the whole UNION.* VALUES or a property path/);
+    // e is held by both parts, and its two matches count twice in a UNION.
+    expect(await rows(`SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?o) AS ?d) WHERE { { ${union} } }`)).toEqual([{ n: '14', d: '9' }]);
+    expect(await rows(`SELECT DISTINCT ?s WHERE { { ${union} } }`)).toHaveLength(6);
+    // A question without an aggregate is not refused.
+    expect((await query(`SELECT ?s WHERE { ${union} } LIMIT 3`)).bindings).not.toEqual([]);
     expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { VALUES ?p { <${NAME}> <${KIND}> } ?s ?p ?o }`)).toEqual([{ n: '12' }]);
     expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}>|<${KIND}> ?o }`)).toEqual([{ n: '12' }]);
   });
@@ -129,7 +191,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ${chain} }`)).toEqual([{ n: '0' }]);
   });
 
-  it('asks plain questions in two reads and the others in one, over the same graphs', async () => {
+  it('asks questions with an aggregate in one read and all others in two, over the same graphs', async () => {
     const sent = vi.spyOn(store, 'query');
     const graphsRead = async (sparql: string) => {
       sent.mockClear();
@@ -140,7 +202,9 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     try {
       const plain = await graphsRead(`SELECT ?name WHERE { ?s <${NAME}> ?name }`);
       expect(plain).toEqual({ reads: 2, graphs: [uri(ID), VM, `${SWM}/2`, `${SWM}/3`].sort() });
-      expect((await graphsRead(`SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name }`)).reads).toBe(2);
+      for (const other of [`SELECT DISTINCT ?name WHERE { ?s <${NAME}> ?name }`, `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name LIMIT 5 OFFSET 1`]) {
+        expect((await graphsRead(other)).reads, other).toBe(2);
+      }
       expect(await graphsRead(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name }`)).toEqual({ reads: 1, graphs: plain.graphs });
     } finally { sent.mockRestore(); }
   });
@@ -150,8 +214,10 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     try {
       await query(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name }`);
       await query(`SELECT (COUNT(*) AS ?n) WHERE { ?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind } }`);
-      const [flat, optional] = sent.mock.calls.map(([text]) => text).filter(text => text.includes(NAME)).map(text => text.replace(/\s+/g, ' '));
-      const table = `{ <${[uri(ID), VM, `${SWM}/2`, `${SWM}/3`].join('> <')}> }`;
+      const [flat, optional] = sent.mock.calls.map(([text]) => text).filter(text => text.includes(NAME)).map(text => text.replace(/\s+/g, ' ')
+        // The store lists its graphs in no fixed order.
+        .replace(/(VALUES \?\w+ \{ )([^}]*)( \})/, (_all, open: string, list: string, close: string) => `${open}${list.split(' ').sort().join(' ')}${close}`));
+      const table = `{ ${[uri(ID), VM, `${SWM}/2`, `${SWM}/3`].map(graph => `<${graph}>`).sort().join(' ')} }`;
       expect(flat).toContain(`{ SELECT DISTINCT ?s ?name WHERE { VALUES ?__dkgDedupGraph ${table} GRAPH ?__dkgDedupGraph { ?s <${NAME}> ?name } } }`);
       expect(optional).toContain(`{ SELECT DISTINCT ?s ?name ?kind WHERE { VALUES ?__dkgViewGraph ${table} GRAPH ?__dkgViewGraph { ?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind } } } }`);
     } finally { sent.mockRestore(); }
