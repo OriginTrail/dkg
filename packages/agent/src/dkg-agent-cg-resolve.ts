@@ -15,7 +15,7 @@ import { contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri
 import { GraphManager, type Quad } from '@origintrail-official/dkg-storage';
 import { assertContextGraphAuthorityIndexId, type ContextGraphAuthorityProjectionServedEvidence, type ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
-import { withCallerJoinState } from './internal/context-graph-authority/approved-member-metadata-pending.js';
+import { withCallerJoinStates } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { buildSyncRequestEnvelope, type SyncPhase } from './sync/auth/request-build.js';
 import { claimedAgentSyncRequestSigner } from './sync/auth/request-signing.js';
 import { normalizeExactSyncResponseEncoding } from './sync/wire-compression.js';
@@ -112,6 +112,12 @@ async function mapContextGraphListRowsSettled<T, R>(
   });
 }
 
+/** One limit for all join states of a listing: they are optional, so a slow store must not hold it up. */
+const LISTING_JOIN_STATE_LIMITS = {
+  timeoutMs: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS,
+  concurrency: DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_CONCURRENCY,
+} as const;
+
 function listContextGraphsProjectionEnabled(): boolean {
   // Before enabling this default-on: thread the caller signal into getCgMeta
   // and wrap per-row reads in withBudget (per A1's LIST_CONTEXT_GRAPHS_*_BUDGET_MS);
@@ -179,14 +185,12 @@ async function applyContextGraphListPrivacy(
   const annotated = await mapContextGraphListRows(visibleRows, async (r) => {
     const curatorMatch = agent.curatorDidMatchesChecksumAgent(r.curator, checksum);
     const allowlisted = await agent.callerIsAllowlistedAgentParticipant(r.id, checksum);
-    return withCallerJoinState(agent, { ...r, callerInvolved: curatorMatch || allowlisted }, checksum);
+    return { ...r, callerInvolved: curatorMatch || allowlisted };
   });
-
-  return annotated
-    .filter((r) => {
-      if (r.callerInvolved === true) return true;
-      return contextGraphListRowPrivacy(r.accessPolicy) === 'public';
-    })
+  const visible = annotated.filter((r) => (
+    r.callerInvolved === true || contextGraphListRowPrivacy(r.accessPolicy) === 'public'
+  ));
+  return (await withCallerJoinStates(agent, visible, checksum, LISTING_JOIN_STATE_LIMITS)).rows
     .map(({ policyKnown: _policyKnown, ...row }) => row);
 }
 
@@ -2541,15 +2545,9 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       };
     }
 
-    const annotatedSettled = await mapContextGraphListRowsSettled(rows, async (r): Promise<{
-      row: ListContextGraphsRow;
-      privacy: ListContextGraphsPrivacy;
-    }> => {
-      const privacy = rowPrivacy(r);
+    const annotatedSettled = await mapContextGraphListRowsSettled(rows, async (r): Promise<ListContextGraphsRow> => {
       const curatorMatch = this.curatorDidMatchesChecksumAgent(r.curator, checksum);
-      if (curatorMatch) {
-        return { row: { ...r, callerInvolved: true }, privacy };
-      }
+      if (curatorMatch) return { ...r, callerInvolved: true };
       let usedLiveChainAuth = false;
       const allowlistRead = await withBudget(
         (signal) => this.callerIsAllowlistedAgentParticipant(r.id, checksum, {
@@ -2563,24 +2561,19 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       if (!allowlistRead.ok) cacheable = false;
       // `callerInvolved` must reflect ONLY the provided caller wallet.
       // Using local node identity (`creatorIsSelf`) leaks curated rows to unrelated callers.
-      if (!allowlistRead.ok) return { row: r, privacy };
-      return { row: await withCallerJoinState(this, { ...r, callerInvolved: allowlistRead.value }, checksum), privacy };
+      return allowlistRead.ok ? { ...r, callerInvolved: allowlistRead.value } : r;
     });
-    const annotated = annotatedSettled.map((entry, index) => {
+    const annotated = annotatedSettled.map((entry) => {
       if (entry.status === 'fulfilled') return entry.value;
       throw entry.reason;
     });
+    const visible = annotated.filter((row) => row.callerInvolved === true || rowPrivacy(row) === 'public');
+    const joinStates = await withCallerJoinStates(this, visible, checksum, LISTING_JOIN_STATE_LIMITS);
+    if (!joinStates.complete) cacheable = false;
 
     return {
       rows: annotateContextGraphListRows(
-        annotated
-          .filter(({ row, privacy }) => {
-            if (row.callerInvolved === true) return true;
-            if (privacy === 'unknown') return false;
-            if (privacy === 'private') return false;
-            return true;
-          })
-          .map(({ row }) => row),
+        joinStates.rows,
         wireOnlyRows,
         chainState,
         filter,
