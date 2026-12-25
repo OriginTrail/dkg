@@ -48,7 +48,7 @@ export async function assertWorkingMemoryLifecycleMutable(
   if (state !== 'created' || layer !== MemoryLayer.WorkingMemory) {
     throw Object.assign(
       new Error(
-        `Assertion "${name}" is not an active Working Memory draft; reopen it before mutating it`,
+        `Assertion "${name}" is not an active Working Memory draft; reopen it with wm/pull-from before changing it`,
       ),
       { code: 'KA_WM_LIFECYCLE_REQUIRED' },
     );
