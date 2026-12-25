@@ -693,11 +693,12 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   // intermediate persisted checkpoint, and cannot carry another peer's token.
   // A held first page must leave the old checkpoint and token byte-for-byte intact.
   const admit = (offset: number) => ({ offset, hold: params.pageHold?.(offset) });
+  // Priming only serves to go on at the verified offset: no page is fetched for it while that is held.
+  if (plan.resume.kind === 'prime') admit(plan.resume.rawOffset);
   const firstPage = admit(plan.resume.kind === 'prime' ? 0 : plan.resume.rawOffset);
   let admitted = false;
   const applyCheckpoint = () => {
     if (admitted) return;
-    admitted = true;
     if (plan.checkpointAction === 'reset' || plan.checkpointAction === 'replace') {
       deleteSyncPageCheckpoint(checkpointStore, checkpointKey);
     }
@@ -710,6 +711,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
     const checkpoint = checkpointStore.get(checkpointKey);
     if (!checkpoint) unfinishedSyncResponderSessions.delete(checkpointKey);
+    // Only now: a write that failed is done again before the next attempt is sent.
+    admitted = true;
   };
   // A kept session lets a transfer go on where it stopped. An asset selection
   // that starts at its first row has nothing to go on with, and the peer may

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+/** Kept here for importers of this published module; it lives with the other error tags. */
+export { readSyncNotServableReply } from './error-tags.js';
 
 /**
  * "This request cannot be served here right now": the reply of a sync responder

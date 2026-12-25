@@ -10,6 +10,8 @@ import {
 import { activeRpcRequestAbortSignal } from '@origintrail-official/dkg-chain';
 import {
   isSyncLocalRequestFailure,
+  readSyncNotServableReply,
+  SyncNotSentError,
   toSyncLocalRequestFailureError,
   toSyncTransportFailureError,
 } from '../sync/error-tags.js';
@@ -18,8 +20,6 @@ import {
   type SyncAttemptPhase,
   type SyncAttemptPlane,
 } from '../sync/attempt-telemetry.js';
-import { SyncPeerGraphHeldError } from '../sync/requester/peer-graph-holds.js';
-import { readSyncNotServableReply } from '../sync/error-tags.js';
 import type { Messenger } from './messenger.js';
 
 /**
@@ -103,7 +103,10 @@ export function createSingleUseSyncSender(
  * cached stale denial from replaying onto a later attempt.
  */
 interface SyncSendParams {
-  /** Check graph admission after authentication and before each physical attempt. */
+  /**
+   * Runs after authentication and before each physical attempt. A
+   * {@link SyncNotSentError} from it ends the request without another attempt.
+   */
   assertPageAvailable?: () => void;
   /** Legacy callers of this published helper may omit scoped work admission. */
   readonly workAdmission?: SyncWorkAdmission;
@@ -191,7 +194,7 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
       // (a node shutting down) cannot be built on a retry either.
       isRetryable: (error) => params.signal?.aborted !== true
         && !(error instanceof SyncWorkAdmissionExhaustedError)
-        && !(error instanceof SyncPeerGraphHeldError)
+        && !(error instanceof SyncNotSentError)
         && readSyncNotServableReply(error) === null
         && !(isSyncLocalRequestFailure(error) && activeRpcRequestAbortSignal()?.aborted === true)
         && workAdmission.canAdmitWork(),
