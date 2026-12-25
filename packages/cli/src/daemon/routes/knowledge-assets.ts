@@ -898,7 +898,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         result.authorAddress = seal.authorAddress;
         if (seal.assertionVersion !== undefined) result.assertionVersion = seal.assertionVersion;
         if (seal.kaUal !== undefined) result.kaUal = seal.kaUal;
-        result.status = "wm-sealed";
+        Object.assign(result, { status: "wm-sealed", sealed: true, publishReady: false });
         emitMemoryGraphChanged?.({ contextGraphId: resolvedContextGraphId, layers: ["wm"], subGraphName, operation: "assertion_finalized", source: "api" });
       }
 
