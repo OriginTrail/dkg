@@ -185,6 +185,56 @@ describe('knowledge-asset views over the one log', () => {
     expect(calls).toEqual(['cgStorage.getContextGraphKaCount']);
   });
 
+  it('answers the count as of the last pass, and that pass\'s block, with NO eth_call', async () => {
+    const { adapter, calls } = makeAdapter({
+      // One settled registration and one in the unsettled tail; graph 8 has none.
+      store: seeded([creation(40, 7n), creation(41, 8n),
+        registration(50, 7n, 4242n), registration(SETTLED + 3, 7n, 4343n)]),
+    });
+
+    expect(await adapter.getIndexedContextGraphKCCount(7n))
+      .toEqual({ count: 2n, blockNumber: COVERED_THROUGH });
+    expect(await adapter.getIndexedContextGraphKCCount(8n))
+      .toEqual({ count: 0n, blockNumber: COVERED_THROUGH });
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    ['the backfill has not reached the graph creation',
+      () => makeAdapter({ store: seeded([registration(50, 7n, 4242n)], 45) })],
+    ['the tick is catching up', () => makeAdapter({
+      store: seeded([creation(40, 7n), registration(50, 7n, 4242n)], FLOOR, COVERED_THROUGH + 2_000),
+    })],
+    ['the tick has gone quiet', () => makeAdapter({ store: populated(), now: () => FETCHED_AT_MS + 18_001 })],
+    ['the Hub rotated the storage',
+      () => makeAdapter({ store: populated(), currentContextGraphStorageAddress: ROTATED_CG_STORAGE })],
+    ['there is no log at all', () => makeAdapter({ attach: false })],
+  ])('has no indexed count, and asks nothing, while %s', async (_name, make) => {
+    const { adapter, calls } = make();
+    expect(await adapter.getIndexedContextGraphKCCount(7n)).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  it('has no indexed count when the storage is replaced while the list is read', async () => {
+    const list = { kaIds: [4242n], throughBlockNumber: COVERED_THROUGH };
+    const unused = {
+      async readContextGraphForKa() { return undefined; },
+      async readContextGraphKaAt() { return undefined; },
+    };
+    const { adapter, calls, replaceKnowledgeAssets } = makeAdapter({
+      store: populated(),
+      knowledgeAssets: {
+        ...unused,
+        async readContextGraphKaList() {
+          replaceKnowledgeAssets({ ...unused, async readContextGraphKaList() { return undefined; } });
+          return list;
+        },
+      },
+    });
+    expect(await adapter.getIndexedContextGraphKCCount(7n)).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
   it('leaves an ordinal PAST the list to the chain, which is what reverts on one', async () => {
     // Inventing an out-of-range answer here would replace a revert the callers
     // read with a silent zero.
