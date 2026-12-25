@@ -1,7 +1,7 @@
 import React, { useId, useMemo, useState, useCallback } from 'react';
 import type { ReactNode } from 'react';
 import { LayerGlyph } from '../../../components/ds/Badge.js';
-import { listAssertions, promoteAssertion, describePromoteError, publishAssertionsToVm, type ConvictionCostCovered } from '../../../api.js';
+import { listAssertions, publishAssertionsToVm, type ConvictionCostCovered } from '../../../api.js';
 import type { MemoryData, MemoryEntity } from '../../../hooks/useMemoryEntities.js';
 import { useProjectProfileContext } from '../../../hooks/useProjectProfile.js';
 import { entityMeta, layerNoun, LAYER_CONFIG, VM_TRIPLE_STAT } from '../helpers.js';
@@ -15,6 +15,7 @@ import { RetryButton } from '../../../components/ds/RetryButton.js';
 import { StatusGlyph } from '../../../components/ds/Badge.js';
 import { failed, succeeded, type ActionOutcome } from '../../../lib/actionOutcome.js';
 import { publishOutcome } from '../../../lib/publishOutcome.js';
+import { shareAll } from '../../../lib/shareOutcome.js';
 
 // ─── Generative Widget Components ─────────────────────────────
 
@@ -214,39 +215,14 @@ interface LayerActionProps {
 export function PromoteWidget({ count, contextGraphId, onComplete, onResult }: LayerActionProps) {
   const { busy, outcome, run } = useLayerAction(onResult, onComplete);
   const promote = useCallback(() => {
-    // Issue #864 — track the in-flight assertion so a mid-loop failure surfaces "<name>: …"
-    // via describePromoteError; shared between the body and the promote error formatter.
-    let currentAssertion: string | null = null;
     void run(
       async () => {
         // The share route seals and transfers each complete KA atomically. It is
         // off-chain, so no client-side CG pre-registration is needed.
         const assertions = await listAssertions(contextGraphId, 'wm', { includeCounts: false });
-        let noopCount = 0;
-        for (const a of assertions) {
-          currentAssertion = a.name;
-          // PR #710 — thread `subGraph` so sub-graph-scoped assertions hit the correct
-          // daemon lookup key `(cg, name, subGraph)`.
-          const res = await promoteAssertion(
-            contextGraphId,
-            a.name,
-            a.subGraph ? { subGraphName: a.subGraph } : {},
-          );
-          if (res.promotedCount === 0) noopCount += 1;
-        }
-        // Issue #864 — flag the "nothing was actually moved" case so users on the bulk-promote
-        // widget aren't lied to by a "Promoted 0 triples" success toast.
-        const sharedCount = assertions.length - noopCount;
-        if (sharedCount > 0) {
-          const tail = noopCount > 0 ? ` (${noopCount} already shared or still committing)` : '';
-          return succeeded(`Shared ${sharedCount} complete Knowledge Asset${sharedCount !== 1 ? 's' : ''} to Shared Memory${tail}`);
-        }
-        return succeeded('No Knowledge Assets were newly shared — all were already in Shared Memory or still committing.');
+        return shareAll(contextGraphId, assertions);
       },
-      (err: any) => {
-        const typed = describePromoteError(currentAssertion ?? 'an assertion', err);
-        return typed ? typed.message : (err?.message ?? 'Action failed');
-      },
+      (err: any) => err?.message ?? 'Action failed',
     );
   }, [contextGraphId, run]);
 
