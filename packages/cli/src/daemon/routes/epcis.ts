@@ -398,7 +398,8 @@ function lookBeforeResending(contextGraphId: string): string {
   return 'The capture may have been stored, and sending it again would add a new asset. First look for its publish job: '
     + `GET /api/publisher/jobs?contextGraphId=${encodeURIComponent(contextGraphId)} (or \`dkg publisher jobs `
     + `--context-graph ${contextGraphId}\`) lists the jobs of this context graph. A job does not show its events, `
-    + 'so compare the time it was accepted with the time you sent this capture.';
+    + 'so compare the time it was accepted with the time you sent this capture. '
+    + 'If none was accepted around then, send the capture again.';
 }
 
 export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
