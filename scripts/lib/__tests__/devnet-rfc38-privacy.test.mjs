@@ -73,6 +73,7 @@ devnet_publish_ka_id_for_root() { echo 7; }
 devnet_kc_merkle_root() { echo ${HEX32}; }
 devnet_kcs_readback_all_published() { :; }
 devnet_verify_each_published_root() { :; }
+devnet_json_field() { node -e 'console.log(JSON.parse(process.argv[1])[process.argv[2].slice(1)] ?? "")' "$1" "$2"; }
 `;
 
 const ok = body => ({ status: 200, body });
@@ -108,6 +109,7 @@ function healthyAnswers({ outsider, refusals }) {
       ? [on(outsider, '/api/shared-memory/catchup', catchup(0), { graph, logs: curatorAuth(outsider, false) })]
       : [on(outsider, '/api/shared-memory/catchup', catchup(0, false), { graph }),
         on(outsider, '/api/context-graph/create', ok({}), { graph, logs: ownRefusal(outsider) })]),
+    on(MEMBER, '/api/connect', ok({ connected: true })),
     on(MEMBER, '/api/shared-memory/catchup', catchup(10), { logs: curatorAuth(MEMBER, true) }),
     on(MEMBER, '/api/query', rows(...'abcdefgh'.split('').map(p => ({ p: `urn:${p}` }))), { sparql: 'did:dkg:batch-rejection:' }),
     on(MEMBER, '/api/query', rows(), { graph: 'xcg-B' }),
@@ -130,12 +132,13 @@ function healthyAnswers({ outsider, refusals }) {
 const HEALTHY_STORES = { [CURATOR]: ['xcg-A', 'xcg-B'], [MEMBER]: ['xcg-A'] };
 
 // Run bash in a temporary checkout whose nodes give the planned answers.
-async function runInCheckout(t, args, answers, { stores = HEALTHY_STORES, script } = {}) {
+const REGISTRATION = '[DKGAgent] Discovered on-chain context graph 7… (block 1, policy 1)\n';
+async function runInCheckout(t, args, answers, { stores = HEALTHY_STORES, script, log = REGISTRATION } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'dkg-rfc38-privacy-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = (path, text, mode) => { writeFileSync(join(root, path), text); if (mode) chmodSync(join(root, path), mode); };
   for (const dir of ['scripts', 'bin', 'packages/core/dist', 'tmp', 'scripts/lib/qa']) mkdirSync(join(root, dir), { recursive: true });
-  for (const entry of ['devnet-privacy-helpers.sh', 'devnet-observation-helpers.sh', ...script ? [script] : []]) symlinkSync(join(scripts, entry), join(root, 'scripts', entry));
+  for (const entry of ['devnet-privacy-helpers.sh', 'devnet-observation-helpers.sh', 'devnet-curated-join-helpers.sh', ...script ? [script] : []]) symlinkSync(join(scripts, entry), join(root, 'scripts', entry));
   // One of these helpers takes only a devnet of its own checkout, so it is copied.
   for (const entry of readdirSync(join(scripts, 'lib/qa'))) {
     (entry === 'devnet-storage-endpoint.mjs' ? copyFileSync : symlinkSync)(join(scripts, 'lib/qa', entry), join(root, 'scripts/lib/qa', entry));
@@ -149,14 +152,16 @@ async function runInCheckout(t, args, answers, { stores = HEALTHY_STORES, script
     mkdirSync(join(root, `.devnet/node${node}`), { recursive: true });
     file(`.devnet/node${node}/auth.token`, 'fixture\n');
     file(`.devnet/node${node}/devnet.pid`, String(process.pid));
-    file(`.devnet/node${node}/daemon.log`, '');
+    file(`.devnet/node${node}/daemon.log`, log);
+    file(`.devnet/node${node}/multiaddr`, `/ip4/127.0.0.1/tcp/${10000 + node}/p2p/peer${node}\n`);
+    file(`.devnet/node${node}/agent-keystore.json`, JSON.stringify({ [`0xagent${node}`]: { authToken: 'fixture' } }));
     file(`.devnet/node${node}/config.json`, JSON.stringify({ apiPort: 9200 + node, chain: { chainId: 'evm:31337', rpcUrl: 'http://127.0.0.1:8545' }, store: { backend: 'oxigraph-server', options: { port: 9500 + node } } }));
   }
   file('plan.json', JSON.stringify({ answers, stores }));
   const result = await new Promise((resolve, reject) => {
     const child = spawn('bash', args, {
       cwd: root,
-      env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, TMPDIR: join(root, 'tmp'), DEVNET_DIR: join(root, '.devnet'), STAND_IN_PLAN: join(root, 'plan.json'), RFC38_WAIT_S: '6' },
+      env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, TMPDIR: join(root, 'tmp'), DEVNET_DIR: join(root, '.devnet'), STAND_IN_PLAN: join(root, 'plan.json'), RFC38_WAIT_S: '6', RFC38_ATTEMPT_WAIT_S: '1' },
     });
     let stdout = '', stderr = '';
     child.stdout.on('data', c => { stdout += c; }); child.stderr.on('data', c => { stderr += c; });
@@ -165,9 +170,9 @@ async function runInCheckout(t, args, answers, { stores = HEALTHY_STORES, script
   return { ...result, output: result.stdout + result.stderr };
 }
 
-async function runSuite(t, name, { answers = [], stores } = {}) {
+async function runSuite(t, name, { answers = [], stores, log } = {}) {
   const suite = SUITES[name];
-  const result = await runInCheckout(t, [`scripts/${suite.script}`], [...answers, ...healthyAnswers(suite)], { stores, script: suite.script });
+  const result = await runInCheckout(t, [`scripts/${suite.script}`], [...answers, ...healthyAnswers(suite)], { stores, script: suite.script, log });
   return { ...result, passed: suite.passed.test(result.stdout) };
 }
 
@@ -253,7 +258,28 @@ for (const [name, graph, total] of [['lu7', 'lu7-curated', 10], ['lu7', 'lu7-loc
 }
 
 for (const name of ['lu7', 'e2e']) test(`${name} fails when the curator's log does not show the member's request`, async t => {
-  assertFailed(await runSuite(t, name, { answers: [{ node: MEMBER, path: '/api/shared-memory/catchup', answer: catchup(10) }] }), /no 'sync auth \.\.\. allowed=true'/);
+  const unseen = logs => runSuite(t, name, { answers: [{ node: MEMBER, path: '/api/shared-memory/catchup', answer: catchup(10), logs }] });
+  const result = await unseen();
+  assertFailed(result, /no 'sync auth \.\.\. allowed=true'/);
+  assert.doesNotMatch(result.stderr, /could not reach/);
+  // The member's own log knows more when its request never got there.
+  const line = `[DKGAgent] host-catchup undelivered to=peer${CURATOR} cg=GRAPH: Network identity probe failed`;
+  assertFailed(await unseen({ node: MEMBER, line }), /could not reach the curator: Network identity probe failed/);
+});
+
+for (const [name, { refusals }] of Object.entries(SUITES)) test(`${name} stops when the member cannot connect to the curator`, async t => {
+  const connect = answer => runSuite(t, name, { answers: [{ node: MEMBER, path: '/api/connect', answer }] });
+  const refused = { status: 502, body: { error: 'dial failed' } };
+  const result = await connect(refused);
+  assertFailed(result, /could not connect to the curator \(node 5\).*dial failed/);
+  assert.doesNotMatch(result.output, new RegExp(Object.keys(refusals)[0] + '.*response'));
+  assertFailed(await connect({ exit: 7 }), /could not connect to the curator.*no answer from node 6/);
+  // A node that was only just started may need more than one try.
+  assertPassed(await connect([refused, { exit: 7 }, refused, refused, ok({ connected: true })]));
+});
+
+for (const name of ['lu7', 'e2e']) test(`${name} fails when the outsider's node has not seen the registration`, async t => {
+  assertFailed(await runSuite(t, name, { log: REGISTRATION.replace('7…', '77…') }), /has not seen the registration of context graph 7/);
 });
 
 test('e2e fails when the member does not get the rejection record', async t => {
@@ -273,8 +299,8 @@ test('cross-cg fails when a store does not show what its node holds', async t =>
 test('a log line counts only when it is newer than the mark', async t => {
   const check = later => runCheck(t, `log_line='sync auth for "g": signer=0xA allowed=false'
 echo "$log_line" >> "$(node_log 1)"; mark=$(rfc38_log_mark 1); ${later}
-rfc38_log_wait 1 "$mark" 'signer=0xa .*allowed=false' || fail 'no such line'`, '/none', ok({}));
-  assertFailed(await check(':'), /FAIL: no such line/);
+begin=$SECONDS; rfc38_log_wait 1 "$mark" 'signer=0xa .*allowed=false' || fail "no such line after $((SECONDS - begin)) s"`, '/none', ok({}));
+  assertFailed(await check(':'), /FAIL: no such line after ([6-9]|\d\d) s/);
   assertPassed(await check('echo "$log_line" >> "$(node_log 1)"'));
 });
 

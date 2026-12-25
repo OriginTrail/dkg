@@ -36,6 +36,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
 # shellcheck source=devnet-privacy-helpers.sh
 source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
@@ -86,6 +88,8 @@ log "Curator:    $CURATOR_AGENT  (peer=$CURATOR_PEER, node $CURATOR_NODE)"
 log "Member-A:   $MEMBER_AGENT  (node $MEMBER_NODE) — member of CG-A only"
 log "CG-A:       $CG_A  (members: curator + member-A)"
 log "CG-B:       $CG_B  (members: curator only)"
+
+rfc38_connect_member "$MEMBER_NODE" "$CURATOR_NODE"
 
 # ===========================================================================
 act "1. Curator creates BOTH CGs; member pre-creates CG-A locally"

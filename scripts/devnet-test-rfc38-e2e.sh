@@ -72,6 +72,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
 # shellcheck source=devnet-privacy-helpers.sh
 source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE=9201
@@ -134,6 +136,8 @@ CURATOR_PEER=$(api_call "$CURATOR_NODE" GET /api/agent/identity | node -e 'let d
 log "Curator:  $CURATOR_AGENT (peer=$CURATOR_PEER, node $CURATOR_NODE)"
 log "Member:   $MEMBER_AGENT (node $MEMBER_NODE)"
 log "Outsider: $OUTSIDER_AGENT (node $OUTSIDER_NODE)"
+
+rfc38_connect_member "$MEMBER_NODE" "$CURATOR_NODE"
 
 STAMP=$(date +%s)
 CG_SLUG="e2e-curated-${STAMP}"
@@ -246,8 +250,7 @@ devnet_kcs_readback_all_published 1 || fail "KC read-back failed"
 act 2 "Member catches up on the published data via SWMCatchupRequest (LU-7)"
 
 log "Member calls catchup from curator (curated CG, member-attested)..."
-rfc38_catchup_served "$MEMBER_NODE" "$MEMBER_AGENT" "$CG_ID" "$CURATOR_NODE" "$CURATOR_PEER" '"includeDurable":true' \
-  || fail "the curator's log has no 'sync auth ... allowed=true' for the member since its catch-up: $RFC38_ANSWER"
+rfc38_catchup_served "$MEMBER_NODE" "$MEMBER_AGENT" "$CG_ID" "$CURATOR_NODE" "$CURATOR_PEER" '"includeDurable":true'
 MEMBER_CATCHUP=$RFC38_ANSWER
 
 # The catchup endpoint reports both SWM and durable insertions when
@@ -266,7 +269,7 @@ log "✓ curator authorised the member's curated catchup"
 RFC38_LAYER=verifiable-memory rfc38_wait_quads "$MEMBER_NODE" "$CG_ID" "$QUADS_PAYLOAD" member
 
 log "Outsider (node $OUTSIDER_NODE) calls catchup from curator (expect no data)..."
-rfc38_outsider_gets_nothing itself "$OUTSIDER_NODE" "$OUTSIDER_AGENT" "$CG_ID" "$CURATOR_NODE" "$CURATOR_PEER" outsider
+rfc38_outsider_gets_nothing itself "$OUTSIDER_NODE" "$OUTSIDER_AGENT" "$CG_ID" "$CURATOR_NODE" "$CURATOR_PEER" outsider "$ON_CHAIN_ID"
 
 # ===========================================================================
 # ACT 3 — Member verifies the on-chain batch post-decrypt (LU-8)
