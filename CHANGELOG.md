@@ -157,7 +157,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   later. (#4414)
 - The access policy of an update that names none is now worked out by one rule,
   on the publishing node and on nodes that receive the update. The rule takes
-  the content of both versions into account. (#4512)
+  the content of both versions into account. Code that calls
+  `DKGPublisher.update` itself names the owner (`publisherPeerId`) of an update
+  that adds the first private content, as for a first publish. (#4512)
 
 ### Documentation
 
