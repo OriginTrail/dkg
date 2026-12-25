@@ -3,7 +3,7 @@
  * before the agent runs the update: a term the RDF grammar does not allow is
  * a 400, and the agent is never called.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   SPARQL_TERM_VALIDATION_ERROR_CODE,
   SparqlTermValidationError,
@@ -147,6 +147,44 @@ describe('POST /api/update term validation', () => {
       error: expect.stringContaining('invalid literal'),
       code: SPARQL_TERM_VALIDATION_ERROR_CODE,
     });
+  });
+
+  it('answers an update that Shared Memory still held back with a retryable 503', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const code = 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS';
+    try {
+      const result = await postUpdate({
+        kaId: '1',
+        contextGraphId: 'term-validation-cg',
+        quads: [WELL_FORMED],
+      }, () => Object.assign(new Error('retirement is in progress'), { code }));
+      expect(result.thrown).toBeUndefined();
+      expect(result.status).toBe(503);
+      expect(result.body).toMatchObject({ code, retryable: true, error: expect.stringContaining('Send the same publish again') });
+      expect(String(stderr.mock.calls[0]?.[0])).toContain('"event":"knowledge_asset_publish_staging_fenced"');
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it('leaves it to the caller whether an update replaces a share that arrived while it waited', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const result = await postUpdate({
+        kaId: '1',
+        contextGraphId: 'term-validation-cg',
+        quads: [WELL_FORMED],
+      }, () => Object.assign(new Error('shared again'), {
+        code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS', sharedDuringWait: true,
+      }));
+      expect(result.thrown).toBeUndefined();
+      expect(result.status).toBe(409);
+      expect(result.body).toEqual({
+        code: 'PUBLISH_INTENT_STALE', retryable: false, error: expect.stringContaining('replaces that newer share'),
+      });
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   it('maps user-authored trust metadata the agent refuses to a 400, not a 500', async () => {
