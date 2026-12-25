@@ -581,15 +581,19 @@ describe('the member list of a private graph on a replica', () => {
   it('gets its next version from the curator\'s own node, whatever other pages say', async () => {
     const id = 'curator-list-version';
     const { agent, node } = await privateGraph(id, false);
-    await agent.inviteAgentToContextGraph(id, ethers.Wallet.createRandom().address);
-    const first = BigInt(await node.readRfc64PrivateRosterVersionV1(id));
+    const addMember = async () => {
+      const member = ethers.Wallet.createRandom();
+      await node.persistAgentToStore(agentFromPrivateKey(member.privateKey, 'member'));
+      await agent.inviteAgentToContextGraph(id, member.address);
+      return BigInt(await node.readRfc64PrivateRosterVersionV1(id));
+    };
+    const first = await addMember();
     expect(first).toBeGreaterThan(0n);
 
     await node.insertSyncedQuadsAndInvalidateListCache([listVersion(id, '9999999999999')], { fromPeerId: REMOTE_PEER });
     expect(await node.readRfc64PrivateRosterVersionV1(id)).toBe(String(first));
 
-    await agent.inviteAgentToContextGraph(id, ethers.Wallet.createRandom().address);
-    expect(BigInt(await node.readRfc64PrivateRosterVersionV1(id))).toBeGreaterThan(first);
+    expect(await addMember()).toBeGreaterThan(first);
   }, 60_000);
 
   it('leaves the list of a public graph as it was', async () => {
