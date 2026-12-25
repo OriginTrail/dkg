@@ -1,5 +1,7 @@
 import { test, expect } from '../fixtures/rich.js';
+import { answerToJoiningNode, askToJoin, createInviteOnlyGraph, isAllowed, pendingRequestNames } from '../helpers/join-requests.js';
 import { PRIMARY_CG } from '../helpers/real-node.js';
+import { truncateAddress } from '../../src/ui/lib/format.js';
 
 test.describe('Context Graph invites — share modal', () => {
   test.beforeEach(async ({ shell, leftPanel, projectLayer }) => {
@@ -58,5 +60,47 @@ test.describe('Context Graph invites — overview panel', () => {
     await leftPanel.expandProject(PRIMARY_CG);
     await expect(page.locator('.v10-po-section-title').filter({ hasText: 'Participant agents' })).toBeVisible();
     await expect(page.getByText(/Curator|\(curator\)/)).toBeVisible({ timeout: 15_000 });
+  });
+});
+
+test.describe('Context Graph invites — a member joins and leaves', () => {
+  test('a request from another node is approved in the share dialog, and the member removed again', async ({ shell, leftPanel, projectLayer, shareProjectModal }) => {
+    const stamp = Date.now();
+    const graph = await createInviteOnlyGraph(`Invites ${stamp}`);
+    const agent = await askToJoin(graph, `Joiner ${stamp}`);
+    expect(await isAllowed(graph.id, agent.address), 'asking alone lets nobody in').toBe(false);
+
+    const dialog = shareProjectModal.overlay;
+    const members = dialog.locator('.v10-share-peer');
+    // A known agent is listed by name and short address, any other by its whole address.
+    const member = members.filter({ hasText: agent.address })
+      .or(members.filter({ hasText: truncateAddress(agent.address) }));
+
+    await shell.goto();
+    await leftPanel.expandProject(graph.name);
+    await projectLayer.clickShare();
+    // The invite code is what the other node needs: the graph and the node to ask.
+    await expect(dialog.locator('.v10-share-code-text')).toHaveText(new RegExp(`^\\s*${graph.id}\\s+12D3Koo\\w+\\s*$`));
+    await expect(members).toHaveCount(1);
+    await expect(member).toHaveCount(0);
+
+    await shareProjectModal.openJoinRequestsTab();
+    const request = dialog.locator('.v10-share-request').filter({ hasText: agent.name });
+    await expect(request).toContainText(agent.address, { ignoreCase: true });
+    await request.getByRole('button', { name: 'Approve' }).click();
+    await expect(request).toHaveCount(0, { timeout: 30_000 });
+    await expect(dialog).toContainText('No pending join requests.');
+    await expect.poll(() => isAllowed(graph.id, agent.address), { message: 'node 1 lists the new member', timeout: 15_000 }).toBe(true);
+    expect(await pendingRequestNames(graph.id)).not.toContain(agent.name);
+    await expect.poll(() => answerToJoiningNode(graph.id), { message: 'what node 2 was told', timeout: 60_000 }).toBe('join_approved');
+
+    // Opened again, so the list is read from the node.
+    await shareProjectModal.close();
+    await projectLayer.clickShare();
+    await expect(member).toHaveCount(1);
+    await member.getByRole('button', { name: 'Remove agent' }).click();
+    await expect(member).toHaveCount(0, { timeout: 30_000 });
+    await expect(members, 'the owner stays').toHaveCount(1);
+    await expect.poll(() => isAllowed(graph.id, agent.address), { message: 'node 1 took the member off its list', timeout: 15_000 }).toBe(false);
   });
 });
