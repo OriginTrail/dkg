@@ -205,6 +205,12 @@ describe('chain reads of a VM sweep that repeats', () => {
     // Two local copies in every pass, verified at the chain's head and never at the index's block.
     expect(rootReads.mock.calls.length).toBeGreaterThanOrEqual(2 * passes);
     expect(new Set(verifiedAt)).toEqual(new Set([1_000]));
+
+    // The head comes first: a version newer than its root could make a later update look old.
+    host.head.mockClear();
+    rootReads.mockClear();
+    await host.runtime.dispatch(localCgId, 'periodic');
+    expect(host.head.mock.invocationCallOrder[0]).toBeLessThan(rootReads.mock.invocationCallOrder[0]!);
   });
 
   it('leaves an asset pending while the head it needs does not answer', async () => {

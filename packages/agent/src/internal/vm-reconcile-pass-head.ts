@@ -83,8 +83,8 @@ export interface VmReconcilePassHead extends Pick<ChainReconcilerDeps, 'getKCCou
  *
  * Both come from the chain, or both from one index pass. The pair is what the
  * confirmation depth relies on: every counted asset was registered at or
- * before the head block. An index's block is a little older than the chain's,
- * which delays the moment a completed ordinal counts as settled.
+ * before the head block. An index's block is a little older than the chain's.
+ * A copy that is confirmed already completes at it, without a chain read.
  *
  * What a pass verifies against the chain is verified at a head read from the
  * chain, and completed at that head or at the index's block, whichever is
