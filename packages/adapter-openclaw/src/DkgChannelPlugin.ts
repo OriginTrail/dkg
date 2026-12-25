@@ -549,7 +549,7 @@ export class DkgChannelPlugin {
   /** Only the daemon-authenticated bridge supplies an address. Never take it from a user chat identity. */
   getSessionAgentAddress(sessionKey: string | undefined): string | undefined {
     const store = this.dispatchContext.getStore();
-    if (store?.agentAddress ? sessionKey && store.sessionKey && sessionKey !== store.sessionKey : isAgentScopedSessionKey(sessionKey)) {
+    if (store?.agentAddress ? sessionKey && store.sessionKey && sessionKey.toLowerCase() !== store.sessionKey.toLowerCase() : isAgentScopedSessionKey(sessionKey)) {
       // Returning undefined would let the memory resolver substitute the default agent, also in a hook run outside the turn.
       throw new Error('Session mismatch during agent-scoped memory recall');
     }
@@ -2310,7 +2310,7 @@ export class DkgChannelPlugin {
     if (req.method === 'GET' && req.url === '/health') {
       if (!this.authorizeBridgeRequest(req, res)) return;
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, channel: CHANNEL_NAME }));
+      res.end(JSON.stringify({ ok: true, channel: CHANNEL_NAME, agentScopedChat: true }));
       return;
     }
 
@@ -2500,7 +2500,7 @@ export class DkgChannelPlugin {
       const body = typeof req.body === 'object' ? req.body : JSON.parse(await readBody(req));
       if (body.agentAddress !== undefined) {
         res.writeHead?.(409, { 'Content-Type': 'application/json' });
-        res.end?.(JSON.stringify({ error: 'Agent-scoped chat requires the authenticated local bridge' }));
+        res.end?.(JSON.stringify({ code: 'SCOPED_CHAT_REQUIRES_BRIDGE', error: 'Agent-scoped chat requires the authenticated local bridge' }));
         return;
       }
       const attachmentRefs = normalizeAttachmentRefs(body.attachmentRefs);

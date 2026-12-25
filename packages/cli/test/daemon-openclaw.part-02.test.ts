@@ -159,12 +159,62 @@ describe('OpenClaw channel routing helpers', () => {
     const { ctx, res } = makeOpenClawRouteContext({ text: 'private', correlationId: 'one' }, `/api/openclaw-channel/${method}`);
     ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url =>
-      String(url).endsWith('/health') ? Response.json({ ok: true, channel: 'dkg-ui' })
+      String(url).endsWith('/health') ? Response.json({ ok: true, channel: 'dkg-ui', agentScopedChat: true })
         : Response.json({ code: 'SCOPED_CHAT_REQUIRES_RUNTIME' }, { status: 409 }));
     try {
       await handleOpenclawRoutes(ctx);
       expect(res.statusCode).toBe(409);
       expect(JSON.parse(res.body).code).toBe('SCOPED_CHAT_REQUIRES_RUNTIME');
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it.each(['send', 'stream'])('asks for an adapter update on scoped %s when the bridge has no chat per agent, also after a cached health check', async method => {
+    const { ctx, res } = makeOpenClawRouteContext({ text: 'private', correlationId: 'one' }, `/api/openclaw-channel/${method}`);
+    ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
+    daemonState.openClawBridgeHealth = { ok: true, ts: Date.now() };
+    const asked: string[] = [];
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      asked.push(String(url));
+      return Response.json(String(url).endsWith('/health') ? { ok: true, channel: 'dkg-ui' } : { text: 'shared chat' });
+    });
+    try {
+      await handleOpenclawRoutes(ctx);
+      expect(res.statusCode).toBe(409);
+      expect(JSON.parse(res.body)).toMatchObject({ code: 'SCOPED_CHAT_REQUIRES_ADAPTER_UPDATE', error: expect.stringMatching(/restart OpenClaw/) });
+      expect(asked).toEqual(['http://127.0.0.1:9301/health']);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('still sends an unscoped turn to a bridge without a chat per agent', async () => {
+    const { ctx, res } = makeOpenClawRouteContext({ text: 'hello', correlationId: 'one' });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url =>
+      Response.json(String(url).endsWith('/health') ? { ok: true, channel: 'dkg-ui' } : { text: 'hi', correlationId: 'one' }));
+    try {
+      await handleOpenclawRoutes(ctx);
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body).text).toBe('hi');
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it.each(['send', 'stream'])('reports a bridge that is down as offline on scoped %s, and sends nothing to the gateway', async method => {
+    const { ctx, res } = makeOpenClawRouteContext({ text: 'private', correlationId: 'one' },
+      `/api/openclaw-channel/${method}`, { localAgentIntegrations: { openclaw: {
+        enabled: true, capabilities: { localChat: true },
+        transport: { kind: 'openclaw-channel', bridgeUrl: 'http://127.0.0.1:9301', gatewayUrl: 'https://openclaw.example.com' },
+      } } });
+    ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('connect ECONNREFUSED'));
+    try {
+      await handleOpenclawRoutes(ctx);
+      expect(res.statusCode).toBe(503);
+      expect(JSON.parse(res.body).code).toBe('BRIDGE_OFFLINE');
+      expect(fetch.mock.calls.map(([url]) => String(url))).toEqual(['http://127.0.0.1:9301/health']);
     } finally {
       fetch.mockRestore();
     }
@@ -202,7 +252,7 @@ describe('OpenClaw channel routing helpers', () => {
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const requestUrl = String(url);
       if (requestUrl.endsWith('/health')) {
-        return new Response(JSON.stringify({ ok: true, channel: 'dkg-ui' }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, channel: 'dkg-ui', agentScopedChat: true }), { status: 200 });
       }
       forwardedBodies.push(JSON.parse(String(init?.body)));
       return new Response(JSON.stringify({ text: 'attached reply', correlationId: 'corr-attach' }), {

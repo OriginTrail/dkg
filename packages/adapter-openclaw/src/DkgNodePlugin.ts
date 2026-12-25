@@ -36,6 +36,7 @@ import {
   type LocalAgentIntegrationRecord,
   type LocalAgentIntegrationTransport,
 } from './dkg-client.js';
+import { otherAgentInChat, refuseMemoryToolOutsideItsTurn } from './agent-chat-scope.js';
 import { homeSetWithAddress, logHeldBackToken, tokenOfConfiguredHome } from './token-address.js';
 import { DkgChannelPlugin } from './DkgChannelPlugin.js';
 import { HookSurface } from './HookSurface.js';
@@ -1093,6 +1094,7 @@ export class DkgNodePlugin {
               this.observedTypedOptions('before_prompt_build'),
             );
           }
+          if (typedNeedsRetry('before_tool_call')) this.installToolGuard();
           if (typedNeedsRetry('agent_end')) {
             this.hookSurface.install(
               'typed',
@@ -1186,6 +1188,7 @@ export class DkgNodePlugin {
       this.observedTypedHandler('before_prompt_build', (ev, ctx) => this.handleBeforePromptBuild(ev, ctx)),
       this.observedTypedOptions('before_prompt_build'),
     );
+    this.installToolGuard();
 
     // W4a — LLM-driven turn capture via typed hooks. `before_compaction`
     // and `before_reset` are rare on healthy gateways; tag them so the
@@ -1327,6 +1330,13 @@ export class DkgNodePlugin {
   private observedTypedHookSinceInstall(event: string): () => boolean {
     const generationAtInstall = this.typedHookFireGeneration.get(event) ?? 0;
     return () => (this.typedHookFireGeneration.get(event) ?? 0) > generationAtInstall;
+  }
+
+  private installToolGuard(): void {
+    this.hookSurface!.install('typed', 'before_tool_call',
+      this.observedTypedHandler('before_tool_call', (ev, ctx) => refuseMemoryToolOutsideItsTurn(
+        ev, ctx, (key) => this.channelPlugin?.getSessionAgentAddress(key))),
+      this.observedTypedOptions('before_tool_call', { rareFireExpected: true }));
   }
 
   private observedTypedOptions(
@@ -2905,6 +2915,13 @@ export class DkgNodePlugin {
     let agentAddress = typeof rawAgentAddress === 'string'
       ? rawAgentAddress.trim()
       : undefined;
+    // A chat with one agent reads that agent's memory, whatever the model asks for.
+    const chatAgent = this.channelPlugin?.getSessionAgentAddress?.(undefined);
+    if (chatAgent) {
+      const refused = otherAgentInChat(agentAddress, chatAgent);
+      if (refused) return { error: this.error(refused) };
+      if (view === 'working-memory') agentAddress = chatAgent;
+    }
     if (view === 'working-memory' && agentAddress === undefined) {
       if (this.nodeAgentAddress === undefined) {
         await this.ensureNodeAgentAddress().catch(() => {});

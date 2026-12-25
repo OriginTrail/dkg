@@ -3462,7 +3462,7 @@ describe('DkgChannelPlugin', () => {
       headers: { 'x-dkg-bridge-token': 'test-token' },
     });
     expect(authorizedRes.status).toBe(200);
-    await expect(authorizedRes.json()).resolves.toMatchObject({ ok: true, channel: CHANNEL_NAME });
+    await expect(authorizedRes.json()).resolves.toEqual({ ok: true, channel: CHANNEL_NAME, agentScopedChat: true });
   });
 
   it('standalone bridge rejects CORS preflight requests', async () => {
@@ -4157,6 +4157,7 @@ describe('DkgChannelPlugin', () => {
     const res = { writeHead: vi.fn(), end: vi.fn() };
     await (plugin as any).handleGatewayRoute({ body: { text: 'hello', correlationId: 'c1', agentAddress: 'owner' } }, res);
     expect(res.writeHead).toHaveBeenCalledWith(409, expect.any(Object));
+    expect(JSON.parse(res.end.mock.calls[0][0])).toMatchObject({ code: 'SCOPED_CHAT_REQUIRES_BRIDGE' });
     expect(process).not.toHaveBeenCalled();
   });
 
