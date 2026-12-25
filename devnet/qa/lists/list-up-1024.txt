@@ -1,0 +1,2 @@
+# An update that skips releases: every node of a network on v10.2.4 restarts on this build with its data.
+run upgrade-from-1024 6600 bash devnet/qa/upgrade.sh v10.2.4
