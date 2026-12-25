@@ -99,8 +99,6 @@ export function classifyPromoteError(err: unknown, options: { boundRecovery?: bo
   if (isShareInventorySizeFailure(err)) {
     return { classification: 'fatal', retryable: false, diagnostic: SHARE_INVENTORY_SIZE_DIAGNOSTIC };
   }
-  // Raised before the share changes anything, while the graph's owner has not answered yet: a later attempt asks again.
-  if (errorText(err).code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE.toLowerCase()) return transient();
   return options.boundRecovery ? classifyBoundRecovery(err) : classifyLegacyPromote(err);
 }
 
@@ -129,6 +127,9 @@ function classifyLegacyPromote(err: unknown): ClassifiedPromoteError {
   if (store) return store;
   if (isStoreReadTransportFailure(err)) return transient();
   const { code, message } = text;
+  // Raised before the share changes anything, while the graph's owner has not answered yet. A later attempt asks
+  // again; only for jobs with a limit on their attempts, as the owner may never answer.
+  if (code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE.toLowerCase()) return transient();
   if (code === 'store_operation_timeout' || code === 'store_scheduler_busy'
     || message.includes('managed oxigraph') || message.includes('store scheduler')) return fatal();
   return ['fetch failed', 'econnreset', 'econnrefused', 'etimedout', 'socket hang up',
