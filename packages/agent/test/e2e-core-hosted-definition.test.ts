@@ -193,7 +193,8 @@ describe('E2E: a Core serves the owner\'s definition of a hosted registered publ
     // POST /api/knowledge-assets naming the sub-graph, then .../swm/share.
     const report = { subject: `urn:e2e:hosted-definition:${RUN}`, predicate: NAME, object: '"a report"' };
     await writeAndShare(member, contextGraphId, `report-${RUN}`, [report], REPORTS);
-    // The member is not connected to the owner: the share gets there through the Core.
+    // The member may dial the owner by itself now that it shares: how the share
+    // travels is left open here, only that it arrives counts.
     await expectSharedAt(owner, 'the owner', contextGraphId, report, REPORTS);
 
     // A sub-graph the owner registers later reaches the member through the
