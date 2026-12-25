@@ -78,6 +78,13 @@ registry_failed() {
   fail "$*"
 }
 
+# npm reads its settings from names in any case, and a lower-case one can win over
+# the ones set below: `npm run` itself passes on npm_config_prefix, which would
+# make this script install into the real global folder.
+for name in $(compgen -e); do
+  case "$name" in [nN][pP][mM]_[cC][oO][nN][fF][iI][gG]_*) unset "$name" ;; esac
+done
+
 # ---------------------------------------------------------------------------
 # Tunables (env-overridable).
 # ---------------------------------------------------------------------------
@@ -108,11 +115,19 @@ log "verdaccio:    http://127.0.0.1:$VERDACCIO_PORT (log: $VERDACCIO_LOG)"
 # ---------------------------------------------------------------------------
 
 VERDACCIO_PID=""
+AUTO_UPDATE_PID=""
 ORIGINAL_PKG_JSON_BACKUP=""
 
 cleanup() {
   local exit_code=$?
   set +e
+  # First what starts the node of stage 8, then the node itself: its supervisor
+  # is detached and would go on without its home.
+  [ -z "$AUTO_UPDATE_PID" ] || kill "$AUTO_UPDATE_PID" 2>/dev/null
+  if ! node "$REPO_ROOT/scripts/lib/edge-auto-update/node-processes.mjs" "$NPM_PREFIX"; then
+    warn "the node of stage 8 could not be stopped"
+    [ "$exit_code" -ne 0 ] || exit_code=1
+  fi
   if [ -n "$VERDACCIO_PID" ] && kill -0 "$VERDACCIO_PID" 2>/dev/null; then
     log "stopping verdaccio (pid=$VERDACCIO_PID)"
     kill "$VERDACCIO_PID" 2>/dev/null
@@ -201,6 +216,10 @@ export DKG_HOME="$DKG_HOME_DIR"
 # `dkg` after install resolves to the scratch install, not a global
 # `@origintrail-official/dkg` the operator might already have.
 export PATH="$NPM_PREFIX/bin:$PATH"
+
+# What npm itself says counts, before anything is installed.
+SEEN_PREFIX="$(npm config get prefix 2>/dev/null)" || fail "npm doesn't say what its prefix is"
+[ "$SEEN_PREFIX" -ef "$NPM_PREFIX" ] || fail "npm would install into $SEEN_PREFIX, not into $NPM_PREFIX"
 
 log "stage 1: installing verdaccio@$VERDACCIO_VERSION from $PUBLIC_REGISTRY"
 # Downloaded first, so that the wait below is for the start alone, and started
@@ -480,7 +499,13 @@ log "binary back to $REPORTED_ROLLBACK after rollback — round-trip complete"
 log "stage 8: a running node and newer versions in the registry"
 AUTO_UPDATE_SCRATCH="$SCRATCH_ROOT" AUTO_UPDATE_TARBALL="$V2_TARBALL" \
 AUTO_UPDATE_V1="$V1_VERSION" AUTO_UPDATE_NEWER="$V2_VERSION" AUTO_UPDATE_REGISTRY="$NPM_CONFIG_REGISTRY" \
-  node "$REPO_ROOT/scripts/lib/edge-auto-update/check.mjs" || fail "the daemon's own updates, see above"
+  node "$REPO_ROOT/scripts/lib/edge-auto-update/check.mjs" &
+# In the background, so that a signal ends this script at once and not after the check.
+AUTO_UPDATE_PID=$!
+AUTO_UPDATE_RESULT=0
+wait "$AUTO_UPDATE_PID" || AUTO_UPDATE_RESULT=$?
+AUTO_UPDATE_PID=""
+[ "$AUTO_UPDATE_RESULT" -eq 0 ] || fail "the daemon's own updates, see above"
 
 # ---------------------------------------------------------------------------
 # Done.

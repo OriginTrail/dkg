@@ -4,16 +4,25 @@
 // CLI's package with another version number, two of them broken on purpose, and
 // they are published only to that registry.
 //
-// The node has a home of its own, an in-memory chain and no relay, so it touches
-// neither the devnet beside it nor a public network.
+// The node has a home of its own, an in-memory chain, no relay and no bootstrap
+// peers. Such a node looks for others with mDNS, which has no setting, so it can
+// connect to a node beside it that does the same, such as node 1 of a devnet. It
+// has no graph in common with it.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { checkRun, until } from '../devnet-check-run.mjs';
+import { nodeProcesses } from './node-processes.mjs';
 
 const { AUTO_UPDATE_SCRATCH: scratch, AUTO_UPDATE_TARBALL: tarball, AUTO_UPDATE_V1: v1, AUTO_UPDATE_NEWER: newer,
   AUTO_UPDATE_REGISTRY: registry, NPM_CONFIG_PREFIX: prefix } = process.env;
 if (!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(registry ?? '')) throw new Error(`"${registry}" is not a local registry`);
+// npm reads these names in any case, and a node of this check installs with them.
+for (const name of ['npm_config_prefix', 'npm_config_userconfig']) {
+  const values = Object.entries(process.env).filter(([key]) => key.toLowerCase() === name).map(([, value]) => value);
+  const inside = (file) => existsSync(file) && `${realpathSync(dirname(file))}${sep}`.startsWith(`${realpathSync(scratch)}${sep}`);
+  if (values.length === 0 || !values.every(inside)) throw new Error(`${name} is ${JSON.stringify(values)}, not in ${scratch}`);
+}
 const PACKAGE = '@origintrail-official/dkg';
 const TAG = 'testnet'; // What a testnet node follows without a setting.
 const INTERVAL_S = 15;
@@ -84,16 +93,16 @@ function start(autoUpdate) {
   mark();
   dkg('start');
 }
-/** Stops the node. Only when `dkg stop` can't, ends the worker and its supervisor, found by the PID file of this home. */
-function stop() {
-  const pid = Number(read('daemon.pid'));
-  const owner = () => spawnSync('ps', ['-o', 'ppid=,command=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
-  if (!pid || !owner().includes('daemon-worker')) return;
-  try { dkg('stop'); } catch (error) {
-    const [supervisor] = owner().split(/\s+/);
-    for (const process_ of [Number(supervisor), pid]) if (process_ > 1) try { process.kill(process_, 'SIGKILL'); } catch { /* already gone */ }
-    throw error;
-  }
+/** Nothing of the node may run, its supervisor included. */
+const nothingRuns = (seconds) => until(() => {
+  const left = nodeProcesses(prefix);
+  return { ok: left.length === 0, why: left.map(({ pid, command: text }) => `${pid} ${text}`).join('; ') };
+}, seconds, 500);
+/** Stops the running node the way its owner does. What a failed step leaves running, the script ends. */
+async function stop() {
+  if (!nodeProcesses(prefix).some(({ command: text }) => text.includes('daemon-supervisor'))) throw new Error('no supervisor runs');
+  dkg('stop');
+  await nothingRuns(30);
 }
 
 // ── What has to survive ─────────────────────────────────────────────────────
@@ -149,7 +158,7 @@ for (const [name, autoUpdate] of [['autoUpdate: false', false],
       await new Promise((resolve) => setTimeout(resolve, 2000));
     }
     same('the installed version', installed(), v1);
-    stop();
+    await stop();
     return `it saw ${good} and stayed on ${v1} for ${3 * INTERVAL_S}s more`;
   }]);
 }
@@ -193,8 +202,7 @@ steps.push(['a newer version whose daemon does not start: the node stops trying,
   await line('giving up after 5 crashes', 600);
   same('the installed version', installed(), dying);
   same('previous-version', read('previous-version').trim(), good);
-  const answer = await status().then(({ version: now }) => now, () => 'none');
-  same('the answer of the node', answer, 'none');
+  await nothingRuns(10);
   dkg('rollback');
   same('the installed version', installed(), good);
   // Off, because the tag still names the broken version, and the node would take it again.
@@ -212,6 +220,6 @@ for (const [name, work] of steps) {
   if (going) going = await run.check(name, work);
   else console.log(`[edge-update] NOT RUN: ${name}`);
 }
-if (!going) console.log(`[edge-update] the node's log ends with:\n${read('daemon.log').split('\n').slice(-60).join('\n')}`);
-await run.check('the node stops at the end', stop);
+if (going) await run.check('the node stops at the end, its supervisor too', stop);
+else console.log(`[edge-update] the node's log ends with:\n${read('daemon.log').split('\n').slice(-60).join('\n')}`);
 process.exitCode = run.finish();
