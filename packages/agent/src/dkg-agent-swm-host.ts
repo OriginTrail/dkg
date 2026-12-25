@@ -5039,8 +5039,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return {
       getKCCount: passHead.getKCCount,
       getHeadBlock: passHead.getHeadBlock,
-      restingOrdinals: execution?.everyAsset ? undefined
-        : (lcg, ocg) => this.vmReconcileRotationPolicy.resting(lcg, ocg, connectedPeerIds(this.node)),
+      restingOrdinals: (lcg, ocg) => execution?.everyAsset ? this.vmReconcileRotationPolicy.endPauses(lcg)
+        : this.vmReconcileRotationPolicy.resting(lcg, ocg, connectedPeerIds(this.node)),
       reconcileOrdinal: async (lcg, ocg, ordinal, headBlock, context) => {
         return this.reconcileChainOrdinal(lcg, ocg, ordinal, passHead.forOrdinals(headBlock), {
           recordRead: reason => refusedReads?.ordinalFailed(reason, ordinal),
@@ -6185,7 +6185,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             signal, isCurrent: isRecoveryCurrent, onWorkStarted, exactRecoveryTransportMode,
             ...(legacyAttemptTimeoutMs === undefined ? {} : { totalTimeoutMs: legacyAttemptTimeoutMs }),
             ...(registeredPublicEvidence ? { registeredPublicEvidence } : {}),
-            ...(busyTurn ? { maxBusyRetries: busyTurn.maxBusyRetries } : {}),
+            ...(this.vmReconcileRotationPolicy.asksOnce(attempts[0]!.entry.target) ? { maxBusyRetries: 0 } : busyTurn ? { maxBusyRetries: busyTurn.maxBusyRetries } : {}),
           },
         );
         const { result } = detailed;
@@ -6302,8 +6302,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
           && this.vmReconcileRecoveryTargetMatches(batchTarget, outcome.recovery)) {
           this.vmReconcileRotationPolicy.settle(
             batchTarget,
-            peerId,
-            perTargetDisposition,
+            peerId, // Over the stream, one peer without the asset is no proof for the ordinary backoff.
+            streamPeerIds?.has(peerId) && perTargetDisposition === 'clean-absent' ? 'incomplete' : perTargetDisposition,
             attempt.candidatePeerIds,
             batchRecord,
             unavailablePeerIdSet,

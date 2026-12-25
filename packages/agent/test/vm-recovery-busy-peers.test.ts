@@ -29,7 +29,7 @@ import type { VmRecoveryHostInternals } from './_helpers/vm-recovery-host.js';
 
 const CG = 'busy-peers';
 const START = 1_800_000_000_000;
-const SECOND = 1_000, MINUTE = 60 * SECOND;
+const SECOND = 1_000, MINUTE = 60 * SECOND, HOUR = 60 * MINUTE;
 const PAUSES: readonly number[] = EXACT_BATCH_STREAM_BUSY_RETRY.backoffMs;
 const encode = (text: string) => new TextEncoder().encode(text);
 const realSetTimeout = globalThis.setTimeout;
@@ -245,4 +245,51 @@ it('never takes a BUSY for an answer that the asset is missing', async () => {
     kind: 'subscription', onChainId: n.contextGraphId.toString(), cursor: { watermark: 0, ahead: new Map() }, sub: {},
   } as never).restingOrdinals!(CG, n.contextGraphId)(0);
   expect(rests).toBe(false);
+}, 60_000);
+
+/** Core 0 alone has the assets and is busy until then; the others say that they do not have them. */
+const onlyHolderBusy = (cores: number, untilMs: number, assets = 1) => ({ cores, assets, answerMs: SECOND,
+  busy: (core: number, elapsedMs: number) => core === 0 && elapsedMs < untilMs, missing: (core: number) => core !== 0 });
+
+it.each([
+  [2, 70], [4, 70], [8, 70], [2, 180], [4, 180], [8, 180],
+])('fetches an asset whose only holder among %i Cores was busy for %i minutes', async (cores, minutes) => {
+  const n = await node(onlyHolderBusy(cores, minutes * MINUTE));
+  const end = await n.runUntil(minutes * MINUTE + 20 * MINUTE);
+  expect(end.storedAll).toBe(true);
+  expect(n.asked.at(-1)).toMatchObject({ core: 0, busy: false });
+}, 60_000);
+
+it('asks a Core that is always busy a few times an hour, and one request serves all missing assets', async () => {
+  const perHour = async (assets: number) => {
+    const n = await node(onlyHolderBusy(4, Infinity, assets));
+    await n.runUntil(26 * HOUR);
+    const late = n.asked.filter(({ at }) => at >= 2 * HOUR);
+    return { holder: late.filter(({ core }) => core === 0).length / 24, others: late.filter(({ core }) => core !== 0).length / 24 };
+  };
+  const one = await perHour(1), ten = await perHour(10);
+  expect(one.holder).toBeLessThanOrEqual(4.5);
+  expect(ten.holder).toBeLessThanOrEqual(6);
+  // Seven rounds in a day.
+  expect(one.others).toBeLessThanOrEqual(3 * 7 / 24);
+  expect(ten.others).toBeLessThanOrEqual(10 * 3 * 7 / 24);
+}, 120_000);
+
+it('fetches an asset from the last of several busy Cores', async () => {
+  const n = await node({ cores: 6, answerMs: SECOND, busy: (core, elapsedMs) => core < 5 && (core !== 4 || elapsedMs < 2 * HOUR),
+    missing: (core) => core !== 4 });
+  expect((await n.runUntil(2 * HOUR + 20 * MINUTE)).storedAll).toBe(true);
+  // Each quarter of an hour at most one request to each of the busy ones.
+  expect(n.asked.filter(({ at }) => at >= 75 * MINUTE && at < 105 * MINUTE).length).toBeLessThanOrEqual(2 * 5 + 1);
+}, 60_000);
+
+it('asks a busy holder first in a pass that an operator starts during the pause', async () => {
+  const n = await node(onlyHolderBusy(4, 80 * MINUTE));
+  // The holder said BUSY a few minutes ago, and its next turn has not come.
+  await n.runUntil(83 * MINUTE);
+  const holder = n.asked.filter(({ core }) => core === 0).at(-1)!;
+  expect(holder.busy).toBe(true);
+  expect((await n.agent.runVmReconcileForCg(CG, 'periodic')).watermarkAfter).toBe(0);
+  expect((await n.agent.runVmReconcileForCg(CG, 'manual')).watermarkAfter).toBe(1);
+  expect(n.asked.at(-1)).toMatchObject({ core: 0, busy: false });
 }, 60_000);
