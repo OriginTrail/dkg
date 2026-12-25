@@ -299,12 +299,13 @@ collect_warnings() {
 
 # show_log_end <id>: the end of a suite's log, for whoever reads only the output
 # of this run. A group ends with the totals of its parts, so up to eight lines that
-# name a failure come first, from its log and from the logs of its parts.
+# name a failure come first, from its log and from the logs of its parts. A count
+# such as "FAIL: 3" names none.
 show_log_end() {
   local named
   named=$( cd "$RESULTS" && find "$1.log" "parts/$1" -name '*.log' \
-      -exec grep -HaE '\[(FAIL|XX)\]|(^|[[:space:]])FAIL[:( ]|^ *(×|✗|✖) ' {} + 2>/dev/null \
-      | grep -avE 'FAIL(ED)?:? *0([^0-9]|$)' | cut -c1-300 | head -n 8 )
+      -exec grep -HaE '\[(FAIL|XX|INCONCLUSIVE)\]|(^|[[:space:]])FAIL[:( ]|^ *(×|✗|✖|❌) ' {} + 2>/dev/null \
+      | grep -avE 'FAIL:? *[0-9]+ *($|[,;|)]|[A-Z]+ *[:=])' | cut -c1-300 | head -n 8 )
   if [ -n "$named" ]; then
     log "  lines that name a failure:"
     printf '%s\n' "$named" | sed 's/^/      /' | tee -a "$RESULTS/orchestrator.log"
