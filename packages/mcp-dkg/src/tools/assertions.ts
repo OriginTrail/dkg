@@ -24,7 +24,8 @@ import { z } from 'zod';
 import type { DkgClient } from '../client.js';
 import { DkgHttpError, DkgOutcomeUnknownError } from '../client.js';
 import type { DkgConfig } from '../config.js';
-import { describeCompletedShare } from '../knowledge-asset-share.js';
+import { describePartialPublish } from '../knowledge-asset-publish-outcome.js';
+import { describeCompletedShare, describeFailedOneShotShare, describeUnfinishedOneShotShare } from '../knowledge-asset-share.js';
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './context-graph-description.js';
 
 type ToolResult = {
@@ -335,12 +336,7 @@ export function registerAssertionTools(
           // Create + seal landed, but the requested SWM share did NOT — the asset is a
           // sealed private WM draft, NOT publish-ready. Surface as an error so the agent
           // doesn't publish an asset that never reached Shared Working Memory.
-          return errResult(
-            `Created and sealed knowledge asset '${name}' in '${pid}' (${kaQuads.length} quad(s)), ` +
-            `but the opt-in Shared Working Memory share FAILED${shareError?.error ? `: ${shareError.error}` : ''}. ` +
-            `The asset did NOT reach Shared Working Memory and is NOT publish-ready — do not publish yet; ` +
-            `retry the share with dkg_knowledge_asset_share, then publish.\n\n${jsonBlock}`,
-          );
+          return errResult(`${describeFailedOneShotShare(name, pid, kaQuads.length, shareError?.error)}\n\n${jsonBlock}`);
         }
 
         const landed = share
@@ -356,6 +352,8 @@ export function registerAssertionTools(
       } catch (e) {
         const unknown = outcomeUnknownResult(e, `Create of knowledge asset '${name}' (project '${pid}')`);
         if (unknown) return unknown;
+        const unfinished = describeUnfinishedOneShotShare(name, pid, e instanceof DkgHttpError ? e.body : undefined);
+        if (unfinished) return (unfinished.running ? ok : errResult)(unfinished.text);
         return errResult(`Failed to create knowledge asset: ${formatError(e)}`);
       }
     },
@@ -676,25 +674,10 @@ export function registerAssertionTools(
           publishEpochs,
           publisherNodeIdentityIdOverride,
         });
-        // CONTRACT §1 Stage5 / §7: vm/publish returns HTTP 207 (treated as success
-        // by DkgClient.request, which only throws on !res.ok) when the KA minted
-        // on-chain but the context-graph binding FAILED — `contextGraphError` is
-        // present in the body. The UAL/kaId are valid and the asset IS published
-        // on-chain, so this is NOT a hard failure and must NOT be reported as full
-        // success — but the agent must NOT re-publish: a confirmed publish clears
-        // SWM, so a retry 409s VM_PUBLISH_PRECONDITION (and never re-binds the CG).
-        // The CG-binding retry is an operator/daemon concern.
-        const contextGraphError = (result as Record<string, unknown>).contextGraphError;
-        if (typeof contextGraphError === 'string' && contextGraphError.length > 0) {
-          return ok(
-            `PARTIAL publish of knowledge asset '${name}' (project '${pid}'): the asset IS published ` +
-            `on-chain (the UAL/kaId below are valid and final) — only the context-graph binding FAILED ` +
-            `(${contextGraphError}). Do NOT re-publish: the asset is already minted, the publish cleared ` +
-            `Shared Working Memory, and a retry will fail the VM precondition without re-binding the context ` +
-            `graph. Surface this to the operator to re-attempt the context-graph binding.` +
-            `\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\``,
-          );
-        }
+        // A 207 (which DkgClient.request takes as success) is published on-chain
+        // with one later step missing: neither a failure nor a full success.
+        const partial = describePartialPublish(name, pid, result as Record<string, unknown>);
+        if (partial) return ok(`${partial}\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\``);
         return ok(
           `Published knowledge asset '${name}' (project '${pid}') to Verifiable Memory:\n\n\`\`\`json\n${JSON.stringify(
             result,
