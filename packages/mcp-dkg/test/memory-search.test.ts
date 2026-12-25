@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import { DkgHttpError } from '../src/client.js';
 import { registerMemorySearchTool } from '../src/tools/memory-search.js';
 import { FakeServer, FakeClient, makeConfig } from './harness.js';
 
@@ -167,5 +168,50 @@ describe('dkg_memory_search — multi-layer fan-out + trust-tier dedup', () => {
     // tier in the rendered text, but the underlying Hit.layer field is
     // still the 6-element combined string per SKILL §6.3).
     expect(result.content[0].text).toMatch(/agent-context · WM/);
+  });
+});
+
+describe('dkg_memory_search names the layers it could not read', () => {
+  const notReady = () => new DkgHttpError(503, { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true }, 'not ready');
+  const hit = { uri: { value: 'urn:doc:1' }, text: { value: 'winter plans for the whole team, written down' } };
+
+  async function search(failures: Record<string, Error>, rows: unknown[] = [hit]) {
+    const server = new FakeServer();
+    const client = new FakeClient({
+      query: async (args) => {
+        const failure = failures[`${args.contextGraphId}::${args.view}`];
+        if (failure) throw failure;
+        return { bindings: rows };
+      },
+    });
+    registerMemorySearchTool(server.asMcpServer(), client.asDkgClient(), makeConfig());
+    const result = await server.call('dkg_memory_search', { query: 'winter plans', projectId: 'team' });
+    expect(result.isError).toBeFalsy();
+    return result.content[0].text;
+  }
+
+  it.each([['with hits', [hit]], ['without hits', []]])('%s', async (_case, rows) => {
+    const text = await search({
+      'agent-context::shared-working-memory': notReady(), 'team::shared-working-memory': notReady(),
+    }, rows);
+    expect(text).toContain('searchedLayers: agent-context-wm, agent-context-vm, project-wm, project-vm\n');
+    expect(text).toContain('across 4 layers');
+    expect(text).toContain('notSearched: agent-context-swm, project-swm. These could not be read, so hits may be missing. '
+      + 'They are not ready yet: ask again in a moment.');
+    expect(text).not.toContain('swm:0');
+  });
+
+  it('gives no advice to ask again when a layer failed for another reason', async () => {
+    const text = await search({
+      'agent-context::shared-working-memory': notReady(), 'team::verifiable-memory': new Error('store failed'),
+    });
+    expect(text).toContain('notSearched: agent-context-swm, project-vm. These could not be read, so hits may be missing.');
+    expect(text).not.toContain('ask again');
+  });
+
+  it('says nothing when every layer answered', async () => {
+    const text = await search({});
+    expect(text).toContain('across 6 layers');
+    expect(text).not.toContain('notSearched');
   });
 });
