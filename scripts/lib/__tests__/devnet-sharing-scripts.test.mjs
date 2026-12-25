@@ -107,28 +107,30 @@ test('the recovery script puts every node back, also after one that fails, and k
 });
 
 /**
- * Runs the script's own checks of the late member, step 6e and section 17. `logged`:
- * Node 2 missed the key; `direct`: Node 4 gets the first share at once; `again`: which
- * of the next shares arrives; `late`: Node 4 has the first share in the end.
+ * Runs the script's own checks of the late member, step 6e and section 17. `arrives`:
+ * a pattern of the numbers of Node 2's shares that reach Node 4 within the wait,
+ * 0 for the first; `late`: Node 4 has the first share in the end.
  */
-function lateMember({ logged = false, direct = false, again = 0, late = false }) {
+function lateMember(arrives, late = true) {
   const source = script('devnet-test-sharing.sh');
   const parts = [/^N2_DRAFTS=[\s\S]*?^late_member_gets_share$/m, /^if ! \$N4_HAS_N2; then\n  N4_SYNC_LEFT_S=[\s\S]*?^fi$/m].map(pattern => source.match(pattern)?.[0]);
   assert.ok(parts.every(Boolean), 'execute the script\'s own checks');
   const { status, stdout, stderr } = spawnSync('bash', ['-c', `
     set -uo pipefail
-    DEVNET_DIR=/nowhere; CG_ID=cg; N2_PORT=2; N4_PORT=4; N4_ADDR=0xAb; NAME='<name>'; SWM='{}'; N2_SHARED_AT=1000; N4_HAS_N2=false
-    N2SECRET_QUERY='<urn:sharing:n2secret>'; SHARES=0; FIRST=${direct}
+    CG_ID=cg; N2_PORT=2; N4_PORT=4; NAME='<name>'; SWM='{}'; N2_SHARED_AT=1000; N4_HAS_N2=false
+    N2SECRET_QUERY='<urn:sharing:n2secret>'; LAST=0; SHARING_WAIT_POLLS=1
     WORK="$(mktemp -d)"; trap 'rm -r "$WORK"' EXIT; echo 1000 > "$WORK/now"
     date() { cat "$WORK/now"; }; pass() { echo $(( $(cat "$WORK/now") + $1 )) > "$WORK/now"; }
     ok() { echo "PASS $1"; }; fail() { echo "FAIL $1"; }; ql() { echo "$1"; }
-    sharing_log_wait() { printf '%s\n' 'The owner of "cg" lists the new member 0xab, but' | grep -E "$3" && ${logged}; }
-    wm_draft() { echo "DRAFT $4"; }; swm_share() { SHARES=$((SHARES + 1)); echo "SHARE $4 at $(date)"; }
-    sharing_wait_for_count() { case "$4" in *n2again-*) ;; *) echo "WRONG $4" ;; esac; [ ${again} -gt 0 ] && [ "$SHARES" -ge ${again} ] || { pass "$2"; return 1; }; }
-    sharing_expect_count() { echo "WAIT $6"; case "$8" in *n2secret*) $FIRST ;; *) false ;; esac && ok "$3" || { fail "$4"; return 1; }; }
+    wm_draft() { echo "DRAFT $4 $5"; }; swm_share() { LAST=\${4##*-}; echo "SHARE $4 at $(date)"; }
+    sharing_wait_for_count() {
+      case "$LAST:$4" in "0:$N2SECRET_QUERY"|"$LAST:SELECT ?name WHERE { <urn:sharing:n2again-$LAST> $NAME ?name }") ;; *) echo "WRONG $LAST $4" ;; esac
+      pass "$2"; case "$LAST" in ${arrives}) return 0 ;; esac; return 1
+    }
+    sharing_expect_count() { echo "WAIT $6"; [ "$8" = "$N2SECRET_QUERY" ] && ${late} && ok "$3" || { fail "$4"; return 1; }; }
     ${parts[0]}
     echo "drafts=$N2_DRAFTS"
-    FIRST=${late}; pass 30
+    pass 30
     ${parts[1]}
     exit 0
   `], { encoding: 'utf8' });
@@ -137,24 +139,27 @@ function lateMember({ logged = false, direct = false, again = 0, late = false })
   return stdout;
 }
 
-test('a late member must get the first share, unless the sharing node logged that it lacks the key', () => {
-  const direct = lateMember({ direct: true });
-  assert.match(direct, /had Node 4's key[\s\S]*PASS Node 4 sees Node 2's first share/);
-  assert.doesNotMatch(direct, /SHARE|FAIL|by now/);
-  assert.match(lateMember({ late: true }), /FAIL Node 4, approved after Node 2, has no data of Node 2's share[\s\S]*PASS Node 4 has Node 2's first share by now/);
+test('a late member must get two shares in a row, the first one and one more', () => {
+  const direct = lateMember('*');
+  assert.match(direct, /SHARE n2-again-1 at 1020\n[\s\S]*PASS Node 4, approved after Node 2, gets Node 2's shares: two in a row \(2 made, 40s after the first\)\ndrafts=n2-private-draft n2-again-1\n/);
+  assert.doesNotMatch(direct, /FAIL|n2-again-2|by now/);
 });
 
-test('without the key at the first share, the node shares again until a share arrives, for as long as its longest pause', () => {
-  const second = lateMember({ logged: true, again: 2, late: true });
-  assert.match(second, /did not have Node 4's key[\s\S]*SHARE n2-again-1 at 1000[\s\S]*SHARE n2-again-2 at 1020[\s\S]*PASS Node 4 sees a later share of Node 2 \(2 made, 20s after the first\)/);
-  assert.match(second, /drafts=n2-private-draft n2-again-1 n2-again-2\n/);
-  assert.doesNotMatch(second, /FAIL|n2-again-3/);
-  // The longest pause of a healthy owner is 2 minutes.
-  assert.doesNotMatch(lateMember({ logged: true, again: 8, late: true }), /FAIL/);
-  assert.match(lateMember({ logged: true, late: true }), /at 1220\n[\s\S]*FAIL Node 4, approved after Node 2, has none of the 12 shares Node 2 made in the 240s after its first/);
+test('while the first shares miss the late member, the node shares again for as long as its longest pause', () => {
+  // The first request ran into its limit: the next one comes 2 minutes later.
+  const later = lateMember('7|8');
+  assert.match(later, /SHARE n2-again-7 at 1140[\s\S]*PASS Node 4, approved after Node 2, gets Node 2's shares: two in a row \(9 made, 180s after the first\)/);
+  assert.doesNotMatch(later, /FAIL/);
+  // The last one within the limit still gets the share that confirms it.
+  assert.match(lateMember('11|12'), /SHARE n2-again-12 at 1240\n[\s\S]*two in a row/);
+  assert.match(lateMember('none'), /SHARE n2-again-11 at 1220\n[\s\S]*FAIL Node 4, approved after Node 2, never got two shares of Node 2 in a row/);
+});
+
+test('one share that a sync brought does not count', () => {
+  for (const arrives of ['0', '4', '2|6']) assert.match(lateMember(arrives), /FAIL Node 4, approved after Node 2, never got two shares of Node 2 in a row/, arrives);
 });
 
 test('a first share that missed the late member must still arrive with a sync, within 16 minutes of the share', () => {
-  assert.match(lateMember({ logged: true, again: 1, late: true }), /WAIT 930\nPASS Node 4 has Node 2's first share by now/);
-  assert.match(lateMember({ logged: true, again: 1 }), /PASS Node 4 sees a later share[\s\S]*FAIL Node 4 never got Node 2's first share/);
+  assert.match(lateMember('1|2'), /WAIT 870\nPASS Node 4 has Node 2's first share by now/);
+  assert.match(lateMember('1|2', false), /two in a row[\s\S]*FAIL Node 4 never got Node 2's first share/);
 });
