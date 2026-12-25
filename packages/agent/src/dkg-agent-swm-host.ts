@@ -295,6 +295,11 @@ import {
   VmReconcileRefusedSliceReads, observeVmRead, type VmRecoveryObservation,
 } from './internal/vm-reconcile-local-rpc-refusal.js';
 import {
+  createVmReconcilePassHead,
+  type VmReconcileLiveCounts,
+  type VmReconcileOrdinalHead,
+} from './internal/vm-reconcile-pass-head.js';
+import {
   askVmReconcileAgainAfterOvertakenPass,
   VmReconcileOvertakenError,
 } from './internal/vm-reconcile-overtaken-pass.js';
@@ -646,6 +651,8 @@ type VmReconcileExecution = {
   observePassTimings?: ChainReconcilerDeps['observePassTimings'];
   /** Told of the chain reads that fail where the pass goes on without them. */
   refusedReads?: VmReconcileRefusedSliceReads;
+  /** Lets the chain index answer for the count. Without it the chain is asked. */
+  liveCounts?: VmReconcileLiveCounts;
 };
 
 type VmReconcileOrdinalOptions = {
@@ -4399,6 +4406,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
       const refusedReads = new VmReconcileRefusedSliceReads();
+      // An operator's request sees the chain as it is now, and the passes that follow go on from there.
+      if (source === 'manual') this.vmReconcileScheduling?.liveCounts.expire(localCgId);
       try {
         result = await reconcileContextGraph(
           this.createVmReconcileDeps(
@@ -4411,6 +4420,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
               persistWatermark: (_lcg, watermark) => { pendingWatermark = watermark; },
               observePassTimings: (timings) => { engineTimings = timings; },
               refusedReads,
+              liveCounts: this.vmReconcileScheduling?.liveCounts,
             },
           ),
           workingCursor,
@@ -4496,7 +4506,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           && !result.staleTarget
           && isTargetCurrent()
           && this.vmReconcileScheduling?.yieldLocalAdmissionTurn(localCgId, localAdmissionWait) === true;
-        if (!yielded) this.vmReconcileScheduling?.triggerLive(localCgId);
+        if (!yielded) this.vmReconcileScheduling?.continueLive(localCgId);
       } else if (
         isTargetCurrent()
         && !askAgainAfterLocalRpcRefusal(
@@ -5017,32 +5027,18 @@ export class SwmHostModeMethods extends DKGAgentBase {
       capturedCursor,
     );
     const revalidateTarget = () => this.checkVmReconcileBinding(localCgId, target, lifecycleGeneration, signal);
+    const passHead = createVmReconcilePassHead({
+      chain: this.chain,
+      localCgId,
+      liveCounts: execution?.liveCounts,
+      isTargetCurrent,
+      onHeadBlockFailed: (err) => refusedReads?.headBlockFailed(err),
+    });
     return {
-      getKCCount: async (cg) => {
-        const head = Number(await this.chain.getContextGraphKCCount!(cg));
-        if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-        if (!Number.isSafeInteger(head) || head < 0) {
-          throw new Error(`Invalid on-chain KC count for context graph "${localCgId}": ${head}`);
-        }
-        return head;
-      },
-      getHeadBlock: async () => {
-        // Capability-absent chains disable the reorg gate; transient RPC
-        // failures still throw so the durable watermark cannot advance.
-        if (typeof this.chain.getBlockNumber !== 'function') return undefined;
-        let headBlock: number;
-        try {
-          headBlock = await this.chain.getBlockNumber();
-        } catch (err) {
-          // The engine holds the watermark and ends the slice; its pass is told why.
-          refusedReads?.headBlockFailed(err);
-          throw err;
-        }
-        if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-        return headBlock;
-      },
+      getKCCount: passHead.getKCCount,
+      getHeadBlock: passHead.getHeadBlock,
       reconcileOrdinal: async (lcg, ocg, ordinal, headBlock, context) => {
-        return this.reconcileChainOrdinal(lcg, ocg, ordinal, headBlock, {
+        return this.reconcileChainOrdinal(lcg, ocg, ordinal, passHead.forOrdinals(headBlock), {
           recordRead: reason => refusedReads?.ordinalFailed(reason, ordinal),
           isTargetCurrent,
           revalidateTarget,
@@ -5055,7 +5051,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           lcg,
           ocg,
           targets,
-          headBlock,
+          passHead.forOrdinals(headBlock),
           isTargetCurrent,
           signal,
           revalidateTarget,
@@ -6051,7 +6047,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     peerId: string;
     attempts: readonly VmRecoveryBatchAttempt[];
     unavailablePeerIds: readonly string[];
-    headBlock: number | undefined;
+    headBlock: VmReconcileOrdinalHead;
     signal?: AbortSignal;
     isRecoveryCurrent: () => boolean;
     revalidateTarget?: () => Promise<boolean>;
@@ -6335,7 +6331,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     localCgId: string,
     onChainCgId: bigint,
     targets: readonly OrdinalRecoveryTarget[],
-    headBlock: number | undefined,
+    headBlock: VmReconcileOrdinalHead,
     isTargetCurrent: () => boolean,
     signal?: AbortSignal,
     revalidateTarget?: () => Promise<boolean>,
@@ -7077,11 +7073,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     localCgId: string,
     onChainCgId: bigint,
     ordinal: number,
-    headBlock: number | undefined,
+    head: VmReconcileOrdinalHead,
     options: VmReconcileOrdinalOptions = {},
   ): Promise<OrdinalOutcome> {
     const ctx = createOperationContext('system');
-    const versionBlock = headBlock ?? 0;
     this.pruneVmReconcileState();
 
     if (options.isTargetCurrent && !options.isTargetCurrent()) {
@@ -7136,6 +7131,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
           ...(ledgerSubGraphName ? { subGraphName: ledgerSubGraphName } : {}),
         }, ctx)
         : { kind: 'present' };
+    // The block at which this ordinal was seen in the graph's list.
+    const countedAt = (typeof head === 'object' ? head.countedAt : head) ?? 0;
     if (localCandidate.kind === 'confirmed-vm') {
       // Trusted at the root the copy was confirmed at, with no chain read. An
       // update to it reaches VM through the `KnowledgeAssetUpdated` refresh
@@ -7147,7 +7144,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         contextGraphId: localCgId, onChainCgId: onChainCgId.toString(),
         action: 'already', ordinal, kaId: kaId.toString(), ual, detail: 'local-vm',
       });
-      return { status: 'already', blockNumber: headBlock ?? 0 };
+      return { status: 'already', blockNumber: countedAt };
     }
     if (localCandidate.kind === 'none') {
       // Nothing local can match any root, so the chain-backed path could only
@@ -7175,9 +7172,17 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     let merkleRoot: Uint8Array;
     let publisherAddress: string;
+    let headBlock: number | undefined;
+    let completionBlock: number;
     let finalizedSlotBlock: number | undefined;
     let cacheKey = '';
     try {
+      // Read before the root, so that the version recorded for it is never too new.
+      headBlock = typeof head === 'object' ? await head.read() : head;
+      // Cursor finality remains tied to this sweep's own observation: the head, or the block of its
+      // count where the endpoint that gave the head is behind it. The pinned version block orders
+      // materialized metadata but must not shorten the independent confirmation-depth gate.
+      completionBlock = Math.max(headBlock ?? 0, countedAt);
       finalizedSlotBlock = this.vmReconcileFinalizedBlockAtHead(headBlock);
       if (finalizedSlotBlock !== undefined) {
         const finalizedSlotKey = this.vmReconcileFinalizedSlotKey(
@@ -7213,7 +7218,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           }
           if (current) {
             this.clearVmReconcileRotationStateForSlot(localCgId, onChainCgId, ordinal);
-            return { status: 'already', blockNumber: headBlock! };
+            return { status: 'already', blockNumber: completionBlock };
           }
           this.vmReconcileFinalizedSlotEvidence.delete(finalizedSlotKey);
         }
@@ -7241,7 +7246,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       kaId,
       // V10 context-graph inventory stores one packed KA per batch.
       batchId: kaId,
-      versionBlock,
+      versionBlock: headBlock ?? 0,
       ...(finalizedSlotBlock === undefined ? {} : { minFinalizedBlock: finalizedSlotBlock }),
       ...(ledgerSubGraphName ? { subGraphName: ledgerSubGraphName } : {}),
     };
@@ -7304,10 +7309,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return { status: 'skip' };
     }
 
-    // Cursor finality remains tied to this sweep's raw head observation. The
-    // pinned version block orders materialized metadata but must not shorten
-    // the independent reconciliation confirmation-depth gate.
-    const completionBlock = headBlock ?? 0;
     const rememberSlotBlock = options.rememberFinalizedEvidence === false
       ? undefined
       : finalizedSlotBlock;
