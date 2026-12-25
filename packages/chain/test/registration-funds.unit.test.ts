@@ -199,6 +199,7 @@ describe('a registration its wallet cannot pay for', () => {
   it.each([
     // The registration itself used up what the second endpoint then misses.
     ['TRAC', 'TooLowBalance', 100n, 500n],
+    ['allowance', 'TooLowAllowance', 500n, 100n],
   ])('sends no second registration when the first was taken without an answer and the next endpoint misses %s', async (_name, refusal, trac, allowance) => {
     const node = await chain({ deposit: 100n * TRAC, secondEndpoint: true });
     Object.assign(node.state, { native: ONE_ETHER, trac: trac * TRAC, allowance: allowance * TRAC, losesAnswer: true });
