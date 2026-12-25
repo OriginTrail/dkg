@@ -17,37 +17,68 @@ import {
 import {
   STORAGE_ACK_LEDGER_GRAPH,
   STORAGE_ACK_LEDGER_PREDICATES as LEDGER,
+  computeFlatKCRootV10,
+  storageAckOperationId,
   workspacePublicQuadsDigest,
 } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
 
 import { stripLiteral } from '../dkg-agent-utils.js';
-import { storageAckOwed } from '../storage-ack-retention.js';
 
 const DKG = 'http://dkg.io/ontology/';
 
-/** The digest a signed copy is recorded with, of the rows as the store returns them. */
-export function signedCopyDigestV1(quads: readonly Quad[]): string {
-  return workspacePublicQuadsDigest(quads);
-}
-
-/** Digests of the copies of one asset that this node signed and has not yet seen published here. */
-export async function readOwedSignedCopyDigestsV1(
+/**
+ * Whether `readCopy` returns a copy of the asset that this node signed for and
+ * has not yet seen published here. The copy is read only if there is a signed one.
+ *
+ * The recorded digest is of the exact text of the rows, and a store may return
+ * a value in another spelling (`1.0` as `1`, a time without its milliseconds).
+ * So a copy also counts when it has the Merkle root that was signed: together
+ * with the asset and its version that root makes up the operation's id.
+ */
+export async function holdsOwedSignedCopyV1(
   store: TripleStore,
   contextGraphId: string,
   kaUal: string,
-): Promise<ReadonlySet<string>> {
+  readCopy: () => Promise<Quad[]>,
+): Promise<boolean> {
+  const ka = `<${assertSafeIri(kaUal)}>`;
+  // Every pattern names the asset itself, and the two marks are asked for
+  // outside the ledger pattern. With the asset as a variable and the marks
+  // inside, Oxigraph's time grows with the square of the ledger. The versions
+  // are compared one level up from their graph, because Blazegraph does not
+  // hand `?version` further down.
   const result = await store.query(
-    `SELECT DISTINCT ?digest WHERE {
+    `SELECT DISTINCT ?digest ?operationId ?version ?privateRoot WHERE {
       GRAPH <${assertSafeIri(contextGraphSharedMemoryMetaUri(contextGraphId))}> {
-        ?op <${DKG}kaUal> <${assertSafeIri(kaUal)}> ; <${DKG}publicQuadsDigest> ?digest .
+        ?op <${DKG}kaUal> ${ka} ; <${DKG}publicQuadsDigest> ?digest ; <${DKG}shareOperationId> ?operationId .
+        OPTIONAL { ?op <${DKG}privateMerkleRoot> ?privateRoot }
       }
-      ${storageAckOwed({ rootMetaGraph: assertSafeIri(contextGraphMetaUri(contextGraphId)), opVar: '?op', suffix: '' })}
+      GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> {
+        ?op <${LEDGER.signedAt}> ?signedAt ; <${LEDGER.kaUal}> ${ka} ; <${LEDGER.assertionVersion}> ?version .
+      }
+      FILTER NOT EXISTS { GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> { ?op <${LEDGER.unregisteredAt}> ?unregisteredAt } }
+      FILTER NOT EXISTS { GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> { ?op <${LEDGER.supersededAt}> ?supersededAt } }
+      FILTER NOT EXISTS {
+        GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> {
+          ${ka} <${DKG}status> "confirmed" ; <${DKG}assertionVersion> ?confirmedVersion .
+        }
+        FILTER(?confirmedVersion >= ?version)
+      }
     }`,
     { source: 'rfc64-public-catalog-signed-copy' },
   );
   if (result.type !== 'bindings') throw new Error('signed-copy lookup returned no rows form');
-  return new Set(result.bindings.flatMap(({ digest }) => (digest === undefined ? [] : [stripLiteral(digest)])));
+  if (result.bindings.length === 0) return false;
+  const quads = await readCopy();
+  const digest = workspacePublicQuadsDigest(quads);
+  return result.bindings.some((row) => stripLiteral(row.digest!) === digest
+    || stripLiteral(row.operationId!) === storageAckOperationId(
+      kaUal,
+      stripLiteral(row.version!),
+      computeFlatKCRootV10(quads, row.privateRoot === undefined ? [] : [ethers.getBytes(stripLiteral(row.privateRoot))]),
+    ));
 }
 
 /**

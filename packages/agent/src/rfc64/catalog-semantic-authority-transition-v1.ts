@@ -30,7 +30,7 @@ import {
 import { unpackKnowledgeAssetId } from '../ka-identity.js';
 import { failRfc64PublicCatalogNativeV1 as fail } from
   './public-catalog-native-errors-v1.js';
-import { readOwedSignedCopyDigestsV1, signedCopyDigestV1 } from '../internal/signed-copy-retention.js';
+import { holdsOwedSignedCopyV1 } from '../internal/signed-copy-retention.js';
 
 const MAX_TRANSITION_JOURNAL_ENTRIES_V1 = MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 * 2;
 const MAX_TRANSITION_GRAPH_QUADS_V1 =
@@ -173,8 +173,12 @@ export async function deactivateRfc64CatalogOwnedProjectionV1(
 ): Promise<'removed' | 'kept-signed-copy'> {
   let keep: boolean;
   try {
-    const owed = await readOwedSignedCopyDigestsV1(store, removal.sealCoordinate.contextGraphId, removal.kaUal);
-    keep = owed.size > 0 && owed.has(signedCopyDigestV1(await readExactTransitionGraphV1(store, removal.swmGraph)));
+    keep = await holdsOwedSignedCopyV1(
+      store,
+      removal.sealCoordinate.contextGraphId,
+      removal.kaUal,
+      () => readExactTransitionGraphV1(store, removal.swmGraph),
+    );
     if (keep) {
       await deleteByPatternWithoutCount(
         store,
