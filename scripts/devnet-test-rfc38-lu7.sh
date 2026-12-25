@@ -86,7 +86,7 @@ STAMP=$(date +%s)
 # refuse the outsider. The CG's id, its on-chain id and the triples the member's
 # catch-up inserted go to CG, ON_CHAIN and INSERTED.
 curated_scenario() {
-  local key="$1" register="$2" refuser="$3" created payload written mark answer asked attempt
+  local key="$1" register="$2" refuser="$3" created payload written answer
   CG="${CURATOR_AGENT}/lu7-${key}-${STAMP}"
   log "Curator creates curated CG with member=$MEMBER_AGENT: $CG"
   created=$(api_call "$CURATOR_NODE" POST /api/context-graph/create "$(cat <<EOF
@@ -121,21 +121,9 @@ EOF
   written=$(devnet_create_shared_ka "$CURATOR_NODE" "$payload")
   [ "$(parse_json "$written" '.triplesWritten')" = 10 ] || fail "expected 10 triples written: $written"
 
-  # The member's node may still be reading the registration, and then asks nobody.
-  mark=$(rfc38_log_mark "$CURATOR_NODE")
-  asked=0
-  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    [ "$attempt" = 1 ] || sleep 5
-    answer=$(api_call "$MEMBER_NODE" POST /api/shared-memory/catchup "{\"contextGraphId\":\"$CG\",\"peerId\":\"$CURATOR_PEER\"}")
-    log "member catchup response (attempt $attempt): $answer"
-    asked=$(parse_json "$answer" '.peersAttempted') || true
-    INSERTED=$(parse_json "$answer" '.totalInsertedTriples') || true
-    [ "${asked:-0}" -ge 1 ] && [ -z "$(parse_json "$answer" '.results[0].swmError')" ] && break
-    asked=0
-  done
-  [ "$asked" -ge 1 ] || fail "the member's catch-up never completed a request to the curator: $answer"
-  rfc38_log_wait "$CURATOR_NODE" "$mark" "sync auth for \"$CG\": .*signer=$MEMBER_AGENT .*allowed=true" \
-    || fail "the curator's log has no 'sync auth ... allowed=true' for the member's catch-up of $CG"
+  rfc38_catchup_served "$MEMBER_NODE" "$MEMBER_AGENT" "$CG" "$CURATOR_NODE" "$CURATOR_PEER" \
+    || fail "the curator's log has no 'sync auth ... allowed=true' for the member's catch-up of $CG: $RFC38_ANSWER"
+  INSERTED=$(parse_json "$RFC38_ANSWER" '.totalInsertedTriples') || true
   log "✓ curator authorised the member's catch-up"
   rfc38_wait_quads "$MEMBER_NODE" "$CG" "$payload" "the member after its catch-up (inserted: $INSERTED)"
 
