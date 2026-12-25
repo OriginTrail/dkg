@@ -291,17 +291,17 @@ LIMIT ${cap}`;
               // The other layers answer without it, and the answer names it as left out.
               notReadyIsFinal: plan.view === 'shared-working-memory',
             })
-            .then((r) => ({ plan, bindings: r.bindings ?? [], succeeded: true, notReady: false }))
+            .then((r) => ({ plan, bindings: r.bindings ?? [], succeeded: true, notReady: false, error: '' }))
             .catch((err) => {
               process.stderr.write(
                 `[dkg-mcp] memory-search ${plan.layer} failed (cg=${plan.contextGraphId}, view=${plan.view}): ${formatError(err)}\n`,
               );
-              return { plan, bindings: [] as Array<Record<string, unknown>>, succeeded: false, notReady: isNotReady(err) };
+              return { plan, bindings: [] as Array<Record<string, unknown>>, succeeded: false, notReady: isNotReady(err), error: formatError(err) };
             }),
         ),
       );
 
-      if (!settled.some(result => result.succeeded)) return errResult('All memory query layers failed; recall is unavailable.');
+      if (!settled.some(result => result.succeeded)) return errResult(`All memory query layers failed; recall is unavailable. ${settled[0].plan.layer}: ${settled[0].error}`);
 
       // Dedup by (contextGraphId, uri-or-text-hash). Keep the highest-
       // trust hit; tie-break on raw score. Source: `DkgMemoryPlugin.ts:381-433`.
