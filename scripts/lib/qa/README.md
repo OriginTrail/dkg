@@ -313,7 +313,7 @@ SUITES=all TIMES=1 IN_A_ROW=true node scripts/lib/qa/devnet-suites.mjs jobs \
   gone when the job ends.
 
 The versions before this workflow have no list of suites, so it cannot test them.
-Everybody can read its logs: never run it with a fix that is not public yet.
+Its logs and files are public, like those of every run in this repository.
 
 ## Verification
 
