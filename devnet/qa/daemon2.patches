@@ -1,0 +1,137 @@
+### cli/npm-update-slot-unchecked
+# An npm update that stopped before the switch to the new slot is recorded as done: the node keeps the old version and says that it runs the new one.
+--- a/packages/cli/src/daemon/auto-update.ts
++++ b/packages/cli/src/daemon/auto-update.ts
+@@ -370,7 +370,7 @@
+   const pending = await readPendingUpdateState();
+   if (pending) {
+     const active = await activeSlot();
+-    if (active === pending.target && pending.version === targetVersion) {
++    if (pending.version === targetVersion) {
+       await writeFileAtomic(versionFile, pending.version);
+       await clearPendingUpdateState();
+       log(
+
+### cli/git-update-commit-forgotten
+# After a git update whose switch succeeded but was not recorded, the node goes on with the old commit and installs the same update again.
+--- a/packages/cli/src/daemon/auto-update.ts
++++ b/packages/cli/src/daemon/auto-update.ts
+@@ -865,7 +865,6 @@
+       if (pending.commit) await writeFileAtomic(commitFile, pending.commit);
+       if (pending.version) await writeFileAtomic(versionFile, pending.version);
+       await clearPendingUpdateState();
+-      currentCommit = pending.commit || currentCommit;
+       log(
+         `Auto-update: recovered pending update state for slot ${pending.target}.`,
+       );
+
+### cli/catchup-newest-job-forgotten
+# When an old catch-up job is dropped from the full list, the newer job of the same graph is forgotten too: its status is answered as not found.
+--- a/packages/cli/src/daemon/context-graph-catchup-job.ts
++++ b/packages/cli/src/daemon/context-graph-catchup-job.ts
+@@ -87,8 +87,7 @@
+     const removed = catchupTracker.jobs.get(oldestId);
+     catchupTracker.jobs.delete(oldestId);
+     if (
+-      removed &&
+-      catchupTracker.latestByContextGraph.get(removed.contextGraphId) === oldestId
++      removed
+     ) {
+       catchupTracker.latestByContextGraph.delete(removed.contextGraphId);
+     }
+
+### epcis/any-epc-filter-dropped
+# The filter "anyEPC" without its MATCH_ prefix is ignored: the caller gets every event of the graph instead of those of one item.
+--- a/packages/epcis/src/utils.ts
++++ b/packages/epcis/src/utils.ts
+@@ -69,7 +69,7 @@
+   // serializes as `?anyEPC=<urn>`) was silently dropped — the server
+   // returned an unfiltered eventList and the user never saw the filter
+   // failed to apply.
+-  const anyEpcStandard = sp.get('MATCH_anyEPC') ?? sp.get('anyEPC');
++  const anyEpcStandard = sp.get('MATCH_anyEPC');
+   if (anyEpcStandard != null && anyEpcStandard !== '') {
+     params.anyEPC = anyEpcStandard;
+     delete params.epc;
+
+### epcis/date-format-not-checked
+# An event whose time is not a date is accepted: it is stored, and no query by time finds it.
+--- a/packages/epcis/src/validation.ts
++++ b/packages/epcis/src/validation.ts
+@@ -65,7 +65,7 @@
+   const ajv = new (Ajv as unknown as typeof Ajv.default)({
+     allErrors: false,
+     strict: false,
+-    validateFormats: true,
++    validateFormats: false,
+   });
+   (addFormats as unknown as typeof addFormats.default)(ajv);
+   const validateSchema = ajv.compile(schema);
+
+### mcp-dkg/share-loses-sub-graph
+# The share tool leaves out the sub-graph: the asset of the same name in the main graph is shared instead, or none is found.
+--- a/packages/mcp-dkg/src/tools/assertions.ts
++++ b/packages/mcp-dkg/src/tools/assertions.ts
+@@ -529,7 +529,6 @@
+         const result = await client.knowledgeAssetShare({
+           contextGraphId: pid,
+           name,
+-          subGraphName,
+         });
+         const warning = classifyShareWarning({
+           sealed: result.sealed,
+
+### mcp-dkg/publish-loses-sub-graph
+# The publish tool leaves out the sub-graph: the asset of the same name in the main graph is published and paid for, or none is found.
+--- a/packages/mcp-dkg/src/tools/assertions.ts
++++ b/packages/mcp-dkg/src/tools/assertions.ts
+@@ -670,7 +670,6 @@
+         const result = await client.knowledgeAssetPublish({
+           contextGraphId: pid,
+           name,
+-          subGraphName,
+           publishEpochs,
+           publisherNodeIdentityIdOverride,
+         });
+
+### node-ui/spending-same-for-every-period
+# The spending figures for 7 days, 30 days and all time show the last 24 hours only.
+--- a/packages/node-ui/src/db.ts
++++ b/packages/node-ui/src/db.ts
+@@ -2782,7 +2782,7 @@
+     const results: SpendingSummary = { periods: [] };
+ 
+     for (const p of periods) {
+-      const cutoff = now - p.ms;
++      const cutoff = now - periods[0].ms;
+       // "Publishes to VM": only publishes that actually spent TRAC
+       // on-chain (Verifiable Memory commits) are counted, so the publish
+       // count and the TRAC total are consistent. Free SWM/local/testnet
+
+### node-ui/late-completion-hides-error
+# A late "completed" for an operation that already failed or was cancelled turns its record into a success.
+--- a/packages/node-ui/src/db.ts
++++ b/packages/node-ui/src/db.ts
+@@ -2362,7 +2362,7 @@
+     this.stmt('completeOp', `
+       UPDATE operations SET status = 'success', duration_ms = @duration_ms,
+         triple_count = @triple_count, details = COALESCE(@details, details)
+-      WHERE operation_id = @operation_id AND status = 'in_progress'
++      WHERE operation_id = @operation_id
+     `).run({
+       operation_id: op.operation_id,
+       duration_ms: op.duration_ms,
+
+### node-ui/metric-history-overwritten
+# At every start the triple count of now is written into all earlier metric records, not only into those without one: the history of the store's size is lost.
+--- a/packages/node-ui/src/metrics-collector.ts
++++ b/packages/node-ui/src/metrics-collector.ts
+@@ -135,7 +135,7 @@
+     try {
+       if (snap.total_triples != null) {
+         this.db.db.prepare(
+-          'UPDATE metric_snapshots SET total_triples = ? WHERE total_triples IS NULL',
++          'UPDATE metric_snapshots SET total_triples = ?',
+         ).run(snap.total_triples);
+       }
+     } catch { /* best-effort */ }

@@ -1,0 +1,4 @@
+# The proof scripts after the second look.
+devnet 6 DEVNET_NODE_READY_TIMEOUT=90 NUM_CORE_NODES=4
+run random-sampling 1200 ./scripts/devnet-test-random-sampling.sh
+run rfc49-catalog 1800 ./scripts/devnet-test-rfc49-catalog-sampling.sh
