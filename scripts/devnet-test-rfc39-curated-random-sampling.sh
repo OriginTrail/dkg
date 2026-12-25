@@ -83,7 +83,7 @@ CG_SLUG="rfc39-curated-${STAMP}"
 CG_LOCAL_ID="${CURATOR_AGENT}/${CG_SLUG}"
 
 # Snapshot daemon log line counts BEFORE the publish so we only grep new lines.
-LOG_BASELINE_DIR=$(mktemp -d -t rfc39-log-baseline)
+LOG_BASELINE_DIR=$(mktemp -d -t rfc39-log-baseline.XXXXXX)
 for n in "${CORE_NODES[@]}" "$EDGE_CURATOR_NODE"; do
   f=$(node_log "$n")
   wc -l < "$f" 2>/dev/null | tr -d ' ' > "$LOG_BASELINE_DIR/$n" || echo 0 > "$LOG_BASELINE_DIR/$n"

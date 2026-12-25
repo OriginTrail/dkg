@@ -19,18 +19,22 @@ function setup(t, { missing = [], fail = {}, first = 'exit 0' } = {}) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, 'scripts/lib/qa'), { recursive: true });
   cpSync(join(scripts, 'devnet-comprehensive.sh'), join(dir, 'scripts/devnet-comprehensive.sh'));
-  for (const file of ['comprehensive-report.mjs', 'comprehensive-result.mjs']) cpSync(join(scripts, 'lib/qa', file), join(dir, 'scripts/lib/qa', file));
+  mkdirSync(join(dir, 'devnet/ka-lifecycle-cli'), { recursive: true });
+  cpSync(join(scripts, '../devnet/suites.json'), join(dir, 'devnet/suites.json'));
+  writeFileSync(join(dir, 'devnet/ka-lifecycle-cli/vitest.config.ts'), '');
+  for (const file of ['comprehensive-report.mjs', 'comprehensive-result.mjs', 'devnet-suites.mjs']) cpSync(join(scripts, 'lib/qa', file), join(dir, 'scripts/lib/qa', file));
   mkdirSync(join(dir, '.devnet/node1'), { recursive: true });
   writeFileSync(join(dir, '.devnet/node1/auth.token'), 'fixture-only');
   mkdirSync(join(dir, 'bin'));
   writeFileSync(join(dir, 'bin/curl'), '#!/bin/bash\ncase "$*" in *http_code*) printf 200;; *) printf \'{"peerId":"fixture"}\';; esac\n', { mode: 0o755 });
+  writeFileSync(join(dir, 'bin/pnpm'), '#!/bin/bash\necho "pnpm $*"\n', { mode: 0o755 });
   for (const file of suiteFiles) if (!missing.includes(file)) writeFileSync(join(dir, 'scripts', file),
     `#!/bin/bash\n${file === suiteFiles[0] ? first : `exit ${fail[file] ?? 0}`}\n`, { mode: 0o755 });
   return dir;
 }
 function launch(dir, overrides = {}) {
   const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RESULTS_DIR: join(dir, 'results'), NUM_NODES: '1' };
-  for (const key of ['SOAK_ONLY', 'SKIP_SOAK', 'SKIP_UI', 'SKIP_PROBES', 'SKIP_RFC38_EXTRAS', 'SKIP_RFC49', 'FAIL_FAST', 'DEVNET_DIR']) delete env[key];
+  for (const key of ['SOAK_ONLY', 'SKIP_SOAK', 'SKIP_UI', 'SKIP_PROBES', 'SKIP_RFC38_EXTRAS', 'SKIP_RFC49', 'FAIL_FAST', 'DEVNET_DIR', 'ONLY_SUITES']) delete env[key];
   const child = spawn('bash', [join(dir, 'scripts/devnet-comprehensive.sh')], { env: { ...env, ...overrides } });
   let stdout = '', stderr = '';
   child.stdout.on('data', c => stdout += c); child.stderr.on('data', c => stderr += c);
@@ -151,6 +155,28 @@ test('valid exploratory selection remains usable and is explicitly partial', asy
   assert.equal(receipt.outcome, 'INCONCLUSIVE'); assert.equal(receipt.selectionOutcome, 'PASS');
   assert.equal(receipt.partial, true); assert.equal(receipt.completeSuccess, false);
   assert.deepEqual(receipt.filters, ['SKIP_SOAK=1']); assert.match(result.stdout, /PARTIAL exploratory/);
+});
+
+test('ONLY_SUITES runs the named suites, extras too, in the order of the list, and says that the run is partial', async t => {
+  const dir = setup(t);
+  const result = await launch(dir, { ONLY_SUITES: 'ka-lifecycle-cli,devnet-soak-rs rfc49-catalog' }).done;
+  assert.equal(result.status, 0, result.stderr);
+  const receipt = matchingReports(dir);
+  assert.deepEqual(receipt.suites.map(s => [s.id, s.command]), [
+    ['rfc49-catalog', join(dir, 'scripts/devnet-test-rfc49-catalog-sampling.sh')],
+    ['devnet-soak-rs', `${join(dir, 'scripts/devnet-soak-rs.sh')} 1 1800`],
+    ['ka-lifecycle-cli', 'pnpm test:devnet:ka-lifecycle-cli'],
+  ]);
+  assert.equal(readFileSync(join(dir, 'results/ka-lifecycle-cli.log'), 'utf8'), 'pnpm test:devnet:ka-lifecycle-cli\n');
+  assert.equal(receipt.partial, true); assert.equal(receipt.completeSuccess, false);
+  assert.deepEqual(receipt.filters, ['ONLY_SUITES=ka-lifecycle-cli devnet-soak-rs rfc49-catalog']);
+});
+
+test('an unknown name in ONLY_SUITES runs nothing', async t => {
+  const dir = setup(t);
+  const result = await launch(dir, { ONLY_SUITES: 'rfc49-catalog typo' }).done;
+  assert.equal(result.status, 2); assert.match(result.stderr, /unknown suite: typo/);
+  assert.equal(report(dir).totals.registered, 0);
 });
 
 test('legacy exit 2 remains an individual FAIL:2 and does not get reinterpreted', async t => {

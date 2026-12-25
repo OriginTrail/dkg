@@ -114,7 +114,7 @@ CLI_JS="$REPO_ROOT/packages/cli/dist/cli.js"
 [ -f "$CLI_JS" ] || fail "missing $CLI_JS (run pnpm run build)"
 [ -f "$DAEMON_LOG" ] || fail "missing $DAEMON_LOG"
 
-TMP_RDF_DIR=$(mktemp -d -t rs-publish)
+TMP_RDF_DIR=$(mktemp -d -t rs-publish.XXXXXX)
 TMP_RDF="$TMP_RDF_DIR/fixture.nq"
 trap 'rm -rf "$TMP_RDF_DIR" /tmp/rs-publish.log' EXIT
 
