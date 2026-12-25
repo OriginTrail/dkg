@@ -20,7 +20,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
-  readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
+  readConfirmedGraphKnowledgeAssetMetadataEnvelope, replaceLocallyTrustedKnowledgeAssetControls, withKeyedLocks,
   type AsyncKnowledgeAssetVmPublishRecoveryInput, type DKGPublisher, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, PrivateContentStore, deleteByPatternWithoutCount } from '@origintrail-official/dkg-storage';
@@ -29,7 +29,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ConfirmedCatalogObligationErrorV1 } from './confirmed-catalog-obligation-error.js';
 import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resolver.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { materializeDirectUpdate, type DirectUpdateRequest } from './late-direct-update.js';
+import { isSameCall, materializeDirectUpdate, type DirectUpdateRequest } from './late-direct-update.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 
 /** Node-local: `urn:dkg:local:*` graphs are never served or synced. */
@@ -40,6 +40,8 @@ const RECORD = `${GRAPH}:record`;
 const ANSWER_REPEAT_MS = 24 * 60 * 60 * 1000;
 /** The record of a direct update. Releases before 10.2.7 can't settle one, and don't look for this name. */
 const DIRECT_RECORD = `${GRAPH}:direct-record`;
+/** A confirmed direct update whose content is gone holds others back for this long. */
+const HOLD_BACK_WITHOUT_CONTENT_MS = 7 * 24 * 60 * 60 * 1000;
 /** A transaction that no endpoint knows for this long was dropped. */
 const FORGET_UNKNOWN_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 /** A pending transaction holds back a repeat for this long; after that a second one costs gas at most. */
@@ -69,7 +71,7 @@ type Settlement =
   | { readonly state: 'pending'; readonly retryAtMs: number }
   | { readonly state: 'confirmed-only'; readonly error: ConfirmedOnlyError }
   /** Confirmed, but the chain has a newer version, which this node does not hold yet: this one is never recorded. */
-  | { readonly state: 'overtaken'; readonly error: Error }
+  | { readonly state: 'overtaken'; readonly newestRoot: string; readonly error: Error }
   /** Nothing to wait for: never mined, or a newer version has replaced this one. */
   | { readonly state: 'gone' };
 
@@ -287,10 +289,12 @@ export async function settleEarlierPublish(
 ): Promise<OnChainPublishResult | undefined> {
   const root = bareRoot(ethers.hexlify(merkleRoot));
   let waiting: { txHash: string; retryAtMs: number } | undefined;
-  for (const record of await readRecords(agent, kaUal)) {
-    // A repeat names the same access settings. A publish by name names none for an update.
-    const isEdited = bareRoot(record.request.sealMerkleRoot) !== root
-      || (direct !== undefined && direct.namedAccess !== (record.request.name === undefined ? record.request.namedAccess : ''));
+  const records = await readRecords(agent, kaUal);
+  for (const record of records) {
+    const ofDirectUpdate = record.request.name === undefined;
+    // A publish by name is no repeat of a direct update: that leaves the asset's lifecycle alone, so the share is still
+    // open after it, also when it is confirmed in time.
+    const isEdited = bareRoot(record.request.sealMerkleRoot) !== root || (direct ? !isSameCall(direct, record.request) : ofDirectUpdate);
     // A direct update names no version, and the node may have taken the one that it repeats over from the chain already.
     const isTakenOver = direct !== undefined && !isEdited && BigInt(record.request.assertionVersion!) + 1n === BigInt(assertionVersion);
     if (BigInt(record.request.assertionVersion!) !== BigInt(assertionVersion) && !isTakenOver) continue;
@@ -302,17 +306,22 @@ export async function settleEarlierPublish(
     if (settlement.state === 'recorded') {
       if (!isEdited) return settlement.publish;
       if (direct) {
-        throw staleError(`Version ${record.request.assertionVersion} of ${kaUal} is published with transaction ${record.txHash} by now. `
+        throw staleError(`An earlier update of ${kaUal} is published with transaction ${record.txHash} by now. `
           + 'Nothing was sent. Send this update again to publish it as the next version.');
       }
       throw staleError(`An earlier version of ${kaUal} is published with transaction ${record.txHash}, so this newer `
         + 'content is an update of it. Re-open the shared copy with wm/pull-from (layer "swm"), then finalize, share '
         + 'and publish it.');
     }
-    if (settlement.state === 'overtaken') throw settlement.error;
+    if (settlement.state === 'overtaken') {
+      // This node sent the newest version itself: its own record brings it, nobody else has to.
+      if (direct && records.some(({ request }) => bareRoot(request.sealMerkleRoot) === bareRoot(settlement.newestRoot))) continue;
+      throw settlement.error;
+    }
     if (settlement.state === 'confirmed-only') {
       if (!isEdited) throw settlement.error;
-      if (direct) {
+      if (holdsNobodyBack(record)) continue;
+      if (direct || ofDirectUpdate) {
         throw staleError(`${settlement.error.message}. Nothing was sent. If this answer stays, send an update with the content and `
           + 'the access settings of that transaction: that records it without a new transaction. Then send this one again.');
       }
@@ -349,11 +358,12 @@ export async function settleBeforeDirectUpdate(
     const done = await settleEarlier();
     const last = runtimeOf(agent).lastDirect.get(request.kaUal);
     // The node holds the version of the last update by now, so its repeat looks like the next version. It is one if it
-    // came while that update still ran, or if that one was recorded late.
+    // came while that update still ran, or if that one was recorded late. Not beside another open transaction: that one
+    // can still replace what it brought.
     const isRepeat = last && BigInt(last.request.assertionVersion) + 1n === BigInt(request.assertionVersion)
-      && bareRoot(last.request.sealMerkleRoot) === bareRoot(request.sealMerkleRoot) && last.request.namedAccess === request.namedAccess
+      && bareRoot(last.request.sealMerkleRoot) === bareRoot(request.sealMerkleRoot) && isSameCall(request, last.request)
       && (last.late ? Date.now() - last.atMs < ANSWER_REPEAT_MS : arrivedAtMs < last.atMs);
-    return { done: done ?? (isRepeat ? last.publish : undefined) };
+    return { done: done ?? (isRepeat && !await hasUnconfirmedPublish(agent.store, request.kaUal) ? last.publish : undefined) };
   } catch (error) {
     if (!(error as Partial<ConfirmedOnlyError>).confirmedOnly) throw error;
     return {
@@ -395,7 +405,7 @@ export async function settleBeforeReplacing(agent: DKGAgent, kaUal: string): Pro
     });
     // Newest first: an open update still needs the content when only the version before it is recorded.
     if (settlement.state === 'recorded' && BigInt(open?.request.assertionVersion ?? 0) <= BigInt(record.request.assertionVersion!)) return true;
-    if (settlement.state === 'confirmed-only') throw settlement.error;
+    if (settlement.state === 'confirmed-only' && !holdsNobodyBack(record)) throw settlement.error;
     if (settlement.state === 'pending') open ??= record;
   }
   if (!open) return false;
@@ -405,6 +415,10 @@ export async function settleBeforeReplacing(agent: DKGAgent, kaUal: string): Pro
     { txHash: open.txHash },
   );
 }
+
+/** Only the same direct update can still record this one, so after a while nothing waits for that. */
+const holdsNobodyBack = ({ request, signedAtMs }: UnconfirmedPublish): boolean =>
+  request.name === undefined && Date.now() - signedAtMs > HOLD_BACK_WITHOUT_CONTENT_MS;
 
 const staleError = (message: string): Error => Object.assign(new Error(message), { code: 'PUBLISH_INTENT_STALE' });
 
@@ -456,7 +470,8 @@ export async function hasUnconfirmedPublish(store: DKGAgent['store'], kaUal: str
 }
 
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: AbortSignal): Promise<Settlement> {
-  const { txHash, request, signedAtMs } = record;
+  const { txHash, signedAtMs } = record;
+  let { request } = record;
   const resolution = await agent['chain'].resolvePublishTransaction?.(txHash, { signal }) ?? { status: 'not-found' as const };
   const pending = { state: 'pending', retryAtMs: signedAtMs + HOLD_BACK_PENDING_MS } as const;
   if (resolution.status === 'pending-mempool' || resolution.status === 'pending-awaiting-confirmation') return pending;
@@ -484,6 +499,10 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
     if (canonical?.status !== 'confirmed') return pending;
     receipt = canonical.receipt;
   }
+  // Another update of this node that was sent beside it was mined first, so this one wrote a later version.
+  if (request.name === undefined && receipt.assertionVersion !== undefined && receipt.assertionVersion > BigInt(request.assertionVersion)) {
+    request = { ...request, assertionVersion: `${receipt.assertionVersion}` };
+  }
   let openObligation: ConfirmedCatalogObligationErrorV1 | undefined;
   try {
     if (await isReplacedByNewerVersion(agent, request, receipt.kaId, signal)) {
@@ -492,9 +511,9 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
         `Publish transaction ${txHash} is no longer kept: a newer version of ${request.kaUal} is published`);
       return { state: 'gone' };
     }
-    await assertPrivatePartIsHere(agent, request);
+    await assertPrivatePartIsHere(agent, record.request);
     if (request.name === undefined) {
-      await materializeDirectUpdate(agent, request, receipt, signal);
+      await materializeDirectUpdate(agent, request, record.request.assertionVersion!, receipt, signal);
       if (!await holdsVersion(agent, request, { rootCount: BigInt(request.assertionVersion), latestRoot: request.sealMerkleRoot })) {
         throw new Error('this node does not hold the published version yet');
       }
@@ -509,12 +528,13 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
       }
       await recordAsPublished(agent, request, receipt.kaId);
     }
+    await keepAccessSettings(agent, request);
   } catch (error) {
     const newest = await agent['chain'].readKnowledgeAssetVersionSnapshot?.(receipt.kaId, { signal }).catch(() => null);
     if (newest && newest.rootCount > BigInt(request.assertionVersion!)) {
       const isHere = await holdsVersion(agent, request, newest);
       if (isHere || Date.now() - signedAtMs > FORGET_UNKNOWN_AFTER_MS) await forgetTransaction(agent, txHash);
-      return isHere ? { state: 'gone' } : { state: 'overtaken', error: staleError(
+      return isHere ? { state: 'gone' } : { state: 'overtaken', newestRoot: newest.latestRoot, error: staleError(
         `Version ${request.assertionVersion} of ${request.kaUal} is confirmed with transaction ${txHash}, but the chain already `
           + `has version ${newest.rootCount}, which this node does not hold yet. Nothing was sent. Once the node has that version, `
           + (request.name === undefined ? 'send your content as the next one.' : 'finalize, share and publish your content as the next one.')) };
@@ -557,6 +577,17 @@ async function holdsVersion(
   const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: kaUal! });
   return local.state === 'confirmed' && BigInt(local.envelope.assertionVersion) === version.rootCount
     && bareRoot(ethers.hexlify(local.envelope.merkleRoot)) === bareRoot(version.latestRoot);
+}
+
+/** Keep the access settings of the recorded version among the node's own, as a publish or an update in time does. */
+async function keepAccessSettings(agent: DKGAgent, request: UnconfirmedPublish['request']): Promise<void> {
+  const { contextGraphId, kaUal, assertionVersion, sealMerkleRoot } = request;
+  if (!await holdsVersion(agent, request, { rootCount: BigInt(assertionVersion!), latestRoot: sealMerkleRoot })) return;
+  const stored = await agent.store.query(
+    `CONSTRUCT { <${kaUal}> ?p ?o } WHERE { GRAPH <${contextGraphMetaUri(contextGraphId)}> { <${kaUal}> ?p ?o } }`,
+    { source: 'agent.latePublish.accessSettings' },
+  );
+  if (stored.type === 'quads') await replaceLocallyTrustedKnowledgeAssetControls(agent.store, kaUal!, stored.quads);
 }
 
 /**

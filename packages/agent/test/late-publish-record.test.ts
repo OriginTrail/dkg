@@ -1,6 +1,6 @@
 import { MockChainAdapter, RpcEndpointsExhaustedError, createRpcTimeoutError, type CanonicalFinalizationReceipt, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
-import { TypedEventBus, buildAuthorAttestationTypedData, createOperationContext } from '@origintrail-official/dkg-core';
-import { TripleStoreAsyncLiftPublisher, type DKGPublisher } from '@origintrail-official/dkg-publisher';
+import { TypedEventBus, buildAuthorAttestationTypedData, contextGraphMetaUri, createOperationContext } from '@origintrail-official/dkg-core';
+import { TripleStoreAsyncLiftPublisher, readLocallyTrustedKnowledgeAssetControlEnvelope, type DKGPublisher } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -173,6 +173,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
     chain.confirm(sealed);
     await settleUnconfirmedPublishes(restarted.agent);
     await expectRecorded(restarted, sealed);
+    // Its access settings are among the node's own, as after a publish in time.
+    const { kaUal } = sealed;
+    const rows = await store.query(`CONSTRUCT { <${kaUal}> ?p ?o } WHERE { GRAPH <${contextGraphMetaUri(contextGraphId)}> { <${kaUal}> ?p ?o } }`);
+    expect(await readLocallyTrustedKnowledgeAssetControlEnvelope(store, contextGraphMetaUri(contextGraphId), kaUal, rows.type === 'quads' ? rows.quads : []))
+      .toMatchObject({ accessPolicy: expect.any(String), publisherPeerId: 'peer' });
     expect(restarted.send).not.toHaveBeenCalled();
   });
 

@@ -2150,6 +2150,7 @@ export class PublishMethods extends DKGAgentBase {
       ...(canonicalPrivateMerkleRoot ? { privateMerkleRoot: ethers.hexlify(canonicalPrivateMerkleRoot) as `0x${string}` } : {}),
       privateTripleCount: canonicalParts.privateQuads.length,
       accessPolicy: opts.accessPolicy, allowedPeers: opts.allowedPeers, namedAccess: namedAccessOf(opts),
+      signerAddress: opts.precomputedUpdateAttestation.authorAddress,
     };
     const confirmedEarlier = (onChainResult: PublishResult['onChainResult']): PublishResult => ({
       kaId, ual: updateScope.ual, merkleRoot: canonicalMerkleRoot, kaManifest: [], status: 'confirmed', onChainResult });

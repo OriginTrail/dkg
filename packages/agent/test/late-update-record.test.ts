@@ -1,6 +1,6 @@
 import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationReceipt, type CanonicalFinalizationReceiptReadOptions, type CanonicalFinalizationReceiptResolution, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
-import { MemoryLayer, TypedEventBus, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
-import { generateGraphKnowledgeAssetMetadata, readConfirmedGraphKnowledgeAssetMetadataEnvelope, type UpdateOptions } from '@origintrail-official/dkg-publisher';
+import { MemoryLayer, TypedEventBus, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, decodeAccessResponse, ed25519Sign, encodeAccessRequest, generateEd25519Keypair, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { AccessHandler, generateGraphKnowledgeAssetMetadata, readConfirmedGraphKnowledgeAssetMetadataEnvelope, readLocallyTrustedKnowledgeAssetControlEnvelope, type UpdateOptions } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -63,12 +63,12 @@ class UpdateChain extends MockChainAdapter {
     this.isContextGraphActiveOnChain = async () => true;
   }
   /** The update is mined and final. The adapter calls a mined transaction that created no asset "unrecognized". */
-  mine(sealed: Pick<AssertionFinalizeResult, 'merkleRoot' | 'reservedKaId'>, { hash = hashOf(1), merkleRoot = sealed.merkleRoot } = {}) {
+  mine(sealed: Pick<AssertionFinalizeResult, 'merkleRoot' | 'reservedKaId'>, { hash = hashOf(1), merkleRoot = sealed.merkleRoot, version = 2n } = {}) {
     const kaId = sealed.reservedKaId!;
-    this.has(sealed, 2n);
+    this.has(sealed, version);
     this.answers.set(hash, { status: 'unrecognized' });
     this.receipts.set(hash, { txHash: hash, blockNumber: 7, blockHash: `0x${'cd'.repeat(32)}`, txIndex: 0, merkleRoot,
-      publisherAddress: wallet.address, authorAddress: wallet.address, batchId: kaId, kaId, startKAId: kaId, endKAId: kaId, assertionVersion: 2n });
+      publisherAddress: wallet.address, authorAddress: wallet.address, batchId: kaId, kaId, startKAId: kaId, endKAId: kaId, assertionVersion: version });
   }
 }
 
@@ -113,7 +113,7 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
   }
   type Node = Awaited<ReturnType<typeof startNode>>;
   const records = async () => {
-    const found = await store.query(`SELECT ?tx WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:record> ?r } }`);
+    const found = await store.query(`SELECT ?tx WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:record>|<${RECORDS}:direct-record> ?r } }`);
     return found.type === 'bindings' ? found.bindings : [];
   };
   const write = ({ agent }: { agent: DKGAgent }, label: string) => agent.assertion.write(contextGraphId, name, {
@@ -182,6 +182,11 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     expect(await node.history()).toMatchObject({ vmCurrentAssertion: bare(node.first) });
     return node;
   }
+  /** The access settings that this node keeps as its own for the published version. */
+  async function ownSettings(ual: string) {
+    const rows = await store.query(`CONSTRUCT { <${ual}> ?p ?o } WHERE { GRAPH <${META}> { <${ual}> ?p ?o } }`);
+    return readLocallyTrustedKnowledgeAssetControlEnvelope(store, META, ual, rows.type === 'quads' ? rows.quads : []);
+  }
   /** Copy, record, lifecycle and private part all name the second version, and nothing is left open. */
   async function expectRecorded(node: Node, first: AssertionFinalizeResult, second: AssertionFinalizeResult, hash = hashOf(1)) {
     expect(await node.history()).toMatchObject({ state: 'published', memoryLayer: 'VM', vmCurrentAssertion: bare(second) });
@@ -193,6 +198,7 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
     const facts = rows.type === 'bindings' ? rows.bindings.map(row => `${row['p']} ${row['o']}`).join('\n') : '';
     expect(facts).toContain(hash);
     expect(facts).toContain(`accessPolicy "${withPrivatePart ? 'ownerOnly' : 'public'}"`);
+    expect(await ownSettings(second.kaUal)).toEqual({ accessPolicy: withPrivatePart ? 'ownerOnly' : 'public', publisherPeerId: 'peer', allowedPeers: [] });
     const before = await store.query(`SELECT ?prior WHERE { GRAPH <${META}> { ?asset <http://www.w3.org/ns/prov#wasRevisionOf> ?prior } }`);
     expect(before.type === 'bindings' && before.bindings.map(row => row['prior'])).toEqual([expect.stringContaining(bare(first))]);
     await node.agent.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
@@ -531,6 +537,17 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
 
     const withAccess = (node: Awaited<ReturnType<typeof timedOutDirectUpdate>>, access: Parameters<typeof directUpdate>[4]) =>
       updateDirectly(node, node.second.reservedKaId, 'direct', secretOf('direct'), access);
+    const readers = (...allowedPeers: string[]) => ({ accessPolicy: 'allowList' as const, allowedPeers });
+    /** What another node gets when it asks for the private part of the published version. */
+    async function fetchedBy({ first: { kaUal } }: { first: AssertionFinalizeResult }, peerId: string) {
+      const { publicKey, secretKey } = await generateEd25519Keypair();
+      const answer = decodeAccessResponse(await new AccessHandler(store, new TypedEventBus()).handler(encodeAccessRequest({
+        kaUal, requesterPeerId: peerId, paymentProof: new Uint8Array(0), requesterPublicKey: publicKey,
+        requesterSignature: await ed25519Sign(new TextEncoder().encode(kaUal), secretKey),
+      }), peerId as never));
+      if (!withPrivatePart) return 'nothing private';
+      return answer.granted ? /"(.*)"/.exec(new TextDecoder().decode(answer.nquads))?.[1] : 'refused';
+    }
     const first = { status: 'confirmed', onChainResult: { txHash: hashOf(1) } };
     const next = { status: 'confirmed', onChainResult: { txHash: hashOf(2) } };
     const allowedPeers = async ({ first: { kaUal } }: { first: AssertionFinalizeResult }) => {
@@ -644,6 +661,154 @@ describe.each(['public', 'private'] as const)('an update in a %s graph whose tra
       expect(chain.sent).toHaveLength(0);
       chain.onSigned = async () => { await expect(node.publish()).rejects.toMatchObject(busy); };
       await expect(direct.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(1) });
+      expect(chain.sent).toHaveLength(1);
+    });
+
+    it('is recorded under the number that the chain gave it when another update was mined first', async () => {
+      const node = await timedOutDirectUpdate();
+      chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+      later(16 * MINUTE);
+      const other = await directUpdate(node, node.second.reservedKaId, 'other', secretOf('other'), readers('peer-a'));
+      await expect(other.send()).rejects.toMatchObject({ txHash: hashOf(2) });
+      chain.mine(node.second);
+      chain.mine(other, { hash: hashOf(2), version: 3n });
+      await settleUnconfirmedPublishes(node.agent);
+      expect(await published(node)).toEqual(holds('3', 'other'));
+      expect(await fetchedBy(node, 'peer-a')).toEqual(withPrivatePart ? 'secret other' : 'nothing private');
+      await settleUnconfirmedPublishes(node.agent);
+      expect(await records()).toEqual([]);
+      await expect(other.send()).resolves.toMatchObject({ onChainResult: { txHash: hashOf(2) } });
+
+      chain.inTime = true;
+      await expect(updateDirectly(node, node.second.reservedKaId, 'next', secretOf('next'))).resolves.toMatchObject({ onChainResult: { txHash: hashOf(3) } });
+      expect(await published(node)).toEqual(holds('4', 'next'));
+    });
+
+    it('does not hold others back when the newest version is another update of this node', async () => {
+      const node = await timedOutDirectUpdate();
+      chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+      later(16 * MINUTE);
+      const other = await directUpdate(node, node.second.reservedKaId, 'other', secretOf('other'));
+      await expect(other.send()).rejects.toMatchObject({ txHash: hashOf(2) });
+      chain.mine(other, { hash: hashOf(2) });
+      chain.mine(node.second, { version: 3n });
+      const next = await directUpdate(node, node.second.reservedKaId, 'next', secretOf('next'));
+      await expect(next.send()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining(hashOf(1)) });
+      // The other one took the place of its staged content here; the same update brings that back, unsent.
+      await expect(node.second.send()).resolves.toMatchObject({ onChainResult: { txHash: hashOf(1) } });
+      expect(await published(node)).toEqual(holds('3', 'direct'));
+      expect(chain.sent).toHaveLength(2);
+      chain.inTime = true;
+      await expect(next.send()).resolves.toMatchObject({ onChainResult: { txHash: hashOf(3) } });
+      expect(await published(node)).toEqual(holds('4', 'next'));
+    });
+
+    it('gives its result to a repeat only while no other update of the asset is open', async () => {
+      const node = await timedOutDirectUpdate();
+      chain.mine(node.second);
+      await settleUnconfirmedPublishes(node.agent);
+      await expect(node.second.send()).resolves.toMatchObject({ onChainResult: { txHash: hashOf(1) } });
+      const other = await directUpdate(node, node.second.reservedKaId, 'other', secretOf('other'));
+      await expect(other.send()).rejects.toMatchObject({ txHash: hashOf(2) });
+      chain.answers.set(hashOf(2), { status: 'pending-mempool' });
+      await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(2) });
+      later(16 * MINUTE);
+      await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(3) });
+    });
+
+    it('keeps the access settings that the call named, as an update that is confirmed in time', async () => {
+      const inTime = await firstPublished();
+      chain.inTime = true;
+      const settings = readers('peer-a', 'peer-b');
+      await updateDirectly(inTime, inTime.first.reservedKaId!, 'direct', secretOf('direct'), settings);
+      const own = { ...settings, publisherPeerId: 'peer' };
+      expect(await ownSettings(inTime.first.kaUal)).toEqual(own);
+      const seen = async (node: { first: AssertionFinalizeResult }) => [await fetchedBy(node, 'peer-a'), await fetchedBy(node, 'peer-c')];
+      const answers = withPrivatePart ? ['secret direct', 'refused'] : ['nothing private', 'nothing private'];
+      expect(await seen(inTime)).toEqual(answers);
+
+      await store.close();
+      store = new OxigraphStore();
+      Object.assign(chain, { inTime: false, sent: [] });
+      const late = await timedOutDirectUpdate(settings);
+      chain.mine(late.second);
+      await settleUnconfirmedPublishes(late.agent);
+      expect(await published(late)).toEqual(holds('2', 'direct'));
+      expect(await seen(late)).toEqual(answers);
+      expect(await ownSettings(late.first.kaUal)).toEqual(own);
+    });
+
+    it('keeps its own access settings when the same content was sent with others after it, and only it was mined', async () => {
+      const node = await timedOutDirectUpdate(readers('peer-a'));
+      chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+      later(16 * MINUTE);
+      await expect(withAccess(node, readers('peer-b'))).rejects.toMatchObject({ txHash: hashOf(2) });
+      chain.mine(node.second);
+      await settleUnconfirmedPublishes(node.agent);
+      if (withPrivatePart) expect([await fetchedBy(node, 'peer-a'), await fetchedBy(node, 'peer-b')]).toEqual(['secret direct', 'refused']);
+      expect(await ownSettings(node.first.kaUal)).toEqual({ ...readers('peer-a'), publisherPeerId: 'peer' });
+    });
+
+    describe('and was signed by an address that is not the one in the UAL', () => {
+      const signer = new ethers.Wallet(`0x${'43'.repeat(32)}`).address;
+      /** Change the kept update as the node reads it. */
+      async function changeKept(change: (request: Record<string, unknown>) => void) {
+        const found = await store.query(`SELECT ?tx ?r WHERE { GRAPH <${RECORDS}> { ?tx <${RECORDS}:direct-record> ?r } }`);
+        const [row] = found.type === 'bindings' ? found.bindings : [];
+        const kept = { graph: RECORDS, subject: row!['tx']!, predicate: `${RECORDS}:direct-record`, object: row!['r']! };
+        const record = JSON.parse(Buffer.from(kept.object.split('"')[1]!, 'base64url').toString('utf8'));
+        change(record.request);
+        await store.delete([kept]);
+        await store.insert([{ ...kept, object: `"${Buffer.from(JSON.stringify(record), 'utf8').toString('base64url')}"` }]);
+      }
+      const authors = async (ual: string) => {
+        const rows = await store.query(`SELECT ?who WHERE { GRAPH <${META}> { <${ual}> <http://www.w3.org/ns/prov#wasAttributedTo> ?who } }`);
+        return rows.type === 'bindings' ? rows.bindings.map(row => row['who']) : [];
+      };
+
+      it.each([['names that address', signer], ['without one names the author in the UAL', undefined]])('is recorded after a restart, and %s', async (_, address) => {
+        const node = await timedOutDirectUpdate();
+        await changeKept((request) => {
+          expect(request.signerAddress).toBe(wallet.address);
+          request.signerAddress = address;
+        });
+        chain.mine(node.second);
+        chain.receipts.set(hashOf(1), { ...chain.receipts.get(hashOf(1))!, authorAddress: address ?? wallet.address });
+        await settleUnconfirmedPublishes((await startNode()).agent);
+        expect(await published(node)).toEqual(holds('2', 'direct'));
+        expect(await authors(node.first.kaUal)).toEqual([`did:dkg:agent:${(address ?? wallet.address).toLowerCase()}`]);
+        expect(await records()).toEqual([]);
+      });
+
+      it('is not repeated by the same content that another address signed', async () => {
+        const node = await timedOutDirectUpdate();
+        await changeKept((request) => { request.signerAddress = signer; });
+        await expect(node.second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(1) });
+        chain.mine(node.second);
+        await expect(node.second.send()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+        expect(chain.sent).toHaveLength(1);
+      });
+    });
+
+    it('holds others back for a week at most when its content is gone', async () => {
+      const node = await timedOutDirectUpdate();
+      for (const graph of await store.listGraphs()) if (graph.includes('/_shared_memory')) await store.dropGraph(graph);
+      chain.mine(node.second);
+      const other = await directUpdate(node, node.second.reservedKaId, 'other', secretOf('other'));
+      await expect(other.send()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('that records it without a new transaction') });
+      await expect(node.agent.settleOpenPublish(node.first.kaUal)).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(1) });
+      later(8 * 24 * 60 * MINUTE);
+      await node.agent.settleOpenPublish(node.first.kaUal);
+      await expect(other.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(2) });
+    });
+
+    it('is not taken for a publish by name of the same content', async () => {
+      const { first, second, ...node } = await publishedOnce();
+      await expect(updateDirectly(node, second.reservedKaId!, 'second', secretOf('second'))).rejects.toMatchObject({ txHash: hashOf(1) });
+      await expect(node.publish()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(1) });
+      chain.mine(second);
+      await expect(node.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('wm/pull-from') });
+      expect(await published({ first })).toEqual(holds('2', 'second'));
       expect(chain.sent).toHaveLength(1);
     });
 
