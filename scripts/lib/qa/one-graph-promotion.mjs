@@ -242,11 +242,13 @@ export function memberPublishOutcome(answer) {
 
 /**
  * The refusal codes of a report's create that a client retries: the node
- * knows the graph but has not synced it for writes yet, or could not validate
- * the graph for a moment (HTTP 503).
+ * knows the graph but has not synced it for writes yet, could not validate the
+ * graph for a moment, or has no word yet from the graph's owner about the
+ * sub-graph (HTTP 503).
  */
 export const RETRYABLE_WRITE_CODES = Object.freeze([
   'CONTEXT_GRAPH_NOT_WRITABLE', 'CONTEXT_GRAPH_VALIDATION_UNAVAILABLE', 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE',
+  'SUB_GRAPH_LOOKUP_UNAVAILABLE',
 ]);
 /** Whether a write's outcome ({ error, code } when refused) is a refusal a client retries. */
 export const writeRetryable = outcome => Boolean(outcome?.error) && RETRYABLE_WRITE_CODES.includes(outcome.code);

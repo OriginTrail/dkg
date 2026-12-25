@@ -210,6 +210,8 @@ function nodeSurface(store: OxigraphStore, peerId: string, peers: Peers, connect
     store,
     log,
     peerId,
+    // The owner's wallet is on another node.
+    hasLocalAgent: () => false,
     writeLocks,
     syncCheckpoints,
     fetchSyncPages,

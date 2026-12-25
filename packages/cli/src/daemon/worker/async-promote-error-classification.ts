@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import {
   getPromoteFailureDisposition,
-  CuratorUnconfirmedError, CuratorRejectedError,
+  CuratorUnconfirmedError, CuratorRejectedError, SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE,
   type PromoteFailureDisposition,
   type PromoteFailureClassification,
 } from '@origintrail-official/dkg-publisher';
@@ -99,6 +99,8 @@ export function classifyPromoteError(err: unknown, options: { boundRecovery?: bo
   if (isShareInventorySizeFailure(err)) {
     return { classification: 'fatal', retryable: false, diagnostic: SHARE_INVENTORY_SIZE_DIAGNOSTIC };
   }
+  // Raised before the share changes anything, while the graph's owner has not answered yet: a later attempt asks again.
+  if (errorText(err).code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE.toLowerCase()) return transient();
   return options.boundRecovery ? classifyBoundRecovery(err) : classifyLegacyPromote(err);
 }
 
