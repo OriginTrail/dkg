@@ -154,6 +154,34 @@ describe('CreateProjectModal partial registration flow', () => {
     expect(useProjectsStore.getState().activeProjectId).toBe(cgId);
     expect(container!.querySelector('[data-testid="wire-workspace"]')).toBeTruthy();
     expect(container!.textContent).toContain('On-chain registration failed: rpc unavailable');
+    expect(container!.textContent).toContain("Retry registration from the project's Settings when ready.");
+  });
+
+  it('ends after the reason and what still works when the name is taken', async () => {
+    createContextGraphMock.mockResolvedValue({
+      created: cgId,
+      registered: false,
+      registerError: 'Its name is on chain as 7. Use another id.',
+      registerErrorStatus: 403,
+      registerErrorCode: 'CONTEXT_GRAPH_NAME_TAKEN',
+      hint: 'CG created locally. Its name cannot be used from this node.',
+    });
+    await renderModal();
+    await act(async () => {
+      setInputValue(container!.querySelector('input[type="text"]') as HTMLInputElement, 'Partial Registration');
+      (container!.querySelector('input[type="checkbox"]') as HTMLInputElement).click();
+    });
+    await flush();
+    await act(async () => {
+      findCreateButton().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    await flush();
+
+    expect(container!.querySelector('.v10-modal-warning')?.textContent).toBe(
+      'On-chain registration failed: Its name is on chain as 7. Use another id. '
+      + 'Project is created locally and usable for everything except Verifiable Memory publishing.',
+    );
   });
 
   // ─────────────────────────────────────────────────────────────────────

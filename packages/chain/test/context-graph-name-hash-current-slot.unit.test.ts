@@ -185,7 +185,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
   it('fails closed when one of two covering RPCs is transiently unavailable', async () => {
     const failing = { id: 'failing' };
     const responding = { id: 'responding' };
-    const { adapter, fence } = providerQuorumFixture({
+    const { getNameHash, fence } = providerQuorumFixture({
       providers: [failing, responding],
       readNameHash: async (provider) => {
         if (provider === failing) {
@@ -202,7 +202,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     )).rejects.toThrow(
       /insufficient covering RPC quorum.*1 of 2 backends responded, need 2/i,
     );
-    expect(adapter.rebindContract).toHaveBeenCalledTimes(2);
+    expect(getNameHash).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -474,8 +474,8 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     const adapter: any = new EVMChainAdapter(minimalConfig());
     adapter.initialized = true;
     adapter.init = vi.fn(async () => {});
-    const first = { id: 'first' };
-    const second = { id: 'second' };
+    const first = { id: 'first', getBlockNumber: async () => 100 };
+    const second = { id: 'second', getBlockNumber: async () => 100 };
     adapter.providers = [first, second];
     adapter.rpcUrls = ['http://first.invalid', 'http://second.invalid'];
     adapter.validatedRpcEndpoint = vi.fn((provider) => new ValidatedRpcEndpoint(provider, 'https://fixture.invalid'));
@@ -562,9 +562,10 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
       NAME_HASH,
     ]);
 
-    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
-      /ambiguous.*2 numeric ids/i,
-    );
+    await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toMatchObject({
+      code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS', message: expect.stringMatching(/ambiguous.*2 numeric ids\..*Register the graph on this node.*If that is refused, use a graph with another id\.$/i),
+      contextGraphIds: ['1', '4'],
+    });
     expect(callsForMethod(readContractWithOptions, 'getNameHash')).toHaveLength(4);
   });
 
@@ -603,7 +604,8 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).rejects.toThrow(
       /ambiguous.*2 numeric ids/i,
     );
-    expect(getLatestContextGraphId).toHaveBeenCalledTimes(2);
+    // Both endpoints before the names, and both again before the answer.
+    expect(getLatestContextGraphId).toHaveBeenCalledTimes(4);
     expect(getNameHash).toHaveBeenCalledWith(current, 2n);
     expect(adapter.validatedRpcEndpoint).toHaveBeenCalledWith(lagging);
     expect(adapter.validatedRpcEndpoint).toHaveBeenCalledWith(current);
