@@ -17,6 +17,8 @@ import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } fro
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
+import { ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
+import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
 /**
  * Publish / share write-pipeline extracted from dkg-agent.ts as a mixin
@@ -2016,7 +2018,11 @@ export class PublishMethods extends DKGAgentBase {
       allowedPeers?: PublishOptions['allowedPeers'];
     },
   ): Promise<PublishResult> {
-    return withRootlessUpdateLock(contextGraphId, kaId, async () => {
+    const arrivedAtMs = Date.now();
+    // Another caller has the asset's turn already when it updates a share by name.
+    const isDirect = opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] !== true;
+    const ownTurn = isDirect ? ualOfKnowledgeAssetId(this.chain.chainId, kaId) : undefined;
+    return withRootlessUpdateLock(contextGraphId, kaId, () => runQueuedPublish(this, ownTurn, async () => {
     const ctx = opts?.operationCtx ?? createOperationContext('update');
     const onPhase = opts?.onPhase;
     this.log.info(ctx, `Starting update of kaId=${kaId} in context graph "${contextGraphId}" with ${quads.length} triples`);
@@ -2136,6 +2142,21 @@ export class PublishMethods extends DKGAgentBase {
       throw new Error('Graph-scoped update private Merkle root does not match canonical private content');
     }
 
+    const request: DirectUpdateRequest = {
+      contextGraphId, subGraphName: opts.subGraphName, shareOperationId: ctx.operationId,
+      kaUal: updateScope.ual, assertionVersion: updateScope.assertionVersion,
+      sealMerkleRoot: ethers.hexlify(canonicalMerkleRoot) as `0x${string}`,
+      publicTripleCount: canonicalParts.publicQuads.length,
+      ...(canonicalPrivateMerkleRoot ? { privateMerkleRoot: ethers.hexlify(canonicalPrivateMerkleRoot) as `0x${string}` } : {}),
+      privateTripleCount: canonicalParts.privateQuads.length,
+      accessPolicy: opts.accessPolicy, allowedPeers: opts.allowedPeers,
+    };
+    const confirmedEarlier = (onChainResult: PublishResult['onChainResult']): PublishResult => ({
+      kaId, ual: updateScope.ual, merkleRoot: canonicalMerkleRoot, kaManifest: [], status: 'confirmed', onChainResult });
+    // Before the staging, which replaces the content that an open transaction of the asset needs.
+    const earlier = isDirect ? await settleBeforeDirectUpdate(this, request, arrivedAtMs) : {};
+    if (earlier.done) return confirmedEarlier(earlier.done);
+
     // A queued UPDATE already owns a promoted immutable snapshot. Reuse it
     // without rewriting either private content or the operation/head metadata
     // that same-job retry validates. Direct updates still stage fresh content.
@@ -2177,6 +2198,7 @@ export class PublishMethods extends DKGAgentBase {
         allowedPeers: opts?.allowedPeers,
       } : {}),
     });
+      if (earlier.recordStaged) return confirmedEarlier(await earlier.recordStaged());
       // GH #842: thread the on-chain cgId so the publisher can promote the update
       // payload into the per-cgId partition the RS prover reads. Without it,
       // updated KAs stay unprovable (data-corrupted / leaf-count-mismatch).
@@ -2278,10 +2300,16 @@ export class PublishMethods extends DKGAgentBase {
         // private payload out to CG members (member distribution). Public → undefined.
         encryptInlineChunked: updateEncryptInlineChunked,
       };
-      const result = await publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1(
-        kaId,
-        publisherUpdateOptions,
-      );
+      const send = (sendOptions: typeof publisherUpdateOptions) =>
+        publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1(kaId, sendOptions);
+      const result = isDirect
+        ? await publishKeepingTransactions(this, { contextGraphId, name: updateScope.ual, kaUal: updateScope.ual,
+          merkleRoot: canonicalMerkleRoot, isUpdate: true, direct: request, opts: { operationCtx: ctx, onPhase } },
+        (keepingPhase) => send({ ...publisherUpdateOptions, onPhase: keepingPhase }))
+        : await send(publisherUpdateOptions);
+      if (isDirect && result.status === 'confirmed' && result.onChainResult) {
+        await closeDirectUpdate(this, request, result.onChainResult);
+      }
     this.log.info(ctx, `Update complete — status=${result.status}`);
 
     onPhase?.('broadcast', 'start');
@@ -2332,7 +2360,7 @@ export class PublishMethods extends DKGAgentBase {
     onPhase?.('broadcast', 'end');
 
     return result;
-    });
+    }));
   }
 
   /**

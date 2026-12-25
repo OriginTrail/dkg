@@ -4,6 +4,7 @@
  * a 400, and the agent is never called.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { createRpcTimeoutError } from '@origintrail-official/dkg-chain';
 import {
   SPARQL_TERM_VALIDATION_ERROR_CODE,
   SparqlTermValidationError,
@@ -185,6 +186,26 @@ describe('POST /api/update term validation', () => {
     } finally {
       stderr.mockRestore();
     }
+  });
+
+  it('answers 409 with the reason when another version is published by now', async () => {
+    const body = { kaId: '1', contextGraphId: 'term-validation-cg', quads: [WELL_FORMED] };
+    const error = 'Version 2 is published by now. Send this update again to publish it as the next version.';
+    const result = await postUpdate(body, () => Object.assign(new Error(error), { code: 'PUBLISH_INTENT_STALE' }));
+    expect(result.thrown).toBeUndefined();
+    expect(result.status).toBe(409);
+    expect(result.body).toEqual({ code: 'PUBLISH_INTENT_STALE', error });
+  });
+
+  it('answers 504 with the transaction while an earlier update may still be mined', async () => {
+    const txHash = `0x${'ab'.repeat(32)}`;
+    const body = { kaId: '1', contextGraphId: 'term-validation-cg', quads: [WELL_FORMED] };
+    const result = await postUpdate(body, () => createRpcTimeoutError('not confirmed yet', { txHash }));
+    // The route rethrows; the daemon's top-level handler maps the error.
+    const res = fakeRes();
+    respondWithDaemonError(res, result.thrown);
+    expect(res.statusCode).toBe(504);
+    expect(JSON.parse(res.body)).toMatchObject({ txHash });
   });
 
   it('maps user-authored trust metadata the agent refuses to a 400, not a 500', async () => {

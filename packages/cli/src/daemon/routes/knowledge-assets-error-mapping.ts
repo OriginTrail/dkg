@@ -119,6 +119,12 @@ export function respondPublishStagingFence(
   context: Readonly<Record<string, string | undefined>>,
   options: { carriesContent?: boolean } = {},
 ): boolean {
+  const { code, message } = (e ?? {}) as { code?: unknown; message?: string };
+  if (options.carriesContent && code === 'PUBLISH_INTENT_STALE') {
+    // Another version is published by now. The message says how this content can follow it.
+    jsonResponse(res, 409, { code, error: String(message) });
+    return true;
+  }
   const body = classifyPublishStagingFence(e);
   if (body === undefined) return false;
   process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
