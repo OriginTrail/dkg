@@ -169,7 +169,7 @@ export function respondContextGraphReadAuthorityUnavailable(
     res,
     503,
     {
-      error: attribution.unscoped ? UNSCOPED_QUERY_UNCHECKED_MESSAGE : 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
+      error: attribution.unscoped ? UNSCOPED_QUERY_UNCHECKED_MESSAGE : attribution.reason === 'shared-memory-catalog-authority-pending' ? 'Shared memory of this Context Graph is still loading. Ask again shortly, or ask for published data only.' : 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
       code,
       retryable: true,
     },
