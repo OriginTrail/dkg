@@ -8,7 +8,7 @@ export type QueryReadPlan = { kind: 'unscoped' } | {
   kind: 'view'; options: QueryOptions & { contextGraphId: string; view: NonNullable<QueryOptions['view']> };
 } | {
   kind: 'scoped'; policy: ReturnType<typeof createScopedContentGraphRoutePolicy>;
-  fallbackPolicy: 'compatibility' | 'preserve-scope'; excludedGraphPrefixes: readonly string[];
+  excludedGraphPrefixes: readonly string[];
   discovery: {
     catalog: { kind: 'none' | 'shared' }
       | { kind: 'admission-owned'; owner: QueryReadAdmissionCapability };
@@ -33,7 +33,6 @@ export function resolveQueryReadPlan(scope: PreparedGraphScope, options: QueryOp
     && scope.graphVariables.length > 0 && !policy.isSwmOnlyRoute;
   const contentPrefixes = needsDiscovery ? scopedRouteContentPrefixes(policy) : [];
   return { kind: 'scoped', policy,
-    fallbackPolicy: options.requireCompleteGraphScope ? 'preserve-scope' : 'compatibility',
     excludedGraphPrefixes: [...(options.excludeGraphPrefixes ?? [])],
     discovery: { contentPrefixes, privatePartitions: options.includePrivate === true && needsDiscovery,
       // Complete dynamic routes use the catalog inventory for prefix reads;
