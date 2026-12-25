@@ -366,6 +366,18 @@ test('copied semantic projections cannot masquerade as three complete assets', (
   );
 });
 
+test('the forged head may be recorded as unauthorized or as missing, and as nothing else', () => {
+  const verifyWith = (code: unknown) => {
+    const raw = sample();
+    raw.authorizationNegative.expectedFailureCode = code;
+    return () => verifyGate2ArtifactBytes(bytes(raw), SOURCE_COMMIT, RUNTIME_MANIFEST);
+  };
+  assert.doesNotThrow(verifyWith('catalog-receiver-not-found'));
+  for (const code of [null, 'catalog-native-receiver-transfer']) {
+    assert.throws(verifyWith(code), /authorizationNegative\.failureCode/u);
+  }
+});
+
 for (const [label, mutate] of [
   ['author ready', (raw: any) => {
     raw.ready.author.processIdentity = { hostIdentity: 'other-author', pid: 901 };

@@ -390,12 +390,12 @@ function verifyWireSynchronization(
   // Scoped provider closures intentionally collapse an unauthorized or
   // missing object into the indistinguishable not-found result. Preserve the
   // stronger authorization code when the receiver reaches that check, while
-  // accepting the generic terminal record produced by a fail-closed not-found.
+  // accepting the code that a head nobody has is recorded with.
   if (
     negative.expectedFailureCode !== 'catalog-native-receiver-authorization'
-    && negative.expectedFailureCode !== null
+    && negative.expectedFailureCode !== 'catalog-receiver-not-found'
   ) {
-    fail(`${path}.failureCode`, 'must be authorization or null for a fail-closed rejection');
+    fail(`${path}.failureCode`, 'must be the code of an unauthorized or of a missing catalog head');
   }
   digest(negative.attemptedCatalogHeadDigest, `${path}.attemptedCatalogHeadDigest`);
   const author = address(negative.catalogAuthorAddress, `${path}.catalogAuthorAddress`);
