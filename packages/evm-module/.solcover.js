@@ -42,8 +42,7 @@ module.exports = {
   //        wrapper itself does not call into V8 Staking", per the
   //        inline comment there).
   //      * A few active test files
-  //        (`test/integration/RandomSampling.test.ts`,
-  //        `test/helpers/setup-helpers.ts`,
+  //        (`test/helpers/setup-helpers.ts`,
   //        `test/helpers/kc-helpers.ts`) import V8 typechain types
   //        and hold contract handles to them for fixture parity.
   //

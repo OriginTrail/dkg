@@ -1,24 +1,30 @@
 /**
- * E2E (#3293): a member's first write into a named sub-graph of a public
- * context graph registered on chain, with real agents, real libp2p and the
- * real ContextGraphStorage contract on Hardhat.
+ * E2E (#3293): a member's first writes into a public context graph registered
+ * on chain by somebody else, with real agents, real libp2p and the real
+ * ContextGraphStorage contract on Hardhat. The suite runs once for each form a
+ * graph's id can have: `<owner's address>/<name>`, and a plain name.
  *
  * The owner creates and registers the graph and registers a sub-graph. A
- * member connects and subscribes as POST /api/context-graph/subscribe does:
- * the chain admits it, it subscribes, and its catch-up job pulls the graph's
- * definition from a connected peer with the chain proof (#3264). Then the
- * member makes the calls POST /api/knowledge-assets and swm/share make
- * (create, write, share) naming the sub-graph, without creating the sub-graph
- * on its own node first. That used to fail ("Sub-graph ... has not been
- * registered", HTTP 500) until shared memory of the sub-graph reached the
- * member by sync.
+ * member and a third node connect to the owner and subscribe as
+ * POST /api/context-graph/subscribe does: the chain admits them, they
+ * subscribe, and their catch-up job obtains the graph's definition with the
+ * chain proof. With the owner's address in the id a connected peer serves the
+ * definition (#3264), sub-graphs included; a plain name says nothing about the
+ * owner, so its definition comes from the chain alone. Then the member makes
+ * the calls POST /api/knowledge-assets and swm/share make (create, write,
+ * share), into the root and naming the sub-graph, without creating the
+ * sub-graph on its own node first. That used to fail ("Sub-graph ... has not
+ * been registered", HTTP 500, and for a plain name CONTEXT_GRAPH_NOT_FOUND)
+ * until content of the graph reached the member by sync.
  *
- * Covered here end to end: the owner's responder serves its sub-graph
- * registration in the `_meta` pages of the definition and the member registers
- * it with the definition; a sub-graph the owner registers later is found at
- * the owner when the member's first write names it; a sub-graph nobody
- * registered is refused with SUB_GRAPH_NOT_FOUND. The unit counterparts are in
- * registered-public-sub-graph-first-write.test.ts.
+ * Covered here end to end: the write preflight admits the member; its shares
+ * reach the owner and the third node; the owner's responder serves its
+ * sub-graph registration in the `_meta` pages of the definition and the member
+ * registers it with the definition; a sub-graph the member does not hold is
+ * found at the owner when the member's first write names it; a sub-graph
+ * nobody registered is refused with SUB_GRAPH_NOT_FOUND. The unit counterparts
+ * are in registered-public-sub-graph-first-write.test.ts and
+ * rfc64-meta-bootstrap-plain-name.test.ts.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -26,7 +32,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
-import { RealChainAgents, connectWithIdentify, pollUntil } from './_helpers/real-chain-agent.js';
+import { RealChainAgents, connectWithIdentify } from './_helpers/real-chain-agent.js';
+import { expectSharedAt, subscribeToPublicGraph, writeAndShare } from './_helpers/public-graph-member.js';
 import type { DKGAgent } from '../src/index.js';
 import {
   HARDHAT_KEYS,
@@ -38,7 +45,7 @@ import {
 import { mintTokens } from '../../chain/test/hardhat-harness.js';
 
 const NAME = 'http://schema.org/name';
-/** Same on every node: a run of this file never collides with another run's graphs. */
+/** A run of this file never collides with another run's graphs. */
 const RUN = Date.now().toString(36);
 const REPORTS = 'reports';
 
@@ -54,25 +61,24 @@ afterAll(async () => {
   await revertSnapshot(fileSnapshot);
 });
 
-/** POST /api/knowledge-assets (create + write), then swm/share, naming the sub-graph. */
-async function writeAndShare(author: DKGAgent, contextGraphId: string, name: string, subGraphName: string) {
-  const scope = { subGraphName };
-  await author.assertion.create(contextGraphId, name, scope);
-  await author.assertion.write(contextGraphId, name, [{ subject: `urn:e2e:3293:${RUN}:${name}`, predicate: NAME, object: `"${name}"` }], scope);
-  return author.assertion.promote(contextGraphId, name, scope);
-}
+const FORMS = [
+  { form: "the owner's address and a name", idOf: (ownerAddress: string) => `${ownerAddress}/one-graph-${RUN}`, namesOwner: true },
+  { form: 'a plain name', idOf: () => `one-plain-graph-${RUN}`, namesOwner: false },
+] as const;
 
 async function subGraphNames(agent: DKGAgent, contextGraphId: string): Promise<string[]> {
   return (await agent.listSubGraphs(contextGraphId)).map((subGraph) => subGraph.name).sort();
 }
 
-describe('E2E: a member\'s first write into a sub-graph of a registered public graph (#3293)', () => {
+describe.each(FORMS)('E2E: a member\'s first writes into a registered public graph whose id is $form (#3293)', ({ idOf, namesOwner }) => {
   const pool = new RealChainAgents();
   const tempDirs: string[] = [];
   let owner: { agent: DKGAgent; address: string };
   let member: { agent: DKGAgent; address: string };
+  let third: { agent: DKGAgent; address: string };
   let contextGraphId: string;
   let onChainId: string;
+  let subscribed = false;
 
   /**
    * An agent as a daemon runs it. The data directory matters: with one, the
@@ -88,16 +94,25 @@ describe('E2E: a member\'s first write into a sub-graph of a registered public g
     return { agent, address: agent.getDefaultAgentAddress()!.toLowerCase() };
   }
 
+  /** The member's first share under `name`, and its arrival at the owner and at the third node. */
+  async function memberShareArrives(name: string, subGraphName?: string) {
+    const statement = { subject: `urn:e2e:3293:${name}`, predicate: NAME, object: `"${name}"` };
+    await writeAndShare(member.agent, contextGraphId, name, [statement], subGraphName);
+    await expectSharedAt(owner.agent, 'the owner', contextGraphId, statement, subGraphName);
+    await expectSharedAt(third.agent, 'the third node', contextGraphId, statement, subGraphName);
+  }
+
   afterAll(async () => {
     await pool.stopAll();
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   }, 60_000);
 
-  it('the owner registers the graph on chain and a sub-graph; the member subscribes and holds the definition', async () => {
+  it('the owner registers the graph on chain and a sub-graph; the others subscribe and hold the definition', async () => {
     owner = await startAgent('SubGraphOwner3293', HARDHAT_KEYS.CORE_OP);
     member = await startAgent('SubGraphMember3293', HARDHAT_KEYS.EXTRA1);
+    third = await startAgent('SubGraphThird3293', HARDHAT_KEYS.EXTRA3);
 
-    contextGraphId = `${owner.address}/one-graph-${RUN}`;
+    contextGraphId = idOf(owner.address);
     await owner.agent.createContextGraph({
       id: contextGraphId,
       name: 'Sub-graph first write E2E',
@@ -115,61 +130,46 @@ describe('E2E: a member\'s first write into a sub-graph of a registered public g
     await owner.agent.createSubGraph(contextGraphId, REPORTS);
     expect(await subGraphNames(owner.agent, contextGraphId)).toEqual([REPORTS]);
 
-    await connectWithIdentify(member.agent, owner.agent);
-    // POST /api/context-graph/subscribe: the chain admits the subscription...
-    const admission = await pollUntil(
-      () => member.agent.resolveContextGraphSubscriptionBootstrapAuthority(contextGraphId, {
-        callerAgentAddress: member.address,
-        allowSubscriptionFallback: false,
-      }),
-      (decision) => decision.outcome === 'allowed',
-      60_000,
-      1_000,
-    );
-    expect(admission).toMatchObject({ outcome: 'allowed', source: 'registered-chain', reason: 'chain-public' });
-    expect(admission.onChainId?.toString(10)).toBe(onChainId);
-    // ...it subscribes, and its catch-up job pulls the definition with the chain proof.
-    member.agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on', onChainId });
-    await member.agent.reconcileRfc64CatalogResponsibilityV1(contextGraphId);
-    const definition = await pollUntil(
-      () => member.agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
-        contextGraphId,
-        undefined,
-        { contextGraphId, onChainId },
-      ).catch(() => 'failed' as const),
-      (outcome) => outcome === 'fetched' || outcome === 'already-confirmed',
-      60_000,
-      1_000,
-    );
-    expect(['fetched', 'already-confirmed']).toContain(definition);
-    expect(await member.agent.contextGraphExists(contextGraphId)).toBe(true);
-
-    // The owner's sub-graph came with the definition.
-    expect(await subGraphNames(member.agent, contextGraphId)).toEqual([REPORTS]);
+    for (const node of [member, third]) {
+      await connectWithIdentify(node.agent, owner.agent);
+      const definition = await subscribeToPublicGraph(node.agent, contextGraphId, onChainId);
+      // No peer can prove a plain name's definition, and an id that names its owner gets it from a peer.
+      expect(definition).not.toBe(namesOwner ? 'chain-attested' : 'fetched');
+      // The owner's sub-graph came with the definition.
+      if (namesOwner) expect(await subGraphNames(node.agent, contextGraphId)).toEqual([REPORTS]);
+    }
+    subscribed = true;
   }, 300_000);
 
-  it('the member\'s first write and share into the owner\'s sub-graph go through', async () => {
-    expect(contextGraphId, 'not evaluated: the graph was not set up').toBeDefined();
+  it('the member may write, and its first share into the root reaches the owner and the third node', async () => {
+    expect(subscribed, 'not evaluated: the graph was not set up').toBe(true);
 
-    const shared = await writeAndShare(member.agent, contextGraphId, `report-${RUN}`, REPORTS);
+    // What the write routes ask first: an unknown graph is refused with CONTEXT_GRAPH_NOT_FOUND.
+    await expect(member.agent.probeContextGraphWritePreflight(contextGraphId, { callerAgentAddress: member.address }))
+      .resolves.toMatchObject({ storeAvailable: true, exists: true, declarationFound: true, callerAuthorized: true });
+    await memberShareArrives(`root-${RUN}`);
+  }, 240_000);
 
-    expect(shared.sealed).toBe(true);
-    expect(shared.promotedCount).toBeGreaterThan(0);
-  }, 120_000);
+  it('the member\'s first share into the owner\'s sub-graph reaches the owner and the third node', async () => {
+    expect(subscribed, 'not evaluated: the graph was not set up').toBe(true);
+
+    await memberShareArrives(`report-${RUN}`, REPORTS);
+
+    expect(await subGraphNames(member.agent, contextGraphId)).toEqual([REPORTS]);
+  }, 240_000);
 
   it('a sub-graph the owner registers later is found at the owner on the member\'s first write into it', async () => {
-    expect(contextGraphId, 'not evaluated: the graph was not set up').toBeDefined();
+    expect(subscribed, 'not evaluated: the graph was not set up').toBe(true);
     await owner.agent.createSubGraph(contextGraphId, 'drafts');
     expect(await subGraphNames(member.agent, contextGraphId)).toEqual([REPORTS]);
 
-    const shared = await writeAndShare(member.agent, contextGraphId, `draft-${RUN}`, 'drafts');
+    await memberShareArrives(`draft-${RUN}`, 'drafts');
 
-    expect(shared.sealed).toBe(true);
     expect(await subGraphNames(member.agent, contextGraphId)).toEqual(['drafts', REPORTS]);
-  }, 120_000);
+  }, 240_000);
 
   it('a write into a sub-graph nobody registered is refused with SUB_GRAPH_NOT_FOUND', async () => {
-    expect(contextGraphId, 'not evaluated: the graph was not set up').toBeDefined();
+    expect(subscribed, 'not evaluated: the graph was not set up').toBe(true);
 
     // Peers other than the owner may be connected (local discovery), so their number is not fixed.
     await expect(member.agent.assertion.create(contextGraphId, `stray-${RUN}`, { subGraphName: 'nowhere' })).rejects.toMatchObject({

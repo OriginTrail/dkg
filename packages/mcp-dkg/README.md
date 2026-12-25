@@ -192,7 +192,7 @@ The lifecycle tool family that lets agents stage memory, seal it, share it, publ
 | `dkg_knowledge_asset_share` | 4 | Atomically seal and share the complete KA triple set from private WM to Shared Working Memory. Root-entity subsets and unsealed shares are unsupported. |
 | `dkg_knowledge_asset_publish` | 5 | **Mint / update on chain** (the sealed assertion → Verifiable Memory). Takes no selector (the seal commits the whole assertion). Returns the **UAL** + `kaId` + `txHash` — see "The canonical round-trip" below. |
 | `dkg_knowledge_asset_pull_from` | edit-loop | Seed a fresh WM draft from the current SWM or VM state (the "git checkout"). Body `{ layer: "swm" \| "vm", onConflict?: "reject" \| "replace" }`; `409 WM_DRAFT_CONFLICT` on a dirty draft unless `replace`. |
-| `dkg_knowledge_asset_discard` | rollback | Discard a WM assertion without sharing it. Idempotent — no-op on a missing assertion. Use before re-writing an assertion whose name you want to keep stable. |
+| `dkg_knowledge_asset_discard` | rollback | Discard a WM assertion without sharing it. Errors (404) if there is no assertion of that name. Use before re-writing an assertion whose name you want to keep stable. |
 | `dkg_knowledge_asset_query` | introspect | Return every quad in a WM assertion. The canonical introspection step for the create + write + share round-trip. |
 | `dkg_knowledge_asset_import_file` | bulk | Import a local document into a WM assertion via the daemon's extraction pipeline. Markdown works on every node; PDF, DOCX, HTML and CSV need a document converter on the node, which otherwise stores the file without reading it. Useful for seeding a context graph from existing documents in one step. |
 | `dkg_knowledge_asset_history` | audit | An assertion's lifecycle descriptor: author, extraction status, share state, timestamps. Returns 404 if no record exists. |
@@ -272,7 +272,7 @@ A separate `includeSharedMemory: boolean` axis (on `dkg_query` and `dkg_subscrib
 
 ## Capture hook
 
-The package ships a tool-agnostic hook script at `hooks/capture-chat.mjs` that turns every conversation turn into `chat:Turn` triples on the project's `chat` sub-graph and auto-promotes them to SWM so teammates see them immediately. The same script works for Cursor and Claude Code — only the event wiring differs.
+The package ships a tool-agnostic hook script at `hooks/capture-chat.mjs` that turns every conversation turn into `chat:Turn` triples on the project's `chat` sub-graph and auto-promotes them to SWM so teammates see them immediately. A turn is shared once the session's `chat:privacy` setting is known: if the node cannot answer that question (for example while it is still starting), the turn stays in working memory and is shared after a later turn of the same session, unless the session is private. The same script works for Cursor and Claude Code — only the event wiring differs.
 
 ### Cursor — `.cursor/hooks.json`
 
@@ -307,7 +307,7 @@ Merge the following `hooks` block into your existing `~/.claude/settings.json`. 
 
 `DKG_CAPTURE_TOOL=claude-code` ensures turns carry `chat:speakerTool "claude-code"` in the graph so the UI chips them correctly. `DKG_AGENT_URI` lets you attribute Claude Code sessions to a distinct agent entity from your Cursor sessions — recommended (the "one human, two tools" shape in spec §4 of `22_AGENT_ONBOARDING`).
 
-Per-turn state is kept in `~/.cache/dkg-mcp/sessions/*.json`; safe to delete at any time.
+Per-turn state is kept in `~/.cache/dkg-mcp/sessions/*.json`; safe to delete at any time (turns still waiting to be shared then stay in working memory).
 
 ## Troubleshooting
 

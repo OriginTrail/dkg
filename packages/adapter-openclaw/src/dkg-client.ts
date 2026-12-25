@@ -510,7 +510,7 @@ export class DkgDaemonClient {
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    }, 'default', opts?.once);
+    }, 'default', opts?.once, opts?.notReadyIsFinal);
   }
 
   // ---------------------------------------------------------------------------
@@ -545,9 +545,9 @@ export class DkgDaemonClient {
 
   /**
    * Create a per-agent Working Memory assertion graph inside a context graph.
-   * Idempotent on the client side: 400 `"already exists"` errors from the
-   * daemon are swallowed and returned as `{ assertionUri: null, alreadyExists: true }`.
-   * Any other error surfaces normally.
+   * Idempotent: for a name that is taken the daemon answers with that asset's
+   * `assertionUri` and `alreadyExists: true`. Older daemons refuse with "already
+   * exists", which becomes `{ assertionUri: null, alreadyExists: true }`.
    */
   async createAssertion(
     contextGraphId: string,
@@ -556,11 +556,11 @@ export class DkgDaemonClient {
   ): Promise<{ assertionUri: string | null; alreadyExists: boolean }> {
     const cgId = normalizeContextGraphId(contextGraphId);
     try {
-      const response = await this.post<{ assertionUri: string }>(
+      const response = await this.post<{ assertionUri: string; alreadyExists?: boolean }>(
         '/api/knowledge-assets',
         { contextGraphId: cgId, name, subGraphName: opts?.subGraphName },
       );
-      return { assertionUri: response.assertionUri, alreadyExists: false };
+      return { assertionUri: response.assertionUri, alreadyExists: response.alreadyExists === true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('already exists')) {
@@ -614,7 +614,7 @@ export class DkgDaemonClient {
   /**
    * Discard a Working Memory assertion without promoting it. Returns
    * `{ discarded: true }` on success; the daemon surfaces 400 for invalid
-   * names or missing assertions.
+   * names and 404 for missing assertions.
    */
   async discardAssertion(
     contextGraphId: string,
@@ -1137,13 +1137,13 @@ export class DkgDaemonClient {
     path: string,
     body: unknown,
     timeoutClass: RequestTimeoutClass = 'default',
-    once = false,
+    once = false, notReadyIsFinal = false,
   ): Promise<T> {
     return this.requestJson<T>(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
-    }, timeoutClass, once);
+    }, timeoutClass, once, notReadyIsFinal);
   }
 
   private async put<T>(path: string, body: unknown): Promise<T> {
@@ -1158,7 +1158,7 @@ export class DkgDaemonClient {
     path: string,
     init: RequestInit,
     timeoutClass: RequestTimeoutClass = 'default',
-    once = false,
+    once = false, notReadyIsFinal = false,
   ): Promise<T> {
     const route = { method: init.method ?? 'GET', path };
     return this.withDeadline(path, timeoutClass, (signal, timeoutMs) => {
@@ -1166,7 +1166,7 @@ export class DkgDaemonClient {
         const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
         if (!res.ok) {
           const text = await res.text().catch(() => '');
-          throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res, text, route);
+          throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res, text, route, notReadyIsFinal);
         }
         return (await res.json()) as T;
       };

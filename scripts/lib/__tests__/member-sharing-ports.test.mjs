@@ -62,6 +62,20 @@ async function devnetWithHeldPort(t) {
   return { dir, usual, apiPortBase, open, log, notes, spareOf };
 }
 
+/**
+ * The same devnet, with every port that could replace the usual one held by this
+ * test too. Another test may hold one of them now and free it a moment later, so
+ * only a devnet for which this test got all of them counts.
+ */
+async function devnetWithoutSparePort(t) {
+  for (;;) {
+    const devnet = await devnetWithHeldPort(t);
+    const held = [];
+    for (let port = devnet.apiPortBase + 100; port < devnet.apiPortBase + 110; port++) held.push(await hold(t, port));
+    if (held.every(Boolean)) return devnet;
+  }
+}
+
 test('a temporary node whose API port alone is in use gets another one, from addnode on until its folder is removed', async t => {
   const { dir, usual, apiPortBase, open, log, notes, spareOf } = await devnetWithHeldPort(t);
   const devnet = open();
@@ -116,7 +130,7 @@ test('two temporary nodes get different ports, and a node with its usual port fr
 });
 
 test('a number stays taken when its libp2p port is in use, or when no other API port is free', async t => {
-  const { usual, apiPortBase, open, log, notes } = await devnetWithHeldPort(t);
+  const { usual, apiPortBase, open, log, notes } = await devnetWithoutSparePort(t);
   const libp2p = await heldPort(t);
   const root = mkdtempSync(join(tmpdir(), 'dkg-ports-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -125,7 +139,6 @@ test('a number stays taken when its libp2p port is in use, or when no other API 
   assert.equal(blocked.slotTaken(10), `port ${libp2p.port} is in use`);
   assert.deepEqual(notes, []);
 
-  for (let port = apiPortBase + 100; port < apiPortBase + 110; port++) await hold(t, port);
   const full = new TemporaryEdges(open(), { stamp: 'S', log });
   assert.equal(full.slotTaken(10), `port ${usual.port} is in use, and no other API port is free`);
   assert.deepEqual(notes, []);

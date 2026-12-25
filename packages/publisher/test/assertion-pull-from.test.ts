@@ -86,9 +86,10 @@ describe('rootless assertionPullFrom', () => {
         privateQuads: [q(ENTITY_1, 'urn:secret', '"Private"')],
       });
       await interruptClear(publisher, store, boundary);
-      const container = process.env.DKG_PULL_RECOVERY_BLAZEGRAPH_CONTAINER;
+      // CI names the container of its Blazegraph here, to restart the store itself too.
+      const container = process.env.BLAZEGRAPH_TEST_CONTAINER;
       if (container && (boundary === 4 || boundary === sealPredicates.length * 2)) {
-        if (!process.env.DKG_PULL_RECOVERY_BLAZEGRAPH_URL) throw new Error('Restart coverage requires Blazegraph URL');
+        if (!process.env.BLAZEGRAPH_TEST_URL) throw new Error('Restart coverage requires Blazegraph URL');
         execFileSync('docker', ['restart', container], { timeout: 60_000, stdio: 'pipe' });
         const deadline = Date.now() + 30_000;
         while (true) {
@@ -110,6 +111,7 @@ describe('rootless assertionPullFrom', () => {
       expect(new Set((await restarted.assertionQueryPrivate(CG, NAME, AGENT)).map(key)))
         .toEqual(new Set(finalized.privateQuads.map(key)));
     },
+    180_000, // a restart of the store may take 60 s, and its first answer another 30 s
   );
 
   it.each(['marker', 'archive-root', 'archive-version', 'remaining-field', 'operation-digest',

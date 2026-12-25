@@ -90,7 +90,7 @@ describe('shared named KA VM publication', () => {
     const update = vi.fn(async () => result);
     const buildAttestation = vi.fn(async () => attestation);
     const host = Object.setPrototypeOf({
-      store, chain: {}, peerId: 'peer', defaultAgentAddress: author, writeLocks: new Map(),
+      store, chain: {}, peerId: 'peer', defaultAgentAddress: author, localAgents: new Map(), writeLocks: new Map(),
       config: confirmedPublicationCatalogConfigV1(false),
       log: { warn, info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
       publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
@@ -163,7 +163,7 @@ describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal
     const update = vi.fn().mockRejectedValue(new Error('reached update'));
     const attest = vi.fn();
     const host = Object.setPrototypeOf({
-      store, chain: {}, peerId: 'peer', defaultAgentAddress: author,
+      store, chain: {}, peerId: 'peer', defaultAgentAddress: author, localAgents: new Map(),
       config: confirmedPublicationCatalogConfigV1(false), log: { warn: vi.fn(), info: vi.fn() },
       publisher: { hasSwmShareComplete: async () => true },
       resolveFinalizedAssertionPublishAuthor: async () => author,
@@ -212,7 +212,7 @@ describe('sealed publication deployment binding', () => {
     const store = new OxigraphStore();
     const update = vi.fn(); const publishFromSharedMemory = vi.fn();
     const host = Object.setPrototypeOf({
-      store, config: confirmedPublicationCatalogConfigV1(false),
+      store, localAgents: new Map(), config: confirmedPublicationCatalogConfigV1(false),
       resolveFinalizedAssertionPublishAuthor: async () => author,
       publisher: { publishFromSharedMemory, hasSwmShareComplete: async () => true }, update,
       chain: { getEvmChainId: async () => mismatch === 'chain' ? 100n : 31337n,

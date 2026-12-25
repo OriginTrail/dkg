@@ -185,7 +185,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
   it('fails closed when one of two covering RPCs is transiently unavailable', async () => {
     const failing = { id: 'failing' };
     const responding = { id: 'responding' };
-    const { adapter, fence } = providerQuorumFixture({
+    const { getNameHash, fence } = providerQuorumFixture({
       providers: [failing, responding],
       readNameHash: async (provider) => {
         if (provider === failing) {
@@ -202,7 +202,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     )).rejects.toThrow(
       /insufficient covering RPC quorum.*1 of 2 backends responded, need 2/i,
     );
-    expect(adapter.rebindContract).toHaveBeenCalledTimes(2);
+    expect(getNameHash).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -474,8 +474,8 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     const adapter: any = new EVMChainAdapter(minimalConfig());
     adapter.initialized = true;
     adapter.init = vi.fn(async () => {});
-    const first = { id: 'first' };
-    const second = { id: 'second' };
+    const first = { id: 'first', getBlockNumber: async () => 100 };
+    const second = { id: 'second', getBlockNumber: async () => 100 };
     adapter.providers = [first, second];
     adapter.rpcUrls = ['http://first.invalid', 'http://second.invalid'];
     adapter.validatedRpcEndpoint = vi.fn((provider) => new ValidatedRpcEndpoint(provider, 'https://fixture.invalid'));

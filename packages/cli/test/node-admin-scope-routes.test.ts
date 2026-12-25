@@ -345,10 +345,11 @@ describe('shared memory TTL setting', () => {
     authentication: AllowedHttpAuthentication,
     body = '',
     config: DkgConfig = {} as DkgConfig,
+    save: (config: DkgConfig) => Promise<void> = async () => {},
   ) {
     const res = fakeRes();
     const setSharedMemoryTtlMs = vi.fn();
-    const saveConfig = vi.fn(async () => {});
+    const saveConfig = vi.fn(save);
     const handled = await handleSharedMemoryTtlSettingsRequest({
       req: fakeReq(method, pathname, body),
       res: res as unknown as ServerResponse,
@@ -392,6 +393,20 @@ describe('shared memory TTL setting', () => {
     expect(r.config.workspaceTtlMs).toBe(7 * DAY_MS);
     expect(r.setSharedMemoryTtlMs).toHaveBeenCalledWith(7 * DAY_MS);
     expect(r.saveConfig).toHaveBeenCalledWith(r.config);
+  });
+
+  it('PUT: a save that fails leaves the running node with the value it had', async () => {
+    const running = { sharedMemoryTtlMs: 2 * DAY_MS, workspaceTtlMs: 2 * DAY_MS } as DkgConfig;
+    const written: Array<number | undefined> = [];
+    const r = await ttl('PUT', '/api/settings/shared-memory-ttl', OPERATOR, '{"ttlDays":7}', running, async (config) => {
+      written.push(config.sharedMemoryTtlMs);
+      throw new Error('no space left on device');
+    });
+    expect(r.status).toBe(500);
+    expect(r.body.error).toMatch(/no space left on device/);
+    expect(written).toEqual([7 * DAY_MS]);
+    expect(r.config).toEqual({ sharedMemoryTtlMs: 2 * DAY_MS, workspaceTtlMs: 2 * DAY_MS });
+    expect(r.setSharedMemoryTtlMs).not.toHaveBeenCalled();
   });
 
   it('PUT: rejects an invalid value from a node-operator token', async () => {

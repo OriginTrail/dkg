@@ -1,4 +1,4 @@
-import { jobFailureReason, type PromoteJob, type PromoteJobState } from '@origintrail-official/dkg-publisher';
+import { isStorageShortageCode, jobFailureReason, withStorageShortage, type PromoteJob, type PromoteJobState } from '@origintrail-official/dkg-publisher';
 
 // ── Async-promote wire schema (RFC §3.2 + §3.3) ──────────────────────────────
 //
@@ -20,6 +20,8 @@ export interface PromoteJobErrorView {
   diagnosticCode?: string;
   /** Which authority prerequisite a retryable attempt waited for (a closed-set token). */
   authorityReason?: string;
+  /** The lack of room behind the failure: `SNAPSHOT_STORAGE_CAPACITY` or `DISK_FULL`. The message says it in words. */
+  causeCode?: string;
   /**
    * A short reason (`jobFailureReason`): at most 512 characters, without transaction payloads, long
    * hex or request details, any URL reduced to its host. A row stored before reasons were bounded is
@@ -82,13 +84,16 @@ export function promoteJobToView(job: PromoteJob): PromoteJobView {
       isoFromEpochMs(job.attempt.lastError?.recordedAt) ?? isoFromEpochMs(job.updatedAt);
   }
 
+  const stored = job.attempt.lastError?.causeCode;
+  const causeCode = isStorageShortageCode(stored) ? stored : undefined;
   const lastError: PromoteJobErrorView | undefined = job.attempt.lastError
     ? {
         code: job.attempt.lastError.classification,
-        message: jobFailureReason(job.attempt.lastError.message),
+        message: jobFailureReason(withStorageShortage(job.attempt.lastError.message, causeCode)),
         retryable: job.attempt.lastError.retryable,
         ...(job.attempt.lastError.diagnosticCode ? { diagnosticCode: job.attempt.lastError.diagnosticCode } : {}),
         ...(job.attempt.lastError.authorityReason ? { authorityReason: job.attempt.lastError.authorityReason } : {}),
+        ...(causeCode ? { causeCode } : {}),
       }
     : undefined;
 
