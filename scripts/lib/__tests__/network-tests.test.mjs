@@ -373,6 +373,7 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
     console.log(JSON.stringify({ suites: ids.map(id => ({ id, result: id === "marketplace-flows" ? "FAIL:1" : "PASS", elapsedSeconds: 60 })) }))' > "$RESULTS_DIR/REPORT.json"
 # The upgrade starts a network of its own, with other keys.
 [ "$ONLY_SUITES" != upgrade-from-previous-release ] || { echo another > .devnet/node1/auth.token; echo 'the second network' > .devnet/node1/daemon.log; }
+[ -n "$ONLY_SUITES" ] || echo "the suite saw $(cat .devnet/node1/auth.token)" > "$RESULTS_DIR/suite.log"
 [ -z "$ONLY_SUITES" ]
 `);
   for (const [node, backend] of Object.entries(STORES)) write(path.join(dir, '.devnet', node, 'config.json'), JSON.stringify({ store: { backend } }));
@@ -398,6 +399,9 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
     'the logs of the network that the upgrade replaces are kept, with its keys hidden');
   assert.deepEqual(fs.readdirSync(path.join(out, 'logs/devnet-before-upgrade/node1')), ['daemon.log'], 'and no key file');
   assert.equal(fs.readFileSync(path.join(out, 'logs/devnet/node1/daemon.log'), 'utf8'), 'the second network\n');
+  assert.equal(fs.readFileSync(path.join(out, 'logs/run/results/comprehensive/suite.log'), 'utf8'), 'the suite saw <hidden>\n',
+    'a suite log keeps no key of the first network, which only its configuration had');
+  assert.ok(!fs.readdirSync(out, { recursive: true }).some((file) => String(file).endsWith('hidden-values.json')), 'the list of values is not uploaded');
 
   // One suite: only that one is asked for, and the reason why a network was unusable gets into its result.
   const [single] = planJobs(suites, { selection: 'rfc49-catalog' });
