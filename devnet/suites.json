@@ -158,7 +158,7 @@
       "about": "A reconnect does not send a message before its time" },
     { "id": "cg-registration-deposit", "group": "regression", "script": "scripts/devnet-test-cg-registration-deposit.sh", "skip": "SKIP_REGRESSIONS", "after": "issue-1561-rpc-throttle-retry", "minutes": 1,
       "about": "The deposit for a graph registration. Changes a setting of the whole chain and puts it back, so it is the last of its group" },
-    { "id": "upgrade-from-previous-release", "group": "upgrade", "script": "scripts/devnet-test-upgrade.sh", "env": { "DEVNET_UPGRADE_RESULTS": "${RESULTS}/upgrade" },
+    { "id": "upgrade-from-previous-release", "group": "upgrade", "script": "scripts/devnet-test-upgrade.sh", "env": { "DEVNET_UPGRADE_RESULTS": "${RESULTS}/upgrade", "DEVNET_UPGRADE_CONTROL_SKIPS": "1" },
       "skip": "SKIP_UPGRADE", "exit3": "SKIPPED", "minutes": 29,
       "about": "Every node of a network on the previous release restarts on this build with its data. Replaces the network with one of its own, so it is the last one" }
   ],
