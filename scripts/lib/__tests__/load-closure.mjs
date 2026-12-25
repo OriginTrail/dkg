@@ -83,7 +83,7 @@ export const UNFOLLOWED_LOADS = new Map([
     "agent-process.mjs beside it (AGENT_PROCESS) unless a caller passes its own, under tsx with a load hook when it records provenance; agent code with run.mjs's own route"],
   ['packages/agent/src/sync-verify-worker.ts: workerPath',
     "the agent's own sync-verify-worker-impl build (beside it, or under dist/), from agent source the agent rule routes"],
-  ['packages/chain/test/hardhat-harness.ts: hardhatCli()', "hardhat's CLI, resolved from node_modules, not a repository file"],
+  ['packages/chain/test/hardhat-harness.ts: hardhatCli', "hardhat's CLI, resolved from node_modules, not a repository file"],
   ['packages/cli/src/migration.ts: cmd',
     'the pnpm install and runtime build commands it runs in an update slot, a checkout outside the repository\'s files'],
   ['packages/cli/test/auto-update-versioned-e2e.test.ts: cmd', 'the git commands its git() helper runs in temporary repositories'],
