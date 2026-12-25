@@ -20,6 +20,7 @@ import {
 import {
   computeFlatKCRootV10,
   generateGraphKnowledgeAssetMetadata,
+  readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   withMaterializationLock,
 } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -29,11 +30,12 @@ import {
   materializeVerifiedGraphScopedAsset,
   type VerifiedGraphScopedAsset,
 } from '../sync/requester/graph-scoped-materialization.js';
-import type {
-  FinalizedVmExistingMaterializationVerifierV1,
-  FinalizedVmMaterializationReceiptV1,
-  FinalizedVmMaterializerV1,
-  FinalizedVmTransactionalMaterializerV1,
+import {
+  FinalizedVmNotHeldErrorV1,
+  type FinalizedVmExistingMaterializationVerifierV1,
+  type FinalizedVmMaterializationReceiptV1,
+  type FinalizedVmMaterializerV1,
+  type FinalizedVmTransactionalMaterializerV1,
 } from './finalized-vm-runtime-v1.js';
 
 const POST_READ_DIGEST_DOMAIN_V1 = ethers.toUtf8Bytes(
@@ -50,8 +52,8 @@ export interface FinalizedVmStoreMaterializerOptionsV1 {
 
 /**
  * Prove that a catalog-independent, chain-finalized VM assertion already
- * exists durably. This is required when the catalog carries a newer SWM row
- * and therefore cannot supply the older bytes finalized on chain.
+ * exists durably. This is required when the catalog lane cannot supply the
+ * bytes finalized on chain: its row is newer, or it has none for the asset.
  */
 export function createFinalizedVmStoreExistingMaterializationVerifierV1(
   options: FinalizedVmStoreMaterializerOptionsV1,
@@ -62,28 +64,41 @@ export function createFinalizedVmStoreExistingMaterializationVerifierV1(
     if (isCurrent?.() === false) {
       throw new Error('finalized VM accepted policy or roster is no longer current');
     }
+    const { contextGraphId } = request.catalogLane;
+    // An asset without a row here may be in any sub-graph: its own confirmed
+    // record says in which. Version, root and content are proved all the same.
+    const subGraphName = request.reason === 'no-row'
+      ? await confirmedSubGraphName(store, contextGraphId, request.candidate.ual)
+      : request.catalogLane.subGraphName ?? undefined;
     const resolution = await resolveConfirmedGraphScopedVm(store, {
-      contextGraphId: request.catalogLane.contextGraphId,
+      contextGraphId,
       ual: request.candidate.ual,
       assertionVersion: BigInt(request.candidate.assertionVersion),
       merkleRoot: ethers.getBytes(request.candidate.assertionRoot),
       kaId: BigInt(request.candidate.kaId),
       batchId: BigInt(request.candidate.kaId),
-      ...(request.catalogLane.subGraphName === null
-        ? {}
-        : { subGraphName: request.catalogLane.subGraphName }),
+      ...(subGraphName === undefined ? {} : { subGraphName }),
     });
     request.signal.throwIfAborted();
     if (isCurrent?.() === false) {
       throw new Error('finalized VM accepted policy or roster is no longer current');
     }
     if (resolution.status !== 'verified') {
-      throw new Error(
+      throw new FinalizedVmNotHeldErrorV1(
         `exact finalized VM ${request.candidate.ual} version `
           + `${request.candidate.assertionVersion} is ${resolution.status}`,
       );
     }
   });
+}
+
+async function confirmedSubGraphName(
+  store: TripleStore,
+  contextGraphId: string,
+  ual: string,
+): Promise<string | undefined> {
+  const stored = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual });
+  return stored.state === 'confirmed' ? stored.envelope.subGraphName : undefined;
 }
 
 interface FinalizedVmStoreStateV1 {

@@ -42,9 +42,11 @@ import {
   resolveAndVerifyRfc64FinalizedPolicyInSnapshotV1,
 } from './finalized-policy-verifier-v1.js';
 import {
+  FinalizedVmCompositionErrorV1,
   composeFinalizedVmSetV1,
   type ComposedFinalizedVmSetV1,
   type FinalizedVmCatalogLaneV1,
+  type FinalizedVmExistingMaterializationReasonV1,
   type FinalizedVmPlacementEvidenceV1,
 } from './finalized-vm-composer-v1.js';
 
@@ -78,10 +80,19 @@ export interface FinalizedVmExistingMaterializationVerificationRequestV1 {
   readonly catalogLane: Readonly<FinalizedVmCatalogLaneV1>;
   readonly finalizedContextGraph: Readonly<FinalizedContextGraphReadV1>;
   readonly candidate: Readonly<FinalizedVmChainCandidateV1>;
+  readonly reason: FinalizedVmExistingMaterializationReasonV1;
   readonly signal: AbortSignal;
 }
 
-/** Read-only positive proof that one exact chain-finalized VM is already durable. */
+/** The store was read, and it does not hold the exact finalized version. */
+export class FinalizedVmNotHeldErrorV1 extends Error {
+  override readonly name = 'FinalizedVmNotHeldErrorV1';
+}
+
+/**
+ * Read-only positive proof that one exact chain-finalized VM is already durable.
+ * Rejects with FinalizedVmNotHeldErrorV1 when it is not.
+ */
 export interface FinalizedVmExistingMaterializationVerifierV1 {
   (request: FinalizedVmExistingMaterializationVerificationRequestV1): Promise<void>;
 }
@@ -238,10 +249,19 @@ export function createFinalizedVmRuntimeV1(
             catalogLane: verified.composed.catalogLane,
             finalizedContextGraph: verified.finalizedContextGraph,
             candidate: prepared.candidate,
+            reason: prepared.reason,
             signal: request.signal,
           }));
         } catch (cause) {
           if (request.signal.aborted) request.signal.throwIfAborted();
+          if (prepared.reason !== 'newer-row' && cause instanceof FinalizedVmNotHeldErrorV1) {
+            // Not wrapped: the receiver reports exactly this class as known-incomplete.
+            throw new FinalizedVmCompositionErrorV1(
+              'finalized-vm-composition-incomplete',
+              `known-incomplete: no-authorized-provider for finalized KA ${prepared.candidate.kaId}`,
+              { cause },
+            );
+          }
           fail(
             'finalized-vm-runtime-materialization',
             `exact existing finalized VM proof failed at ordinal ${prepared.candidate.ordinal}`,
