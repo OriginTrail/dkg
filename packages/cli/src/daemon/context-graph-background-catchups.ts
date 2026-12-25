@@ -10,7 +10,7 @@ export function startBackgroundContextGraphCatchups(input: ActivationCatchupInpu
   daemonState.backgroundCatchups = owner;
   try {
     owner.retainTrigger(startActivationCatchups(input));
-    owner.retainTrigger(startContextGraphCatchupProgress());
+    owner.retainTrigger(startContextGraphCatchupProgress(input.agent));
   } catch (error) {
     owner.dispose();
     throw error;
