@@ -176,7 +176,7 @@ describe('RFC-64 unregistered authority seed fetch (agent)', () => {
     // Sending a join request records this node's join intent for the graph,
     // public or private, before any of its metadata or its seed is held here.
     const joiner = await receiver.registerAgent('joiner');
-    receiver.rememberJoinIntent(contextGraphId, joiner.agentAddress);
+    await receiver.rememberJoinIntent(contextGraphId, joiner.agentAddress);
     expect(Reflect.get(receiver, 'localApprovedAgentByCG').get(contextGraphId))
       .toBe(joiner.agentAddress.toLowerCase());
     if (sharedPrivateClaim) {
