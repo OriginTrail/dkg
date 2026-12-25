@@ -9,6 +9,9 @@ import { stripRdfLiteral } from './sparql-binding-literal.js';
 const DKG = 'http://dkg.io/ontology/';
 const SKOLEM_INFIX = '/.well-known/genid/';
 const IRIS_PER_QUERY = 500;
+/** Most other copies that are checked before one copy goes, and the most rows of one lookup that names them. */
+const OTHER_COPIES_CHECKED = 20;
+const OTHER_COPY_ROWS = 5_000;
 const log = new Logger('ReplacedVersionCopy');
 
 /**
@@ -18,7 +21,7 @@ const log = new Logger('ReplacedVersionCopy');
  *
  * Statements are removed only when together they give the Merkle root stored with the copy, and only while the KA's
  * own graph gives the KA's current one: the update that follows can still fail. The own graph is not touched, and
- * statements that a root-scoped KA is proven from stay. Best effort: a failure is logged and never fails the update;
+ * statements that a root-scoped KA is proven from, or that another KA's copy holds too, stay. Best effort: a failure is logged and never fails the update;
  * `listOldVersionCopies` finds the copy again then.
  */
 export async function removeCopyOfReplacedVersion(store: TripleStore, update: {
@@ -87,39 +90,106 @@ async function removeCopies(
   const rows = (found.type === 'bindings' ? found.bindings : []).map((row): Record<string, string> => ({ ...row, scopedMeta: onlyIn ?? row['scopedMeta'] }))
     .filter((row) => /^\d+\/_meta$/.test(row['scopedMeta'].slice(scopedPrefix.length)));
   if (rows.length === 0) return result;
-  const own = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(ka.assertionGraph)}> { ?s ?p ?o } }`);
-  const current = own.type === 'quads' ? own.quads.filter((quad) => !isTrustLevelQuad(quad)) : [];
-  result.statementsRead += current.length;
-  const givesRoot = (statements: Quad[], row: Record<string, string>, root: string | undefined) => root !== undefined
-    && toHex(computeFlatKCRootV10(statements, row['privateRoot'] ? [hexBytes(row['privateRoot'])] : [])) === hex(root);
+  const current = await ownStatements(store, ka.assertionGraph, result);
   // A later version can have the content of an earlier one, and then the copy may be the only complete place.
   if (!rows.every((row) => givesRoot(current, row, row['currentRoot']))) return { ...result, outcome: 'incomplete' };
   for (const row of rows) {
-    const scopedMeta = row['scopedMeta'];
-    const scopedData = scopedMeta.slice(0, -'/_meta'.length);
-    let statements = current;
-    if (!givesRoot(statements, row, row['root'])) {
-      // The copy is of an earlier version: what it says about the subjects the KA has now may be all of it.
-      statements = await statementsAbout(store, scopedData, statements.map((quad) => quad.subject));
-      result.statementsRead += statements.length;
-      if (!givesRoot(statements, row, row['root'])) { result.outcome = 'kept'; continue; }
-    }
-    const removable = await withoutRootScopedStatements(store, statements, [scopedMeta, metaGraph]);
-    // Kept statements stay attributable through the KA's rows.
-    const keepsRows = removable.length < statements.length;
-    const copyRows = keepsRows ? undefined : await store.query(`CONSTRUCT { <${ual}> ?p ?o } WHERE { GRAPH <${scopedMeta}> { <${ual}> ?p ?o } }`);
-    if (!keepsRows && asChangelogReader(store) && await isLastIn(store, scopedMeta, ual, scopedData, removable.length)) { result.outcome = 'kept'; continue; }
-    // In one request: rows without their statements, or a part of the statements, could not be confirmed any more.
-    await store.delete([
-      ...removable.map((quad) => ({ ...quad, graph: scopedData })),
-      ...(copyRows?.type === 'quads' ? copyRows.quads : []).map((quad) => ({ ...quad, graph: scopedMeta })),
-    ]);
-    if (keepsRows) result.outcome = 'kept';
-    else if (result.outcome === 'none') result.outcome = 'removed';
+    // One at a time per graph: two KAs that hold the same statement must not both leave it to the other.
+    const outcome = await withMaterializationLock(row['scopedMeta'], 'old copies', () => removeCopy(store, { ual, metaGraph }, row, current, result));
+    if (outcome === 'kept' || result.outcome === 'none') result.outcome = outcome;
   }
   return result;
 }
 
+async function removeCopy(
+  store: TripleStore, ka: { ual: string; metaGraph: string }, row: Record<string, string>, current: Quad[], result: OldVersionCopyResult,
+): Promise<'removed' | 'kept'> {
+  const { ual, metaGraph } = ka;
+  const scopedMeta = row['scopedMeta'];
+  const scopedData = scopedMeta.slice(0, -'/_meta'.length);
+  const statements = await confirmedCopy(store, scopedData, row, current, result);
+  if (!statements) return 'kept';
+  const removable = await withoutRootScopedStatements(store, statements, [scopedMeta, metaGraph]);
+  // Kept statements stay attributable through the KA's rows.
+  const keepsRows = removable.length < statements.length;
+  const copyRows = keepsRows ? undefined : await store.query(`CONSTRUCT { <${ual}> ?p ?o } WHERE { GRAPH <${scopedMeta}> { <${ual}> ?p ?o } }`);
+  if (!keepsRows && asChangelogReader(store) && await isLastIn(store, scopedMeta, ual, scopedData, removable.length)) return 'kept';
+  const alsoHeld = await heldByOtherCopies(store, { ...ka, scopedMeta, scopedData }, removable, result);
+  // In one request: rows without their statements, or a part of the statements, could not be confirmed any more.
+  await store.delete([
+    ...removable.filter((quad) => !alsoHeld.has(statementKey(quad))).map((quad) => ({ ...quad, graph: scopedData })),
+    ...(copyRows?.type === 'quads' ? copyRows.quads : []).map((quad) => ({ ...quad, graph: scopedMeta })),
+  ]);
+  return keepsRows ? 'kept' : 'removed';
+}
+
+/** The statements of a copy, or nothing when those about the KA's present subjects don't give the copy's Merkle root. */
+async function confirmedCopy(
+  store: TripleStore, scopedData: string, row: Record<string, string>, current: Quad[], result: OldVersionCopyResult,
+): Promise<Quad[] | undefined> {
+  if (givesRoot(current, row, row['root'])) return current;
+  // The copy is of an earlier version: what it says about the subjects the KA has now may be all of it.
+  const statements = await statementsAbout(store, scopedData, current.map((quad) => quad.subject));
+  result.statementsRead += statements.length;
+  return givesRoot(statements, row, row['root']) ? statements : undefined;
+}
+
+/**
+ * Which statements of a confirmed copy belong to another KA's copy as well. The graph has them once, and without them
+ * the other copy could not be confirmed any more. They go with the last copy that holds them, so every write leaves the
+ * other copies whole. A KA in its first version has the same statements in its own graph. For an updated one its copy
+ * is confirmed; one that can't be confirmed holds nothing back. What is still undecided after a number of them stays.
+ */
+async function heldByOtherCopies(
+  store: TripleStore, copy: { ual: string; metaGraph: string; scopedMeta: string; scopedData: string }, statements: Quad[],
+  result: OldVersionCopyResult,
+): Promise<Set<string>> {
+  const { ual, metaGraph, scopedMeta, scopedData } = copy;
+  const held = new Set<string>();
+  const others = new Map<string, { row: Record<string, string>; subjects: Set<string> }>();
+  const otherKa = `GRAPH <${metaGraph}> { ?ual <${DKG}assertionGraph> ?g ; <${DKG}assertionVersion> ?version }
+      GRAPH <${scopedMeta}> { ?ual <${DKG}merkleRoot> ?root }`;
+  for (const values of iriBatches(statements.map((quad) => quad.subject))) {
+    // Joined and not asked for with EXISTS: the embedded store would go through all copies for each statement then.
+    // sparql-scan-allow: R2 -- ?s is VALUES-bound to at most 500 subjects, so the store looks up only these
+    const same = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { SELECT DISTINCT ?s ?p ?o WHERE {
+      VALUES ?s { ${values} } GRAPH <${scopedData}> { ?s ?p ?o } GRAPH ?g { ?s ?p ?o } ${otherKa}
+      FILTER(?ual != <${ual}> && STR(?version) = "1")
+    } }`);
+    if (same.type === 'quads') for (const quad of same.quads) held.add(statementKey(quad));
+    const updated = await store.query(`SELECT DISTINCT ?s ?ual ?g ?root ?privateRoot WHERE {
+      VALUES ?s { ${values} } GRAPH ?g { ?s ?p ?o } ${otherKa}
+      OPTIONAL { GRAPH <${metaGraph}> { ?ual <${DKG}privateMerkleRoot> ?privateRoot } }
+      FILTER(?ual != <${ual}> && STR(?version) != "1")
+    } LIMIT ${OTHER_COPY_ROWS}`);
+    if (updated.type !== 'bindings') throw new Error('unexpected answer to the query for other copies');
+    if (updated.bindings.length === OTHER_COPY_ROWS) return new Set(statements.map(statementKey));
+    for (const row of updated.bindings) {
+      const other = others.get(row['ual']) ?? { row, subjects: new Set() };
+      others.set(row['ual'], { ...other, subjects: other.subjects.add(row['s']) });
+    }
+  }
+  let checked = 0;
+  for (const { row, subjects } of others.values()) {
+    const undecided = statements.filter((quad) => subjects.has(quad.subject) && !held.has(statementKey(quad)));
+    if (undecided.length === 0) continue;
+    const theirs = checked++ < OTHER_COPIES_CHECKED
+      ? await confirmedCopy(store, scopedData, row, await ownStatements(store, row['g'], result), result) : undecided;
+    for (const quad of theirs ?? []) held.add(statementKey(quad));
+  }
+  return held;
+}
+
+async function ownStatements(store: TripleStore, assertionGraph: string, result: OldVersionCopyResult): Promise<Quad[]> {
+  const own = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(assertionGraph)}> { ?s ?p ?o } }`);
+  const statements = own.type === 'quads' ? own.quads.filter((quad) => !isTrustLevelQuad(quad)) : [];
+  result.statementsRead += statements.length;
+  return statements;
+}
+
+const statementKey = ({ subject, predicate, object }: Quad) => `${subject} ${predicate} ${object}`;
+const givesRoot = (statements: Quad[], row: Record<string, string>, root: string | undefined) => root !== undefined
+  && toHex(computeFlatKCRootV10(statements, row['privateRoot'] ? [hexBytes(row['privateRoot'])] : [])) === hex(root);
 const hex = (literal: string) => stripRdfLiteral(literal).replace(/^0x/i, '').toLowerCase();
 const hexBytes = (literal: string) => Buffer.from(hex(literal), 'hex');
 
