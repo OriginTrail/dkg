@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TripleStoreAsyncPromoteQueue, CuratorRejectedError } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -5,6 +6,11 @@ import { createPromotePostCommitFailure, createPromoteRetryableFailure } from '@
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { daemonState } from '../src/daemon/state.js';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME, ROOTLESS_AUTHOR } from './_helpers/knowledge-asset-route.js';
+
+/** The answers that the MCP, OpenClaw and Hermes adapters' tests take for the daemon's. */
+const partialOutcomes = JSON.parse(readFileSync(
+  new URL('../../../tests/fixtures/partial-outcomes.json', import.meta.url), 'utf-8',
+)) as { oneShotShare: Array<{ httpStatus: number; answer: Record<string, unknown> }> };
 
 describe('knowledge asset share-errors', () => {
   const harness = createKnowledgeAssetRouteHarness();
@@ -201,7 +207,15 @@ describe('knowledge asset share-errors', () => {
     expect(res.body).toMatchObject({ code: 'PROMOTE_POST_COMMIT_FAILURE', retryable: true,
       recoveryState: 'pending', retryAction: 'resume_existing_knowledge_asset' });
     expect(res.body.recoveryStatusUrl).toBe(`/api/knowledge-assets/swm/share-jobs/${res.body.recoveryJobId}`);
-    if (mode === 'one-shot') expect(res.body).toMatchObject({ partial: true, failedPhase: 'swm-share', name: ASSERTION_NAME });
+    if (mode === 'one-shot') {
+      expect(res.body).toMatchObject({ partial: true, failedPhase: 'swm-share', name: ASSERTION_NAME });
+      const known = partialOutcomes.oneShotShare.find(({ answer }) => answer.recoveryState === 'pending')!;
+      expect(res.status).toBe(known.httpStatus);
+      expect(Object.keys(res.body).sort()).toEqual(Object.keys(known.answer).sort());
+      for (const field of ['created', 'status', 'sealed', 'publishReady', 'code', 'error', 'recoveryState', 'failedPhase']) {
+        expect(res.body[field], field).toEqual(known.answer[field]);
+      }
+    }
     const queue = new TripleStoreAsyncPromoteQueue(harness.shareStore!);
     expect(await queue.getStatus(res.body.recoveryJobId)).toMatchObject({ state: 'failed_retrying',
       attempt: { lastError: { diagnosticCode: 'PROMOTE_POST_COMMIT_FAILURE', retryable: true } } });
