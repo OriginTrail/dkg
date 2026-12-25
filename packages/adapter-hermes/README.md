@@ -151,7 +151,7 @@ with ownership metadata and leaves a non-managed file untouched.
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `daemon_url` | `http://127.0.0.1:9200` | DKG daemon HTTP URL. Env `DKG_DAEMON_URL` overrides at runtime. |
-| `dkg_home` | resolved from the target daemon | DKG config home used to read `auth.token`; supports monorepo `.dkg-dev` and packaged `.dkg` installs. |
+| `dkg_home` | resolved from the target daemon | DKG config home used to read `auth.token`; supports monorepo `.dkg-dev` and packaged `.dkg` installs. Setup leaves it out for an address that this home's token is not for (see below). |
 | `bridge.gatewayUrl` | `http://127.0.0.1:8642` | Hermes OpenAI-compatible API server base used by Node UI chat. |
 | `bridge.url` | unset | Optional custom loopback `/health`, `/send`, `/stream` bridge. |
 | `bridge.healthUrl` | derived | Optional health check URL tied to the configured transport base. |
@@ -164,6 +164,12 @@ with ownership metadata and leaves a non-managed file untouched.
 
 Environment token override order is `DKG_API_TOKEN`, `DKG_AUTH_TOKEN`, the
 setup-resolved `dkg_home`, `DKG_HOME`, then `~/.dkg`.
+
+The `auth.token` of a node home is used for a daemon at `localhost`, `127.x.x.x`
+or `[::1]`, or at the `apiHost` and port that the home's `config.json` names. For
+a daemon at any other address, set `DKG_AUTH_TOKEN` to that node's token, or set
+`dkg_home` next to `daemon_url` in `$HERMES_HOME/dkg.json` (setup rewrites that
+file).
 
 ## Hermes Memory Provider
 
@@ -328,6 +334,9 @@ daemon runs on Windows, use a daemon URL reachable from WSL:
 dkg hermes setup --profile research --daemon-url http://<windows-host-ip>:9200
 ```
 
+The daemon is then at another address than WSL2's own, so set `DKG_AUTH_TOKEN` to
+the Windows node's token (see [Adapter Config](#adapter-config)).
+
 ### Uninstall and reconnect
 
 `disconnect` is reversible:
@@ -426,4 +435,4 @@ Apache-2.0
 
 `dkg_query` supports a sub-graph together with any memory view. Use `sub_graph_name` in Hermes/OpenClaw or `subGraphName` in MCP. Exact assertion selectors require the working-memory view; exact verified-graph selectors target verifiable-memory; the legacy no-view selector remains supported. Omitting the WM owner keeps the daemon identity default, and explicit owners remain subject to daemon authorization.
 
-Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache.
+Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache. When a layer can't be read, the answer lists it in `not_searched` and says in `note` that hits may be missing.
