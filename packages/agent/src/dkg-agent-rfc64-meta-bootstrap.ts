@@ -248,12 +248,14 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
    * takes that back for a request that did not go out: a graph nobody asked to
    * join must not wait for a curator. The agent that was there before comes
    * back only while its own request is open or approved. With `unlessApproved`
-   * an approval that arrived meanwhile keeps the entry.
+   * an approval that arrived meanwhile keeps the entry. `previous` is the
+   * agent's own join state from before this request was recorded.
    */
   async rememberJoinIntent(
     this: DKGAgent,
     contextGraphId: string,
     agentAddress: string,
+    previous: { readonly status: string } | null = null,
   ): Promise<(unlessApproved?: boolean) => Promise<void>> {
     const intents = this.localApprovedAgentByCG;
     const joining = agentAddress.toLowerCase();
@@ -269,7 +271,8 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     };
     const current = intents.get(contextGraphId);
     // An approval kept by an older version has no request on record.
-    const approvedUnrecorded = current !== undefined && await statusOf(current) === undefined ? current : undefined;
+    const recorded = current === undefined || (current === joining ? previous : await statusOf(current));
+    const approvedUnrecorded = recorded ? undefined : current;
     const before = intents.get(contextGraphId);
     intents.set(contextGraphId, joining);
     return async (unlessApproved = false) => {
