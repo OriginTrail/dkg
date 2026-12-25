@@ -37,16 +37,16 @@ const content = (value: string): Quad[] => value.split('\n')
   .map(line => ({ subject: 'urn:test:asset', predicate: 'urn:test:value', object: `"${line}"`, graph: '' }));
 const rootOf = (value: string) => ethers.hexlify(computeFlatKCRootV10(content(value), [])).toLowerCase() as Digest32V1;
 
-interface OnChain { readonly number: bigint; readonly value: string; readonly version: string; readonly author?: EvmAddressV1 }
+interface OnChain { readonly number: bigint; readonly value: string; readonly version: string; readonly author?: EvmAddressV1; readonly owner?: EvmAddressV1 }
 
 /** A member's node, before the head of the author's root lane with these rows is applied. */
 async function memberNode(chain: readonly OnChain[], rows: readonly FinalizedVmPlacementEvidenceV1[]) {
   const rpc = createFinalizedVmLoopbackRpcV1({
     accessPolicy: 1, active: true, assertedAtChainId: RFC64_VM_CHAIN_ID, assertedAtKav10Address: RFC64_VM_KAV10,
     knowledgeAssetStorageAddress: RFC64_VM_KA_STORAGE,
-    assets: chain.map(({ number, value, version, author }) => ({
+    assets: chain.map(({ number, value, version, author, owner }) => ({
       assertionRoot: rootOf(value), assertionVersion: version, authorAddress: author ?? AUTHOR,
-      kaId: rfc64VmPackKaId(number), publisherAddress: RFC64_VM_PUBLISHER,
+      kaId: rfc64VmPackKaId(number), publisherAddress: RFC64_VM_PUBLISHER, ...(owner ? { ownerAddress: owner } : {}),
     })),
     blockHash: RFC64_VM_BLOCK_HASH, blockNumberQuantity: '0x7c', contextGraphStorageAddress: RFC64_VM_CG_STORAGE,
     nameHash: ethers.keccak256(ethers.toUtf8Bytes(GRAPH)) as never, networkId: RFC64_VM_NETWORK_ID,
@@ -75,6 +75,8 @@ async function memberNode(chain: readonly OnChain[], rows: readonly FinalizedVmP
   }));
   return {
     store,
+    ownersAsked: () => rpc.calls.filter(({ method, params }) => method === 'eth_call'
+      && (params[0] as { data: string }).data.startsWith(ethers.id('ownerOf(uint256)').slice(0, 10))).length,
     /** The node got this version over the chain. `stored` is what its graph holds, when that is something else. */
     hold: async (number: bigint, value: string, version: string, subGraphName?: string, stored = value) => {
       const graph = contextGraphLayerUri(GRAPH, MemoryLayer.VerifiableMemory, AUTHOR, Number(number), subGraphName);
@@ -282,5 +284,39 @@ describe('an asset that was transferred and updated by its new owner', () => {
     const node = await member();
     await node.hold(1n, value, version, subGraphName);
     await expectIncomplete(node.apply());
+  });
+});
+
+describe('a row newer than the version that another owner signed', () => {
+  const transferred = (owner?: EvmAddressV1) => [{ number: 1n, value: 'new owner', version: '2', author: NEW_OWNER, owner }];
+  const member = async (owner: EvmAddressV1 | undefined, rowVersion: string) => {
+    const node = await memberNode(transferred(owner), [await row(1n, 'former owner', rowVersion)]);
+    await node.hold(1n, 'new owner', '2');
+    return node;
+  };
+
+  it('stays when its author has got the asset back', async () => {
+    const node = await member(AUTHOR, '3');
+
+    const transaction = await node.apply();
+
+    expect(transaction.supersededKaIds).toEqual([]);
+    expect(transaction.materializationReceipts).toEqual([]);
+  });
+
+  it('is given up while somebody else owns the asset', async () => {
+    const node = await member(NEW_OWNER, '3');
+    expect((await node.apply()).supersededKaIds).toEqual([rfc64VmPackKaId(1n)]);
+  });
+
+  it('refuses the head while the owner can\'t be read', async () => {
+    const node = await member(undefined, '3');
+    await expect(node.apply()).rejects.toThrow();
+  });
+
+  it('is the only one for which the owner is asked', async () => {
+    const node = await member(AUTHOR, '1');
+    expect((await node.apply()).supersededKaIds).toEqual([rfc64VmPackKaId(1n)]);
+    expect(node.ownersAsked()).toBe(0);
   });
 });

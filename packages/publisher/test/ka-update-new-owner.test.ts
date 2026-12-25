@@ -26,6 +26,9 @@ const envelope = { contextGraphId: CG, contentScopeVersion: GRAPH_KA_CONTENT_SCO
 class OwnedAssetChain extends MockChainAdapter {
   readonly submitted: V10UpdateKAParams[] = [];
   constructor(readonly owner: () => string) { super('mock:31337', FORMER.address); }
+  /** Who signed a version, for the tests in which the chain can say it. */
+  versionAuthor: (version: bigint) => string = () => { throw new Error('no answer'); };
+  async getKnowledgeAssetVersionAuthor(_kaId: bigint, version: bigint): Promise<string> { return this.versionAuthor(version); }
   override async getKnowledgeAssetOwner(): Promise<string> { return this.owner(); }
   override async updateKnowledgeCollectionV10(params: V10UpdateKAParams): Promise<TxResult> {
     this.submitted.push(params);
@@ -167,6 +170,30 @@ describe('the settings of an asset after an update', () => {
     await asset.store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: UAL, predicate: 'http://www.w3.org/ns/prov#wasAttributedTo' });
     await expect(asset.update(signer, { publisherPeerId: 'next peer' })).resolves.toMatchObject({ status: 'confirmed' });
     expect(await asset.settings()).toEqual(expected);
+  });
+
+  const anew = { policy: ['"public"'], peer: ['"third peer"'], allowed: [] };
+  const kept = { policy: ['"allowList"'], peer: ['"third peer"'], allowed: ['"other reader"'] };
+  it.each([
+    ['stay with the later owner who signed it', NEXT, () => NEXT.address, kept],
+    ['start anew for the first owner, who got the asset back', FORMER, () => NEXT.address, anew],
+    ['start anew for a third owner', STRANGER, () => NEXT.address, anew],
+    ['start anew for a later owner when the chain does not answer', NEXT, () => { throw new Error('no answer'); }, anew],
+    ['start anew for a later owner when the chain names nobody', NEXT, () => ethers.ZeroAddress, anew],
+  ])('of a second version whose record lost its author: %s', async (_what, signer, versionAuthor, expected) => {
+    let owner = NEXT;
+    const asset = await published(() => owner.address, first);
+    await asset.update(NEXT, { publisherPeerId: 'next peer', accessPolicy: 'allowList', allowedPeers: ['other reader'] });
+    await asset.store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: UAL, predicate: 'http://www.w3.org/ns/prov#wasAttributedTo' });
+    owner = signer;
+    const asked = vi.fn<(version: bigint) => string>(versionAuthor);
+    asset.chain.versionAuthor = asked;
+
+    await expect(asset.update(signer, { assertionVersion: 3, publisherPeerId: 'third peer' })).resolves.toMatchObject({ status: 'confirmed' });
+
+    expect(asked.mock.calls).toEqual([[2n]]);
+    expect(await asset.settings()).toEqual(expected);
+    expect(await asset.author()).toEqual([did(signer)]);
   });
 });
 

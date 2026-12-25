@@ -12,8 +12,9 @@
  *
  * What is remembered is the asset's confirmed record as it was at the proof,
  * together with the version and root that the chain named. The answer counts
- * only while the record is still the same and the graph has as many triples;
- * a copy that was replaced or removed fails one of the two and is proved anew.
+ * only while the record is still the same and the graph has as many triples; a
+ * copy that was removed, or replaced by another version, is proved anew. Other
+ * content of the same size beside an untouched record would not be noticed.
  * Both reads stay small, however large the asset is. The memory belongs to one
  * process, so a restart proves everything once more.
  */

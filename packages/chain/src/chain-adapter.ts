@@ -2481,6 +2481,9 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    */
   getLatestMerkleRootAuthor?(kaId: bigint, options?: ChainReadOptions): Promise<string>;
 
+  /** The same for one version of `kaId`, counted from 1. Rejects when the chain has no such version. */
+  getKnowledgeAssetVersionAuthor?(kaId: bigint, version: bigint): Promise<string>;
+
   /**
    * Context graph id that hosts `kaId`, sourced from
    * `ContextGraphStorage.kaToContextGraph[kaId]`. The on-chain

@@ -41,6 +41,7 @@ describe('UpdateHandler graph-scoped updates', () => {
   let chainRoot: Uint8Array;
   let chainRootCount: bigint;
   let chainAuthor: string | undefined;
+  let versionAuthor: (version: bigint) => Promise<string>;
   let chainVerificationCount: number;
   let duringVerification: () => Promise<void>;
   let writeLocks: Map<string, Promise<void>>;
@@ -55,6 +56,7 @@ describe('UpdateHandler graph-scoped updates', () => {
     chainRoot = new Uint8Array(32);
     chainRootCount = 2n;
     chainAuthor = undefined;
+    versionAuthor = async () => { throw new Error('no answer'); };
     chainVerificationCount = 0;
     duringVerification = async () => {};
     writeLocks = new Map();
@@ -73,6 +75,7 @@ describe('UpdateHandler graph-scoped updates', () => {
         };
       },
       getKAContextGraphId: async () => 42n,
+      getKnowledgeAssetVersionAuthor: (_kaId: bigint, version: bigint) => versionAuthor(version),
     } as unknown as ChainAdapter;
     handler = new UpdateHandler(store, chain, events, {
       knownBatchContextGraphs: new Map([[KA_ID.toString(), CG]]),
@@ -253,6 +256,37 @@ describe('UpdateHandler graph-scoped updates', () => {
       ? record.bindings.filter(row => row['p'] === predicate).map(row => row['o']) : [];
     expect(await store.countQuads(vmGraph)).toBe(1);
     expect(objects(`${PROV}wasAttributedTo`)).toEqual([`did:dkg:agent:${chainAuthor}`]);
+    expect({
+      policy: objects(`${DKG}accessPolicy`), peer: objects(`${DKG}publisherPeerId`), allowed: objects(`${DKG}allowedPeer`),
+    }).toEqual(expected);
+  });
+
+  it.each([
+    ['keeps the settings of a later owner', NEW_OWNER, NEW_OWNER, former],
+    ['starts anew for the first owner, who got the asset back', NEW_OWNER, AUTHOR, { policy: ['"public"'], peer: ['"replay-peer"'], allowed: [] }],
+    ['starts anew for a later owner when the chain does not answer', undefined, NEW_OWNER, { policy: ['"public"'], peer: ['"replay-peer"'], allowed: [] }],
+  ])('%s, when the record of a second version lost its author', async (_what, secondAuthor, thirdAuthor, expected) => {
+    await seedPriorMetadata();
+    await store.deleteByPattern({ graph: META, subject: UAL, predicate: `${PROV}wasAttributedTo` });
+    await store.deleteByPattern({ graph: META, subject: UAL, predicate: `${DKG}assertionVersion` });
+    await store.insert([{ subject: UAL, predicate: `${DKG}assertionVersion`, object: `"2"^^<${XSD}integer>`, graph: META }]);
+    chainRootCount = 3n;
+    chainAuthor = thirdAuthor;
+    const asked: bigint[] = [];
+    versionAuthor = async (version) => {
+      asked.push(version);
+      if (secondAuthor === undefined) throw new Error('no answer');
+      return secondAuthor;
+    };
+    const quad = { subject: 'urn:new:a', predicate: 'urn:p:value', object: '"a"', graph: '' };
+
+    await handler.handle(message([quad], [], { assertionVersion: '3' }), 'forwarding-peer');
+
+    const record = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${UAL}> ?p ?o } }`);
+    const objects = (predicate: string) => record.type === 'bindings'
+      ? record.bindings.filter(row => row['p'] === predicate).map(row => row['o']) : [];
+    expect(asked).toEqual([2n]);
+    expect(objects(`${PROV}wasAttributedTo`)).toEqual([`did:dkg:agent:${thirdAuthor}`]);
     expect({
       policy: objects(`${DKG}accessPolicy`), peer: objects(`${DKG}publisherPeerId`), allowed: objects(`${DKG}allowedPeer`),
     }).toEqual(expected);
