@@ -38,5 +38,6 @@ test('an answer that is no result is an error, never an empty list of rows', asy
   assert.match((await devnet.rows(1, {})).error, /INVALID_BINDINGS/);
   [status, body] = [503, { error: 'busy' }];
   assert.match((await devnet.rows(1, {})).error, /HTTP_ERROR, HTTP 503/);
+  assert.throws(() => devnet.stored(1, '?s ?p ?o'), /the store of node 1 could not be read/);
   await assert.rejects(devnet.ask(1, 'GET', '/api/status'), /node 1 GET \/api\/status: HTTP 503 .*busy/);
 });
