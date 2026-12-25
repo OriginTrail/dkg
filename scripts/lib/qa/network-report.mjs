@@ -20,10 +20,11 @@ export function storeProblem(stores) {
 }
 
 /** The result file of one job. `reportDirs` hold the REPORT.json files that devnet-comprehensive.sh wrote. */
-export function jobResult({ name, suites, reportDirs, stores, commit, version, attempt, problem }) {
+export function jobResult({ name, suites, network, reportDirs, stores, commit, version, attempt, problem }) {
+  const alone = network === 'none';
   const seen = new Map(reportDirs.flatMap((dir) => readJson(join(dir, 'REPORT.json'))?.suites ?? []).map((suite) => [suite.id, suite]));
   return {
-    name, commit, version, attempt, stores, problem: problem || storeProblem(stores),
+    name, commit, version, attempt, stores: alone ? 'no devnet' : stores, problem: problem || (alone ? null : storeProblem(stores)),
     suites: suites.map((id) => ({ id, result: seen.get(id)?.result ?? 'NOT_RUN', seconds: seen.get(id)?.elapsedSeconds ?? 0 })),
   };
 }
@@ -36,6 +37,7 @@ const inWords = (result) => WORDS[result] ?? result.replace(/^FAIL:3$/, 'FAIL (s
 
 /** "1-2 oxigraph-server, 3-4 blazegraph, 5-6 sparql-http" */
 export function storesInWords(stores) {
+  if (typeof stores === 'string') return stores;
   const groups = [];
   for (const [node, store] of Object.entries(stores ?? {})) {
     const n = Number(node.slice(4)), last = groups.at(-1);
@@ -47,7 +49,8 @@ export function storesInWords(stores) {
 
 /**
  * The whole run. `jobs` is the plan, so a job without a result file still has its rows. A run passes when every suite
- * of the plan passed, on the planned commit, on a network with the right stores.
+ * of the plan passed, on the planned commit, on a network with the right stores. Jobs that the plan calls advisory are
+ * in the table but do not decide; a run with nothing else in it does not pass.
  */
 export function summarizeRun(jobs, results, commit) {
   const rows = jobs.flatMap((job) => {
@@ -56,21 +59,25 @@ export function summarizeRun(jobs, results, commit) {
     return job.suites.map((id) => {
       const suite = got?.suites.find((candidate) => candidate.id === id);
       const result = suite?.result ?? 'NO_RESULT';
-      return { job: job.name, id, result, seconds: suite?.seconds ?? 0, passed: result === 'PASS' && !problem, problem,
+      return { job: job.name, id, advisory: Boolean(job.advisory), result, seconds: suite?.seconds ?? 0, passed: result === 'PASS' && !problem, problem,
         version: got?.version ?? null, commit: got?.commit ?? null, stores: got?.stores ?? null, attempt: got?.attempt ?? null };
     });
   });
-  return { commit, passed: rows.length > 0 && rows.every((row) => row.passed), rows };
+  const deciding = rows.filter((row) => !row.advisory);
+  return { commit, passed: deciding.length > 0 && deciding.every((row) => row.passed), rows };
 }
 
 const cell = (text) => String(text).replaceAll('|', '\\|').replaceAll('\n', ' ');
 
 export function runTable({ commit, passed, rows }, { title = 'Network tests' } = {}) {
   const failed = rows.filter((row) => !row.passed);
-  const lines = [`## ${title}: ${passed ? 'all passed' : `${failed.length} of ${rows.length} did not pass`}`, '', `Commit \`${commit}\``, '',
+  const onlyWarnings = passed && failed.length > 0;
+  const lines = [`## ${title}: ${failed.length || !passed ? `${failed.length} of ${rows.length} did not pass${onlyWarnings ? ', none of them required' : ''}` : 'all passed'}`,
+    '', `Commit \`${commit}\``, '',
     '| Suite | Network | Result | Minutes | Version | Store of each node |', '|---|---|---|---:|---|---|'];
   for (const row of rows) {
-    const result = [row.passed ? 'PASS' : `**${inWords(row.result)}**`, row.problem, row.attempt > 1 ? `attempt ${row.attempt}` : null].filter(Boolean).join('; ');
+    const result = [row.passed ? 'PASS' : `**${inWords(row.result)}**`, row.problem, row.attempt > 1 ? `attempt ${row.attempt}` : null,
+      row.advisory && !row.passed ? 'only a warning' : null].filter(Boolean).join('; ');
     const version = row.commit ? `${row.version} (${row.commit.slice(0, 10)})` : 'unknown';
     lines.push(`| ${[row.id, row.job, result, (row.seconds / 60).toFixed(1), version, storesInWords(row.stores)].map(cell).join(' | ')} |`);
   }
@@ -82,3 +89,7 @@ export function runTable({ commit, passed, rows }, { title = 'Network tests' } =
   }
   return `${lines.join('\n')}\n`;
 }
+
+/** One line for the page of the run about every suite that did not pass. */
+export const annotations = ({ rows }) => rows.filter((row) => !row.passed)
+  .map((row) => `::${row.advisory ? 'warning' : 'error'} title=${row.id}::${[inWords(row.result), row.problem].filter(Boolean).join('; ').replaceAll('%', '%25').replaceAll('\n', ' ')}`);

@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 export const IN_A_ROW = 'all-in-a-row';
 export const MAX_TIMES = 10;
+// GitHub refuses a matrix with more.
+const MOST_JOBS = 256;
 // GitHub stops a job after six hours, whatever its own limit says.
 const LONGEST_JOB_MINUTES = 355;
 // Install, download the build, start the network and save the logs.
@@ -25,6 +27,15 @@ export function readSuites(file = new URL('../../../devnet/suites.json', import.
 
 const words = (text) => String(text ?? '').split(/[\s,]+/).filter(Boolean);
 
+// What a run can take besides names. `night` takes the same suites as `all`, but only the ones marked `required` decide
+// whether the run passes.
+const SELECTIONS = {
+  none: () => false,
+  all: () => true,
+  night: () => true,
+  comprehensive: ({ extra }) => !extra,
+};
+
 function named(suites, ids) {
   const unknown = ids.filter((id) => !suites.some((suite) => suite.id === id));
   if (unknown.length) throw new Error(`unknown suite: ${unknown.join(', ')}. Known: ${suites.map(({ id }) => id).join(', ')}`);
@@ -43,25 +54,50 @@ export function selectSuites(suites, env) {
 }
 
 /** The file that has to exist for a suite, from the repository's root. */
-export const suiteFile = (suite) => suite.extra ? `devnet/${suite.id}/vitest.config.ts` : suite.script;
+export const suiteFile = (suite) => suite.script ?? `devnet/${suite.id}/${needsNetwork(suite) ? 'vitest.config.ts' : 'package.json'}`;
+
+/** The recovery harnesses start their own nodes and need no devnet. */
+export const needsNetwork = ({ network }) => network !== 'none';
+
+/** The script of package.json that starts an extra without a script of its own. */
+export const rootScript = (suite) => suite.pnpm ?? `test:devnet:${suite.id}`;
 
 /** The shell command of a suite, with every ${NAME} filled in from `values`. */
 export function suiteCommand(suite, values) {
-  if (suite.extra) return `pnpm test:devnet:${suite.id}`;
   const fill = (text) => text.replace(/\$\{(\w+)\}/g, (_, name) => {
     if (values[name] === undefined) throw new Error(`${suite.id} needs ${name}`);
     return values[name];
   });
   const env = Object.entries(suite.env ?? {}).map(([name, value]) => `${name}=${fill(value)}`);
-  return [...(env.length ? ['env', ...env] : []), fill(`\${REPO_ROOT}/${suite.script}`), ...(suite.args ?? []).map(fill)].join(' ');
+  const command = suite.script
+    ? [...(suite.extra && suite.script.endsWith('.mjs') ? ['node'] : []), fill(`\${REPO_ROOT}/${suite.script}`)] : ['pnpm', rootScript(suite)];
+  return [...(env.length ? ['env', ...env] : []), ...command, ...(suite.args ?? []).map(fill)].join(' ');
+}
+
+/** What can run one after the other on the same network: the comprehensive suites, then the extras marked for it. */
+export const suitesInARow = (suites) => suites.filter(({ extra, inARow }) => !extra || inARow);
+
+/** The newest release tag below `version`: what DEVNET_VERSION_LAYOUT calls `prev`. */
+export function previousRelease(tags, version) {
+  const parts = (text) => /^v?(\d+)\.(\d+)\.(\d+)$/.exec(text)?.slice(1).map(Number);
+  const compare = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  const current = parts(version.replace(/[-+].*$/, ''));
+  const older = tags.filter((tag) => parts(tag) && compare(parts(tag), current) < 0).sort((a, b) => compare(parts(a), parts(b)));
+  if (!older.length) throw new Error(`no release tag below ${version}`);
+  return older.at(-1);
 }
 
 const minutesOf = (suites) => suites.reduce((sum, { minutes }) => sum + minutes, 0);
 
-function job(name, suites, copy) {
+function job(name, suites, copy, selection) {
   const minutes = minutesOf(suites);
   const limit = Math.min(15 + 2 * minutes, LONGEST_JOB_MINUTES - AROUND_THE_SUITES_MINUTES);
-  return { name: copy ? `${name}-${copy}` : name, suites: suites.map(({ id }) => id), minutes, limit, timeout: limit + AROUND_THE_SUITES_MINUTES };
+  return {
+    name: copy ? `${name}-${copy}` : name, suites: suites.map(({ id }) => id), minutes, limit, timeout: limit + AROUND_THE_SUITES_MINUTES,
+    // What the network starts with on top of the workflow's settings; the suites that share it take the first one's.
+    network: suites[0].network ?? {},
+    advisory: selection === 'night' && !suites.some(({ required }) => required),
+  };
 }
 
 /**
@@ -72,9 +108,8 @@ export function planJobs(suites, { selection = 'all', times = 1, inARow = false 
   const count = Number(times);
   if (!Number.isInteger(count) || count < 1 || count > MAX_TIMES) throw new Error(`times must be a whole number from 1 to ${MAX_TIMES}`);
   const asked = words(selection);
-  const wanted = asked.length === 1 && asked[0] === 'none' ? []
-    : asked.length === 1 && asked[0] === 'all' ? suites
-      : named(suites, asked);
+  const all = asked.length === 1 && Object.hasOwn(SELECTIONS, asked[0]) ? asked[0] : '';
+  const wanted = all ? suites.filter(SELECTIONS[all]) : named(suites, asked);
   const networks = new Map();
   for (const suite of wanted) {
     const first = suite.after ?? suite.id;
@@ -83,10 +118,11 @@ export function planJobs(suites, { selection = 'all', times = 1, inARow = false 
   const jobs = [];
   for (const [first, ids] of networks) {
     const together = named(suites, [first, ...ids]);
-    for (let copy = 1; copy <= count; copy++) jobs.push(job(first, together, count > 1 ? copy : 0));
+    for (let copy = 1; copy <= count; copy++) jobs.push(job(first, together, count > 1 ? copy : 0, all));
   }
-  if (inARow) jobs.push(job(IN_A_ROW, suites, 0));
+  if (inARow) jobs.push(job(IN_A_ROW, suitesInARow(suites), 0, all));
   if (!jobs.length) throw new Error('no suite selected');
+  if (jobs.length > MOST_JOBS) throw new Error(`${jobs.length} jobs are more than GitHub takes (${MOST_JOBS}): name fewer suites, or run them less often`);
   return jobs.sort((a, b) => b.minutes - a.minutes);
 }
 
@@ -99,7 +135,12 @@ function main([command]) {
     }
   } else if (command === 'jobs') {
     console.log(JSON.stringify(planJobs(suites, { selection: env.SUITES, times: env.TIMES, inARow: env.IN_A_ROW === 'true' })));
-  } else throw new Error('usage: devnet-suites.mjs list|jobs');
+  } else if (command === 'extras-in-a-row') {
+    console.log(suitesInARow(suites).filter(({ extra }) => extra).map(({ id }) => id).join(' '));
+  } else if (command === 'previous-release') {
+    const { version } = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'));
+    console.log(previousRelease(words(readFileSync(0, 'utf8')), version));
+  } else throw new Error('usage: devnet-suites.mjs list|jobs|extras-in-a-row|previous-release');
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

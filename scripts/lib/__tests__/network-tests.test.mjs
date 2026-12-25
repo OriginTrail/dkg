@@ -6,9 +6,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { IN_A_ROW, planJobs, readSuites, selectSuites, suiteCommand, suiteFile } from '../qa/devnet-suites.mjs';
+import { IN_A_ROW, needsNetwork, planJobs, previousRelease, readSuites, rootScript, selectSuites, suiteCommand, suiteFile, suitesInARow } from '../qa/devnet-suites.mjs';
 import { collectSecrets, createMasker, saveLogs } from '../qa/network-logs.mjs';
-import { jobResult, nodeStores, runTable, storeProblem, storesInWords, summarizeRun } from '../qa/network-report.mjs';
+import { annotations, jobResult, nodeStores, runTable, storeProblem, storesInWords, summarizeRun } from '../qa/network-report.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
@@ -32,11 +32,17 @@ test('every suite of the list can run: its file exists, its command is complete,
     assert.ok(fs.existsSync(path.join(root, suiteFile(suite))), suite.id);
     assert.ok(Number.isInteger(suite.minutes) && suite.minutes > 0 && suite.about, suite.id);
     assert.doesNotMatch(suiteCommand(suite, values), /\$\{|\t|\n/, suite.id);
-    if (suite.extra) {
-      assert.ok(all.includes(suite.id), suite.id);
-      assert.ok(scripts[`test:devnet:${suite.id}`].includes(`devnet/${suite.id}/`), suite.id);
-    } else assert.ok(fs.statSync(path.join(root, suite.script)).mode & 0o100, `${suite.script} is executable`);
+    if (suite.extra && !suite.script) {
+      assert.equal(all.includes(suite.id), needsNetwork(suite), suite.id);
+      assert.ok(scripts[rootScript(suite)], suite.id);
+      if (needsNetwork(suite)) assert.ok(scripts[rootScript(suite)].includes(`devnet/${suite.id}/`), suite.id);
+    } else if (!suite.script.endsWith('.mjs') || !suite.extra) assert.ok(fs.statSync(path.join(root, suite.script)).mode & 0o100, `${suite.script} is executable`);
     if (suite.after) assert.ok(suites.findIndex(({ id }) => id === suite.after) < suites.indexOf(suite), `${suite.id} runs after ${suite.after}`);
+    // Settings of a network that only the first of its suites could have asked for would be lost.
+    if (suite.after) assert.equal(suite.network ?? suite.required, undefined, suite.id);
+    for (const [name, value] of Object.entries(needsNetwork(suite) ? suite.network ?? {} : {})) {
+      assert.ok(/^DEVNET_\w+$/.test(name) && /^\S+$/.test(value), `${suite.id}: ${name}`);
+    }
   }
   assert.throws(() => suiteCommand(suites.find(({ id }) => id === 'devnet-soak-rs'), { REPO_ROOT: '/r' }), /needs SOAK_RS_SECONDS/);
 });
@@ -44,7 +50,7 @@ test('every suite of the list can run: its file exists, its command is complete,
 test('a local run without switches takes the 18 comprehensive suites and none of the extras', () => {
   const ids = selectSuites(suites, {}).map(({ id }) => id);
   assert.equal(ids.length, 18);
-  assert.deepEqual(suites.filter(({ id }) => !ids.includes(id)).map(({ id }) => id), ['ka-lifecycle-cli', 'core-peers-features', 'marketplace-flows']);
+  assert.ok(suites.filter(({ id }) => ids.includes(id)).every(({ extra }) => !extra));
   // SKIP_RFC49 has always worked with any value, the other switches with 1 only.
   assert.equal(selectSuites(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0' }).length, 17);
   assert.equal(selectSuites(suites, { SKIP_PROBES: '1' }).length, 13);
@@ -57,6 +63,7 @@ test('all suites: one network each, but a suite that reads the traces of another
   assert.deepEqual(jobs.filter((job) => job.suites.length > 1).map((job) => job.suites),
     [['devnet-full-sweep', 'probe-cg-phonebook', 'probe-ack-rejection-reasons']]);
   assert.deepEqual(jobs.map(({ minutes }) => minutes), jobs.map(({ minutes }) => minutes).sort((a, b) => b - a), 'the longest first');
+  assert.ok(jobs.every((job) => !job.advisory), 'started by hand, every suite has to pass');
   for (const job of planJobs(suites, { inARow: true })) {
     assert.ok(job.limit > job.minutes && job.timeout > job.limit && job.timeout < 360, `${job.name}: GitHub stops a job after six hours`);
   }
@@ -67,11 +74,39 @@ test('one suite, one suite several times, and all in a row', () => {
     [['devnet-full-sweep', ['devnet-full-sweep', 'probe-ack-rejection-reasons']]], 'it brings the suite along whose logs it reads');
   assert.deepEqual(planJobs(suites, { selection: 'rfc49-catalog', times: '3' }).map((job) => [job.name, job.suites]),
     [1, 2, 3].map((copy) => [`rfc49-catalog-${copy}`, ['rfc49-catalog']]));
-  assert.deepEqual(planJobs(suites, { selection: 'none', inARow: true }).map((job) => [job.name, job.suites]), [[IN_A_ROW, suites.map(({ id }) => id)]]);
+  assert.deepEqual(planJobs(suites, { selection: 'none', inARow: true }).map((job) => [job.name, job.suites]), [[IN_A_ROW, suitesInARow(suites).map(({ id }) => id)]]);
   assert.throws(() => planJobs(suites, { selection: 'rfc49' }), /unknown suite: rfc49\. Known: v10-rc-validation/);
   assert.throws(() => planJobs(suites, { selection: 'none' }), /no suite selected/);
   assert.throws(() => planJobs(suites, { selection: '' }), /no suite selected/);
+  assert.throws(() => planJobs(suites, { times: '10' }), /jobs are more than GitHub takes \(256\)/);
   for (const times of ['0', '11', '1.5', 'x']) assert.throws(() => planJobs(suites, { times }), /whole number from 1 to 10/, times);
+});
+
+test('the night takes every suite, and only the required ones decide', () => {
+  const night = planJobs(suites, { selection: 'night' });
+  assert.deepEqual(night.map(({ name }) => name), planJobs(suites).map(({ name }) => name));
+  assert.deepEqual(night.filter((job) => !job.advisory).flatMap((job) => job.suites).sort(), ['agent-restart-gossip', 'greenfield-10min', 'node-store-persistence']);
+  assert.deepEqual(planJobs(suites, { selection: 'comprehensive' }).flatMap((job) => job.suites).sort(),
+    suites.filter(({ extra }) => !extra).map(({ id }) => id).sort());
+});
+
+test('a suite brings its own command, environment and network settings along', () => {
+  const values = { REPO_ROOT: '/r', DEVNET_DIR: '/d', API_PORT_BASE: '9201' };
+  const command = (suite) => suiteCommand({ extra: true, ...suite }, values);
+  assert.equal(command({ id: 'a' }), 'pnpm test:devnet:a');
+  assert.equal(command({ id: 'a', pnpm: 'test:m1:a', env: { X: '1' } }), 'env X=1 pnpm test:m1:a');
+  assert.equal(command({ id: 'a', script: 'scripts/a.sh', env: { AUTH: '${DEVNET_DIR}/t' } }), 'env AUTH=/d/t /r/scripts/a.sh');
+  assert.equal(command({ id: 'a', script: 'scripts/a.mjs' }), 'node /r/scripts/a.mjs');
+  const [job] = planJobs(suites, { selection: 'mixed-version' });
+  assert.deepEqual(job.network, { DEVNET_VERSION_LAYOUT: 'all:current,edges:prev' });
+  assert.deepEqual(planJobs(suites, { selection: 'rfc49-catalog' })[0].network, {});
+});
+
+test('the previous release is the newest one below this version', () => {
+  const tags = ['v10.2.4', 'v10.2.10', 'v9.9.9', 'v10.2.3', 'v10.2.5-rc.1', 'nightly'];
+  assert.equal(previousRelease(tags, '10.2.4'), 'v10.2.3');
+  assert.equal(previousRelease(tags, '10.2.11'), 'v10.2.10');
+  assert.throws(() => previousRelease(['v10.2.4'], '10.2.4'), /no release tag below/);
 });
 
 test('keys, tokens and addresses do not get into the saved logs; hashes and loopback addresses stay', async (t) => {
@@ -153,6 +188,20 @@ test('the table has a row for every planned suite, and only a full set of passes
   assert.equal(summarizeRun([], [], COMMIT).passed, false, 'nothing ran');
 });
 
+test('an advisory suite that fails is marked and warns, a required one fails the run', () => {
+  const jobs = [{ name: 'a', suites: ['a'], advisory: false }, { name: 'b', suites: ['b'], advisory: true }];
+  const failed = { suites: [{ id: 'b', result: 'FAIL:1', seconds: 3 }] };
+  const warned = summarizeRun(jobs, [passing('a', ['a']), passing('b', [], failed)], COMMIT);
+  assert.equal(warned.passed, true);
+  assert.match(runTable(warned), /1 of 2 did not pass, none of them required/);
+  assert.match(runTable(warned), /\| b \| b \| \*\*FAIL \(exit 1\)\*\*; only a warning \|/);
+  assert.deepEqual(annotations(warned), ['::warning title=b::FAIL (exit 1)']);
+  const lost = summarizeRun(jobs, [passing('b', ['b'])], COMMIT);
+  assert.equal(lost.passed, false);
+  assert.match(annotations(lost)[0], /^::error title=a::no result from the job/);
+  assert.equal(summarizeRun([jobs[1]], [passing('b', ['b'])], COMMIT).passed, false, 'nothing that decides ran');
+});
+
 test('the summary command fails the run when a job left no result', (t) => {
   const dir = temporary(t);
   write(path.join(dir, 'results/a.json'), JSON.stringify(passing('a', ['a'])));
@@ -192,12 +241,28 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
   assert.equal(saved.status, 0, saved.stderr);
   const result = JSON.parse(fs.readFileSync(path.join(out, 'result/all-in-a-row.json'), 'utf8'));
   assert.deepEqual([result.commit, result.problem, result.stores], [COMMIT, null, STORES]);
-  assert.deepEqual(result.suites.map(({ id }) => id), suites.map(({ id }) => id));
+  assert.deepEqual(result.suites.map(({ id }) => id), suitesInARow(suites).map(({ id }) => id));
   assert.deepEqual(result.suites.filter((suite) => suite.result !== 'PASS'), [{ id: 'marketplace-flows', result: 'FAIL:1', seconds: 60 }]);
   assert.ok(fs.existsSync(path.join(out, 'logs/run/results/comprehensive/REPORT.json')), 'the complete report is kept');
 
   // One suite: only that one is asked for, and the reason why a network was unusable gets into its result.
   const [single] = planJobs(suites, { selection: 'rfc49-catalog' });
+  // The harnesses start their own nodes: no devnet, not the runner that needs one, and no store to complain about.
+  const [harness] = planJobs(suites, { selection: 'rfc64-m0-public-baseline' });
+  for (const [exit, result] of [[0, 'PASS'], [7, 'FAIL:7'], [124, 'CANCELLED']]) {
+    fs.rmSync(work, { recursive: true, force: true });
+    tool('bin/pnpm', `#!/bin/bash\necho "started $*"; exit ${exit}\n`);
+    const own = { ...env, JOB: JSON.stringify(harness) };
+    const started = spawnSync('bash', [path.join(dir, 'scripts/devnet-network-job.sh'), 'start'], { env: own, encoding: 'utf8' });
+    assert.deepEqual([started.status, started.stdout], [0, 'This suite starts its own nodes.\n']);
+    const ran = spawnSync('bash', [path.join(dir, 'scripts/devnet-network-job.sh'), 'run'], { env: own, encoding: 'utf8' });
+    assert.equal(ran.status, exit, ran.stderr);
+    assert.match(ran.stdout, /started test:m0:rfc64-public-baseline/);
+    spawnSync(process.execPath, [path.join(dir, 'scripts/devnet-network-job.mjs'), 'save'], { env: own });
+    const kept = JSON.parse(fs.readFileSync(path.join(out, 'result/rfc64-m0-public-baseline.json'), 'utf8'));
+    assert.deepEqual([kept.suites[0].result, kept.problem, kept.stores], [result, null, 'no devnet']);
+  }
+
   fs.rmSync(work, { recursive: true });
   const one = spawnSync('bash', [path.join(dir, 'scripts/devnet-network-job.sh'), 'run'], { env: { ...env, JOB: JSON.stringify(single) }, encoding: 'utf8' });
   assert.match(one.stdout, /selection=\[rfc49-catalog\]/);
@@ -206,9 +271,45 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
   assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'result/rfc49-catalog.json'), 'utf8')).problem, 'Docker did not answer');
 });
 
-test('the workflow starts by hand, reads only, needs no secret, limits every job and uses the network of a release run', () => {
+test('a network starts, and its suite runs, with the settings the suite asks for; older nodes get the previous release', (t) => {
+  const dir = temporary(t), work = path.join(dir, 'work'), githubEnv = path.join(dir, 'github-env');
+  for (const file of ['devnet/suites.json', 'scripts/devnet-network-job.sh', 'scripts/devnet-network-job.mjs',
+    ...['devnet-suites', 'network-logs', 'network-report'].map((name) => `scripts/lib/qa/${name}.mjs`)]) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.copyFileSync(path.join(root, file), path.join(dir, file));
+  }
+  write(path.join(dir, 'package.json'), '{"version":"1.2.3"}');
+  const tool = (file, text) => { write(path.join(dir, file), `#!/bin/bash\n${text}\n`); fs.chmodSync(path.join(dir, file), 0o755); };
+  tool('bin/docker', 'exit 0');
+  tool('bin/lsof', 'exit 0');
+  tool('bin/timeout', 'while [[ "$1" == -* ]]; do shift; done; shift; exec "$@"');
+  tool('bin/git', 'if [ "$1" = ls-remote ]; then printf "a\\trefs/tags/v1.2.3\\nb\\trefs/tags/v1.2.2\\nc\\trefs/tags/v1.1.9\\n"; else echo "git $*" >> git-calls; fi');
+  write(path.join(dir, 'packages/cli/blazegraph-image-metadata.cjs'), 'console.log("image")');
+  tool('scripts/devnet.sh', 'env | grep ^DEVNET_ | sort > start-env');
+  tool('scripts/devnet-comprehensive.sh', 'env | grep ^DEVNET_SNAPSHOT | sort > suite-env');
+  write(path.join(dir, '.devnet/node1/auth.token'), 'made-up-token\n');
+  for (const [node, backend] of Object.entries(STORES)) write(path.join(dir, '.devnet', node, 'config.json'), JSON.stringify({ store: { backend } }));
+  const go = (command, id) => {
+    const env = { ...process.env, PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`, JOB: JSON.stringify(planJobs(suites, { selection: id })[0]),
+      NETWORK_WORK: work, GITHUB_ENV: githubEnv, DEVNET_RPC_BUDGET: 'shipped' };
+    for (const name of ['DEVNET_DIR', 'DEVNET_PREV_VERSION', 'DEVNET_VERSION_LAYOUT']) delete env[name];
+    const ran = spawnSync('bash', [path.join(dir, 'scripts/devnet-network-job.sh'), command], { env, encoding: 'utf8' });
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+    return fs.readFileSync(path.join(dir, command === 'start' ? 'start-env' : 'suite-env'), 'utf8');
+  };
+  assert.match(go('start', 'greenfield-10min'), /^DEVNET_ENABLE_PUBLISHER=0\nDEVNET_RPC_BUDGET=local$/m);
+  assert.doesNotMatch(go('start', 'rfc49-catalog'), /DEVNET_ENABLE_PUBLISHER|DEVNET_PREV_VERSION|=local/);
+  assert.equal(go('run', 'snapshot-finalized-cleanup').split('\n').length, 4, 'a suite may restart a node, which reads them again');
+  assert.match(go('start', 'mixed-version'), /^DEVNET_PREV_VERSION=v1\.2\.2$[^]*^DEVNET_VERSION_LAYOUT=all:current,edges:prev$/m);
+  assert.equal(fs.readFileSync(path.join(dir, 'git-calls'), 'utf8'), 'git fetch --quiet --depth 1 origin refs/tags/v1.2.2:refs/tags/v1.2.2\n');
+  assert.equal(fs.readFileSync(githubEnv, 'utf8'), 'DEVNET_PREV_VERSION=v1.2.2\n');
+});
+
+test('the workflow starts by hand or in the nightly, reads only, needs no secret, limits every job and uses the network of a release run', () => {
   const source = read('.github/workflows/network-tests.yml'), workflow = parse(source);
-  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch', 'workflow_call']);
+  assert.deepEqual(workflow.on.workflow_call, workflow.on.workflow_dispatch, 'the nightly has the same inputs');
+  assert.equal(workflow.jobs.network['continue-on-error'], '${{ matrix.job.advisory }}');
   assert.deepEqual(workflow.permissions, { contents: 'read' });
   assert.doesNotMatch(source, /secrets\./);
   for (const [name, job] of Object.entries(workflow.jobs)) {

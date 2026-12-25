@@ -2,13 +2,32 @@ name: Network tests
 run-name: "Network tests: ${{ inputs.suites }}${{ inputs.times != '1' && format(', {0} times', inputs.times) || '' }}${{ inputs.in_a_row && ', all in a row' || '' }} (${{ inputs.commit || github.ref_name }})"
 
 # The devnet suites of devnet/suites.json, side by side: one build, then a fresh six-node network for every suite.
-# Started by hand, on the branch or tag chosen under "Use workflow from". No secret is used and nothing is written back.
+# Started by hand, on the branch or tag chosen under "Use workflow from", and by the nightly in ci.yml with `night`: all
+# suites, of which only those marked `required` turn it red. No secret is used and nothing is written back.
 # How to read the result and what it does not show: scripts/lib/qa/README.md, "Side by side on GitHub's machines".
 on:
   workflow_dispatch:
     inputs:
       suites:
-        description: "all, none, or names from devnet/suites.json with spaces between them"
+        description: "all, comprehensive, night, none, or names from devnet/suites.json with spaces between them"
+        type: string
+        default: all
+      times:
+        description: "How often each suite runs, every time on a network of its own (1 to 10)"
+        type: string
+        default: '1'
+      in_a_row:
+        description: "One more job: all suites in a row on the same network (about two and a half hours)"
+        type: boolean
+        default: false
+      commit:
+        description: "An older commit of the chosen branch or tag (empty: its newest)"
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      suites:
+        description: "all, comprehensive, night, none, or names from devnet/suites.json with spaces between them"
         type: string
         default: all
       times:
@@ -113,6 +132,8 @@ jobs:
         job: ${{ fromJSON(needs.build.outputs.jobs) }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.job.timeout }}
+    # In the nightly, a suite that isn't required yet only warns.
+    continue-on-error: ${{ matrix.job.advisory }}
     env:
       # The settings of the release's devnet run. Nodes 1-2: managed Oxigraph, 3-4: Blazegraph, 5-6: external Oxigraph.
       DEVNET_ENABLE_PUBLISHER: '1'

@@ -274,11 +274,15 @@ a skip flag.
 
 The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
 and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
-same time. It takes about 50 minutes; the same suites in a row take about two and
-a half hours. Start it by hand for a branch or tag:
+same time. All 74 suites take about an hour and a half (estimated, not measured
+yet); the 18 of a release run about 50 minutes. The nightly calls it on
+`testnet-canary` with the word `night` (see
+[the nightly profile](../../../docs/ci-nightly-profile.md#devnet-suites)). Start it
+by hand for a branch or tag:
 
 ```bash
 gh workflow run network-tests.yml --ref main                              # every suite once
+gh workflow run network-tests.yml --ref main -f suites=comprehensive      # the suites of a release run
 gh workflow run network-tests.yml --ref main -f suites=rfc49-catalog -f times=5
 gh workflow run network-tests.yml --ref main -f suites=none -f in_a_row=true
 gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
@@ -288,7 +292,7 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
   table says how often it passed.
 - **In a row** (`in_a_row`) runs all suites on one network: first
   `devnet-comprehensive.sh` without any selection, with its complete report, then
-  the extras. Some defects only show on a network that has been used for a while,
+  the extras marked `inARow`. Some defects only show on a network that has been used for a while,
   so the side-by-side run does not replace it.
 - **Two suites share the network of `devnet-full-sweep`**, because they read what
   an earlier suite left behind. `probe-ack-rejection-reasons` publishes nothing and
@@ -297,7 +301,8 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
   warning. In the list they carry `after`. Asked for alone, they bring the sweep along.
 - **The network** has the settings of a release run: publisher on, the shipped RPC
   budget, managed Oxigraph on nodes 1-2, Blazegraph on 3-4, external Oxigraph on
-  5-6. A job fails when a container is missing; `devnet.sh` alone would go on with
+  5-6. A suite can add settings of its own (`network`), which the table doesn't
+  show. The recovery harnesses start their own nodes and get no devnet. A job fails when a container is missing; `devnet.sh` alone would go on with
   another store.
 - **The result** is one table on the page of the run: suite, result, minutes,
   version and commit, and the store of each node. A suite without a result counts

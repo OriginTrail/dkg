@@ -4,14 +4,14 @@
 //   mask                copy standard input to standard output, masked
 //   save                write the job's result file and its masked logs
 //   summary DIR         write the table of the whole run from the result files in DIR
-// `save` never fails because of a failed suite, `summary` does.
+// `save` never fails because of a failed suite. `summary` does, except for the suites that only warn in the nightly.
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { collectSecrets, createMasker, saveLogs } from './lib/qa/network-logs.mjs';
-import { jobResult, nodeStores, runTable, storeProblem, storesInWords, summarizeRun } from './lib/qa/network-report.mjs';
+import { annotations, jobResult, nodeStores, runTable, storeProblem, storesInWords, summarizeRun } from './lib/qa/network-report.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const { env } = process;
@@ -30,7 +30,7 @@ if (command === 'stores') {
   const work = needed('NETWORK_WORK'), out = needed('NETWORK_OUT'), job = JSON.parse(needed('JOB'));
   const reports = join(work, 'results'), problemFile = join(work, 'problem.txt');
   const result = jobResult({
-    name: job.name, suites: job.suites, attempt: Number(env.GITHUB_RUN_ATTEMPT || 1), stores: nodeStores(devnet),
+    name: job.name, suites: job.suites, network: job.network, attempt: Number(env.GITHUB_RUN_ATTEMPT || 1), stores: nodeStores(devnet),
     reportDirs: existsSync(reports) ? readdirSync(reports, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map(({ name }) => join(reports, name)) : [],
     commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim(),
     version: JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version,
@@ -49,5 +49,6 @@ if (command === 'stores') {
   writeFileSync('network-tests.md', table);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, table);
   console.log(table);
+  for (const line of annotations(run)) console.log(line);
   process.exitCode = run.passed ? 0 : 1;
 } else throw new Error('usage: devnet-network-job.mjs stores|mask|save|summary DIR');
