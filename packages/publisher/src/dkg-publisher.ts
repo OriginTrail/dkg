@@ -19,7 +19,7 @@ import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type Assertio
 import { resetAssertionLifecycle } from './assertion-lifecycle-reset.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
-import { assertWorkingMemoryLifecycleMutable } from './working-memory-lifecycle.js';
+import { assertWorkingMemoryLifecycleMutable, explainDiscardRefusal } from './working-memory-lifecycle.js';
 import { PublishedSnapshotRetirement } from './published-snapshot-retirement.js';
 import type { Quad, SharedMemoryGraphScope, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AuthorSigner, ChainAdapter, OnChainPublishResult, AddBatchToContextGraphParams } from '@origintrail-official/dkg-chain';
@@ -8679,12 +8679,10 @@ export class DKGPublisher implements Publisher {
     subGraphName?: string,
   ): Promise<void> {
     DKGPublisher.validateOptionalSubGraph(subGraphName);
-    await this.assertGraphScopedLifecycleWritable(
-      contextGraphId,
-      agentAddress,
-      name,
-      subGraphName,
-    );
+    await this.assertGraphScopedLifecycleWritable(contextGraphId, agentAddress, name, subGraphName).catch(error => explainDiscardRefusal(error, {
+      store: this.store, contextGraphId, name, agentAddress, subGraphName,
+      readPrivateDraft: () => this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name, subGraphName),
+    }));
     await this.assertNoUnfinishedAssertionPromote(
       contextGraphId,
       name,
