@@ -1,6 +1,6 @@
 import { classifyWritePreflightFailure } from '@origintrail-official/dkg-agent/write-preflight-attribution';
 import { recordWritePreflightUnavailable, type WritePreflightDiagnosticFailure, type WritePreflightDiagnostics, type WritePreflightRescueOutcome } from './write-preflight-diagnostics.js';
-import { evaluateExactWritePreflight, rescueWriteTargetWithoutStore } from './write-context-graph-preflight.js';
+import { evaluateExactWritePreflight, isWalletScopedContextGraphId, rescueWriteTargetWithoutStore, type SubscribedGraphKnowledge } from './write-context-graph-preflight.js';
 import type { CoalescingProbeAgent } from './write-preflight-coalescing.js';
 export { WRITE_PREFLIGHT_CHAIN_RESCUE_TIMEOUT_MS } from './write-context-graph-preflight.js';
 import { classifyReconcileUnavailable } from './reconcile-unavailable.js';
@@ -44,7 +44,7 @@ import {
   type ContextGraphReadAuthorityAttribution,
 } from './read-authority-diagnostics.js';
 import { enforceSignedRequestPostBody } from '../auth.js';
-import { knownNotWritableAnswer, resolveAwaitingWriteReadiness, type ContextGraphSubscriptionReader, type KnownNotWritable, type WriteReadinessOutcome } from './context-graph-write-readiness.js';
+import { knownNotWritableAnswer, resolveAwaitingWriteReadiness, type ContextGraphSubscriptionReader, type KnownNotWritable } from './context-graph-write-readiness.js';
 import type { CorsAllowlist } from './state.js';
 import { admissionStep, noteAdmissionResponse } from './async-admission-trace.js';
 import { isStoreInternalLimit, storeInternalLimitResponseBody } from './store-internal-limit.js';
@@ -787,10 +787,6 @@ function uniqueStrings(values: Iterable<string>): string[] {
   return [...new Set(values)];
 }
 
-function isWalletScopedContextGraphId(id: string): boolean {
-  return /^0x[0-9a-fA-F]{40}\//.test(id);
-}
-
 function isShadowLikeBareContextGraphRow(row: ExistingContextGraphRow): boolean {
   const id = typeof row.id === "string" ? row.id : "";
   if (!id || id.includes("/")) return false;
@@ -828,8 +824,8 @@ async function contextGraphRowIsWritable(
   return false;
 }
 
-function rejectKnownNonWritableContextGraph(res: ServerResponse, raw: string, outcome: WriteReadinessOutcome): null {
-  const answer = knownNotWritableAnswer(raw, outcome);
+function rejectKnownNonWritableContextGraph(res: ServerResponse, ...refused: Parameters<typeof knownNotWritableAnswer>): null {
+  const answer = knownNotWritableAnswer(...refused);
   jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
   return null;
 }
@@ -879,12 +875,12 @@ export function resolveRequiredWriteContextGraphId(...args: Parameters<typeof re
   const [agent, contextGraphId, res, opts] = args;
   return admissionStep(res, 'write_preflight', () => resolveAwaitingWriteReadiness(agent,
     (afterWait) => resolveWriteContextGraphIdOnce(agent, contextGraphId, res, afterWait ? { ...opts, freshProbe: true } : opts),
-    (raw, outcome) => rejectKnownNonWritableContextGraph(res, raw, outcome), res));
+    (raw, outcome, undescribed) => rejectKnownNonWritableContextGraph(res, raw, outcome, undescribed), res));
 }
 
 /** One pass of {@link resolveRequiredWriteContextGraphId}: a known graph that is not writable here is returned, not answered. */
 async function resolveWriteContextGraphIdOnce(
-  agent: {
+  agent: SubscribedGraphKnowledge & {
     listContextGraphs(opts?: {
       callerAgentAddress?: string | null;
     }): Promise<ExistingContextGraphRow[]>;
@@ -963,7 +959,7 @@ async function resolveWriteContextGraphIdOnce(
     return rejectUnknownContextGraph(res, raw);
   }
   if (exactDecision.kind === "rejectNonWritable") {
-    return { notWritable: candidateId, raw };
+    return { notWritable: candidateId, raw, undescribed: exactDecision.undescribed };
   }
   if (exactDecision.kind === "validationUnavailable") {
     return contextGraphValidationUnavailable(res, exactDecision.errorMessage, exactDecision.attribution, 'not-attempted', opts.writePreflightDiagnostics, opts.renderUnavailable);
