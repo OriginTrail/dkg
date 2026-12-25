@@ -90,7 +90,7 @@ test('by default waits out the longest first read pause of a node', async () => 
   assert.equal(now(), 180_000);
 });
 
-test('by default waits out a pause that begins a while after the first question, and only one', async () => {
+test('by default waits out a pause that begins a while after the first question, and none after that window', async () => {
   const { now, sleep } = clock();
   const paused = (from, until) => now() >= from && now() < until;
   await observeAuthorityTargets(targets, async () => paused(25_000, 97_000) ? unavailable : good, { now, sleep });
@@ -99,6 +99,13 @@ test('by default waits out a pause that begins a while after the first question,
   await assert.rejects(observeAuthorityTargets(targets, async () => (
     again.now() < 20_000 || again.now() >= 95_000 ? unavailable : good), { now: again.now, sleep: again.sleep }), /lost readable authority/);
   assert.equal(again.now(), 95_000);
+});
+
+test('a question that ran out of its time does not use up the time for a pause', async () => {
+  const { now, sleep } = clock();
+  await observeAuthorityTargets(targets, async () => (
+    now() === 5_000 ? outOfTime : now() >= 30_000 && now() < 102_000 ? unavailable : good), { now, sleep });
+  assert.equal(now(), 180_000);
 });
 
 test('a pause of one node does not use up the time of another', async () => {
@@ -116,7 +123,7 @@ test('before the change, a pause that begins at a later graph gets its whole tim
   const found = await captureAuthorityTargets(async (_node, _route, body) => {
     if (!body) return { status: 200, body: { contextGraphs: ids.map((id, index) => ({ id, onChainId: String(index + 1) })) } };
     if (body.contextGraphId === 'a' && asked++ < 5) return outOfTime;
-    return body.contextGraphId === 'c' && now() < 80_000 ? unavailable : good;
+    return body.contextGraphId === 'c' && now() < 100_000 ? unavailable : good;
   }, [1], { now, sleep });
   assert.deepEqual(found.map(({ id }) => id), ids);
 });
