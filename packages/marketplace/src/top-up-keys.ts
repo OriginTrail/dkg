@@ -15,6 +15,9 @@
  *   value again until it moves (a top-up by hand) or the epoch ends.
  * - An automatic top-up's key is the subscription's value before it
  *   (`autoTopUpKey`), after `auto/`: a key a caller sends cannot hold a `/`.
+ * - The key of a plan's addition to a funded epoch names the subscription and
+ *   the first service added (`planTopUpKey`), after `plan/`. A service that a
+ *   kept key names (`topUpsNaming`) goes into no other addition.
  */
 import type { AutoTopUps } from './auto-top-up.js';
 import { serviceToWire, type PlannedService, type PlannedServiceWire } from './plan.js';
@@ -104,6 +107,23 @@ export function autoTopUpsOf(keys: ReadonlyMap<string, TopUpKey>, subscriptionId
     }
   }
   return { added, before };
+}
+
+/** The key of a plan's addition of `services` to a subscription. While it is kept, no other addition has its services. */
+export function planTopUpKey(subscriptionId: string, services: readonly PlannedService[]): string {
+  return `plan/${subscriptionId.toLowerCase()}/${services[0]!.serviceId.toLowerCase()}`;
+}
+
+/** Each service that a top-up kept for the subscription names, whoever sent it: its key, and whether its outcome is unknown. */
+export function topUpsNaming(keys: ReadonlyMap<string, TopUpKey>, subscriptionId: string): Map<string, { key: string; open: boolean }> {
+  const named = new Map<string, { key: string; open: boolean }>();
+  for (const [key, k] of keys) {
+    if (k.subscriptionId !== subscriptionId.toLowerCase() || k.closed) continue;
+    for (const { serviceId } of servicesOf(k.request)) {
+      if (!named.get(serviceId.toLowerCase())?.open) named.set(serviceId.toLowerCase(), { key, open: !k.done });
+    }
+  }
+  return named;
 }
 
 /** A request's services, as `topUpRequestOf` wrote them. */

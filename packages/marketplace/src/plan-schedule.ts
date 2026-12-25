@@ -123,9 +123,12 @@ export async function scheduleView(buyer: Buyer, plan: StandingPlan | null): Pro
       if (missing.length > 0) {
         // Checked as the job's top-up of it would be.
         const check = await buyer.dryRunTopUp(subscription.subscriptionId, missing);
+        // One sent before whose outcome is not known is not sent again.
+        const { open } = await buyer.upgradeNow(plan, subscription.subscriptionId, budgets);
+        const refusal = open === undefined ? check.refusal?.code : 'TopUpOutcomeUnknown';
         push({
-          from: epoch, to: epoch, state: check.refusal ? 'refused' : 'scheduled', each: check.cost, budgets: missing.length, source: sourceOf(subscription),
-          ...(check.refusal ? { refusal: check.refusal.code } : {}), paysAt: paysAt(epoch),
+          from: epoch, to: epoch, state: refusal ? 'refused' : 'scheduled', each: check.cost, budgets: missing.length, source: sourceOf(subscription),
+          ...(refusal ? { refusal } : {}), paysAt: paysAt(epoch),
         });
       }
     } else if (renews) {
