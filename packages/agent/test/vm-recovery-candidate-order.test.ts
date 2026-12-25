@@ -26,6 +26,16 @@ describe('VM recovery candidate transport tiers', () => {
       .toEqual(['stream', 'stream-two', 'other', 'stream-setback', 'other-setback']);
     expect(order(undefined, 'outsider').order).toEqual(order().order);
   });
+  it('asks the holders of a private graph first inside each tier, in the order given', () => {
+    const holderFirst = orderVmRecoveryCandidates({
+      candidatePeerIds: ['first', 'second', 'curator', 'deliverer', 'tired-curator'],
+      holderPeerIds: ['deliverer', 'curator', 'tired-curator', 'not-connected'],
+      lastAttemptedPeerId: 'tired-curator',
+      hasSetback: (peerId) => peerId.startsWith('tired-'),
+      isHeldOff: (peerId) => peerId.startsWith('tired-'),
+    });
+    expect(holderFirst.order).toEqual(['deliverer', 'curator', 'first', 'second', 'tired-curator']);
+  });
   it('sends nodes that leave a busy stream peer to different ones, and changes nothing before that', () => {
     const cores = ['busy', 'a', 'b', 'c'];
     const first = (localPeerId: string, busy: boolean) => orderVmRecoveryCandidates({ candidatePeerIds: [...cores, 'other'],
