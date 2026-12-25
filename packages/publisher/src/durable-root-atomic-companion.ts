@@ -37,10 +37,12 @@ export interface DurableRootAtomicCompanionResolver {
  * that passes on its own. It resolves once the resolver would admit this
  * asset, or when its own bound ends; it never rejects and reserves nothing,
  * so the resolver may still refuse afterwards. A seam that can wait calls it
- * right before the synchronous resolve.
+ * right before the synchronous resolve, or after a refusal, and never while it
+ * holds a lock that whoever makes the resolver refuse may need. `limitMs` is
+ * the time the caller has left; a wait with a shorter bound of its own keeps it.
  */
 export type DurableRootCompanionAdmissionWait = (
-  input: Readonly<Pick<DurableRootMaterializationIdentity, 'contextGraphId' | 'kaUal'>>,
+  input: Readonly<Pick<DurableRootMaterializationIdentity, 'contextGraphId' | 'kaUal'> & { limitMs?: number }>,
 ) => Promise<void>;
 
 /**
