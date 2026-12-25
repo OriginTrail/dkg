@@ -9,7 +9,7 @@ import type { PublicSnapshotMode } from "./public-snapshot-evidence.js";
 export interface AgentQueryOptions {
   contextGraphId?: string;
   accessDenied?: "empty" | "error";
-  /** Require routing to preserve every selected graph. */
+  /** @deprecated No effect: a query always reads every graph selected for it, or is refused. */
   requireCompleteGraphScope?: boolean;
   redactQuery?: boolean;
   maxResponseBytes?: number;
