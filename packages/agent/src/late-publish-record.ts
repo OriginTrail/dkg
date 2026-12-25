@@ -246,10 +246,12 @@ async function readUpdateRequest(
   agent: DKGAgent, { contextGraphId, name, kaUal, opts }: { contextGraphId: string; name: string; kaUal: string; opts?: FinalizedAssertionVmPublishOptions },
 ): Promise<KnowledgeAssetVmPublishRequest> {
   const request = await agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, { ...opts, directUpdate: true });
+  const scope = createGraphKnowledgeAssetScope(kaUal, request.assertionVersion!);
   const { accessPolicy, allowedPeers }: Pick<KnowledgeAssetVmPublishRequest, 'accessPolicy' | 'allowedPeers'> =
     await agent.publisher['resolveGraphScopedUpdateAccessMeta'](
-      contextGraphMetaUri(contextGraphId), kaUal,
-      { contextGraphId, quads: [], publisherPeerId: agent['node'].peerId.toString() }, (request.privateTripleCount ?? 0) > 0);
+      contextGraphMetaUri(contextGraphId), scope,
+      { contextGraphId, quads: [], publisherPeerId: agent['node'].peerId.toString() }, (request.privateTripleCount ?? 0) > 0,
+      scope.agentAddress);
   return { ...request, accessPolicy, allowedPeers };
 }
 

@@ -10,13 +10,13 @@ import {
   assertionLifecycleUri, buildAssertionSealQuads, buildAuthorAttestationTypedData,
   canonicalGraphScopedAuthorSealFromAssertionSealV1, contextGraphAssertionUri, contextGraphMetaUri,
   createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
-  createOperationContext,
+  contextGraphSharedMemoryMetaUri, createOperationContext,
   projectCanonicalGraphScopedAuthorSealRowsV1, type AssertionSeal,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import {
   DKGPublisher, SWM_SHARE_COMPLETE_PRED, VM_CURRENT_ASSERTION_PRED, computeFlatKCRootV10,
-  generateSubGraphRegistration,
+  generateSubGraphRegistration, workspaceKnowledgeAssetHeadSubject,
 } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -236,6 +236,25 @@ describe('the seal of a catalog share, when the curator publishes the asset', ()
       contextGraphId: CG, ual: scope.ual, agentAddress: scope.agentAddress, kaNumber: 7n, assertionVersion: confirmed,
     }, createOperationContext('system'));
     expect(retire).toHaveBeenCalledTimes(retired);
+  });
+
+  it('the clean-up of a copy with a torn shared-memory head keeps a newer share too, and removes the head', async () => {
+    const { scope } = await receive({ title: 'Second', version: 2 });
+    const metaGraph = contextGraphSharedMemoryMetaUri(CG);
+    const head = workspaceKnowledgeAssetHeadSubject(scope.ual);
+    // A head of the first version that names no share operation, so nobody can resolve it.
+    await store.insert([
+      { subject: head, predicate: 'http://dkg.io/ontology/kaUal', object: scope.ual, graph: metaGraph },
+      { subject: head, predicate: 'http://dkg.io/ontology/assertionVersion', object: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: metaGraph },
+    ]);
+    const retire = vi.fn(async () => {});
+    const onTornHeadRemoved = vi.fn();
+    await createRetireConfirmedGraphScopedSwmTwinIfOrphaned({ store, writeLocks: new Map(), retire, onTornHeadRemoved })({
+      contextGraphId: CG, ual: scope.ual, agentAddress: scope.agentAddress, kaNumber: 7n, assertionVersion: 1n,
+    }, createOperationContext('system'));
+    expect(onTornHeadRemoved).toHaveBeenCalledOnce();
+    expect(retire).not.toHaveBeenCalled();
+    expect(await sharedTitles()).toEqual(['"Second"']);
   });
 
   it.each([
