@@ -57,9 +57,6 @@ if (gate2AdapterCommand) {
     '../../../devnet/rfc64-gate2-multi-asset-completeness/adapter-process.ts',
     import.meta.url,
   ).href);
-  // The adapter owns the process after import; avoid handing its protocol
-  // arguments to Commander when the normal entrypoint continues below.
-  process.argv.splice(2);
 }
 /* c8 ignore stop */
 
@@ -100,4 +97,6 @@ registerBlazegraphHeapCommand(program);
 
 registerIntegrationCommands(program);
 
-program.parse();
+// The harness adapter above owns its process until its parent ends it. Commander
+// would answer the adapter's command line with the help text and exit code 1.
+if (!gate2AdapterCommand) program.parse();
