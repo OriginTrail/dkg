@@ -472,10 +472,13 @@ for package in $(node scripts/release-packages.mjs list); do
 done
 ```
 
-npm drops a new trusted publisher that has not been used successfully within two
-days, so do this at most two days before a release. `npm trust list PACKAGE` shows
-what npm has. A package has to exist on npm first: stage the first release of a
-new one from a terminal, then add its trusted publisher.
+A new trusted publisher expires unless its first publish succeeds within two
+days. npm does not say whether staging alone counts, so create them shortly
+before the first release that uses the workflow, and approve that release within
+those two days. An expired one can't be used or edited: delete it and create it
+again (`npm trust list PACKAGE` shows its ID, `npm trust revoke PACKAGE --id ID`
+deletes it). A package has to exist on npm first: stage the first release of a new
+one from a terminal, then add its trusted publisher.
 
 On GitHub:
 
