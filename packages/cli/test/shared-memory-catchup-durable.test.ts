@@ -1301,6 +1301,19 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
       expect(agent.connectPrivateGraphOwner).not.toHaveBeenCalled();
     });
 
+    it('looks for the owner first when it does not know whether the named peer is the owner\'s', async () => {
+      const owner: string[] = [];
+      const agent = memberAgent({
+        connected: ['private-owner'],
+        owner,
+        connectPrivateGraphOwner: async () => { owner.push('private-owner'); },
+        pull: () => (owner.length > 0 ? { insertedTriples: 5 } : { insertedTriples: 0, notAsked: NOT_ASKED }),
+      });
+      const body = await catchup(graph('named-unknown'), agent, { peerId: 'private-owner' });
+      expect(body).toMatchObject({ ok: true, totalInsertedTriples: 5 });
+      expect(body.results).toEqual([{ peerId: 'private-owner', insertedTriples: 5, durableInsertedTriples: 0 }]);
+    });
+
     it('goes on, with a line in the log, when the owner is not found in time', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       try {
