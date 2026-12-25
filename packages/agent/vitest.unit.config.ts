@@ -115,6 +115,8 @@ export default defineConfig({
       "test/finalized-swm-twin-memo.test.ts",
       "test/swm-sync-sub-graph-registration.test.ts",
       "test/registered-public-sub-graph-first-write.test.ts",
+      "test/rfc64-meta-bootstrap-registered-public.test.ts",
+      "test/rfc64-meta-bootstrap-plain-name.test.ts",
       "test/registered-private-empty-vm-agent.test.ts",
       "test/registered-private-empty-vm-finality.test.ts",
       "test/rfc64-registered-private-empty-vm-proof.test.ts",
