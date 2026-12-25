@@ -2032,7 +2032,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     let readAuthority: Awaited<ReturnType<typeof agent.resolveContextGraphSubscriptionBootstrapAuthority>>;
     try {
       ({ callerAgentAddress: callerAddr, authority: readAuthority } =
-        await readContextGraphSubscriptionAdmission(agent, contextGraphId, requestAgentAddress));
+        await readContextGraphSubscriptionAdmission(agent, contextGraphId, requestAgentAddress, undefined, { connectToOwner: true }));
     } catch (error) {
       return catchupAuthorityUnavailableResponse(res, shouldSyncSharedMemory, error);
     }

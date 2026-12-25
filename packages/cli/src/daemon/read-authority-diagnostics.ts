@@ -10,6 +10,8 @@ export interface ContextGraphReadAuthorityAttribution {
   readonly detailCode?: string;
   /** The query named no context graph. It picks the sentence of the answer and is not logged. */
   readonly unscoped?: boolean;
+  /** What came of looking for the graph owner's node. It picks the sentence of the answer and is not logged. */
+  readonly ownerSearch?: string;
 }
 
 /**
@@ -31,13 +33,32 @@ export function decodeReadAuthorityAttribution(err: unknown): ContextGraphReadAu
     return typeof value === 'string' ? value : 'unknown';
   };
   const detailCode = read('detailCode');
+  const ownerSearch = read('ownerSearch');
   return {
     source: field('source'),
     reason: field('reason'),
     dependency: field('dependency'),
     ...(typeof detailCode === 'string' ? { detailCode } : {}),
     ...(read('unscoped') === true ? { unscoped: true } : {}),
+    ...(typeof ownerSearch === 'string' ? { ownerSearch } : {}),
   };
+}
+
+/**
+ * The answer to a subscribe that got the settings signed by the graph's owner
+ * neither from a connected node nor from the owner's own. It leaves out the
+ * graph's name and the nodes that were asked. `mcp-dkg join` shows about 159
+ * characters of it, so the advice has to come before that.
+ */
+const OWNER_SEARCH_MESSAGES: ReadonlyMap<string, string> = new Map([
+  ['owner-is-this-node', 'The graph id starts with a wallet of this node, which has no public graph with that name. Check the id.'],
+  ['owner-node-unknown', "No connected node has this graph's settings; its owner's node isn't known yet. Check the id and that the node is online. Try again soon; it may take hours."],
+  ['owner-node-unreachable', "No connected node has this graph's settings; its owner's node could not be reached. Make sure it is online and try again in a minute."],
+  ['owner-node-without-settings', "The owner's node gave no settings for this graph. Try again in a minute. If that doesn't help, check the id and ask the owner whether the graph is public."],
+]);
+
+export function ownerSearchMessage(attribution: ContextGraphReadAuthorityAttribution): string | undefined {
+  return attribution.ownerSearch === undefined ? undefined : OWNER_SEARCH_MESSAGES.get(attribution.ownerSearch);
 }
 
 export interface ReadAuthorityDiagnosticsOptions {

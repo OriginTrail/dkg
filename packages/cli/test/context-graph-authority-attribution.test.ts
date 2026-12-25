@@ -15,7 +15,7 @@ async function invoke(operation: 'subscribe' | 'unsubscribe', authority: unknown
   const agent = { getDefaultAgentAddress: () => CALLER,
     resolveContextGraphOnChainIdReference: async () => ({ kind: 'as-given', contextGraphId: GRAPH }),
     resolveContextGraphIdAlias: () => 'resolved-private-graph',
-    resolveContextGraphSubscriptionBootstrapAuthority: async () => { if (throws) throw authority; return authority; },
+    resolveContextGraphSubscriptionBootstrapAuthority: vi.fn(async (_id: string, _options: object) => { if (throws) throw authority; return authority; }),
     subscribeToContextGraph: vi.fn(), unsubscribeFromContextGraph: vi.fn() };
   const path = `/api/context-graph/${operation}`;
   const server = createServer(async (req, res) => {
@@ -71,5 +71,37 @@ describe('subscription authority refusal attribution (#2843)', () => {
     expect(lines[0]!.message).toContain('source=unknown reason=unknown dependency=unknown');
     expect(JSON.stringify(lines)).not.toContain('secret');
     expect(res.body).not.toContain('secret');
+  });
+
+  it('lets only the subscribe itself connect to the node of the graph\'s owner', async () => {
+    const { agent } = await invoke('subscribe', decision);
+    expect(agent.resolveContextGraphSubscriptionBootstrapAuthority.mock.calls).toEqual([
+      ['resolved-private-graph', { callerAgentAddress: CALLER, allowSubscriptionFallback: false, connectToOwner: true }],
+    ]);
+    const other = await invoke('unsubscribe', decision);
+    expect(other.agent.resolveContextGraphSubscriptionBootstrapAuthority.mock.calls).toEqual([
+      ['resolved-private-graph', { callerAgentAddress: CALLER, allowSubscriptionFallback: false }],
+    ]);
+  });
+
+  it.each([
+    ['owner-is-this-node', /^The graph id starts with a wallet of this node, which has no public graph with that name\. Check the id\.$/],
+    ['owner-node-unknown', /its owner's node isn't known yet\. Check the id and that the node is online\. Try again soon; it may take hours\.$/],
+    ['owner-node-unreachable', /its owner's node could not be reached\. Make sure it is online and try again in a minute\.$/],
+    ['owner-node-without-settings', /^The owner's node gave no settings .*Try again in a minute\..*check the id and ask the owner whether the graph is public\.$/],
+    ['anything-else', /; retry once chain and metadata access recover\.$/],
+  ])('says what came of looking for the owner\'s node: %s', async (ownerSearch, sentence) => {
+    const { res, headers, agent } = await invoke('subscribe', { ...decision, reason: 'finalized-name-absence-unaccepted', ownerSearch });
+    expect(res.statusCode).toBe(503);
+    expect(headers['retry-after']).toBe('3');
+    const { error, ...rest } = JSON.parse(res.body);
+    expect(rest).toEqual({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', retryable: true });
+    expect(error).toMatch(sentence);
+    // `mcp-dkg join` cuts the line at 200 characters, and the advice stands last.
+    if (ownerSearch.startsWith('owner-')) {
+      expect(`POST /api/context-graph/subscribe → 503: ${error}`.length).toBeLessThanOrEqual(200);
+    }
+    expect(res.body).not.toContain(GRAPH);
+    expect(agent.subscribeToContextGraph).not.toHaveBeenCalled();
   });
 });
