@@ -32,4 +32,6 @@ pnpm test:devnet:core-peers-features
 
 Runtime ~11-14 min. The fill-the-gap test stops and restarts one of the
 cores 2 to 4 via `./scripts/devnet.sh restart-node`, so expect that node to blip during
-the run. The tests of the shares pause node 3's worker twice (SIGSTOP, SIGCONT).
+the run. The tests of the shares pause node 3's worker twice (SIGSTOP, SIGCONT). Before that they
+connect both Edges to the restarted core again, as a node dials its cores only when it
+starts.
