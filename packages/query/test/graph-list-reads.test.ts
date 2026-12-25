@@ -37,8 +37,6 @@ interface Route {
   readonly options: QueryOptions;
   /** Each graph on the route's list, with the prefix of the terms it holds. */
   readonly graphs: readonly (readonly [graph: string, prefix: string])[];
-  /** Some of the route's graphs are read through constant GRAPH branches. */
-  readonly branches?: true;
   /** Exact nested-aggregate bindings, including branch/result merge multiplicity. */
   readonly nestedCounts: readonly number[];
 }
@@ -55,9 +53,9 @@ const ROUTES: readonly Route[] = [
     graphs: [[`${ROOT}/_shared_memory`, 'urn:listed:swm'], ...SHARED_GRAPHS] },
   { name: 'the working-memory view', nestedCounts: [4], options: { contextGraphId: id, view: 'working-memory', agentAddress: AGENT },
     graphs: [[contextGraphLayerUri(id, MemoryLayer.WorkingMemory, AGENT, 1), 'urn:listed:wm1'], [contextGraphLayerUri(id, MemoryLayer.WorkingMemory, AGENT, 2), 'urn:listed:wm2']] },
-  { name: 'the shared-memory route', nestedCounts: [2, 2], options: { contextGraphId: id, graphSuffix: '_shared_memory' }, graphs: SHARED_GRAPHS, branches: true },
+  { name: 'the shared-memory route', nestedCounts: [2, 2], options: { contextGraphId: id, graphSuffix: '_shared_memory' }, graphs: SHARED_GRAPHS },
   { name: 'data and shared memory together', nestedCounts: [8], options: { contextGraphId: id, includeSharedMemory: true },
-    graphs: [...MAIN_GRAPHS, ...SHARED_GRAPHS], branches: true },
+    graphs: [...MAIN_GRAPHS, ...SHARED_GRAPHS] },
 ];
 const MAIN_ROUTES = ROUTES.slice(0, 2);
 // Isolate provenance references to foreign subjects from the path fixtures,
@@ -196,14 +194,7 @@ describe(`reads scoped to a graph list on ${endpoint ? 'Blazegraph' : 'Oxigraph'
     const prefixes = prefixesOf(route);
 
     it.each(PATHS)('SELECT with $name stays on the list', async (path) => {
-      const { name, pattern } = path;
-      const sparql = `SELECT ?s ?o WHERE { ${pattern} }`;
-      // Blazegraph doesn't accept this alternative inside a UNION branch.
-      if (endpoint && route.branches && name === 'a|b+') {
-        await expect(select(sparql, route.options)).rejects.toThrow(/query failed/);
-        return;
-      }
-      const found = await select(sparql, route.options);
+      const found = await select(`SELECT ?s ?o WHERE { ${path.pattern} }`, route.options);
       expect(found.filter(fromUnlistedGraph)).toEqual([]);
       await expectPathRows(found, path, route.graphs);
     });
