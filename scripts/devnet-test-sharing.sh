@@ -385,8 +385,36 @@ N2SECRET_QUERY="SELECT ?name WHERE { <urn:sharing:n2secret> $NAME ?name }"
 N4_HAS_N2=false
 sharing_expect_count fail "Node 1 read of Node 2's SWM data" "Node 1 sees Node 2's shared data (after {polls} polls)" "Node 1 has no data of Node 2's share within 60s" \
   "$N1_PORT" 60 1 "$N2SECRET_QUERY" name rows "$SWM"
-sharing_expect_count fail "Node 4 read of Node 2's SWM data" "Node 4 sees Node 2's shared data (after {polls} polls)" "Node 4, approved after Node 2, has no data of Node 2's share within 60s" \
-  "$N4_PORT" 60 1 "$N2SECRET_QUERY" name rows "$SWM" && N4_HAS_N2=true
+# Node 2 asks Node 1 for the member list before it shares. It leaves a new member
+# out as long as it doesn't have that member's encryption key, and logs that. Only
+# with that line in its log may the first share miss Node 4, which then gets it with
+# its next sync. A share made once Node 2 has the key must reach Node 4 in time.
+N2_SECOND_QUERY="SELECT ?name WHERE { <urn:sharing:n2second> $NAME ?name }"
+N4_KEY_QUERY="SELECT ?key WHERE { GRAPH ?g { ?agent <https://dkg.network/ontology#publicEncryptionKey> ?key } FILTER(LCASE(STR(?agent)) = LCASE(\"did:dkg:agent:$N4_ADDR\")) }"
+late_member_gets_share() {
+  local has_key=0 i member
+  member=$(printf '%s' "$N4_ADDR" | tr '[:upper:]' '[:lower:]') # as the log writes it
+  if ! SHARING_LOG_WAIT=5 sharing_log_wait "$DEVNET_DIR/node2/daemon.log" 0 "$CG_ID[^ ]* lists the new member $member" > /dev/null; then
+    echo "  Node 2 had Node 4's key at its first share: that share must reach Node 4"
+    sharing_expect_count fail "Node 4 read of Node 2's SWM data" "Node 4 sees Node 2's first share (after {polls} polls)" "Node 4, approved after Node 2, has no data of Node 2's share within 60s" \
+      "$N4_PORT" 60 1 "$N2SECRET_QUERY" name rows "$SWM" && N4_HAS_N2=true
+    return
+  fi
+  echo "  Node 2 did not have Node 4's key at its first share: a second share must reach Node 4"
+  for i in $(seq 1 60); do
+    has_key=$(sharing_storage_observe "$N2_PORT" "$N4_KEY_QUERY" key rows) || devnet_observation_abort
+    devnet_count_at_least "$has_key" 1 && break
+    sleep 1
+  done
+  devnet_count_at_least "$has_key" 1 && ok "Node 2 has Node 4's key now" || { fail "Node 2 has no key of Node 4 60s after its first share"; return; }
+  # Node 2 asks Node 1 again after a pause: 3 seconds, or 20 times what the last answer took.
+  while [ $(($(date +%s) - N2_SHARED_AT)) -lt 20 ]; do sleep 1; done
+  wm_draft "Node 2 wrote a second draft" "$N2_PORT" "$CG_ID" n2-second-draft "$(ql 'urn:sharing:n2second' 'http://schema.org/name' 'Node2 Second Data')" 1
+  swm_share "Node 2 shared its second draft" "$N2_PORT" "$CG_ID" n2-second-draft
+  sharing_expect_count fail "Node 4 read of Node 2's second share" "Node 4 sees Node 2's second share (after {polls} polls)" "Node 4, approved after Node 2, has no data of Node 2's second share within 60s" \
+    "$N4_PORT" 60 1 "$N2_SECOND_QUERY" name rows "$SWM"
+}
+late_member_gets_share
 
 #------------------------------------------------------------
 echo ""
@@ -481,9 +509,11 @@ for port_label in "${N1_PORT}:Node1(creator)" "${N2_PORT}:Node2(invited)" "${N4_
   fi
 done
 
-# The draft Node 2 shared, so that Node 2 holds no working memory of its own in 16d
-c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets/n2-private-draft/wm/discard" \
-  -d "{\"contextGraphId\":\"$CG_ID\"}" > /dev/null 2>&1
+# The drafts Node 2 shared (the second only if 6e needed it), so that Node 2 holds no working memory of its own in 16d
+for draft in n2-private-draft n2-second-draft; do
+  c -X POST "http://127.0.0.1:${N2_PORT}/api/knowledge-assets/$draft/wm/discard" \
+    -d "{\"contextGraphId\":\"$CG_ID\"}" > /dev/null 2>&1
+done
 
 #------------------------------------------------------------
 echo ""
@@ -692,7 +722,7 @@ echo ""
 if ! $N4_HAS_N2; then
   # For the report of 6e only: registering CG1 starts a pass that brings missing shares.
   N4_LATE=$(sharing_api_observe "$N4_PORT" "$N2SECRET_QUERY" name rows "$SWM") || devnet_observation_abort
-  echo "  $(($(date +%s) - N2_SHARED_AT))s after Node 2's share, before CG1 is registered, Node 4 has $N4_LATE row(s) of it"
+  echo "  $(($(date +%s) - N2_SHARED_AT))s after Node 2's first share, before CG1 is registered, Node 4 has $N4_LATE row(s) of it"
 fi
 
 echo "--- 16pre: Register CG1 on-chain ---"
