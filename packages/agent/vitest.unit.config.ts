@@ -116,6 +116,7 @@ export default defineConfig({
       "test/private-swm-recovery-budget.test.ts",
       "test/swm-expiry.test.ts",
       "test/expired-share-name.test.ts",
+      "test/rfc64-full-inventory-sweep.test.ts",
       "test/own-asset-records.test.ts",
       "test/swm-target-executor.test.ts",
       "test/swm-target-executor-read-graph-pass.test.ts",

@@ -499,6 +499,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       if (signal.aborted) return;
       repair.retry.reset();
       repair.diagnostic = null;
+      this.#fullCatalogs.projectionDone(repair, reconciliation?.targetAssetCount ?? 0, reconciliation?.waitingShares ?? 0);
       if (reconciliation === null) {
         Object.assign(repair, {
           outcome: 'no-inventory',

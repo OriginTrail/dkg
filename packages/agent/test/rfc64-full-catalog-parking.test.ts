@@ -22,6 +22,7 @@ import {
 import { Rfc64SwmCatalogProjectionOwnerV1 } from '../src/dkg-agent-rfc64-swm-catalog-projection-supervisor.js';
 import { AuthorCatalogFullErrorV1 } from '../src/internal/author-catalog-capacity.js';
 import {
+  FULL_CATALOG_HELP_V1,
   FULL_CATALOG_NAMED_SCOPES_SWEEP_V1,
   FULL_CATALOG_RECHECK_INTERVAL_MS_V1,
   FullCatalogParkingV1,
@@ -141,13 +142,14 @@ function supervisor(model: ReturnType<typeof node>, options: { readHead?: boolea
   let laneActive = true;
   let laneUnavailable: Error | undefined;
   const warn = vi.fn();
+  const servesGraph = vi.fn(() => true);
   const reconcile = vi.fn(async (): Promise<null> => null);
   const resolvePlacement = vi.fn((contextGraphId: string) => pinnedPrivatePlacementAuthorityV1(model.state.markers.find(row => row.contextGraphId === contextGraphId)!, laneActive, laneUnavailable));
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 5_000, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }) as never,
     listDurableInventoryScopes: () => [],
     listLocalAuthorAddresses: () => [AUTHOR],
-    acceptsPublicRootLane: () => true,
+    acceptsPublicRootLane: servesGraph,
     readFinalizedPlacementAuthority: resolvePlacement,
     readRepairObservation: () => ({ kind: 'active', revision }),
     readPrivateFailure: () => null,
@@ -164,7 +166,7 @@ function supervisor(model: ReturnType<typeof node>, options: { readHead?: boolea
     .map(([, message]) => JSON.parse(String(message)) as Record<string, unknown>)
     .filter((line) => line.event === event);
   return {
-    owner, warn, reconcile, resolvePlacement, lines,
+    owner, warn, reconcile, resolvePlacement, servesGraph, lines,
     capacity: () => owner.status()?.authorCatalogCapacity,
     /** One supervisor pass now, as a start or a new marker asks for. */
     pass: async () => { owner.start(ctx); await owner.whenIdle(); },
@@ -400,6 +402,7 @@ describe('finalized-private placements of a full author catalog', () => {
       rows: CAP,
       rowCap: CAP,
       parkedPlacements: 2,
+      help: FULL_CATALOG_HELP_V1,
     }]);
     // The refusal is not also written as an ordinary repair failure.
     expect(s.lines('catalog_private_repair_failed')).toEqual([]);
@@ -668,7 +671,7 @@ describe('share-time projection of a full author catalog', () => {
     expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
     expect(s.lines('catalog_full')).toEqual([{
       event: 'catalog_full', contextGraphId: FULL_GRAPH, authorAddress: AUTHOR,
-      refused: 'projection', rows, rowCap: CAP, parkedPlacements: 0,
+      refused: 'projection', rows, rowCap: CAP, parkedPlacements: 0, help: FULL_CATALOG_HELP_V1,
     }]);
     expect(s.lines('catalog_repair_failed')).toEqual([]);
 
@@ -689,22 +692,53 @@ describe('share-time projection of a full author catalog', () => {
     expect(s.lines('catalog_full')).toHaveLength(2);
   });
 
+  it('names a full catalog that leaves shares waiting, and counts it until none wait', async () => {
+    const s = supervisor(node());
+    const projected = (waitingShares?: number) => ({
+      status: 'existing', appliedHead: null, successorsApplied: 0, targetAssetCount: CAP, inventoryHeadObjectDigest: 'inventory-1',
+      ...(waitingShares === undefined ? {} : { waitingShares }),
+    }) as never;
+    s.reconcile.mockResolvedValueOnce(projected(3)).mockResolvedValueOnce(projected());
+    s.shareTimeRequest();
+    await s.owner.whenIdle();
+    expect(s.owner.status()?.repairs).toEqual([expect.objectContaining({ outcome: 'reconciled', inventoryRowCount: String(CAP) })]);
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
+    // Nothing was refused: the catalog was written, and three shares wait.
+    expect(s.lines('catalog_full')).toEqual([{
+      event: 'catalog_full', contextGraphId: FULL_GRAPH, authorAddress: AUTHOR,
+      waitingShares: 3, rows: CAP + 3, rowCap: CAP, parkedPlacements: 0, help: FULL_CATALOG_HELP_V1,
+    }]);
+    // It counts only while the node keeps a catalog for the graph.
+    s.servesGraph.mockReturnValue(false);
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 0 });
+    s.servesGraph.mockImplementation(() => { throw new Error('not known yet'); });
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
+    s.servesGraph.mockReturnValue(true);
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 1 });
+
+    s.setInventoryHead('inventory-2');
+    s.shareTimeRequest();
+    await s.owner.whenIdle();
+    expect(s.capacity()).toEqual({ parkedPlacements: 0, scopesAtCap: 0 });
+    expect(s.lines('catalog_full')).toHaveLength(1);
+  });
+
   it('writes the line for the first parked placement although the projection was named before it', async () => {
     const model = node();
     model.fill(NEW_A);
     const s = supervisor(model);
     // The order a node sees: the share is refused first, by the projection target's own bound,
-    // which is raised before the catalog is read and so reports no row count.
+    // which is raised before the catalog is read and counts the rows of the author's inventory.
     s.reconcile.mockImplementation(async () => {
       throw new Rfc64SwmInventoryCatalogReconcilerErrorV1(
-        'swm-catalog-reconcile-capacity', 'bounded catalog target exceeds its rows',
+        'swm-catalog-reconcile-capacity', 'bounded catalog target exceeds its rows', {}, 1_500,
       );
     });
     s.shareTimeRequest();
     await s.owner.whenIdle();
     expect(s.lines('catalog_full')).toEqual([{
       event: 'catalog_full', contextGraphId: FULL_GRAPH, authorAddress: AUTHOR,
-      refused: 'projection', rows: null, rowCap: CAP, parkedPlacements: 0,
+      refused: 'projection', rows: 1_500, rowCap: CAP, parkedPlacements: 0, help: FULL_CATALOG_HELP_V1,
     }]);
 
     // Minutes later the publications are confirmed and their placements parked. That is a line
@@ -715,7 +749,7 @@ describe('share-time projection of a full author catalog', () => {
     expect(s.lines('catalog_full')).toHaveLength(2);
     expect(s.lines('catalog_full')[1]).toEqual({
       event: 'catalog_full', contextGraphId: FULL_GRAPH, authorAddress: AUTHOR,
-      refused: 'placement', rows: CAP, rowCap: CAP, parkedPlacements: 3,
+      refused: 'placement', rows: CAP, rowCap: CAP, parkedPlacements: 3, help: FULL_CATALOG_HELP_V1,
     });
     expect(s.capacity()).toEqual({ parkedPlacements: 3, scopesAtCap: 1 });
 

@@ -130,6 +130,51 @@ describe('RFC-64 exact-set bounded planner v1', () => {
     expect(Math.max(freed.length, inserted.length)).toBe(MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1);
   });
 
+  /** Every version up to the target: what it adds or changes (+) or takes off (-), by KA number. */
+  const versions = (current: readonly Asset[], target: readonly Asset[]) => {
+    const steps: string[] = [];
+    const number = (asset: Asset) => asset.seal.kaUal.split('/').at(-1);
+    let assets = current;
+    while (assets.length !== target.length || assets.some((asset, index) => asset !== target[index])) {
+      const { nextAssets, targetAsset, currentAsset } = planNextRfc64CatalogExactSetV1(assets, target);
+      const added = targetAsset !== undefined && nextAssets.includes(targetAsset);
+      steps.push(added ? `+${number(targetAsset)}` : `-${number(currentAsset!)}`);
+      expect(Math.abs(nextAssets.length - assets.length) + (added && currentAsset ? 1 : 0)).toBe(1);
+      assets = nextAssets;
+    }
+    return steps;
+  };
+
+  it('adds new assets first, then changes the held ones, and takes off what leaves last', async () => {
+    const [one, two, three, four, five] = await Promise.all([1n, 2n, 3n, 4n, 5n].map((n) => plannerAsset(n))) as [Asset, Asset, Asset, Asset, Asset];
+    const newer = await plannerAsset(2n, '2');
+    const revised = { ...three, projectionBytes: new Uint8Array([99]) };
+    // 1 and 4 leave, 2 has the next version, 3 was revised under its number, 5 is new.
+    expect(versions([one, two, three, four], [newer, revised, five])).toEqual(['+5', '+2', '-3', '+3', '-1', '-4']);
+  });
+
+  it('has a new asset on a full catalog of expired ones after two versions', async () => {
+    const expired = await Promise.all(Array.from({ length: MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 }, (_value, index) => plannerAsset(BigInt(index + 1))));
+    const steps = versions(expired, [await plannerAsset(5_000n)]);
+    expect(steps.slice(0, 3)).toEqual(['-1024', '+5000', '-1']);
+    expect(steps).toHaveLength(MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 + 1);
+  });
+
+  it('takes a row off for each new asset once the catalog is full, however steadily they come', async () => {
+    const leaving = await Promise.all(Array.from({ length: MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 - 10 }, (_value, index) => plannerAsset(BigInt(index + 1))));
+    const shared: Asset[] = [];
+    let assets: readonly Asset[] = leaving;
+    // Another asset is shared before every version.
+    for (let n = 0; n < 90; n++) {
+      shared.push(await plannerAsset(BigInt(5_000 + n)));
+      assets = planNextRfc64CatalogExactSetV1(assets, shared).nextAssets;
+    }
+    expect(assets).toHaveLength(MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1);
+    // Ten versions fill it. After that every second one takes a row off for the next asset.
+    expect(assets.filter((asset) => shared.includes(asset))).toEqual(shared.slice(0, 50));
+    expect(assets.filter((asset) => leaving.includes(asset))).toHaveLength(leaving.length - 40);
+  });
+
   // GH#3134 — a full catalog and the share-time projection, at the real cap. Only the rows that
   // must pass the target snapshot are signed; a refusal is raised from the row counts before it.
   it('keeps a full catalog in union mode when the inventory only brings a newer version', async () => {

@@ -5,6 +5,7 @@ import {
   computeAuthorCatalogScopeDigestV1,
   createOperationContext,
   type AuthorCatalogScopeV1,
+  type ContextGraphIdV1,
   type Digest32V1,
   type EvmAddressV1,
   type OperationContext,
@@ -18,6 +19,7 @@ import {
 import { CATALOG_FULL_RETRY_INTERVAL_MS_V1 } from '../rfc64/catalog-repair-retry-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
   '../rfc64/finalized-private-placement-repair-store-v1.js';
+import { Rfc64SwmInventoryCatalogReconcilerErrorV1 } from '../rfc64/swm-inventory-catalog-reconciler-v1.js';
 import { findAuthorCatalogFullErrorV1 } from './author-catalog-capacity.js';
 
 /**
@@ -41,8 +43,8 @@ import { findAuthorCatalogFullErrorV1 } from './author-catalog-capacity.js';
  *   marker, the catalog held a row the refusal did not name, so the next parked marker follows
  *   in the next pass, and so on until one is refused. No other refusal moves that interval;
  * - the log names the graph and author when a scope first refuses and at most once an interval
- *   after that, for a refused placement and for a refused projection each on its own; status
- *   carries two counts and no identity.
+ *   after that, for a refused placement, for a refused projection and for a projection that left
+ *   shares waiting each on its own; status carries two counts and no identity.
  *
  * A scope is identified by its canonical catalog scope digest. Nothing here is durable, and
  * nothing decides what a full catalog should do instead. What is kept is bounded by the durable
@@ -60,6 +62,9 @@ import { findAuthorCatalogFullErrorV1 } from './author-catalog-capacity.js';
  * interval the retry class gives the share-time projection of a full catalog.
  */
 export const FULL_CATALOG_RECHECK_INTERVAL_MS_V1 = CATALOG_FULL_RETRY_INTERVAL_MS_V1;
+/** For the operator, in the log line of a full catalog. */
+export const FULL_CATALOG_HELP_V1 = 'New shares wait for a free row. A row is free once a listed share is published or its '
+  + 'time in shared memory is up. A private graph registered on chain keeps its rows: share further assets into another graph.';
 /** Scopes whose list of held assets is kept; a list is at most a catalog's rows of UALs. */
 export const MAX_FULL_CATALOG_DETAILED_SCOPES_V1 = 64;
 /** Named scopes above which times that no longer suppress a log line are dropped. */
@@ -81,6 +86,8 @@ export interface FullCatalogParkingDependenciesV1 {
     catalogScopeDigest: Digest32V1,
     authorAddress: EvmAddressV1,
   ) => AppliedCatalogHeadRowV1 | null | undefined;
+  /** Whether the author's shares in this graph still get a catalog here. */
+  readonly acceptsPublicRootLane?: (contextGraphId: ContextGraphIdV1) => boolean;
   readonly warn: (ctx: OperationContext, message: string) => void;
 }
 
@@ -131,8 +138,10 @@ export class FullCatalogParkingV1 {
   readonly #held = new Map<string, ReadonlySet<string>>();
   /** Parked markers and their scope, by the supervisor's marker key, the longest parked first. */
   readonly #parked = new Map<string, string>();
-  /** When each graph and author was last named in the log, for each of the two refused paths. */
+  /** When each graph and author was last named in the log, for each of the three reasons. */
   readonly #namedAtMs = new Map<string, number>();
+  /** The graphs and authors whose last projection left shares waiting for a free row, with the graph. */
+  readonly #waiting = new Map<string, string>();
   /** The applied head of each full scope as the current pass read it: one read a scope a pass. */
   readonly #passHeads = new Map<string, AppliedHeadV1 | null | undefined>();
   /**
@@ -269,14 +278,34 @@ export class FullCatalogParkingV1 {
       const scope = this.#scopes.get(scopeKey);
       if (scope !== undefined && namedScopeV1(scope) === namedScopeV1(repair)) parkedPlacements += 1;
     }
-    // The projection target's own bound reports no row count.
-    this.#name(repair, 'projection', findAuthorCatalogFullErrorV1(error)?.rowCount ?? null, parkedPlacements);
+    // The rows the catalog holds, or those of an inventory that is larger than a catalog.
+    const rows = findAuthorCatalogFullErrorV1(error)?.rowCount
+      ?? (error instanceof Rfc64SwmInventoryCatalogReconcilerErrorV1 ? error.rowCount : undefined) ?? null;
+    this.#name(repair, 'projection', rows, parkedPlacements);
     return true;
+  }
+
+  /** A share-time projection went through; the log names a catalog that had no row for `waitingShares`. */
+  projectionDone(
+    repair: Readonly<{ contextGraphId: string; authorAddress: string }>,
+    listedShares: number,
+    waitingShares: number,
+  ): void {
+    if (waitingShares === 0) {
+      this.#waiting.delete(namedScopeV1(repair));
+      return;
+    }
+    this.#waiting.set(namedScopeV1(repair), repair.contextGraphId);
+    this.#name(repair, { waitingShares }, listedShares + waitingShares, 0);
   }
 
   /** Supervisor status: two counts. `repairs` are the supervisor's share-time projection repairs. */
   status(repairs: readonly ProjectionRepairV1[]): Readonly<AuthorCatalogCapacityStatusV1> {
     const named = new Set<string>();
+    for (const [scope, contextGraphId] of this.#waiting) {
+      // Its shares wait no longer once the graph has no catalog here. They do again when it returns.
+      if (this.#servesCatalog(contextGraphId)) named.add(scope);
+    }
     const full = new Set<string>();
     for (const [scopeKey, scope] of this.#scopes) {
       // A scope whose applied head shows a free row is no longer at its cap; the next pass
@@ -334,6 +363,11 @@ export class FullCatalogParkingV1 {
       : 'attempt';
   }
 
+  #servesCatalog(contextGraphId: string): boolean {
+    try { return this.#dependencies.acceptsPublicRootLane?.(contextGraphId as ContextGraphIdV1) !== false; }
+    catch { return true; }
+  }
+
   #forget(scopeKey: string): void {
     this.#scopes.delete(scopeKey);
     this.#held.delete(scopeKey);
@@ -366,14 +400,14 @@ export class FullCatalogParkingV1 {
 
   #name(
     scope: Readonly<{ contextGraphId: string; authorAddress: string }>,
-    refused: 'placement' | 'projection',
+    outcome: 'placement' | 'projection' | Readonly<{ waitingShares: number }>,
     rows: number | null,
     parkedPlacements: number,
   ): void {
     // Each path has its line and its hour. A share is refused before its publication is
     // confirmed, so the projection's line comes first and says nothing is parked yet: it must
     // not swallow the line for the first parked placement.
-    const named = `${namedScopeV1(scope)}\n${refused}`;
+    const named = `${namedScopeV1(scope)}\n${typeof outcome === 'string' ? outcome : 'waiting'}`;
     const now = this.#now();
     const last = this.#namedAtMs.get(named);
     if (last !== undefined && now - last < FULL_CATALOG_RECHECK_INTERVAL_MS_V1) return;
@@ -390,10 +424,12 @@ export class FullCatalogParkingV1 {
         event: 'catalog_full',
         contextGraphId: scope.contextGraphId,
         authorAddress: scope.authorAddress,
-        refused,
+        // What was refused, or how many shares a catalog that was written had no row for.
+        ...(typeof outcome === 'string' ? { refused: outcome } : outcome),
         rows,
         rowCap: MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
         parkedPlacements,
+        help: FULL_CATALOG_HELP_V1,
       }));
     } catch { /* Diagnostics must not alter repair state or waiter settlement. */ }
   }

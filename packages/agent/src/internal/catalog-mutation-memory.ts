@@ -599,7 +599,7 @@ export async function readVerifiedRfc64CatalogMutationStateV1(
     ) as Digest32V1,
   });
   const history = await loadBoundedAuthorCatalogHistoryV1(persistence, previousHead);
-  const assets = await loadRfc64CatalogSuccessorAssetsV1(persistence, history);
+  const assets = await loadRfc64CatalogRowAssetsV1(persistence, history.previousBucket?.payload.rows ?? []);
   const storedDelegation = await persistence.controlObjects.getVerifiedObjectByDigest({
     objectDigest: history.previousHead.payload.catalogIssuerDelegationDigest,
     verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
@@ -620,12 +620,39 @@ export async function readVerifiedRfc64CatalogMutationStateV1(
   });
 }
 
-async function loadRfc64CatalogSuccessorAssetsV1(
+/**
+ * The assets that the version before the applied head listed and the applied head does not, by their
+ * UAL. None when that version cannot be read: they only decide who is first in line for a free row.
+ */
+export async function readKaUalsLeftOutByAppliedHeadV1(
   persistence: Rfc64PersistenceV1,
-  history: BoundedAuthorCatalogHistoryV1,
+  state: Rfc64CatalogMutationStateV1,
+): Promise<ReadonlySet<string>> {
+  try {
+    const { previousHead: { payload: { previousHeadDigest } } } = await loadBoundedAuthorCatalogHistoryV1(persistence, state.previousHead);
+    const before = previousHeadDigest === null ? null : await persistence.controlObjects.getVerifiedObjectByDigest({
+      objectDigest: previousHeadDigest,
+      verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
+    });
+    if (before === null) return new Set();
+    const history = await loadBoundedAuthorCatalogHistoryV1(persistence, {
+      objectDigest: previousHeadDigest!,
+      signatureVariantDigest: computeControlSignatureVariantDigestHex(previousHeadDigest!, before.envelope.signature) as Digest32V1,
+    });
+    const listed = new Set<string>(state.assets.map(({ seal }) => seal.reservedKaId));
+    const leftOut = (history.previousBucket?.payload.rows ?? []).filter(({ kaId }) => !listed.has(kaId));
+    return new Set((await loadRfc64CatalogRowAssetsV1(persistence, leftOut)).map(({ seal }) => seal.kaUal));
+  } catch {
+    return new Set();
+  }
+}
+
+async function loadRfc64CatalogRowAssetsV1(
+  persistence: Rfc64PersistenceV1,
+  rows: readonly SignedCatalogBucketRowV1[],
 ): Promise<Rfc64CatalogSuccessorAssetInputV1[]> {
   const assets: Rfc64CatalogSuccessorAssetInputV1[] = [];
-  for (const row of history.previousBucket?.payload.rows ?? []) {
+  for (const row of rows) {
     const bundleBytes = await persistence.kaBundles.readKaBundleByDigest(row.transfer.blobDigest);
     if (bundleBytes === null) {
       throw new Error(`RFC-64 applied catalog bundle ${row.transfer.blobDigest} is unavailable`);

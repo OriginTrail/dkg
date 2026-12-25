@@ -563,8 +563,23 @@ node reports it as described below.
   catalog for one graph is one signed bucket of at most 1,024 rows. When a new
   asset finds its author's catalog full, its placement is refused once with the
   diagnostic kind `catalog_full`, parked, and attempted again when a row is
-  free. On a public graph the share-time projection refuses an inventory of
-  more than 1,024 rows as a whole, so the catalog keeps its last head.
+  free. In every other graph the share-time projection of an inventory with
+  more than 1,024 shares with public content keeps the assets the catalog
+  holds, with their newer versions, and gives free rows to the shares that have
+  waited longest; the later ones wait. A share that waits never takes the row
+  of a listed one, also while that one is being revised. When a listed share
+  has expired, the next projection takes all expired ones out of the inventory,
+  up to 100 under one signature. Each version of a catalog adds, changes or
+  removes one row and signs the whole catalog again: new assets first, then
+  newer versions, then removals. So a burst of hundreds of shares reaches the
+  members over many minutes. In a registered private graph an inventory
+  with too many shares is refused as a whole, and the catalog keeps its last
+  head; there the refused projection takes the expired shares out at most once
+  an hour. An inventory in pages, which only such a graph has, does not do
+  this, and counts shares with private content only as well. The log line
+  `catalog_full` names the graph, the author, the author's number of rows, how
+  many shares wait (`waitingShares`) or what was refused (`refused`), and what
+  frees a row, at most once an hour.
   `rfc64Catalog.authorCatalogCapacity` in the node status counts the scopes at
   the limit (`scopesAtCap`) and the parked placements (`parkedPlacements`).
   Private placement failure diagnostics retain the `catalog_full` count and
