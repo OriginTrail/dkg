@@ -33,16 +33,32 @@ const eventsPath = (filter: Record<string, string> = {}) =>
 const eventList = (body: any): Record<string, any>[] => body.epcisBody.queryResults.resultsBody.eventList;
 const eventIds = (body: any): string[] => eventList(body).map((event) => event.eventID);
 
+/**
+ * The first capture makes the node register the graph on the chain. While that
+ * runs it refuses the next one, before anything of it is shared, and the caller
+ * asks again. Every other answer is given back at once.
+ */
+async function capture(document: unknown) {
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const answer = await postJson(daemon, '/api/epcis/capture', { epcisDocument: { public: document } });
+    const registering = answer.status === 503 && answer.body?.error === 'EnqueueFailed'
+      && String(answer.body.message).includes('(local-chain-binding-unavailable)');
+    if (!registering || Date.now() > deadline) return answer;
+    await sleep(500);
+  }
+}
+
 beforeAll(async () => {
   daemon = await startLiveDaemon({ publisherEnabled: true, extraConfig: { epcis: { contextGraphId: CG } }, readyTimeoutMs: 90_000 });
   const created = await postJson(daemon, '/api/context-graph/create', { id: CG, name: CG, accessPolicy: 0 });
   expect(created.status, JSON.stringify(created.body)).toBeLessThan(300);
   for (const document of [VALID_OBJECT_EVENT_DOC, VALID_TRANSFORMATION_EVENT_DOC, VALID_AGGREGATION_EVENT_DOC]) {
-    const captured = await postJson(daemon, '/api/epcis/capture', { epcisDocument: { public: document } });
+    const captured = await capture(document);
     expect(captured.status, JSON.stringify(captured.body)).toBe(202);
     receipts.push(captured.body);
   }
-}, 180_000);
+}, 360_000);
 
 afterAll(async () => {
   await stopLiveDaemon(daemon);
