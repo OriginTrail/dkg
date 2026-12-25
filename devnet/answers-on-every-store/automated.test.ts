@@ -25,9 +25,7 @@ beforeAll(() => scene.open(), 5 * MINUTE);
 afterAll(() => scene.close(), 3 * MINUTE);
 
 describe('answers on every kind of store', () => {
-  it(scene.notRun || 'every kind of store takes part', () => {
-    scene.expectEveryStore();
-  });
+  it('every kind of store takes part', (ctx) => scene.expectEveryStore(ctx));
 
   it('published, updated and shared assets arrive on every node, and the first version goes', async () => {
     await scene.makeGraph();
