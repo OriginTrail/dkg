@@ -41,6 +41,38 @@ describe('a queued publish whose graph cannot be registered for lack of funds', 
     expect(await publisher.processNext(CLAIMING_WALLET)).toMatchObject({ jobId: next, status: 'finalized' });
   });
 
+  it('leaves the primary wallet to the next job when it lacks only the TRAC for the registration deposit', async () => {
+    const store = new OxigraphStore();
+    await stageKnowledgeAssetShareSnapshot({ store });
+    const agent = {
+      async publishQueuedKnowledgeAssetVmPublish(request: { name: string }) {
+        if (request.name === 'unregistered') {
+          throw Object.assign(new Error('context graph not registered on-chain'), { code: 'CG_NOT_REGISTERED' });
+        }
+        return completeResult();
+      },
+      async ensureRegisteredForPublish() {
+        throw Object.defineProperties(
+          Object.assign(new Error('insufficient funds, TRAC is missing'), { code: 'INSUFFICIENT_FUNDS' }),
+          { refusedWalletAddress: { value: PRIMARY_WALLET }, refusedForDeposit: { value: true } },
+        );
+      },
+    } as any;
+    const publisher = new TripleStoreAsyncLiftPublisher(store, {
+      now: () => 1_000,
+      knowledgeAssetVmPublishHandler: { ...createKnowledgeAssetVmPublishHandler(agent), preflight: async () => {} },
+    });
+    const refused = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: 'unregistered' }));
+    expect(await publisher.processNext(PRIMARY_WALLET)).toMatchObject({
+      jobId: refused,
+      status: 'failed',
+      failure: { code: 'insufficient_funds', message: expect.stringContaining('TRAC is missing') },
+      timestamps: { nextRetryAt: 31_000 },
+    });
+    const next = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: 'registered' }));
+    expect(await publisher.processNext(PRIMARY_WALLET)).toMatchObject({ jobId: next, status: 'finalized' });
+  });
+
   /** Three jobs, three funded queue wallets and a short primary wallet, over the agent's own way to share a registration. */
   async function threeWaitingJobs() {
     const store = new OxigraphStore();
