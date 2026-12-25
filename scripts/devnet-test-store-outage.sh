@@ -283,7 +283,7 @@ done
 say "status baseline: node${target_node} reports ${healthy_count} quads"
 
 # --- publish helper (structured daemon API, not CLI text — otReviewAgent #1517)
-# Mirrors devnet-soak.sh publish_ka: named-KA lifecycle create → wm/write →
+# Named-KA lifecycle create → wm/write →
 # wm/finalize → swm/share → vm/publish. The synchronous vm/publish route answers
 # HTTP 200 ONLY for a confirmed publish (207 partial / 502 tentative-or-failed —
 # routes/knowledge-assets.ts classifyVmPublish), and 'confirmed' is only set

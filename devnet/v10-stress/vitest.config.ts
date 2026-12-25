@@ -12,7 +12,7 @@ import { resolve } from 'node:path';
  *      one-shot create-finalize-promote-publish).
  *   3. Mid-run 7th core node spawn — addnode → ensureIdentity → stake
  *      → updateAsk → assert it submits RS proofs in the next epoch.
- *   4. Random sampling reconciliation across multiple epochs.
+ *   4. Random sampling: every core submits a fresh proof and gets a score.
  *   5. Stake NFT transferability — ERC-721 safeTransferFrom + redelegate.
  *      Documents the "V10 KC author is immutable" finding.
  *   6. Reward lifecycle — time-warp epochs of accrual, claim → withdraw,
@@ -33,11 +33,5 @@ export default defineConfig({
     pool: 'forks',
     sequence: { concurrent: false },
     globals: false,
-  },
-  resolve: {
-    modules: [
-      resolve(import.meta.dirname, '../../node_modules'),
-      'node_modules',
-    ],
   },
 });
