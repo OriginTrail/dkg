@@ -3,11 +3,13 @@ import { join, resolve } from 'node:path';
 import process from 'node:process';
 
 import {
+  CONTEXT_GRAPH_POLICY_OBJECT_TYPE_V1,
   CONTEXT_GRAPH_SHARED_PROJECTION_ID_V1,
   MemoryLayer,
   assertCanonicalGraphScopedAuthorSealV1,
   buildAuthorAttestationTypedData,
   computeAuthorCatalogScopeDigestV1,
+  computeContextGraphPolicyObjectDigestV1,
   contextGraphLayerUri,
   contextGraphMetaUri,
   type CanonicalGraphScopedAuthorSealV1,
@@ -55,7 +57,6 @@ const KA_UAL = `did:dkg:${NETWORK_ID}/${AUTHOR_ADDRESS}/${KA_NUMBER}`;
 const ASSERTION_VERSION = '1';
 const ASSERTION_ROOT =
   '0x8d7a7be6029c98db1a7300bf47008c90084d5de4a3b97a68c043c0ea4773609f';
-const POLICY_DIGEST = `0x${'cd'.repeat(32)}`;
 const PROJECTION_NQUADS =
   '<https://example.org/alice> <https://schema.org/age> '
     + '"42"^^<http://www.w3.org/2001/XMLSchema#integer> .\n'
@@ -65,12 +66,20 @@ const DEPLOYMENT = Object.freeze({
   assertedAtChainId: '20430',
   assertedAtKav10Address: KAV10,
 });
+// The harness chain's finalized block (finalized-vm-harness-runtime.ts).
+const FINALIZED_BLOCK_NUMBER = '123';
+const FINALIZED_BLOCK_HASH = `0x${'77'.repeat(32)}`;
+const OWNERSHIP_TRANSITION_DIGEST = ethers.keccak256(ethers.toUtf8Bytes(
+  `dkg:rfc64:ownership:v1\n${CONTEXT_GRAPH_ID}\n${AUTHOR_ADDRESS}\n0`,
+));
+// What the receiver has to derive from that chain by itself. It is written out
+// here instead of composed with the product's code, so the two are compared.
 const POLICY = Object.freeze({
   networkId: NETWORK_ID,
   contextGraphId: CONTEXT_GRAPH_ID,
   governanceChainId: '20430',
   governanceContractAddress: CG_STORAGE,
-  ownershipTransitionDigest: null,
+  ownershipTransitionDigest: OWNERSHIP_TRANSITION_DIGEST,
   era: '0',
   version: '0',
   previousPolicyDigest: null,
@@ -84,12 +93,20 @@ const POLICY = Object.freeze({
     kind: 'finalized-chain',
     chainId: '20430',
     contractAddress: CG_STORAGE,
-    blockNumber: '120',
-    blockHash: `0x${'76'.repeat(32)}`,
+    blockNumber: FINALIZED_BLOCK_NUMBER,
+    blockHash: FINALIZED_BLOCK_HASH,
   },
-  effectiveAt: '1773900000000',
-  issuedAt: '1773900000000',
+  effectiveAt: '0',
+  issuedAt: '0',
 });
+const POLICY_DIGEST = computeContextGraphPolicyObjectDigestV1({
+  issuer: AUTHOR_ADDRESS,
+  objectType: CONTEXT_GRAPH_POLICY_OBJECT_TYPE_V1,
+  payload: POLICY,
+  signatureEvidence: { kind: 'none' },
+  signatureSuite: 'eip191-personal-sign-digest-v1',
+} as never);
+const DERIVED_POLICY_TIMEOUT_MS = 30_000;
 
 await execute();
 
@@ -150,6 +167,9 @@ async function execute(): Promise<void> {
     );
     await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'm2-public-vm');
 
+    await awaitDerivedPolicy(receiver);
+    // The author has no such chain and is handed the same policy. For the
+    // receiver this repeats what it already holds, which changes nothing.
     const acceptedSnapshot = { policy: POLICY, policyDigest: POLICY_DIGEST, roster: null };
     const [authorPolicy, receiverPolicy] = await Promise.all([
       author.request(
@@ -177,7 +197,7 @@ async function execute(): Promise<void> {
       contextGraphId: CONTEXT_GRAPH_ID,
       governanceChainId: '20430',
       governanceContractAddress: CG_STORAGE,
-      ownershipTransitionDigest: null,
+      ownershipTransitionDigest: OWNERSHIP_TRANSITION_DIGEST,
       subGraphName: null,
       authorAddress: AUTHOR_ADDRESS,
       era: '0',
@@ -332,8 +352,8 @@ async function execute(): Promise<void> {
       policy: { digest: POLICY_DIGEST, source: 'finalized-chain' },
       chain: {
         numericContextGraphId: numericId.output,
-        finalizedBlockNumber: '123',
-        finalizedBlockHash: `0x${'77'.repeat(32)}`,
+        finalizedBlockNumber: FINALIZED_BLOCK_NUMBER,
+        finalizedBlockHash: FINALIZED_BLOCK_HASH,
       },
       catalog: {
         headDigest: successorDigest,
@@ -373,6 +393,39 @@ async function execute(): Promise<void> {
         );
       },
     });
+  }
+}
+
+/** Wait for the policy that the receiver takes from its chain, then compare all of it. */
+async function awaitDerivedPolicy(
+  receiver: ReturnType<typeof spawnGate2HarnessAgentV1>,
+): Promise<void> {
+  const deadline = Date.now() + DERIVED_POLICY_TIMEOUT_MS;
+  for (let attempt = 1; ; attempt += 1) {
+    const event = await receiver.request(
+      'acceptedPolicyReadback',
+      `receiver-derived-policy-${attempt}`,
+      'operation-completed',
+      { contextGraphId: CONTEXT_GRAPH_ID },
+    );
+    if (event.output !== null) {
+      const derived = outputRecord(event, 'receiver derived policy');
+      exact(
+        canonicalDocument(derived.policy as CanonicalValue),
+        canonicalDocument(POLICY as unknown as CanonicalValue),
+        'receiver derived policy',
+      );
+      exact(derived.policyDigest, POLICY_DIGEST, 'receiver derived policy digest');
+      exact(derived.roster, null, 'receiver derived roster');
+      return;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `receiver derived no policy from its chain in ${DERIVED_POLICY_TIMEOUT_MS} ms\n`
+          + receiver.diagnosticTail(),
+      );
+    }
+    await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 250));
   }
 }
 
