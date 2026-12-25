@@ -2,8 +2,10 @@
 
 /**
  * This node's own publish and the periodic look at the chain both record a published asset. Whichever writes
- * first, and whichever ends last, the asset has one record and can be queried. Real publisher, finalization
- * handler and query engine on one in-memory store; only the chain is a stand-in.
+ * first, and whichever ends last, the asset has one record, that of the last writer, and can be queried. Real
+ * publisher, finalization handler and query engine on one in-memory store. Stand-ins: the chain on both sides,
+ * with its transaction hash, confirmations and context graph binding, and the share, which a helper stages.
+ * The publish and the look are called directly.
  */
 import { ethers } from 'ethers';
 import { describe, expect, it } from 'vitest';
@@ -22,11 +24,24 @@ import { stageKnowledgeAssetInSharedMemory } from './_helpers/staged-knowledge-a
 const CG = '1';
 const META = `did:dkg:context-graph:${CG}/_meta`;
 const OWN_PEER = '12D3KooWOwn';
+const OWN_TX = `0x${'ab'.repeat(32)}`;
 const WALLET = new ethers.Wallet(`0x${'59'.repeat(32)}`);
 const PUBLIC = [
   { subject: 'urn:asset:one', predicate: 'urn:predicate:value', object: '"one"', graph: '' },
   { subject: 'urn:asset:two', predicate: 'urn:predicate:value', object: '"two"', graph: '' },
 ];
+
+/** What tells the two records apart. */
+const RECORD_OF = {
+  publish: {
+    publisherPeerId: [`"${OWN_PEER}"`], confirmationKind: ['"transaction"'],
+    transactionHash: [`"${OWN_TX}"`], accessPolicy: ['"public"'],
+  },
+  look: {
+    publisherPeerId: ['"chain-finalized-reconcile-v1"'], confirmationKind: ['"finalized-materialization"'],
+    transactionHash: [], accessPolicy: ['"public"'],
+  },
+};
 
 /** The mock chain, able to seal and publish for one wallet, with a step between the mint and the publisher's own write. */
 class PublishingChain extends MockChainAdapter {
@@ -45,7 +60,7 @@ class PublishingChain extends MockChainAdapter {
 
   override async createKnowledgeAssets(...args: Parameters<MockChainAdapter['createKnowledgeAssets']>) {
     // The mock's own hash is too long for the metadata of a confirmed copy.
-    const minted = { ...await super.createKnowledgeAssets(...args), txHash: `0x${'ab'.repeat(32)}` };
+    const minted = { ...await super.createKnowledgeAssets(...args), txHash: OWN_TX };
     await this.afterMint();
     return minted;
   }
@@ -104,12 +119,17 @@ async function sharedAsset() {
       });
       expect(published.status).toBe('confirmed');
     },
-    /** One value per field, and the asset answers with its content. */
-    expectOneRecord: async () => {
+    /** One value per field, those of the part that wrote last, and the asset answers with its content. */
+    expectOneRecord: async (writer: 'publish' | 'look') => {
       const rows = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${scope.ual}> ?p ?o } }`);
       if (rows.type !== 'bindings') throw new Error('expected rows');
       const names = rows.bindings.map(row => row['p']!);
-      expect(names).toContain('http://dkg.io/ontology/publisherPeerId');
+      const values = (name: string) => rows.bindings
+        .filter(row => row['p'] === `http://dkg.io/ontology/${name}`).map(row => row['o']);
+      expect({
+        publisherPeerId: values('publisherPeerId'), confirmationKind: values('confirmationKind'),
+        transactionHash: values('transactionHash'), accessPolicy: values('accessPolicy'),
+      }).toEqual(RECORD_OF[writer]);
       expect(names.filter((name, index) => names.indexOf(name) !== index)).toEqual([]);
       const asset = await new DKGQueryEngine(store).resolveKnowledgeAsset(scope.ual);
       expect(asset).toMatchObject({ ual: scope.ual, assertionVersion: '1', contextGraphId: CG });
@@ -123,20 +143,20 @@ describe('one record for an asset that this node publishes', () => {
     const f = await sharedAsset();
     f.chain.afterMint = async () => {
       expect(await f.look()).toBe('promoted');
-      await f.expectOneRecord();
+      await f.expectOneRecord('look');
     };
     await f.publish();
-    await f.expectOneRecord();
+    await f.expectOneRecord('publish');
     await f.look();
-    await f.expectOneRecord();
+    await f.expectOneRecord('look');
   });
 
   it('when the publish records it first', async () => {
     const f = await sharedAsset();
     await f.publish();
-    await f.expectOneRecord();
+    await f.expectOneRecord('publish');
     await f.look();
-    await f.expectOneRecord();
+    await f.expectOneRecord('look');
   });
 
   it('when a look that began before the publish recorded it ends after it', async () => {
@@ -148,9 +168,9 @@ describe('one record for an asset that this node publishes', () => {
       look = f.look(async () => { asked(); await held; });
     });
     await f.publish();
-    await f.expectOneRecord();
+    await f.expectOneRecord('publish');
     answer();
     await look;
-    await f.expectOneRecord();
+    await f.expectOneRecord('look');
   });
 });
