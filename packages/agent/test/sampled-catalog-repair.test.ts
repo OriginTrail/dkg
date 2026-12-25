@@ -288,6 +288,37 @@ describe('a Core without the fitting catalog of a private graph', () => {
     }
   });
 
+  it.each([
+    ['a public asset', () => Promise.resolve(new Uint8Array(32)), [60]],
+    ['an asset whose root is paused', () => Promise.resolve(root), [1, 2, 4]],
+    ['an asset whose root can\'t be read', () => Promise.reject(new Error('no endpoint answers')), [1, 2, 4]],
+  ])('reads the root of %s again only after a pause', async (_name, answer, pauses) => {
+    const { internals, sees, turn, readRoot, ask } = await startCore({ core: () => ({ quads: [], completed: true }) });
+    const warned = vi.spyOn((internals as unknown as { log: { warn(ctx: unknown, message: string): void } }).log, 'warn');
+    readRoot.mockImplementation(answer);
+    sees(missed);
+    let now = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'], now });
+    await turn();
+    expect(readRoot).toHaveBeenCalledTimes(1);
+    for (const [index, pause] of pauses.entries()) {
+      vi.setSystemTime(now + pause * MINUTE - 1);
+      await turn();
+      expect(readRoot, `before the end of ${pause} minutes`).toHaveBeenCalledTimes(index + 1);
+      now += pause * MINUTE;
+      vi.setSystemTime(now);
+      await turn();
+      expect(readRoot, `after ${pause} minutes`).toHaveBeenCalledTimes(index + 2);
+    }
+    // Another asset is looked at right away.
+    sees({ ...missed, kaId: 8n });
+    await turn();
+    expect(readRoot).toHaveBeenLastCalledWith(8n);
+    // The graph may be a public one, so the log doesn't call it private.
+    for (const [, message] of warned.mock.calls) expect(message).not.toContain('private');
+    expect(ask.mock.calls.length > 0).toBe(_name === 'an asset whose root is paused');
+  });
+
   it('asks one question at a time, however often the timer fires', async () => {
     let answer!: (value: Answer) => void;
     const { internals, sees, ask, agent } = await startCore({ core: () => ({ quads: [], completed: true }) });
