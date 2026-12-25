@@ -320,7 +320,8 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
 - **The network** has the settings of a release run: publisher on, the shipped RPC
   budget, managed Oxigraph on nodes 1-2, Blazegraph on 3-4, external Oxigraph on
   5-6. A suite can add settings of its own (`network`), which the table doesn't
-  show. The recovery harnesses start their own nodes and get no devnet. A job fails when a container is missing; `devnet.sh` alone would go on with
+  show. The recovery harnesses start their own nodes and get no devnet; what they
+  recorded is kept with the logs, masked. A job fails when a container is missing; `devnet.sh` alone would go on with
   another store.
 - **The result** is one table on the page of the run: suite, result, minutes,
   version and commit, and the store of each node. A suite without a result counts

@@ -339,7 +339,8 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
   const [harness] = planJobs(suites, { selection: 'rfc64-m0-public-baseline' });
   for (const [exit, result] of [[0, 'PASS'], [7, 'FAIL:7'], [124, 'CANCELLED']]) {
     fs.rmSync(work, { recursive: true, force: true });
-    tool('bin/pnpm', `#!/bin/bash\necho "started $*"; exit ${exit}\n`);
+    tool('bin/pnpm', `#!/bin/bash\necho "started $*"
+mkdir -p devnet/another-harness/artifacts; echo '{"author":"0x${'1f'.repeat(20)}","exit":${exit}}' > devnet/another-harness/artifacts/record.json; exit ${exit}\n`);
     const own = { ...env, JOB: JSON.stringify(harness) };
     const started = spawnSync('bash', [path.join(dir, 'scripts/devnet-network-job.sh'), 'start'], { env: own, encoding: 'utf8' });
     assert.deepEqual([started.status, started.stdout], [0, 'This suite starts its own nodes.\n']);
@@ -349,6 +350,8 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
     spawnSync(process.execPath, [path.join(dir, 'scripts/devnet-network-job.mjs'), 'save'], { env: own });
     const kept = JSON.parse(fs.readFileSync(path.join(out, 'result/rfc64-m0-public-baseline.json'), 'utf8'));
     assert.deepEqual([kept.suites[0].result, kept.problem, kept.stores], [result, null, 'no devnet']);
+    assert.equal(fs.readFileSync(path.join(out, 'logs/run/results/suites/record.jsonl'), 'utf8'), `{"author":"<wallet-1>","exit":${exit}}\n`,
+      'what a harness recorded is kept, masked, also when it fails');
   }
 
   fs.rmSync(work, { recursive: true });
