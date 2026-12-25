@@ -93,6 +93,41 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
       .map((line) => JSON.parse(line.slice('[DKG-Daemon] '.length)));
   }
 
+  it('answers 503 when the registration before the first publish could not look the name up', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const publish = vi.fn(async () => {
+      throw Object.assign(new Error('context graph is not registered on-chain'), { code: 'CG_NOT_REGISTERED' });
+    });
+    const agent = await startWithPublish(publish);
+    agent.ensureRegisteredForPublish.mockRejectedValueOnce(createContextGraphAuthorityError(
+      'Could not check on chain, so nothing was sent.', { reason: 'chain-name-binding-unavailable' },
+    ));
+
+    const { status, retryAfter, body } = await postPublish();
+
+    expect(status).toBe(503);
+    expect(retryAfter).toBe('1');
+    expect(body).toMatchObject({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', retryable: true });
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 400 and publishes nothing when somebody else has registered the name', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const publish = vi.fn(async () => {
+      throw Object.assign(new Error('context graph is not registered on-chain'), { code: 'CG_NOT_REGISTERED' });
+    });
+    const agent = await startWithPublish(publish);
+    agent.ensureRegisteredForPublish.mockRejectedValueOnce(
+      Object.assign(new Error('Its name is on chain as 7.'), { code: 'CONTEXT_GRAPH_NAME_TAKEN' }),
+    );
+
+    const { status, body } = await postPublish();
+
+    expect(status).toBe(400);
+    expect(body).toEqual({ code: 'CONTEXT_GRAPH_NAME_TAKEN', error: expect.stringContaining('Its name is on chain as 7.') });
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
   it('answers a retryable 503 with Retry-After when the authority moved while recipient keys resolved', async () => {
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     await startWithPublishFailure(createRecipientAuthorityChangedError(CG_ID, 'revision-moved'));
