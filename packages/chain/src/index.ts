@@ -6,6 +6,7 @@ export * from './chain-adapter.js';
 export {
   ContextGraphNameHashAmbiguousError, contextGraphNameHashOvertakenError, isContextGraphNameHashAmbiguous, isContextGraphNameHashOvertaken,
 } from './context-graph-name-hash-resolver.js';
+export { RpcEndpointBehindError } from './created-challenge-read.js';
 export { RpcUsageScope } from './rpc-usage-scope.js';
 export {
   CONTEXT_GRAPH_AUTHORITY_INDEX_SNAPSHOT_MAX_BYTES,
