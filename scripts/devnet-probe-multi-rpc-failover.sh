@@ -41,7 +41,6 @@ PROXY_PID=""
 ok()   { PASS=$((PASS+1)); echo "  PASS: $*"; }
 summary() { echo ""; echo "=== Probe summary: PASS=$PASS FAIL=$FAIL ==="; }
 fail() { FAIL=$((FAIL+1)); echo "  FAIL: $*"; summary; exit 1; }
-listens() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 PUBLISH_LOG="$PROBE_LOG_DIR/multi-rpc-publish.log"
 publish() { node "$REPO_ROOT/scripts/lib/devnet-publish-one.mjs" "$NEW_NODE" "$@" 2>&1 | tee "$PUBLISH_LOG" | sed 's/^/  /'; return "${PIPESTATUS[0]}"; }
 
@@ -50,16 +49,7 @@ cleanup_probe() {
   trap - EXIT
   [ -z "$PROXY_PID" ] || kill "$PROXY_PID" 2>/dev/null
   if [ "$ADDED" -eq 1 ]; then
-    # stop-node finds every process of the node; the pid file names only one.
-    "$REPO_ROOT/scripts/devnet.sh" stop-node "$NEW_NODE" > "$PROBE_LOG_DIR/multi-rpc-stop.log" 2>&1
-    cp "$NODE_DIR/daemon.log" "$PROBE_LOG_DIR/multi-rpc-node${NEW_NODE}.log" 2>/dev/null
-    if listens "$(node_port "$NEW_NODE")"; then
-      echo "  FAIL: node $NEW_NODE still answers after stop-node (see $PROBE_LOG_DIR/multi-rpc-stop.log)"
-      rc=1
-    else
-      rm -rf "$NODE_DIR"
-      echo "  node $NEW_NODE stopped and removed"
-    fi
+    remove_extra_node "$NEW_NODE" "$PROBE_LOG_DIR/multi-rpc" || rc=1
   fi
   exit "$rc"
 }
