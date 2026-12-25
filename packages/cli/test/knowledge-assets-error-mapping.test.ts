@@ -106,7 +106,7 @@ describe('knowledge-assets mutation error mapping', () => {
     } as unknown as RequestContext);
     expect(promote).toHaveBeenCalledOnce();
     expect(record.status, record.body).toBe(207);
-    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed',
+    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed', sealed: true, publishReady: false,
       recoveryState: 'inspection-required', retryable: false,
       errors: [{ phase: 'swm-share', error: '[promote:assertionScopedQuads] Scoped assertion read failed at [rpc]' }],
     });
@@ -492,6 +492,17 @@ describe('knowledge-assets mutation error mapping', () => {
         subGraphName: 'documents',
       });
     });
+  });
+
+  it.each([
+    ['KA_NOT_FOUND', 'wm-discard', 404, { code: 'KA_NOT_FOUND' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-discard', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-write', 500, {}],
+  ])('answers %s in %s with %i', (code, phase, status, typed) => {
+    const { record, res } = fakeResponse();
+    respondAssertionError(res, { code, message: 'the reason' }, { contextGraphId: 'cg', name: 'a', phase });
+    expect(record.status).toBe(status);
+    expect(JSON.parse(record.body)).toEqual({ error: 'the reason', ...typed });
   });
 
   it('maps an inactive WM discard precondition to a typed conflict', () => {
