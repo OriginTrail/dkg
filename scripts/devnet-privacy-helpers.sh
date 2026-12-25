@@ -194,8 +194,10 @@ rfc38_swm_read() {
 # node, context graph, the write's payload ({ "quads": [...] }), who that is.
 # Subject, predicate and object must match, so what the caller then does with
 # the payload it does with data this node really has. RFC38_LAYER as above.
+# A published asset comes over the chain and may take three times as long.
 rfc38_wait_quads() {
-  local node="$1" context="$2" payload="$3" who="$4" layer="${RFC38_LAYER:-shared-memory}" total prefix held=0 i
+  local node="$1" context="$2" payload="$3" who="$4" layer="${RFC38_LAYER:-shared-memory}" total prefix held=0 i wait_s=$RFC38_WAIT_S
+  [ "$layer" = shared-memory ] || wait_s=$((RFC38_WAIT_S * 3))
   read -r total prefix <<<"$(PAYLOAD="$payload" node -e '
     const subjects = JSON.parse(process.env.PAYLOAD).quads.map(quad => quad.subject);
     let prefix = subjects[0];
@@ -203,7 +205,7 @@ rfc38_wait_quads() {
     console.log(subjects.length, prefix);
   ')"
   [ "${total:-0}" -ge 1 ] && [ -n "$prefix" ] || fail "no quads to look for on node $node"
-  for ((i = 0; i < RFC38_WAIT_S / 2; i++)); do
+  for ((i = 0; i < wait_s / 2; i++)); do
     [ "$i" -eq 0 ] || sleep 2
     rfc38_swm_read "$node" "$context" "SELECT ?s ?p ?o WHERE { ?s ?p ?o . FILTER(STRSTARTS(STR(?s), \"$prefix\")) }" s warn
     held=$(PAYLOAD="$payload" ROWS="$RFC38_ROWS" node -e '
@@ -217,7 +219,7 @@ rfc38_wait_quads() {
       return 0
     fi
   done
-  fail "$who (node $node) holds $held of the $total written triples in its own ${layer/-/ } of $context after about ${RFC38_WAIT_S} s"
+  fail "$who (node $node) holds $held of the $total written triples in its own ${layer/-/ } of $context after about ${wait_s} s"
 }
 
 # Wait until a node's own shared memory holds a batch-rejection record: node,
