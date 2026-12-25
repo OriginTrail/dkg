@@ -842,12 +842,12 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           : { reservedKaId: atomicCreateAuthor.reservedKaId }),
         onDisposition: (disposition) => { createDisposition = disposition; },
       });
-      // The engine reports whether create opened a draft or observed an active
-      // seal while it still holds the lifecycle lock. That closes the race
-      // between the pre-read and create without adding an unconditional second
-      // store read: a successful create must remain successful when an optional
-      // store tail is unavailable after the mutation.
-      let sealedStatus = typeof prior?.status === 'string' && prior.status !== 'draft-open'
+      // The engine reports under the lifecycle lock whether create opened a draft
+      // or observed an active seal, so an opened draft answers `draft-open` whatever
+      // was read before. No unconditional second store read: a successful create
+      // must remain successful when an optional store tail is unavailable after
+      // the mutation.
+      let sealedStatus = createDisposition !== 'created' && typeof prior?.status === 'string' && prior.status !== 'draft-open'
         ? prior.status
         : undefined;
       const sealedCreateNoop = createDisposition === 'sealed-noop'
