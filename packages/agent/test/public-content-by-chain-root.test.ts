@@ -13,7 +13,9 @@ import {
   computeFlatKCRootV10,
   computePrivateRootV10,
   generateGraphKnowledgeAssetMetadata,
+  replaceLocallyTrustedKnowledgeAssetControls,
   resolveKnowledgeAssetWorkspaceHead,
+  withMaterializationLock,
   workspacePublicQuadsDigest,
   type KnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
@@ -101,18 +103,17 @@ describe('public content with the root of the chain, under a head with another f
     return { swmGraph, vmGraph, message: { kcMerkleRoot, batchId: PACKED_KA_ID } as FinalizationMessageMsg };
   }
 
-  /** The confirmed copy of a version, with the transaction that published it. */
+  /** The confirmed copy of a version, with the transaction and the access controls that a publish of this node records. */
   async function confirmWithTransaction(content: Quad[], merkleRoot: Uint8Array): Promise<string> {
     const vmGraph = knowledgeAssetVerifiedMemoryGraph(CG, SCOPE);
-    await store.insert([
-      ...content.map((row) => ({ ...row, graph: vmGraph })),
-      ...generateGraphKnowledgeAssetMetadata({
-        ual: UAL, contextGraphId: CG, merkleRoot, assertionGraph: vmGraph, assertionVersion: '1',
-        publicTripleCount: DATED.length, privateTripleCount: 0, accessPolicy: 'public', publisherPeerId: '12D3KooWPublisher', timestamp: new Date(0),
-      }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
-        txHash: TX_HASH, blockNumber: 1, blockTimestamp: 1, publisherAddress: PUBLISHER, batchId: PACKED_KA_ID, chainId: 'legacy:1',
-      } } } as Parameters<typeof generateGraphKnowledgeAssetMetadata>[1]),
-    ]);
+    const metadata = generateGraphKnowledgeAssetMetadata({
+      ual: UAL, contextGraphId: CG, merkleRoot, assertionGraph: vmGraph, assertionVersion: '1',
+      publicTripleCount: DATED.length, privateTripleCount: 0, accessPolicy: 'public', publisherPeerId: '12D3KooWPublisher', timestamp: new Date(0),
+    }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
+      txHash: TX_HASH, blockNumber: 1, blockTimestamp: 1, publisherAddress: PUBLISHER, batchId: PACKED_KA_ID, chainId: 'legacy:1',
+    } } } as Parameters<typeof generateGraphKnowledgeAssetMetadata>[1]);
+    await replaceLocallyTrustedKnowledgeAssetControls(store, UAL, metadata);
+    await store.insert([...content.map((row) => ({ ...row, graph: vmGraph })), ...metadata]);
     return vmGraph;
   }
 
@@ -322,6 +323,38 @@ describe('public content with the root of the chain, under a head with another f
       const before = await rowsOf();
       await expect(reconcile(chainAtVersionOne(message, overrides), message)).resolves.toBe('no-swm');
       expect(await rowsOf()).toEqual(before);
+    });
+
+    // The chain is asked before the write. A publish or a sync can confirm the KA in that time, and its record says more.
+    it.each<[string, (message: FinalizationMessageMsg) => Promise<unknown>, boolean?]>([
+      ['with its transaction while the chain is asked', (message) => confirmWithTransaction(DATED, message.kcMerkleRoot)],
+      ['with its transaction while this pass waits for the lock', (message) => confirmWithTransaction(DATED, message.kcMerkleRoot), true],
+      ['from the copy of a peer while the chain is asked', () => (
+        storeKnowledgeAssetThroughSync({ store, contextGraphId: CG, scope: SCOPE, triples: DATED })
+      )],
+    ])('when another writer confirms the KA %s', async (_name, confirm, holdsTheLock) => {
+      const { message } = await share();
+      let written: string[] | undefined;
+      const write = async () => {
+        await confirm(message);
+        written = await rowsOf();
+      };
+      await expect(reconcile(chainAtVersionOne(message, {
+        getContextGraphAccessPolicy: async () => {
+          if (holdsTheLock) {
+            void withMaterializationLock(META, UAL, async () => {
+              await new Promise((resolve) => { setTimeout(resolve, 50); });
+              await write();
+            });
+          } else await write();
+          return 0;
+        },
+      }), message)).resolves.toBe('no-swm');
+      expect(written).toBeDefined();
+      expect(await rowsOf()).toEqual(written);
+
+      await expect(reconcile(chainAtVersionOne(message), message)).resolves.toBe('already-confirmed');
+      expect(await rowsOf()).toEqual(written);
     });
 
     it('when the caller brings its own evidence for the version', async () => {

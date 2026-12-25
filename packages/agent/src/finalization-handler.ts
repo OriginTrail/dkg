@@ -1688,6 +1688,8 @@ export class FinalizationHandler {
     signal?: AbortSignal;
     subGraphName?: string;
     verifiedLayer: VerifiedPublicFinalizedLayer;
+    /** Asked under the lock. If another writer changed the record in the meantime, the KA stays pending. */
+    recordUnchanged?: () => Promise<boolean>;
     /** VM repair keeps the receipt recovery diagnostic in its defer log. */
     unavailableReason?: string;
     ctx: OperationContext;
@@ -1814,9 +1816,14 @@ export class FinalizationHandler {
       subGraphName,
       source: 'chain-reconcile',
       contentAlreadyMaterialized,
+      recordUnchanged: input.recordUnchanged,
       ctx,
     });
     if (outcome === 'stale') return 'stale-target';
+    if (outcome === 'record-changed') {
+      this.log.info(ctx, `Chain-reconcile: another writer changed the record of ${scope.ual} meanwhile; deferring`);
+      return 'verified-vm-metadata-pending';
+    }
 
     await this.reconcileConfirmedSwmTwin({
       contextGraphId,
@@ -1972,8 +1979,10 @@ export class FinalizationHandler {
     subGraphName?: string;
     source: 'finalization' | 'chain-reconcile';
     contentAlreadyMaterialized?: boolean;
+    /** For a caller that decided on the record before the lock. Only then the outcome can be `record-changed`. */
+    recordUnchanged?: () => Promise<boolean>;
     ctx: OperationContext;
-  }): Promise<'applied' | 'stale' | 'preserved-metadata'> {
+  }): Promise<'applied' | 'stale' | 'preserved-metadata' | 'record-changed'> {
     const {
       contextGraphId,
       scope,
@@ -2005,6 +2014,7 @@ export class FinalizationHandler {
     const outcome = await withMaterializationLock(metaGraph, scope.ual, async () => {
       const currentAssertion = await readCurrentAssertionVersion(this.store, metaGraph, scope.ual);
       if (currentAssertion !== undefined && currentAssertion > BigInt(scope.assertionVersion)) return 'stale' as const;
+      if (input.recordUnchanged && !(await input.recordUnchanged())) return 'record-changed' as const;
       const currentMaterializedVersion = await readMaterializedVersion(
         this.store,
         metaGraph,
