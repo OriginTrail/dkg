@@ -17,7 +17,7 @@ import {
   FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1,
   FinalizedVmChainInventoryLimitErrorV1,
   createFinalizedVmChainScannerV1,
-  readFinalizedKnowledgeAssetOwnerInSnapshotV1,
+  readFinalizedKnowledgeAssetOwnersInSnapshotV1,
   scanFinalizedVmChainInventoryInSnapshotV1,
 } from '../src/finalized-vm-chain-scanner.js';
 import {
@@ -26,7 +26,10 @@ import {
   type StrictCurrentFinalizedEvmSnapshotScopeV1,
   type StrictCurrentFinalizedEvmSnapshotSessionV1,
 } from '../src/current-finalized-evm-snapshot.js';
-import { CURRENT_FINALIZED_EVM_READ_MAX_CALLS_V1 } from '../src/current-finalized-evm-read-profile.js';
+import {
+  CURRENT_FINALIZED_EVM_READ_MAX_CALLS_V1,
+  CurrentFinalizedEvmCallErrorV1,
+} from '../src/current-finalized-evm-read-profile.js';
 import { createStrictCurrentFinalizedEvmSnapshotScopeV1 } from '../src/strict-current-finalized-evm-snapshot-factory.js';
 import {
   createLoopbackJsonRpcTestHarness,
@@ -404,14 +407,31 @@ describe('RFC-64 finalized VM chain scanner', () => {
     });
   });
 
-  it('reads who owns an asset at the block of the snapshot, and fails when the chain does not say', async () => {
-    const answers = async (read: StrictCurrentFinalizedEvmSnapshotSessionV1['read']) => readFinalizedKnowledgeAssetOwnerInSnapshotV1(
-      Object.freeze({ chainId: CHAIN_ID, blockNumber: BLOCK_NUMBER, blockHash: BLOCK_HASH, read }), KA_STORAGE, KA_A.toString(),
-    );
+  it('reads who owns the assets at the block of the snapshot, four in one read', async () => {
+    const owners = [AUTHOR_B, AUTHOR_A, AUTHOR_B, AUTHOR_B, AUTHOR_A];
+    const kaIds = owners.map((_owner, index) => pack(AUTHOR_A, BigInt(index + 1)).toString());
+    const batches: string[][] = [];
+    const answer = readOwners(kaIds, async (calls) => {
+      batches.push(calls.map(({ to, data }) => {
+        expect(to).toBe(KA_STORAGE);
+        return String(KA_ABI.decodeFunctionData('ownerOf', data)[0]);
+      }));
+      return calls.map(({ data }) => addressResult(owners[kaIds.indexOf(String(KA_ABI.decodeFunctionData('ownerOf', data)[0]))]!));
+    });
 
-    await expect(answers(scriptedRead([[addressResult(AUTHOR_B)]]))).resolves.toBe(AUTHOR_B);
-    await expect(answers(scriptedRead([['0x']]))).rejects.toThrow();
-    await expect(answers(async () => { throw new Error('no answer'); })).rejects.toThrow('no answer');
+    await expect(answer).resolves.toEqual(owners);
+    expect(batches).toEqual([kaIds.slice(0, 4), kaIds.slice(4)]);
+  });
+
+  it('names the graph\'s size as the reason when the scan left no read for the owners, and passes every other failure on', async () => {
+    const spent = readOwners([KA_A.toString()], async () => {
+      throw new CurrentFinalizedEvmCallErrorV1('resource-limit', 'scan budget');
+    });
+    await expect(spent).rejects.toBeInstanceOf(FinalizedVmChainInventoryLimitErrorV1);
+    await expect(spent).rejects.toThrow(`has 800 rows, which leaves no read for the owners of 1 of them, for on-chain context graph ${CG_ID}`);
+
+    await expect(readOwners([KA_A.toString()], scriptedRead([['0x']]))).rejects.not.toBeInstanceOf(FinalizedVmChainInventoryLimitErrorV1);
+    await expect(readOwners([KA_A.toString()], async () => { throw new Error('no answer'); })).rejects.toThrow('no answer');
   });
 
   it('rejects a decodable non-canonical ABI result at the assertion decoder', async () => {
@@ -600,6 +620,16 @@ function scriptedRead(
 ): StrictCurrentFinalizedEvmSnapshotSessionV1['read'] {
   let index = 0;
   return async () => responses[index++] ?? [];
+}
+
+/** Ask for owners in a graph with 800 assets. */
+function readOwners(kaIds: readonly string[], read: StrictCurrentFinalizedEvmSnapshotSessionV1['read']) {
+  return readFinalizedKnowledgeAssetOwnersInSnapshotV1(
+    Object.freeze({ chainId: CHAIN_ID, blockNumber: BLOCK_NUMBER, blockHash: BLOCK_HASH, read }),
+    { knowledgeAssetStorageAddress: KA_STORAGE, contextGraphId: CG_ID, rows: Array.from({ length: 800 }) } as unknown as
+      Parameters<typeof readFinalizedKnowledgeAssetOwnersInSnapshotV1>[1],
+    kaIds,
+  );
 }
 
 function pack(author: EvmAddressV1, number: bigint): bigint {

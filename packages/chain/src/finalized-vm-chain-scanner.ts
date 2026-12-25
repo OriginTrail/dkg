@@ -75,11 +75,13 @@ export const FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1 = deriveFinalizedVmScanMaxRows(
  * from the other resource limits of a snapshot.
  */
 export class FinalizedVmChainInventoryLimitErrorV1 extends CurrentFinalizedEvmCallErrorV1 {
-  constructor(contextGraphId: DecimalU256V1, rowCount: bigint) {
+  /** `ownersToRead`: the scan itself fitted, but not the question who owns this many of the rows. */
+  constructor(contextGraphId: DecimalU256V1, rowCount: bigint, ownersToRead?: number) {
     super(
       'resource-limit',
-      `Finalized VM inventory has ${rowCount} rows, above the v1 pinned-scan limit`
-        + ` ${FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1}, for on-chain context graph ${contextGraphId}`,
+      `Finalized VM inventory has ${rowCount} rows, ${ownersToRead === undefined
+        ? `above the v1 pinned-scan limit ${FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1}`
+        : `which leaves no read for the owners of ${ownersToRead} of them`}, for on-chain context graph ${contextGraphId}`,
     );
   }
 }
@@ -290,18 +292,27 @@ async function scanPinnedInventory(
   }
 }
 
-/** Who owns this asset at the block of the snapshot. Throws when the chain does not answer, or has no such asset. */
-export async function readFinalizedKnowledgeAssetOwnerInSnapshotV1(
+/**
+ * Who owns these assets of a scanned inventory, at the block of the same
+ * snapshot. Throws when the chain does not answer, or has no such asset. The
+ * answers are one word each, so a resource limit means that the scan left no read.
+ */
+export async function readFinalizedKnowledgeAssetOwnersInSnapshotV1(
   session: StrictCurrentFinalizedEvmSnapshotSessionV1,
-  knowledgeAssetStorageAddress: EvmAddressV1,
-  kaId: string,
-): Promise<EvmAddressV1 | null> {
-  const [encoded] = await readBatches(session, [Object.freeze({
-    to: knowledgeAssetStorageAddress,
-    data: KNOWLEDGE_ASSET_STORAGE_INTERFACE.encodeFunctionData('ownerOf', [BigInt(kaId)]),
-    maxReturnBytes: UINT256_RETURN_BYTES,
-  })]);
-  return decodeNullableAddress(KNOWLEDGE_ASSET_STORAGE_INTERFACE, 'ownerOf', encoded!);
+  inventory: Readonly<FinalizedVmChainInventoryV1>,
+  kaIds: readonly string[],
+): Promise<readonly (EvmAddressV1 | null)[]> {
+  try {
+    const encoded = await readBatches(session, kaIds.map((kaId) => Object.freeze({
+      to: inventory.knowledgeAssetStorageAddress,
+      data: KNOWLEDGE_ASSET_STORAGE_INTERFACE.encodeFunctionData('ownerOf', [BigInt(kaId)]),
+      maxReturnBytes: UINT256_RETURN_BYTES,
+    })));
+    return encoded.map((owner) => decodeNullableAddress(KNOWLEDGE_ASSET_STORAGE_INTERFACE, 'ownerOf', owner));
+  } catch (cause) {
+    if (!(cause instanceof CurrentFinalizedEvmCallErrorV1) || cause.code !== 'resource-limit') throw cause;
+    throw new FinalizedVmChainInventoryLimitErrorV1(inventory.contextGraphId, BigInt(inventory.rows.length), kaIds.length);
+  }
 }
 
 async function readFinalizedVmAssertions(

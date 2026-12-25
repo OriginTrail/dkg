@@ -12,6 +12,7 @@ import type {
   StrictCurrentFinalizedEvmSnapshotScopeV1,
 } from '@origintrail-official/dkg-chain';
 import {
+  CurrentFinalizedEvmCallErrorV1,
   FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1,
   FinalizedVmChainInventoryLimitErrorV1,
 } from '@origintrail-official/dkg-chain';
@@ -234,6 +235,27 @@ describe('RFC-64 finalized VM runtime', () => {
     expect(refusal).toMatchObject({ code: 'resource-limit' });
     expect(materialize).not.toHaveBeenCalled();
     expect(transport.isOpen()).toBe(false);
+  });
+
+  it('refuses with the same error when the scan leaves no read for the owner of an asset that another owner updated', async () => {
+    const placement = await createRfc64FinalizedVmPlacementFixture({ assertionVersion: '3' });
+    const transport = snapshotTransport({ accessPolicy: 1, attestedAuthor: RFC64_VM_PUBLISHER });
+    const ownerOf = ethers.id('ownerOf(uint256)').slice(0, 10);
+    const runtime = createFinalizedVmRuntimeV1(runtimeConfig(
+      (snapshotRequest, consume) => transport.snapshot(snapshotRequest, (session) => consume({
+        ...session,
+        read: async (calls) => {
+          if (calls.some(({ data }) => data.startsWith(ownerOf))) {
+            throw new CurrentFinalizedEvmCallErrorV1('resource-limit', 'scan budget');
+          }
+          return session.read(calls);
+        },
+      })),
+      async () => receipt(),
+    ));
+
+    await expect(runtime(privateRequest(placement))).rejects.toBeInstanceOf(FinalizedVmChainInventoryLimitErrorV1);
+    expect(transport.reads()).toBe(4);
   });
 
   it('atomically promotes the verified catalog projection into an exact VM graph', async () => {
@@ -877,6 +899,8 @@ function snapshotTransport(options: {
   readonly accessPolicy?: 0 | 1;
   readonly nameHash?: string;
   readonly assertionRoot?: string;
+  /** Who signed the latest version, when it is not the lane's author. */
+  readonly attestedAuthor?: string;
   readonly kaNumbers?: readonly bigint[];
   /** The graph's asset count on chain, when it is not the number of `kaNumbers`. */
   readonly kaCount?: bigint;
@@ -949,7 +973,7 @@ function snapshotTransport(options: {
           [options.assertionRoot ?? RFC64_VM_ASSERTION_ROOT],
         );
       case KA.getFunction('getLatestMerkleRootAuthor')!.selector:
-        return KA.encodeFunctionResult('getLatestMerkleRootAuthor', [RFC64_VM_AUTHOR]);
+        return KA.encodeFunctionResult('getLatestMerkleRootAuthor', [options.attestedAuthor ?? RFC64_VM_AUTHOR]);
       case KA.getFunction('getLatestMerkleRootPublisher')!.selector:
         return KA.encodeFunctionResult('getLatestMerkleRootPublisher', [RFC64_VM_PUBLISHER]);
       default:
