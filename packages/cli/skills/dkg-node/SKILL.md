@@ -287,7 +287,8 @@ writable only by your peer ID, never gossiped. Use them to stage knowledge befor
 > `POST /api/sub-graph/create`, as any member may, then repeat the write.
 > When the owner does not hold it, nothing names an owner, or the graph is your node's own, they
 > are refused with HTTP 400 and `code: "SUB_GRAPH_NOT_FOUND"`: create a new sub-graph before
-> targeting it.
+> targeting it. The answer is the same when connected peers do not hold it and your node knows no
+> node of the owner; the message says so, and you check with the owner before you create it.
 
 ### Shared Working Memory (SWM) — Team-visible
 

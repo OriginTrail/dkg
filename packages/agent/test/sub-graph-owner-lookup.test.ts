@@ -249,18 +249,15 @@ describe('a member\'s first write into a sub-graph of a public graph whose defin
     expect(member.asked).toEqual([CORES[0], CORES[1], EDGE, OWNER_NODE]);
   });
 
-  it.each([3, 20, 100])('still asks three of %i connected peers and says to try again when no owner is found', async (count) => {
+  it.each([3, 20, 100])('still asks three of %i connected peers and says to check with the owner when no node of it is found', async (count) => {
     const member = await memberNode({ connected: Array.from({ length: count }, (_, index) => core(index)) });
 
     const refusal = await firstWrite(member).catch((error: unknown) => error);
-    expect(refusal).toBeInstanceOf(SubGraphLookupUnavailableError);
-    expect((refusal as Error).message).toContain('none of the 3 peer(s) of the context graph asked holds it; this node knows no node of the graph\'s owner');
-    expect((refusal as Error).message).not.toContain('Create it first');
-    // An owner that is gone for good never answers: the writer is told the way out.
-    expect((refusal as Error).message).toMatch(/can't be reached and you know that the sub-graph doesn't exist, create it on this node: .*POST \/api\/sub-graph\/create/);
+    expect(refusal).toBeInstanceOf(SubGraphNotFoundError);
+    expect((refusal as Error).message).toContain('none of the 3 peer(s) of the context graph asked holds it; this node knows no node of the graph\'s owner, so check with the owner that it doesn\'t exist before you create it');
     expect(member.asked).toHaveLength(SUB_GRAPH_RESOLUTION_MAX_PEERS);
     // Tried again at once: no peer is asked, nor the phonebook.
-    await expect(firstWrite(member)).rejects.toBeInstanceOf(SubGraphLookupUnavailableError);
+    await expect(firstWrite(member)).rejects.toBeInstanceOf(SubGraphNotFoundError);
     expect(member.asked).toHaveLength(SUB_GRAPH_RESOLUTION_MAX_PEERS);
     expect(member.phonebookFetch).toHaveBeenCalledOnce();
   });
@@ -277,6 +274,16 @@ describe('a member\'s first write into a sub-graph of a public graph whose defin
     expect((refusal as Error).message).toContain('Create it first');
     expect((refusal as Error).message).not.toContain('owner');
     expect(member.phonebookFetch).not.toHaveBeenCalled();
+  });
+
+  it('takes the answer of a connected owner that no phonebook lists as final', async () => {
+    // A node lists only its default agent: one whose second agent owns the graph is not found by the wallet.
+    const member = await memberNode({ connected: [OWNER_NODE] });
+
+    await expect(firstWrite(member)).rejects.toMatchObject({
+      code: 'SUB_GRAPH_NOT_FOUND', message: expect.stringContaining('none of the 1 peer(s) of the context graph asked holds it'),
+    });
+    expect(member.asked).toEqual([OWNER_NODE]);
   });
 
   it('asks the connected peers as before when the registry cannot be read', async () => {
@@ -432,12 +439,19 @@ describe('what a write waits for when no connected peer holds the sub-graph', ()
     expect(member.phonebookFetch).toHaveBeenCalledOnce();
   });
 
-  it('refuses at once when the phonebook lists no owner', async () => {
-    const member = await memberNode({ connected: CORES, answerMs: ANSWER_MS });
+  it('refuses at once when the phonebook lists no owner, and asks the owner once it is listed', async () => {
+    const member = await memberNode({ connected: CORES, holders: [OWNER_NODE], answerMs: ANSWER_MS });
 
     const { outcome, tookMs } = await resolution(member, REPORTS);
-    expect(outcome).toEqual({ registered: false, detail: `${REFUSED}; this node knows no node of the graph's owner`, retryable: true });
+    expect(outcome).toEqual({
+      registered: false,
+      detail: `${REFUSED}; this node knows no node of the graph's owner, so check with the owner that it doesn't exist before you create it`,
+    });
     expect(tookMs).toBeLessThan(THREE_ANSWERS_MS);
+
+    await listInRegistry(member.store, ownerEntry(OWNER_NODE));
+    await timed(pause(31_000));
+    expect((await resolution(member, REPORTS)).outcome).toEqual({ registered: true });
   });
 
   describe('in a write request that waited for its graph first', () => {
@@ -517,7 +531,11 @@ describe('a graph this node does not hold as public', () => {
   it('counts the wallet in the graph\'s id as an owner that has not answered', async () => {
     const member = await memberNode({ connected: CORES, held: definition('private') });
 
-    await expect(firstWrite(member)).rejects.toBeInstanceOf(SubGraphLookupUnavailableError);
+    const refusal = await firstWrite(member).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(SubGraphLookupUnavailableError);
+    expect((refusal as Error).message).not.toContain('Create it first');
+    // An owner that is gone for good never answers: the writer is told the way out.
+    expect((refusal as Error).message).toMatch(/can't be reached and you know that the sub-graph doesn't exist, create it on this node: .*POST \/api\/sub-graph\/create/);
     expect(member.registryLookup).not.toHaveBeenCalled();
     expect(member.phonebookFetch).not.toHaveBeenCalled();
   });
