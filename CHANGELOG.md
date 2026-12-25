@@ -37,6 +37,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - Listing the publish jobs of one context graph no longer reads the jobs of
   all others. With 20,000 jobs in 50 graphs a listing went from 3.7 seconds
   to 0.07 in a local test. (#4395)
+- A node remembers the size of an asset it is missing until that asset is updated,
+  for a day at most. Before, it kept asking the chain, day after day when no peer
+  could deliver the asset. (#4445)
 - Text with many line breaks or quotes takes up to seven times less memory
   while a node holds it, for example during a sync. (#4400)
 - The sweep for missing assets takes a graph's asset count from the node's own
