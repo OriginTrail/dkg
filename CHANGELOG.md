@@ -494,6 +494,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   as `other`: `chronos.startTime`, `chronos.epochLength`,
   `authorityProjection.absentNameHead` and
   `authorityProjection.absentNameAnchor`. The list of labels is version 8.
+- A page of 1,000 EPCIS events, the largest size, links to the next page.
+  Before, the answer looked complete after the first 1,000 events.
 
 ### Documentation
 
