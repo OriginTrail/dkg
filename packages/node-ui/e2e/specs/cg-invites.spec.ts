@@ -65,6 +65,8 @@ test.describe('Context Graph invites — overview panel', () => {
 
 test.describe('Context Graph invites — a member joins and leaves', () => {
   test('a request from another node is approved in the share dialog, and the member removed again', async ({ shell, leftPanel, projectLayer, shareProjectModal }) => {
+    // More than the waits below add up to, so a slow run fails at the step it stopped at.
+    test.setTimeout(360_000);
     const stamp = Date.now();
     const graph = await createInviteOnlyGraph(`Invites ${stamp}`);
     const agent = await askToJoin(graph, `Joiner ${stamp}`);

@@ -3,6 +3,8 @@ import { answerToJoiningNode, askToJoin, createInviteOnlyGraph, isAllowed, pendi
 
 /** A real entry in the bell: node 2 asks to join two graphs of this node, and is answered from there. */
 test('join requests in the bell: Approve lets the agent in, Deny asks first and then turns it down', async ({ shell, header }) => {
+  // More than the waits below add up to, so a slow run fails at the step it stopped at.
+  test.setTimeout(540_000);
   const stamp = Date.now();
   const wanted = await createInviteOnlyGraph(`Bell approve ${stamp}`);
   const unwanted = await createInviteOnlyGraph(`Bell deny ${stamp}`);

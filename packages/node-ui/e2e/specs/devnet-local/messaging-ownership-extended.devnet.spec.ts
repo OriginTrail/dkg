@@ -18,6 +18,8 @@ test.beforeAll(async () => {
 
 test.describe('Prolonged inter-node messaging soak', () => {
   test('node1 lists node2 as connected in every read for 30 s', async () => {
+    // A wait of up to 60 s, then the 30 s of reads.
+    test.setTimeout(150_000);
     await requireDevnetNode(test, 2);
     await expect.poll(() => nodeAsSeenBy(1, 2), {
       message: 'node2 in the agent list of node1', timeout: 60_000, intervals: [1000, 2000],
@@ -41,6 +43,8 @@ test.describe('Prolonged inter-node messaging soak', () => {
 
 test.describe('Participants of a private graph (API)', () => {
   test('its owner can add an agent, see it in the list, and remove it again', async () => {
+    // More than the waits below add up to, so a slow run fails at the step it stopped at.
+    test.setTimeout(180_000);
     await requireDevnetNode(test, 2);
     // A node tells the others about its main agent only, so node 1 knows the key of this one.
     const identity = await devnetApiFetch('/api/agent/identity', { nodeNum: 2 });
