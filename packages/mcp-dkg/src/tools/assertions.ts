@@ -751,8 +751,8 @@ export function registerAssertionTools(
     {
       title: 'Discard Knowledge Asset Draft',
       description:
-        'Discard a Working Memory draft without sharing it. Idempotent — ' +
-        'no-op on a missing draft. Use before re-writing an asset ' +
+        'Discard a Working Memory draft without sharing it. Errors (404) ' +
+        'if there is no draft of that name. Use before re-writing an asset ' +
         'whose name you want to keep stable but whose contents you want to ' +
         '*replace* rather than *merge*.',
       inputSchema: {

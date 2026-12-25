@@ -223,7 +223,7 @@ export function buildAssertionTools(ctx: DkgToolHost): OpenClawTool[] {
     {
       name: 'dkg_knowledge_asset_discard',
       description:
-        'Discard a Working Memory assertion without promoting it. Errors (400) if the assertion is missing.',
+        'Discard a Working Memory assertion without promoting it. Errors (404) if the assertion is missing.',
       parameters: {
         type: 'object',
         properties: {
