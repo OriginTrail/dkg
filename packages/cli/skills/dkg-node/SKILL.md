@@ -717,8 +717,8 @@ curl $BASE_URL/api/knowledge-assets/climate-report/wm/extraction-status?contextG
 
 An import replaces the asset's WM draft. An asset that is finalized, shared or
 published answers `409` (`KA_ASSERTION_ALREADY_FINALIZED` or
-`KA_WM_LIFECYCLE_REQUIRED`) and nothing is stored: reopen it with
-`wm/pull-from` first, or discard a finalized draft that was never shared.
+`KA_WM_LIFECYCLE_REQUIRED`) and stays as it is: discard a finalized draft that
+was never shared, or reopen the asset with `wm/pull-from` first.
 
 Import responses include `assertionUri`, `fileHash`, `detectedContentType`, and
 an `extraction` object with `status` (`in_progress`, `completed`, `skipped`, or

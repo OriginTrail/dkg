@@ -186,7 +186,7 @@ describe('write into a sub-graph nobody holds (#3293)', () => {
   it('wm/import-file goes on with a sub-graph the agent resolved', async () => {
     const resolveSubGraphRegistration = vi.fn(async () => ({ registered: true }));
     const put = vi.fn(async () => { throw new Error('file store stopped the test here'); });
-    await startWith({ resolveSubGraphRegistration, publisher: { assertDraftReplaceable: async () => {} } }, { put });
+    await startWith({ resolveSubGraphRegistration, publisher: { holdReplaceableDraft: async () => () => {} } }, { put });
 
     const res = await importFile(SUB_GRAPH);
     expect(resolveSubGraphRegistration).toHaveBeenCalledWith(CG_ID, SUB_GRAPH);
