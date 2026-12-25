@@ -48,6 +48,7 @@ describe('UpdateHandler graph-scoped updates', () => {
   let chainVerificationCount: number;
   let duringVerification: () => Promise<void>;
   let writeLocks: Map<string, Promise<void>>;
+  let createHandler: () => UpdateHandler;
   let handler: UpdateHandler;
   const scope = createGraphKnowledgeAssetScope(UAL, '2');
   const vmGraph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope);
@@ -80,11 +81,12 @@ describe('UpdateHandler graph-scoped updates', () => {
       getKAContextGraphId: async () => 42n,
       getKnowledgeAssetVersionAuthor: (_kaId: bigint, version: bigint) => versionAuthor(version),
     } as unknown as ChainAdapter;
-    handler = new UpdateHandler(store, chain, events, {
+    createHandler = () => new UpdateHandler(store, chain, events, {
       knownBatchContextGraphs: new Map([[KA_ID.toString(), CG]]),
       resolveOnChainCgId: async (name) => name === CG ? '42' : null,
       writeLocks,
     });
+    handler = createHandler();
   });
 
   /** What a share of `version` leaves on this node: its content, and its version in the head or in the catalog's seal. */
@@ -358,6 +360,22 @@ describe('UpdateHandler graph-scoped updates', () => {
 
     await handler.handle(message([second]), 'forwarding-peer');
 
+    expect(await valuesIn(vmGraph)).toEqual(['"second"']);
+    expect(await valuesIn(swmGraph)).toEqual([]);
+  });
+
+  it('drops the share when the update comes again after the node stopped between storing it and dropping the share', async () => {
+    await seedPriorMetadata();
+    await receiveShare('2', 'second', 'head');
+    const encoded = message([second]);
+    const drop = vi.spyOn(store, 'dropGraph').mockRejectedValueOnce(new Error('the node stops'));
+    await handler.handle(encoded, 'forwarding-peer');
+    expect(drop).toHaveBeenCalledWith(swmGraph);
+    expect(await valuesIn(vmGraph)).toEqual(['"second"']);
+    expect(await valuesIn(swmGraph)).toEqual(['"second"']);
+
+    // The next start remembers nothing of the first delivery.
+    await createHandler().handle(encoded, 'forwarding-peer');
     expect(await valuesIn(vmGraph)).toEqual(['"second"']);
     expect(await valuesIn(swmGraph)).toEqual([]);
   });
