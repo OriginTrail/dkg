@@ -99,11 +99,13 @@ async function fixture(id: string): Promise<{
 }
 
 describe('Context Graph registration durability transition', () => {
-  it('does not scan historical name bindings for a fresh local-first registration', async () => {
+  it('looks a fresh local-first name up once, before it sends the registration', async () => {
     const id = 'registration-fresh-local-first';
     const { agent, chain, ownerAddress } = await fixture(id);
     const resolveNameHash = vi.spyOn(chain, 'resolveContextGraphIdByNameHash');
+    const resolveNameHashes = vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes');
     agent.registerContextGraphOnChain = vi.fn(async () => {
+      expect(resolveNameHashes).toHaveBeenCalledTimes(1);
       const duringRegistration = await agent.resolveContextGraphRegistrationBinding(id);
       expect(duringRegistration).toMatchObject({
         kind: 'unavailable',
@@ -114,6 +116,8 @@ describe('Context Graph registration durability transition', () => {
 
     await agent.registerContextGraph(id, { callerAgentAddress: ownerAddress });
 
+    expect(agent.registerContextGraphOnChain).toHaveBeenCalledTimes(1);
+    expect(resolveNameHashes).toHaveBeenCalledTimes(1);
     expect(resolveNameHash).not.toHaveBeenCalled();
   });
 
@@ -414,6 +418,63 @@ describe('Context Graph registration durability transition', () => {
     expect(await registrationStatus(agent, id)).toBe('registered');
     expect(await hasOnChainBinding(agent, id)).toBe(true);
     expect(agent.subscribedContextGraphs.get(id)?.onChainId).toBe('1');
+  });
+
+  // The first transaction of this node may never be mined, or only after somebody else's.
+  it.each([
+    ['somebody else', (owner: string, other: string) => ({ by: other, participantAgents: [other, owner] }), /registered by 0x2{40}/],
+    ['the same owner for other participants', (owner: string, other: string) => ({ by: owner, participantAgents: [owner, other] }), /participants/],
+  ])('keeps pending and sends nothing when the name was registered by %s', async (_kind, theirs, reason) => {
+    const id = 'registration-ambiguous-taken';
+    const { agent, chain, ownerAddress } = await fixture(id);
+    const { by, participantAgents } = theirs(ownerAddress, `0x${'22'.repeat(20)}`);
+    const createOnChain = chain.createOnChainContextGraph.bind(chain);
+    let submitted: CreateOnChainContextGraphParams | undefined;
+    agent.registerContextGraphOnChain = vi.fn(async (params) => {
+      submitted = params;
+      throw new Error('submission outcome unavailable');
+    });
+    await expect(agent.registerContextGraph(id, { callerAgentAddress: ownerAddress })).rejects.toThrow('outcome unavailable');
+    Object.assign(chain, { signerAddress: by });
+    await createOnChain({ ...submitted!, participantAgents });
+    Object.assign(chain, { signerAddress: ownerAddress });
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const error = await agent.registerContextGraph(id, { callerAgentAddress: ownerAddress }).catch((cause: unknown) => cause);
+      expect(error).toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringMatching(reason) });
+      expect((error as Error).message).toMatch(/may still be mined.*sends no second one/);
+      expect(await registrationStatus(agent, id)).toBe('pending');
+      expect(await hasOnChainBinding(agent, id)).toBe(false);
+      expect(agent.subscribedContextGraphs.get(id)?.onChainId).toBeUndefined();
+    }
+    expect(agent.registerContextGraphOnChain).toHaveBeenCalledOnce();
+
+    // Theirs is retired and ours is mined after all: the name leads to ours.
+    (chain as any).contextGraphs.get(1n).active = false;
+    await expect(agent.registerContextGraph(id, { callerAgentAddress: ownerAddress })).rejects.toThrow('pending registration outcome');
+    await createOnChain(submitted!);
+    await expect(agent.registerContextGraph(id, { callerAgentAddress: ownerAddress })).resolves.toMatchObject({ onChainId: '2' });
+    expect(agent.registerContextGraphOnChain).toHaveBeenCalledOnce();
+    expect(await registrationStatus(agent, id)).toBe('registered');
+  });
+
+  it('keeps pending while the registration that was found cannot be read', async () => {
+    const id = 'registration-ambiguous-unread';
+    const { agent, chain, ownerAddress } = await fixture(id);
+    const createOnChain = chain.createOnChainContextGraph.bind(chain);
+    agent.registerContextGraphOnChain = vi.fn(async (params) => {
+      await createOnChain(params);
+      throw new Error('receipt lookup failed after broadcast');
+    });
+    await expect(agent.registerContextGraph(id, { callerAgentAddress: ownerAddress })).rejects.toThrow('receipt lookup failed');
+    vi.spyOn(chain, 'getContextGraphLiveAuthority').mockRejectedValueOnce(new Error('endpoint is down'));
+
+    await expect(agent.registerContextGraph(id, { callerAgentAddress: ownerAddress })).rejects.toThrow('pending registration outcome');
+    expect(await registrationStatus(agent, id)).toBe('pending');
+    expect(await hasOnChainBinding(agent, id)).toBe(false);
+
+    await expect(agent.registerContextGraph(id, { callerAgentAddress: ownerAddress })).resolves.toMatchObject({ onChainId: '1' });
+    expect(agent.registerContextGraphOnChain).toHaveBeenCalledOnce();
   });
 
   it('restores unregistered when only a preparatory transaction is ambiguous', async () => {
