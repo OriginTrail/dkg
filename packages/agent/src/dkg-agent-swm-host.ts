@@ -5603,7 +5603,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     onChainCgId: bigint,
     ordinal: number,
   ): void {
-    this.vmReconcileRotationPolicy.forget({ localCgId, onChainCgId: onChainCgId.toString(), ordinal });
+    this.vmReconcileRotationPolicy.held({ localCgId, onChainCgId: onChainCgId.toString(), ordinal });
   }
 
   vmReconcileObservedCandidatePeerIds(
@@ -6280,7 +6280,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         ? 'found'
         : disposition === 'clean-absent' ? 'clean-absent' : 'incomplete';
       perUalDispositions.set(batchTarget.ual, perTargetDisposition);
-      if (workStarted && perTargetDisposition === 'clean-absent') this.vmReconcileRotationPolicy.noteMissing(batchTarget, peerId);
+      if (workStarted) this.vmReconcileRotationPolicy.noteAnswer(batchTarget, peerId, perTargetDisposition);
       if (outcome.status === 'pending' && outcome.recovery) {
         if (!workStarted) continue;
         const batchRecord = attempt.installedRecord;
