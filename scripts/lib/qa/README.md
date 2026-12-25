@@ -146,10 +146,9 @@ Small direct fixes with parent-shell tests:
 - `v10-rc-validation.sh`: four absence observations (peer/private email,
   publisher/private email, peer WM, and subgraph/root view) no longer default
   invalid observations to zero.
-- `devnet-probe-cg-phonebook.sh`: both COUNT observations validate transport,
-  envelope, alias `n`, row cardinality and integer term. Invalid cross-peer
-  evidence can no longer become an advisory warning/pass. Valid zero retains
-  the existing advisory behavior.
+- `devnet-probe-cg-phonebook.sh`: every COUNT observation validates transport,
+  envelope, alias `n`, row cardinality and integer term. A valid zero for one
+  node's profile on another is asked again up to a limit, and then fails.
 - `devnet-test-invite-flow.sh`: outsider API visibility check no longer turns an
   API error into empty bindings. Its separate physical store checks remain.
 
