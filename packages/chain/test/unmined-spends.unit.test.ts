@@ -5,7 +5,7 @@
  * What stands in for the chain and the endpoints: helpers/simulated-wallet-chain.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fakeClock, settled, simulatedWalletChain as setup } from './helpers/simulated-wallet-chain.js';
+import { COST, fakeClock, settled, simulatedWalletChain as setup } from './helpers/simulated-wallet-chain.js';
 
 const BLOCK_MS = 5_000;
 
@@ -87,6 +87,67 @@ describe('a wallet whose last write is not mined yet', () => {
     expect((await settled(first)).error).toMatchObject({ code: 'CALL_EXCEPTION' });
     expect((await settled(publish())).error).toBeUndefined();
     expect(sent()).toEqual(['12 approve', '13 publish', '14 publish']);
+  });
+
+  describe('when a Conviction Account pays', () => {
+    /** A wallet with one mined publish, and the allowance that one didn't need. */
+    async function accountWith(publishes: bigint) {
+      const wallet = setup({ account: COST * (publishes + 1n) });
+      await settled(wallet.publish());
+      expect(wallet.sent()).toEqual(['12 approve', '13 publish']);
+      expect(wallet.chain.accountReads).toBe(0);
+      wallet.chain.blockMs = BLOCK_MS;
+      return wallet;
+    }
+    const methods = (sent: string[]) => sent.slice(2).map((tx) => tx.split(' ')[1]);
+
+    it('sends ten publishes at once, without another approval', async () => {
+      const { publish, sent, reverted } = await accountWith(10n);
+      const all = await settled(Promise.all(Array.from({ length: 10 }, () => publish())));
+      expect(all.error).toBeUndefined();
+      expect(all.tookMs).toBeLessThan(2 * BLOCK_MS);
+      expect(methods(sent())).toEqual(Array(10).fill('publish'));
+      expect(reverted()).toBe(0);
+    });
+
+    it('approves for the publish that the account can no longer pay after the unmined ones', async () => {
+      const { publish, sent, reverted } = await accountWith(2n);
+      expect((await settled(Promise.all([publish(), publish(), publish()]))).error).toBeUndefined();
+      expect(methods(sent())).toEqual(['publish', 'publish', 'approve', 'publish']);
+      expect(reverted()).toBe(0);
+    });
+
+    it('approves for a publish of a lifetime the account does not pay for', async () => {
+      const { publish, sent, reverted } = await accountWith(10n);
+      expect((await settled(Promise.all([publish(), publish(undefined, 'publish', 1)]))).error).toBeUndefined();
+      expect(methods(sent())).toEqual(['publish', 'approve', 'publish']);
+      expect(reverted()).toBe(0);
+    });
+
+    it('is asked about the lifetime that createKnowledgeAssets publishes for', async () => {
+      const { adapter } = setup();
+      const { signer } = adapter;
+      const lifecycle = { connect: () => lifecycle, getAddress: async () => `0x${'aa'.repeat(20)}` };
+      adapter.contracts.knowledgeAssetsLifecycle = lifecycle;
+      adapter.nextAuthorizedSigner = async () => signer;
+      const approve = vi.fn(async (..._args: unknown[]) => { throw new Error('stop here'); });
+      adapter.ensureV10ApproveTrac = approve;
+      await expect(adapter.createKnowledgeAssets({
+        publishOperationId: 'op', contextGraphId: 7n, merkleRoot: new Uint8Array(32), knowledgeAssetsAmount: 1, byteSize: 1n,
+        epochs: 12, tokenAmount: COST, isImmutable: false, merkleLeafCount: 1, publisherNodeIdentityId: 0n, ackSignatures: [],
+        author: { address: signer.address, schemeVersion: 1, signature: { r: new Uint8Array(32), vs: new Uint8Array(32) } },
+        reservedKaId: (BigInt(signer.address) << 96n) | 1n,
+      })).rejects.toThrow('stop here');
+      expect(approve.mock.calls[0].at(-1)).toBe(12);
+    });
+
+    it('approves when the account can not be read, and for an update', async () => {
+      const { adapter, publish, update, sent, reverted } = await accountWith(10n);
+      adapter.contracts.dkgPublishingConvictionNFT.agentToAccountId = async () => { throw new Error('missing response'); };
+      expect((await settled(Promise.all([publish(), publish(), update()]))).error).toBeUndefined();
+      expect(methods(sent())).toEqual(['publish', 'approve', 'publish', 'approve', 'update']);
+      expect(reverted()).toBe(0);
+    });
   });
 
   describe('registering a graph', () => {

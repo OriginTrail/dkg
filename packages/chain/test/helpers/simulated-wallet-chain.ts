@@ -6,7 +6,7 @@
  * As on a real endpoint, the pending count includes a transaction from the moment it is accepted,
  * while allowances and gas estimates come from the last mined state. An endpoint that is `behind`
  * answers all three from before the last transactions. The gas estimate is a fixed number and the
- * contracts are two allowances, so nothing here proves what the real contracts do. Use fake timers.
+ * contracts are two allowances and a Conviction Account's budget, so nothing here proves what the real contracts do. Use fake timers.
  */
 import { vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -20,17 +20,19 @@ const GRAPHS = `0x${'cc'.repeat(20)}`;
 const BLOCK_HASH = `0x${'cd'.repeat(32)}`;
 export const COST = 5n;
 export const DEPOSIT = 7n;
+/** The one lifetime a Conviction Account pays for. */
+export const LOCK_EPOCHS = 12;
 const contracts = new ethers.Interface([
   'function approve(address spender, uint256 amount)',
   'function allowance(address owner, address spender) view returns (uint256)',
-  'function publish(uint256 id)',
-  'function update(uint256 id)',
+  'function publish(uint256 epochs)',
+  'function update(uint256 epochs)',
   'function other(uint256 id)',
   'function createContextGraph(address[] agents, uint256 batch, uint8 access, uint8 publish, address authority, uint256 account, bytes32 nameHash)',
 ]);
 
 /** The chain after a transaction. `minedAt` is when its receipt appears and its effect can be read. */
-interface State { next: number; allowance: Record<string, bigint>; minedAt: number }
+interface State { next: number; allowance: Record<string, bigint>; minedAt: number; account?: bigint }
 
 /** One endpoint: how many transactions it is behind, and what a test makes it do. */
 export interface SimulatedEndpoint {
@@ -40,26 +42,41 @@ export interface SimulatedEndpoint {
   asked: { count: number; estimate: number; sends: number; allowance: number };
   onCount?: () => Promise<void> | void;
   onEstimate?: () => void;
+  /** Refuses a send at once, before anything happens to it. */
+  onSend?: (method: string) => void;
 }
 
-/** The allowances after a call, or undefined when it reverts. */
-function execute(allowance: State['allowance'], to: string, data: string): State['allowance'] | undefined {
+type Funds = Pick<State, 'allowance' | 'account'>;
+
+/** The allowances and the account's budget after a call, or undefined when it reverts. */
+function execute({ allowance, account }: Funds, to: string, data: string): Funds | undefined {
   const { name, args } = contracts.parseTransaction({ data })!;
-  if (name === 'approve') return { ...allowance, [String(args.spender).toLowerCase()]: args.amount as bigint };
-  if (name === 'other') return allowance;
+  if (name === 'approve') {
+    return { account, allowance: { ...allowance, [String(args.spender).toLowerCase()]: args.amount as bigint } };
+  }
+  if (name === 'other') return { allowance, account };
+  if (name === 'publish' && account !== undefined && account >= COST && Number(args.epochs) === LOCK_EPOCHS) {
+    return { allowance, account: account - COST };
+  }
   const left = (allowance[to.toLowerCase()] ?? 0n) - (name === 'createContextGraph' ? DEPOSIT : COST);
-  return left < 0n ? undefined : { ...allowance, [to.toLowerCase()]: left };
+  return left < 0n ? undefined : { account, allowance: { ...allowance, [to.toLowerCase()]: left } };
 }
 
-export function simulatedWalletChain(options: { endpoints?: number; approvalPolicy?: ApprovalPolicy } = {}) {
+export function simulatedWalletChain(options: {
+  endpoints?: number;
+  approvalPolicy?: ApprovalPolicy;
+  /** What the wallet's Conviction Account can still pay. */
+  account?: bigint;
+} = {}) {
   const chain = {
-    states: [{ next: 12, allowance: {}, minedAt: 0 }] as State[],
+    states: [{ next: 12, allowance: {}, minedAt: 0, account: options.account }] as State[],
     /** How long a transaction sent from now on takes to be mined; never before an earlier one. */
     blockMs: 0,
     revertNext: false,
     sent: [] as Array<{ nonce: number; method: string; hash: string }>,
     receipts: new Map<string, { status: number; minedAt: number }>(),
     depositReads: 0,
+    accountReads: 0,
   };
   const tip = () => chain.states[chain.states.length - 1];
   const endpoints: SimulatedEndpoint[] = Array.from({ length: options.endpoints ?? 1 }, () => ({
@@ -74,7 +91,7 @@ export function simulatedWalletChain(options: { endpoints?: number; approvalPoli
       resolveName: async (name: string) => name,
       getBlockNumber: async () => 200,
       getBlock: async (tag: string | number) => (tag === 'latest'
-        ? { number: 200, hash: `0x${'ee'.repeat(32)}`, baseFeePerGas: 100n }
+        ? { number: 200, hash: `0x${'ee'.repeat(32)}`, baseFeePerGas: 100n, timestamp: 1 }
         : { number: tag, hash: BLOCK_HASH }),
       send: async (method: string) => {
         if (method === 'eth_chainId' || method === 'eth_maxPriorityFeePerGas') return '0x64';
@@ -92,7 +109,7 @@ export function simulatedWalletChain(options: { endpoints?: number; approvalPoli
       },
       estimateGas: async (tx: { to: string; data: string }) => {
         endpoint.asked.estimate += 1;
-        const reverts = execute(mined().allowance, tx.to, tx.data) === undefined;
+        const reverts = execute(mined(), tx.to, tx.data) === undefined;
         endpoint.onEstimate?.();
         if (reverts) throw Object.assign(new Error('execution reverted: TooLowAllowance'), { code: 'CALL_EXCEPTION' });
         return 100_000n;
@@ -100,7 +117,9 @@ export function simulatedWalletChain(options: { endpoints?: number; approvalPoli
       broadcastTransaction: async (signedTx: string) => {
         endpoint.asked.sends += 1;
         const tx = ethers.Transaction.from(signedTx);
-        const { next, allowance, minedAt: before } = tip();
+        const method = contracts.parseTransaction({ data: tx.data })!.name;
+        endpoint.onSend?.(method);
+        const { next, minedAt: before, ...funds } = tip();
         if (tx.nonce < next) {
           throw Object.assign(
             new Error(`nonce has already been used: nonce too low: next nonce ${next}, tx nonce ${tx.nonce}`),
@@ -108,12 +127,12 @@ export function simulatedWalletChain(options: { endpoints?: number; approvalPoli
           );
         }
         if (tx.nonce > next) throw new Error(`gap: next nonce ${next}, tx nonce ${tx.nonce}`);
-        const after = chain.revertNext ? undefined : execute(allowance, tx.to!, tx.data);
+        const after = chain.revertNext ? undefined : execute(funds, tx.to!, tx.data);
         chain.revertNext = false;
         const minedAt = Math.max(before, Date.now() + chain.blockMs);
         chain.receipts.set(tx.hash!, { status: after ? 1 : 0, minedAt });
-        chain.states.push({ next: next + 1, allowance: after ?? allowance, minedAt });
-        chain.sent.push({ nonce: tx.nonce, method: contracts.parseTransaction({ data: tx.data })!.name, hash: tx.hash! });
+        chain.states.push({ next: next + 1, ...(after ?? funds), minedAt });
+        chain.sent.push({ nonce: tx.nonce, method, hash: tx.hash! });
         if (endpoint.losesAnswers) throw Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
         return tx;
       },
@@ -153,17 +172,30 @@ export function simulatedWalletChain(options: { endpoints?: number; approvalPoli
     contextGraphRegistrationDeposit: async () => { chain.depositReads += 1; return DEPOSIT; },
   };
   adapter.contracts.parametersStorage = parameters;
+  if (options.account !== undefined) {
+    const nft = {
+      connect: () => nft,
+      agentToAccountId: async () => { chain.accountReads += 1; return 1n; },
+      accounts: async () => [0n, 0n, 0n, 0n, 0n, BigInt(LOCK_EPOCHS)],
+      getAccountInfo: async () => [signer.address, 0n, 0n, 0n, 0n, 0n, 2n ** 32n, 0n, 0n, 1n, 0n, false],
+      getRemainingAllowance: async () => chain.states.filter((state) => state.minedAt <= Date.now()).pop()!.account!,
+    };
+    adapter.contracts.dkgPublishingConvictionNFT = nft;
+    adapter.getCurrentEpoch = async () => 1n;
+  }
   const ka = new ethers.Contract(KA, contracts);
   let id = 0;
   /** The publish and update path as the adapter's callers run it: approve if needed, prepare, record, send. */
-  const publish = (onBroadcast?: (signal: { txHash: string; nonce?: number }) => void, method = 'publish') =>
+  const publish = (onBroadcast?: (signal: { txHash: string; nonce?: number }) => void, method = 'publish', epochs = LOCK_EPOCHS) =>
     adapter.dispatchSerializedV10Write(signer, method, onBroadcast, async (ctx: any) => {
-      await adapter.ensureV10ApproveTrac(signer, KA, COST, 'approve', false, ctx.sendContractTransaction);
+      await adapter.ensureV10ApproveTrac(
+        signer, KA, COST, 'approve', false, ctx.sendContractTransaction, method === 'publish' ? epochs : undefined);
       return adapter.signPreparedTransaction(await adapter.prepareV10WithAllowanceRecovery(
-        signer, ka, method, id += 1, KA, COST, 'approve again', ctx.sendContractTransaction,
+        signer, ka, method, epochs, KA, COST, 'approve again', ctx.sendContractTransaction,
       ));
     }, () => { throw new Error('null receipt'); });
   return {
+    adapter,
     chain,
     endpoints,
     publish,

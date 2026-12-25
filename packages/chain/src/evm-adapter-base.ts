@@ -2288,6 +2288,8 @@ export class EVMChainAdapterBase {
     // returning. See `isTooLowAllowanceError` / `createKnowledgeAssets`.
     force = false,
     approvalSender: ContractWriteSender = this.sendContractTransaction.bind(this),
+    /** The lifetime of the publish this is for; a Conviction Account pays only for its own. */
+    publishEpochs?: number,
   ): Promise<void> {
     if (!this.contracts.token) return;
     const tokenWithSigner = this.contracts.token.connect(signer) as Contract;
@@ -2295,18 +2297,19 @@ export class EVMChainAdapterBase {
     // behaviour: with no alternate endpoint to fail over to, a slow healthy
     // allowance read may finish after the multi-RPC stall timeout. Serializer
     // health is observational and must not create a transaction deadline.
-    // Less what this wallet's own unmined transactions will take of it (unmined-spends.ts).
     const currentAllowance = (await this.readContractWith(
       tokenWithSigner,
       'token.allowance',
       (c) => c.allowance(signer.address, kav10Address),
       { policy: 'pointRead' },
-    )) as bigint - this.unminedSpends.total(signer.address, kav10Address);
-    const { needsApprove, targetAllowance } = computeApprovalAction(
-      this.approvalPolicy,
-      tokenAmount,
-      currentAllowance,
-    );
+    )) as bigint;
+    // What this wallet's own unmined transactions will take of it is spent (unmined-spends.ts).
+    const unmined = this.unminedSpends.total(signer.address, kav10Address);
+    const actionFor = (allowance: bigint) => computeApprovalAction(this.approvalPolicy, tokenAmount, allowance);
+    const { needsApprove: tooLittle, targetAllowance } = actionFor(currentAllowance - unmined);
+    // If only they make it too little, it is still enough when a Conviction Account pays for all of them.
+    const needsApprove = tooLittle && (force || publishEpochs === undefined || actionFor(currentAllowance).needsApprove
+      || !await this.isConvictionFundedAgent(signer.address, effectivePublishAllowance(tokenAmount) + unmined, publishEpochs));
     // When forced, approve at least the publish floor even if the gating
     // read above said `needsApprove === false` — that "false" may be a
     // stale-high read of an allowance the prior publish already consumed.
@@ -4239,6 +4242,7 @@ export class EVMChainAdapterBase {
           'approve V10 publish TRAC',
           false,
           ctx.sendContractTransaction,
+          params.epochs,
         );
         return this.signPreparedTransaction(await this.prepareV10WithAllowanceRecovery(
           txSigner,
