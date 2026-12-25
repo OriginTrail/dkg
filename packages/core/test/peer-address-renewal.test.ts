@@ -5,6 +5,7 @@ import { multiaddr } from '@multiformats/multiaddr';
 import type { Address, PeerId } from '@libp2p/interface';
 import { DKGNode } from '../src/node.js';
 import { startPeerAddressRenewal } from '../src/peer-address-renewal.js';
+import type { DKGNodeConfig } from '../src/types.js';
 
 const MAX_AGE_MS = 2_000;
 
@@ -133,6 +134,8 @@ describe('peer addresses of connected peers', () => {
     await wait(400);
 
     expect(looks).not.toHaveBeenCalled();
+    // Or the stopped node would keep its libp2p, with all it knew, in memory.
+    expect((core as unknown as { peerAddressRenewal: unknown }).peerAddressRenewal).toBeUndefined();
   });
 });
 
@@ -152,18 +155,22 @@ describe('startPeerAddressRenewal', () => {
   let events: EventTarget;
   let task: ReturnType<typeof startPeerAddressRenewal>;
 
-  beforeEach(async () => {
-    // Only the peer store is needed. The node is stopped first, or its own
-    // timers would run on the fake clock too.
-    const node = new DKGNode({ listenAddresses: ['/ip4/127.0.0.1/tcp/0'], enableMdns: false });
+  /** Only the peer store is needed. The node is stopped first, or its own timers would run on the fake clock too. */
+  async function useStoreOf(config: DKGNodeConfig): Promise<void> {
+    vi.useRealTimers();
+    const node = new DKGNode({ listenAddresses: ['/ip4/127.0.0.1/tcp/0'], enableMdns: false, ...config });
     await node.start();
     ({ peerStore } = node.libp2p);
     inner = innerStore(peerStore);
     await node.stop();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  }
+
+  beforeEach(async () => {
+    await useStoreOf({});
     connections = [];
     events = new EventTarget();
     task = undefined;
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   });
 
   afterEach(async () => {
@@ -286,6 +293,41 @@ describe('startPeerAddressRenewal', () => {
     await identify(PEER, [NEW_ADDRESS]);
     await minutes(10);
     expect(await known()).toEqual([NEW_ADDRESS]);
+  });
+
+  it('renews a nearly expired address when it is announced, and not only at the next regular look', async () => {
+    const looks = vi.fn(() => connections);
+    start(looks);
+    connect(PEER);
+    // It looks every three minutes. The address expires half-way between two looks.
+    await minutes(1.5);
+    await learn(PEER, NEW_ADDRESS);
+    await minutes(59);
+    looks.mockClear();
+    await identify(PEER, [NEW_ADDRESS]);
+    await minutes(1.5);
+    expect(await known()).toEqual([NEW_ADDRESS]);
+    expect(looks).toHaveBeenCalledTimes(1);
+  });
+
+  it('renews the allowed addresses of an announcement without letting a refused one in', async () => {
+    const otherNetworkRelay = `/ip4/203.0.113.9/tcp/9090/p2p/${OTHER_PEER}`;
+    await useStoreOf({
+      networkIdentity: { networkId: 'network-a', genesisId: 'genesis-a' },
+      otherNetworkRelays: [otherNetworkRelay],
+    });
+    const merge = vi.spyOn(inner, 'merge');
+    start();
+    connect(PEER);
+    await identify(PEER, [ADDRESS, `${otherNetworkRelay}/p2p-circuit/p2p/${PEER}`]);
+    await minutes(1);
+    expect(await known()).toEqual([ADDRESS]);
+    const renewals = merge.mock.calls.length;
+    await minutes(5 * 60);
+    expect(await known()).toEqual([ADDRESS]);
+    // Each renewal writes the whole announcement: it is the peer store that refuses the address.
+    expect(merge.mock.calls.length).toBeGreaterThan(renewals);
+    expect(merge.mock.calls.every(([, { addresses }]) => addresses?.length === 2)).toBe(true);
   });
 
   it('renews what a peer announces without a signed record, and leaves it uncertified', async () => {
