@@ -104,6 +104,7 @@ export {
 export * from './typed-rdf-store-row-v1.js';
 export * from './event-bus.js';
 export * from './backpressure-observability.js';
+export { GENERAL_PRESSURE_POOL } from './backpressure-pools.js';
 export {
   Logger,
   createOperationContext,
