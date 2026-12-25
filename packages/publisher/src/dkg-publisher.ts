@@ -21,7 +21,7 @@ import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAlloca
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
 import { assertWorkingMemoryLifecycleMutable, explainDiscardRefusal } from './working-memory-lifecycle.js';
 import { PublishedSnapshotRetirement } from './published-snapshot-retirement.js';
-import { newerCatalogShareVersion } from './newer-catalog-share.js';
+import { isLaterShareOfVersion, newerCatalogShareVersion, type ConfirmedShareContentV1 } from './newer-catalog-share.js';
 import { isReceivedUpdateByNewOwner, isUpdateByNewOwner } from './update-by-new-owner.js';
 import type { Quad, SharedMemoryGraphScope, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AuthorSigner, ChainAdapter, OnChainPublishResult, AddBatchToContextGraphParams } from '@origintrail-official/dkg-chain';
@@ -127,9 +127,7 @@ import {
   tryResolveKnowledgeAssetWorkspaceHead,
 } from './workspace-resolution.js';
 import {
-  headHoldsConfirmedContentV1,
   stageKnowledgeAssetSharedWorkingMemoryStorageV1,
-  type ConfirmedShareContentV1,
   type StageKnowledgeAssetSharedWorkingMemoryInputV1,
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
@@ -7206,7 +7204,7 @@ export class DKGPublisher implements Publisher {
    * snapshot and StorageACK copies, and so does a head that cannot be
    * resolved (returning false). A newer share that the signed catalog brought
    * has no head; its seal and content keep it. A caller that also passes the content it confirmed
-   * keeps a head of the same version with other content: a share made while it waited for the
+   * keeps a complete share of the same version with other content, made while it waited for the
    * chain. Without a version the caller must hold that lock and have ruled out a newer head itself.
    */
   async clearPublishedKnowledgeAssetSwm(
@@ -7267,9 +7265,9 @@ export class DKGPublisher implements Publisher {
         }
         if (headResolution.status === 'resolved' && confirmed !== undefined
           && BigInt(headResolution.head.assertionVersion) === finalizedVersion
-          && !headHoldsConfirmedContentV1(headResolution.head, confirmed)) {
-          this.log.info(ctx, `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: ` +
-            `other content was shared with this version number meanwhile`);
+          && await isLaterShareOfVersion(this.store, { contextGraphId, subGraphName, scope: kaScope }, headResolution.head, confirmed)) {
+          this.log.info(ctx, `Kept graph-scoped KA SWM ${kaScope.ual} after finalized version ${finalizedVersion}: other content was shared ` +
+            `with this version number meanwhile. Open it again with wm/pull-from (layer "swm") and share it to give it the next number`);
           return true;
         }
         const newerShare = await newerCatalogShareVersion(this.store, { contextGraphId, subGraphName, scope: kaScope }, finalizedVersion);

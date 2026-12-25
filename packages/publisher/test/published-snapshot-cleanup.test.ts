@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION, Logger, TypedEventBus, createGraphKnowledgeAssetScope, createOperationContext,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
-import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher } from '../src/dkg-publisher.js';
 import { FileWorkspacePublicSnapshotStore, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from '../src/workspace-snapshot-store.js';
 import { snapshotReferenceCheck } from '../src/workspace-snapshot-lifecycle.js';
@@ -13,7 +13,8 @@ import { PublishedSnapshotRetirement } from '../src/published-snapshot-retiremen
 import { generateKnowledgeAssetShareMetadata } from '../src/metadata.js';
 import { storageAckOperationId } from '../src/storage-ack-ledger.js';
 import { swmKaWriteLockKey, withKeyedLocks } from '../src/keyed-lock.js';
-import type { ConfirmedShareContentV1 } from '../src/knowledge-asset-swm-staging.js';
+import type { ConfirmedShareContentV1 } from '../src/newer-catalog-share.js';
+import { computePrivateRootV10 } from '../src/merkle.js';
 import { storeKnowledgeAssetWorkspaceHead } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 import { makeQuads, snapshotPath } from './_helpers/workspace-snapshot-store.js';
@@ -723,6 +724,35 @@ describe('published snapshot cleanup: bounded by the version a publication confi
     expect((await metaRows(f)).get(HEAD)).toEqual(kept ? before.get(HEAD) : undefined);
     expect(info.mock.calls.some(([, line]) => line.includes('other content was shared with this version number meanwhile'))).toBe(kept);
     info.mockRestore();
+  });
+
+  it('clears the confirmed content also when it was written in another form than the store keeps', async () => {
+    const f = await fixture();
+    const quad = (object: string) => ({ subject: 'urn:place', predicate: 'urn:name', object, graph: '' });
+    await f.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CG, kaUal: UAL, assertionVersion: 2, shareOperationId: 'stored-form', quads: [quad('"café"')], privateTripleCount: 0,
+    });
+    expect(await confirm(f, 2, { publicQuads: [quad('"caf\\u00e9"')] })).toBe(true);
+    expect(await f.store.countQuads(SWM)).toBe(0);
+    expect((await metaRows(f)).has(HEAD)).toBe(false);
+  });
+
+  // The store has one private part for each version, and the publication writes its own there.
+  it.each([
+    ['keeps a later share while its private part is here', 'later', 1],
+    ['clears a later share whose private part the publication has replaced', 'published', 0],
+  ])('%s', async (_what, inStore, left) => {
+    const f = await fixture();
+    const secret = (value: string) => [{ subject: 'urn:asset', predicate: 'urn:secret', object: `"${value}"`, graph: '' }];
+    await f.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: CG, kaUal: UAL, assertionVersion: 2, shareOperationId: 'later', quads: makeQuads(1, 'version-2'),
+      privateMerkleRoot: computePrivateRootV10(secret('later'))!, privateTripleCount: 1,
+    });
+    await new PrivateContentStore(f.store, new GraphManager(f.store))
+      .replaceKnowledgeAssetPrivateTriples(CG, createGraphKnowledgeAssetScope(UAL, 2), secret(inStore));
+    await confirm(f, 2, { publicQuads: makeQuads(1, 'version-2'), privateMerkleRoot: computePrivateRootV10(secret('published'))! });
+    expect(await f.store.countQuads(SWM)).toBe(left);
+    expect((await metaRows(f)).has(HEAD)).toBe(left === 1);
   });
 
   it('waits for a share that holds the per-KA write lock, then finds its newer head and leaves it', async () => {

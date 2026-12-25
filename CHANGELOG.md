@@ -532,9 +532,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   memory. The copy stayed there beside the published asset until it expired, on
   the updating node and on every node that copied it from there. (#NNNN)
 - New content that is shared while a publish or an update of the same asset still
-  waits for the chain now stays in shared memory. Both carry the same version
-  number, so the confirmation took the new share away with the published one.
-  (#NNNN)
+  waits for the chain is no longer taken away with the published copy. It stays
+  in shared memory on the node that shared it. Both have the same version number,
+  so open it again (`wm/pull-from` with layer `swm`), then finalize and share it
+  to give it the next one. New content with a private part of its own is still
+  lost then. (#NNNN)
 - A member takes an author's list again when an asset's shared copy expired
   before the member held the published version. (#NNNN)
 - A share that expires no longer takes the shared copy away from an update of

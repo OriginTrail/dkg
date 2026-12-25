@@ -1,25 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * A newer version of an asset that the signed catalog brought into shared memory.
+ * A newer share of an asset that the cleanup after a publication has to leave.
  *
- * The catalog receiver replaces an asset's shared graph together with the author's seal in the
+ * Without a head: a version that the signed catalog brought. The catalog receiver replaces an asset's shared graph together with the author's seal in the
  * graph's catalog metadata, and writes no shared-memory head. A cleanup that asks only the head
  * would take a version the author shared while an older one was waiting for the chain for the
  * older one, and remove it.
+ *
+ * With a head of the published version: a share that was made while the publication waited for the
+ * chain. Only a confirmed version counts the number up, so it has the number of the publication.
  */
 
 import {
   ASSERTION_SEAL_PREDICATES, AuthorCatalogCodecError, MemoryLayer, assertSafeIri, buildCatalogAssertionScopeV1,
-  isSwmMerkleExcludedQuad, knowledgeAssetLayerGraphUri, parseAssertionSealQuads,
+  createGraphKnowledgeAssetScope, isSwmMerkleExcludedQuad, knowledgeAssetLayerGraphUri, parseAssertionSealQuads,
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import { GraphManager, loadSharedMemoryQuadsForScope, type StoreWorkPriority, type TripleStore } from '@origintrail-official/dkg-storage';
+import {
+  GraphManager, PrivateContentStore, loadSharedMemoryQuadsForScope, type Quad, type StoreWorkPriority, type TripleStore,
+} from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { skolemizeKnowledgeAssetParts } from './auto-partition.js';
 import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
-import { computeFlatKCRootV10 } from './merkle.js';
+import { computeFlatKCRootV10, computePrivateRootV10, computePublicRootV10 } from './merkle.js';
 import { workspaceKnowledgeAssetHeadSubject } from './workspace-metadata-subjects.js';
+import type { KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
+import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
+
+interface SharedAsset {
+  readonly contextGraphId: string;
+  readonly subGraphName?: string;
+  readonly scope: Pick<GraphKnowledgeAssetScope, 'ual' | 'agentAddress' | 'kaNumber'>;
+}
+
+/** The public content that the asset's shared graph holds now. */
+const heldPublicQuads = (store: TripleStore, { contextGraphId, subGraphName, scope }: SharedAsset, priority?: StoreWorkPriority) =>
+  loadSharedMemoryQuadsForScope(
+    store,
+    new GraphManager(store).sharedMemoryUri(contextGraphId, subGraphName || undefined),
+    'all',
+    { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
+    { quadFilter: (quad) => !isSwmMerkleExcludedQuad(quad), querySource: 'publisher.swm.newerCatalogShare.content', queryOptions: { priority } },
+  );
 
 /** The metadata graph in which the catalog keeps its seals, or undefined for a graph no catalog can carry. */
 function catalogMetaGraph(contextGraphId: string, subGraphName: string | undefined): string | undefined {
@@ -48,11 +71,7 @@ function sealOrUndefined(rows: Parameters<typeof parseAssertionSealQuads>[0], su
  */
 export async function newerCatalogShareVersion(
   store: TripleStore,
-  asset: {
-    readonly contextGraphId: string;
-    readonly subGraphName?: string;
-    readonly scope: Pick<GraphKnowledgeAssetScope, 'ual' | 'agentAddress' | 'kaNumber'>;
-  },
+  asset: SharedAsset,
   version: bigint,
   priority?: StoreWorkPriority,
 ): Promise<bigint | undefined> {
@@ -70,18 +89,48 @@ export async function newerCatalogShareVersion(
     .filter((seal): seal is AssertionSeal => seal?.assertionVersion !== undefined && BigInt(seal.assertionVersion) > version);
   if (newer.length === 0) return undefined;
 
-  const held = await loadSharedMemoryQuadsForScope(
-    store,
-    new GraphManager(store).sharedMemoryUri(contextGraphId, subGraphName),
-    'all',
-    { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
-    { quadFilter: (quad) => !isSwmMerkleExcludedQuad(quad), querySource: 'publisher.swm.newerCatalogShare.content', queryOptions: { priority } },
-  );
+  const held = await heldPublicQuads(store, asset, priority);
   if (held.length === 0) return undefined;
   const { publicQuads } = await skolemizeKnowledgeAssetParts(held, [], { allowCanonicalSkolemTerms: true });
   const current = newer.find((seal) => ethers.hexlify(seal.merkleRoot) === ethers.hexlify(
     computeFlatKCRootV10(publicQuads, seal.privateMerkleRoot ? [seal.privateMerkleRoot] : [])));
   return current === undefined ? undefined : BigInt(current.assertionVersion!);
+}
+
+/** What a publication or an update has confirmed, as it was taken from shared memory. */
+export interface ConfirmedShareContentV1 {
+  readonly publicQuads: readonly Quad[];
+  readonly privateMerkleRoot?: Uint8Array;
+}
+
+/**
+ * Whether the head of the confirmed version belongs to a later share. Its author opens that share
+ * again to give it the next number, so it counts only while it is complete: the store has one
+ * private part for each version, and the publication has put its own there. The caller holds the
+ * asset's shared-memory write lock.
+ */
+export async function isLaterShareOfVersion(
+  store: TripleStore,
+  asset: SharedAsset,
+  head: Pick<KnowledgeAssetWorkspaceHead, 'assertionVersion' | 'publicQuadsDigest' | 'publicTripleCount' | 'privateMerkleRoot'>,
+  confirmed: ConfirmedShareContentV1,
+): Promise<boolean> {
+  const privateRoot = head.privateMerkleRoot?.toLowerCase();
+  if (privateRoot === (confirmed.privateMerkleRoot && ethers.hexlify(confirmed.privateMerkleRoot))) {
+    const publicQuads = confirmed.publicQuads.filter((quad) => !isSwmMerkleExcludedQuad(quad));
+    if (head.publicQuadsDigest === workspacePublicQuadsDigest(publicQuads)) return false;
+    // A digest is over the terms as they were written, and a store may hold them in another form.
+    // The Merkle root is the same for both.
+    const held = await heldPublicQuads(store, asset);
+    if (held.length === 0 && head.publicTripleCount > 0) return false;
+    const [heldRoot, confirmedRoot] = [held, publicQuads].map(computePublicRootV10);
+    return (heldRoot && ethers.hexlify(heldRoot)) !== (confirmedRoot && ethers.hexlify(confirmedRoot));
+  }
+  if (privateRoot === undefined) return true;
+  const { contextGraphId, subGraphName, scope } = asset;
+  const heldRoot = computePrivateRootV10(await new PrivateContentStore(store, new GraphManager(store))
+    .getKnowledgeAssetPrivateTriples(contextGraphId, createGraphKnowledgeAssetScope(scope.ual, head.assertionVersion), subGraphName));
+  return heldRoot !== undefined && ethers.hexlify(heldRoot) === privateRoot;
 }
 
 /**
