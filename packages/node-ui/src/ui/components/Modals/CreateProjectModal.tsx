@@ -192,7 +192,8 @@ export function CreateProjectModal({ open, onClose }: CreateProjectModalProps) {
       // partial-success state via the refreshed list.
       if (registerOnChain && result.registered === false) {
         const registrationWarningMessage =
-          `On-chain registration failed: ${result.registerError ?? 'unknown error'}. ` +
+          // The reason can end with a full stop of its own.
+          `On-chain registration failed: ${(result.registerError ?? 'unknown error').replace(/\.$/, '')}. ` +
           `Project is created locally and usable for everything except Verifiable Memory publishing.` +
           // Trying again can't help with a taken name: the reason above says what does.
           (result.registerErrorCode === 'CONTEXT_GRAPH_NAME_TAKEN'

@@ -161,7 +161,7 @@ describe('CreateProjectModal partial registration flow', () => {
     createContextGraphMock.mockResolvedValue({
       created: cgId,
       registered: false,
-      registerError: 'Its name is on chain as 7',
+      registerError: 'Its name is on chain as 7. Use another id.',
       registerErrorStatus: 403,
       registerErrorCode: 'CONTEXT_GRAPH_NAME_TAKEN',
       hint: 'CG created locally. Its name cannot be used from this node.',
@@ -179,7 +179,7 @@ describe('CreateProjectModal partial registration flow', () => {
     await flush();
 
     expect(container!.querySelector('.v10-modal-warning')?.textContent).toBe(
-      'On-chain registration failed: Its name is on chain as 7. '
+      'On-chain registration failed: Its name is on chain as 7. Use another id. '
       + 'Project is created locally and usable for everything except Verifiable Memory publishing.',
     );
   });
