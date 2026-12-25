@@ -1,4 +1,4 @@
-import { loadFixture, time } from '@nomicfoundation/hardhat-network-helpers';
+import { loadFixture, mineUpTo, time } from '@nomicfoundation/hardhat-network-helpers';
 import { expect } from 'chai';
 import { ethers } from 'ethers';
 import hre from 'hardhat';
@@ -91,10 +91,8 @@ const CURATED_ACCESS = 1; // accessPolicy=1 ⇒ getIsCurated()=true ⇒ catalog 
 const TEST_KA_BYTE_SIZE = 128n;
 
 /**
- * V10 `RandomSampling.submitProof` happy path — NOT exercised by any running
- * test today (the integration suite's Proof-Submission block is behind
- * `describe.skip(... OBSOLETE: V8 stake pipeline)`). Uses the V10-clean
- * direct-storage setup from RandomSampling-curated.test.ts (an `onlyContracts`
+ * V10 `RandomSampling.submitProof` happy path and the rules for one challenge per
+ * proof period. Uses the V10-clean direct-storage setup from RandomSampling-curated.test.ts (an `onlyContracts`
  * operator seeds the KA + CG state), plus createProfile + ShardingTable
  * insertNode for the challenging node. No stake: proof verification is
  * stake-independent (stake only gates the post-proof score checkpoint).
@@ -538,6 +536,37 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
       node.identityId,
     );
     expect(solved.solved).to.equal(true);
+  });
+
+  it('allows one challenge and one proof in a proof period, and no proof after it', async () => {
+    await seedKa(await createPublicCG());
+    const node = await setupChallengingNode();
+    const sampling = RandomSampling.connect(node.operational);
+    const proof = () => sampling.submitProof(publicContent, publicProof);
+    // Go to the first block after the running period, so that no step below crosses into the next one by chance.
+    const nextPeriod = async () => {
+      await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+      const { activeProofPeriodStartBlock } = await RandomSampling.getActiveProofPeriodStatus();
+      await mineUpTo(activeProofPeriodStartBlock + (await RandomSampling.getActiveProofingPeriodDurationInBlocks()));
+    };
+
+    await nextPeriod();
+    await sampling.createChallenge();
+    await expect(sampling.createChallenge()).to.be.revertedWith(
+      'An unsolved challenge already exists for this node in the current proof period',
+    );
+    await proof();
+    expect((await RandomSamplingStorage.getNodeChallenge(node.identityId)).solved).to.equal(true);
+    await expect(proof()).to.be.revertedWith('This challenge has already been solved');
+    await expect(sampling.createChallenge()).to.be.revertedWith(
+      'The challenge for this proof period has already been solved',
+    );
+
+    await nextPeriod();
+    await sampling.createChallenge();
+    await nextPeriod();
+    await expect(proof()).to.be.revertedWith('This challenge is no longer active');
+    expect((await RandomSamplingStorage.getNodeChallenge(node.identityId)).solved).to.equal(false);
   });
 
   it('Test B — verifies against the RECORDED store after the bound store is re-pointed (R3 seam)', async () => {
