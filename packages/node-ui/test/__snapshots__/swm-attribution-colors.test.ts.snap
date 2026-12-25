@@ -1,0 +1,5 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`SWM canvas colours in dark mode > renders a distinct root and reference with the real graph style resolver 1`] = `"<svg><circle cx="12" cy="12" r="10" fill="#59cf67"/><circle cx="36" cy="12" r="10" fill="#9a9a9a"/></svg>"`;
+
+exports[`SWM canvas colours in light mode > renders a distinct root and reference with the real graph style resolver 1`] = `"<svg><circle cx="12" cy="12" r="10" fill="#59cf67"/><circle cx="36" cy="12" r="10" fill="#6b6b6b"/></svg>"`;
