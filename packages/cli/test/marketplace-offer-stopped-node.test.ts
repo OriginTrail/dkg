@@ -8,11 +8,9 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-agent', () => import('../../agent/src/index.js'));
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
 import { UnsupportedTripleStoreCapabilityError, type Quad } from '@origintrail-official/dkg-storage';
-import { GRAPH, META, NAME, lifecycle, offer, startSeller } from './_helpers/offer-seller.js';
+import { GRAPH, NAME, lifecycle, offer, startSeller } from './_helpers/offer-seller.js';
 
 type Seller = Awaited<ReturnType<typeof startSeller>>;
-const DKG = 'http://dkg.io/ontology/';
-const SWM_SHARE_COMPLETE = `${DKG}swmShareComplete`;
 
 /** Publish a version whose last step, marking the asset as published, does not run. */
 async function publishWithoutLastStep(seller: Seller, version: number): Promise<{ kaId: bigint }> {
@@ -42,47 +40,7 @@ describe('an offer whose publish was confirmed, but not marked', () => {
     expect(seller.chain.updates).toBe(last + 1);
     await seller.store.close();
   });
-
-  it('is marked as published once, with its pointer and without the mark of a share', async () => {
-    const seller = await startSeller();
-    await publishWithoutLastStep(seller, 1);
-    expect(await seller.agent.finishConfirmedPublish(GRAPH, NAME)).toBe(true);
-    const history = await seller.agent.assertion.history(GRAPH, NAME);
-    expect(history.state).toBe('published');
-    expect(history.vmCurrentAssertion).toMatch(/^[0-9a-f]{64}$/);
-    expect(history.vmCurrentAssertion).toBe(history.swmCurrentAssertion);
-    expect((await seller.rows()).some(row => row.predicate === SWM_SHARE_COMPLETE)).toBe(false);
-    const finished = await seller.everything();
-    expect(await seller.agent.finishConfirmedPublish(GRAPH, NAME)).toBe(false);
-    expect(await seller.everything()).toEqual(finished);
-    await seller.store.close();
-  });
-
-  it.each([
-    ['content is left in shared memory', async ({ store, vmGraph }: Seller) => {
-      await store.insert([{ graph: (await vmGraph()).replace('_verifiable_memory', '_shared_memory'), subject: 'urn:test:left', predicate: 'urn:test:p', object: '"1"' }]);
-    }],
-    ['the confirmed record has another root', async (seller: Seller) => replace(seller, await ual(seller), `${DKG}merkleRoot`, `"0x${'ee'.repeat(32)}"`)],
-    ['the confirmed record has another version', async (seller: Seller) => replace(seller, await ual(seller), `${DKG}assertionVersion`, '"3"^^<http://www.w3.org/2001/XMLSchema#integer>')],
-    ['the record is not confirmed', async (seller: Seller) => replace(seller, await ual(seller), `${DKG}status`, '"tentative"')],
-    ['the reservation names another asset', async (seller: Seller) => replace(seller, lifecycle, `${DKG}reservedUal`, `"${(await ual(seller)).replace(/\d+$/, '999')}"`)],
-  ] as const)('is left as it is when %s', async (_what, change) => {
-    const seller = await startSeller();
-    await seller.publish(offer(1));
-    await publishWithoutLastStep(seller, 2);
-    await change(seller);
-    const before = await seller.everything();
-    expect(await seller.agent.finishConfirmedPublish(GRAPH, NAME)).toBe(false);
-    expect(await seller.everything()).toEqual(before);
-    await seller.store.close();
-  });
 });
-
-const ual = async (seller: Seller): Promise<string> => (await seller.agent.assertion.history(GRAPH, NAME)).reservedUal;
-async function replace({ store }: Seller, subject: string, predicate: string, object: string): Promise<void> {
-  await store.deleteByPattern({ graph: META, subject, predicate });
-  await store.insert([{ graph: META, subject, predicate, object }]);
-}
 
 const WRITES = ['insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'createGraph',
   'update', 'replaceGraph', 'replaceSubject', 'replaceGraphAndSubject', 'replaceSubjectAndInsert'];

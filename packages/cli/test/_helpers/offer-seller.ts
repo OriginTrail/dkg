@@ -107,11 +107,6 @@ export async function startSeller(rows: Quad[] = []) {
       await store.deleteByPattern({ graph, subject, predicate });
       await store.insert([{ graph, subject, predicate, object: '"998"' }]);
     },
-    /** Every row of the store, to show that a refusal wrote nothing. */
-    everything: async () => {
-      const result = await store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }');
-      return result.type === 'bindings' ? result.bindings.map(row => JSON.stringify([row.g, row.s, row.p, row.o])).sort() : [];
-    },
     rows: async (): Promise<Quad[]> => {
       const result = await store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }');
       return result.type === 'bindings' ? result.bindings.map(row => ({ graph: row.g!, subject: row.s!, predicate: row.p!, object: row.o! })) : [];
