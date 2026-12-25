@@ -25,11 +25,13 @@
 #     • Curator (N5) creates a SECOND curated CG with [N5, N6, N3]
 #       in allowlist. (N3 is a core, used as a third member here.)
 #     • N3 goes OFFLINE. Curator writes 7 SWM triples, N6 receives them.
-#     • Curator goes OFFLINE, and N3 comes back with none of the 7.
-#     • N3 (third member) calls catchup against N6 (second member).
-#       Asserts: the catch-up inserts triples and N3 reads all 7 —
-#       proves any current member can serve any other member.
-#     • If it does not, the failure also says whether N6 serves N3 when
+#     • Curator goes OFFLINE, and only then N3 comes back.
+#     • N3 (third member) calls catchup against N6 (second member), unless
+#       its node has fetched the triples by itself already.
+#       Asserts: N3 reads all 7, the curator did not run in between, and no
+#       other core has them in its store — so they came from N6, and any
+#       current member can serve any other member.
+#     • If N3 lacks some, the failure also says whether N6 serves N3 when
 #       asked through /api/context-graph/recover-shared-memory.
 #     • Curator comes back online at the end.
 #
@@ -227,15 +229,17 @@ THIRD_NEEDS_RESTART=0
 restore_offline_nodes_on_exit() {
   local status="$1"
   trap - EXIT INT TERM
-  if [ "$CURATOR_NEEDS_RESTART" = 1 ] && ! restart_node "$CURATOR_NODE"; then
+  # In subshells: restart_node ends its shell when the node does not come up,
+  # and the next node needs its restart all the same.
+  if [ "$CURATOR_NEEDS_RESTART" = 1 ] && ! ( restart_node "$CURATOR_NODE" ); then
     warn "curator did not recover during cleanup"
     status=1
   fi
-  if [ "$MEMBER_NEEDS_RESTART" = 1 ] && ! restart_node "$MEMBER_NODE"; then
+  if [ "$MEMBER_NEEDS_RESTART" = 1 ] && ! ( restart_node "$MEMBER_NODE" ); then
     warn "member did not recover during cleanup"
     status=1
   fi
-  if [ "$THIRD_NEEDS_RESTART" = 1 ] && ! restart_node "$THIRD_MEMBER_NODE"; then
+  if [ "$THIRD_NEEDS_RESTART" = 1 ] && ! ( restart_node "$THIRD_MEMBER_NODE" ); then
     warn "third member did not recover during cleanup"
     status=1
   fi
@@ -380,6 +384,8 @@ if [ "$ONLY_B" = 1 ]; then
 
   log "Killing curator (node $CURATOR_NODE), then starting the third member..."
   kill_node "$CURATOR_NODE"
+  # A node that runs, however briefly, writes to its log.
+  CURATOR_LOG_SIZE=$(wc -c < "$(node_log "$CURATOR_NODE")")
   restart_node "$THIRD_MEMBER_NODE"
   connect_member_to "$THIRD_MEMBER_NODE"
   wait_for_peer_link "$THIRD_MEMBER_NODE" "$MEMBER_PEER"
@@ -389,28 +395,39 @@ if [ "$ONLY_B" = 1 ]; then
     [ -z "$N_B_PRE" ] || break
     sleep 2
   done
-  [ "$N_B_PRE" = 0 ] || fail "third member was offline during the write and has '$N_B_PRE' of the 7 triples before its catch-up, expected 0: the catch-up would prove nothing"
+  [ -n "$N_B_PRE" ] || fail "the third member did not answer a read of CG_B within 60 s of its start"
+  log "third member has $N_B_PRE of the 7 triples before it asks for a catch-up"
 
   # The documented way to recover from a specific member while the curator is
-  # offline is a catch-up with that member's peerId.
-  log "Third-member ($THIRD_MEMBER_NODE) catchup against member ($MEMBER_NODE, peer=$MEMBER_PEER)..."
+  # offline is a catch-up with that member's peerId. A node that has fetched the
+  # triples by itself does not need it.
+  N_B="$N_B_PRE"; CATCHUP_B=""; INSERTED_B=none
   for attempt in 1 2 3; do
+    [ "$N_B" != 7 ] || break
     [ "$attempt" = 1 ] || sleep 5
+    log "Third-member ($THIRD_MEMBER_NODE) catchup against member ($MEMBER_NODE, peer=$MEMBER_PEER)..."
     CATCHUP_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/shared-memory/catchup "{ \"contextGraphId\": \"$CG_B\", \"peerId\": \"$MEMBER_PEER\" }")
     INSERTED_B=$(parse_json "$CATCHUP_B" '.totalInsertedTriples') || true
     [ -n "$INSERTED_B" ] || fail "third-member catchup returned no result: $CATCHUP_B"
     log "  catchup response (attempt $attempt/3): $CATCHUP_B"
-    [ "$INSERTED_B" = 0 ] || break
+    N_B=$(query_count "$THIRD_MEMBER_NODE" "$CG_B") || true
   done
-  N_B=$(query_count "$THIRD_MEMBER_NODE" "$CG_B")
-  if [ "$INSERTED_B" = 0 ] || [ "$N_B" != 7 ]; then
+  if [ "$N_B" != 7 ]; then
     # Whether the member would serve the third member is worth knowing here: this
     # route asks exactly the peer it is given.
     RECOVERY_B=$(api_call_agent "$THIRD_MEMBER_NODE" POST /api/context-graph/recover-shared-memory "{ \"contextGraphId\": \"$CG_B\", \"remotePeerId\": \"$MEMBER_PEER\" }") || true
     warn "  recover-shared-memory from the same member: $RECOVERY_B"
-    fail "SCENARIO B: third member's catch-up from the other member brought $N_B of 7 triples while the curator was offline (peersAttempted=$(parse_json "$CATCHUP_B" '.peersAttempted'), inserted=$INSERTED_B); asked through recover-shared-memory, the same member brought $(query_count "$THIRD_MEMBER_NODE" "$CG_B") of 7"
+    fail "SCENARIO B: third member has ${N_B:-an unknown number} of 7 triples after its catch-up from the other member while the curator was offline (peersAttempted=$(parse_json "$CATCHUP_B" '.peersAttempted'), inserted=$INSERTED_B); asked through recover-shared-memory, the same member brought $(query_count "$THIRD_MEMBER_NODE" "$CG_B") of 7"
   fi
-  log "✓ SCENARIO B: third-member resync via OTHER MEMBER brought all 7 triples (inserted: $INSERTED_B)"
+  # Where they came from: the curator did not run, and no other core has them.
+  if curl -s --max-time 1 -o /dev/null "http://127.0.0.1:$(node_port "$CURATOR_NODE")/api/status" \
+    || [ "$(wc -c < "$(node_log "$CURATOR_NODE")")" -ne "$CURATOR_LOG_SIZE" ]; then
+    fail "the curator ran while the third member got its triples, so they may be from it"
+  fi
+  for N in "${CORE_NODES[@]}"; do
+    [ "$N" = "$THIRD_MEMBER_NODE" ] || rfc38_only_member_stores "$MEMBER_NODE" "$N" "value-B-0" "CG_B's first value"
+  done
+  log "✓ SCENARIO B: the third member has all 7 triples from the OTHER MEMBER, with the curator off throughout ($N_B_PRE before its catch-up, inserted by it: $INSERTED_B)"
   log "RFC-38 LATE-JOINER test, member-from-member: PASS"
   # The curator comes back with the restore at the exit.
   exit 0
