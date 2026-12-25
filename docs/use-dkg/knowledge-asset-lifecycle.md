@@ -61,6 +61,29 @@ If a finalized update carries a different number (it was sealed by an older node
 
 A core that already ACK-signed the abandoned draft declines its replacement transiently for a few minutes (`DKG_STORAGE_ACK_PENDING_TX_WINDOW_MS`, 5 minutes by default); retry the publish after that. Peers that already hold an earlier shared draft of the KA may keep showing it in Shared Working Memory until the update is published. Finalizing a replacement draft also replaces the private payload sealed under the same number, so an earlier shared draft that carried private content can no longer be re-opened from Shared Working Memory once its replacement is finalized.
 
+## Who may read a private part
+
+A Knowledge Asset can have a private part next to its public one. The content of the private part stays on the node that wrote it, and other nodes can ask that node for it. Its access policy says who gets it: nobody else (`ownerOnly`), the nodes on a list (`allowList`), or every node (`public`).
+
+This command lists the assets on your node whose private part every node may read:
+
+```bash
+dkg ka list-open-private
+```
+
+Each line has the UAL, the state and version, the context graph, the name, and the number of private triples, as far as the node knows them. `--json` prints the same as JSON. The command needs the node token and changes nothing. It exits with `1` if it could not check some of the assets, and names them.
+
+An update keeps the access policy of the version before it. To keep the private part of a published asset to your own node:
+
+- In the SDK, call `agent.update` with `accessPolicy: 'ownerOnly'`.
+- Over HTTP, call `POST /api/update` twice: first without `privateQuads`, then with them. Wait until the first update is confirmed before you send the second, which then gets `ownerOnly`, the default for private content. If the asset has only a private part, put at least one public triple in the first update, because an update can't be empty.
+
+Then run `dkg ka list-open-private` again to check that the asset is no longer in the list.
+
+An asset that was published with 10.0.6 or an earlier release is read-only, so an update can't change its access policy.
+
+Each update is an on-chain transaction, and it needs a signature of the asset's current owner for exactly its content (`precomputedUpdateAttestation`). `POST /api/update` does not reach an asset in a sub-graph: use the SDK with `subGraphName` there. Nodes that have already read the private part keep what they read.
+
 ## Synchronous share failures
 
 `dkg ka share` (`POST /api/knowledge-assets/<name>/swm/share`) returns `503` when a temporary prerequisite, store failure or recovery interruption prevents completion. First inspect `recoveryState` and `recoveryJobId`. If recovery is `pending`, observe `recoveryStatusUrl` or `dkg ka share-job <job-id>`: the worker owns the original operation and no HTTP replay is needed. The existing `retryAction: resume_existing_knowledge_asset` hint remains on domain errors for compatibility; it does not override durable ownership. If admission is unconfirmed, inspect the returned job ID before deciding whether another request is needed. If no owner was admitted, retry the same asset only after the unavailable prerequisite recovers; never create a replacement to repair this share. A share whose Shared Working Memory commit completed, but whose catalog inventory handoff waits on a temporary authority change, is not a `503`: it answers as a success with `catalogHandoff: { state: "pending", reason, recoveryJobId, recoveryStatusUrl }` (see [Durable synchronous sharing](#durable-synchronous-sharing)).
@@ -86,7 +109,7 @@ A synchronous publish into a private Context Graph (`dkg ka publish`, `POST /api
 
 Publishing a new version of an asset stages it in Shared Working Memory first, and that step meets the same retirements as a share. The publish waits for them, up to 30 seconds. If one is still in progress then, the synchronous publish answers `503` with `code: RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS`, `retryable: true` and `Retry-After: 5`. Nothing was sent to the chain for this publish, so send the same publish again. A publish that waited also gives way to a share of the same asset that arrived meanwhile. `vm/publish` then gives the same `503`, and a repeat publishes the newer content once that share has completed. `POST /api/update` carries its content in the request, so a repeat would replace the newer share: it answers `409` with `code: PUBLISH_INTENT_STALE` and `retryable: false`. The daemon log event `knowledge_asset_publish_staging_fenced` names what was in progress. A `vm/publish-async` job waits the same way and then retries by itself.
 
-A node publishes one asset once at a time. A second `vm/publish` of the same content with the same options, sent while the first one runs, gets the result of the first, also when that fails. If the content was changed in between, if the second one names other `publishEpochs`, another `pricingPolicy` or another `publisherNodeIdentityIdOverride`, or if a queued job publishes the asset right now, the second one answers `503` with `code: KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS`, `retryable: true` and `Retry-After: 5`. If a queued job has sent a transaction for this version that is not settled yet, the answer is `503` with `code: LIFT_JOB_PENDING_CHAIN_PROOF` and `existingJobId`; `retryable: false` there means that you have to look at the job yourself (see [Held jobs](async-publisher-wallets.md#held-jobs)). Nothing was sent to the chain in any of these cases. The other way round, a `vm/publish-async` job waits while a `vm/publish` of its asset runs or has a transaction that is not settled yet: it is `failed` with `failure.code: workspace_unavailable` between its tries, its message names the reason, and it ends as `finalized` once the asset is published. Such tries are not counted for the first 30 minutes after the job was queued. If the other transaction is still open after the last one, about 37 minutes after the job was queued by default, the job stays `failed`. If the asset is not published by then, submit the same request again and the job goes on. If it is published, there is nothing left to do: the same request is refused with `PUBLISH_NOT_FULL_SHARE`, and `dkg publisher clear-job <job-id>` removes the job from the list. In both cases a newer share of the asset can be queued beside it.
+A node publishes one asset once at a time. A second `vm/publish` of the same content with the same options, sent while the first one runs, gets the result of the first, also when that fails. If the content was changed in between, if the second one names other `publishEpochs`, another `pricingPolicy` or another `publisherNodeIdentityIdOverride`, or if a queued job publishes the asset right now, the second one answers `503` with `code: KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS`, `retryable: true` and `Retry-After: 5`. If a queued job has sent a transaction for this version that is not settled yet, the answer is `503` with `code: LIFT_JOB_PENDING_CHAIN_PROOF` and `existingJobId`; with `retryable: true` the node checks that transaction again by itself, with `false` it can't. A dropped transaction can leave the job of an update held for good, also with `retryable: true`: look the transaction up on chain, then clear the job (see [Held jobs](async-publisher-wallets.md#held-jobs)). Nothing was sent to the chain in any of these cases. The other way round, a `vm/publish-async` job waits while a `vm/publish` of its asset runs or has a transaction that is not settled yet: it is `failed` with `failure.code: workspace_unavailable` between its tries, its message names the reason, and it ends as `finalized` once the asset is published. Such tries are not counted for the first 30 minutes after the job was queued. If the other transaction is still open after the last one, about 37 minutes after the job was queued by default, the job stays `failed`. If the asset is not published by then, submit the same request again and the job goes on. If it is published, there is nothing left to do: the same request is refused with `PUBLISH_NOT_FULL_SHARE`, and `dkg publisher clear-job <job-id>` removes the job from the list. In both cases a newer share of the asset can be queued beside it.
 
 ## Async share recovery
 
@@ -141,7 +164,7 @@ Durable synchronous sharing requires an available share worker and a store suppo
 
 The field is absent when the node has no reason to report. Do not edit or clear lifecycle metadata to get past the refusal.
 
-A share that has expired does not lock the name of its asset. When the node has removed the share because its time limit was up, the next create, write, discard or `wm/pull-from` of the name frees it: the name can be used for a new draft, or goes back to the published version if there is one. `wm/pull-from` with `"layer": "swm"` still fails, now with `409 PULL_FROM_EMPTY_SOURCE`, because the shared content is gone. An asset with private content only keeps its name there, because sharing it again still works. The refusal stays when anything of the share is left, or when a share job or a publish job of the asset is unfinished, which includes a publish job that waits for its next attempt.
+A share that has expired does not lock the name of its asset. When the node has removed the share because its time limit was up, the next create, write, import or discard of the name frees it, and so does `wm/pull-from` with `"layer": "vm"` if the asset has a published version: the name can be used for a new draft, or goes back to that version. The expired share is then given up for good. Its private content can't be shared again, and the author's node deletes it when the next draft is finalized. Any other `wm/pull-from` changes nothing: it answers `409 PULL_FROM_EMPTY_SOURCE`, because the shared content is gone. For an asset with private content only, it answers `409 KA_PROMOTE_RECOVERY_REQUIRED`, because sharing the asset again gives that content back. The refusal stays when anything of the share is left, or when a share job or a publish job of the asset is unfinished, which includes a publish job that waits for its next attempt.
 
 Before the first publish, a new draft under a freed name is version 1 again. A member that still holds the expired share refuses the new one when it arrives, and takes it over with a later sync. A sync from such a member does not bring the expired share back: of two shares with the same version number, a node keeps the later one.
 
@@ -168,6 +191,7 @@ When the same agent runs on two nodes, each node keeps the record it made first 
 | `dkg ka discard <name> -c <cg>` | Discard a WM draft |
 | `dkg ka query <name> -c <cg>` | Read WM quads |
 | `dkg ka history <name> -c <cg>` | Read lifecycle descriptor |
+| `dkg ka list-open-private [--json]` | List the assets on this node whose private part every node may read ([details](#who-may-read-a-private-part)) |
 
 `dkg assertion ...` remains as compatibility for older document import/query/promote flows. New docs and agents should prefer `dkg ka ...`.
 

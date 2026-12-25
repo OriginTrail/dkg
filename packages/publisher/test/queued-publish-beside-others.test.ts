@@ -144,9 +144,12 @@ describe('a direct publish beside a queued one', () => {
     await queue.processNext('wallet');
     const refusal = { code: 'LIFT_JOB_PENDING_CHAIN_PROOF', existingJobId: jobId, message: expect.stringContaining('No second transaction was sent') };
     await expect(refuse('1')).rejects.toMatchObject({ ...refusal, retryable: true });
+    await expect(refuse('1')).rejects.not.toThrow('clear-job');
     expect(await queue.recordPublishFailure(jobId, { error: new Error('no answer'), failedFromState: 'broadcast', errorPayloadRef: 'urn:error' }))
       .toMatchObject({ status: 'failed', failure: { code: 'rpc_unavailable' } });
     await expect(refuse('1')).rejects.toMatchObject({ ...refusal, retryable });
+    // The transaction of an update that was dropped is never settled, so the answer names the way out.
+    await expect(refuse('1')).rejects.toThrow(`dkg publisher clear-job ${jobId} --allow-pending-transaction`);
   });
 
   it('goes on beside a job that failed without a transaction', async () => {

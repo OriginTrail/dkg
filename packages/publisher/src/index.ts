@@ -572,6 +572,11 @@ export { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 export { UpdateHandler } from './update-handler.js';
 export { ChainEventPoller, type ChainEventPollerConfig, type CursorPersistence, type OnContextGraphCreated } from './chain-event-poller.js';
 export { AccessHandler, type AccessPolicy } from './access-handler.js';
+export {
+  listPrivateContentOpenToAll,
+  type PrivateContentOpenToAll,
+  type PrivateContentOpenToAllPage,
+} from './private-content-open-to-all.js';
 export { accessError, isAccessError, ACCESS_ERROR_CODES, type AccessError, type AccessErrorCode } from './access-errors.js';
 export { AccessClient, RequestOwnedAccessClient, type AccessResult, type RequestOwnedAccessResult, type AccessClientRequestOptions, type RequestOwnedAccessSendSurface } from './access-client.js';
 export * from './share-batching.js';
@@ -626,7 +631,7 @@ export {
 export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionAccess } from './async-lift-retention-access.js';
 
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
-export { isShareGone, type GoneShareInput } from './expired-share.js';
+export { remainsOfShare, type GoneShareInput } from './expired-share.js';
 export { isVmPublishRunning } from './vm-publish-running.js';
 export { whileVmPublishRuns } from './vm-publish-running.js';
 

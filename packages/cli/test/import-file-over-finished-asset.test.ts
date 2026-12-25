@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ExtractionPipelineRegistry, assertionLifecycleUri, contextGraphAssertionUri } from '@origintrail-official/dkg-core';
+import { ExtractionPipelineRegistry, assertionLifecycleUri, contextGraphAssertionUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
 import { handleKaImportFile } from '../src/daemon/routes/knowledge-assets-import.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import type { ExtractionStatusRecord } from '../src/extraction-status.js';
@@ -45,6 +45,14 @@ async function publishedDraftDiscarded(): Promise<Asset> {
   await asset.publisher.assertionDiscard(CG, NAME, AGENT);
   return asset;
 }
+/** A share after its time limit: the clean-up of shared memory has removed it, and its record is left. */
+async function expired(): Promise<Asset> {
+  const asset = await makePublisher();
+  const { sharedGraphUri } = await seedShared(asset.publisher, asset.store);
+  await asset.store.dropGraph(sharedGraphUri);
+  await asset.store.dropGraph(contextGraphSharedMemoryMetaUri(CG));
+  return asset;
+}
 async function olderKind(): Promise<Asset> {
   const asset = await draft();
   await setValues(asset.store, assertionLifecycleUri(CG, AGENT, NAME), `${DKG}contentScopeVersion`, []);
@@ -63,8 +71,14 @@ async function importer({ publisher, store }: Asset) {
   const assertionImportLocks = new Map<string, Promise<void>>();
   const extractionRegistry = new ExtractionPipelineRegistry();
   const emitMemoryGraphChanged = vi.fn();
-  const create = vi.fn((contextGraphId: string, name: string, options: { agentAddress: string; subGraphName?: string }) =>
-    publisher.assertionCreate(contextGraphId, name, options.agentAddress, options.subGraphName));
+  type Options = { agentAddress: string; subGraphName?: string; onlyTell?: boolean };
+  // Like the node's own, a create gives up a share that has expired.
+  const releaseExpiredShare = vi.fn((contextGraphId: string, name: string, { agentAddress, subGraphName, onlyTell }: Options) =>
+    publisher.releaseExpiredShare(contextGraphId, name, agentAddress, new Date(Date.now() + 60_000), subGraphName, { onlyTell }));
+  const create = vi.fn(async (contextGraphId: string, name: string, options: Options) => {
+    await releaseExpiredShare(contextGraphId, name, options);
+    return publisher.assertionCreate(contextGraphId, name, options.agentAddress, options.subGraphName);
+  });
   const run = async (file = MARKDOWN) => {
     const response = { status: 0, body: '' };
     await handleKaImportFile({
@@ -74,13 +88,13 @@ async function importer({ publisher, store }: Asset) {
       agent: { peerId: 'import-test', store, publisher,
         probeContextGraphWritePreflight: async () => ({ storeAvailable: true, exists: true, hasLocalContent: true,
           declarationFound: true, accessPolicy: 'public', callerAuthorized: true }),
-        assertion: { create } },
+        assertion: { create, releaseExpiredShare } },
       extractionRegistry, fileStore, extractionStatus, assertionImportLocks, emitMemoryGraphChanged, requestAgentAddress: AGENT,
       authentication: requestAuthentication({ kind: 'anonymous', mode: 'disabled' }),
     } as unknown as RequestContext, NAME);
     return { status: response.status, body: JSON.parse(response.body) };
   };
-  return { run, put, create, extractionStatus, assertionImportLocks, extractionRegistry, emitMemoryGraphChanged };
+  return { run, put, create, releaseExpiredShare, extractionStatus, assertionImportLocks, extractionRegistry, emitMemoryGraphChanged };
 }
 
 const REOPEN = { code: 'KA_WM_LIFECYCLE_REQUIRED', error: expect.stringContaining('reopen it with wm/pull-from') };
@@ -131,7 +145,10 @@ describe('importing a file under the name of an existing asset', () => {
     ['a draft', draft],
     ['a discarded asset', discarded],
     ['a new name', makePublisher],
+    ['an expired share', expired],
   ] as const)('still takes a file over %s', async (_state, seed) => {
+    const onlyStored = await importer(await seed());
+    expect(await onlyStored.run(IMAGE)).toMatchObject({ status: 200, body: { extraction: { status: 'skipped' } } });
     const asset = await seed();
     const importing = await importer(asset);
     expect(await importing.run()).toMatchObject({ status: 200, body: { extraction: { status: 'completed' } } });
@@ -140,6 +157,18 @@ describe('importing a file under the name of an existing asset', () => {
     const contents = await asset.publisher.assertionQuery(CG, NAME, AGENT);
     expect(contents.length).toBeGreaterThan(0);
     expect(contents.some((quad) => quad.object === '"Alice"')).toBe(false);
+  });
+
+  it('leaves an expired share alone while the import can still fail, and when the node cannot tell that it expired', async () => {
+    const asset = await expired();
+    const importing = await importer(asset);
+    const before = await allRows(asset.store);
+    importing.put.mockRejectedValueOnce(new Error('the disk is full'));
+    expect((await importing.run()).status).toBe(500);
+    importing.releaseExpiredShare.mockRejectedValueOnce(new Error('the store went away'));
+    expect(await importing.run()).toEqual({ status: 409, body: expect.objectContaining({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' }) });
+    expect(await allRows(asset.store)).toEqual(before);
+    expect(importing.create).not.toHaveBeenCalled();
   });
 
   // Like the node's own finalize, this one takes its turn with the asset's other changes.

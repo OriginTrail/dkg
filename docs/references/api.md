@@ -79,6 +79,7 @@ Named Knowledge Assets use the lifecycle route family below. The active publishi
 | Discard WM draft | `POST /api/knowledge-assets/{name}/wm/discard` |
 | Read WM quads | `GET /api/knowledge-assets/{name}/wm/quads` |
 | Read lifecycle descriptor | `GET /api/knowledge-assets/{name}` |
+| List the assets whose private part every node may read | `GET /api/access/open-private?pageSize=<1-1000>&cursor=<nextCursor>` (node operators only, read-only; see [Who may read a private part](../use-dkg/knowledge-asset-lifecycle.md#who-may-read-a-private-part)) |
 
 Both VM publish routes preserve an explicit `options.publishEpochs`. Initial PCA funding requires the signing wallet to be registered with an active, funded account and the lifetime to **exactly equal** its `lockDurationEpochs`. A shorter or longer lifetime charges full TRAC to the signing wallet or fails if it cannot pay. Omit the field to allow automatic selection. See [PCA payment examples](../use-dkg/publishing-conviction.md#which-wallet-pays-for-an-initial-publish).
 

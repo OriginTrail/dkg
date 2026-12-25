@@ -5039,8 +5039,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return {
       getKCCount: passHead.getKCCount,
       getHeadBlock: passHead.getHeadBlock,
-      restingOrdinals: (lcg, ocg) => execution?.everyAsset ? this.vmReconcileRotationPolicy.endPauses(lcg)
-        : this.vmReconcileRotationPolicy.resting(lcg, ocg, connectedPeerIds(this.node)),
+      restingOrdinals: (lcg, ocg) => execution?.everyAsset ? this.vmReconcileRotationPolicy.startAgain(lcg)
+        : this.vmReconcileRotationPolicy.resting(lcg, ocg, connectedPeerIds(this.node), this.vmReconcileObservedCandidatePeerIds(lcg)),
       reconcileOrdinal: async (lcg, ocg, ordinal, headBlock, context) => {
         return this.reconcileChainOrdinal(lcg, ocg, ordinal, passHead.forOrdinals(headBlock), {
           recordRead: reason => refusedReads?.ordinalFailed(reason, ordinal),
@@ -6280,7 +6280,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         ? 'found'
         : disposition === 'clean-absent' ? 'clean-absent' : 'incomplete';
       perUalDispositions.set(batchTarget.ual, perTargetDisposition);
-      if (workStarted) this.vmReconcileRotationPolicy.noteAnswer(batchTarget, peerId, perTargetDisposition);
+      if (workStarted) this.vmReconcileRotationPolicy.noteAnswer(batchTarget, peerId, perTargetDisposition, attempt.installedRecord);
       if (outcome.status === 'pending' && outcome.recovery) {
         if (!workStarted) continue;
         const batchRecord = attempt.installedRecord;
@@ -7025,8 +7025,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (
       !recoveryWorkRan
       || recoveredAny
-      || continuationOrdinal !== undefined
-      || hasImmediateRecoveryWork
+      || continuationOrdinal !== undefined || hasImmediateRecoveryWork
+      || eligible.every(({ record }) => record?.inTurns) // The turns are spaced already, and a fresh asset does not wait for them.
     ) {
       if (activeFetchCooldownOwner !== undefined) {
         this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);

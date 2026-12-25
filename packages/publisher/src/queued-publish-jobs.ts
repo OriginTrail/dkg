@@ -32,7 +32,9 @@ export async function refuseBesideQueuedTransaction(
     if (!isOpen) continue;
     throw new LiftJobPendingChainProofError(
       `The queued publish ${job.jobId} of "${asset.name}" has sent a transaction that is not settled yet. No second transaction `
-        + 'was sent. The job records the asset as published once the chain confirms it; GET /api/publisher/job shows its state.',
+        + 'was sent. The job records the asset as published once the chain confirms it; GET /api/publisher/job shows its state.'
+        + (isFailedJob(job) ? ' If the transaction was dropped, the job can stay held: look the transaction up on chain, then remove '
+          + `the job with "dkg publisher clear-job ${job.jobId} --allow-pending-transaction".` : ''),
       job.jobId, !isFailedJob(job) || hasAutomaticRecoveryExit(job),
     );
   }

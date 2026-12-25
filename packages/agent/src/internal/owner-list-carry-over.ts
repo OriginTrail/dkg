@@ -16,7 +16,7 @@ import {
   type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 import {
-  isShareGone,
+  remainsOfShare,
   resolvePublishedKnowledgeAssetWorkspaceHead,
   type WorkspacePublicSnapshotStore,
 } from '@origintrail-official/dkg-publisher';
@@ -56,12 +56,12 @@ export async function judgeUnpreparedOwnerListRow(request: Readonly<{
     store, graphManager: new GraphManager(store), contextGraphId, kaUal,
   });
   if (head === undefined) {
-    const gone = await isShareGone(store, {
+    const remains = await remainsOfShare(store, {
       contextGraphId, name: row.assertionCoordinate, agentAddress: authorAddress, kaUal,
       sharedMemoryGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory,
         createGraphKnowledgeAssetScope(kaUal, assertionVersion)),
     });
-    return gone ? 'ended' : 'unclear';
+    return remains === 'nothing' ? 'ended' : 'unclear';
   }
   const newer = BigInt(head.assertionVersion) - BigInt(assertionVersion);
   if (newer !== 0n) return newer > 0n ? 'ended' : 'unclear';

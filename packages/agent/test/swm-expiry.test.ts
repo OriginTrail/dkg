@@ -11,7 +11,7 @@ import {
   MemoryLayer, WORKSPACE_OWNER_PREDICATE, contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import {
-  STORAGE_ACK_LEDGER_GRAPH, generateKnowledgeAssetShareMetadata, isShareGone, resolveKnowledgeAssetWorkspaceHead, storageAckLedgerEntryQuads,
+  STORAGE_ACK_LEDGER_GRAPH, generateKnowledgeAssetShareMetadata, remainsOfShare, resolveKnowledgeAssetWorkspaceHead, storageAckLedgerEntryQuads,
   storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead, xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, UnsupportedTripleStoreCapabilityError, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
@@ -495,8 +495,8 @@ describe('shared-memory expiry', () => {
     const graph9 = knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(KA_UAL, 1));
     const headOf = (store: TripleStore) =>
       resolveKnowledgeAssetWorkspaceHead({ store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: KA_UAL });
-    const gone = (store: TripleStore) =>
-      isShareGone(store, { contextGraphId: CG, name: 'nine', agentAddress: AUTHOR, kaUal: KA_UAL, sharedMemoryGraph: graph9 });
+    const gone = async (store: TripleStore) =>
+      await remainsOfShare(store, { contextGraphId: CG, name: 'nine', agentAddress: AUTHOR, kaUal: KA_UAL, sharedMemoryGraph: graph9 }) === 'nothing';
 
     it('leaves the copy to a newer one with the same content, and goes for good when that has expired too', async () => {
       const store = open();

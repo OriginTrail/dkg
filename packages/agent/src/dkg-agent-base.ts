@@ -1335,7 +1335,7 @@ export class DKGAgentBase {
   vmReconcileRotationNow(): number { return performance.now(); }
   protected readonly vmReconcileRotationPolicy = new VmRecoveryRotationPolicy({
     closed: () => this.vmReconcileRotationClosed, now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
-    curatorPeerIds: (localCgId) => this.vmReconcileCuratorPeersByCg.get(localCgId) ?? [],
+    missingInTurns: { agentsOnPeer: (peerId, signal) => this.discovery.findAgentAddressesByPeerId(peerId, { signal }) },
     maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES, maxAdmissionCursors: DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
   });

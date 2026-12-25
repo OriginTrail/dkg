@@ -874,7 +874,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
     // which leaves a finalized asset alone without saying so: the asset can be
     // finalized or shared while its file is being read. The last time, other
     // changes of the asset wait until the draft is replaced.
-    const refused = (hold = (release: () => void) => release()) => refuseImportOverFinishedAsset(
+    const refused = (hold?: (release: () => void) => void) => refuseImportOverFinishedAsset(
       ctx, { contextGraphId: contextGraphId!, name: assertionName, subGraphName }, assertionUri, previousExtractionStatusRecord, hold,
     );
     const holdDraft = (release: () => void) => { releaseDraft = release; };

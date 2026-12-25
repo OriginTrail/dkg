@@ -559,7 +559,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
         snapshot: inventory,
         keepsFinalizedRows: lane.acceptsFinalizedVmRepair,
         expired: expiredInventoryRowsV1(
-          { store: this.store, publisher: this.publisher, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs },
+          { store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs },
           params.contextGraphId, params.authorAddress,
         ),
         ...(params.signal === undefined ? {} : { signal: params.signal }),
