@@ -1,0 +1,7 @@
+# Second round of the corrected suites.
+devnet 6
+run pr1388 1500 pnpm exec vitest run --config devnet/pr1388-okf-integration/vitest.config.ts --reporter=verbose
+run verify-fixes 1800 node devnet/public-cg-sync-proof/verify-fixes.mjs
+run private-graph 1500 pnpm test:devnet:rich-scenario private-graph
+run pr1384 1500 pnpm exec vitest run --config devnet/pr1384-preserve-agents-on-transfer/vitest.config.ts --reporter=verbose
+run pr1370 1200 pnpm exec vitest run --config devnet/pr1370-admin-op-wallet/vitest.config.ts --reporter=verbose
