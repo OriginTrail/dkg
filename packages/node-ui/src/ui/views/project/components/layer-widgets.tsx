@@ -114,6 +114,10 @@ export function LayerStatsWidget({ entities, entityCount, triples, layer }: {
 
 // ─── Shared layer-action scaffolding (promote + publish) ─────────────────────
 
+/** A promote or publish result, with the discount confirmed for that very publish (B8).
+ *  They are one value, so a later result can never keep an earlier badge. */
+type LayerOutcome = ActionOutcome & { discount?: ConvictionCostCovered };
+
 /**
  * The busy/outcome lifecycle shared by the promote and publish CTAs — STATE only.
  * `run(body, formatError)` clears state, executes the body (which returns its outcome,
@@ -124,19 +128,19 @@ export function LayerStatsWidget({ entities, entityCount, triples, layer }: {
  * the runner stays generic and never leaks promote wording onto publish).
  */
 function useLayerAction(
-  onResult?: (outcome: ActionOutcome | null) => void,
+  onResult?: (outcome: LayerOutcome | null) => void,
   onComplete?: () => void,
 ) {
   const [busy, setBusy] = useState(false);
-  const [outcome, setOutcome] = useState<ActionOutcome | null>(null);
+  const [outcome, setOutcome] = useState<LayerOutcome | null>(null);
 
   const run = useCallback(
-    async (body: () => Promise<ActionOutcome>, formatError: (err: unknown) => string) => {
+    async (body: () => Promise<LayerOutcome>, formatError: (err: unknown) => string) => {
       setBusy(true);
       setOutcome(null);
       // Completion follows the execution path: a body that resolves completed (with a
       // warning or not), one that throws did not. The tone only decides how it looks.
-      let next: ActionOutcome;
+      let next: LayerOutcome;
       let completed = false;
       try {
         next = await body();
@@ -158,26 +162,31 @@ function useLayerAction(
 
 /** One promote/publish outcome line. #1464 — a failure renders under a DISTINCT testid so it
  *  can't be mistaken for a successful result by a testid-agnostic reader (the mask that hid the
- *  promote failure). */
-function LayerActionFeedback({ outcome }: { outcome: ActionOutcome }) {
+ *  promote failure). A discounted publish has its badge (B8) under the line. */
+function LayerActionFeedback({ outcome }: { outcome: LayerOutcome }) {
   return (
-    <div
-      data-testid={outcome.tone === 'danger' ? 'layer-action-error' : 'layer-action-result'}
-      data-tone={outcome.tone}
-      className="action-outcome v10-layer-action-result"
-    >
-      <StatusGlyph tone={outcome.tone} /> {outcome.text}
-    </div>
+    <>
+      <div
+        data-testid={outcome.tone === 'danger' ? 'layer-action-error' : 'layer-action-result'}
+        data-tone={outcome.tone}
+        className="action-outcome v10-layer-action-result"
+      >
+        <StatusGlyph tone={outcome.tone} /> {outcome.text}
+      </div>
+      {/* The CONFIRMED discount (from the on-chain CostCovered event); renders nothing unless
+          this publish drew on a PCA (#9). Distinct from the S5 predictive chip. */}
+      <DiscountAppliedBadge convictionCostCovered={outcome.discount} />
+    </>
   );
 }
 
 /** The GenWidget shell shared by the two CTAs: context line + result/error + optional
- *  extras (badge/chip/gate) + the action button(s). */
+ *  extras (chip/gate) + the action button(s). */
 function LayerActionShell({ title, footnote, context, outcome, extras, children }: {
   title: string;
   footnote: string;
   context: ReactNode;
-  outcome: ActionOutcome | null;
+  outcome: LayerOutcome | null;
   extras?: ReactNode;
   children: ReactNode;
 }) {
@@ -197,7 +206,7 @@ interface LayerActionProps {
   onComplete?: () => void;
   /** Lift the latest outcome to the parent strip so it survives this widget
    * unmounting when the promoted/published layer empties (entityCount → 0). */
-  onResult?: (outcome: ActionOutcome | null) => void;
+  onResult?: (outcome: LayerOutcome | null) => void;
 }
 
 /** WM → SWM bulk-promote CTA. Off-chain; never touches the PCA eligibility probe. */
@@ -273,12 +282,8 @@ function PcaFeeNote() {
 }
 
 /** SWM → VM publish CTA. Consumes the PCA spend-gate (`useVmPublishGate`) for the DANGER
- *  gate + the eligibility chip, and owns the confirmed post-publish discount badge (B8). */
-export function PublishVmWidget({ count, contextGraphId, onComplete, onResult, onDiscount }: LayerActionProps & {
-  /** Lifts the confirmed discount to the parent strip, beside the outcome `onResult` lifts. */
-  onDiscount?: (covered: ConvictionCostCovered | null) => void;
-}) {
-  const [costCovered, setCostCovered] = useState<ConvictionCostCovered | null>(null);
+ *  gate + the eligibility chip, and puts the confirmed discount (B8) on its result. */
+export function PublishVmWidget({ count, contextGraphId, onComplete, onResult }: LayerActionProps) {
   const { busy, outcome, run } = useLayerAction(onResult, onComplete);
   // Pure-policy hook: gate decision + resolved eligibility. ALL presentation lives here.
   const gate = useVmPublishGate(contextGraphId);
@@ -295,8 +300,6 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult, o
     if (gate.blocked) return;
     void run(
       async () => {
-        setCostCovered(null);
-        onDiscount?.(null);
         // SWM -> VM: publish each shared assertion as ONE Knowledge Asset (Design B) via the
         // per-assertion vm/publish path. No pre-register: the daemon runs preconditions first
         // and only auto-registers on its CG_NOT_REGISTERED retry, so a doomed publish never
@@ -304,19 +307,16 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult, o
         const assertions = await listAssertions(contextGraphId, 'swm', { includeCounts: false });
         // Shared batch loop (api.ts publishAssertionsToVm) — uniform partial/error accounting.
         const r = await publishAssertionsToVm(contextGraphId, assertions);
+        if (r.published === 0 && assertions.length === 0) return succeeded('Nothing to publish — promote assertions to Shared Memory first.');
+        const result = publishOutcome(r, { failedNoun: 'assertion' });
         // B8 (#1365 r3) — the CONFIRMED discount aggregated across the BATCH. Absent → hidden.
-        if (r.published > 0) {
-          setCostCovered(r.convictionCostCovered ?? null);
-          onDiscount?.(r.convictionCostCovered ?? null);
-        }
-        else if (assertions.length === 0) return succeeded('Nothing to publish — promote assertions to Shared Memory first.');
-        return publishOutcome(r, { failedNoun: 'assertion' });
+        return r.published > 0 ? { ...result, discount: r.convictionCostCovered } : result;
       },
       // Publish-appropriate: the raw message (matches the old catch, which fell through
       // describePromoteError → null for publish errors). Never says "an assertion".
       (err: any) => err?.message ?? 'Action failed',
     );
-  }, [contextGraphId, run, gate.blocked, onDiscount]);
+  }, [contextGraphId, run, gate.blocked]);
 
   if (count === 0) return null;
 
@@ -328,10 +328,6 @@ export function PublishVmWidget({ count, contextGraphId, onComplete, onResult, o
       outcome={outcome}
       extras={
         <>
-          {/* B8 — the CONFIRMED post-publish discount (from the on-chain CostCovered event);
-              renders nothing unless this publish drew on a PCA (#9). Distinct from the S5
-              predictive chip. */}
-          <DiscountAppliedBadge convictionCostCovered={costCovered} />
           {/* S5 — the PCA fall-through chip, fed STRAIGHT from the gate's single eligibility
               read (no prop re-listing). id=verdictId so the button can reference it. Shown
               only when a PCA is tracked. */}
@@ -379,14 +375,8 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
   // Latest promote/publish outcome, lifted from the action widget so the "✓ Promoted
   // N triples" feedback survives that widget unmounting the instant the acted-on layer
   // empties (entityCount → 0) and the strip swaps to the empty state.
-  const [lastAction, setLastAction] = useState<ActionOutcome | null>(null);
-  const [lastDiscount, setLastDiscount] = useState<ConvictionCostCovered | null>(null);
-  const actionResult = lastAction && (
-    <div>
-      <LayerActionFeedback outcome={lastAction} />
-      <DiscountAppliedBadge convictionCostCovered={lastDiscount} />
-    </div>
-  );
+  const [lastAction, setLastAction] = useState<LayerOutcome | null>(null);
+  const actionResult = lastAction && <div><LayerActionFeedback outcome={lastAction} /></div>;
   if (entityCount === 0) {
     return (
       <div className="v10-layer-widgets-strip empty">
@@ -419,7 +409,7 @@ export function LayerWidgetStrip({ layer, entities, entityCount, actionEntityCou
         <div className="v10-layer-widgets-strip-action">
           {layer === 'wm'
             ? <PromoteWidget count={actionEntityCount} contextGraphId={contextGraphId} onComplete={onComplete} onResult={setLastAction} />
-            : <PublishVmWidget count={actionEntityCount} contextGraphId={contextGraphId} onComplete={onComplete} onResult={setLastAction} onDiscount={setLastDiscount} />}
+            : <PublishVmWidget count={actionEntityCount} contextGraphId={contextGraphId} onComplete={onComplete} onResult={setLastAction} />}
         </div>
       )}
     </div>

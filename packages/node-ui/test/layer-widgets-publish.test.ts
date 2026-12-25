@@ -37,6 +37,7 @@ vi.mock('../src/ui/hooks/usePublishEligibility.js', () => ({
 }));
 
 const { PromoteWidget, PublishVmWidget, LayerWidgetStrip } = await import('../src/ui/views/project/components/layer-widgets.js');
+const { LayerContent } = await import('../src/ui/views/project/components/entities.js');
 const { usePcaStore } = await import('../src/ui/stores/pca.js');
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -608,6 +609,79 @@ describe('LayerWidgetStrip — action-result survives the widget unmount (OVzK3)
     const errors = container.querySelectorAll('[data-testid="layer-action-error"]');
     expect(errors.length).toBeGreaterThan(0);
     for (const e of errors) expect(e.getAttribute('data-tone')).toBe('danger');
+    await unmount();
+  });
+});
+
+describe('LayerWidgetStrip — the discount badge belongs to its publish', () => {
+  const discounted = {
+    published: 1, total: 1, partial: 0, failures: [],
+    convictionCostCovered: { accountId: '7', epoch: 1284, baseCost: '1000', discountedCost: '700', drawnFromEpoch: '700', drawnFromTopUp: '0' },
+  };
+  const entity = {
+    uri: 'urn:test:one', label: 'One', types: [], trustLevel: 'shared', layers: new Set(['shared']),
+    subGraphs: new Set(), properties: new Map(), connections: [], tripleCount: 1,
+  } as any;
+  const result = (c: HTMLElement) => c.querySelector('[data-testid="layer-action-result"]')?.textContent;
+  const badge = (c: HTMLElement) => c.querySelector('[data-testid="pca-discount-badge"]');
+  const click = async (c: HTMLElement, testid: string) => {
+    await act(async () => { (c.querySelector(`[data-testid="${testid}"]`) as HTMLButtonElement).click(); });
+    for (let i = 0; i < 40 && !result(c); i++) await flush();
+  };
+
+  it('leaves the result and its badge behind when the layer or the graph changes', async () => {
+    apiMocks.publishAssertionsToVm.mockResolvedValue(discounted);
+    let goTo!: (layer: 'wm' | 'swm', graph: string) => void;
+    function Page() {
+      const [at, setAt] = React.useState({ layer: 'swm' as 'wm' | 'swm', graph: 'cg', shared: 1 });
+      goTo = (layer, graph) => setAt({ layer, graph, shared: 0 });
+      return React.createElement(LayerContent, {
+        layer: at.layer,
+        entities: at.shared ? [entity] : [],
+        tripleCount: at.shared,
+        layerTriples: [],
+        contextGraphId: at.graph,
+        memory: {
+          counts: { wm: 0, swm: at.shared, vm: 0, total: at.shared }, loading: false, error: null,
+          layerStatus: { wm: 'ok', swm: 'ok', vm: 'ok' }, refresh: () => setAt(now => ({ ...now, shared: 0 })),
+        } as any,
+        activeTab: 'items',
+        onTabChange: () => {},
+        onSelectEntity: () => {},
+      });
+    }
+    for (const next of [['wm', 'cg'], ['swm', 'other-cg']] as const) {
+      const { container, unmount } = await render(React.createElement(Page));
+      await click(container, 'widget-publish-vm-btn');
+      expect(container.querySelector('[data-testid="widget-publish-vm-btn"]')).toBeNull();
+      expect(badge(container)).toBeTruthy();
+      await act(async () => goTo(next[0], next[1]));
+      expect(result(container), `on ${next.join(' of ')}`).toBeUndefined();
+      expect(badge(container)).toBeNull();
+      await unmount();
+    }
+  });
+
+  it('shows no badge on a share that follows a discounted publish in the same strip', async () => {
+    apiMocks.publishAssertionsToVm.mockResolvedValue(discounted);
+    let show!: (layer: 'wm' | 'swm', entityCount: number) => void;
+    function Strip() {
+      const [at, setAt] = React.useState({ layer: 'swm' as 'wm' | 'swm', entityCount: 1 });
+      show = (layer, entityCount) => setAt({ layer, entityCount });
+      return React.createElement(LayerWidgetStrip, {
+        ...at, entities: [], tripleCount: 0, contextGraphId: 'cg',
+        onComplete: () => setAt(now => ({ ...now, entityCount: 0 })),
+      });
+    }
+    const { container, unmount } = await render(React.createElement(Strip));
+    await click(container, 'widget-publish-vm-btn');
+    expect(badge(container)).toBeTruthy();
+    // The strip itself is kept here, to show that the badge goes with the result it came with.
+    await act(async () => show('wm', 1));
+    await act(async () => { (container.querySelector('[data-testid="widget-promote-all-btn"]') as HTMLButtonElement).click(); });
+    for (let i = 0; i < 40 && !result(container)?.includes('Shared 1'); i++) await flush();
+    expect(result(container)).toContain('Shared 1 complete Knowledge Asset');
+    expect(badge(container)).toBeNull();
     await unmount();
   });
 });

@@ -283,6 +283,8 @@ export function LayerContent({
           ) : !isEmptyVerifiableMemory && (
             <>
               <LayerWidgetStrip
+                // Its promote/publish result belongs to this layer of this graph.
+                key={`${contextGraphId}:${layer}`}
                 layer={layer}
                 entities={entities}
                 entityCount={entityCount}
