@@ -75,12 +75,14 @@ suites() {
 
 # alone SECONDS ID: one suite without a devnet, with the same kind of report.
 alone() {
-  local seconds=$1 id=$2 results="$NETWORK_WORK/results/suites" command began=$SECONDS status=0 result=PASS
+  local seconds=$1 id=$2 results="$NETWORK_WORK/results/suites" command record began=$SECONDS status=0 result=PASS
   mkdir -p "$results"
   command=$(ONLY_SUITES="$id" node scripts/lib/qa/devnet-suites.mjs list | cut -f 4)
   [ -n "$command" ] || { echo "::error::$id has no command"; return 1; }
   echo "::group::$id"
   timeout --kill-after=60 "$seconds" bash -c "$command" > "$results/$id.log" 2>&1 || status=$?
+  # What the harness recorded, maybe in the folder of another one that it starts. `save` masks and keeps .jsonl files.
+  for record in devnet/*/artifacts/*.json; do [ ! -f "$record" ] || cp "$record" "$results/$(basename "$record")l"; done
   tail -200 "$results/$id.log" | masked
   echo "::endgroup::"
   case $status in 0) ;; 124|137) result=CANCELLED ;; *) result="FAIL:$status" ;; esac

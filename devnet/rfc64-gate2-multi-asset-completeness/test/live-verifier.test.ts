@@ -92,27 +92,7 @@ function sample(): any {
     ),
     appliedHeadStatus: 'applied',
     catalogHeadDigest: authored.catalogHeadDigest,
-    finalizedSwmRetirementLifecycleReceipts: wireRows.map((row: any, index: number) => {
-      const parsedUal = parseDeterministicKnowledgeAssetUal(row.kaUal);
-      return {
-        assertionVersion: '1',
-        contextGraphId: authored.catalogScope.contextGraphId,
-        kaUal: row.kaUal,
-        kind: 'rfc64-finalized-swm-retirement-lifecycle-receipt-v2',
-        swmReconciliationOutcome: 'retired',
-        vmGraphIri: contextGraphLayerUri(
-          authored.catalogScope.contextGraphId,
-          MemoryLayer.VerifiableMemory,
-          parsedUal.agentAddress,
-          parsedUal.kaNumber,
-        ),
-        vmMaterializationStatus: 'materialized',
-        vmPostReadDigest: ethers.keccak256(ethers.concat([
-          FINALIZED_VM_POST_READ_DIGEST_DOMAIN_V1,
-          ethers.toUtf8Bytes(PROJECTIONS[index]!.slice(0, -1)),
-        ])).toLowerCase(),
-      };
-    }),
+    finalizedSwmRetirementLifecycleReceipts: [],
     inventoryDigest: received.declaredInventoryDigest,
     inventoryRowCount: 3,
     rows: wireRows,
@@ -249,6 +229,31 @@ function sample(): any {
       verifiedControlObjectCount: 4,
     },
   };
+}
+
+/** What a private catalog would record for each row that it moved to verifiable memory. */
+function privateCatalogReceipts(wire: any, contextGraphId: string): any[] {
+  return wire.rows.map((row: any, index: number) => {
+    const parsedUal = parseDeterministicKnowledgeAssetUal(row.kaUal);
+    return {
+      assertionVersion: '1',
+      contextGraphId,
+      kaUal: row.kaUal,
+      kind: 'rfc64-finalized-swm-retirement-lifecycle-receipt-v2',
+      swmReconciliationOutcome: 'retired',
+      vmGraphIri: contextGraphLayerUri(
+        contextGraphId,
+        MemoryLayer.VerifiableMemory,
+        parsedUal.agentAddress,
+        parsedUal.kaNumber,
+      ),
+      vmMaterializationStatus: 'materialized',
+      vmPostReadDigest: ethers.keccak256(ethers.concat([
+        FINALIZED_VM_POST_READ_DIGEST_DOMAIN_V1,
+        ethers.toUtf8Bytes(PROJECTIONS[index]!.slice(0, -1)),
+      ])).toLowerCase(),
+    };
+  });
 }
 
 function bytes(value: unknown): Buffer {
@@ -399,37 +404,29 @@ for (const [label, mutate] of [
   });
 }
 
-for (const [label, mutate, expected] of [
-  ['omitted', (wire: any) => {
-    delete wire.finalizedSwmRetirementLifecycleReceipts;
-  }, /must contain exactly keys/u],
-  ['null entry', (wire: any) => {
-    wire.finalizedSwmRetirementLifecycleReceipts[0] = null;
-  }, /must be a plain object/u],
-  ['wrong kind', (wire: any) => {
-    wire.finalizedSwmRetirementLifecycleReceipts[0].kind = 'wrong';
-  }, /\.kind/u],
-  ['wrong KA binding', (wire: any) => {
-    wire.finalizedSwmRetirementLifecycleReceipts[0].kaUal =
-      wire.finalizedSwmRetirementLifecycleReceipts[1].kaUal;
-  }, /\.kaUal/u],
-  ['wrong VM graph binding', (wire: any) => {
-    wire.finalizedSwmRetirementLifecycleReceipts[0].vmGraphIri = 'did:dkg:wrong';
-  }, /\.vmGraphIri/u],
-  ['wrong VM post-read digest', (wire: any) => {
-    wire.finalizedSwmRetirementLifecycleReceipts[0].vmPostReadDigest = `0x${'f'.repeat(64)}`;
-  }, /\.vmPostReadDigest/u],
-  ['non-certifying materialization status', (wire: any) => {
-    wire.finalizedSwmRetirementLifecycleReceipts[0].vmMaterializationStatus = 'existing';
-  }, /\.vmMaterializationStatus/u],
-  ['non-certifying reconciliation outcome', (wire: any) => {
-    wire.finalizedSwmRetirementLifecycleReceipts[0].swmReconciliationOutcome =
-      'already-retired-finalized';
-  }, /\.swmReconciliationOutcome/u],
+for (const [label, change, expected] of [
+  ['a missing list of', () => undefined, /must contain exactly keys/u],
+  ['no list of', () => null, /LifecycleReceipts: must be an Array of exactly 0 entries/u],
+  ['one complete receipt among the', (receipts: any[]) => receipts.slice(0, 1),
+    /LifecycleReceipts: must be an Array of exactly 0 entries/u],
+  ['a complete set of', (receipts: any[]) => receipts,
+    /LifecycleReceipts: must be an Array of exactly 0 entries/u],
+  ['a receipt with wrong contents among the', (receipts: any[]) => [
+    { ...receipts[0], vmPostReadDigest: `0x${'f'.repeat(64)}` },
+  ], /LifecycleReceipts: must be an Array of exactly 0 entries/u],
+  ['an empty entry among the', () => [null],
+    /LifecycleReceipts: must be an Array of exactly 0 entries/u],
 ] as const) {
-  test(`${label} lifecycle evidence is rejected`, () => {
+  test(`${label} receipts of an open catalog, which stays in shared memory, is rejected`, () => {
     const raw = sample();
-    mutate(raw.authorizationNegative.positiveInventoryBefore);
+    const receipts = change(privateCatalogReceipts(
+      raw.authorizationNegative.positiveInventoryBefore,
+      raw.policy.contextGraphId,
+    ));
+    // The records before and after the forged attempt share one object, so both change alike.
+    const wire = raw.authorizationNegative.positiveInventoryBefore;
+    if (receipts === undefined) delete wire.finalizedSwmRetirementLifecycleReceipts;
+    else wire.finalizedSwmRetirementLifecycleReceipts = receipts;
     assert.throws(
       () => verifyGate2ArtifactBytes(bytes(raw), SOURCE_COMMIT, RUNTIME_MANIFEST),
       expected,
