@@ -40,7 +40,9 @@ async function setup() {
     const payload = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${finalized.sharedGraphUri}> { ?s ?p ?o } }`);
     expect(payload.type === 'quads' && payload.quads.map(({ subject, predicate, object }) => ({ subject, predicate, object })))
       .toEqual([{ subject: 'urn:asset', predicate: 'urn:value', object: '"original"' }]);
-    expect((await agent.assertion.prepareDurableShare(CG, NAME)).recoveryBinding).toEqual(prepared.recoveryBinding);
+    // A stored operation does not say who named its access policy.
+    expect((await agent.assertion.prepareDurableShare(CG, NAME)).recoveryBinding)
+      .toEqual({ ...prepared.recoveryBinding, accessPolicyNamed: undefined });
     expect(await publisher.hasSwmShareComplete(CG, NAME, AUTHOR)).toBe(true);
     await expect(agent.resolveFinalizedAssertionVmPublishIntent(CG, NAME, { agentAddress: AUTHOR })).resolves.toBeDefined();
   };

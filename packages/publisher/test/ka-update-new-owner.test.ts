@@ -8,11 +8,12 @@ import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, contextGraphMetaUri, createGraphKnowledgeAssetScope,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import {
   DKGPublisher, assertValidPrecomputedUpdateAttestation, computeFlatKCRootV10, computePrivateRootV10,
   overlayLocallyTrustedKnowledgeAssetControls,
 } from '../src/index.js';
+import { PrivateContentAccessRecords } from '../src/private-content-access.js';
 import { buildUpdateSeal, mockSealCtx } from './_helpers/seal.js';
 import { allRows } from './_helpers/published-asset.js';
 
@@ -135,6 +136,16 @@ describe('the settings of an asset after an update', () => {
     expect(await asset.settings()).toEqual({ policy: ['"allowList"'], peer: ['"peer"'], allowed: ['"reader"'] });
     await expect(asset.update(NEXT, { publisherPeerId: 'next peer', ...more })).resolves.toMatchObject({ status: 'confirmed' });
     expect(await asset.settings()).toEqual({ ...expected, peer: ['"next peer"'] });
+  });
+
+  it('start with the new owner also when this node keeps its own record of the version before', async () => {
+    const asset = await published(() => NEXT.address, { ...first, ...withPrivatePart });
+    const records = new PrivateContentAccessRecords(asset.store, new PrivateContentStore(asset.store, new GraphManager(asset.store)));
+    const recorded = (version: number) => records.read({ contextGraphId: CG, scope: createGraphKnowledgeAssetScope(UAL, version) });
+    expect(await recorded(1)).toEqual({ accessPolicy: 'allowList', publisherPeerId: 'peer', allowedPeers: ['reader'] });
+    await expect(asset.update(NEXT, { publisherPeerId: 'next peer', ...withPrivatePart })).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await recorded(2)).toEqual({ accessPolicy: 'ownerOnly', publisherPeerId: 'next peer', allowedPeers: [] });
+    expect(await asset.settings()).toEqual({ policy: ['"ownerOnly"'], peer: ['"next peer"'], allowed: [] });
   });
 
   it('are not completed from the former owner\'s when the new owner names only a part of them', async () => {

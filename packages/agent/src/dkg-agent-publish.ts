@@ -2266,6 +2266,8 @@ export class PublishMethods extends DKGAgentBase {
         privateTripleCount: canonicalParts.privateQuads.length,
         accessPolicy: opts?.accessPolicy,
         allowedPeers: opts?.allowedPeers,
+        // The version comes from a share, which has recorded who may read its private part.
+        keepPrivateAccess: opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] === true,
         trustedNonManifestCatalogTriples:
           trustedUpdateCatalogTriples,
         v10UpdateACKProvider,

@@ -385,8 +385,12 @@ describe('graph-scoped KA private access & metadata convergence', () => {
     };
     const v1 = await publishVersion(publisher, 1, [quad('urn:public:one', 'urn:predicate:value', '"v1"')], []);
     let savedBeforeContent: unknown;
-    vi.spyOn(Reflect.get(publisher, 'privateStore') as PrivateContentStore, 'replaceKnowledgeAssetPrivateTriples')
-      .mockImplementationOnce(async () => { savedBeforeContent = await savedPolicies(); });
+    const privateStore = Reflect.get(publisher, 'privateStore') as PrivateContentStore;
+    const replace = privateStore.replaceKnowledgeAssetPrivateTriples.bind(privateStore);
+    vi.spyOn(privateStore, 'replaceKnowledgeAssetPrivateTriples').mockImplementationOnce(async (...args) => {
+      savedBeforeContent = await savedPolicies();
+      return replace(...args);
+    });
 
     await publishVersion(
       publisher,

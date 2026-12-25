@@ -16,7 +16,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { AccessClient, type AccessSendSurface } from '../src/access-client.js';
 import { AccessHandler } from '../src/access-handler.js';
-import { generateGraphKnowledgeAssetMetadata } from '../src/metadata.js';
+import { generateGraphKnowledgeAssetMetadata, replaceLocallyTrustedKnowledgeAssetControls } from '../src/metadata.js';
 import { computePrivateRootV10 } from '../src/merkle.js';
 
 const CONTEXT_GRAPH = 'rootless-access';
@@ -100,7 +100,7 @@ async function seedRootlessPrivateKA(options: {
       scope,
       options.subGraphName,
     );
-  await store.insert(generateGraphKnowledgeAssetMetadata(
+  const metadata = generateGraphKnowledgeAssetMetadata(
     {
       ual: UAL,
       contextGraphId: CONTEXT_GRAPH,
@@ -117,8 +117,10 @@ async function seedRootlessPrivateKA(options: {
       subGraphName: options.subGraphName,
     },
     { status: 'tentative' },
-  ));
-  await store.insert([rootContextGraphRegistration()]);
+  );
+  // A node that publishes an asset saves its settings for it as well.
+  await replaceLocallyTrustedKnowledgeAssetControls(store, UAL, metadata);
+  await store.insert([...metadata, rootContextGraphRegistration()]);
   return { store, privateStore, scope, payload, privateRoot };
 }
 

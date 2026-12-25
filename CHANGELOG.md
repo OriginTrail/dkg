@@ -161,9 +161,6 @@ All notable changes to the DKG V10 node are documented here. The format is based
   (`PUT /api/settings/shared-memory-ttl`), it now goes on with the old one.
   Before, it answered with an error but used the new limit until the next
   start.
-- The access policy of an update that names none is now worked out by one rule,
-  on the publishing node and on nodes that receive the update. The rule takes
-  the content of both versions into account. (#4512)
 - Removing shares that are past the shared-memory time limit, 30 days by
   default, no longer keeps the store busy. A node now asks the store where the
   data of an expired share is and deletes only there. Before, it tried every
@@ -296,6 +293,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
   answer. Before, all of them had to. With fewer answers it is a 503 with the
   code `RPC_ENDPOINT_MAJORITY_UNAVAILABLE`, and a publish job tries again
   later. (#4414)
+- A node keeps its own record of who may read the private part of an asset
+  version, and answers requests for private content by it. It writes the record
+  when it shares, publishes or updates the version: the policy that the caller
+  names, else the one of the version before, else the default for the content.
+  The policy that a share takes over from its context graph only says how the
+  public part travels. Assets published with an earlier release keep the access
+  they were published with. A draft shared with an earlier release answers
+  requests for its private part once it is shared or published again. Code that
+  calls `DKGPublisher.update` itself names the owner (`publisherPeerId`) of an
+  update that adds the first private content, as for a first publish. (#4512)
 
 ### Documentation
 
