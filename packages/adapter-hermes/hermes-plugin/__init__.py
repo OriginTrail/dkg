@@ -1728,6 +1728,8 @@ class DKGMemoryProvider(MemoryProvider):
 
         hits: List[Dict[str, Any]] = []
         successful_queries = 0
+        not_searched: List[str] = []
+        all_not_ready = True
         for cg in context_graphs:
             for view, weight in (
                 ("working-memory", 1.0),
@@ -1744,6 +1746,8 @@ class DKGMemoryProvider(MemoryProvider):
                     agent_address=agent_address if view == "working-memory" else None,
                 )
                 if _client_result_failed(result):
+                    not_searched.append(_memory_search_layer(cg, view))
+                    all_not_ready = all_not_ready and result.get("code") == "CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE"
                     continue
                 successful_queries += 1
                 for binding in _extract_query_bindings(result):
@@ -1771,12 +1775,14 @@ class DKGMemoryProvider(MemoryProvider):
             fallback = _cache_memory_search(query, self._cache, limit)
             fallback["scope"] = project_context_graph if project_context_graph != "agent-context" else None
             return json.dumps(fallback)
+        left_out = _left_out_layers(not_searched, all_not_ready)
         if not hits:
             return json.dumps({
                 "query": query,
                 "count": 0,
                 "scope": project_context_graph if project_context_graph != "agent-context" else None,
                 "hits": [],
+                **left_out,
             })
 
         trust_order = {
@@ -1811,6 +1817,7 @@ class DKGMemoryProvider(MemoryProvider):
             "count": len(public_hits),
             "scope": project_context_graph if project_context_graph != "agent-context" else None,
             "hits": public_hits,
+            **left_out,
         })
 
     def _handle_status(self, args: Dict[str, Any]) -> str:
@@ -3262,6 +3269,14 @@ def _memory_search_layer(context_graph_id: str, view: str) -> str:
     }.get(view, "wm")
     prefix = "agent-context" if context_graph_id == "agent-context" else "project"
     return f"{prefix}-{suffix}"
+
+
+def _left_out_layers(layers: List[str], all_not_ready: bool) -> Dict[str, Any]:
+    """What a memory search adds to its answer when it could not read every layer."""
+    if not layers:
+        return {}
+    again = " They were not ready yet: search again in a moment." if all_not_ready else ""
+    return {"not_searched": layers, "note": "Some memory layers could not be read, so hits may be missing." + again}
 
 
 def _cache_memory_search(query: str, cache: Dict[str, Any], limit: int) -> Dict[str, Any]:

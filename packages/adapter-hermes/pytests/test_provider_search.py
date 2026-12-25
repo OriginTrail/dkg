@@ -105,6 +105,28 @@ def test_search_distinguishes_failed_queries_from_successful_empty_results(provi
     assert tool(provider, "memory_search", {"query": "tea"}) == {"query": "tea", "count": 0, "scope": "team", "hits": []}
 
 
+NOT_READY = {"success": False, "error": "ask again", "code": "CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE"}
+
+
+@pytest.mark.parametrize("text", ["Tea", None])
+@pytest.mark.parametrize("refusal,again", [(NOT_READY, True), ({"success": False, "error": "store is down"}, False)])
+def test_search_names_the_layers_it_could_not_read(provider_factory, text, refusal, again):
+    provider = provider_factory({"context_graph": "team"})
+    provider_factory.get.return_value = {}
+    def query(path, payload):
+        if payload["view"] == "shared-working-memory":
+            return refusal
+        if payload["contextGraphId"] == "team":
+            return NOT_READY
+        return {"bindings": [{"s": "urn:tea", "o": text}] if text else []}
+    provider_factory.post.side_effect = query
+    result = tool(provider, "memory_search", {"query": "tea"})
+    assert result["count"] == (1 if text else 0)
+    assert result["not_searched"] == ["agent-context-swm", "project-swm", "project-vm"]
+    assert "hits may be missing" in result["note"]
+    assert ("search again in a moment" in result["note"]) is again
+
+
 @pytest.mark.parametrize("limit,sources,scores", [
     (0, ["user"], [1.0]),
     ("invalid", ["user", "memory"], [1.0, 0.5]),
