@@ -17,7 +17,8 @@
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
 import { assertionLifecycleUri, contextGraphMetaUri, createOperationContext } from '@origintrail-official/dkg-core';
 import {
-  VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure, withKeyedLocks,
+  VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
+  readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
   type AsyncKnowledgeAssetVmPublishRecoveryInput, type KnowledgeAssetVmPublishRequest, type PhaseCallback,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, PrivateContentStore, deleteByPatternWithoutCount } from '@origintrail-official/dkg-storage';
@@ -57,6 +58,7 @@ type Settlement =
   | { readonly state: 'recorded'; readonly publish: OnChainPublishResult }
   | { readonly state: 'pending'; readonly retryAtMs: number }
   | { readonly state: 'confirmed-only'; readonly error: Error }
+  /** Nothing to wait for: never mined, or a newer version has replaced this one. */
   | { readonly state: 'gone' };
 
 interface Runtime {
@@ -201,6 +203,34 @@ export async function settleEarlierPublish(
   );
 }
 
+/**
+ * Before the content of an asset is replaced that is not recorded as published: what became of its earlier
+ * transactions. Only the content that a mined transaction carries can record it, so that must still be here then.
+ * Returns whether the asset is recorded as published now, and throws while that is open.
+ */
+export async function settleBeforeReplacing(agent: DKGAgent, kaUal: string): Promise<boolean> {
+  const { storeIsEmpty, settling } = runtimeOf(agent);
+  // During a timer turn the flag says nothing: the turn sets it before it reads.
+  if (storeIsEmpty && !settling) return false;
+  let openTxHash: string | undefined;
+  for (const record of await readRecords(agent, kaUal)) {
+    const settlement = await settle(agent, record).catch((error: unknown) => {
+      // The asset is recorded; its catalog update stays open, and the timer goes on with it.
+      if (error instanceof ConfirmedCatalogObligationErrorV1) return { state: 'recorded' as const };
+      throw error;
+    });
+    if (settlement.state === 'recorded') return true;
+    if (settlement.state === 'confirmed-only') throw settlement.error;
+    if (settlement.state === 'pending') openTxHash ??= record.txHash;
+  }
+  if (openTxHash === undefined) return false;
+  throw createRpcTimeoutError(
+    `The publish transaction ${openTxHash} that this node already signed for ${kaUal} is not confirmed yet, so the asset `
+      + 'keeps its content for now. Try again later.',
+    { txHash: openTxHash },
+  );
+}
+
 const staleError = (message: string): Error => Object.assign(new Error(message), { code: 'PUBLISH_INTENT_STALE' });
 
 /** Timer turn: settle what earlier publishes, also those before a restart, left open. Never throws. */
@@ -267,6 +297,12 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
   }
   let openObligation: ConfirmedCatalogObligationErrorV1 | undefined;
   try {
+    if (await isReplacedByNewerVersion(agent, request, receipt.kaId, signal)) {
+      await forgetTransaction(agent, txHash);
+      agent['log'].info(createOperationContext('publishFromSWM'),
+        `Publish transaction ${txHash} is no longer kept: a newer version of ${request.kaUal} is published`);
+      return { state: 'gone' };
+    }
     try {
       await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(recoveryInput(record, receipt, signal));
     } catch (error) {
@@ -285,6 +321,22 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
   if (openObligation) throw openObligation;
   await forgetUnconfirmedPublishes(agent, request.kaUal!, request.sealMerkleRoot);
   return { state: 'recorded', publish: resolution.publish };
+}
+
+/** Is a newer version than the request's recorded as published here, and does the chain have it too? */
+async function isReplacedByNewerVersion(
+  agent: DKGAgent, request: KnowledgeAssetVmPublishRequest, kaId: bigint, signal?: AbortSignal,
+): Promise<boolean> {
+  const { contextGraphId, name, subGraphName, agentAddress } = request;
+  const history = await agent.assertion.history(contextGraphId, name, { agentAddress, subGraphName });
+  const published = bareRoot(history?.vmCurrentAssertion);
+  if (published === undefined || published === bareRoot(request.sealMerkleRoot)) return false;
+  const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: request.kaUal! });
+  if (local.state !== 'confirmed' || bareRoot(ethers.hexlify(local.envelope.merkleRoot)) !== published) return false;
+  const version = BigInt(local.envelope.assertionVersion);
+  if (version <= BigInt(request.assertionVersion!)) return false;
+  const onChain = await agent['chain'].readKnowledgeAssetVersionSnapshot?.(kaId, { signal });
+  return !!onChain && onChain.rootCount === version && bareRoot(onChain.latestRoot) === published;
 }
 
 /**
