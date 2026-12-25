@@ -94,6 +94,23 @@ describe('withoutOwnAssetRecords', () => {
     expect(await kept(await nodeWith(q(record[0]!.subject, 'state', '"discarded"')), page)).toEqual([]);
   });
 
+  it('takes the events that are missing of the share it has, and none of another one', async () => {
+    const { record, event, seal } = served(OWN);
+    const named = (share: string) => q(record[0]!.subject, 'shareOperationId', `"${share}"`);
+    const written = [q(`${record[0]!.subject}/event/op-0`, 'quadCount', '"1"'), q(`${record[0]!.subject}/event/op-0`, 'assertionGraph', META)];
+    const events = [...written, ...event];
+    const page = [...record, named('op-1'), ...events, ...seal];
+
+    // The first page ended inside the first event. The next one has nothing but events, or a later one has it all.
+    const node = await nodeWith(...record, named('op-1'), written[0]!, ...seal);
+    for (const rest of [events, page]) expect(await kept(node, rest)).toEqual(events.slice(1));
+    expect(await kept(node, written)).toEqual(written.slice(1));
+    await node.insert(events.slice(1));
+    expect(await kept(node, page)).toEqual([]);
+
+    expect(await kept(await nodeWith(...record, named('op-2'), ...seal), page)).toEqual([]);
+  });
+
   it.each([undefined, 'reports'])('names the shared assets that the member has as published (sub-graph: %s)', async (subGraphName) => {
     const name = 'report:part-2';
     const { record } = served(OWN, subGraphName, name);

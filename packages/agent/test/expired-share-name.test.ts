@@ -572,6 +572,26 @@ describe('the name of an expired share', () => {
     expect((await node.share('second')).assertionVersion).toBe('2');
   });
 
+  it('keeps the rest of the page when an asset cannot be marked as published now', async () => {
+    const node = await open();
+    const curator = new OxigraphStore();
+    stores.push(curator);
+    await node.create();
+    const first = await node.share('first');
+    await sync(node.store, quads => curator.insert(quads));
+    await applyPublishedNamedKaVmLifecycle(curator, node.publishedAs(first));
+    await node.confirm(first);
+    const syncWithCurator = () => sync(curator, quads => node.agent.insertSyncedQuadsAndInvalidateListCache(quads));
+
+    const failing = vi.spyOn(node.agent, 'finishConfirmedPublish').mockRejectedValueOnce(new Error('store is busy'));
+    await syncWithCurator();
+    expect(failing).toHaveBeenCalledOnce();
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    await syncWithCurator();
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
   it('comes back whole after the store was lost, wherever the first sync was cut short', async () => {
     const before = await open();
     const member = new OxigraphStore();
@@ -605,6 +625,24 @@ describe('the name of an expired share', () => {
       if (again.whole) break;
     }
     expect(cuts).toBeGreaterThan(20);
+  });
+
+  it('comes back with its events when a page ends between them and the record', async () => {
+    const before = await open();
+    await before.create();
+    await before.share('first');
+    const pages: Quad[][] = [];
+    await sync(before.store, async quads => { pages.push(quads); });
+    const [page] = pages;
+    const subjects = [...new Set(page!.map(quad => quad.subject))];
+    for (let cut = 1; cut < subjects.length; cut++) {
+      const node = await open();
+      const first = new Set(subjects.slice(0, cut));
+      await node.agent.insertSyncedQuadsAndInvalidateListCache(page!.filter(quad => first.has(quad.subject)));
+      // Every sync cuts its pages in the same place, so the rest never comes together with the record.
+      await node.agent.insertSyncedQuadsAndInvalidateListCache(page!.filter(quad => !first.has(quad.subject)));
+      expect((await node.history()).events, `cut after ${cut} subjects`).toEqual((await before.history()).events);
+    }
   });
 });
 
