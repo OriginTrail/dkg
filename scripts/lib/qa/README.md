@@ -274,7 +274,7 @@ a skip flag.
 
 The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
 and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
-same time. It takes about 50 minutes; the same suites in a row take about two and
+same time. It takes about 45 minutes; the same suites in a row take about two and
 a half hours. Start it by hand for a branch or tag:
 
 ```bash
@@ -285,24 +285,39 @@ gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
 ```
 
 - **One suite several times** (`times`, up to 10) tells a flake from a defect: the
-  table says how often it passed.
+  table says how often it passed. One run starts at most 60 networks, so all suites
+  can run three times.
 - **In a row** (`in_a_row`) runs all suites on one network: first
   `devnet-comprehensive.sh` without any selection, with its complete report, then
   the extras. Some defects only show on a network that has been used for a while,
   so the side-by-side run does not replace it.
-- **Two suites share the network of `devnet-full-sweep`**, because they read what
-  an earlier suite left behind. `probe-ack-rejection-reasons` publishes nothing and
-  reads the nodes' logs; on a fresh network it would pass without having seen a
-  publish. `probe-cg-phonebook` takes a profile that has not arrived yet as a
-  warning. In the list they carry `after`. Asked for alone, they bring the sweep along.
+- **Three suites share the network of another one**, because they look at what an
+  earlier suite left behind. In the list they carry `after`; asked for alone, they
+  bring that suite along.
+  - `probe-ack-rejection-reasons`, after `devnet-full-sweep`: it publishes nothing and
+    reads the nodes' logs. On a fresh network it would pass without having seen a publish.
+  - `probe-cg-phonebook`, after `devnet-full-sweep`: it takes a profile that has not
+    arrived yet as a warning.
+  - `probe-hub-rotation`, after `rfc38-all`: it watches the registered graphs it finds
+    and creates none. A fresh network has only the two of `devnet.sh`. After all earlier
+    suites it watches more than after this one, so the run in a row stays the stronger check.
 - **The network** has the settings of a release run: publisher on, the shipped RPC
   budget, managed Oxigraph on nodes 1-2, Blazegraph on 3-4, external Oxigraph on
   5-6. A job fails when a container is missing; `devnet.sh` alone would go on with
   another store.
 - **The result** is one table on the page of the run: suite, result, minutes,
   version and commit, and the store of each node. A suite without a result counts
-  as failed. The table is kept for 14 days and the logs for 7, with keys, tokens
-  and addresses masked (an address keeps one label in all logs of a job).
+  as failed, and so does a run in which any job did not end well, whatever its rows
+  say. "Re-run failed jobs" keeps the results of the jobs that passed. The table is
+  kept for 14 days and the logs for 7.
+- **Masked in the logs:** the values in the network's own key and token files; what
+  follows `Bearer`, or a name like private key, admin key, API key, secret, password or
+  token; agent tokens; wallet addresses that start with `0x`; IPv4 addresses, and IPv6
+  addresses in the form `/ip6/…`. An address keeps one label in all logs of a job.
+  **Not masked:** a key that a suite makes up and prints without such a name,
+  the words of a mnemonic, addresses without `0x` or inside call data, IPv6 addresses in
+  brackets, peer ids and transaction hashes. All of them belong to a network that is
+  gone when the job ends.
 
 The versions before this workflow have no list of suites, so it cannot test them.
 Everybody can read its logs: never run it with a fix that is not public yet.

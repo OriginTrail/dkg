@@ -47,9 +47,10 @@ export function storesInWords(stores) {
 
 /**
  * The whole run. `jobs` is the plan, so a job without a result file still has its rows. A run passes when every suite
- * of the plan passed, on the planned commit, on a network with the right stores.
+ * of the plan passed, on the planned commit, on a network with the right stores, and GitHub says that all jobs ended well
+ * (`networkResult`). A file alone is not enough: a job that runs again and is cancelled leaves the file of its earlier attempt.
  */
-export function summarizeRun(jobs, results, commit) {
+export function summarizeRun(jobs, results, commit, networkResult) {
   const rows = jobs.flatMap((job) => {
     const got = results.find(({ name }) => name === job.name);
     const problem = !got ? 'no result from the job' : got.commit !== commit ? `tested another commit, ${got.commit}` : got.problem;
@@ -60,14 +61,16 @@ export function summarizeRun(jobs, results, commit) {
         version: got?.version ?? null, commit: got?.commit ?? null, stores: got?.stores ?? null, attempt: got?.attempt ?? null };
     });
   });
-  return { commit, passed: rows.length > 0 && rows.every((row) => row.passed), rows };
+  return { commit, networkResult, passed: networkResult === 'success' && rows.length > 0 && rows.every((row) => row.passed), rows };
 }
 
 const cell = (text) => String(text).replaceAll('|', '\\|').replaceAll('\n', ' ');
 
-export function runTable({ commit, passed, rows }, { title = 'Network tests' } = {}) {
+export function runTable({ commit, networkResult, passed, rows }, { title = 'Network tests' } = {}) {
   const failed = rows.filter((row) => !row.passed);
-  const lines = [`## ${title}: ${passed ? 'all passed' : `${failed.length} of ${rows.length} did not pass`}`, '', `Commit \`${commit}\``, '',
+  const outcome = passed ? 'all passed' : failed.length ? `${failed.length} of ${rows.length} did not pass` : 'not passed';
+  const lines = [`## ${title}: ${outcome}`, '', `Commit \`${commit}\``, '',
+    ...(networkResult === 'success' ? [] : [`**The jobs of this run ended as "${networkResult}".** A row can show an earlier attempt of a job that did not finish this time.`, '']),
     '| Suite | Network | Result | Minutes | Version | Store of each node |', '|---|---|---|---:|---|---|'];
   for (const row of rows) {
     const result = [row.passed ? 'PASS' : `**${inWords(row.result)}**`, row.problem, row.attempt > 1 ? `attempt ${row.attempt}` : null].filter(Boolean).join('; ');
