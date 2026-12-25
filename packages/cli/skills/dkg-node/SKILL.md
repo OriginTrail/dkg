@@ -281,7 +281,10 @@ writable only by your peer ID, never gossiped. Use them to stage knowledge befor
 > definition. While the owner has not answered (it is still being looked up, or its node
 > could not be reached), assertion operations are refused with HTTP 503,
 > `code: "SUB_GRAPH_LOOKUP_UNAVAILABLE"`, `retryable: true` and `Retry-After: 30`: send the
-> same write again after that time, and do not create the sub-graph, since it may exist.
+> same write again after that time, and do not create the sub-graph at once, since it may exist.
+> The answer stays the same for as long as the owner does not answer. If the owner can't be
+> reached and you know that the sub-graph doesn't exist, create it on this node with
+> `POST /api/sub-graph/create`, as any member may, then repeat the write.
 > When the owner does not hold it, no owner is known, or the graph is your node's own, they
 > are refused with HTTP 400 and `code: "SUB_GRAPH_NOT_FOUND"`: create a new sub-graph before
 > targeting it.

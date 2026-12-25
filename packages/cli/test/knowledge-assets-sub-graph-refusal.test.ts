@@ -148,7 +148,7 @@ describe('write into a sub-graph nobody holds (#3293)', () => {
       ['swm/share', `/${ASSERTION_NAME}/swm/share`, scope],
       ['vm/publish', `/${ASSERTION_NAME}/vm/publish`, scope],
       ['wm/import-file', undefined, {}],
-    ])('%s answers a retryable 503 that does not say to create the sub-graph', async (_route, path, body) => {
+    ])('%s answers a retryable 503 that asks for the same write again', async (_route, path, body) => {
       daemonState.promoteWorkerAvailable = true;
       await startWith({
         promoteQueue: { enqueueAndClaim: vi.fn() },
@@ -162,7 +162,8 @@ describe('write into a sub-graph nobody holds (#3293)', () => {
       expect(res.status).toBe(503);
       expect(res.retryAfter).toBe('30');
       expect(String(res.body.error)).toContain(UNREACHED);
-      expect(String(res.body.error)).not.toMatch(/create/i);
+      expect(String(res.body.error)).not.toContain('Create it first');
+      expect(String(res.body.error)).toContain('Send the same write again');
     });
 
     it('a create that also shares answers it too when only the share meets it', async () => {
