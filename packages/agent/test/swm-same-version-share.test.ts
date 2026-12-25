@@ -10,7 +10,10 @@ import type { OperationContext } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { parseGraphScopedSwmRecoveryDescriptors } from '../src/sync/graph-scoped-swm-recovery.js';
 import { applyVerifiedSwmRecoveryGraphAsset } from '../src/sync/requester/swm-recovery-apply.js';
+import { recoverContextGraphSwm } from '../src/sync/requester/swm-recovery.js';
 import { createSharedMemorySnapshotMaterializer } from '../src/sync/requester/swm-snapshot-materializer.js';
+import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
+import { completeRecoveryApplyDeps, recoveryPage } from './_helpers/swm-recovery-fixture.js';
 import { makeSwmSyncHarness } from './_helpers/swm-sync-harness.js';
 import { swmFixtures, type SwmShare } from './swm-descriptor-fixtures.js';
 
@@ -25,6 +28,15 @@ const LATER = new Date(FIRST.getTime() + 31 * DAY);
 const shared = (version: number, marker: string, sharedAt: Date, more: Partial<Parameters<typeof fx.share>[0]> = {}) =>
   fx.share({ version, operationId: `op-${marker}`, marker, ual: UAL, sharedAt, ...more });
 const inGraph = (share: SwmShare): Quad[] => share.payload.map(quad => ({ ...quad, graph: share.assertionGraph }));
+/** As a node without a snapshot store serves it: the content travels with the page of data. */
+const inDataPage = (share: SwmShare) => {
+  const graph = `did:dkg:context-graph:${CG}/_shared_memory_snapshots/_/${share.operationId}/ka`;
+  return {
+    served: { ...share, meta: share.meta.map(quad => quad.predicate === `${DKG}publicSnapshotRef`
+      ? { ...quad, predicate: `${DKG}publicSnapshotGraph`, object: graph } : quad) },
+    data: share.payload.map(quad => ({ ...quad, graph })),
+  };
+};
 const root = (byte: number) => new Uint8Array(32).fill(byte);
 
 describe('a share that comes back under a version number that is in use again', () => {
@@ -47,10 +59,26 @@ describe('a share that comes back under a version number that is in use again', 
   const only = (share: SwmShare) => ({ content: [share.payload[0]!.object], operations: [`"${share.operationId}"`] });
 
   const lanes = {
-    'catch-up of shared memory': async (store: OxigraphStore, served: SwmShare) => {
-      await makeSwmSyncHarness({ ctx, contextGraphId: CG, store, served }).run();
+    'catch-up of shared memory': async (store: OxigraphStore, served: SwmShare, data: Quad[] = []) => {
+      await makeSwmSyncHarness({
+        ctx, contextGraphId: CG, store, served, verifiedDataOverride: [],
+        fetchPage: async ({ phase }, page) => phase === 'data' ? { ...page, quads: data, nextOffset: data.length } : page,
+      }).run();
     },
-    'recovery of a private graph': async (store: OxigraphStore, served: SwmShare) => {
+    'recovery of a private graph': async (store: OxigraphStore, served: SwmShare, data: Quad[] = []) => {
+      const publicSnapshotStore = new MemoryWorkspaceSnapshotStore();
+      if (data.length === 0) await publicSnapshotStore.putSnapshot({ digest: served.digest, quads: served.payload });
+      await recoverContextGraphSwm({
+        ctx, remotePeerId: 'peer-curator', contextGraphId: CG, deadline: Number.MAX_SAFE_INTEGER,
+        fetchSyncPages: async (...[, , , , phase]: unknown[]) => recoveryPage(phase === 'meta' ? [...served.meta] : data),
+        processSharedMemoryBatch: async (dataQuads: Quad[], metaQuads: Quad[]) => ({
+          verifiedData: dataQuads, verifiedMeta: metaQuads, entityCreators: [], droppedDataTriples: 0,
+        }),
+        ...completeRecoveryApplyDeps(store),
+        store, publicSnapshotStore, ensureContextGraph: async () => {}, setCheckpoint: () => {}, deleteCheckpoint: () => {},
+      });
+    },
+    'recovery of one asset': async (store: OxigraphStore, served: SwmShare) => {
       const [descriptor] = parseGraphScopedSwmRecoveryDescriptors({ contextGraphId: CG, metaQuads: served.meta });
       const materializer = createSharedMemorySnapshotMaterializer({
         store, writeLocks: new Map<string, Promise<void>>(), invalidateListContextGraphsCache: () => {},
@@ -70,10 +98,23 @@ describe('a share that comes back under a version number that is in use again', 
     },
   };
 
-  describe.each(Object.entries(lanes))('%s', (_lane, sync) => {
+  describe.each(Object.entries(lanes))('%s', (lane, sync) => {
     it.each([1, 2])('keeps the new content of version %i when a member serves the old one', async (version) => {
       const old = shared(version, 'old', FIRST);
       const next = shared(version, 'next', LATER);
+      const author = await nodeWith(next);
+
+      await sync(author, old);
+      await sync(author, old);
+
+      expect(await holds(author, next)).toEqual(only(next));
+    });
+
+    // One asset is only recovered when its content is not here, so the same content for the same peers does not get there.
+    it.each(lane === 'recovery of one asset' ? ['ownerOnly'] as const : ['ownerOnly', 'public'] as const)(
+      'keeps the new share when a member serves the same content with the old one (%s)', async (accessPolicy) => {
+      const old = shared(1, 'same', FIRST, { operationId: 'op-old', accessPolicy });
+      const next = shared(1, 'same', LATER, { operationId: 'op-next' });
       const author = await nodeWith(next);
 
       await sync(author, old);
@@ -112,4 +153,15 @@ describe('a share that comes back under a version number that is in use again', 
       expect(await holds(node, old)).toEqual(only(old));
     });
   });
+
+  it.each(['catch-up of shared memory', 'recovery of a private graph'] as const)(
+    '%s keeps the new content when the old one comes with the page of data', async (lane) => {
+      const next = shared(1, 'next', LATER);
+      const author = await nodeWith(next);
+      const { served, data } = inDataPage(shared(1, 'old', FIRST));
+
+      await lanes[lane](author, served, data);
+
+      expect(await holds(author, next)).toEqual(only(next));
+    });
 });
