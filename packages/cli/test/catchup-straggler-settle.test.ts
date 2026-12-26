@@ -166,7 +166,13 @@ describe('a wave that settles on proof', () => {
       slots, run, peers: ['a', 'b'],
       deadline: { now: () => performance.now(), end: performance.now() + 100 },
     });
+    let settled = false;
+    void wave.then(() => { settled = true; });
+    expect(() => slots.onAvailable(() => {})).toThrow('Concurrent catch-up waves'); // b waits
     await vi.advanceTimersByTimeAsync(200);
+    // At the deadline b leaves the queue while a still runs: nobody waits for a slot any more.
+    expect(settled).toBe(false);
+    slots.onAvailable(() => {})();
     expect(slots.available).toBe(0);
     finish('round-a');
     expect(await wave).toEqual({ rounds: ['round-a'], leftRunning: [] });
