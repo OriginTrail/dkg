@@ -379,16 +379,17 @@ describe('ListedMemberJoiner', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('reads the chain rarely while it names no agent of this node', async () => {
-    const { deps, joiner } = setup({
-      resolveListing: vi.fn(async () => ({ kind: 'not-yet' as const, reason: 'not on the list', unlisted: true as const })),
-    });
+  it.each([
+    ['rarely while it names no agent of this node', { reason: 'not on the list', unlisted: true as const }, 1],
+    ['every ten minutes while it cannot be read', { reason: 'not readable' }, 6],
+  ])('reads the chain %s', async (_when, listing, timesAnHour) => {
+    const { deps, joiner } = setup({ resolveListing: vi.fn(async () => ({ kind: 'not-yet' as const, ...listing })) });
     joiner.request(GRAPH);
     await firstAttempt();
     await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS.reduce((sum, delay) => sum + delay, 0));
     expect(deps.resolveListing).toHaveBeenCalledTimes(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS.length + 1);
     await advance(24 * LISTED_MEMBER_JOIN_SLOW_DELAY_MS);
-    expect(deps.resolveListing).toHaveBeenCalledTimes(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS.length + 25);
+    expect(deps.resolveListing).toHaveBeenCalledTimes(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS.length + 1 + 24 * timesAnHour);
     expect(deps.log.info).not.toHaveBeenCalled();
   });
 
