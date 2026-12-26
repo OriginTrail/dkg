@@ -449,6 +449,9 @@ function localControlEntrySubject(ual: string, version: bigint, root: string): s
  * Persist one validated local-control entry. Both the rolling-compatible
  * metadata-quad API and the typed envelope API terminate here; neither needs
  * to adapt through the other.
+ *
+ * It replaces an entry of the same version and root: with the settings of two
+ * writers in it, nobody could read it. Entries of other versions or roots stay.
  */
 async function writeLocallyTrustedKnowledgeAssetControlEntry(
   store: TripleStore,
@@ -456,7 +459,6 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
   version: bigint,
   root: string,
   sidecarQuads: readonly Quad[],
-  replace = false,
 ): Promise<void> {
   const entry = localControlEntrySubject(ual, version, root);
   const controls = sidecarQuads.map((quad) => ({
@@ -483,15 +485,15 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
       graph: LOCAL_TRUSTED_KA_CONTROLS_GRAPH,
     },
   ];
-  if (replace) {
-    await replaceSubjectAtomicallyOrFallback(
-      store, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, entry, rows, { source: 'publisher.localControls.replace' });
-  } else {
-    await store.insert(rows);
-  }
+  await replaceSubjectAtomicallyOrFallback(
+    store, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, entry, rows, { source: 'publisher.localControls.replace' });
 }
 
-/** Persist locally authored access controls outside sync-visible metadata. */
+/**
+ * Persist locally authored access controls outside sync-visible metadata. For
+ * this node's own publish or update: its settings replace the entry of the same
+ * version and root, which can be the one of a received share.
+ */
 export async function replaceLocallyTrustedKnowledgeAssetControls(
   store: TripleStore,
   ual: string,
@@ -539,7 +541,7 @@ export async function replaceLocallyTrustedKnowledgeAssetControlEnvelope(
     mq(scope.ual, `${DKG}assertionVersion`, intLit(BigInt(scope.assertionVersion)), graph),
     mq(scope.ual, `${DKG}merkleRoot`, lit(root), graph),
     ...localControlRows(scope.ual, controls),
-  ], true);
+  ]);
 }
 
 /** Read trusted local controls and remap them into the visible metadata commit. */
