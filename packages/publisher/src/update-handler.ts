@@ -1,10 +1,6 @@
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager } from '@origintrail-official/dkg-storage';
-import type {
-  EventBus,
-  KAUpdateRequestMsg,
-  OperationContext,
-} from '@origintrail-official/dkg-core';
+import type { EventBus, KAUpdateRequestMsg, OperationContext } from '@origintrail-official/dkg-core';
 import type { ChainAdapter, KAUpdateVerification } from '@origintrail-official/dkg-chain';
 import {
   Logger,
@@ -19,9 +15,8 @@ import {
   knowledgeAssetLayerGraphUri,
   validateSubGraphName,
   assertSafeIri,
-  assertSafeRdfTerm,
+  assertSafeRdfTerm, decodeKAUpdateRequest,
 } from '@origintrail-official/dkg-core';
-import { decodeKAUpdateRequest } from '@origintrail-official/dkg-core';
 import { parseSimpleNQuads } from './publish-handler.js';
 import { skolemizeByEntity } from './auto-partition.js';
 import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
@@ -32,6 +27,7 @@ import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import { dropPublishedShare } from './newer-catalog-share.js';
 import { isReceivedUpdateByNewOwner } from './update-by-new-owner.js';
+import { keepsRootScopedMetadata } from './root-scoped-metadata.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -349,6 +345,10 @@ export class UpdateHandler {
       }
       if (!ual) {
         ual = await this.deterministicUal(BigInt(batchId));
+      }
+      if (ual && await keepsRootScopedMetadata(this.store, contextGraphId, ual)) {
+        this.log.info(ctx, `KA update skipped: this node keeps the metadata it has for ${ual}`);
+        return;
       }
 
       const updateVersion: MaterializedVersion = {

@@ -118,21 +118,20 @@ export async function persistOpenClawTurn(
 
 
 // The bridge persists using its node token after the user's request has ended.
-// Only an authenticated operator session may select a different agent. Direct
-// agent calls, including those without an explicit address, stay with that agent.
+// Only an authenticated operator session may select a different agent. A call
+// without an address keeps the request's own memory: `dispatchDaemonRequest`
+// has already set that to the memory of the agent that makes the call.
 export function openClawTurnWriter(ctx: RequestContext, raw: unknown) {
   const selected = (raw as { agentAddress?: unknown }).agentAddress;
+  if (selected === undefined) return { writer: ctx.memoryManager };
   const actor = actorFromRequestContext(ctx);
-  const own = actor.authenticatedAgentAddress;
-  const address = selected === undefined ? own : selected;
-  if (address === undefined) return { writer: ctx.memoryManager };
-  if (typeof address !== 'string' || !/^0x[0-9a-f]{40}$/i.test(address)) {
+  if (typeof selected !== 'string' || !/^0x[0-9a-f]{40}$/i.test(selected)) {
     return { status: 400, error: 'Invalid agent address' };
   }
   const auth = actor.authentication;
-  const self = actor.effectiveAgentAddress.toLowerCase() === address.toLowerCase();
+  const self = actor.effectiveAgentAddress.toLowerCase() === selected.toLowerCase();
   if (!self && !(auth.acceptedToken && isExplicitNodeOperator(auth))) {
     return { status: 403, error: 'Cannot persist a chat turn for this agent' };
   }
-  return { writer: ctx.memoryManager.forAgent(address) };
+  return { writer: ctx.memoryManager.forAgent(selected) };
 }

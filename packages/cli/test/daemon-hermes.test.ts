@@ -174,6 +174,7 @@ function makeHermesRouteContext(
       bridgeAuthToken: 'bridge-token',
       extractionStatus: new Map(),
       path,
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
       requestAgentAddress: '0x0000000000000000000000000000000000000001',
     } as any,
     res,

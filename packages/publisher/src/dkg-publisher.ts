@@ -118,6 +118,7 @@ import {
   type KAMetadata,
   type OnChainProvenance,
 } from './metadata.js';
+import { isPartOfRootScopedAsset } from './root-scoped-metadata.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import { hasSubGraphRegistration, requireSubGraphRegistration, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
 import {
@@ -4911,7 +4912,7 @@ export class DKGPublisher implements Publisher {
           // Read-both (RFC ka-metadata-trim P3.1): collapsed-shape rows carry
           // `dkg:rootEntity` on the UAL subject; legacy rows on `<ual>/<n>`.
           const priorRes = await this.store.query(
-            `SELECT DISTINCT ?root WHERE { GRAPH <${labelMetaForPriors}> {
+            `SELECT DISTINCT ?ka ?root WHERE { GRAPH <${labelMetaForPriors}> {
                { ?ka <${DKG_ONT}partOf> <${ualForPriors}> ; <${DKG_ONT}rootEntity> ?root }
                UNION
                { <${ualForPriors}> <${DKG_ONT}rootEntity> ?root }
@@ -4919,7 +4920,8 @@ export class DKGPublisher implements Publisher {
           );
           if (priorRes.type === 'bindings') {
             for (const row of priorRes.bindings) {
-              const r = row['root'];
+              const r = row['root'], part = row['ka'];
+              if (part && !isPartOfRootScopedAsset(part, ualForPriors)) continue;
               if (typeof r === 'string' && r.length > 0) priorRootEntities.add(r);
             }
           }

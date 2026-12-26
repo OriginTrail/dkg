@@ -329,8 +329,9 @@ import {
   localAgentChannelFetchInit,
 } from '../local-agent-channel-fetch.js';
 import { writeLocalAgentSseHead } from '../local-agent-sse.js';
+import { requireNodeAdmin } from '../node-admin-guard.js';
 
-import type { RequestContext } from './context.js';
+import { actorFromRequestContext, type RequestContext } from './context.js';
 
 function isOpenClawBridgeTimeoutError(err: any): boolean {
   const message = String(err?.message ?? err ?? '');
@@ -543,9 +544,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     req,
     res,
     agent,
-    publisherControl,
     config,
-    startedAt,
     dashDb,
     opWallets,
     network,
@@ -777,6 +776,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
 
   const stream = path === "/api/openclaw-channel/stream";
   if (req.method === "POST" && (stream || path === "/api/openclaw-channel/send")) {
+    if (!requireNodeAdmin(actorFromRequestContext(ctx).authentication, res, `POST ${path}`, 'send messages to the operator\'s local agents')) return;
     const body = await readBody(req, SMALL_BODY_BYTES);
     let payload: OpenClawChannelPayloadInput;
     try {
