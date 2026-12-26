@@ -133,27 +133,33 @@ export function planTopUpKey(subscriptionId: string, services: readonly PlannedS
   return `plan/${subscriptionId.toLowerCase()}/${services[0]!.serviceId.toLowerCase()}`;
 }
 
-/** What a plan adds to a subscription now, and what it waits for: services of a top-up, by its `key`, whose outcome is not known. */
+/** A top-up whose outcome is not known, as it was sent: its key, how many services it pays for, and what it costs, where its record says. */
+export interface OpenTopUp {
+  key: string;
+  services: number;
+  cost?: bigint;
+}
+
+/** What a plan adds to a subscription now, and the top-ups with services of the plan that it waits for. */
 export interface PlanAddition {
   add: PlannedService[];
-  open: PlannedService[];
-  key?: string;
+  open: OpenTopUp[];
 }
 
 /**
  * What a plan adds of the services a subscription is `missing`. One that a top-up kept for the subscription names, whoever
- * sent it, is not added: it went, though the budgets read do not show it yet, or it may have gone, and is `open`.
+ * sent it, is not added: it went, though the budgets read do not show it yet, or it may have gone, and that top-up is `open`.
  */
 export function planAdditionOf(keys: ReadonlyMap<string, TopUpKey>, subscriptionId: string, missing: readonly PlannedService[]): PlanAddition {
-  const named = new Map<string, { key: string; open: boolean }>();
+  const named = new Map<string, OpenTopUp | null>();
   for (const [key, k] of keys) {
     if (k.subscriptionId !== subscriptionId.toLowerCase() || k.closed) continue;
-    for (const { serviceId } of servicesOf(k.request)) {
-      if (!named.get(serviceId.toLowerCase())?.open) named.set(serviceId.toLowerCase(), { key, open: !k.done });
-    }
+    const services = servicesOf(k.request);
+    const open = k.done ? null : { key, services: services.length, ...(k.cost !== undefined ? { cost: BigInt(k.cost) } : {}) };
+    for (const { serviceId } of services) if (!named.get(serviceId.toLowerCase())) named.set(serviceId.toLowerCase(), open);
   }
-  const open = missing.filter((s) => named.get(s.serviceId)?.open);
-  return { add: missing.filter((s) => !named.has(s.serviceId)), open, ...(open.length > 0 ? { key: named.get(open[0]!.serviceId)!.key } : {}) };
+  const open = new Set(missing.flatMap((s) => named.get(s.serviceId) ?? []));
+  return { add: missing.filter((s) => !named.has(s.serviceId)), open: [...open] };
 }
 
 /** A request's services, as `topUpRequestOf` wrote them. */

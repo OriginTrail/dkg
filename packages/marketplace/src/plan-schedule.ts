@@ -119,17 +119,14 @@ export async function scheduleView(buyer: Buyer, plan: StandingPlan | null): Pro
       const budgets = await chain.getBudgets(subscription.subscriptionId);
       // The running epoch's subscription is this epoch's, not a payment to come.
       if (epoch !== running) push({ from: epoch, to: epoch, state: 'paid', each: subscription.cost, budgets: budgets.length, source: sourceOf(subscription) });
-      // What the job adds, checked as its top-up would be; and what it does not send again, its outcome not known.
+      // What the job adds, checked as its top-up would be; and each top-up it waits for, as it was sent, whatever the plan says now.
       const { add, open } = renews ? await buyer.upgradeNow(plan, subscription.subscriptionId, budgets) : { add: [], open: [] };
-      for (const services of [add, open]) {
-        if (services.length === 0) continue;
-        const check = await buyer.dryRunTopUp(subscription.subscriptionId, services);
-        const refusal = services === open ? 'TopUpOutcomeUnknown' : check.refusal?.code;
-        push({
-          from: epoch, to: epoch, state: refusal ? 'refused' : 'scheduled', each: check.cost, budgets: services.length, source: sourceOf(subscription),
-          ...(refusal ? { refusal } : {}), paysAt: paysAt(epoch),
-        });
+      const row = { from: epoch, to: epoch, source: sourceOf(subscription), paysAt: paysAt(epoch) };
+      if (add.length > 0) {
+        const { cost, refusal } = await buyer.dryRunTopUp(subscription.subscriptionId, add);
+        push({ ...row, state: refusal ? 'refused' : 'scheduled', each: cost, budgets: add.length, ...(refusal ? { refusal: refusal.code } : {}) });
       }
+      for (const { cost, services } of open) push({ ...row, state: 'refused', refusal: 'TopUpOutcomeUnknown', budgets: services, ...(cost !== undefined ? { each: cost } : {}) });
     } else if (renews) {
       const check = await buyer.dryRun({ epoch, source: plan.source, services: plan.services });
       push({
