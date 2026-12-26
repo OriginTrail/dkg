@@ -150,15 +150,17 @@ async function node(chain: MockChainAdapter, store: TripleStore): Promise<any> {
 const ID = 'left-pending';
 
 /** A graph whose first registration ended like `end`. */
-async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore, members = [] as string[], isPrivate = true, withAccount = false, created = {}, first = {} } = {}) {
+async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore, members = [] as string[], isPrivate = true, withAccount = false, ownCurator = false, created = {}, first = {} } = {}) {
   const script = scriptedChain(endpoints);
   const { chain, state, wallet } = script;
   Object.assign(state, { end, keepsRecord });
   let agent = await node(chain, store);
+  // The curator is the wallet that sends, or another agent of this node.
+  const curator: string = ownCurator ? (await agent.registerAgent('curator', { framework: 'test' })).agentAddress : wallet;
   await agent.createContextGraph({
-    id: ID, name: ID, callerAgentAddress: wallet, ...(isPrivate ? { private: true } : {}), ...(members.length > 0 ? { allowedAgents: members } : {}), ...created,
+    id: ID, name: ID, callerAgentAddress: curator, ...(isPrivate ? { private: true } : {}), ...(members.length > 0 ? { allowedAgents: members } : {}), ...created,
   });
-  const register = (named: object = {}): Promise<any> => agent.registerContextGraph(ID, { callerAgentAddress: wallet, ...named });
+  const register = (named: object = {}): Promise<any> => agent.registerContextGraph(ID, { callerAgentAddress: curator, ...named });
   const status = (): Promise<string> => agent.readLocalContextGraphRegistrationStatus(ID);
   // The publishing account that the first registration names.
   const account = withAccount ? (await chain.createPublishingConvictionAccount(ethers.parseEther('100000'))).accountId : undefined;
@@ -177,7 +179,7 @@ async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord
     return error.message;
   };
   return {
-    ...script, register, status, account, agent: () => agent,
+    ...script, register, status, account, curator, agent: () => agent,
     restart: async (reopened: TripleStore = store) => { agent = await node(chain, reopened); },
     /** The same call can succeed later. */
     staysPending: (reason = /may still be|check of it/, named: object = {}) => leavesPending(true, reason, named),
@@ -263,6 +265,55 @@ describe('a registration that is left pending', () => {
     await mineFirst();
     await expect(register()).resolves.toMatchObject({ onChainId: '1' });
     expect([state.sent.length, state.graphs]).toEqual([1, 1]);
+  });
+
+  describe('and the curator is not the wallet that sends it', () => {
+    const strict = { strictEoaCuratorMatch: true };
+
+    it.each([
+      ['private', true, {}],
+      ['public, with a list of publishers,', false, { publishPolicy: 0 }],
+    ] as const)('is not sent again for a call that wants both to be the same, and is for one that does not: %s graph', async (_case, isPrivate, named) => {
+      const { curator, wallet, register, state, status } = await leftOpen('no answer', { ownCurator: true, isPrivate, first: named });
+      state.again = 'mined';
+      const refusal = await register({ ...named, ...strict }).catch((error: Error) => error);
+      expect([state.sent.length, state.sentAgain.length, state.graphs, await status()]).toEqual([1, 0, 0, 'pending']);
+
+      // The words of a first call.
+      const fresh = await node(scriptedChain().chain, new OxigraphStore());
+      const other: string = (await fresh.registerAgent('curator', { framework: 'test' })).agentAddress;
+      await fresh.createContextGraph({ id: ID, name: ID, callerAgentAddress: other, ...(isPrivate ? { private: true } : {}) });
+      const first = await fresh.registerContextGraph(ID, { callerAgentAddress: other, ...named, ...strict }).catch((error: Error) => error);
+      expect(first.message).toContain(`the configured chain signer is ${wallet} and strictEoaCuratorMatch was requested`);
+      expect(refusal.message).toBe(first.message.replaceAll(other, curator));
+
+      await expect(register(named)).resolves.toMatchObject({ onChainId: '1' });
+      expect(state.sentAgain.map(({ nonce }) => nonce)).toEqual([5]);
+    });
+
+    it('is used by such a call when it is mined already, because nothing is sent for it', async () => {
+      const { mineFirst, register, state, status } = await leftOpen('no answer', { ownCurator: true });
+      await mineFirst();
+      await expect(register(strict)).resolves.toMatchObject({ onChainId: '1' });
+      expect([state.sent.length, state.sentAgain.length, await status()]).toEqual([1, 0, 'registered']);
+    });
+
+    it('is not replaced for such a call once it can never be mined', async () => {
+      const { register, settle, state } = await leftOpen('refused for its nonce', { ownCurator: true });
+      settle();
+      await expect(register(strict)).rejects.toThrow('strictEoaCuratorMatch was requested');
+      expect([state.sent.length, state.sentAgain.length]).toEqual([1, 0]);
+    });
+
+    it('is sent again for such a call when they are the same, or when a publishing account decides', async () => {
+      const same = await leftOpen('no answer');
+      same.state.again = 'mined';
+      await expect(same.register(strict)).resolves.toMatchObject({ onChainId: '1' });
+      const { account, register, state } = await leftOpen('no answer', { withAccount: true });
+      state.again = 'mined';
+      await expect(register({ ...strict, publishPolicy: 0, publishAuthorityAccountId: account })).resolves.toMatchObject({ onChainId: '1' });
+      expect([same.state.sentAgain.length, state.sentAgain.length]).toEqual([1, 1]);
+    });
   });
 
   describe('when the graph has changed since', () => {

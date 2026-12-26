@@ -32,6 +32,20 @@ export interface OpenContextGraphRegistration {
 /** What a call to register names itself. */
 type NamedRegistrationOptions = Partial<Pick<SentContextGraphRegistrationCall, 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId'>>;
 
+/** The answer to a call with `strictEoaCuratorMatch` when another wallet than the curator's would own the graph on chain. */
+export class StrictEoaCuratorMatchError extends Error {}
+
+/** Without a publishing account, the wallet that sends the registration owns the graph on chain. A first send and a repeat ask here. */
+export function requireStrictEoaCuratorMatch(contextGraphId: string, curator: string, publishAuthority: string | undefined): void {
+  if (publishAuthority === undefined || curator.toLowerCase() === publishAuthority.toLowerCase()) return;
+  throw new StrictEoaCuratorMatchError(
+    `Context graph "${contextGraphId}" cannot be registered as curated by local curator ${curator} because ` +
+    `the configured chain signer is ${publishAuthority} and strictEoaCuratorMatch was requested. ` +
+    'Either retry with strictEoaCuratorMatch=false to auto-promote the chain signer as on-chain owner, ' +
+    `or register from an agent whose address matches ${publishAuthority}.`,
+  );
+}
+
 /** The number of a graph that was found on chain and isn't used yet, and whether no transaction of this node is open any more. */
 export type UnusedRegistrations = Map<string, Pick<ContextGraphNameTakenError, 'nothingOpen'> & { readonly number: string }>;
 
@@ -75,6 +89,7 @@ export async function lookUpOpenContextGraphRegistration(
  * the send answers, the graph stays pending unless the registration is found: a refusal of this send
  * says nothing about the first one. The policy, name and members to compare with are read right
  * before each send, because metadata can arrive while the chain is asked or the wallet is busy.
+ * `requireOwner` runs then, too, for a curated graph without a publishing account; what it refuses is thrown.
  */
 export async function sendOpenContextGraphRegistrationAgain(
   chain: OpenRegistrationChain,
@@ -82,18 +97,26 @@ export async function sendOpenContextGraphRegistrationAgain(
   sent: SentRegistrationRecord | undefined,
   open: OpenContextGraphRegistration,
   named: NamedRegistrationOptions,
+  requireOwner: () => Promise<void>,
   beforeBroadcast: BeforeRegistrationBroadcast,
   whileRegistering: <T>(step: () => Promise<T>) => Promise<T>,
 ): Promise<OpenContextGraphRegistration> {
   if (open.own !== null || open.neverMined || sent === undefined || sent.chainId !== chain.chainId
     || typeof chain.resendContextGraphRegistration !== 'function') return open;
   let outdated = '';
+  let refused: StrictEoaCuratorMatchError | undefined;
   const requireCurrent = async (call: SentContextGraphRegistrationCall | undefined): Promise<void> => {
     outdated = await outdatedIn(call, await claimNow(), named);
     if (outdated !== '') throw new Error('the graph has changed since');
+    if (call?.publishPolicy !== EVM_PUBLISH_CURATED || call.publishAuthorityAccountId !== 0n) return;
+    await requireOwner().catch((error: unknown) => {
+      if (error instanceof StrictEoaCuratorMatchError) refused = error;
+      throw error;
+    });
   };
   const mined = await whileRegistering(() => chain.resendContextGraphRegistration!(sent, beforeBroadcast, requireCurrent)
     .then((newestContextGraphId) => ({ newestContextGraphId }), (notMined: unknown) => ({ notMined })));
+  if ('notMined' in mined && refused !== undefined) throw refused;
   // Mined counts first: the comparison can also have stopped a version with higher fees, after the send of a lower one.
   if ('notMined' in mined) return outdated === '' ? { ...open, ...mined } : { ...open, outdated };
   return { own: await findOwnWithNothingOpen(chain, { ...await claimNow(), ...mined }), neverMined: false };

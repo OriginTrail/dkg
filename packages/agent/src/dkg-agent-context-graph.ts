@@ -17,7 +17,7 @@ import { rfc64AuthorDigestSignerV1 } from './rfc64/control-envelope-signer-v1.js
 import { resolveContextGraphRegistrationOwner, storeContextGraphRegistrationOwner } from './context-graph-registration-owner.js';
 import { addRegistrationParticipantAgent, heldBackRegistrationRoster } from './context-graph-registration-roster.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
-import { lookUpOpenContextGraphRegistration, openContextGraphRegistrationError, sendOpenContextGraphRegistrationAgain, unusedWhilePending, type OpenContextGraphRegistration } from './context-graph-open-registration.js';
+import { lookUpOpenContextGraphRegistration, openContextGraphRegistrationError, requireStrictEoaCuratorMatch, sendOpenContextGraphRegistrationAgain, StrictEoaCuratorMatchError, unusedWhilePending, type OpenContextGraphRegistration } from './context-graph-open-registration.js';
 import { agentsMissingFrom, ContextGraphNameTakenError, findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1, mintRfc64UnregisteredReplicaAuthoritySeedV1, type Rfc64MintedUnregisteredReplicaAuthoritySeedV1 } from './rfc64/unregistered-replica-authority-v1.js';
 import { type SignedAgentDelegation } from './auth/agent-delegation.js';
@@ -778,9 +778,12 @@ export class ContextGraphMethods extends DKGAgentBase {
         const claimNow = async () => nameClaimFor(await this.isPrivateContextGraph(id) ? LOCAL_ACCESS_CURATED : LOCAL_ACCESS_OPEN);
         const claim = await claimNow();
         const { nameHash } = claim;
+        const requireOwner = async (): Promise<void> => {
+          if (opts?.strictEoaCuratorMatch) requireStrictEoaCuratorMatch(id, ownerAddress, await this.getChainPublishAuthorityAddress(id));
+        };
         open = await lookUpOpenContextGraphRegistration(this.chain, claim, sent);
         this.contextGraphRegistrationsUnused.delete(id);
-        open = await sendOpenContextGraphRegistrationAgain(this.chain, claimNow, sent, open, opts ?? {}, keepSent, (send) => asRegistration(async () => {
+        open = await sendOpenContextGraphRegistrationAgain(this.chain, claimNow, sent, open, opts ?? {}, requireOwner, keepSent, (send) => asRegistration(async () => {
           if (!await stillPending()) throw new Error('its status has changed meanwhile');
           return send();
         }));
@@ -807,6 +810,7 @@ export class ContextGraphMethods extends DKGAgentBase {
           reconciledNameHash = nameHash;
         }
       } catch (error) {
+        if (error instanceof StrictEoaCuratorMatchError) throw error;
         if (error instanceof ContextGraphNameTakenError) throw unusedWhilePending(error, this.contextGraphRegistrationsUnused);
         this.log.warn(ctx, `Context graph "${id}" pending registration could not be reconciled: ${shortRpcText(error instanceof Error ? error.message : String(error))}`);
       }
@@ -1156,19 +1160,12 @@ export class ContextGraphMethods extends DKGAgentBase {
       } else if (publishAuthority && ownerAddress.toLowerCase() !== publishAuthority.toLowerCase()) {
         // EOA mode: publishAuthority is the chain signer; local curator must
         // equal it unless the explicit auto-promotion path below is allowed.
-        if (opts?.strictEoaCuratorMatch) {
-          // Opt-in strict mode for callers that explicitly want
-          // the legacy "curator agent MUST equal chain signer"
-          // invariant (e.g. multi-tenant cores where the operator
-          // does NOT want every agent's CG governance to default
-          // to the node's chain signer).
-          throw new Error(
-            `Context graph "${id}" cannot be registered as curated by local curator ${ownerAddress} because ` +
-            `the configured chain signer is ${publishAuthority} and strictEoaCuratorMatch was requested. ` +
-            `Either retry with strictEoaCuratorMatch=false to auto-promote the chain signer as on-chain owner, ` +
-            `or register from an agent whose address matches ${publishAuthority}.`,
-          );
-        }
+        // Opt-in strict mode for callers that explicitly want
+        // the legacy "curator agent MUST equal chain signer"
+        // invariant (e.g. multi-tenant cores where the operator
+        // does NOT want every agent's CG governance to default
+        // to the node's chain signer).
+        if (opts?.strictEoaCuratorMatch) requireStrictEoaCuratorMatch(id, ownerAddress, publishAuthority);
         // Auto-promote chain signer to on-chain governance owner.
         //
         // Why this is safe and what it means:
