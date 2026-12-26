@@ -13,8 +13,8 @@ import {
   type RequesterJoinRequestSummary,
 } from '../src/requester-join-state-record.js';
 import {
-  always, connect, eventually, intentsOf, isApproved, joinState, messengerOf, privateGraph, sharedChain,
-  sleep, startNode, stopNodesAfterEach,
+  always, connect, eventually, intentsOf, isApproved, joinState, messengerOf, privateGraph, received,
+  share, sharedChain, shareKeyWith, sleep, startNode, stopNodesAfterEach,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -198,10 +198,41 @@ describe('the agent\'s side of a listed member\'s join', () => {
     await agent.setRequesterJoinRequestPending(graph, second, generation(2), 'curator');
     expect(await remembered(address)).toBeUndefined();
     expect(await remembered(second)).toBe(second.toLowerCase());
+    // A store that cannot be read leaves the agent that is remembered already, if there is one.
+    const summaries = vi.spyOn(agent, 'readRequesterJoinRequestSummaries').mockRejectedValue(new Error('store busy'));
+    expect(await remembered(address)).toBe(address.toLowerCase());
+    expect(await remembered(address, true)).toBeUndefined();
+    intents.set(graph, second.toLowerCase());
+    await agent.rememberApprovedAgent(graph, address, () => false);
+    expect(intents.get(graph)).toBe(second.toLowerCase());
+    // An approval of a request made by hand needs no other one.
+    intents.set(graph, address.toLowerCase());
+    await agent.rememberApprovedAgent(graph, second, () => false);
+    expect(intents.get(graph)).toBe(second.toLowerCase());
+    summaries.mockRestore();
     // Both by hand: each approval counts when it arrives.
     await agent.setRequesterJoinRequestPending(graph, address, generation(3), 'curator');
     expect(await remembered(address)).toBe(address.toLowerCase());
     expect(await remembered(second)).toBe(second.toLowerCase());
+  }, 60_000);
+
+  it('gets the graph also when its store cannot be read just after the approval was stored', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const { agent, address } = await startNode('Member', chain);
+    await connect(agent, curator.agent);
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, { allowedAgents: [address] });
+    await shareKeyWith(curator.agent, agent, address);
+    await share(curator.agent, contextGraphId, 'before');
+    const remember = agent.rememberApprovedAgent.bind(agent);
+    const remembered = vi.spyOn(agent, 'rememberApprovedAgent').mockImplementation(async (...args) => {
+      const read = vi.spyOn(agent, 'readRequesterJoinRequestSummaries').mockRejectedValue(new Error('store busy'));
+      await remember(...args).finally(() => read.mockRestore());
+    });
+    agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    expect(await received(agent, contextGraphId, 'before', 45_000)).toBe(1);
+    expect(remembered).toHaveBeenCalled();
+    expect(intentsOf(agent).get(contextGraphId)).toBe(address.toLowerCase());
   }, 60_000);
 
   it('leaves the graph to the agent the user asks for while an approval that just arrived is remembered', async () => {

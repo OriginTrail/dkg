@@ -171,12 +171,13 @@ function nextStep(
         + `context graph "${contextGraphId}", but its member list names agent ${listed[0]}. To join with that agent, ${byHand}`,
     };
   }
-  const pending = chosen ?? ofListed.find(({ status }) => status === 'pending');
+  // Once the curator rejected what the user asked for (`other`), only the user asks again, for whichever agent.
+  const pending = chosen ?? (other === undefined ? ofListed.find(({ status }) => status === 'pending') : undefined);
   if (pending !== undefined) {
     const forMs = decisionTimeLeft(pending.sentAt);
     return forMs > 0 ? { kind: 'wait', forMs } : { kind: 'ask', agentAddress: pending.agentAddress, again: true };
   }
-  const rejected = ofListed[0];
+  const rejected = other ?? ofListed[0];
   if (rejected === undefined) return { kind: 'ask', agentAddress: listed[0], again: false };
   return {
     kind: 'stop',

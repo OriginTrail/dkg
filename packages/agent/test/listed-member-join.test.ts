@@ -296,6 +296,24 @@ describe('ListedMemberJoiner', () => {
     }
   });
 
+  it.each([['first', [AGENT, SECOND_AGENT]], ['second', [SECOND_AGENT, AGENT]]] as const)(
+    'asks for nobody else once the curator rejected the user\'s request for the agent that is %s on the list',
+    async (_place, agents) => {
+      const requests = [byHand(AGENT, 'rejected', 2), bySelf(SECOND_AGENT, 'pending', 1)];
+      for (const known of [requests, [...requests].reverse()]) {
+        const { deps, joiner } = setup({
+          resolveListing: async () => ({ kind: 'listed', agents: [...agents] }), joinRequests: async () => known,
+        });
+        joiner.request(GRAPH);
+        await firstAttempt();
+        expect(deps.curatorPeerCandidates).not.toHaveBeenCalled();
+        expect(deps.log.info.mock.calls.map(String))
+          .toEqual([expect.stringContaining(`rejected the join request of agent ${AGENT},`)]);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    },
+  );
+
   it('gives the graph to no agent whose approval no longer comes next, and goes by what the user asked for', async () => {
     let requests: RequesterJoinRequestSummary[] = [bySelf(AGENT, 'approved')];
     const { deps, joiner, resumed } = setup({ joinRequests: async () => requests });
