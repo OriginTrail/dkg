@@ -421,6 +421,10 @@ describe('the way on from a seal for another chain or deployment', () => {
     try {
       await expect(reopen()).rejects.toThrow('swm-memory=0');
       await expect(publish()).rejects.toMatchObject({ code: 'PUBLISH_NOT_FULL_SHARE', message: expect.not.stringContaining('wm/pull-from') });
+      const refused = await publish().catch((error: Error) => error) as Error;
+      expect(refused.message).toContain('one that has been published already or has expired');
+      await expect(agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name), 'a queued publish says the same')
+        .rejects.toMatchObject({ code: 'PUBLISH_NOT_FULL_SHARE', message: refused.message });
       expect(agent.publishFromSharedMemory).not.toHaveBeenCalled();
     } finally { await store.close(); }
   });

@@ -124,6 +124,9 @@ describe('releasing the name of an expired share', () => {
     await setValues(store, shared.kaUal, `${DKG}merkleRoot`, [`"0x${root}"`]);
     await setValues(store, shared.kaUal, `${DKG}assertionVersion`, [`"${version}"^^<http://www.w3.org/2001/XMLSchema#integer>`]);
   };
+  /** What a node does once it has stored a version that it did not publish itself: only the shared graph goes. */
+  const publishedElsewhere = ({ store, shared }: Asset, version: number) =>
+    dropPublishedShare(store, new Map(), { contextGraphId: CG, scope: createGraphKnowledgeAssetScope(shared.kaUal, version) });
   const YOUNG = [undefined, Date.now() - 48 * HOUR] as const;
 
   it.each([
@@ -152,12 +155,14 @@ describe('releasing the name of an expired share', () => {
     ['published under its name before', false, newerThanPublished, 0],
     ['published without the name since', false, newerThanPublished, 2],
     ['a first share, published without the name', false, sharedOnce, 1],
-  ] as const)('starts again after it was cut short at any change of the store (%s; record replaced in one step: %s)', async (_what, oneStep, arrange, version) => {
+    ['published by another node, with the head left', true, newerThanPublished, 2, true],
+    ['published by another node, with the head left', false, newerThanPublished, 2, true],
+  ] as const)('starts again after it was cut short at any change of the store (%s; record replaced in one step: %s)', async (_what, oneStep, arrange, version, isHeadLeft = false) => {
     const conditions = version > 0 ? YOUNG : [] as const;
     const cutShortAt = async (nth: number) => {
       const asset = await arrange();
       if (version > 0) await publishedWithoutTheName(asset, version);
-      await expire(asset);
+      await (isHeadLeft ? publishedElsewhere(asset, version) : expire(asset));
       if (!oneStep) Object.assign(asset.store, { replaceSubject: undefined });
       const changes = failAtChange(asset.store, nth);
       return { asset, result: await release(asset, ...conditions).catch((error: Error) => error.message), changes: changes() };
@@ -210,8 +215,7 @@ describe('releasing the name of an expired share', () => {
   ] as const)('frees it when another node publishes the version that the share waits for (%s)', async (_what, arrange, version) => {
     const asset = await arrange(), { publisher, store, shared } = asset;
     await publishedWithoutTheName(asset, version);
-    // What a node does once it has stored a version that it did not publish itself: only the shared graph goes.
-    await dropPublishedShare(store, new Map(), { contextGraphId: CG, scope: createGraphKnowledgeAssetScope(shared.kaUal, version) });
+    await publishedElsewhere(asset, version);
     const heads = (await allRows(store)).filter(row => row.subject === `${shared.kaUal}#dkg-swm-head` && row.predicate === `${DKG}assertionVersion`);
     expect(heads.map(row => row.object)).toEqual([expect.stringContaining(`"${shared.assertionVersion}"`)]);
 
@@ -221,6 +225,23 @@ describe('releasing the name of an expired share', () => {
       expect(await publisher.assertionReopenEmpty(CG, NAME, AGENT)).toEqual({ kaUal: shared.kaUal, assertionVersion: String(version) });
       await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"Dave"')]);
     }
+  });
+
+  it('keeps a share without public content, whose graph is empty, until it has expired', async () => {
+    const asset = await sharedOnce({ privateOnly: true });
+    const { publisher } = asset;
+    await publishedWithoutTheName(asset, 1);
+    await publishedElsewhere(asset, 1);
+
+    expect(await release(asset, ...YOUNG)).toBe(false);
+    await expect(publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"Dave"')])).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_REQUIRED' });
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    expect((await publisher.assertionQueryPrivate(CG, NAME, AGENT)).map(row => row.object)).toEqual(['"for the owner"']);
+
+    const expired = await sharedOnce({ privateOnly: true });
+    await publishedWithoutTheName(expired, 1);
+    await expire(expired);
+    expect(await release(expired)).toBe(true);
   });
 
   it.each(['the head', 'an operation'].flatMap(what => ([
