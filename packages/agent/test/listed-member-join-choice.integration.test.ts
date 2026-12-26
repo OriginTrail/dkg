@@ -946,6 +946,8 @@ describe('what the user chose, across a join the node does by itself', () => {
     }]);
     expect(stored).toEqual([true]);
     expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: 'approved', origin: 'manual-retry' });
+    expect(agent.subscribedContextGraphs.get(contextGraphId)?.pendingMeta ?? false).toBe(false);
+    if (restarts) expect((await agent.listContextGraphs()).map(({ id }) => id)).not.toContain(contextGraphId);
     await restart();
     expect(saved.subscriptions.get(contextGraphId)?.subscribed).not.toBe(true);
     expect(member.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed).not.toBe(true);

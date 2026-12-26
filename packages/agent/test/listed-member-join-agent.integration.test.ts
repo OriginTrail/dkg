@@ -20,7 +20,7 @@ import {
 } from '../src/requester-join-state-record.js';
 import {
   always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, nextRequestOf, privateGraph, received,
-  share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
+  savedRows, share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -308,6 +308,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       expect(await stored(graph)).toBe(0);
       agent.unsubscribeFromContextGraph(graph);
       expect(await stored(graph)).toBe(count);
+      expect(await stored(graph === none ? asked : none)).toBe(0); // Each graph by itself.
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
       expect(await stored(graph)).toBe(0);
     }
@@ -321,6 +322,28 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await stored(asked)).toBe(0);
     expect(said()).toEqual([expect.stringMatching(/was left: the disk is full$/u)]);
     expect(await agent.decideRequesterJoinRequest(asked, address, generation, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
+  }, 60_000);
+
+  it('counts a graph as left when the user clears all subscriptions, also one that is only stored', async () => {
+    const saved = savedRows();
+    const { agent, address } = await startNode('Member', sharedChain(), saved);
+    const [active, dormant, other] = [1, 2, 3].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string, string];
+    const generation = `0x${'1'.repeat(64)}`;
+    for (const graph of [active, dormant, other]) {
+      await agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
+      await startAutomatic(agent, graph, address, generation, 'curator');
+    }
+    agent.subscribeToContextGraph(active, { syncMode: 'on-demand' });
+    // As a row beyond the limit of what a start activates: it is stored, and not subscribed.
+    saved.subscriptions.set(dormant, {
+      id: dormant, subscribed: true, synced: false, sharedMemorySynced: false, metaSynced: false, syncScoped: true,
+    });
+    await agent.clearContextGraphSubscriptions();
+    for (const graph of [active, dormant]) expect(saved.subscriptions.has(graph)).toBe(false);
+    const decide = (graph: string) => agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator');
+    expect(await decide(active)).toEqual({ kind: 'withdrawn' });
+    expect(await decide(dormant)).toEqual({ kind: 'withdrawn' });
+    expect(await decide(other)).toMatchObject({ kind: 'approved' });
   }, 60_000);
 
   it('lets each peer decide that it sent the request to, but none that the user replaced', async () => {

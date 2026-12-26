@@ -2789,8 +2789,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             const liveSyncMode = chosen.current();
             if (liveSyncMode === 'withdrawn') {
               // An unsubscribe writes nothing for a graph that was on demand or, after a restart, not subscribed.
+              // Nobody waits for its metadata now, so the list of graphs doesn't show it for that.
               this.setContextGraphSubscription(contextGraphId, {
-                ...(this.subscribedContextGraphs.get(contextGraphId) ?? approvedSubscription), subscribed: false, syncMode: chosen.syncMode,
+                ...(this.subscribedContextGraphs.get(contextGraphId) ?? { ...approvedSubscription, pendingMeta: false }),
+                subscribed: false, syncMode: chosen.syncMode,
               }, { persist: true });
               return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             }
@@ -9310,6 +9312,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const clearedIds: string[] = [];
     const deactivatedIds: string[] = [];
     const activeUserIdSet = new Set(activeUserIds);
+    // The user leaves the dormant graphs too: a later approval must not subscribe them again.
+    for (const id of persistedUserIds) if (!activeUserIdSet.has(id)) this.noteGraphLeft(id, true);
     let failed = 0;
     if (store) {
       cleared = 0;
