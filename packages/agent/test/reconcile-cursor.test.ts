@@ -135,7 +135,7 @@ describe('reconcile-cursor — what the scan went past', () => {
   /** A scan at ordinal 10 that has gone past `leftOver`. */
   function scanned(leftOver: number[], progressed: boolean): CursorState {
     const s = createCursorState(0);
-    advanceScan(s, 10, leftOver, progressed);
+    advanceScan(s, { next: 10, leftOver }, progressed);
     return s;
   }
 
@@ -151,8 +151,8 @@ describe('reconcile-cursor — what the scan went past', () => {
     expect(finishScan(scanned([1, 2], false), [1, 2], false)).toBe(false);
     expect(finishScan(scanned([1, 2], false), [1, 2], true)).toBe(true);
     const later = scanned([1, 2], false);
-    advanceScan(later, 11, [], true);
-    advanceScan(later, 12, [], false);
+    advanceScan(later, { next: 11, leftOver: [] }, true);
+    advanceScan(later, { next: 12, leftOver: [] }, false);
     expect(later.scanOrdinal).toBe(12);
     expect(finishScan(later, [1, 2], false)).toBe(true);
   });
@@ -164,13 +164,13 @@ describe('reconcile-cursor — what the scan went past', () => {
   it('counts only what is behind the scan', () => {
     expect(finishScan(scanned([10, 14], true), [10, 14], true)).toBe(false);
     const s = scanned([1], true);
-    advanceScan(s, 11, [3, 12], true);
+    advanceScan(s, { next: 11, leftOver: [3, 12] }, true);
     expect(s.passedOver?.ordinals).toEqual(new Set([1, 3]));
   });
 
   it('never goes on below the watermark', () => {
     const s = createCursorState(20);
-    advanceScan(s, 5, [21], false);
+    advanceScan(s, { next: 5, leftOver: [21] }, false);
     expect(s).toEqual(createCursorState(20));
   });
 
@@ -178,7 +178,7 @@ describe('reconcile-cursor — what the scan went past', () => {
     const live = scanned([1], false);
     const pass = copyCursor(live);
     pass.ahead.set(11, { blockNumber: 7 });
-    advanceScan(pass, 13, [12], true);
+    advanceScan(pass, { next: 13, leftOver: [12] }, true);
     expect(live).toEqual({ ...scanned([1], false), ahead: new Map() });
 
     adoptScan(live, pass);

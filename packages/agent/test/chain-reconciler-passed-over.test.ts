@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { reconcileContextGraph, type OrdinalOutcome } from '../src/chain-reconciler.js';
-import { createCursorState } from '../src/reconcile-cursor.js';
+import { advanceScan, createCursorState } from '../src/reconcile-cursor.js';
 import { makeDeps, recoveryTarget } from './support/chain-reconciler-fixture.js';
 
 describe('reconcileContextGraph — assets a pass has no request left for', () => {
@@ -142,5 +142,14 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
     const last = await reconcileContextGraph(deps, state, 'cg', 1n);
     expect(last).toMatchObject({ pending: 0, shouldContinueImmediately: false });
     expect(looked).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 4]);
+  });
+
+  it('are forgotten once the graph is complete', async () => {
+    const { deps } = makeDeps({ getKCCount: async () => 3 });
+    const state = createCursorState(3);
+    advanceScan(state, { next: 3, leftOver: [1] }, true);
+
+    await reconcileContextGraph(deps, state, 'cg', 1n);
+    expect(state).toMatchObject({ scanOrdinal: 3, passedOver: undefined });
   });
 });
