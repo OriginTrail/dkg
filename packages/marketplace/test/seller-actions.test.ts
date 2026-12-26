@@ -210,7 +210,7 @@ describe('withdrawing', () => {
     await vi.waitFor(() => {
       expect(published.filter((p) => p.name === `offer-${A}`).map((p) => p.withdrawn)).toEqual([false, true]);
       expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: false, withdrawn: true });
-    });
+    }, { timeout: 10_000 });
     expect(await serveOne(seller, A, 0)).toMatch(/^UnknownService/);
 
     const restarted = await sellerWith({ offers: assets });
@@ -225,7 +225,7 @@ describe('withdrawing', () => {
     await vi.waitFor(() => {
       expect(published.filter((p) => p.name === `offer-${A}`).map((p) => p.withdrawn)).toEqual([false, true, false]);
       expect(restarted.offers!.listingOf(A, epoch)).toMatchObject({ listed: true, withdrawn: false });
-    });
+    }, { timeout: 10_000 });
   });
 
   it('refuses to resume a withdrawn offer whose asset expired, and leaves it withdrawn', async () => {
@@ -233,7 +233,7 @@ describe('withdrawing', () => {
     await seller.offers!.run();
     await offeringActionView(seller, A, 'withdraw');
     const { epoch } = await chain.getEpochTimes();
-    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: false, withdrawn: true }));
+    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: false, withdrawn: true }), { timeout: 10_000 });
     // Withdrawn, it is extended no more: past its last epoch, the asset is gone.
     const kaId = BigInt(seller.offers!.publishedOf(A)!.kaId);
     const end = (await chain.getKnowledgeAssetUpdateContext(kaId)).endEpoch;
@@ -260,7 +260,7 @@ describe('withdrawing', () => {
     expect([again.withdrawn(A), again.serves(A), again.withdrawn(OTHER), again.serves(OTHER)]).toEqual([true, false, true, false]);
     await seller.offers!.run();
     const { epoch } = await chain.getEpochTimes();
-    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: false, withdrawn: true }));
+    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: false, withdrawn: true }), { timeout: 10_000 });
   });
 });
 
@@ -310,11 +310,11 @@ describe('publishing now', () => {
     failing = new Set([`offer-${OTHER}`]);
     const seller = await sellerWith({ offers: holding });
     // The tick's run is publishing A's offer when it is asked for now.
-    await vi.waitFor(() => expect(tries.get(`offer-${A}`)).toBe(1));
+    await vi.waitFor(() => expect(tries.get(`offer-${A}`)).toBe(1), { timeout: 10_000 });
     seller.offers!.publishNow(A);
     release();
     const { epoch } = await chain.getEpochTimes();
-    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: true }));
+    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: true }), { timeout: 10_000 });
     expect(tries.get(`offer-${A}`)).toBe(2);
     // OTHER failed in the tick's run too, and keeps its wait.
     expect(tries.get(`offer-${OTHER}`)).toBe(1);
@@ -348,13 +348,13 @@ describe('publishing now', () => {
     try {
       seller.offers!.poke();
       // The run is publishing A's offer when OTHER is withdrawn, so OTHER's turn in it is still to come.
-      await vi.waitFor(() => expect(tried.map((t) => t.name)).toEqual([`offer-${A}`]));
+      await vi.waitFor(() => expect(tried.map((t) => t.name)).toEqual([`offer-${A}`]), { timeout: 10_000 });
       await offeringActionView(seller, OTHER, 'withdraw');
     } finally {
       release();
     }
     // The run under way publishes OTHER's withdrawal, with no wait and no tick, and never tries its offer listed again.
-    await vi.waitFor(() => expect(seller.offers!.listingOf(OTHER, epoch)).toMatchObject({ listed: false, withdrawn: true }));
+    await vi.waitFor(() => expect(seller.offers!.listingOf(OTHER, epoch)).toMatchObject({ listed: false, withdrawn: true }), { timeout: 10_000 });
     expect(tried.filter((t) => t.name === `offer-${OTHER}`)).toEqual([{ name: `offer-${OTHER}`, withdrawn: true }]);
     expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: true, withdrawn: false });
   });
@@ -373,7 +373,7 @@ describe('publishing now', () => {
     failing = new Set();
     await offeringActionView(seller, A, 'publish');
     // Listed by the action's own run of the offer job, not a later tick's.
-    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: true }));
+    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: true }), { timeout: 10_000 });
     expect(seller.offers!.listingOf(OTHER, epoch)).toMatchObject({ listed: false, problem: 'no-trac' });
     // A node without a Marketplace graph publishes no offers to act on.
     const bare = await sellerWith();

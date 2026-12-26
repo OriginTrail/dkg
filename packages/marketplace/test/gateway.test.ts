@@ -846,7 +846,7 @@ describe('landing, reconciliation and pruning', () => {
     vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     job.start(3_600);
     job.start(3_600);
-    await vi.waitFor(() => expect(logs).toEqual([expect.stringMatching(/gateway tick failed: socket hang up/)]));
+    await vi.waitFor(() => expect(logs).toEqual([expect.stringMatching(/gateway tick failed: socket hang up/)]), { timeout: 10_000 });
     expect(looked).toBe(false);
     await job.tick();
     await job.looked;

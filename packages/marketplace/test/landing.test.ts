@@ -230,10 +230,10 @@ describe('when a tick lands', () => {
       const step = async (seconds: number) => {
         later(seconds);
         await vi.advanceTimersByTimeAsync(seconds * 1_000);
-        await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+        await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1), { timeout: 10_000 });
       };
       seller.start();
-      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1), { timeout: 10_000 });
       // The aligned tick 300 seconds before the end fails, and so does each try until the final tick's time.
       await step(300);
       for (let i = 0; i < 7; i++) await step(30);

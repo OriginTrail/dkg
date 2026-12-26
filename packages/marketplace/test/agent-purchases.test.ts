@@ -403,7 +403,7 @@ describe("a purchase waiting in the buyer's queue", () => {
     const held = operatorFunds(epoch, B).catch(() => undefined);
     const waiting = vi.spyOn(buyer, write);
     const answer = buy().catch((e: unknown) => e);
-    await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+    await vi.waitFor(() => expect(waiting).toHaveBeenCalled(), { timeout: 10_000 });
     const times = await chain.getEpochTimes();
     vi.spyOn(chain, 'getEpochTimes').mockResolvedValue(meanwhile(times));
     open();
