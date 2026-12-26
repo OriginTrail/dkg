@@ -134,9 +134,10 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     wallets: readonly string[],
     signal?: AbortSignal,
     need?: AgentsPhonebookWalletNeed,
+    evenIfKnown?: boolean,
   ): Promise<ReadonlySet<string>> {
     try {
-      return await this.onDemandAgentsPhonebook().ensureWallets(wallets, signal, need);
+      return await this.onDemandAgentsPhonebook().ensureWallets(wallets, signal, need, evenIfKnown);
     } catch {
       return new Set();
     }

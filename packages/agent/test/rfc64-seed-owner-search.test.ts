@@ -207,6 +207,15 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     expect(answer).not.toHaveProperty('ownerSearch');
   });
 
+  it('finds the owner\'s node when this node is connected to nobody', async () => {
+    const node = await subscribingNode({ connected: [], registry: [ownerEntry(OWNER_NODE)], holders: [OWNER_NODE] });
+
+    await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
+    expect(node.dialled).toEqual([OWNER_NODE]);
+    expect(node.asked).toEqual([OWNER_NODE]);
+    expect(node.stored.get(GRAPH)).toEqual(node.seed.canonicalEnvelopeBytes);
+  });
+
   it('dials nobody when a connected peer has the settings', async () => {
     const node = await subscribingNode({ registry: [ownerEntry(OWNER_NODE)], holders: [CORES[1]!, OWNER_NODE] });
 
@@ -247,13 +256,25 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     expect([...node.asked].sort()).toEqual([OWNER_NODE, SECOND_OWNER_NODE, THIRD_OWNER_NODE].sort());
   });
 
+  it('finds another node of the owner in the phonebook of a Core when the connected one has no settings', async () => {
+    const node = await subscribingNode({
+      connected: [CORES[0]!, OWNER_NODE],
+      registry: [ownerEntry(OWNER_NODE)],
+      holders: [SECOND_OWNER_NODE],
+      phonebook: (list) => list(ownerEntry(SECOND_OWNER_NODE)),
+    });
+
+    await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
+    expect(node.phonebookFetch.mock.calls).toEqual([[[OWNER], undefined, 'peer', true]]);
+    expect(node.dialled).toEqual([SECOND_OWNER_NODE]);
+  });
+
   it('says that the owner\'s node gave no settings when every listed one was asked already', async () => {
     const node = await subscribingNode({ connected: [OWNER_NODE], registry: [ownerEntry(OWNER_NODE)] });
 
     await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'unavailable', ownerSearch: 'owner-node-without-settings' });
     expect(node.asked).toEqual([OWNER_NODE]);
     expect(node.dialled).toEqual([]);
-    expect(node.phonebookFetch).not.toHaveBeenCalled();
   });
 
   it('starts the next call with the node that a slow first one left no time for', async () => {
@@ -356,7 +377,7 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     const node = await subscribingNode({ holders: [OWNER_NODE], phonebook: (list) => list(ownerEntry(OWNER_NODE)) });
 
     await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'allowed' });
-    expect(node.phonebookFetch.mock.calls).toEqual([[[OWNER], undefined, 'peer']]);
+    expect(node.phonebookFetch.mock.calls).toEqual([[[OWNER], undefined, 'peer', true]]);
     expect(node.dialled).toEqual([OWNER_NODE]);
   });
 
