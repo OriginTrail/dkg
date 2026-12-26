@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { IN_A_ROW, MAX_JOBS, needsNetwork, planJobs, previousRelease, readSuites, rootScript, selectSuites, suiteCommand, suiteFile, suiteLimit, suitesInARow } from '../qa/devnet-suites.mjs';
+import { activeFilters, IN_A_ROW, MAX_JOBS, needsNetwork, planJobs, previousRelease, readSuites, rootScript, selectSuites, suiteCommand, suiteFile, suiteLimit, suitesInARow } from '../qa/devnet-suites.mjs';
 import { collectSecrets, createMasker, saveLogs } from '../qa/network-logs.mjs';
 import { annotations, jobResult, nodeStores, runTable, storeProblem, storesInWords, summarizeRun } from '../qa/network-report.mjs';
 
@@ -151,6 +151,21 @@ test('a suite brings its own command, environment and network settings along', (
   assert.deepEqual(planJobs(suites, { selection: 'rfc49-catalog' })[0].network, {});
 });
 
+test('a word of a command that the shell would split or expand is quoted, so it arrives as it was written', () => {
+  const checkout = "/my checkout/it's $HOME";
+  const command = suiteCommand({ id: 'a', extra: true, script: 'x.sh', env: { AT: '${REPO_ROOT}/t', NONE: '' }, args: ['${REPO_ROOT}', 'a;b', ''] }, { REPO_ROOT: checkout });
+  const read = spawnSync('bash', ['-c', `set -- ${command}; printf '<%s>' "$@"`], { encoding: 'utf8' });
+  assert.equal(read.stdout, `<env><AT=${checkout}/t><NONE=><${checkout}/x.sh><${checkout}><a;b><>`, command);
+  assert.ok(command.startsWith('env ') && command.includes(' NONE= '), 'a simple word stands as it is');
+});
+
+test('a run names as filters the switches that leave suites out, by the same rules', () => {
+  assert.deepEqual(activeFilters(suites, {}), []);
+  assert.deepEqual(activeFilters(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0', SKIP_UI: '1', SOAK_ONLY: '1' }), ['SKIP_RFC49=0', 'SKIP_UI=1', 'SOAK_ONLY=1']);
+  // A switch that is new in the list counts without being named anywhere else.
+  assert.deepEqual(activeFilters([{ skip: 'SKIP_NEW' }, { skip: 'SKIP_NEW' }, {}], { SKIP_NEW: '1' }), ['SKIP_NEW=1']);
+});
+
 test('the previous release is the newest one below this version', () => {
   const tags = ['v10.2.4', 'v10.2.10', 'v9.9.9', 'v10.2.3', 'v10.2.5-rc.1', 'nightly'];
   assert.equal(previousRelease(tags, '10.2.4'), 'v10.2.3');
@@ -212,6 +227,28 @@ test('a key after its name is masked with a colon, an equals sign or a space bet
   assert.equal(mask(`Token: ${address}, admin key ${address}`), 'Token: <wallet-1>, admin key <wallet-1>');
 });
 
+test('a key after a space is hidden whole, also with dots, +, / and = in it; sentences and file paths stay', () => {
+  const mask = createMasker();
+  // Made up: none of them opens anything.
+  for (const value of [
+    `${'Ab3x'.repeat(6)}.${'cD4y'.repeat(5)}.${'eF5z'.repeat(4)}`,
+    `${'a'.repeat(24)}+${'b'.repeat(20)}=`,
+    `${'Qm9+'.repeat(6)}/x9Q==`,
+    'ab.cd+ef/GhIjKlMnOpQrStUvWx==', // punctuation before the 20th character
+    `/9j+${'Kd8/'.repeat(5)}x=`, // starts like a path and is none
+  ]) assert.equal(mask(`token ${value} next`), 'token <hidden> next', value);
+  assert.equal(mask(`(the password ${'k7'.repeat(12)}).`), '(the password <hidden>).');
+  for (const line of [
+    'The secret was not there; the password stays as it is.',
+    'no auth token /home/runner/work/node1/auth.token',
+    'reading the secret ./node1/wallets.json:12',
+    'token .devnet/node1/auth.token',
+    'token devnet/node1/auth.token',
+    'token docs/Setup/How-To-Rotate.md',
+    'password read/write/delete-permissions',
+  ]) assert.equal(mask(line), line);
+});
+
 test('a network without Blazegraph on nodes 3 and 4 is a problem, also when every suite passed', (t) => {
   const dir = temporary(t);
   for (const [node, backend] of Object.entries({ ...STORES, node4: 'oxigraph' })) write(path.join(dir, node, 'config.json'), JSON.stringify({ store: { backend } }));
@@ -226,12 +263,25 @@ test('a network without Blazegraph on nodes 3 and 4 is a problem, also when ever
   write(path.join(dir, 'node4/config.json'), JSON.stringify({ store: { backend: 'blazegraph' } }));
   assert.equal(check(dir).status, 0);
 
+  // The one planned suite passed both times: only the stores differ.
+  const job = { name: 'one', suites: ['one'] };
+  const ran = (on) => summarizeRun([job], [jobResult({ ...job, reportDirs: [path.join(dir, 'results/suites')], stores: on, commit: COMMIT, version: '1.2.3', attempt: 1, problem: null })], COMMIT, 'success');
+  const fallback = ran(stores), right = ran(STORES);
+  assert.equal(fallback.passed, false);
+  assert.match(runTable(fallback), /\| one \| one \| \*\*PASS\*\*; no Blazegraph on node4/);
+  assert.equal(right.passed, true);
+  assert.match(runTable(right), /\| one \| one \| PASS \|/);
+});
+
+test('a planned suite that its job left no result of is not run, and the run does not pass', (t) => {
+  const dir = temporary(t);
+  write(path.join(dir, 'REPORT.json'), JSON.stringify({ suites: [{ id: 'one', result: 'PASS', elapsedSeconds: 90 }] }));
   const job = { name: 'one', suites: ['one', 'two'] };
-  const result = jobResult({ ...job, reportDirs: [path.join(dir, 'results/suites')], stores, commit: COMMIT, version: '1.2.3', attempt: 1, problem: null });
+  const result = jobResult({ ...job, reportDirs: [dir], stores: STORES, commit: COMMIT, version: '1.2.3', attempt: 1, problem: null });
   assert.deepEqual(result.suites, [{ id: 'one', result: 'PASS', seconds: 90, note: '', notRun: 0 }, { id: 'two', result: 'NOT_RUN', seconds: 0, note: '', notRun: 0 }]);
-  const run = summarizeRun([{ name: 'one', suites: ['one'] }], [result], COMMIT, 'success');
+  const run = summarizeRun([job], [result], COMMIT, 'success');
   assert.equal(run.passed, false);
-  assert.match(runTable(run), /\| one \| one \| \*\*PASS\*\*; no Blazegraph on node4/);
+  assert.match(runTable(run), /\| two \| one \| \*\*not run\*\* \|/);
 });
 
 const passing = (name, ids, overrides = {}) => ({ name, commit: COMMIT, version: '1.2.3', attempt: 1, stores: STORES, problem: null,

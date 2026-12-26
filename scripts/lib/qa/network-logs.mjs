@@ -49,8 +49,11 @@ export function collectSecrets(devnetDir) {
 const KEY_NAME = '(?:(?:private|admin|api|signing)[-_ ]?key|secret|mnemonic|password|token)';
 // An address after such a name is not hidden here: it gets its label.
 const NAMED_KEY = new RegExp(`(${KEY_NAME}\\\\?["']?\\s*[:=]\\s*\\\\?["']?)(?!<hidden>|0x[0-9a-f]{40}\\b)[^\\s"'\\\\,}]{8,}`, 'gi');
-// With only a space between them, the value has to look like a key: "token refreshed" is a sentence.
-const NAMED_KEY_AFTER_SPACE = new RegExp(`(${KEY_NAME}\\s+["']?)(?!0x[0-9a-f]{40}\\b)[\\w-]{20,}`, 'gi');
+// With only a space between them, the value has to look like a key: "token refreshed" is a sentence. One that starts with
+// 20 characters of the kind keys are made of is hidden as a whole word, unless it is a file path.
+const NAMED_KEY_AFTER_SPACE = new RegExp(`(${KEY_NAME}\\s+["']?)(?!0x[0-9a-f]{40}\\b)(?=[\\w.~+/-]{20})([^\\s"'\\\\,}]*[^\\s"'\\\\,}.:;!?)\\]>])`, 'gi');
+// ./… ../… ~/… .devnet/… /home/… , or with a first folder shorter than 20: words in small letters or a file's ending.
+const FILE_PATH = /^(?:(?:~|\.[\w.-]*)\/|\/[A-Za-z]?[a-z0-9_.-]*\/|(?=[\w.-]{0,19}\/)(?:[a-z0-9_./-]+|[\w./-]+\.[a-z][a-z0-9]{0,7})(?::\d+)*$)/;
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -69,7 +72,7 @@ export function createMasker(secrets = []) {
     .replace(/dkg_at_[\w-]+/g, '<hidden>')
     .replace(/\b(bearer\s+)(?!<hidden>)[^\s"'\\]+/gi, '$1<hidden>')
     .replace(NAMED_KEY, '$1<hidden>')
-    .replace(NAMED_KEY_AFTER_SPACE, '$1<hidden>')
+    .replace(NAMED_KEY_AFTER_SPACE, (all, name, value) => (FILE_PATH.test(value) ? all : `${name}<hidden>`))
     // An address, plain or padded to 32 bytes as in chain logs. Hashes stay: they are needed to follow a transaction.
     .replace(/0x(?:0{24})?([0-9a-f]{40})(?![0-9a-f])/gi, (all, address) => /^0+$/.test(address) ? all : label('wallet', address))
     .replace(/(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.]*\d)/g, (ip) =>

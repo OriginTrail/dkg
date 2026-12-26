@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The network suites of devnet/suites.json, for scripts/devnet-comprehensive.sh (`list`, `exit3`) and for
+// The network suites of devnet/suites.json, for scripts/devnet-comprehensive.sh (`list`, `filters`, `exit3`) and for
 // .github/workflows/network-tests.yml (`jobs`). Imports nothing outside Node, so both can run it before an install.
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +56,12 @@ export function selectSuites(suites, env) {
     .filter(({ group }) => env.SOAK_ONLY !== '1' || group === 'soak');
 }
 
+/** The switches that leave suites out in this environment, as NAME=value: a run with one of them is a partial one. */
+export function activeFilters(suites, env) {
+  const set = suites.filter((suite) => skipped(suite, env)).map(({ skip }) => `${skip}=${env[skip]}`);
+  return [...new Set(set), ...(env.SOAK_ONLY === '1' ? ['SOAK_ONLY=1'] : [])];
+}
+
 /** The file that has to exist for a suite, from the repository's root. */
 export const suiteFile = (suite) => suite.script ?? `devnet/${suite.id}/${needsNetwork(suite) ? 'vitest.config.ts' : 'package.json'}`;
 
@@ -64,6 +70,9 @@ export const needsNetwork = ({ network }) => network !== 'none';
 
 /** The script of package.json that starts an extra without a script of its own. */
 export const rootScript = (suite) => suite.pnpm ?? `test:devnet:${suite.id}`;
+
+// One word of a command line that bash reads again: quoted when bash would split or expand it.
+const shellWord = (text) => (/^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`);
 
 /** The shell command of a suite, with every ${NAME} filled in from `values`. */
 export function suiteCommand(suite, values) {
@@ -74,7 +83,7 @@ export function suiteCommand(suite, values) {
   const env = Object.entries(suite.env ?? {}).map(([name, value]) => `${name}=${fill(value)}`);
   const command = suite.script
     ? [...(suite.extra && suite.script.endsWith('.mjs') ? ['node'] : []), fill(`\${REPO_ROOT}/${suite.script}`)] : ['pnpm', rootScript(suite)];
-  return [...(env.length ? ['env', ...env] : []), ...command, ...(suite.args ?? []).map(fill)].join(' ');
+  return [...(env.length ? ['env', ...env] : []), ...command, ...(suite.args ?? []).map(fill)].map(shellWord).join(' ');
 }
 
 // What `minutes` stands for in the soaks; the settings can make them longer.
@@ -153,6 +162,8 @@ function main([command]) {
     for (const suite of selectSuites(suites, env)) {
       console.log([suite.id, suite.group, suiteFile(suite), suiteCommand(suite, env), suiteLimit(suite, env), suite.needs ?? ''].join('\t'));
     }
+  } else if (command === 'filters') {
+    console.log(activeFilters(suites, env).join(','));
   } else if (command === 'jobs') {
     console.log(JSON.stringify(planJobs(suites, { selection: env.SUITES, times: env.TIMES, inARow: env.IN_A_ROW === 'true' })));
   } else if (command === 'extras-in-a-row') {
@@ -162,7 +173,7 @@ function main([command]) {
     console.log(previousRelease(words(readFileSync(0, 'utf8')), version));
   } else if (command === 'exit3') {
     console.log(suites.filter(({ exit3 }) => exit3 === 'SKIPPED').map(({ id }) => id).join(' '));
-  } else throw new Error('usage: devnet-suites.mjs list|jobs|exit3|extras-in-a-row|previous-release');
+  } else throw new Error('usage: devnet-suites.mjs list|filters|jobs|exit3|extras-in-a-row|previous-release');
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
