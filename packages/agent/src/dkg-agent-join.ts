@@ -250,12 +250,12 @@ import {
 } from './curator-dial-address.js';
 import {
   isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
-  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
-  curatorBindingOfRequest,
-  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type JoinRequestOrigin,
-  type RequesterJoinDecision, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
-  type RequesterJoinRequestSummary,
+  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, curatorBindingOfRequest,
+  type JoinRequestOrigin, type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
+import {
+  mayDecideJoinRequest, type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type RequesterJoinDecision,
+} from './requester-join-policy.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import {
   withCuratorJoinRequestStoreLock, withJoinEncryptionKeyCacheLock,
@@ -1316,11 +1316,7 @@ export class JoinRequestMethods extends DKGAgentBase {
    * when the request does not go out.
    */
   async setRequesterJoinRequestPending(
-    this: DKGAgent,
-    contextGraphId: string,
-    agentAddress: string,
-    requestGeneration: string,
-    curatorPeerId: string,
+    this: DKGAgent, contextGraphId: string, agentAddress: string, requestGeneration: string, curatorPeerId: string,
     issuedAtMs?: number,
   ): Promise<RecordedJoinRequest> {
     return withRequesterJoinStateLock(this, requesterJoinStateKey(contextGraphId, agentAddress), async () => {
@@ -1336,6 +1332,7 @@ export class JoinRequestMethods extends DKGAgentBase {
    * decision, which may have arrived while the request was prepared, and
    * `isNext` has the last word, on what the user asked for until now. A request
    * of the user's that it replaces stays their choice of agent (`manual-retry`).
+   * The same request, sent to one more node of the curator, stays with the others.
    */
   async setAutomaticJoinRequestPending(
     this: DKGAgent, contextGraphId: string, agentAddress: string, requestGeneration: string, curatorPeerId: string,
@@ -1346,8 +1343,10 @@ export class JoinRequestMethods extends DKGAgentBase {
       if (previous !== null && previous.status !== 'pending') return { kind: 'decided', status: previous.status };
       if (!isNext(await this.readRequesterJoinRequestSummaries(contextGraphId))) return { kind: 'superseded' };
       const origin = previous === null || previous.origin === 'automatic' ? 'automatic' : 'manual-retry';
+      const sentBefore = previous?.requestGeneration !== requestGeneration ? []
+        : previous.sentToPeerIds ?? (previous.curatorPeerId === undefined ? [] : [previous.curatorPeerId]);
       return this.recordPendingJoinRequest(
-        contextGraphId, agentAddress, { requestGeneration, curatorPeerId, issuedAtMs, origin }, previous,
+        contextGraphId, agentAddress, { requestGeneration, curatorPeerId, issuedAtMs, origin }, previous, sentBefore,
       );
     });
   }
@@ -1359,6 +1358,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       requestGeneration: string; curatorPeerId: string; issuedAtMs: number | undefined; origin: JoinRequestOrigin;
     }>,
     previous: RequesterJoinRequestState | null,
+    sentBefore: readonly string[] = [],
   ): Promise<RecordedJoinRequest> {
     if (!isJoinRequestGeneration(requestGeneration)) {
       throw new Error('Invalid join request generation');
@@ -1367,10 +1367,12 @@ export class JoinRequestMethods extends DKGAgentBase {
     if (!trustedCuratorPeerId) {
       throw new Error('Requester join state requires a curator peer id');
     }
+    const sentToPeerIds = [...new Set([...sentBefore, trustedCuratorPeerId])];
     await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, {
       requestGeneration,
       status: 'pending',
       curatorPeerId: trustedCuratorPeerId,
+      ...(sentToPeerIds.length > 1 ? { sentToPeerIds } : {}),
       origin,
       sentAt: Date.now(),
       ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
@@ -1393,10 +1395,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     requestGeneration: string,
     status: 'approved' | 'rejected',
     expectedCuratorPeerId?: string,
-    curatorBinding?: Readonly<{
-      agentAddress: string;
-      authorityEra: string;
-    }>,
+    curatorBinding?: Readonly<{ agentAddress: string; authorityEra: string }>,
     onlyManual = false, // Leaves a request alone that the node sends again by itself.
   ): Promise<RequesterJoinDecision> {
     if (!isJoinRequestGeneration(requestGeneration)) return { kind: 'stale' };
@@ -1415,11 +1414,8 @@ export class JoinRequestMethods extends DKGAgentBase {
       // A request that the node sent again may be with several nodes of the
       // curator, and each of them may decide it.
       let { curatorPeerId } = current;
-      if (expectedCuratorPeerId && curatorPeerId !== undefined && curatorPeerId !== expectedCuratorPeerId) {
-        const sentTo = this.joinRequestAcceptedBy.get(
-          this.joinRequestTrackingKey(contextGraphId, agentAddress, requestGeneration),
-        );
-        if (current.origin === 'manual' || !sentTo?.has(expectedCuratorPeerId)) return { kind: 'stale' };
+      if (expectedCuratorPeerId && curatorPeerId !== undefined) {
+        if (!mayDecideJoinRequest(current, expectedCuratorPeerId)) return { kind: 'stale' };
         curatorPeerId = expectedCuratorPeerId;
       }
       const normalizedBinding = curatorBinding && curatorBindingOfRequest(curatorBinding);
@@ -3220,12 +3216,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       const held = await answerJoinFromHeldApproval(this, contextGraphId, agentAddress, curatorPeerId);
       if (held !== undefined) return { kind: 'delivery', delivery: held };
       const delegation = await this.signOpenJoinRequest(contextGraphId, agentAddress);
-      const start = await withRequesterJoinGraphLock(this, contextGraphId, async () => {
-        const recorded = await this.setAutomaticJoinRequestPending(
-          contextGraphId, agentAddress, deriveJoinRequestGeneration(delegation), curatorPeerId, automatic, delegation.issuedAtMs,
-        );
-        return recorded.kind === 'started' ? this.startJoinRequest(contextGraphId, agentAddress, recorded) : recorded;
-      });
+      const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, automatic);
       if (start.kind !== 'started') return start;
       const delivery = await this.deliverJoinRequest(
         contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, start, automatic,
@@ -3273,24 +3264,34 @@ export class JoinRequestMethods extends DKGAgentBase {
         `Ask the curator to share an updated invite code.`,
       );
     }
-    const { agentAddress, issuedAtMs } = delegation;
-    const start = await withRequesterJoinGraphLock(this, contextGraphId, async () => (
-      this.startJoinRequest(contextGraphId, agentAddress, await this.setRequesterJoinRequestPending(
-        contextGraphId, agentAddress, deriveJoinRequestGeneration(delegation), curatorPeerId, issuedAtMs,
-      ))
-    ));
+    const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId);
     return this.deliverJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, start);
   }
 
   /**
-   * Remember the agent of a request that has just gone on record for the graph.
-   * The caller holds the graph's lock around both, and around the lock of the
-   * request, and holds neither while the request goes out.
+   * Put a request on record and remember its agent for the graph. The graph's
+   * lock is held around both, so that a request of another agent comes before
+   * or after the two, and no lock while the request goes out. With `automatic`
+   * the node makes it by itself, and it can be dropped.
    */
-  private async startJoinRequest(this: DKGAgent,
-    contextGraphId: string, agentAddress: string, recorded: RecordedJoinRequest,
-  ): Promise<StartedJoinRequest> {
-    return { ...recorded, forgetIntent: await this.rememberJoinIntent(contextGraphId, agentAddress, recorded.previous) };
+  private startJoinRequest(this: DKGAgent,
+    contextGraphId: string, delegation: SignedAgentDelegation, curatorPeerId: string,
+  ): Promise<StartedJoinRequest>;
+  private startJoinRequest(this: DKGAgent,
+    contextGraphId: string, delegation: SignedAgentDelegation, curatorPeerId: string, automatic: AutomaticJoinRequest,
+  ): Promise<StartedJoinRequest | AutomaticJoinRequestDropped>;
+  private startJoinRequest(this: DKGAgent,
+    contextGraphId: string, delegation: SignedAgentDelegation, curatorPeerId: string, automatic?: AutomaticJoinRequest,
+  ): Promise<StartedJoinRequest | AutomaticJoinRequestDropped> {
+    const { agentAddress, issuedAtMs } = delegation;
+    const generation = deriveJoinRequestGeneration(delegation);
+    return withRequesterJoinGraphLock(this, contextGraphId, async () => {
+      const recorded = automatic === undefined
+        ? await this.setRequesterJoinRequestPending(contextGraphId, agentAddress, generation, curatorPeerId, issuedAtMs)
+        : await this.setAutomaticJoinRequestPending(contextGraphId, agentAddress, generation, curatorPeerId, automatic, issuedAtMs);
+      if (recorded.kind !== 'started') return recorded;
+      return { ...recorded, forgetIntent: await this.rememberJoinIntent(contextGraphId, agentAddress, recorded.previous) };
+    });
   }
 
   /**
@@ -3337,11 +3338,9 @@ export class JoinRequestMethods extends DKGAgentBase {
       set.add(remotePeerId);
     };
 
-    // A node of the curator that took this request before may still decide it.
-    const tookItBefore = this.joinRequestAcceptedBy.get(acceptedKey)?.has(curatorPeerId) === true;
     const forgetAcceptedBy = (remotePeerId: string): void => {
       const set = this.joinRequestAcceptedBy.get(acceptedKey);
-      if (!set || tookItBefore) return;
+      if (!set) return;
       set.delete(remotePeerId);
       if (set.size === 0) this.joinRequestAcceptedBy.delete(acceptedKey);
     };

@@ -32,10 +32,9 @@
  */
 
 import {
-  joinRequestOfUser,
-  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type IsNextJoinRequest,
-  type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
-} from './requester-join-state-record.js';
+  joinRequestOfUser, type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type IsNextJoinRequest,
+} from './requester-join-policy.js';
+import type { RequesterJoinRequestStatus, RequesterJoinRequestSummary } from './requester-join-state-record.js';
 import { SubscriptionRetryExecutor } from './subscription-retry-executor.js';
 
 /**

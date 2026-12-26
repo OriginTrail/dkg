@@ -6,7 +6,8 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import type { ContextGraphSubscriptionRecord } from '../src/index.js';
+import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
+import type { ContextGraphSubscriptionRecord, DKGAgent } from '../src/index.js';
 import {
   always, aMinuteLater, answerOf, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState,
   logOf, messengerOf, privateGraph, proofQuestionsOf, received, savedRows, share, sharedChain, sleep, startAutomatic,
@@ -240,7 +241,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(await confirmed()).toBe(false);
     expect(await joinState(member.agent, contextGraphId, member.address)).toEqual(approved);
     await share(curator.agent, contextGraphId, 'after');
-    expect(await received(member.agent, contextGraphId, 'after')).toBe(1);
+    expect(await received(member.agent, contextGraphId, 'after')).toEqual(['"after"']);
   }, 120_000);
 
   it('gives way to the join by hand of another agent while the node publishes its profile', async () => {
@@ -389,6 +390,44 @@ describe('what the user chose, across a join the node does by itself', () => {
       expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration: generation(4) });
     }, 60_000);
 
+  it.each([
+    ['takes', 'the node'], ['does not take', 'the user'],
+  ])('%s, after a restart, the decision of the first of two curator nodes that %s sent its request to', async (_takes, by) => {
+    const byNode = by === 'the node';
+    const chain = sharedChain();
+    const [one, two, stranger] = await Promise.all(['One', 'Two', 'Stranger'].map((name) => startNode(name, chain)));
+    const saved = savedRows();
+    const before = await startNode('Member', chain, saved);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    vi.spyOn(messengerOf(before.agent), 'sendReliable')
+      .mockResolvedValue({ delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: true, status: 'pending' })) });
+    const delegation = await before.agent.signJoinRequest(graph, before.address);
+    for (const { agent } of [one!, two!]) {
+      await connect(before.agent, agent);
+      if (byNode) await before.agent.forwardAutomaticJoinRequest(graph, before.address, agent.peerId, unconditionally);
+      else await before.agent.forwardJoinRequest(graph, delegation, undefined, agent.peerId);
+    }
+    const asked = (await joinState(before.agent, graph, before.address))!;
+    expect(asked).toMatchObject({ status: 'pending', curatorPeerId: two!.agent.peerId });
+    await before.agent.stop();
+
+    const { agent, address } = await startNode('Member', chain, { wallet: before.wallet, dataDir: before.dataDir, ...saved });
+    const reject = async (from: DKGAgent) => {
+      await connect(from, agent);
+      const sent = await messengerOf(from).sendReliable(agent.peerId, PROTOCOL_JOIN_REQUEST, new TextEncoder().encode(JSON.stringify({
+        type: 'join-rejected', contextGraphId: graph, agentAddress: address, requestGeneration: asked.requestGeneration,
+      })));
+      expect(sent).toMatchObject({ delivered: true });
+      return joinState(agent, graph, address);
+    };
+    expect(await reject(stranger!.agent)).toEqual(asked);
+    expect(await reject(one!.agent)).toEqual(byNode ? { ...asked, status: 'rejected', curatorPeerId: one!.agent.peerId } : asked);
+    // The other one has the last word only while the request is open.
+    expect(await reject(two!.agent)).toMatchObject({
+      status: 'rejected', curatorPeerId: byNode ? one!.agent.peerId : two!.agent.peerId,
+    });
+  }, 120_000);
+
   it('keeps an on-demand subscription on demand, and fetches the graph again when it is subscribed after a restart', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
@@ -418,7 +457,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     after.agent.subscribeToContextGraph(contextGraphId, onDemand);
     expect(await eventually(() => after.agent.hasConfirmedMetaState(contextGraphId), Boolean, 40_000)).toBe(true);
     await share(curator.agent, contextGraphId, 'after');
-    expect(await received(after.agent, contextGraphId, 'after')).toBe(1);
+    expect(await received(after.agent, contextGraphId, 'after')).toEqual(['"after"']);
     expect(requests()).toEqual([]);
     expect(after.agent.subscribedContextGraphs.get(contextGraphId)).toMatchObject({ subscribed: true, syncMode: 'on-demand' });
     expect([...subscriptions.keys()]).not.toContain(contextGraphId);

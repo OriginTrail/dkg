@@ -56,9 +56,9 @@ describe('a member listed by wallet address (#2862)', () => {
     ]);
     expect(await eventually(() => member.agent.hasConfirmedMetaState(contextGraphId), Boolean)).toBe(true);
     // The graph is quiet until then: no later update brings it.
-    expect(await received(member.agent, contextGraphId, 'before', 60_000)).toBe(1);
+    expect(await received(member.agent, contextGraphId, 'before', 60_000)).toEqual(['"before"']);
     await share(curator.agent, contextGraphId, 'after');
-    expect(await received(member.agent, contextGraphId, 'after')).toBe(1);
+    expect(await received(member.agent, contextGraphId, 'after')).toEqual(['"after"']);
   }, 150_000);
 
   it('brings the curator the member\'s encryption key, without which it cannot share at all', async () => {
@@ -75,7 +75,7 @@ describe('a member listed by wallet address (#2862)', () => {
       .toMatchObject({ status: 'approved' });
     expect(await eventually(() => member.agent.hasConfirmedMetaState(contextGraphId), Boolean)).toBe(true);
     await share(curator.agent, contextGraphId, 'first');
-    expect(await received(member.agent, contextGraphId, 'first')).toBe(1);
+    expect(await received(member.agent, contextGraphId, 'first')).toEqual(['"first"']);
   }, 90_000);
 
   it('asks nobody while it is not listed, and joins once it is', async () => {
