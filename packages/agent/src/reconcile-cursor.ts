@@ -139,10 +139,15 @@ export interface ScanStep {
 export function advanceScan(state: CursorState, { next, leftOver }: ScanStep, progressed: boolean): void {
   state.scanOrdinal = Math.max(state.watermark, next);
   const behind = leftOver.filter((ordinal) => ordinal < state.scanOrdinal);
-  if (behind.length === 0 && !state.passedOver) return;
+  const { passedOver } = state;
+  if (behind.length === 0) {
+    if (passedOver && progressed) state.passedOver = { ...passedOver, progressed };
+    return;
+  }
+  // A new set: a pass's copy of the cursor shares the one it started with.
   state.passedOver = {
-    ordinals: new Set([...state.passedOver?.ordinals ?? [], ...behind]),
-    progressed: progressed || state.passedOver?.progressed === true,
+    ordinals: new Set([...passedOver?.ordinals ?? [], ...behind]),
+    progressed: progressed || passedOver?.progressed === true,
   };
 }
 

@@ -151,9 +151,11 @@ describe('reconcile-cursor — what the scan went past', () => {
     expect(finishScan(scanned([1, 2], false), [1, 2], false)).toBe(false);
     expect(finishScan(scanned([1, 2], false), [1, 2], true)).toBe(true);
     const later = scanned([1, 2], false);
+    const { ordinals } = later.passedOver!;
     advanceScan(later, { next: 11, leftOver: [] }, true);
     advanceScan(later, { next: 12, leftOver: [] }, false);
     expect(later.scanOrdinal).toBe(12);
+    expect(later.passedOver!.ordinals).toBe(ordinals);
     expect(finishScan(later, [1, 2], false)).toBe(true);
   });
 
