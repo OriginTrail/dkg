@@ -483,6 +483,32 @@ describe('an extension whose answer was lost', () => {
     expect(sent).toHaveLength(2);
   });
 
+  it('is not followed by another one when it was taken for a later term that an endpoint behind it showed', async () => {
+    await extended();
+    const { epoch } = await chain.getEpochTimes();
+    // Somebody else adds an epoch, and then it is mined, just before the epoch turns.
+    await MockChainAdapter.prototype.extendKnowledgeAssetLifetime.call(mock, BigInt(sent[0]!.kaId), 1);
+    await mine();
+    mock.__advanceEpoch();
+    const context = chain.getKnowledgeAssetUpdateContext.bind(chain);
+    const behind = vi.spyOn(chain, 'getKnowledgeAssetUpdateContext').mockImplementation(async (kaId) => ({ ...await context(kaId), endEpoch: BigInt(sent[0]!.endEpoch + 1) }));
+    const answer = chain.getKnowledgeAssetExtensionOutcome;
+    Object.assign(chain, { getKnowledgeAssetExtensionOutcome: async () => { throw new Error('no endpoint answers'); } });
+    const s = await restarted();
+    expect((await recordOnDisk()).extending).toMatchObject({ endEpoch: sent[0]!.endEpoch, again: { endEpoch: sent[0]!.endEpoch + 1, epoch: epoch + 1 } });
+    Object.assign(chain, { getKnowledgeAssetExtensionOutcome: answer });
+    await nextRun(s);
+    expect(sent).toHaveLength(1);
+    expect(await listing(s)).toMatchObject({ listed: true, validUntilEpoch: sent[0]!.endEpoch + TERM_EPOCHS });
+    // The endpoint has caught up.
+    behind.mockRestore();
+    await nextRun(s);
+    expect(sent).toHaveLength(1);
+    expect(await listing(s)).toMatchObject({ listed: true, validUntilEpoch: sent[0]!.endEpoch + 1 + TERM_EPOCHS });
+    expect(await recordOnDisk()).not.toHaveProperty('extending');
+    expect(await s.offers!.extensionsIn(epoch)).toEqual({ extended: 1, trac: 12n });
+  });
+
   it('is counted, once, when no receipt is left either after the node was off until the next one is due', async () => {
     await extended();
     const { epoch } = await chain.getEpochTimes();

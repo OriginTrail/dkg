@@ -552,8 +552,11 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
     const { hash, endEpoch: shownNow } = outcome.mined;
     const last = sent.again ?? sent;
     const epoch = outcome.mined.epoch ?? (shownNow !== undefined && shownNow < last.endEpoch + TERM_EPOCHS ? sent.epoch : last.epoch);
-    // Mined before the epoch in which `sendAgain` took it for a later term: that term's end epoch has it already.
-    const reached = shownNow === undefined ? { endEpoch: last.endEpoch + (epoch < last.epoch ? 0 : TERM_EPOCHS), epoch } : { endEpoch: shownNow, epoch: now };
+    // Mined before the epoch in which `sendAgain` took it for a later term: that term's end epoch has it already, unless
+    // an endpoint that was behind gave it. It adds its epochs to what it was signed for in any case.
+    const reached = shownNow === undefined
+      ? { endEpoch: Math.max(sent.endEpoch + TERM_EPOCHS, last.endEpoch + (epoch < last.epoch ? 0 : TERM_EPOCHS)), epoch }
+      : { endEpoch: shownNow, epoch: now };
     // The asset moved by less than this one adds: somebody else's extension, and nothing this seller paid.
     if (shownNow !== undefined && shownNow < sent.endEpoch + TERM_EPOCHS) {
       await this.save(serviceId, { ...this.records[serviceId]!, reached }, null);
