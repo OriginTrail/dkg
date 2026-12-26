@@ -2,7 +2,7 @@
 /** The one rule for a join request that goes on record, made by the user or by the node itself (#2862). */
 import { describe, expect, it, vi } from 'vitest';
 import { pendingJoinRequest, type JoinRequestBy } from '../src/requester-join-policy.js';
-import type { RequesterJoinRequestState, RequesterJoinRequestSummary } from '../src/requester-join-state-record.js';
+import { requesterJoinRequestSummary, type RequesterJoinRequestState } from '../src/requester-join-state-record.js';
 
 const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
 const REQUEST = { requestGeneration: generation(1), curatorPeerId: 'b', issuedAtMs: 1_000, sentAt: 2_000 };
@@ -10,7 +10,7 @@ const open = (over: Partial<RequesterJoinRequestState> = {}): RequesterJoinReque
   requestGeneration: generation(1), status: 'pending', origin: 'automatic', curatorPeerId: 'a', issuedAtMs: 1_000, sentAt: 1_000, ...over,
 });
 /** Another agent, which the user picked third. */
-const REQUESTS = [{ agentAddress: '0xother', ...open({ origin: 'manual', choice: 3 }) }] as unknown as RequesterJoinRequestSummary[];
+const REQUESTS = [requesterJoinRequestSummary('0xother', open({ origin: 'manual', choice: 3 }))];
 const manual: JoinRequestBy = { kind: 'manual' };
 const automatic = (isNext = true) => ({ kind: 'automatic' as const, isNext: vi.fn(() => isNext), isWanted: () => true });
 
