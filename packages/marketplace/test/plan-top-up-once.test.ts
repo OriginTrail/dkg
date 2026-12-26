@@ -114,10 +114,43 @@ describe('a service the plan gains', () => {
     await buyer.tick();
     expect(await budgets()).toEqual({ [A]: 10n, [C]: 3n });
     expect(buyer.renewals.get(1)?.refusal?.code).toBe('TopUpOutcomeUnknown');
+    // The schedule names what was sent, not what the plan says since.
+    expect((await steps(buyer))[0]).toMatchObject({ fromEpoch: 1, state: 'refused', refusal: 'TopUpOutcomeUnknown', budgets: 1, each: String(5n * TRAC) });
     await lost.mine();
     await buyer.tick();
     expect(await budgets()).toEqual({ [A]: 10n, [B]: 5n, [C]: 3n });
     expect(buyer.renewals.get(1)?.refusal).toBeNull();
+  });
+
+  it('is not paid again when it went with another one that the plan drops meanwhile, after a restart, too', async () => {
+    const lost = loseAnswer();
+    await buyerOf().store.writePlan(planOf({ [A]: 10n, [B]: 5n, [C]: 3n }));
+    await buyerOf().tick();
+    const buyer = buyerOf();
+    await buyer.store.writePlan(planOf({ [A]: 10n, [C]: 3n }));
+    await buyer.tick();
+    expect(chain.topUpFromWallet).toHaveBeenCalledTimes(1);
+    expect(buyer.renewals.get(1)?.refusal?.code).toBe('TopUpOutcomeUnknown');
+    // One payment, for both services.
+    expect((await steps(buyer))[0]).toMatchObject({ fromEpoch: 1, refusal: 'TopUpOutcomeUnknown', budgets: 2, each: String(8n * TRAC) });
+    await lost.mine();
+    await buyer.tick();
+    expect(await budgets()).toEqual({ [A]: 10n, [B]: 5n, [C]: 3n });
+    expect(chain.topUpFromWallet).toHaveBeenCalledTimes(1);
+  });
+
+  it('is shown as a payment of its own beside another one whose outcome is not known either', async () => {
+    loseAnswer();
+    const buyer = buyerOf();
+    await buyer.tick();
+    loseAnswer();
+    await buyer.store.writePlan(planOf({ [A]: 10n, [B]: 5n, [C]: 3n }));
+    await buyer.tick();
+    expect((await steps(buyer)).slice(0, 3)).toMatchObject([
+      { fromEpoch: 1, refusal: 'TopUpOutcomeUnknown', budgets: 1, each: String(5n * TRAC) },
+      { fromEpoch: 1, refusal: 'TopUpOutcomeUnknown', budgets: 1, each: String(3n * TRAC) },
+      { fromEpoch: 2, state: 'scheduled' },
+    ]);
   });
 
   it('is not paid again while an endpoint does not show it yet, and nothing is said', async () => {

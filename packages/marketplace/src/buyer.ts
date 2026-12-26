@@ -449,12 +449,12 @@ export class Buyer {
     // the buyer's queue, once the fundings and top-ups before are done: a service one of them added is not added again.
     const open = await this.exclusive(async () => {
       const upgrade = await this.upgradeNow(plan, subscriptionId, await this.chain.getBudgets(subscriptionId));
-      if (upgrade.add.length === 0) return upgrade.key;
+      if (upgrade.add.length === 0) return upgrade.open[0]?.key;
       const key = planTopUpKey(subscriptionId, upgrade.add);
       try {
         const { cost } = await this.keyedTopUp(subscriptionId.toLowerCase(), upgrade.add, key);
         this.log(`added ${upgrade.add.length} service(s) to epoch ${epoch}, cost ${ethers.formatEther(cost ?? 0n)} TRAC`);
-        return upgrade.key;
+        return upgrade.open[0]?.key;
       } catch (err) {
         // Its key free, nothing went. Else it may have: the next ticks look for it, and send nothing.
         if (!(await this.topUpKeysNow()).has(key)) throw err;
