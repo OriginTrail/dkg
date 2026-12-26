@@ -42,6 +42,8 @@ function scriptedChain(endpointCount = 1) {
     /** What comes of a registration that is sent again while its nonce is free, and each of these. */
     again: 'no answer' as 'mined' | 'no answer' | Error,
     sentAgain: [] as SentContextGraphRegistration[],
+    /** Happens while it waits for the receipt, before it is sent with higher fees. */
+    beforeRaise: undefined as (() => Promise<void>) | undefined,
     /** Whether the adapter can read what the transaction registers. */
     readable: true,
   };
@@ -68,10 +70,11 @@ function scriptedChain(endpointCount = 1) {
     requireCurrent?: (call: SentContextGraphRegistrationCall | undefined) => Promise<void>,
   ) => {
     const { params } = state.sent.find(({ nonce }) => nonce === sent.nonce)!;
-    await requireCurrent?.(state.readable ? {
+    const call = state.readable ? {
       nameHash: params.nameHash!, accessPolicy: params.accessPolicy, publishPolicy: params.publishPolicy,
       publishAuthorityAccountId: params.publishAuthorityAccountId ?? 0n, participantAgents: params.participantAgents ?? [],
-    } : undefined);
+    } : undefined;
+    await requireCurrent?.(call);
     if (sent.nonce < state.count) throw new Error('nonce too low');
     state.sentAgain.push(sent);
     if (state.again === 'mined') {
@@ -81,7 +84,9 @@ function scriptedChain(endpointCount = 1) {
       return BigInt(state.graphs);
     }
     if (state.again !== 'no answer') throw state.again;
-    // The wait for the receipt sends it with higher fees, and that is lost, too.
+    // The wait for the receipt sends it with higher fees, unless the graph has changed, and that is lost, too.
+    await state.beforeRaise?.();
+    await requireCurrent?.(call);
     await beforeBroadcast?.({ ...sent, txHash: `${sent.txHash}+`, signedTx: `${sent.signedTx}+` });
     throw new Error('timed out waiting for a receipt');
   };
@@ -302,6 +307,72 @@ describe('a registration that is left pending', () => {
       });
       expect(await staysPending()).toContain(`Only in that transaction: ${ANA}.`);
       expect(state.sentAgain).toHaveLength(0);
+    });
+
+    /** Metadata of another node changes who can read the graph. */
+    const setAccess = async (agent: any, access: 'public' | 'private'): Promise<void> => {
+      const row = { subject: `did:dkg:context-graph:${ID}`, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY };
+      await agent.store.deleteByPattern(row);
+      await agent.store.insert([{ ...row, graph: `did:dkg:context-graph:${ID}/_meta`, object: `"${access}"` }]);
+      agent.contextGraphMetaProjection.markDirty(ID);
+    };
+
+    it.each([
+      ['private', false, 'It registers a public graph, and the graph on this node is private now.'],
+      ['public', true, 'It registers a private graph, and the graph on this node is public now.'],
+    ] as const)('is not sent again when the access policy becomes %s after the lookup, while the wallet is busy', async (access, isPrivate, differs) => {
+      const { chain, agent, staysPending, state } = await leftOpen('no answer', { isPrivate });
+      state.again = 'mined';
+      const resend = (chain as any).resendContextGraphRegistration;
+      Object.assign(chain, {
+        resendContextGraphRegistration: async (...args: unknown[]) => {
+          await setAccess(agent(), access);
+          return resend(...args);
+        },
+      });
+      expect(await staysPending(/is not sent again/)).toContain(differs);
+      expect([state.sentAgain.length, state.graphs]).toEqual([0, 0]);
+    });
+
+    it('is not sent with higher fees when the access policy changes during the wait', async () => {
+      const { agent, staysPending, state } = await leftOpen('no answer', { isPrivate: false });
+      const record = () => new LocalContextGraphRegistrationStatusStore({ store: agent().store, markProjectionDirty: () => undefined }).readSent(ID);
+      const sent = await record();
+      state.beforeRaise = () => setAccess(agent(), 'private');
+      expect(await staysPending(/is not sent again/)).toContain('It registers a public graph, and the graph on this node is private now.');
+      expect(state.sentAgain).toHaveLength(1);
+      expect(await record()).toEqual(sent);
+    });
+
+    it('is found when it is mined although a version with higher fees was not wanted any more', async () => {
+      const { agent, chain, register, state, status } = await leftOpen('no answer', { isPrivate: false });
+      state.again = 'mined';
+      const resend = (chain as any).resendContextGraphRegistration;
+      Object.assign(chain, {
+        resendContextGraphRegistration: async (sent: unknown, keep: unknown, requireCurrent: (call: unknown) => Promise<void>) => {
+          const id = await resend(sent, keep, requireCurrent);
+          await expect(requireCurrent(undefined)).rejects.toThrow('has changed since');
+          return id;
+        },
+      });
+      await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+      expect(await status()).toBe('registered');
+      expect((await agent().getCgMeta(ID)).accessPolicy).toBe('public');
+    });
+
+    it('is not used for the graph when the access policy changes while it is mined', async () => {
+      const { agent, chain, register, state, status } = await leftOpen('no answer', { isPrivate: false });
+      state.again = 'mined';
+      const resend = (chain as any).resendContextGraphRegistration;
+      Object.assign(chain, {
+        resendContextGraphRegistration: async (...args: unknown[]) => {
+          const id = await resend(...args);
+          await setAccess(agent(), 'private');
+          return id;
+        },
+      });
+      await expect(register()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringContaining('its registration 1 is public, the graph on this node is private') });
+      expect(await status()).toBe('pending');
     });
 
     it('is sent again when only the order and the case of the members differ', async () => {

@@ -142,6 +142,8 @@ describe('a registration that is sent again', () => {
     expect(ethers.Transaction.from(kept.at(-1)!.signedTx).maxFeePerGas).toBe(60_000_000_000n);
   });
 
+  const GWEI = 1_000_000_000n;
+
   it('is the first one when that was mined meanwhile', async () => {
     const { again, mine, kept, sent } = await lost();
     await mine(kept.at(-1)!.signedTx);
@@ -210,8 +212,35 @@ describe('a registration that is sent again', () => {
     expect(wanted).not.toHaveBeenCalled();
     free.resolve();
     expect((await settled(Promise.all([before, last]))).error).toBeUndefined();
-    expect(wanted).toHaveBeenCalledOnce();
+    expect(wanted).toHaveBeenCalled();
     expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
+  });
+
+  it('is compared after the read of the fees and after it is kept, right before each send', async () => {
+    const { again, adapter, state, swallowed, kept, keep } = await lost();
+    state.swallow = true;
+    const versions = swallowed.length;
+    let wanted = true;
+    const ask = async () => { if (!wanted) throw new Error('the graph has changed'); };
+
+    // It changes while the fees are read.
+    const provider = adapter.providers[0];
+    const { getBlock } = provider;
+    provider.getBlock = async (tag: string) => { wanted = false; return getBlock(tag); };
+    expect((await again(undefined, undefined, ask)).error.message).toBe('the graph has changed');
+    expect(swallowed).toHaveLength(versions);
+    provider.getBlock = getBlock;
+
+    // It changes while a version with higher fees is stored: at once, and during the wait for the receipt.
+    const changes = async (signed: SentContextGraphRegistration) => { await keep(signed); wanted = false; };
+    wanted = true;
+    state.baseFeePerGas = 50n * GWEI;
+    expect((await again(kept[0], changes, ask)).error.message).toBe('the graph has changed');
+    expect(swallowed).toHaveLength(versions);
+    wanted = true;
+    state.baseFeePerGas = 100n;
+    expect((await again(kept[0], changes, ask)).error.message).toContain('timed out');
+    expect(swallowed.slice(versions).map(({ hash }) => hash)).toEqual([kept[0]!.txHash]);
   });
 
   it('comes before a write that is asked for right after it, and leaves the next nonces as they are', async () => {

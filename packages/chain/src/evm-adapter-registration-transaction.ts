@@ -94,8 +94,11 @@ export class RegistrationTransactionMethods extends EVMChainAdapterBase {
     const { nonce } = tx;
     const receipt = await this.withSerializedSignerWrite(signer, async ({ markProgress }) => {
       if (this.sentNonces.usedByAnother(signer.address, nonce, tx.data)) throw new Error(`another transaction of this node has nonce ${nonce}`);
-      await requireCurrent(sentRegistrationCall(this.contracts.contextGraphs!, tx.data));
-      const { signedTx, txHash, nextNonce, maxReplacements } = await this.pricedForNow(sent.signedTx, beforeBroadcast);
+      const stillCurrent = () => requireCurrent(sentRegistrationCall(this.contracts.contextGraphs!, tx.data));
+      // Asked before a version is kept, so that none is kept in vain, and again right before it is sent.
+      const keep: BeforeRegistrationBroadcast = async (signed) => { await stillCurrent(); await beforeBroadcast(signed); };
+      const { signedTx, txHash, nextNonce, maxReplacements } = await this.pricedForNow(sent.signedTx, keep);
+      await stillCurrent();
       this.unminedSpends.record(signer.address, { to: tx.to, nonce }, ethers.MaxUint256);
       await this.broadcastSignedTransactionWithRetries(signedTx, txHash, LABEL);
       if (nextNonce < nonce) throw new Error(`it has nonce ${nonce}, and the wallet's transaction with nonce ${nextNonce} has to be mined before it`);
@@ -103,7 +106,7 @@ export class RegistrationTransactionMethods extends EVMChainAdapterBase {
       const waitMs = Math.ceil(this.receiptTimeoutMs / (1 + MAX_STUCK_TRANSACTION_DEADLINE_RENEWALS));
       const recovery = this.createStuckTransactionRecovery({
         signer, signedTx, txHash, nonce, label: LABEL, maxReplacements,
-        beforeBroadcast: beforeReplacement(beforeBroadcast, signer.address), onReplaced: markProgress,
+        beforeBroadcast: beforeReplacement(async (signed) => { await keep(signed); await stillCurrent(); }, signer.address), onReplaced: markProgress,
       }, waitMs);
       return this.unminedSpends.settledBy(signer.address, nonce, this.waitForReceiptWithFailover(txHash, LABEL, recovery, waitMs))
         .catch(explainOutOfGasRevert(signedTx));

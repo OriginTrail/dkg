@@ -775,13 +775,14 @@ export class ContextGraphMethods extends DKGAgentBase {
       const sent = await admitStoreStep(() => registrationStatuses.readSent(id));
       let open: OpenContextGraphRegistration | undefined;
       try {
-        const reconciledIsCurated = await this.isPrivateContextGraph(id);
-        const claim = await nameClaimFor(reconciledIsCurated ? LOCAL_ACCESS_CURATED : LOCAL_ACCESS_OPEN);
+        const claimNow = async () => nameClaimFor(await this.isPrivateContextGraph(id) ? LOCAL_ACCESS_CURATED : LOCAL_ACCESS_OPEN);
+        const claim = await claimNow();
         const { nameHash } = claim;
         open = await lookUpOpenContextGraphRegistration(this.chain, claim, sent);
-        open = await sendOpenContextGraphRegistrationAgain(this.chain, claim, sent, open, opts ?? {}, keepSent, asRegistration);
+        open = await sendOpenContextGraphRegistrationAgain(this.chain, claimNow, sent, open, opts ?? {}, keepSent, asRegistration);
         const resolvedOnChainId = open.own?.contextGraphId;
         if (resolvedOnChainId !== undefined) {
+          const reconciledIsCurated = open.own?.accessPolicy === LOCAL_ACCESS_CURATED;
           await storeOwner(reconciledIsCurated);
           // Same placement rule as a clean registration: a curated graph's
           // binding lives only in its `_meta`.
