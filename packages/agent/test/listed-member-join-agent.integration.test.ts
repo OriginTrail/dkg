@@ -11,7 +11,7 @@ import { ethers } from 'ethers';
 import type { DKGAgent } from '../src/index.js';
 import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
 import { JOIN_DELEGATION_VALIDITY_MS } from '../src/dkg-agent-constants.js';
-import { curatorNodeProofSource, curatorPeerDiscovery, ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
+import { ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
 import { joinRequestOfUser } from '../src/requester-join-policy.js';
 import {
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
@@ -26,9 +26,7 @@ stopNodesAfterEach();
 
 /** A peer that has none of the requests. */
 const STRANGER = '12D3KooWNobodysRequest';
-const peersOf = (agent: DKGAgent, contextGraphId: string) => (
-  curatorPeerDiscovery(ListedMemberJoinMethods.curatorNodeHost(agent), contextGraphId)
-);
+const peersOf = (agent: DKGAgent, contextGraphId: string) => ListedMemberJoinMethods.curatorPeerDiscovery(agent, contextGraphId);
 
 describe('the agent\'s side of a listed member\'s join', () => {
   it('dials a curator that only the directory names, with the time a join by hand gives it', async () => {
@@ -576,7 +574,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const foreign = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
     curator.agent.subscribeToContextGraph(foreign);
     curator.agent.subscribeToContextGraph('no-wallet-in-this-id');
-    const proves = curatorNodeProofSource(ListedMemberJoinMethods.curatorNodeHost(curator.agent), always);
+    const proves = ListedMemberJoinMethods.curatorNodeProofSource(curator.agent, always);
     expect(proves.ownWalletGraphs()).toEqual([contextGraphId]);
     expect(await proves.curatorSigner(contextGraphId))
       .toEqual({ address: curator.address, privateKey: curator.wallet.privateKey });
