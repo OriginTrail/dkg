@@ -153,8 +153,12 @@ export interface SentKnowledgeAssetExtension {
   txHashes: string[];
 }
 
-/** What became of an extension: it was mined, in `epoch` where the chain can tell; it never can be; or `null` while it still can. */
-export type KnowledgeAssetExtensionOutcome = { mined: { hash: string; epoch?: number } } | { never: true } | null;
+/**
+ * What became of an extension: it was mined, in `epoch` where the chain can tell; it never can be; or `null` while it
+ * still can. `endEpoch` is there when no receipt is left to show it was mined, only its nonce used and the asset's end
+ * epoch moved to this one: less than its own epochs further, it was somebody else's extension that moved it.
+ */
+export type KnowledgeAssetExtensionOutcome = { mined: { hash: string; epoch?: number; endEpoch?: number } } | { never: true } | null;
 
 /** `ServiceSubscriptions.currentWindowAllowance`. */
 export interface WindowAllowance {

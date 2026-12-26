@@ -163,7 +163,7 @@ describe('an extension whose answer was lost, on the EVM adapter', () => {
 
   it('was mined, too, when the end epoch moved and no endpoint has a receipt, but not when its receipt says it reverted', async () => {
     const moved = { count: NONCE + 1, endEpoch: 25n };
-    expect((await lost({ endpoints: [moved] })).outcome).toEqual({ mined: { hash: '0x02' } });
+    expect((await lost({ endpoints: [moved] })).outcome).toEqual({ mined: { hash: '0x02', endEpoch: 25 } });
     expect((await lost({ receipts: { '0x01': { status: 0 } }, endpoints: [moved] })).outcome).toEqual({ never: true });
   });
 
