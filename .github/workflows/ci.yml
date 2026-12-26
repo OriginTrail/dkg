@@ -943,7 +943,8 @@ jobs:
     needs: [changes, build, evm-node-test-artifacts]
     if: needs.changes.outputs.tornado_publisher == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # The longest publisher shard takes 8 to 9 minutes on hosted runners (2026-12).
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['tornado-publisher'] }}
@@ -1081,7 +1082,8 @@ jobs:
     needs: [changes, build, evm-node-test-artifacts]
     if: needs.changes.outputs.bura_cli == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # The longest CLI shard takes 14 minutes on hosted runners (2026-12), and took 18 on a slow one.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['bura-cli'] }}
@@ -1757,7 +1759,8 @@ jobs:
     name: "Tornado: Solidity coverage (nightly and manual runs)"
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Took 44 to 58 minutes on hosted runners (2026-12), depending on the machine.
+    timeout-minutes: 90
     if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && github.event_name != 'push'
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
