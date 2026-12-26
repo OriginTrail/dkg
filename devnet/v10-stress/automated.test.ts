@@ -1441,11 +1441,16 @@ describe('V10 chain — stress + scenario validation', () => {
       ['function updateAsk(uint72,uint96)'],
       opWallet,
     ) as ethers.Contract;
-    await (
-      await profile.updateAsk(node7.identityId, ethers.parseEther('1'), {
+    const updateAsk = async (): Promise<ethers.TransactionResponse> =>
+      profile.updateAsk(node7.identityId, ethers.parseEther('1'), {
         nonce: await nextNonceFor(s.provider, opWallet.address),
-      })
-    ).wait();
+      });
+    const askTx = await updateAsk().catch((error: { code?: string }) => {
+      // Node 7 sends from this wallet too, and its own transaction can take the number first.
+      if (error.code !== 'NONCE_EXPIRED' && error.code !== 'REPLACEMENT_UNDERPRICED') throw error;
+      return updateAsk();
+    });
+    await askTx.wait();
     console.log(`phase 3: node 7 ask updated to 1 TRAC`);
 
     // RS verification — wait for node 7 to submit a proof within 120s.
