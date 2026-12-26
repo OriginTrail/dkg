@@ -11,7 +11,7 @@ import { Rfc64PeerRefusedReplayErrorV1 } from '../rfc64/public-catalog-transport
  * never one of them, and one that disconnects is dropped.
  */
 interface GraphRefusals {
-  /** The accepted policy, member list included, that the requests were made under. */
+  /** The accepted policy that the requests were made under. Its digest does not cover the member list. */
   policyDigest?: string;
   /** A whole schedule of requests was made under that policy. */
   scheduleUsedUp: boolean;
@@ -32,7 +32,10 @@ export function noteReplayAnswer(agent: object, contextGraphId: string, peerId: 
   if (!peers.has(peerId)) peers.set(peerId, false);
 }
 
-/** Requests under this policy are asked for. A new policy or member list is a reason to wait for every member again. */
+/**
+ * Requests under this policy are asked for. Another policy is a reason to wait for every member again. A changed
+ * member list is not: it gets one round of requests at once, and then one with each pass.
+ */
 export function beginReplaySchedule(agent: object, contextGraphId: string, policyDigest: string): void {
   const graph = refusalsOf(agent, contextGraphId);
   if (graph.policyDigest === policyDigest) return;

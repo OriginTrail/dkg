@@ -111,7 +111,7 @@ describe('the requests of a joined member while another member refuses it', () =
     expect(node.rounds()).toBe(10 + 12);
     clearInterval(passes);
 
-    // A changed member list is a reason to wait for that member again.
+    // Another policy is a reason to wait for that member again.
     node.recover(undefined, `0x${'22'.repeat(32)}`);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(node.rounds()).toBe(10 + 12 + 9);
@@ -161,7 +161,7 @@ describe('the requests of a joined member while another member refuses it', () =
     await node.dispatcher.closeAndDrain();
   });
 
-  it('leave the refusing member to the next schedule when the member list changes', async () => {
+  it('leave the refusing member to the next schedule when another policy is accepted', async () => {
     const node = joinedNode();
     node.recover();
     await vi.advanceTimersByTimeAsync(6_000);
@@ -171,6 +171,36 @@ describe('the requests of a joined member while another member refuses it', () =
     // Nine of the new schedule, and one last round of the earlier one.
     expect(node.rounds()).toBe(4 + 9 + 1);
     await node.dispatcher.closeAndDrain();
+  });
+
+  it.each([
+    ['while it waits', 0],
+    ['during a round', 200],
+  ])('use up a try when a round fails and a new demand arrives %s', async (_when, requestMs) => {
+    const dispatcher = new Rfc64BackgroundWorkDispatcherV1(vi.fn());
+    const agent = {};
+    const started = Date.now();
+    const asked: number[] = [];
+    const ask = () => scheduleAcceptedCatalogRecovery(agent, GRAPH, '0x1', {}, {
+      schedule: (workKey, work) => { dispatcher.scheduleKeyed(workKey, work); },
+      // What comes before the request to the peers fails, and is left out only when no quick retry is left.
+      request: async (_signal, { quickRetryLeft }) => {
+        if (requestMs > 0) {
+          if (quickRetryLeft) ask();
+          await new Promise((resolve) => { setTimeout(resolve, requestMs); });
+        }
+        if (quickRetryLeft) throw new Error('not carried over yet');
+        asked.push(Date.now() - started);
+        return { requested: 1 };
+      },
+      status: () => null,
+    });
+    ask();
+    const demands = setInterval(ask, 3_000);
+    await vi.advanceTimersByTimeAsync(5_500);
+    clearInterval(demands);
+    expect(asked.length).toBeGreaterThan(0);
+    await dispatcher.closeAndDrain();
   });
 
   it('take one round when only a node outside of the graph is refused, or without a join', async () => {

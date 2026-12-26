@@ -18,8 +18,8 @@ export interface AcceptedCatalogRecoveryOptions {
 
 export interface AcceptedCatalogRecoveryPorts {
   schedule(workKey: string, work: (signal: AbortSignal) => Promise<void>): void;
-  /** One request to every connected peer: how many answered. */
-  request(signal: AbortSignal): Promise<Readonly<{ requested: number }>>;
+  /** One request to every connected peer: how many answered. `quickRetryLeft`: a failure is tried again soon. */
+  request(signal: AbortSignal, round: Readonly<{ key: string; quickRetryLeft: boolean }>): Promise<Readonly<{ requested: number }>>;
   status(): Readonly<{ failed?: boolean; unverified?: boolean }> | null | undefined;
 }
 
@@ -36,7 +36,7 @@ const runsByAgent = new WeakMap<object, Map<string, RecoveryRun>>();
  * Ask the connected peers for their catalog lists once an authority was
  * accepted, and again on a bounded schedule while something is missing. A
  * demand that arrives while the schedule sleeps gets its round at once and
- * leaves the schedule where it was.
+ * leaves the schedule where it was, unless the round before it failed.
  */
 export function scheduleAcceptedCatalogRecovery(
   agent: object, contextGraphId: string, policyDigest: string,
@@ -59,7 +59,7 @@ export function scheduleAcceptedCatalogRecovery(
     const run: RecoveryRun = { options: latest, demanded: false, wake: null };
     active.set(workKey, run);
     try {
-      await runRecovery(agent, contextGraphId, policyDigest, run, ports, signal);
+      await runRecovery(agent, contextGraphId, policyDigest, workKey, run, ports, signal);
     } finally {
       active.delete(workKey);
       // Asked for after the last round had already decided to end.
@@ -70,8 +70,11 @@ export function scheduleAcceptedCatalogRecovery(
   ports.schedule(workKey, work);
 }
 
+const retryDelayMs = (run: RecoveryRun, attempt: number): number | undefined =>
+  (run.options.awaitsProviderAuthorization ? JOINED_RETRY_DELAYS_MS : RETRY_DELAYS_MS)[attempt];
+
 async function runRecovery(
-  agent: object, contextGraphId: string, policyDigest: string,
+  agent: object, contextGraphId: string, policyDigest: string, key: string,
   run: RecoveryRun, ports: AcceptedCatalogRecoveryPorts, signal: AbortSignal,
 ): Promise<void> {
   for (let attempt = 0; ;) {
@@ -79,22 +82,26 @@ async function runRecovery(
     let failure: { readonly error: unknown } | undefined;
     let complete = false;
     try {
-      const { requested } = await ports.request(signal);
+      const { requested } = await ports.request(signal, { key, quickRetryLeft: retryDelayMs(run, attempt) !== undefined });
       complete = isComplete(agent, contextGraphId, policyDigest, run.options, ports, requested);
     } catch (error) {
       if (signal.aborted) throw signal.reason ?? error;
       failure = { error };
     }
-    if (run.demanded) continue;
+    // A failed round uses up a try also when a demand follows it. Otherwise frequent demands would keep
+    // `quickRetryLeft` true for ever, and a first step that fails would keep the peers from being asked.
+    if (run.demanded) {
+      if (failure !== undefined) attempt += 1;
+      continue;
+    }
     if (complete) return;
-    const delays = run.options.awaitsProviderAuthorization ? JOINED_RETRY_DELAYS_MS : RETRY_DELAYS_MS;
-    const delayMs = delays[attempt];
+    const delayMs = retryDelayMs(run, attempt);
     if (delayMs === undefined) {
       endReplaySchedule(agent, contextGraphId, policyDigest);
       if (failure !== undefined) throw failure.error;
       return;
     }
-    if (await sleepUnlessWoken(run, delayMs, signal)) attempt += 1;
+    if (await sleepUnlessWoken(run, delayMs, signal) || failure !== undefined) attempt += 1;
   }
 }
 
