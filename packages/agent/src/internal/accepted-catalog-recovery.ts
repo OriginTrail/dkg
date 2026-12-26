@@ -35,8 +35,8 @@ const runsByAgent = new WeakMap<object, Map<string, RecoveryRun>>();
 /**
  * Ask the connected peers for their catalog lists once an authority was
  * accepted, and again on a bounded schedule while something is missing. A
- * demand that arrives while the schedule sleeps gets its round at once and
- * leaves the schedule where it was, unless the round before it failed.
+ * demand that arrives while the schedule sleeps gets its round at once, and the
+ * schedule's next round still comes when it was due, unless the one before failed.
  */
 export function scheduleAcceptedCatalogRecovery(
   agent: object, contextGraphId: string, policyDigest: string,
@@ -77,7 +77,14 @@ async function runRecovery(
   agent: object, contextGraphId: string, policyDigest: string, key: string,
   run: RecoveryRun, ports: AcceptedCatalogRecoveryPorts, signal: AbortSignal,
 ): Promise<void> {
-  for (let attempt = 0; ;) {
+  let attempt = 0;
+  /** When the schedule's next round is due. A demand before that gets a round of its own and doesn't move it. */
+  let nextRoundAtMs: number | undefined;
+  const useUpTry = (): void => {
+    attempt += 1;
+    nextRoundAtMs = undefined;
+  };
+  for (;;) {
     run.demanded = false;
     let failure: { readonly error: unknown } | undefined;
     let complete = false;
@@ -91,7 +98,7 @@ async function runRecovery(
     // A failed round uses up a try also when a demand follows it. Otherwise frequent demands would keep
     // `quickRetryLeft` true for ever, and a first step that fails would keep the peers from being asked.
     if (run.demanded) {
-      if (failure !== undefined) attempt += 1;
+      if (failure !== undefined) useUpTry();
       continue;
     }
     if (complete) return;
@@ -101,7 +108,8 @@ async function runRecovery(
       if (failure !== undefined) throw failure.error;
       return;
     }
-    if (await sleepUnlessWoken(run, delayMs, signal) || failure !== undefined) attempt += 1;
+    nextRoundAtMs ??= Date.now() + delayMs;
+    if (await sleepUnlessWoken(run, Math.max(0, nextRoundAtMs - Date.now()), signal) || failure !== undefined) useUpTry();
   }
 }
 
