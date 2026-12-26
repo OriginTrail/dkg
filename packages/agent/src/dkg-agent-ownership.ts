@@ -627,8 +627,7 @@ export class OwnershipMethods extends DKGAgentBase {
    * Authorise the sender of a join-approved/rejected notification for
    * `(contextGraphId, agentAddress)`. Tries two sources, in order:
    *
-   *   1. The invite-supplied curator persisted with this exact requester
-   *      generation, and the other peers that the node sent it to
+   *   1. The peers persisted with this exact requester generation
    *      (`mayDecideJoinRequest`). Persisting them before transport both closes
    *      the immediate-decision race and survives requester restart.
    *   2. `joinRequestAcceptedBy` — the legacy in-memory record of peers that
