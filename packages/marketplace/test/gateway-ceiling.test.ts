@@ -513,7 +513,7 @@ it.each([['by hash', 0], ['by number', 1]] as const)('is read once for each call
   }
 });
 
-describe('a budget whose balance was read before that look at it failed', () => {
+describe('a budget of which a look read what was used before it failed', () => {
   const changed = async (): Promise<never> => { throw new SettlementChanged('another block by now'); };
   /** The chain before another node's 240 landed, which the looks after a failed one are at. */
   let older: () => Promise<SettlementView>;
@@ -533,7 +533,8 @@ describe('a budget whose balance was read before that look at it failed', () => 
     ['its block was not confirmed', { verifyCanonical: noAnswer }],
     ['its block was replaced', { verifyCanonical: changed }],
     ['a nonce showed that its block was replaced', { nonceWord: changed }],
-  ])('has no more left than that balance shows, though an older block has it: %s', async (_how, how) => {
+    ['what was left there did not come', { budgetLeft: noAnswer }],
+  ])('has no more left than that shows, though an older block has it: %s', async (_how, how) => {
     readOnly(fixture.gatewayChain, 'by hash', () => (next.shift() ?? blockNow)());
     // 240 used and 120 on its way: 600 is over 950. It is read three times, for a block that is as late.
     next = Array(3).fill(failing(how)).flat();
@@ -546,14 +547,24 @@ describe('a budget whose balance was read before that look at it failed', () => 
     expect(next).toEqual([]);
   });
 
-  it('has no more left than that where the older block is then read by its number', async () => {
-    const [atNewest, atOlder] = failing({ verifyCanonical: noAnswer });
+  it.each<[string, Partial<SettlementView>]>([
+    ['its block was not confirmed', { verifyCanonical: noAnswer }], ['what was left there did not come', { budgetLeft: noAnswer }],
+  ])('has no more left than that where the older block is then read by its number: %s', async (_how, how) => {
+    const [atNewest, atOlder] = failing(how);
     vi.spyOn(fixture.gatewayChain, 'settlementSnapshot').mockImplementation(async (look = 'newest') => {
       if (look === 'older') throw new SettlementUnreadable('this kind of read is not supported', 'unsupported');
       return (look === 'newest' ? atNewest! : atOlder!)();
     });
     expect(await call(upTo(600))).toMatchObject(busy);
     await served(upTo(590));
+  });
+
+  it('is never asked what is left there where it did not tell that: no later look could go by it', async () => {
+    readOnly(fixture.gatewayChain, 'by hash', () => (next.shift() ?? blockNow)());
+    const budgetLeft = vi.fn(noAnswer);
+    next = failing({ budgetUsed: noAnswer, budgetLeft });
+    await served(upTo(600));
+    expect([next, budgetLeft.mock.calls]).toEqual([[], []]);
   });
 });
 

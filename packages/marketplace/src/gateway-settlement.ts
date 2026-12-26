@@ -52,7 +52,7 @@ const smallest = (a: bigint, b: bigint): bigint => (a < b ? a : b);
 /**
  * What is known of a budget while a call looks what it has left: the most it was funded with, and the most that was used
  * of it. Neither ever goes down, so a read that shows less of one is of an older block, and lacks what was used since. That
- * goes for each look of a read, also for one that failed once it had the balance: the next is at an older block.
+ * goes for each look of a read, also for one that failed once it was told what was used: the next is at an older block.
  */
 export class Known {
   used = 0n;
@@ -60,11 +60,17 @@ export class Known {
   /** @param funded the budget's value as it was listed */
   constructor(private funded: bigint) {}
 
+  /** Add what a look was told was used by its block. */
+  addUsed(used: bigint): bigint {
+    this.used = largest(this.used, used);
+    return used;
+  }
+
   /** Add what a read shows: `true` when it is older than what was known. */
   add({ funded, used }: Pick<Reading, 'funded' | 'used'>): boolean {
     const older = funded < this.funded || used < this.used;
     this.funded = largest(this.funded, funded);
-    this.used = largest(this.used, used);
+    this.addUsed(used);
     return older;
   }
 }
@@ -94,13 +100,27 @@ async function readBalances(
 ): Promise<{ balances: Balance[]; landed?: FoundLanded }> {
   return readAtSettlement(chain, async ({ reader, evidence }: SettlementRead) => {
     const byHash = evidence === 'anchored';
-    const [read, before] = await Promise.all([
-      Promise.all(items.map(async item => {
-        const [left, used] = await Promise.all([reader.budgetLeft(id, item.index), reader.budgetUsed(id, item.index)]);
-        return { ...item, left, used };
-      })),
+    const [used, before] = await Promise.all([
+      Promise.all(items.map(async ({ index }, position) => known[position]!.addUsed(await reader.budgetUsed(id, index)))),
       reader.ancestry && foundBefore(reader.ancestry, latest),
     ]);
+    // Asked for only now: alone it would not tell what was used, as the budget may have been topped up. It is awaited after
+    // the nonces, as a look that ends early would leave some to be asked for after it.
+    const left = items.map(({ index }) => reader.budgetLeft(id, index));
+    // Read by number, a nonce is no proof that a call landed which was not seen to.
+    const mayCount = ({ released }: Charge) => byHash || released;
+    const uncertain = items.flatMap(({ view }, position) => used[position] === 0n ? [] : view.charges.filter(mayCount))
+      .map(({ call }) => call).filter(call => !before?.calls.has(call.callId));
+    let found = new Set<string>();
+    let problem: unknown;
+    try {
+      found = await usedCalls(reader, uncertain);
+    } catch (error) {
+      // The calls asked for keep their holds. If a read found that the block changed, the balances do not count either:
+      // `readAtSettlement` then reads again, or ends with that.
+      problem = error;
+    }
+    const read = (await Promise.all(left)).map((value, position) => ({ ...items[position]!, left: value, used: used[position]! }));
     // By hash, the two add up to what it was funded with by that block: it may have been topped up since its value was read.
     // By number, they may be of two blocks, from two nodes behind an endpoint's address: more than it is listed with is no
     // funding then. That is asked for again first, as it may have been topped up.
@@ -112,19 +132,6 @@ async function readBalances(
     });
     // Known from here on, also where this look fails yet.
     observed.forEach((reading, position) => known[position]!.add(reading));
-    // Read by number, a nonce is no proof that a call landed which was not seen to.
-    const mayCount = ({ released }: Charge) => byHash || released;
-    const uncertain = observed.flatMap(({ used, view }) => used === 0n ? [] : view.charges.filter(mayCount))
-      .map(({ call }) => call).filter(call => !before?.calls.has(call.callId));
-    let found = new Set<string>();
-    let problem: unknown;
-    try {
-      found = await usedCalls(reader, uncertain);
-    } catch (error) {
-      // The calls asked for keep their holds. If a read found that the block changed, the balances do not count either:
-      // `readAtSettlement` then reads again, or ends with that.
-      problem = error;
-    }
     const isIn = (c: Charge) => mayCount(c) && Boolean(found.has(c.call.callId) || before?.calls.has(c.call.callId));
     const balances = observed.map(item => balanceOf({ ...item, problem: problem ?? item.problem }, isIn, byHash));
     const words = new Set(uncertain.filter(call => found.has(call.callId)).map(wordOf));

@@ -264,6 +264,40 @@ describe('calls found landed before', () => {
     expect(words).toEqual([0n, 1n, 2n, 3n]);
   });
 
+  it('are asked for together with what is left, once it is known what was used', async () => {
+    const { genesis, viewOf, send, read, right } = setUp();
+    send(1);
+    const view = viewOf(after(genesis, 1));
+    const asked: string[] = [];
+    const noted = <A extends unknown[]>(what: string, of: (...args: A) => Promise<bigint>) => async (...args: A) => {
+      asked.push(`${what}?`);
+      await new Promise((done) => { setTimeout(done); });
+      asked.push(what);
+      return of(...args);
+    };
+    const [budgetLeft, budgetUsed, nonceWord] = [noted('left', view.budgetLeft), noted('used', view.budgetUsed), noted('nonces', view.nonceWord)];
+    expect((await read({ ...view, budgetLeft, budgetUsed, nonceWord })).left).toBe(right());
+    expect(asked).toEqual(['used?', 'used', 'left?', 'nonces?', 'left', 'nonces']);
+  });
+
+  it('are asked for to the end though what is left did not come before: one may show a fork, and no other read is made then', async () => {
+    const { state, genesis, viewOf, send, read } = setUp();
+    send(2_000);
+    const block = after(genesis, 2_000);
+    const forked = new SettlementForked('two blocks');
+    const failing = viewOf(block, {
+      budgetLeft: async () => { throw new ChainRpcTransportError('RPC_TIMEOUT', 'no answer'); },
+      nonceWord: async (_id, _seller, word) => {
+        if (word === 4n) throw forked;
+        // Of the first four, the last one's answer is the last to come.
+        for (let i = 0n; i <= word; i++) await new Promise((done) => { setTimeout(done); });
+        return 0n;
+      },
+    });
+    await expect(read(failing, block)).rejects.toBe(forked);
+    expect(state.opened).toBe(1);
+  });
+
   it('count at a numbered block only once this node saw them land, as before', async () => {
     const { book, calls, genesis, send, read, right } = setUp();
     send(2_000);

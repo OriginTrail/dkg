@@ -108,14 +108,16 @@ function world(way: Way, seed: number) {
   };
 
   const failures = [new SettlementChanged('another block by now'), new ChainRpcTransportError('RPC_TIMEOUT', 'no answer')];
-  /** A look at the budgets. One at the newest block may fail as it is opened, as its nonces are read, or at the end. */
+  /** A look at the budgets. One at the newest block may fail as it is opened, with half of a balance, as its nonces are read, or at the end. */
   const lookAt = (index: number, look: SettlementLook): SettlementView => {
     if (look !== 'newest') return view(index, some(BLOCKS_BACK));
     const [opened, failing] = [view(index, some()), async () => { throw failures[random(2)]!; }];
-    switch (unsteady ? random(6) : undefined) {
+    switch (unsteady ? random(8) : undefined) {
       case 0: throw new SettlementUnreadable('all are behind that block', 'behind');
       case 1: return { ...opened, verifyCanonical: failing };
       case 2: return { ...opened, nonceWord: async () => { throw failures[0]!; }, verifyCanonical: failing };
+      case 3: return { ...opened, budgetLeft: failing };
+      case 4: return { ...opened, budgetUsed: failing };
       default: return opened;
     }
   };
