@@ -39,11 +39,17 @@ let progress: DurableRecoveryProgress;
 /** The graphs that the node syncs. A node subscribes to a graph when a test first recovers it there. */
 let syncScope: readonly string[];
 /** As an agent does it: its progress record is told of every change. */
-const setScope = (graphs: readonly string[]) => { syncScope = graphs; progress.syncScopeChanged(new Set(graphs)); };
+const setScope = (graphs: readonly string[], scope: ReadonlySet<string> = new Set(graphs)) => {
+  syncScope = graphs;
+  progress.syncScopeChanged(scope);
+};
 const joinScope = (...graphs: string[]) => setScope([...syncScope, ...graphs]);
 const leaveScope = (graph: string) => setScope(syncScope.filter((id) => id !== graph));
 
-/** A request that is refused a sync slot counts the deferral itself. */
+/**
+ * A request that is refused a sync slot counts the deferral itself. The real one does so in
+ * sync-control-plane-reserve.test.ts, through the node's sync admission.
+ */
 const refusedSlot = (graph: string): Partial<DurableRecoverySlice['result']> => {
   syncProgressUsage.recordDurableDeferral(graph);
   return { deferredBackpressure: 1 };
@@ -54,27 +60,35 @@ const othersStore = (graphs = SYNC_PROGRESS_MAX_COUNTED_IDS, name = 'single') =>
   for (let index = 0; index < graphs; index += 1) progress.assetStored(`${name}-${index}`);
 };
 
-/** How many entries `write` looks up in any set, or visits in any set or map: by a loop, a copy or `forEach`. */
-function entriesRead(write: () => void): number {
-  let read = 0;
-  const iterators = [new Set().values(), new Map().values()].map((iterator) => Object.getPrototypeOf(iterator) as { next(): unknown });
-  const spies = iterators.map((iterator) => {
-    const next = iterator.next;
-    iterator.next = function counted(this: unknown) { read += 1; return next.call(this); };
-    return () => { iterator.next = next; };
-  });
-  for (const collection of [Set.prototype, Map.prototype] as Array<Pick<Set<unknown>, 'forEach' | 'size'>>) {
-    const forEach = collection.forEach;
-    collection.forEach = function counted(this: Set<unknown>, ...args) { read += this.size; forEach.apply(this, args); };
-    spies.push(() => { collection.forEach = forEach; });
+/** A sync scope that counts what is read of it: each lookup, and each graph that a walk over it visits. */
+class CountingScope implements ReadonlySet<string> {
+  private readonly graphs: ReadonlySet<string>;
+  private entriesRead = 0;
+
+  constructor(graphs: readonly string[]) { this.graphs = new Set(graphs); }
+
+  /** How many entries `use` reads. */
+  reads(use: () => void): number {
+    this.entriesRead = 0;
+    use();
+    return this.entriesRead;
   }
-  const has = Set.prototype.has;
-  Set.prototype.has = function counted(this: Set<unknown>, entry) { read += 1; return has.call(this, entry); };
-  try { write(); } finally {
-    Set.prototype.has = has;
-    for (const restore of spies) restore();
+
+  get size(): number { return this.graphs.size; }
+  has(graph: string): boolean { this.entriesRead += 1; return this.graphs.has(graph); }
+  forEach(visit: (graph: string, same: string, scope: ReadonlySet<string>) => void): void {
+    for (const graph of this) visit(graph, graph, this);
   }
-  return read;
+  *values(): Generator<string, undefined> {
+    for (const graph of this.graphs) { this.entriesRead += 1; yield graph; }
+    return undefined;
+  }
+  *entries(): Generator<[string, string], undefined> {
+    for (const graph of this) yield [graph, graph];
+    return undefined;
+  }
+  keys() { return this.values(); }
+  [Symbol.iterator]() { return this.values(); }
 }
 
 /** One node's recovery runner. Its sync slots are free unless `slots.free` says otherwise. */
@@ -638,14 +652,20 @@ describe('graphs recovering', () => {
   it('looks at a write only at its graph and those it displaces, however many the node syncs', async () => {
     const { recover } = node();
     const graphs = Array.from({ length: 5_000 }, (_, index) => `g${index}`);
-    setScope(graphs);
-    // The counter sees a walk over the scope, however it is made.
-    const scope = new Set(graphs);
-    for (const walk of [() => [...scope], () => new Set(scope), () => scope.forEach(() => {}), () => { for (const graph of scope) void graph; }]) {
-      expect(entriesRead(walk)).toBeGreaterThanOrEqual(graphs.length);
-    }
+    const scope = new CountingScope(graphs);
+    setScope(graphs, scope);
     let mostRead = 0;
-    const store = (graph: string) => { mostRead = Math.max(mostRead, entriesRead(() => progress.assetStored(graph))); };
+    const store = (graph: string) => { mostRead = Math.max(mostRead, scope.reads(() => progress.assetStored(graph))); };
+    // A write that walks over the scope would show, however it does it.
+    const recorded = vi.spyOn(syncProgressUsage, 'recordAssetStored');
+    for (const walk of [() => [...scope], () => new Set(scope), () => scope.forEach(() => {}), () => [...scope.keys()], () => [...scope.entries()]]) {
+      recorded.mockImplementationOnce(() => { walk(); });
+      mostRead = 0;
+      store('g0');
+      expect(mostRead).toBeGreaterThanOrEqual(graphs.length);
+    }
+    recorded.mockRestore();
+    mostRead = 0;
     for (const graph of graphs) store(graph);
     for (let index = 0; index < 3_000; index += 1) store(`outside-${index}`);
     expect(mostRead).toBeLessThan(10);

@@ -5,6 +5,7 @@ import {
   contextGraphMetaGraphUri,
   createOperationContext,
   DKG_ONTOLOGY,
+  syncProgressUsage,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { DEFAULT_SYNC_SHARED_MEMORY_QUEUE_LIMIT } from '../src/sync/shared-memory-reserve.js';
@@ -21,8 +22,11 @@ import { holdsAuthoritativePublicDefinitionV1 } from '../src/context-graph-meta-
 import { buildAuthoritativePublicMetaQuads } from '../src/context-graph-public-meta-proof.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
+import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
+import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { SyncAdmissionSource, SyncSchedulerLane } from '../src/sync/policy.js';
+import { manualClock } from './_helpers/manual-clock.js';
 import { pageResult } from './_helpers/sync-requester-fixtures.js';
 
 // Issue #3280: a member configured with one sync slot and no queue
@@ -685,6 +689,59 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
       expect(dependencies.inRecoveryScope!()).toBe(true);
     } finally {
       run.mockRestore();
+      await store.close();
+    }
+  }));
+
+  it('counts a refused recovery once, and once more for each retry that finds the slot still taken', () => withHolds(async (keep) => {
+    const contextGraphId = `${OWNER}/refused-recovery`;
+    const store = new OxigraphStore();
+    const { clock, advance } = manualClock();
+    try {
+      const member = createOneSlotMember(store, contextGraphId);
+      // The production wiring of the runner, its rounds and their admission. Only what comes before a round is stubbed.
+      const agent = Object.assign(member.agent, {
+        started: true,
+        syncCheckpoints: new MemorySyncCheckpointStore(),
+        durableRecovery: new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(clock) }),
+        networkAdmissionCoordinator: { isProbeBackedOff: () => false },
+        resolvePreferredSyncPeerId: async () => undefined,
+        ensurePeerAdmittedForRecovery: async () => true,
+        isPrivateContextGraph: async () => false,
+        canUseLegacyDurableSyncForContextGraphV1: async () => true,
+        runGraphOwnedDurableRecoveryRound: LifecycleSyncMethods.prototype.runGraphOwnedDurableRecoveryRound,
+      });
+      Object.assign(agent.config, { syncContextGraphs: [contextGraphId] });
+      const rounds = vi.spyOn(agent, 'runGraphOwnedDurableRecoveryRound');
+      const recover = () => LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(agent as never, contextGraphId, {
+        candidatePeerIds: [SERVING_PEER_ID], restrictToCandidatePeerIds: true, candidatesAreSyncCapable: true,
+      });
+      const transfer = keep(member.admit('urn:cg:other-verified', 'durable:urn:cg:other-verified:peer', 'on-connect'));
+      await running(transfer);
+
+      syncProgressUsage.reset();
+      await expect(recover()).resolves.toMatchObject({ outcome: 'deferred' });
+      expect(rounds).toHaveBeenCalledOnce();
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+
+      // The next interval: its retry reads that the slot is still taken, and starts no round.
+      advance(999);
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
+      advance(1);
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+      expect(rounds).toHaveBeenCalledOnce();
+      expect(member.fetches).toEqual([]);
+
+      // Once the slot is free, the retry starts a round and counts nothing.
+      transfer.release();
+      await transfer.done;
+      rounds.mockResolvedValue({
+        result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' }, admission: 'work-started',
+      });
+      advance(2_000);
+      await vi.waitFor(() => expect(rounds).toHaveBeenCalledTimes(2));
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
+    } finally {
       await store.close();
     }
   }));
