@@ -10,7 +10,7 @@ import { DKGEvent, PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core'
 import type { ContextGraphSubscriptionRecord, DKGAgent } from '../src/index.js';
 import {
   always, aMinuteLater, answerOf, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState,
-  logOf, messengerOf, privateGraph, proofQuestionsOf, received, savedRows, share, sharedChain, sleep, startAutomatic,
+  logOf, messengerOf, nextRequestOf, privateGraph, proofQuestionsOf, received, savedRows, share, sharedChain, sleep, startAutomatic,
   startNode, subscribeAndLook, stopNodesAfterEach, unconditionally, withoutChain,
 } from './_helpers/listed-member-nodes.js';
 
@@ -385,11 +385,12 @@ describe('what the user chose, across a join the node does by itself', () => {
         contextGraphId, address, curator.agent.peerId, { isNext: (known) => known.length === 0, isWanted: always },
       );
       await reached;
+      const byUser = nextRequestOf(agent);
       const byHand = agent.forwardJoinRequest(
         contextGraphId, await agent.signJoinRequest(contextGraphId, second), 'second', curator.agent.peerId,
       );
-      await sleep(200);
-      expect(await joinState(agent, contextGraphId, second), 'it waits for its turn').toBeNull();
+      await byUser.isWaiting;
+      expect(byUser.isOnRecord(), 'it waits for its turn').toBe(false);
       goOn();
       expect(await automatic).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
       expect(await byHand).toMatchObject({ delivered: 1 });

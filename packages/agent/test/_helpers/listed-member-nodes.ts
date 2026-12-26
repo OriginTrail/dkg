@@ -229,6 +229,24 @@ export const startAutomatic = (
   contextGraphId, address, generation, curatorPeerId, undefined, { kind: 'automatic', ...unconditionally },
 );
 
+/**
+ * Watches the next request the user makes: `isWaiting` settles once it is in line for the graph's lock and had the
+ * chance to go on, and `isOnRecord` says whether it did.
+ */
+export function nextRequestOf(agent: DKGAgent) {
+  const start = Reflect.get(agent, 'startJoinRequest') as (...args: unknown[]) => Promise<unknown>;
+  const recorded = vi.spyOn(agent, 'setRequesterJoinRequestPending');
+  recorded.mockClear();
+  const isWaiting = new Promise<void>((resolve) => {
+    vi.spyOn(agent as unknown as { startJoinRequest: typeof start }, 'startJoinRequest').mockImplementationOnce((...args) => {
+      const started = start.apply(agent, args);
+      setImmediate(resolve);
+      return started;
+    });
+  });
+  return { isWaiting, isOnRecord: () => recorded.mock.calls.length > 0 };
+}
+
 /** The curator's node cannot read its chain until this is restored, so it leaves each decision to its user. */
 export const withoutChain = (curator: DKGAgent) => vi.spyOn(curator, 'resolveSwmRegisteredAuthority')
   .mockResolvedValue({ kind: 'unavailable', reason: 'chain-access-policy-unavailable', detail: 'busy' } as never);

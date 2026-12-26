@@ -18,7 +18,7 @@ import {
   type RequesterJoinRequestSummary,
 } from '../src/requester-join-state-record.js';
 import {
-  always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, privateGraph, received,
+  always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, nextRequestOf, privateGraph, received,
   share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
@@ -471,17 +471,19 @@ describe('the agent\'s side of a listed member\'s join', () => {
     await startAutomatic(agent, contextGraphId, address, `0x${'1'.repeat(64)}`, curator.agent.peerId);
     const byHand = await agent.signJoinRequest(contextGraphId, second);
     const remembered = () => intentsOf(agent).get(contextGraphId);
+    const byUser = nextRequestOf(agent);
     let asked: ReturnType<typeof agent.forwardJoinRequest> | undefined;
     const read = agent.readRequesterJoinRequestSummaries.bind(agent);
     vi.spyOn(agent, 'readRequesterJoinRequestSummaries').mockImplementationOnce(async (...args) => {
       const before = await read(...args);
       asked = agent.forwardJoinRequest(contextGraphId, byHand, 'second', curator.agent.peerId);
-      // The user's request waits for the approval, so this wait runs out.
-      await eventually(remembered, (picked) => picked === second.toLowerCase(), 1_000);
+      await byUser.isWaiting;
+      expect(byUser.isOnRecord(), 'it waits for the approval').toBe(false);
       return before;
     });
     await agent.rememberApprovedAgent(contextGraphId, address, () => false);
     expect(await asked).toMatchObject({ delivered: 1 });
+    expect(byUser.isOnRecord()).toBe(true);
     expect(remembered()).toBe(second.toLowerCase());
   }, 60_000);
 
@@ -498,7 +500,10 @@ describe('the agent\'s side of a listed member\'s join', () => {
       await startAutomatic(agent, contextGraphId, address, generation, curator.agent.peerId);
       expect(await agent.decideRequesterJoinRequest(contextGraphId, address, generation, 'approved', curator.agent.peerId))
         .toMatchObject({ kind: 'approved' });
-      const recovered = vi.spyOn(agent, 'recoverPendingJoinApprovalMetadata').mockResolvedValue();
+      const byUser = nextRequestOf(agent);
+      // Whether the user's request was on record when the node fetched the graph.
+      const recovered: boolean[] = [];
+      vi.spyOn(agent, 'recoverPendingJoinApprovalMetadata').mockImplementation(async () => { recovered.push(byUser.isOnRecord()); });
       const byHand = await agent.signJoinRequest(contextGraphId, second);
       const ask = () => agent.forwardJoinRequest(contextGraphId, byHand, 'second', curator.agent.peerId);
       const isNext = vi.fn((requests: readonly RequesterJoinRequestSummary[]) => joinRequestOfUser(requests) === undefined);
@@ -510,15 +515,16 @@ describe('the agent\'s side of a listed member\'s join', () => {
         const read = agent.readRequesterJoinRequestState.bind(agent);
         vi.spyOn(agent, 'readRequesterJoinRequestState').mockImplementationOnce(async (...args) => {
           asked = ask();
-          await sleep(200);
+          await byUser.isWaiting;
           return read(...args);
         });
       }
       // The user's request waits until the graph is with one agent or the other, and then takes it.
       expect(await agent.resumeListedMemberApproval(contextGraphId, address, isNext)).toBe(!early);
       expect(isNext.mock.calls.map(([requests]) => requests.length)).toEqual([early ? 2 : 1]);
-      expect(recovered).toHaveBeenCalledTimes(early ? 0 : 1);
+      expect(recovered).toEqual(early ? [] : [false]);
       if (!early) expect(await asked).toMatchObject({ delivered: 1 });
+      expect(byUser.isOnRecord()).toBe(true);
       expect(intentsOf(agent).get(contextGraphId)).toBe(second.toLowerCase());
       expect(await joinState(agent, contextGraphId, second)).toMatchObject({ status: 'pending' });
       expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: 'approved', origin: 'automatic' });
