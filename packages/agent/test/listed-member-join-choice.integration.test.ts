@@ -51,6 +51,35 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(member.agent.subscribedContextGraphs.get(contextGraphId)).toMatchObject({ subscribed: true, syncMode: 'on-demand' });
   }, 90_000);
 
+  it('asks again when a copy of its request that was queued is refused for a passing reason', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const member = await startNode('Member', chain);
+    await connect(member.agent, curator.agent);
+    const { contextGraphId, onChainId } = await privateGraph(
+      curator.agent, curator.address, { allowedAgents: [member.address] },
+    );
+    const state = () => joinState(member.agent, contextGraphId, member.address);
+    // The curator's node gives no answer, so the request is queued.
+    const unanswered = vi.spyOn(curator.agent, 'processIncomingJoinRequest')
+      .mockRejectedValue(Object.assign(new Error('busy'), { name: 'RetryableJoinAdmissionError' }));
+    const forwarded = vi.spyOn(member.agent, 'forwardAutomaticJoinRequest');
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivery: { delivered: 0, queued: true } });
+    const first = await state();
+    expect(first).toMatchObject({ status: 'pending', origin: 'automatic' });
+    unanswered.mockRestore();
+    // Its chain does not answer when the queued copy arrives, which says nothing about the member.
+    const refused = vi.spyOn(curator.agent, 'prepareInviteAgentToContextGraph')
+      .mockRejectedValueOnce(new Error('authority is unavailable'));
+    await messengerOf(member.agent).processOutboxTick(Date.now() + 10_000);
+    expect(refused).toHaveBeenCalledTimes(1);
+    expect(await state()).toEqual(first);
+    aMinuteLater();
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    expect(await eventually(state, isApproved)).toMatchObject({ status: 'approved', requestGeneration: first!.requestGeneration });
+  }, 90_000);
+
   it('lets a rejection stand that arrives while the node prepares to ask again', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
