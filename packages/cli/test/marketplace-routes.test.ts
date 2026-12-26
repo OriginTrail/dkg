@@ -572,10 +572,13 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(node.resolveContextGraphSubscriptionBootstrapAuthority).toHaveBeenCalledTimes(3);
   });
 
-  it('asks once for the offers already published, after a new subscription, and not for one the node held before', async () => {
+  it.each([
+    { name: 'a new subscription', saved: [] },
+    { name: 'a saved one that was not active', saved: [['graph', { subscribed: false }]] as const },
+  ])('asks once for the offers already published, after $name, and not for one the node held before', async ({ saved }) => {
     vi.useFakeTimers();
     const admitted = { outcome: 'allowed', onChainId: 7n };
-    const held = new Map<string, { subscribed: boolean }>();
+    const held = new Map<string, { subscribed: boolean }>(saved);
     const node = nodeAnswering(admitted, admitted, admitted);
     node.getSubscribedContextGraphs.mockReturnValue(held);
     node.subscribeToContextGraph.mockImplementation(() => { held.set('graph', { subscribed: true }); });
