@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { IN_A_ROW, MAX_JOBS, needsNetwork, planJobs, previousRelease, readSuites, rootScript, selectSuites, suiteCommand, suiteFile, suiteLimit, suitesInARow } from '../qa/devnet-suites.mjs';
+import { activeFilters, IN_A_ROW, MAX_JOBS, needsNetwork, planJobs, previousRelease, readSuites, rootScript, selectSuites, suiteCommand, suiteFile, suiteLimit, suitesInARow } from '../qa/devnet-suites.mjs';
 import { collectSecrets, createMasker, saveLogs } from '../qa/network-logs.mjs';
 import { annotations, jobResult, nodeStores, runTable, storeProblem, storesInWords, summarizeRun } from '../qa/network-report.mjs';
 
@@ -140,6 +140,13 @@ test('a word of a command that the shell would split or expand is quoted, so it 
   const read = spawnSync('bash', ['-c', `set -- ${command}; printf '<%s>' "$@"`], { encoding: 'utf8' });
   assert.equal(read.stdout, `<env><AT=${root}/t><NONE=><${root}/x.sh><${root}><a;b><>`, command);
   assert.ok(command.startsWith('env ') && command.includes(' NONE= '), 'a simple word stands as it is');
+});
+
+test('a run names as filters the switches that leave suites out, by the same rules', () => {
+  assert.deepEqual(activeFilters(suites, {}), []);
+  assert.deepEqual(activeFilters(suites, { SKIP_RFC49: '0', SKIP_PROBES: '0', SKIP_UI: '1', SOAK_ONLY: '1' }), ['SKIP_RFC49=0', 'SKIP_UI=1', 'SOAK_ONLY=1']);
+  // A switch that is new in the list counts without being named anywhere else.
+  assert.deepEqual(activeFilters([{ skip: 'SKIP_NEW' }, { skip: 'SKIP_NEW' }, {}], { SKIP_NEW: '1' }), ['SKIP_NEW=1']);
 });
 
 test('the previous release is the newest one below this version', () => {

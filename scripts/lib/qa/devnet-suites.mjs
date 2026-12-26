@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The network suites of devnet/suites.json, for scripts/devnet-comprehensive.sh (`list`, `exit3`) and for
+// The network suites of devnet/suites.json, for scripts/devnet-comprehensive.sh (`list`, `filters`, `exit3`) and for
 // .github/workflows/network-tests.yml (`jobs`). Imports nothing outside Node, so both can run it before an install.
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -54,6 +54,12 @@ export function selectSuites(suites, env) {
   return (only.length ? named(suites, only) : suites.filter(({ extra }) => !extra))
     .filter((suite) => !skipped(suite, env))
     .filter(({ group }) => env.SOAK_ONLY !== '1' || group === 'soak');
+}
+
+/** The switches that leave suites out in this environment, as NAME=value: a run with one of them is a partial one. */
+export function activeFilters(suites, env) {
+  const set = suites.filter((suite) => skipped(suite, env)).map(({ skip }) => `${skip}=${env[skip]}`);
+  return [...new Set(set), ...(env.SOAK_ONLY === '1' ? ['SOAK_ONLY=1'] : [])];
 }
 
 /** The file that has to exist for a suite, from the repository's root. */
@@ -156,6 +162,8 @@ function main([command]) {
     for (const suite of selectSuites(suites, env)) {
       console.log([suite.id, suite.group, suiteFile(suite), suiteCommand(suite, env), suiteLimit(suite, env), suite.needs ?? ''].join('\t'));
     }
+  } else if (command === 'filters') {
+    console.log(activeFilters(suites, env).join(','));
   } else if (command === 'jobs') {
     console.log(JSON.stringify(planJobs(suites, { selection: env.SUITES, times: env.TIMES, inARow: env.IN_A_ROW === 'true' })));
   } else if (command === 'extras-in-a-row') {
@@ -165,7 +173,7 @@ function main([command]) {
     console.log(previousRelease(words(readFileSync(0, 'utf8')), version));
   } else if (command === 'exit3') {
     console.log(suites.filter(({ exit3 }) => exit3 === 'SKIPPED').map(({ id }) => id).join(' '));
-  } else throw new Error('usage: devnet-suites.mjs list|jobs|exit3|extras-in-a-row|previous-release');
+  } else throw new Error('usage: devnet-suites.mjs list|filters|jobs|exit3|extras-in-a-row|previous-release');
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

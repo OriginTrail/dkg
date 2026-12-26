@@ -92,17 +92,12 @@ LEFT_DOWN=""
 
 START=$(date +%s)
 PARTIAL=0
-FILTERS=""
 INTERRUPTED=0
 ACTIVE_PID=""
 FINAL_EXIT=0
-for flag in SKIP_RFC49 SKIP_RFC38_EXTRAS SKIP_PROBES SKIP_UI SKIP_SOAK SKIP_REGRESSIONS SKIP_UPGRADE SOAK_ONLY; do
-  value=$(printenv "$flag" 2>/dev/null || true)
-  if { [ "$flag" = SKIP_RFC49 ] && [ -n "$value" ]; } || [ "$value" = 1 ]; then
-    PARTIAL=1
-    FILTERS="${FILTERS}${FILTERS:+,}$flag=$value"
-  fi
-done
+# The SKIP_* switches and SOAK_ONLY that leave suites out, by the rules that also select the suites.
+FILTERS=$(node "$REPO_ROOT/scripts/lib/qa/devnet-suites.mjs" filters) || exit 2
+[ -z "$FILTERS" ] || PARTIAL=1
 # A soak shortened below its default checks less than a release run promises.
 SOAK_LIBP2P_CYCLES="${SOAK_LIBP2P_CYCLES:-5}"
 SOAK_SWM_CYCLES="${SOAK_SWM_CYCLES:-10}"
