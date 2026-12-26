@@ -104,22 +104,42 @@ async function reconcilingHost(options: {
   return { h, internals, cursor, persist, wirePeers };
 }
 
+/** The agents phonebook holds the node's only sync slot until it is released. */
+async function phonebookInSlot() {
+  let free!: () => void;
+  let start!: () => void;
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  const held = new Promise<void>((resolve) => { free = resolve; });
+  const phonebook = withGlobalSyncBackpressure({
+    policy: resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 }),
+    ctx: createOperationContext('sync'), label: 'durable:agents-phonebook',
+    lane: 'durable', source: 'sync-on-connect',
+  }, async () => { start(); await held; });
+  await started;
+  return { release: async () => { free(); await phonebook; } };
+}
+
+/** The graph's stored subscription. As in production, a pass works on it as it was when the pass started. */
+function storedSubscription(internals: any) {
+  let stored = {};
+  let followed = true;
+  const resolveTarget = internals.resolveVmReconcileTarget;
+  internals.isVmReconcileTargetSelected = (contextGraphId: string) => followed && contextGraphId === localCgId;
+  internals.resolveVmReconcileTarget = async () => ({ ...await resolveTarget(), sub: stored });
+  internals.isVmReconcileTargetCurrent = (_cg: string, target: { sub: object }) => target.sub === stored;
+  return {
+    storeAgain: () => { stored = {}; },
+    unfollow: () => { stored = {}; followed = false; },
+  };
+}
+
 describe('VM recovery under node-local admission pressure', () => {
   it('yields a real queue-zero phonebook lease, then retries the same Core without false progress', async () => {
     const { h, internals, cursor, persist, wirePeers } = await reconcilingHost({
       targetCount: 3, maxOrdinalsPerPass: 10,
     });
 
-    let releasePhonebook!: () => void;
-    let phonebookStarted!: () => void;
-    const started = new Promise<void>((resolve) => { phonebookStarted = resolve; });
-    const held = new Promise<void>((resolve) => { releasePhonebook = resolve; });
-    const phonebook = withGlobalSyncBackpressure({
-      policy: resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 }),
-      ctx: createOperationContext('sync'), label: 'durable:agents-phonebook',
-      lane: 'durable', source: 'sync-on-connect',
-    }, async () => { phonebookStarted(); await held; });
-    await started;
+    const phonebook = await phonebookInSlot();
     const onFailure = vi.fn();
     const runtime = new VmReconcileSchedulingRuntime(
       (key, source) => internals.executeVmReconcileForCg(key, source), onFailure,
@@ -144,8 +164,7 @@ describe('VM recovery under node-local admission pressure', () => {
       expect(internals.vmReconcileFetchCooldowns.has(localCgId)).toBe(false);
       await vi.advanceTimersByTimeAsync(2_499);
       expect(wirePeers).toEqual([]);
-      releasePhonebook();
-      await phonebook;
+      await phonebook.release();
       await vi.advanceTimersByTimeAsync(1);
       await runtime.waitForIdle();
       expect(wirePeers).toEqual([preferred, preferred]);
@@ -154,8 +173,7 @@ describe('VM recovery under node-local admission pressure', () => {
       expect(getSyncBackpressureSnapshot().inflight).toBe(0);
       expect(onFailure).not.toHaveBeenCalled();
     } finally {
-      releasePhonebook();
-      await phonebook;
+      await phonebook.release();
       await runtime.close();
       vi.useRealTimers();
       await h.agent.stop();
@@ -274,15 +292,9 @@ describe('VM recovery under node-local admission pressure', () => {
     // The end of a graph's first catch-up stores its subscription with the
     // result, and a slice of its download has often just given its turn away.
     const { h, internals, cursor } = await reconcilingHost({ targetCount: 4, maxOrdinalsPerPass: 2 });
-    const following = new Set([localCgId]);
-    internals.isVmReconcileTargetSelected = (contextGraphId: string) => following.has(contextGraphId);
-    // As in production, a pass works on the subscription as it was when it started.
-    let stored = {};
-    const resolveTarget = internals.resolveVmReconcileTarget;
-    internals.resolveVmReconcileTarget = async () => ({ ...await resolveTarget(), sub: stored });
-    internals.isVmReconcileTargetCurrent = (_cg: string, target: { sub: object }) => target.sub === stored;
+    const subscription = storedSubscription(internals);
     const passes: string[] = [];
-    let whileItWaits = (): void => { stored = {}; };
+    let whileItWaits = subscription.storeAgain;
     const runtime = new VmReconcileSchedulingRuntime(
       async (key, source) => {
         passes.push(key);
@@ -307,12 +319,49 @@ describe('VM recovery under node-local admission pressure', () => {
       Object.assign(cursor, { watermark: 0, scanOrdinal: 0 });
       cursor.ahead.clear();
       h.recovered.clear();
-      whileItWaits = () => { stored = {}; following.clear(); };
+      whileItWaits = subscription.unfollow;
       waitingGraph();
       await runtime.dispatch(localCgId, 'live');
       await runtime.waitForIdle();
       expect(passes).toEqual([localCgId, 'waiting-graph']);
     } finally {
+      await runtime.close();
+      vi.useRealTimers();
+      await h.agent.stop();
+    }
+  });
+
+  it.each([
+    ['fetches when the slot is free again although its subscription was stored again', 'storeAgain', 3],
+    ['gives up when it is no longer followed', 'unfollow', 0],
+  ] as const)('a graph that was refused the slot %s', async (_name, change, watermark) => {
+    const { h, internals, cursor, wirePeers } = await reconcilingHost({ targetCount: 3, maxOrdinalsPerPass: 10 });
+    const subscription = storedSubscription(internals);
+    const phonebook = await phonebookInSlot();
+    const passes: string[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(
+      async (key, source) => {
+        passes.push(key);
+        return internals.executeVmReconcileForCg(key, source);
+      },
+      vi.fn(),
+    );
+    internals.vmReconcileScheduling = runtime;
+    vi.useFakeTimers();
+    try {
+      await runtime.dispatch(localCgId, 'live');
+      await runtime.waitForIdle();
+      expect(wirePeers).toEqual([]);
+
+      subscription[change]();
+      await phonebook.release();
+      // No sweep runs here: only its own place in the line can bring it back.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await runtime.waitForIdle();
+      expect(passes).toHaveLength(change === 'storeAgain' ? 2 : 1);
+      expect(cursor.watermark).toBe(watermark);
+    } finally {
+      await phonebook.release();
       await runtime.close();
       vi.useRealTimers();
       await h.agent.stop();
