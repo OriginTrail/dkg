@@ -251,8 +251,8 @@ import {
 import {
   isJoinRequestGeneration, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
-  type RequesterJoinDecision, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
-  type RequesterJoinRequestSummary,
+  type RequesterJoinDecision, type RequesterJoinRequestStart, type RequesterJoinRequestState,
+  type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import { approvedJoinSyncMode } from './context-graph-subscription-policy.js';
@@ -579,6 +579,18 @@ function joinApprovalPayload(
       }),
     });
   };
+}
+
+/** What came of sending a join request to the curator's node. */
+interface JoinRequestForwardResult {
+  delivered: number;
+  queued?: boolean;
+  errors: string[];
+  refusal?: string;
+  alreadyMember?: boolean;
+  autoApproved?: boolean;
+  /** Not sent: the curator decided on the request that this automatic one was to repeat. */
+  decided?: 'approved' | 'rejected';
 }
 
 export class JoinRequestMethods extends DKGAgentBase {
@@ -1354,7 +1366,15 @@ export class JoinRequestMethods extends DKGAgentBase {
     }
   }
 
-  /** Start a fresh requester-side generation and reset its local status. */
+  /**
+   * Start a fresh requester-side generation and reset its local status.
+   *
+   * `automatic`: the node repeats the request by itself. It never replaces a
+   * decision, which may have arrived while the request was prepared, and a
+   * request of the user's that it replaces stays the user's. The state is read
+   * under the lock that records decisions, and is the one a caller goes back
+   * to when the request does not go out.
+   */
   async setRequesterJoinRequestPending(
     this: DKGAgent,
     contextGraphId: string,
@@ -1362,7 +1382,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     requestGeneration: string,
     curatorPeerId: string,
     options: { automatic?: boolean } = {},
-  ): Promise<void> {
+  ): Promise<RequesterJoinRequestStart> {
     if (!isJoinRequestGeneration(requestGeneration)) {
       throw new Error('Invalid join request generation');
     }
@@ -1371,16 +1391,20 @@ export class JoinRequestMethods extends DKGAgentBase {
       throw new Error('Requester join state requires a curator peer id');
     }
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
-    await withRequesterJoinStateLock(this, key, () => this.writeRequesterJoinRequestState(
-      contextGraphId,
-      agentAddress,
-      {
+    return withRequesterJoinStateLock(this, key, async () => {
+      const previous = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
+      if (options.automatic === true && previous !== null && previous.status !== 'pending') {
+        return { kind: 'decided', status: previous.status };
+      }
+      const automatic = options.automatic === true && (previous === null || previous.automatic === true);
+      await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, {
         requestGeneration,
         status: 'pending',
         curatorPeerId: trustedCuratorPeerId,
-        ...(options.automatic === true ? { automatic: true } : {}),
-      },
-    ));
+        ...(automatic ? { automatic } : {}),
+      });
+      return { kind: 'started', previous };
+    });
   }
 
   /**
@@ -1461,14 +1485,6 @@ export class JoinRequestMethods extends DKGAgentBase {
     });
   }
 
-  /** {@link decideRequesterJoinRequest}, as whether the decision is in effect. */
-  async applyRequesterJoinDecision(
-    this: DKGAgent,
-    ...decision: Parameters<JoinRequestMethods['decideRequesterJoinRequest']>
-  ): Promise<boolean> {
-    return (await this.decideRequesterJoinRequest(...decision)).kind === decision[3];
-  }
-
   /**
    * Canonical requester-side rejection finalizer shared by live curator
    * notifications and delayed outbox NACKs. Sender authentication stays at
@@ -1486,14 +1502,14 @@ export class JoinRequestMethods extends DKGAgentBase {
       source: 'join-rejected' | 'join-request-outbox-response';
     },
   ): Promise<boolean> {
-    const decisionApplied = await this.applyRequesterJoinDecision(
+    const decision = await this.decideRequesterJoinRequest(
       input.contextGraphId,
       input.agentAddress,
       input.requestGeneration,
       'rejected',
       input.expectedCuratorPeerId,
     );
-    if (!decisionApplied) return false;
+    if (decision.kind !== 'rejected') return false;
 
     this.upsertContextGraphMember({
       contextGraphId: input.contextGraphId,
@@ -3200,8 +3216,8 @@ export class JoinRequestMethods extends DKGAgentBase {
    * Returns the number of peers that accepted the request. `refusal` is the reason
    * the peer asked gave for not accepting it; it is absent when that peer was not reached.
    *
-   * `automatic`: the node sends the request by itself, for a subscription. One that
-   * replaces a request of the user's stays the user's.
+   * `automatic`: the node sends the request by itself, for a subscription. It is
+   * not sent once the curator has decided on the one before it (`decided`).
    */
   async forwardJoinRequest(this: DKGAgent,
     contextGraphId: string,
@@ -3209,7 +3225,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentName: string | undefined,
     curatorPeerId: string,
     options: { reRequest?: boolean; automatic?: boolean } = {},
-  ): Promise<{ delivered: number; queued?: boolean; errors: string[]; refusal?: string; alreadyMember?: boolean; autoApproved?: boolean; approvedMetadataPending?: boolean }> {
+  ): Promise<JoinRequestForwardResult & { approvedMetadataPending?: boolean }> {
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     return withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
       : await answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))
@@ -3222,7 +3238,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentName: string | undefined,
     curatorPeerId: string,
     options: { automatic?: boolean } = {},
-  ): Promise<{ delivered: number; queued?: boolean; errors: string[]; refusal?: string; alreadyMember?: boolean; autoApproved?: boolean }> {
+  ): Promise<JoinRequestForwardResult> {
     if (!curatorPeerId) {
       // Required: V10 invites carry the curator's libp2p peer-id
       // (`<cgId>\n<peerId>`). Without it we can't authenticate the
@@ -3237,11 +3253,14 @@ export class JoinRequestMethods extends DKGAgentBase {
         `Ask the curator to share an updated invite code.`,
       );
     }
-    const previousRequesterState = await this.readRequesterJoinRequestState(
-      contextGraphId,
-      delegation.agentAddress,
-    );
     const requestGeneration = deriveJoinRequestGeneration(delegation);
+    const start = await this.setRequesterJoinRequestPending(
+      contextGraphId, delegation.agentAddress, requestGeneration, curatorPeerId, options,
+    );
+    if (start.kind === 'decided') {
+      return { delivered: 0, decided: start.status, errors: [`the curator ${start.status} the request before this one`] };
+    }
+    const previousRequesterState = start.previous;
     if (
       previousRequesterState &&
       previousRequesterState.requestGeneration !== requestGeneration
@@ -3252,13 +3271,6 @@ export class JoinRequestMethods extends DKGAgentBase {
         previousRequesterState.requestGeneration,
       ));
     }
-    await this.setRequesterJoinRequestPending(
-      contextGraphId,
-      delegation.agentAddress,
-      requestGeneration,
-      curatorPeerId,
-      { automatic: options.automatic === true && (previousRequesterState === null || previousRequesterState.automatic === true) },
-    );
     const forgetIntent = await this.rememberJoinIntent(contextGraphId, delegation.agentAddress, previousRequesterState);
     let acceptedForDelivery = false;
     try {

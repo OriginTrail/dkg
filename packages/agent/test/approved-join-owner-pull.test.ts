@@ -120,9 +120,9 @@ describe('pulling a private graph from the peer that approved the join', () => {
     const approve = async (graphId: string, options: { generation?: string; owner?: string; era?: string } = {}) => {
       const generation = options.generation ?? GENERATION;
       await agent.setRequesterJoinRequestPending(graphId, MEMBER, generation, OWNER_PEER);
-      await expect(agent.applyRequesterJoinDecision(graphId, MEMBER, generation, 'approved', OWNER_PEER, {
+      await expect(agent.decideRequesterJoinRequest(graphId, MEMBER, generation, 'approved', OWNER_PEER, {
         agentAddress: options.owner ?? OWNER, authorityEra: options.era ?? '0',
-      })).resolves.toBe(true);
+      })).resolves.toMatchObject({ kind: 'approved' });
       internals.localApprovedAgentByCG.set(graphId, MEMBER);
     };
     const setMeta = async (graphId: string, predicate: string, object: string) => {
@@ -368,7 +368,7 @@ describe('after a restart of the member', () => {
     const first = await h.startAgent(startOptions('approved-join-first'));
     const member = (await first.registerAgent('late member')).agentAddress.toLowerCase();
     await first.setRequesterJoinRequestPending(GRAPH, member, GENERATION, OWNER_PEER);
-    await first.applyRequesterJoinDecision(GRAPH, member, GENERATION, 'approved', OWNER_PEER, {
+    await first.decideRequesterJoinRequest(GRAPH, member, GENERATION, 'approved', OWNER_PEER, {
       agentAddress: OWNER, authorityEra: '0',
     });
     await first.store.insert(definition(GRAPH, member, first.peerId));

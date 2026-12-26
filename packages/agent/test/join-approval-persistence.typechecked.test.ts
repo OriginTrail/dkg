@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
 import { JoinApprovalWithdrawnError, persistJoinApprovalTransaction } from '../src/join-approval-persistence.js';
-import { projectContextGraphJoinSubscriptionRecord, projectContextGraphSubscriptionPersistence } from '../src/context-graph-subscription-policy.js';
+import { projectContextGraphSubscriptionPersistence, projectJoinApprovalSubscriptionRecord } from '../src/context-graph-subscription-policy.js';
 import type { ContextGraphMembershipRecord, ContextGraphMembershipStore, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore, ContextGraphSub } from '../src/dkg-agent-types.js';
 
 const membership: ContextGraphMembershipRecord = { contextGraphId: 'cg', principalType: 'node', principalId: 'peer', status: 'active' };
@@ -151,8 +151,26 @@ describe('join approval persistence transaction', () => {
     const expected = { id: 'cg', name: 'name', subscribed: true, synced: true,
       sharedMemorySynced: true, metaSynced: true, onChainId: '5', onChainHash: 'hash',
       lastReconciledOrdinal: 7, coreHosted: true, syncScoped: true };
-    expect(projectContextGraphJoinSubscriptionRecord('cg', sub)).toEqual(expected);
+    expect(projectJoinApprovalSubscriptionRecord('cg', sub)).toEqual(expected);
     expect(projectContextGraphSubscriptionPersistence({ contextGraphId: 'cg', subscription: sub, syncScoped: true }))
       .toEqual({ action: 'save', persistMemberIntent: true, record: expected });
+  });
+
+  it('stores an approved on-demand subscription only as the hosting of a Core', () => {
+    const onDemand: ContextGraphSub = { name: 'name', syncMode: 'on-demand', subscribed: true, synced: true,
+      sharedMemorySynced: true, metaSynced: true, onChainId: '5', onChainHash: 'hash', lastReconciledOrdinal: 7 };
+    expect(projectJoinApprovalSubscriptionRecord('cg', onDemand)).toBeNull();
+    expect(projectJoinApprovalSubscriptionRecord('cg', { ...onDemand, coreHosted: true })).toEqual({
+      id: 'cg', name: 'name', subscribed: false, synced: false, sharedMemorySynced: false, metaSynced: false,
+      onChainId: '5', onChainHash: 'hash', lastReconciledOrdinal: 7, coreHosted: true, syncScoped: false,
+    });
+  });
+
+  it('neither reads nor writes the subscription store when there is no row to store', async () => {
+    const f = fixture(true);
+    const changed = () => { throw new Error('changed'); };
+    await persistJoinApprovalTransaction({ ...f.input, subscriptionRecord: null, captureSubscriptionGuard: () => changed });
+    expect(f.order).toEqual(['membership:save']);
+    for (const call of Object.values(f.subscriptionStore)) expect(call).not.toHaveBeenCalled();
   });
 });

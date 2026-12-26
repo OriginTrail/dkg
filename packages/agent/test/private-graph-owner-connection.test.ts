@@ -13,6 +13,7 @@ import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { createOperationContext, Logger, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { createCuratorNodeProofHandler, PROTOCOL_CURATOR_NODE_PROOF } from '../src/curator-node-proof.js';
+import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
 import { DKGAgent } from '../src/index.js';
 import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
 import { ListedOwnerPeers } from '../src/private-graph-owner-peer.js';
@@ -477,7 +478,7 @@ describe('connecting to the owner of a private graph', () => {
     h.internals.dialCuratorCandidate = async () => true;
     const candidates: string[] = [];
     const { signal } = new AbortController();
-    for await (const peerId of h.agent.curatorPeerCandidates(GRAPH, 0, signal)) candidates.push(peerId);
+    for await (const peerId of curatorPeerCandidates(h.agent.curatorPeerDiscovery(GRAPH), 0, signal)) candidates.push(peerId);
     expect(candidates).toContain(OWNER_PEER);
     expect(await h.plan(OWNER_PEER)).toEqual([]);
     expect(await h.agent.askForCuratorNodeProof(OWNER_PEER, GRAPH, signal)).toBe(true);

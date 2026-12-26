@@ -1,3 +1,4 @@
+import { ethers } from 'ethers';
 import { createTestSubscriptionActivations } from './_helpers/subscription-activation-owner.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -316,6 +317,64 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     await earlier;
     expect(membershipSaves).toEqual([]);
     expect(subscriptionSaves).toEqual([]);
+  });
+
+  /** The saved row's hosting counts only under the name that its hash commits to. */
+  const HASH = ethers.id('join-cg');
+  const hosting = { id: 'join-cg', onChainId: '5', onChainHash: HASH, coreHosted: true };
+  const hostOnly = {
+    ...hosting, subscribed: false, synced: false, sharedMemorySynced: false, metaSynced: false, syncScoped: false,
+  };
+  /** An agent whose subscription store holds `saved`, and what an approval of `syncMode` leaves there. */
+  async function storedAfterApproval(
+    syncMode: 'always-on' | 'on-demand', coreHosted: boolean, saved?: ContextGraphSubscriptionRecord,
+    /** Stands in for a user who chooses otherwise while the approval is stored. */
+    left = false,
+  ) {
+    const { agent, membership, membershipSaves } = joinAgent();
+    const rows = new Map(saved === undefined ? [] : [[saved.id, saved]]);
+    const calls: string[] = [];
+    agent.config.contextGraphSubscriptionStore = {
+      loadAll: async () => { calls.push('loadAll'); return [...rows.values()]; },
+      load: async (id: string) => { calls.push('load'); return rows.get(id) ?? null; },
+      save: async (record: ContextGraphSubscriptionRecord) => { calls.push('save'); rows.set(record.id, record); },
+      delete: async (id: string) => { calls.push('delete'); rows.delete(id); },
+    };
+    const approved = sub({ onChainId: '5', onChainHash: HASH, syncMode, ...(coreHosted ? { coreHosted } : {}) });
+    const written: unknown[] = [];
+    const persisted = agent.persistJoinApprovalStateStrict('join-cg', membership, approved, () => {
+      if (!left || !calls.includes('save')) return syncMode;
+      written.push(rows.get('join-cg'));
+      return 'withdrawn';
+    });
+    if (left) await expect(persisted).rejects.toThrow(JoinApprovalWithdrawnError);
+    else await persisted;
+    expect(membershipSaves).toHaveLength(1);
+    return { calls, written, row: rows.get('join-cg') };
+  }
+
+  it('stores an always-on approval as a member, and keeps the hosting that only the saved row knows of', async () => {
+    const member = { ...hosting, subscribed: true, syncScoped: true };
+    const fresh = await storedAfterApproval('always-on', false);
+    expect(fresh.row).toMatchObject({ ...member, coreHosted: undefined });
+    expect((await storedAfterApproval('always-on', false, hostOnly)).row).toMatchObject(member);
+  });
+
+  it('leaves the subscription store alone for an on-demand approval, also a saved hosting', async () => {
+    expect(await storedAfterApproval('on-demand', false)).toEqual({ calls: [], written: [], row: undefined });
+    expect(await storedAfterApproval('on-demand', false, hostOnly)).toEqual({ calls: [], written: [], row: hostOnly });
+  });
+
+  it('stores an on-demand approval on a Core that hosts the graph as the hosting alone', async () => {
+    expect((await storedAfterApproval('on-demand', true)).row).toEqual(expect.objectContaining(hostOnly));
+  });
+
+  it.each([
+    ['nothing', undefined], ['the row from before', { ...hostOnly, lastReconciledOrdinal: 3 }],
+  ])('takes that hosting row back when the user left meanwhile, and leaves %s', async (_name, saved) => {
+    const { written, row } = await storedAfterApproval('on-demand', true, saved, true);
+    expect(written).toEqual([expect.objectContaining(hostOnly)]);
+    expect(row).toEqual(saved);
   });
 
   it('keeps a later subscription write behind the complete join transaction', async () => {

@@ -496,7 +496,7 @@ import {
   readPreservedContextGraphCoreHosting,
   isContextGraphSubscriptionPersistenceTargetCurrent,
   approvedJoinSyncMode,
-  projectContextGraphJoinSubscriptionRecord,
+  projectJoinApprovalSubscriptionRecord,
   contextGraphSubscriptionClearTargets,
   continueContextGraphSubscriptionLine,
 } from './context-graph-subscription-policy.js';
@@ -8284,8 +8284,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     chosenSyncMode?: () => ContextGraphSyncMode | 'withdrawn',
   ): Promise<void> {
     const membershipStore = this.config.contextGraphMembershipStore;
-    // The stored row carries no mode and is restored as always-on, so an on-demand one is not stored.
-    const subscriptionStore = subscription.syncMode === 'on-demand' ? undefined : this.config.contextGraphSubscriptionStore;
+    const subscriptionStore = this.config.contextGraphSubscriptionStore;
     const normalizedPrincipalId = this.normalizeMembershipPrincipal(
       membership.principalType,
       membership.principalId,
@@ -8297,7 +8296,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           membershipStore,
           subscriptionStore,
           membership: { ...membership, principalId: normalizedPrincipalId },
-          subscriptionRecord: projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription),
+          subscriptionRecord: projectJoinApprovalSubscriptionRecord(contextGraphId, subscription),
           normalizePrincipal: this.normalizeMembershipPrincipal.bind(this),
           assertChoiceKept: chosenSyncMode && (() => {
             const chosen = chosenSyncMode();

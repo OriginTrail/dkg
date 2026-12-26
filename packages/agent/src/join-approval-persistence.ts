@@ -27,7 +27,8 @@ export async function persistJoinApprovalTransaction(input: {
   membershipStore: ContextGraphMembershipStore | undefined;
   subscriptionStore: ContextGraphSubscriptionStore | undefined;
   membership: ContextGraphMembershipRecord;
-  subscriptionRecord: ContextGraphSubscriptionRecord;
+  /** The row to store, or null: then the subscription store is neither read nor written. */
+  subscriptionRecord: ContextGraphSubscriptionRecord | null;
   normalizePrincipal: (type: ContextGraphMemberPrincipalType, id: string) => string;
   /** Capture after snapshots; assert after the hosting read, before mutation. */
   captureSubscriptionGuard: () => () => void;
@@ -38,9 +39,11 @@ export async function persistJoinApprovalTransaction(input: {
    */
   assertChoiceKept?: () => void;
 }): Promise<void> {
-  const { membershipStore, subscriptionStore, membership, subscriptionRecord,
-    normalizePrincipal, captureSubscriptionGuard, assertChoiceKept } = input;
-  const contextGraphId = subscriptionRecord.id;
+  const { membershipStore, membership, normalizePrincipal, captureSubscriptionGuard, assertChoiceKept } = input;
+  const { contextGraphId } = membership;
+  const subscription = input.subscriptionStore && input.subscriptionRecord
+    ? { store: input.subscriptionStore, record: input.subscriptionRecord }
+    : undefined;
   const normalizedPrincipalId = membership.principalId;
   let previousMembership: (ContextGraphMembershipRecord & {
     firstSeenAt?: number;
@@ -58,21 +61,20 @@ export async function persistJoinApprovalTransaction(input: {
   }
 
   let previousSubscription: ContextGraphSubscriptionRecord | null = null;
-  if (subscriptionStore) {
-    previousSubscription = subscriptionStore.load
-      ? await subscriptionStore.load(contextGraphId)
-      : (await subscriptionStore.loadAll()).find((row) => row.id === contextGraphId) ?? null;
+  if (subscription) {
+    previousSubscription = subscription.store.load
+      ? await subscription.store.load(contextGraphId)
+      : (await subscription.store.loadAll()).find((row) => row.id === contextGraphId) ?? null;
   }
 
   let membershipAttempted = false;
   let subscriptionAttempted = false;
   try {
     const assertCurrent = captureSubscriptionGuard();
-    const hostedRecord = subscriptionStore
-      ? await readPreservedContextGraphCoreHosting(subscriptionStore, subscriptionRecord, previousSubscription)
-      : subscriptionRecord;
+    const hostedRecord = subscription
+      && await readPreservedContextGraphCoreHosting(subscription.store, subscription.record, previousSubscription);
     assertChoiceKept?.();
-    if (subscriptionStore) assertCurrent();
+    if (subscription) assertCurrent();
     if (membershipStore) {
       membershipAttempted = true;
       await membershipStore.upsert({
@@ -81,18 +83,18 @@ export async function persistJoinApprovalTransaction(input: {
         updatedAt: Date.now(),
       });
     }
-    if (subscriptionStore) {
+    if (subscription && hostedRecord) {
       subscriptionAttempted = true;
-      await subscriptionStore.save(hostedRecord);
+      await subscription.store.save(hostedRecord);
     }
     assertChoiceKept?.();
   } catch (error) {
     const rollbackFailures: unknown[] = [];
-    if (subscriptionAttempted && subscriptionStore) {
+    if (subscriptionAttempted && subscription) {
       try {
         await (previousSubscription
-          ? subscriptionStore.save(previousSubscription)
-          : subscriptionStore.delete(contextGraphId));
+          ? subscription.store.save(previousSubscription)
+          : subscription.store.delete(contextGraphId));
       } catch (rollbackError) {
         rollbackFailures.push(rollbackError);
       }

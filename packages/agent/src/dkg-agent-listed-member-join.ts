@@ -9,6 +9,8 @@
 import { deriveCuratorDidFromCgId, AGENT_DID_PREFIX, createOperationContext } from '@origintrail-official/dkg-core';
 import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 import { OwnerTieCheckBudget } from './core-hosted-owner-peer-tie.js';
+import { connectedPeersCoresFirst } from './connected-peers.js';
+import { curatorPeerCandidates, type CuratorPeerDiscovery } from './curator-peer-candidates.js';
 import { dialCurator } from './curator-peer-connection.js';
 import {
   createCuratorNodeProofHandler,
@@ -23,7 +25,7 @@ import {
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
-import { ListedMemberJoiner, type ListedMemberResolution } from './listed-member-join.js';
+import { ListedMemberJoiner, type ListedMemberJoinResult, type ListedMemberResolution } from './listed-member-join.js';
 import { listedOwnerPeersOf, ownerOf } from './private-graph-owner-peer.js';
 
 /**
@@ -31,10 +33,6 @@ import { listedOwnerPeersOf, ownerOf } from './private-graph-owner-peer.js';
  * write a profile there, so several of them may be false.
  */
 const MAX_DIRECTORY_PEERS = 48;
-/** Of those that are not connected, how many one attempt dials, at the same time. The next one goes on after them. */
-const MAX_DIALED_PEERS = 3;
-/** Connected peers asked per attempt, of the directory and of the others each; the next attempt starts after them. */
-const MAX_CONNECTED_PEERS = 8;
 /** One dial, with every address found for the peer; as long as a reconnect to a curator may take. */
 const DIAL_TIMEOUT_MS = 25_000;
 const PROOF_ASK_TIMEOUT_MS = 10_000;
@@ -61,12 +59,6 @@ function stateOf(agent: object): ListedMemberJoinState {
     states.set(agent, state);
   }
   return state;
-}
-
-/** The part of `items` that attempt number `attempt` takes, so that later attempts reach all of them. */
-function turnOf<T>(items: readonly T[], size: number, attempt: number): T[] {
-  const start = items.length <= size ? 0 : (attempt * size) % items.length;
-  return [...items.slice(start), ...items.slice(0, start)].slice(0, size);
 }
 
 /** The lower-cased wallet a `<wallet>/<name>` id names, else undefined. */
@@ -104,7 +96,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       ),
       resumeApproval: (contextGraphId, agentAddress) => this.resumeListedMemberApproval(contextGraphId, agentAddress),
       curatorPeerCandidates: (contextGraphId, attempt, signal) => (
-        this.curatorPeerCandidates(contextGraphId, attempt, signal)
+        curatorPeerCandidates(this.curatorPeerDiscovery(contextGraphId), attempt, signal)
       ),
       provesCuratorNode: (peerId, contextGraphId, signal) => (
         this.askForCuratorNodeProof(peerId, contextGraphId, signal)
@@ -224,60 +216,32 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       : { kind: 'listed', agents: [first, ...others] };
   }
 
-  /**
-   * Peers that may be the curator's, the cheapest to ask first: connected ones
-   * that the local directory names, other connected ones that speak the
-   * protocol, then the directory's others, which are dialled first. An Edge
-   * keeps no directory of its own, so one bounded fetch follows and what it
-   * adds comes last. Each attempt takes its turn of every group.
-   */
-  async *curatorPeerCandidates(
-    this: DKGAgent,
-    contextGraphId: string,
-    attempt: number,
-    signal: AbortSignal,
-  ): AsyncGenerator<string> {
+  /** What this node knows of peers that may be the curator's (`curator-peer-candidates.ts`). */
+  curatorPeerDiscovery(this: DKGAgent, contextGraphId: string): CuratorPeerDiscovery {
     const wallet = walletOfContextGraphId(contextGraphId);
-    if (wallet === undefined) return;
-    const connectedPeers = () => new Set(this.node.libp2p.getPeers().map((peer) => peer.toString()));
-    const directoryPeers = async () => {
-      const connected = connectedPeers();
-      const peerIds = await this.discovery.findCurrentAgentPeerIds(wallet, {
-        limit: MAX_DIRECTORY_PEERS, signal, isLive: (peerId) => connected.has(peerId),
-      }).catch(() => [] as string[]);
-      return peerIds.filter((peerId) => peerId !== this.peerId
-        && this.networkAdmissionCoordinator?.isRejectedPeer(peerId) !== true);
-    };
-    const askable = async (peerIds: Iterable<string>, unless: boolean | undefined) => {
-      const peers: string[] = [];
-      for (const peerId of peerIds) {
-        const speaks = await this.peerAdvertisesProtocol(peerId, PROTOCOL_CURATOR_NODE_PROOF);
-        if (speaks === true || speaks === unless) peers.push(peerId);
-      }
-      return turnOf(peers, MAX_CONNECTED_PEERS, attempt);
-    };
-    const dialed = async (peerIds: readonly string[]) => {
-      const turn = turnOf(peerIds, MAX_DIALED_PEERS, attempt);
-      const reached = await Promise.all(turn.map((peerId) => this.dialCuratorCandidate(peerId, signal)));
-      return turn.filter((_peerId, index) => reached[index]);
-    };
-
-    const named = await directoryPeers();
-    const connected = connectedPeers();
-    // A named peer that has not told its protocols yet is asked all the same.
-    yield* await askable(named.filter((peerId) => connected.has(peerId)), undefined);
-    const known = new Set(named);
-    yield* await askable(this.contextGraphNameResolutionPeers().filter((peerId) => !known.has(peerId)), true);
-    yield* await dialed(named.filter((peerId) => !connected.has(peerId)));
-
-    await this.ensureAgentsInOnDemandPhonebook(
-      [wallet], AbortSignal.any([signal, AbortSignal.timeout(DIRECTORY_WAIT_MS)]), 'owner',
+    const connectedPeers = () => (
+      connectedPeersCoresFirst(this.node.libp2p, this.networkAdmissionCoordinator, this.peerCapabilityRegistry)
     );
-    signal.throwIfAborted();
-    const added = (await directoryPeers()).filter((peerId) => !known.has(peerId));
-    const connectedNow = connectedPeers();
-    yield* await askable(added.filter((peerId) => connectedNow.has(peerId)), undefined);
-    yield* await dialed(added.filter((peerId) => !connectedNow.has(peerId)));
+    return {
+      connectedPeers,
+      directoryPeers: async (signal) => {
+        if (wallet === undefined) return [];
+        const connected = new Set(connectedPeers());
+        const peerIds = await this.discovery.findCurrentAgentPeerIds(wallet, {
+          limit: MAX_DIRECTORY_PEERS, signal, isLive: (peerId) => connected.has(peerId),
+        }).catch(() => [] as string[]);
+        return peerIds.filter((peerId) => peerId !== this.peerId
+          && this.networkAdmissionCoordinator?.isRejectedPeer(peerId) !== true);
+      },
+      refreshDirectory: async (signal) => {
+        if (wallet === undefined) return;
+        await this.ensureAgentsInOnDemandPhonebook(
+          [wallet], AbortSignal.any([signal, AbortSignal.timeout(DIRECTORY_WAIT_MS)]), 'owner',
+        );
+      },
+      speaksProofProtocol: (peerId) => this.peerAdvertisesProtocol(peerId, PROTOCOL_CURATOR_NODE_PROOF),
+      dial: (peerId, signal) => this.dialCuratorCandidate(peerId, signal),
+    };
   }
 
   /**
@@ -342,7 +306,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     contextGraphId: string,
     agentAddress: string,
     curatorPeerId: string,
-  ): Promise<{ accepted: true } | { accepted: false; reason: string }> {
+  ): Promise<ListedMemberJoinResult> {
     try {
       // As the request-join route does: no request before this node's profile is out.
       await this.ensureProfilePublished();
@@ -352,7 +316,11 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
         contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, { automatic: true },
       );
       if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { accepted: true };
-      return { accepted: false, reason: result.refusal ?? result.errors[0] ?? 'no reason given' };
+      return {
+        accepted: false,
+        reason: result.refusal ?? result.errors[0] ?? 'no reason given',
+        ...(result.decided === undefined ? {} : { decided: true }),
+      };
     } catch (error: unknown) {
       return { accepted: false, reason: reasonOf(error) };
     }
