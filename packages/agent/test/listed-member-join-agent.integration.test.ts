@@ -12,8 +12,9 @@ import type { DKGAgent } from '../src/index.js';
 import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
 import { JOIN_DELEGATION_VALIDITY_MS } from '../src/dkg-agent-constants.js';
 import { curatorNodeProofSource, curatorPeerDiscovery, ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
+import { joinRequestOfUser } from '../src/requester-join-policy.js';
 import {
-  joinRequestOfUser, requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
+  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
   type RequesterJoinRequestSummary,
 } from '../src/requester-join-state-record.js';
 import {
@@ -211,6 +212,37 @@ describe('the agent\'s side of a listed member\'s join', () => {
     ]);
   }, 60_000);
 
+  it('lets each peer decide that it sent the request to, but none that the user replaced, nor one of an earlier request', async () => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const [first, second] = ['1', '2'].map((digit) => `0x${digit.repeat(64)}`) as [string, string];
+    /** The peers that may decide, by what the store holds alone. */
+    const deciders = async (generation: string) => {
+      agent.requesterJoinStateCache().clear();
+      const peers = ['a', 'b', 'c', 'd'];
+      const trusted = await Promise.all(peers.map((peer) => agent.isTrustedJoinDecisionSender(graph, address, generation, peer)));
+      return peers.filter((_, index) => trusted[index]).join('');
+    };
+    await agent.setRequesterJoinRequestPending(graph, address, first, 'a');
+    expect(await deciders(first)).toBe('a');
+    await agent.setRequesterJoinRequestPending(graph, address, first, 'b');
+    expect(await deciders(first)).toBe('b');
+    for (const [peer, expected] of [['c', 'bc'], ['b', 'bc'], ['d', 'bcd']] as const) {
+      await startAutomatic(agent, graph, address, first, peer);
+      expect(await deciders(first)).toBe(expected);
+    }
+    expect(await agent.decideRequesterJoinRequest(graph, address, first, 'rejected', 'a')).toEqual({ kind: 'stale' });
+
+    await startAutomatic(agent, graph, address, second, 'c');
+    expect(await deciders(second)).toBe('c');
+    await startAutomatic(agent, graph, address, second, 'a');
+    // The one that decided keeps the others for as long as its decision is not applied.
+    expect(await agent.decideRequesterJoinRequest(graph, address, second, 'rejected', 'c')).toEqual({ kind: 'rejected' });
+    expect(await deciders(second)).toBe('c');
+    expect(await agent.restoreRequesterJoinDecisionAfterFailedApply(graph, address, second, 'rejected')).toBe(true);
+    expect(await deciders(second)).toBe('ac');
+  }, 60_000);
+
   it.each([
     ['as it was, also after a restart', 'kept', true],
     ['as a new one when an earlier version stored it', 'without its time', false],
@@ -281,7 +313,8 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await decide(one.agent.peerId)).toEqual({ kind: byNode ? 'rejected' : 'stale' });
     expect(await joinState(agent, graph, address))
       .toEqual(byNode ? { ...asked, status: 'rejected', curatorPeerId: one.agent.peerId } : asked);
-    expect(await decide(two.agent.peerId)).toEqual({ kind: 'rejected' });
+    // The request was open for both of them, and one has decided it.
+    expect(await decide(two.agent.peerId)).toEqual({ kind: byNode ? 'stale' : 'rejected' });
   }, 60_000);
 
   it('fetches as the agent whose approval it goes on with, not as one that has left the list', async () => {

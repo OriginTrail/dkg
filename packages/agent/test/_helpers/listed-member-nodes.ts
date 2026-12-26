@@ -15,7 +15,7 @@ import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.j
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
 import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
 import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../../src/listed-member-join.js';
-import type { AutomaticJoinRequest } from '../../src/requester-join-state-record.js';
+import type { AutomaticJoinRequest } from '../../src/requester-join-policy.js';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 
 const NAME = 'http://schema.org/name';
