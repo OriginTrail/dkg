@@ -380,9 +380,17 @@ export async function expireShares(agent: DKGAgent): Promise<number> {
   return agent.cleanupExpiredSharedMemory();
 }
 
+const sharedGraph = (asset: SharedAssetV1): string => knowledgeAssetLayerGraphUri(
+  CONTEXT_GRAPH_ID, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(asset.kaUal, asset.assertionVersion));
+
 export async function sharedCopy(agent: DKGAgent, asset: SharedAssetV1): Promise<boolean> {
-  return agent.store.hasGraph(knowledgeAssetLayerGraphUri(
-    CONTEXT_GRAPH_ID, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(asset.kaUal, asset.assertionVersion)));
+  return agent.store.hasGraph(sharedGraph(asset));
+}
+
+/** The text a node holds for a share. Another text under the same version is in the same place. */
+export async function sharedText(agent: DKGAgent, asset: SharedAssetV1): Promise<readonly string[]> {
+  const found = await agent.store.query(`SELECT ?text WHERE { GRAPH <${sharedGraph(asset)}> { ?asset ?property ?text } }`);
+  return found.type === 'bindings' ? found.bindings.map(({ text }) => text!) : [];
 }
 
 export function healCounts(agent: DKGAgent) {
