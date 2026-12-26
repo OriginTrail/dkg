@@ -302,6 +302,25 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
     expect(f.remove).toHaveBeenCalledTimes(2);
     expect(f.save).toHaveBeenCalledTimes(2);
   });
+  it.each(windows.flatMap((window) => [false, true].map((hosted) => ({ window, hosted }))))(
+    'finishes an unsubscribe that an on-demand subscription follows $window savedHosting=$hosted', async ({ window, hosted }) => {
+      const f = await fixture(hosted); const gate = await hold(f, window);
+      f.agent.unsubscribeFromContextGraph(LOCAL);
+      try {
+        if (window === 'hosting-read') await gate.entered.promise;
+        // The row such a subscription installs; this fixture's dormant intent would make a native one always-on.
+        f.state.setContextGraphSubscription(LOCAL, {
+          ...f.state.subscribedContextGraphs.get(LOCAL)!, subscribed: true, syncMode: 'on-demand',
+        });
+      } finally { gate.release.resolve(); }
+      await f.drain();
+      // It stores nothing itself, so a row left behind would subscribe the graph for good at the next start.
+      expect(f.rows()).toEqual(hosted ? [expect.objectContaining({ subscribed: false, coreHosted: true, onChainId: ID })] : []);
+      expect(f.state.subscribedContextGraphs.get(LOCAL)).toMatchObject({
+        subscribed: true, syncMode: 'on-demand', coreHosted: false,
+      });
+    },
+  );
   it('lets a queued native resubscription win after the earlier unsubscribe', async () => {
     const f = await fixture(); const gate = await hold(f, 'before-lane');
     f.agent.unsubscribeFromContextGraph(LOCAL);

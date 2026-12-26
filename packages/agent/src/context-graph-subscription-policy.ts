@@ -271,6 +271,9 @@ export function isContextGraphSubscriptionPersistenceTargetCurrent(
   if (current !== undefined && revision !== undefined
     && [...(state.pendingRevisions ?? [])].some((pending) => pending > revision)) return true;
   if (current === captured) return true;
+  // An on-demand subscription stores nothing, so the end of the one before it is still owed to the store.
+  if (snapshot !== undefined && !isAdmittedContextGraphSubscription(snapshot)
+    && current?.subscribed === true && current.coreHosted !== true && current.syncMode === 'on-demand') return true;
   if (!snapshot || !current || state.syncScoped !== input.syncScoped
     || isAdmittedContextGraphSubscription(snapshot)
     || isAdmittedContextGraphSubscription(current)) return false;
