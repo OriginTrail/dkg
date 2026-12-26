@@ -336,6 +336,28 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
       expect(inventory.current.rows).toEqual([inUse]);
     });
 
+    it('keeps the rows of a part whose share is published or comes back while the others are looked at', async () => {
+      const store = new OxigraphStore();
+      const [published, back, going, last] = [row(1n, '1'), row(2n, '1'), row(9n, '1'), row(10n, '1')];
+      // Six that stay in any case, so that the last two are looked at after the first two.
+      const inUse = [3n, 4n, 5n, 6n, 7n, 8n].map((n) => row(n, '1'));
+      // Its verified copy is there, so only a shared copy keeps the row.
+      await finalize(store, back, '1');
+      const all = [published, back, ...inUse, going, last];
+      const inventory = fakeInventory(all);
+      let publishing = false;
+      const expired = expiredRows(all, async (target) => {
+        if (target === last && !publishing) {
+          publishing = true;
+          await shareCopy(store, back);
+        }
+        return !inUse.includes(target as never) && (target !== published || !publishing);
+      });
+      const removePart = vi.fn(async (part: readonly unknown[]) => part.length);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired, removePart })).toBe(2);
+      expect(removePart.mock.calls).toEqual([[[going, last]]]);
+    });
+
     it('keeps a row whose share comes back while another removal waits', async () => {
       const store = new OxigraphStore();
       const [first, again] = [row(1n, '1'), row(2n, '1')];
