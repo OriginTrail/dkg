@@ -1080,9 +1080,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         ),
       hasRejectedJoinRequest: async (contextGraphId, agentAddress, requestGeneration) =>
         await this.getStoredJoinRequestGeneration(contextGraphId, agentAddress, 'rejected') === requestGeneration,
-      notifyJoinRejection: (contextGraphId, agentAddress, requestGeneration) => {
-        this.notifyJoinRejection(contextGraphId, agentAddress, requestGeneration).catch(() => {});
-      },
+      notifyJoinRejection: (...rejected) => void this.notifyJoinRejection(...rejected).catch(() => {}),
       getJoinRequestStatus: (contextGraphId, agentAddress) =>
         this.getJoinRequestStatus(contextGraphId, agentAddress),
       hasJoinRequestRecord: (contextGraphId, agentAddress) =>
