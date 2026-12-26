@@ -37,7 +37,10 @@ const ran = (result: Partial<DurableRecoverySlice['result']>, decision: DurableR
 /** What the node of a test knows of its graphs: its runner and its store step share it. */
 let progress: DurableRecoveryProgress;
 /** The graphs that the node syncs. A node subscribes to a graph when a test first recovers it there. */
-let syncScope: Set<string>;
+let syncScope: readonly string[];
+/** As an agent does it: a changed scope is a new list. */
+const joinScope = (...graphs: string[]) => { syncScope = [...syncScope, ...graphs]; };
+const leaveScope = (graph: string) => { syncScope = syncScope.filter((id) => id !== graph); };
 
 /** A request that is refused a sync slot counts the deferral itself. */
 const refusedSlot = (graph: string): Partial<DurableRecoverySlice['result']> => {
@@ -86,7 +89,7 @@ function node(options: {
 
   /** Asks for a recovery of the graph, whose next slices take `steps` in turn; after them every slice ends short. */
   const recover = (graph: string, ...steps: Step[]) => {
-    if (!plans.has(graph)) syncScope.add(graph);
+    if (!plans.has(graph) && !syncScope.includes(graph)) joinScope(graph);
     plans.set(graph, steps);
     const dependencies: DurableRecoveryRunnerDependencies = {
       checkpointStore: store,
@@ -111,7 +114,7 @@ function node(options: {
       },
       logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
       admissionAvailable: () => slots.free,
-      inRecoveryScope: () => syncScope.has(graph),
+      inRecoveryScope: () => syncScope.includes(graph),
     };
     return runner.run({ contextGraphId: graph, options: { candidatePeerIds: options.backedOff ?? [] }, dependencies });
   };
@@ -141,7 +144,7 @@ async function twoLines(during: (interval: number) => Promise<unknown>): Promise
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   syncProgressUsage.reset();
-  syncScope = new Set();
+  syncScope = [];
   progress = new DurableRecoveryProgress(() => syncScope);
 });
 afterEach(() => { vi.useRealTimers(); });
@@ -354,16 +357,16 @@ describe('graphs recovering', () => {
     await recover('left', { stores: 1, outcome: 'short' });
     await recover('kept', 'short');
     expect(recovering()).toBe(2);
-    syncScope.delete('left');
+    leaveScope('left');
     expect(takeLine()).toMatchObject({ graphsRecovering: 1, graphsReached: 0 });
   });
 
   it('still counts the finish of a graph with stored assets that left the sync scope and came back', async () => {
     const { recover } = node();
     await recover('g', { stores: 1, outcome: 'short' });
-    syncScope.delete('g');
+    leaveScope('g');
     expect(recovering()).toBe(0);
-    syncScope.add('g');
+    joinScope('g');
     // It came back, but no attempt has asked for it since.
     expect(recovering()).toBe(0);
     await recover('g', 'done');
@@ -375,7 +378,7 @@ describe('graphs recovering', () => {
     const during: number[] = [];
     await recover('g', { stores: 1, outcome: 'reads' }, () => {
       during.push(recovering());
-      syncScope.delete('g');
+      leaveScope('g');
       during.push(recovering());
       othersStore();
     }, 'done');
@@ -387,7 +390,7 @@ describe('graphs recovering', () => {
     const { recover } = node();
     await recover('g', 'short');
     await recover('g', () => {
-      syncScope.delete('g');
+      leaveScope('g');
       expect(recovering()).toBe(0);
       progress.assetStored('g');
       othersStore();
@@ -396,13 +399,13 @@ describe('graphs recovering', () => {
   });
 
   it('takes no late end of an attempt for the end of the next one', () => {
-    syncScope.add('g');
+    joinScope('g');
     const first = progress.startAttempt('g');
     first.actionEnded('answered');
     const second = progress.startAttempt('g');
     first.attemptEnded('no-progress');
     expect(recovering()).toBe(1);
-    syncScope.delete('g');
+    leaveScope('g');
     expect(recovering()).toBe(0);
     progress.assetStored('g');
     othersStore();
@@ -448,10 +451,8 @@ describe('graphs recovering', () => {
   it('knows that a graph of the sync scope stored something, however many others did after it', async () => {
     const { recover } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
     const graphs = Array.from({ length: SYNC_PROGRESS_MAX_COUNTED_IDS + 1 }, (_, index) => `g${index}`);
-    for (const graph of graphs) {
-      syncScope.add(graph);
-      progress.assetStored(graph);
-    }
+    joinScope(...graphs);
+    for (const graph of graphs) progress.assetStored(graph);
     othersStore();
 
     // The second peer has nothing for it, which proves nothing.
@@ -467,11 +468,9 @@ describe('graphs recovering', () => {
   it('forgets the oldest graphs outside the sync scope once there are too many, also those that left it', async () => {
     const { recover } = node();
     const graphs = Array.from({ length: SYNC_PROGRESS_MAX_COUNTED_IDS + 5 }, (_, index) => `g${index}`);
-    for (const graph of graphs) {
-      syncScope.add(graph);
-      progress.assetStored(graph);
-    }
-    syncScope.clear();
+    joinScope(...graphs);
+    for (const graph of graphs) progress.assetStored(graph);
+    syncScope = [];
     progress.assetStored('one more');
 
     for (const graph of graphs.slice(0, 6)) await recover(graph, 'done');
@@ -480,22 +479,100 @@ describe('graphs recovering', () => {
     expect(takeLine().graphsReached).toBe(1);
   });
 
+  const nodeStops = new Error('node stops');
   it.each([
     { name: 'answered by a peer without the graph', steps: ['empty'], outcome: 'terminal' },
     { name: 'put off', steps: [], outcome: 'deferred' },
-    { name: 'broken off', steps: ['done'], outcome: undefined },
-  ] as const)('holds nothing of an attempt that was $name, once its graph left the sync scope', async ({ steps, outcome }) => {
-    const { recover, slots } = node({ admit: async () => {
-      if (outcome === undefined) throw new Error('node stops');
+    { name: 'broken off', steps: ['done'], thrown: nodeStops },
+  ] as const)('holds nothing of an attempt that was $name, once its graph left the sync scope', async ({ steps, ...ending }) => {
+    const admit = vi.fn(async () => {
+      if ('thrown' in ending) throw ending.thrown;
       return true;
-    } });
+    });
+    const { recover, slots } = node({ admit });
     progress.assetStored('g');
-    slots.free = outcome !== 'deferred';
-    expect((await recover('g', ...steps).catch(() => undefined))?.outcome).toBe(outcome);
-    syncScope.delete('g');
+    slots.free = ending.outcome !== 'deferred';
+    const attempt = recover('g', ...steps);
+    if ('thrown' in ending) await expect(attempt).rejects.toBe(ending.thrown);
+    else await expect(attempt).resolves.toMatchObject({ outcome: ending.outcome });
+    expect(admit).toHaveBeenCalledOnce();
+    leaveScope('g');
     othersStore();
     await node().recover('g', 'done');
     expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
+  });
+
+  it.each([
+    { change: 'joined', before: [], after: ['g'] }, { change: 'left', before: ['g'], after: [] },
+  ])('counts one finish of a graph that $change the sync scope after it stored something', async ({ before, after }) => {
+    const { recover } = node();
+    syncScope = before;
+    progress.assetStored('g');
+    syncScope = after;
+    expect(recovering()).toBe(0);
+    await recover('g', 'done');
+    expect(takeLine().graphsReached).toBe(1);
+    await recover('g', 'done');
+    expect(takeLine().graphsReached).toBe(0);
+  });
+
+  it('forgets a graph that has just left the sync scope after those that were outside it before', async () => {
+    const { recover } = node();
+    othersStore();
+    joinScope('g');
+    progress.assetStored('g');
+    leaveScope('g');
+    expect(recovering()).toBe(0);
+    await recover('g', 'done');
+    expect(takeLine().graphsReached).toBe(1);
+    await recover('single-0', 'done');
+    expect(takeLine().graphsReached).toBe(0);
+  });
+
+  it('still knows a graph that stored something again after the sync scope lost more graphs than are kept', async () => {
+    const { recover } = node();
+    const graphs = Array.from({ length: SYNC_PROGRESS_MAX_COUNTED_IDS + 5 }, (_, index) => `g${index}`);
+    joinScope(...graphs);
+    for (const graph of graphs) progress.assetStored(graph);
+    syncScope = [];
+    progress.assetStored('g0');
+    await recover('g0', 'done');
+    expect(takeLine().graphsReached).toBe(1);
+  });
+
+  it('reads the sync scope once per change, and at a write no other graph than those it displaces, however many the node syncs', async () => {
+    const { recover } = node();
+    const graphs = Array.from({ length: 5_000 }, (_, index) => `g${index}`);
+    let scopeReads = 0;
+    /** The scope as a new list that counts how often it is read whole. */
+    const replaceScope = (ids: readonly string[]) => {
+      syncScope = Object.assign([...ids], { [Symbol.iterator]: () => { scopeReads += 1; return ids[Symbol.iterator](); } });
+    };
+    replaceScope(graphs);
+    const lookups = vi.spyOn(Set.prototype, 'has');
+    let mostLookups = 0;
+    const store = (graph: string) => {
+      lookups.mockClear();
+      progress.assetStored(graph);
+      mostLookups = Math.max(mostLookups, lookups.mock.calls.length);
+    };
+    try {
+      progress.assetStored('g0');
+      for (const graph of graphs) store(graph);
+      for (let index = 0; index < 3_000; index += 1) store(`outside-${index}`);
+    } finally { lookups.mockRestore(); }
+    expect(scopeReads).toBe(1);
+    expect(mostLookups).toBeLessThan(10);
+
+    replaceScope(graphs.slice(1));
+    for (let index = 0; index < 3_000; index += 1) progress.assetStored(`later-${index}`);
+    expect(scopeReads).toBe(2);
+    syncProgressUsage.reset();
+    for (const graph of ['g1', 'g4999']) await recover(graph, 'done');
+    expect(takeLine().graphsReached).toBe(2);
+    // This one left the scope before the last 3,000 were stored.
+    await recover('g0', 'done');
+    expect(takeLine().graphsReached).toBe(0);
   });
 
   it.each([
@@ -520,7 +597,7 @@ describe('graphs recovering', () => {
     await expect(recover('before', 'done')).rejects.toThrow('node stops');
     expect(recovering()).toBe(0);
     // No attempt runs any more, so it makes room like any other graph once it leaves the sync scope.
-    syncScope.delete('before');
+    leaveScope('before');
     othersStore();
 
     await expect(recover('after', 'reads')).rejects.toThrow('node stops');

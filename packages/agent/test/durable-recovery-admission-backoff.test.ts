@@ -54,7 +54,7 @@ function recoveryHost() {
     ensurePeerConnected,
     primeCatchupConnections: async () => undefined,
     ensurePeerAdmittedForRecovery: LifecycleSyncMethods.prototype.ensurePeerAdmittedForRecovery,
-    durableRecoveryProgress: new DurableRecoveryProgress(() => new Set(config.syncContextGraphs)),
+    durableRecovery: new DurableRecoveryRunner({ progress: new DurableRecoveryProgress(() => config.syncContextGraphs) }),
     isPrivateContextGraph: async () => false,
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,

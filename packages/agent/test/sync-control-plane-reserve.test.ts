@@ -570,6 +570,7 @@ function createOneSlotMember(store: OxigraphStore, contextGraphId: string) {
     contextGraphMetaProjection: { markDirty: noop },
     subscribedContextGraphs: new Map([[contextGraphId, {}]]),
     syncCheckpoints: new Map<string, number>(),
+    durableRecovery: new DurableRecoveryRunner(),
     log,
     controlPlaneRefusals: new ControlPlaneRefusalSummary({ emit: (line) => summaryLines.push(line) }),
   };

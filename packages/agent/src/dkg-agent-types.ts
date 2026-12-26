@@ -1768,7 +1768,7 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterCon
   /** Cross-agent query access configuration. */
   queryAccess?: QueryAccessConfig;
   /** User-selected context graph IDs to sync automatically on peer connect. */
-  syncContextGraphs?: string[];
+  syncContextGraphs?: readonly string[];
   /** TTL for shared memory data in milliseconds. Expired operations are periodically cleaned up. Default: 30 days (`DEFAULT_SWM_TTL_MS`). Set to 0 to disable. */
   sharedMemoryTtlMs?: number;
   /**

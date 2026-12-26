@@ -428,7 +428,7 @@ describe('counting an unchanged recovery write', () => {
   function storeStep(recovered: VerifiedGraphScopedAsset, store: unknown = {}) {
     const reconcile = vi.fn(async () => {});
     const timings: string[] = [];
-    const progress = new DurableRecoveryProgress(() => new Set([contextGraphId]));
+    const progress = new DurableRecoveryProgress(() => [contextGraphId]);
     const subscription = { onChainId: '1' };
     const ports = {
       store: () => store,

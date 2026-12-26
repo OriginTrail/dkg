@@ -6,7 +6,7 @@ import type { DurableRecoveryHost, RecoveryAdmissionRequest } from './durable-re
 import { createRecoveryAuthority } from './durable-recovery-authority.js';
 import { RecoveryMaterializationOwner } from './durable-recovery-materialization.js';
 import { DurableRecoveryProgress } from './sync/durable-recovery-progress.js';
-import { deleteSyncPageCheckpoint } from './sync/requester/page-fetch.js';
+import { DurableRecoveryRunner } from './sync/durable-recovery-runner.js';
 import { createDurableHeldStore } from './durable-recovery-held-store.js';
 import { AgentWorkLifetime } from './agent-work-lifetime.js';
 import { applyStorageAckLedgerTimestamp, type StorageAckLedgerTimestampWriter } from './internal/storage-ack-ledger-timestamp-writer.js';
@@ -331,7 +331,7 @@ import {
 import { waitForPeerProtocol } from './p2p/protocol-readiness.js';
 import { orderCatchupPeers } from './p2p/peer-selection.js';
 import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-core-connections.js';
-import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
+import { deleteSyncPageCheckpoint, fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
 import { insertWithOversizeGuard } from './sync/oversize-filter.js';
 import { storeAgentProfileQuads } from './agent-profile-updates.js';
 import { admitPeerMetadata, askCuratorsForMembers, type PeerMetadataHost } from './private-graph-member-proof.js';
@@ -590,7 +590,7 @@ export class DKGAgentBase {
       bindSubscription: (id, subscription, onChainId) => agent.bindSubscriptionOnChainId(id, subscription, onChainId),
       logTiming: (ctx, message) => agent.log.debug(ctx, message),
       recordDrops: (drops, seam) => agent.oversizeTombstoneLog.record(drops, seam),
-      reconcile, assetStored: id => agent.durableRecoveryProgress.assetStored(id),
+      reconcile, assetStored: id => agent.durableRecovery.progress.assetStored(id),
     });
     return {
       owner: agent,
@@ -1422,7 +1422,7 @@ export class DKGAgentBase {
   // chain — which would risk a duplicate profile / double-stake.
   protected profileProvisioningInFlight = false;
   protected readonly config: ResolvedDKGAgentConfig;
-  protected readonly durableRecoveryProgress = new DurableRecoveryProgress(() => new Set(this.config.syncContextGraphs));
+  protected readonly durableRecovery = new DurableRecoveryRunner({ progress: new DurableRecoveryProgress(() => this.config.syncContextGraphs) });
   protected started = false;
   /**
    * Lazily resolved so partial test hosts built on the prototype (and any

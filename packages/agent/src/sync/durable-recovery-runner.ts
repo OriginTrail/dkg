@@ -169,11 +169,12 @@ export class DurableRecoveryRunner {
 
   private readonly turns: DurableRecoveryTurns;
 
-  private readonly progress: DurableRecoveryProgress;
+  /** What it knows of its graphs. The store step of the same agent reports what it writes here. */
+  readonly progress: DurableRecoveryProgress;
 
   constructor(options: { readonly turns?: DurableRecoveryTurns; readonly progress?: DurableRecoveryProgress } = {}) {
     this.turns = options.turns ?? new DurableRecoveryTurns();
-    this.progress = options.progress ?? new DurableRecoveryProgress(() => new Set());
+    this.progress = options.progress ?? new DurableRecoveryProgress(() => undefined);
   }
 
   run(input: {

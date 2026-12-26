@@ -109,6 +109,14 @@ it('fetches and repairs corrupt preexisting content before readiness', async () 
   expect(recovered.outcome).toBe('terminal');
   const rows = await h.internal.store.query(`SELECT ?object WHERE { GRAPH <${h.graph}> { ?subject ?predicate ?object } }`);
   expect(rows.bindings).toEqual([{ object: '"held"' }]);
+
+  // So does every later round of the agent: one that stores nothing finishes nothing.
+  expect((await h.run()).outcome).toBe('terminal');
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 0, assetsStored: 0 });
+  await h.internal.store.delete(h.data);
+  await h.internal.store.insert([{ ...h.data[0]!, object: '"tampered again"' }]);
+  expect((await h.run()).outcome).toBe('terminal');
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 1 });
 }, 15_000);
 
 it('counts a graph while its transfer has stored something and still runs, as long as the node syncs it', async () => {

@@ -3,7 +3,6 @@ import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
-import type { DurableRecoveryProgress } from './sync/durable-recovery-progress.js';
 import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -197,10 +196,7 @@ import {
   type SelectedSwmMetaRetentionScope,
   type SyncCheckpointScope,
 } from './sync/checkpoint/state.js';
-import {
-  DurableRecoveryRunner,
-  type DurableRecoveryExecution,
-} from './sync/durable-recovery-runner.js';
+import type { DurableRecoveryExecution } from './sync/durable-recovery-runner.js';
 export type {
   DurableRecoveryExecution,
   DurableRecoveryPeerExecution,
@@ -747,15 +743,6 @@ const defaultPageFetchSharingIdentity = createSyncFetchSharingIdentity();
 const inFlightSyncPageFetchesByAgent = new WeakMap<DKGAgent, InFlightSyncPageFetches>();
 const syncPageSizeProfilesByAgent = new WeakMap<DKGAgent, SyncPageSizeProfileCache>();
 const alreadyMemberDelegationRefreshChains = new WeakMap<DKGAgent, Map<string, Promise<void>>>();
-const durableRecoveryRunnersByAgent = new WeakMap<DKGAgent, DurableRecoveryRunner>();
-function durableRecoveryRunnerFor(agent: DKGAgent, progress: DurableRecoveryProgress): DurableRecoveryRunner {
-  let runner = durableRecoveryRunnersByAgent.get(agent);
-  if (!runner) {
-    runner = new DurableRecoveryRunner({ progress });
-    durableRecoveryRunnersByAgent.set(agent, runner);
-  }
-  return runner;
-}
 
 async function runAlreadyMemberDelegationRefresh<T>(
   agent: DKGAgent,
@@ -6565,7 +6552,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     } = {},
   ): Promise<DurableRecoveryExecution> {
     const ctx = createOperationContext('sync');
-    return durableRecoveryRunnerFor(this, this.durableRecoveryProgress).run({
+    return this.durableRecovery.run({
       contextGraphId,
       options,
       dependencies: {
@@ -6631,7 +6618,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
    * the daemon's `sync_progress` line. Graphs that left the scope are forgotten here.
    */
   countRecoveringContextGraphs(this: DKGAgent): number {
-    return this.durableRecoveryProgress.recoveringGraphs();
+    return this.durableRecovery.progress.recoveringGraphs();
   }
 
   /**

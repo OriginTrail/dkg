@@ -122,7 +122,7 @@ function admitPeerSyncContext(context: CompatiblePeerSyncContext): SessionPeerSy
 export interface SyncOnConnectBaseContext extends CompatiblePeerSyncContext {
   remotePeer: string;
   getPeerProtocols: (peerId: string) => Promise<string[]>;
-  getSyncContextGraphs: () => string[];
+  getSyncContextGraphs: () => readonly string[];
   /** Exact durable scope for this automatic run; explicit catch-up bypasses it. */
   getDurableSyncContextGraphs?: () => string[];
   /** Absent when this run has no ordinary shared-memory phase. */
