@@ -449,59 +449,54 @@ export function assetCounts(logText, { graph, assets }) {
 }
 
 /**
- * What a node's log and the readings of its sync slots say about its transfer
- * of a large graph, read once for all the questions about it:
+ * What a node's log and the readings of its sync slots say by the moment
+ * `until` about its transfer of a large graph:
  * - `admissions`: the transfer's own to the general slot, in order, each with
- *   the evidence that it was at work ({ at, seen: [{ from, to }] }). A transfer
- *   of many assets is many short admissions, one or a few assets each, so the
- *   slot is free for moments in between. Evidence is its own log line and the
- *   later ones of its operation, each with its whole second, and each reading
+ *   the end of the last evidence that it was at work ({ at, to }). A transfer of
+ *   many assets is many short admissions, one or a few assets each, so the slot
+ *   is free for moments in between. Evidence is its own log line and the later
+ *   ones of its operation, each up to the end of its second, and each reading
  *   that shows it in the slot, at the moment the reading was sent (an admission
  *   can be at work without a line). Nothing counts once it has left the slot: by
  *   the next admission to it, of any graph, or by a reading after its own log
  *   second that shows the slot without the transfer;
- * - `counts`: its assetCounts of the graph.
+ * - `counts`: its assetCounts of the graph;
+ * - `until`.
  * `isTransfer` tells an admission of the transfer, and `graph` is the large
  * graph's id.
  */
-export function transferHistory(logText, admissions, { isTransfer, graph, assets, readings = [] }) {
-  const general = admissions.filter(admission => !admission.reserved);
+export function transferHistory(logText, admissions, { isTransfer, graph, assets, readings = [], until = Infinity }) {
+  const general = admissions.filter(admission => !admission.reserved && admission.at <= until);
   const work = new Map(general.filter(isTransfer).map(admission => [admission.ctx, []]));
+  const seen = (ctx, from, to) => { if (from <= until) work.get(ctx)?.push({ from, to }); };
   for (const line of String(logText ?? '').split('\n')) {
     const time = lineTime(line);
-    if (time) work.get(time.ctx)?.push({ from: time.at, to: time.at + 999 });
+    if (time) seen(time.ctx, time.at, time.at + 999);
   }
   const without = [];
   for (const reading of readings) {
     const holder = slotHolder(reading, admissions, isTransfer);
     const at = Number.isFinite(reading.sentAt) ? reading.sentAt : reading.at;
     if (holder.state === 'other') without.push(at);
-    if (holder.state === 'transfer') for (const { ctx } of holder.candidates) work.get(ctx)?.push({ from: at, to: at });
+    if (holder.state === 'transfer') for (const { ctx } of holder.candidates) seen(ctx, at, at);
   }
-  const seenAtWork = ({ at, ctx }, next) => {
+  const lastAtWork = ({ at, ctx }, next) => {
     const leftBy = Math.min(next?.at ?? Infinity, ...without.filter(moment => moment > at + 999));
-    return [{ from: at, to: at + 999 }, ...work.get(ctx).filter(({ from }) => from > at && from < leftBy)];
+    return Math.max(at + 999, ...work.get(ctx).filter(({ from }) => from < leftBy).map(({ to }) => to));
   };
   return {
-    admissions: general.flatMap((admission, i) => (isTransfer(admission) ? [{ at: admission.at, seen: seenAtWork(admission, general[i + 1]) }] : [])),
-    counts: assetCounts(logText, { graph, assets }),
+    admissions: general.flatMap((admission, i) => (isTransfer(admission) ? [{ at: admission.at, to: lastAtWork(admission, general[i + 1]) }] : [])),
+    counts: assetCounts(logText, { graph, assets }).filter(count => count.at <= until),
+    until,
   };
-}
-
-/** The transfer's admissions by the moment `until`, each with the end of the last evidence by then that it was at work: [{ at, to }]. */
-function lastSeenAtWork({ admissions }, until) {
-  return admissions.filter(({ at }) => at <= until)
-    .map(({ at, seen }) => ({ at, to: Math.max(...seen.filter(({ from }) => from <= until).map(({ to }) => to)) }));
 }
 
 /**
- * The large transfer's life on the node by the moment `until`: from its first
- * admission to the last evidence that it was still at work. Returns
- * { from, to, admissions } or null.
+ * The large transfer's life on the node: from its first admission to the last
+ * evidence that it was still at work. Returns { from, to, admissions } or null.
  */
-export function transferLifetime(history, until = Infinity) {
-  const seen = lastSeenAtWork(history, until);
-  return seen.length === 0 ? null : { from: seen[0].at, to: seen.at(-1).to, admissions: seen.length };
+export function transferLifetime({ admissions }) {
+  return admissions.length === 0 ? null : { from: admissions[0].at, to: admissions.at(-1).to, admissions: admissions.length };
 }
 
 /** How many assets of the large graph the node still missed at the moment `by`: the last count by then ({ at, missing, of }), or null. */
@@ -510,35 +505,36 @@ export function assetsMissing({ counts }, by = Infinity) {
 }
 
 /**
- * The longest time the transfer surely stood still by the moment `until` while
- * the node missed assets of the large graph: from the end of the last evidence of
- * one admission's work (a log line says no more than its second) to the next
- * admission, or to `until` after the last one, and no further than the first pass
- * that found the graph complete. All assets are published before the node
- * subscribes, so until that pass some were missing.
+ * The longest time the transfer surely stood still while the node missed assets
+ * of the large graph: from the end of the last evidence of one admission's work
+ * (a log line says no more than its second) to the next admission, or to the
+ * history's end after the last one, and no further than the first pass that
+ * found the graph complete. Before the first admission it stands still from the
+ * first count on. All assets are published before the node subscribes, so until
+ * a pass finds the graph complete some are missing.
  * Returns { ms, missing, of, left }: `ms` is 0 when it never stood still,
  * `missing` the last count of the missing ones by the pause's end (null without
- * one) and `left` the last count by `until`. Null when the log gives no count
- * by then.
+ * one) and `left` the last count of all. Null when the log gives no count.
  */
-export function transferStandstill(history, until) {
-  const known = history.counts.filter(count => count.at <= until);
-  if (known.length === 0) return null;
-  const complete = known.find(count => count.missing === 0)?.at ?? until;
+export function transferStandstill({ admissions, counts, until }) {
+  if (counts.length === 0) return null;
+  const complete = counts.find(count => count.missing === 0)?.at ?? until;
+  // A first count that comes only after the first admission adds nothing here.
+  const steps = [{ to: counts[0].at + 999 }, ...admissions];
   let longest = { ms: 0, missing: 0 };
-  lastSeenAtWork(history, until).forEach(({ to: since }, i, seen) => {
-    const to = Math.min(seen[i + 1]?.at ?? until, complete);
-    const counted = known.findLast(count => count.missing > 0 && count.at <= to);
+  steps.forEach(({ to: since }, i) => {
+    const to = Math.min(steps[i + 1]?.at ?? until, complete);
+    const counted = counts.findLast(count => count.missing > 0 && count.at <= to);
     if (to - since > longest.ms) longest = { ms: to - since, missing: counted?.missing ?? null };
   });
-  const { of, missing: left } = known.at(-1);
+  const { of, missing: left } = counts.at(-1);
   return { ...longest, of, left };
 }
 
 /**
  * The check of the large transfer itself: the node fetches the whole graph and
  * never stands still for longer than `allowedMs` meanwhile. `still` is its
- * transferStandstill by the end of the watch and `watchedMs` how long that was.
+ * transferStandstill at the end of the watch and `watchedMs` how long that was.
  * A transfer that is incomplete by then without such a pause leaves the check
  * open, which fails as not exercised.
  */

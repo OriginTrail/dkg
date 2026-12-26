@@ -239,8 +239,10 @@ export async function busyEdge(ctx, main, large, promotions) {
 
     const log = devnet.logSince(edgeB, offset);
     const all = parseAdmissions(log);
-    const transfer = transferHistory(log, all, { isTransfer, graph, assets, readings: slots.readings });
-    const life = transferLifetime(transfer, judgedUntil);
+    // The reports are judged by what was there when they were through, the transfer by the end of its longer watch.
+    const transferBy = moment => transferHistory(log, all, { isTransfer, graph, assets, readings: slots.readings, until: moment });
+    const duringReports = transferBy(judgedUntil);
+    const life = transferLifetime(duringReports);
     // Every edgeB receipt counts only while an admission of the transfer held its
     // slot (busyReceiptOutcome). Of the shares, the last decides; an earlier one
     // is noted. The other Edges' pairs are ordinary delivery checks.
@@ -264,13 +266,13 @@ export async function busyEdge(ctx, main, large, promotions) {
         const since = delivery ? contentionSince({ answeredAt: pair.from, requestedAt: pair.notBefore, attempts: syncAttempts }) : null;
         held = delivery ? deliveryEvidence(transferContended(since, window?.after, slots.readings, all, isTransfer), through) : through;
       }
-      const left = received === null ? null : assetsMissing(transfer, received);
+      const left = received === null ? null : assetsMissing(duringReports, received);
       const verdict = busyReceiptOutcome(result, { received, life, held, left, delivery });
       if (pair.kind === 'swm' && pair !== lastAttempt) report.note(`case ${caseId}: an earlier share: ${verdict.text}`);
       else (verdict.outcome === 'pass' ? report.pass : report.fail)(caseId, verdict.text);
     }
     const whole = transferOutcome({
-      still: transferStandstill(transfer, watchedUntil), allowedMs: ctx.standstillMs ?? STANDSTILL_MS, watchedMs: watchedUntil - subscribedAt,
+      still: transferStandstill(transferBy(watchedUntil)), allowedMs: ctx.standstillMs ?? STANDSTILL_MS, watchedMs: watchedUntil - subscribedAt,
     });
     (whole.outcome === 'pass' ? report.pass : report.fail)(caseId, `${edgeB.label}'s transfer of the large graph ${whole.text}`);
     const occupancy = transferOccupancy({ readings: slots.readings, admissions: all, isTransfer, from, until });
