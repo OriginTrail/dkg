@@ -1484,10 +1484,9 @@ export class DKGAgentBase {
    */
   protected readonly subscribedContextGraphs = new VersionedSubscriptionRegistry();
   /**
-   * Process-local fence for a registration operation whose durable marker has
-   * moved (or is about to move) to `pending`. Authority and policy readers use
-   * this to fail closed without launching reverse-name or finalized-index RPC
-   * discovery while the owning request is already resolving the chain state.
+   * Process-local fence for a registration operation whose durable marker has moved (or is about to move)
+   * to `pending`. Authority and policy readers use this to fail closed without launching reverse-name or
+   * finalized-index RPC discovery while the owning request is already resolving the chain state.
    */
   protected readonly contextGraphRegistrationsInFlight = new Set<string>();
   /** Pending graphs that are on chain with other members or another policy than here. */
@@ -1498,8 +1497,7 @@ export class DKGAgentBase {
   protected readonly contextGraphBindingState = new ContextGraphBindingState();
   protected contextGraphSubscriptionRehydrationStatus: ContextGraphSubscriptionRehydrationInternalStatus | null = null;
   /** Canonical dormant classification; public status arrays are projections. */
-  protected readonly contextGraphSubscriptionDormancyById =
-    new Map<string, ContextGraphDormancyReason>();
+  protected readonly contextGraphSubscriptionDormancyById = new Map<string, ContextGraphDormancyReason>();
   /** Detached owner for post-readiness persisted-subscription authority recovery. */
   protected contextGraphSubscriptionAuthorityRecoveryRuntime?:
     CoalescingRecurringTask;
