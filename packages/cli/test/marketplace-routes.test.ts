@@ -579,16 +579,21 @@ describe('the Marketplace Context Graph at boot', () => {
     const node = nodeAnswering(admitted, admitted, admitted);
     node.getSubscribedContextGraphs.mockReturnValue(held);
     node.subscribeToContextGraph.mockImplementation(() => { held.set('graph', { subscribed: true }); });
-    // The first attempt ends after it subscribed; the next one completes it.
-    node.reconcileRfc64CatalogResponsibilityV1.mockRejectedValueOnce(new Error('the store is busy'));
+    // The first attempt ends after it subscribed; the next one completes it, once its catalog refresh ends.
+    let endRefresh!: () => void;
+    node.reconcileRfc64CatalogResponsibilityV1
+      .mockRejectedValueOnce(new Error('the store is busy'))
+      .mockImplementationOnce(() => new Promise<undefined>((resolve) => { endRefresh = () => resolve(undefined); }));
     subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
     await vi.advanceTimersByTimeAsync(0);
     expect(node.subscribeToContextGraph).toHaveBeenCalledTimes(1);
     expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(15_000);
+    expect(node.reconcileRfc64CatalogResponsibilityV1).toHaveBeenCalledTimes(2);
+    expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
+    endRefresh();
+    await vi.advanceTimersByTimeAsync(0);
     expect(node.requestVmReconcilePassAfterSubscribe.mock.calls).toEqual([['graph']]);
-    expect(node.requestVmReconcilePassAfterSubscribe.mock.invocationCallOrder[0])
-      .toBeGreaterThan(node.reconcileRfc64CatalogResponsibilityV1.mock.invocationCallOrder[1]!);
 
     // The node's next start: the subscription is restored before the marketplace runs.
     const onAdmitted = vi.fn();
