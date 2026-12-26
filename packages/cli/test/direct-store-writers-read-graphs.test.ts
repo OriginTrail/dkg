@@ -9,6 +9,8 @@
  *   graph included, in the same request as the graphs read graphs are built
  *   from. The scoped delete covers every `did:dkg:context-graph:` graph, and
  *   `DROP ALL` covers everything. These tests run both requests on a real engine.
+ *   The scoped delete also takes the agent's records of sent transactions, which
+ *   speak of the old chain, and spares every other `urn:dkg:local:` graph.
  * - **The identity check** writes only its tag graph, which is no context
  *   graph's, so no read graph covers it. The reachability probe only reads.
  */
@@ -20,10 +22,13 @@ import { MemoryLayer, isReadGraphPartitionIri, readGraphIri, readScope } from '@
 import {
   CURRENT_READ_GRAPH_VERSIONS,
   OxigraphStore,
+  SWM_MATERIALIZATION_WITNESS_GRAPH,
   parseReadGraphStateRows,
   readGraphStateReset,
   readGraphStateRowsQuery,
 } from '@origintrail-official/dkg-storage';
+import { hasUnconfirmedPublish } from '../../agent/src/late-publish-record.js';
+import { LocalContextGraphRegistrationStatusStore } from '../../agent/src/local-context-graph-registration-status.js';
 import { chainResetWipe } from '../src/daemon/chain-reset-wipe.js';
 import { checkExternalStoreReachable, checkOrSetStoreIdentity } from '../src/daemon/store-health-check.js';
 
@@ -123,6 +128,33 @@ describe('direct store writers before the agent starts', () => {
     const graphs = await storedGraphs(store);
     expect(graphs.filter(isReadGraphPartitionIri)).toEqual([]);
     expect(graphs).toEqual(remaining);
+  });
+
+  it('the scoped delete takes the records of sent transactions, so a graph created again under the same id is not pending', async () => {
+    const statuses = new LocalContextGraphRegistrationStatusStore({ store, markProjectionDirty: () => {} });
+    await statuses.set(CONTEXT_GRAPH, 'pending');
+    await statuses.keepSent(CONTEXT_GRAPH, { txHash: '0x01', from: '0x02', nonce: 7, signedTx: '0x03', chainId: 'test:1' });
+    const [asset, publishes] = ['did:dkg:test/1/1', 'urn:dkg:local:unconfirmed-publishes'];
+    await store.insert([
+      { graph: publishes, subject: `${publishes}:0x04`, predicate: `${publishes}:ual`, object: `"${asset}"` },
+      { graph: publishes, subject: `${publishes}:0x04`, predicate: `${publishes}:record`, object: `"${Buffer.from('{"signedAtMs":1}').toString('base64url')}"` },
+      { graph: SWM_MATERIALIZATION_WITNESS_GRAPH, subject: 'urn:test:witness', predicate: 'urn:test:digest', object: '"1"' },
+    ]);
+    expect(await statuses.read(CONTEXT_GRAPH)).toBe('pending');
+    expect(await hasUnconfirmedPublish(store, asset)).toBe(true);
+
+    const result = await chainResetWipe({
+      dataDir,
+      currentMarker: 'chain-reset-sent-transactions-marker',
+      storeConfig: { backend: 'sparql-http', options: ENDPOINT },
+      fetch: endpointOver(store).fetch,
+      log: () => {},
+    });
+
+    expect(result.status).toBe('completed');
+    expect(await storedGraphs(store)).toEqual([SWM_MATERIALIZATION_WITNESS_GRAPH]);
+    expect(await statuses.read(CONTEXT_GRAPH)).toBeNull();
+    expect(await hasUnconfirmedPublish(store, asset)).toBe(false);
   });
 
   it('the identity check writes only its tag graph, which no context graph holds', async () => {

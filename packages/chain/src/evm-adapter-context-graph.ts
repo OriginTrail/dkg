@@ -40,7 +40,7 @@ import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
-import type { ContractWriteSender } from './unmined-spends.js';
+import type { ContractWriteSender } from './unmined-spends.js'; import type { ContextGraphNameLookupOptions } from './context-graph-registration-transaction.js';
 import { markContextGraphRegistrationNotSubmitted, nameRefusedRegistrationWallet } from
   './context-graph-registration-error.js';
 import {
@@ -58,6 +58,7 @@ import type {
 import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
 import type { IndexedContextGraphCount } from './indexed-context-graph-count.js';
 import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
+import { createdContextGraphId } from './evm-adapter-registration-transaction.js';
 
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
 
@@ -679,7 +680,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         createArgs,
         this.signer,
         'create on-chain context graph',
-        { spendsTrac: ethers.MaxUint256, approveFirst: approveIfOneIsUnmined },
+        { spendsTrac: ethers.MaxUint256, approveFirst: approveIfOneIsUnmined, beforeBroadcast: params.beforeBroadcast },
       );
 
     // OT-RFC-53: when the registration deposit is active, createContextGraph
@@ -711,20 +712,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       () => this.contextGraphAuthorityIndex?.dropProjections(),
     ).catch((error: unknown) => { throw nameRefusedRegistrationWallet(error, this.signer.address); });
 
-    let contextGraphId: bigint | undefined;
-    for (const log of receipt.logs) {
-      try {
-        const parsed = this.contracts.contextGraphStorage!.interface.parseLog({
-          topics: [...log.topics],
-          data: log.data,
-        });
-        if (parsed?.name === 'ContextGraphCreated') {
-          contextGraphId = BigInt(parsed.args.contextGraphId);
-          break;
-        }
-      } catch { /* not this contract */ }
-    }
-
+    const contextGraphId = createdContextGraphId(this.contracts.contextGraphStorage, receipt);
     if (contextGraphId === undefined) {
       return {
         hash: receipt.hash,
@@ -1474,9 +1462,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
 
   async resolveContextGraphIdsByNameHashes(
     nameHashes: readonly string[],
-    options: ChainReadOptions = {},
+    options: ContextGraphNameLookupOptions = {},
   ): Promise<ReadonlyMap<string, bigint | null>> {
-    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal);
+    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal, options.newestContextGraphId);
   }
 
   /** See ChainAdapter.hasContextGraphNameRegistry. */
