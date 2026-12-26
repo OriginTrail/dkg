@@ -126,12 +126,13 @@ export function restartScan(state: CursorState): void {
 }
 
 /**
- * Remember which `ordinals` of an unfinished pass the scan has gone past, and
- * whether passes have completed anything since. Those at the scan or after it
- * are still ahead.
+ * Move the scan on to `next`, though never below the watermark. Remembers which
+ * ordinals an unfinished pass has `leftOver` behind it, and whether passes have
+ * completed anything since. Those at `next` or after it are still ahead.
  */
-export function notePassedOver(state: CursorState, ordinals: readonly number[], progressed: boolean): void {
-  const behind = ordinals.filter((ordinal) => ordinal < state.scanOrdinal);
+export function advanceScan(state: CursorState, next: number, leftOver: readonly number[], progressed: boolean): void {
+  state.scanOrdinal = Math.max(state.watermark, next);
+  const behind = leftOver.filter((ordinal) => ordinal < state.scanOrdinal);
   if (behind.length === 0 && !state.passedOver) return;
   state.passedOver = {
     ordinals: new Set([...state.passedOver?.ordinals ?? [], ...behind]),

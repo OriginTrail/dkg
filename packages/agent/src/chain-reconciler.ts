@@ -28,8 +28,8 @@ import {
   recordCompletion,
   absorbConfirmed,
   absorbReread,
+  advanceScan,
   finishScan,
-  notePassedOver,
   ordinalsToReconcile,
   ordinalsToReread,
   restartScan,
@@ -394,7 +394,7 @@ export async function reconcileContextGraph(
   // work. A watermark ahead of the observed head is surfaced by the caller as
   // an evidence mismatch, but is equally non-actionable in this pass.
   if (before >= head) {
-    state.scanOrdinal = before;
+    restartScan(state);
     observePass({
       headReadMs, blockReadMs: 0, scanMs: 0, recoverMs: 0,
       totalMs: performance.now() - passStartedAt,
@@ -505,11 +505,7 @@ export async function reconcileContextGraph(
     const keepRejectedPassProgress = (): void => {
       holdCompletedOrdinals(state, ordinals, outcomes, now());
       if (highestDispatched === undefined) return;
-      state.scanOrdinal = Math.max(
-        state.watermark,
-        Math.min(highestDispatched + 1, passPlan.historicalContinuationOrdinal),
-      );
-      notePassedOver(state, ordinals, false);
+      advanceScan(state, Math.min(highestDispatched + 1, passPlan.historicalContinuationOrdinal), ordinals, false);
     };
 
     const runOrdinalWorker = async (): Promise<void> => {
@@ -655,8 +651,7 @@ export async function reconcileContextGraph(
     if (nextScanOrdinal === undefined) {
       startsOver = finishScan(state, rests ? missing.filter((ordinal) => !rests(ordinal)) : missing, reconciled > 0);
     } else {
-      state.scanOrdinal = nextScanOrdinal;
-      notePassedOver(state, recovery.continuationOrdinal === undefined ? [] : ordinals, reconciled > 0);
+      advanceScan(state, nextScanOrdinal, recovery.continuationOrdinal === undefined ? [] : ordinals, reconciled > 0);
     }
   }
 

@@ -5,8 +5,8 @@ import {
   createCursorState,
   recordCompletion,
   absorbConfirmed,
+  advanceScan,
   finishScan,
-  notePassedOver,
   ordinalsToReconcile,
   type CursorState,
 } from '../src/reconcile-cursor.js';
@@ -135,8 +135,7 @@ describe('reconcile-cursor — what the scan went past', () => {
   /** A scan at ordinal 10 that has gone past `leftOver`. */
   function scanned(leftOver: number[], progressed: boolean): CursorState {
     const s = createCursorState(0);
-    s.scanOrdinal = 10;
-    notePassedOver(s, leftOver, progressed);
+    advanceScan(s, 10, leftOver, progressed);
     return s;
   }
 
@@ -152,8 +151,9 @@ describe('reconcile-cursor — what the scan went past', () => {
     expect(finishScan(scanned([1, 2], false), [1, 2], false)).toBe(false);
     expect(finishScan(scanned([1, 2], false), [1, 2], true)).toBe(true);
     const later = scanned([1, 2], false);
-    notePassedOver(later, [], true);
-    notePassedOver(later, [], false);
+    advanceScan(later, 11, [], true);
+    advanceScan(later, 12, [], false);
+    expect(later.scanOrdinal).toBe(12);
     expect(finishScan(later, [1, 2], false)).toBe(true);
   });
 
@@ -164,16 +164,21 @@ describe('reconcile-cursor — what the scan went past', () => {
   it('counts only what is behind the scan', () => {
     expect(finishScan(scanned([10, 14], true), [10, 14], true)).toBe(false);
     const s = scanned([1], true);
-    notePassedOver(s, [3, 12], true);
+    advanceScan(s, 11, [3, 12], true);
     expect(s.passedOver?.ordinals).toEqual(new Set([1, 3]));
+  });
+
+  it('never goes on below the watermark', () => {
+    const s = createCursorState(20);
+    advanceScan(s, 5, [21], false);
+    expect(s).toEqual(createCursorState(20));
   });
 
   it('goes with the copy a pass works on, and back when the pass has ended', () => {
     const live = scanned([1], false);
     const pass = copyCursor(live);
     pass.ahead.set(11, { blockNumber: 7 });
-    pass.scanOrdinal = 13;
-    notePassedOver(pass, [12], true);
+    advanceScan(pass, 13, [12], true);
     expect(live).toEqual({ ...scanned([1], false), ahead: new Map() });
 
     adoptScan(live, pass);
