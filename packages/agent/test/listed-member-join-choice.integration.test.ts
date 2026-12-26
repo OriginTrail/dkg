@@ -29,7 +29,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     const onDemand = { onChainId, syncMode: 'on-demand' as const };
     const forwarded = vi.spyOn(member.agent, 'forwardAutomaticJoinRequest');
     member.agent.subscribeToContextGraph(contextGraphId, onDemand);
-    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivered: 1 });
+    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
     const first = await joinState(member.agent, contextGraphId, member.address);
     expect(first).toMatchObject({ status: 'pending', origin: 'automatic' });
     expect(await curator.agent.listPendingJoinRequests(contextGraphId)).toHaveLength(1);
@@ -63,7 +63,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     const state = () => joinState(member.agent, contextGraphId, member.address);
     const forwarded = vi.spyOn(member.agent, 'forwardAutomaticJoinRequest');
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
-    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivered: 1 });
+    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
     const first = await state();
     expect(first).toMatchObject({ status: 'pending', origin: 'automatic' });
 
@@ -110,7 +110,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     const requests = joinMessagesOf(member.agent);
     const forwarded = vi.spyOn(member.agent, 'forwardAutomaticJoinRequest');
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
-    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivered: 1 });
+    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
     const first = (await state())!;
 
     const notify = curator.agent.notifyJoinRejection.bind(curator.agent);
@@ -123,7 +123,7 @@ describe('what the user chose, across a join the node does by itself', () => {
       // The curator's node is out of reach just then, so the request waits for it.
       vi.spyOn(messengerOf(member.agent), 'sendReliable').mockResolvedValueOnce({ delivered: false, error: 'out of reach' });
       member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
-      expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', queued: true });
+      expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivery: { queued: true } });
     } else {
       expect(await member.agent.forwardJoinRequest(
         contextGraphId, await member.agent.signJoinRequest(contextGraphId), 'member', curator.agent.peerId,
@@ -158,7 +158,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     const requests = joinMessagesOf(member.agent);
     const forwarded = vi.spyOn(member.agent, 'forwardAutomaticJoinRequest');
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
-    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivered: 1 });
+    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
     const first = (await state())!;
     // The member's node does not learn of the rejection.
     vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementationOnce(async () => {});
@@ -282,7 +282,7 @@ describe('what the user chose, across a join the node does by itself', () => {
       await sleep(200);
       expect(await joinState(agent, contextGraphId, second), 'it waits for its turn').toBeNull();
       goOn();
-      expect(await automatic).toMatchObject({ kind: 'delivery', delivered: 1 });
+      expect(await automatic).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
       expect(await byHand).toMatchObject({ delivered: 1 });
       expect(requests()).toHaveLength(2);
       expect(intentsOf(agent).get(contextGraphId)).toBe(second.toLowerCase());
@@ -302,7 +302,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     const forwarded = vi.spyOn(before.agent, 'forwardAutomaticJoinRequest');
     const start = Date.now();
     before.agent.subscribeToContextGraph(contextGraphId, { onChainId });
-    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivered: 1 });
+    expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
     const asked = await joinState(before.agent, contextGraphId, before.address);
     expect(asked).toMatchObject({ status: 'pending', origin: 'automatic', sentAt: expect.any(Number), issuedAtMs: expect.any(Number) });
     expect(asked!.sentAt).toBeGreaterThanOrEqual(start);
@@ -732,4 +732,33 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(await joinState(member.agent, contextGraphId, member.address)).toEqual(before);
     expect(intentsOf(member.agent).get(contextGraphId)).toBe(second.toLowerCase());
   }, 60_000);
+
+  it('joins with the agent the user asked for once the curator adds it, and never with the listed one', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const member = await startNode('Member', chain);
+    await connect(member.agent, curator.agent);
+    const { agentAddress: second } = await member.agent.registerAgent('second', { framework: 'test' });
+    const { contextGraphId, onChainId } = await privateGraph(
+      curator.agent, curator.address, { allowedAgents: [member.address] },
+    );
+    await member.agent.forwardJoinRequest(
+      contextGraphId, await member.agent.signJoinRequest(contextGraphId, second), 'second', curator.agent.peerId,
+    );
+    const asked = await joinState(member.agent, contextGraphId, second);
+    const forwarded = vi.spyOn(member.agent, 'forwardAutomaticJoinRequest');
+    await subscribeAndLook(
+      member.agent, contextGraphId, onChainId,
+      { kind: 'listed', agents: [member.address] }, `Agent ${second} asked to join`,
+    );
+    expect(forwarded).not.toHaveBeenCalled();
+    await curator.agent.inviteAgentToContextGraph(contextGraphId, second, curator.address);
+    aMinuteLater();
+    // The next attempt comes by itself, some seconds later.
+    expect(await eventually(() => joinState(member.agent, contextGraphId, second), isApproved, 40_000))
+      .toMatchObject({ status: 'approved', origin: 'manual-retry', requestGeneration: asked!.requestGeneration });
+    expect(forwarded.mock.calls.map(([, agentAddress]) => agentAddress.toLowerCase())).toEqual([second.toLowerCase()]);
+    expect(await joinState(member.agent, contextGraphId, member.address)).toBeNull();
+    expect(await eventually(() => member.agent.hasConfirmedMetaState(contextGraphId), Boolean)).toBe(true);
+  }, 90_000);
 });

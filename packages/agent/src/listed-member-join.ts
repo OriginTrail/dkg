@@ -23,8 +23,9 @@
  * stops at a decision on a listed agent.
  *
  * The agent the user asked for by hand comes before one the node chose
- * (`joinRequestOfUser`), also once the node's was approved: a listed one is
- * gone on with, and one that is not listed is left to the user. If the curator
+ * (`joinRequestOfUser`), also once the node's was approved: the node goes on
+ * with a listed one, and while the list does not name it, asks for nobody else
+ * and looks again, because the curator may still add it. If the curator
  * rejected it, the node still goes on with an approval it has, but asks for
  * nobody else. A request the node made by itself for an agent that has left the
  * list no longer counts.
@@ -49,8 +50,9 @@ export const LISTED_MEMBER_JOIN_RETRY_DELAYS_MS: readonly number[] = Object.free
 ]);
 /**
  * The delay after those while only somebody else can change the outcome: the
- * chain lists no agent of this node (each attempt reads it), or the curator's
- * node has the request and does not approve it.
+ * chain lists no agent of this node, or not the one the user asked for (each
+ * attempt reads it), or the curator's node has the request and does not approve
+ * it.
  */
 export const LISTED_MEMBER_JOIN_SLOW_DELAY_MS = 3_600_000;
 /**
@@ -110,6 +112,8 @@ interface WaitingGraph {
   attempt: number;
   /** Whether the user was told that this listed member is not joined yet. */
   told: boolean;
+  /** The agent that the user asked for and was told is not on the list. */
+  toldUnlisted?: string;
 }
 
 /** What an attempt leaves to do. Each kind has its own time until the next one, see {@link nextAttempt}. */
@@ -120,7 +124,7 @@ type Outcome =
     | { readonly kind: 'wait'; readonly forMs: number }
     /** The next one may do better. */
     | { readonly kind: 'retry' }
-    /** The chain lists no agent of this node, which only the curator can change. */
+    /** The chain does not list the agent that may join, which only the curator can change. */
     | { readonly kind: 'unlisted' }
     /** A request has just gone to the curator's node, which now has to approve it. */
     | { readonly kind: 'sent' }
@@ -140,7 +144,9 @@ type NextStep =
   /** That request has not had its time yet. */
   | { readonly kind: 'wait'; readonly forMs: number }
   | { readonly kind: 'resume'; readonly agentAddress: string }
-  /** Another request needs the user. */
+  /** The user asked for this agent, which is not one of them. Until the curator adds it, no other is asked for. */
+  | { readonly kind: 'unlisted'; readonly agentAddress: string; readonly notice: string }
+  /** The curator rejected the request that counts, so only the user can go on. */
   | { readonly kind: 'stop'; readonly notice: string };
 
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -179,10 +185,13 @@ function nextStep(
   const { agentAddress, status } = request;
   const byHand = 'use "dkg context-graph request-join" with the peer id of the curator\'s node';
   if (!isListed(request)) {
+    const had = { approved: 'was approved for', pending: 'asked to join', rejected: 'was rejected for' }[status];
+    const notice = `Agent ${agentAddress} ${had} private context graph "${contextGraphId}", but its member list names `
+      + `agent ${listed[0]}. To join with that agent, ${byHand}`;
+    if (status === 'rejected') return { kind: 'stop', notice };
     return {
-      kind: 'stop',
-      notice: `Agent ${agentAddress} ${status === 'approved' ? 'was approved for' : 'asked to join'} private `
-        + `context graph "${contextGraphId}", but its member list names agent ${listed[0]}. To join with that agent, ${byHand}`,
+      kind: 'unlisted', agentAddress,
+      notice: `${notice}. Otherwise this node goes on with agent ${agentAddress} once the list names it`,
     };
   }
   switch (status) {
@@ -256,7 +265,7 @@ export class ListedMemberJoiner {
 
   /** One attempt, and when the next one is due; undefined when there is none. An error only delays the graph. */
   async #attemptAndPlan(contextGraphId: string, graph: WaitingGraph): Promise<number | undefined> {
-    const outcome = await this.#attempt(contextGraphId, graph.attempt)
+    const outcome = await this.#attempt(contextGraphId, graph)
       .catch((error: unknown): Outcome => ({ kind: 'retry', tell: false, reason: reasonOf(error) }));
     if (outcome.kind === 'done' || this.#signal.aborted) return undefined;
     const { delayMs, attempt } = nextAttempt(graph.attempt, outcome);
@@ -270,7 +279,7 @@ export class ListedMemberJoiner {
     return now() + delayMs;
   }
 
-  async #attempt(contextGraphId: string, attempt: number): Promise<Outcome> {
+  async #attempt(contextGraphId: string, graph: WaitingGraph): Promise<Outcome> {
     const deps = this.#deps;
     const signal = this.#signal;
     if (!deps.isWaiting(contextGraphId)) return DONE;
@@ -284,20 +293,25 @@ export class ListedMemberJoiner {
     }
     if (await deps.hasConfirmedMetadata(contextGraphId, signal)) return DONE;
     try {
-      return await this.#joinListed(contextGraphId, attempt, listing.agents);
+      return await this.#joinListed(contextGraphId, graph, listing.agents);
     } catch (error: unknown) {
       signal.throwIfAborted();
       return { kind: 'retry', tell: true, reason: reasonOf(error) };
     }
   }
 
-  async #joinListed(contextGraphId: string, attempt: number, listed: readonly [string, ...string[]]): Promise<Outcome> {
+  async #joinListed(contextGraphId: string, graph: WaitingGraph, listed: readonly [string, ...string[]]): Promise<Outcome> {
     const deps = this.#deps;
     const signal = this.#signal;
     const next = nextStep(contextGraphId, listed, await deps.joinRequests(contextGraphId));
     if (next.kind === 'stop') {
       deps.log.info(next.notice);
       return DONE;
+    }
+    if (next.kind === 'unlisted') {
+      if (graph.toldUnlisted !== next.agentAddress) deps.log.info(next.notice);
+      graph.toldUnlisted = next.agentAddress;
+      return { kind: 'unlisted', tell: false, reason: `the user asked for agent ${next.agentAddress}, which its member list does not name` };
     }
     if (next.kind === 'wait') {
       return { kind: 'wait', tell: false, reason: 'its join request has just been sent', forMs: next.forMs };
@@ -319,7 +333,7 @@ export class ListedMemberJoiner {
     const { again } = next;
 
     let asked = 0;
-    for await (const peerId of deps.curatorPeerCandidates(contextGraphId, attempt, signal)) {
+    for await (const peerId of deps.curatorPeerCandidates(contextGraphId, graph.attempt, signal)) {
       signal.throwIfAborted();
       asked += 1;
       if (!await deps.provesCuratorNode(peerId, contextGraphId, signal)) continue;
