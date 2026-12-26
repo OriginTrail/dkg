@@ -628,20 +628,6 @@ describe('the listed peers that have not shown whose they are', () => {
   );
   afterEach(() => { vi.restoreAllMocks(); });
 
-  it('are remembered until the node stops when the store has no room for more, and the log says so once', async () => {
-    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-    const store = new OxigraphStore();
-    const peers = new ListedOwnerPeers(store, 1);
-    await fetchBrings(peers, PEERS[0]!);
-    expect(warn).not.toHaveBeenCalled();
-    await fetchBrings(peers, PEERS[1]!);
-    await fetchBrings(peers, PEERS[2]!);
-    expect(await leftOut(peers)).toBe('ABC');
-    expect(await leftOut(new ListedOwnerPeers(store, 1))).toBe('A');
-    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.stringContaining('The store keeps 1 listed peers'));
-    await store.close();
-  });
-
   it('are remembered when the store does not take them, and written the next time', async () => {
     const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     const store = new OxigraphStore();

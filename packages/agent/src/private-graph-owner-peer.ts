@@ -34,8 +34,6 @@ export interface OwnerPeerHost extends Pick<PeerMetadataHost, 'getOwnCgMetaFacts
 }
 
 const MAX_PROVEN_PEERS = 1_024;
-/** Marks in the store; the phonebook of Base mainnet had about 1,900 entries in September 2026. */
-const MAX_KEPT_MARKS = 10_000;
 /** A peer that was asked and has not shown it is not asked again by a search for this long: after the first time, and later. */
 const OWNER_PEER_FIRST_ASK_AGAIN_AFTER_MS = 60_000;
 const OWNER_PEER_ASK_AGAIN_AFTER_MS = 10 * 60_000;
@@ -115,17 +113,14 @@ interface ListedOwnerPeer {
 export class ListedOwnerPeers {
   readonly #entries = new Map<string, ListedOwnerPeer>();
   readonly #store: ListedOwnerPeersStore;
-  readonly #maxKept: number;
   readonly #log = new Logger('ListedOwnerPeers');
   #loading: Promise<void> | undefined;
   #writes: Promise<void> = Promise.resolve();
-  #saidFull = false;
   /** The fetch that runs, and the list it started with. It stays when the list could not be read at the end. */
   #fetch: { readonly before: Set<string>; findsOwner: () => boolean } | undefined;
 
-  constructor(store: ListedOwnerPeersStore, maxKept = MAX_KEPT_MARKS) {
+  constructor(store: ListedOwnerPeersStore) {
     this.#store = store;
-    this.#maxKept = maxKept;
   }
 
   /** Runs a fetch of the phonebook. If it is for the look-up of an owner, the peers it brings are marked, for every wallet. */
@@ -208,21 +203,13 @@ export class ListedOwnerPeers {
     });
   }
 
-  /** Writes the marks that the store does not have yet, as far as there is room. The others hold until the node stops. */
+  /** Writes the marks that the store does not have yet. */
   async #keepMarks(): Promise<void> {
     await this.#load();
-    const marks = [...this.#entries].filter(([, { isLeftOut }]) => isLeftOut);
-    const missing = marks.filter(([, { isKept }]) => !isKept);
-    const room = this.#maxKept - (marks.length - missing.length);
-    if (missing.length > room && !this.#saidFull) {
-      this.#saidFull = true;
-      this.#log.warn(createOperationContext('sync'), `The store keeps ${this.#maxKept} listed peers that have not shown `
-        + 'whose they are, and takes no more. Further ones are remembered until this node stops');
-    }
-    const kept = missing.slice(0, Math.max(room, 0));
-    if (kept.length === 0) return;
-    await this.#store.insert(kept.map(([key]) => markOf(key)));
-    for (const [, entry] of kept) entry.isKept = true;
+    const missing = [...this.#entries].filter(([, { isLeftOut, isKept }]) => isLeftOut && !isKept);
+    if (missing.length === 0) return;
+    await this.#store.insert(missing.map(([key]) => markOf(key)));
+    for (const [, entry] of missing) entry.isKept = true;
   }
 
   /** One write after the other. A mark that can't be written still holds, and is written with the next ones. */
