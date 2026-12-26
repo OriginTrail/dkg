@@ -1204,6 +1204,7 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
         isPrivateContextGraph: vi.fn(async () => true),
         resolveCuratorPeerIdsForCg: vi.fn(async () => ({ curatorIsLocal: false, peerIds: options.owner ?? [] })),
         connectPrivateGraphOwner: vi.fn(options.connectPrivateGraphOwner ?? (async () => undefined)),
+        takeNamedOwnerPeer: vi.fn(),
         syncSharedMemoryFromPeerDetailed: vi.fn(async (peerId: string) => options.pull(peerId)),
         syncFromPeer: vi.fn(),
       };
@@ -1296,6 +1297,8 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
       expect(body).toMatchObject({ ok: true, totalInsertedTriples: 3 });
       expect(body).not.toHaveProperty('hint');
       expect(agent.connectPrivateGraphOwner).not.toHaveBeenCalled();
+      expect(agent.takeNamedOwnerPeer).toHaveBeenCalledExactlyOnceWith(graph('named'), 'private-owner');
+      expect(agent.takeNamedOwnerPeer).toHaveBeenCalledBefore(agent.syncSharedMemoryFromPeerDetailed);
       const other = await catchup(graph('named'), agent, { peerId: 'private-core' });
       expect(other.hint).toMatch(/the peer private-core is not among the peers of the private graph's owner that this node knows/);
       expect(other.hint).not.toMatch(/connected/);

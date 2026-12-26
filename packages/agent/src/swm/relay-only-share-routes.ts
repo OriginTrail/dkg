@@ -91,6 +91,8 @@ export interface GraphOwnerConnectionPorts {
    * that takes no other peer: it goes on to the next one then.
    */
   isOwnersNode?(peerId: string, signal: AbortSignal): Promise<boolean>;
+  /** Whether such a search has asked the peer in vain: then it waits for its turn, connected or not. */
+  wasAskedInVain?(peerId: string): boolean;
 }
 
 export interface GraphOwnerRoutePorts extends GraphOwnerConnectionPorts {
@@ -137,7 +139,7 @@ export async function connectToGraphOwner(
   ).catch(() => null) ?? [];
   const isTaken = async (peerId: string): Promise<boolean> => ports.isOwnersNode === undefined
     || await resolveWithinAbort((signal) => ports.isOwnersNode!(peerId, signal ?? deadline), deadline).catch(() => false) === true;
-  const connected = owners.filter((peerId) => ports.isConnected(peerId));
+  const connected = owners.filter((peerId) => ports.isConnected(peerId) && ports.wasAskedInVain?.(peerId) !== true);
   // All at the same time, so that a silent one does not hold up the others.
   const taken = await Promise.all(connected.map(isTaken));
   const routed = connected.filter((_peerId, index) => taken[index]);

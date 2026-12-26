@@ -14,13 +14,16 @@ import { createOperationContext, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-offi
 import { createCuratorNodeProofHandler, PROTOCOL_CURATOR_NODE_PROOF } from '../src/curator-node-proof.js';
 import { DKGAgent } from '../src/index.js';
 import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
+import { OWNER_PEER_ASK_AGAIN_AFTER_MS } from '../src/private-graph-owner-peer.js';
 import { buildAgentProfile } from '../src/profile.js';
+import { AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS } from '../src/sync/on-demand-agents-phonebook.js';
 import { emptyDetailedSync } from './_helpers/sync-on-connect-test-fixture.js';
 
 const OWNER_WALLET = new ethers.Wallet(`0x${'a7'.repeat(32)}`);
 const OWNER = OWNER_WALLET.address.toLowerCase();
 const MEMBER = '0x00000000000000000000000000000000000000b1';
 const GRAPH = `${OWNER}/listed-from-the-start`;
+const GRAPH_2 = `${OWNER}/another-one`;
 const OWNER_PEER = '12D3KooWHgiPDA9sub2NCvWnCM1hAgK6YcXZYBzi7hALYMHGtgxm';
 /** The phonebook names this one for the owner's wallet too, with a newer profile. */
 const OTHER_PEER = '12D3KooWDCuLesNUYHGEUY5ksEsfJGbShbZ9ep2Pu7uqCNGvgwnb';
@@ -51,11 +54,6 @@ describe('connecting to the owner of a private graph', () => {
     agents.push(agent);
     const internals = agent as unknown as Record<string, any>;
     const connected = new Set([CORE_PEER]);
-    const onDisconnect: Array<(event: { detail: string }) => void> = [];
-    const disconnect = (peerId: string) => {
-      connected.delete(peerId);
-      for (const listener of onDisconnect) listener({ detail: peerId });
-    };
     /** The owner's node answers the proof question with its key, unless a test says otherwise; no other peer can. */
     const owner = { answers: true, beforeAnswer: Promise.resolve() };
     const proofs: string[] = [];
@@ -80,9 +78,6 @@ describe('connecting to the owner of a private graph', () => {
       libp2p: {
         getConnections: () => [...connected].map((peerId) => ({ remotePeer: { toString: () => peerId } })),
         getPeers: () => [...connected].map((peerId) => ({ toString: () => peerId })),
-        addEventListener: (type: string, listener: (event: { detail: string }) => void) => {
-          if (type === 'peer:disconnect') onDisconnect.push(listener);
-        },
       },
       stop: async () => {},
     };
@@ -101,15 +96,19 @@ describe('connecting to the owner of a private graph', () => {
       dials.push(peerId);
       connected.add(peerId);
     };
+    const profileOf = (peerId: string) => buildAgentProfile({
+      peerId, name: 'owner', skills: [], nodeRole: 'edge', agentAddress: OWNER,
+      lastSeen: new Date(Date.now() + (peerId === OWNER_PEER ? 0 : 1_000)).toISOString(),
+    }).quads;
+    /** The peers that the Core's phonebook lists for the owner's wallet. */
+    const phonebook = options.listed === false ? [] : [OWNER_PEER];
     /** The peers whose `agents` graph was read. */
     const phonebookReads: string[] = [];
     internals.syncFromPeerDetailed = async (peerId: string, graphIds: string[]) => {
       expect(graphIds).toEqual([SYSTEM_CONTEXT_GRAPHS.AGENTS]);
       phonebookReads.push(peerId);
       await options.beforeAnswer;
-      const quads = options.listed === false ? [] : buildAgentProfile({
-        peerId: OWNER_PEER, name: 'owner', skills: [], nodeRole: 'edge', agentAddress: OWNER, lastSeen: new Date().toISOString(),
-      }).quads;
+      const quads = phonebook.flatMap(profileOf);
       await agent.store.insert(quads);
       return {
         ...emptyDetailedSync({ completedPhases: 1, insertedTriples: quads.length }),
@@ -118,8 +117,8 @@ describe('connecting to the owner of a private graph', () => {
         complete: true,
       };
     };
-    const plan = async (peerId: string) => (await agent.planSharedMemorySyncContextGraphs(
-      peerId, [GRAPH], createOperationContext('sync'),
+    const plan = async (peerId: string, graphs = [GRAPH]) => (await agent.planSharedMemorySyncContextGraphs(
+      peerId, graphs, createOperationContext('sync'),
     )).targets.map(({ contextGraphId }) => contextGraphId);
     /** Waits for the look-ups the passes started and did not wait for. */
     const background: Promise<void>[] = [];
@@ -130,13 +129,9 @@ describe('connecting to the owner of a private graph', () => {
       return run;
     };
     const settled = () => Promise.all(background);
-    const listOwner = () => agent.store.insert(buildAgentProfile({
-      peerId: OWNER_PEER, name: 'owner', skills: [], nodeRole: 'edge', agentAddress: OWNER, lastSeen: new Date().toISOString(),
-    }).quads);
-    const listOther = () => agent.store.insert(buildAgentProfile({
-      peerId: OTHER_PEER, name: 'other', skills: [], nodeRole: 'edge', agentAddress: OWNER, lastSeen: new Date(Date.now() + 1_000).toISOString(),
-    }).quads);
-    return { agent, internals, connected, disconnect, owner, proofs, dials, phonebookReads, plan, settled, listOwner, listOther };
+    /** This node has the owner's profile, without a search. */
+    const listOwner = () => agent.store.insert(profileOf(OWNER_PEER));
+    return { agent, internals, connected, owner, proofs, dials, phonebookReads, plan, settled, listOwner, phonebook };
   }
 
   it('asks the phonebook for the owner\'s peer, connects to it and then pulls from it alone', async () => {
@@ -283,8 +278,7 @@ describe('connecting to the owner of a private graph', () => {
 
   it('goes on to the next peer when the first one it reaches has not shown that it is the owner\'s', async () => {
     const h = await createMember();
-    await h.listOther();
-    await h.listOwner();
+    h.phonebook.unshift(OTHER_PEER);
     const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(PULLED);
     await h.internals.pullFromPrivateGraphOwnerIfDue(GRAPH, false);
     expect(h.dials).toEqual([OTHER_PEER, OWNER_PEER]);
@@ -295,10 +289,107 @@ describe('connecting to the owner of a private graph', () => {
     expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
   });
 
+  it('leaves a listed peer out for every graph of the owner, on every connection, until it has shown it', async () => {
+    const h = await createMember();
+    h.phonebook.splice(0, 1, OTHER_PEER);
+    h.internals.subscribedContextGraphs.set(GRAPH_2, { subscribed: true });
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    expect(h.proofs).toEqual([OTHER_PEER]);
+    expect(await h.plan(OTHER_PEER, [GRAPH, GRAPH_2])).toEqual([]);
+    h.connected.delete(OTHER_PEER);
+    h.connected.add(OTHER_PEER);
+    expect(await h.plan(OTHER_PEER, [GRAPH, GRAPH_2])).toEqual([]);
+    signedPeerWalletsOf(h.agent).note(GRAPH, OTHER_PEER, OWNER);
+    expect(await h.plan(OTHER_PEER, [GRAPH, GRAPH_2])).toEqual([GRAPH, GRAPH_2]);
+  });
+
+  it('leaves a listed peer out that connects by itself while the phonebook is still read', async () => {
+    let answer!: () => void;
+    const h = await createMember();
+    h.phonebook.splice(0, 1, OTHER_PEER);
+    const insert = h.agent.store.insert.bind(h.agent.store);
+    vi.spyOn(h.agent.store, 'insert').mockImplementation(async (quads) => {
+      await insert(quads);
+      if (quads.some(({ object }) => object.includes(OTHER_PEER))) await new Promise<void>((resolve) => { answer = resolve; });
+    });
+    const search = h.agent.connectPrivateGraphOwner(GRAPH);
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    h.connected.add(OTHER_PEER);
+    expect(await h.plan(OTHER_PEER)).toEqual([]);
+    answer();
+    await search;
+    expect(await h.plan(OTHER_PEER)).toEqual([]);
+  });
+
+  it('goes on pulling from an owner whose node is older and does not know the question', async () => {
+    const h = await createMember();
+    await h.listOwner();
+    h.owner.answers = false;
+    h.internals.peerAdvertisesProtocol = async () => false;
+    expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
+    for (let search = 0; search < 2; search += 1) {
+      expect(await h.agent.connectPrivateGraphOwner(GRAPH)).toEqual({ toPullFrom: [], unreached: true });
+      expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
+    }
+    expect(h.dials[0]).toBe(OWNER_PEER);
+  });
+
+  it('asks silent peers last the next time, so that the search gets to the owner', async () => {
+    const h = await createMember();
+    const silent = Array.from({ length: 3 }, (_, index) => `${OTHER_PEER.slice(0, -1)}${index + 1}`);
+    h.phonebook.unshift(...silent);
+    const end = [new AbortController(), new AbortController()];
+    let search = 0;
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => (ms === 60_000 ? end[search]!.signal : timeout(ms)));
+    const asked: string[][] = [[], []];
+    const ask = h.internals.askForCuratorNodeProof.bind(h.agent);
+    h.internals.askForCuratorNodeProof = async (peerId: string, graphId: string, signal: AbortSignal) => {
+      asked[search]!.push(peerId);
+      if (peerId === OWNER_PEER) return ask(peerId, graphId, signal);
+      // The time of a search is enough for two silent peers.
+      if (asked[search]!.length === 3) end[search]!.abort();
+      return false;
+    };
+    expect((await h.agent.connectPrivateGraphOwner(GRAPH)).unreached).toBe(true);
+    search = 1;
+    expect((await h.agent.connectPrivateGraphOwner(GRAPH)).unreached).toBe(false);
+    expect(asked[0]).toHaveLength(3);
+    expect(asked[1]!.at(-1)).toBe(OWNER_PEER);
+    expect(asked[1]!.length).toBeLessThan(3);
+  });
+
+  it('asks a peer that has not shown it again after a while', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = await createMember();
+    h.owner.answers = false;
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    vi.setSystemTime(Date.now() + OWNER_PEER_ASK_AGAIN_AFTER_MS - 1);
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    expect(h.proofs).toEqual([OWNER_PEER]);
+    h.owner.answers = true;
+    vi.setSystemTime(Date.now() + 1);
+    expect((await h.agent.connectPrivateGraphOwner(GRAPH)).unreached).toBe(false);
+    expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
+  });
+
+  it('reads the phonebook again while a listed peer is connected that has not shown it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = await createMember();
+    h.phonebook.splice(0, 1, OTHER_PEER);
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    expect(h.connected).toContain(OTHER_PEER);
+    h.phonebook.push(OWNER_PEER);
+    vi.setSystemTime(Date.now() + AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    expect(h.phonebookReads).toHaveLength(2);
+    expect(h.dials).toEqual([OTHER_PEER, OWNER_PEER]);
+    expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
+  });
+
   it('pulls from the connected peer that has shown that it is the owner\'s, and from no other', async () => {
     const h = await createMember();
-    await h.listOther();
-    await h.listOwner();
+    h.phonebook.unshift(OTHER_PEER);
     for (const peerId of [OTHER_PEER, OWNER_PEER]) h.connected.add(peerId);
     const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(PULLED);
     await h.internals.pullFromPrivateGraphOwnerIfDue(GRAPH, false);
@@ -324,26 +415,18 @@ describe('connecting to the owner of a private graph', () => {
   const reachedInVain = async () => {
     const h = await createMember();
     h.owner.answers = false;
-    const pull = vi.spyOn(h.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(PULLED);
     await h.internals.pullFromPrivateGraphOwnerIfDue(GRAPH, false);
     expect(h.dials).toEqual([OWNER_PEER]);
-    expect(pull).not.toHaveBeenCalled();
     expect(await h.plan(OWNER_PEER)).toEqual([]);
     return h;
   };
 
-  it('leaves the graph to the next connection when the owner\'s node can\'t show what it is', async () => {
+  it('says so when a listed peer has not shown it, and pulls from it once the user names it', async () => {
     const h = await reachedInVain();
-    h.disconnect(OWNER_PEER);
-    h.connected.add(OWNER_PEER);
+    const refused = await h.agent.syncSharedMemoryFromPeerDetailed(OWNER_PEER, [GRAPH]);
+    expect(refused.notAsked).toMatch(/is listed for the private graph's owner and has not shown .* name its peer id/);
+    h.agent.takeNamedOwnerPeer(GRAPH, OWNER_PEER);
     expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
-  });
-
-  it('lets a catch-up that somebody asked for go on with the peer that this node\'s records name', async () => {
-    const h = await reachedInVain();
-    await h.agent.connectPrivateGraphOwner(GRAPH);
-    expect(await h.plan(OWNER_PEER)).toEqual([]);
-    h.internals.preferredSyncPeers.set(GRAPH, OWNER_PEER);
     await h.agent.connectPrivateGraphOwner(GRAPH);
     expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
   });
@@ -367,7 +450,7 @@ describe('connecting to the owner of a private graph', () => {
   ])('does not ask a peer for the proof when %s', async (_why, show) => {
     const h = await createMember();
     show(h);
-    await h.internals.searchPrivateGraphOwner(GRAPH);
+    await h.agent.connectPrivateGraphOwner(GRAPH);
     expect(h.dials).toEqual([OWNER_PEER]);
     expect(h.proofs).toEqual([]);
     expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
@@ -379,7 +462,7 @@ describe('connecting to the owner of a private graph', () => {
     h.connected.add(OWNER_PEER);
     for (const [minutes, asked] of [[0, 1], [14, 1], [2, 2]] as const) {
       vi.setSystemTime(Date.now() + minutes * 60_000);
-      expect(await h.internals.searchPrivateGraphOwner(GRAPH)).toEqual({ toPullFrom: [OWNER_PEER], unreached: false });
+      expect(await h.agent.connectPrivateGraphOwner(GRAPH)).toEqual({ toPullFrom: [OWNER_PEER], unreached: false });
       expect(h.proofs).toHaveLength(asked);
     }
   });
@@ -394,7 +477,7 @@ describe('connecting to the owner of a private graph', () => {
   it('dials an owner the phonebook already names without reading it again', async () => {
     const h = await createMember();
     await h.agent.connectPrivateGraphOwner(GRAPH);
-    h.disconnect(OWNER_PEER);
+    h.connected.delete(OWNER_PEER);
     await h.agent.connectPrivateGraphOwner(GRAPH);
     expect(h.dials).toEqual([OWNER_PEER, OWNER_PEER]);
     expect(h.phonebookReads).toEqual([CORE_PEER]);
