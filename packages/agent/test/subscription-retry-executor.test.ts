@@ -12,11 +12,12 @@ describe('a subscription retry queue without limits', () => {
   const queueOf = (attempt: (id: string, lease: SubscriptionRetryLease) => Promise<number | undefined>) => {
     const lifetime = new AbortController();
     const failures: Array<[string, unknown]> = [];
+    const clock = vi.fn(() => Date.now());
     const queue = new SubscriptionRetryExecutor<null>({
-      signal: lifetime.signal, now: Date.now, maxConcurrent: 2, attempt: ({ id }, lease) => attempt(id, lease),
+      signal: lifetime.signal, now: clock, maxConcurrent: 2, attempt: ({ id }, lease) => attempt(id, lease),
       failed: ({ id }, error) => { failures.push([id, error]); },
     });
-    return { queue, lifetime, failures, take: (id: string) => queue.take(id, null, Infinity) };
+    return { queue, clock, lifetime, failures, take: (id: string) => queue.take(id, null, Infinity) };
   };
 
   it('keeps every row until its own attempt ends it, by its answer or an error', async () => {
@@ -50,6 +51,28 @@ describe('a subscription retry queue without limits', () => {
     expect(leases.map((lease) => lease.isCurrent())).toEqual([true, false]);
     lifetime.abort();
     expect(leases.map((lease) => lease.isCurrent())).toEqual([false, false]);
+  });
+
+  it('moves the one row it is asked for, without a look at the others', async () => {
+    const attempted: string[] = [];
+    const { queue, clock, take } = queueOf(async (id) => { attempted.push(id); return Date.now() + DAY; });
+    for (const id of ['one', 'two', 'three']) take(id);
+    await vi.advanceTimersByTimeAsync(0);
+    attempted.length = 0;
+    const looked: string[] = [];
+    const moveTo = (id: string, dueAt: number | undefined) => queue.rescheduleRow(id, (row) => { looked.push(row.id); return dueAt; });
+    clock.mockClear();
+    moveTo('none', Date.now());
+    moveTo('one', undefined);
+    moveTo('one', queue.get('one')!.dueAt);
+    expect(looked).toEqual(['one', 'one']);
+    expect(clock, 'nothing to schedule anew').not.toHaveBeenCalled();
+    moveTo('two', Date.now() + 1_000);
+    expect(looked).toEqual(['one', 'one', 'two']);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(attempted).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempted).toEqual(['two']);
   });
 
   it('ends with its signal', async () => {

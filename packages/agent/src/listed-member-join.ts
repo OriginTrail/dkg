@@ -202,10 +202,10 @@ export class ListedMemberJoiner {
   request(contextGraphId: string): void {
     const dueAt = now() + LISTED_MEMBER_JOIN_START_DELAY_MS;
     if (this.#graphs.take(contextGraphId, { attempt: 0, told: false }, Infinity, dueAt)) return;
-    this.#graphs.reschedule(({ id, value, checking }) => {
-      if (id !== contextGraphId || checking || value.attempt === 0) return undefined;
+    this.#graphs.rescheduleRow(contextGraphId, ({ value, checking }) => {
+      if (checking || value.attempt === 0) return undefined;
       value.attempt = 0;
-      return { dueAt };
+      return dueAt;
     });
   }
 
