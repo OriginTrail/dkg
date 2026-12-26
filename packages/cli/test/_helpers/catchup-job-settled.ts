@@ -1,18 +1,13 @@
-// Keeps the `settled` promise of each catch-up job a suite starts, in order, for
-// what must be checked once everything that follows a job has run. Import it
-// before the modules that start jobs.
 import { vi } from 'vitest';
+import { startContextGraphCatchupJob } from '../../src/daemon/context-graph-catchup-job.js';
 
-export const jobsSettled: Array<Promise<void>> = [];
-
-vi.mock('../../src/daemon/context-graph-catchup-job.js', async (importOriginal) => {
-  const jobs = await importOriginal<typeof import('../../src/daemon/context-graph-catchup-job.js')>();
-  return {
-    ...jobs,
-    startContextGraphCatchupJob: (...args: Parameters<typeof jobs.startContextGraphCatchupJob>) => {
-      const started = jobs.startContextGraphCatchupJob(...args);
-      jobsSettled.push(started.settled);
-      return started;
-    },
-  };
-});
+/**
+ * Resolves once a started catch-up job is over and what follows it has run.
+ * For a test file that mocks the module of the jobs with `{ spy: true }`.
+ */
+export function jobSettled(jobId: string): Promise<void> {
+  const started = vi.mocked(startContextGraphCatchupJob).mock.results
+    .find(({ type, value }) => type === 'return' && value.job.jobId === jobId);
+  if (started === undefined) throw new Error(`no catch-up job ${jobId} was started`);
+  return started.value.settled;
+}

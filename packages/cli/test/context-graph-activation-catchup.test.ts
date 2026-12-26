@@ -1,4 +1,3 @@
-import { jobsSettled } from './_helpers/catchup-job-settled.js';
 import * as progress from '../src/daemon/context-graph-catchup-progress.js';
 import { ContextGraphCatchupCoordinator } from '../src/daemon/context-graph-catchup-coordinator.js';
 import { startBackgroundContextGraphCatchups } from '../src/daemon/context-graph-background-catchups.js';
@@ -29,6 +28,9 @@ import {
   memberEdge,
   waitUntil,
 } from './_helpers/readiness-member-edge.js';
+import { jobSettled } from './_helpers/catchup-job-settled.js';
+
+vi.mock('../src/daemon/context-graph-catchup-job.js', { spy: true });
 
 /** The row the agent installs when it restores a subscription whose job never finished. */
 const RESTORED_UNSYNCED = Object.freeze({
@@ -211,7 +213,6 @@ describe('a subscription restored unsynced is caught up', () => {
     const runs = runner([cleanEmptyRound]);
     const askForPass = vi.fn(() => true);
     (member.agent as any).requestVmReconcilePassAfterSubscribe = askForPass;
-    jobsSettled.splice(0);
 
     const { catchupTracker, logs } = start(member);
     await waitUntil(() => (member.subscription()?.synced === true ? true : undefined), 'the graph to be proven');
@@ -223,8 +224,7 @@ describe('a subscription restored unsynced is caught up', () => {
     expect(logs).toContain(`[catchup] catching up "${CG}": its subscription came back unsynced`);
     // Nodes that restart together must not all begin with a round over their
     // graphs: the published assets are left to the periodic one.
-    expect(jobsSettled).toHaveLength(1);
-    await jobsSettled[0];
+    await jobSettled(catchupTracker.latestByContextGraph.get(CG)!);
     expect(askForPass).not.toHaveBeenCalled();
   });
 
