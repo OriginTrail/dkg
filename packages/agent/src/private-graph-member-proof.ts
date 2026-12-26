@@ -25,7 +25,7 @@ import { joinDelegationScope } from './dkg-agent-helpers.js';
 import { strip, stripLiteral } from './dkg-agent-utils.js';
 import type { ContextGraphDelegationMeta, ContextGraphMetaRecord } from './internal/context-graph-meta-record.js';
 import { createMainThreadTimeSlice } from './main-thread-time-slice.js';
-import { applyReadmissions, FORMER_MEMBER_PREDICATES, judgeFormerMembers } from './member-readmission.js';
+import { FORMER_MEMBER_PREDICATES, judgeFormerMembers, settleFormerMembers, type FormerMembersJudgement } from './member-readmission.js';
 import { newestStatedGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /**
@@ -226,7 +226,7 @@ function heldListChecksOf(host: object): Map<string, number> {
 }
 
 /** Ask each graph's curator for its member list, in the background; without an answer nothing changes. */
-export function askCuratorsForMembers(host: PeerMetadataHost, contextGraphIds: readonly string[]): void {
+export function askCuratorsForMembers(host: PeerMetadataHost, contextGraphIds: Iterable<string>): void {
   for (const id of contextGraphIds) {
     void host.refreshMetaFromCurator(id)
       .then((answered) => { if (answered) heldListChecksOf(host).set(id, Infinity); }, () => {});
@@ -315,9 +315,17 @@ export async function unprovenDelegations(
   return unproven;
 }
 
+export interface AdmittedPeerMetadata {
+  /** The part of the page this node stores. */
+  readonly quads: Quad[];
+  /** The graphs whose member list this node should ask the curator for. */
+  readonly askCurator: ReadonlySet<string>;
+  /** What the page says about removed members, by graph. For {@link settlePeerMetadata}. */
+  readonly formerMembers: ReadonlyMap<string, FormerMembersJudgement>;
+}
+
 /**
- * The part of a peer's metadata page this node stores, and the graphs whose
- * member list it should ask the curator for.
+ * Decide what this node takes from a peer's metadata page. Nothing is stored here.
  *
  * A private graph's member list comes from its curator: with the curator's
  * refresh, or in a page from a peer proven to be the curator's. Any other page
@@ -331,7 +339,7 @@ export async function admitPeerMetadata(
   host: PeerMetadataHost,
   quads: Quad[],
   fromPeerId: string | undefined,
-): Promise<{ readonly quads: Quad[]; readonly askCurator: readonly string[] }> {
+): Promise<AdmittedPeerMetadata> {
   const governed = new Map<string, Quad[]>();
   for (const quad of quads) {
     const contextGraphId = META_GRAPH.exec(quad.graph)?.[1];
@@ -346,11 +354,10 @@ export async function admitPeerMetadata(
     if (rows === undefined) governed.set(contextGraphId, [quad]);
     else rows.push(quad);
   }
-  if (governed.size === 0) return { quads, askCurator: [] };
-
+  const askCurator = new Set<string>();
+  const formerMembers = new Map<string, FormerMembersJudgement>();
   const dropped = new Set<Quad>();
   const added: Quad[] = [];
-  const askCurator: string[] = [];
   for (const [contextGraphId, rows] of governed) {
     const known = await host.getCgMeta(contextGraphId);
     const policy = known.accessPolicy?.trim().toLowerCase();
@@ -374,21 +381,22 @@ export async function admitPeerMetadata(
     if (holdsOthers && known.onChainId === undefined && (own.creators.length === 1 || approvingPeerId !== undefined)
       && (checks.get(contextGraphId) ?? 0) <= Date.now()) {
       checks.set(contextGraphId, Date.now() + HELD_LIST_CHECK_RETRY_MS);
-      askCurator.push(contextGraphId);
+      askCurator.add(contextGraphId);
     }
     const unproven = await unprovenDelegations(contextGraphId, host.chain?.deploymentId, rows,
       fromCurator ? undefined : { held: known.delegations, limit: MAX_NEW_DELEGATIONS_PER_INSERT });
-    const former = await judgeFormerMembers(host.store, contextGraphId, rows, fromCurator);
+    const former = await judgeFormerMembers(host.store, contextGraphId, rows, fromCurator ? 'curator-page' : 'other-node');
+    formerMembers.set(contextGraphId, former);
     for (const quad of [...unproven, ...former.outdated]) dropped.add(quad);
     added.push(...former.added);
-    await applyReadmissions(host.store, contextGraphId, former.readmitted);
+    if (former.askCurator) askCurator.add(contextGraphId);
     if (fromCurator) {
       if (!holdsOthers) checks.set(contextGraphId, Infinity);
       continue;
     }
     let gated = known.hasAgentGate || known.hasPeerGate;
     let droppedMemberRow = false;
-    if (!askCurator.includes(contextGraphId) && await statesNewerList(host, contextGraphId, rows)) askCurator.push(contextGraphId);
+    if (!askCurator.has(contextGraphId) && await statesNewerList(host, contextGraphId, rows)) askCurator.add(contextGraphId);
     for (const quad of rows) {
       if (quad.predicate === SIGNED_DELEGATION_PREDICATE || FORMER_MEMBER_PREDICATES.has(quad.predicate)) continue;
       const value = stripLiteral(quad.object);
@@ -406,7 +414,7 @@ export async function admitPeerMetadata(
       dropped.add(quad);
       if (!MEMBER_ROWS.has(quad.predicate)) continue;
       droppedMemberRow = true;
-      if (!heldMembers.has(value.toLowerCase()) && !askCurator.includes(contextGraphId)) askCurator.push(contextGraphId);
+      if (!heldMembers.has(value.toLowerCase())) askCurator.add(contextGraphId);
     }
     // Without a policy, a member list is what makes a graph private: keep it gated, for nobody.
     const root = contextGraphDataGraphUri(contextGraphId);
@@ -416,6 +424,11 @@ export async function admitPeerMetadata(
       added.push({ subject: root, predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: `"${ZERO_ADDRESS}"`, graph: rows[0]!.graph });
     }
   }
-  if (dropped.size === 0 && added.length === 0) return { quads, askCurator };
-  return { quads: [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator };
+  const unchanged = dropped.size === 0 && added.length === 0;
+  return { quads: unchanged ? quads : [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator, formerMembers };
+}
+
+/** The other half of {@link admitPeerMetadata}, once the page is stored: the members it takes back count again. */
+export async function settlePeerMetadata(store: TripleStore, { formerMembers }: AdmittedPeerMetadata): Promise<void> {
+  for (const [contextGraphId, former] of formerMembers) await settleFormerMembers(store, contextGraphId, former);
 }
