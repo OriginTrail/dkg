@@ -10,7 +10,7 @@ import { DKGEvent, PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core'
 import type { ContextGraphSubscriptionRecord, DKGAgent } from '../src/index.js';
 import {
   always, aMinuteLater, answerOf, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState,
-  logOf, messengerOf, nextRequestOf, privateGraph, proofQuestionsOf, received, savedRows, share, sharedChain, sleep, startAutomatic,
+  logOf, messengerOf, nextRequestOf, privateGraph, proofQuestionsOf, received, savedRows, share, sharedChain, startAutomatic,
   startNode, subscribeAndLook, stopNodesAfterEach, unconditionally, withoutChain,
 } from './_helpers/listed-member-nodes.js';
 
