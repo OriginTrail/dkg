@@ -127,8 +127,9 @@
 //      while the transfer runs, until one does. A promotion, whose delivery
 //      needs the slot itself, must have contended with the transfer: a
 //      reading between the promotion and the receipt shows it in the slot.
-//      A receipt without that evidence fails as not exercised
-//      (scripts/lib/one-graph/busy-transfer.mjs)
+//      A receipt without that evidence fails as not exercised. edgeB must
+//      also get the whole large graph, and never pause for more than 30 s
+//      while it does (scripts/lib/one-graph/busy-transfer.mjs)
 //   7  the late Edge: its subscription checks as in case 2; it recovers both
 //      layers within ONE_GRAPH_RECOVERY_SECS, then shares a report that every
 //      other Edge must hold
@@ -671,7 +672,7 @@ async function run() {
     large = null;
   }
   if (large && await precondition(6, 'before the large transfer')) {
-    const busy = await busyEdge({ devnet, edges, graphs, io, report, caseId: 6, boundMs: BOUND_MS, stamp: STAMP, ensureDefinition, promote: promoteChecked }, main, large,
+    const busy = await busyEdge({ devnet, edges, graphs, io, report, caseId: 6, boundMs: BOUND_MS, stamp: STAMP, ensureDefinition, promote: promoteChecked }, main, { ...large, assets: LARGE_ASSETS },
       [a2, c2].filter(record => !record.error && !promoted.has(record)));
     shared.push(...busy.shared);
     for (const record of busy.promoted) promoted.add(record);
