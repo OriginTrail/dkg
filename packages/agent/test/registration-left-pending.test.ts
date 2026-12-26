@@ -150,19 +150,19 @@ async function node(chain: MockChainAdapter, store: TripleStore): Promise<any> {
 const ID = 'left-pending';
 
 /** A graph whose first registration ended like `end`. */
-async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore, members = [] as string[], isPrivate = true, withAccount = false } = {}) {
+async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore, members = [] as string[], isPrivate = true, withAccount = false, created = {}, first = {} } = {}) {
   const script = scriptedChain(endpoints);
   const { chain, state, wallet } = script;
   Object.assign(state, { end, keepsRecord });
   let agent = await node(chain, store);
   await agent.createContextGraph({
-    id: ID, name: ID, callerAgentAddress: wallet, ...(isPrivate ? { private: true } : {}), ...(members.length > 0 ? { allowedAgents: members } : {}),
+    id: ID, name: ID, callerAgentAddress: wallet, ...(isPrivate ? { private: true } : {}), ...(members.length > 0 ? { allowedAgents: members } : {}), ...created,
   });
   const register = (named: object = {}): Promise<any> => agent.registerContextGraph(ID, { callerAgentAddress: wallet, ...named });
   const status = (): Promise<string> => agent.readLocalContextGraphRegistrationStatus(ID);
   // The publishing account that the first registration names.
   const account = withAccount ? (await chain.createPublishingConvictionAccount(ethers.parseEther('100000'))).accountId : undefined;
-  await expect(register({ publishAuthorityAccountId: account })).rejects.toThrow(end === 'no answer' ? 'timed out' : 'nonce too low');
+  await expect(register({ ...first, publishAuthorityAccountId: account })).rejects.toThrow(end === 'no answer' ? 'timed out' : 'nonce too low');
   expect(await status()).toBe('pending');
   Object.assign(state, { end: 'mined', keepsRecord: true });
   /** Registering again leaves the graph pending and sends nothing. */
@@ -470,7 +470,7 @@ describe('a registration that is left pending', () => {
     it.each([
       [{ accessPolicy: 0 }, 'It has accessPolicy 1, and this call asks for 0.'],
       [{ publishPolicy: 1 }, 'It has publishPolicy 0, and this call asks for 1.'],
-      [{ publishAuthorityAccountId: 5n }, 'It has publishAuthorityAccountId 0, and this call asks for 5.'],
+      [{ publishAuthorityAccountId: 5n }, 'It has no pcaAccountId (--pca-account-id on the command line), and this call asks for 5.'],
     ])('is not sent again for a call that names %o, and is for one that names the same as before', async (named, differs) => {
       const { state, needsAStep, register } = await leftOpen('no answer');
       state.again = 'mined';
@@ -486,12 +486,48 @@ describe('a registration that is left pending', () => {
       expect(state.sent[0]!.params.publishAuthorityAccountId).toBe(account);
       for (const named of [{}, { publishPolicy: 0 }, { publishPolicy: 0, publishAuthorityAccountId: undefined }]) {
         const answer = await needsAStep(undefined, named);
-        expect(answer).toContain(`It has publishAuthorityAccountId ${account}, and this call names none.`);
+        expect(answer).toContain(`It has pcaAccountId ${account} (--pca-account-id on the command line), and this call names none.`);
         expect(answer).toMatch(/you can also register again with those of that transaction\.$/);
       }
       expect([state.sentAgain.length, state.graphs]).toEqual([0, 0]);
       await expect(register({ publishPolicy: 0, publishAuthorityAccountId: account })).resolves.toMatchObject({ onChainId: '1' });
       expect(state.sentAgain).toHaveLength(1);
+    });
+
+    describe.each([
+      ['private', true, 1, 0],
+      ['public', false, 0, 1],
+    ] as const)('and a %s graph was registered with the other publish policy', (_access, isPrivate, publishPolicy, usual) => {
+      const differs = `It has publishPolicy ${publishPolicy}, and this call names none, which means ${usual}.`;
+
+      it('is not sent again for a call that names no policy, and is for one that names it, too', async () => {
+        const { state, needsAStep, register } = await leftOpen('no answer', { isPrivate, first: { publishPolicy } });
+        state.again = 'mined';
+        expect(state.sent[0]!.params.publishPolicy).toBe(publishPolicy);
+        const answer = await needsAStep();
+        expect(answer).toContain(differs);
+        expect(answer).toMatch(/you can also register again with those of that transaction\.$/);
+        expect([state.sentAgain.length, state.graphs]).toEqual([0, 0]);
+        await expect(register({ publishPolicy })).resolves.toMatchObject({ onChainId: '1' });
+        expect(state.sentAgain).toHaveLength(1);
+      });
+
+      it('is not sent again by a publish, which says how to go on', async () => {
+        const { agent, wallet, state, status } = await leftOpen('no answer', { isPrivate, first: { publishPolicy } });
+        state.again = 'mined';
+        const error = await agent().ensureRegisteredForPublish(ID, { callerAgentAddress: wallet }).catch((cause: Error) => cause);
+        expect(error).toMatchObject({ code: 'CONTEXT_GRAPH_REGISTRATION_PENDING', retryable: false });
+        expect(error.message).toContain(differs);
+        expect(error.message).toMatch(/you can also register again with those of that transaction\.$/);
+        expect([state.sent.length, state.sentAgain.length, state.graphs, await status()]).toEqual([1, 0, 0, 'pending']);
+      });
+
+      it('is sent again by a publish when the graph was created with that policy', async () => {
+        const { agent, wallet, state, status } = await leftOpen('no answer', { isPrivate, created: { publishPolicy }, first: { publishPolicy } });
+        state.again = 'mined';
+        await agent().ensureRegisteredForPublish(ID, { callerAgentAddress: wallet });
+        expect([state.sent.length, state.sentAgain.length, state.graphs, await status()]).toEqual([1, 1, 1, 'registered']);
+      });
     });
 
     it('is not sent again when it has another name or cannot be read', async () => {
