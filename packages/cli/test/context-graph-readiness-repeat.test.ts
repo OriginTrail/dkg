@@ -238,7 +238,7 @@ describe('a public graph that its subscribe job left unproven is caught up again
     }
     const api = await startRoutes(member);
     const asked: Array<{ contextGraphId: string; jobStatus: string | undefined }> = [];
-    (member.agent as any).requestVmReconcilePassAfterSubscribe = (contextGraphId: string) => {
+    member.agent.requestVmReconcilePassAfterSubscribe = (contextGraphId) => {
       asked.push({ contextGraphId, jobStatus: api.job(api.latestJobId()!)?.status });
       return true;
     };

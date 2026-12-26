@@ -606,6 +606,14 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(node.requestVmReconcilePassAfterSubscribe).toHaveBeenCalledTimes(1);
   });
 
+  it('asks for them at once when its first attempt succeeds', async () => {
+    vi.useFakeTimers();
+    const node = nodeAnswering({ outcome: 'allowed', onChainId: 7n });
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(node.requestVmReconcilePassAfterSubscribe.mock.calls).toEqual([['graph']]);
+  });
+
   it('subscribes to no graph that refuses the node, and asks no more once stopped', async () => {
     vi.useFakeTimers();
     const log = vi.fn();
