@@ -367,6 +367,22 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
   });
 });
 
+it.each<{ name: string; queued?: Partial<ContextGraphSub>; follows?: Partial<ContextGraphSub>; written: boolean }>([
+  { name: 'an unsubscribe before an on-demand subscription', written: true },
+  { name: 'an unsubscribe before an always-on one', follows: { syncMode: 'always-on' }, written: false },
+  { name: 'an unsubscribe before an on-demand one on a Core that hosts the graph', follows: { coreHosted: true }, written: false },
+  { name: 'an always-on subscription before an on-demand one', queued: { subscribed: true }, written: false },
+])('decides whether a queued write still applies: $name', ({ queued, follows, written }) => {
+  const captured: ContextGraphSub = {
+    subscribed: false, coreHosted: false, synced: false, syncMode: 'always-on', onChainId: ID, onChainHash: HASH, ...queued,
+  };
+  expect(isContextGraphSubscriptionPersistenceTargetCurrent(
+    captured, { contextGraphId: LOCAL, subscription: { ...captured }, syncScoped: false },
+    { ...captured, subscribed: true, syncMode: 'on-demand', ...follows },
+    { revision: 1, pendingRevisions: new Set([1]), syncScoped: false },
+  )).toBe(written);
+});
+
 describe('canonical commitment ownership for queued subscription intent', () => {
   function target(local: string, id: string | undefined, oldHash: string | undefined, newHash: string | undefined) {
     const captured: ContextGraphSub = {

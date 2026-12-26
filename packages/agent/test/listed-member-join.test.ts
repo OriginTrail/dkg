@@ -313,6 +313,25 @@ describe('ListedMemberJoiner', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each<{ planned: string; known: RequesterJoinRequestSummary[]; now: RequesterJoinRequestSummary[] }>([
+    { planned: 'ask for the agent', known: [], now: [bySelf(AGENT, 'approved')] },
+    { planned: 'go on with its approval', known: [bySelf(AGENT, 'approved')], now: [byHand(AGENT, 'pending')] },
+  ])('does not $planned once something else comes next for the same agent', async ({ known, now }) => {
+    const { deps, joiner } = setup({ joinRequests: async () => known });
+    const judged: boolean[] = [];
+    deps.join.mockImplementationOnce(async (_graph, _agent, _peer, isNext) => {
+      judged.push(isNext(known), isNext(now));
+      return { kind: 'superseded' };
+    });
+    deps.resumeApproval.mockImplementationOnce(async (_graph, _agent, isNext) => {
+      judged.push(isNext(known), isNext(now));
+      return false;
+    });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(judged).toEqual([true, false]);
+  });
+
   it.each([
     ['the user leaves the graph', 'asks'], ['the node stops', 'asks'],
     ['the user leaves the graph', 'goes on'], ['the node stops', 'goes on'],

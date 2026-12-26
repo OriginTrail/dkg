@@ -181,6 +181,54 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(fetchedAs).toEqual([address.toLowerCase()]);
   }, 60_000);
 
+  it('remembers an approved agent, but not for a graph the user left, nor over one they asked for by hand', async () => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const { agentAddress: second } = await agent.registerAgent('second', { framework: 'test' });
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
+    const intents = intentsOf(agent);
+    const remembered = async (approved: string, left = false) => {
+      intents.delete(graph);
+      await agent.rememberApprovedAgent(graph, approved, () => left);
+      return intents.get(graph);
+    };
+    await agent.startAutomaticJoinRequest(graph, address, generation(1), 'curator', always);
+    expect(await remembered(address)).toBe(address.toLowerCase());
+    expect(await remembered(address, true)).toBeUndefined();
+    await agent.setRequesterJoinRequestPending(graph, second, generation(2), 'curator');
+    expect(await remembered(address)).toBeUndefined();
+    expect(await remembered(second)).toBe(second.toLowerCase());
+    // Both by hand: each approval counts when it arrives.
+    await agent.setRequesterJoinRequestPending(graph, address, generation(3), 'curator');
+    expect(await remembered(address)).toBe(address.toLowerCase());
+    expect(await remembered(second)).toBe(second.toLowerCase());
+  }, 60_000);
+
+  it('leaves the graph to the agent the user asks for while an approval that just arrived is remembered', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const { agent, address } = await startNode('Member', chain);
+    await connect(agent, curator.agent);
+    const { agentAddress: second } = await agent.registerAgent('second', { framework: 'test' });
+    const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
+    agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false });
+    await agent.startAutomaticJoinRequest(contextGraphId, address, `0x${'1'.repeat(64)}`, curator.agent.peerId, always);
+    const byHand = await agent.signJoinRequest(contextGraphId, second);
+    const remembered = () => intentsOf(agent).get(contextGraphId);
+    let asked: ReturnType<typeof agent.forwardJoinRequest> | undefined;
+    const read = agent.readRequesterJoinRequestSummaries.bind(agent);
+    vi.spyOn(agent, 'readRequesterJoinRequestSummaries').mockImplementationOnce(async (...args) => {
+      const before = await read(...args);
+      asked = agent.forwardJoinRequest(contextGraphId, byHand, 'second', curator.agent.peerId);
+      // The user's request waits for the approval, so this wait runs out.
+      await eventually(remembered, (picked) => picked === second.toLowerCase(), 1_000);
+      return before;
+    });
+    await agent.rememberApprovedAgent(contextGraphId, address, () => false);
+    expect(await asked).toMatchObject({ delivered: 1 });
+    expect(remembered()).toBe(second.toLowerCase());
+  }, 60_000);
+
   it.each(['before the node reads its approval', 'while the node reads it'] as const)(
     'leaves the graph to the agent the user asks for %s', async (when) => {
       const chain = sharedChain();
