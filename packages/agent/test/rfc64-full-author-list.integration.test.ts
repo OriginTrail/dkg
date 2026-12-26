@@ -204,6 +204,28 @@ describe('an author with more shares than the list has room for', () => {
       .toEqual([true, true, true, true, false, false]);
   }, 120_000);
 
+  it.each([
+    'is the only one whose time is up',
+    'is found before another one whose time is up, but whose copy is still there',
+  ])('goes on without a refusal after it took out an expired share that %s', async (event) => {
+    const author = await startAgent('full-list-public-goes-on');
+    const warnings = captured(author, 'warn');
+    const alone = event.startsWith('is the only one');
+    const now = new Date();
+    const recent = (n: number) => share(author, BigInt(n), `asset-${n}`, '1', true, 'public', false, '', now);
+    await shareMany(author, 1, alone ? 1 : 2);
+    for (let n = alone ? 2 : 3; n <= 7; n++) await recent(n);
+    // The first one has a row on the list. Without it there are still more than the list has room for.
+    await expect(expireShares(author)).resolves.toBe(alone ? 1 : 2);
+    if (!alone) await shareMany(author, 2, 2);
+    await recent(8);
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(inventoryRows(author)).toHaveLength(7);
+    expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '4' });
+    expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled' });
+    expect(fullLines(warnings).filter((line) => 'refused' in line)).toEqual([]);
+  }, 120_000);
+
   it('lists a new share before it takes the expired ones off a full list', async () => {
     const receiver = await startAgent('full-list-new-first-receiver');
     const author = await startAgent('full-list-new-first-author', [receiver.peerId]);

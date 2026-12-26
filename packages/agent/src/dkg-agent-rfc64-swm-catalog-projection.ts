@@ -548,7 +548,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
    * assets, which a finalized private lane keeps, and those of expired shares
    * (`healFinalizedSwmInventoryRowsV1`). True when rows went and the projection runs again.
    * Expired ones go in parts; for a list that is refused as full, at most once an hour
-   * (`sweepExpiredInventoryRowsV1`). A part that leaves too many ends the attempt as a full list does.
+   * (`sweepExpiredInventoryRowsV1`). A part that leaves too many ends the attempt, unless shares may wait and no more are due.
    */
   private async healRfc64SwmInventoryAfterProjectionFailureV1(
     this: DKGAgent,
@@ -565,6 +565,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
     const scope = Object.freeze({ ...lane.scopeBase, authorAddress: params.authorAddress }) as SwmAuthorInventoryScopeV1;
     const scopeDigest = computeSwmAuthorInventoryScopeDigestV1(scope);
     const sweepScope = `${scopeDigest}\n${params.authorAddress}`;
+    const sharesMayWait = lane.projectionTargetPolicy === 'exact-replacement';
     let left = 0;
     try {
       const inventory = catalogSnapshotRowsV1(snapshot);
@@ -606,7 +607,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       if (full && healed === 0) return false;
       left = healed === 0 ? 0 : rows - healed;
       // A row that other work removed or replaced since the failed read may have been its cause.
-      if (left <= MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1) return healed > 0 || this.rfc64PersistenceV1?.swmAuthorInventory
+      if (left <= MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 || (sharesMayWait && healed >= due.size)) return healed > 0 || this.rfc64PersistenceV1?.swmAuthorInventory
         .readSwmAuthorInventoryHeadDigestV1(scopeDigest, params.authorAddress) !== inventory.head.objectDigest;
     } catch (cause) {
       // A cancelled sweep ends the projection attempt with its cancellation.
@@ -616,7 +617,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       return false;
     }
     // The supervisor comes back at once, as the inventory changed, after the lists of other graphs.
-    throw catalogCapacityErrorV1(left);
+    throw catalogCapacityErrorV1(left, sharesMayWait);
   }
 
   private resolveRfc64CatalogAuthoringLaneDecisionV1(

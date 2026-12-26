@@ -67,6 +67,8 @@ export class Rfc64SwmInventoryCatalogReconcilerErrorV1 extends Error {
     options: ErrorOptions = {},
     /** With `swm-catalog-reconcile-capacity`: how many rows the inventory has for the catalog. */
     readonly rowCount?: number,
+    /** Rows of expired shares went, more follow in the next attempt, and the catalog has refused nothing. */
+    readonly sweepGoesOn = false,
   ) {
     super(`[${code}] ${message}`, options);
     this.name = 'Rfc64SwmInventoryCatalogReconcilerErrorV1';
@@ -205,9 +207,9 @@ function fillCatalogRows(
   return listable.filter((row) => chosen.has(row));
 }
 
-export function catalogCapacityErrorV1(count: number): Rfc64SwmInventoryCatalogReconcilerErrorV1 {
+export function catalogCapacityErrorV1(count: number, sweepGoesOn = false): Rfc64SwmInventoryCatalogReconcilerErrorV1 {
   return new Rfc64SwmInventoryCatalogReconcilerErrorV1('swm-catalog-reconcile-capacity',
-    `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`, {}, count);
+    `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`, {}, count, sweepGoesOn);
 }
 
 function checkCatalogCapacity(count: number): void {
