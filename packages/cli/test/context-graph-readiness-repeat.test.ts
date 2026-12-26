@@ -222,12 +222,12 @@ describe('a public graph that its subscribe job left unproven is caught up again
   });
 
   it.each([
-    { name: 'proved the graph', status: 'done', round: cleanEmptyRound },
-    { name: 'left it unproven and is repeated', status: 'unreachable', round: lossyEmptyRound },
-    { name: 'was put off', status: 'deferred', round: () => ({ ...lossyEmptyRound(), deferredBackpressure: 1 }) },
-    { name: 'failed', status: 'failed', round: (): CatchupJobResult => { throw new Error('no peer answered'); } },
-    { name: 'ran in the worker', status: 'done', round: undefined },
-  ])('asks once for the published assets, after the job of a subscribe call that $name', async ({ status, round }) => {
+    { name: 'proved the graph', status: 'done', repeats: false, round: cleanEmptyRound },
+    { name: 'left it unproven', status: 'unreachable', repeats: true, round: lossyEmptyRound },
+    { name: 'was put off', status: 'deferred', repeats: true, round: () => ({ ...lossyEmptyRound(), deferredBackpressure: 1 }) },
+    { name: 'failed', status: 'failed', repeats: true, round: (): CatchupJobResult => { throw new Error('no peer answered'); } },
+    { name: 'ran in the worker', status: 'done', repeats: false, round: undefined },
+  ])('asks once for the published assets, after the job of a subscribe call that $name', async ({ status, repeats, round }) => {
     jobsSettled.splice(0);
     const member = memberEdge();
     if (round) stubRunner([round, cleanEmptyRound]);
@@ -249,7 +249,8 @@ describe('a public graph that its subscribe job left unproven is caught up again
 
     // The job was over by then. A repeat of it asks for nothing more.
     expect(asked).toEqual([{ contextGraphId: CG, jobStatus: status }]);
-    if (armed().length > 0) {
+    expect(armed()).toHaveLength(repeats ? 1 : 0);
+    if (repeats) {
       fire(armed()[0]);
       await waitUntil(() => (jobsSettled.length > 1 ? true : undefined), 'the repeated job to start');
       await jobsSettled[1];
