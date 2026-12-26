@@ -10,7 +10,7 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
   assertCurrent(): void; shouldQuarantineCommitted?(): boolean;
   lockAlreadyHeldByCaller?: boolean; requireCurrentMetadata: boolean;
   stale(): T;
-  /** `contentAdded`: an asset's stored copy is known to have lacked content that was written now. */
+  /** `contentAdded`: an asset's stored copy is known to have lacked content that was written now. Says so of a replay only with `countContent`. */
   complete(contentAdded: boolean): T;
   /**
    * Given, the outcome when every asset is a same-version replay the store
@@ -18,6 +18,8 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
    * meanwhile still writes and quarantines, as for any other copy.
    */
   unchanged?(): T;
+  /** Compare the stored copies closely enough to tell what the write adds, which can read more of them. */
+  countContent?: boolean;
   publish(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
   quarantine(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
 }): Promise<T | 'quarantined'> {
@@ -34,7 +36,7 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
       const prepared = await Promise.allSettled(assets.slice(offset, offset + width).map(asset =>
         prepareGraphScopedReplacementUnderLock({ store: params.store, asset, options,
           assertCurrent, requireCurrentMetadata: params.requireCurrentMetadata,
-          detectHeldCopy: params.unchanged !== undefined })));
+          compareHeldCopy: params.countContent ? 'content' : params.unchanged && 'exact' })));
       for (const result of prepared) {
         if (result.status === 'rejected') throw result.reason;
         if (!result.value) return params.stale();

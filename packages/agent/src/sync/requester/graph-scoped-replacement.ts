@@ -11,7 +11,8 @@ import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js
  *   can repair a term, such as a time without its zone, or leave the same copy in a store that keeps
  *   a literal in its own form, or two rows with one value as one. Either way it adds no content;
  * - `other`: other content, another version, or none. Writing the replacement adds or repairs content;
- * - `unknown`: a copy of this version that the store did not let us read, or that nobody asked about.
+ * - `unknown`: a copy of this version of which no more is known: the store did not let us read it, it has more
+ *   rows than we read, or nobody asked for more than whether it is exact.
  */
 export type HeldCopy = 'exact' | 'same-values' | 'other' | 'unknown';
 
@@ -24,8 +25,11 @@ export interface PreparedGraphScopedReplacement {
 export async function prepareGraphScopedReplacementUnderLock(params: {
   store: TripleStore; asset: VerifiedGraphScopedAsset; options: QueryOptions;
   assertCurrent: () => void; requireCurrentMetadata: boolean;
-  /** On a same-version replay, read the stored copy and compare it with the replacement. */
-  detectHeldCopy?: boolean;
+  /**
+   * On a same-version replay, read the stored copy and compare it with the replacement: only whether
+   * it is `exact`, or also whether writing the replacement adds or repairs `content`.
+   */
+  compareHeldCopy?: 'exact' | 'content';
 }): Promise<PreparedGraphScopedReplacement | undefined> {
   const { store, asset, options, assertCurrent, requireCurrentMetadata } = params;
   assertCurrent();
@@ -45,7 +49,10 @@ export async function prepareGraphScopedReplacementUnderLock(params: {
   const replacement = { graphUri: asset.assertionGraph, graphQuads: asset.dataQuads,
     metaGraphUri: asset.metaGraph, metadataSubject: asset.ual, metadataQuads: metadata };
   let heldCopy: HeldCopy = version === asset.assertionVersion ? 'unknown' : 'other';
-  if (params.detectHeldCopy && current) heldCopy = await compareHeldCopy(store, replacement, current, options);
+  if (params.compareHeldCopy && current) {
+    const compare = params.compareHeldCopy === 'content' ? compareContent : compareExactly;
+    heldCopy = await compare(store, replacement, current, options);
+  }
   assertCurrent();
   return { replacement, heldCopy };
 }
@@ -88,32 +95,37 @@ function compareRows(stored: readonly Row[], expected: readonly Row[]): Exclude<
 }
 
 /**
- * Compares the stored copy of the replacement's version, the subject's metadata rows and the rows
+ * Both compare the stored copy of the replacement's version, the subject's metadata rows and the rows
  * of its assertion graph, with the replacement. A blank node makes it another copy.
  */
-async function compareHeldCopy(
+type CompareHeldCopy = (
   store: TripleStore, replacement: AtomicAssetReplacement, currentMetadata: readonly Quad[], options: QueryOptions,
-): Promise<HeldCopy> {
-  const metadata = compareRows(currentMetadata, replacement.metadataQuads);
-  if (metadata === 'other') return metadata;
-  const expected = replacement.graphQuads;
-  // One row more than expected tells an extra stored row from an exact copy.
-  const limit = expected.length + 1;
-  let stored = await readStoredRows(store, replacement.graphUri, options, limit);
-  if (stored?.length === limit && hasOnlyValuesOf(stored, expected)) {
-    // Second forms of the values take up the room, so a row that was not read may be an expected one, or another value.
-    stored = await readStoredRows(store, replacement.graphUri, options);
-  }
-  if (stored === undefined) return 'unknown';
-  const data = compareRows(stored, expected);
-  return data === 'exact' ? metadata : data;
-}
+) => Promise<HeldCopy>;
 
-/** The rows of a graph, all of them without a `limit`, or undefined when the store does not let us read them. */
-async function readStoredRows(store: TripleStore, graphUri: string, options: QueryOptions, limit?: number): Promise<Row[] | undefined> {
+const compareExactly: CompareHeldCopy = async (store, { graphUri, graphQuads, metadataQuads }, currentMetadata, options) => {
+  if (!sameRows(currentMetadata, metadataQuads, termRow)) return 'unknown';
+  // One row more than expected tells an extra stored row from an exact copy.
+  const stored = await readStoredRows(store, graphUri, graphQuads.length + 1, options);
+  return stored && sameRows(stored, graphQuads, termRow) ? 'exact' : 'unknown';
+};
+
+const compareContent: CompareHeldCopy = async (store, { graphUri, graphQuads, metadataQuads }, currentMetadata, options) => {
+  const metadata = compareRows(currentMetadata, metadataQuads);
+  if (metadata === 'other') return metadata;
+  // Room for every value in two forms, and one row more. The read stays in proportion to the replacement, however large the copy is.
+  const limit = 2 * graphQuads.length + 1;
+  const stored = await readStoredRows(store, graphUri, limit, options);
+  // With nothing but forms of expected values in a full read, a row beyond it may be one that seems to be missing, or another value.
+  if (!stored || (stored.length === limit && hasOnlyValuesOf(stored, graphQuads))) return 'unknown';
+  const data = compareRows(stored, graphQuads);
+  return data === 'exact' ? metadata : data;
+};
+
+/** At most `limit` rows of a graph, or undefined when the store does not let us read them. */
+async function readStoredRows(store: TripleStore, graphUri: string, limit: number, options: QueryOptions): Promise<Row[] | undefined> {
   try {
     const result = await store.query(
-      `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(graphUri)}> { ?s ?p ?o } }${limit === undefined ? '' : ` LIMIT ${limit}`}`,
+      `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(graphUri)}> { ?s ?p ?o } } LIMIT ${limit}`,
       { ...options, source: `${options.source ?? 'agent.durableSync.graphScopedMaterialization'}.heldCopy` },
     );
     if (result.type !== 'bindings') return undefined;

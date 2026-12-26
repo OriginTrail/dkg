@@ -47,9 +47,9 @@ it.each([false, true])('overlaps bounded preparation and drains every read befor
 });
 it('skips the write only when the caller allows it, every member is held, and the binding is unchanged', async () => {
   const copies: HeldCopy[] = ['exact', 'exact'];
-  vi.mocked(prepareGraphScopedReplacementUnderLock).mockImplementation(async ({ asset, detectHeldCopy }) => {
+  vi.mocked(prepareGraphScopedReplacementUnderLock).mockImplementation(async ({ asset, compareHeldCopy }) => {
     const index = assets.findIndex(a => a.ual === asset.ual);
-    return { replacement: replacements[index]!, heldCopy: detectHeldCopy ? copies[index]! : 'unknown' };
+    return { replacement: replacements[index]!, heldCopy: compareHeldCopy ? copies[index]! : 'unknown' };
   });
   const base = { store: { getPressureSnapshot: () => ({ normalInflightLimit: 2 }) } as TripleStore, assets, options: {},
     assertCurrent: () => {}, requireCurrentMetadata: true, stale: () => 'stale' as const, complete: () => 'applied' as const };
@@ -57,11 +57,18 @@ it('skips the write only when the caller allows it, every member is held, and th
   const quarantine = vi.fn(async () => {});
   const unchanged = () => 'unchanged' as const;
 
+  const compared = () => vi.mocked(prepareGraphScopedReplacementUnderLock).mock.calls.splice(0).map(([{ compareHeldCopy }]) => compareHeldCopy);
   await expect(executeGraphScopedPublication({ ...base, publish, quarantine, unchanged })).resolves.toBe('unchanged');
   expect(publish).not.toHaveBeenCalled();
+  expect(compared()).toEqual(['exact', 'exact']);
+  // Only a caller that counts what it writes has the content compared.
+  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, unchanged, countContent: true })).resolves.toBe('unchanged');
+  expect(publish).not.toHaveBeenCalled();
+  expect(compared()).toEqual(['content', 'content']);
   // Without the caller's leave the stored copies are not even compared.
   await expect(executeGraphScopedPublication({ ...base, publish, quarantine })).resolves.toBe('applied');
   expect(publish).toHaveBeenCalledTimes(1);
+  expect(compared()).toEqual([undefined, undefined]);
   // One member that is not held writes every member, as before.
   copies[1] = 'other';
   await expect(executeGraphScopedPublication({ ...base, publish, quarantine, unchanged })).resolves.toBe('applied');

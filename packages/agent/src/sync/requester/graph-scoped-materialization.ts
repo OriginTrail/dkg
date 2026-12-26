@@ -303,7 +303,7 @@ export type HeldCopyOptions =
     keepHeldCopy: true;
     /**
      * Called once an applied write is committed, if it added or repaired content: not when
-     * the stored copy of this version had the same values, or could not be read.
+     * the stored copy of this version had the same values, could not be read, or has too many rows to tell.
      */
     onContentAdded?: () => void;
   }
@@ -368,7 +368,7 @@ export async function materializeVerifiedGraphScopedAsset(params: HeldCopyOption
       if (contentAdded) onContentAdded?.();
       return 'applied';
     },
-    ...(keepHeldCopy ? { unchanged: () => 'unchanged' as const } : {}),
+    ...(keepHeldCopy ? { unchanged: () => 'unchanged' as const, countContent: onContentAdded !== undefined } : {}),
     publish: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic data/metadata replacement'),
     quarantine: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic stale-binding quarantine'),
   });
