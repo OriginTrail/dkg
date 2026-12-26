@@ -601,13 +601,15 @@ describe('graphs recovering', () => {
   });
 
   it.each([
-    { change: 'joined', before: [], after: ['g'] }, { change: 'left', before: ['g'], after: [] },
-  ])('counts one finish of a graph that $change the sync scope after it stored something', async ({ before, after }) => {
+    { change: 'joined', before: [], after: ['g'], others: SYNC_PROGRESS_MAX_COUNTED_IDS },
+    { change: 'left', before: ['g'], after: [], others: SYNC_PROGRESS_MAX_COUNTED_IDS - 1 },
+  ])('counts one finish of a graph that $change the sync scope after it stored something, also when $others others did later', async ({ before, after, others }) => {
     const { recover } = node();
     setScope(before);
     progress.assetStored('g');
     setScope(after);
     expect(recovering()).toBe(0);
+    othersStore(others);
     await recover('g', 'done');
     expect(takeLine().graphsReached).toBe(1);
     await recover('g', 'done');
@@ -624,6 +626,20 @@ describe('graphs recovering', () => {
     progress.assetStored('g');
     expect([finishes(), finishes()]).toEqual([1, 0]);
   });
+
+  it.each([{ when: 'while its attempt runs', reached: 1 }, { when: 'after its attempt has ended', reached: 0 }])(
+    'keeps a graph outside the sync scope only as long as its attempt runs, when enough others store something $when: $reached', ({ reached }) => {
+      const attempt = progress.startAttempt('g');
+      progress.assetStored('g');
+      if (reached === 1) othersStore();
+      attempt.attemptEnded('no-progress');
+      if (reached === 0) othersStore();
+      const next = progress.startAttempt('g');
+      next.actionEnded('complete');
+      next.attemptEnded('terminal');
+      expect(takeLine().graphsReached).toBe(reached);
+    },
+  );
 
   it('forgets a graph that has just left the sync scope after those that were outside it before', async () => {
     const { recover } = node();

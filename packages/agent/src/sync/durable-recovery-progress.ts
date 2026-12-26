@@ -3,8 +3,8 @@ import { syncProgressUsage } from '@origintrail-official/dkg-core';
 import type { RecoveryObservation } from './durable-recovery-action.js';
 import type { DurableRecoveryExecutionOutcome } from './durable-recovery-runner.js';
 
-/** How many graphs outside the sync scope the node remembers to have stored something for, besides those with a running attempt. */
-const MAX_UNCONFIRMED_GRAPHS = 1_024;
+/** How many graphs outside the sync scope, without a running attempt, the node remembers to have stored something for. */
+const MAX_REMEMBERED_OUTSIDE = 1_024;
 
 interface TrackedGraph {
   /** Running attempts: one, or two for the moment in which an ended one gives way to the next. */
@@ -16,61 +16,25 @@ interface TrackedGraph {
 }
 
 /**
- * The graphs that sync stored something for since they last reached their boundary, while no attempt runs.
- *
- * None in the sync scope may be forgotten: its finish would go uncounted, and a peer without it would pass for
- * proof that it is complete. Of the others only the latest are kept, apart from them, so that a write never looks
- * at more than its own graph and those it displaces.
- */
-class UnconfirmedGraphs {
-  private readonly inScope = new Set<string>();
-  /** The oldest first. */
-  private readonly outside = new Set<string>();
-
-  add(contextGraphId: string, scope: ReadonlySet<string>): void {
-    if (scope.has(contextGraphId)) {
-      this.inScope.add(contextGraphId);
-      return;
-    }
-    this.outside.add(contextGraphId);
-    this.forgetOldest();
-  }
-
-  delete(contextGraphId: string): boolean {
-    return this.inScope.delete(contextGraphId) || this.outside.delete(contextGraphId);
-  }
-
-  scopeChanged(scope: ReadonlySet<string>): void {
-    const graphs = [...this.outside, ...this.inScope];
-    this.outside.clear();
-    this.inScope.clear();
-    for (const graph of graphs) (scope.has(graph) ? this.inScope : this.outside).add(graph);
-    this.forgetOldest();
-  }
-
-  private forgetOldest(): void {
-    for (const oldest of this.outside) {
-      if (this.outside.size <= MAX_UNCONFIRMED_GRAPHS) return;
-      this.outside.delete(oldest);
-    }
-  }
-}
-
-/**
  * What one agent's durable recovery knows of its graphs for the daemon's `sync_progress` line:
  * which of them it could not confirm as complete, and which finish followed stored assets. The
  * events themselves are counted in `syncProgressUsage`.
  *
- * It holds only maps in memory: nothing here reads the store or the chain, or can fail sync.
+ * It holds only a map and a set in memory: nothing here reads the store or the chain, or can fail sync.
  */
 export class DurableRecoveryProgress {
   /**
-   * Every graph with a running attempt, and every recovering one. Not bounded: leaving some out
-   * would let their number reach zero while they still recover, and the runner keeps more than
-   * this for each of them.
+   * Every graph with a running attempt, and every one in the sync scope that recovers or that sync
+   * stored something for. None of these may be forgotten: the number that recover could reach zero
+   * while some still do, a finish would go uncounted, and a peer without the graph would pass for
+   * proof that it is complete. So there is no limit, but the node keeps more than this for each.
    */
   private readonly graphs = new Map<string, TrackedGraph>();
-  private readonly unconfirmed = new UnconfirmedGraphs();
+  /**
+   * The other graphs that sync stored something for: outside the sync scope and without a running
+   * attempt. Only the latest are kept, the oldest first.
+   */
+  private readonly storedOutside = new Set<string>();
   /** The graphs that the node syncs. */
   private scope: ReadonlySet<string> = new Set();
 
@@ -81,37 +45,38 @@ export class DurableRecoveryProgress {
    */
   syncScopeChanged(contextGraphIds: ReadonlySet<string>): void {
     this.scope = contextGraphIds;
-    this.unconfirmed.scopeChanged(this.scope);
+    for (const contextGraphId of this.storedOutside) {
+      if (!this.scope.has(contextGraphId)) continue;
+      this.storedOutside.delete(contextGraphId);
+      this.graphs.set(contextGraphId, { attempts: 0, recovering: false, stored: true });
+    }
     for (const [contextGraphId, graph] of this.graphs) {
       if (this.scope.has(contextGraphId)) continue;
       graph.recovering = false;
-      this.release(contextGraphId, graph);
+      this.keep(contextGraphId, graph);
     }
   }
 
   /** Sync wrote an asset with content that the node did not hold at that version. */
   assetStored(contextGraphId: string): void {
     syncProgressUsage.recordAssetStored(contextGraphId);
-    const graph = this.graphs.get(contextGraphId);
-    if (!graph) {
-      // No attempt runs: another part of sync stored it, and the graph may be complete.
-      this.unconfirmed.add(contextGraphId, this.scope);
-      return;
-    }
+    const graph = this.graphs.get(contextGraphId) ?? { attempts: 0, recovering: false, stored: false };
     graph.stored = true;
-    // From here on until the boundary, also while the transfer that stored it still runs.
-    this.markRecovering(contextGraphId, graph);
+    // From here on until the boundary, also while the transfer that stored it still runs. Without a
+    // running attempt another part of sync stored it, and the graph may be complete.
+    if (graph.attempts > 0) this.markRecovering(contextGraphId, graph);
+    this.keep(contextGraphId, graph);
   }
 
   /** The runner starts an attempt of the graph. It ends each one once, with `attemptEnded`. */
   startAttempt(contextGraphId: string): RecoveryAttemptProgress {
     const graph = this.graphs.get(contextGraphId)
-      ?? { attempts: 0, recovering: false, stored: this.unconfirmed.delete(contextGraphId) };
+      ?? { attempts: 0, recovering: false, stored: this.storedOutside.delete(contextGraphId) };
     graph.attempts += 1;
-    this.graphs.set(contextGraphId, graph);
+    this.keep(contextGraphId, graph);
     return new RecoveryAttemptProgress(contextGraphId, graph, {
       recovers: () => this.markRecovering(contextGraphId, graph),
-      release: () => this.release(contextGraphId, graph),
+      ended: () => this.keep(contextGraphId, graph),
     });
   }
 
@@ -130,11 +95,19 @@ export class DurableRecoveryProgress {
     if (this.scope.has(contextGraphId)) graph.recovering = true;
   }
 
-  /** Keeps no more of a graph than that it has stored assets, once no attempt runs and it does not recover. */
-  private release(contextGraphId: string, graph: TrackedGraph): void {
-    if (graph.attempts > 0 || graph.recovering) return;
+  /** The one place that says how much of a graph is kept, and where. Told of each change that may end or start it. */
+  private keep(contextGraphId: string, graph: TrackedGraph): void {
+    if (graph.attempts > 0 || graph.recovering || (graph.stored && this.scope.has(contextGraphId))) {
+      this.graphs.set(contextGraphId, graph);
+      return;
+    }
     this.graphs.delete(contextGraphId);
-    if (graph.stored) this.unconfirmed.add(contextGraphId, this.scope);
+    if (!graph.stored) return;
+    this.storedOutside.add(contextGraphId);
+    for (const oldest of this.storedOutside) {
+      if (this.storedOutside.size <= MAX_REMEMBERED_OUTSIDE) return;
+      this.storedOutside.delete(oldest);
+    }
   }
 }
 
@@ -146,7 +119,7 @@ export class RecoveryAttemptProgress {
   constructor(
     private readonly contextGraphId: string,
     private readonly graph: TrackedGraph,
-    private readonly record: { recovers(): void; release(): void },
+    private readonly record: { recovers(): void; ended(): void },
   ) {}
 
   actionEnded(observation: RecoveryObservation): void {
@@ -172,6 +145,6 @@ export class RecoveryAttemptProgress {
     const short = outcome === 'deferred' ? this.lastPeer === 'failed' : this.lastPeer !== undefined;
     if (outcome !== 'terminal' && short) this.record.recovers();
     this.graph.attempts -= 1;
-    this.record.release();
+    this.record.ended();
   }
 }
