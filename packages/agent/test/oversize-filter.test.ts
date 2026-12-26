@@ -244,7 +244,10 @@ describe('error-tags: retry classification', () => {
   });
 
   it('never takes a fetch we held back for a broken connection, whatever the graph is called', () => {
-    const hold = new SyncPeerGraphHolds().refused('peer-a', 'closed-beta', 'meta', { reason: 'store-deadline' })!;
+    const hold = new SyncPeerGraphHolds().refused(
+      { peerId: 'peer-a', contextGraphId: 'closed-beta', phase: 'meta', selection: 'full', stage: 'walk' },
+      { reason: 'store-deadline' },
+    )!;
     const error = new SyncPeerGraphHeldError(hold);
     expect(error.message).toContain('closed-beta');
     expect(isSyncBackoffWorthyError(error)).toBe(false);
