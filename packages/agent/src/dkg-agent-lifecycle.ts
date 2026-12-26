@@ -6621,12 +6621,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     return this.durableRecovery.progress.recoveringGraphs();
   }
 
-  /** The only way to change what a running node syncs: what durable recovery knows of its graphs follows it. */
-  replaceSyncContextGraphs(this: DKGAgent, contextGraphIds: ReadonlySet<string>): void {
-    (this.config as { syncContextGraphs?: readonly string[] }).syncContextGraphs = [...contextGraphIds];
-    this.durableRecovery.progress.syncScopeChanged(contextGraphIds);
-  }
-
   /**
    * Live remote peers passing network admission form the catch-up candidate set. A still-open
    * connection to a peer that failed the network-identity proof (another DKG

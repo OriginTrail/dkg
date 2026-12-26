@@ -54,6 +54,29 @@ const othersStore = (graphs = SYNC_PROGRESS_MAX_COUNTED_IDS, name = 'single') =>
   for (let index = 0; index < graphs; index += 1) progress.assetStored(`${name}-${index}`);
 };
 
+/** How many entries `write` looks up in any set, or visits in any set or map: by a loop, a copy or `forEach`. */
+function entriesRead(write: () => void): number {
+  let read = 0;
+  const iterators = [new Set().values(), new Map().values()].map((iterator) => Object.getPrototypeOf(iterator) as { next(): unknown });
+  const spies = iterators.map((iterator) => {
+    const next = iterator.next;
+    iterator.next = function counted(this: unknown) { read += 1; return next.call(this); };
+    return () => { iterator.next = next; };
+  });
+  for (const collection of [Set.prototype, Map.prototype] as Array<Pick<Set<unknown>, 'forEach' | 'size'>>) {
+    const forEach = collection.forEach;
+    collection.forEach = function counted(this: Set<unknown>, ...args) { read += this.size; forEach.apply(this, args); };
+    spies.push(() => { collection.forEach = forEach; });
+  }
+  const has = Set.prototype.has;
+  Set.prototype.has = function counted(this: Set<unknown>, entry) { read += 1; return has.call(this, entry); };
+  try { write(); } finally {
+    Set.prototype.has = has;
+    for (const restore of spies) restore();
+  }
+  return read;
+}
+
 /** One node's recovery runner. Its sync slots are free unless `slots.free` says otherwise. */
 function node(options: {
   peers?: string[]; backedOff?: string[]; admit?: () => Promise<boolean>; exact?: () => ExactRecoveryActionOutcome;
@@ -615,19 +638,16 @@ describe('graphs recovering', () => {
     const { recover } = node();
     const graphs = Array.from({ length: 5_000 }, (_, index) => `g${index}`);
     setScope(graphs);
-    const lookups = vi.spyOn(Set.prototype, 'has');
-    let mostLookups = 0;
-    const store = (graph: string) => {
-      lookups.mockClear();
-      progress.assetStored(graph);
-      mostLookups = Math.max(mostLookups, lookups.mock.calls.length);
-    };
-    try {
-      progress.assetStored('g0');
-      for (const graph of graphs) store(graph);
-      for (let index = 0; index < 3_000; index += 1) store(`outside-${index}`);
-    } finally { lookups.mockRestore(); }
-    expect(mostLookups).toBeLessThan(10);
+    // The counter sees a walk over the scope, however it is made.
+    const scope = new Set(graphs);
+    for (const walk of [() => [...scope], () => new Set(scope), () => scope.forEach(() => {}), () => { for (const graph of scope) void graph; }]) {
+      expect(entriesRead(walk)).toBeGreaterThanOrEqual(graphs.length);
+    }
+    let mostRead = 0;
+    const store = (graph: string) => { mostRead = Math.max(mostRead, entriesRead(() => progress.assetStored(graph))); };
+    for (const graph of graphs) store(graph);
+    for (let index = 0; index < 3_000; index += 1) store(`outside-${index}`);
+    expect(mostRead).toBeLessThan(10);
 
     setScope(graphs.slice(1));
     for (let index = 0; index < 3_000; index += 1) progress.assetStored(`later-${index}`);

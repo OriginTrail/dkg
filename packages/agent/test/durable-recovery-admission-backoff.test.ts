@@ -63,7 +63,11 @@ function recoveryHost() {
     },
   };
   stubDurableSync(host as never, host.syncFromPeerDetailed as never);
-  const syncs = (...graphs: string[]) => LifecycleSyncMethods.prototype.replaceSyncContextGraphs.call(host as never, new Set(graphs));
+  /** What the agent base does when the sync scope changes. */
+  const syncs = (...graphs: string[]) => {
+    config.syncContextGraphs = graphs;
+    host.durableRecovery.progress.syncScopeChanged(new Set(graphs));
+  };
   syncs(CG);
   return {
     host, syncs, log, sendIdentityProbe, ensureAdmitted, ensurePeerConnected, slicedPeerIds,

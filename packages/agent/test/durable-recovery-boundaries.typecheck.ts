@@ -83,10 +83,19 @@ const requiredConfirmer: ConfirmHeldAssetsCurrent = confirmation.forRound({ budg
   binding: () => ({ onChainId: '1', generation: 0 }) });
 void requiredConfirmer;
 
-import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
+import type { DKGAgentConfig, ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
+import type { DKGAgent } from '../src/dkg-agent.js';
+// Before it creates an agent, a caller may put the list of graphs together step by step.
+const requested: DKGAgentConfig = { name: 'node', syncContextGraphs: [] };
+requested.syncContextGraphs!.push('joined');
 declare const running: ResolvedDKGAgentConfig;
-// @ts-expect-error What a running node syncs changes only through `replaceSyncContextGraphs`, which tells durable recovery.
+// @ts-expect-error What a running node syncs changes only in its agent, which tells durable recovery.
 running.syncContextGraphs = [];
+// @ts-expect-error Nor can a graph be added to the list in place.
+running.syncContextGraphs?.push('joined');
+declare const agent: DKGAgent;
+// @ts-expect-error The agent changes it when it subscribes to a graph or leaves one, not for its callers.
+agent.replaceSyncContextGraphs(new Set());
 
 import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 declare const write: Pick<Parameters<typeof materializeVerifiedGraphScopedAsset>[0], 'store' | 'asset'>;

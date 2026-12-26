@@ -570,6 +570,7 @@ export default defineConfig({
           'test/peer-text-output.test.ts',
           'test/daemon-chat-log-wiring.test.ts',
           'test/daemon-published-operation-wiring.test.ts',
+          'test/daemon-sync-progress-wiring.test.ts',
           'test/context-graph-list-filter-route.test.ts',
           'test/historical-context-graph-discovery.test.ts',
           'test/context-graph-subscriptions-route.test.ts',

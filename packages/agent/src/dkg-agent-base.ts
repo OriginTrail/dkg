@@ -456,10 +456,7 @@ import {
   type SyncRequestEnvelope,
   type CclPublishedResultEntry,
   type CclPublishedEvaluationRecord,
-  type PublishOpts,
-  type PublishAsyncOpts,
-  type PublishAsyncQuadEnvelope,
-  type PublishAsyncContent,
+  type PublishOpts, type PublishAsyncOpts, type PublishAsyncQuadEnvelope, type PublishAsyncContent,
   type PeerHealth,
   type PeerConnectionSnapshot,
   type PeerDiagnostics,
@@ -468,15 +465,10 @@ import {
   type ContextGraphSubscriptionRehydrationInternalStatus,
   type ContextGraphSubscriptionStore,
   type SelectedVmReconcileCursorRecord,
-  type ContextGraphMemberPrincipalType,
-  type ContextGraphMemberStatus,
-  type ContextGraphMembershipRecord,
-  type ContextGraphMembershipStore,
-  type DurableSyncDiagnostics,
-  type SharedMemorySyncDiagnostics,
-  type CatchupSyncDiagnostics,
-  type DurableSyncResult,
-  type SharedMemorySyncResult,
+  type ContextGraphMemberPrincipalType, type ContextGraphMemberStatus,
+  type ContextGraphMembershipRecord, type ContextGraphMembershipStore,
+  type DurableSyncDiagnostics, type SharedMemorySyncDiagnostics, type CatchupSyncDiagnostics,
+  type DurableSyncResult, type SharedMemorySyncResult,
   type ResolvedDKGAgentConfig,
   type ReplicationEvent,
 } from './dkg-agent-types.js';
@@ -2090,7 +2082,7 @@ export class DKGAgentBase {
     private readonly heldStoreContentFence?: StoreContentFence,
   ) {
     this.config = config;
-    this.durableRecovery.progress.syncScopeChanged(new Set(config.syncContextGraphs));
+    this.replaceSyncContextGraphs(new Set(config.syncContextGraphs));
     this.wallet = wallet;
     this.node = node;
     this.store = store;
@@ -2125,6 +2117,14 @@ export class DKGAgentBase {
     this.publisher.setWorkspaceSenderKeyEncryptor((input) => (this as unknown as DKGAgent).encryptWorkspacePayloadWithSenderKey(input));
     this.syncCheckpoints = config.syncCheckpointStore ?? this.syncCheckpoints;
     this.changelogCursors = config.changelogCursorStore ?? this.changelogCursors;
+  }
+
+  /** The only way to change what the node syncs. Its own copy of the ids goes to the config, where all others only read it, and to durable recovery. */
+  protected replaceSyncContextGraphs(contextGraphIds: ReadonlySet<string>): void {
+    const owned: { syncContextGraphs?: readonly string[] } = this.config;
+    const scope: ReadonlySet<string> = new Set(contextGraphIds);
+    owned.syncContextGraphs = [...scope];
+    this.durableRecovery.progress.syncScopeChanged(scope);
   }
 
   /** Bind stable requester ports once at concrete-agent construction. */

@@ -122,6 +122,9 @@ it('fetches and repairs corrupt preexisting content before readiness', async () 
   expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 1 });
 }, 15_000);
 
+/** The agent as its own methods see it: they change the sync scope there. */
+const scopeOwner = (agent: unknown) => agent as { replaceSyncContextGraphs(contextGraphIds: ReadonlySet<string>): void };
+
 it('counts a graph while its transfer has stored something and still runs, as long as the node syncs it', async () => {
   const h = await createHeldProductionHarness();
   await h.internal.store.delete(h.data);
@@ -137,7 +140,7 @@ it('counts a graph while its transfer has stored something and still runs, as lo
   await h.entered.promise;
   expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 0, assetsStored: 1 });
   expect(recovering()).toBe(1);
-  h.agent.replaceSyncContextGraphs(new Set());
+  scopeOwner(h.agent).replaceSyncContextGraphs(new Set());
   expect(recovering()).toBe(0);
   h.release.resolve();
   expect((await run).outcome).toBe('terminal');
@@ -158,6 +161,14 @@ it('tells durable recovery what the agent syncs from the start, and of every cha
   agent.unsubscribeFromContextGraph('joined');
   expect(lastTold()).toEqual(['stays']);
   expect(agent.getSyncContextGraphIds()).toEqual(['stays']);
+
+  // The agent keeps its own copy, which both of them follow, whatever becomes of the set it was given.
+  const given = new Set(['stays', 'more']);
+  scopeOwner(agent).replaceSyncContextGraphs(given);
+  given.add('later');
+  given.delete('stays');
+  expect(lastTold()).toEqual(['stays', 'more']);
+  expect(agent.getSyncContextGraphIds()).toEqual(['stays', 'more']);
 }, 15_000);
 
 it('retries failed SWM twin cleanup on the next held recovery', async () => {
