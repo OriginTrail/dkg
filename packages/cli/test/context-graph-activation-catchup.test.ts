@@ -28,6 +28,9 @@ import {
   memberEdge,
   waitUntil,
 } from './_helpers/readiness-member-edge.js';
+import { jobSettled } from './_helpers/catchup-job-settled.js';
+
+vi.mock('../src/daemon/context-graph-catchup-job.js', { spy: true });
 
 /** The row the agent installs when it restores a subscription whose job never finished. */
 const RESTORED_UNSYNCED = Object.freeze({
@@ -221,8 +224,7 @@ describe('a subscription restored unsynced is caught up', () => {
     expect(logs).toContain(`[catchup] catching up "${CG}": its subscription came back unsynced`);
     // Nodes that restart together must not all begin with a round over their
     // graphs: the published assets are left to the periodic one.
-    await waitUntil(() => [...catchupTracker.jobs.values()].every((job) => job.finishedAt) || undefined, 'the job to end');
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await jobSettled(catchupTracker.latestByContextGraph.get(CG)!);
     expect(askForPass).not.toHaveBeenCalled();
   });
 
