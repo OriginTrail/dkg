@@ -240,7 +240,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     agent.requesterJoinStateCache().clear();
     await sleep(5);
     expect(await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, always, always))
-      .toMatchObject({ kind: 'delivery', delivered: 1 });
+      .toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
     const [asked, again] = requests().map(({ message }) => message);
     const second = (await joinState(agent, contextGraphId, address))!;
     expect(second).toMatchObject({

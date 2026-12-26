@@ -97,11 +97,11 @@ export type AutomaticJoinRequestDropped =
 
 /**
  * Whether a request may go on record in place of `previous`, and as whose.
- * Asked under the lock of the request, right before it is written. `Dropped`:
- * why it may not.
+ * Asked under the lock of the request, right before it is written. Only one that
+ * the node wants to send by itself is ever dropped.
  */
-export type JoinRequestAdmission<Dropped = never> = (previous: RequesterJoinRequestState | null) =>
-  Promise<{ readonly kind: 'admitted'; readonly origin: JoinRequestOrigin } | Dropped>;
+export type JoinRequestAdmission = (previous: RequesterJoinRequestState | null) =>
+  Promise<{ readonly kind: 'admitted'; readonly origin: JoinRequestOrigin } | AutomaticJoinRequestDropped>;
 
 /** The user's own request always goes on record. */
 export const admitJoinRequestOfUser: JoinRequestAdmission = async () => ({ kind: 'admitted', origin: 'manual' });

@@ -326,8 +326,9 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       if (!isWanted()) return { kind: 'failed', reason: 'the graph no longer waits for it' };
       const result = await this.forwardAutomaticJoinRequest(contextGraphId, agentAddress, curatorPeerId, isNext, isWanted);
       if (result.kind !== 'delivery') return result;
-      if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { kind: 'sent' };
-      return { kind: 'failed', reason: result.refusal ?? result.errors[0] ?? 'no reason given' };
+      const { delivered, queued, alreadyMember, refusal, errors } = result.delivery;
+      if (delivered > 0 || queued === true || alreadyMember === true) return { kind: 'sent' };
+      return { kind: 'failed', reason: refusal ?? errors[0] ?? 'no reason given' };
     } catch (error: unknown) {
       return { kind: 'failed', reason: reasonOf(error) };
     }
