@@ -133,12 +133,13 @@ export interface ScanStep {
 
 /**
  * Move the scan on, though never below the watermark. Remembers which ordinals
- * it leaves behind, and whether passes have completed anything since. Those
- * left over at `next` or after it are still ahead.
+ * it leaves behind incomplete, and whether passes have completed anything since.
+ * Those left over at `next` or after it are still ahead.
  */
 export function advanceScan(state: CursorState, { next, leftOver }: ScanStep, progressed: boolean): void {
   state.scanOrdinal = Math.max(state.watermark, next);
-  const behind = leftOver.filter((ordinal) => ordinal < state.scanOrdinal);
+  const behind = leftOver.filter((ordinal) =>
+    ordinal < state.scanOrdinal && ordinal >= state.watermark && !state.ahead.has(ordinal));
   const { passedOver } = state;
   if (behind.length === 0) {
     if (passedOver && progressed) state.passedOver = { ...passedOver, progressed };

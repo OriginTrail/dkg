@@ -157,17 +157,27 @@ describe('reconcile-cursor — what the scan went past', () => {
     expect(later.scanOrdinal).toBe(12);
     expect(later.passedOver!.ordinals).toBe(ordinals);
     expect(finishScan(later, [1, 2], false)).toBe(true);
+    // Earlier progress still counts when a later pass completes nothing and leaves more behind.
+    const more = scanned([1, 2], true);
+    advanceScan(more, { next: 13, leftOver: [11, 12] }, false);
+    expect(finishScan(more, [12], false)).toBe(true);
   });
 
   it('leaves it to the sweep when what it left behind has come another way', () => {
     expect(finishScan(scanned([1, 2], true), [14], true)).toBe(false);
   });
 
-  it('counts only what is behind the scan', () => {
+  it('counts only what is behind the scan and not complete', () => {
     expect(finishScan(scanned([10, 14], true), [10, 14], true)).toBe(false);
-    const s = scanned([1], true);
+    const s = createCursorState(1);
+    s.ahead.set(4, { blockNumber: 7 });
+    advanceScan(s, { next: 10, leftOver: [0, 2, 4] }, true);
     advanceScan(s, { next: 11, leftOver: [3, 12] }, true);
-    expect(s.passedOver?.ordinals).toEqual(new Set([1, 3]));
+    expect(s.passedOver?.ordinals).toEqual(new Set([2, 3]));
+    // A pass that got all it asked for leaves nothing to remember.
+    const whole = createCursorState(3);
+    advanceScan(whole, { next: 3, leftOver: [0, 1, 2] }, true);
+    expect(whole.passedOver).toBeUndefined();
   });
 
   it('never goes on below the watermark', () => {

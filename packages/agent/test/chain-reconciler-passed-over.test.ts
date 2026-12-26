@@ -7,19 +7,20 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
   /**
    * A download as an Edge does it: each pass chooses the oldest three and the
    * newest seven missing assets and has eight requests, for the newest first.
-   * `answer` says what a request gives; `null` ends the pass there.
+   * A Core chooses the oldest ten (`recent: 0`). `answer` says what a request
+   * gives; `null` ends the pass there.
    */
   function download(
     assets: number,
     answer: (ordinal: number, pass: number) => boolean | null,
-    rests: (ordinal: number, pass: number) => boolean = () => false,
+    { rests = () => false, recent = 7 }: { rests?: (ordinal: number, pass: number) => boolean; recent?: number } = {},
   ) {
     const asked: number[][] = [];
     const { deps } = makeDeps({
       restingOrdinals: () => (ordinal) => rests(ordinal, asked.length),
       getKCCount: async () => assets,
       maxOrdinalsPerPass: 10,
-      recentOrdinalsPerPass: 7,
+      recentOrdinalsPerPass: recent,
       reconcileOrdinal: async (_cg, _onchain, ordinal) => ({ status: 'pending', recovery: recoveryTarget(ordinal) }),
       recoverPendingOrdinals: async (_cg, _onchain, targets) => {
         const pass = asked.push([]) - 1;
@@ -115,10 +116,22 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
 
   it('wait for their turn when they have one of their own by then', async () => {
     // Assets that every peer has been asked for are asked for in turns.
-    const { asked, passes } = download(24, () => true, (ordinal, pass) => pass > 2 && ordinal < 6);
+    const { asked, passes } = download(24, () => true, { rests: (ordinal, pass) => pass > 2 && ordinal < 6 });
 
     expect(await passes()).toMatchObject({ pending: 4, processed: 4, shouldContinueImmediately: false });
     expect(asked).toHaveLength(3);
+  });
+
+  it('include one that a peer did not have, as the next round asks another peer', async () => {
+    const { asked, passes } = download(20, (ordinal, pass) => ordinal !== 3 || pass > 0, { recent: 0 });
+
+    expect((await passes()).pending).toBe(0);
+    expect(asked).toEqual([
+      [0, 1, 2, 3, 4, 5, 6, 7],
+      [8, 9, 10, 11, 12, 13, 14, 15],
+      [16, 17, 18, 19],
+      [3],
+    ]);
   });
 
   it('are remembered from a pass that failed midway', async () => {

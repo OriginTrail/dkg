@@ -318,7 +318,9 @@ function planOrdinalPass(
       return leftRecent ? right.ordinal - left.ordinal : left.ordinal - right.ordinal;
     },
     scanAfter: (recovery) => {
-      // The executor names a place to go on when it had no request left for some of the pass.
+      // The executor names a place to go on when it had no request left for
+      // some of the pass. Then all of the pass counts, also an ordinal that one
+      // peer did not have: the next cycle asks another peer for it.
       const leftOver = recovery.continuationOrdinal === undefined ? [] : ordinals;
       if (recovery.kind === 'local-admission') {
         // Retry the same historical slice after local capacity becomes usable.
