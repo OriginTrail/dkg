@@ -484,15 +484,14 @@ export function transferHistory(logText, admissions, { isTransfer, graph, assets
 }
 
 /**
- * The transfer's admissions by the moment `until`, each with the start and the
- * end of the last evidence that it was at work ({ at, from, to }; its own log
- * second without any). What its operation logs once it has left the slot does
- * not count.
+ * The transfer's admissions by the moment `until`, each with the end of the last
+ * evidence that it was at work ({ at, to }; its own log second without any).
+ * What its operation logs once it has left the slot does not count.
  */
 function lastSeenAtWork({ admissions, work }, until) {
   return admissions.filter(({ at }) => at <= until).map(({ at, ctx, leftBy }) => work.get(ctx)
     .filter(seen => seen.from < leftBy && seen.from <= until)
-    .reduce((last, seen) => ({ at, from: Math.max(last.from, seen.from), to: Math.max(last.to, seen.to) }), { at, from: at, to: at + 999 }));
+    .reduce((last, seen) => ({ at, to: Math.max(last.to, seen.to) }), { at, to: at + 999 }));
 }
 
 /**
@@ -511,11 +510,12 @@ export function assetsMissing({ counts }, by = Infinity) {
 }
 
 /**
- * The longest time the transfer stood still by the moment `until` while the
- * node missed assets of the large graph: from the last evidence of one
- * admission's work to the next admission, or to `until` after the last one, and
- * no further than the first pass that found the graph complete. All assets are
- * published before the node subscribes, so until that pass some were missing.
+ * The longest time the transfer surely stood still by the moment `until` while
+ * the node missed assets of the large graph: from the end of the last evidence of
+ * one admission's work (a log line says no more than its second) to the next
+ * admission, or to `until` after the last one, and no further than the first pass
+ * that found the graph complete. All assets are published before the node
+ * subscribes, so until that pass some were missing.
  * Returns { ms, missing, of, left }: `ms` is 0 when it never stood still,
  * `missing` the last count of the missing ones by the pause's end (null without
  * one) and `left` the last count by `until`. Null when the log gives no count
@@ -526,10 +526,10 @@ export function transferStandstill(history, until) {
   if (known.length === 0) return null;
   const complete = known.find(count => count.missing === 0)?.at ?? until;
   let longest = { ms: 0, missing: 0 };
-  lastSeenAtWork(history, until).forEach(({ from }, i, seen) => {
+  lastSeenAtWork(history, until).forEach(({ to: since }, i, seen) => {
     const to = Math.min(seen[i + 1]?.at ?? until, complete);
     const counted = known.findLast(count => count.missing > 0 && count.at <= to);
-    if (to - from > longest.ms) longest = { ms: to - from, missing: counted?.missing ?? null };
+    if (to - since > longest.ms) longest = { ms: to - since, missing: counted?.missing ?? null };
   });
   const { of, missing: left } = known.at(-1);
   return { ...longest, of, left };
