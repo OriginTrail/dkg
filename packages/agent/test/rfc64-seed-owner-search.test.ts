@@ -79,6 +79,8 @@ interface NodeOptions {
   readonly dials?: Readonly<Record<string, { readonly ms: number; readonly fails?: boolean }>>;
   /** Wallets of this node. */
   readonly ownWallets?: readonly string[];
+  /** How long a peer takes to answer when it is asked for the settings. */
+  readonly answers?: Readonly<Record<string, number>>;
   /** What the fetch of the agent phonebook does. */
   readonly phonebook?: (list: (entry: Quad[]) => Promise<void>) => Promise<unknown>;
 }
@@ -146,6 +148,8 @@ async function subscribingNode(options: NodeOptions = {}) {
     value: {
       fetchUnregisteredAuthorityFromPeers: async ({ peerIds, contextGraphId }: { peerIds: readonly string[]; contextGraphId: string }) => {
         asked.push(...peerIds);
+        const answerMs = Math.max(0, ...peerIds.map((peerId) => options.answers?.[peerId] ?? 0));
+        if (answerMs > 0) await new Promise((resolve) => { setTimeout(resolve, answerMs); });
         const holder = contextGraphId === GRAPH ? peerIds.find((peerId) => options.holders?.includes(peerId)) : undefined;
         return holder === undefined ? null
           : { remotePeerId: holder, seed: { canonicalBytes: seed.canonicalEnvelopeBytes, policyDigest: seed.policyDigest } };
@@ -255,6 +259,22 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     await vi.waitFor(() => expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE]), { timeout: 5_000 });
     await vi.advanceTimersByTimeAsync(6_000);
     await expect(second).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
+  });
+
+  it('gives the second node its time to connect when the first one takes long to answer', async () => {
+    useFakeTime();
+    const node = await subscribingNode({
+      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60)],
+      holders: [SECOND_OWNER_NODE],
+      dials: { [OWNER_NODE]: { ms: 1_000 }, [SECOND_OWNER_NODE]: { ms: 6_000 } },
+      answers: { [OWNER_NODE]: 4_000 },
+    });
+
+    const subscribe = node.subscribe();
+    await vi.waitFor(() => expect(node.dialled).toEqual([OWNER_NODE]), { timeout: 5_000 });
+    await vi.advanceTimersByTimeAsync(12_000);
+    await expect(subscribe).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
+    expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE]);
   });
 
   it('goes on to a third node of the owner when two could not be reached', async () => {

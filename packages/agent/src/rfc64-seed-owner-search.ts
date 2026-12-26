@@ -11,7 +11,8 @@
  * may dial. The bounds:
  *  - at most two nodes of the wallet a call, and only nodes that the registry
  *    lists ({@link listedNodesOfWallet}), so a made-up wallet causes no dial;
- *  - {@link OWNER_SEARCH_CONNECT_TIMEOUT_MS} for the connections of one call;
+ *  - {@link OWNER_SEARCH_CONNECT_TIMEOUT_MS} for the connections of one call
+ *    (an answer has the limit of its own request);
  *  - a node that could not be reached is not dialled again for a minute, for
  *    any graph and by any path (`GRAPH_OWNER_RETRY_AFTER_MS`), one that was
  *    reached is not dialled while it is connected (through a relay that is
@@ -80,11 +81,15 @@ export async function askOwnerNodesForSeed(agent: DKGAgent, input: OwnerSearchIn
   const nodes = agent.graphOwnerConnectionPortsV1()
     .inConnectOrder(listed.filter((peerId) => !input.asked.has(peerId)))
     .slice(0, SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES);
-  const until = Date.now() + OWNER_SEARCH_CONNECT_TIMEOUT_MS;
+  // Only connecting counts: a node that takes long to answer leaves the next one its time.
+  let connectMs = OWNER_SEARCH_CONNECT_TIMEOUT_MS;
   let askedOne = listed.some((peerId) => input.asked.has(peerId));
   for (const peerId of nodes) {
     throwIfOperationAborted(signal);
-    if (!await reach(agent, input.contextGraphId, peerId, until - Date.now())) continue;
+    const startedAt = Date.now();
+    const reached = await reach(agent, input.contextGraphId, peerId, connectMs);
+    connectMs -= Date.now() - startedAt;
+    if (!reached) continue;
     askedOne = true;
     if (await input.ask(peerId)) return 'fetched';
   }
