@@ -3,15 +3,12 @@ export type { ProjectRow } from './project-row.js';
 import type { QueryArgs } from './query-args.js';
 import type { KnowledgeAssetShareResult } from './knowledge-asset-share.js';
 /**
- * Thin HTTP client for the DKG daemon. Mirrors the shape of
- * `scripts/lib/dkg-daemon.mjs` (so error messages / payload shapes stay
- * consistent with our Node scripts) but is TypeScript-typed and aware
- * of the v10 endpoint naming (`/api/context-graph/*` vs legacy
- * `/api/context-graph/*`).
+ * Typed HTTP client for the DKG daemon. Error messages and payload shapes
+ * follow `scripts/lib/dkg-daemon.mjs`.
  */
 import type { DkgConfig } from './config.js';
 import { heldBackTokenHelp, missingTokenHttpHint } from './auth-diagnostics.js';
-import { DkgHttpError } from './http-error.js';
+import { DkgHttpError, isNotReadyAnswer } from './http-error.js';
 export { DkgHttpError } from './http-error.js';
 import {
   classifySparqlOperation,
@@ -27,6 +24,8 @@ import type {
   QueryCatalogWriteQuad,
 } from '@origintrail-official/dkg-core/query-catalog';
 import {
+  daemonRetryRequest,
+  repeatDaemonRead,
   resolveDaemonRequestDeadlines,
   type DaemonRequestDeadlines,
 } from '@origintrail-official/dkg-core/daemon-request-deadlines';
@@ -404,7 +403,6 @@ export interface PeerInfo {
   remoteAddrs: Array<string | null>;
 }
 
-
 /**
  * A long Knowledge Asset mutation reached the daemon but no response arrived
  * before the client deadline. The daemon does not abort the operation when the
@@ -463,7 +461,7 @@ export class DkgClient {
     method: HttpMethod,
     route: string,
     body?: unknown,
-    opts: { longMutation?: boolean } = {},
+    opts: { longMutation?: boolean; notReadyIsFinal?: boolean } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.auth.token) headers['Authorization'] = `Bearer ${this.auth.token}`;
@@ -489,6 +487,7 @@ export class DkgClient {
           res.status,
           parsed,
           `${method} ${route} → ${res.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(res.status, this.auth.token, heldBackTokenHelp(this.auth))}`,
+          opts.notReadyIsFinal && isNotReadyAnswer(res.status, parsed) ? undefined : daemonRetryRequest({ method, path: route }, res, parsed),
         );
       }
       return parsed as T;
@@ -496,8 +495,8 @@ export class DkgClient {
   }
 
   /**
-   * Run one daemon round-trip under the shared daemon policy's deadline for
-   * its method and route. The deadline also covers reading the body. A long
+   * Run one daemon request under the shared daemon policy's deadline for its
+   * method and route, which also covers the body and a read's repeats. A long
    * Knowledge Asset mutation that times out reports
    * {@link DkgOutcomeUnknownError}; other timeouts keep fetch's TimeoutError.
    */
@@ -510,7 +509,7 @@ export class DkgClient {
     const timeoutMs = this.deadlines.timeoutMsFor({ method, path: route });
     const signal = AbortSignal.timeout(timeoutMs);
     try {
-      return await run(signal);
+      return await repeatDaemonRead({ method, path: route }, timeoutMs, () => run(signal));
     } catch (err) {
       if (longMutation && !(err instanceof DkgHttpError) && (signal.aborted || isDispatcherTimeout(err))) {
         throw new DkgOutcomeUnknownError(method, route, timeoutMs);
@@ -565,7 +564,7 @@ export class DkgClient {
     if (args.agentAddress) body.agentAddress = args.agentAddress;
     if (args.minTrust != null) body.minTrust = args.minTrust;
 
-    const r = await this.request<{ result?: unknown } & Pick<QueryResponse, 'denied'>>('POST', '/api/query', body);
+    const r = await this.request<{ result?: unknown } & Pick<QueryResponse, 'denied'>>('POST', '/api/query', body, { notReadyIsFinal: args.notReadyIsFinal });
     return { ...normalizeDaemonQueryResult(r.result, args.sparql), ...(r.denied && { denied: r.denied }) };
   }
 
@@ -814,7 +813,7 @@ export class DkgClient {
   }
 
   /**
-   * Discard an assertion graph entirely (idempotent — a no-op on an
+   * Discard an assertion graph entirely (the daemon answers 404 for an
    * assertion that doesn't exist yet). Use this before re-writing an
    * assertion whose name you want to KEEP stable but whose contents
    * you want to *replace* rather than *merge*. Without this, the
@@ -1060,6 +1059,7 @@ export class DkgClient {
           res.status,
           parsed,
           `POST /api/knowledge-assets/${args.assertionName}/wm/import-file → ${res.status}: ${text}`,
+          daemonRetryRequest({ method: 'POST', path: route }, res, parsed),
         );
       }
       return (await res.json()) as Record<string, unknown>;
@@ -1217,12 +1217,10 @@ export class DkgClient {
    * custom `accessPolicy`/`publishPolicy` before publishing. The CG must exist
    * locally first (via `createContextGraph`).
    *
-   * Idempotent on already-registered: the daemon route returns HTTP 409
-   * when the CG is already on-chain; this wrapper catches that 409 and
-   * returns `{ alreadyRegistered: true }` so callers can branch on a
-   * typed signal rather than parsing error message text. Mirrors the
-   * `createAssertion` / `createContextGraph` shape — same convention,
-   * same idempotency contract.
+   * Idempotent on already-registered: this wrapper catches the daemon's HTTP
+   * 409 and returns `{ alreadyRegistered: true }`, a typed signal as in
+   * `createAssertion` / `createContextGraph`. `alreadyOnChain: true` says that
+   * the owner had registered it before and that no transaction was sent.
    */
   async registerContextGraph(args: {
     id: string;
@@ -1233,6 +1231,7 @@ export class DkgClient {
     registered: string;
     onChainId?: string;
     txHash?: string;
+    alreadyOnChain?: true;
     hint?: string;
     alreadyRegistered: boolean;
   }> {
@@ -1241,6 +1240,7 @@ export class DkgClient {
         registered: string;
         onChainId: string;
         txHash?: string;
+        alreadyOnChain?: true;
         hint?: string;
       }>('POST', '/api/context-graph/register', {
         id: normalizeContextGraphId(args.id),

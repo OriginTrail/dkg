@@ -74,6 +74,7 @@ import {
   ContextGraphOnChainIdUnresolvedError,
   DKGAgent,
   describeContextGraphOnChainIdResolution,
+  isRetryableContextGraphAuthorityUnavailableError,
   loadOpWallets,
   refusesPrivateContextGraphByOnChainId,
   type ContextGraphOnChainIdRefusal,
@@ -255,6 +256,7 @@ import {
   sleep,
   deriveBlockExplorerUrl,
   classifyChainRpcTransportStatus,
+  sanitizeRpcMessage,
 } from '../http-utils.js';
 import {
   normalizeRepo,
@@ -362,6 +364,9 @@ import {
 import type { RequestContext } from './context.js';
 import { actorFromRequestContext } from './context.js';
 
+const ALREADY_ON_CHAIN_HINT = 'The same owner had registered this context graph before. The node uses that '
+  + 'registration with the settings it has on chain, and sent no transaction. You can now publish SWM to Verifiable Memory.';
+
 /**
  * Map a `registerContextGraph` failure to an HTTP status +
  * stable error body. Shared by:
@@ -393,6 +398,13 @@ function classifyRegisterContextGraphError(err: unknown): { status: number; body
     : err && typeof err === 'object' && 'message' in err
       ? String((err as { message?: unknown }).message ?? '')
       : '';
+  // The chain did not say whether the name is registered, so nothing was sent.
+  if (isRetryableContextGraphAuthorityUnavailableError(err)) {
+    return { status: 503, body: { error: sanitizeRpcMessage(msg), code: err.code, retryable: true } };
+  }
+  // Not a 409: clients take that as "registered" and go on to publish.
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  if (code === 'CONTEXT_GRAPH_NAME_TAKEN') return { status: 403, body: { error: msg, code } };
   if (isPcaUnavailableError(err) || /DKGPublishingConvictionNFT (?:is )?not deployed on this Hub/i.test(msg)) {
     return { status: 503, body: { error: msg || 'PCA support is unavailable on this network.' } };
   }
@@ -837,6 +849,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           uri: `did:dkg:context-graph:${id}`,
           registered: true,
           onChainId: regResult.onChainId,
+          ...(regResult.alreadyOnChain ? { alreadyOnChain: true, hint: ALREADY_ON_CHAIN_HINT } : {}),
         });
       } catch (regErr: any) {
         const regMsg = regErr?.message ?? 'unknown error';
@@ -866,8 +879,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           uri: `did:dkg:context-graph:${id}`,
           registered: false,
           registerError: regMsg,
-          ...(classified ? { registerErrorStatus: classified.status } : {}),
-          hint: 'CG created locally. Use POST /api/context-graph/register to retry on-chain registration.',
+          ...(classified ? { registerErrorStatus: classified.status, registerErrorCode: classified.body?.code } : {}),
+          hint: regErr?.code === 'CONTEXT_GRAPH_NAME_TAKEN'
+            ? 'CG created locally. Its name is on chain and cannot be used from this node: registerError says what to do.'
+            : 'CG created locally. Use POST /api/context-graph/register to retry on-chain registration.',
         });
       }
     }
@@ -952,7 +967,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         registered: resolvedContextGraphId,
         onChainId: result.onChainId,
         ...(result.txHash ? { txHash: result.txHash } : {}),
-        hint: 'Context graph registered on-chain. You can now publish SWM to Verifiable Memory.',
+        ...(result.alreadyOnChain ? { alreadyOnChain: true } : {}),
+        hint: result.alreadyOnChain
+          ? ALREADY_ON_CHAIN_HINT
+          : 'Context graph registered on-chain. You can now publish SWM to Verifiable Memory.',
       });
     } catch (err: any) {
       const msg = err?.message ?? '';
@@ -1478,14 +1496,13 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     }
   }
 
-  // GET /api/context-graphs/pending-redeliveries — operator diagnostic for
-  // join-approvals currently stuck in the retry queue across all curated CGs.
-  // Useful for "is anyone still waiting on an approval that failed to deliver?"
-  // dashboards. Read-only; the actual retry firing happens via the periodic
-  // tick + on-connect listener inside the agent.
+  // GET /api/context-graphs/pending-redeliveries — join approvals that have not
+  // reached the member yet and wait in the messenger's outbox, for the graphs
+  // whose join requests the caller may list. Read-only; the outbox tries again
+  // by itself, and redeliver-approval above does it at once.
   if (req.method === "GET" && path === '/api/context-graphs/pending-redeliveries') {
     try {
-      const entries = agent.listPendingJoinApprovalRetries();
+      const entries = await agent.listPendingJoinApprovalRetries(requestAgentAddress);
       return jsonResponse(res, 200, { pending: entries });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2098,7 +2115,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           syncMode: effectiveSyncMode,
           catchup: {
             status: existingJob.status,
-            includeWorkspace: existingJob.includeWorkspace,
+            includeWorkspace: existingJob.includeWorkspace, includeSharedMemory: existingJob.includeWorkspace,
             jobId: existingJob.jobId,
           },
         }));
@@ -2155,7 +2172,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           syncMode: effectiveSyncMode,
           catchup: {
             status: "done",
-            includeWorkspace: shouldSyncSharedMemory,
+            includeWorkspace: shouldSyncSharedMemory, includeSharedMemory: shouldSyncSharedMemory,
             jobId,
           },
         }));
@@ -2229,7 +2246,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       syncMode: effectiveSyncMode,
       catchup: {
         status: "queued",
-        includeWorkspace: shouldSyncSharedMemory,
+        includeWorkspace: shouldSyncSharedMemory, includeSharedMemory: shouldSyncSharedMemory,
         jobId,
       },
     }));

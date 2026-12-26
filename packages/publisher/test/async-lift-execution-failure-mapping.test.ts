@@ -17,6 +17,7 @@ import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
 import {
   RpcPreconditionError,
+  SubGraphLookupUnavailableError,
   getLiftJobFailurePolicy,
   type ActiveLiftJobClaim,
   type ExecutionFailureEvidence,
@@ -161,15 +162,45 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => withCode('RFC-64 legacy SWM boundary retirement is in progress; retry promotion',
       { code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS' }),
     to('validated', 'workspace_unavailable')),
+  row('structured: the owner has not answered yet for a sub-graph', 'validated', 'validated',
+    () => new SubGraphLookupUnavailableError('graph', 'reports', 'the node of the graph\'s owner could not be reached'),
+    to('validated', 'workspace_unavailable')),
   row('structured: fee cap below base fee', 'validated', 'validated',
     () => withCode('fee cap too low', { code: 'FEE_CAP_BELOW_BASE_FEE' }), to('validated', 'fee_cap_below_base_fee')),
   row('structured: a fee-cap failure from claimed is an invalid (code, origin) pair - rejects, nothing recorded', 'claimed', 'claimed',
     () => withCode('fee cap too low', { code: 'FEE_CAP_BELOW_BASE_FEE' }), { rejects: /Invalid LiftJob failure state/ }),
+  ...(['claimed', 'validated'] as const).map(state => row(`structured: another publish of the asset is open, from ${state}`, state, state,
+    () => withCode('tx 0x12 timed out', { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' }), to(state, 'workspace_unavailable', {
+      message: 'Another publish of this asset is running, or its transaction is not settled yet. Nothing was sent for this job. '
+        + 'The node tries it again by itself until its tries are spent.',
+    }))),
+  row('structured: the result of the registration is open', 'validated', 'validated',
+    () => Object.assign(withCode('tx 0x12 timed out waiting for a receipt', { code: 'RPC_TIMEOUT', txHash: '0x12' }), { registrationOutcomeOpen: true }),
+    to('validated', 'workspace_unavailable', {
+      message: 'The context graph is being registered on chain, and the result is not known yet. Nothing was published for this job. '
+        + 'The node tries it again by itself until its tries are spent.',
+    })),
+  row('structured: the registration is refused for the name while an earlier one is open', 'validated', 'validated',
+    () => Object.assign(withCode('taken.', { code: 'CONTEXT_GRAPH_NAME_TAKEN' }), { registrationOutcomeOpen: true }),
+    to('validated', 'authority_forbidden', { message: 'taken. This job has ended. When the reason is gone, queue the publish again.' })),
+  row('structured: the share expired while the job waited', 'claimed', 'claimed',
+    () => withCode('The share of "secret" has expired', { code: 'PUBLISH_SHARE_EXPIRED' }), to('claimed', 'publish_intent_stale', {
+      message: 'The share of this asset has expired while the job waited, so nothing was published. '
+        + 'Share the asset again, then queue the publish again.',
+    })),
   row('structured: corrupt workspace head', 'claimed', 'claimed', corruptHeadError, to('claimed', 'workspace_unavailable')),
   row('structured: not a full share', 'validated', 'validated',
     () => withCode('not a complete full share', { code: 'PUBLISH_NOT_FULL_SHARE' }), to('validated', 'canonicalization_failed')),
   row('structured: context graph not registered', 'validated', 'validated',
     () => withCode('is not registered on-chain', { code: 'CG_NOT_REGISTERED' }), to('validated', 'canonicalization_failed')),
+  row('structured: the name of the context graph is taken on chain', 'validated', 'validated',
+    () => withCode('its name is on chain as 7', { code: 'CONTEXT_GRAPH_NAME_TAKEN' }), to('validated', 'authority_forbidden', {
+      message: 'its name is on chain as 7 This job has ended. When the reason is gone, queue the publish again.',
+    })),
+  row('structured: the name of the context graph has several numbers on chain', 'validated', 'validated',
+    () => withCode('ambiguous name', { code: 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS' }), to('validated', 'authority_forbidden', {
+      message: 'ambiguous name This job has ended. When the reason is gone, queue the publish again.',
+    })),
   row('structured: author is not custodial', 'validated', 'validated',
     () => withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('validated', 'authority_forbidden')),
   row('structured: authority gate, transient reason', 'validated', 'validated',

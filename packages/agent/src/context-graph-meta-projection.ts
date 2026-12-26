@@ -14,6 +14,7 @@ import { resolveWorkspaceAgentRecipientKeys, WORKSPACE_RECIPIENT_AUTHORITY_PREDI
 import { storeLaneInflightLimit, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { LEGACY_SCHEMA_NS, agentsGraphMayState, ontologyGraphMayState } from './context-graph-meta-sources.js';
 import { strip, stripLiteral } from './dkg-agent-utils.js';
+import { loadApprovedRequestSignatures, SIGNED_DELEGATION_PREDICATE } from './private-graph-member-proof.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
 import { cloneMetaRecord } from './internal/context-graph-meta-record-copy.js';
 import { ContextGraphMetaCacheEntry, throwIfMetaReadAborted } from './internal/context-graph-meta-cache-entry.js';
@@ -90,6 +91,7 @@ const DELEGATION_META_PREDICATES = new Set<string>([
   DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
   DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
   DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
+  SIGNED_DELEGATION_PREDICATE,
 ]);
 
 // OT-RFC-49 §5.9: the public `_catalog` graph is a CG's discoverable face and may
@@ -563,6 +565,7 @@ export class ContextGraphMetaProjection {
     options: QueryOptions,
   ): Promise<ContextGraphDelegationMeta[]> {
     const metaGraph = contextGraphMetaGraphUri(contextGraphId);
+    // sparql-scan-allow: R4 -- one exact meta graph, only its delegation records (one per member agent and peer key)
     const result = await this.store.query(
       `SELECT ?delegation ?predicate ?object WHERE {
         GRAPH <${metaGraph}> {
@@ -573,6 +576,7 @@ export class ContextGraphMetaProjection {
             <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER}>
             <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY}>
             <${DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT}>
+            <${SIGNED_DELEGATION_PREDICATE}>
           }
         }
       }`,
@@ -592,6 +596,7 @@ export class ContextGraphMetaProjection {
         allowedPeers: [],
         allowedKeys: [],
         expiresAtValues: [],
+        signed: [],
       };
       switch (predicate) {
         case DKG_ONTOLOGY.DKG_DELEGATION_AGENT:
@@ -606,12 +611,17 @@ export class ContextGraphMetaProjection {
         case DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT:
           pushUnique(current.expiresAtValues, object);
           break;
+        case SIGNED_DELEGATION_PREDICATE:
+          pushUnique(current.signed, object);
+          break;
         default:
           break;
       }
       byUri.set(delegation, current);
     }
-    return [...byUri.values()];
+    const delegations = [...byUri.values()];
+    await loadApprovedRequestSignatures(this.store, contextGraphId, delegations, options);
+    return delegations;
   }
 
   private async loadContextGraphFacts(

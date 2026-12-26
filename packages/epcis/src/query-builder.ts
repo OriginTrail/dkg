@@ -364,8 +364,9 @@ function buildEventQuery(
     ...(namedEvents ? [`VALUES ?event { ${namedEvents.join(' ')} }`] : []),
     namedEvents && readAsSets ? joinedAsSet(`{ ${typePattern} }`) : typePattern,
     ...requiredPatterns,
-    ...(!eventTypeIri ? [buildEpcisEventDiscoveryPattern({ metaGraph, publicGraph, partition })] : []),
     ...orderClauses,
+    // Behind the event time, which it looks at.
+    ...(!eventTypeIri ? [buildEpcisEventDiscoveryPattern({ metaGraph, publicGraph, partition })] : []),
     ...(read.select === 'rows' ? optionalClauses : []),
   ].join('\n    ');
   // IF, not ||: Oxigraph evaluates the sides of || in an order of its own, and

@@ -166,6 +166,7 @@ export interface VmRecoveryExactFetch {
 export type VmRecoveryFetchAnswer =
   | VmRecoveryUalDisposition
   | { readonly disposition: VmRecoveryUalDisposition; readonly interruption?: ExactExchangeInterruption;
+      readonly streamOutcome?: ExactBatchStreamOutcome;
       readonly committedExactAssetUals?: readonly string[] };
 
 export interface VmRecoveryHostHarness<TTarget extends OrdinalRecoveryTarget> {
@@ -311,13 +312,14 @@ export async function createVmRecoveryHostHarness<
     }
   };
   internals.reconcileChainOrdinal = async (
-    _localCgId,
-    _onChainCgId,
+    localCgId,
+    onChainCgId,
     ordinal,
     _headBlock,
     _reconcileOptions,
   ) => recovered.has(ordinal)
-    ? { status: 'reconciled', blockNumber: 100 }
+    // The agent's own look forgets an asset that it finds here.
+    ? (agent.clearVmReconcileRotationStateForSlot(localCgId, onChainCgId, ordinal), { status: 'reconciled', blockNumber: 100 })
     : {
         status: 'pending',
         recovery: {

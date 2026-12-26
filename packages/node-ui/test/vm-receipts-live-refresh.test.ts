@@ -14,6 +14,8 @@ import { useVerifiableMemoryAnchors } from '../src/ui/hooks/useVerifiableMemoryA
 import { MEMORY_GRAPH_REFRESH_DEBOUNCE_MS } from '../src/ui/hooks/useNodeEvents.js';
 import { invalidateQueryCache } from '../src/ui/query-api.js';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 /** An EventSource the test can push named events through. */

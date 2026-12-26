@@ -197,6 +197,11 @@ export function VerifyOnDkgButton({
       // typed message that points the user at the re-import path
       // instead of the raw backend error string.
       const typed = action.kind === 'promote' ? describePromoteError(assertionName, err) : null;
+      if (typed?.kind === 'running') {
+        // The node completes this share: a note in place of the button, not an error.
+        setResult(typed);
+        return;
+      }
       const message = typed ? typed.message : (err?.message ?? 'Action failed');
       setError(message);
     } finally {
@@ -242,7 +247,10 @@ export function VerifyOnDkgButton({
           </div>
         </div>
       )}
-      {result && resultKind === 'promote' && isPromoteOutcome(result) && result.kind !== 'success' && (
+      {result && resultKind === 'promote' && isPromoteOutcome(result) && result.kind === 'running' && (
+        <div className="v10-ka-verify-hint" role="status"><StatusGlyph tone="pending" /> {result.message}</div>
+      )}
+      {result && resultKind === 'promote' && isPromoteOutcome(result) && result.kind !== 'success' && result.kind !== 'running' && (
         // 0-count or not-persisted — surface the typed message as a
         // warning, not a faux success. Mirrors the WMAssertionsPane's
         // describePromoteResult/describePromoteError handling so the

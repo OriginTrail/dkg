@@ -1,8 +1,9 @@
-import type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver, WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
+import { refuseRepeatFromOtherPeer, type SharedMemoryApplyOutcome, type WorkspaceSenderKeyReceiver, type WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
   deleteByPatternWithoutCount,
   GraphManager,
+  PrivateContentStore,
   invalidateSwmMaterializationWitness,
 } from '@origintrail-official/dkg-storage';
 import type { EventBus } from '@origintrail-official/dkg-core';
@@ -33,6 +34,7 @@ import {
 import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspacePublishRequestMsg, WorkspaceCASConditionMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
+import { PrivateContentAccessRecords } from './private-content-access.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
@@ -221,6 +223,7 @@ function seenShareOpKey(cgId: string, shareOperationId: string): string {
 export class SharedMemoryHandler {
   private readonly store: TripleStore;
   private readonly graphManager: GraphManager;
+  private readonly privateAccess: PrivateContentAccessRecords;
   private readonly eventBus: EventBus;
   /** Per-context-graph map of rootEntity → creatorPeerId. Shared with publisher when used by agent. */
   private readonly sharedMemoryOwnedEntities: Map<string, Map<string, string>> = new Map();
@@ -468,6 +471,7 @@ export class SharedMemoryHandler {
   ) {
     this.store = store;
     this.graphManager = new GraphManager(store);
+    this.privateAccess = new PrivateContentAccessRecords(store, new PrivateContentStore(store, this.graphManager));
     this.eventBus = eventBus;
     if (options?.sharedMemoryOwnedEntities) {
       this.sharedMemoryOwnedEntities = options.sharedMemoryOwnedEntities;
@@ -1134,7 +1138,7 @@ export class SharedMemoryHandler {
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
         }
-        return await this.workspaceSenderKeyReceiver(decoded.senderKeyMessage, contextGraphId, ctx, async plaintext => {
+        return refuseRepeatFromOtherPeer(await this.workspaceSenderKeyReceiver(decoded.senderKeyMessage, contextGraphId, ctx, async plaintext => {
           let decodedRequest: WorkspacePublishRequestMsg;
           try { decodedRequest = decodeWorkspacePublishRequest(plaintext); }
           catch (error) {
@@ -1147,7 +1151,7 @@ export class SharedMemoryHandler {
           }
           applicationOutcome = await this.applyWorkspaceRequest(decodedRequest, applyContext);
           return applicationOutcome;
-        });
+        }), applyContext, reason => this.log.warn(ctx, `SWM write rejected: ${reason}`));
       }
       if (decoded.encryptedPayload) {
         // Same must-vs-may split as the Sender-Key branch above: acceptance is
@@ -1501,6 +1505,11 @@ export class SharedMemoryHandler {
             }))
           : undefined;
         const persistLocallyTrustedControls = async (): Promise<void> => {
+          // A version whose private part is here was written by this node, and so are its controls.
+          if (
+            (privateTripleCount ?? 0) > 0
+            && await this.privateAccess.holds({ contextGraphId, scope: contentScope, subGraphName })
+          ) return;
           const merkleRoot = computeFlatKCRootV10(
             normalized.map((quad) => ({ ...quad, graph: '' })),
             privateMerkleRoot?.length ? [privateMerkleRoot] : [],

@@ -129,7 +129,7 @@ To use a node on another computer, set `DKG_API` to its URL and `DKG_TOKEN` to t
 
 A token kept in a file (a node home's `auth.token`, or `node.token` / `node.tokenFile` in a `config.yaml`) is sent only:
 
-- to an address on this computer (`localhost`, `127.x.x.x` or `[::1]`), on any port;
+- to this computer, on any port: `localhost`, `127.x.x.x`, `[::1]`, `0.0.0.0`, `[::]`, or an IP address that this computer has (host names are not looked up, and IPv6 link-local addresses don't count);
 - or to the address named with it: `node.api` for a `config.yaml`, or a specific `apiHost` with its `apiPort` for a node home's `config.json`. Scheme, host and port must all match.
 
 In a workspace's `config.yaml`, `node.api` counts for a token file only when that file is in the same `.dkg` folder. Links are followed first, so a link to a file elsewhere doesn't count. A node home's own `auth.token` goes only to the address in the `config.json` beside it, also when a `config.yaml` names that file. A `config.yaml` in a home that you set with `DKG_HOME` can name a token file anywhere. A host name of this computer counts as another computer, so use `localhost` in `node.api` instead.

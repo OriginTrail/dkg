@@ -83,13 +83,17 @@ export default defineConfig({
           'test/vm-publish-intent-backfill.test.ts',
           'test/agent-connect-routes.test.ts',
           'test/agent-chat-update-term-validation.test.ts',
+          'test/messages-peer-filter-route.test.ts',
           'test/preferred-relays.test.ts',
           'test/lan-addresses.test.ts',
           'test/reconcile-503-mapping.test.ts',
           'test/sealed-create-retry-route.test.ts',
           // Mock-chain live daemon running scripts/lib/manifest.mjs; no Hardhat.
           'test/import-manifest-live.test.ts',
+          // Mock-chain live daemon with the MCP, OpenClaw and Hermes clients; no Hardhat.
+          'test/client-contract-live.test.ts',
           'test/config.test.ts',
+          'test/config-written-whole.test.ts',
           'test/semantic-runtime.test.ts',
           'test/semantic-runtime-inbox.test.ts',
           'test/semantic-runtime-bound-inbox.test.ts',
@@ -135,6 +139,8 @@ export default defineConfig({
       'test/query-route-unheld-context-graph.test.ts',
       'test/entity-search.test.ts',
       'test/query-catalog-profile-route.test.ts',
+      // The catalog filter of the query-catalog read on a real store.
+      'test/query-catalog-filter.test.ts',
           'test/context-graph-route-read-authority.test.ts',
           'test/knowledge-assets-local-curator-read.test.ts',
       'test/publisher-jobs-graph-inventory.test.ts',
@@ -173,6 +179,7 @@ export default defineConfig({
           // Node-wide routes accept only node-admin callers. Pure route
           // handlers plus one live daemon on the mock chain; no hardhat.
           'test/node-admin-scope-routes.test.ts',
+          'test/peer-info-command.test.ts',
           'test/daemon-operator-scope-live.test.ts',
           // Operator-only CPU profile: route, recorder and command with a fake
           // inspector session; real profiles in a child process and in one
@@ -212,6 +219,7 @@ export default defineConfig({
           // (#3251). Agent double and stub runner; no hardhat.
           'test/context-graph-activation-catchup.test.ts',
           'test/context-graph-activation-committed.test.ts',
+          'test/synced-graph-missing-definition.test.ts',
       'test/context-graph-activation-provisional.test.ts',
           // A write into a graph this node is still catching up waits for the
           // catch-up, bounded; a restarted owner's first write into its own
@@ -219,6 +227,8 @@ export default defineConfig({
           'test/context-graph-write-readiness.test.ts',
           'test/context-graph-owner-write-after-restart.test.ts',
           'test/context-graph-write-readiness-shutdown.test.ts',
+          'test/write-answer-deadline-request.test.ts',
+          'test/undescribed-graph-first-write.test.ts',
           'test/context-graph-authority-attribution.test.ts',
           'test/context-graph-catchup-readiness.test.ts',
           // Subscribing by an on-chain name hash (Base #33): route, catch-up
@@ -262,6 +272,7 @@ export default defineConfig({
           'test/auto-update-workspace-clean.test.ts',
           'test/auto-update-build-output.test.ts',
           'test/maintenance-update-gate.test.ts',
+          'test/update-source-refusal.test.ts',
           'test/node-runtime-preflight.test.ts',
           'test/outbound-brotli-refusal.test.ts',
           'test/dkg-doctor.test.ts',
@@ -323,6 +334,7 @@ export default defineConfig({
           'test/job-list-paging-routes.test.ts',
           // OT-RFC-73 P9b — --cursor, --page-size and --all of the two list commands, and the client path helpers.
           'test/job-list-paging-cli.test.ts',
+          'test/list-open-private-cli.test.ts',
           'test/promote-async-daemon-lifecycle.test.ts',
           'test/daemon-ka-transport.test.ts',
           // Pure HTTP classification coverage for chain transport failures,
@@ -337,6 +349,10 @@ export default defineConfig({
           'test/async-promote-error-classification.test.ts',
           'test/async-promote-publisher-recovery.test.ts',
           'test/async-promote-swm-pointer-recovery.test.ts',
+          // A seller's offer through several versions: real agent, publisher and store, a chain without a node. No hardhat.
+          'test/marketplace-offer-renewal.test.ts',
+          'test/marketplace-offer-open-publish.test.ts',
+          'test/marketplace-offer-stopped-node.test.ts',
           'test/async-promote-bookkeeping-recovery.test.ts',
           'test/async-promote-queue-e2e.test.ts',
           'test/knowledge-assets-1116-share-errors.test.ts',
@@ -348,6 +364,8 @@ export default defineConfig({
       'test/knowledge-assets-stale-update.test.ts',
           'test/knowledge-asset-pull-recovery.test.ts',
           'test/knowledge-assets-sub-graph-refusal.test.ts',
+          'test/expired-share-write-route.test.ts',
+          'test/import-file-over-finished-asset.test.ts',
           'test/import-artifact-routes.test.ts',
           'test/shared-memory-catchup-durable.test.ts',
           'test/skill-endpoint.test.ts',
@@ -367,6 +385,8 @@ export default defineConfig({
           // Deferred publisher startup retried after chain-unavailable failures, incl. real attempts against refused endpoints.
           'test/publisher-startup-retry.test.ts',
           'test/daemon-checkpoint-startup.test.ts',
+          // What /api/status, /api/info and the log exporter say about auto-update, from a real daemon boot on a fake agent.
+          'test/daemon-auto-update-status-wiring.test.ts',
           'test/publisher-availability.test.ts',
           'test/log-sink.test.ts',
           'test/log-lifecycle.test.ts',
@@ -391,8 +411,10 @@ export default defineConfig({
           'test/blazegraph-container-settings.test.ts',
           'test/blazegraph-image-metadata.test.ts',
           'test/store-identity-tag.test.ts',
+          'test/store-identity-wait.test.ts',
           'test/publisher-runner-lu11.test.ts',
           'test/publisher-runner-ack-transport.test.ts',
+          'test/publisher-runner-published-event.test.ts',
           'test/publisher-runtime-snapshot-store-injection.test.ts',
           'test/publisher-default-snapshot-retirement.test.ts',
           'test/publisher-runtime-chain-config.test.ts',
@@ -504,16 +526,19 @@ export default defineConfig({
           'test/devnet-publish-helpers-smoke.test.ts',
           'test/knowledge-asset-share-catalog-handoff.test.ts',
           'test/async-job-failure-cli.test.ts',
+          'test/share-still-running-cli.test.ts',
           'test/okf-lifecycle-importer.test.ts',
           'test/okf-subcommands.test.ts',
           'test/okf-private-lifecycle.test.ts',
           'test/okf-subgraph-roundtrip.test.ts',
+          'test/ontology-install-route.test.ts',
           'test/okf-scoped-verify.test.ts',
           'test/epcis-route-readiness.test.ts',
           'test/epcis-event-graphs.test.ts',
           // Notifications-pane redesign (A3) — assertion_activity emitter
           // helper. Pure logic + a tmp SQLite DashboardDB, no hardhat.
           'test/activity-notification.test.ts',
+          'test/published-operation.test.ts',
           // Notifications-pane redesign (A4) — scoped GET/POST route. Real
           // DashboardDB + mocked agent; no hardhat.
           'test/notifications-route.test.ts',
@@ -531,6 +556,7 @@ export default defineConfig({
           // Real DKGAgent + real chat-memory stack behind a real HTTP server; no hardhat.
           'test/openclaw-persist-turn.e2e.test.ts',
           'test/daemon-hermes.test.ts',
+          'test/hermes-response-timeout-config.test.ts',
           'test/daemon-prime-agent.test.ts',
           'test/daemon-prime-agent-persistence.test.ts',
           'test/daemon-sse-final-frame.test.ts',
@@ -539,6 +565,9 @@ export default defineConfig({
           'test/chain-discovery-scan-mode.test.ts',
           'test/chain-discovery-scan-storage.test.ts',
           'test/context-graph-list-cli.test.ts',
+          'test/peer-text-output.test.ts',
+          'test/daemon-chat-log-wiring.test.ts',
+          'test/daemon-published-operation-wiring.test.ts',
           'test/context-graph-list-filter-route.test.ts',
           'test/historical-context-graph-discovery.test.ts',
           'test/context-graph-subscriptions-route.test.ts',
