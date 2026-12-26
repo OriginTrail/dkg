@@ -3,12 +3,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Rfc64CatalogMethods } from '../src/dkg-agent-rfc64-catalog.js';
 import {
-  awaitsMembers, beginReplaySchedule, forgetReplayRefusals, noteReplayAnswer,
+  awaitsMembers, beginReplaySchedule, endReplaySchedule, forgetReplayRefusals, noteReplayAnswer,
 } from '../src/internal/refused-replay-peers.js';
 import { scheduleAcceptedCatalogRecovery } from '../src/internal/accepted-catalog-recovery.js';
 import { Rfc64BackgroundWorkDispatcherV1 } from '../src/rfc64/background-work-dispatcher-v1.js';
 import { GRAPH, startPrivateMember } from './_helpers/private-member-agent.js';
-import { createRfc64RolloutAgentHarness } from './_helpers/rfc64-rollout-agent-harness.js';
+import { RFC64_ROLLOUT_DEPLOYMENT, createRfc64RolloutAgentHarness } from './_helpers/rfc64-rollout-agent-harness.js';
 import { Rfc64PeerRefusedReplayErrorV1, Rfc64PublicCatalogTransportErrorV1 } from '../src/rfc64/public-catalog-transport-v1.js';
 
 /**
@@ -161,6 +161,19 @@ describe('the requests of a joined member while another member refuses it', () =
     await node.dispatcher.closeAndDrain();
   });
 
+  it('wait for a member that refuses also when an earlier schedule ended while nobody was connected', async () => {
+    const node = joinedNode();
+    node.connected.clear();
+    node.recover();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(node.rounds()).toBe(0);
+    node.connected.add(CURATOR).add(MEMBER);
+    node.recover();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(node.rounds()).toBe(9);
+    await node.dispatcher.closeAndDrain();
+  });
+
   it('leave the refusing member to the next schedule when another policy is accepted', async () => {
     const node = joinedNode();
     node.recover();
@@ -265,6 +278,43 @@ describe('what a node notes about members that refuse', () => {
       await agent.unsubscribeFromContextGraph(GRAPH);
       await vi.waitFor(() => expect(awaits(agent)).toBe(false), 3_000);
     } finally {
+      await harness.cleanup();
+    }
+  });
+});
+
+describe('a schedule that ended while nobody was connected', () => {
+  it('does not keep a member that is unavailable at first from being asked again', async () => {
+    vi.useRealTimers();
+    const harness = createRfc64RolloutAgentHarness();
+    try {
+      const { agent, follow } = await startPrivateMember(harness);
+      await follow();
+      const service = Reflect.get(agent, 'rfc64PublicCatalogServiceV1');
+      const digest = service.acceptedPolicySnapshot(RFC64_ROLLOUT_DEPLOYMENT.networkId, GRAPH).policyDigest;
+      endReplaySchedule(agent, GRAPH, digest);
+      agent.scheduleRfc64CatalogResponsibilityReconciliationV1(GRAPH);
+      // The accepted policy is the same, and nothing waits for a next round any more.
+      await agent.whenRfc64CatalogResponsibilitiesIdleV1();
+
+      let answered = 0;
+      let failures = 0;
+      vi.spyOn(service, 'requestCatalogHeadReplay').mockImplementation(async (input) => {
+        if ((input as { remotePeerId: string }).remotePeerId === OUTSIDER) {
+          throw new Rfc64PublicCatalogTransportErrorV1('catalog-transport-policy-denied', 'our own policy does not know it');
+        }
+        // Each round tries a member twice: two whole rounds stay without an answer.
+        if (failures < 4) { failures += 1; throw new Error('the member cannot be reached'); }
+        answered += 1;
+        return { heads: [] };
+      });
+      vi.spyOn(Reflect.get(agent, 'node').libp2p, 'getPeers').mockReturnValue([MEMBER, OUTSIDER]);
+      agent.scheduleRfc64CatalogResponsibilityReconciliationV1(GRAPH);
+      await vi.waitFor(() => expect(answered).toBeGreaterThan(0), 10_000);
+      expect(failures).toBe(4);
+      expect(service.acceptedPolicySnapshot(RFC64_ROLLOUT_DEPLOYMENT.networkId, GRAPH).policyDigest).toBe(digest);
+    } finally {
+      vi.restoreAllMocks();
       await harness.cleanup();
     }
   });
