@@ -42,7 +42,7 @@ import {
   scrubStaleWorkspaceAliases,
 } from './openclaw-config.js';
 
-import { CHANNEL_NAME, conversationPeer, conversationRoute, isAgentScopedSessionKey, turnKey, turnSession } from './channel-turn-key.js';
+import { ATTACHMENTS_HEADING, CHANNEL_NAME, CHAT_CONTEXT_HEADING, EMPTY_TURN, conversationPeer, conversationRoute, isAgentScopedSessionKey, turnKey, turnSession } from './channel-turn-key.js';
 export { CHANNEL_NAME };
 const DEFAULT_CHANNEL_ACCOUNT_ID = 'default';
 const TURN_PERSIST_RETRY_DELAYS_MS = [250, 1_000] as const;
@@ -222,7 +222,7 @@ function formatAttachmentContext(attachmentRefs: OpenClawAttachmentRef[]): strin
     return `- ${label}${graph}${detailText} -> ${sanitizeAttachmentPromptField(ref.assertionUri, 'unknown assertion')}`;
   });
   return [
-    'Attached Working Memory items:',
+    ATTACHMENTS_HEADING,
     ...lines,
     'For completed imported attachments, read Markdown with dkg_knowledge_asset_import_artifact_read_markdown when needed, inspect knowledge-asset quads with dkg_knowledge_asset_query when useful, and append model-derived triples to the imported asset with dkg_knowledge_asset_semantic_enrichment_write.',
     'Use dkg_knowledge_asset_import_artifact_resolve only when you need to re-check artifact metadata. Do not share or publish enrichment output unless explicitly instructed.',
@@ -254,7 +254,7 @@ function normalizePersistUserMessage(value: unknown): string | undefined {
 function formatChatContext(entries: ChatContextEntry[]): string {
   const lines = entries.map((entry) => `- ${sanitizeAttachmentPromptField(entry.label, entry.key)}: ${sanitizeAttachmentPromptField(entry.value, 'unknown')}`);
   return [
-    'Context for this chat turn:',
+    CHAT_CONTEXT_HEADING,
     'If "target_context_graph" is present below, its value is the canonical context graph id for this turn; use it exactly unless the user explicitly overrides it in the same message.',
     'A paired "target_context_graph_uri" is the same target in did:dkg:context-graph:<id> form. "target_context_graph_name" is display-only.',
     'If "current_agent_address" is present below, use it as the primary `agent_address` for `view: "working-memory"` reads.',
@@ -276,7 +276,7 @@ function buildAgentBody(text: string, opts?: { attachmentRefs?: OpenClawAttachme
     sections.push(formatAttachmentContext(opts.attachmentRefs));
   }
   if (sections.length === 0) {
-    return 'User sent an empty chat turn.';
+    return EMPTY_TURN;
   }
   return sections.join('\n\n');
 }

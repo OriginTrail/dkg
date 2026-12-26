@@ -50,3 +50,8 @@ export function isOwnChannelContext(ctx: { channel?: unknown; messageProvider?: 
   return [ctx?.channel, ctx?.messageProvider, ctx?.channelId].some(name => typeof name === 'string' && name.trim().toLowerCase() === CHANNEL_NAME)
     || (typeof ctx?.sessionKey === 'string' && isAgentScopedSessionKey(ctx.sessionKey));
 }
+
+/** What our channel puts behind the user's text for the model, and what it sends without any text. */
+export const CHAT_CONTEXT_HEADING = 'Context for this chat turn:';
+export const ATTACHMENTS_HEADING = 'Attached Working Memory items:';
+export const EMPTY_TURN = 'User sent an empty chat turn.';
