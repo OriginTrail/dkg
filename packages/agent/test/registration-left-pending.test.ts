@@ -783,6 +783,68 @@ describe('a registration that is left pending', () => {
   });
 });
 
+describe('a first registration while the member list changes', () => {
+  const [ANA, BEN] = ['a1', 'b2'].map((byte) => ethers.getAddress(`0x${byte.repeat(20)}`)) as [string, string];
+  /** `change` happens once, after the registration has read the member list and before it is marked as running. */
+  const registerWhile = async (change: (agent: any, wallet: string) => Promise<void>) => {
+    const { chain, state, wallet } = scriptedChain();
+    state.end = 'mined';
+    const agent = await node(chain, new OxigraphStore());
+    await agent.createContextGraph({ id: ID, name: ID, private: true, callerAgentAddress: wallet, allowedAgents: [ANA, BEN] });
+    const readList = vi.spyOn(agent, 'getContextGraphParticipantAgentAddresses');
+    const authority = agent.getChainPublishAuthorityAddress.bind(agent);
+    vi.spyOn(agent, 'getChainPublishAuthorityAddress').mockImplementationOnce(async (...args: unknown[]) => {
+      expect(await readList.mock.results.at(-1)!.value).toEqual(expect.arrayContaining([ANA, BEN]));
+      expect(agent.contextGraphRegistrationsInFlight.has(ID)).toBe(false);
+      await change(agent, wallet);
+      return authority(...args);
+    });
+    await expect(agent.registerContextGraph(ID, { callerAgentAddress: wallet })).resolves.toMatchObject({ onChainId: '1' });
+    expect(state.sent).toHaveLength(1);
+    const listed = (agents: readonly string[]) => agents.map((address) => address.toLowerCase()).sort();
+    const registered = listed(state.sent[0]!.params.participantAgents!);
+    expect(registered).toEqual(listed(await agent.getContextGraphParticipantAgentAddresses(ID)));
+    expect(agent.contextGraphRegistrationsInFlight.has(ID)).toBe(false);
+    return registered;
+  };
+
+  it('registers without a member that was removed meanwhile', async () => {
+    const registered = await registerWhile((agent, wallet) => agent.removeAgentFromContextGraph(ID, BEN, wallet));
+    expect(registered).toContain(ANA.toLowerCase());
+    expect(registered).not.toContain(BEN.toLowerCase());
+  });
+
+  it('registers with a member that was added meanwhile', async () => {
+    let joiner = '';
+    const registered = await registerWhile(async (agent, wallet) => {
+      joiner = (await agent.registerAgent('joiner', { framework: 'test' })).agentAddress;
+      await agent.inviteAgentToContextGraph(ID, joiner, wallet);
+    });
+    expect(registered).toEqual(expect.arrayContaining([ANA, BEN, joiner].map((address) => address.toLowerCase())));
+  });
+
+  it('waits for a removal that had begun before, and registers without that member', async () => {
+    let removal: Promise<void> | undefined;
+    const registered = await registerWhile(async (agent, wallet) => {
+      const insert = agent.store.insert.bind(agent.store);
+      const writes = Promise.withResolvers<void>();
+      agent.store.insert = async (quads: Array<{ predicate: string }>, options: unknown) => {
+        if (quads.some(({ predicate }) => predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT)) {
+          writes.resolve();
+          // Held until the registration is marked as running, and has had the time to go on.
+          await vi.waitFor(() => expect(agent.contextGraphRegistrationsInFlight.has(ID)).toBe(true));
+          await new Promise((resolve) => { setTimeout(resolve, 100); });
+        }
+        return insert(quads, options);
+      };
+      removal = agent.removeAgentFromContextGraph(ID, BEN, wallet);
+      await writes.promise;
+    });
+    await removal;
+    expect(registered).not.toContain(BEN.toLowerCase());
+  });
+});
+
 describe('the record of a sent registration', () => {
   const record: SentRegistrationRecord = { txHash: '0x1', from: '0xAa', nonce: 5, signedTx: '0x02', chainId: 'gnosis:100' };
   const GRAPH = 'urn:dkg:local:sent-registrations';

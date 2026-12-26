@@ -19,7 +19,7 @@ import { resolveContextGraphRegistrationOwner, storeContextGraphRegistrationOwne
 import { addRegistrationParticipantAgent, heldBackRegistrationRoster } from './context-graph-registration-roster.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { lookUpOpenContextGraphRegistration, openContextGraphRegistrationError, sendOpenContextGraphRegistrationAgain, unusedWhilePending, type OpenContextGraphRegistration } from './context-graph-open-registration.js';
-import { ContextGraphNameTakenError, findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
+import { agentsMissingFrom, ContextGraphNameTakenError, findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1, mintRfc64UnregisteredReplicaAuthoritySeedV1, type Rfc64MintedUnregisteredReplicaAuthoritySeedV1 } from './rfc64/unregistered-replica-authority-v1.js';
 import { type SignedAgentDelegation } from './auth/agent-delegation.js';
 import { encodeSignedDelegation, SIGNED_DELEGATION_PREDICATE } from './private-graph-member-proof.js';
@@ -1250,8 +1250,14 @@ export class ContextGraphMethods extends DKGAgentBase {
     const nameHash = ethers.keccak256(ethers.toUtf8Bytes(id)).toLowerCase();
 
     requireNoRunningRegistration(this.contextGraphRegistrationsInFlight, id);
-    // One that ran and ended since the status was read may have sent a transaction: begin again with what it left.
-    if (!await beginContextGraphRegistration(this.contextGraphRegistrationsInFlight, id, () => admitStoreStep(() => this.readLocalContextGraphRegistrationStatus(id)), endRegistration)) {
+    // While it is marked as running, no change of members begins. One that had begun before ends first, by the lock.
+    const sameMembers = () => admitStoreStep(() => this.withContextGraphJoinAdmissionLock(id, async () => {
+      const members = await roster.participantAgents(id);
+      return agentsMissingFrom(members, participantAgents).length === 0 && agentsMissingFrom(participantAgents, members).length === 0;
+    }));
+    // Another one that ran and ended since the status was read may have sent a transaction, or the member list has
+    // changed meanwhile: begin again with what is there now.
+    if (!await beginContextGraphRegistration(this.contextGraphRegistrationsInFlight, id, () => admitStoreStep(() => this.readLocalContextGraphRegistrationStatus(id)), endRegistration, sameMembers)) {
       return this.registerContextGraph(id, opts);
     }
     let onChainId: string;
