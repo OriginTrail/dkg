@@ -2,16 +2,15 @@
 /**
  * What a budget has left for a call, against a model that knows what every call cost. Calls are sent, are answered or
  * never are, and land in any order, and budgets are topped up, also while a balance is read, from endpoints that may be
- * a few blocks behind and do not always answer:
+ * a few blocks behind and do not always answer. A look at the newest block may fail, also once the balance was read, and
+ * is then followed by one some way back:
  *   - the gateway never takes a budget to have more left than it has, in all or under its soft ceiling, whichever of the
- *     blocks it read for a call shows most of what others used;
- *   - but for one case: a live balance from an endpoint that is behind may lack what others used, by as much at most as this
- *     node's calls that landed since, or a top-up, come to. It never lacks this node's own calls;
+ *     blocks it read for a call shows most of what others used, whatever became of that look;
  *   - it says so when all it could read was of a block where the budget had less value than the call was given for it;
- *   - once its endpoints are at the latest block, and nothing goes on beside the read, it finds what is left exactly, or
- *     says that the chain did not answer.
+ *   - once its endpoints are at the latest block, and nothing goes on beside the read or did lately, it finds what is left
+ *     exactly, or says that the chain did not answer.
  */
-import type { SettlementView } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, SettlementChanged, SettlementUnreadable, type SettlementLook, type SettlementView } from '@origintrail-official/dkg-chain';
 import { expect, it } from 'vitest';
 import { CallBook, SOFT_CEILING_PERCENT, type HeldReceipt } from '../src/gateway-book.js';
 import { Known, availableForCall } from '../src/gateway-settlement.js';
@@ -23,17 +22,16 @@ interface Call { row: HeldReceipt; most: bigint; cost: bigint; landed: boolean; 
 interface Block { number: number; value: bigint; landed: readonly Call[]; others: bigint }
 
 const sum = (values: bigint[]): bigint => values.reduce((total, value) => total + value, 0n);
-const least = (...values: bigint[]): bigint => values.reduce((a, b) => (a < b ? a : b));
 /** What a budget funded with so much has left under its soft ceiling. */
 const underCeiling = (funded: bigint, left: bigint): bigint => (funded * SOFT_CEILING_PERCENT) / 100n - (funded - left);
 
-/**
- * A node with calls on two budgets, at two sellers, and its chain read one `way`: what happens is up to the `seed`. Its
- * endpoints are up to so many blocks `behind`, or as many as the seed says.
- */
-function world(way: Way, seed: number, behind?: number) {
+/** How far before an endpoint's newest block the looks after the first are: further than one is behind here. */
+const BLOCKS_BACK = 5;
+
+/** A node with calls on two budgets, at two sellers, and its chain read one `way`: what happens is up to the `seed`. */
+function world(way: Way, seed: number) {
   const random = randomOf(seed);
-  const [lag, outages, others] = [behind ?? random(4), random(4) === 0, random(3) === 0];
+  const [lag, outages, others, unsteady] = [random(4), random(4) === 0, random(3) === 0, random(2) === 0];
   /** Whether others alone use the second budget. */
   const theirs = others && random(2) === 0;
   const book = new CallBook();
@@ -42,17 +40,12 @@ function world(way: Way, seed: number, behind?: number) {
   const blocks: Block[] = [{ number: 0, value: 1_000_000n, landed: [], others: 0n }];
   const latest = () => blocks.at(-1)!;
   let still = false;
-  /** The block an endpoint is at. */
-  const some = () => blocks.at(-1 - (still ? 0 : random(Math.min(lag + 1, blocks.length))))!;
-  /** The balances that the call that looks has read: what was left, or what was used, at which block. */
-  let read: Array<{ what: 'left' | 'used'; at: Block }> = [];
-  /** The least value the budget had by what the call was given and what it read. */
-  let leastValue = 0n;
-  /** The most that others had used at any block where the call read a balance. */
-  const seen = () => read.reduce((most, { at }) => (at.others > most ? at.others : most), 0n);
-  /** The calls that this node saw land by now, and by the time the call last asked the ledger. */
-  const noticed = new Set<string>();
-  let released: ReadonlySet<string> = noticed;
+  /** The block an endpoint is at, or one some way back from there. */
+  const some = (back = 0) => blocks[Math.max(0, latest().number - (still ? 0 : random(Math.min(lag + 1, blocks.length))) - back)]!;
+  /** The blocks of the balances that the call that looks has read, the last one's at the end. */
+  let read: Block[] = [];
+  /** The most that others had used at any of them. */
+  const seen = () => read.reduce((most, at) => (at.others > most ? at.others : most), 0n);
 
   const on = (index: number, of: readonly Call[] = calls) => of.filter(({ row }) => row.budgetIndex === index);
   const send = (budgetIndex: number) => {
@@ -79,12 +72,8 @@ function world(way: Way, seed: number, behind?: number) {
     block({ landed: calls.filter(({ landed }) => landed), others: latest().others + BigInt(others ? random(500) : 0) });
   };
   const topUp = () => block({ value: latest().value + BigInt(random(random(2) ? 5_000 : 500)) });
-  const notice = (row: HeldReceipt) => {
-    noticed.add(row.callId);
-    book.landed(row);
-  };
   /** The gateway's job sees some of the calls that landed. */
-  const look = () => { for (const { landed, row } of calls) if (landed && random(2)) notice(row); };
+  const look = () => { for (const { landed, row } of calls) if (landed && random(2)) book.landed(row); };
 
   /** The chain at a block, or at any that an endpoint is at, while a call is let in on a budget. Each read takes a while. */
   const view = (index: number, at?: Block): SettlementView => {
@@ -98,8 +87,8 @@ function world(way: Way, seed: number, behind?: number) {
       return answered;
     };
     const usedOf = (now: Block, budget: number) => now.others + sum(on(budget, now.landed).map(({ cost }) => cost));
-    const balance = (what: 'left' | 'used', of: (now: Block, budget: number) => bigint) => (_id: string, budget: number) => slow((now) => {
-      read.push({ what, at: now });
+    const balance = (of: (now: Block, budget: number) => bigint) => (_id: string, budget: number) => slow((now) => {
+      read.push(now);
       return of(now, budget);
     });
     return {
@@ -107,8 +96,8 @@ function world(way: Way, seed: number, behind?: number) {
         anchor: { number: at.number, hash: `${at.number}`, storage: '' },
         follows: ({ number }) => slow((now) => number <= now.number),
       } }),
-      budgetLeft: balance('left', (now, budget) => now.value - usedOf(now, budget)),
-      budgetUsed: balance('used', usedOf),
+      budgetLeft: balance((now, budget) => now.value - usedOf(now, budget)),
+      budgetUsed: balance(usedOf),
       nonceWord: (_id, seller, word) => slow((now) => {
         if (outages && random(2)) throw new Error('no answer');
         const used = now.landed.filter(({ row }) => BigInt(row.seller) === seller).map(({ row }) => BigInt(row.request.nonce));
@@ -118,14 +107,22 @@ function world(way: Way, seed: number, behind?: number) {
     };
   };
 
+  const failures = [new SettlementChanged('another block by now'), new ChainRpcTransportError('RPC_TIMEOUT', 'no answer')];
+  /** A look at the budgets. One at the newest block may fail as it is opened, as its nonces are read, or at the end. */
+  const lookAt = (index: number, look: SettlementLook): SettlementView => {
+    if (look !== 'newest') return view(index, some(BLOCKS_BACK));
+    const [opened, failing] = [view(index, some()), async () => { throw failures[random(2)]!; }];
+    switch (unsteady ? random(6) : undefined) {
+      case 0: throw new SettlementUnreadable('all are behind that block', 'behind');
+      case 1: return { ...opened, verifyCanonical: failing };
+      case 2: return { ...opened, nonceWord: async () => { throw failures[0]!; }, verifyCanonical: failing };
+      default: return opened;
+    }
+  };
+
   /** What it has: each of its calls counts at its most until it lands or its receipt comes, and others' at the most that was read. */
   const left = (index: number) =>
     latest().value - seen() - sum(on(index).map(({ landed, answered, cost, most }) => (landed || answered ? cost : most)));
-  const readBudget = () => {
-    const { value } = some();
-    leastValue = least(leastValue, value);
-    return { serviceId: 'service', serviceClass: 1, value, maxPricePerUnit: 100n };
-  };
 
   return {
     random, outages,
@@ -133,24 +130,22 @@ function world(way: Way, seed: number, behind?: number) {
       for (let i = random(3); i > 0; i--) send(random(2));
       for (const happens of [answer, land, look, topUp]) if (random(3) === 0) happens();
     },
-    standStill: () => { still = true; },
+    standStill: () => {
+      still = true;
+      for (let i = 0; i < BLOCKS_BACK; i++) block({});
+    },
     /** A call that needs all but so much of a budget's value: what the gateway finds that is left, each time it looks for that call. */
     lookFor: (index: number, less: number) => {
       const { value } = some();
       const known = new Known(value);
-      [read, leastValue] = [[], value];
+      read = [];
+      const listed = () => ({ serviceId: 'service', serviceClass: 1, value: some().value, maxPricePerUnit: 100n });
       const chain = {
-        ...view(index),
-        getBudgets: async () => [readBudget(), readBudget()],
+        settlementSnapshot: async () => { throw new Error('replaced below'); },
+        nonceWord: view(index).nonceWord, getBudgets: async () => [listed(), listed()],
       };
-      readOnly(chain, way, async () => view(index, way === 'live' ? undefined : some()));
-      const ledger = {
-        budgetSnapshot: (...of: Parameters<CallBook['snapshot']>) => {
-          released = new Set(noticed);
-          return book.snapshot(...of);
-        },
-        unlandedOf: book.unlandedOf.bind(book), landed: notice,
-      };
+      readOnly(chain, way, async (look) => lookAt(index, look));
+      const ledger = { budgetSnapshot: book.snapshot.bind(book), unlandedOf: book.unlandedOf.bind(book), landed: book.landed.bind(book) };
       return async () => ({
         ...await availableForCall(chain, ledger, 1, 'sub', { index, value }, ({ available }) => available >= value - BigInt(less), known),
         value,
@@ -159,28 +154,15 @@ function world(way: Way, seed: number, behind?: number) {
     left,
     /** The same under its soft ceiling. */
     leftUnderCeiling: (index: number) => underCeiling(latest().value, left(index)),
-    /**
-     * How much of what others used the balances read may lack. A live one does not say which block it is of. Where that is from
-     * before calls that this node saw land, as much of what others used passes for those calls. And where a top-up came after
-     * the budget's value was read, what is left shows so much less used.
-     */
-    lacking: (index: number) => (way !== 'live' ? 0n : least(seen(), ...read.map(({ what, at }) => {
-      const since = on(index).filter((call) => released.has(call.row.callId) && !at.landed.includes(call));
-      return seen() - at.others + sum(since.map(({ cost }) => cost)) + (what === 'left' && at.value > leastValue ? at.value - leastValue : 0n);
-    }))),
-    /** What the calls that landed and were never answered cost less than their most, and others did not use. */
-    unexplained: (index: number) => {
-      const less = sum(on(index).map(({ landed, answered, cost, most }) => (landed && !answered ? most - cost : 0n)));
-      return less > seen() ? less - seen() : 0n;
-    },
+    /** Whether the balance read last lacks what others used by one read before it. */
+    lacked: () => read.length > 0 && read.at(-1)!.others < seen(),
   };
 }
 
-it.each<[string, Way, number?]>([
-  ...WAYS.map((way): [string, Way] => [way, way]), ['live, each time at the latest block', 'live', 0],
-])('is never more than there is, and found exactly where the chain stands still and answers, read %s', async (_how, way, behind) => {
+it.each(WAYS)('is never more than there is, and found exactly where the chain stands still and answers, read %s', async (way) => {
+  let lacking = 0;
   for (let seed = 1; seed <= 200; seed++) {
-    const { random, outages, step, standStill, lookFor, left, leftUnderCeiling, lacking, unexplained } = world(way, seed, behind);
+    const { random, outages, step, standStill, lookFor, left, leftUnderCeiling, lacked } = world(way, seed);
     for (let i = 0; i < 20; i++) {
       step();
       const index = random(2);
@@ -188,12 +170,10 @@ it.each<[string, Way, number?]>([
       // It waits for other calls, and looks again.
       for (let looks = 0; looks <= random(3); looks++) {
         const { available, availableNow, funded, problem, value } = await look();
-        const lacks = lacking(index);
-        // At the latest block each time, a balance has all that others used, whatever goes on beside the read.
-        if (behind === 0) expect(lacks, `seed ${seed}, call ${i}, look ${looks}, lacking`).toBe(0n);
-        expect(available, `seed ${seed}, call ${i}, look ${looks}`).toBeLessThanOrEqual(left(index) + lacks);
-        expect(underCeiling(funded, available), `seed ${seed}, call ${i}, look ${looks}, under the ceiling`).toBeLessThanOrEqual(leftUnderCeiling(index) + lacks);
-        expect(availableNow(), `seed ${seed}, call ${i}, look ${looks}, by now`).toBeLessThanOrEqual(left(index) + lacks);
+        if (lacked()) lacking++;
+        expect(available, `seed ${seed}, call ${i}, look ${looks}`).toBeLessThanOrEqual(left(index));
+        expect(underCeiling(funded, available), `seed ${seed}, call ${i}, look ${looks}, under the ceiling`).toBeLessThanOrEqual(leftUnderCeiling(index));
+        expect(availableNow(), `seed ${seed}, call ${i}, look ${looks}, by now`).toBeLessThanOrEqual(left(index));
         if (problem === undefined) expect(funded, `seed ${seed}, call ${i}, look ${looks}, funded`).toBeGreaterThanOrEqual(value);
         step();
       }
@@ -201,10 +181,10 @@ it.each<[string, Way, number?]>([
     standStill();
     for (const index of [0, 1]) {
       const { available, problem } = await lookFor(index, 0)();
-      // A live read never shows what a call cost that was not answered: it goes on counting at its most.
-      const exact = left(index) - (way === 'live' ? unexplained(index) : 0n);
-      if (problem === undefined) expect(available, `seed ${seed}, budget ${index}`).toBe(exact);
-      else expect([outages, available <= exact], `seed ${seed}, budget ${index}`).toEqual([true, true]);
+      if (problem === undefined) expect(available, `seed ${seed}, budget ${index}`).toBe(left(index));
+      else expect([outages, available <= left(index)], `seed ${seed}, budget ${index}`).toEqual([true, true]);
     }
   }
+  // As often as that, the call was let in by a balance that lacks what others had used by one it read before.
+  expect(lacking).toBeGreaterThan(20);
 }, 30_000);

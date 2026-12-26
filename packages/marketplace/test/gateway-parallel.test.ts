@@ -235,7 +235,7 @@ describe('several calls on one budget', () => {
 /**
  * Every read of the chain, and every call at the seller, takes a while: a different while each time, the same for a
  * `seed`. Receipts land meanwhile. The gateway reads its balances one `way`, from endpoints that may be up to two
- * landings behind: a read at one block goes on at that block, and a live one may have each value from another.
+ * landings behind. Each read goes on at the block it began at.
  */
 async function slowed(seed: number, way: Way) {
   const random = randomOf(seed);
@@ -259,8 +259,7 @@ async function slowed(seed: number, way: Way) {
     slow(async (...args: Parameters<SettlementView[K]>) => ((block ?? await someBlock())[of] as (...a: typeof args) => Promise<bigint>)(...args));
   readOnly(gatewayChain, way, async () => {
     const block = await someBlock();
-    const at = way === 'live' ? undefined : block;
-    return { ...block, budgetLeft: read('budgetLeft', at), budgetUsed: read('budgetUsed', at), nonceWord: read('nonceWord', at) };
+    return { ...block, budgetLeft: read('budgetLeft', block), budgetUsed: read('budgetUsed', block), nonceWord: read('nonceWord', block) };
   });
   Object.assign(gatewayChain, { budgetLeft: read('budgetLeft'), nonceWord: read('nonceWord') });
   return { pause };
@@ -337,7 +336,7 @@ describe('the money of calls at once', () => {
     expect(most).toBeGreaterThanOrEqual(3);
     expect(peak()).toBeLessThanOrEqual(TIGHT);
     // As many are served as fit one after the other: none is refused for what a call beside it only held for a while. One
-    // that does not fit is asked to try again where live reads come from different blocks, or each read from an older one.
+    // that does not fit is asked to try again where each read is from an older block than one before it.
     expect(count(answers, 'served')).toBe(12);
     expect(count(answers, 'soft_ceiling') + count(answers, 'gateway_busy')).toBe(12);
     fixture.seller.lander.landNow();
@@ -922,7 +921,7 @@ describe('a seller that changes, or that says less', () => {
         fixture.behavior.quoted = undefined;
         router.requote(seller.gate.identityId);
       };
-      const [lacking, balance] = [keys.reserveOrLack.bind(keys), chain.settlementSnapshot!.bind(chain)];
+      const [lacking, balance] = [keys.reserveOrLack.bind(keys), chain.settlementSnapshot.bind(chain)];
       if (whose === "its key's") {
         vi.spyOn(keys, 'reserveOrLack').mockImplementationOnce(async (...of) => {
           const lacks = await lacking(...of);

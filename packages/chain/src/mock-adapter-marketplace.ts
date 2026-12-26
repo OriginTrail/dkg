@@ -470,9 +470,6 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return this.mockBaseFee;
   }
 
-  async settlementBalances() {
-    return { budgetLeft: this.budgetLeft.bind(this), budgetUsed: this.budgetUsed.bind(this) };
-  }
   async settlementSnapshot() { return this.marketplace.settlement.snapshot(); }
   async budgetLeft(id: string, i: number): Promise<bigint> {
     return this.marketplace.settlement.budgetLeft(id, i);

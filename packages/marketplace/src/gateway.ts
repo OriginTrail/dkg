@@ -23,11 +23,11 @@
  *      its seller;
  *   7. the soft ceiling: what the budget used on chain, what this node's calls
  *      on it may still cost, those running now at their most value, and this
- *      call's most value stay under 95% of the budget. A call that landed is in
- *      the first two where the chain could not be read at one block, until the
- *      gateway has seen it land, so the gateway looks before it refuses a call.
- *      Calls on one budget go through this step and the next one at a time
- *      (gateway-admission.ts);
+ *      call's most value stay under 95% of the budget. The chain is read at one
+ *      block (gateway-settlement.ts). Where that is by the block's number, a
+ *      call that landed is in the first two until the gateway has seen it land,
+ *      so the gateway looks before it refuses a call. Calls on one budget go
+ *      through this step and the next one at a time (gateway-admission.ts);
  *   8. the request, signed by the subscription's session key: a nonce from a
  *      counter per subscription and seller, written before it is signed;
  *      `issuedAt` half a minute before the chain's time, for a seller whose

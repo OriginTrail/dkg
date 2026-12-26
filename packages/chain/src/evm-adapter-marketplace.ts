@@ -24,7 +24,7 @@
 
 import { ethers, type Contract, type JsonRpcProvider } from 'ethers';
 import type { TxResult } from './chain-adapter.js';
-import { liveSettlementBalances, settlementReader } from './marketplace-settlement-reader.js';
+import { settlementReader } from './marketplace-settlement-reader.js';
 import { storageDomainHistory } from './marketplace-domain-history.js';
 import { loadAbi } from './evm-adapter-abi.js';
 import { enrichEvmError } from './evm-adapter-errors.js';
@@ -60,6 +60,7 @@ import {
   type ReceiptsLanded,
   type ServiceBudget,
   type ServiceSpending,
+  type SettlementLook,
   type Subscription,
   type SubscriptionFunding,
   type SubscriptionTopUp,
@@ -631,13 +632,9 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
     return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
-  async settlementSnapshot(reference: import('./marketplace.js').SettlementReference = 'hash') {
+  async settlementSnapshot(look?: SettlementLook) {
     await this.init();
-    return settlementReader(this.hubAddress, (label, read, opts) => this.readTipProvider(label, read, opts), reference);
-  }
-  async settlementBalances() {
-    await this.init();
-    return liveSettlementBalances(this.hubAddress, (label, read) => this.readTipProvider(label, read));
+    return settlementReader(this.hubAddress, (label, read, opts) => this.readTipProvider(label, read, opts), look);
   }
   async budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint> {
     await this.init();

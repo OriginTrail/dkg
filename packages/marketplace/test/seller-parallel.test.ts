@@ -13,10 +13,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
+  ChainRpcTransportError,
   MockChainAdapter,
   SERVICE_CLASS_INFERENCE,
   SettlementChanged,
-  SettlementUnreadable,
   hashServiceRequest,
   marketplaceChainOf,
   signServiceRequest,
@@ -37,7 +37,7 @@ import {
   type ServeResponse,
 } from '../src/index.js';
 import { ServingCalls } from '../src/seller-serving.js';
-import { blocksOf } from './block.js';
+import { blocksOf, readOnly } from './block.js';
 
 const SELLER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const SESSION = new ethers.Wallet(`0x${'33'.repeat(32)}`);
@@ -315,17 +315,15 @@ describe('a budget that calls at once share', () => {
     const blockNow = () => blocksOf(chain)(id, seller.gate.identityId);
     /** The balance by itself comes from this block from now on, an old one: its endpoint is behind. */
     const behind = (block: SettlementView) => vi.spyOn(chain, 'budgetLeft').mockImplementation(block.budgetLeft);
-    /** Endpoints that read at one block by its number alone, or not at all, and never by its hash. */
-    function readsBy(reference: 'number' | 'nothing', block?: SettlementView) {
-      const open = chain.settlementSnapshot!.bind(chain);
-      return vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async (asked) => {
-        if (asked !== reference) throw new SettlementUnreadable('this kind of read is not supported', false);
-        return block ?? open(asked);
-      });
-    }
+    /** Endpoints that read at one block by its number alone, at the newest one as it is then. */
+    const byNumber = (view: () => Promise<SettlementView> = chain.settlementSnapshot.bind(chain)) => readOnly(chain, 'by number', view);
+    const noAnswer = async (): Promise<never> => { throw new ChainRpcTransportError('RPC_TIMEOUT', 'no answer'); };
     /** These calls at once: what each was answered, once those served have ended. */
     async function all(...values: bigint[]): Promise<string[]> {
-      const calls = values.map((value) => serve(call(value)));
+      let answered = 0;
+      const calls = values.map((value) => serve(call(value)).finally(() => { answered++; }));
+      // None ends before each was let in or refused, as it gives back what it held then.
+      await until(() => running.length + answered === values.length);
       const timer = setInterval(() => running[0]?.end(), 1);
       try {
         return (await Promise.all(calls)).map(codeOf).sort();
@@ -338,13 +336,13 @@ describe('a budget that calls at once share', () => {
       ['', () => {}],
       [', also by a seller that started again since,', () => sellWith()],
     ])('is not spent twice by calls at once%s', (_when, restart) => {
-      it.each<[string, (before: SettlementView) => unknown]>([
+      it.each<[string, (before: SettlementView) => unknown, string?]>([
         ['has the landing', () => {}],
         ['is as far behind', (before) => vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => before)],
-        ['is by its number', () => readsBy('number')],
-        ['is by its number, and as far behind', (before) => readsBy('number', before)],
-        ['cannot be had', () => readsBy('nothing')],
-      ])('when a read at one block %s', async (_what, endpoints) => {
+        ['is by its number', () => byNumber()],
+        ['is by its number, and as far behind', (before) => byNumber(async () => before)],
+        ['cannot be had', () => vi.spyOn(chain, 'settlementSnapshot').mockImplementation(noAnswer), 'Unavailable'],
+      ])('when a read at one block %s', async (_what, endpoints, code = 'BudgetExhausted') => {
         const before = await blockNow();
         await land(600_000n);
         await restart();
@@ -352,7 +350,7 @@ describe('a budget that calls at once share', () => {
         behind(before);
         endpoints(before);
         // 400,000 is left, though the balance says it is all there.
-        expect(await all(300_000n, 300_000n)).toEqual(['BudgetExhausted', 'ok']);
+        expect(await all(300_000n, 300_000n)).toEqual([code, 'ok']);
       });
     });
 
@@ -383,9 +381,9 @@ describe('a budget that calls at once share', () => {
     });
 
     it.each([
-      ['once when the balance that has it is read by its block\'s hash', 'hash', 'ok'],
-      ['as owed still when that is read by its block\'s number', 'number', 'BudgetExhausted'],
-    ] as const)('counts one that is on the chain but not recorded yet %s', async (_what, reference, code) => {
+      ['once when the balance that has it is read by its block\'s hash', 'by hash', 'ok'],
+      ['as owed still when that is read by its block\'s number', 'by number', 'BudgetExhausted'],
+    ] as const)('counts one that is on the chain but not recorded yet %s', async (_what, way, code) => {
       await land(300_000n);
       const before = await blockNow();
       let record: (() => void) | undefined;
@@ -398,7 +396,7 @@ describe('a budget that calls at once share', () => {
       await until(() => record !== undefined);
       expect([await chain.budgetLeft(id, 0), seller.ledger.owed(id, 0)]).toEqual([400_000n, 300_000n]);
       behind(before);
-      if (reference === 'number') readsBy('number');
+      if (way === 'by number') byNumber();
       expect(await all(400_000n)).toEqual([code]);
       record!();
       await landing;

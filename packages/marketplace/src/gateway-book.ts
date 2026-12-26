@@ -122,7 +122,7 @@ export interface BudgetSnapshot {
 
 /**
  * Landed calls are kept at three blocks: the latest, one before it, and one at least this many blocks back, once there
- * is one. That is further back than an endpoint lags, or a fork usually undoes.
+ * is one. That is further back than a read goes that could not be at the newest block, and than a fork usually undoes.
  */
 const BLOCKS_BACK = 32;
 

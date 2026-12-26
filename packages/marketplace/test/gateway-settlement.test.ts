@@ -1,4 +1,4 @@
-import { SettlementChanged, SettlementForked, SettlementUnreadable, type SettlementView } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, SettlementChanged, SettlementForked, SettlementUnreadable, type SettlementView } from '@origintrail-official/dkg-chain';
 import { describe, expect, it, vi } from 'vitest';
 import { availableAtSettlement, type BalanceSource } from '../src/gateway-settlement.js';
 import { CallBook, type HeldReceipt } from '../src/gateway-book.js';
@@ -80,14 +80,13 @@ describe('calls found landed before', () => {
     /** What a budget has left by a read of these views, one for each time it opens one or fails to, and the nonce words it asked for. */
     const readOf = (index: number) => async (...views: Array<SettlementView | Block | Error>) => {
       Object.assign(state, { words: [], opened: 0 });
-      const live = async (): Promise<never> => { throw new Error('nothing here is read live'); };
       const chain: BalanceSource = {
         settlementSnapshot: async () => {
           const view = views[Math.min(state.opened++, views.length - 1)]!;
           if (view instanceof Error) throw view;
           return 'landed' in view ? viewOf(view) : view;
         },
-        budgetLeft: live, budgetUsed: live, getBudgets: live,
+        getBudgets: async () => { throw new Error('no budget here has more than it is listed with'); },
       };
       const [budget] = await availableAtSettlement(chain, { budgetSnapshot: book.snapshot.bind(book) }, 1, 'sub', [{ index, value: FUNDED }]);
       return { left: budget!.available, words: state.words };
@@ -181,10 +180,23 @@ describe('calls found landed before', () => {
     send(2_000);
     const gone = after(genesis, 2_000, 'b');
     const unconfirmed = viewOf(gone, { verifyCanonical: async () => { throw new SettlementChanged('fork'); } });
-    expect((await read(unconfirmed, after(genesis, 300))).left).toBe(right());
+    expect((await read(unconfirmed, after(genesis, 2_000))).left).toBe(right());
     expect(state.opened).toBe(2);
-    expect(keptAt()).toEqual([]);
+    expect(keptAt()).toEqual(['1']);
     expect(await read(after(gone, 2_000, 'b'))).toEqual({ left: right(), words: upTo(8) });
+  });
+
+  it('count twice where one look has them in its balance and then fails, and those after it are at a block without them', async () => {
+    const { state, genesis, viewOf, send, read, right } = setUp();
+    send(2_000);
+    const older = after(genesis, 300);
+    // What it showed as used may be another node's as well, and that does not go down.
+    const failing = viewOf(after(older, 2_000), { verifyCanonical: async () => { throw new ChainRpcTransportError('RPC_TIMEOUT', 'offline'); } });
+    expect((await read(failing, older)).left).toBe(right() - 1_700n * VALUE);
+    // It was read as often as it may be, for a block that is as late.
+    expect(state.opened).toBe(4);
+    expect((await read(failing, older, after(older, 2_000))).left).toBe(right());
+    expect(state.opened).toBe(3);
   });
 
   it('keep their credit while no nonce can be read, and the others count as not landed', async () => {
@@ -222,7 +234,8 @@ describe('calls found landed before', () => {
     it('finds that the block changed: both are asked for again', async () => {
       const { answer, state, right } = finding(new SettlementChanged('another block by now'));
       expect(await answer).toEqual({ left: right(), words: upTo(8) });
-      expect(state.opened).toBe(2);
+      // Three times, as the top-up may be on its way again.
+      expect(state.opened).toBe(4);
     });
 
     it('finds a fork: no other read is made', async () => {
@@ -257,7 +270,7 @@ describe('calls found landed before', () => {
     const block = after(genesis, 2_000);
     await read(block);
     // No endpoint reads by hash any more: the calls found by it do not count until they are seen landed too.
-    const byNumber = [new SettlementUnreadable('no endpoint takes this reference', false), block];
+    const byNumber = [new SettlementUnreadable('no endpoint takes this reference', 'unsupported'), block];
     expect(await read(...byNumber)).toEqual({ left: right() - 2_000n * VALUE, words: [] });
     calls.forEach((call) => book.landed(call));
     expect(await read(...byNumber)).toEqual({ left: right(), words: [] });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * A budget near its soft ceiling, between two ticks of the gateway's job, in each way its balance can be read:
- *   - a call that landed counts once: by a block's hash the read shows that itself, and otherwise the gateway looks
+ *   - a call that landed counts once: by a block's hash the read shows that itself, and by its number the gateway looks
  *     which of the budget's calls landed before it refuses one, then reads the balance again;
  *   - a call seen to land counts, also where a balance read later is from before it landed;
  *   - a call sent has an answer from the chain behind it, and so has a request to top up: without one, a call that may
@@ -9,7 +9,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { ChainRpcTransportError, SettlementForked, signServiceRequest, subscriptionIdOf, type SettlementView } from '@origintrail-official/dkg-chain';
+import {
+  ChainRpcTransportError, SettlementChanged, SettlementForked, SettlementUnreadable, signServiceRequest, subscriptionIdOf, type SettlementView,
+} from '@origintrail-official/dkg-chain';
 import { requestToWire } from '../src/index.js';
 import { CHAT, MODEL, NODE, SERVICE, body, createGatewayFixture } from './gateway-fixture.js';
 import { WAYS, blocksOf, readOnly } from './block.js';
@@ -233,12 +235,10 @@ describe.each(WAYS)('a budget read %s', (way) => {
       next.push(blockNow, noAnswer);
       expect(await call()).toMatchObject(busy);
     }
-    if (way !== 'live') {
-      // Which calls the balance has, those seen to land among them.
-      await fixture.gateway.tick();
-      next.push(withoutNonces);
-      expect(await call()).toMatchObject(busy);
-    }
+    // Which calls the balance has, those seen to land among them.
+    await fixture.gateway.tick();
+    next.push(withoutNonces);
+    expect(await call()).toMatchObject(busy);
     expect(await states()).toEqual(sent);
     expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(0n);
     await served(CHAT);
@@ -290,12 +290,10 @@ describe.each(WAYS)('a budget read %s', (way) => {
       await land();
       await fixture.gateway.tick();
     });
-    // 240 used by the balance as it was first read, and up to 620 for the lost call. A live one is never known to have
-    // that call, which counts at its most from then on. The others show what it really cost.
-    const left = way === 'live' ? '90' : '590';
-    expect(await call()).toMatchObject(refused(left));
+    // 240 used by the balance as it was first read, and up to 620 for the lost call. The next shows what it really cost.
+    expect(await call()).toMatchObject(refused('590'));
     expect(held()).toBe(0n);
-    expect(await call()).toMatchObject(refused(left));
+    expect(await call()).toMatchObject(refused('590'));
   });
 
   it('counts a call it has just seen land when the balance is then read a block behind', async () => {
@@ -315,9 +313,8 @@ describe.each(WAYS)('a budget read %s', (way) => {
     await land();
     expect(held()).toBe(620n);
     next = [blockNow, async () => behind];
-    // 120 used and 840 is over 950. By a live balance the lost call goes on counting at the 620 it might have cost. By a
-    // block's number, one more read is as late as the first.
-    expect(await call(upTo(840))).toMatchObject(refused(way === 'live' ? '330' : '830'));
+    // 120 used and 840 is over 950. By a block's number, one more read is as late as the first.
+    expect(await call(upTo(840))).toMatchObject(refused('830'));
     expect(next).toHaveLength(tells ? 1 : 0);
   });
 
@@ -340,9 +337,8 @@ describe.each(WAYS)('a budget read %s', (way) => {
     await land();
     await fixture.gateway.tick();
     next = [async () => older];
-    // 240 used by the other node, and 120 by this one's call, which this balance does not have: 620 is over 950. Read
-    // live, it does not tell that. The call seen to land passes for half of the 240, and the ceiling is passed by 30.
-    expect(await call()).toMatchObject(way === 'live' ? { status: 200 } : refused('590'));
+    // 240 used by the other node, and 120 by this one's call, which this balance does not have: 620 is over 950.
+    expect(await call()).toMatchObject(refused('590'));
     expect(next).toEqual([]);
   });
 
@@ -429,10 +425,8 @@ describe.each(WAYS)('a budget read %s', (way) => {
       [next, reads] = [[before], 0];
       await served(CHAT);
       expect(reads).toBe(1);
-      // A live read does not tell an older value from more that was used.
       next = [before];
-      if (way === 'live') expect(await call(upTo(1_000))).toMatchObject(busy);
-      else await served(upTo(1_000));
+      await served(upTo(1_000));
       expect(next).toEqual([]);
     });
   });
@@ -519,11 +513,55 @@ it.each([['by hash', 0], ['by number', 1]] as const)('is read once for each call
   }
 });
 
-describe.each(['by number', 'live'] as const)('reads %s that do not add up', (way) => {
-  /** The next call reads a balance that has so much left and so much used, and those after it what it is. By number, less than was known is read three times. */
+describe('a budget whose balance was read before that look at it failed', () => {
+  const changed = async (): Promise<never> => { throw new SettlementChanged('another block by now'); };
+  /** The chain before another node's 240 landed, which the looks after a failed one are at. */
+  let older: () => Promise<SettlementView>;
+  /** Such a look, and the one after it, which is at that block. */
+  let failing: (how: Partial<SettlementView>) => typeof next;
+  beforeEach(async () => {
+    const block = await blockNow();
+    older = async () => block;
+    failing = (how) => [async () => ({ ...(await blockNow()), ...how }), older];
+    await servedElsewhere(2);
+    await land();
+    // Its nonce is asked for in each look, and not used in any.
+    await served(CHAT);
+  });
+
+  it.each<[string, Partial<SettlementView>]>([
+    ['its block was not confirmed', { verifyCanonical: noAnswer }],
+    ['its block was replaced', { verifyCanonical: changed }],
+    ['a nonce showed that its block was replaced', { nonceWord: changed }],
+  ])('has no more left than that balance shows, though an older block has it: %s', async (_how, how) => {
+    readOnly(fixture.gatewayChain, 'by hash', () => (next.shift() ?? blockNow)());
+    // 240 used and 120 on its way: 600 is over 950. It is read three times, for a block that is as late.
+    next = Array(3).fill(failing(how)).flat();
+    expect(await call(upTo(600))).toMatchObject(busy);
+    expect(next).toEqual([]);
+    next = failing(how);
+    expect(await call(upTo(600))).toMatchObject(refused('590'));
+    next = failing(how);
+    await served(upTo(590));
+    expect(next).toEqual([]);
+  });
+
+  it('has no more left than that where the older block is then read by its number', async () => {
+    const [atNewest, atOlder] = failing({ verifyCanonical: noAnswer });
+    vi.spyOn(fixture.gatewayChain, 'settlementSnapshot').mockImplementation(async (look = 'newest') => {
+      if (look === 'older') throw new SettlementUnreadable('this kind of read is not supported', 'unsupported');
+      return (look === 'newest' ? atNewest! : atOlder!)();
+    });
+    expect(await call(upTo(600))).toMatchObject(busy);
+    await served(upTo(590));
+  });
+});
+
+describe('reads by number that do not add up', () => {
+  /** The next call reads a balance that has so much left and so much used, three times where that is less than was known, and those after it what it is. */
   function reading(left: bigint, used: bigint): void {
-    next = Array(way === 'live' ? 1 : 3).fill(async () => ({ ...(await blockNow()), budgetLeft: async () => left, budgetUsed: async () => used }));
-    readOnly(fixture.gatewayChain, way, () => (next.shift() ?? blockNow)());
+    next = Array(3).fill(async () => ({ ...(await blockNow()), budgetLeft: async () => left, budgetUsed: async () => used }));
+    readOnly(fixture.gatewayChain, 'by number', () => (next.shift() ?? blockNow)());
   }
 
   it("count the most that may be used, as another node's calls may have", async () => {

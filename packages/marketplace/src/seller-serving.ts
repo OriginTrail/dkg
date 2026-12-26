@@ -85,9 +85,8 @@ export class ServingCalls {
     const { left, used } = await readAtSettlement(this.chain, async ({ reader, evidence }) => ({
       left: await reader.budgetLeft(subscriptionId, budgetIndex),
       // Those whose nonces are used at the balance's block. As at a buyer (gateway-settlement.ts), a read by the block's
-      // number shows that only of receipts recorded as landed, and a live read of none. A seller cannot tell from what
-      // the budget used, as a buyer can, whether they are in it: receipts of other sellers are too.
-      used: evidence === 'live' ? new Set<string>() : await usedCalls(reader, receipts.filter((r) => evidence === 'anchored' || r.landed)),
+      // number shows that only of receipts recorded as landed.
+      used: await usedCalls(reader, receipts.filter((r) => evidence === 'anchored' || r.landed)),
     }));
     return this.ledger.hold(call, left, used) === 'held';
   }

@@ -209,7 +209,7 @@ describe('the catalog routes', () => {
       epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
       budgets: [{ serviceId: A, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }],
     });
-    const snapshot = await chain.settlementSnapshot!();
+    const snapshot = await chain.settlementSnapshot();
     const verifyCanonical = vi.fn().mockRejectedValue(failure);
     const open = vi.spyOn(chain, 'settlementSnapshot').mockResolvedValueOnce({ ...snapshot, verifyCanonical })
       .mockRejectedValue(failure);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { SettlementUnreadable, type MarketplaceChainAdapter, type SettlementSource, type SettlementView } from '@origintrail-official/dkg-chain';
+import { SettlementUnreadable, type MarketplaceChainAdapter, type SettlementLook, type SettlementSource, type SettlementView } from '@origintrail-official/dkg-chain';
 
 /**
  * The mock chain as an endpoint reads it by a block's hash: what it says of a subscription at the block that is the
@@ -9,7 +9,7 @@ import { SettlementUnreadable, type MarketplaceChainAdapter, type SettlementSour
  */
 export function blocksOf(chain: MarketplaceChainAdapter): (subscriptionId: string, seller: bigint) => Promise<SettlementView> {
   const [snapshot, budgetLeft, budgetUsed, nonceWord] = [
-    chain.settlementSnapshot!.bind(chain), chain.budgetLeft.bind(chain), chain.budgetUsed.bind(chain), chain.nonceWord.bind(chain),
+    chain.settlementSnapshot.bind(chain), chain.budgetLeft.bind(chain), chain.budgetUsed.bind(chain), chain.nonceWord.bind(chain),
   ];
   return async (subscriptionId, seller) => {
     const both = (read: typeof budgetLeft) => Promise.all([read(subscriptionId, 0), read(subscriptionId, 1)]);
@@ -25,17 +25,16 @@ export function blocksOf(chain: MarketplaceChainAdapter): (subscriptionId: strin
   };
 }
 
-/** How the gateway can read a balance: at one block by its hash, by its number where no endpoint takes a hash, and live where none takes either. */
-export const WAYS = ['by hash', 'by number', 'live'] as const;
+/** How the gateway can read a balance at one block: by the block's hash, or by its number where no endpoint takes a hash. */
+export const WAYS = ['by hash', 'by number'] as const;
 export type Way = (typeof WAYS)[number];
 
-/** Have a chain's balances read in one way alone, each read of what `view` answers for it. */
-export function readOnly(chain: SettlementSource, way: Way, view: () => Promise<SettlementView>): void {
+/** Have a chain's balances read in one way alone, each look at them of what `view` answers for it. */
+export function readOnly(chain: SettlementSource, way: Way, view: (look: SettlementLook) => Promise<SettlementView>): void {
   Object.assign(chain, {
-    settlementSnapshot: way === 'live' ? undefined : async (reference = 'hash') => {
-      if (way !== `by ${reference}`) throw new SettlementUnreadable('no endpoint takes this reference', false);
-      return view();
+    settlementSnapshot: async (look: SettlementLook = 'newest') => {
+      if ((way === 'by number') !== (look === 'numbered')) throw new SettlementUnreadable('no endpoint takes this reference', 'unsupported');
+      return view(look);
     },
-    settlementBalances: view,
   });
 }

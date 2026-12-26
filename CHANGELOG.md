@@ -20,7 +20,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   stays at one unless both that number and the service's `capacity` are set.
   A seller on an earlier release still gets one call at a time. Calls at once
   never pass a service's budget or an access key's, and where several run at
-  once, one access key never takes every place. (#4349)
+  once, one access key never takes every place. To see what a budget has
+  left, the buyer node asks for a block it names, so at least one of its RPC
+  endpoints has to answer contract calls for a block up to 16 back, by its
+  hash or its number. (#4349)
 - `dkg ka list-open-private` lists the Knowledge Assets on a node whose
   private part every node may read, so that their owner can check them. A node
   operator gets the same list in pages from `GET /api/access/open-private`.

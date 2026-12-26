@@ -51,7 +51,8 @@ const smallest = (a: bigint, b: bigint): bigint => (a < b ? a : b);
 
 /**
  * What is known of a budget while a call looks what it has left: the most it was funded with, and the most that was used
- * of it. Neither ever goes down, so a read that shows less of one is of an older block, and lacks what was used since.
+ * of it. Neither ever goes down, so a read that shows less of one is of an older block, and lacks what was used since. That
+ * goes for each look of a read, also for one that failed once it had the balance: the next is at an older block.
  */
 export class Known {
   used = 0n;
@@ -70,14 +71,14 @@ export class Known {
 
 /**
  * A budget's balance beside the ledger's calls on it, of which those that `isIn` are in it too. Read by a block's hash,
- * it shows that of each of them. Otherwise one that landed, and was not seen to, may count in both.
+ * it shows that of each of them. By its number, one that landed, and was not seen to, may count in both.
  */
-function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean, byHash = false): Balance {
+function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean, byHash: boolean): Balance {
   const landed = item.view.charges.filter(isIn);
   // By their receipts. One without a receipt may have cost less than the ledger has it at.
   const cost = sum(landed.filter(({ call }) => isKept(call)));
   return {
-    // That much is used at least: read otherwise than by hash, the balance may be of a block without them.
+    // That much is used at least: read by number, the balance may be of a block without them.
     ...item, used: largest(used, cost), credit: sum(landed), paid: landed.map(({ call }) => call).filter(call => !isKept(call)),
     // Not where those that landed used it all.
     twice: !byHash && used > cost && item.view.charges.some(c => !c.released && !isIn(c)),
@@ -89,33 +90,10 @@ function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean
  * read at once. A read then asks for no more words of landed calls than that, however many landed before.
  */
 async function readBalances(
-  chain: BalanceSource, id: string, items: readonly Observation[], latest: LandedAt | undefined,
+  chain: BalanceSource, id: string, items: readonly Observation[], latest: LandedAt | undefined, known: readonly Known[],
 ): Promise<{ balances: Balance[]; landed?: FoundLanded }> {
-  /** What a budget is listed with, asked for again where more than that was read of one: it was topped up since. */
-  const listedNow = async (read: ReadonlyArray<Budget & { left: bigint; used: bigint }>): Promise<(budget: Budget) => bigint> => {
-    const fresh = read.some(({ left, used, value }) => left + used > value) ? await chain.getBudgets(id) : undefined;
-    return ({ index, value }) => fresh?.[index]?.value ?? value;
-  };
   return readAtSettlement(chain, async ({ reader, evidence }: SettlementRead) => {
-    if (evidence === 'live') {
-      const observed = await Promise.all(items.map(async item => {
-        const before = await reader.budgetUsed(id, item.index);
-        const left = await reader.budgetLeft(id, item.index);
-        const after = await reader.budgetUsed(id, item.index);
-        return { ...item, left, used: largest(before, after) };
-      }));
-      const listed = await listedNow(observed);
-      const seen = ({ released }: Charge) => released;
-      return { balances: observed.map(({ left, used, ...item }) => {
-        const funded = listed(item);
-        return balanceOf({
-          ...item, funded,
-          // Each read may be from before the calls landed that were seen to: at least what the ledger has them at is used.
-          used: largest(used, funded - left, sum(item.view.charges.filter(seen))),
-          problem: left + used === funded ? undefined : 'its live reads do not add up',
-        }, seen);
-      }) };
-    }
+    const byHash = evidence === 'anchored';
     const [read, before] = await Promise.all([
       Promise.all(items.map(async item => {
         const [left, used] = await Promise.all([reader.budgetLeft(id, item.index), reader.budgetUsed(id, item.index)]);
@@ -125,15 +103,17 @@ async function readBalances(
     ]);
     // By hash, the two add up to what it was funded with by that block: it may have been topped up since its value was read.
     // By number, they may be of two blocks, from two nodes behind an endpoint's address: more than it is listed with is no
-    // funding then.
-    const listed = evidence === 'anchored' ? undefined : await listedNow(read);
+    // funding then. That is asked for again first, as it may have been topped up.
+    const listed = !byHash && read.some(({ left, used, value }) => left + used > value) ? await chain.getBudgets(id) : undefined;
     const observed = read.map(({ left, ...item }) => {
       const both = left + item.used;
-      const funded = listed ? smallest(both, listed(item)) : both;
+      const funded = byHash ? both : smallest(both, listed?.[item.index]?.value ?? item.value);
       return { ...item, funded, problem: funded < both ? 'its reads by number do not add up' : undefined };
     });
+    // Known from here on, also where this look fails yet.
+    observed.forEach((reading, position) => known[position]!.add(reading));
     // Read by number, a nonce is no proof that a call landed which was not seen to.
-    const mayCount = ({ released }: Charge) => evidence === 'anchored' || released;
+    const mayCount = ({ released }: Charge) => byHash || released;
     const uncertain = observed.flatMap(({ used, view }) => used === 0n ? [] : view.charges.filter(mayCount))
       .map(({ call }) => call).filter(call => !before?.calls.has(call.callId));
     let found = new Set<string>();
@@ -146,7 +126,7 @@ async function readBalances(
       problem = error;
     }
     const isIn = (c: Charge) => mayCount(c) && Boolean(found.has(c.call.callId) || before?.calls.has(c.call.callId));
-    const balances = observed.map(item => balanceOf({ ...item, problem: problem ?? item.problem }, isIn, evidence === 'anchored'));
+    const balances = observed.map(item => balanceOf({ ...item, problem: problem ?? item.problem }, isIn, byHash));
     const words = new Set(uncertain.filter(call => found.has(call.callId)).map(wordOf));
     if (!reader.ancestry || words.size <= WORDS_AT_ONCE) return { balances };
     return { balances, landed: { anchor: reader.ancestry.anchor, calls: found, before } };
@@ -194,7 +174,7 @@ export async function availableAtSettlement(
   for (let reads = 1; ; reads++) {
     const snapshot = ledger.budgetSnapshot(epoch, keys);
     const items = budgets.map((budget, position) => ({ ...budget, view: snapshot.views[position]! }));
-    const { balances, landed } = await readBalances(chain, id, items, snapshot.landed);
+    const { balances, landed } = await readBalances(chain, id, items, snapshot.landed, known);
     // Kept only now: the read's block was confirmed after its last one.
     if (landed) snapshot.keepLanded(landed);
     const older = balances.map((balance, position) => known[position]!.add(balance));

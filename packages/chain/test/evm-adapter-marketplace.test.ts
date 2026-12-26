@@ -37,6 +37,7 @@ import {
   type QueryInferenceReceipt,
   type ServiceBudget,
   type ServiceRequest,
+  type SettlementView,
 } from '../src/marketplace.js';
 import {
   HARDHAT_KEYS,
@@ -73,6 +74,16 @@ let walletBuyer: EVMChainAdapter;
 
 function contractAt(name: string, address: string): Contract {
   return new Contract(address, loadAbi(name), createProvider());
+}
+
+/** The settlement in each look at it, once those that are 16 blocks further back have what is there now. */
+async function everyLook(chain: EVMChainAdapter): Promise<SettlementView[]> {
+  const newest = await chain.settlementSnapshot();
+  // Not by `hardhat_mine`: at a block in its range, state is read as if no contract was there.
+  for (let i = 0; i < 16; i++) await createProvider().send('evm_mine', []);
+  const others = [await chain.settlementSnapshot('older'), await chain.settlementSnapshot('numbered')];
+  for (const { ancestry } of others) expect(ancestry).toMatchObject({ anchor: newest.ancestry!.anchor });
+  return [newest, ...others];
 }
 
 describe('the marketplace mixin on Hardhat', () => {
@@ -353,12 +364,14 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(await seller.budgetLeft(subscriptionId, 0)).toBe(10n ** 9n - 500_000n);
     expect(await seller.budgetLeft(subscriptionId, 1)).toBe(0n);
     expect(await seller.nonceWord(subscriptionId, sellerId, 0n)).toBe(0b111n);
-    const snapshot = await seller.settlementSnapshot();
-    for (const view of [snapshot, await seller.settlementSnapshot('number')]) {
+    const looks = await everyLook(seller);
+    for (const view of looks) {
       expect(await view.budgetLeft(subscriptionId, 0)).toBe(10n ** 9n - 500_000n);
-      expect(await view.budgetUsed!(subscriptionId, 0)).toBe(500_000n);
+      expect(await view.budgetUsed(subscriptionId, 0)).toBe(500_000n);
+      expect(await view.nonceWord(subscriptionId, sellerId, 0n)).toBe(0b111n);
+      await view.verifyCanonical();
     }
-    expect(await snapshot.nonceWord(subscriptionId, sellerId, 0n)).toBe(0b111n);
+    const { ancestry: snapshot } = looks[0]!;
     const node = await seller.getNodeEpoch(sellerId, epoch);
     expect(node.servedValue).toBe(batch.counted);
     expect((await seller.getEpochTotals(epoch)).totalServed).toBe(batch.counted);
@@ -413,17 +426,14 @@ describe('the marketplace mixin on Hardhat', () => {
     await (await admin.setContractAddress('QueryInferenceStorage', next)).wait();
     expect(await admin.getContractAddress('QueryInferenceStorage')).toBe(next);
     expect(await contractAt('QueryInferenceStorage', next).nonceWord(subscriptionId, sellerId, 0n)).toBe(0n);
-    const live = await seller.settlementBalances();
-    expect(await live.budgetUsed(subscriptionId, 0)).toBe(await previous.budgetUsed!(subscriptionId, 0));
-    expect(await live.budgetUsed(subscriptionId, 0)).toBeGreaterThan(0n);
-    expect(await live.budgetLeft(subscriptionId, 0)).toBe(await previous.budgetLeft(subscriptionId, 0));
-    for (const reader of [await seller.settlementSnapshot(), await seller.settlementSnapshot('number')]) {
+    for (const reader of await everyLook(seller)) {
       expect(await reader.nonceWord(subscriptionId, sellerId, 0n)).toBe(before);
       expect(await reader.budgetLeft(subscriptionId, 0)).toBe(await previous.budgetLeft(subscriptionId, 0));
+      expect(await reader.budgetUsed(subscriptionId, 0)).toBe(600_000n);
       // Of the blocks read before, those of its own chain are behind it.
-      expect(await reader.ancestry!.follows(snapshot.ancestry!.anchor)).toBe(true);
-      expect(await reader.ancestry!.follows({ ...snapshot.ancestry!.anchor, hash: ethers.id('another fork') })).toBe(false);
-      expect(await snapshot.ancestry!.follows(reader.ancestry!.anchor)).toBe(false);
+      expect(await reader.ancestry!.follows(snapshot!.anchor)).toBe(true);
+      expect(await reader.ancestry!.follows({ ...snapshot!.anchor, hash: ethers.id('another fork') })).toBe(false);
+      expect(await snapshot!.follows(reader.ancestry!.anchor)).toBe(false);
     }
   });
 });
