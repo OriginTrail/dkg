@@ -172,8 +172,9 @@ describe("the offers' extensions", () => {
     expect(JSON.parse(await readFile(join(dir, 'seller-offers-by-graph.json'), 'utf8'))['test-marketplace'][A]).not.toHaveProperty('extending');
   });
 
-  it('logs an extension it cannot keep, and the job runs on', async () => {
-    const s = seller();
+  it('logs an extension it cannot keep, and the job runs on, and keeps it later', async () => {
+    const assets = memoryAssets();
+    const s = seller(assets);
     await s.load();
     await settle(s);
     // A directory where the file goes: the append fails.
@@ -183,6 +184,19 @@ describe("the offers' extensions", () => {
     // The offer still names the asset's new last epoch.
     expect(published).toHaveLength(2);
     expect(logs).toContainEqual(expect.stringMatching(/is stored through epoch/));
+    // Once it can be kept, it is counted, in the epoch it was paid in, by a new process, too, and no other one is sent.
+    const { epoch } = await chain.getEpochTimes();
+    await rm(join(dir, OFFER_EXTENSIONS_FILE), { recursive: true });
+    mock.__advanceEpoch();
+    const extensions = vi.spyOn(chain, 'extendKnowledgeAssetLifetime');
+    const again = seller(assets);
+    await again.load();
+    await settle(again);
+    await settle(again);
+    expect(extensions).not.toHaveBeenCalled();
+    expect(await again.offers!.extensionsIn(epoch)).toMatchObject({ extended: 1 });
+    expect(await again.offers!.extensionsIn(epoch + 1)).toMatchObject({ extended: 0 });
+    expect(JSON.parse(await readFile(join(dir, 'seller-offers-by-graph.json'), 'utf8'))['test-marketplace'][A]).not.toHaveProperty('extending');
   });
 
   it("reads an epoch's back, leaving out a line without a whole TRAC amount", async () => {
@@ -203,20 +217,24 @@ describe("the offers' extensions", () => {
 describe('an extension whose answer was lost', () => {
   let sent: SentKnowledgeAssetExtension[];
   let sentAgain: string[];
+  /** The extension on disk as the chain gets it, and as it gets its speed-up. */
+  let keptAtSend: unknown[];
   let outcome: KnowledgeAssetExtensionOutcome;
   let assets: OfferAssets;
 
   /** The chain takes each extension, and its receipt does not come in time. `outcome` is what it says of one later. */
   beforeEach(() => {
-    [sent, sentAgain, outcome, assets] = [[], [], null, memoryAssets()];
+    [sent, sentAgain, keptAtSend, outcome, assets] = [[], [], [], null, memoryAssets()];
     Object.assign(chain, {
       extendKnowledgeAssetLifetime: async (kaId: bigint, _epochs: number, opts?: KnowledgeAssetExtensionOptions) => {
         const hash = ethers.id(`extension ${sent.length}`);
         const { endEpoch } = await chain.getKnowledgeAssetUpdateContext(kaId);
         const signed = { kaId: String(kaId), endEpoch: Number(endEpoch), tokenAmount: '12', signedTx: `signed ${hash}`, txHashes: [hash] };
         await opts?.onBroadcast?.(signed);
+        keptAtSend.push((await recordOnDisk()).extending);
         sent.push(signed);
         await opts?.onBeforeReplacementBroadcast?.({ txHash: ethers.id(`faster ${hash}`), nonce: 0, replacesTxHashes: [hash] });
+        keptAtSend.push((await recordOnDisk()).extending);
         throw new Error('no receipt in time');
       },
       // As on a real chain: by the hashes the seller kept, and by no other.
@@ -275,6 +293,8 @@ describe('an extension whose answer was lost', () => {
 
   it('is not sent a second time by a new process either, which counts it once it is mined', async () => {
     await extended();
+    const { signedTx, txHashes: [hash] } = sent[0]!;
+    expect(keptAtSend).toMatchObject([{ signedTx, txHashes: [hash] }, { signedTx, txHashes: [hash, ethers.id(`faster ${hash}`)] }]);
     const kept = await recordOnDisk();
     const s = await restarted();
     expect(sent).toHaveLength(1);
