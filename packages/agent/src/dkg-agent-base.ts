@@ -335,7 +335,7 @@ import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-cor
 import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
 import { insertWithOversizeGuard } from './sync/oversize-filter.js';
 import { storeAgentProfileQuads } from './agent-profile-updates.js';
-import { admitPeerMetadata, askCuratorsForMembers, type PeerMetadataHost } from './private-graph-member-proof.js';
+import { admitPeerMetadata, askCuratorsForMembers, settlePeerMetadata, type PeerMetadataHost } from './private-graph-member-proof.js';
 import { withoutOwnAssetRecords } from './sync/own-asset-records.js';
 import { compactSyncedPrivateRosterGenerations } from './private-roster-version.js';
 import { OversizeTombstoneLog } from './sync/oversize-tombstones.js';
@@ -1602,7 +1602,7 @@ export class DKGAgentBase {
       writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
     ), { ...options, syncPage: true });
     if (inserted.length > 0) {
-      try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); }
+      try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); await settlePeerMetadata(this.store, admitted); }
       finally { this.invalidateListContextGraphsCache(); }
     }
     for (const asset of publishedElsewhere) await (this as unknown as DKGAgent).finishConfirmedPublish(asset.contextGraphId, asset.name, asset)

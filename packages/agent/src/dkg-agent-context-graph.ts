@@ -21,6 +21,7 @@ import { lookUpOpenContextGraphRegistration, openContextGraphRegistrationError, 
 import { agentsMissingFrom, ContextGraphNameTakenError, findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1, mintRfc64UnregisteredReplicaAuthoritySeedV1, type Rfc64MintedUnregisteredReplicaAuthoritySeedV1 } from './rfc64/unregistered-replica-authority-v1.js';
 import { type SignedAgentDelegation } from './auth/agent-delegation.js';
+import { applyReadmissions, prepareReadmission, removalRows, type Readmissions } from './member-readmission.js';
 import { encodeSignedDelegation, SIGNED_DELEGATION_PREDICATE } from './private-graph-member-proof.js';
 import { BEACON_ACCESS_POLICY_CURATED } from './swm/cg-discovery-beacon.js';
 import { toLibp2pPeerId } from './p2p/peer-id.js';
@@ -47,7 +48,7 @@ interface ContextGraphAgentInviteMutationPlan {
   quadsToInsert: Quad[];
   curatorAgentAddress?: string;
   registeredParticipantMutation: PreparedRegisteredParticipantMutation;
-  revokedAgentAddressesToClear: string[];
+  readmissions: Readmissions;
 }
 
 export type PreparedContextGraphAgentInviteMutation =
@@ -1603,8 +1604,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     const membershipMeta = await this.getCgMeta(contextGraphId);
     const alreadyListedLocally = (await this.getOwnCgMetaFacts(contextGraphId)).allowedAgents
       .some((address) => address.toLowerCase() === normalizedAgentAddress.toLowerCase());
-    const revokedAgentAddressesToClear = membershipMeta.revokedAgents
-      .filter((address) => address.toLowerCase() === normalizedAgentAddress.toLowerCase());
+    const readmissions = await prepareReadmission(this.store, contextGraphId, normalizedAgentAddress);
 
     const cgMetaGraph = contextGraphMetaGraphUri(contextGraphId);
     const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
@@ -1699,7 +1699,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         quadsToInsert,
         curatorAgentAddress,
         registeredParticipantMutation,
-        revokedAgentAddressesToClear,
+        readmissions,
       },
     );
   }
@@ -1729,7 +1729,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       quadsToInsert,
       curatorAgentAddress,
       registeredParticipantMutation,
-      revokedAgentAddressesToClear,
+      readmissions,
     } = plan;
     const ctx = createOperationContext('system');
 
@@ -1772,17 +1772,9 @@ export class ContextGraphMethods extends DKGAgentBase {
     // Re-invitation supersedes the local revocation tombstone. Clear it only
     // after both the authoritative chain addition and the replacement local
     // allowlist have succeeded. If either earlier step fails, the tombstone
-    // continues to deny access until a retry completes the mutation.
-    if (!alreadyAllowed) {
-      for (const revokedAddress of revokedAgentAddressesToClear) {
-        await deleteByPatternWithoutCount(this.store, {
-          graph: cgMetaGraph,
-          subject: contextGraphDataGraphUri(contextGraphId),
-          predicate: DKG_ONTOLOGY.DKG_REVOKED_AGENT,
-          object: `"${revokedAddress}"`,
-        });
-      }
-    }
+    // continues to deny access until a retry completes the mutation. The other
+    // nodes get to see the invitation of a removed member from here on.
+    await applyReadmissions(this.store, contextGraphId, readmissions);
     this.invalidateListContextGraphsCache();
 
 
@@ -1931,12 +1923,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // wraps even if peer sync later replicates the old allowlist. After the
     // chain mutation above, every remaining partial-failure state is therefore
     // fail-closed—even for an unregistered graph.
-    await this.store.insert([{
-      graph: cgMetaGraph,
-      subject: contextGraphUri,
-      predicate: DKG_ONTOLOGY.DKG_REVOKED_AGENT,
-      object: `"${normalizedAgentAddress}"`,
-    }]);
+    await this.store.insert(await removalRows(this.store, contextGraphId, normalizedAgentAddress));
     for (const storedAddress of storedAllowedAgentAddresses) {
       await deleteByPatternWithoutCount(this.store, {
         graph: cgMetaGraph,

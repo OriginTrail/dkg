@@ -110,6 +110,8 @@ export default defineConfig({
       "test/context-graph-list-budget-error.test.ts",
       "test/context-graph-discovery-options.test.ts",
       "test/context-graph-access-rows-source.test.ts",
+      "test/member-readmission.test.ts",
+      "test/member-readmission.integration.test.ts",
       "test/private-graph-member-proof.test.ts",
       "test/rfc64-curator-name-lookups.test.ts",
       "test/private-graph-pass-ends.test.ts",

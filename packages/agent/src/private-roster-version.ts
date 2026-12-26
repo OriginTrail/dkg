@@ -21,6 +21,19 @@ export function parsePrivateRosterGeneration(term: unknown): bigint {
   return value;
 }
 
+/** The newest generation among rows from a peer; one that can't be read says nothing. */
+export function newestStatedGeneration(rows: readonly Pick<Quad, 'predicate' | 'object'>[]): bigint | undefined {
+  let newest: bigint | undefined;
+  for (const { predicate, object } of rows) {
+    if (predicate !== RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1) continue;
+    try {
+      const value = parsePrivateRosterGeneration(object);
+      if (newest === undefined || value > newest) newest = value;
+    } catch { /* Not a generation. */ }
+  }
+  return newest;
+}
+
 /** Validate every held value, including obsolete ones, and convert each once. */
 export async function readPrivateRosterGeneration(store: TripleStore, contextGraphId: string): Promise<string> {
   const subject = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
