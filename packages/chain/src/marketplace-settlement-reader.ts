@@ -184,6 +184,7 @@ export async function settlementReader(hubAddress: string, read: Read, look: Set
 /**
  * A view, and the end of all that was asked of it. `settled` ends once every read started has, and throws when one of them
  * found that the anchor changed. That goes for all of them, whichever failed first, and whatever their observer made of it.
+ * An observer gets the same promise that is handled here, so it may await a read late, or not at all, though that one failed.
  */
 async function openView(open: () => Promise<SettlementView>): Promise<{ reader: SettlementView; settled(): Promise<void> }> {
   const started: Array<Promise<void>> = [];
