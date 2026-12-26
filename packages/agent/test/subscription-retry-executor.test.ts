@@ -38,13 +38,13 @@ describe('a subscription retry queue without limits', () => {
     expect([...attempts.values()]).toEqual([1, ...Array.from({ length: 200 }, () => 3)]);
   });
 
-  it('has no check for an owner that set no time for one', async () => {
-    const work = vi.fn(async () => 'answer');
-    const { failures, take } = queueOf(async (_id, lease) => { await lease.check(work); return undefined; });
-    take('checks');
+  // `subscription-retry-options.typecheck.ts`: neither does the compiler offer one.
+  it('gives the attempts no check when its owner set no time for one', async () => {
+    const leases: SubscriptionRetryLease[] = [];
+    const { take } = queueOf(async (_id, lease) => { leases.push(lease); return undefined; });
+    take('graph');
     await vi.advanceTimersByTimeAsync(0);
-    expect(failures).toEqual([['checks', expect.objectContaining({ message: expect.stringContaining('no checkTimeoutMs') })]]);
-    expect(work).not.toHaveBeenCalled();
+    expect(leases).toEqual([{ isCurrent: expect.any(Function) }]);
   });
 
   it('ends with its signal', async () => {
