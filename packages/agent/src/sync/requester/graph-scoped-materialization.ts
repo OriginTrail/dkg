@@ -292,22 +292,23 @@ export async function authenticateVerifiedGraphScopedAsset(
   };
 }
 
-/** Whether a write reads the stored copy first. Only then can it tell what it added. */
-export type HeldCopyOptions =
+/**
+ * How a write compares the stored copy of its version first. Under either policy, a copy that already
+ * is exactly the replacement (metadata rows and assertion graph rows) is not written again: the outcome
+ * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
+ */
+export type HeldAssetPolicy =
+  /** Reads only what tells whether the copy is exact. */
+  | { readonly compare: 'exact' }
+  /** Can read more of the copy, to tell whether the write adds or repairs content. */
   | {
-    /**
-     * A same-version replay whose stored copy already is exactly the replacement
-     * (metadata rows and assertion graph rows) is not written again: the outcome
-     * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
-     */
-    keepHeldCopy: true;
+    readonly compare: 'content';
     /**
      * Called once an applied write is committed, if it added or repaired content: not when
      * the stored copy of this version had the same values, could not be read, or has too many rows to tell.
      */
-    onContentAdded?: () => void;
-  }
-  | { keepHeldCopy?: false; onContentAdded?: never };
+    onContentAdded(): void;
+  };
 
 /**
  * Materialize one already-verified V2 KA as the current version-independent
@@ -315,13 +316,15 @@ export type HeldCopyOptions =
  * retrying or racing durable pages idempotent, while exact graph replacement
  * heals replicas that were poisoned by the former insert-only path.
  */
-export async function materializeVerifiedGraphScopedAsset(params: HeldCopyOptions & {
+export async function materializeVerifiedGraphScopedAsset(params: {
   store: TripleStore;
   asset: VerifiedGraphScopedAsset;
   isCurrent?: () => boolean;
   shouldQuarantineCommitted?: () => boolean;
   /** Internal composition seam for callers that already hold this asset's shared lock. */
   lockAlreadyHeldByCaller?: boolean;
+  /** Without it, the asset is written and no stored copy is compared. */
+  heldCopy?: HeldAssetPolicy;
   options?: QueryOptions;
   oversizeHooks?: OversizeGuardHooks;
 }): Promise<GraphScopedMaterializationOutcome> {
@@ -331,8 +334,7 @@ export async function materializeVerifiedGraphScopedAsset(params: HeldCopyOption
     isCurrent,
     shouldQuarantineCommitted,
     lockAlreadyHeldByCaller = false,
-    keepHeldCopy = false,
-    onContentAdded,
+    heldCopy,
     options = {},
     oversizeHooks,
   } = params;
@@ -365,10 +367,10 @@ export async function materializeVerifiedGraphScopedAsset(params: HeldCopyOption
     stale: () => 'stale',
     complete: (contentAdded) => {
       if (isCurrent?.() === false) return 'quarantined';
-      if (contentAdded) onContentAdded?.();
+      if (contentAdded && heldCopy?.compare === 'content') heldCopy.onContentAdded();
       return 'applied';
     },
-    heldCopy: keepHeldCopy ? { compare: onContentAdded ? 'content' : 'exact', unchanged: () => 'unchanged' } : undefined,
+    heldCopy: heldCopy && { compare: heldCopy.compare, unchanged: () => 'unchanged' },
     publish: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic data/metadata replacement'),
     quarantine: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic stale-binding quarantine'),
   });

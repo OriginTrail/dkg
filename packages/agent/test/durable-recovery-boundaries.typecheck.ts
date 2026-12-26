@@ -100,9 +100,9 @@ agent.configOwner.replaceSyncContextGraphs([]);
 import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 declare const write: Pick<Parameters<typeof materializeVerifiedGraphScopedAsset>[0], 'store' | 'asset'>;
 void materializeVerifiedGraphScopedAsset(write);
-void materializeVerifiedGraphScopedAsset({ ...write, keepHeldCopy: true });
-void materializeVerifiedGraphScopedAsset({ ...write, keepHeldCopy: true, onContentAdded: () => {} });
-// @ts-expect-error Only a write that reads the stored copy can tell what it added.
-void materializeVerifiedGraphScopedAsset({ ...write, onContentAdded: () => {} });
-// @ts-expect-error Nor can one that says it does not read it.
-void materializeVerifiedGraphScopedAsset({ ...write, keepHeldCopy: false, onContentAdded: () => {} });
+void materializeVerifiedGraphScopedAsset({ ...write, heldCopy: { compare: 'exact' } });
+void materializeVerifiedGraphScopedAsset({ ...write, heldCopy: { compare: 'content', onContentAdded: () => {} } });
+// @ts-expect-error Only a write that compares the content can tell what it added.
+void materializeVerifiedGraphScopedAsset({ ...write, heldCopy: { compare: 'exact', onContentAdded: () => {} } });
+// @ts-expect-error One that compares it says so to somebody: reading more for nothing is a mistake.
+void materializeVerifiedGraphScopedAsset({ ...write, heldCopy: { compare: 'content' } });
