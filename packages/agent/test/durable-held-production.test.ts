@@ -7,7 +7,7 @@ import { DKGAgent } from '../src/index.js';
 import { AgentConfigOwner } from '../src/agent-config-owner.js';
 import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
-import { classifyDurableProgress } from '../src/sync/durable-progress.js';
+import { classifyDurableProgress, createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
@@ -195,6 +195,35 @@ it('changes the sync scope in its own copy of the config, not in the config that
   expect(view).toEqual({ name: 'node', syncContextGraphs: ['joined'] });
   expect(syncScopeChanged.mock.calls).toEqual([[new Set(['configured'])], [new Set(['joined'])]]);
 });
+
+it.each([
+  { request: 'round', fails: 'before the agent admits it', recovering: 0 },
+  { request: 'round', fails: 'once its work has started', recovering: 1 },
+  { request: 'exact request', fails: 'before the agent admits it', recovering: 0 },
+  { request: 'exact request', fails: 'once its work has started', recovering: 1 },
+])('counts $recovering graphs when a $request fails $fails', async ({ request, fails, recovering }) => {
+  const h = await createHeldProductionHarness();
+  h.agent.trackSyncContextGraph(CG);
+  if (request === 'exact request') {
+    // A peer that served the graph, then no free slot: only the exact request between them can make the graph count.
+    const round = (decision: object, admission: string) => ({ result: createIncompleteDurableSyncResult(), decision, admission });
+    vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound')
+      .mockResolvedValueOnce(round({ strategy: 'exact-missing', batches: [[{ ual: h.ual, assertionVersion: '1' }]] }, 'work-started'))
+      .mockResolvedValue(round({ strategy: 'not-started' }, 'local-admission-deferred'));
+  }
+  const failure = new Error(fails);
+  const admit = h.internal.runContextGraphSyncWithBackpressure.bind(h.internal);
+  const admission = vi.spyOn(h.internal, 'runContextGraphSyncWithBackpressure').mockImplementation(async (...args: unknown[]) => {
+    if (recovering === 0) throw failure;
+    const [ctx, contextGraphId, lane, label, , options] = args;
+    return admit(ctx, contextGraphId, lane, label, async () => { throw failure; }, options);
+  });
+  const warn = vi.spyOn(h.internal.log, 'warn');
+  expect((await h.run()).outcome).toBe(request === 'round' ? 'no-progress' : 'deferred');
+  expect(admission).toHaveBeenCalledOnce();
+  expect(warn.mock.calls.filter(([, message]) => String(message).endsWith(`failed: ${fails}`))).toHaveLength(1);
+  expect(h.agent.countRecoveringContextGraphs()).toBe(recovering);
+}, 15_000);
 
 it('retries failed SWM twin cleanup on the next held recovery', async () => {
   const h = await createHeldProductionHarness();

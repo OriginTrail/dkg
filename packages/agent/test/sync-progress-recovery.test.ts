@@ -20,9 +20,10 @@ const LINE_MS = 5 * 60_000;
  * How one slice of a graph ends. `reads` moves the checkpoint over content the node already
  * holds. `empty` is a peer that has nothing for the graph. `refuses boundary`: its rows did not
  * fit where the slice resumed, so it is asked again from the start. `excluded`: this node does
- * not sync the graph this way. `fails`: the slice throws.
+ * not sync the graph this way. `fails`: the slice throws once its work has started. `never starts`:
+ * it throws before that.
  */
-type Outcome = 'short' | 'done' | 'reads' | 'empty' | 'denied' | 'rejected' | 'fails' | 'missing' | 'refuses boundary' | 'excluded';
+type Outcome = 'short' | 'done' | 'reads' | 'empty' | 'denied' | 'rejected' | 'fails' | 'never starts' | 'missing' | 'refuses boundary' | 'excluded';
 /**
  * One slice. `stores` is the number of assets it writes that the node lacked, as the store step
  * reports them (durable-recovery-held-copy.test.ts covers that step).
@@ -33,6 +34,11 @@ type Step = Slice | (() => void);
 
 const ran = (result: Partial<DurableRecoverySlice['result']>, decision: DurableRecoverySlice['decision']): DurableRecoverySlice => (
   { result: { ...createIncompleteDurableSyncResult(), ...result }, decision, admission: 'work-started' });
+
+/** An exact request, which says when its work starts. */
+type ExactRequest = (onWorkStarted: () => void) => ExactRecoveryActionOutcome;
+const exactReset: ExactRequest = (onWorkStarted) => { onWorkStarted(); throw new Error('peer reset'); };
+const exactNeverStarts: ExactRequest = () => { throw new Error('local failure'); };
 
 /** What the node of a test knows of its graphs: its runner and its store step share it. */
 let progress: DurableRecoveryProgress;
@@ -93,19 +99,21 @@ class CountingScope implements ReadonlySet<string> {
 
 /** One node's recovery runner. Its sync slots are free unless `slots.free` says otherwise. */
 function node(options: {
-  peers?: string[]; backedOff?: string[]; admit?: () => Promise<boolean>; exact?: () => ExactRecoveryActionOutcome;
+  peers?: string[]; backedOff?: string[]; admit?: () => Promise<boolean>; exact?: ExactRequest;
 } = {}) {
   const store = new MemorySyncCheckpointStore();
   const runner = new DurableRecoveryRunner({ progress });
   const slots = { free: true };
   const plans = new Map<string, Step[]>();
 
-  const slice = (graph: string, peerId: string): DurableRecoverySlice => {
+  const slice = (graph: string, peerId: string, onWorkStarted: () => void): DurableRecoverySlice => {
     if (!slots.free) return { ...ran(refusedSlot(graph), { strategy: 'not-started' }), admission: 'local-admission-deferred' };
     const plan = plans.get(graph)!;
     let next = plan.shift() ?? 'short';
     while (typeof next === 'function') { next(); next = plan.shift() ?? 'short'; }
     const { stores, outcome } = typeof next === 'object' ? next : { stores: 0, outcome: next };
+    if (outcome === 'never starts') throw new Error('local failure');
+    onWorkStarted();
     for (let asset = 0; asset < stores; asset += 1) progress.assetStored(graph);
     if (outcome === 'reads') {
       const key = getSyncCheckpointKey(peerId, graph, false, 'data');
@@ -141,12 +149,12 @@ function node(options: {
       isPrivateContextGraph: async () => false,
       orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
-      executeSlice: async (peerId) => slice(graph, peerId),
-      executeExactSlice: async () => {
+      executeSlice: async (peerId, _recovery, onWorkStarted) => slice(graph, peerId, onWorkStarted),
+      executeExactSlice: async (_peerId, _assetUals, onWorkStarted) => {
         if (!slots.free) {
           return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), ...refusedSlot(graph) }, true, 'local-admission-deferred');
         }
-        if (options.exact) return options.exact();
+        if (options.exact) return options.exact(onWorkStarted);
         progress.assetStored(graph);
         return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete: true }, true, 'work-started');
       },
@@ -310,11 +318,24 @@ describe('graphs recovering', () => {
   });
 
   it.each([
-    { name: 'failed', exact: () => { throw new Error('peer reset'); } },
-    { name: 'was answered without them', exact: () => exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), true, 'work-started') },
-  ])('counts a graph whose request for missing assets $name before it found no slot', async ({ exact }) => {
-    const { recover, slots } = node({ exact: () => { slots.free = false; return exact(); } });
+    { name: 'failed', exact: exactReset, recovers: 1 },
+    { name: 'was answered without them', exact: () => exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), true, 'work-started'), recovers: 1 },
+    { name: 'never started', exact: exactNeverStarts, recovers: 0 },
+  ])('of a graph whose request for missing assets $name before it found no slot, counts $recovers', async ({ exact, recovers }) => {
+    const { recover, slots } = node({ exact: (onWorkStarted) => { slots.free = false; return exact(onWorkStarted); } });
     expect((await recover('g', 'missing')).outcome).toBe('deferred');
+    expect(recovering()).toBe(recovers);
+  });
+
+  it('counts a graph whose peer failed, and none whose requests all broke off before their work started', async () => {
+    const peers = ['peer-aaaaaaaa', 'peer-bbbbbbbb'];
+    expect((await node({ peers }).recover('unasked', 'never starts', 'never starts')).outcome).toBe('no-progress');
+    expect(recovering()).toBe(0);
+    await node({ peers }).recover('asked', 'never starts', 'fails');
+    expect(recovering()).toBe(1);
+    // What was stored before is known, but it still takes a peer's answer to count the graph.
+    progress.assetStored('unasked');
+    await node({ peers }).recover('unasked', 'never starts', 'never starts');
     expect(recovering()).toBe(1);
   });
 
@@ -748,13 +769,15 @@ describe('graphs recovering', () => {
   });
 });
 
-it.each<{ name: string; steps: Step[]; exact?: () => ExactRecoveryActionOutcome; showed: RecoveryObservation[] }>([
+it.each<{ name: string; steps: Step[]; exact?: ExactRequest; showed: RecoveryObservation[] }>([
   { name: 'a peer that goes further, then the boundary', steps: ['reads', 'done'], showed: ['answered', 'complete'] },
   { name: 'missing assets, fetched and confirmed', steps: ['missing', 'done'], showed: ['answered', 'answered', 'complete'] },
   { name: 'missing assets that the peer did not have', steps: ['missing', 'done'],
     exact: () => exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), true, 'work-started'), showed: ['answered', 'failed', 'complete'] },
   { name: 'a request for missing assets that threw', steps: ['missing', 'done'],
-    exact: () => { throw new Error('peer reset'); }, showed: ['answered', 'failed', 'complete'] },
+    exact: exactReset, showed: ['answered', 'failed', 'complete'] },
+  { name: 'a request for missing assets that threw before its work started', steps: ['missing', 'done'],
+    exact: exactNeverStarts, showed: ['answered', 'no-verdict', 'complete'] },
   ...[false, true].map((complete) => ({ name: `a request for ${complete ? 'no longer' : 'still'} missing assets that never reached the peer`,
     steps: ['missing', 'done'] satisfies Step[],
     exact: () => exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete }, true, 'not-started'),
@@ -764,6 +787,7 @@ it.each<{ name: string; steps: Step[]; exact?: () => ExactRecoveryActionOutcome;
   { name: 'a peer that did not serve', steps: ['short'], showed: ['failed'] },
   { name: 'a peer that denied the graph', steps: ['denied'], showed: ['failed'] },
   { name: 'a slice that threw', steps: ['fails'], showed: ['failed'] },
+  { name: 'a slice that threw before its work started', steps: ['never starts'], showed: ['no-verdict'] },
   { name: 'a slice that threw after the peer had gone further', steps: ['reads', 'fails'], showed: ['answered', 'failed'] },
   { name: 'a graph that is not synced this way', steps: ['excluded'], showed: ['no-verdict'] },
   { name: 'a peer that is asked again from the start', steps: ['refuses boundary', 'short'], showed: ['no-verdict', 'failed'] },

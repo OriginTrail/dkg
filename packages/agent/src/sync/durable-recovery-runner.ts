@@ -86,9 +86,14 @@ export interface DurableRecoveryRunnerDependencies {
     privateOnly: boolean,
   ): string[];
   isSyncCapable(peerId: string): Promise<boolean>;
+  /**
+   * One round of the graph with a peer. Like the exact request below, it calls `onWorkStarted` when
+   * local admission lets its work start: one that throws before that says nothing about the peer.
+   */
   executeSlice(
     peerId: string,
     recovery: GraphOwnedRecoveryInput,
+    onWorkStarted: () => void,
   ): Promise<DurableRecoverySlice>;
   /**
    * Fetch a selection with one exact request and report its disposition separately
@@ -97,6 +102,7 @@ export interface DurableRecoveryRunnerDependencies {
   executeExactSlice?(
     peerId: string,
     assetUals: readonly string[],
+    onWorkStarted: () => void,
   ): Promise<ExactRecoveryActionOutcome>;
   logDebug(message: string): void;
   logInfo(message: string): void;
@@ -401,19 +407,15 @@ export class DurableRecoveryRunner {
       | { readonly kind: DurableRecoveryContinuationOutcome };
     // No free local sync slot: the slice never started, so it says nothing about the peer.
     const deferred: RecoveryActionDecision = { next: 'deferred', accounting: 'unchanged' };
-    /** A request that threw may have reached the peer, so it is never taken for one that did not start. */
     const failedRequest = (peerId: string, error: unknown) => {
       deps.logWarn(`Durable recovery slice ${slices} for "${contextGraphId}" from ${peerId.slice(-8)} failed: ${error instanceof Error ? error.message : String(error)}`);
-      return { result: createFailedPeerDurableSyncResult(), admission: 'work-started' } as const;
+      return createFailedPeerDurableSyncResult();
     };
 
     const executeExactAction = async (action: Extract<DurableRecoveryAction, { kind: 'exact-batch' }>): Promise<RecoveryActionOutcome> => {
       const { selection, ...ended } = await runRecoveryRequest(
-        () => deps.executeExactSlice!(action.peerId, action.assets.map(asset => asset.ual)),
-        (error) => {
-          const { result, admission } = failedRequest(action.peerId, error);
-          return exactRecoveryActionOutcome(result, false, admission);
-        },
+        (onWorkStarted) => deps.executeExactSlice!(action.peerId, action.assets.map(asset => asset.ual), onWorkStarted),
+        (error, admission) => exactRecoveryActionOutcome(failedRequest(action.peerId, error), false, admission),
       );
       if (ended.admission === 'local-admission-deferred') return { ...ended, ...deferred };
       const selectionComplete = selection === 'complete';
@@ -438,7 +440,7 @@ export class DurableRecoveryRunner {
         deps.logInfo(`Durable recovery for "${contextGraphId}" offers ${action.peerId.slice(-8)} verified offset ${seed.boundary.offset}`);
       }
       const before = deps.checkpointStore.get(checkpointKey);
-      const round = await runRecoveryRequest(async () => {
+      const round = await runRecoveryRequest(async (onWorkStarted) => {
         let metaContinuation = metaContinuations.get(action.peerId);
         if (!metaContinuation) {
           metaContinuation = this.createMetaContinuation();
@@ -450,10 +452,11 @@ export class DurableRecoveryRunner {
           boundary: seed?.kind === 'candidate' ? seed.boundary : undefined,
           confirmation,
         };
-        return deps.executeSlice(action.peerId, recovery);
+        return deps.executeSlice(action.peerId, recovery, onWorkStarted);
       },
       // A round that threw may still have moved the checkpoint, so it is judged like any other.
-      (error): DurableRecoverySlice => ({ ...failedRequest(action.peerId, error), decision: { strategy: 'not-started' } }));
+      (error, admission): DurableRecoverySlice => (
+        { result: failedRequest(action.peerId, error), decision: { strategy: 'not-started' }, admission }));
       const { result, admission } = round;
       const ended = { admission, diagnostics: recoveryActionDiagnostics(result) };
       if (admission === 'local-admission-deferred') return { ...ended, ...deferred };

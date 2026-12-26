@@ -6582,7 +6582,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isSyncCapable: (peerId) => this.waitForSyncProtocol({
           toString: () => peerId,
         }),
-        executeSlice: async (peerId, recovery) => {
+        executeSlice: async (peerId, recovery, onWorkStarted) => {
           if (!durableSyncEnabled(this.config) || !await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)) {
             return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' }, admission: 'not-started' };
           }
@@ -6590,12 +6590,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             recovery,
             options: { stopOnBackoffWorthyFailure: true, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
               settlementSliceTimeoutMs: DURABLE_RECOVERY_SETTLEMENT_SLICE_TIMEOUT_MS,
-              signal: this.node.stopSignal ?? undefined, priority: FOREGROUND_CATCHUP_SYNC_PRIORITY, source: 'vm-recovery' },
+              signal: this.node.stopSignal ?? undefined, onWorkStarted, priority: FOREGROUND_CATCHUP_SYNC_PRIORITY, source: 'vm-recovery' },
           });
         },
-        executeExactSlice: async (peerId, assetUals) => {
+        executeExactSlice: async (peerId, assetUals, onWorkStarted) => {
           const exact = await this.syncExactKnowledgeAssetsFromPeerDetailed(peerId, contextGraphId, assetUals, {
-            signal: this.node.stopSignal, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
+            signal: this.node.stopSignal, onWorkStarted, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
           });
           return exactRecoveryActionOutcome(exact.result, exact.disposition === 'found', exact.admission);
         },

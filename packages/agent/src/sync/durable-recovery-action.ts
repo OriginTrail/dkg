@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DurableSyncResult } from '../dkg-agent-types.js';
-import type { DurableSyncAdmissionOutcome } from './requester/admission-boundary.js';
+import { DurableSyncAdmissionBoundary, type DurableSyncAdmissionOutcome } from './requester/admission-boundary.js';
 export type DurableRecoveryDiagnostics = Omit<DurableSyncResult, 'complete'>;
 export interface ExactRecoveryActionOutcome {
   readonly diagnostics: DurableRecoveryDiagnostics;
@@ -19,9 +19,16 @@ export function exactRecoveryActionOutcome(
   return { diagnostics: recoveryActionDiagnostics(result), selection: found && result.complete ? 'complete' : 'incomplete', admission };
 }
 
-/** The result of an action's request. One that threw ends with the result that `failed` makes of its error. */
-export async function runRecoveryRequest<T>(request: () => Promise<T>, failed: (error: unknown) => T): Promise<T> {
-  try { return await request(); } catch (error) { return failed(error); }
+/**
+ * The result of an action's request, which calls `onWorkStarted` when local admission lets its work
+ * start. One that threw ends with the result that `failed` makes of its error and of how far it got.
+ */
+export async function runRecoveryRequest<T>(
+  request: (onWorkStarted: () => void) => Promise<T>,
+  failed: (error: unknown, admission: DurableSyncAdmissionOutcome) => T,
+): Promise<T> {
+  const admission = new DurableSyncAdmissionBoundary();
+  try { return await request(admission.startWork); } catch (error) { return failed(error, admission.snapshot()); }
 }
 
 /** What the round does after an exact or graph action, and how the action counts for the health of its peer. */

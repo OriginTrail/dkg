@@ -161,7 +161,7 @@ All fields except `graphs_recovering` cover the last `interval_s` seconds. In th
 `graphs_recovering=0` does not prove that every graph is complete. These are not in the line:
 
 - graphs that still wait for their first transfer, or have it running and have stored nothing yet;
-- graphs for which no peer could be asked;
+- graphs for which no peer could be asked, also because of a fault on the node itself. The warning `Durable recovery slice … failed: …` gives the reason;
 - graphs of which the node has stored nothing, when the last peer it asked had nothing. The peer that has the graph may have failed just before, so also look for the `Sync for context graph` warning when there is no line;
 - Shared Working Memory, graphs synced through a catalog, and snapshot downloads.
 
