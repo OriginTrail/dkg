@@ -22,7 +22,7 @@
 // Prints `<verdict>\t<count>\t<one line of the log>` per finding, or `clean`.
 // Exit 0 clean (a `recovered` note may be printed), 1 a defect, 2 no evidence.
 
-import { pathToFileURL } from 'node:url';
+import { startedDirectly } from '../started-directly.mjs';
 
 const REPAIR_FAILED = '"event":"catalog_repair_failed"';
 const REPEATED = /"consecutiveFailures":([2-9]|[1-9][0-9]+)\b/;
@@ -60,6 +60,6 @@ function main([stamp, role]) {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   try { main(process.argv.slice(2)); } catch (error) { console.error(error.message); process.exitCode = 2; }
 }
