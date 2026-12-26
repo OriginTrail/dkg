@@ -33,7 +33,9 @@ function publishedAsset(number: number, value: string) {
 
 export async function createHeldProductionHarness(options: { finalizedCleanup?: boolean; unbound?: boolean; failBindingSave?: boolean; localAccessPolicy?: 'public' | 'ownerOnly';
   /** The peer also lists an asset that this node lacks, and serves it to an exact request. */
-  missingAsset?: boolean } = {}) {
+  missingAsset?: boolean;
+  /** One sync at a time, and no queue. */
+  oneSyncSlot?: boolean } = {}) {
   const chain = new MockChainAdapter('hardhat:31337');
   const savedBindings: string[] = [];
   const save = vi.fn(async (record: { onChainId?: string }) => {
@@ -47,6 +49,7 @@ export async function createHeldProductionHarness(options: { finalizedCleanup?: 
       lifecycle: { finalizedCleanupEnabled: true as const, operationLease: async () => () => {},
         snapshotExists: async () => true, markPublished },
     } } : {}),
+    ...(options.oneSyncSlot ? { syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 } : {}),
     contextGraphSubscriptionStore: { loadAll: async () => [], save, delete: async () => {} },
     rfc64CatalogActivation: { enabled: true, rollout: { killSwitch: true, defaultMode: 'legacy', contextGraphModes: { [CG]: 'legacy' } } } });
   agents.push(agent);

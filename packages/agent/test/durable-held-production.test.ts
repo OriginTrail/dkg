@@ -9,9 +9,12 @@ import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
 import { classifyDurableProgress, createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
+import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
+import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
 import { CG, PEER, createHeldProductionHarness, stopHeldProductionAgents } from './_helpers/durable-held-production.js';
+import { manualClock } from './_helpers/manual-clock.js';
 
 afterEach(async () => { await stopHeldProductionAgents(); vi.restoreAllMocks(); });
 
@@ -177,6 +180,42 @@ it('counts an asset that an exact request stored once, and its graph as reached 
     { stored: ['"missing"'], assetsStored: 0, graphsReached: 1, recovering: 0, exactRequests: 1 },
   ]);
   expect(exact.mock.calls[0]!.slice(0, 3)).toEqual([PEER, CG, [ual]]);
+}, 15_000);
+
+it('counts an exact request that finds no sync slot once, after the round before it had one, and asks again later', async () => {
+  const h = await createHeldProductionHarness({ missingAsset: true, oneSyncSlot: true });
+  h.agent.trackSyncContextGraph(CG);
+  const { clock, advance } = manualClock();
+  h.internal.durableRecovery = new DurableRecoveryRunner({
+    progress: h.internal.durableRecovery.progress, turns: new DurableRecoveryTurns(clock),
+  });
+  const runs = vi.spyOn(h.internal.durableRecovery, 'run');
+  const rounds = vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound');
+  // Between the round and the exact request that it asks for, another graph's transfer takes the only slot.
+  const transfer = { end: () => {}, done: Promise.resolve() };
+  const request = h.internal.syncExactKnowledgeAssetsFromPeerDetailed.bind(h.internal);
+  const exact = vi.spyOn(h.internal, 'syncExactKnowledgeAssetsFromPeerDetailed').mockImplementationOnce(async (...args: unknown[]) => {
+    await new Promise<void>((started) => {
+      transfer.done = h.internal.runContextGraphSyncWithBackpressure(createOperationContext('sync'), 'other', 'durable', 'durable:other',
+        () => new Promise<void>((end) => { transfer.end = end; started(); }), { source: 'on-connect' });
+    });
+    return request(...args);
+  });
+  syncProgressUsage.reset();
+
+  expect((await h.run()).outcome).toBe('deferred');
+  expect(rounds).toHaveBeenCalledOnce();
+  expect(exact).toHaveBeenCalledOnce();
+  expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1, assetsStored: 0, graphsReached: 0 });
+
+  // Once the slot is free, the retry fetches the asset, and counts no refusal.
+  transfer.end();
+  await transfer.done;
+  advance(1_000);
+  await vi.waitFor(() => expect(runs).toHaveBeenCalledTimes(2));
+  await expect(runs.mock.results[1]!.value).resolves.toMatchObject({ outcome: 'terminal' });
+  expect(exact).toHaveBeenCalledTimes(2);
+  expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0, assetsStored: 1, graphsReached: 1 });
 }, 15_000);
 
 /** Which of these graphs the agent counts as recovering while an attempt of them has stored something. */
