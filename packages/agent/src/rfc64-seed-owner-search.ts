@@ -11,7 +11,8 @@
  * may dial. The bounds:
  *  - at most two nodes of the wallet a call, and only nodes that the registry
  *    lists ({@link listedNodesOfWallet}), so a made-up wallet causes no dial;
- *  - {@link OWNER_SEARCH_CONNECT_TIMEOUT_MS} for the connections of one call;
+ *  - {@link OWNER_SEARCH_CONNECT_TIMEOUT_MS} for the connections of one call
+ *    (an answer has the limit of its own request);
  *  - a node that could not be reached is not dialled again for a minute, for
  *    any graph and by any path (`GRAPH_OWNER_RETRY_AFTER_MS`), one that was
  *    reached is not dialled while it is connected (through a relay that is
@@ -43,7 +44,7 @@ export const OWNER_SEARCH_PHONEBOOK_WAIT_MS = 5_000;
 
 /**
  * Why the owner's node did not give the settings: the owner's wallet is one of
- * this node's, and no other node is listed for it; the agent registry lists no
+ * this node's, and no other node of it is known yet; the agent registry lists no
  * current node for the wallet; no listed node could be reached, now or less
  * than a minute ago; or one was asked and gave none, whatever its reason.
  */
@@ -69,22 +70,25 @@ export async function askOwnerNodesForSeed(agent: DKGAgent, input: OwnerSearchIn
   const signal = input.signal ?? new AbortController().signal;
   let listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
   if (listed.length === 0) {
-    // Fetching the registry for a wallet of this node would only use up the pause between fetches.
-    if (agent.hasLocalAgent(input.ownerAddress)) return 'owner-is-this-node';
+    // Also for a wallet of this node: another node may have the wallet, too.
     await waitForPhonebook(agent, input.ownerAddress, signal);
     listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
   }
-  if (listed.length === 0) return 'owner-node-unknown';
+  if (listed.length === 0) return agent.hasLocalAgent(input.ownerAddress) ? 'owner-is-this-node' : 'owner-node-unknown';
 
   // Neither a node that was asked already nor one that just failed takes the place of another.
   const nodes = agent.graphOwnerConnectionPortsV1()
     .inConnectOrder(listed.filter((peerId) => !input.asked.has(peerId)))
     .slice(0, SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES);
-  const until = Date.now() + OWNER_SEARCH_CONNECT_TIMEOUT_MS;
+  // Only connecting counts: a node that takes long to answer leaves the next one its time.
+  let connectMs = OWNER_SEARCH_CONNECT_TIMEOUT_MS;
   let askedOne = listed.some((peerId) => input.asked.has(peerId));
   for (const peerId of nodes) {
     throwIfOperationAborted(signal);
-    if (!await reach(agent, input.contextGraphId, peerId, until - Date.now())) continue;
+    const startedAt = Date.now();
+    const reached = await reach(agent, input.contextGraphId, peerId, connectMs);
+    connectMs -= Date.now() - startedAt;
+    if (!reached) continue;
     askedOne = true;
     if (await input.ask(peerId)) return 'fetched';
   }

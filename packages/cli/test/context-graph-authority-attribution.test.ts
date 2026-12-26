@@ -85,7 +85,7 @@ describe('subscription authority refusal attribution (#2843)', () => {
   });
 
   it.each([
-    ['owner-is-this-node', /^The graph id starts with a wallet of this node, which has no public graph with that name\. Check the id\.$/],
+    ['owner-is-this-node', /^The id starts with a wallet of this node, which has no public graph with that name\. Check the id, or try again soon if another node with this wallet made it\.$/],
     ['owner-node-unknown', /its owner's node isn't known yet\. Check the id and that the node is online\. Try again soon; it may take hours\.$/],
     ['owner-node-unreachable', /its owner's node could not be reached\. Make sure it is online and try again in a minute\.$/],
     ['owner-node-without-settings', /^The owner's node gave no settings .*Try again in a minute\..*check the id and ask the owner whether the graph is public\.$/],

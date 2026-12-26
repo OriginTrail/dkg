@@ -12,7 +12,8 @@
  * selection of the peers to ask, the agent registry's rows and queries, the
  * owner search, and the memory of failed connections. Stand-ins: the chain's
  * answer that the name is not registered, each peer's answer, the dials, the
- * fetch of the agent phonebook, and the acceptance of stored settings.
+ * fetch of the agent phonebook, and the acceptance of stored settings, which
+ * is apart from their storage.
  */
 import type { ContextGraphIdV1, EvmAddressV1, NetworkIdV1 } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
@@ -79,7 +80,11 @@ interface NodeOptions {
   readonly dials?: Readonly<Record<string, { readonly ms: number; readonly fails?: boolean }>>;
   /** Wallets of this node. */
   readonly ownWallets?: readonly string[];
-  /** What the fetch of the agent phonebook does. */
+  /** How long a peer takes to answer when it is asked for the settings. */
+  readonly answers?: Readonly<Record<string, number>>;
+  /** Stored settings are not accepted. */
+  readonly refusesSettings?: true;
+  /** What the fetch of the agent phonebook does; `list` takes only entries of a wallet that was asked for. */
   readonly phonebook?: (list: (entry: Quad[]) => Promise<void>) => Promise<unknown>;
 }
 
@@ -98,8 +103,12 @@ async function subscribingNode(options: NodeOptions = {}) {
   const dialled: string[] = [];
   const asked: string[] = [];
   const stored = new Map<string, Uint8Array>();
-  const phonebookFetch = vi.fn(async () => {
-    await options.phonebook?.(list);
+  const accepted = new Set<string>();
+  const phonebookFetch = vi.fn(async (wallets: readonly string[]) => {
+    await options.phonebook?.(async (entry) => {
+      const wallet = entry.find((quad) => quad.predicate.endsWith('agentAddress'))!.object.replaceAll('"', '');
+      if (wallets.some((wanted) => wanted.toLowerCase() === wallet.toLowerCase())) await list(entry);
+    });
     return new Set<string>();
   });
   const agent = Object.assign(Object.create(Rfc64SeedFetchMethods.prototype), {
@@ -132,13 +141,14 @@ async function subscribingNode(options: NodeOptions = {}) {
     persistVerifiedRfc64UnregisteredAuthoritySeedV1: async (input: { contextGraphId: string; canonicalEnvelopeBytes: Uint8Array }) => {
       stored.set(input.contextGraphId, input.canonicalEnvelopeBytes);
     },
-    // The settings count once they are stored: how they are accepted is not part of this.
-    hasAcceptedRfc64PublicUnregisteredAuthorityV1: (contextGraphId: string) => stored.has(contextGraphId),
-    resolveRegisteredContextGraphAuthority: async (contextGraphId: string) => stored.has(contextGraphId)
+    hasAcceptedRfc64PublicUnregisteredAuthorityV1: (contextGraphId: string) => accepted.has(contextGraphId),
+    resolveRegisteredContextGraphAuthority: async (contextGraphId: string) => accepted.has(contextGraphId)
       ? { kind: 'unregistered', unregisteredEvidence: 'accepted-rfc64-finalized-absence' }
       : { kind: 'unavailable', reason: 'finalized-name-absence-unaccepted', detailCode: 'no-accepted-authority' },
     reconcileRfc64CatalogAccessAuthorityV1: async (contextGraphId: string) => {
       if (!stored.has(contextGraphId)) throw new Error(NO_SETTINGS);
+      if (options.refusesSettings === true) throw new Error('the stored settings are not accepted');
+      accepted.add(contextGraphId);
     },
     resolveRfc64PrivateReadRosterV1: () => undefined,
   });
@@ -146,6 +156,8 @@ async function subscribingNode(options: NodeOptions = {}) {
     value: {
       fetchUnregisteredAuthorityFromPeers: async ({ peerIds, contextGraphId }: { peerIds: readonly string[]; contextGraphId: string }) => {
         asked.push(...peerIds);
+        const answerMs = Math.max(0, ...peerIds.map((peerId) => options.answers?.[peerId] ?? 0));
+        if (answerMs > 0) await new Promise((resolve) => { setTimeout(resolve, answerMs); });
         const holder = contextGraphId === GRAPH ? peerIds.find((peerId) => options.holders?.includes(peerId)) : undefined;
         return holder === undefined ? null
           : { remotePeerId: holder, seed: { canonicalBytes: seed.canonicalEnvelopeBytes, policyDigest: seed.policyDigest } };
@@ -185,6 +197,15 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     expect(node.dialled).toEqual([OWNER_NODE]);
     expect(node.stored.get(GRAPH)).toEqual(node.seed.canonicalEnvelopeBytes);
     expect(node.phonebookFetch).not.toHaveBeenCalled();
+  });
+
+  it('still refuses the subscribe when the settings from the owner\'s node are stored but not accepted', async () => {
+    const node = await subscribingNode({ registry: [ownerEntry(OWNER_NODE)], holders: [OWNER_NODE], refusesSettings: true });
+
+    const answer = await node.subscribe();
+    expect(node.stored.get(GRAPH)).toEqual(node.seed.canonicalEnvelopeBytes);
+    expect(answer).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+    expect(answer).not.toHaveProperty('ownerSearch');
   });
 
   it('dials nobody when a connected peer has the settings', async () => {
@@ -257,6 +278,22 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     await expect(second).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
   });
 
+  it('gives the second node its time to connect when the first one takes long to answer', async () => {
+    useFakeTime();
+    const node = await subscribingNode({
+      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60)],
+      holders: [SECOND_OWNER_NODE],
+      dials: { [OWNER_NODE]: { ms: 1_000 }, [SECOND_OWNER_NODE]: { ms: 6_000 } },
+      answers: { [OWNER_NODE]: 4_000 },
+    });
+
+    const subscribe = node.subscribe();
+    await vi.waitFor(() => expect(node.dialled).toEqual([OWNER_NODE]), { timeout: 5_000 });
+    await vi.advanceTimersByTimeAsync(12_000);
+    await expect(subscribe).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
+    expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE]);
+  });
+
   it('goes on to a third node of the owner when two could not be reached', async () => {
     const node = await subscribingNode({
       registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60), ownerEntry(THIRD_OWNER_NODE, 120)],
@@ -269,14 +306,14 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE, THIRD_OWNER_NODE]);
   });
 
-  it('fetches no registry for a wallet of this node, and still asks another node of that wallet', async () => {
+  it('looks in the phonebook of a Core for another node of its own wallet, and says so when there is none', async () => {
     const alone = await subscribingNode({ ownWallets: [OWNER], registry: [ownerEntry(SELF)] });
     await expect(alone.subscribe()).resolves.toMatchObject({ outcome: 'unavailable', ownerSearch: 'owner-is-this-node' });
-    expect(alone.phonebookFetch).not.toHaveBeenCalled();
+    expect(alone.phonebookFetch).toHaveBeenCalledOnce();
     expect(alone.dialled).toEqual([]);
 
     const two = await subscribingNode({
-      ownWallets: [OWNER], registry: [ownerEntry(SELF), ownerEntry(OWNER_NODE)], holders: [OWNER_NODE],
+      ownWallets: [OWNER], registry: [ownerEntry(SELF)], holders: [OWNER_NODE], phonebook: (list) => list(ownerEntry(OWNER_NODE)),
     });
     await expect(two.subscribe()).resolves.toMatchObject({ outcome: 'allowed' });
     expect(two.dialled).toEqual([OWNER_NODE]);
@@ -320,6 +357,7 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     const node = await subscribingNode({ holders: [OWNER_NODE], phonebook: (list) => list(ownerEntry(OWNER_NODE)) });
 
     await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'allowed' });
+    expect(node.phonebookFetch.mock.calls).toEqual([[[OWNER], undefined, 'peer']]);
     expect(node.dialled).toEqual([OWNER_NODE]);
   });
 

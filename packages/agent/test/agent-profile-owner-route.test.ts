@@ -185,6 +185,22 @@ describe('the owner route on a wallet with stale and live peers', () => {
     expect(agentsSync).toHaveBeenCalledTimes(1);
   });
 
+  it('does not count this node\'s own entry as a peer of its wallet, and fetches the phonebook for another one', async () => {
+    let edge!: Awaited<ReturnType<typeof createEdge>>;
+    edge = await createEdge('OwnEntryIsNoPeer', {
+      agentsSync: async () => {
+        const quads = pairedProfile(LIVE, ago(60_000));
+        await (edge.agent as unknown as Mutable).insertSyncedQuadsAndInvalidateListCache(quads);
+        return durableResult(quads.length);
+      },
+    });
+    agents.push(edge.agent);
+    await edge.agent.store.insert(pairedProfile(edge.agent.peerId, ago(1_000)));
+
+    await expect(edge.agent.ensureAgentsInOnDemandPhonebook([OWNER], undefined, 'peer')).resolves.toEqual(new Set([OWNER.toLowerCase()]));
+    expect(edge.agentsSync).toHaveBeenCalledTimes(1);
+  });
+
   it('does not count a wallet whose peers all failed lately as resolved, unless one is connected', async () => {
     const { agent, connected } = await createEdge('RouteAllFailed');
     agents.push(agent);
