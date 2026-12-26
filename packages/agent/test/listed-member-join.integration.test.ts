@@ -51,7 +51,9 @@ describe('a member listed by wallet address (#2862)', () => {
       .toMatchObject({ status: 'approved', curatorPeerId: curator.agent.peerId });
     expect(looked).toHaveBeenCalled();
     expect(asked()).toEqual([curator.agent.peerId]);
-    expect(requests()).toMatchObject([{ message: { contextGraphId, delegation: { agentAddress: member.address } } }]);
+    expect(requests()).toMatchObject([
+      { to: curator.agent.peerId, message: { contextGraphId, delegation: { agentAddress: member.address } } },
+    ]);
     expect(await eventually(() => member.agent.hasConfirmedMetaState(contextGraphId), Boolean)).toBe(true);
     // The graph is quiet until then: no later update brings it.
     expect(await received(member.agent, contextGraphId, 'before', 60_000)).toBe(1);
@@ -83,17 +85,22 @@ describe('a member listed by wallet address (#2862)', () => {
     await connect(member.agent, curator.agent);
     const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
     const asked = proofQuestionsOf(member.agent);
+    const requests = joinMessagesOf(member.agent);
     await subscribeAndLook(
       member.agent, contextGraphId, onChainId, { kind: 'not-yet', unlisted: true }, 'names no agent whose key this node holds',
     );
     expect(asked()).toEqual([]);
-    expect(await curator.agent.listPendingJoinRequests(contextGraphId)).toEqual([]);
+    // To no peer: one that refuses a request keeps nothing of it.
+    expect(requests()).toEqual([]);
 
     await shareKeyWith(curator.agent, member.agent, member.address);
     await curator.agent.inviteAgentToContextGraph(contextGraphId, member.address, curator.address);
     // The next attempt comes by itself, some seconds later.
     expect(await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved, 40_000))
       .toMatchObject({ status: 'approved' });
+    expect(requests()).toMatchObject([
+      { to: curator.agent.peerId, message: { contextGraphId, delegation: { agentAddress: member.address } } },
+    ]);
   }, 90_000);
 
   it('joins after a restart that restored the subscription', async () => {
@@ -174,8 +181,10 @@ describe('a member listed by wallet address (#2862)', () => {
       BigInt(onChainId), ethers.Wallet.createRandom().address,
     );
     const asked = proofQuestionsOf(member.agent);
+    const requests = joinMessagesOf(member.agent);
     await subscribeAndLook(member.agent, contextGraphId, onChainId, { kind: 'not-applicable' }, 'has changed owner');
     expect(asked()).toEqual([]);
+    expect(requests()).toEqual([]);
     expect(await joinState(member.agent, contextGraphId, member.address)).toBeNull();
   }, 60_000);
 
@@ -194,10 +203,12 @@ describe('a member listed by wallet address (#2862)', () => {
     )).toMatchObject({ status: 'rejected' });
     await curator.agent.inviteAgentToContextGraph(contextGraphId, member.address, curator.address);
     const asked = proofQuestionsOf(member.agent);
+    const requests = joinMessagesOf(member.agent);
     await subscribeAndLook(
       member.agent, contextGraphId, onChainId, { kind: 'listed', agents: [member.address] }, 'rejected the join request',
     );
     expect(asked()).toEqual([]);
+    expect(requests()).toEqual([]);
   }, 60_000);
 
   it('still joins a curator on an earlier version by hand', async () => {
@@ -210,10 +221,12 @@ describe('a member listed by wallet address (#2862)', () => {
     const { contextGraphId, onChainId } = await privateGraph(
       curator.agent, curator.address, { allowedAgents: [member.address] },
     );
+    const requests = joinMessagesOf(member.agent);
     await subscribeAndLook(
       member.agent, contextGraphId, onChainId,
       { kind: 'listed', agents: [member.address] }, 'no node of the curator answered (0 asked)',
     );
+    expect(requests()).toEqual([]);
     expect(await joinState(member.agent, contextGraphId, member.address)).toBeNull();
     const delegation = await member.agent.signJoinRequest(contextGraphId, member.address);
     await member.agent.forwardJoinRequest(contextGraphId, delegation, 'member', curator.agent.peerId);

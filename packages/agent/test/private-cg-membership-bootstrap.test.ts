@@ -1143,9 +1143,11 @@ describe('private CG membership bootstrap recovery', () => {
     }));
     const start = agent.setRequesterJoinRequestPending.bind(agent);
     vi.spyOn(agent, 'setRequesterJoinRequestPending').mockImplementation(async (...args) => {
-      expect(await agent!.decideRequesterJoinRequest(contextGraphId, agentAddress, generation, 'rejected', curatorPeerId))
-        .toEqual({ kind: 'rejected' });
-      return start(...args);
+      // The request waits for the lock that the rejection holds.
+      const rejected = agent!.decideRequesterJoinRequest(contextGraphId, agentAddress, generation, 'rejected', curatorPeerId);
+      const recorded = start(...args);
+      expect(await rejected).toEqual({ kind: 'rejected' });
+      return recorded;
     });
 
     const refused = await agent.forwardJoinRequest(
