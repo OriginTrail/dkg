@@ -186,6 +186,23 @@ async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord
   };
 }
 
+/** Registering again is held after its lookup, until `letGo`. */
+async function heldAfterLookup(chain: any, register: () => Promise<any>) {
+  const known = Promise.withResolvers<void>();
+  const letGo = Promise.withResolvers<void>();
+  const lookUp = chain.resolveContextGraphIdsByNameHashes;
+  chain.resolveContextGraphIdsByNameHashes = async (...args: unknown[]) => {
+    chain.resolveContextGraphIdsByNameHashes = lookUp;
+    const answer = await lookUp(...args);
+    known.resolve();
+    await letGo.promise;
+    return answer;
+  };
+  const held = register();
+  await known.promise;
+  return { held, letGo: letGo.resolve };
+}
+
 describe('a registration that is left pending', () => {
   it.each([
     ['was refused because its nonce was used', 'refused for its nonce', false],
@@ -647,6 +664,21 @@ describe('a registration that is left pending', () => {
       }
     });
 
+    it.each([
+      ['may still be mined', 'no answer'],
+      ['can never be mined', 'refused for its nonce'],
+    ] as const)('is registered when that node says so during the lookup, and its transaction %s', async (_case, end) => {
+      const { agent, chain, register, settle, state, status } = await leftOpen(end);
+      state.again = 'mined';
+      if (end === 'refused for its nonce') settle();
+      const { held, letGo } = await heldAfterLookup(chain, register);
+      await refresh(agent(), 'registered');
+      letGo();
+      await expect(held).rejects.toThrow('is already registered on-chain');
+      expect(await status()).toBe('registered');
+      expect([state.sent.length, state.sentAgain.length]).toEqual([1, 0]);
+    });
+
     it('is registered when that node says so, and nothing is sent again', async () => {
       const { agent, register, state, status } = await leftOpen('no answer');
       state.again = 'mined';
@@ -759,6 +791,36 @@ describe('a registration that is left pending', () => {
     await expect(held).rejects.toThrow('has a pending registration outcome');
     expect(state.sent).toHaveLength(2);
     expect(await status()).toBe('pending');
+  });
+
+  it('is not sent again on what was known before the first call was refused for good', async () => {
+    const { chain, state, wallet } = scriptedChain();
+    const agent = await node(chain, new OxigraphStore());
+    await agent.createContextGraph({ id: ID, name: ID, private: true, callerAgentAddress: wallet });
+    const register = () => agent.registerContextGraph(ID, { callerAgentAddress: wallet });
+    const send = chain.createOnChainContextGraph;
+    const kept = Promise.withResolvers<void>();
+    const refuse = Promise.withResolvers<void>();
+    chain.createOnChainContextGraph = async (params) => {
+      chain.createOnChainContextGraph = send;
+      await params.beforeBroadcast?.({ txHash: '0x1', from: wallet, nonce: 5, signedTx: 'signed 0x1' });
+      state.sent.push({ nonce: 5, params });
+      kept.resolve();
+      await refuse.promise;
+      throw Object.assign(new Error('insufficient funds for gas * price + value'), { code: 'INSUFFICIENT_FUNDS', transactionSubmitted: false });
+    };
+    const first = register();
+    await kept.promise;
+    const { held, letGo } = await heldAfterLookup(chain, register);
+    refuse.resolve();
+    await expect(first).rejects.toThrow('insufficient funds');
+    expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('unregistered');
+    letGo();
+
+    // It begins again, so it sends a registration of its own, whose record is kept when the answer is lost.
+    await expect(held).rejects.toThrow('timed out');
+    expect([state.sentAgain.length, state.sent.length]).toEqual([0, 2]);
+    expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('pending');
   });
 
   it('keeps the nonce of the second one when that is left open as well', async () => {
