@@ -3210,12 +3210,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       const held = await answerJoinFromHeldApproval(this, contextGraphId, agentAddress, curatorPeerId);
       if (held !== undefined) return { kind: 'delivery', delivery: held };
       const delegation = await this.signOpenJoinRequest(contextGraphId, agentAddress);
-      const start = await withRequesterJoinGraphLock(this, contextGraphId, async () => {
-        const recorded = await this.setAutomaticJoinRequestPending(
-          contextGraphId, agentAddress, deriveJoinRequestGeneration(delegation), curatorPeerId, automatic, delegation.issuedAtMs,
-        );
-        return recorded.kind === 'started' ? this.startJoinRequest(contextGraphId, agentAddress, recorded) : recorded;
-      });
+      const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, automatic);
       if (start.kind !== 'started') return start;
       const delivery = await this.deliverJoinRequest(
         contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, start, automatic,
@@ -3263,24 +3258,34 @@ export class JoinRequestMethods extends DKGAgentBase {
         `Ask the curator to share an updated invite code.`,
       );
     }
-    const { agentAddress, issuedAtMs } = delegation;
-    const start = await withRequesterJoinGraphLock(this, contextGraphId, async () => (
-      this.startJoinRequest(contextGraphId, agentAddress, await this.setRequesterJoinRequestPending(
-        contextGraphId, agentAddress, deriveJoinRequestGeneration(delegation), curatorPeerId, issuedAtMs,
-      ))
-    ));
+    const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId);
     return this.deliverJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, start);
   }
 
   /**
-   * Remember the agent of a request that has just gone on record for the graph.
-   * The caller holds the graph's lock around both, and around the lock of the
-   * request, and holds neither while the request goes out.
+   * Put a request on record and remember its agent for the graph. The graph's
+   * lock is held around both, so that a request of another agent comes before
+   * or after the two, and no lock while the request goes out. With `automatic`
+   * the node makes it by itself, and it can be dropped.
    */
-  private async startJoinRequest(this: DKGAgent,
-    contextGraphId: string, agentAddress: string, recorded: RecordedJoinRequest,
-  ): Promise<StartedJoinRequest> {
-    return { ...recorded, forgetIntent: await this.rememberJoinIntent(contextGraphId, agentAddress, recorded.previous) };
+  private startJoinRequest(this: DKGAgent,
+    contextGraphId: string, delegation: SignedAgentDelegation, curatorPeerId: string,
+  ): Promise<StartedJoinRequest>;
+  private startJoinRequest(this: DKGAgent,
+    contextGraphId: string, delegation: SignedAgentDelegation, curatorPeerId: string, automatic: AutomaticJoinRequest,
+  ): Promise<StartedJoinRequest | AutomaticJoinRequestDropped>;
+  private startJoinRequest(this: DKGAgent,
+    contextGraphId: string, delegation: SignedAgentDelegation, curatorPeerId: string, automatic?: AutomaticJoinRequest,
+  ): Promise<StartedJoinRequest | AutomaticJoinRequestDropped> {
+    const { agentAddress, issuedAtMs } = delegation;
+    const generation = deriveJoinRequestGeneration(delegation);
+    return withRequesterJoinGraphLock(this, contextGraphId, async () => {
+      const recorded = automatic === undefined
+        ? await this.setRequesterJoinRequestPending(contextGraphId, agentAddress, generation, curatorPeerId, issuedAtMs)
+        : await this.setAutomaticJoinRequestPending(contextGraphId, agentAddress, generation, curatorPeerId, automatic, issuedAtMs);
+      if (recorded.kind !== 'started') return recorded;
+      return { ...recorded, forgetIntent: await this.rememberJoinIntent(contextGraphId, agentAddress, recorded.previous) };
+    });
   }
 
   /**
