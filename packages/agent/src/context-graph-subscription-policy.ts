@@ -5,6 +5,8 @@ import type {
   ContextGraphSubscriptionStore,
   ContextGraphSyncMode,
 } from './dkg-agent-types.js';
+import { createAbortError } from './bounded-operation.js';
+import type { JoinRequestOrigin } from './requester-join-state-record.js';
 import { projectDormantContextGraphIdentities } from './context-graph-dormant-identity.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 import { normalizeContextGraphNameHash, verifyContextGraphNameCandidate } from './context-graph-name-candidate.js';
@@ -207,18 +209,57 @@ export function resolveContextGraphSyncMode(input: {
   return input.requested ?? input.existing?.syncMode ?? 'always-on';
 }
 
+/** The user left the graph before the approval of a request the node sent by itself was stored. */
+export class JoinApprovalWithdrawnError extends Error {
+  constructor(contextGraphId: string) {
+    super(`Context graph "${contextGraphId}" was left before its join approval was stored`);
+    this.name = 'JoinApprovalWithdrawnError';
+  }
+}
+
+/** How one approved join subscribes its graph, from the decision until the graph is subscribed. */
+export interface ApprovedJoinSubscription {
+  /** The mode the approval was decided with, and which it stores. */
+  readonly syncMode: ContextGraphSyncMode;
+  /** The mode as of now; `withdrawn` once the user has left a graph that the node asked for. */
+  current(): ContextGraphSyncMode | 'withdrawn';
+  /** Throws once the user has chosen otherwise than `syncMode`, which the approval must not outlast. */
+  assertKept(): void;
+}
+
 /**
- * How an approved join subscribes its graph. The user asked for the join of a
- * request sent by hand, which therefore subscribes the graph for good. A request
- * the node sent by itself keeps what the user chose, as `subscription` has it
- * now: the mode, or that there is no subscription any more (`withdrawn`).
+ * The user asked for the join of a `manual` request, which therefore
+ * subscribes the graph for good. What the node sent by itself is for a
+ * subscription, as `readSubscription` has it at the time: the user may leave the
+ * graph, or subscribe it another way, while the approval is applied. Without a
+ * subscription there is nothing to approve any more (`withdrawn`). With one, a
+ * `manual-retry` still subscribes it for good, and an `automatic` request keeps
+ * the mode.
  */
-export function approvedJoinSyncMode(
-  request: { readonly automatic?: true },
-  subscription: Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
-): ContextGraphSyncMode | 'withdrawn' {
-  if (request.automatic !== true) return 'always-on';
-  return subscription?.subscribed === true ? subscription.syncMode ?? 'always-on' : 'withdrawn';
+export function approvedJoinSubscription(
+  contextGraphId: string,
+  origin: JoinRequestOrigin,
+  readSubscription: () => Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
+): ApprovedJoinSubscription | 'withdrawn' {
+  const current = (): ContextGraphSyncMode | 'withdrawn' => {
+    if (origin === 'manual') return 'always-on';
+    const subscription = readSubscription();
+    if (subscription?.subscribed !== true) return 'withdrawn';
+    return origin === 'manual-retry' ? 'always-on' : subscription.syncMode ?? 'always-on';
+  };
+  const syncMode = current();
+  if (syncMode === 'withdrawn') return 'withdrawn';
+  return {
+    syncMode,
+    current,
+    assertKept: () => {
+      const now = current();
+      if (now === 'withdrawn') throw new JoinApprovalWithdrawnError(contextGraphId);
+      if (now !== syncMode) {
+        throw createAbortError(new Error(`Context graph "${contextGraphId}" changed its sync mode before join persistence`));
+      }
+    },
+  };
 }
 
 export type ContextGraphSubscriptionPersistenceProjection =
@@ -261,6 +302,9 @@ export function isContextGraphSubscriptionPersistenceTargetCurrent(
   if (current !== undefined && revision !== undefined
     && [...(state.pendingRevisions ?? [])].some((pending) => pending > revision)) return true;
   if (current === captured) return true;
+  // An on-demand subscription stores nothing, so the end of the one before it is still owed to the store.
+  if (snapshot !== undefined && !isAdmittedContextGraphSubscription(snapshot)
+    && current?.subscribed === true && current.coreHosted !== true && current.syncMode === 'on-demand') return true;
   if (!snapshot || !current || state.syncScoped !== input.syncScoped
     || isAdmittedContextGraphSubscription(snapshot)
     || isAdmittedContextGraphSubscription(current)) return false;

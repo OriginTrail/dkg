@@ -122,9 +122,11 @@ export interface ContextGraphJoinAdmissionHost {
     contextGraphId: string;
     prepared: PreparedContextGraphAgentInviteMutation;
   }): Promise<void>;
+  /** Whether the curator rejected this very request, by its generation. */
+  hasRejectedJoinRequest(contextGraphId: string, agentAddress: string, requestGeneration: string): Promise<boolean>;
+  /** Tell the requester again; does not wait for it. */
+  notifyJoinRejection(contextGraphId: string, agentAddress: string, requestGeneration: string): void;
   getJoinRequestStatus(contextGraphId: string, agentAddress: string): Promise<string | null>;
-  /** Whether the owner rejected this very request, not an earlier or later one of the agent. */
-  isRejectedJoinRequest(contextGraphId: string, delegation: SignedAgentDelegation): Promise<boolean>;
   hasJoinRequestRecord(contextGraphId: string, agentAddress: string): Promise<boolean>;
   markJoinRequestApproved(contextGraphId: string, agentAddress: string): Promise<void>;
   flushJoinApprovalDurably(): Promise<void>;
@@ -180,10 +182,6 @@ export function contextGraphJoinRequestDigest(delegation: SignedAgentDelegation)
     .digest('hex');
 }
 
-function terminalJoinRequestError(status: string): Error {
-  return new Error(`Join request generation is already ${status}; submit a newly signed request to retry.`);
-}
-
 function retryableJoinAdmissionError(error: unknown): Error {
   const cause = error instanceof Error ? error : new Error(String(error));
   const wrapped = new Error(
@@ -191,6 +189,10 @@ function retryableJoinAdmissionError(error: unknown): Error {
   );
   wrapped.name = RETRYABLE_JOIN_ADMISSION_ERROR_NAME;
   return wrapped;
+}
+
+function alreadyDecidedError(status: string): Error {
+  return new Error(`Join request generation is already ${status}; submit a newly signed request to retry.`);
 }
 
 function evaluateDelegationSnapshot(input: {
@@ -324,7 +326,7 @@ export class ContextGraphJoinAdmission {
     )) {
       return null;
     }
-    if (await this.host.isRejectedJoinRequest(contextGraphId, delegation)) return null;
+    if (await this.host.hasRejectedJoinRequest(contextGraphId, delegation.agentAddress, requestGeneration)) return null;
     const activeMembers = await this.host.getActiveMembers(contextGraphId) ?? [];
     if (!activeMembers.some(
       (address) => address.toLowerCase() === delegation.agentAddress.toLowerCase(),
@@ -393,10 +395,13 @@ export class ContextGraphJoinAdmission {
   private async processVerifiedUnderLock(
     request: VerifiedIncomingJoinRequest,
   ): Promise<IncomingJoinRequestDecision> {
-    // The outbox may repeat a request the owner has rejected meanwhile. An
-    // agent on the member list must not be approved over that decision.
-    if (await this.host.isRejectedJoinRequest(request.contextGraphId, request.delegation)) {
-      throw terminalJoinRequestError('rejected');
+    // A rejection stands for the request it names, also when its agent is on the
+    // member list: the requester's node may send that request again before it has
+    // the answer. Only a newly signed one asks again.
+    const { contextGraphId, delegation: { agentAddress }, requestGeneration } = request;
+    if (await this.host.hasRejectedJoinRequest(contextGraphId, agentAddress, requestGeneration)) {
+      this.host.notifyJoinRejection(contextGraphId, agentAddress, requestGeneration);
+      throw alreadyDecidedError('rejected');
     }
     let unread: JoinAdmissionMembersUnreadError | undefined;
     try {
@@ -555,7 +560,7 @@ export class ContextGraphJoinAdmission {
       () => this.host.cacheVerifiedEncryptionKeys(delegation, request.carrierPeerId),
     );
     if (!persisted && existingRequestStatus && existingRequestStatus !== 'pending') {
-      throw unanswered ?? terminalJoinRequestError(existingRequestStatus);
+      throw unanswered ?? alreadyDecidedError(existingRequestStatus);
     }
     return persisted;
   }

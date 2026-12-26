@@ -10,21 +10,40 @@ export interface SubscriptionRetryRow<T> {
 }
 export interface SubscriptionRetryLease {
   isCurrent(): boolean;
+}
+/** What an attempt gets in a queue that sets `checkTimeoutMs`. */
+export interface TimedSubscriptionRetryLease extends SubscriptionRetryLease {
+  /** Runs `work` for that time at most, and no longer than the row lasts. */
   check<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T>;
 }
+/** When the row is due again; undefined ends it. */
+type SubscriptionRetryAttempt<T, Lease> =
+  (row: Readonly<SubscriptionRetryRow<T>>, lease: Lease) => Promise<number | undefined>;
+/** What an owner has to say about its queue, and the limits it may set. */
 interface SubscriptionRetryPolicy<T> {
-  signal: AbortSignal;
-  isCurrent(): boolean;
-  eligible(row: Readonly<SubscriptionRetryRow<T>>): boolean;
-  attempt(row: Readonly<SubscriptionRetryRow<T>>, lease: SubscriptionRetryLease): Promise<number | undefined>;
-  retired(row: Readonly<SubscriptionRetryRow<T>>, expired: boolean): void;
-  failed(row: Readonly<SubscriptionRetryRow<T>>, error: unknown): void;
-  track(run: Promise<unknown>): void;
+  readonly signal: AbortSignal;
   now(): number;
-  maxRows: number;
-  maxConcurrent: number;
-  checkTimeoutMs: number;
+  readonly maxConcurrent: number;
+  /** The attempt threw, which ends its row. */
+  failed(row: Readonly<SubscriptionRetryRow<T>>, error: unknown): void;
+  /** Whether the queue still counts; without it, until `signal` aborts. */
+  isCurrent?(): boolean;
+  eligible?(row: Readonly<SubscriptionRetryRow<T>>): boolean;
+  retired?(row: Readonly<SubscriptionRetryRow<T>>, expired: boolean): void;
+  track?(run: Promise<unknown>): void;
+  /** Rows it takes at most; without it, as many as its owner gives it. */
+  readonly maxRows?: number;
 }
+export interface UntimedSubscriptionRetryOptions<T> extends SubscriptionRetryPolicy<T> {
+  readonly checkTimeoutMs?: undefined;
+  readonly attempt: SubscriptionRetryAttempt<T, SubscriptionRetryLease>;
+}
+export interface TimedSubscriptionRetryOptions<T> extends SubscriptionRetryPolicy<T> {
+  /** The time of one `lease.check`. */
+  readonly checkTimeoutMs: number;
+  readonly attempt: SubscriptionRetryAttempt<T, TimedSubscriptionRetryLease>;
+}
+export type SubscriptionRetryOptions<T> = UntimedSubscriptionRetryOptions<T> | TimedSubscriptionRetryOptions<T>;
 
 /** One bounded keyed queue, one scheduling timer, and explicit due/expiry times.
  * Policy owners retain their own backoff, wake-up and idle-window rules. */
@@ -34,13 +53,15 @@ export class SubscriptionRetryExecutor<T> {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #checking = 0;
   #order = 0;
-  constructor(private readonly policy: SubscriptionRetryPolicy<T>) {
+  constructor(private readonly policy: SubscriptionRetryOptions<T>) {
     policy.signal.addEventListener('abort', () => this.#pump(), { once: true });
   }
 
-  take(id: string, value: T, expiresAt: number): boolean {
-    if (!this.current() || this.#rows.has(id) || this.#rows.size >= this.policy.maxRows) return false;
-    this.#rows.set(id, { id, value, expiresAt, dueAt: this.policy.now(), checking: false, order: this.#order++ });
+  /** The first attempt comes at once, or at `dueAt`. */
+  take(id: string, value: T, expiresAt: number, dueAt = this.policy.now()): boolean {
+    if (!this.current() || this.#rows.has(id)) return false;
+    if (this.policy.maxRows !== undefined && this.#rows.size >= this.policy.maxRows) return false;
+    this.#rows.set(id, { id, value, expiresAt, dueAt, checking: false, order: this.#order++ });
     this.#pump();
     return true;
   }
@@ -57,7 +78,7 @@ export class SubscriptionRetryExecutor<T> {
     }
     this.#pump();
   }
-  current(): boolean { return !this.policy.signal.aborted && this.policy.isCurrent(); }
+  current(): boolean { return !this.policy.signal.aborted && this.policy.isCurrent?.() !== false; }
   whenIdle(): Promise<void> {
     return this.#rows.size === 0 && this.#checking === 0 ? Promise.resolve()
       : new Promise(resolve => { this.#idle.add(resolve); });
@@ -65,11 +86,27 @@ export class SubscriptionRetryExecutor<T> {
   #retire(row: SubscriptionRetryRow<T>): void {
     if (this.#rows.get(row.id) !== row) return;
     this.#rows.delete(row.id);
-    this.policy.retired(row, this.policy.now() >= row.expiresAt);
+    this.policy.retired?.(row, this.policy.now() >= row.expiresAt);
   }
   #valid(row: SubscriptionRetryRow<T>): boolean {
     return this.current() && this.#rows.get(row.id) === row
-      && this.policy.now() < row.expiresAt && this.policy.eligible(row);
+      && this.policy.now() < row.expiresAt && this.policy.eligible?.(row) !== false;
+  }
+
+  #attempt(row: SubscriptionRetryRow<T>): Promise<number | undefined> {
+    const { policy } = this;
+    const lease: SubscriptionRetryLease = { isCurrent: () => this.#valid(row) };
+    if (policy.checkTimeoutMs === undefined) return policy.attempt(row, lease);
+    const { checkTimeoutMs } = policy;
+    return policy.attempt(row, {
+      ...lease,
+      check: async work => {
+        const timeoutMs = Math.min(checkTimeoutMs, row.expiresAt - policy.now());
+        if (!this.#valid(row)) throw createAbortError('Subscription retry retired');
+        if (timeoutMs <= 0) throw new BoundedOperationTimeoutError('Subscription retry', 0);
+        return runBoundedOperation(work, { timeoutMs, signal: policy.signal, label: 'Subscription retry' });
+      },
+    });
   }
 
   #pump(): void {
@@ -80,21 +117,11 @@ export class SubscriptionRetryExecutor<T> {
     for (const row of due) {
       if (this.#checking >= this.policy.maxConcurrent) break;
       row.checking = true; this.#checking += 1;
-      const lease: SubscriptionRetryLease = {
-        isCurrent: () => this.#valid(row),
-        check: async work => {
-          const timeoutMs = Math.min(this.policy.checkTimeoutMs, row.expiresAt - this.policy.now());
-          if (!this.#valid(row)) throw createAbortError('Subscription retry retired');
-          if (timeoutMs <= 0) throw new BoundedOperationTimeoutError('Subscription retry', 0);
-          return runBoundedOperation(work, { timeoutMs, signal: this.policy.signal,
-            label: 'Subscription retry' });
-        },
-      };
-      const run = Promise.resolve().then(() => this.#valid(row) ? this.policy.attempt(row, lease) : undefined)
+      const run = Promise.resolve().then(() => this.#valid(row) ? this.#attempt(row) : undefined)
         .then(next => { if (next === undefined) this.#retire(row); else row.dueAt = next; })
         .catch(error => { this.policy.failed(row, error); this.#retire(row); })
         .finally(() => { row.checking = false; this.#checking -= 1; this.#pump(); });
-      this.policy.track(run);
+      this.policy.track?.(run);
     }
     if (this.#rows.size === 0 && this.#checking === 0) {
       for (const resolve of this.#idle) resolve();

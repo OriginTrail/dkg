@@ -113,6 +113,36 @@ describe('curatorPeerCandidates', () => {
     expect((await attempt(2)).slice(8)).toEqual([...other.slice(16), ...other.slice(0, 4)]);
   });
 
+  it('looks up many protocols at the same time, some at a time, and only of the group that is next', async () => {
+    const named = names('named', 20);
+    const other = names('other', 40);
+    const { discovery, lifetime, calls } = setup({ connected: [...other, ...named], directory: named });
+    let running = 0;
+    let most = 0;
+    discovery.speaksProofProtocol.mockImplementation(async (peerId) => {
+      most = Math.max(most, running += 1);
+      const place = Number(peerId.replace(/\D/g, ''));
+      // The later ones answer first.
+      await new Promise((resolve) => setTimeout(resolve, 20 - (place % 20)));
+      running -= 1;
+      return place % 2 === 0;
+    });
+    const search = curatorPeerCandidates(discovery, 0, lifetime.signal);
+    const take = async (count: number) => {
+      const found: unknown[] = [];
+      while (found.length < count) found.push((await search.next()).value);
+      return found;
+    };
+    const even = (prefix: string) => Array.from({ length: 8 }, (_, index) => `${prefix}${2 * index}`);
+    expect(await take(8)).toEqual(even('named'));
+    expect(discovery.speaksProofProtocol).toHaveBeenCalledTimes(20);
+    expect(await take(8)).toEqual(even('other'));
+    expect(discovery.speaksProofProtocol).toHaveBeenCalledTimes(60);
+    expect(most).toBe(16);
+    await search.return(undefined);
+    expect(calls).toEqual([]);
+  });
+
   it('takes the turn of a group whoever was asked before it', async () => {
     const added = names('added', 9);
     const { attempt, state } = setup({ connected: added, refreshed: added, speaks: { added0: true } });

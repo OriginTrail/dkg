@@ -249,13 +249,19 @@ import {
   selectCuratorJoinDialAddress,
 } from './curator-dial-address.js';
 import {
-  isJoinRequestGeneration, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
+  isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
-  type RequesterJoinDecision, type RequesterJoinRequestStart, type RequesterJoinRequestState,
-  type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
+  admitJoinRequestOfUser,
+  type AutomaticJoinRequestDropped, type IsNextJoinRequest, type JoinRequestAdmission,
+  type RequesterJoinDecision, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
+  type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
-import { approvedJoinSyncMode } from './context-graph-subscription-policy.js';
+import {
+  withCuratorJoinRequestStoreLock, withJoinEncryptionKeyCacheLock,
+  withRequesterJoinForwardLock, withRequesterJoinGraphLock, withRequesterJoinStateLock,
+} from './requester-join-locks.js';
+import { approvedJoinSubscription } from './context-graph-subscription-policy.js';
 import { recoverCuratorConnectionBeforeQueueing } from './curator-peer-connection.js';
 import { buildCclPolicyQuads, buildPolicyApprovalQuads, buildPolicyRevocationQuads, hashCclPolicy, type CclPolicyRecord, type PolicyApprovalBinding } from './ccl-policy.js';
 import { CclEvaluator, parseCclPolicy, validateCclPolicy, type CclEvaluationResult, type CclFactTuple } from './ccl-evaluator.js';
@@ -444,10 +450,6 @@ const JOIN_ENCRYPTION_KEY_CACHE_DIGEST_RE = /^0x[0-9a-f]{64}$/i;
 /** Agents whose join requests one query reads. */
 const REQUESTER_JOIN_STATE_READ_BATCH = 200;
 const requesterJoinStateCache = new WeakMap<DKGAgent, Map<string, RequesterJoinRequestState>>();
-const requesterJoinStateTails = new WeakMap<DKGAgent, Map<string, Promise<void>>>();
-const requesterJoinForwardTails = new WeakMap<DKGAgent, Map<string, Promise<void>>>();
-const curatorJoinRequestStoreTails = new WeakMap<DKGAgent, Map<string, Promise<void>>>();
-const joinEncryptionKeyCacheTails = new WeakMap<TripleStore, Map<string, Promise<void>>>();
 
 interface StorePendingJoinRequestOptions {
   emitNotification?: boolean;
@@ -464,90 +466,6 @@ function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>): b
 
 function deriveJoinRequestGeneration(delegation: SignedAgentDelegation): string {
   return ethers.hexlify(computeDelegationDigest(delegation)).toLowerCase();
-}
-
-async function withRequesterJoinStateLock<T>(
-  agent: DKGAgent,
-  key: string,
-  task: () => Promise<T>,
-): Promise<T> {
-  let tails = requesterJoinStateTails.get(agent);
-  if (!tails) {
-    tails = new Map<string, Promise<void>>();
-    requesterJoinStateTails.set(agent, tails);
-  }
-  const previous = tails.get(key) ?? Promise.resolve();
-  const run = previous.catch(() => {}).then(task);
-  const tail = run.then(() => undefined, () => undefined);
-  tails.set(key, tail);
-  try {
-    return await run;
-  } finally {
-    if (tails.get(key) === tail) tails.delete(key);
-  }
-}
-
-async function withRequesterJoinForwardLock<T>(
-  agent: DKGAgent,
-  key: string,
-  task: () => Promise<T>,
-): Promise<T> {
-  let tails = requesterJoinForwardTails.get(agent);
-  if (!tails) {
-    tails = new Map<string, Promise<void>>();
-    requesterJoinForwardTails.set(agent, tails);
-  }
-  const previous = tails.get(key) ?? Promise.resolve();
-  const run = previous.catch(() => {}).then(task);
-  const tail = run.then(() => undefined, () => undefined);
-  tails.set(key, tail);
-  try {
-    return await run;
-  } finally {
-    if (tails.get(key) === tail) tails.delete(key);
-  }
-}
-
-async function withCuratorJoinRequestStoreLock<T>(
-  agent: DKGAgent,
-  key: string,
-  task: () => Promise<T>,
-): Promise<T> {
-  let tails = curatorJoinRequestStoreTails.get(agent);
-  if (!tails) {
-    tails = new Map<string, Promise<void>>();
-    curatorJoinRequestStoreTails.set(agent, tails);
-  }
-  const previous = tails.get(key) ?? Promise.resolve();
-  const run = previous.catch(() => {}).then(task);
-  const tail = run.then(() => undefined, () => undefined);
-  tails.set(key, tail);
-  try {
-    return await run;
-  } finally {
-    if (tails.get(key) === tail) tails.delete(key);
-  }
-}
-
-async function withJoinEncryptionKeyCacheLock<T>(
-  store: TripleStore,
-  agentSubject: string,
-  task: () => Promise<T>,
-): Promise<T> {
-  let tails = joinEncryptionKeyCacheTails.get(store);
-  if (!tails) {
-    tails = new Map<string, Promise<void>>();
-    joinEncryptionKeyCacheTails.set(store, tails);
-  }
-  const previous = tails.get(agentSubject) ?? Promise.resolve();
-  const run = previous.catch(() => {}).then(task);
-  const tail = run.then(() => undefined, () => undefined);
-  tails.set(agentSubject, tail);
-  try {
-    return await run;
-  } finally {
-    if (tails.get(agentSubject) === tail) tails.delete(agentSubject);
-  }
 }
 
 function curatorJoinDialAddress(agent: DKGAgent, requesterPeerId: string): string | undefined {
@@ -582,15 +500,36 @@ function joinApprovalPayload(
 }
 
 /** What came of sending a join request to the curator's node. */
-interface JoinRequestForwardResult {
+interface JoinRequestDelivery {
   delivered: number;
   queued?: boolean;
   errors: string[];
   refusal?: string;
   alreadyMember?: boolean;
   autoApproved?: boolean;
-  /** Not sent: the curator decided on the request that this automatic one was to repeat. */
-  decided?: 'approved' | 'rejected';
+  /** Not sent: the node holds the curator's approval, and fetches the graph's metadata. */
+  approvedMetadataPending?: boolean;
+}
+
+/** A join request that was admitted, and what came of sending it. */
+interface DeliveredJoinRequest {
+  readonly kind: 'delivery';
+  readonly delivery: JoinRequestDelivery;
+}
+/** What came of a join request the node wanted to send by itself. */
+export type AutomaticJoinRequestResult = DeliveredJoinRequest | AutomaticJoinRequestDropped;
+
+/** A request on record. */
+interface RecordedJoinRequest {
+  readonly kind: 'started';
+  /** The state it replaced, for when it does not go out. */
+  readonly previous: RequesterJoinRequestState | null;
+}
+/** One that has yet to be sent. */
+interface StartedJoinRequest extends RecordedJoinRequest {
+  readonly requestGeneration: string;
+  /** Takes back that its agent is the one remembered for the graph (`rememberJoinIntent`). */
+  readonly forgetIntent: (unlessApproved?: boolean) => Promise<void>;
 }
 
 export class JoinRequestMethods extends DKGAgentBase {
@@ -1139,11 +1078,13 @@ export class JoinRequestMethods extends DKGAgentBase {
           contextGraphId,
           prepared,
         ),
+      hasRejectedJoinRequest: async (contextGraphId, agentAddress, requestGeneration) =>
+        await this.getStoredJoinRequestGeneration(contextGraphId, agentAddress, 'rejected') === requestGeneration,
+      notifyJoinRejection: (contextGraphId, agentAddress, requestGeneration) => {
+        this.notifyJoinRejection(contextGraphId, agentAddress, requestGeneration).catch(() => {});
+      },
       getJoinRequestStatus: (contextGraphId, agentAddress) =>
         this.getJoinRequestStatus(contextGraphId, agentAddress),
-      isRejectedJoinRequest: async (contextGraphId, delegation) =>
-        (await this.getStoredJoinRequestGeneration(contextGraphId, delegation.agentAddress, 'rejected'))
-          ?.toLowerCase() === this.getJoinRequestGeneration(delegation),
       hasJoinRequestRecord: (contextGraphId, agentAddress) =>
         this.hasJoinRequestRecord(contextGraphId, agentAddress),
       markJoinRequestApproved: (contextGraphId, agentAddress) =>
@@ -1258,7 +1199,8 @@ export class JoinRequestMethods extends DKGAgentBase {
     }
     return agentAddresses.flatMap((agentAddress) => {
       const state = cached(agentAddress) ?? stored.get(requesterJoinStateSubject(contextGraphId, agentAddress));
-      return state ? [{ agentAddress, status: state.status, ...(state.automatic && { automatic: true as const }) }] : [];
+      if (!state) return [];
+      return [requesterJoinRequestSummary(agentAddress, state)];
     });
   }
 
@@ -1367,13 +1309,10 @@ export class JoinRequestMethods extends DKGAgentBase {
   }
 
   /**
-   * Start a fresh requester-side generation and reset its local status.
-   *
-   * `automatic`: the node repeats the request by itself. It never replaces a
-   * decision, which may have arrived while the request was prepared, and a
-   * request of the user's that it replaces stays the user's. The state is read
-   * under the lock that records decisions, and is the one a caller goes back
-   * to when the request does not go out.
+   * Put one of this node's requests on record as pending, unless `admit` says
+   * why it may not; without one it is a request the user makes. Judged and
+   * written under the lock that records decisions. `previous` is the state it
+   * replaced: a caller goes back to it when the request does not go out.
    */
   async setRequesterJoinRequestPending(
     this: DKGAgent,
@@ -1381,8 +1320,11 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentAddress: string,
     requestGeneration: string,
     curatorPeerId: string,
-    options: { automatic?: boolean } = {},
-  ): Promise<RequesterJoinRequestStart> {
+    { issuedAtMs, admit = admitJoinRequestOfUser }: {
+      readonly issuedAtMs?: number;
+      readonly admit?: JoinRequestAdmission;
+    } = {},
+  ): Promise<RecordedJoinRequest | AutomaticJoinRequestDropped> {
     if (!isJoinRequestGeneration(requestGeneration)) {
       throw new Error('Invalid join request generation');
     }
@@ -1390,29 +1332,46 @@ export class JoinRequestMethods extends DKGAgentBase {
     if (!trustedCuratorPeerId) {
       throw new Error('Requester join state requires a curator peer id');
     }
-    const key = requesterJoinStateKey(contextGraphId, agentAddress);
-    return withRequesterJoinStateLock(this, key, async () => {
+    return withRequesterJoinStateLock(this, requesterJoinStateKey(contextGraphId, agentAddress), async () => {
       const previous = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
-      if (options.automatic === true && previous !== null && previous.status !== 'pending') {
-        return { kind: 'decided', status: previous.status };
-      }
-      const automatic = options.automatic === true && (previous === null || previous.automatic === true);
+      const admitted = await admit(previous);
+      if (admitted.kind !== 'admitted') return admitted;
       await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, {
         requestGeneration,
         status: 'pending',
         curatorPeerId: trustedCuratorPeerId,
-        ...(automatic ? { automatic } : {}),
+        origin: admitted.origin,
+        sentAt: Date.now(),
+        ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
       });
       return { kind: 'started', previous };
     });
   }
 
   /**
+   * For a request the node sends by itself. It never replaces a decision, which
+   * may have arrived while the request was prepared, and `isNext` has the last
+   * word, on what the user asked for until now. A request of the user's that it
+   * replaces stays their choice of agent (`manual-retry`).
+   */
+  admitAutomaticJoinRequest(
+    this: DKGAgent, contextGraphId: string, isNext: IsNextJoinRequest,
+  ): JoinRequestAdmission {
+    return async (previous) => {
+      if (previous !== null && previous.status !== 'pending') return { kind: 'decided', status: previous.status };
+      const requests = await this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()]);
+      if (!isNext(requests)) return { kind: 'superseded' };
+      return { kind: 'admitted', origin: previous === null || previous.origin === 'automatic' ? 'automatic' : 'manual-retry' };
+    };
+  }
+
+  /**
    * Apply a trusted curator decision only to the generation it names.
    * Terminal states are immutable; a duplicate of the same decision is an
    * idempotent success, while stale or conflicting decisions are ignored.
-   * An approval also carries how the request it decided subscribes the graph,
-   * and is not applied when the user has left a graph the node asked for.
+   * An approval also carries how it subscribes the graph from here on
+   * (`approvedJoinSubscription`), and is not applied when the user has left a
+   * graph the node asked for.
    */
   async decideRequesterJoinRequest(
     this: DKGAgent,
@@ -1438,12 +1397,15 @@ export class JoinRequestMethods extends DKGAgentBase {
       // cannot terminate the replacement request between a read and write.
       // Legacy pending rows without curator provenance retain the existing
       // trusted-sender fallback used by live decision notifications.
-      if (
-        expectedCuratorPeerId &&
-        current.curatorPeerId !== undefined &&
-        current.curatorPeerId !== expectedCuratorPeerId
-      ) {
-        return { kind: 'stale' };
+      // A request that the node sent again may be with several nodes of the
+      // curator, and each of them may decide it.
+      let { curatorPeerId } = current;
+      if (expectedCuratorPeerId && curatorPeerId !== undefined && curatorPeerId !== expectedCuratorPeerId) {
+        const sentTo = this.joinRequestAcceptedBy.get(
+          this.joinRequestTrackingKey(contextGraphId, agentAddress, requestGeneration),
+        );
+        if (current.origin === 'manual' || !sentTo?.has(expectedCuratorPeerId)) return { kind: 'stale' };
+        curatorPeerId = expectedCuratorPeerId;
       }
       const normalizedBinding = curatorBinding === undefined
         ? undefined
@@ -1458,11 +1420,14 @@ export class JoinRequestMethods extends DKGAgentBase {
           || !/^(0|[1-9][0-9]*)$/u.test(normalizedBinding.curatorAuthorityEra)
         )
       ) return { kind: 'stale' };
-      const syncMode = approvedJoinSyncMode(current, this.subscribedContextGraphs.get(contextGraphId));
-      if (status === 'approved' && syncMode === 'withdrawn') return { kind: 'withdrawn' };
-      const decided = (request: RequesterJoinRequestState): RequesterJoinDecision => (
-        status === 'approved' && syncMode !== 'withdrawn' ? { kind: 'approved', request, syncMode } : { kind: 'rejected' }
-      );
+      let decided: RequesterJoinDecision = { kind: 'rejected' };
+      if (status === 'approved') {
+        const subscription = approvedJoinSubscription(
+          contextGraphId, current.origin, () => this.subscribedContextGraphs.get(contextGraphId),
+        );
+        if (subscription === 'withdrawn') return { kind: 'withdrawn' };
+        decided = { kind: 'approved', subscription };
+      }
       if (current.status === status) {
         if (
           status === 'approved'
@@ -1472,16 +1437,15 @@ export class JoinRequestMethods extends DKGAgentBase {
             || current.curatorAuthorityEra !== normalizedBinding.curatorAuthorityEra
           )
         ) {
-          const bound = { ...current, ...normalizedBinding };
-          await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, bound);
-          return decided(bound);
+          await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, { ...current, ...normalizedBinding });
         }
-        return decided(current);
+        return decided;
       }
       if (current.status !== 'pending') return { kind: 'stale' };
-      const next = { ...current, status, ...(status === 'approved' ? normalizedBinding : undefined) };
-      await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, next);
-      return decided(next);
+      await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, {
+        ...current, status, curatorPeerId, ...(status === 'approved' ? normalizedBinding : undefined),
+      });
+      return decided;
     });
   }
 
@@ -1681,6 +1645,7 @@ export class JoinRequestMethods extends DKGAgentBase {
   async signJoinRequest(this: DKGAgent,
     contextGraphId: string,
     agentAddress?: string,
+    issuedAtMs = Date.now(),
   ): Promise<SignedAgentDelegation> {
     const addr = agentAddress ?? this.defaultAgentAddress;
     if (!addr) throw new Error('No agent address available');
@@ -1702,7 +1667,6 @@ export class JoinRequestMethods extends DKGAgentBase {
       // Best-effort — delegateePeerId alone is sufficient.
     }
 
-    const issuedAtMs = Date.now();
     const expiresAtMs = issuedAtMs + JOIN_DELEGATION_VALIDITY_MS;
 
     const workspaceEncryptionKeys = activeWorkspaceEncryptionKeys(agent).map((key) => ({
@@ -3215,21 +3179,63 @@ export class JoinRequestMethods extends DKGAgentBase {
    *
    * Returns the number of peers that accepted the request. `refusal` is the reason
    * the peer asked gave for not accepting it; it is absent when that peer was not reached.
-   *
-   * `automatic`: the node sends the request by itself, for a subscription. It is
-   * not sent once the curator has decided on the one before it (`decided`).
    */
   async forwardJoinRequest(this: DKGAgent,
     contextGraphId: string,
     delegation: SignedAgentDelegation,
     agentName: string | undefined,
     curatorPeerId: string,
-    options: { reRequest?: boolean; automatic?: boolean } = {},
-  ): Promise<JoinRequestForwardResult & { approvedMetadataPending?: boolean }> {
+    options: { reRequest?: boolean } = {},
+  ): Promise<JoinRequestDelivery> {
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     return withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
       : await answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))
-      ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId, { automatic: options.automatic }));
+      ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId));
+  }
+
+  /**
+   * The same for a request the node signs and sends by itself, for a
+   * subscription. It is not sent once the curator has decided on the one before
+   * it, nor once `isNext` says no: the user may have asked for an agent since the
+   * node chose this one, and that agent then stays the graph's. `isWanted` is
+   * asked right before it goes out, because the curator's node may have to be
+   * dialled first.
+   */
+  async forwardAutomaticJoinRequest(this: DKGAgent,
+    contextGraphId: string,
+    agentAddress: string,
+    curatorPeerId: string,
+    isNext: IsNextJoinRequest,
+    isWanted: () => boolean,
+  ): Promise<AutomaticJoinRequestResult> {
+    return withRequesterJoinForwardLock(this, requesterJoinStateKey(contextGraphId, agentAddress), async () => {
+      const held = await answerJoinFromHeldApproval(this, contextGraphId, agentAddress, curatorPeerId);
+      if (held !== undefined) return { kind: 'delivery', delivery: held };
+      return this.recordAndDeliverJoinRequest(
+        contextGraphId, await this.signOpenJoinRequest(contextGraphId, agentAddress),
+        this.localAgents.get(agentAddress)?.name, curatorPeerId,
+        this.admitAutomaticJoinRequest(contextGraphId, isNext), isWanted,
+      );
+    });
+  }
+
+  /**
+   * An agent's open request, signed again as it was. It keeps its generation, so
+   * the curator's decision on it counts whichever copy arrives first, and one
+   * that is decided is not opened again. A new request when there is none, or
+   * when that one cannot be had again: it has expired, an earlier version stored
+   * it, or it named another operational key. The caller holds the forward lock,
+   * so no other request comes between.
+   */
+  private async signOpenJoinRequest(this: DKGAgent,
+    contextGraphId: string, agentAddress: string,
+  ): Promise<SignedAgentDelegation> {
+    const open = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
+    if (open?.issuedAtMs !== undefined && Date.now() < open.issuedAtMs + JOIN_DELEGATION_VALIDITY_MS) {
+      const again = await this.signJoinRequest(contextGraphId, agentAddress, open.issuedAtMs);
+      if (deriveJoinRequestGeneration(again) === open.requestGeneration) return again;
+    }
+    return this.signJoinRequest(contextGraphId, agentAddress);
   }
 
   async forwardJoinRequestOnce(this: DKGAgent,
@@ -3237,8 +3243,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     delegation: SignedAgentDelegation,
     agentName: string | undefined,
     curatorPeerId: string,
-    options: { automatic?: boolean } = {},
-  ): Promise<JoinRequestForwardResult> {
+  ): Promise<JoinRequestDelivery> {
     if (!curatorPeerId) {
       // Required: V10 invites carry the curator's libp2p peer-id
       // (`<cgId>\n<peerId>`). Without it we can't authenticate the
@@ -3253,14 +3258,55 @@ export class JoinRequestMethods extends DKGAgentBase {
         `Ask the curator to share an updated invite code.`,
       );
     }
+    return (await this.recordAndDeliverJoinRequest(contextGraphId, delegation, agentName, curatorPeerId)).delivery;
+  }
+
+  /**
+   * How every request of this node goes out: it is put on record and its agent
+   * is remembered for the graph, then it is sent. The graph's lock is held for
+   * the first two, around the lock of the request, and neither is held while the
+   * request goes out. Without `admit` and `isWanted` it is the user's own, which
+   * nothing stops.
+   */
+  private async recordAndDeliverJoinRequest(this: DKGAgent,
+    contextGraphId: string, delegation: SignedAgentDelegation, agentName: string | undefined, curatorPeerId: string,
+  ): Promise<DeliveredJoinRequest>;
+  private async recordAndDeliverJoinRequest(this: DKGAgent,
+    contextGraphId: string, delegation: SignedAgentDelegation, agentName: string | undefined, curatorPeerId: string,
+    admit: JoinRequestAdmission, isWanted: () => boolean,
+  ): Promise<AutomaticJoinRequestResult>;
+  private async recordAndDeliverJoinRequest(this: DKGAgent,
+    contextGraphId: string,
+    delegation: SignedAgentDelegation,
+    agentName: string | undefined,
+    curatorPeerId: string,
+    admit?: JoinRequestAdmission,
+    isWanted: () => boolean = () => true,
+  ): Promise<AutomaticJoinRequestResult> {
+    const { agentAddress, issuedAtMs } = delegation;
     const requestGeneration = deriveJoinRequestGeneration(delegation);
-    const start = await this.setRequesterJoinRequestPending(
-      contextGraphId, delegation.agentAddress, requestGeneration, curatorPeerId, options,
-    );
-    if (start.kind === 'decided') {
-      return { delivered: 0, decided: start.status, errors: [`the curator ${start.status} the request before this one`] };
-    }
-    const previousRequesterState = start.previous;
+    const start = await withRequesterJoinGraphLock(this, contextGraphId, async () => {
+      const recorded = await this.setRequesterJoinRequestPending(
+        contextGraphId, agentAddress, requestGeneration, curatorPeerId, { issuedAtMs, admit },
+      );
+      if (recorded.kind !== 'started') return recorded;
+      const forgetIntent = await this.rememberJoinIntent(contextGraphId, agentAddress, recorded.previous);
+      return { ...recorded, requestGeneration, forgetIntent } satisfies StartedJoinRequest;
+    });
+    if (start.kind !== 'started') return start;
+    const delivery = await this.deliverJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, start, isWanted);
+    return { kind: 'delivery', delivery };
+  }
+
+  /** Send a request that is on record. One that is not accepted leaves the state from before it was. */
+  private async deliverJoinRequest(this: DKGAgent,
+    contextGraphId: string,
+    delegation: SignedAgentDelegation,
+    agentName: string | undefined,
+    curatorPeerId: string,
+    { requestGeneration, previous: previousRequesterState, forgetIntent }: StartedJoinRequest,
+    isWanted: () => boolean,
+  ): Promise<JoinRequestDelivery> {
     if (
       previousRequesterState &&
       previousRequesterState.requestGeneration !== requestGeneration
@@ -3271,7 +3317,6 @@ export class JoinRequestMethods extends DKGAgentBase {
         previousRequesterState.requestGeneration,
       ));
     }
-    const forgetIntent = await this.rememberJoinIntent(contextGraphId, delegation.agentAddress, previousRequesterState);
     let acceptedForDelivery = false;
     try {
     const payload = JSON.stringify({ contextGraphId, delegation, agentName, requestGeneration });
@@ -3294,9 +3339,11 @@ export class JoinRequestMethods extends DKGAgentBase {
       set.add(remotePeerId);
     };
 
+    // A node of the curator that took this request before may still decide it.
+    const tookItBefore = this.joinRequestAcceptedBy.get(acceptedKey)?.has(curatorPeerId) === true;
     const forgetAcceptedBy = (remotePeerId: string): void => {
       const set = this.joinRequestAcceptedBy.get(acceptedKey);
-      if (!set) return;
+      if (!set || tookItBefore) return;
       set.delete(remotePeerId);
       if (set.size === 0) this.joinRequestAcceptedBy.delete(acceptedKey);
     };
@@ -3314,6 +3361,10 @@ export class JoinRequestMethods extends DKGAgentBase {
           { node: this.node, peerResolver: this.peerResolver, log: this.log },
           curatorPeerId, AbortSignal.timeout(JOIN_REQUEST_SEND_TIMEOUT_MS), ctx,
         );
+        if (!isWanted()) {
+          forgetAcceptedBy(curatorPeerId);
+          return { delivered: 0, errors: ['the graph no longer waits for it'] };
+        }
         const sendResult = await this.messenger.sendReliable(
           curatorPeerId,
           PROTOCOL_JOIN_REQUEST,

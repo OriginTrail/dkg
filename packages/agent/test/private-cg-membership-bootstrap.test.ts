@@ -1111,6 +1111,8 @@ describe('private CG membership bootstrap recovery', () => {
       requestGeneration,
       status: 'pending',
       curatorPeerId: nextCuratorPeerId,
+      origin: 'manual',
+      sentAt: expect.any(Number),
     });
 
     // A replay after the replacement is durable is a normal drop and cannot

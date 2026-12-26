@@ -39,7 +39,7 @@ import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS } from './dkg-agent-const
 import { checkSubscriptionAuthority } from './subscription-authority-check.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import { recoverUnavailableSubscriptionRow, type SubscriptionRecoveryRowPorts } from './context-graph-subscription-recover-row.js';
-import { SubscriptionRetryExecutor, type SubscriptionRetryRow, type SubscriptionRetryLease } from './subscription-retry-executor.js';
+import { SubscriptionRetryExecutor, type SubscriptionRetryRow, type TimedSubscriptionRetryLease } from './subscription-retry-executor.js';
 
 /** Pause after the first unanswered check, and the shortest a wake-up leaves. */
 export const NAME_BINDING_RETRY_FIRST_PAUSE_MS = 1_000;
@@ -99,11 +99,12 @@ export class PersistedSubscriptionNameBindingRetry {
     this.#firstPauseMs = options.firstPauseMs ?? NAME_BINDING_RETRY_FIRST_PAUSE_MS;
     this.#maxPauseMs = options.maxPauseMs ?? NAME_BINDING_RETRY_MAX_PAUSE_MS;
     this.#windowMs = options.windowMs ?? NAME_BINDING_RETRY_WINDOW_MS;
-    this.#executor = new SubscriptionRetryExecutor({
+    const checkTimeoutMs = options.checkTimeoutMs ?? CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS;
+    this.#executor = new SubscriptionRetryExecutor<HeldRow>({
       signal: ports.signal, isCurrent: () => ports.isCurrent(), now: this.#now,
       maxRows: options.maxRows ?? NAME_BINDING_RETRY_MAX_ROWS,
       maxConcurrent: options.maxConcurrent ?? NAME_BINDING_RETRY_MAX_CONCURRENT,
-      checkTimeoutMs: options.checkTimeoutMs ?? CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS, track: run => ports.track(run),
+      checkTimeoutMs, track: run => ports.track(run),
       eligible: row => ports.dormancy(row.id) === 'authorityUnavailable',
       attempt: (row, lease) => this.#attempt(row, lease),
       retired: (row, expired) => {
@@ -143,7 +144,7 @@ export class PersistedSubscriptionNameBindingRetry {
     });
   }
 
-  async #attempt(row: Readonly<SubscriptionRetryRow<HeldRow>>, lease: SubscriptionRetryLease): Promise<number | undefined> {
+  async #attempt(row: Readonly<SubscriptionRetryRow<HeldRow>>, lease: TimedSubscriptionRetryLease): Promise<number | undefined> {
     const held = row.value;
     held.checks += 1;
     const outcome = await recoverUnavailableSubscriptionRow(row.id, {

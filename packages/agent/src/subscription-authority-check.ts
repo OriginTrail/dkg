@@ -2,11 +2,11 @@
 import { isBoundedOperationTimeoutError } from './bounded-operation.js';
 import { contextGraphReadAuthorityDependencyOf, unavailableContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
-import type { SubscriptionRetryLease } from './subscription-retry-executor.js';
+import type { TimedSubscriptionRetryLease } from './subscription-retry-executor.js';
 
 /** Authority policy converts bounded transport failures to the canonical decision. */
 export async function checkSubscriptionAuthority(
-  lease: SubscriptionRetryLease,
+  lease: TimedSubscriptionRetryLease,
   work: (signal: AbortSignal) => Promise<ContextGraphReadAuthorityDecision>,
 ): Promise<ContextGraphReadAuthorityDecision> {
   try { return await lease.check(work); }

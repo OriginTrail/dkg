@@ -3,7 +3,7 @@ import { catchupPeerVerdict, classifyCatchupPlane } from './sync/catchup-proof.j
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
-import { JoinApprovalWithdrawnError, persistJoinApprovalTransaction } from './join-approval-persistence.js';
+import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
 import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
@@ -477,7 +477,6 @@ import  {
   type ContextGraphSub,
   type ContextGraphSubInput,
   type ContextGraphSubscriptionRecord,
-  type ContextGraphSyncMode,
   type ContextGraphSubscriptionRehydrationStatus,
   type ContextGraphMemberPrincipalType,
   type ContextGraphMembershipRecord,
@@ -495,7 +494,7 @@ import {
   projectContextGraphSubscriptionPersistenceWithSavedHosting,
   readPreservedContextGraphCoreHosting,
   isContextGraphSubscriptionPersistenceTargetCurrent,
-  approvedJoinSyncMode,
+  JoinApprovalWithdrawnError,
   projectJoinApprovalSubscriptionRecord,
   contextGraphSubscriptionClearTargets,
   continueContextGraphSubscriptionLine,
@@ -2695,8 +2694,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             }
             // The user may leave the graph, or subscribe it another way, at any await below.
-            const chosenSyncMode = () =>
-              approvedJoinSyncMode(decision.request, this.subscribedContextGraphs.get(contextGraphId));
+            const chosen = decision.subscription;
             const existingApprovedSubscription =
               this.subscribedContextGraphs.get(contextGraphId);
             const wireOnlySubscription =
@@ -2719,7 +2717,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                 onChainHash: wireOnlySubscription.wireId,
               } : {}),
               ...existingApprovedSubscription,
-              syncMode: decision.syncMode,
+              syncMode: chosen.syncMode,
               subscribed: true,
               pendingMeta: true,
               metaSynced: false,
@@ -2762,7 +2760,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                 contextGraphId,
                 approvedMembership,
                 approvedSubscription,
-                chosenSyncMode,
+                chosen.assertKept,
               );
             } catch (error) {
               try {
@@ -2787,15 +2785,15 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               }
               throw error;
             }
-            // The approval is stored as a whole. Who leaves from here on leaves an approved graph:
-            // their own write follows, and a new subscription goes on from the approval.
-            const liveSyncMode = chosenSyncMode();
-            if (liveSyncMode === 'withdrawn') return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
-            this.preferredSyncPeers.set(contextGraphId, peerId.toString());
             // Curator just confirmed `approvedAddr` is the principal — record
             // it before the sync kick so the first post-approval request claims
             // the right agent on multi-agent nodes.
-            this.localApprovedAgentByCG.set(contextGraphId, approvedAddr.toLowerCase());
+            await this.rememberApprovedAgent(contextGraphId, approvedAddr, () => chosen.current() === 'withdrawn');
+            // The approval is stored as a whole. Who leaves from here on leaves an approved graph:
+            // their own write follows, and a new subscription goes on from the approval.
+            const liveSyncMode = chosen.current();
+            if (liveSyncMode === 'withdrawn') return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
+            this.preferredSyncPeers.set(contextGraphId, peerId.toString());
             this.log.info(createOperationContext('system'), `Join request approved for "${contextGraphId}" — auto-subscribing`);
             // Defer the SWM gossip subscribe specifically: the curator's
             // allowlist hasn't synced into our local `_meta` yet, so a
@@ -8274,14 +8272,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
    * rows before writing and compensate in reverse order when either write
    * fails. Storeless agents retain the historical in-memory path; a configured
    * store failure escapes so Messenger leaves the notification retryable.
-   * So does a `chosenSyncMode` that is no longer the one of `subscription`:
-   * the user chose otherwise, and the approval must not outlast that.
+   * So does what `assertChoiceKept` throws once the user has chosen otherwise
+   * than `subscription`: the approval must not outlast that.
    */
   async persistJoinApprovalStateStrict(this: DKGAgent,
     contextGraphId: string,
     membership: ContextGraphMembershipRecord,
     subscription: ContextGraphSub,
-    chosenSyncMode?: () => ContextGraphSyncMode | 'withdrawn',
+    assertChoiceKept?: () => void,
   ): Promise<void> {
     const membershipStore = this.config.contextGraphMembershipStore;
     const subscriptionStore = this.config.contextGraphSubscriptionStore;
@@ -8298,13 +8296,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           membership: { ...membership, principalId: normalizedPrincipalId },
           subscriptionRecord: projectJoinApprovalSubscriptionRecord(contextGraphId, subscription),
           normalizePrincipal: this.normalizeMembershipPrincipal.bind(this),
-          assertChoiceKept: chosenSyncMode && (() => {
-            const chosen = chosenSyncMode();
-            if (chosen === 'withdrawn') throw new JoinApprovalWithdrawnError(contextGraphId);
-            if (chosen !== subscription.syncMode) {
-              throw asSyncFetchAbortError(new Error(`Context graph "${contextGraphId}" changed its sync mode before join persistence`));
-            }
-          }),
+          assertChoiceKept,
           captureSubscriptionGuard: () => {
             const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
             const generation = this.contextGraphBindingState.capture(contextGraphId);

@@ -102,8 +102,9 @@ function harness(keyReads: Array<() => void>, overrides: Partial<ContextGraphJoi
     assertAlreadyMemberDelegationRefresh: async () => {},
     prepareMemberRefresh: async () => ({}) as PreparedContextGraphAgentInviteMutation,
     commitPreparedMemberRefresh: async () => {},
+    hasRejectedJoinRequest: async () => false,
+    notifyJoinRejection: () => {},
     getJoinRequestStatus: async () => null,
-    isRejectedJoinRequest: async () => false,
     hasJoinRequestRecord: async () => true,
     markJoinRequestApproved: async () => {},
     flushJoinApprovalDurably: async () => {},
@@ -359,7 +360,7 @@ describe('join admission when the member list cannot be read', () => {
 
   it('does not finish a recorded approval that the owner has rejected since', async () => {
     const run = harness([ok], {
-      getActiveMembers: async () => [OWNER_ADDRESS, AGENT], isRejectedJoinRequest: async () => true,
+      getActiveMembers: async () => [OWNER_ADDRESS, AGENT], hasRejectedJoinRequest: async () => true,
     });
     run.policyStore.getAutomaticApprovalRepair.mockResolvedValue(
       { policyEpoch: POLICY.updatedAt, actor: OWNER_DID, agentAddress: AGENT } as never,
