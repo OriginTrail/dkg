@@ -271,6 +271,9 @@ export class Rfc64PublicCatalogTransportErrorV1 extends Error {
   }
 }
 
+/** The peer itself refused a replay request that our own policy allowed. */
+export class Rfc64PeerRefusedReplayErrorV1 extends Rfc64PublicCatalogTransportErrorV1 {}
+
 /**
  * Small RFC-64 author-catalog transport slice.
  *
@@ -418,7 +421,7 @@ export class Rfc64PublicCatalogTransportV1 {
         ),
       );
       if (response.byteLength === 1 && response[0] === REPLAY_DENIED) {
-        fail('catalog-transport-policy-denied', 'remote peer denied the catalog-head replay request');
+        throw new Rfc64PeerRefusedReplayErrorV1('catalog-transport-policy-denied', 'remote peer denied the catalog-head replay request');
       }
       if (response.byteLength === 1 && response[0] === REPLAY_BUSY) {
         if (attempt === this.#replayOverloadMaxAttempts) {
@@ -434,10 +437,7 @@ export class Rfc64PublicCatalogTransportV1 {
         continue;
       }
       if (response.byteLength === 1 && response[0] === REPLAY_INCOMPLETE) {
-        fail(
-          'catalog-transport-wire',
-          'remote peer could not complete the catalog-head replay request',
-        );
+        fail('catalog-transport-wire', 'remote peer could not complete the catalog-head replay request');
       }
       if (response.byteLength === 1 && response[0] === ACK[0]) {
         fail(

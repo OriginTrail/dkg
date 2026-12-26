@@ -151,6 +151,9 @@ export class ContextGraphMetaProjection {
   readonly recipientKeyCollect: RecipientKeyCollect;
   readonly peerGateRevision = new PeerGateRevision(PROJECTION_RECORD_PREDICATES);
 
+  /** Called for each write that may change a graph's own facts, also for one that stores the same facts again. */
+  onFactsWritten?: (contextGraphId: string) => void;
+
   /** Historical callbacks remain bound and also notify the recipient fence. */
   readonly markDirtyForGraph = (graph: string, subject?: string, predicate?: string): void => {
     try { this.invalidateGraph(graph, subject, predicate); }
@@ -292,13 +295,10 @@ export class ContextGraphMetaProjection {
     if (changesPeerGate) this.peerGateRevision.noteFacts(contextGraphId);
     this.authorityFactsRevision += 1;
     const existing = this.entries.get(contextGraphId);
-    if (existing) {
-      existing.invalidate();
-      return;
-    }
-    const entry = new ContextGraphMetaCacheEntry();
+    const entry = existing ?? new ContextGraphMetaCacheEntry();
     entry.invalidate();
-    this.entries.set(contextGraphId, entry);
+    if (!existing) this.entries.set(contextGraphId, entry);
+    this.onFactsWritten?.(contextGraphId);
   }
 
   /**
