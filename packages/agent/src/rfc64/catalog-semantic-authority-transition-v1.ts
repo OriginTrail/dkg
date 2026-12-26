@@ -177,6 +177,8 @@ export async function restoreRfc64SemanticTransitionV1(
  * version from this lane (the applied rows and those of the new head); then
  * nothing stays there. Each row is released under the asset's write lock, and
  * only while the location still holds it: what arrived since then stays.
+ * `touched` takes each released place, because a row that was there already may
+ * not have been written, and a rollback has to bring it back all the same.
  */
 export async function releaseRfc64SupersededCatalogRowsV1(
   store: TripleStore,
@@ -185,6 +187,7 @@ export async function releaseRfc64SupersededCatalogRowsV1(
   appliedRows: readonly Readonly<AuthorCatalogRowV1>[],
   activated: readonly Rfc64ActivatedCatalogRowV1[],
   journal: readonly Readonly<Rfc64SemanticTransitionPreimageV1>[],
+  touched: Set<Readonly<Rfc64SemanticTransitionPreimageV1>>,
   supersededKaIds: readonly KaIdV1[],
 ): Promise<void> {
   const laneRows = [...appliedRows, ...activated.map(({ row }) => row)];
@@ -201,6 +204,7 @@ export async function releaseRfc64SupersededCatalogRowsV1(
     await withKeyedLocks(writeLocks, [lock], async () => {
       const [current] = await snapshotRfc64SemanticTransitionV1(store, [preimage]);
       if (!graphHoldsCatalogProjectionV1(current?.graphQuads ?? [], target.row.projectionDigest)) return;
+      touched.add(preimage);
       await restoreRfc64SemanticTransitionV1(store, [
         heldLaneVersion ? { ...preimage, graphQuads: [], sealQuads: [] } : preimage,
       ]);

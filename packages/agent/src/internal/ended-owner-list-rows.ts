@@ -28,7 +28,7 @@ import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-offi
 import { loadExactAppliedCatalogRowsV1 } from '../rfc64/applied-catalog-authority-transition-v1.js';
 import {
   planRfc64CatalogOwnedRowRemovalV1, semanticPreimageHasSealOfCatalogRowV1, snapshotRfc64SemanticTransitionV1,
-  type Rfc64CatalogOwnedRowRemovalV1, type Rfc64SemanticTransitionPreimageV1,
+  transitionLocationFromRfc64RemovalV1, type Rfc64CatalogOwnedRowRemovalV1, type Rfc64SemanticTransitionPreimageV1,
 } from '../rfc64/catalog-semantic-authority-transition-v1.js';
 import type { Rfc64ControlObjectOperationsV1 } from '../rfc64/control-object-store-v1.js';
 import type { Rfc64InventoryV1OperationsV1 } from '../rfc64/inventory-v1/index.js';
@@ -72,20 +72,20 @@ export async function endedOwnerListRowsV1(
  * Remove what is left of an ended row: its own seal, never content. The asset
  * may have been shared again, or stored for a signature, since the look above;
  * then the seal stays as well, and so does the seal of another share of the
- * name. `kept` takes the place, so that a rollback puts the seal back and leaves
- * the content alone, too.
+ * name. `kept` takes a place whose seal goes, so that a rollback puts it back and
+ * leaves the content alone, too.
  */
 export async function removeEndedOwnerListSealV1(
   store: TripleStore, writeLocks: Map<string, Promise<void>>, contextGraphId: string,
-  removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>, held: Readonly<Rfc64SemanticTransitionPreimageV1>,
+  removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>,
   kept: Map<Readonly<Rfc64SemanticTransitionPreimageV1>, string>,
 ): Promise<void> {
   const lock = swmKaWriteLockKey(contextGraphId, undefined, removal.kaUal);
-  kept.set(held, lock);
   await withKeyedLocks(writeLocks, [lock], async () => {
-    const [now] = await snapshotRfc64SemanticTransitionV1(store, [held]);
-    if (now!.graphQuads.length > 0 || !semanticPreimageHasSealOfCatalogRowV1(removal, now!)) return;
-    await deleteByPatternWithoutCount(store, { graph: held.sealMetaGraph, subject: held.sealSubject },
+    const [held] = await snapshotRfc64SemanticTransitionV1(store, [transitionLocationFromRfc64RemovalV1(removal)]);
+    if (held!.graphQuads.length > 0 || !semanticPreimageHasSealOfCatalogRowV1(removal, held!)) return;
+    kept.set(held!, lock);
+    await deleteByPatternWithoutCount(store, { graph: held!.sealMetaGraph, subject: held!.sealSubject },
       { source: 'rfc64-public-catalog-native-deactivation' });
   });
 }
