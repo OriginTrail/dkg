@@ -289,10 +289,13 @@ export default defineConfig({
           'test/catchup-runner.test.ts',
           'test/catchup-runner-worker-impl.test.ts',
           'test/catchup-runner-worker-lifecycle.test.ts',
+          'test/catchup-runner-agent-bridge.test.ts',
+          'test/catchup-selected-bridge.test.ts',
           // The bounded wait of a catch-up job for its graph's selected SWM
           // lane, on its own with fake timers; the job-level cases stay in the
           // bridge suite above.
           'test/catchup-selected-lane.test.ts',
+          'test/shared-memory-catchup-admission.test.ts',
           // A job whose graph one peer gave whole ends with the first pass of a
           // relay that keeps resetting its streams. Bridge, worker and the
           // agent's continuation policy, on fake time.
