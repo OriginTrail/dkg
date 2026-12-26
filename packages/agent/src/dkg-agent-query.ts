@@ -247,11 +247,10 @@ import { FinalizationHandler } from './finalization-handler.js';
 import { reconcileContextGraph, RecentUalSet, type ChainReconcilerDeps, type OrdinalOutcome } from './chain-reconciler.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -870,7 +869,7 @@ export class QueryMethods extends DKGAgentBase {
           // the independent authority refresh loop may accept its stable
           // catalog generation in the meantime.
           //
-          // Join intent alone does not say the graph is private: signing a
+          // Join intent alone does not say the graph is private: sending a
           // join request records it for public graphs too, and before any
           // metadata arrives. Only a graph whose own `_meta` declares it
           // private is governed by the join proof. Any other graph keeps the

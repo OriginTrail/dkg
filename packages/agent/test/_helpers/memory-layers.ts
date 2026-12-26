@@ -1,4 +1,4 @@
-import { expect, afterEach, beforeAll, afterAll } from 'vitest';
+import { expect, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 import { DKGAgent as RealDKGAgent, type DKGAgentConfig } from '../../src/index.js';
 import {
@@ -52,7 +52,11 @@ afterEach(async () => {
 
 export function sleep(ms: number) { return new Promise(r => setTimeout(r, ms)); }
 
-export const CG_ID = 'memory-layers-e2e';
+// The cases of a file share a chain and an owner, so under one name they would
+// all get the registration of the first case.
+export let CG_ID: string;
+let cases = 0;
+beforeEach(() => { CG_ID = `memory-layers-e2e-${cases += 1}`; });
 export const ENTITY_BASE = 'urn:mem:entity';
 
 export async function createAgent(name: string, overrides: Partial<DKGAgentConfig> = {}) {

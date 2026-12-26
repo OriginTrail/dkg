@@ -81,4 +81,13 @@ export class SqliteSnapshotPageIndexStore implements SnapshotPageIndexStore {
     this.dashboard.db.prepare('DELETE FROM snapshot_page_indexes WHERE snapshot_digest = ?')
       .run(snapshotDigest);
   }
+
+  async list(afterDigest: string, limit: number): Promise<string[]> {
+    return this.dashboard.db.prepare(`
+      SELECT snapshot_digest FROM snapshot_page_indexes
+      WHERE snapshot_digest > ?
+      ORDER BY snapshot_digest
+      LIMIT ?
+    `).pluck().all(afterDigest, limit) as string[];
+  }
 }

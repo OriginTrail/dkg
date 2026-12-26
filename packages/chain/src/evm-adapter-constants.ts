@@ -45,6 +45,17 @@ export const MAX_PROBE_AGE_MS = 30_000;
 export const RPC_READ_STALL_TIMEOUT_MS = 4_000;
 
 /**
+ * Cap for a foreground request several callers share, on a node with one
+ * endpoint. None of them can cancel it, so leaving it uncapped like their own
+ * reads (#894) would bound it only by ethers' 300s FetchRequest expiry. The cap
+ * includes the wait for local governor admission. With the default request
+ * budget a full queue takes 256 / 10 = 25.6s, so a busy node still gets its
+ * answer. A lower rate or a longer queue (`chain.rpcRequestBudget`) can take
+ * longer than the cap; the reads then count as not answered.
+ */
+export const RPC_SHARED_READ_SINGLE_RPC_TIMEOUT_MS = 30_000;
+
+/**
  * Per-endpoint cap for a live Context Graph authority read performed under the
  * agent's 2.5s fail-closed security deadline. The ordinary 4s point-read cap
  * cannot fail over before that caller deadline aborts the whole read, so a
@@ -78,6 +89,15 @@ export const RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS = 1_000;
  * surfaced error label stays deterministic.
  */
 export const CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS = 45_000;
+
+/**
+ * How long the Context Graph name lookup still waits for the registry counter
+ * of the other endpoints once more than half of them have answered. It reads
+ * the counter several times: one endpoint that takes requests and never answers
+ * would otherwise use up the whole time of the lookup, and nothing could be
+ * registered until that endpoint is back.
+ */
+export const CONTEXT_GRAPH_NAME_HASH_LATE_COUNTER_WAIT_MS = 4_000;
 
 /**
  * Preserve the legacy Context Graph registry scan span while using smaller,

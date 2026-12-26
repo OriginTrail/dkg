@@ -28,6 +28,7 @@ import { ethers, type JsonRpcProvider } from 'ethers';
 import type {
   ChainEventLogAuthoritySource,
   ChainEventLogBinding,
+  ChainEventLogEventScanFreshness,
   ChainEventLogEventScanIdentity,
   ChainEventLogEventScanLease,
   ChainEventLogHubRotationWindow,
@@ -548,6 +549,7 @@ export function createEvmChainIndexRuntime(
    */
   async function readEventScanLease(
     identity: ChainEventLogEventScanIdentity,
+    freshness?: ChainEventLogEventScanFreshness,
   ): Promise<ChainEventLogEventScanLease | undefined> {
     const event = identity.eventType === 'ContextGraphCreated'
       ? {
@@ -588,7 +590,10 @@ export function createEvmChainIndexRuntime(
     if (state.cursor.topicSetVersion !== eventScanTopicSetVersion) return undefined;
     if (chainEventLogStateReadRefusal(state, {
       nowMs: now(),
-      maxHeadAgeMs: chainIndexHubWindowMaxAgeMs(options.intervalMs),
+      maxHeadAgeMs: Math.min(
+        chainIndexHubWindowMaxAgeMs(options.intervalMs),
+        freshness?.maxHeadAgeMs ?? Infinity,
+      ),
     }) !== undefined) return undefined;
 
     const coverage = findChainEventLogCoverage(
@@ -603,9 +608,13 @@ export function createEvmChainIndexRuntime(
       state.cursor.head.number,
     );
     if (!Number.isSafeInteger(horizon) || horizon < 0) return undefined;
+    // A recent head says little for a catch-up that is still climbing to it.
+    if (freshness !== undefined && horizon < state.cursor.head.number) return undefined;
     const revision = state.cursor.revision;
+    const { coveredFromBlock } = coverage;
     return Object.freeze({
       throughBlockNumber: horizon,
+      coveredFromBlock,
       blocksBehindHead: state.cursor.head.number - horizon,
       async holds(): Promise<boolean> {
         const current = await options.store.load(options.scope);
@@ -624,6 +633,7 @@ export function createEvmChainIndexRuntime(
           familyAddress,
         );
         return currentCoverage !== undefined
+          && currentCoverage.coveredFromBlock <= coveredFromBlock
           && currentCoverage.coveredThroughBlock >= horizon
           && current.cursor.head.number >= horizon;
       },

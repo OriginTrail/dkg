@@ -356,6 +356,7 @@ describe('RFC-64 recovery-plan queue authorization', () => {
     tempDirs.push(dataDir);
     const agent = await createUnstartedAgent('Rfc64RecoveryOwnerComposition', {
       dataDir,
+      store: new OxigraphStore(),
       rfc64PublicCatalogActivation: {
         ...rfc64RolloutActivation('catalog'),
         bootstrap: {

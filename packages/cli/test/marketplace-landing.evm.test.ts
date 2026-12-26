@@ -130,13 +130,14 @@ async function fund(key: string, value: bigint): Promise<void> {
 describe('landing on Hardhat', () => {
   beforeAll(async () => {
     fileSnapshot = await takeSnapshot();
-    buyerChain = chainOf(HARDHAT_KEYS.EXTRA1);
-    domain = (await buyerChain.getMarketplaceContracts()).requestDomain;
+    domain = (await chainOf(HARDHAT_KEYS.EXTRA1).getMarketplaceContracts()).requestDomain;
   }, 120_000);
   afterAll(async () => { await revertSnapshot(fileSnapshot); });
   beforeEach(async () => {
     testSnapshot = await takeSnapshot();
     dirs = [];
+    // A new adapter for each test: the last one waits for transactions that the revert took back.
+    buyerChain = chainOf(HARDHAT_KEYS.EXTRA1);
     await fund(HARDHAT_KEYS.EXTRA1, 10n ** 21n);
   });
   afterEach(async () => {

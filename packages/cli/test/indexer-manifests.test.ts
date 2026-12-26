@@ -344,6 +344,19 @@ describe('folders with their own package.json', () => {
     expect(await index()).toEqual({ files, leftOut: [] });
   });
 
+  it('names a folder that only a link beyond the limit shows, and reads it once that link is within the limit', async () => {
+    await write('shared/solidity/Token.sol', token);
+    await write('shared/solidity/esm/package.json', { type: 'module' });
+    await write('shared/solidity/esm/Token.sol', token);
+    for (let id = 0; id < 100; id++) await link(`packages/app/contracts/first${id}`, 'shared/solidity');
+    await link('packages/app/contracts/last', 'shared/solidity');
+    await write('pnpm-workspace.yaml', { packages: ['packages/*', '!packages/app/contracts/first*/esm'] });
+    const files = [...app, 'shared/solidity/Token.sol'];
+    expect(await index()).toEqual({ files: { app: files }, leftOut: ['shared/solidity/esm (too many links)'] });
+    await rm(join(root, 'packages/app/contracts/first0'));
+    expect(await index()).toEqual({ files: { app: [...files, 'shared/solidity/esm/Token.sol'] }, leftOut: [] });
+  });
+
   it('never opens the manifest of a folder that a selector excludes by its path through a link', async () => {
     const [target, manifest] = ['shared/solidity/esm', 'shared/solidity/esm/package.json'];
     await write(target + '/Token.sol', token);
@@ -437,6 +450,17 @@ describe('folders with their own package.json', () => {
     await link(addon + '/vendor', 'shared/solidity');
     await link('packages/app/contracts/vendor', 'shared/solidity');
     expect(await index()).toEqual({ files: { app: [...app, 'shared/solidity/Token.sol'], core }, leftOut: [] });
+  });
+
+  it('names a left-out folder that two links lead to if one of them shows its contracts', async () => {
+    await write('shared/named/package.json', { name: 'named' });
+    await write('shared/named/esm/package.json', { type: 'module' });
+    await write('shared/named/esm/Token.sol', token);
+    for (const name of ['first', 'second']) await link('packages/app/contracts/' + name, 'shared/named');
+    for (const [excluded, leftOut] of [['first', ['shared/named']], ['second', ['shared/named']], ['{first,second}', []]] as const) {
+      await write('pnpm-workspace.yaml', { packages: ['packages/*', `!packages/app/contracts/${excluded}/esm`] });
+      expect(await index(), excluded).toEqual({ files: { app }, leftOut });
+    }
   });
 
   it('names a folder only if the scan it ended would have read a source file there', async () => {

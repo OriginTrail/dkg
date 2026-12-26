@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, utimes, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DkgConfig } from '../src/config.js';
@@ -85,6 +85,18 @@ function track(booting: Promise<void>) {
   bootSettled = boot.catch(error => { bootError = error; });
   return boot;
 }
+
+it('removes at its start what a save of the config left behind when its process was killed', async () => {
+  const leftover = join(process.env.DKG_HOME!, 'config.json.tmp.4242.mb3k2a1z');
+  await writeFile(leftover, '{');
+  const hoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
+  await utimes(leftover, hoursAgo, hoursAgo);
+  await startWorker(checkpointConfig());
+  await expect.poll(() => { if (bootError) throw bootError; return session.complete.mock.calls.length; }).toBe(1);
+  expect(existsSync(leftover)).toBe(false);
+  expect(existsSync(join(process.env.DKG_HOME!, 'config.json'))).toBe(true);
+  completion.resolve(coverage); await boot;
+});
 
 it('keeps the real daemon at HTTP 503 until coverage, then hands the same port to its API', async () => {
   start();
@@ -314,6 +326,62 @@ it.each([
   closing.resolve(undefined);
   await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
   expect(agent.store.close).toHaveBeenCalledTimes(1);
+});
+
+/** A worker whose store answers, but not at first the question which node it belongs to. */
+async function startWithSilentStoreTag() {
+  mocks.checkOrSetStoreIdentity.mockResolvedValueOnce(
+    { ok: false, action: 'transport-error', error: 'identity SELECT failed: This operation was aborted', timedOut: true });
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker({ ...config, store: { backend: 'blazegraph', options: { url: 'http://127.0.0.1:1/sparql' } } } as DkgConfig);
+  await expect.poll(() => { if (bootError) throw bootError; return mocks.checkOrSetStoreIdentity.mock.calls.length; }).toBe(1);
+  await moment();
+}
+
+it('creates the agent once a store that was slow has said which node it belongs to', async () => {
+  await startWithSilentStoreTag();
+  expect(mocks.agentCreate).not.toHaveBeenCalled();
+
+  await boot;
+
+  expect(mocks.checkOrSetStoreIdentity).toHaveBeenCalledTimes(2);
+  expect(agent.start).toHaveBeenCalledTimes(1);
+  expect(process.exit).not.toHaveBeenCalled();
+});
+
+it('ends a worker that waits for the tag of its store with exit code 0 on a stop, and not as a crash', async () => {
+  await startWithSilentStoreTag();
+
+  installed()[0]();
+
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  await expect.poll(() => bootError).toMatchObject({ message: 'The node was asked to stop while it was starting' });
+  expect(mocks.checkOrSetStoreIdentity).toHaveBeenCalledTimes(1);
+  expect(mocks.agentCreate).not.toHaveBeenCalled();
+});
+
+it('ends a start that waits for a slow store as soon as the node is asked to stop', async () => {
+  networkIs('down');
+  // `stop` does nothing for an agent that has not started. Only the signal ends this start.
+  agent.stop.mockResolvedValueOnce(undefined);
+  agent.start.mockImplementationOnce((options?: { signal?: AbortSignal }) => new Promise<undefined>((_resolve, reject) => {
+    options?.signal?.addEventListener('abort', () => reject(options.signal!.reason), { once: true });
+    letGo.push(() => reject(new Error('the process would have ended')));
+  }));
+  const { publicSnapshotBootstrap: _checkpoint, ...config } = checkpointConfig();
+  await startWorker(config);
+  await expect.poll(() => { if (bootError) throw bootError; return agent.start.mock.calls.length; }).toBe(1);
+  await moment();
+  expect(process.exit).not.toHaveBeenCalled();
+
+  installed()[0]();
+
+  await expect.poll(() => vi.mocked(process.exit).mock.calls).toEqual([[0]]);
+  expect(agent.store.close).toHaveBeenCalledTimes(1);
+  expect(agent.ensureContextGraphLocal).not.toHaveBeenCalled();
+  expect(await readFile(join(process.env.DKG_HOME!, 'daemon.log'), 'utf8')).toMatch(
+    /Asked to stop while starting[^]*\[startup\] Failed: The node was asked to stop while it was starting/,
+  );
 });
 
 it('does not start the agent after a stop that came just before', async () => {

@@ -11,7 +11,8 @@ type CandidateOutcome =
 interface PressureCollectorOptions {
   readonly isSnapshotReferenced?: (ref: string) => Promise<boolean>;
   readonly isRetired: (hash: string) => Promise<boolean>;
-  readonly onDeleted: (hash: string) => void;
+  /** Called under the exclusive lease; removes nothing if the file was written again. */
+  readonly removeDerivedState: (hash: string) => Promise<unknown>;
   readonly log?: (message: string) => void;
 }
 function compareAge(left: Cursor, right: Cursor): number {
@@ -27,9 +28,10 @@ export class PressureSnapshotCollector {
   ) {}
 
   async collect(candidates: readonly PressureCandidate[], bytesNeeded: number): Promise<{
-    deleted: number; bytes: number; referenced: number; busy: number; failed: number;
+    deleted: number; bytes: number; referenced: number; busy: number; failed: number; derivedStateFailed: boolean;
   }> {
     const effects = { deleted: 0, bytes: 0, referenced: 0, busy: 0, failed: 0 };
+    const deletedHashes: string[] = [];
     const sorted = [...candidates].sort(compareAge);
     const cursor = this.cursor;
     const resume = cursor ? sorted.findIndex(file => compareAge(file, cursor) > 0) : 0;
@@ -53,9 +55,27 @@ export class PressureSnapshotCollector {
       } else if (outcome.kind === 'deleted') {
         effects.deleted += 1;
         effects.bytes += file.size;
+        deletedHashes.push(file.hash);
       }
     }
-    return effects;
+    return { ...effects, derivedStateFailed: !await this.removeDerivedStates(deletedHashes) };
+  }
+
+  /**
+   * After all files, so that a database that makes each call wait cannot hold up freeing the disk.
+   * The first failure ends it: the files are gone all the same, and the index sweep retries the rows.
+   */
+  private async removeDerivedStates(hashes: readonly string[]): Promise<boolean> {
+    for (const hash of hashes) {
+      try {
+        // A busy digest is being read or written again. The sweep looks at it later.
+        await this.lifecycleGate.tryCollect(hash, () => this.options.removeDerivedState(hash));
+      } catch (error) {
+        this.options.log?.(`[SWM-SNAPSHOT-GC] pressure collection could not remove the derived state of ${hash}, leaving the rest to the sweep: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
+      }
+    }
+    return true;
   }
 
   private async examine(file: PressureCandidate): Promise<CandidateOutcome> {
@@ -74,7 +94,6 @@ export class PressureSnapshotCollector {
           }
         }
         await unlink(file.path);
-        this.options.onDeleted(file.hash);
         return { kind: 'deleted' };
       }) ?? { kind: 'busy' };
     } catch (error) {

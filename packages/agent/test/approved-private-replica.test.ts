@@ -2120,6 +2120,9 @@ describe('approved private bare-name replica authorization', () => {
     vi.spyOn(service, 'requestCatalogHeadReplay').mockResolvedValue({ heads: [target] });
     vi.spyOn(Reflect.get(receiver, 'node').libp2p, 'getPeers').mockReturnValue([CURATOR_PEER]);
     await receiver.requestRfc64CatalogHeadReplaysFromConnectedPeersV1(CONTEXT_GRAPH_ID);
+    // Accepting the authority started a catalog recovery of its own. It found no
+    // peer and asks again after a delay; that replay must not land inside run().
+    await receiver.whenRfc64CatalogResponsibilitiesIdleV1();
     const commit = vi.fn();
     return { ...f, service, persistence, target, commit,
       run: () => receiver.withVerifiedPrivateCatalogSubscriptionReadinessV1(CONTEXT_GRAPH_ID, commit),

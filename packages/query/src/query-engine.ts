@@ -27,11 +27,16 @@ export interface QueryOptions extends StoreQueryOptions {
   materializationBudget?: QueryMaterializationBudget;
   contextGraphId?: string;
   timeout?: number;
-  /** Reject compatibility routing that would omit selected graphs. */
+  /** @deprecated No effect: a scoped read always covers every graph of its scope. */
   requireCompleteGraphScope?: boolean;
   /** When set to '_shared_memory', query runs over the context graph's shared memory graph only. */
   graphSuffix?: '_shared_memory';
-  /** When true and contextGraphId is set, query runs over both data and shared memory graphs (union). */
+  /**
+   * When true and contextGraphId is set, query runs over both data and shared memory graphs (union).
+   * Without GRAPH, aggregates and GROUP BY cover both as one set, with any ORDER BY, LIMIT and OFFSET
+   * beside them. ORDER BY, LIMIT and OFFSET without an aggregate or GROUP BY apply to each part, the
+   * published rows first. A pattern outside GRAPH matches inside one graph at a time.
+   */
   includeSharedMemory?: boolean;
   /** @deprecated Use includeSharedMemory */
   includeWorkspace?: boolean;

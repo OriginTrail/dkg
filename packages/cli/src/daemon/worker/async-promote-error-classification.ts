@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import {
   getPromoteFailureDisposition,
-  CuratorUnconfirmedError, CuratorRejectedError,
+  CuratorUnconfirmedError, CuratorRejectedError, SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE,
   type PromoteFailureDisposition,
   type PromoteFailureClassification,
 } from '@origintrail-official/dkg-publisher';
@@ -127,6 +127,9 @@ function classifyLegacyPromote(err: unknown): ClassifiedPromoteError {
   if (store) return store;
   if (isStoreReadTransportFailure(err)) return transient();
   const { code, message } = text;
+  // Raised before the share changes anything, while the graph's owner has not answered yet. A later attempt asks
+  // again; only for jobs with a limit on their attempts, as the owner may never answer.
+  if (code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE.toLowerCase()) return transient();
   if (code === 'store_operation_timeout' || code === 'store_scheduler_busy'
     || message.includes('managed oxigraph') || message.includes('store scheduler')) return fatal();
   return ['fetch failed', 'econnreset', 'econnrefused', 'etimedout', 'socket hang up',

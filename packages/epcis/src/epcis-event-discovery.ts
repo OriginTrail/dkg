@@ -23,24 +23,28 @@ export function buildEpcisEventDiscoveryPattern({ metaGraph, publicGraph, partit
       ?_eventList ?_eventListPred ?event . }`,
     `EXISTS { GRAPH ${sparqlIri(metaGraph)} { ?_rootPublication dkg:rootEntity ?event . } }`,
   ];
+  // The query reads the time of every event beside this filter (`epcisResponseFieldPattern`),
+  // so its term tells whether there is one, without a lookup.
+  const hasEventTime = 'BOUND(?_eventTime_term)';
   if (partition === 'swm') {
-    rootEvidence.push(`(EXISTS { GRAPH ${sparqlIri(publicGraph)} { ?event <http://dkg.io/ontology/privateDataAnchor> "true" . } }
-      && EXISTS { VALUES ?_privateEventEvidencePred { ${properties('eventTime')} }
-      ?event ?_privateEventEvidencePred ?_privateEventEvidence . })`);
+    rootEvidence.push(`(${hasEventTime}
+      && EXISTS { GRAPH ${sparqlIri(publicGraph)} { ?event <http://dkg.io/ontology/privateDataAnchor> "true" . } })`);
   }
   // Membership identifies the event subject, not its discriminator. Prefer
   // a standard class; legacy GS1 extension classes need both timing fields.
   const standardType = `?eventType IN (${standardTypes})`;
   const gs1Type = EPCIS_NAMESPACES.map(prefix =>
     `STRSTARTS(STR(?eventType), "${prefix}")`).join(' || ');
-  const timingEvidence = ['eventTime', 'eventTimeZoneOffset'].map(field =>
-    `EXISTS { VALUES ?_epcis_${field}_evidence { ${properties(field)} }
-      ?event ?_epcis_${field}_evidence ?_typeEvidence_${field} . }`).join(' && ');
+  const hasTimeZone = `EXISTS { VALUES ?_epcis_eventTimeZoneOffset_evidence { ${properties('eventTimeZoneOffset')} }
+      ?event ?_epcis_eventTimeZoneOffset_evidence ?_typeEvidence_eventTimeZoneOffset . }`;
   const noStandardType = `NOT EXISTS { ?event a ?_standardEventType .
       FILTER(?_standardEventType IN (${standardTypes})) }`;
-  const legacyType = `(${standardType} || ((${gs1Type}) && ${timingEvidence} && ${noStandardType}))`;
-  // IF, not ||: Oxigraph evaluates the sides of || in an order of its own.
-  return `FILTER(IF(BOUND(?_declaredEventType), true, ${legacyType} && (${rootEvidence.join(' || ')})))`;
+  // IF, not && or ||: Oxigraph evaluates their sides in an order of its own, and each
+  // EXISTS goes through the list of all graphs. So a resource that cannot be an event,
+  // like the document of a capture, has to be out before the first of them.
+  return `FILTER(IF(BOUND(?_declaredEventType), true,
+    IF(${standardType} || ((${gs1Type}) && ${hasEventTime}),
+      IF(IF(${standardType}, true, ${hasTimeZone} && ${noStandardType}), ${rootEvidence.join(' || ')}, false), false)))`;
 }
 
 /**

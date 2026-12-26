@@ -31,9 +31,9 @@ import {
   isDkgContentHash,
   verifyDkgContentHash,
 } from "@origintrail-official/dkg-core";
-import { findReservedSubjectPrefix, isSkolemizedUri, snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement, SubGraphNotFoundError } from "@origintrail-official/dkg-publisher";
-import { deleteByPatternWithoutCount } from "@origintrail-official/dkg-storage";
-import type { RequestContext } from "./context.js";
+import { findReservedSubjectPrefix, isSkolemizedUri, snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement, subGraphRefusal } from "@origintrail-official/dkg-publisher";
+import { deleteByPatternWithoutCount, type Quad } from "@origintrail-official/dkg-storage";
+import type { RequestContext } from "./context.js"; import { respondSubGraphRefusal } from './knowledge-assets-error-mapping.js';
 import {
   jsonResponse,
   readBody,
@@ -71,6 +71,7 @@ import {
   setExtractionStatusRecord,
 } from "../../extraction-status.js";
 import { authenticatedAgentAddress, SignedRequestRejectedError } from "../../auth.js";
+import { refuseImportOverFinishedAsset } from "./import-over-finished-asset.js";
 
 type AssertionArtifactKind = 'source' | 'markdown' | 'original';
 
@@ -824,27 +825,14 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       // Registered here, or found at the graph's peers like every other write (#3293).
       const resolution = await agent.resolveSubGraphRegistration(contextGraphId!, subGraphName);
       if (!resolution.registered) {
-        const refusal = new SubGraphNotFoundError(contextGraphId!, subGraphName, resolution.detail);
-        return jsonResponse(res, 400, { code: refusal.code, error: refusal.message });
+        respondSubGraphRefusal(res, subGraphRefusal(contextGraphId!, subGraphName, resolution));
+        return;
       }
     } catch (err: any) {
       return jsonResponse(res, 500, {
         error: `Failed to verify sub-graph registration: ${err.message}`,
       });
     }
-  }
-
-  // Persist the original upload to the file store.
-  let fileStoreEntry;
-  try {
-    fileStoreEntry = await fileStore.put(
-      filePart.content,
-      detectedContentType,
-    );
-  } catch (err: any) {
-    return jsonResponse(res, 500, {
-      error: `Failed to store uploaded file: ${err.message}`,
-    });
   }
 
   const assertionUri = contextGraphAssertionUri(
@@ -858,30 +846,10 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
 
   // ── Round 14 Bug 42: per-assertion mutex BEFORE extraction ──
   //
-  // Round 6 originally acquired this lock just before the
-  // snapshot→insert→rollback critical section, AFTER Phase 1 and
-  // Phase 2 extraction had already run. Concurrent imports of the
-  // same assertion name then raced during extraction, and the one
-  // whose extraction finished LAST committed LAST — regardless of
-  // which request arrived first. Final stored state depended on
-  // extraction duration (bytes-to-parse, converter latency, PDF
-  // complexity), not request order.
-  //
-  // Option 42A fix: move the lock acquisition here, before any
-  // extraction work begins. This serializes the entire import-file
-  // handler per assertion name so concurrent imports commit in
-  // request order, not in extraction-finish order.
-  //
-  // Tradeoff: a long-running extraction (large PDF through the
-  // MarkItDown converter) now holds the lock and blocks other
-  // imports of the SAME assertion name for the duration. In
-  // practice, same-name re-imports should be rare (name collision
-  // is usually a user mistake, not a workflow), so this is an
-  // acceptable tradeoff for correctness. Imports of DIFFERENT
-  // assertion names are unaffected — the lock is per-URI, not
-  // global. Async extraction (if/when it lands) will need a
-  // different locking story, but for V10.0's synchronous
-  // extraction this is correct by construction.
+  // One import per asset at a time, from before the first look at the asset
+  // to the answer, so that imports of the same name take effect in the order
+  // in which they arrive, not in the order in which their extraction ends. A
+  // long extraction holds up other imports of the same name only.
   //
   // `releaseLock` is invoked in the outer `finally` block at the
   // bottom of the handler so the next waiter unblocks regardless
@@ -896,7 +864,35 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
   assertionImportLocks.set(assertionUri, chainedLock);
   await previousLock;
 
+  let releaseDraft: () => void = () => {};
   try {
+    const previousExtractionStatusRecord = getExtractionStatusRecord(
+      extractionStatus,
+      assertionUri,
+    );
+    // Asked before anything is stored and again before and after the create,
+    // which leaves a finalized asset alone without saying so: the asset can be
+    // finalized or shared while its file is being read. The last time, other
+    // changes of the asset wait until the draft is replaced.
+    const refused = (hold?: (release: () => void) => void) => refuseImportOverFinishedAsset(
+      ctx, { contextGraphId: contextGraphId!, name: assertionName, subGraphName }, assertionUri, previousExtractionStatusRecord, hold,
+    );
+    const holdDraft = (release: () => void) => { releaseDraft = release; };
+    if (await refused()) return;
+
+    // Persist the original upload to the file store.
+    let fileStoreEntry: Awaited<ReturnType<typeof fileStore.put>>;
+    try {
+      fileStoreEntry = await fileStore.put(
+        filePart.content,
+        detectedContentType,
+      );
+    } catch (err: any) {
+      return jsonResponse(res, 500, {
+        error: `Failed to store uploaded file: ${err.message}`,
+      });
+    }
+
     // ── Phase 1: converter lookup + MD intermediate resolution ──
     // text/markdown is deliberately NOT a registered converter content type.
     // The raw uploaded bytes ARE the Markdown intermediate, so Phase 1 is skipped.
@@ -982,10 +978,6 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         ...details,
       });
     };
-    const previousExtractionStatusRecord = getExtractionStatusRecord(
-      extractionStatus,
-      assertionUri,
-    );
     const importMetaValue = (
       snapshot: Array<{
         subject: string;
@@ -1219,18 +1211,8 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         }));
       };
       const restoreCreateSnapshot = async (
-        metaSnapshot: Array<{
-          subject: string;
-          predicate: string;
-          object: string;
-          graph: string;
-        }>,
-        dataSnapshot: Array<{
-          subject: string;
-          predicate: string;
-          object: string;
-          graph: string;
-        }>,
+        metaSnapshot: Quad[],
+        dataSnapshot: Quad[],
         hadDataGraphBeforeCreate: boolean,
       ): Promise<void> => {
         const restoreErrors: string[] = [];
@@ -1261,19 +1243,10 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         }
       };
 
+      if (await refused()) return;
       let preCreateDataGraphExisted = false;
-      let preCreateDataSnapshot: Array<{
-        subject: string;
-        predicate: string;
-        object: string;
-        graph: string;
-      }>;
-      let preCreateMetaSnapshot: Array<{
-        subject: string;
-        predicate: string;
-        object: string;
-        graph: string;
-      }>;
+      let preCreateDataSnapshot: Quad[];
+      let preCreateMetaSnapshot: Quad[];
       try {
         preCreateDataGraphExisted = await agent.store.hasGraph(assertionUri);
         preCreateDataSnapshot = await snapshotCreateDataGraph();
@@ -1365,6 +1338,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         }
       }
 
+      if (await refused(holdDraft)) return;
       const skippedMetaQuads: Array<{
         subject: string;
         predicate: string;
@@ -1428,15 +1402,23 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       }
 
       let skippedMetaCleanupSucceeded = false;
-      let skippedDataDropSucceeded = false;
+      let draftReplacement: AssertionScopedGraphReplacement | undefined;
       try {
+        // The earlier draft usually lives in its numbered graph. This names the Working Memory graph only.
+        const draftGraph = await agent.publisher.wmGraphUri(contextGraphId!, requestAgentAddress, assertionName, subGraphName);
+        const draft = await snapshotAssertionScopedGraphs(agent.store, draftGraph);
+        // A draft without a number lives in the graph with the asset's name; the snapshot before the create restores that one.
+        draftReplacement = createAssertionScopedGraphReplacement(agent.store, {
+          ...draft, quads: draft.quads.filter((quad) => quad.graph !== assertionUri),
+        });
         await deleteByPatternWithoutCount(agent.store, {
           subject: assertionUri,
           graph: skippedMetaGraph,
         });
         skippedMetaCleanupSucceeded = true;
+        await draftReplacement.drop();
+        // An older version may have left contents in the graph with the asset's name.
         await agent.store.dropGraph(assertionUri);
-        skippedDataDropSucceeded = true;
         await agent.store.insert(skippedMetaQuads);
       } catch (err: any) {
         const writeMsg = err?.message ?? String(err);
@@ -1452,6 +1434,11 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
               `partial _meta cleanup failed: ${partialMetaCleanupErr?.message ?? partialMetaCleanupErr}`,
             );
           }
+        }
+        try {
+          await draftReplacement?.restoreDropped();
+        } catch (dataRollbackErr: any) {
+          rollbackErrors.push(`data rollback failed: ${dataRollbackErr?.message ?? dataRollbackErr}`);
         }
         try {
           await restoreCreateSnapshot(
@@ -1870,6 +1857,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
     // wraps only the assertion.create + snapshot + cleanup + insert
     // + rollback sequence. See the lock-acquisition site above for
     // the full rationale.
+    if (await refused()) return;
     try {
       // Ensure the assertion graph exists even when Phase 2 yields zero
       // content triples, so a completed import always materializes the
@@ -1903,6 +1891,8 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
           return respondWithFailedExtraction(500, message, triples.length);
         }
       }
+
+      if (await refused(holdDraft)) return;
 
       // rc.17 uniform per-KA WM: `assertionCreate` above minted the KA number and
       // registered the canonical `…/_working_memory/{addr}/{number}` graph (plus the
@@ -2169,6 +2159,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
     // the queue — if another waiter has chained on after us, its
     // chained promise has already replaced our slot in the map
     // and we leave it alone.
+    releaseDraft();
     releaseLock();
     if (assertionImportLocks.get(assertionUri) === chainedLock) {
       assertionImportLocks.delete(assertionUri);

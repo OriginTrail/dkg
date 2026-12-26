@@ -10,6 +10,7 @@ import {
 import { PCA_FUNDING_UNKNOWN_CODE, RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE } from '@origintrail-official/dkg-core';
 import { isRpcPreconditionError } from './ack-errors.js';
 import type { ExecutionFailureEvidence } from './async-lift-publisher-types.js';
+import type { PersistedFailedJob } from './async-lift-publisher-utils.js';
 import { isPermanentAuthorCapabilityFailure, decidePublishExceptionFailure, readPublishErrorFacts } from './async-lift-publish-result.js';
 import {
   type LiftJobFailureCode,
@@ -17,6 +18,7 @@ import {
   type LiftJobState,
 } from './lift-job.js';
 import { isStoreOperationProvenNotStarted } from './promote-replay-safety.js';
+import { SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE } from './sub-graph-registration.js';
 import { isKnowledgeAssetWorkspaceHeadCorruptError } from './workspace-resolution.js';
 
 /**
@@ -45,6 +47,25 @@ function isTransientRpcFailure(error: unknown): boolean {
   if (!isRpcPreconditionError(error)) return false;
   try {
     return isTransientRpcTransportFailureWithoutTransaction(error.cause);
+  } catch {
+    return false;
+  }
+}
+
+const OTHER_PUBLISH_OPEN = 'Another publish of this asset is running, or its transaction is not settled yet. '
+  + 'Nothing was sent for this job. The node tries it again by itself until its tries are spent.';
+/** An open transaction holds back a repeat for 15 minutes, longer than the tries of a job last. */
+const UNCOUNTED_WAIT_MS = 30 * 60 * 1000;
+
+/** How long a job has waited, if its last try only met another publish of the asset, soon enough not to be counted. */
+export function uncountedWaitMs({ failure, timestamps }: PersistedFailedJob, now: number): number {
+  const waited = now - timestamps.acceptedAt;
+  return failure.message === OTHER_PUBLISH_OPEN && waited < UNCOUNTED_WAIT_MS ? waited : 0;
+}
+
+function isRegistrationOutcomeOpen(error: unknown): boolean {
+  try {
+    return (error as { registrationOutcomeOpen?: unknown } | null | undefined)?.registrationOutcomeOpen === true;
   } catch {
     return false;
   }
@@ -130,7 +151,19 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
         return 'authority_forbidden';
     }
   }
-  if (structuredCode === 'PUBLISH_INTENT_STALE') return 'publish_intent_stale';
+  // The registration before the publish was refused, and nothing was sent: the name is on chain
+  // and can't be used from this node. The answer stays the same until the user changes something,
+  // for example the members of the graph or a wrong number on the node. So the job ends, and its
+  // message says to queue the publish again after that. A handler that doesn't register before the
+  // publish can meet a name with several numbers itself.
+  if (structuredCode === 'CONTEXT_GRAPH_NAME_TAKEN' || structuredCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS') {
+    return 'authority_forbidden';
+  }
+  // The agent marks what the registration before the publish failed with while its result is open.
+  if (isRegistrationOutcomeOpen(error)) return 'workspace_unavailable';
+  if (structuredCode === 'PUBLISH_INTENT_STALE' || structuredCode === 'PUBLISH_SHARE_EXPIRED') return 'publish_intent_stale';
+  // The agent asks about other publishes of the asset before it signs one for the job.
+  if (structuredCode === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS') return 'workspace_unavailable';
   // The EVM adapter rejects this before signing or broadcasting. Keep it in
   // the validated retry lane, where an operator can raise the cap or wait for
   // the base fee to fall. It must never create durable transaction evidence.
@@ -140,6 +173,9 @@ function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJo
   // before the write-ahead, so nothing was signed, and the fence ends on its own:
   // the auto-retry lane, like a transient workspace read.
   if (structuredCode === RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE) return 'workspace_unavailable';
+  // The graph's owner has not answered yet for a sub-graph this node does not
+  // know. Raised before anything is signed; the next attempt asks again.
+  if (structuredCode === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE) return 'workspace_unavailable';
   // GH#2273 — multi-valued SWM head: transient local corruption the sync
   // repair heals, NOT a stale intent; the queued request may still be
   // byte-identical to what the head certified at admission.
@@ -260,10 +296,18 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
     const code = classified.requiresProof && !dependencyRetrySafe ? 'validation_unknown' : classified.code;
     const { cause } = classified;
     // Never serialize the cause: store responses and content guards can embed private payloads.
+    const errorCode = readPublishErrorFacts(error).code;
+    const nameTaken = errorCode === 'CONTEXT_GRAPH_NAME_TAKEN' || errorCode === 'CONTEXT_GRAPH_NAME_HASH_AMBIGUOUS';
     const diagnosticMessage = code === 'validation_unknown' ? 'Publication validation failed for an unknown reason'
       : cause === 'store_read_transport' ? 'Publication validation dependency read was interrupted'
       : cause === 'content' ? 'Publication payload failed deterministic validation'
-      : staged ? `Publication validation failed (${code})` : message;
+      : errorCode === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' ? OTHER_PUBLISH_OPEN
+      : code === 'workspace_unavailable' && isRegistrationOutcomeOpen(error) ? 'The context graph is being registered on chain, and the result is not known yet. '
+        + 'Nothing was published for this job. The node tries it again by itself until its tries are spent.'
+      : errorCode === 'PUBLISH_SHARE_EXPIRED' ? 'The share of this asset has expired while the job waited, so nothing was published. '
+        + 'Share the asset again, then queue the publish again.'
+      : staged ? `Publication validation failed (${code})`
+      : nameTaken ? `${message} This job has ended. When the reason is gone, queue the publish again.` : message;
     return prepareLiftJobFailure({
       failedFromState: origin, code, message: diagnosticMessage, errorPayloadRef,
       validationDiagnostic: { ...(staged ? { stage: staged.stage } : {}), cause },

@@ -90,9 +90,23 @@ export type ChainEventLogEventScanIdentity =
  */
 export interface ChainEventLogEventScanLease {
   readonly throughBlockNumber: number;
-  /** How far that is below the last head the log saw. For log lines only. */
+  /** The first block the log holds. A scan that starts below it is read from an endpoint. */
+  readonly coveredFromBlock: number;
+  /** How far the horizon is below the last head the log saw. For log lines only. */
   readonly blocksBehindHead?: number;
   holds(): Promise<boolean>;
+}
+
+/**
+ * What a lane that must notice events soon asks of the log before it borrows a
+ * horizon: a head read this recent, and every block up to that head covered.
+ *
+ * It decides whether a lease is granted and is not part of `holds()`. The rows
+ * a lane is reading do not change as the head ages, so a scan that is under way
+ * finishes under the lease it has.
+ */
+export interface ChainEventLogEventScanFreshness {
+  readonly maxHeadAgeMs: number;
 }
 
 /**
@@ -175,6 +189,7 @@ export interface ChainEventLogBinding {
    */
   readEventScanLease?(
     identity: ChainEventLogEventScanIdentity,
+    freshness?: ChainEventLogEventScanFreshness,
   ): Promise<ChainEventLogEventScanLease | undefined>;
   /**
    * Hub rotations out of the log, or `undefined` when the log cannot prove it

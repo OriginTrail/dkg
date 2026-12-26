@@ -120,7 +120,7 @@ import {
   mapPublishResultToLiftJobSuccess,
   type AsyncLiftPublishFailureInput,
 } from './async-lift-publish-result.js';
-import { isKnowledgeAssetPublishPreconditionFailure, decideExecutionFailure } from './async-lift-execution-failure.js';
+import { isKnowledgeAssetPublishPreconditionFailure, decideExecutionFailure, uncountedWaitMs } from './async-lift-execution-failure.js';
 import { AsyncLiftWalletFunding } from './async-lift-wallet-funding.js';
 import { isInheritedTxHashAccounted } from './lift-job-tx-hash-accounting.js';
 import { prepareAsyncPublishPayload, type AsyncPreparedPublishPayload, type LiftResolvedPublishSlice } from './async-lift-publish-options.js';
@@ -222,7 +222,8 @@ class InvalidLiftPublishResultError extends Error {
 /**
  * GH#2270 — why a failed job is being reaccepted, stated by the caller rather than inferred.
  *  - `retry` CONSUMES one attempt of the shared budget: the automatic sweep and the operator's
- *    `retry()` are both bounded by it, which is what stops a failing job looping forever.
+ *    `retry()` are both bounded by it, which is what stops a failing job looping forever. Only a
+ *    refusal for funds can consume none (#3639).
  *  - `freshClientMandate` RE-ARMS it: a client re-submitting a byte-identical request is new
  *    authority to publish, and the alternative — minting a replacement job for a subject whose
  *    budget is spent — is the durability violation GH#2270 forbids.
@@ -742,7 +743,10 @@ export class TripleStoreAsyncLiftPublisher
         }
         return existing.job.jobId;
       }
-      if (existing?.job) {
+      // A job that has spent its tries runs again only for the very same request. For a newer share it is history.
+      const isSpent = existing !== null && isFailedJob(existing.job) && !isHeldForChainProof(existing.job)
+        && existing.job.retries.retryCount >= existing.job.retries.maxRetries;
+      if (existing && !isSpent) {
         throw new AsyncLiftJobConflictError(
           `Knowledge asset VM publish is already queued for "${request.name}" in context graph "${request.contextGraphId}" with a different share intent`,
           existing.job.jobId,
@@ -1233,7 +1237,7 @@ export class TripleStoreAsyncLiftPublisher
         // Inline completion: the normal result path owns this record from here, so a recorded
         // receipt hint has no consumer left (the early lane requires a DETACHED execution).
         this.executorProofHints.delete(claimed.jobId);
-        return { kind: 'published' as const, publishResult };
+        return { kind: 'published' as const, publishResult, recoveryCanRepair: canReleaseOnReceiptHint };
       },
     });
     if (executionAttempt.kind === 'ambiguousBroadcast') {
@@ -1247,6 +1251,11 @@ export class TripleStoreAsyncLiftPublisher
     if (executionAttempt.value.kind === 'detached') {
       return executionAttempt.value.job;
     }
+    if (executionAttempt.value.recoveryCanRepair) {
+      const held = await this.jobAwaitingLocalRepair(claimed.jobId, executionAttempt.value.publishResult);
+      // As for an ambiguous broadcast, processNext() pokes recovery once it releases the job.
+      if (held) return held;
+    }
     // Queue mutations deliberately sit outside business catches. Ownership loss is control flow
     // for processNext(), while a local persistence fault must escape to recovery rather than be
     // reclassified as a publish failure.
@@ -1255,6 +1264,35 @@ export class TripleStoreAsyncLiftPublisher
       executionAttempt.value.publishResult,
       { publicByteSize },
     );
+  }
+
+  /**
+   * GH#2962 — the detached path's certificate rule for a publish that completed inline, which also
+   * happens when the RPC-acceptance checkpoint could not be written. The chain confirmed the
+   * transaction, but a required local write failed. A finalized job is never repaired, so keep this
+   * one transaction-bearing: chain proof finalizes it after the repair, without a second send.
+   *
+   * Only a record that already names the confirmed transaction can wait. A job without one is still
+   * `validated`, which recovery hands to a worker again; that would send a second transaction.
+   *
+   * And only if recovery can settle it, because the wait holds the wallet. The capability is asked
+   * again here: before execution the signed operation was unknown and read as an update, and an
+   * adapter can support one kind without the other. A seal without a pinned asset id (only old
+   * records) can never be matched to its transaction.
+   */
+  private async jobAwaitingLocalRepair(
+    jobId: string,
+    result: AsyncKnowledgeAssetVmPublishExecutionResult,
+  ): Promise<LiftJob | null> {
+    if (result?.status !== 'confirmed' || !result.onChainResult || result.localFinalizationComplete === true) return null;
+    const job = await this.getRequiredJob(jobId);
+    if ((job.status !== 'broadcast' && job.status !== 'included')
+      || job.broadcast.txHash !== result.onChainResult.txHash
+      || pinnedPublishIdentityKaId(job) === undefined) return null;
+    const canSettle: boolean = this.chainProofCapableForWallet?.(
+      job.broadcast.walletId, queuedLiftOperationKind(job),
+    ) ?? true;
+    return canSettle ? job : null;
   }
 
   private async recordWorkerPublishResult(
@@ -2115,10 +2153,10 @@ export class TripleStoreAsyncLiftPublisher
   private async commitFailure(
     current: LiftJob,
     scope: LiftJobTransitionScope,
-    failure: LiftJobFailureDecision,
+    failure: LiftJobFailureDecision, retryNotBefore = 0,
   ): Promise<LiftJob> {
     const next = this.buildTransitionJob(current, 'failed', { failure: failure.metadata });
-    const failed = this.scheduleRetryIfEligible(next);
+    const failed = this.scheduleRetryIfEligible(next, retryNotBefore);
     this.assertJobMatchesStatus(failed);
     return await scope.commit(failed, 'failed', failure.detail);
   }
@@ -2888,6 +2926,7 @@ export class TripleStoreAsyncLiftPublisher
       ? asyncAdmissionUsage.beginLiftWalletWrite(canonical.claim.walletId, this.now()) : undefined;
     try { await this.persistJobRecord(canonical); } finally { finish?.(); }
     const { status, jobId } = canonical;
+    if (canonical.inclusion) this.walletFunding.recordPayment(canonical.timestamps.broadcastAt, canonical.broadcast?.walletId);
     if (status === 'accepted') completionTrace.acceptedPrimaryCommitted(jobId);
     if (status === 'finalized') {
       completionTrace.terminalPrimaryCommitted(jobId);
@@ -3077,8 +3116,8 @@ export class TripleStoreAsyncLiftPublisher
       now: () => this.now(),
     });
     // #3591 — the wallet that was refused leaves the claim rotation before the commit releases it.
-    if (failure.metadata.code === 'insufficient_funds' && current.claim) this.walletFunding.recordRefusal(current.claim.walletId, error);
-    return await this.commitFailure(current, scope, failure);
+    const retryNotBefore = failure.metadata.code === 'insufficient_funds' && current.claim ? this.walletFunding.recordRefusal(current.claim.walletId, error, current.jobId) : 0;
+    return await this.commitFailure(current, scope, failure, retryNotBefore);
   }
 
   private async recordBroadcastProgressBeforeSend(session: WorkerLiftJobClaimSession, params: {
@@ -3255,7 +3294,7 @@ export class TripleStoreAsyncLiftPublisher
     return Math.max(1, Math.round(delay * (1 + this.retryJitterRatio * (2 * this.rand() - 1))));
   }
 
-  private scheduleRetryIfEligible(job: LiftJob): LiftJob {
+  private scheduleRetryIfEligible(job: LiftJob, notBefore: number): LiftJob {
     if (!isFailedJob(job) || !this.isAutomaticallyRetryable(job)) return job;
     // The ONE composition (documented on jitteredBackoff): jitter the CAPPED
     // exponential, clamp back under the ceiling — capped retries spread
@@ -3271,7 +3310,8 @@ export class TripleStoreAsyncLiftPublisher
       ...job,
       timestamps: {
         ...job.timestamps,
-        nextRetryAt: now + delay,
+        // The usual pause grows with the tries that count; one that is not counted waits as long as the job has so far.
+        nextRetryAt: Math.max(now + delay, now + Math.min(this.retryBackoffMaxMs, uncountedWaitMs(job, now)), notBefore),
         updatedAt: now,
       },
     };
@@ -3324,7 +3364,10 @@ export class TripleStoreAsyncLiftPublisher
       ...reset,
       retries: {
         ...reset.retries,
-        retryCount: intent.kind === 'freshClientMandate' ? 0 : current.retries.retryCount + 1,
+        // #3639 — a refusal for funds can spend no retry (`spendsRetry`), nor does a wait for another
+        // publish of the asset (`uncountedWaitMs`). The count stays as it is then, so what other failures spent stays spent.
+        retryCount: intent.kind === 'freshClientMandate' ? 0
+          : current.retries.retryCount + (this.walletFunding.spendsRetry(current) && !uncountedWaitMs(current, retriedAt) ? 1 : 0),
         lastRetryReason: current.failure.code,
       },
       timestamps: {

@@ -77,6 +77,7 @@
  */
 
 import type { CGMemberEnumeration } from './enumerate-cg-members.js';
+import { SWM_FANOUT_PEER_NEGATIVE_TTL_MS } from './swm-fanout-peer-selection.js';
 
 /**
  * Top-up callback. Invoked when the watchdog fires (gossip-only
@@ -164,6 +165,8 @@ export interface TrackInput {
    * it applies to subscribers, which gossip also reaches.
    */
   directMembers?: readonly string[];
+  /** The share goes into a root that the author catalog carries: see {@link SwmAckQuorum.noteRefused}. */
+  carriedByCatalog?: boolean;
   /**
    * The wire bytes that went out via gossip. Held in the tracking
    * record so the watchdog can pass them to {@link SubstrateTopUp}
@@ -284,6 +287,14 @@ export interface SwmAckQuorum {
    */
   dropPeer(shareOperationId: string, peerId: string): void;
   /**
+   * A member refused the share for good. It takes a share the catalog carries
+   * ({@link TrackInput.carriedByCatalog}) from there, so it is no longer
+   * expected and not a miss; nor is it expected for the graph's next such
+   * shares for as long as a topic fan-out leaves a refuser out. No effect on
+   * other shares, or on a member that acknowledged.
+   */
+  noteRefused(shareOperationId: string, peerId: string): void;
+  /**
    * What notes that a member answered the share "retryable", on the first send
    * or a watchdog top-up: it declined it for now. A send takes it while the
    * share is tracked and holds it until the members answer, as an answer can
@@ -339,6 +350,7 @@ interface TrackedRecord {
   watchdogFired: boolean;
   enumerationSource: CGMemberEnumeration['source'];
   directMembers: readonly string[];
+  carriedByCatalog: boolean;
   /** Members that answered the share "retryable"; see {@link SwmAckQuorum.declinedForNowNoter}. */
   declinedForNow: Set<string>;
   onAcked?: (peerId: string) => void;
@@ -349,6 +361,9 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
   const now = deps.now ?? (() => Date.now());
   const observers = deps.observers ?? {};
   const records = new Map<string, TrackedRecord>();
+  /** Until when a member's refusal of a catalog-carried share of a graph is remembered. */
+  const carriedRefusals = new Map<string, number>();
+  const refusalKey = (cgId: string, peerId: string): string => `${cgId}\0${peerId}`;
 
   let trackedCount = 0;
   let completedCount = 0;
@@ -462,13 +477,16 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       if (records.has(input.shareOperationId)) return;
 
       const threshold = clamp01(input.quorumThreshold ?? DEFAULT_QUORUM_THRESHOLD);
-      const expectedMembers = new Set(input.expectedMembers);
+      const startedAtMs = now();
+      const expectedMembers = new Set(input.carriedByCatalog
+        ? input.expectedMembers.filter((peerId) => (carriedRefusals.get(refusalKey(input.cgId, peerId)) ?? 0) <= startedAtMs)
+        : input.expectedMembers);
+      if (expectedMembers.size === 0) return;
       const acked = new Set<string>();
       for (const p of input.preAckedFromSubstrate ?? []) {
         if (expectedMembers.has(p)) acked.add(p);
       }
 
-      const startedAtMs = now();
       const record: TrackedRecord = {
         shareOperationId: input.shareOperationId,
         cgId: input.cgId,
@@ -483,6 +501,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
         watchdogFired: false,
         enumerationSource: input.enumerationSource,
         directMembers: (input.directMembers ?? []).filter((peerId) => expectedMembers.has(peerId)),
+        carriedByCatalog: input.carriedByCatalog === true,
         declinedForNow: new Set<string>(),
         ...(input.onAcked === undefined ? {} : { onAcked: input.onAcked }),
         ...(input.onEnded === undefined ? {} : { onEnded: input.onEnded }),
@@ -592,6 +611,21 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       // denominator past the quorum threshold. Mirror the `onAck`
       // / `track` paths' completion check.
       if (isSettled(record)) {
+        completeRecord(record);
+      }
+    },
+
+    noteRefused(shareOperationId: string, peerId: string): void {
+      const record = records.get(shareOperationId);
+      if (!record?.carriedByCatalog || record.acked.has(peerId) || !record.expectedMembers.delete(peerId)) return;
+      // Bounded; forgetting early only means one more warning.
+      if (carriedRefusals.size >= 4096) carriedRefusals.clear();
+      carriedRefusals.set(refusalKey(record.cgId, peerId), now() + SWM_FANOUT_PEER_NEGATIVE_TTL_MS);
+      // Nobody left to hear from: neither completed nor expired.
+      if (record.expectedMembers.size === 0) {
+        records.delete(shareOperationId);
+        reportEnded(record, []);
+      } else if (isSettled(record)) {
         completeRecord(record);
       }
     },

@@ -25,6 +25,8 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
+import { PrivateContentAccessRecords } from './private-content-access.js';
+import type { PrivateContentOpenToAll } from './private-content-open-to-all.js';
 import { resolveKnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 
 const DKG_NS = 'http://dkg.io/ontology/';
@@ -46,6 +48,8 @@ interface KAMetaBase {
 interface GraphScopedKAMeta extends KAMetaBase {
   contentScopeVersion: typeof GRAPH_KA_CONTENT_SCOPE_VERSION;
   scope: GraphKnowledgeAssetScope;
+  /** The graph with the metadata of a published version. A shared draft has none. */
+  metadataGraph?: string;
   privateTripleCount: number;
   rootEntities: [];
   rootEntity?: never;
@@ -83,18 +87,42 @@ export class AccessHandler {
   private readonly store: TripleStore;
   private readonly graphManager: GraphManager;
   private readonly privateStore: PrivateContentStore;
+  private readonly privateAccess: PrivateContentAccessRecords;
   private readonly eventBus: EventBus;
 
   constructor(store: TripleStore, eventBus: EventBus) {
     this.store = store;
     this.graphManager = new GraphManager(store);
     this.privateStore = new PrivateContentStore(store, this.graphManager);
+    this.privateAccess = new PrivateContentAccessRecords(store, this.privateStore);
     this.eventBus = eventBus;
   }
 
   get handler(): StreamHandler {
     return async (data, peerId) => {
       return this.handleAccess(data, peerId.toString());
+    };
+  }
+
+  /**
+   * The asset if this node gives its private part to every peer that asks for it, else undefined.
+   *
+   * Decided by the same lookups as a request. Gives out no private content and changes nothing.
+   */
+  async privateContentOpenToAll(kaUal: string): Promise<PrivateContentOpenToAll | undefined> {
+    const meta = await this.lookupKAMeta(kaUal);
+    if (!meta || meta.hasInvalidExplicitPolicy || !(await this.preparePrivatePayload(meta))) return undefined;
+    const version = meta.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION ? meta : undefined;
+    // Of a version that came from another node, this node knows that it has a private part, but does not have it.
+    if (version && !(await this.privateAccess.holds(version))) return undefined;
+    if ((await this.resolveAccess(meta))?.accessPolicy !== 'public') return undefined;
+    return {
+      ual: version?.scope.ual ?? kaUal,
+      contextGraphId: meta.contextGraphId,
+      ...(meta.subGraphName === undefined ? {} : { subGraphName: meta.subGraphName }),
+      state: version && !version.metadataGraph ? 'shared' : 'published',
+      ...(version ? { assertionVersion: version.scope.assertionVersion } : {}),
+      ...(meta.privateTripleCount ? { privateTripleCount: meta.privateTripleCount } : {}),
     };
   }
 
@@ -124,14 +152,18 @@ export class AccessHandler {
         return this.deny('No private triples available for this KA');
       }
 
-      const effectivePolicy = this.resolveAccessPolicy(meta, true);
+      const access = await this.resolveAccess(meta);
+      if (!access) {
+        return this.deny('Access denied: this node has no access record for the private part of this version');
+      }
+      const effectivePolicy = access.accessPolicy;
 
       // Enforce access policy (cheap peerId checks first, before expensive crypto)
       if (effectivePolicy === 'ownerOnly') {
-        if (!meta.publisherPeerId || meta.publisherPeerId === 'unknown') {
+        if (!access.publisherPeerId || access.publisherPeerId === 'unknown') {
           return this.deny('Access denied: owner identity missing for owner-only policy');
         }
-        if (meta.publisherPeerId && fromPeerId !== meta.publisherPeerId) {
+        if (access.publisherPeerId && fromPeerId !== access.publisherPeerId) {
           this.eventBus.emit(DKGEvent.ACCESS_RESPONSE, {
             kaUal: request.kaUal,
             requester: fromPeerId,
@@ -140,10 +172,10 @@ export class AccessHandler {
           return this.deny('Access denied: owner-only policy');
         }
       } else if (effectivePolicy === 'allowList') {
-        if (!meta.allowedPeers || meta.allowedPeers.length === 0) {
+        if (!access.allowedPeers || access.allowedPeers.length === 0) {
           return this.deny('Access denied: allow list missing or empty');
         }
-        if (!meta.allowedPeers.includes(fromPeerId)) {
+        if (!access.allowedPeers.includes(fromPeerId)) {
           this.eventBus.emit(DKGEvent.ACCESS_RESPONSE, {
             kaUal: request.kaUal,
             requester: fromPeerId,
@@ -377,6 +409,7 @@ export class AccessHandler {
       scope: metadata.scope,
       rootEntities: [],
       contextGraphId: metadata.contextGraphId,
+      metadataGraph: metadata.metadataGraph,
       subGraphName: metadata.subGraphName,
       privateMerkleRoot: metadata.privateMerkleRoot,
       privateTripleCount: metadata.privateTripleCount,
@@ -491,9 +524,15 @@ export class AccessHandler {
     };
   }
 
-  private resolveAccessPolicy(meta: KAMeta, hasPrivate: boolean): AccessPolicy {
-    if (meta.accessPolicy) return meta.accessPolicy;
-    return hasPrivate ? 'ownerOnly' : 'public';
+  /** Who may read the private part: this node's own record of it. A root-scoped asset has only its metadata. */
+  private async resolveAccess(meta: KAMeta): Promise<{
+    accessPolicy: AccessPolicy;
+    publisherPeerId?: string;
+    allowedPeers?: string[];
+  } | undefined> {
+    return meta.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
+      ? this.privateAccess.read(meta, meta.metadataGraph)
+      : { ...meta, accessPolicy: meta.accessPolicy ?? 'ownerOnly' };
   }
 
   private deny(reason: string): Uint8Array {
