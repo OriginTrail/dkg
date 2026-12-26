@@ -140,13 +140,13 @@ export async function share(curator: DKGAgent, contextGraphId: string, name: str
   await curator.assertion.promote(contextGraphId, name);
 }
 
-/** What the member reads of `name` in the graph's Shared Working Memory. */
-export async function received(member: DKGAgent, contextGraphId: string, name: string, timeoutMs?: number): Promise<number> {
+/** The values that the member reads of what `share` shared as `name`; it waits until they are exactly that one. */
+export async function received(member: DKGAgent, contextGraphId: string, name: string, timeoutMs?: number): Promise<string[]> {
   return eventually(
     () => member.query(
       `SELECT ?name WHERE { <urn:test:${name}> <${NAME}> ?name }`, { contextGraphId, includeSharedMemory: true },
-    ).then((result) => result.bindings.length, () => 0),
-    (count) => count > 0,
+    ).then(({ bindings }) => bindings.map((row) => row['name'] ?? ''), () => []),
+    (values) => values.length === 1 && values[0] === `"${name}"`,
     timeoutMs,
   );
 }

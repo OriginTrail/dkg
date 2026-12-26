@@ -254,7 +254,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(await confirmed()).toBe(false);
     expect(await joinState(member.agent, contextGraphId, member.address)).toEqual(approved);
     await share(curator.agent, contextGraphId, 'after');
-    expect(await received(member.agent, contextGraphId, 'after')).toBe(1);
+    expect(await received(member.agent, contextGraphId, 'after')).toEqual(['"after"']);
   }, 120_000);
 
   it('gives way to the join by hand of another agent while the node publishes its profile', async () => {
@@ -463,7 +463,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     after.agent.subscribeToContextGraph(contextGraphId, onDemand);
     expect(await eventually(() => after.agent.hasConfirmedMetaState(contextGraphId), Boolean, 40_000)).toBe(true);
     await share(curator.agent, contextGraphId, 'after');
-    expect(await received(after.agent, contextGraphId, 'after')).toBe(1);
+    expect(await received(after.agent, contextGraphId, 'after')).toEqual(['"after"']);
     expect(requests()).toEqual([]);
     expect(after.agent.subscribedContextGraphs.get(contextGraphId)).toMatchObject({ subscribed: true, syncMode: 'on-demand' });
     expect([...subscriptions.keys()]).not.toContain(contextGraphId);

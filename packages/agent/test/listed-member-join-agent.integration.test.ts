@@ -440,7 +440,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       await remember(...args).finally(() => read.mockRestore());
     });
     agent.subscribeToContextGraph(contextGraphId, { onChainId });
-    expect(await received(agent, contextGraphId, 'before', 45_000)).toBe(1);
+    expect(await received(agent, contextGraphId, 'before', 45_000)).toEqual(['"before"']);
     expect(remembered).toHaveBeenCalled();
     expect(intentsOf(agent).get(contextGraphId)).toBe(address.toLowerCase());
   }, 60_000);
