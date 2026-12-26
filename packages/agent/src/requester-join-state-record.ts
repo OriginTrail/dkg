@@ -19,11 +19,17 @@ export interface RequesterJoinRequestState {
   /** Ownership generation paired with curatorAgentAddress. */
   curatorAuthorityEra?: string;
   /**
-   * The node sent this request by itself, for a subscription (#2862). Its
-   * approval must not go beyond that subscription. Absent on a request the
-   * user made.
+   * The node sent this request by itself, for a subscription, and chose its
+   * agent (#2862). Its approval must not go beyond that subscription. Absent on
+   * a request the user made.
    */
   automatic?: true;
+  /**
+   * The node sent a pending request of the user's again, for a subscription.
+   * The agent stays the user's choice, and the approval subscribes the graph as
+   * the approval of theirs would, unless they have left it by then.
+   */
+  repeated?: true;
   /**
    * When the request was sent, in ms since the epoch. Stored with it, before it
    * goes out, so that neither a restart nor a new subscription shortens the time
@@ -106,6 +112,7 @@ export const REQUESTER_JOIN_STATE_CURATOR_AGENT =
 export const REQUESTER_JOIN_STATE_CURATOR_ERA =
   'urn:dkg:local:requester-join-state:curator-authority-era';
 export const REQUESTER_JOIN_STATE_AUTOMATIC = 'urn:dkg:local:requester-join-state:automatic';
+export const REQUESTER_JOIN_STATE_REPEATED = 'urn:dkg:local:requester-join-state:repeated';
 export const REQUESTER_JOIN_STATE_SENT_AT = 'urn:dkg:local:requester-join-state:sent-at-ms';
 
 export function requesterJoinStateKey(contextGraphId: string, agentAddress: string): string {
@@ -121,7 +128,7 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
 
 /** The stored states of `subjects`, each with its subject as `?request`. */
 export function requesterJoinStateQuery(subjects: readonly string[]): string {
-  return `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra ?automatic ?sentAt ?request WHERE {
+  return `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra ?automatic ?repeated ?sentAt ?request WHERE {
     VALUES ?request { ${subjects.map((subject) => `<${subject}>`).join(' ')} }
     GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
       ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
@@ -130,6 +137,7 @@ export function requesterJoinStateQuery(subjects: readonly string[]): string {
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CURATOR_AGENT}> ?curatorAgentAddress . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_AUTOMATIC}> ?automatic . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_REPEATED}> ?repeated . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_SENT_AT}> ?sentAt . }
     }
   }`;
@@ -156,6 +164,7 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     ...(curatorPeerId ? { curatorPeerId } : {}),
     ...(hasValidCuratorBinding ? { curatorAgentAddress, curatorAuthorityEra } : {}),
     ...(value('automatic') === 'true' ? { automatic: true } : {}),
+    ...(value('repeated') === 'true' ? { repeated: true } : {}),
     ...(/^[0-9]{1,15}$/u.test(sentAt) ? { sentAt: Number(sentAt) } : {}),
   };
 }
@@ -174,6 +183,7 @@ export function requesterJoinStateRows(state: RequesterJoinRequestState): Array<
       [REQUESTER_JOIN_STATE_CURATOR_ERA, `"${curatorAuthorityEra}"`] as const,
     ] : []),
     ...(state.automatic === true ? [[REQUESTER_JOIN_STATE_AUTOMATIC, '"true"'] as const] : []),
+    ...(state.repeated === true ? [[REQUESTER_JOIN_STATE_REPEATED, '"true"'] as const] : []),
     ...(sentAt === undefined ? [] : [[REQUESTER_JOIN_STATE_SENT_AT, `"${sentAt}"`] as const]),
   ];
 }

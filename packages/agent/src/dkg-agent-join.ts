@@ -1300,7 +1300,7 @@ export class JoinRequestMethods extends DKGAgentBase {
    * The same for a request the node sends by itself. It never replaces a
    * decision, which may have arrived while the request was prepared, and
    * `isNext` has the last word, on what the user asked for until now. A request
-   * of the user's that it replaces stays the user's.
+   * of the user's that it replaces stays their choice of agent (`repeated`).
    */
   async startAutomaticJoinRequest(
     this: DKGAgent,
@@ -1317,7 +1317,8 @@ export class JoinRequestMethods extends DKGAgentBase {
       const requests = await this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()]);
       if (!isNext(requests)) return { kind: 'superseded' };
       await this.writePendingRequesterJoinRequest(
-        contextGraphId, agentAddress, requestGeneration, curatorPeerId, previous === null || previous.automatic === true,
+        contextGraphId, agentAddress, requestGeneration, curatorPeerId,
+        previous === null || previous.automatic === true ? { automatic: true } : { repeated: true },
       );
       return { kind: 'started', previous };
     });
@@ -1329,7 +1330,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentAddress: string,
     requestGeneration: string,
     curatorPeerId: string,
-    automatic = false,
+    byNode: Pick<RequesterJoinRequestState, 'automatic' | 'repeated'> = {},
   ): Promise<void> {
     if (!isJoinRequestGeneration(requestGeneration)) {
       throw new Error('Invalid join request generation');
@@ -1342,7 +1343,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       requestGeneration,
       status: 'pending',
       curatorPeerId: trustedCuratorPeerId,
-      ...(automatic ? { automatic } : {}),
+      ...byNode,
       sentAt: Date.now(),
     });
   }

@@ -502,8 +502,10 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(await state()).toMatchObject({ status: 'pending', automatic: true });
     await member.agent.forwardJoinRequest(...await request());
     expect(await state()).not.toHaveProperty('automatic');
+    // What the node sends for an on-demand subscription is still the user's request, which asks for more.
+    member.agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false, syncMode: 'on-demand' });
     await member.agent.forwardAutomaticJoinRequest(...await request(), always, always);
-    expect(await state()).toMatchObject({ status: 'pending' });
+    expect(await state()).toMatchObject({ status: 'pending', repeated: true });
     expect(await state()).not.toHaveProperty('automatic');
     expect(saved.subscriptions.has(contextGraphId)).toBe(false);
     // The node stops before the metadata has arrived, whose sync would store the subscription as well.
@@ -521,6 +523,49 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(after.agent.subscribedContextGraphs.get(contextGraphId)).toMatchObject({ syncMode: 'always-on', pendingMeta: true });
     await connect(after.agent, curator.agent);
     expect(await eventually(() => after.agent.hasConfirmedMetaState(contextGraphId), Boolean, 60_000)).toBe(true);
+  }, 120_000);
+
+  it.each([
+    ['does not subscribe a graph again', 'the node sent again', true], ['still subscribes a graph', 'only the user sent', false],
+  ])('%s after the user left it, for a request by hand that %s, also after a restart', async (_what, _who, again) => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const saved = savedRows();
+    const before = await startNode('Member', chain, saved);
+    await connect(before.agent, curator.agent);
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
+    const request = async () => [
+      contextGraphId, await before.agent.signJoinRequest(contextGraphId), 'member', curator.agent.peerId,
+    ] as const;
+    await before.agent.forwardJoinRequest(...await request());
+    before.agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false, onChainId });
+    if (again) await before.agent.forwardAutomaticJoinRequest(...await request(), always, always);
+    const sent = await joinState(before.agent, contextGraphId, before.address);
+    expect(sent).toMatchObject({ status: 'pending' });
+    expect(sent?.repeated).toBe(again ? true : undefined);
+    before.agent.unsubscribeFromContextGraph(contextGraphId);
+    await before.agent.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {}); // What is queued.
+    await before.agent.stop();
+
+    // The curator decides after the restart.
+    const after = await startNode('Member', chain, { wallet: before.wallet, dataDir: before.dataDir, ...saved });
+    await connect(after.agent, curator.agent);
+    const isSubscribed = () => after.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed === true;
+    expect(isSubscribed()).toBe(false);
+    const decided = vi.spyOn(after.agent, 'decideRequesterJoinRequest');
+    const approvals = joinMessagesOf(curator.agent);
+    await curator.agent.approveJoinRequest(contextGraphId, after.address, curator.address);
+    expect(await answerOf(decided)).toMatchObject({ kind: again ? 'withdrawn' : 'approved' });
+    expect(await eventually(approvals, ([first]) => first?.answer !== undefined)).toMatchObject([{
+      message: { type: 'join-approved', contextGraphId, agentAddress: after.address },
+      answer: { type: 'fulfilled', delivered: true, response: { ok: true, ...(again ? { skipped: true } : {}) } },
+    }]);
+    expect(isSubscribed()).toBe(!again);
+    expect(saved.subscriptions.get(contextGraphId)?.subscribed === true).toBe(!again);
+    expect([...saved.memberships.values()].filter(({ source }) => source === 'join-approved')).toHaveLength(again ? 0 : 1);
+    expect(await joinState(after.agent, contextGraphId, after.address)).toEqual(
+      again ? sent : expect.objectContaining({ status: 'approved' }),
+    );
   }, 120_000);
 
   it.each([

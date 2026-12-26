@@ -201,20 +201,23 @@ export interface ApprovedJoinSubscription {
 
 /**
  * The user asked for the join of a request sent by hand, which therefore
- * subscribes the graph for good. A request the node sent by itself keeps what
- * the user chose, as `readSubscription` has it at the time: they may leave the
+ * subscribes the graph for good. What the node sent by itself is for a
+ * subscription, as `readSubscription` has it at the time: the user may leave the
  * graph, or subscribe it another way, while the approval is applied. Without a
- * subscription there is nothing to approve any more (`withdrawn`).
+ * subscription there is nothing to approve any more (`withdrawn`). With one, a
+ * request of the user's that the node repeated still subscribes it for good, and
+ * one with an agent the node chose keeps the mode.
  */
 export function approvedJoinSubscription(
   contextGraphId: string,
-  request: { readonly automatic?: true },
+  request: { readonly automatic?: true; readonly repeated?: true },
   readSubscription: () => Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
 ): ApprovedJoinSubscription | 'withdrawn' {
   const current = (): ContextGraphSyncMode | 'withdrawn' => {
-    if (request.automatic !== true) return 'always-on';
+    if (request.automatic !== true && request.repeated !== true) return 'always-on';
     const subscription = readSubscription();
-    return subscription?.subscribed === true ? subscription.syncMode ?? 'always-on' : 'withdrawn';
+    if (subscription?.subscribed !== true) return 'withdrawn';
+    return request.repeated === true ? 'always-on' : subscription.syncMode ?? 'always-on';
   };
   const syncMode = current();
   if (syncMode === 'withdrawn') return 'withdrawn';
