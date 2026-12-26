@@ -4457,9 +4457,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // The reconciler owns the continuation policy: productive slices, stale
       // bindings, and explicit provider rotations continue immediately, while
       // pending-only historical inventory yields to the periodic sweep.
+      // A graph keeps its place while it waits when its row is stored again
+      // with a change: its next pass works on the row as it is then.
       const localAdmissionWait = {
         signal: lifecycleSignal,
-        isCurrent: isTargetCurrent,
+        isCurrent: () => isTargetCurrent() || stillReconciled(),
         canAdmit: () => this.vmRecoverySyncAdmissionAvailable(localCgId),
       };
       if (isTargetCurrent() && result.localAdmissionDeferred) {

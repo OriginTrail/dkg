@@ -203,6 +203,55 @@ describe('VM recovery under node-local admission pressure', () => {
     }
   });
 
+  it('keeps its next turn when its subscription is stored again while it waits', async () => {
+    // The end of a graph's first catch-up stores its subscription with the
+    // result, and a slice of its download has often just given its turn away.
+    const { h, internals, cursor } = await reconcilingHost({ targetCount: 4, maxOrdinalsPerPass: 2 });
+    const following = new Set([localCgId]);
+    internals.isVmReconcileTargetSelected = (contextGraphId: string) => following.has(contextGraphId);
+    // As in production, a pass works on the subscription as it was when it started.
+    let stored = {};
+    const resolveTarget = internals.resolveVmReconcileTarget;
+    internals.resolveVmReconcileTarget = async () => ({ ...await resolveTarget(), sub: stored });
+    internals.isVmReconcileTargetCurrent = (_cg: string, target: { sub: object }) => target.sub === stored;
+    const passes: string[] = [];
+    let whileItWaits = (): void => { stored = {}; };
+    const runtime = new VmReconcileSchedulingRuntime(
+      async (key, source) => {
+        passes.push(key);
+        if (key === localCgId) return internals.executeVmReconcileForCg(key, source);
+        whileItWaits();
+        return undefined;
+      },
+      vi.fn(),
+    );
+    internals.vmReconcileScheduling = runtime;
+    vi.useFakeTimers();
+    try {
+      const waitingGraph = () => runtime.retryLocalAdmission('waiting-graph', { isCurrent: () => true, canAdmit: () => true });
+      waitingGraph();
+      await runtime.dispatch(localCgId, 'live');
+      await runtime.waitForIdle();
+      expect(passes).toEqual([localCgId, 'waiting-graph', localCgId]);
+      expect(cursor.watermark).toBe(4);
+
+      // A graph that is no longer followed gives its place up.
+      passes.length = 0;
+      Object.assign(cursor, { watermark: 0, scanOrdinal: 0 });
+      cursor.ahead.clear();
+      h.recovered.clear();
+      whileItWaits = () => { stored = {}; following.clear(); };
+      waitingGraph();
+      await runtime.dispatch(localCgId, 'live');
+      await runtime.waitForIdle();
+      expect(passes).toEqual([localCgId, 'waiting-graph']);
+    } finally {
+      await runtime.close();
+      vi.useRealTimers();
+      await h.agent.stop();
+    }
+  });
+
   it('stops the entire slice after one zero-work local rejection', async () => {
     const h = await harness();
     const sync = vi.fn(async () => ({ admission: 'local-admission-deferred' as const, disposition: 'incomplete' as const, result: emptyResult() }));
