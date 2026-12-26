@@ -32,7 +32,7 @@ type Methods = {
   noteRfc64CatalogReplayPeerDisconnectedV1(peer: string): void;
 };
 
-function joinedNode() {
+function joinedNode(promote: () => Promise<void> = async () => undefined) {
   const methods = Rfc64CatalogMethods.prototype as unknown as Methods;
   const dispatcher = new Rfc64BackgroundWorkDispatcherV1(vi.fn());
   const connected = new Set([CURATOR, MEMBER, OUTSIDER]);
@@ -52,7 +52,8 @@ function joinedNode() {
       },
     },
     rfc64BackgroundWorkDispatcherV1: dispatcher,
-    promoteRfc64OwnerSignedSwmInventoriesV1: async () => undefined,
+    log: { warn: vi.fn(), debug: vi.fn() },
+    promoteRfc64OwnerSignedSwmInventoriesV1: promote,
     rfc64CatalogReplayRecoveryRuntimeV1: () => ({ status: () => ({ failed: false, unverified: false }) }),
     requestRfc64CatalogHeadReplaysFromConnectedPeersV1: async () => {
       const transport = methods.rfc64CatalogReplayTransportV1.call(host as never);
@@ -214,6 +215,25 @@ describe('the requests of a joined member while another member refuses it', () =
     clearInterval(demands);
     expect(asked.length).toBeGreaterThan(0);
     await dispatcher.closeAndDrain();
+  });
+
+  it.each([
+    ['while it waits', 0],
+    ['during a round', 200],
+  ])('reach the peers although the former list is never carried over and new demands arrive %s', async (_when, promoteMs) => {
+    const node = joinedNode(async () => {
+      if (promoteMs > 0) {
+        if (node.rounds() === 0) node.recover({});
+        await new Promise((resolve) => { setTimeout(resolve, promoteMs); });
+      }
+      throw new Error('not carried over yet');
+    });
+    node.recover({});
+    const demands = setInterval(() => node.recover({}), 3_000);
+    await vi.advanceTimersByTimeAsync(5_500);
+    clearInterval(demands);
+    expect(node.rounds()).toBeGreaterThan(0);
+    await node.dispatcher.closeAndDrain();
   });
 
   it('take one round when only a node outside of the graph is refused, or without a join', async () => {
