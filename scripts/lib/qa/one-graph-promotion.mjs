@@ -459,6 +459,55 @@ export function transferLifetime(logText, admissions, isTransfer, readings = [])
 }
 
 /**
+ * How many assets of a graph a node still had to fetch at the moment `by`, and
+ * of how many: the count its log gives at the end of each of its passes over
+ * the graph's assets on chain (`reconcile <graph>: watermark ... (head=24,
+ * processed=10, reconciled=7, pending=17)`). { missing, of } of the last pass
+ * that had ended by then, or null when none had.
+ */
+export function assetsMissing(logText, graphId, by = Infinity) {
+  const marker = new RegExp(`reconcile ${escapeRegExp(graphId)}: watermark .*\\(head=(\\d+), .*pending=(\\d+)\\)`);
+  let last = null;
+  for (const line of String(logText ?? '').split('\n')) {
+    const found = marker.exec(line);
+    const time = found ? lineTime(line) : null;
+    if (time && time.at <= by) last = { missing: Number(found[2]), of: Number(found[1]) };
+  }
+  return last;
+}
+
+/**
+ * The longest time the transfer stood still while the node missed assets of its
+ * graph: from the last evidence of one admission's work (a log line of its
+ * operation, or a reading of `readings` that shows it in the slot) to the next
+ * admission, or to `until` after the last one. Returns { ms, missing, of },
+ * with ms 0 when it never stood still, or null when the log gives no count
+ * (assetsMissing).
+ */
+export function transferStandstill(logText, admissions, isTransfer, graphId, { until, readings = [] }) {
+  if (!assetsMissing(logText, graphId, until)) return null;
+  const own = admissions.filter(admission => !admission.reserved && isTransfer(admission) && admission.at <= until);
+  const lastSeen = new Map(own.map(admission => [admission.ctx, admission.at]));
+  const seen = (ctx, at) => { if (lastSeen.has(ctx)) lastSeen.set(ctx, Math.max(lastSeen.get(ctx), at)); };
+  for (const line of String(logText ?? '').split('\n')) {
+    const time = lineTime(line);
+    if (time) seen(time.ctx, time.at);
+  }
+  for (const reading of readings) {
+    const holder = slotHolder(reading, admissions, isTransfer);
+    if (holder.state === 'transfer') for (const { ctx } of holder.candidates) seen(ctx, Number.isFinite(reading.sentAt) ? reading.sentAt : reading.at);
+  }
+  let longest = { ms: 0, missing: 0, of: 0 };
+  own.forEach((admission, i) => {
+    const next = own[i + 1]?.at ?? until;
+    const ms = next - lastSeen.get(admission.ctx);
+    const left = assetsMissing(logText, graphId, next);
+    if (left?.missing > 0 && ms > longest.ms) longest = { ms, ...left };
+  });
+  return longest;
+}
+
+/**
  * When a report reached a node, as far as the node's reads can date it:
  * `dating` keeps, for each read, when the last read that did not find what
  * it waits for was sent (`lastMissSentAt`; a read is answered as of some
@@ -584,14 +633,18 @@ export function deliveryEvidence(contended, through) {
  * held the general slot throughout the window of its arrival
  * (transferHeldThrough); for a promotion (`delivery`), deliveryEvidence,
  * whose `how` says which proof held. It passes only with that evidence and a
- * receipt within the transfer's life. A receipt after the transfer ended,
- * one without that evidence, or one whose readings cannot be placed leaves
- * the case not exercised and fails. A result that failed, or a pair that was
- * never received, is returned as it is.
+ * receipt within the transfer's life. A receipt after the transfer ended or
+ * while it stood still (`left`, the graph's assetsMissing at the receipt, says
+ * which), one without that evidence, or one whose readings cannot be placed
+ * leaves the case not exercised and fails. A result that failed, or a pair
+ * that was never received, is returned as it is.
  */
-export function busyReceiptOutcome(result, { received, life, held, delivery = false }) {
+export function busyReceiptOutcome(result, { received, life, held, left = null, delivery = false }) {
   if (result.outcome !== 'pass' || received === null || received === undefined) return result;
-  if (!life || received > life.to) return { outcome: 'fail', text: `${result.text}; not exercised: the transfer of the large graph had ended by then` };
+  if (!life || received > life.to) {
+    const why = life && left?.missing > 0 ? `stood still by then, with ${left.missing} of its ${left.of} assets missing` : 'had ended by then';
+    return { outcome: 'fail', text: `${result.text}; not exercised: the transfer of the large graph ${why}` };
+  }
   if (!held?.held) {
     const missing = delivery ? 'the transfer never held the general slot between the promotion and the delivery' : 'no reading shows the transfer holding the general slot throughout the moments the report can have arrived';
     return { outcome: 'fail', text: `${result.text}; not exercised: ${missing} (${held?.why ?? 'no reading'})` };

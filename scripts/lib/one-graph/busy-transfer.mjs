@@ -31,17 +31,21 @@
 // the transfer held the slot at some reading between the promotion and the
 // last read that still missed the delivery (the delivery contended with it),
 // or held it throughout the delivery's window; the watch of each promotion
-// starts before its publish request, so that a fast delivery is dated too. Either receipt must fall within the transfer's life; one
-// that does not, or lacks that evidence, leaves the case not exercised. The
-// readings are kept in the run's folder.
+// starts before its publish request, so that a fast delivery is dated too.
+// Either receipt must fall within the transfer's life; one that does not, or
+// lacks that evidence, leaves the case not exercised. Meanwhile the transfer
+// itself must go on: the case fails when it stands still for longer than
+// STANDSTILL_MS while edgeB misses assets of the large graph, by the count
+// edgeB logs at the end of each of its passes. The readings are kept in the
+// run's folder.
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { brief, sleep, waitFor } from '../member-sharing/devnet.mjs';
 import { heldAt } from '../member-sharing/observation.mjs';
 import {
-  admissionPolicyProblem, arrivalWindow, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableSyncAttempts, pairOutcome,
-  parseAdmissions, slotHolder, transferContended, transferHeldThrough, transferLifetime, transferOccupancy,
+  admissionPolicyProblem, arrivalWindow, assetsMissing, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableSyncAttempts, pairOutcome,
+  parseAdmissions, slotHolder, transferContended, transferHeldThrough, transferLifetime, transferOccupancy, transferStandstill,
 } from '../qa/one-graph-promotion.mjs';
 import { settled } from './reports.mjs';
 
@@ -53,6 +57,10 @@ const SHARE_ATTEMPTS = 6;
 // them: after a receipt that does not count, how long edgeA waits for another
 // admission of the transfer before taking the transfer as ended (default).
 const TRANSFER_GAP_MS = 10_000;
+// How long the transfer may stand still while edgeB misses assets of the large
+// graph. Between two of its admissions lie a few seconds; a node that waits for
+// its next periodic sweep to go on stands still for up to a minute.
+const STANDSTILL_MS = 30_000;
 
 /**
  * One reading of a node's sync slots: the running operations of every lane
@@ -95,7 +103,7 @@ function readSlots(devnet, node) {
 }
 
 /**
- * The case. `ctx` is { devnet, edges, graphs, io, report, caseId, boundMs, transferGapMs,
+ * The case. `ctx` is { devnet, edges, graphs, io, report, caseId, boundMs, transferGapMs, standstillMs,
  * stamp, ensureDefinition, promote }; `main` is the graph, `large` the large
  * graph (published), `promotions` the reports the curator promotes while the
  * transfer runs. `ensureDefinition(node, graph, caseId)` is the suite's
@@ -104,7 +112,8 @@ function readSlots(devnet, node) {
  * gaps), resolving to when the promotion was confirmed, or null;
  * `transferGapMs` is how long, after a receipt that does not count, edgeA
  * waits for another admission of the transfer before taking it as ended
- * (default TRANSFER_GAP_MS). Returns the
+ * (default TRANSFER_GAP_MS), and `standstillMs` how long the transfer may
+ * stand still with assets missing (default STANDSTILL_MS). Returns the
  * records of the reports shared in the window and the reports promoted, for
  * the cases after it: { shared, promoted }.
  */
@@ -244,10 +253,16 @@ export async function busyEdge(ctx, main, large, promotions) {
         const since = delivery ? contentionSince({ answeredAt: pair.from, requestedAt: pair.notBefore, attempts: syncAttempts }) : null;
         held = delivery ? deliveryEvidence(transferContended(since, window?.after, slots.readings, all, isTransfer), through) : through;
       }
-      const verdict = busyReceiptOutcome(result, { received, life, held, delivery });
+      const left = received === null ? null : assetsMissing(log, large.id, received);
+      const verdict = busyReceiptOutcome(result, { received, life, held, left, delivery });
       if (pair.kind === 'swm' && pair !== lastAttempt) report.note(`case ${caseId}: an earlier share: ${verdict.text}`);
       else (verdict.outcome === 'pass' ? report.pass : report.fail)(caseId, verdict.text);
     }
+    const still = transferStandstill(log, all, isTransfer, large.id, { until, readings: slots.readings });
+    const allowed = ctx.standstillMs ?? STANDSTILL_MS;
+    if (!still) report.fail(caseId, `${edgeB.label}'s log does not say how many assets of the large graph it misses`);
+    else if (still.ms > allowed) report.fail(caseId, `${edgeB.label}'s transfer of the large graph stood still for ${secs(still.ms)} s with ${still.missing} of its ${still.of} assets missing`);
+    else report.pass(caseId, `${edgeB.label}'s transfer of the large graph never stood still for more than ${secs(allowed)} s with assets missing (longest: ${secs(still.ms)} s)`);
     const occupancy = transferOccupancy({ readings: slots.readings, admissions: all, isTransfer, from, until });
     const reserved = all.filter(admission => admission.reserved && admission.label.startsWith(`shared-memory:${main.id}:`) && admission.at >= from - 1000 && admission.at <= until);
     report.note(`case ${caseId}: the transfer ran ${life ? `${life.admissions} admission(s) from ${secs(life.from - subscribedAt)} s to ${secs(life.to - subscribedAt)} s after the subscribe` : 'no admission'}; in the window of ${secs(until - from)} s, ${occupancy.transfer} of ${occupancy.total} slot readings show it in the general slot; ${countLogLines(log, 'Sync backpressure rejected ', { from, until })} sync admission(s) refused, ${reserved.length} pull(s) of the graph in the reserved shared-memory slot`);

@@ -9,8 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  admissionPolicyProblem, arrivalWindow, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableStart, durableSyncAttempts,
-  pairOutcome, parseAdmissions, slotHolder, transferContended, transferHeldThrough, transferLifetime, transferOccupancy,
+  admissionPolicyProblem, arrivalWindow, assetsMissing, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableStart, durableSyncAttempts,
+  pairOutcome, parseAdmissions, slotHolder, transferContended, transferHeldThrough, transferLifetime, transferOccupancy, transferStandstill,
 } from '../qa/one-graph-promotion.mjs';
 import { sharedMemoryScope } from '../qa/member-sharing.mjs';
 import { createReport } from '../member-sharing/report.mjs';
@@ -108,6 +108,45 @@ test('the transfer lives from its first admission to the last line of its admiss
   assert.equal(transferLifetime('', [], isTransfer), null);
 });
 
+// A transfer that stopped after 7 of 24 assets and went on 82 s later, in the lines of the node that ran it.
+const STOPPED_LOG = [
+  '2026-12-26 15:01:42 system p1 [DKGAgent] reconcile 0xabc/one-graph-large-1: watermark held at 0 (head=24, processed=10, reconciled=0, pending=24)',
+  '2026-12-26 15:01:44 sync aaaa [DKGAgent] Sync backpressure running durable:0xabc/one-graph-large-1:QP4sWZbL (global inflight=1/1, queued=0/0)',
+  '2026-12-26 15:01:45 sync aaaa [DKGAgent] Exact batch committed asset=0 committedAssets=1',
+  '2026-12-26 15:01:49 sync bbbb [DKGAgent] Sync backpressure running durable:0xabc/one-graph-large-1:QP4sWZbL (global inflight=1/1, queued=0/0)',
+  '2026-12-26 15:01:56 sync bbbb [DKGAgent] Exact batch committed asset=5 committedAssets=6',
+  '2026-12-26 15:01:57 system p2 [DKGAgent] reconcile 0xabc/one-graph-large-1: watermark held at 0 (head=24, processed=10, reconciled=7, pending=17)',
+  '2026-12-26 15:01:58 sync eeee [DKGAgent] Sync backpressure running durable:0xabc/one-graph-main-1:QP4sWZbL (global inflight=1/1, queued=0/0)',
+  '2026-12-26 15:02:02 system p3 [DKGAgent] reconcile 0xabc/one-graph-large-1: watermark held at 0 (head=24, processed=10, reconciled=0, pending=17)',
+  '2026-12-26 15:03:18 sync cccc [DKGAgent] Sync backpressure running durable:0xabc/one-graph-large-1:QP4sWZbL (global inflight=1/1, queued=0/0)',
+].join('\n');
+
+test('the log says at the end of each pass how many assets of a graph the node still misses', () => {
+  const at = time => new Date(`2026-12-26T${time}`).getTime();
+  assert.equal(assetsMissing(STOPPED_LOG, '0xabc/one-graph-large-1', at('15:01:41')), null);
+  assert.deepEqual(assetsMissing(STOPPED_LOG, '0xabc/one-graph-large-1', at('15:01:50')), { missing: 24, of: 24 });
+  assert.deepEqual(assetsMissing(STOPPED_LOG, '0xabc/one-graph-large-1'), { missing: 17, of: 24 });
+  assert.equal(assetsMissing(STOPPED_LOG, '0xabc/one-graph-main-1'), null);
+  assert.equal(assetsMissing(undefined, '0xabc/one-graph-large-1'), null);
+  assert.deepEqual(assetsMissing('2026-12-26 15:05:29 system p9 [DKGAgent] reconcile g: watermark 0 -> 24 (head=24, processed=0, reconciled=0, pending=0)', 'g'), { missing: 0, of: 24 });
+});
+
+test('a transfer that pauses with assets missing stands still; one that is complete, or at work quietly, does not', () => {
+  const at = time => new Date(`2026-12-26T${time}`).getTime();
+  const still = (log, until, readings) => transferStandstill(log, parseAdmissions(log), isTransfer, '0xabc/one-graph-large-1', { until: at(until), readings });
+  assert.deepEqual(still(STOPPED_LOG, '15:02:51'), { ms: 55_000, missing: 17, of: 24 });
+  assert.deepEqual(still(STOPPED_LOG, '15:03:40'), { ms: 82_000, missing: 17, of: 24 });
+  // The work of another graph in between does not make it go on, and before it stopped its longest gap was 4 s.
+  assert.deepEqual(still(STOPPED_LOG, '15:01:56'), { ms: 4000, missing: 24, of: 24 });
+  // Complete after the second admission: what comes then is no standstill.
+  assert.deepEqual(still(STOPPED_LOG.replaceAll('pending=17', 'pending=0'), '15:03:10'), { ms: 4000, missing: 24, of: 24 });
+  // The last admission is still in the slot at 15:03:58, by a reading, although it logged nothing since 15:03:18.
+  const quiet = [reading(at('15:03:58'), 20, [durable(39_700)])];
+  assert.deepEqual(still(STOPPED_LOG.split('\n').slice(-2).join('\n'), '15:04:00', quiet), { ms: 2000, missing: 17, of: 24 });
+  // Without the count nothing is told.
+  assert.equal(still(TRANSFER_LOG, '15:02:51'), null);
+});
+
 test('a receipt counts as made while the transfer held the slot only with a reading right after it that shows an older admission of it', () => {
   const admissions = parseAdmissions(TRANSFER_LOG);
   const second33 = new Date('2026-10-16T01:16:33.400').getTime();
@@ -165,6 +204,9 @@ test('a busy Edge\'s receipt passes only while an admission of the transfer held
   // After the transfer ended, or with no transfer at all.
   assert.match(busyReceiptOutcome(held, { received: life.to + 1, life, held: during }).text, /not exercised: the transfer of the large graph had ended by then$/);
   assert.match(busyReceiptOutcome(held, { received: inside, life: null, held: during }).text, /had ended by then$/);
+  // Stopped with assets missing is not ended.
+  assert.match(busyReceiptOutcome(held, { received: life.to + 1, life, held: during, left: { missing: 17, of: 24 } }).text, /; not exercised: the transfer of the large graph stood still by then, with 17 of its 24 assets missing$/);
+  assert.match(busyReceiptOutcome(held, { received: life.to + 1, life, held: during, left: { missing: 0, of: 24 } }).text, /had ended by then$/);
   // A failed check, or a pair never received, stays as it is.
   const missed = { outcome: 'fail', text: 'NOT in shared memory' };
   assert.equal(busyReceiptOutcome(missed, { received: inside, life, held: during }), missed);
@@ -392,11 +434,15 @@ function busyDevnet({ dir, cg, large, edgeB, transfer, reportDelayMs }) {
         : [...rows(swm, `${sharedMemoryScope(cg, 'reports')}/0xaa/1`), ...rows(vm, `did:dkg:context-graph:${cg}/reports/_verifiable_memory/1`)];
     return ok({ result: { type: 'bindings', bindings } });
   };
-  // The log holds the line of each admission that has started by the time it is read.
-  const admissions = () => transfer.filter(admission => admission.from <= Date.now())
-    .map((admission, i) => `${logStamp(admission.from)} sync op${i} [DKGAgent] Sync backpressure running durable:${large.id}:Peer${i} (global inflight=1/1, queued=0/0)`).join('\n');
+  // The log holds the line of each admission that has started by the time it is read. After each one the node
+  // logs how many of the large graph's 24 assets it misses: `left` of them, none unless the script says so.
+  const pass = (at, left) => `${logStamp(at)} system pass [DKGAgent] reconcile ${large.id}: watermark held at 0 (head=24, processed=10, reconciled=0, pending=${left})`;
+  const log = () => [pass(transfer[0].from - 1000, 24), ...transfer.filter(admission => admission.from <= Date.now()).flatMap((admission, i) => [
+    `${logStamp(admission.from)} sync op${i} [DKGAgent] Sync backpressure running durable:${large.id}:Peer${i} (global inflight=1/1, queued=0/0)`,
+    ...(admission.until <= Date.now() ? [pass(admission.until, admission.left ?? 0)] : []),
+  ])].join('\n');
   return {
-    devnet: { dir, api, logSize: () => 0, logSince: node => (node === edgeB ? admissions() : '') },
+    devnet: { dir, api, logSize: () => 0, logSince: node => (node === edgeB ? log() : '') },
     // An earlier report of edgeA's, in every node's shared memory.
     earlier: (n, author) => {
       const subject = `urn:one-graph:E:${n}`;
@@ -412,7 +458,7 @@ function busyDevnet({ dir, cg, large, edgeB, transfer, reportDelayMs }) {
   };
 }
 
-function busyCase({ transfer, reportDelayMs, promotions = [], boundMs = 1500, transferGapMs = 10_000 }) {
+function busyCase({ transfer, reportDelayMs, promotions = [], boundMs = 1500, transferGapMs = 10_000, standstillMs }) {
   const dir = mkdtempSync(join(tmpdir(), 'one-graph-busy-'));
   const cg = '0xabc/one-graph-main-1';
   const main = { key: 'main', id: cg, resolved: cg, sub: 'reports' };
@@ -427,7 +473,7 @@ function busyCase({ transfer, reportDelayMs, promotions = [], boundMs = 1500, tr
   const records = promotions.map(({ n }) => ({ ...scripted.earlier(n, edgeA), graph: main }));
   const promoted = [];
   const ctx = {
-    devnet: scripted.devnet, edges: { curator, edgeA, edgeB }, graphs: { subscribe: async () => Date.now() }, io, report, caseId: 6, boundMs, transferGapMs, stamp: 'S',
+    devnet: scripted.devnet, edges: { curator, edgeA, edgeB }, graphs: { subscribe: async () => Date.now() }, io, report, caseId: 6, boundMs, transferGapMs, standstillMs, stamp: 'S',
     ensureDefinition: async () => { throw new Error('the transfer was seen: no definition remedy expected'); },
     // The curator's promotion: refused, or edgeB finalizes it locally `deliveredAfterMs` after the request, before the answer comes.
     promote: async (_caseId, record) => {
@@ -486,10 +532,24 @@ test('the busy case fails as not exercised when the report reached edgeB only af
   }
 });
 
+test('the busy case fails a transfer that stands still with assets missing, and says so of a report that came then', { timeout: 20_000 }, async () => {
+  const now = Date.now();
+  const scenario = busyCase({ transfer: [{ from: now - 300, until: now + 900, left: 17 }], reportDelayMs: 2500, boundMs: 4000, transferGapMs: 1000, standstillMs: 2000 });
+  try {
+    await scenario.run();
+    const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
+    assert.equal(failed.length, 2, scenario.lines.join('\n'));
+    assert.match(failed[0], /"edgeA while edgeB is busy 1 \(1\)" .* at node9 \(edgeB\): .*; not exercised: the transfer of the large graph stood still by then, with 17 of its 24 assets missing$/);
+    assert.match(failed[1], /: node9 \(edgeB\)'s transfer of the large graph stood still for \d+ s with 17 of its 24 assets missing$/);
+  } finally {
+    scenario.cleanup();
+  }
+});
+
 test('a receipt in a gap between the transfer\'s admissions does not end the attempts: a later one inside the next admission passes', { timeout: 30_000 }, async () => {
   const now = Date.now();
   // The first admission ends at 0.9 s, the next starts at 3.5 s; each report reaches edgeB 1.5 s after its create.
-  const scenario = busyCase({ transfer: [{ from: now - 300, until: now + 900 }, { from: now + 3500, until: now + 60_000 }], reportDelayMs: 1500, boundMs: 3000 });
+  const scenario = busyCase({ transfer: [{ from: now - 300, until: now + 900, left: 17 }, { from: now + 3500, until: now + 60_000 }], reportDelayMs: 1500, boundMs: 3000 });
   try {
     const { shared } = await scenario.run();
     assert.deepEqual(shared.map(record => record.value), ['edgeA while edgeB is busy 1 (1)', 'edgeA while edgeB is busy 2 (2)']);
