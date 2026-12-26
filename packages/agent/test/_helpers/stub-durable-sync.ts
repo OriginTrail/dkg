@@ -12,6 +12,7 @@ export function stubDurableSync(
     runGraphOwnedDurableRecoveryRound: async (request: AgentGraphOwnedRecoveryRequest) => ({
       result: await sync(request.remotePeerId, [request.contextGraphId], undefined, undefined, undefined, request.options),
       decision: { strategy: 'legacy' },
+      admission: 'work-started',
     }),
     runLegacyDurableSyncDetailed: async (_ctx: unknown, ...args: Parameters<typeof sync>) => ({
       result: await sync(...args),

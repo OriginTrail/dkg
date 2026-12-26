@@ -42,7 +42,7 @@ function recoveryHost() {
   const ensurePeerConnected = vi.fn(async (_peerId: string) => undefined);
   const slicedPeerIds: string[] = [];
   const host = {
-    config: {},
+    config: { syncContextGraphs: [CG] },
     started: true,
     node: { stopSignal: undefined, libp2p: { getConnections: () => [] } },
     syncCheckpoints: new MemorySyncCheckpointStore(),
@@ -66,6 +66,7 @@ function recoveryHost() {
     advance: (ms: number) => { now += ms; },
     makeReachable: () => { reachable = true; },
     recover: () => LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(host as never, CG),
+    recovering: () => LifecycleSyncMethods.prototype.countRecoveringContextGraphs.call(host as never),
     admit: (label: string) => LifecycleSyncMethods.prototype.ensurePeerAdmittedForRecovery
       .call(host as never, PEER, createOperationContext('sync'), label),
   };
@@ -134,14 +135,29 @@ describe('durable recovery and a peer whose identity probe backs off (GH#3579)',
     // A recovery round leaves the peer out before it asks.
     await expect(h.recover()).resolves.toMatchObject({ outcome: 'no-progress' });
     expect(syncProgressUsage.take()).toMatchObject({
-      probeFailures: 0, peerSkips: 4, skippedPeers: 1, graphsRecovering: 0,
+      probeFailures: 0, peerSkips: 4, skippedPeers: 1,
     });
+    // Nobody was asked for the graph, so the node says nothing about it.
+    expect(h.recovering()).toBe(0);
+
+    // The next probe fails too. Its warning is suppressed, and it counts all the same.
+    h.advance(20_000);
+    await expect(h.admit('Sync reconciler')).resolves.toBe(false);
+    expect(h.sendIdentityProbe).toHaveBeenCalledTimes(2);
+    expect(h.log.warn).toHaveBeenCalledOnce();
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 1, probeFailedPeers: 1, peerSkips: 0 });
 
     // An admitted peer is neither.
-    h.advance(20_000);
+    h.advance(60_000);
     h.makeReachable();
     await expect(h.admit('Sync reconciler')).resolves.toBe(true);
     expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 0, peerSkips: 0 });
+    // Its answer ends short: now the graph recovers, for as long as the node syncs it.
+    await h.recover();
+    expect(h.slicedPeerIds).toEqual([PEER]);
+    expect(h.recovering()).toBe(1);
+    h.host.config.syncContextGraphs = [];
+    expect(h.recovering()).toBe(0);
   });
 
   it('still warns for an admission failure that no other owner logs, and rethrows a caller abort', async () => {

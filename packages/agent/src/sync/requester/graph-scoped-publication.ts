@@ -2,14 +2,16 @@
 import { removeCopyOfReplacedVersion, withMaterializationLocks } from '@origintrail-official/dkg-publisher';
 import { storeLaneInflightLimit, type AtomicAssetReplacement, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset, GraphScopedMaterializationOutcome } from './graph-scoped-materialization.js';
-import { prepareGraphScopedReplacementUnderLock } from './graph-scoped-replacement.js';
+import { prepareGraphScopedReplacementUnderLock, type HeldCopy } from './graph-scoped-replacement.js';
 
 /** One physical publication lifetime for singleton and grouped recovery. */
 export async function executeGraphScopedPublication<T extends GraphScopedMaterializationOutcome>(params: {
   store: TripleStore; assets: readonly VerifiedGraphScopedAsset[]; options: QueryOptions;
   assertCurrent(): void; shouldQuarantineCommitted?(): boolean;
   lockAlreadyHeldByCaller?: boolean; requireCurrentMetadata: boolean;
-  stale(): T; complete(): T;
+  stale(): T;
+  /** `contentAdded`: an asset's stored copy is known to have lacked content that was written now. */
+  complete(contentAdded: boolean): T;
   /**
    * Given, the outcome when every asset is a same-version replay the store
    * already holds exactly: nothing is written. A binding that changed
@@ -26,7 +28,7 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
     // own preparations. Unknown lane capacity conservatively permits one member.
     const width = storeLaneInflightLimit(params.store, options.priority) ?? 1;
     const replacements: AtomicAssetReplacement[] = [];
-    let held = 0;
+    const heldCopies: HeldCopy[] = [];
     for (let offset = 0; offset < assets.length; offset += width) {
       // Drain every started preparation before inspecting failures or releasing locks.
       const prepared = await Promise.allSettled(assets.slice(offset, offset + width).map(asset =>
@@ -37,11 +39,11 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
         if (result.status === 'rejected') throw result.reason;
         if (!result.value) return params.stale();
         replacements.push(result.value.replacement);
-        if (result.value.held) held += 1;
+        heldCopies.push(result.value.heldCopy);
       }
     }
     assertCurrent();
-    if (params.unchanged && held === replacements.length && !params.shouldQuarantineCommitted?.()) {
+    if (params.unchanged && heldCopies.every(copy => copy === 'exact') && !params.shouldQuarantineCommitted?.()) {
       return params.unchanged();
     }
     for (const asset of assets) {
@@ -56,7 +58,7 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
       await params.quarantine(replacements.map(a => ({ ...a, graphQuads: [], metadataQuads: [] })), commitOptions);
       return 'quarantined';
     }
-    return params.complete();
+    return params.complete(heldCopies.includes('other'));
   };
   return params.lockAlreadyHeldByCaller ? apply()
     : withMaterializationLocks(assets, apply, { signal: options.signal });

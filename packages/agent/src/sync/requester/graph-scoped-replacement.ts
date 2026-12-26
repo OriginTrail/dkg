@@ -4,17 +4,26 @@ import { readCurrentAssertionVersion, mergeSameVersionGraphKnowledgeAssetMetadat
 import type { AtomicAssetReplacement, Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js';
 
+/**
+ * What the store holds of the replacement's version before it is written:
+ * - `exact`: just what the replacement would write, so committing it would change nothing;
+ * - `same-values`: every value of the replacement and no other, but some in another number of rows. A
+ *   store can keep two rows with one value as one, and then writing them again leaves that same copy;
+ * - `other`: other content, another version, or none. Writing the replacement adds or repairs content;
+ * - `unknown`: a copy of this version that the store did not let us read, or that nobody asked about.
+ */
+export type HeldCopy = 'exact' | 'same-values' | 'other' | 'unknown';
+
 export interface PreparedGraphScopedReplacement {
   readonly replacement: AtomicAssetReplacement;
-  /** The store already holds exactly what `replacement` would write: committing it would change nothing. */
-  readonly held: boolean;
+  readonly heldCopy: HeldCopy;
 }
 
 /** Caller owns the per-asset lock and the stale/publication outcome policy. */
 export async function prepareGraphScopedReplacementUnderLock(params: {
   store: TripleStore; asset: VerifiedGraphScopedAsset; options: QueryOptions;
   assertCurrent: () => void; requireCurrentMetadata: boolean;
-  /** On a same-version replay, read the stored copy and say whether it already is the replacement. */
+  /** On a same-version replay, read the stored copy and compare it with the replacement. */
   detectHeldCopy?: boolean;
 }): Promise<PreparedGraphScopedReplacement | undefined> {
   const { store, asset, options, assertCurrent, requireCurrentMetadata } = params;
@@ -34,10 +43,10 @@ export async function prepareGraphScopedReplacementUnderLock(params: {
   assertCurrent();
   const replacement = { graphUri: asset.assertionGraph, graphQuads: asset.dataQuads,
     metaGraphUri: asset.metaGraph, metadataSubject: asset.ual, metadataQuads: metadata };
-  const held = params.detectHeldCopy === true && current !== undefined
-    && await storeHoldsReplacement(store, replacement, current, options);
+  let heldCopy: HeldCopy = version === asset.assertionVersion ? 'unknown' : 'other';
+  if (params.detectHeldCopy && current) heldCopy = await compareHeldCopy(store, replacement, current, options);
   assertCurrent();
-  return { replacement, held };
+  return { replacement, heldCopy };
 }
 
 async function readCurrentMetadata(store: TripleStore, metaGraph: string, ual: string, options: QueryOptions): Promise<Quad[] | undefined> {
@@ -56,34 +65,36 @@ const termRow = ({ subject, predicate, object }: Row): string => `${subject}\0${
 const distinctRows = (rows: readonly Row[]): Row[] => [...new Map(rows.map(row => [termRow(row), row])).values()];
 
 /**
- * Whether `stored` is `expected`, row for row. Terms are compared in the canonical form that the
+ * Compares `stored` with `expected`, row for row. Terms are compared in the canonical form that the
  * protocol hashes into a Merkle leaf, because every store may return a literal in its own form of
  * the same value, such as an `xsd:dateTime` with or without `.000`. Two expected rows can have one
  * canonical form, so each stored row stands for one expected row only: the check of held content
  * counts the rows too, and refuses a copy that lacks one of the two.
  */
-function sameRows(stored: readonly Row[], expected: readonly Row[]): boolean {
-  if (stored.length !== expected.length) return false;
-  const canonicalRow = (row: Row): string => termRow({ ...row, object: canonicalizeObjectTermForHash(row.object) });
-  const open = new Map<string, number>();
-  for (const row of expected.map(canonicalRow)) open.set(row, (open.get(row) ?? 0) + 1);
-  return stored.map(canonicalRow).every((row) => {
-    const left = open.get(row) ?? 0;
-    open.set(row, left - 1);
-    return left > 0;
-  });
+function compareRows(stored: readonly Row[], expected: readonly Row[]): Exclude<HeldCopy, 'unknown'> {
+  const byValue = (rows: readonly Row[]): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      const value = termRow({ ...row, object: canonicalizeObjectTermForHash(row.object) });
+      counts.set(value, (counts.get(value) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const held = byValue(stored);
+  const wanted = byValue(expected);
+  if (held.size !== wanted.size || [...wanted.keys()].some(value => !held.has(value))) return 'other';
+  return [...wanted].every(([value, rows]) => held.get(value) === rows) ? 'exact' : 'same-values';
 }
 
 /**
- * Whether committing `replacement` would leave the store as it is: the subject's
- * metadata rows are exactly the replacement's, and its assertion graph holds
- * exactly the replacement's rows. A blank node answers no, as does a read the
- * store refuses; the caller then writes, as it always did.
+ * Compares the stored copy of the replacement's version, the subject's metadata rows and the rows
+ * of its assertion graph, with the replacement. A blank node makes it another copy.
  */
-async function storeHoldsReplacement(
+async function compareHeldCopy(
   store: TripleStore, replacement: AtomicAssetReplacement, currentMetadata: readonly Quad[], options: QueryOptions,
-): Promise<boolean> {
-  if (!sameRows(currentMetadata, distinctRows(replacement.metadataQuads))) return false;
+): Promise<HeldCopy> {
+  const metadata = compareRows(currentMetadata, distinctRows(replacement.metadataQuads));
+  if (metadata === 'other') return metadata;
   const expected = distinctRows(replacement.graphQuads);
   let stored: Awaited<ReturnType<TripleStore['query']>>;
   try {
@@ -93,11 +104,11 @@ async function storeHoldsReplacement(
       { ...options, source: `${options.source ?? 'agent.durableSync.graphScopedMaterialization'}.heldCopy` },
     );
   } catch (error) {
-    options.signal?.throwIfAborted();
+    // A cancelled run stops here; any other refusal only means that the copy is written again.
     if (error instanceof Error && error.name === 'AbortError') throw error;
-    return false;
+    return 'unknown';
   }
-  return stored.type === 'bindings' && sameRows(
-    stored.bindings.map(({ s, p, o }) => ({ subject: s ?? '', predicate: p ?? '', object: o ?? '' })), expected,
-  );
+  if (stored.type !== 'bindings') return 'unknown';
+  const data = compareRows(stored.bindings.map(({ s, p, o }) => ({ subject: s ?? '', predicate: p ?? '', object: o ?? '' })), expected);
+  return data === 'exact' ? metadata : data;
 }

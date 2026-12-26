@@ -4,9 +4,10 @@
  * in a row without an asset stored or a graph finished, mean a stuck node.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { syncProgressUsage, type SyncProgressSnapshot } from '@origintrail-official/dkg-core';
+import { SYNC_PROGRESS_MAX_COUNTED_IDS, syncProgressUsage, type SyncProgressSnapshot } from '@origintrail-official/dkg-core';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { exactRecoveryActionOutcome, type ExactRecoveryActionOutcome } from '../src/sync/durable-recovery-action.js';
+import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { createFailedPeerDurableSyncResult, createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
@@ -31,18 +32,29 @@ type Step = Slice | (() => void);
 const ran = (result: Partial<DurableRecoverySlice['result']>, decision: DurableRecoverySlice['decision']): DurableRecoverySlice => (
   { result: { ...createIncompleteDurableSyncResult(), ...result }, decision, admission: 'work-started' });
 
+/** What the node of a test knows of its graphs: its runner and its store step share it. */
+let progress: DurableRecoveryProgress;
+/** Graphs that left the node's sync scope. */
+let unsubscribed: Set<string>;
+
 /** A request that is refused a sync slot counts the deferral itself. */
 const refusedSlot = (graph: string): Partial<DurableRecoverySlice['result']> => {
   syncProgressUsage.recordDurableDeferral(graph);
   return { deferredBackpressure: 1 };
 };
 
+/** Other graphs store single assets: by default as many as the node remembers outside recovery. */
+const othersStore = (graphs = SYNC_PROGRESS_MAX_COUNTED_IDS) => {
+  for (let index = 0; index < graphs; index += 1) progress.assetStored(`single-${index}`);
+};
+
 /** One node's recovery runner. Its sync slots are free unless `slots.free` says otherwise. */
-function node(options: { peers?: string[]; backedOff?: string[]; exact?: () => ExactRecoveryActionOutcome } = {}) {
+function node(options: {
+  peers?: string[]; backedOff?: string[]; admit?: () => Promise<boolean>; exact?: () => ExactRecoveryActionOutcome;
+} = {}) {
   const store = new MemorySyncCheckpointStore();
-  const runner = new DurableRecoveryRunner();
+  const runner = new DurableRecoveryRunner({ progress });
   const slots = { free: true };
-  const unsubscribed = new Set<string>();
   const plans = new Map<string, Step[]>();
 
   const slice = (graph: string, peerId: string): DurableRecoverySlice => {
@@ -51,7 +63,7 @@ function node(options: { peers?: string[]; backedOff?: string[]; exact?: () => E
     let next = plan.shift() ?? 'short';
     while (typeof next === 'function') { next(); next = plan.shift() ?? 'short'; }
     const { stores, outcome } = typeof next === 'object' ? next : { stores: 0, outcome: next };
-    for (let asset = 0; asset < stores; asset += 1) syncProgressUsage.recordAssetStored(graph);
+    for (let asset = 0; asset < stores; asset += 1) progress.assetStored(graph);
     if (outcome === 'reads') {
       const key = getSyncCheckpointKey(peerId, graph, false, 'data');
       store.set(key, (store.get(key)?.offset ?? 0) + 1);
@@ -81,7 +93,7 @@ function node(options: { peers?: string[]; backedOff?: string[]; exact?: () => E
       primeConnections: async () => {},
       liveConnectionPeerIds: () => options.peers ?? ['peer-aaaaaaaa'],
       isAdmissionBackedOff: (peerId) => options.backedOff?.includes(peerId) === true,
-      admitPeer: async () => true,
+      admitPeer: options.admit ?? (async () => true),
       isPrivateContextGraph: async () => false,
       orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
@@ -91,7 +103,7 @@ function node(options: { peers?: string[]; backedOff?: string[]; exact?: () => E
           return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), ...refusedSlot(graph) }, true, 'local-admission-deferred');
         }
         if (options.exact) return options.exact();
-        syncProgressUsage.recordAssetStored(graph);
+        progress.assetStored(graph);
         return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete: true }, true, 'work-started');
       },
       logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
@@ -100,21 +112,27 @@ function node(options: { peers?: string[]; backedOff?: string[]; exact?: () => E
     };
     return runner.run({ contextGraphId: graph, options: { candidatePeerIds: options.backedOff ?? [] }, dependencies });
   };
-  return { recover, slots, unsubscribe: (graph: string) => { unsubscribed.add(graph); } };
+  return { recover, slots };
 }
 
+/** The figures of one line: the agent's number of recovering graphs, and what was counted since the last line. */
+type Line = SyncProgressSnapshot & { readonly graphsRecovering: number };
+const takeLine = (): Line => ({
+  graphsRecovering: progress.recoveringGraphs((graph) => !unsubscribed.has(graph)), ...syncProgressUsage.take(),
+});
+
 /** The document's rule: graphs recover, and neither of two lines in a row has progress. */
-const stuck = (first: SyncProgressSnapshot, second: SyncProgressSnapshot): boolean => [first, second].every(
+const stuck = (first: Line, second: Line): boolean => [first, second].every(
   (line) => line.graphsRecovering > 0 && line.assetsStored === 0 && line.graphsReached === 0,
 );
 
 /** The figures of two lines in a row, with `during` run in each interval. */
-async function twoLines(during: (interval: number) => Promise<unknown>): Promise<[SyncProgressSnapshot, SyncProgressSnapshot]> {
-  const lines: SyncProgressSnapshot[] = [];
+async function twoLines(during: (interval: number) => Promise<unknown>): Promise<[Line, Line]> {
+  const lines: Line[] = [];
   for (const interval of [0, 1]) {
     await during(interval);
     await vi.advanceTimersByTimeAsync(LINE_MS);
-    lines.push(syncProgressUsage.take());
+    lines.push(takeLine());
   }
   return [lines[0]!, lines[1]!];
 }
@@ -122,6 +140,8 @@ async function twoLines(during: (interval: number) => Promise<unknown>): Promise
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   syncProgressUsage.reset();
+  progress = new DurableRecoveryProgress();
+  unsubscribed = new Set();
 });
 afterEach(() => { vi.useRealTimers(); });
 
@@ -180,16 +200,16 @@ describe('two sync_progress lines without progress', () => {
     expect(stuck(...lines)).toBe(false);
 
     // A trigger for a waiting graph is put off as well.
-    const before = syncProgressUsage.take().durableDeferrals;
+    const before = takeLine().durableDeferrals;
     expect(before).toBe(0);
     expect((await recover('a', 'done')).outcome).toBe('deferred');
-    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+    expect(takeLine()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
   });
 
   it('do not appear while one large graph loads slice by slice', async () => {
     const { recover } = node();
-    const lines: SyncProgressSnapshot[] = [];
-    const line = () => { lines.push(syncProgressUsage.take()); };
+    const lines: Line[] = [];
+    const line = () => { lines.push(takeLine()); };
     const loads = { stores: 50, outcome: 'reads' } as const;
     await recover('large', loads, line, loads, line, loads, 'done');
     line();
@@ -202,14 +222,14 @@ describe('two sync_progress lines without progress', () => {
 });
 
 describe('graphs recovering', () => {
-  const recovering = () => syncProgressUsage.take().graphsRecovering;
+  const recovering = () => takeLine().graphsRecovering;
 
   it.each(['short', 'denied', 'rejected', 'fails'] as const)('counts a graph while every attempt ends like this: %s', async (step) => {
     const { recover } = node();
     expect(stuck(...await twoLines(() => recover('g', step)))).toBe(true);
     // Finding it complete ends that, and is no progress of its own.
     await recover('g', 'done');
-    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
   });
 
   it.each(['short', 'denied', 'rejected', 'fails'] as const)('counts a graph when the first peer ends like this and the next one finds no slot: %s', async (step) => {
@@ -223,7 +243,7 @@ describe('graphs recovering', () => {
     await recover('g', 'done');
     await vi.advanceTimersByTimeAsync(LINE_MS);
     await recover('g', 'done');
-    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
   });
 
   it.each([
@@ -263,51 +283,171 @@ describe('graphs recovering', () => {
     const look = () => { during.push(recovering()); };
     expect((await recover('g', 'reads', look, 'reads', look, 'fails', look, 'done')).outcome).toBe('terminal');
     expect(during).toEqual([0, 0, 0]);
-    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 0, assetsStored: 0 });
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0, assetsStored: 0 });
   });
 
   it('does not count a complete graph that got a single asset another way and waits for its check', async () => {
     const { recover, slots } = node();
-    syncProgressUsage.recordAssetStored('g');
+    progress.assetStored('g');
     slots.free = false;
     await recover('g', 'done');
-    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, assetsStored: 1 });
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, assetsStored: 1 });
     slots.free = true;
     await vi.advanceTimersByTimeAsync(LINE_MS);
-    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 1, assetsStored: 0 });
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1, assetsStored: 0 });
+    // Its next check finds it complete, which is no finish.
+    await recover('g', 'done');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
   });
 
   it('counts a graph from the missing assets it stored until it is confirmed', async () => {
     const { recover } = node();
     await recover('g', 'missing', () => {
-      expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 1, graphsReached: 0, assetsStored: 1 });
+      expect(takeLine()).toMatchObject({ graphsRecovering: 1, graphsReached: 0, assetsStored: 1 });
     }, 'done');
-    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
   });
 
   it('keeps a half-loaded graph recovering when another peer has nothing for it', async () => {
     const { recover } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
     expect((await recover('g', { stores: 1, outcome: 'short' }, 'empty')).outcome).toBe('terminal');
-    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 1, graphsReached: 0, assetsStored: 1 });
+    expect(takeLine()).toMatchObject({ graphsRecovering: 1, graphsReached: 0, assetsStored: 1 });
     await recover('g', 'done');
-    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
   });
 
   it('leaves out a graph this node does not sync this way, and one that left its sync scope', async () => {
-    const { recover, unsubscribe } = node();
+    const { recover } = node();
     await recover('excluded', 'excluded', 'excluded');
     expect(recovering()).toBe(0);
     await recover('left', { stores: 1, outcome: 'short' });
     await recover('kept', 'short');
     expect(recovering()).toBe(2);
-    unsubscribe('left');
-    expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 1, graphsReached: 0 });
+    unsubscribed.add('left');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 1, graphsReached: 0 });
+  });
+
+  it('still counts the finish of a graph with stored assets that left the sync scope and came back', async () => {
+    const { recover } = node();
+    await recover('g', { stores: 1, outcome: 'short' });
+    unsubscribed.add('g');
+    expect(recovering()).toBe(0);
+    unsubscribed.delete('g');
+    // It came back, but no attempt has asked for it since.
+    expect(recovering()).toBe(0);
+    await recover('g', 'done');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
+  });
+
+  it('leaves out a graph that left the sync scope while its attempt runs, and still counts its finish', async () => {
+    const { recover } = node();
+    const during: number[] = [];
+    await recover('g', { stores: 1, outcome: 'reads' }, () => {
+      during.push(recovering());
+      unsubscribed.add('g');
+      during.push(recovering());
+      othersStore();
+    }, 'done');
+    expect(during).toEqual([1, 0]);
+    expect(takeLine().graphsReached).toBe(1);
+  });
+
+  it('knows what a running attempt stored after its graph left the sync scope', async () => {
+    const { recover } = node();
+    await recover('g', 'short');
+    await recover('g', () => {
+      unsubscribed.add('g');
+      expect(recovering()).toBe(0);
+      progress.assetStored('g');
+      othersStore();
+    }, 'done');
+    expect(takeLine().graphsReached).toBe(1);
+  });
+
+  it('takes no late end of an attempt for the end of the next one', () => {
+    const asked = { admission: 'work-started', diagnostics: {} } as const;
+    const first = progress.startAttempt('g');
+    first.actionEnded({ ...asked, next: 'continue', accounting: 'success' });
+    first.attemptEnded('no-progress');
+    const second = progress.startAttempt('g');
+    first.attemptEnded();
+    unsubscribed.add('g');
+    expect(recovering()).toBe(0);
+    progress.assetStored('g');
+    othersStore();
+    second.actionEnded({ ...asked, next: 'terminal', accounting: 'terminal' });
+    second.attemptEnded('terminal');
+    expect(takeLine().graphsReached).toBe(1);
+  });
+
+  it.each([
+    { ending: 'its finish', steps: ['done'], line: { graphsRecovering: 0, graphsReached: 1 } },
+    { ending: 'a peer that has nothing for it', steps: ['short', 'empty'], line: { graphsRecovering: 1, graphsReached: 0 } },
+  ] as const)('knows at $ending what the running slice stored, however many graphs stored something after it', async ({ steps, line }) => {
+    const { recover } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
+    expect((await recover('g', () => { progress.assetStored('g'); othersStore(); }, ...steps)).outcome).toBe('terminal');
+    expect(takeLine()).toMatchObject(line);
+  });
+
+  it('knows between attempts that a recovering graph has stored assets, however many graphs stored something after it', async () => {
+    const { recover } = node();
+    await recover('stored first', { stores: 1, outcome: 'short' });
+    await recover('recovering first', 'short');
+    progress.assetStored('recovering first');
+    othersStore();
+    for (const graph of ['stored first', 'recovering first']) await recover(graph, 'empty');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 2, graphsReached: 0 });
+    for (const graph of ['stored first', 'recovering first', 'stored first']) await recover(graph, 'done');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 2 });
+  });
+
+  it('counts every graph that recovers, and none once the last of them is done', async () => {
+    const { recover } = node();
+    const graphs = Array.from({ length: SYNC_PROGRESS_MAX_COUNTED_IDS + 5 }, (_, index) => `g${index}`);
+    for (const graph of graphs) await recover(graph, { stores: 1, outcome: 'short' });
+    expect(takeLine()).toMatchObject({
+      graphsRecovering: graphs.length, assetsStored: graphs.length, storedGraphs: SYNC_PROGRESS_MAX_COUNTED_IDS,
+    });
+    for (const graph of graphs.slice(5)) await recover(graph, 'done');
+    expect(recovering()).toBe(5);
+    for (const graph of graphs.slice(0, 5)) await recover(graph, 'done');
+    expect(recovering()).toBe(0);
+  });
+
+  it('still counts finishes after many graphs stored single assets and never finished', async () => {
+    const { recover } = node();
+    othersStore();
+    progress.assetStored('g');
+    othersStore(SYNC_PROGRESS_MAX_COUNTED_IDS - 1);
+    await recover('g', 'done');
+    expect(takeLine().graphsReached).toBe(1);
+  });
+
+  it('counts a graph whose attempt broke off once a peer was asked, and forgets one that broke off before', async () => {
+    let admissions = 0;
+    const { recover } = node({ admit: async () => {
+      admissions += 1;
+      if (admissions !== 2) throw new Error('node stops');
+      return true;
+    } });
+    progress.assetStored('before');
+    await expect(recover('before', 'done')).rejects.toThrow('node stops');
+    expect(recovering()).toBe(0);
+    // No attempt runs any more, so it makes room like any other graph outside recovery.
+    othersStore();
+
+    await expect(recover('after', 'reads')).rejects.toThrow('node stops');
+    expect(recovering()).toBe(1);
+
+    const later = node();
+    for (const graph of ['before', 'after']) await later.recover(graph, 'done');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
   });
 });
 
 it('counts a requested peer in probe backoff once for every slice that goes without it', async () => {
   await node({ backedOff: ['peer-bbbbbbbb'] }).recover('g', { stores: 1, outcome: 'reads' }, 'done');
-  expect(syncProgressUsage.take()).toMatchObject({ peerSkips: 2, skippedPeers: 1 });
+  expect(takeLine()).toMatchObject({ peerSkips: 2, skippedPeers: 1 });
   await node().recover('g', 'done');
-  expect(syncProgressUsage.take()).toMatchObject({ peerSkips: 0, skippedPeers: 0 });
+  expect(takeLine()).toMatchObject({ peerSkips: 0, skippedPeers: 0 });
 });

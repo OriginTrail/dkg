@@ -17,7 +17,8 @@ it('verifies unchanged held content once and skips payload reconciliation withou
   syncProgressUsage.reset();
   const recovered = await h.run();
   expect(recovered.outcome).toBe('terminal');
-  expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 0, assetsStored: 0 });
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 0, assetsStored: 0 });
+  expect(h.agent.countRecoveringContextGraphs()).toBe(0);
   expect(recovered.result.verifiedHeldAssets).toBe(1);
   expect(verify).toHaveBeenCalledOnce();
   expect(query.mock.calls.some(([, options]) =>
@@ -100,7 +101,9 @@ it('fetches and repairs corrupt preexisting content before readiness', async () 
   h.fetchMissingData();
   syncProgressUsage.reset();
   const recovered = await h.run();
-  expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 1, assetsStored: 1, storedGraphs: 1 });
+  // The store step and the recovery runner share this agent's record of the graph.
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 1, storedGraphs: 1 });
+  expect(h.agent.countRecoveringContextGraphs()).toBe(0);
   expect(h.dataRequests()).toBeGreaterThan(0);
   expect(recovered.result.verifiedHeldAssets ?? 0).toBe(0);
   expect(recovered.outcome).toBe('terminal');

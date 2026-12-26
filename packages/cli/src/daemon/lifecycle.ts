@@ -2997,7 +2997,7 @@ async function runDaemonInnerWithStartupOwnership(
   // Memory, store lanes and sync slots, one `resource_usage` line every 5 minutes.
   const resourceUsageLog = startResourceUsageLog();
   // Is sync catching up or stuck? One `sync_progress` line every 5 minutes while sync has something to report.
-  const syncProgressLog = startSyncProgressLog();
+  const syncProgressLog = startSyncProgressLog({ graphsRecovering: () => agent.countRecoveringContextGraphs() });
   // How the async share and publish queues are doing, one `async_admission_usage` line every 5 minutes.
   const asyncAdmissionUsageLog = startAsyncAdmissionUsageLog({
     readDepth: (signal) => readAsyncQueueDepth(agent.store, signal),

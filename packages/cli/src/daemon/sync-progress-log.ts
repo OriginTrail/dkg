@@ -9,7 +9,8 @@ import {
 /**
  * One `sync_progress` line every five minutes while sync has something to report: is the node
  * catching up, or stuck (#2063)? Answering that took counting single log lines across a log
- * rotation. It is logfmt, like `resource_usage`, and reads only what `syncProgressUsage` counted.
+ * rotation. It is logfmt, like `resource_usage`, and reads only what `syncProgressUsage` counted and
+ * how many graphs the agent says recover.
  *
  * Line shape (one line, wrapped here):
  *   sync_progress interval_s=300 graphs_recovering=33 graphs_reached=9 assets_stored=5210
@@ -28,12 +29,18 @@ import {
  */
 export const SYNC_PROGRESS_LOG_INTERVAL_MS = 5 * 60_000;
 
+/** The figures of one line. */
+export interface SyncProgressSample extends SyncProgressSnapshot {
+  /** Now, all of them: graphs that durable recovery could not confirm as complete. */
+  readonly graphsRecovering: number;
+}
+
 /** A number of distinct graphs or peers of one interval, which are counted only up to a bound. */
 function ids(count: number): string {
   return count >= SYNC_PROGRESS_MAX_COUNTED_IDS ? `${SYNC_PROGRESS_MAX_COUNTED_IDS}+` : `${count}`;
 }
 
-export function formatSyncProgressLine(intervalSeconds: number, sample: SyncProgressSnapshot): string {
+export function formatSyncProgressLine(intervalSeconds: number, sample: SyncProgressSample): string {
   const lanes = Object.entries(sample.storeBusyScans).sort(([a], [b]) => (a < b ? -1 : 1));
   return [
     'sync_progress',
@@ -52,17 +59,19 @@ export function formatSyncProgressLine(intervalSeconds: number, sample: SyncProg
   ].join(' ');
 }
 
-function nothingToSay({ storeBusyScans, ...figures }: SyncProgressSnapshot): boolean {
+function nothingToSay({ storeBusyScans, ...figures }: SyncProgressSample): boolean {
   return Object.values(figures).every((figure) => figure === 0) && Object.keys(storeBusyScans).length === 0;
 }
 
 /** Log a line every `intervalMs` in which there is something to say, until stopped. */
 export function startSyncProgressLog(options: {
+  /** How many graphs recover now, from the agent that recovers them. */
+  graphsRecovering: () => number;
   emit?: (line: string) => void;
   capture?: () => SyncProgressSnapshot;
   intervalMs?: number;
   now?: () => number;
-} = {}): { stop(): void } {
+}): { stop(): void } {
   const logger = new Logger('sync');
   const emit = options.emit ?? ((line: string) => logger.info(createOperationContext('system'), line));
   const capture = options.capture ?? (() => syncProgressUsage.take());
@@ -74,7 +83,8 @@ export function startSyncProgressLog(options: {
       const at = now();
       const intervalSeconds = (at - lastTickAt) / 1000;
       lastTickAt = at;
-      const sample = capture();
+      // The agent first: a read that fails leaves the interval's figures for the next line.
+      const sample = { graphsRecovering: options.graphsRecovering(), ...capture() };
       if (!recoveringLogged && nothingToSay(sample)) return;
       emit(formatSyncProgressLine(intervalSeconds, sample));
       recoveringLogged = sample.graphsRecovering > 0;

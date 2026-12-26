@@ -311,6 +311,11 @@ export async function materializeVerifiedGraphScopedAsset(params: {
    * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
    */
   keepHeldCopy?: boolean;
+  /**
+   * Called once an applied write is committed, if it added or repaired content: not when the stored
+   * copy of this version had the same values, or could not be read. Needs `keepHeldCopy`, which reads it.
+   */
+  onContentAdded?: () => void;
   options?: QueryOptions;
   oversizeHooks?: OversizeGuardHooks;
 }): Promise<GraphScopedMaterializationOutcome> {
@@ -321,6 +326,7 @@ export async function materializeVerifiedGraphScopedAsset(params: {
     shouldQuarantineCommitted,
     lockAlreadyHeldByCaller = false,
     keepHeldCopy = false,
+    onContentAdded,
     options = {},
     oversizeHooks,
   } = params;
@@ -350,7 +356,12 @@ export async function materializeVerifiedGraphScopedAsset(params: {
   };
   return executeGraphScopedPublication<GraphScopedMaterializationOutcome>({ store, assets: [asset], options, assertCurrent,
     shouldQuarantineCommitted, lockAlreadyHeldByCaller, requireCurrentMetadata: false,
-    stale: () => 'stale', complete: () => isCurrent?.() === false ? 'quarantined' : 'applied',
+    stale: () => 'stale',
+    complete: (contentAdded) => {
+      if (isCurrent?.() === false) return 'quarantined';
+      if (contentAdded) onContentAdded?.();
+      return 'applied';
+    },
     ...(keepHeldCopy ? { unchanged: () => 'unchanged' as const } : {}),
     publish: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic data/metadata replacement'),
     quarantine: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic stale-binding quarantine'),

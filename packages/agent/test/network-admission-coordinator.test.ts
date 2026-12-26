@@ -4,6 +4,7 @@ import {
   createOperationContext,
   ed25519Sign,
   QuietRetryableHandlerError,
+  syncProgressUsage,
 } from '@origintrail-official/dkg-core';
 import {
   NetworkAdmissionCoordinator,
@@ -263,6 +264,7 @@ describe('NetworkAdmissionCoordinator', () => {
       });
       const probe = () => expect(coordinator.ensureAdmitted(REMOTE_PEER_ID, createOperationContext('connect')))
         .rejects.toBeInstanceOf(NetworkAdmissionProbeError);
+      syncProgressUsage.reset();
       await probe();
       now += 500;
       await probe();
@@ -276,6 +278,8 @@ describe('NetworkAdmissionCoordinator', () => {
       expect(sendIdentityProbe).toHaveBeenCalledTimes(4);
       expect(log.warn).toHaveBeenCalledTimes(3);
       expect(log.warn.mock.calls[2][1]).toContain('suppressed=1');
+      // The `sync_progress` line counts the probe whose warning was suppressed too.
+      expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 4, probeFailedPeers: 1 });
     } finally {
       clock.mockRestore();
     }

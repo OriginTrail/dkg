@@ -20,7 +20,7 @@ export function exactRecoveryActionOutcome(
   return { diagnostics: recoveryActionDiagnostics(result), selection: found && result.complete ? 'complete' : 'incomplete', admission };
 }
 
-/** What the round does after an action, with how the action counts for the health of its peer. */
+/** What the round does after an exact or graph action, with how the action counts for the health of its peer. */
 export type RecoveryActionDecision =
   | { readonly next: 'terminal'; readonly accounting: 'terminal' }
   | { readonly next: 'continue'; readonly accounting: Exclude<DurableRecoveryAccounting, 'terminal'> }
@@ -29,18 +29,6 @@ export type RecoveryActionDecision =
 
 export type RecoveryActionOutcome = RecoveryActionDecision & {
   readonly diagnostics: DurableRecoveryDiagnostics;
-  /** What came of asking the peer. Undefined when this action says nothing about it. */
-  readonly peerVerdict: 'answered' | 'failed' | undefined;
+  /** Whether local admission let the action start. */
+  readonly admission: DurableSyncAdmissionOutcome;
 };
-
-/** The outcome of one exact or graph action. The only place that judges the peer. */
-export function recoveryActionOutcome(
-  admission: DurableSyncAdmissionOutcome, diagnostics: DurableRecoveryDiagnostics, decision: RecoveryActionDecision,
-): RecoveryActionOutcome {
-  // A slice that threw reports no admission, but says that its peer failed.
-  const peerAsked = admission === 'work-started' || (diagnostics.failedPeers ?? 0) > 0;
-  // Unchanged is no verdict: the same peer is asked again, or was not asked.
-  const peerVerdict = !peerAsked || decision.accounting === 'unchanged' ? undefined
-    : decision.accounting === 'failure' ? 'failed' : 'answered';
-  return { ...decision, diagnostics, peerVerdict };
-}

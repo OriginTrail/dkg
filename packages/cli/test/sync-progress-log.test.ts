@@ -1,37 +1,44 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Logger, syncProgressUsage, type SyncProgressSnapshot } from '@origintrail-official/dkg-core';
+import { Logger, syncProgressUsage } from '@origintrail-official/dkg-core';
 import {
   formatSyncProgressLine,
   startSyncProgressLog,
   SYNC_PROGRESS_LOG_INTERVAL_MS,
+  type SyncProgressSample,
 } from '../src/daemon/sync-progress-log.js';
 
-const quiet: SyncProgressSnapshot = {
+const quiet: SyncProgressSample = {
   graphsRecovering: 0, graphsReached: 0, assetsStored: 0, storedGraphs: 0,
   durableDeferrals: 0, deferredGraphs: 0, peerSkips: 0, skippedPeers: 0,
   probeFailures: 0, probeFailedPeers: 0, storeBusyScans: {},
 };
 
 /** A node that restarted and catches up. */
-const catchingUp: SyncProgressSnapshot = {
+const catchingUp: SyncProgressSample = {
   graphsRecovering: 9, graphsReached: 3, assetsStored: 5210, storedGraphs: 4,
   durableDeferrals: 1240, deferredGraphs: 37, peerSkips: 310, skippedPeers: 12,
   probeFailures: 14, probeFailedPeers: 12, storeBusyScans: { vmReconcile: 1, collectionUpdates: 2 },
 };
 
 /** Runs the log over the given samples, one per interval; returns the lines so far after each. */
-function logOver(samples: Array<SyncProgressSnapshot | Error>) {
+function logOver(samples: Array<SyncProgressSample | Error>) {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
   const lines: string[] = [];
   let taken = 0;
+  const sampleNow = () => samples[taken] ?? quiet;
   const log = startSyncProgressLog({
+    graphsRecovering: () => {
+      const sample = sampleNow();
+      return sample instanceof Error ? 0 : sample.graphsRecovering;
+    },
     emit: (line) => lines.push(line),
     capture: () => {
-      const sample = samples[taken] ?? quiet;
+      const sample = sampleNow();
       taken += 1;
       if (sample instanceof Error) throw sample;
-      return sample;
+      const { graphsRecovering: _fromTheAgent, ...counted } = sample;
+      return counted;
     },
   });
   return { lines, log, taken: () => taken, tick: () => vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS) };
@@ -136,12 +143,28 @@ describe('startSyncProgressLog', () => {
     expect(SYNC_PROGRESS_LOG_INTERVAL_MS).toBe(5 * 60_000);
   });
 
+  it('keeps the figures of an interval for the next line when the agent cannot say what recovers', () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const lines: string[] = [];
+    const graphsRecovering = vi.fn(() => 2).mockImplementationOnce(() => { throw new Error('agent stopped'); });
+    syncProgressUsage.reset();
+    const log = startSyncProgressLog({ graphsRecovering, emit: (line) => lines.push(line) });
+    syncProgressUsage.recordDurableDeferral('graph-1');
+    vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS);
+    expect(lines).toEqual([]);
+    vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS);
+    log.stop();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(' graphs_recovering=2 ');
+    expect(lines[0]).toContain(' durable_deferrals=1 ');
+  });
+
   it('writes the closing line at the next interval when writing it failed', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
-    const samples = [catchingUp, quiet, quiet, quiet];
+    const recovering = [9, 0, 0, 0];
     const emit = vi.fn();
     emit.mockImplementationOnce(() => undefined).mockImplementationOnce(() => { throw new Error('log failed'); });
-    const log = startSyncProgressLog({ emit, capture: () => samples.shift()! });
+    const log = startSyncProgressLog({ emit, graphsRecovering: () => recovering.shift()! });
     vi.advanceTimersByTime(4 * SYNC_PROGRESS_LOG_INTERVAL_MS);
     log.stop();
     expect(emit).toHaveBeenCalledTimes(3);
@@ -152,17 +175,17 @@ describe('startSyncProgressLog', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
     const info = vi.spyOn(Logger.prototype, 'info').mockImplementation(() => {});
     syncProgressUsage.reset();
-    const log = startSyncProgressLog();
+    const log = startSyncProgressLog({ graphsRecovering: () => 3 });
     syncProgressUsage.recordDurableDeferral('graph-1');
     syncProgressUsage.recordDurableDeferral('graph-1');
     syncProgressUsage.recordPeerSkip('peer-1');
-    vi.advanceTimersByTime(2 * SYNC_PROGRESS_LOG_INTERVAL_MS);
+    vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS);
     log.stop();
 
     expect(info).toHaveBeenCalledTimes(1);
     const [ctx, line] = info.mock.calls[0]!;
     expect(ctx).toMatchObject({ operationName: 'system' });
-    expect(line).toBe('sync_progress interval_s=300 graphs_recovering=0 graphs_reached=0 assets_stored=0 stored_graphs=0 '
+    expect(line).toBe('sync_progress interval_s=300 graphs_recovering=3 graphs_reached=0 assets_stored=0 stored_graphs=0 '
       + 'durable_deferrals=2 deferred_graphs=1 peer_skips=1 skipped_peers=1 probe_failures=0 probe_failed_peers=0 store_busy_scans=-');
     // Neither a graph nor a peer is named.
     expect(line).not.toMatch(/graph-1|peer-1/);

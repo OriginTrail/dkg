@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { syncProgressUsage, type OperationContext } from '@origintrail-official/dkg-core';
+import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import type { ContextGraphSub } from './dkg-agent-types.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
@@ -27,6 +27,8 @@ export interface RecoveryMaterializationPorts {
   logTiming(ctx: OperationContext, message: string): void;
   recordDrops: NonNullable<MaterializationOptions['oversizeHooks']>['recordDrops'];
   reconcile(asset: Parameters<typeof reconcileAfterMaterialization>[1], ctx: OperationContext): Promise<void>;
+  /** An asset was written with content that the node did not hold at that version. */
+  assetStored(contextGraphId: string): void;
 }
 export interface RecoveryMaterializationScope {
   readonly ctx: OperationContext;
@@ -206,6 +208,7 @@ export class RecoveryMaterializationOwner {
             // A recovery that reads again a graph this node already holds (its holdings
             // check timed out, or the peer sent no manifest) must not rewrite every asset.
             keepHeldCopy: true,
+            onContentAdded: () => ports.assetStored(asset.contextGraphId),
             options: {
               priority: 'background',
               source: 'agent.durableSync.graphScopedMaterialization',
@@ -216,7 +219,6 @@ export class RecoveryMaterializationOwner {
             },
           });
           const storeFinishedAt = Date.now();
-          if (outcome === 'applied') syncProgressUsage.recordAssetStored(asset.contextGraphId);
           // A held copy gets the same twin housekeeping as one the holdings check found.
           if (outcome === 'applied' || outcome === 'unchanged') await ports.reconcile(authentication.asset, ctx);
           ports.logTiming(ctx, `Recovery store timing: laneWait=${authenticationStartedAt - storeCallStartedAt}ms `

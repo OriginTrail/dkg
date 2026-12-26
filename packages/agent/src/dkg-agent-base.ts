@@ -5,6 +5,7 @@ import { reconcileAfterMaterialization, reconcileAfterHeldAsset } from './sync/r
 import type { DurableRecoveryHost, RecoveryAdmissionRequest } from './durable-recovery-host.js';
 import { createRecoveryAuthority } from './durable-recovery-authority.js';
 import { RecoveryMaterializationOwner } from './durable-recovery-materialization.js';
+import { durableRecoveryProgressOf } from './sync/durable-recovery-progress.js';
 import { deleteSyncPageCheckpoint } from './sync/requester/page-fetch.js';
 import { createDurableHeldStore } from './durable-recovery-held-store.js';
 import { AgentWorkLifetime } from './agent-work-lifetime.js';
@@ -589,7 +590,7 @@ export class DKGAgentBase {
       bindSubscription: (id, subscription, onChainId) => agent.bindSubscriptionOnChainId(id, subscription, onChainId),
       logTiming: (ctx, message) => agent.log.debug(ctx, message),
       recordDrops: (drops, seam) => agent.oversizeTombstoneLog.record(drops, seam),
-      reconcile,
+      reconcile, assetStored: id => durableRecoveryProgressOf(agent).assetStored(id),
     });
     return {
       owner: agent,

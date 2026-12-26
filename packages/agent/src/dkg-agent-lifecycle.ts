@@ -3,6 +3,7 @@ import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
+import { durableRecoveryProgressOf } from './sync/durable-recovery-progress.js';
 import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -750,7 +751,7 @@ const durableRecoveryRunnersByAgent = new WeakMap<DKGAgent, DurableRecoveryRunne
 function durableRecoveryRunnerFor(agent: DKGAgent): DurableRecoveryRunner {
   let runner = durableRecoveryRunnersByAgent.get(agent);
   if (!runner) {
-    runner = new DurableRecoveryRunner();
+    runner = new DurableRecoveryRunner({ progress: durableRecoveryProgressOf(agent) });
     durableRecoveryRunnersByAgent.set(agent, runner);
   }
   return runner;
@@ -6623,6 +6624,15 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }),
       },
     });
+  }
+
+  /**
+   * How many graphs of this node's sync scope durable recovery could not confirm as complete, for
+   * the daemon's `sync_progress` line. Graphs that left the scope are forgotten here.
+   */
+  countRecoveringContextGraphs(this: DKGAgent): number {
+    const scope = new Set(this.config.syncContextGraphs ?? []);
+    return durableRecoveryProgressOf(this).recoveringGraphs((contextGraphId) => scope.has(contextGraphId));
   }
 
   /**

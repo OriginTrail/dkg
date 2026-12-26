@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { AtomicAssetReplacement, TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 import { executeGraphScopedPublication } from '../src/sync/requester/graph-scoped-publication.js';
-import { prepareGraphScopedReplacementUnderLock } from '../src/sync/requester/graph-scoped-replacement.js';
+import { prepareGraphScopedReplacementUnderLock, type HeldCopy } from '../src/sync/requester/graph-scoped-replacement.js';
 vi.mock('../src/sync/requester/graph-scoped-replacement.js', () => ({ prepareGraphScopedReplacementUnderLock: vi.fn() }));
 afterEach(() => vi.resetAllMocks());
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
@@ -23,7 +23,7 @@ it.each([false, true])('overlaps bounded preparation and drains every read befor
       entered[index]!.resolve(); await release[index]!.promise;
       if (reject && index === 0) throw failure;
     }
-    return { replacement: replacements[index]!, held: false };
+    return { replacement: replacements[index]!, heldCopy: 'other' };
   });
   const publish = vi.fn(async () => {});
   const pending = run(publish);
@@ -46,10 +46,10 @@ it.each([false, true])('overlaps bounded preparation and drains every read befor
   } finally { release.forEach(x => x.resolve()); await Promise.allSettled([pending, ...(next ? [next] : [])]); }
 });
 it('skips the write only when the caller allows it, every member is held, and the binding is unchanged', async () => {
-  const heldIndexes = new Set([0, 1]);
+  const copies: HeldCopy[] = ['exact', 'exact'];
   vi.mocked(prepareGraphScopedReplacementUnderLock).mockImplementation(async ({ asset, detectHeldCopy }) => {
     const index = assets.findIndex(a => a.ual === asset.ual);
-    return { replacement: replacements[index]!, held: detectHeldCopy === true && heldIndexes.has(index) };
+    return { replacement: replacements[index]!, heldCopy: detectHeldCopy ? copies[index]! : 'unknown' };
   });
   const base = { store: { getPressureSnapshot: () => ({ normalInflightLimit: 2 }) } as TripleStore, assets, options: {},
     assertCurrent: () => {}, requireCurrentMetadata: true, stale: () => 'stale' as const, complete: () => 'applied' as const };
@@ -63,13 +63,29 @@ it('skips the write only when the caller allows it, every member is held, and th
   await expect(executeGraphScopedPublication({ ...base, publish, quarantine })).resolves.toBe('applied');
   expect(publish).toHaveBeenCalledTimes(1);
   // One member that is not held writes every member, as before.
-  heldIndexes.delete(1);
+  copies[1] = 'other';
   await expect(executeGraphScopedPublication({ ...base, publish, quarantine, unchanged })).resolves.toBe('applied');
   expect(publish).toHaveBeenLastCalledWith(replacements, {});
   // A binding that changed meanwhile is written and quarantined, as before.
-  heldIndexes.add(1);
+  copies[1] = 'exact';
   await expect(executeGraphScopedPublication({ ...base, publish, quarantine, unchanged, shouldQuarantineCommitted: () => true }))
     .resolves.toBe('quarantined');
   expect(publish).toHaveBeenCalledTimes(3);
   expect(quarantine).toHaveBeenCalledOnce();
 });
+it.each<[HeldCopy, boolean]>([['other', true], ['same-values', false], ['unknown', false]])(
+  'writes every member when one stored copy is %s, and says whether that added content: %s', async (copy, contentAdded) => {
+    vi.mocked(prepareGraphScopedReplacementUnderLock).mockImplementation(async ({ asset }) => {
+      const index = assets.findIndex(a => a.ual === asset.ual);
+      return { replacement: replacements[index]!, heldCopy: index === 0 ? 'exact' : copy };
+    });
+    const publish = vi.fn(async () => {});
+    const complete = vi.fn((_contentAdded: boolean) => 'applied' as const);
+    await expect(executeGraphScopedPublication({
+      store: { getPressureSnapshot: () => ({ normalInflightLimit: 2 }) } as TripleStore, assets, options: {}, assertCurrent: () => {},
+      requireCurrentMetadata: true, stale: () => 'stale' as const, complete, unchanged: () => 'unchanged' as const,
+      publish, quarantine: async () => {},
+    })).resolves.toBe('applied');
+    expect(publish).toHaveBeenCalledExactlyOnceWith(replacements, {});
+    expect(complete).toHaveBeenCalledExactlyOnceWith(contentAdded);
+  });

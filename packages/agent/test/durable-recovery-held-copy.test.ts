@@ -9,6 +9,7 @@ import * as materialization from '../src/sync/requester/graph-scoped-materializa
 import { materializeVerifiedGraphScopedAsset, type VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 import { materializedAssetConsumer } from '../src/sync/requester/durable-asset-consumer.js';
 import { createDurableSyncAccumulator } from '../src/sync/durable-progress.js';
+import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -166,14 +167,16 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     graphUri: assertionGraph, publicTripleCount: quads.length, expectedMerkleRoot: computeFlatKCRootV10(quads, []), source: 'test',
   })).status;
 
+  // A copy that has every value and no other adds no content when it is written again: before the write
+  // it looks the same as in a store that keeps two rows with one value as one.
   it.each([
     { name: 'lacks one of two rows that are one value', expected: [moment('08', ''), moment('08', 'Z')],
-      stored: [moment('08', 'Z')], before: 'count-mismatch' },
+      stored: [moment('08', 'Z')], before: 'count-mismatch', adds: false },
     { name: 'has another form of one value in place of a row it lacks', expected: [moment('08', ''), moment('09', '')],
-      stored: [moment('08', ''), moment('08', 'Z')], before: 'merkle-mismatch' },
+      stored: [moment('08', ''), moment('08', 'Z')], before: 'merkle-mismatch', adds: true },
     { name: 'has the second form of the wrong value', expected: [moment('08', ''), moment('08', 'Z'), moment('09', '')],
-      stored: [moment('08', ''), moment('09', ''), moment('09', 'Z')], before: 'verified' },
-  ])('repairs a held copy that $name', async ({ expected, stored, before }) => {
+      stored: [moment('08', ''), moment('09', ''), moment('09', 'Z')], before: 'verified', adds: false },
+  ])('repairs a held copy that $name', async ({ expected, stored, before, adds }) => {
     const store = new OxigraphStore();
     const recovered = withValues(expected);
     await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered })).resolves.toBe('applied');
@@ -183,10 +186,12 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(await rows(store, assertionGraph)).toHaveLength(3 + stored.length);
     expect(await checked(store, recovered)).toBe(before);
     const writes = vi.spyOn(store, 'replaceGraphAndSubject');
+    const onContentAdded = vi.fn();
 
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true })).resolves.toBe('applied');
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true, onContentAdded })).resolves.toBe('applied');
 
     expect(writes).toHaveBeenCalledOnce();
+    expect(onContentAdded).toHaveBeenCalledTimes(adds ? 1 : 0);
     expect(await rows(store, assertionGraph)).toEqual(complete);
     expect(await checked(store, recovered)).toBe('verified');
     await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true })).resolves.toBe('unchanged');
@@ -195,12 +200,19 @@ describe('recovering a graph-scoped copy this node already holds', () => {
 
   it('writes a copy again when this store keeps two of its rows as one, because the check of held content refuses it', async () => {
     const store = new OxigraphStore();
+    const onContentAdded = vi.fn();
     const recovered = withValues([`"01"^^<${XSD}integer>`, `"1"^^<${XSD}integer>`]);
-    await materializeVerifiedGraphScopedAsset({ store, asset: recovered });
+    await materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true, onContentAdded });
+    expect(onContentAdded).toHaveBeenCalledOnce();
     expect(await rows(store, assertionGraph)).toHaveLength(4);
     expect(await checked(store, recovered)).toBe('count-mismatch');
 
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true })).resolves.toBe('applied');
+    const writes = vi.spyOn(store, 'replaceGraphAndSubject');
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true, onContentAdded })).resolves.toBe('applied');
+    expect(writes).toHaveBeenCalledOnce();
+    // It left the same copy.
+    expect(await checked(store, recovered)).toBe('count-mismatch');
+    expect(onContentAdded).toHaveBeenCalledOnce();
   });
 
   it('does not write a held copy again because a row was sent twice', async () => {
@@ -239,29 +251,54 @@ describe('recovering a graph-scoped copy this node already holds', () => {
   it.each([
     ['has a value that the replacement lacks', 'publicTripleCount', '"99"'],
     ['has its receive time in two forms', 'publishedAt', moment('08', '')],
-  ])('replaces a held copy whose metadata %s', async (_name, predicate, object) => {
+  ])('replaces a held copy whose metadata %s', async (name, predicate, object) => {
     const { store, writes } = await heldCopy();
     const before = await rows(store, metaGraph, ual);
     await store.insert([{ subject: ual, predicate: `${DKG}${predicate}`, object, graph: metaGraph }]);
     expect(await rows(store, metaGraph, ual)).toHaveLength(before.length + 1);
+    const onContentAdded = vi.fn();
+    const otherValue = name.startsWith('has a value');
+    const query = vi.spyOn(store, 'query');
 
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true }))
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true, onContentAdded }))
       .resolves.toBe('applied');
 
     expect(writes).toHaveBeenCalledOnce();
+    expect(onContentAdded).toHaveBeenCalledTimes(otherValue ? 1 : 0);
+    // Other metadata already make it another copy, so its data is not read.
+    expect(query.mock.calls.filter(([, options]) => options?.source?.endsWith('.heldCopy'))).toHaveLength(otherValue ? 0 : 1);
     expect(await rows(store, metaGraph, ual)).toEqual(before);
   });
 
   it('still writes and quarantines a held copy whose binding changed during the replay', async () => {
     const { store, writes } = await heldCopy();
+    const onContentAdded = vi.fn();
 
     await expect(materializeVerifiedGraphScopedAsset({
-      store, asset: asset(), keepHeldCopy: true, shouldQuarantineCommitted: () => true,
+      store, asset: asset(), keepHeldCopy: true, onContentAdded, shouldQuarantineCommitted: () => true,
     })).resolves.toBe('quarantined');
 
     expect(writes).toHaveBeenCalledTimes(2);
+    expect(onContentAdded).not.toHaveBeenCalled();
     expect(await rows(store, assertionGraph)).toEqual([]);
     expect(await rows(store, metaGraph, ual)).toEqual([]);
+  });
+
+  it('reports no added content for a write whose recovery is no longer current once it is committed', async () => {
+    const store = new OxigraphStore();
+    const replace = store.replaceGraphAndSubject.bind(store);
+    let current = true;
+    vi.spyOn(store, 'replaceGraphAndSubject').mockImplementation(async (...args) => {
+      await replace(...args);
+      current = false;
+    });
+    const onContentAdded = vi.fn();
+
+    await expect(materializeVerifiedGraphScopedAsset({
+      store, asset: asset(), keepHeldCopy: true, onContentAdded, isCurrent: () => current,
+    })).resolves.toBe('quarantined');
+
+    expect(onContentAdded).not.toHaveBeenCalled();
   });
 
   it('writes a same-version replay as before when the caller does not keep held copies', async () => {
@@ -298,11 +335,17 @@ describe('recovering a graph-scoped copy this node already holds', () => {
       return query(sparql, options);
     });
 
-    await expect(materializeVerifiedGraphScopedAsset({
-      store, asset: asset(), keepHeldCopy: true, options: { source: 'agent.durableSync.graphScopedMaterialization' },
-    })).resolves.toBe('applied');
+    const onContentAdded = vi.fn();
+    const replay = (version: number) => materializeVerifiedGraphScopedAsset({
+      store, asset: asset(version), keepHeldCopy: true, onContentAdded, options: { source: 'agent.durableSync.graphScopedMaterialization' },
+    });
+    await expect(replay(1)).resolves.toBe('applied');
 
     expect(writes).toHaveBeenCalledOnce();
+    // Nothing says that the node lacked any of it. A newer version it did lack.
+    expect(onContentAdded).not.toHaveBeenCalled();
+    await expect(replay(2)).resolves.toBe('applied');
+    expect(onContentAdded).toHaveBeenCalledOnce();
   });
 
   it('stops without writing when the operation is cancelled during the held-copy read', async () => {
@@ -344,10 +387,11 @@ describe('counting an unchanged recovery write', () => {
     });
   });
 
-  /** The recovery's store step for one asset, over `store`. */
+  /** The recovery's store step for one asset, over `store`, as an agent wires it to its progress. */
   function storeStep(recovered: VerifiedGraphScopedAsset, store: unknown = {}) {
     const reconcile = vi.fn(async () => {});
     const timings: string[] = [];
+    const progress = new DurableRecoveryProgress();
     const subscription = { onChainId: '1' };
     const ports = {
       store: () => store,
@@ -359,6 +403,7 @@ describe('counting an unchanged recovery write', () => {
       recordDrops: () => {},
       logTiming: (_ctx: unknown, message: string) => { timings.push(message); },
       reconcile,
+      assetStored: (id: string) => progress.assetStored(id),
     } as unknown as RecoveryMaterializationPorts;
     const authority = {
       coalescing: 'owner-only', admitVerifiedPage() {}, isRegisteredPublic: () => true,
@@ -386,13 +431,7 @@ describe('counting an unchanged recovery write', () => {
     expect(reconcile).toHaveBeenCalledWith(recovered, expect.anything());
     expect(timings.at(-1)).toMatch(/outcome=unchanged$/);
 
-    // The daemon's `sync_progress` line counts only a copy that was written.
     expect(syncProgressUsage.take()).toMatchObject({ assetsStored: 0, storedGraphs: 0 });
-    for (const outcome of ['stale', 'quarantined', 'applied'] as const) {
-      materialize.mockImplementation(async () => outcome);
-      await run();
-      expect(syncProgressUsage.take().assetsStored).toBe(outcome === 'applied' ? 1 : 0);
-    }
   });
 
   it('counts an asset once when recovery reads it again and the store writes one of its values differently', async () => {
@@ -405,5 +444,37 @@ describe('counting an unchanged recovery write', () => {
     await expect(run()).resolves.toBe('unchanged');
 
     expect(syncProgressUsage.take()).toMatchObject({ assetsStored: 1, storedGraphs: 1 });
+  });
+
+  it('counts an asset in one interval only when the store keeps two of its rows as one, though every read writes it again', async () => {
+    const base = asset();
+    const integer = (value: string) => ({ ...base.dataQuads[0]!, predicate: 'http://example.com/typed', object: `"${value}"^^<${XSD}integer>` });
+    const store = new OxigraphStore();
+    const writes = vi.spyOn(store, 'replaceGraphAndSubject');
+    const { run } = storeStep({ ...base, dataQuads: [...base.dataQuads, integer('01'), integer('1')] }, store);
+    syncProgressUsage.reset();
+
+    const lines: number[] = [];
+    for (let interval = 0; interval < 3; interval += 1) {
+      await expect(run()).resolves.toBe('applied');
+      lines.push(syncProgressUsage.take().assetsStored);
+    }
+
+    expect(lines).toEqual([1, 0, 0]);
+    expect(writes).toHaveBeenCalledTimes(3);
+  });
+
+  it('counts an asset that lacked a row or had a wrong value, and none that is older than the stored one', async () => {
+    const store = new OxigraphStore();
+    await storeStep(asset(2), store).run();
+    syncProgressUsage.reset();
+    await expect(storeStep(asset(1), store).run()).resolves.toBe('stale');
+    expect(syncProgressUsage.take().assetsStored).toBe(0);
+    for (const wrong of [[], [{ ...dataQuads(2)[0]!, object: '"wrong"' }]]) {
+      await store.delete([dataQuads(2)[0]!]);
+      await store.insert(wrong);
+      await expect(storeStep(asset(2), store).run()).resolves.toBe('applied');
+      expect(syncProgressUsage.take()).toMatchObject({ assetsStored: 1, storedGraphs: 1 });
+    }
   });
 });
