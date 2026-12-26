@@ -120,7 +120,7 @@ Restart your agent's app and ask:
 
 Now open a new conversation and ask:
 
-> Check the DKG: which database does Atlas use, and how do we know?
+> Check our DKG project `atlas-demo`: which database does Atlas use, and how do we know?
 
 Your agent looks it up in the graph and names the source. The [quickstart](docs/getting-started/quickstart.md) goes through the same example step by step and shows how to share it with a second agent.
 
