@@ -140,7 +140,10 @@ const MEMBER = { listed: true, served: true, denied: false };
 const REMOVED = { listed: false, served: false, denied: true };
 
 describe('a member who is removed from a private graph and invited again', () => {
-  it.each([['a registered', true], ['an unregistered', false]])('counts on every node of %s graph again', async (_name, registered) => {
+  it.each<[string, boolean, 'page' | 'refresh']>([
+    ['a registered graph', true, 'page'], ['an unregistered graph', false, 'page'],
+    ['an unregistered graph, where one hears of the invitation only with a refresh', false, 'refresh'],
+  ])('counts again on every node of %s', async (_name, registered, way) => {
     const chain = sharedChain();
     let curator = await startNode('Curator', chain);
     const [reader, older, returning] = [await startNode('Reader', chain), await startNode('Older', chain), await startNode('Returning', chain)];
@@ -163,24 +166,28 @@ describe('a member who is removed from a private graph and invited again', () =>
     const removal = await removalRowsOf(older, id);
     expect(removal.map(({ predicate }) => predicate)).toContain(DKG_ONTOLOGY.DKG_REVOKED_AGENT);
 
+    const received = vi.spyOn(reader.internals, 'insertSyncedQuadsAndInvalidateListCache');
+    const [curatorPeer, olderPeer] = [curator.agent.peerId, older.agent.peerId];
+    const receivedFrom = (peerId: string) => received.mock.calls.filter(([, options]) => options?.fromPeerId === peerId);
     await curator.agent.inviteAgentToContextGraph(id, returning.address, curator.address);
-    await fetch(reader, curator);
-    expect(await counts(reader, returning, id), 'with the curator\'s next page').toEqual(MEMBER);
+    if (way === 'page') {
+      await fetch(reader, curator);
+      expect(await counts(reader, returning, id), 'with the curator\'s next page').toEqual(MEMBER);
+    }
     expect(await counts(curator, returning, id)).toEqual(MEMBER);
     expect(await reader.agent.refreshMetaFromCurator(id, { force: true })).toBe(true);
     expect(await counts(reader, returning, id), 'after a new list from the curator').toEqual(MEMBER);
 
     // An earlier version keeps the removal and passes it on with every page.
     await older.internals.store.insert(removal);
-    const received = vi.spyOn(reader.internals, 'insertSyncedQuadsAndInvalidateListCache');
     for (const node of [reader, curator]) await fetch(node, older);
-    expect(received.mock.calls.some(([quads, options]) => options?.fromPeerId === older.agent.peerId
-      && quads.some(({ predicate }) => predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT))).toBe(true);
+    expect(receivedFrom(olderPeer).some(([quads]) => quads.some(({ predicate }) => predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT))).toBe(true);
     expect(await counts(reader, returning, id), 'after another member\'s page').toEqual(MEMBER);
     expect(await counts(curator, returning, id), 'on the curator\'s node').toEqual(MEMBER);
 
     // The reader starts again while the curator's node is off, and gets a page with the removal once more.
     for (const node of [reader, curator]) await stopNode(node);
+    expect(receivedFrom(curatorPeer).length > 0, 'whether the reader got a page of the curator since the invitation').toBe(way === 'page');
     const restarted = await startNode('Reader', chain, reader);
     const marker = newRow(id);
     await restarted.internals.insertSyncedQuadsAndInvalidateListCache([...removal, marker], { fromPeerId: older.agent.peerId });
