@@ -451,15 +451,15 @@ export function assetCounts(logText, { graph, assets }) {
 /**
  * What a node's log and the readings of its sync slots say about its transfer
  * of a large graph, read once for all the questions about it:
- * - `admissions`: the transfer's own to the general slot, in order. A transfer
+ * - `admissions`: the transfer's own to the general slot, in order, each with
+ *   the evidence that it was at work ({ at, seen: [{ from, to }] }). A transfer
  *   of many assets is many short admissions, one or a few assets each, so the
- *   slot is free for moments in between. Each has the moment by which it had
- *   left the slot (`leftBy`): the next admission to it, of any graph, or a
- *   reading after its own log second that shows the slot without the transfer;
- * - `work`: for each operation that ran one of them, the evidence that it was at
- *   work ({ from, to }): each of its log lines, with its whole second, and each
- *   reading that shows it in the slot, at the moment the reading was sent (an
- *   admission can be at work without a line);
+ *   slot is free for moments in between. Evidence is its own log line and the
+ *   later ones of its operation, each with its whole second, and each reading
+ *   that shows it in the slot, at the moment the reading was sent (an admission
+ *   can be at work without a line). Nothing counts once it has left the slot: by
+ *   the next admission to it, of any graph, or by a reading after its own log
+ *   second that shows the slot without the transfer;
  * - `counts`: its assetCounts of the graph.
  * `isTransfer` tells an admission of the transfer, and `graph` is the large
  * graph's id.
@@ -467,31 +467,31 @@ export function assetCounts(logText, { graph, assets }) {
 export function transferHistory(logText, admissions, { isTransfer, graph, assets, readings = [] }) {
   const general = admissions.filter(admission => !admission.reserved);
   const work = new Map(general.filter(isTransfer).map(admission => [admission.ctx, []]));
-  const without = [];
   for (const line of String(logText ?? '').split('\n')) {
     const time = lineTime(line);
     if (time) work.get(time.ctx)?.push({ from: time.at, to: time.at + 999 });
   }
+  const without = [];
   for (const reading of readings) {
     const holder = slotHolder(reading, admissions, isTransfer);
     const at = Number.isFinite(reading.sentAt) ? reading.sentAt : reading.at;
     if (holder.state === 'other') without.push(at);
     if (holder.state === 'transfer') for (const { ctx } of holder.candidates) work.get(ctx)?.push({ from: at, to: at });
   }
-  const leftBy = ({ at }, next) => Math.min(next?.at ?? Infinity, ...without.filter(moment => moment > at + 999));
-  const own = general.map((admission, i) => ({ ...admission, leftBy: leftBy(admission, general[i + 1]) })).filter(isTransfer);
-  return { admissions: own, work, counts: assetCounts(logText, { graph, assets }) };
+  const seenAtWork = ({ at, ctx }, next) => {
+    const leftBy = Math.min(next?.at ?? Infinity, ...without.filter(moment => moment > at + 999));
+    return [{ from: at, to: at + 999 }, ...work.get(ctx).filter(({ from }) => from > at && from < leftBy)];
+  };
+  return {
+    admissions: general.flatMap((admission, i) => (isTransfer(admission) ? [{ at: admission.at, seen: seenAtWork(admission, general[i + 1]) }] : [])),
+    counts: assetCounts(logText, { graph, assets }),
+  };
 }
 
-/**
- * The transfer's admissions by the moment `until`, each with the end of the last
- * evidence that it was at work ({ at, to }; its own log second without any).
- * What its operation logs once it has left the slot does not count.
- */
-function lastSeenAtWork({ admissions, work }, until) {
-  return admissions.filter(({ at }) => at <= until).map(({ at, ctx, leftBy }) => work.get(ctx)
-    .filter(seen => seen.from < leftBy && seen.from <= until)
-    .reduce((last, seen) => ({ at, to: Math.max(last.to, seen.to) }), { at, to: at + 999 }));
+/** The transfer's admissions by the moment `until`, each with the end of the last evidence by then that it was at work: [{ at, to }]. */
+function lastSeenAtWork({ admissions }, until) {
+  return admissions.filter(({ at }) => at <= until)
+    .map(({ at, seen }) => ({ at, to: Math.max(...seen.filter(({ from }) => from <= until).map(({ to }) => to)) }));
 }
 
 /**
