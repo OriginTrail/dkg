@@ -5,7 +5,7 @@ import { ethers } from 'ethers';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { contextGraphDataGraphUri, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { BlazegraphStore, BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
-import { applyReadmissions, judgeFormerMembers, readmissionTimes, removalRows } from '../src/member-readmission.js';
+import { applyReadmissions, judgeFormerMembers, prepareReadmission, removalRows } from '../src/member-readmission.js';
 
 const contextGraphId = `member-readmission-${randomUUID()}`;
 
@@ -32,7 +32,7 @@ describe('taking a removed member back (live Blazegraph)', () => {
     return (rows.type === 'bindings' ? rows.bindings : []).map((row) => row['o']!).sort();
   };
 
-  it('takes out the older removal of that member and nothing else', async () => {
+  it('states an invitation and takes out the older removal of that member, and nothing else', async () => {
     const [member, other] = [ethers.Wallet.createRandom().address, ethers.Wallet.createRandom().address];
     const othersRemoval = await removalRows(store, contextGraphId, other);
     const [removal, time] = await removalRows(store, contextGraphId, member);
@@ -41,12 +41,14 @@ describe('taking a removed member back (live Blazegraph)', () => {
     const ahead = { ...time!, object: `"${member.toLowerCase()} ${farAhead}"` };
     await store.insert([removal!, time!, ahead, ...othersRemoval]);
 
-    const times = await readmissionTimes(store, contextGraphId, member);
-    expect(times.at(-1)).toBe(farAhead + 1);
-    const readmitted = new Map([[member.toLowerCase(), farAhead + 1]]);
-    await applyReadmissions(store, contextGraphId, readmitted);
-    expect(await stored()).toEqual(othersRemoval.map(({ object }) => object).sort());
-    expect(await readmissionTimes(store, contextGraphId, member)).toEqual([]);
+    const readmissions = await prepareReadmission(store, contextGraphId, member);
+    const { atMs, statedAtMs } = readmissions.get(member.toLowerCase())!;
+    expect([atMs, statedAtMs.length]).toEqual([farAhead + 1, 3]);
+    const invitation = statedAtMs.map((stated) => `"${member.toLowerCase()} ${stated}"`);
+    await applyReadmissions(store, contextGraphId, readmissions);
+    const invited = [...othersRemoval.map(({ object }) => object), ...invitation].sort();
+    expect(await stored()).toEqual(invited);
+    expect(await prepareReadmission(store, contextGraphId, member)).toEqual(new Map());
     // The older removal is left out when it comes again.
     const again = [removal!, time!, ahead];
     expect((await judgeFormerMembers(store, contextGraphId, again, 'other-node')).outdated).toEqual(new Set(again));
@@ -56,7 +58,16 @@ describe('taking a removed member back (live Blazegraph)', () => {
       `"${member}"`, expect.stringContaining(member.toLowerCase()), `"${member.toLowerCase()} ${farAhead + 2}"`,
     ]);
     await store.insert(laterRemoval);
-    await applyReadmissions(store, contextGraphId, readmitted);
-    expect(await stored()).toEqual([...othersRemoval, ...laterRemoval].map(({ object }) => object).sort());
+    await applyReadmissions(store, contextGraphId, new Map([[member.toLowerCase(), { atMs, statedAtMs: [atMs, atMs + 9] }]]));
+    expect(await stored()).toEqual([...invited, ...laterRemoval.map(({ object }) => object)].sort());
+
+    // A later invitation that this node only knows itself ends the removal and is not stated.
+    await applyReadmissions(store, contextGraphId, new Map([[member.toLowerCase(), { atMs: farAhead + 3, statedAtMs: [] }]]));
+    expect(await stored()).toEqual(invited);
+
+    // A node that never heard of the removal states the invitation as well.
+    const unknown = ethers.Wallet.createRandom().address.toLowerCase();
+    await applyReadmissions(store, contextGraphId, new Map([[unknown, { atMs, statedAtMs: [atMs - 1, atMs] }]]));
+    expect(await stored()).toEqual([...invited, `"${unknown} ${atMs - 1}"`, `"${unknown} ${atMs}"`].sort());
   });
 });

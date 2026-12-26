@@ -13,7 +13,7 @@ import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { hasLocalMemberList } from '../src/curator-meta-member-list.js';
 import { runCuratorMetaRefreshFromPeer, type CuratorMetaRefreshAgent } from '../src/curator-meta-refresh.js';
 import { agentFromPrivateKey, DKGAgent } from '../src/index.js';
-import { applyReadmissions, judgeFormerMembers, readmissionRow, readmissionTimes, removalRows } from '../src/member-readmission.js';
+import { applyReadmissions, judgeFormerMembers, prepareReadmission, removalRows } from '../src/member-readmission.js';
 import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { sharedMemoryCompletionFields } from '../src/sync/shared-memory-completion.js';
@@ -43,6 +43,32 @@ async function startNode() {
   await agent.start();
   return { agent, store };
 }
+
+/** What a node serves about a graph's root. */
+async function rootRows(store: OxigraphStore, id: string): Promise<Quad[]> {
+  const [subject, graph] = [contextGraphDataGraphUri(id), contextGraphMetaGraphUri(id)];
+  const result = await store.query(`SELECT ?p ?o WHERE { GRAPH <${graph}> { <${subject}> ?p ?o } }`);
+  return result.type === 'bindings' ? result.bindings.map((row) => ({ subject, predicate: row['p']!, object: row['o']!, graph })) : [];
+}
+
+/** Do something, and get what the node serves after each of its writes. */
+async function servedMeanwhile(store: OxigraphStore, id: string, action: () => Promise<void>): Promise<Quad[][]> {
+  const served: Quad[][] = [];
+  const spies = (['insert', 'update', 'deleteByPattern'] as const).map((name) => {
+    const write = store[name].bind(store) as (...args: unknown[]) => Promise<unknown>;
+    return vi.spyOn(store, name).mockImplementation((async (...args: unknown[]) => {
+      const result = await write(...args);
+      served.push(await rootRows(store, id));
+      return result;
+    }) as never);
+  });
+  await action();
+  for (const spy of spies) spy.mockRestore();
+  return served;
+}
+const has = (rows: readonly Quad[], ...wanted: readonly Quad[]): boolean => (
+  wanted.every(({ predicate, object }) => rows.some((row) => row.predicate === predicate && row.object === object))
+);
 
 /** Hand a page to this node, as the sync does. */
 const pageTo = (agent: DKGAgent, quads: Quad[], fromPeerId: string): Promise<void> => (agent as unknown as {
@@ -144,24 +170,27 @@ describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s l
     expect(await node.removals()).toEqual(othersRemoval);
     // None of it was stored, not even for a moment.
     expect(takenBack()).toBe(1);
-    // What the curator stated stays, so that a node of the curator goes on telling the others.
+    // What the curator stated stays, so that a node of the curator goes on telling the others. Another node adds nothing to it.
+    await node.page([node.readmittedAt(at)], MEMBER_PEER);
     expect(await node.readmissions()).toEqual([node.readmittedAt(at + 1).object]);
   }, 60_000);
 
   it('is removed by a later removal, until the curator\'s next invitation', async () => {
     const node = await memberNode(way, 1000);
     const at = Date.now() - 10_000;
-    await node.fromCurator(node.list(2000, node.readmittedAt(at)));
-    await node.page([node.removed, node.removedAt(at - 5)], MEMBER_PEER);
+    const first = at - DAY_MS;
+    await node.fromCurator(node.list(2000, node.readmittedAt(first)));
+    expect(await node.readmissions(), 'also without a removal here').toEqual([node.readmittedAt(first).object]);
+    await node.page([node.removed, node.removedAt(first - 5)], MEMBER_PEER);
     expect(await node.counts()).toBe(true);
 
-    await node.page([node.removed, node.removedAt(at + 1), node.removedAt(at - 5)], MEMBER_PEER);
+    await node.page([node.removed, node.removedAt(at + 1), node.removedAt(first - 5)], MEMBER_PEER);
     expect(await node.counts()).toBe(false);
     // The curator's other node still knows only the first invitation, and has changed its list since.
-    await node.fromCurator(node.list(3000, node.readmittedAt(at)), CURATORS_SECOND_PEER);
+    await node.fromCurator(node.list(3000, node.readmittedAt(first)), CURATORS_SECOND_PEER);
     expect(await node.counts()).toBe(false);
 
-    await node.fromCurator(node.list(4000, node.readmittedAt(at), node.readmittedAt(at + 2)));
+    await node.fromCurator(node.list(4000, node.readmittedAt(first), node.readmittedAt(at + 2)));
     expect(await node.counts()).toBe(true);
     // Both rows about the last invitation are known then, so nothing more is taken in.
     const takenBack = node.takenBack();
@@ -249,6 +278,69 @@ describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s l
     expect(await node.removals()).toEqual([]);
   }, 60_000);
 
+  it('is passed on as removed or as invited again, never as both', async () => {
+    const node = await memberNode(way, 1000);
+    const at = Date.now() - 10_000;
+    await node.fromCurator(node.list(2000, node.readmittedAt(at - 2), node.removed, node.removedAt(at)));
+    const served = await servedMeanwhile(node.store, node.id, () => node.fromCurator(node.list(3000, node.readmittedAt(at - 2), node.readmittedAt(at + 1))));
+    expect(await node.counts()).toBe(true);
+    expect(await node.readmissions()).toEqual([node.readmittedAt(at - 2).object, node.readmittedAt(at + 1).object]);
+    expect(served.filter((rows) => has(rows, node.removed))).not.toEqual([]);
+    expect(served.filter((rows) => has(rows, node.removed, node.readmittedAt(at + 1)))).toEqual([]);
+  }, 60_000);
+
+  // A node of the curator with an earlier version leaves the time of the removal when it takes the member back.
+  it.each([
+    ['knows of an earlier invitation', true, false], ['knows of no invitation', false, false],
+    ['knows of an earlier invitation and has that time already', true, true], ['knows of no invitation and has that time already', false, true],
+  ])('is not removed by a list that has the time of a removal but not the removal, on a node that %s', async (_name, isKnown, hasTime) => {
+    const node = await memberNode(way, 1000);
+    const at = Date.now() - 10_000;
+    if (isKnown) await node.fromCurator(node.list(2000, node.readmittedAt(at)));
+    if (hasTime) await node.store.insert([node.removedAt(at + 1)]);
+    const list = node.list(3000, node.readmittedAt(at), node.removedAt(at + 1));
+    await node.fromCurator(list);
+    expect(await node.counts()).toBe(true);
+    await node.page(list, MEMBER_PEER);
+    expect(await node.counts()).toBe(true);
+    // This node does not take the time over.
+    expect(await node.removals()).toEqual(hasTime ? [node.removedAt(at + 1).object] : []);
+    // The removal itself counts with that time, whoever reports it.
+    const removal = [node.removed, node.removedAt(at + 1)];
+    await node.page(removal, MEMBER_PEER);
+    expect(await node.counts()).toBe(false);
+    // Such a list does not take the member back either, and its times change nothing.
+    const takenBack = node.takenBack();
+    await node.fromCurator(node.list(4000, node.readmittedAt(at), node.removedAt(at + 1), node.removedAt(Date.now() + DAY_MS)));
+    expect(await node.counts()).toBe(false);
+    expect(await node.removals()).toEqual(removal.map(({ object }) => object).sort());
+    expect(takenBack()).toBe(0);
+  }, 60_000);
+
+  it('is removed when this node has a later time than such a list', async () => {
+    const node = await memberNode(way, 1000);
+    const at = Date.now() - 10_000;
+    // The removal itself can still follow on another page.
+    await node.page([node.removedAt(at + 2)], MEMBER_PEER);
+    expect(await node.counts()).toBe(true);
+    await node.fromCurator(node.list(2000, node.readmittedAt(at), node.removedAt(at + 1)));
+    expect(await node.counts()).toBe(false);
+    expect(await node.removals()).toEqual([node.removed.object, node.removedAt(at + 2).object].sort());
+  }, 60_000);
+
+  it('is not invited again by a list that is no newer and still has the removal', async () => {
+    const node = await memberNode(way, 1000);
+    const at = Date.now() - 10_000;
+    await node.fromCurator(node.list(2000, node.removed, node.removedAt(at)));
+    await node.fromCurator(node.list(2000, node.readmittedAt(at + 1), node.removed, node.removedAt(at)), CURATORS_SECOND_PEER);
+    expect(await node.counts()).toBe(false);
+    // Another node would take the two for a later removal.
+    expect(await node.readmissions()).toEqual([]);
+    expect(await node.removals()).toEqual([node.removed.object, node.removedAt(at).object].sort());
+    await node.fromCurator(node.list(2000, node.readmittedAt(at + 1)));
+    expect(await node.counts()).toBe(true);
+  }, 60_000);
+
   it('is judged without times that lie ahead of the clock', async () => {
     const node = await memberNode(way, 1000);
     await node.page([node.removed, node.removedAt(Date.now() + DAY_MS)], MEMBER_PEER);
@@ -264,6 +356,15 @@ describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s l
     await node.fromCurator(node.list(2000, node.readmittedAt(Date.now() + DAY_MS)));
     expect(await node.counts()).toBe(false);
     await node.fromCurator(node.list(3000, node.readmittedAt(Date.now())));
+    expect(await node.counts()).toBe(true);
+    expect(await node.removals()).toEqual([]);
+  }, 60_000);
+
+  it('is back at once with several invitations that lie ahead, each within five minutes after the one before', async () => {
+    const node = await memberNode(way, 1000);
+    const ahead = (minutes: number): number => Date.now() + minutes * MINUTE_MS;
+    await node.store.insert([node.removed, node.removedAt(ahead(11))]);
+    await node.fromCurator(node.list(2000, ...[12, 8, 4].map((minutes) => node.readmittedAt(ahead(minutes)))));
     expect(await node.counts()).toBe(true);
     expect(await node.removals()).toEqual([]);
   }, 60_000);
@@ -297,15 +398,17 @@ describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s l
     expect(await node.removals()).toContain(node.removedAt(at + later).object);
   }, 60_000);
 
-  it.each<[string, string, boolean, (node: MemberNode, at: number) => Quad[]]>([
+  it.each<[string, string, boolean, (node: MemberNode, at: number) => Quad[], isKnown?: boolean]>([
     ['older removal', MEMBER_PEER, true, (node, at) => [node.removed, node.removedAt(at - 1)]],
+    ['time of an older removal alone, on a node that knows of an earlier invitation', MEMBER_PEER, true, (node, at) => [node.removedAt(at - 1)], true],
     ['removal without a time', MEMBER_PEER, true, (node) => [node.removed]],
     ['later removal', MEMBER_PEER, false, (node, at) => [node.removed, node.removedAt(at + 1)]],
     ['older removal, from another node of the curator,', CURATORS_SECOND_PEER, true, (node, at) => node.list(1500, node.removed, node.removedAt(at - 1))],
     ['removal without a time, from the curator\'s newer list,', CURATORS_SECOND_PEER, false, (node) => node.list(3000, node.removed)],
-  ])('is judged by the invitation that arrives while a page is being stored: %s', async (_name, peer, isBack, rows) => {
+  ])('is judged by the invitation that arrives while a page is being stored: %s', async (_name, peer, isBack, rows, isKnown = false) => {
     const node = await memberNode(way, 1000);
     const at = Date.now() - 10_000;
+    if (isKnown) await node.fromCurator(node.list(1200, node.readmittedAt(at - 2)));
     const insert = node.store.insert.bind(node.store);
     vi.spyOn(node.store, 'insert').mockImplementationOnce(async (quads, options) => {
       await node.fromCurator(node.list(2000, node.readmittedAt(at)));
@@ -323,6 +426,8 @@ describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s l
     const [first, second] = [1, 2].map(() => rowsOf(node.id, ethers.Wallet.createRandom().address));
     const all = [first!, second!, node];
     await node.page(all.flatMap((rows) => [rows.removed, rows.removedAt(at)]), MEMBER_PEER);
+    const ahead = node.removedAt(Date.now() + DAY_MS);
+    await node.store.insert([ahead]);
     const list = node.list(2000, ...all.map((rows) => rows.readmittedAt(at + 1)));
     const update = node.store.update.bind(node.store);
     let runs = 0;
@@ -333,7 +438,7 @@ describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s l
 
     if (way === 'page') await expect(node.fromCurator(list)).rejects.toThrow('the store is busy');
     else await node.fromCurator(list, CURATOR_PEER, false);
-    expect(await node.removals()).toEqual([second!, node].flatMap((rows) => [rows.removed.object, rows.removedAt(at).object]).sort());
+    expect(await node.removals()).toEqual([ahead, ...[second!, node].flatMap((rows) => [rows.removed, rows.removedAt(at)])].map(({ object }) => object).sort());
     expect(await node.counts()).toBe(false);
     const again = [first!, second!].flatMap((rows) => [rows.removed, rows.removedAt(at + 2)]);
     await node.page(again, MEMBER_PEER);
@@ -463,6 +568,12 @@ describe('a removed member', () => {
     await node.page([node.removed, node.removedAt(at)], MEMBER_PEER);
     expect(await node.asks(node.list(undefined, node.readmittedAt(at + 1)), CURATOR_PEER)).toBe(0);
     expect(await node.counts()).toBe(true);
+    // Also when the page has nothing else.
+    await node.page([node.removed, node.removedAt(at + 2)], MEMBER_PEER);
+    expect(await node.counts()).toBe(false);
+    await node.page([node.readmittedAt(at + 3)], CURATOR_PEER);
+    expect(await node.counts()).toBe(true);
+    expect(await node.readmissions()).toEqual([node.readmittedAt(at + 1).object, node.readmittedAt(at + 3).object]);
   }, 60_000);
 
   it('is not removed by a time alone, which an earlier version leaves when it takes a member back', async () => {
@@ -498,10 +609,10 @@ describe('the curator\'s node', () => {
       signedPeerWalletsOf(to).note(id, CURATOR_PEER, agent.getDefaultAgentAddress()!);
       await pageTo(to, quads, fromPeerId);
     };
-    /** Another node, which holds what this one serves by now. */
-    const otherNode = async () => {
+    /** Another node, which holds what this one serves by now, or an earlier state of it. */
+    const otherNode = async (rows?: Quad[]) => {
       const replica = await startNode();
-      await replica.store.insert(await served());
+      await replica.store.insert(rows ?? await served());
       return replica;
     };
     const counts = async (by: DKGAgent): Promise<boolean> => (await by.getContextGraphAllowedAgents(id)).includes(wallet.address);
@@ -598,8 +709,9 @@ describe('the curator\'s node', () => {
         await page(second.agent, removal);
         expect(await counts(second.agent)).toBe(false);
         // As the second node takes the member back.
-        const times = await readmissionTimes(second.store, id, member);
-        invitation = [listed(member), ...version(9_999_999_999_999), ...times.map((atMs) => readmissionRow(id, member, atMs))];
+        await second.store.insert([listed(member), ...version(9_999_999_999_999)]);
+        await applyReadmissions(second.store, id, await prepareReadmission(second.store, id, member));
+        invitation = await rootRows(second.store, id);
         await page(second.agent, invitation);
         expect(await counts(second.agent)).toBe(true);
       });
@@ -608,6 +720,42 @@ describe('the curator\'s node', () => {
         expect(await counts(agent)).toBe(true);
       });
     }, 60_000);
+
+  it('shows an invitation only together with the end of the removal', async () => {
+    const { id, agent, store, member, served, page, otherNode, counts } = await curatorNode();
+    // Other nodes that have missed the removal so far, one for each moment of the invitation.
+    const before = await served();
+    await agent.removeAgentFromContextGraph(id, member);
+    const moments = await servedMeanwhile(store, id, () => agent.inviteAgentToContextGraph(id, member));
+    const isRemoved = (rows: Quad[]) => has(rows, rowsOf(id, member).removed);
+    expect([isRemoved(moments[0]!), isRemoved(moments.at(-1)!)]).toEqual([true, false]);
+    const invited = await served();
+    const others = await Promise.all(moments.map(async (rows) => {
+      const other = await otherNode(before);
+      await page(other.agent, rows);
+      await page(other.agent, invited);
+      return other;
+    }));
+    expect(await Promise.all(others.map((other) => counts(other.agent)))).toEqual(others.map(() => true));
+
+    await agent.removeAgentFromContextGraph(id, member);
+    for (const other of others) await page(other.agent, await served());
+    expect(await Promise.all(others.map((other) => counts(other.agent)))).toEqual(others.map(() => false));
+  }, 60_000);
+
+  it('states an invitation that broke off only once it is made again', async () => {
+    const { id, agent, store, member, times, counts } = await curatorNode();
+    await agent.removeAgentFromContextGraph(id, member);
+    const update = store.update.bind(store);
+    vi.spyOn(store, 'update').mockImplementationOnce(async () => { throw new Error('the store is busy'); }).mockImplementation(update);
+    await expect(agent.inviteAgentToContextGraph(id, member)).rejects.toThrow('the store is busy');
+    expect(await counts(agent)).toBe(false);
+    expect([(await times('revokedAgentAt')).length, await times('readmittedAgentAt')]).toEqual([1, []]);
+
+    await agent.inviteAgentToContextGraph(id, member);
+    expect(await counts(agent)).toBe(true);
+    expect([await times('revokedAgentAt'), (await times('readmittedAgentAt')).length]).toEqual([[], 2]);
+  }, 60_000);
 
   it('takes back a member who was removed with an earlier version, and so do the other nodes', async () => {
     const { id, agent, store, member, served, times, page, otherNode, counts } = await curatorNode();
@@ -677,7 +825,23 @@ it('leaves out a time that cannot be read, and keeps one of the curator that lie
   const unreadable = [removedAt(1), root(removedAt(1).predicate, '"yesterday"')];
   // The next time that a node of the curator states has to be later than this one.
   const ahead = removedAt(Date.now() + DAY_MS);
-  expect((await judgeFormerMembers(new OxigraphStore(), id, [...unreadable, ahead], 'curator-page')).outdated).toEqual(new Set(unreadable));
+  for (const rows of [[...unreadable, ahead], unreadable]) {
+    expect((await judgeFormerMembers(new OxigraphStore(), id, rows, 'curator-page')).outdated).toEqual(new Set(unreadable));
+  }
+});
+
+it('adds the removal to a time that comes alone, unless this node has it', async () => {
+  const id = 'readmission-added';
+  const { removed, removedAt, readmittedAt } = rowsOf(id, ethers.Wallet.createRandom().address);
+  const store = new OxigraphStore();
+  const at = Date.now() - 10_000;
+  const added = async (...rows: Quad[]) => (await judgeFormerMembers(store, id, rows, 'other-node')).added;
+  expect(await added(removedAt(at + 1)), 'no invitation is known').toEqual([]);
+  await store.insert([{ ...readmittedAt(at), graph: LOCAL_READMISSIONS }]);
+  expect(await added(removedAt(at + 1))).toEqual([removed]);
+  expect(await added(removed, removedAt(at + 1))).toEqual([]);
+  await store.insert([removed]);
+  expect(await added(removedAt(at + 1))).toEqual([]);
 });
 
 it('goes by the readmission that a node knows, also when the node\'s clock was set back since', async () => {
@@ -694,8 +858,11 @@ it('goes by the readmission that a node knows, also when the node\'s clock was s
   });
 
   await store.insert(removal);
-  await applyReadmissions(store, id, new Map([[member.toLowerCase(), known]]));
-  expect(await readmissionTimes(store, id, member), 'the later removal is still here').toEqual([expect.any(Number), known + 2]);
+  await applyReadmissions(store, id, new Map([[member.toLowerCase(), { atMs: known, statedAtMs: [known] }]]));
+  expect(await rootRows(store, id), 'the later removal is still here').toEqual(expect.arrayContaining(removal));
+  expect(await rootRows(store, id)).toHaveLength(removal.length);
+  expect(await prepareReadmission(store, id, member))
+    .toEqual(new Map([[member.toLowerCase(), { atMs: known + 2, statedAtMs: [expect.any(Number), known + 2] }]]));
 });
 
 it('reads only the rows about the member who is removed or invited', async () => {
@@ -705,17 +872,19 @@ it('reads only the rows about the member who is removed or invited', async () =>
   const [at, last] = [Date.now() + MINUTE_MS, 9_999_999_999_999];
   for (const [address, atMs] of [[member!, at], [other!, last]] as const) {
     const { removed, removedAt, readmittedAt } = rowsOf(id, address);
-    await store.insert([removed, removedAt(atMs - 1_000), removedAt(atMs), { ...readmittedAt(atMs), graph: LOCAL_READMISSIONS }]);
+    const known = [atMs, Date.now() - DAY_MS].map((time) => ({ ...readmittedAt(time), graph: LOCAL_READMISSIONS }));
+    await store.insert([removed, removedAt(atMs - 1_000), removedAt(atMs), ...known]);
   }
   const query = vi.spyOn(store, 'query');
-  // Of the two times within a minute the last one is enough.
-  expect(await readmissionTimes(store, id, member!)).toEqual([expect.any(Number), at + 1]);
+  const statedAtMs = async (address: string) => (await prepareReadmission(store, id, address)).get(address.toLowerCase())!.statedAtMs;
+  // Of the two times within a minute the last one is enough, and an invitation of the day before needs none.
+  expect(await statedAtMs(member!)).toEqual([expect.any(Number), at + 1]);
   expect((await removalRows(store, id, member!)).map(({ object }) => object))
     .toEqual([`"${member}"`, expect.stringContaining(`"${member!.toLowerCase()} `), `"${member!.toLowerCase()} ${at + 1}"`]);
   // A time keeps its 13 digits.
-  expect(await readmissionTimes(store, id, other!)).toEqual([expect.any(Number), last]);
-  for (const { value } of query.mock.results) expect((await value as { bindings: unknown[] }).bindings).toHaveLength(4);
-  await expect(readmissionTimes(store, id, '0x1')).rejects.toThrow('invalid address');
+  expect(await statedAtMs(other!)).toEqual([expect.any(Number), last]);
+  for (const { value } of query.mock.results) expect((await value as { bindings: unknown[] }).bindings).toHaveLength(5);
+  await expect(prepareReadmission(store, id, '0x1')).rejects.toThrow('invalid address');
   await expect(removalRows(store, id, '0x1')).rejects.toThrow('invalid address');
 });
 
