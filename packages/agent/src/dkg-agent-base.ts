@@ -1599,7 +1599,7 @@ export class DKGAgentBase {
       (kept) => this.store.insert(kept, options),
       writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
     ), { ...options, syncPage: true });
-    if (inserted.length > 0 || admitted.pending.size > 0) {
+    if (inserted.length > 0) {
       try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); await settlePeerMetadata(this.store, admitted); }
       finally { this.invalidateListContextGraphsCache(); }
     }

@@ -55,9 +55,10 @@ async function rootRows(store: OxigraphStore, id: string): Promise<Quad[]> {
 async function servedMeanwhile(store: OxigraphStore, id: string, action: () => Promise<void>): Promise<Quad[][]> {
   const served: Quad[][] = [];
   const spies = (['insert', 'update', 'deleteByPattern'] as const).map((name) => {
-    const write = store[name].bind(store) as (...args: unknown[]) => Promise<unknown>;
+    // Not from the store itself, where a spy can be in place already.
+    const write = OxigraphStore.prototype[name] as (...args: unknown[]) => Promise<unknown>;
     return vi.spyOn(store, name).mockImplementation((async (...args: unknown[]) => {
-      const result = await write(...args);
+      const result = await write.apply(store, args);
       served.push(await rootRows(store, id));
       return result;
     }) as never);
@@ -166,17 +167,20 @@ describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s l
     expect(await node.counts()).toBe(true);
     expect(await node.removals()).toEqual(othersRemoval);
 
-    await node.page([node.removed, node.removedAt(at)], MEMBER_PEER);
-    await node.page([node.removed], MEMBER_PEER);
-    // Only the curator's newer list counts without a time.
-    await node.page([node.removed, ...node.version(3000)], MEMBER_PEER);
-    // Another node of the curator that has not heard of the invitation, or runs an earlier version.
-    await node.fromCurator(node.list(2000, node.removed, node.removedAt(at)), CURATORS_SECOND_PEER);
-    await node.fromCurator(node.list(2000, node.removed), CURATORS_SECOND_PEER);
+    const served = await servedMeanwhile(node.store, node.id, async () => {
+      await node.page([node.removed, node.removedAt(at), other.removed], MEMBER_PEER);
+      await node.page([node.removed, other.removed], MEMBER_PEER);
+      // Only the curator's newer list counts without a time.
+      await node.page([node.removed, other.removed, ...node.version(3000)], MEMBER_PEER);
+      // Another node of the curator that has not heard of the invitation, or runs an earlier version.
+      await node.fromCurator(node.list(2000, node.removed, node.removedAt(at)), CURATORS_SECOND_PEER);
+      await node.fromCurator(node.list(2000, node.removed), CURATORS_SECOND_PEER);
+    });
     expect(await node.counts()).toBe(true);
     expect(await node.removals()).toEqual(othersRemoval);
-    // None of it was stored, not even for a moment.
-    expect(takenBack()).toBe(1);
+    // Each of the five was stored without the older removal, so no other node got to see it in between.
+    expect(served.length).toBeGreaterThanOrEqual(5);
+    expect(served.filter((rows) => !has(rows, other.removed) || has(rows, node.removed) || has(rows, node.removedAt(at)))).toEqual([]);
     // What the curator stated stays, so that a node of the curator goes on telling the others. Another node adds nothing to it.
     await node.page([node.readmittedAt(at)], MEMBER_PEER);
     expect(await node.readmissions()).toEqual([node.readmittedAt(at + 1).object]);
@@ -560,12 +564,15 @@ describe('a removed member', () => {
     await node.fromCurator(node.list(2000, node.readmittedAt(at)));
     expect(await node.counts()).toBe(true);
     expect(await node.asks([node.removed], CURATOR_PEER)).toBe(1);
+    // It starts with a removal, so others can be missing.
+    expect(await node.asks([node.removed, ...node.version(2000)], CURATOR_PEER)).toBe(1);
     expect(await node.counts()).toBe(true);
 
     // These leave nothing open.
     expect(await node.asks([node.readmittedAt(at)], CURATOR_PEER)).toBe(0);
     expect(await node.asks([node.removed, node.removedAt(at - 1)], CURATOR_PEER)).toBe(0);
-    expect(await node.asks([node.removed, ...node.version(2000)], CURATOR_PEER)).toBe(0);
+    expect(await node.asks([node.readmittedAt(at), node.removed, ...node.version(2000)], CURATOR_PEER)).toBe(0);
+    expect(await node.asks([node.removed, ...node.version(2000)], MEMBER_PEER)).toBe(0);
     expect(await node.asks([node.readmittedAt(at + 1), node.removed], MEMBER_PEER)).toBe(0);
     expect(await node.counts()).toBe(true);
     expect(await node.asks([node.removed, node.removedAt(at + 1)], CURATOR_PEER)).toBe(0);
@@ -576,13 +583,16 @@ describe('a removed member', () => {
   it.each<[string, boolean, (node: MemberNode, at: number) => Quad[]]>([
     ['is back', true, (node, at) => [node.readmittedAt(at + 1)]],
     ['stays removed when the curator has removed the member again', false, (node, at) => [node.readmittedAt(at + 1), node.removed, node.removedAt(at + 2)]],
+    ['stays removed when an earlier version has done so', false, (node, at) => [node.readmittedAt(at + 1), node.removed]],
   ])('%s once the curator answers, after an invitation that came apart from the list\'s version', async (_name, isBack, rows) => {
     const node = await memberNode('page', 1000);
     const at = Date.now() - 10_000;
     await node.page([node.removed, node.removedAt(at)], MEMBER_PEER);
     // Nothing is decided by the page alone, nor by the version that follows.
     expect(await node.asks([node.readmittedAt(at + 1)], CURATOR_PEER)).toBe(1);
-    await node.page(node.version(2000), CURATOR_PEER);
+    // This one need not wait: nobody was taken back here yet, so each removal counts.
+    expect(await node.asks(node.version(2000), CURATOR_PEER)).toBe(0);
+    expect(await node.agent.readRfc64PrivateRosterVersionV1(node.id)).toBe('2000');
     expect(await node.counts()).toBe(false);
     expect(await node.readmissions()).toEqual([]);
 
@@ -593,18 +603,53 @@ describe('a removed member', () => {
     expect(await node.counts()).toBe(isBack);
   }, 60_000);
 
-  it('is back with a page of the curator when the list has no version', async () => {
+  // An earlier version removes a member without a time. Such a removal counts only while the list is news here.
+  it.each<[string, (node: MemberNode, other: ReturnType<typeof rowsOf>) => Quad[][]]>([
+    ['the removal, then the version', (node) => [[node.removed], node.version(3000)]],
+    ['the version, then the removal', (node) => [node.version(3000), [node.removed]]],
+    ['the removal, then another one with the version', (node, other) => [[node.removed], [other.removed, ...node.version(3000)]]],
+  ])('is removed again once the curator answers, after pages that came apart: %s', async (_name, pages) => {
+    const node = await memberNode('page', 1000);
+    const at = Date.now() - 10_000;
+    await node.fromCurator(node.list(2000, node.readmittedAt(at)));
+    for (const rows of pages(node, rowsOf(node.id, ethers.Wallet.createRandom().address))) {
+      expect(await node.asks(rows, CURATOR_PEER)).toBe(1);
+      expect(await node.counts()).toBe(true);
+      expect(await node.agent.readRfc64PrivateRosterVersionV1(node.id)).toBe('2000');
+    }
+
+    node.answersWith(node.list(3000, node.readmittedAt(at), node.removed));
+    await node.pageAndAnswer(node.version(3000), CURATOR_PEER);
+    expect(await node.counts()).toBe(false);
+    expect(await node.agent.readRfc64PrivateRosterVersionV1(node.id)).toBe('3000');
+  }, 60_000);
+
+  it('stays removed all the time when the curator\'s lists come in parts and nobody answers', async () => {
+    const node = await memberNode('page');
+    const at = Date.now() - 10_000;
+    const other = rowsOf(node.id, ethers.Wallet.createRandom().address);
+    for (const rows of [
+      [other.readmittedAt(at), node.removed], [node.removedAt(at + 1), ...node.version(2000)],
+      [other.readmittedAt(at), node.readmittedAt(at + 2)], [node.removed, node.removedAt(at + 3), ...node.version(3000)],
+    ]) {
+      await node.page(rows, CURATOR_PEER);
+      expect(await node.counts()).toBe(false);
+    }
+  }, 60_000);
+
+  it('is back once the curator answers when the list has no version', async () => {
     const node = await memberNode('page');
     const at = Date.now() - 10_000;
     await node.page([node.removed, node.removedAt(at)], MEMBER_PEER);
-    expect(await node.asks(node.list(undefined, node.readmittedAt(at + 1)), CURATOR_PEER)).toBe(0);
-    expect(await node.counts()).toBe(true);
-    // Also when the page has nothing else.
-    await node.page([node.removed, node.removedAt(at + 2)], MEMBER_PEER);
+    const list = node.list(undefined, node.readmittedAt(at + 1));
+    expect(await node.asks(list, CURATOR_PEER)).toBe(1);
     expect(await node.counts()).toBe(false);
-    await node.page([node.readmittedAt(at + 3)], CURATOR_PEER);
+
+    node.answersWith(list);
+    await node.pageAndAnswer(list, CURATOR_PEER);
     expect(await node.counts()).toBe(true);
-    expect(await node.readmissions()).toEqual([node.readmittedAt(at + 1).object, node.readmittedAt(at + 3).object]);
+    expect(await node.readmissions()).toEqual([node.readmittedAt(at + 1).object]);
+    expect(await node.asks(list, CURATOR_PEER)).toBe(0);
   }, 60_000);
 
   it('is not removed by a time alone, which an earlier version leaves when it takes a member back', async () => {
@@ -844,16 +889,25 @@ it('looks nothing up for rows that say nothing about removed members', async () 
 
 it('leaves nothing to do after a page that changes nothing', async () => {
   const id = 'readmission-nothing';
-  const { readmittedAt } = rowsOf(id, ethers.Wallet.createRandom().address);
-  const row = readmittedAt(Date.now());
-  expect(await judgeFormerMembers(new OxigraphStore(), id, [row], 'other-node'))
-    .toEqual({ outdated: new Set([row]), added: [], pending: undefined, askCurator: false });
+  const { removed, removedAt, readmittedAt } = rowsOf(id, ethers.Wallet.createRandom().address);
+  const store = new OxigraphStore();
+  const at = Date.now() - 10_000;
+  const isLeftOut = async (...rows: Quad[]) => expect(await judgeFormerMembers(store, id, rows, 'other-node'))
+    .toEqual({ outdated: new Set(rows), added: [], pending: undefined, askCurator: false });
+  // An invitation that another node states, also when this node knows one, and a removal from before that one.
+  await isLeftOut(readmittedAt(at));
+  await store.insert([{ ...readmittedAt(at), graph: LOCAL_READMISSIONS }]);
+  await isLeftOut(readmittedAt(at + 1));
+  await isLeftOut(removed, removedAt(at - 1));
 });
 
 it('leaves out a time that cannot be read, and keeps one of the curator that lies ahead', async () => {
   const id = 'readmission-times';
-  const { root, removedAt } = rowsOf(id, ethers.Wallet.createRandom().address);
-  const unreadable = [removedAt(1), root(removedAt(1).predicate, '"yesterday"')];
+  const member = ethers.Wallet.createRandom().address;
+  const { root, removedAt } = rowsOf(id, member);
+  // Too short, too long, no time at all, and an address that is not in lower case.
+  const unreadable = [removedAt(1), removedAt(Date.now() * 10), ...['yesterday', `0x${member.slice(2).toUpperCase()} ${Date.now()}`]
+    .map((text) => root(removedAt(1).predicate, `"${text}"`))];
   // The next time that a node of the curator states has to be later than this one.
   const ahead = removedAt(Date.now() + DAY_MS);
   for (const rows of [[...unreadable, ahead], unreadable]) {

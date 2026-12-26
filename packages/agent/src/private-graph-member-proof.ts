@@ -428,10 +428,7 @@ export async function admitPeerMetadata(
   return { quads: unchanged ? quads : [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator, pending };
 }
 
-/**
- * The other half of {@link admitPeerMetadata}, once the page is stored: the members it takes back count again. A page
- * with nothing else leaves nothing to store before.
- */
+/** The other half of {@link admitPeerMetadata}, once the page is stored: the members it takes back count again. */
 export async function settlePeerMetadata(store: TripleStore, { pending }: AdmittedPeerMetadata): Promise<void> {
   for (const [contextGraphId, readmissions] of pending) await settleFormerMembers(store, contextGraphId, readmissions);
 }

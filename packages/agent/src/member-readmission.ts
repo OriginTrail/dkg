@@ -26,10 +26,13 @@
  * states the present time, and also one right after each time that its removal
  * or invitation follows.
  *
- * The sync stores a graph's metadata only once all of it has arrived. The list's
- * version comes after these rows. Should a page of the curator lack it although
- * the list has one, the page takes nobody back, and the node asks the curator
- * for its complete list.
+ * The sync stores a graph's metadata only once all of it has arrived. Should the
+ * curator's list still come in parts, a removal can be missing on each of them.
+ * The list's version comes after these rows, so a page without it takes nobody
+ * back. A page that starts with a removal or after them can have the version: a
+ * node that knows a readmission leaves it out, so that a later removal without a
+ * time is still news on the complete list. In both cases the node asks the
+ * curator for that list.
  */
 
 import { ethers } from 'ethers';
@@ -53,6 +56,14 @@ const READMISSIONS_GRAPH = 'urn:dkg:local:member-readmissions';
 const MAX_CLOCK_LEAD_MS = 5 * 60 * 1_000;
 /** The last time that has 13 digits. */
 const LAST_MS = 9_999_999_999_999;
+
+/** A time as it is stored, `"<address> <milliseconds>"`: of one member, the later time is also the greater string. */
+const timeTerm = (member: string, atMs: number): string => `"${member} ${atMs}"`;
+/** The member's lowercased address and the time, if the term is one. */
+const readTime = (term: string): { member: string; atMs: number } | undefined => {
+  const [, member, at] = /^(0x[0-9a-f]{40}) ([0-9]{13})$/u.exec(stripLiteral(term)) ?? [];
+  return member === undefined ? undefined : { member, atMs: Number(at) };
+};
 
 type Row = Pick<Quad, 'predicate' | 'object'>;
 /** A row that states a time. */
@@ -81,16 +92,15 @@ function rowsByMember<R extends Row>(rows: readonly R[]): { readonly members: Ma
   for (const row of rows) {
     if (row.predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT) rowsAbout(stripLiteral(row.object).toLowerCase()).removals.push(row);
     if (row.predicate !== REVOKED_AGENT_AT && row.predicate !== READMITTED_AGENT_AT) continue;
-    const [, member, at] = /^(0x[0-9a-f]{40}) ([0-9]{13})$/u.exec(stripLiteral(row.object)) ?? [];
-    if (member === undefined) unreadable.push(row);
-    else rowsAbout(member)[row.predicate === REVOKED_AGENT_AT ? 'removedAt' : 'readmittedAt'].push({ row, atMs: Number(at) });
+    const time = readTime(row.object);
+    if (time === undefined) unreadable.push(row);
+    else rowsAbout(time.member)[row.predicate === REVOKED_AGENT_AT ? 'removedAt' : 'readmittedAt'].push({ row, atMs: time.atMs });
   }
   return { members, unreadable };
 }
 
-/** `<address> <milliseconds>`: of one member, the later time is also the greater string. */
 function timeRow(contextGraphId: string, predicate: string, member: string, atMs: number, graph = contextGraphMetaGraphUri(contextGraphId)): Quad {
-  return { subject: contextGraphDataGraphUri(contextGraphId), predicate, object: `"${member} ${atMs}"`, graph };
+  return { subject: contextGraphDataGraphUri(contextGraphId), predicate, object: timeTerm(member, atMs), graph };
 }
 
 function removalRow(contextGraphId: string, agentAddress: string): Quad {
@@ -205,12 +215,10 @@ export interface FormerMembersJudgement {
 interface Authority {
   readonly nowMs: number;
   readonly isFromCurator: boolean;
-  /** The curator's page lacks the list's version, so rows can be missing. */
+  /** The curator's page lacks the list's version, so rows can be missing, and it takes nobody back. */
   readonly isIncomplete: boolean;
   /** Each removal is here together with its time. */
   readonly hasRemovals: boolean;
-  /** Its invitations take members back. */
-  readonly takesBack: boolean;
   /** It is newer than the list held here, so a removal on it counts without a time. */
   readonly isNewer: boolean;
 }
@@ -224,16 +232,23 @@ interface MemberPlan {
   readonly asksCurator: boolean;
 }
 
+/**
+ * The last time that counts yet. A readmission that this node knows counts in
+ * any case. One that lies ahead means that a clock was set back since, so the
+ * limit follows it. It also follows each one that the curator states within it.
+ */
+function clockLimit(held: MemberRows, stated: MemberRows, { nowMs, isFromCurator }: Authority): number {
+  let limitMs = Math.max(nowMs, latest(held.readmittedAt)) + MAX_CLOCK_LEAD_MS;
+  for (const { atMs } of isFromCurator ? [...stated.readmittedAt].sort((a, b) => a.atMs - b.atMs) : []) {
+    if (atMs <= limitMs) limitMs = Math.max(limitMs, atMs + MAX_CLOCK_LEAD_MS);
+  }
+  return limitMs;
+}
+
 /** Decide for one member between the last removal and the last readmission. */
 function judgeMember(contextGraphId: string, member: string, held: MemberRows, stated: MemberRows<Quad>, list: Authority): MemberPlan {
-  // A readmission that this node knows counts in any case. One that lies ahead means that a clock was set back since, so
-  // the limit follows it. It also follows each one that the curator states within the limit.
-  let presentMs = Math.max(list.nowMs, latest(held.readmittedAt));
-  const counts = ({ atMs }: TimedRow): boolean => atMs <= presentMs + MAX_CLOCK_LEAD_MS;
-  for (const time of list.isFromCurator ? [...stated.readmittedAt].sort((a, b) => a.atMs - b.atMs) : []) {
-    if (counts(time)) presentMs = Math.max(presentMs, time.atMs);
-  }
-
+  const limitMs = clockLimit(held, stated, list);
+  const counts = ({ atMs }: TimedRow): boolean => atMs <= limitMs;
   const [isHeld, isStated] = [held.removals.length > 0, stated.removals.length > 0];
   // The peer's node has ended the removals up to this time, but left their times, as an earlier version does.
   const endedUntil = list.hasRemovals && !isStated ? latest(stated.removedAt) : 0;
@@ -249,7 +264,7 @@ function judgeMember(contextGraphId: string, member: string, held: MemberRows, s
   const removedAt = getsTime ? lastReadmittedAt : lastRemovedAt;
   // A readmission that is news here, or whose removal is still here because a run ended early.
   const isOpen = invitedAt > knownAt || (isHeld && lastRemovedAt < invitedAt);
-  const isAccepted = isOpen && list.takesBack && !lacksTime;
+  const isAccepted = isOpen && list.isFromCurator && !list.isIncomplete && !lacksTime;
   const readmittedAt = isAccepted ? lastReadmittedAt : knownAt;
   const isRemoved = removedAt >= readmittedAt;
 
@@ -270,7 +285,7 @@ function judgeMember(contextGraphId: string, member: string, held: MemberRows, s
     ],
     readmitted: isAccepted ? { atMs: readmittedAt, statedAtMs: stated.readmittedAt.map(({ atMs }) => atMs) } : undefined,
     reportedAtMs: isRemoved && (isStated || statedRemovedAt > 0) && (removedAt > 0 || !list.isFromCurator) ? removedAt : undefined,
-    asksCurator: list.isIncomplete && ((isOpen && !list.takesBack) || (!isRemoved && lacksTime)),
+    asksCurator: list.isIncomplete && (isOpen || (!isRemoved && lacksTime)),
   };
 }
 
@@ -281,28 +296,30 @@ export async function judgeFormerMembers(
   const [root, graph] = [contextGraphDataGraphUri(contextGraphId), contextGraphMetaGraphUri(contextGraphId)];
   const rootRows = rows.filter((row) => row.subject === root && row.graph === graph);
   const { members, unreadable } = rowsByMember(rootRows);
-  if (members.size === 0) return { outdated: new Set(unreadable), added: [], askCurator: false };
+  // Rows come in the order of their predicates, so a page with a time has its removal too if it starts before the removals.
+  const hasRemovals = rootRows.some(({ predicate }) => predicate < DKG_ONTOLOGY.DKG_REVOKED_AGENT);
+  const versions = rootRows.filter(({ predicate }) => predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
+  const mayLackRemovals = source === 'curator-page' && versions.length > 0 && !hasRemovals;
+  if (members.size === 0 && !mayLackRemovals) return { outdated: new Set(unreadable), added: [], askCurator: false };
 
   const here = await heldRows(store, contextGraphId);
   const held = rowsByMember(here).members;
+  // On a node that knows a readmission, the version then waits for the complete list. On others each removal counts anyway.
+  const isEarly = mayLackRemovals && here.some(({ predicate }) => predicate === READMITTED_AGENT_AT);
+  const outdated = new Set([...unreadable, ...(isEarly ? versions : [])]);
+  let askCurator = isEarly;
   const [heldVersion, statedVersion] = [newestStatedGeneration(here), newestStatedGeneration(rootRows)];
   const isFromCurator = source !== 'other-node';
   const isIncomplete = source === 'curator-page' && statedVersion === undefined;
   const list: Authority = {
-    nowMs: Date.now(), isFromCurator, isIncomplete,
-    // Rows come in the order of their predicates, so a page with a time has its removal too if it starts before the removals.
-    hasRemovals: rootRows.some(({ predicate }) => predicate < DKG_ONTOLOGY.DKG_REVOKED_AGENT),
-    // A list that has no version at all is taken as it is.
-    takesBack: isFromCurator && !(isIncomplete && heldVersion !== undefined),
+    nowMs: Date.now(), isFromCurator, isIncomplete, hasRemovals,
     isNewer: isFromCurator && !isIncomplete
       && (statedVersion === undefined || heldVersion === undefined || statedVersion > heldVersion),
   };
 
-  const outdated = new Set(unreadable);
   const added: Quad[] = [];
   const readmitted = new Map<string, Readmission>();
   const reported = new Map<string, number>();
-  let askCurator = false;
   for (const [member, stated] of members) {
     const plan = judgeMember(contextGraphId, member, held.get(member) ?? noRows(), stated, list);
     for (const row of plan.outdated) outdated.add(row);
@@ -343,11 +360,11 @@ export async function applyReadmissions(store: TripleStore, contextGraphId: stri
   for (const [member, { atMs, statedAtMs }] of readmissions) {
     const updated = await tryUpdateWithTouchedGraphs(store, `
       DELETE { GRAPH <${graph}> { <${root}> ?predicate ?row } }
-      INSERT { GRAPH <${graph}> { ${statedAtMs.map((stated) => `<${root}> <${READMITTED_AGENT_AT}> "${member} ${stated}" .`).join(' ')} } }
+      INSERT { GRAPH <${graph}> { ${statedAtMs.map((stated) => `<${root}> <${READMITTED_AGENT_AT}> ${timeTerm(member, stated)} .`).join(' ')} } }
       WHERE {
         { SELECT (COUNT(?later) AS ?laterRemovals) WHERE {
           GRAPH <${graph}> { <${root}> <${REVOKED_AGENT_AT}> ?later }
-          FILTER(STR(?later) >= "${member} ${atMs}" && STR(?later) <= "${member} ${Math.max(Date.now(), atMs) + MAX_CLOCK_LEAD_MS}")
+          FILTER(STR(?later) >= ${timeTerm(member, atMs)} && STR(?later) <= ${timeTerm(member, Math.max(Date.now(), atMs) + MAX_CLOCK_LEAD_MS)})
         } }
         FILTER(?laterRemovals = 0)
         OPTIONAL {
