@@ -137,10 +137,14 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     const { store, writes } = await heldCopy();
     const query = store.query.bind(store);
     vi.spyOn(store, 'query').mockImplementation(async (sparql: string, options?: QueryOptions) => {
-      const result = await query(sparql, options);
-      if (result.type !== 'bindings' || !options?.source?.endsWith('.heldCopy')) return result;
-      // This store keeps both forms. The read stops here and hides a further row.
-      return { ...result, bindings: [...result.bindings, { ...result.bindings[0]!, o: `${result.bindings[0]!.o}^^<${XSD}string>` }] };
+      const limit = / LIMIT (\d+)$/.exec(sparql);
+      if (!options?.source?.endsWith('.heldCopy') || limit === null) return query(sparql, options);
+      const result = await query(sparql.slice(0, limit.index), options);
+      if (result.type !== 'bindings') return result;
+      // This store keeps both forms of a value, and a further row that only an unlimited read reaches.
+      const [first] = result.bindings;
+      const stored = [...result.bindings, { ...first!, o: `${first!.o}^^<${XSD}string>` }, { ...first!, o: '"further"' }];
+      return { ...result, bindings: stored.slice(0, Number(limit[1])) };
     });
 
     await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true }))

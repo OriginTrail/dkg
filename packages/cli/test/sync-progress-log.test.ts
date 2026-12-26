@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Logger, syncProgressUsage, type SyncProgressSnapshot } from '@origintrail-official/dkg-core';
 import {
@@ -61,6 +62,26 @@ describe('sync_progress line', () => {
     expect(line).toContain(' deferred_graphs=1023 ');
     expect(line).toContain(' durable_deferrals=1024 ');
     expect(line).toMatch(/ store_busy_scans=-$/);
+  });
+
+  it('has the fields that the operator guide describes, in its order', () => {
+    const guide = readFileSync(new URL('../../../docs/use-dkg/backpressure-observability.md', import.meta.url), 'utf8');
+    const section = /\n## Sync progress line\n(.*?)\n## /s.exec(guide)![1]!;
+    const fields = (line: string) => line.split(' ').slice(1).map((token) => token.split('=')[0]!);
+    const written = fields(formatSyncProgressLine(SYNC_PROGRESS_LOG_INTERVAL_MS / 1000, catchingUp));
+
+    const examples = section.split('\n').filter((line) => line.startsWith('sync_progress '));
+    expect(examples).toHaveLength(2);
+    for (const example of examples) {
+      expect(fields(example)).toEqual(written);
+      expect(example).toContain(` interval_s=${SYNC_PROGRESS_LOG_INTERVAL_MS / 1000} `);
+    }
+    const described = section.split('\n').filter((line) => line.startsWith('| `'))
+      .flatMap((row) => [...row.split('|')[1]!.matchAll(/`([a-z_]+)`/g)].map(([, field]) => field!));
+    expect(['interval_s', ...described]).toEqual(written);
+    // Its rules and exceptions name no field that the line lacks.
+    const named = [...section.matchAll(/`([a-z]+(?:_[a-z]+)+)(?:=\d+)?`/g)].map(([, field]) => field!);
+    expect([...new Set(named)].filter((field) => field !== 'sync_progress' && !written.includes(field))).toEqual([]);
   });
 });
 

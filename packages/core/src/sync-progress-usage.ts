@@ -59,22 +59,35 @@ const emptyInterval = () => ({
   storeBusyScans: new Map<string, number>(),
 });
 
+interface RecoveringGraph {
+  /** Whether the node still recovers the graph. */
+  inScope?: () => boolean;
+  /** Sync stored something for the graph since it last reached its boundary. */
+  stored: boolean;
+}
+
 export class SyncProgressUsage {
   private interval = emptyInterval();
-  /** Graph -> whether the node still recovers it. One left out at the bound comes back with its next attempt. */
-  private readonly recovering = new Map<string, (() => boolean) | undefined>();
-  /** Graphs that sync stored something for since they last reached their boundary. */
+  /** One left out at the bound comes back with its next attempt. */
+  private readonly recovering = new Map<string, RecoveringGraph>();
+  /** The other graphs that sync stored something for since they last reached their boundary. */
   private readonly unconfirmed = new Set<string>();
 
   /** Sync wrote an asset of the graph that the node did not hold at that version. */
   recordAssetStored(contextGraphId: string): void {
     observeSafely(() => {
       this.interval.stored.add(contextGraphId);
-      const graphs = this.unconfirmed;
-      // A graph synced only for single assets never reaches a boundary: the oldest makes room.
-      if (!graphs.has(contextGraphId) && graphs.size >= SYNC_PROGRESS_MAX_COUNTED_IDS) graphs.delete(graphs.values().next().value!);
-      graphs.add(contextGraphId);
+      const graph = this.recovering.get(contextGraphId);
+      if (graph) graph.stored = true;
+      else this.keepUnconfirmed(contextGraphId);
     });
+  }
+
+  private keepUnconfirmed(contextGraphId: string): void {
+    const graphs = this.unconfirmed;
+    // A graph synced only for single assets never reaches a boundary: the oldest makes room.
+    if (!graphs.has(contextGraphId) && graphs.size >= SYNC_PROGRESS_MAX_COUNTED_IDS) graphs.delete(graphs.values().next().value!);
+    graphs.add(contextGraphId);
   }
 
   /**
@@ -84,9 +97,10 @@ export class SyncProgressUsage {
    */
   recordRecoveryShort(contextGraphId: string, attemptEnded: boolean, inScope?: () => boolean): void {
     observeSafely(() => {
-      if (!attemptEnded && !this.unconfirmed.has(contextGraphId)) return;
-      if (this.recovering.has(contextGraphId) || this.recovering.size < SYNC_PROGRESS_MAX_COUNTED_IDS) {
-        this.recovering.set(contextGraphId, inScope);
+      const graph = this.recovering.get(contextGraphId);
+      if (graph) graph.inScope = inScope;
+      else if ((attemptEnded || this.unconfirmed.has(contextGraphId)) && this.recovering.size < SYNC_PROGRESS_MAX_COUNTED_IDS) {
+        this.recovering.set(contextGraphId, { inScope, stored: this.unconfirmed.delete(contextGraphId) });
       }
     });
   }
@@ -94,9 +108,11 @@ export class SyncProgressUsage {
   /** An attempt reached the boundary. One reached by a peer's empty answer proves nothing about a graph with stored assets. */
   recordRecoveryReached(contextGraphId: string, emptyAnswer = false): void {
     observeSafely(() => {
-      if (emptyAnswer && this.unconfirmed.has(contextGraphId)) return;
+      const stored = this.recovering.get(contextGraphId)?.stored ?? this.unconfirmed.has(contextGraphId);
+      if (emptyAnswer && stored) return;
       this.recovering.delete(contextGraphId);
-      if (this.unconfirmed.delete(contextGraphId)) this.interval.reached.add(contextGraphId);
+      this.unconfirmed.delete(contextGraphId);
+      if (stored) this.interval.reached.add(contextGraphId);
     });
   }
 
@@ -122,8 +138,10 @@ export class SyncProgressUsage {
 
   /** The figures since the previous call, which then start at zero, and the graphs still recovering now. */
   take(): SyncProgressSnapshot {
-    for (const [contextGraphId, inScope] of this.recovering) {
-      if (inScope?.() === false) this.recovering.delete(contextGraphId);
+    for (const [contextGraphId, { inScope, stored }] of this.recovering) {
+      if (inScope?.() !== false) continue;
+      this.recovering.delete(contextGraphId);
+      if (stored) this.keepUnconfirmed(contextGraphId);
     }
     const { reached, stored, deferrals, peerSkips, probeFailures, storeBusyScans } = this.interval;
     this.interval = emptyInterval();

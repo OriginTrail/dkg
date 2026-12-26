@@ -95,6 +95,46 @@ describe('SyncProgressUsage', () => {
     expect(usage.take().graphsReached).toBe(1);
   });
 
+  it('knows that a recovering graph has stored assets, however many graphs stored something after it', () => {
+    const usage = new SyncProgressUsage();
+    const storeForOthers = () => {
+      for (let index = 0; index < SYNC_PROGRESS_MAX_COUNTED_IDS; index += 1) usage.recordAssetStored(`single-${index}`);
+    };
+    usage.recordAssetStored('stored first');
+    usage.recordRecoveryShort('stored first', true);
+    usage.recordRecoveryShort('recovering first', true);
+    usage.recordAssetStored('recovering first');
+    storeForOthers();
+    for (const graph of ['stored first', 'recovering first']) {
+      usage.recordRecoveryReached(graph, true);
+      usage.recordRecoveryShort(graph, false);
+    }
+    expect(usage.take()).toMatchObject({ graphsRecovering: 2, graphsReached: 0 });
+    for (const graph of ['stored first', 'recovering first', 'stored first']) usage.recordRecoveryReached(graph);
+    expect(usage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 2 });
+  });
+
+  it('still counts the finish of a graph with stored assets that left the scope and came back', () => {
+    const usage = new SyncProgressUsage();
+    let inScope = true;
+    usage.recordAssetStored('g');
+    usage.recordRecoveryShort('g', true, () => inScope);
+    expect(usage.take().graphsRecovering).toBe(1);
+    inScope = false;
+    expect(usage.take().graphsRecovering).toBe(0);
+    usage.recordRecoveryReached('g');
+    expect(usage.take().graphsReached).toBe(1);
+  });
+
+  it('asks the latest attempt whether the node still recovers the graph', () => {
+    const usage = new SyncProgressUsage();
+    usage.recordRecoveryShort('g', true, () => false);
+    usage.recordRecoveryShort('g', true, () => true);
+    expect(usage.take().graphsRecovering).toBe(1);
+    usage.recordRecoveryShort('g', false, () => false);
+    expect(usage.take().graphsRecovering).toBe(0);
+  });
+
   it('never throws into the code it observes', () => {
     const usage = new SyncProgressUsage();
     Object.assign(usage, { interval: undefined, recovering: undefined, unconfirmed: undefined });
