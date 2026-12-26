@@ -11,15 +11,17 @@ describe('a subscription retry queue without limits', () => {
 
   const queueOf = (attempt: (id: string, lease: SubscriptionRetryLease) => Promise<number | undefined>) => {
     const lifetime = new AbortController();
+    const failures: Array<[string, unknown]> = [];
     const queue = new SubscriptionRetryExecutor<null>({
       signal: lifetime.signal, now: Date.now, maxConcurrent: 2, attempt: ({ id }, lease) => attempt(id, lease),
+      failed: ({ id }, error) => { failures.push([id, error]); },
     });
-    return { queue, lifetime, take: (id: string) => queue.take(id, null, Infinity) };
+    return { queue, lifetime, failures, take: (id: string) => queue.take(id, null, Infinity) };
   };
 
   it('keeps every row until its own attempt ends it, by its answer or an error', async () => {
     const attempts = new Map<string, number>();
-    const { queue, take } = queueOf(async (id) => {
+    const { queue, failures, take } = queueOf(async (id) => {
       const count = (attempts.get(id) ?? 0) + 1;
       attempts.set(id, count);
       if (id === 'fails') throw new Error('unexpected');
@@ -29,31 +31,29 @@ describe('a subscription retry queue without limits', () => {
     expect(ids.map(take)).toEqual(ids.map(() => true));
     await vi.advanceTimersByTimeAsync(DAY + 1);
     expect(queue.has('fails')).toBe(false);
+    expect(failures).toEqual([['fails', new Error('unexpected')]]);
     expect(queue.size).toBe(200);
     await vi.advanceTimersByTimeAsync(DAY + 1);
     expect(queue.size).toBe(0);
     expect([...attempts.values()]).toEqual([1, ...Array.from({ length: 200 }, () => 3)]);
   });
 
-  it('gives a check no time limit, and ends it with the queue', async () => {
-    let answer!: (value: string) => void;
-    const seen: unknown[] = [];
-    const { queue, lifetime, take } = queueOf(async (id, lease) => {
-      seen.push(await lease.check(() => (
-        id === 'answered' ? new Promise((resolve) => { answer = resolve; }) : new Promise(() => {})
-      )).catch((error: Error) => error.name));
-      return undefined;
-    });
-    take('answered');
+  it('has no check for an owner that set no time for one', async () => {
+    const work = vi.fn(async () => 'answer');
+    const { failures, take } = queueOf(async (_id, lease) => { await lease.check(work); return undefined; });
+    take('checks');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failures).toEqual([['checks', expect.objectContaining({ message: expect.stringContaining('no checkTimeoutMs') })]]);
+    expect(work).not.toHaveBeenCalled();
+  });
+
+  it('ends with its signal', async () => {
+    const { queue, lifetime, take } = queueOf(async () => Date.now() + DAY);
     take('waits');
-    await vi.advanceTimersByTimeAsync(30 * DAY);
-    expect(seen).toEqual([]);
-    answer('late');
     await vi.advanceTimersByTimeAsync(0);
-    expect(seen).toEqual(['late']);
+    expect(queue.size).toBe(1);
     lifetime.abort();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(seen).toEqual(['late', 'AbortError']);
     expect(queue.size).toBe(0);
+    expect(take('late')).toBe(false);
   });
 });

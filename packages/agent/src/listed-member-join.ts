@@ -54,10 +54,10 @@ export const LISTED_MEMBER_JOIN_RETRY_DELAYS_MS: readonly number[] = Object.free
  */
 export const LISTED_MEMBER_JOIN_SLOW_DELAY_MS = 3_600_000;
 /**
- * The least time a request gets before the next one, also when the graph is
- * subscribed again or the node restarts, and also when the user sent it. A new
- * request replaces it, and an approval still on its way for the old one no
- * longer counts. The curator is notified of each.
+ * The least time a request gets before it is sent again, also when the graph is
+ * subscribed again or the node restarts, and also when the user sent it. The
+ * curator is told of it each time. It stays the same request, so a decision on
+ * its way counts whichever time it was sent.
  */
 export const LISTED_MEMBER_JOIN_DECISION_WAIT_MS = 60_000;
 /** Graphs worked on at the same time: a restart restores all subscriptions at once. */
@@ -112,22 +112,26 @@ interface WaitingGraph {
   told: boolean;
 }
 
+/** What an attempt leaves to do. Each kind has its own time until the next one, see {@link nextAttempt}. */
 type Outcome =
-  | { readonly done: true }
-  | {
-    readonly done: false;
-    /** Tell the user, who expects the graph to work: the chain lists this node's agent. */
-    readonly tell: boolean;
-    readonly reason: string;
-    /** Only somebody else can change this, see {@link LISTED_MEMBER_JOIN_SLOW_DELAY_MS}. */
-    readonly slow?: boolean;
-    /** A request has just gone to the curator's node, see {@link LISTED_MEMBER_JOIN_DECISION_WAIT_MS}. */
-    readonly sent?: boolean;
-  }
-  /** Too early for an attempt: the same one comes again after this time. */
-  | { readonly done: false; readonly tell: false; readonly reason: string; readonly againInMs: number };
+  | { readonly kind: 'done' }
+  | (Unfinished & (
+    /** Too early for an attempt: the same one comes again after this time. */
+    | { readonly kind: 'wait'; readonly forMs: number }
+    /** The next one may do better. */
+    | { readonly kind: 'retry' }
+    /** The chain lists no agent of this node, which only the curator can change. */
+    | { readonly kind: 'unlisted' }
+    /** A request has just gone to the curator's node, which now has to approve it. */
+    | { readonly kind: 'sent' }
+  ));
+interface Unfinished {
+  readonly reason: string;
+  /** Tell the user, who expects the graph to work: the chain lists this node's agent. */
+  readonly tell: boolean;
+}
 
-const DONE: Outcome = Object.freeze({ done: true });
+const DONE: Outcome = Object.freeze({ kind: 'done' });
 
 /** What this node's own requests leave to do for a graph that lists some of its agents. */
 type NextStep =
@@ -197,11 +201,22 @@ function nextStep(
   }
 }
 
-/** The time from an attempt to the next one. */
-function delayAfter(attempt: number, { slow, sent }: { readonly slow?: boolean; readonly sent?: boolean }): number {
+/** The time until the next attempt, and its place among {@link LISTED_MEMBER_JOIN_RETRY_DELAYS_MS}. */
+function nextAttempt(
+  attempt: number, outcome: Exclude<Outcome, { readonly kind: 'done' }>,
+): { readonly delayMs: number; readonly attempt: number } {
   const delays = LISTED_MEMBER_JOIN_RETRY_DELAYS_MS;
-  const delayMs = delays[attempt] ?? (slow === true ? LISTED_MEMBER_JOIN_SLOW_DELAY_MS : delays[delays.length - 1]!);
-  return sent === true ? Math.max(delayMs, LISTED_MEMBER_JOIN_DECISION_WAIT_MS) : delayMs;
+  const slowly = delays[attempt] ?? LISTED_MEMBER_JOIN_SLOW_DELAY_MS;
+  switch (outcome.kind) {
+    case 'wait':
+      return { delayMs: outcome.forMs, attempt };
+    case 'retry':
+      return { delayMs: delays[attempt] ?? delays[delays.length - 1]!, attempt: attempt + 1 };
+    case 'unlisted':
+      return { delayMs: slowly, attempt: attempt + 1 };
+    case 'sent':
+      return { delayMs: Math.max(slowly, LISTED_MEMBER_JOIN_DECISION_WAIT_MS), attempt: attempt + 1 };
+  }
 }
 
 /** The clock of the attempts. The wall clock would hold them up when it is set back. */
@@ -222,6 +237,7 @@ export class ListedMemberJoiner {
       now,
       maxConcurrent: LISTED_MEMBER_JOIN_MAX_CONCURRENT,
       attempt: ({ id, value }) => this.#attemptAndPlan(id, value),
+      failed: ({ id }, error) => deps.log.info(`Context graph "${id}": gave up joining its listed member: ${reasonOf(error)}`),
       // No other limit: each attempt sees for itself whether its graph still waits, and the node's own subscriptions
       // are the bound.
     });
@@ -241,17 +257,16 @@ export class ListedMemberJoiner {
   /** One attempt, and when the next one is due; undefined when there is none. An error only delays the graph. */
   async #attemptAndPlan(contextGraphId: string, graph: WaitingGraph): Promise<number | undefined> {
     const outcome = await this.#attempt(contextGraphId, graph.attempt)
-      .catch((error: unknown): Outcome => ({ done: false, tell: false, reason: reasonOf(error) }));
-    if (outcome.done || this.#signal.aborted) return undefined;
-    const early = 'againInMs' in outcome;
-    const delayMs = early ? outcome.againInMs : delayAfter(graph.attempt, outcome);
+      .catch((error: unknown): Outcome => ({ kind: 'retry', tell: false, reason: reasonOf(error) }));
+    if (outcome.kind === 'done' || this.#signal.aborted) return undefined;
+    const { delayMs, attempt } = nextAttempt(graph.attempt, outcome);
     const message = `Context graph "${contextGraphId}": its listed member has not joined yet, ${outcome.reason}. `
       + `Next attempt in ${Math.round(delayMs / 1000)} s`;
     // Once is enough: the attempts go on for as long as the subscription does.
     if (outcome.tell && !graph.told) this.#deps.log.info(message);
     else this.#deps.log.debug(message);
     graph.told ||= outcome.tell;
-    if (!early) graph.attempt += 1;
+    graph.attempt = attempt;
     return now() + delayMs;
   }
 
@@ -265,14 +280,14 @@ export class ListedMemberJoiner {
       return DONE;
     }
     if (listing.kind === 'not-yet') {
-      return { done: false, tell: false, reason: listing.reason, slow: listing.unlisted === true };
+      return { kind: listing.unlisted === true ? 'unlisted' : 'retry', tell: false, reason: listing.reason };
     }
     if (await deps.hasConfirmedMetadata(contextGraphId, signal)) return DONE;
     try {
       return await this.#joinListed(contextGraphId, attempt, listing.agents);
     } catch (error: unknown) {
       signal.throwIfAborted();
-      return { done: false, tell: true, reason: reasonOf(error) };
+      return { kind: 'retry', tell: true, reason: reasonOf(error) };
     }
   }
 
@@ -285,7 +300,7 @@ export class ListedMemberJoiner {
       return DONE;
     }
     if (next.kind === 'wait') {
-      return { done: false, tell: false, reason: 'its join request has just been sent', againInMs: next.forMs };
+      return { kind: 'wait', tell: false, reason: 'its join request has just been sent', forMs: next.forMs };
     }
     const { agentAddress } = next;
     // Until it takes effect the user may leave the graph or ask for an agent by hand, and the node may stop.
@@ -296,7 +311,7 @@ export class ListedMemberJoiner {
       return now.kind === next.kind && now.agentAddress === agentAddress;
     };
     // Nothing failed, and the next attempt goes by what happened.
-    const changed: Outcome = { done: false, tell: false, reason: 'this node\'s join requests for it changed meanwhile' };
+    const changed: Outcome = { kind: 'retry', tell: false, reason: 'this node\'s join requests for it changed meanwhile' };
     if (next.kind === 'resume') {
       const resumed = await deps.resumeApproval(contextGraphId, agentAddress, isNext);
       return resumed || !deps.isWaiting(contextGraphId) ? DONE : changed;
@@ -316,10 +331,10 @@ export class ListedMemberJoiner {
         // Unsubscribed just before it was sent.
         if (!deps.isWaiting(contextGraphId)) return DONE;
         if (joined.kind === 'failed') {
-          return { done: false, tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
+          return { kind: 'retry', tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
         }
         return joined.kind === 'decided'
-          ? { done: false, tell: false, reason: `the curator ${joined.status} the request before this one` } : changed;
+          ? { kind: 'retry', tell: false, reason: `the curator ${joined.status} the request before this one` } : changed;
       }
       if (!again) {
         deps.log.info(
@@ -328,16 +343,14 @@ export class ListedMemberJoiner {
         );
       }
       return {
-        done: false,
+        kind: 'sent',
         // The first request is usually approved within seconds.
         tell: again,
-        slow: true,
-        sent: true,
         reason: 'the curator\'s node has its join request and has not approved it',
       };
     }
     return {
-      done: false,
+      kind: 'retry',
       tell: true,
       reason: again
         ? `its join request waits for the curator, and no node of the curator answered (${asked} asked)`

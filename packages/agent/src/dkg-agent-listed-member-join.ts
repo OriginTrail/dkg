@@ -324,10 +324,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       // As the request-join route does: no request before this node's profile is out.
       await this.ensureProfilePublished();
       if (!isWanted()) return { kind: 'failed', reason: 'the graph no longer waits for it' };
-      const delegation = await this.signJoinRequest(contextGraphId, agentAddress);
-      const result = await this.forwardAutomaticJoinRequest(
-        contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, isNext, isWanted,
-      );
+      const result = await this.forwardAutomaticJoinRequest(contextGraphId, agentAddress, curatorPeerId, isNext, isWanted);
       if (result.kind !== 'delivery') return result;
       if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { kind: 'sent' };
       return { kind: 'failed', reason: result.refusal ?? result.errors[0] ?? 'no reason given' };

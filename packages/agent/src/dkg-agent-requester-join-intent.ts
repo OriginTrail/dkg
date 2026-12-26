@@ -59,32 +59,35 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
 
   /**
    * The curator approved this agent: the graph is fetched as it from now on.
-   * An approval of a request that the node sent by itself leaves the graph to
-   * the agent the user asked for by hand meanwhile, and is not remembered once
-   * `isWithdrawn` says that the user has left. The approval is stored by now, so
-   * a store that cannot be read does not stop it: an agent that is remembered
-   * for the graph already then stays.
+   * An approval of a request that the node sent, also one it sent again for the
+   * user, leaves the graph to another agent that they asked for by hand
+   * meanwhile. It is not remembered once `isWithdrawn` says that the user has
+   * left. The approval is stored by now, so a store that cannot be read does not
+   * stop it: an agent that is remembered for the graph already then stays.
    */
   async rememberApprovedAgent(
     this: DKGAgent, contextGraphId: string, agentAddress: string, isWithdrawn: () => boolean,
   ): Promise<void> {
     const approved = agentAddress.toLowerCase();
     await withRequesterJoinGraphLock(this, contextGraphId, async () => {
-      let isUsers = false;
+      let isOthers = false;
       try {
         // Its own request is not read from the store: the approval has just been recorded.
         const own = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
-        isUsers = own?.origin === 'automatic' && joinRequestOfUser(
-          await this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()]),
-        ) !== undefined;
+        if (own?.origin !== 'manual') {
+          const ofUser = joinRequestOfUser(
+            await this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()]),
+          );
+          isOthers = ofUser !== undefined && ofUser.agentAddress.toLowerCase() !== approved;
+        }
       } catch (error) {
-        isUsers = this.localApprovedAgentByCG.has(contextGraphId);
+        isOthers = this.localApprovedAgentByCG.has(contextGraphId);
         this.log.debug(
           createOperationContext('sync'),
           `Could not read the join requests for "${contextGraphId}" beside its approval: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
-      if (isWithdrawn() || isUsers) return;
+      if (isWithdrawn() || isOthers) return;
       this.localApprovedAgentByCG.set(contextGraphId, approved);
     });
   }

@@ -219,6 +219,17 @@ export function proofQuestionsOf(agent: DKGAgent): () => string[] {
 export const intentsOf = (agent: DKGAgent) => Reflect.get(agent, 'localApprovedAgentByCG') as Map<string, string>;
 export const always = () => true;
 
+/** Puts a request on record as one that the node sends by itself, without sending it. */
+export const startAutomatic = (
+  agent: DKGAgent, contextGraphId: string, address: string, generation: string, curatorPeerId: string,
+) => agent.setRequesterJoinRequestPending(
+  contextGraphId, address, generation, curatorPeerId, { admit: agent.admitAutomaticJoinRequest(contextGraphId, always) },
+);
+
+/** The curator's node cannot read its chain until this is restored, so it leaves each decision to its user. */
+export const withoutChain = (curator: DKGAgent) => vi.spyOn(curator, 'resolveSwmRegisteredAuthority')
+  .mockResolvedValue({ kind: 'unavailable', reason: 'chain-access-policy-unavailable', detail: 'busy' } as never);
+
 export const joinState = (member: DKGAgent, contextGraphId: string, address: string) => (
   member.readRequesterJoinRequestState(contextGraphId, address)
 );

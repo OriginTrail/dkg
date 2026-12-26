@@ -32,11 +32,16 @@ export interface RequesterJoinRequestState {
   /** Ownership generation paired with curatorAgentAddress. */
   curatorAuthorityEra?: string;
   /**
-   * When the request was sent, in ms since the epoch. Stored with it, before it
-   * goes out, so that neither a restart nor a new subscription shortens the time
-   * it gets for a decision. Absent on a request of an earlier version.
+   * When the request was last sent, in ms since the epoch. Stored with it, before
+   * it goes out, so that neither a restart nor a new subscription shortens the
+   * time it gets for a decision. Absent on a request of an earlier version.
    */
   sentAt?: number;
+  /**
+   * When it was signed, in ms since the epoch. With this the node can sign the
+   * same request again, of the same generation. Absent like `sentAt`.
+   */
+  issuedAtMs?: number;
 }
 
 /** What tells one of this node's own requests for a graph from another. */
@@ -90,10 +95,16 @@ export type AutomaticJoinRequestDropped =
   /** The user sent a request of their own meanwhile, so this one is no longer the next. */
   | { readonly kind: 'superseded' };
 
-/** What became of such a request, judged and written under the same lock. `previous`: the state it replaced. */
-export type AutomaticJoinRequestStart =
-  | { readonly kind: 'started'; readonly previous: RequesterJoinRequestState | null }
-  | AutomaticJoinRequestDropped;
+/**
+ * Whether a request may go on record in place of `previous`, and as whose.
+ * Asked under the lock of the request, right before it is written. `Dropped`:
+ * why it may not.
+ */
+export type JoinRequestAdmission<Dropped = never> = (previous: RequesterJoinRequestState | null) =>
+  Promise<{ readonly kind: 'admitted'; readonly origin: JoinRequestOrigin } | Dropped>;
+
+/** The user's own request always goes on record. */
+export const admitJoinRequestOfUser: JoinRequestAdmission = async () => ({ kind: 'admitted', origin: 'manual' });
 
 /**
  * Whether what the node is about to do by itself (ask, or go on with an
@@ -122,6 +133,7 @@ export const REQUESTER_JOIN_STATE_CURATOR_ERA =
 /** Not stored for a `manual` request: one of an earlier version, which knew no other, has no such row either. */
 export const REQUESTER_JOIN_STATE_ORIGIN = 'urn:dkg:local:requester-join-state:origin';
 export const REQUESTER_JOIN_STATE_SENT_AT = 'urn:dkg:local:requester-join-state:sent-at-ms';
+export const REQUESTER_JOIN_STATE_ISSUED_AT = 'urn:dkg:local:requester-join-state:issued-at-ms';
 
 export function requesterJoinStateKey(contextGraphId: string, agentAddress: string): string {
   return `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
@@ -136,7 +148,7 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
 
 /** The stored states of `subjects`, each with its subject as `?request`. */
 export function requesterJoinStateQuery(subjects: readonly string[]): string {
-  return `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?request WHERE {
+  return `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?request WHERE {
     VALUES ?request { ${subjects.map((subject) => `<${subject}>`).join(' ')} }
     GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
       ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
@@ -146,6 +158,7 @@ export function requesterJoinStateQuery(subjects: readonly string[]): string {
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_ORIGIN}> ?origin . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_SENT_AT}> ?sentAt . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_ISSUED_AT}> ?issuedAt . }
     }
   }`;
 }
@@ -165,20 +178,23 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
   const hasValidCuratorBinding = /^0x[0-9a-f]{40}$/u.test(curatorAgentAddress)
     && /^(0|[1-9][0-9]*)$/u.test(curatorAuthorityEra);
   const origin = value('origin');
-  const sentAt = value('sentAt');
+  const time = (name: string) => (/^[0-9]{1,15}$/u.test(value(name)) ? Number(value(name)) : undefined);
+  const sentAt = time('sentAt');
+  const issuedAtMs = time('issuedAt');
   return {
     status,
     requestGeneration,
     origin: origin === 'automatic' || origin === 'manual-retry' ? origin : 'manual',
     ...(curatorPeerId ? { curatorPeerId } : {}),
     ...(hasValidCuratorBinding ? { curatorAgentAddress, curatorAuthorityEra } : {}),
-    ...(/^[0-9]{1,15}$/u.test(sentAt) ? { sentAt: Number(sentAt) } : {}),
+    ...(sentAt === undefined ? {} : { sentAt }),
+    ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
   };
 }
 
 /** The stored rows of a state: predicate and literal, for its subject. */
 export function requesterJoinStateRows(state: RequesterJoinRequestState): Array<readonly [predicate: string, object: string]> {
-  const { curatorPeerId, curatorAgentAddress, curatorAuthorityEra, sentAt } = state;
+  const { curatorPeerId, curatorAgentAddress, curatorAuthorityEra, sentAt, issuedAtMs } = state;
   return [
     [REQUESTER_JOIN_STATE_STATUS, `"${state.status}"`],
     [REQUESTER_JOIN_STATE_GENERATION, `"${state.requestGeneration}"`],
@@ -191,5 +207,6 @@ export function requesterJoinStateRows(state: RequesterJoinRequestState): Array<
     ] : []),
     ...(state.origin === 'manual' ? [] : [[REQUESTER_JOIN_STATE_ORIGIN, `"${state.origin}"`] as const]),
     ...(sentAt === undefined ? [] : [[REQUESTER_JOIN_STATE_SENT_AT, `"${sentAt}"`] as const]),
+    ...(issuedAtMs === undefined ? [] : [[REQUESTER_JOIN_STATE_ISSUED_AT, `"${issuedAtMs}"`] as const]),
   ];
 }

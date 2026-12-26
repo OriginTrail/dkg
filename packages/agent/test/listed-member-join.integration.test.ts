@@ -159,7 +159,7 @@ describe('a member listed by wallet address (#2862)', () => {
     expect(await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved))
       .toMatchObject({ status: 'approved', curatorPeerId: curator.agent.peerId });
     expect(asked).toEqual(['forger', 'replayer']);
-    expect(forwarded.mock.calls.map((call) => call[3])).toEqual([curator.agent.peerId]);
+    expect(forwarded.mock.calls.map((call) => call[2])).toEqual([curator.agent.peerId]);
   }, 90_000);
 
   it('leaves a graph that changed owner to its user: its id no longer names the curator', async () => {

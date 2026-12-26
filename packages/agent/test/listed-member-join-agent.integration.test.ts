@@ -10,18 +10,21 @@ import { peerIdFromPrivateKey } from '@libp2p/peer-id';
 import { ethers } from 'ethers';
 import type { DKGAgent } from '../src/index.js';
 import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
+import { JOIN_DELEGATION_VALIDITY_MS } from '../src/dkg-agent-constants.js';
 import { curatorNodeProofSource, curatorPeerDiscovery, ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
 import {
   joinRequestOfUser, requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
   type RequesterJoinRequestSummary,
 } from '../src/requester-join-state-record.js';
 import {
-  always, connect, eventually, intentsOf, isApproved, joinState, messengerOf, privateGraph, received,
-  share, sharedChain, shareKeyWith, sleep, startNode, stopNodesAfterEach,
+  always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, privateGraph, received,
+  share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
 
+/** A peer that has none of the requests. */
+const STRANGER = '12D3KooWNobodysRequest';
 const peersOf = (agent: DKGAgent, contextGraphId: string) => (
   curatorPeerDiscovery(ListedMemberJoinMethods.curatorNodeHost(agent), contextGraphId)
 );
@@ -121,7 +124,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const store = Reflect.get(agent, 'store') as {
       query(sparql: string): Promise<unknown>; insert(quads: unknown[]): Promise<void>;
     };
-    await agent.startAutomaticJoinRequest(graph, asked, generation(1), 'curator', always);
+    await startAutomatic(agent, graph, asked, generation(1), 'curator');
     for (const [address, digit, status] of [[approved, 2, 'approved'], [rejected, 3, 'rejected']] as const) {
       await sleep(5); // Each request has a time of its own.
       await agent.setRequesterJoinRequestPending(graph, address, generation(digit), 'curator');
@@ -180,7 +183,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await joinState(agent, graph, address))
       .toEqual({ status, requestGeneration: generation, curatorPeerId: 'curator', origin: 'manual' });
     if (status === 'rejected') {
-      expect(await agent.startAutomaticJoinRequest(graph, address, `0x${'b'.repeat(64)}`, 'curator', always))
+      expect(await startAutomatic(agent, graph, address, `0x${'b'.repeat(64)}`, 'curator'))
         .toEqual({ kind: 'decided', status });
     } else {
       // Nothing is subscribed: only the approval of a request the user sent holds then.
@@ -193,7 +196,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const { agent, address } = await startNode('Member', sharedChain());
     const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
     const requests = {
-      byNode: (digit: number) => agent.startAutomaticJoinRequest(graph, address, `0x${String(digit).repeat(64)}`, 'curator', always),
+      byNode: (digit: number) => startAutomatic(agent, graph, address, `0x${String(digit).repeat(64)}`, 'curator'),
       byUser: (digit: number) => agent.setRequesterJoinRequestPending(graph, address, `0x${String(digit).repeat(64)}`, 'curator'),
     };
     const stored: unknown[] = [];
@@ -206,6 +209,79 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(stored).toEqual([
       ['automatic', false], ['automatic', false], ['manual', true], ['manual-retry', true], ['manual-retry', true], ['manual', true],
     ]);
+  }, 60_000);
+
+  it.each([
+    ['as it was, also after a restart', 'kept', true],
+    ['as a new one when an earlier version stored it', 'without its time', false],
+    ['as a new one once it has expired', 'expired', false],
+    ['as a new one when the operational key changed', 'another key', false],
+  ] as const)('sends an open request again %s', async (_how, change, same) => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const { agent, address } = await startNode('Member', chain);
+    await connect(agent, curator.agent);
+    const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
+    const requests = joinMessagesOf(agent);
+    await agent.forwardJoinRequest(
+      contextGraphId, await agent.signJoinRequest(contextGraphId, address), undefined, curator.agent.peerId,
+    );
+    const first = (await joinState(agent, contextGraphId, address))!;
+    expect(first.issuedAtMs).toBe(requests()[0]!.message.delegation.issuedAtMs);
+    if (change === 'without its time') {
+      await agent.writeRequesterJoinRequestState(contextGraphId, address, { ...first, issuedAtMs: undefined });
+    } else if (change === 'expired') {
+      const now = Date.now.bind(Date);
+      vi.spyOn(Date, 'now').mockImplementation(() => now() + JOIN_DELEGATION_VALIDITY_MS);
+    } else if (change === 'another key') {
+      Object.assign(Reflect.get(agent, 'chain') as object, { signerAddress: ethers.Wallet.createRandom().address });
+    }
+    // Only what the store holds.
+    agent.requesterJoinStateCache().clear();
+    await sleep(5);
+    expect(await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, always, always))
+      .toMatchObject({ kind: 'delivery', delivered: 1 });
+    const [asked, again] = requests().map(({ message }) => message);
+    const second = (await joinState(agent, contextGraphId, address))!;
+    expect(second).toMatchObject({
+      status: 'pending', origin: 'manual-retry',
+      requestGeneration: again.requestGeneration, issuedAtMs: again.delegation.issuedAtMs,
+    });
+    expect(second.sentAt).toBeGreaterThan(first.sentAt!);
+    expect(again.delegation.issuedAtMs === asked.delegation.issuedAtMs).toBe(same);
+    expect(again.requestGeneration === asked.requestGeneration).toBe(same);
+  }, 60_000);
+
+  it.each([
+    ['takes', 'the node'], ['does not take', 'the user'],
+  ])('%s the decision of a curator\'s node that had the request before %s sent it to another one', async (_takes, by) => {
+    const byNode = by === 'the node';
+    const chain = sharedChain();
+    const one = await startNode('One', chain);
+    const two = await startNode('Two', chain);
+    const { agent, address } = await startNode('Member', chain);
+    await connect(agent, one.agent);
+    await connect(agent, two.agent);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const took = { delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: true, status: 'pending' })) };
+    const sent = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue(took);
+    const delegation = await agent.signJoinRequest(graph, address);
+    const send = (to: DKGAgent) => (byNode
+      ? agent.forwardAutomaticJoinRequest(graph, address, to.peerId, always, always)
+      : agent.forwardJoinRequest(graph, delegation, undefined, to.peerId));
+    await send(one.agent);
+    await send(two.agent);
+    // One more attempt at the first node, which cannot be reached, changes nothing.
+    sent.mockRejectedValueOnce(new Error('out of reach'));
+    if (byNode) await send(one.agent);
+    const asked = (await joinState(agent, graph, address))!;
+    expect(asked).toMatchObject({ status: 'pending', curatorPeerId: two.agent.peerId });
+    const decide = (peerId: string) => agent.decideRequesterJoinRequest(graph, address, asked.requestGeneration, 'rejected', peerId);
+    expect(await decide(STRANGER)).toEqual({ kind: 'stale' });
+    expect(await decide(one.agent.peerId)).toEqual({ kind: byNode ? 'rejected' : 'stale' });
+    expect(await joinState(agent, graph, address))
+      .toEqual(byNode ? { ...asked, status: 'rejected', curatorPeerId: one.agent.peerId } : asked);
+    expect(await decide(two.agent.peerId)).toEqual({ kind: 'rejected' });
   }, 60_000);
 
   it('fetches as the agent whose approval it goes on with, not as one that has left the list', async () => {
@@ -243,7 +319,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       await agent.rememberApprovedAgent(graph, approved, () => left);
       return intents.get(graph);
     };
-    await agent.startAutomaticJoinRequest(graph, address, generation(1), 'curator', always);
+    await startAutomatic(agent, graph, address, generation(1), 'curator');
     expect(await remembered(address)).toBe(address.toLowerCase());
     expect(await remembered(address, true)).toBeUndefined();
     await agent.setRequesterJoinRequestPending(graph, second, generation(2), 'curator');
@@ -262,8 +338,17 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(intents.get(graph)).toBe(second.toLowerCase());
     summaries.mockRestore();
     // Both by hand: each approval counts when it arrives.
+    await sleep(5);
     await agent.setRequesterJoinRequestPending(graph, address, generation(3), 'curator');
     expect(await remembered(address)).toBe(address.toLowerCase());
+    expect(await remembered(second)).toBe(second.toLowerCase());
+    // Also for one the node sent again, until the user asks for another agent.
+    await startAutomatic(agent, graph, address, generation(3), 'curator');
+    expect(await joinState(agent, graph, address)).toMatchObject({ origin: 'manual-retry' });
+    expect(await remembered(address)).toBe(address.toLowerCase());
+    await sleep(5);
+    await agent.setRequesterJoinRequestPending(graph, second, generation(4), 'curator');
+    expect(await remembered(address)).toBeUndefined();
     expect(await remembered(second)).toBe(second.toLowerCase());
   }, 60_000);
 
@@ -294,7 +379,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const { agentAddress: second } = await agent.registerAgent('second', { framework: 'test' });
     const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
     agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false });
-    await agent.startAutomaticJoinRequest(contextGraphId, address, `0x${'1'.repeat(64)}`, curator.agent.peerId, always);
+    await startAutomatic(agent, contextGraphId, address, `0x${'1'.repeat(64)}`, curator.agent.peerId);
     const byHand = await agent.signJoinRequest(contextGraphId, second);
     const remembered = () => intentsOf(agent).get(contextGraphId);
     let asked: ReturnType<typeof agent.forwardJoinRequest> | undefined;
@@ -321,7 +406,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
       const generation = `0x${'1'.repeat(64)}`;
       agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false });
-      await agent.startAutomaticJoinRequest(contextGraphId, address, generation, curator.agent.peerId, always);
+      await startAutomatic(agent, contextGraphId, address, generation, curator.agent.peerId);
       expect(await agent.decideRequesterJoinRequest(contextGraphId, address, generation, 'approved', curator.agent.peerId))
         .toMatchObject({ kind: 'approved' });
       const recovered = vi.spyOn(agent, 'recoverPendingJoinApprovalMetadata').mockResolvedValue();
