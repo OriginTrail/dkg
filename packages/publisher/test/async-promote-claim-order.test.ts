@@ -329,6 +329,22 @@ describe('claimNext store sequence', () => {
     expect(probe.seen).toEqual([{ held: false, record: { subject, reason: 'unreadable-payload' } }]);
   });
 
+  it('reserves the lane of a queued payload beside a running one on a disputed record', async () => {
+    const { queue, inner } = await seeded([
+      { id: 'a', state: 'queued', name: 'left' }, { id: 'b', state: 'queued', name: 'right' },
+      { id: 'other', state: 'queued' },
+    ]);
+    await inner.insert([row({ id: 'conflict', name: 'left', state: 'running' }), row({ id: 'conflict', name: 'right', state: 'queued' })]
+      .flatMap(disputed => serializeJobRecord(disputed, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads));
+    const terms = async () => expectBindings(await inner.query(`SELECT ?p ?o WHERE { GRAPH <${DEFAULT_PROMOTE_CONTROL_GRAPH_URI}> {
+      <${jobSubject('conflict')}> ?p ?o } } ORDER BY ?p ?o`));
+    const before = await terms();
+    expect(await drain(queue)).toEqual(['other']);
+    expect((await queue.getStatus('a'))?.state).toBe('queued');
+    expect((await queue.getStatus('b'))?.state).toBe('queued');
+    expect(await terms()).toEqual(before);
+  });
+
   it.each(['throw', 'reject'] as const)('isolates a claim diagnostic that can %s and reserves both disputed lanes', async mode => {
     const { queue, inner, setNow } = await seeded([
       { id: 'a', state: 'queued', name: 'left' }, { id: 'b', state: 'queued', name: 'right' },
