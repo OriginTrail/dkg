@@ -183,6 +183,8 @@ test('a pause of the transfer counts with its whole length, whenever the log cou
   }
   // The pause ends when the graph turns out complete, not at the end of the watch, and it counts up to there.
   assert.deepEqual(still([...work, pass('15:01:57', 17), pass('15:02:41', 0)].join('\n'), '15:02:46'), { ms: 44_001, missing: 17, of: 24 });
+  // A count that finds assets missing again tells that the graph was not complete yet, so the pause counts through.
+  assert.deepEqual(still([...work, pass('15:01:57', 0), pass('15:02:02', 1), pass('15:02:57', 0)].join('\n'), '15:03:00'), { ms: 60_001, missing: 1, of: 24 });
   // An operation that logs again once it has left the slot leaves the pause as it is: once another graph has taken the slot...
   const stopped = { ms: 81_001, missing: 17, of: 24 };
   const tidy = log => [...log.slice(0, -1), '2026-12-26 15:02:55 sync bbbb [DKGAgent] Exact batch requester closed', log.at(-1)].join('\n');

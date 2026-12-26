@@ -508,17 +508,17 @@ export function assetsMissing({ counts }, by = Infinity) {
  * The longest time the transfer surely stood still while the node missed assets
  * of the large graph: from the end of the last evidence of one admission's work
  * (a log line says no more than its second) to the next admission, or to the
- * history's end after the last one, and no further than the first pass that
- * found the graph complete. Before the first admission it stands still from the
- * first count on. All assets are published before the node subscribes, so until
- * a pass finds the graph complete some are missing.
+ * history's end after the last one, and no further than the first pass from
+ * which on the graph is complete. Before the first admission it stands still
+ * from the first count on. All assets are published before the node subscribes,
+ * so until that pass some are missing.
  * Returns { ms, missing, of, left }: `ms` is 0 when it never stood still,
  * `missing` the last count of the missing ones by the pause's end (null without
  * one) and `left` the last count of all. Null when the log gives no count.
  */
 export function transferStandstill({ admissions, counts, until }) {
   if (counts.length === 0) return null;
-  const complete = counts.find(count => count.missing === 0)?.at ?? until;
+  const complete = counts[counts.findLastIndex(count => count.missing > 0) + 1]?.at ?? until;
   // A first count that comes only after the first admission adds nothing here.
   const steps = [{ to: counts[0].at + 999 }, ...admissions];
   let longest = { ms: 0, missing: 0 };
