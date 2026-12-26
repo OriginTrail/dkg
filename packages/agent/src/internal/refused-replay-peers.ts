@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Rfc64PeerRefusedReplayErrorV1 } from '../rfc64/public-catalog-transport-v1.js';
+import { Rfc64PeerRefusedReplayErrorV1, Rfc64PublicCatalogTransportErrorV1 } from '../rfc64/public-catalog-transport-v1.js';
 
 /**
  * Members that refused this node's last request for their catalog lists, per
@@ -21,11 +21,15 @@ interface GraphRefusals {
 
 const refusalsByAgent = new WeakMap<object, Map<string, GraphRefusals>>();
 
-/** What the latest request to this peer came to; without an error it answered. */
+/**
+ * What the latest request to this peer came to; without an error it answered. A request that failed on the way,
+ * by a timeout for example, says nothing new about the peer: what was noted before stays.
+ */
 export function noteReplayAnswer(agent: object, contextGraphId: string, peerId: string, joined: boolean, error?: unknown): void {
   const refusals = refusalsByAgent.get(agent)?.get(contextGraphId);
   if (!joined || !(error instanceof Rfc64PeerRefusedReplayErrorV1)) {
-    refusals?.peers.delete(peerId);
+    const notAllowedByUs = error instanceof Rfc64PublicCatalogTransportErrorV1 && error.code === 'catalog-transport-policy-denied';
+    if (!joined || error === undefined || notAllowedByUs) refusals?.peers.delete(peerId);
     return;
   }
   const { peers } = refusals ?? refusalsOf(agent, contextGraphId);
