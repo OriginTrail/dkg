@@ -130,7 +130,9 @@ Open the dashboard at `http://127.0.0.1:9200/ui` to explore your graph, manage y
 
 ### Networks and costs
 
-The commands above use the test network, where setup asks a faucet for free test tokens. Drafting, sharing and searching need no tokens on any network. Publishing a Knowledge Asset and registering a Context Graph on-chain take TRAC and gas.
+The commands above use the test network, where setup asks a faucet for free test tokens. Drafting, sharing and searching need no tokens on any network.
+
+Publishing takes TRAC and gas. The first publish into a new Context Graph can also register that graph on-chain, which takes a [deposit of 100 TRAC](docs/use-dkg/funding.md#context-graph-registration-deposit). What you then publish there from the same wallet is paid from that deposit first.
 
 When you're ready for the real thing, choose `--network mainnet-gnosis` or `--network mainnet-base` and [fund your node's wallets](docs/use-dkg/funding.md). If you leave `--network` out, setup picks `mainnet-gnosis`.
 
@@ -167,7 +169,7 @@ dkg subscribe <id>                                          # follow one from an
 # Knowledge Assets: create, write, finalize, share, publish
 dkg ka import-file report -c <id> --input-file report.md    # turn a document into a draft
 dkg ka create facts -c <id> --input-file facts.ttl --share  # everything up to sharing in one go
-dkg ka publish facts -c <id>                                # publish it on-chain
+dkg ka publish facts -c <id>                                # publish it on-chain, for TRAC and gas
 dkg ka history facts -c <id>                                # see where it stands
 
 # Questions, in SPARQL
@@ -177,6 +179,8 @@ dkg query <id> --include-shared-memory -q "SELECT ?s ?p ?o WHERE { ?s ?p ?o } LI
 dkg peers                                                   # see who's on the network
 dkg chat <name>                                             # talk to one, encrypted
 ```
+
+On mainnet, publishing costs real tokens, and the first publish can include a [deposit for the Context Graph](#networks-and-costs).
 
 `dkg <command> --help` explains every option, and the [CLI reference](docs/references/cli.md) has the full list.
 
@@ -249,18 +253,16 @@ Community entries come from their authors and aren't vetted by the core team, so
 
 ## What's in this repository
 
-| Packages | What they do |
+| Where | What you'll find there |
 |---|---|
-| [`cli`](packages/cli/README.md) | The node, its HTTP API and the `dkg` command |
-| [`node-ui`](packages/node-ui) | The dashboard |
-| [`mcp-dkg`](packages/mcp-dkg/README.md) | The tools that MCP clients get |
-| [`adapter-openclaw`](packages/adapter-openclaw/README.md), [`adapter-hermes`](packages/adapter-hermes/README.md), [`adapter-elizaos`](packages/adapter-elizaos/README.md), [`adapter-prime-agent`](packages/adapter-prime-agent/README.md) | The connections to agent frameworks |
-| [`graph-computer`](packages/graph-computer/README.md), [`semantic-runtime`](packages/semantic-runtime/README.md) | The SDK for programs, and the runtime that executes them |
-| [`marketplace`](packages/marketplace) | Buying and selling services |
-| [`local-llm`](packages/local-llm/README.md) | Local models |
-| [`agent`](packages/agent/README.md), [`core`](packages/core/README.md), [`publisher`](packages/publisher/README.md), [`query`](packages/query/README.md), [`storage`](packages/storage/README.md), [`chain`](packages/chain/README.md) | The parts of a node: identities, networking, publishing, queries, stores and blockchains |
-| [`evm-module`](packages/evm-module/README.md) | The smart contracts |
-| [`okf`](packages/okf/README.md), [`epcis`](packages/epcis), [`kafka-plugin`](packages/kafka-plugin) | Knowledge from Google OKF, EPCIS supply-chain events and Kafka |
+| [`packages/cli`](packages/cli/README.md) | The node, its HTTP API and the `dkg` command |
+| [`packages/node-ui`](packages/node-ui) | The dashboard |
+| [`packages/mcp-dkg`](packages/mcp-dkg/README.md) and `packages/adapter-*` | The connections to MCP clients and agent frameworks |
+| [`packages/graph-computer`](packages/graph-computer/README.md) | The SDK for Graph Computer programs |
+| [`packages/evm-module`](packages/evm-module/README.md) | The smart contracts |
+| [`docs`](docs/README.md) and [`examples`](examples/README.md) | The documentation, and small examples to start from |
+
+The [package list](docs/references/packages.md) leads to many more.
 
 ## Contribute
 
@@ -271,8 +273,12 @@ git clone https://github.com/OriginTrail/dkg.git
 cd dkg
 pnpm install
 pnpm build
+export DKG_HOME="$HOME/.dkg-dev-my-checkout"   # a data folder of its own
+pnpm dkg init --network testnet
 pnpm dkg start
 ```
+
+Set `DKG_HOME` before the first start. Without it, a checkout can open the node that you've already installed, and its data.
 
 The [contributor guide](.github/CONTRIBUTING.md) explains the workflow. Please open pull requests against `testnet-canary`.
 
