@@ -248,6 +248,13 @@ function classifySubGraphLookupUnavailable(e: any): AssertionFailureResponse | u
     headers: { 'Retry-After': SUB_GRAPH_LOOKUP_RETRY_AFTER_SECONDS } };
 }
 
+/** New content of an asset while a publish of it is open: nothing was changed, and the same call works once that has its result. */
+function classifyOpenPublish(e: any): AssertionFailureResponse | undefined {
+  if (e?.code !== 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS') return undefined;
+  return { status: 503, partialDisposition: 'unavailable', body: { error: e.message, code: e.code, retryable: true },
+    headers: { 'Retry-After': PUBLISH_STAGING_RETRY_AFTER_SECONDS } };
+}
+
 /** Answers {@link classifySubGraphLookupUnavailable}; false when `e` is something else. */
 export function respondSubGraphLookupUnavailable(res: RequestContext["res"], e: unknown): boolean {
   const failure = classifySubGraphLookupUnavailable(e);
@@ -259,6 +266,8 @@ export function respondSubGraphLookupUnavailable(res: RequestContext["res"], e: 
 /** Shared typed lifecycle classification; callers retain route-specific recovery. */
 export function respondAssertionCodeError(res: RequestContext["res"], e: any): boolean {
   if (respondSubGraphLookupUnavailable(res, e)) return true;
+  const open = classifyOpenPublish(e);
+  if (open) { jsonResponse(res, open.status, open.body, undefined, open.headers); return true; }
   const status = ASSERTION_CODE_STATUS.get(e?.code);
   if (status === undefined) return false;
   jsonResponse(res, status, { error: e.message, code: e.code });
@@ -300,7 +309,7 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
     return { status: unconfirmed ? 503 : 409, body: { error: e.message, code: e.code,
       curatorDelivery: unconfirmed ? 'unconfirmed' : 'rejected', contextGraphId: e.contextGraphId } };
   }
-  const lookup = classifySubGraphLookupUnavailable(e);
+  const lookup = classifySubGraphLookupUnavailable(e) ?? classifyOpenPublish(e);
   if (lookup) return lookup;
   const status = ASSERTION_CODE_STATUS.get(e?.code);
   if (status !== undefined) return { status, body: { error: e.message, code: e.code } };

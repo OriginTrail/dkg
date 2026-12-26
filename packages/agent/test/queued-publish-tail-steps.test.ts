@@ -126,6 +126,7 @@ function harness(options: {
       query: async () => ({ type: 'bindings', bindings: [] }),
       insert: call('stampProvenance()'),
     },
+    writeLocks: new Map(),
     gossip: { publish: call('gossip()') },
     getContextGraphOnChainId: async () => {
       calls.push('readGraphId()');

@@ -8,6 +8,7 @@ import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js
 import { DKGAgent } from '../src/dkg-agent.js';
 import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { openPublishWait } from '../src/internal/open-publish-wait.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -329,7 +330,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await edit(node);
     chain.confirm(sealed);
     await reconcile(node, sealed);
+    // The transaction itself is not found for a while, so the edited content is shared without waiting for it.
+    chain.answers.delete(txHash);
+    later(3 * MINUTE);
     await sealAndShare(node);
+    chain.confirm(sealed);
     if (catalogFails) failCatalogUpdateOnce(node);
 
     await expect(node.publish()).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE',
@@ -348,6 +353,8 @@ describe('a first publish whose transaction is mined after the wait for it ended
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     await reopen(node);
     await edit(node);
+    // No node knows the transaction for a while, so newer content is shared. Then it turns up again.
+    later(3 * MINUTE);
     await sealAndShare(node);
     chain.answers.set(txHash, { status: 'pending-mempool' });
     await expect(node.publish()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
@@ -369,6 +376,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
     const { sealed, ...node } = await timedOutPublish();
     await reopen(node);
     await node.agent.assertion.write(contextGraphId, name, { private: { '@id': 'urn:asset', 'urn:more': 'hidden' } } as never);
+    later(3 * MINUTE);
     await seal(node);
     chain.confirm(sealed);
     await settleUnconfirmedPublishes(node.agent);
@@ -567,9 +575,11 @@ describe('a first publish whose transaction is mined after the wait for it ended
       const node = await publishing(async () => { throw new Error('refused'); });
       await reopen(node);
       await edit(node);
-      await sealAndShare(node);
-      await expect(node.publish()).rejects.toMatchObject({ code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS',
-        message: expect.stringContaining('No second transaction was sent') });
+      const { timeoutMs } = openPublishWait;
+      openPublishWait.timeoutMs = 0;
+      await expect(sealAndShare(node)).rejects.toMatchObject({ code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS',
+        message: expect.stringContaining('Nothing was changed') });
+      openPublishWait.timeoutMs = timeoutMs;
       expect(node.send).toHaveBeenCalledOnce();
       node.end();
       await expect(node.first).rejects.toThrow('refused');
@@ -651,6 +661,7 @@ describe('a first publish whose transaction is mined after the wait for it ended
       const { sealed, ...node } = await timedOutPublish();
       await reopen(node);
       await edit(node);
+      later(3 * MINUTE);
       await sealAndShare(node);
       const request = await queued(node);
       chain.confirm(sealed);

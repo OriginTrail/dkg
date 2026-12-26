@@ -1,6 +1,6 @@
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { TripleStoreAsyncLiftPublisher, refuseBesideQueuedTransaction, type AsyncLiftPublisherConfig } from '../src/index.js';
+import { TripleStoreAsyncLiftPublisher, readOpenQueuedTransactions, refuseBesideQueuedTransaction, type AsyncLiftPublisherConfig } from '../src/index.js';
 import { KA_VM_AUTHOR_ADDRESS, kaVmPublishRequest, stageKnowledgeAssetShareSnapshot } from '../../../scripts/testing/ka-vm-publish.js';
 
 const txHash = `0x${'ab'.repeat(32)}` as const;
@@ -157,4 +157,21 @@ describe('a direct publish beside a queued one', () => {
     expect(await queue.processNext('wallet')).toMatchObject({ status: 'failed' });
     await expect(refuse('1')).resolves.toBeUndefined();
   });
+});
+
+it('names the open transactions of the asset, with their content and the time they were sent', async () => {
+  const read = () => readOpenQueuedTransactions(store, asset);
+  const { queue, jobId } = await queueWith({ execute: async ({ publishOptions }) => {
+    await publishOptions.onBeforeBroadcast!({ txHash, operationKind: 'create' } as never);
+    throw new Error('timed out');
+  } });
+  await expect(read()).resolves.toEqual([]);
+  await queue.processNext('wallet');
+  const sent = [{ jobId, merkleRoot: kaVmPublishRequest({} as never).sealMerkleRoot, sentAtMs: now }];
+  await expect(read()).resolves.toEqual(sent);
+  await expect(readOpenQueuedTransactions(store, { ...asset, name: 'other' })).resolves.toEqual([]);
+  // The queue keeps such a job for as long as it can't prove what became of the transaction.
+  now += 3_600_000;
+  await queue.recordPublishFailure(jobId, { error: new Error('no answer'), failedFromState: 'broadcast', errorPayloadRef: 'urn:error' });
+  await expect(read()).resolves.toEqual(sent);
 });

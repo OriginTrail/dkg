@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * New content of an asset while an earlier publish of it is open.
+ *
+ * Only a confirmed version counts the version number up. Content that is
+ * finalized while a transaction with other content waits for the chain would
+ * get the number of that transaction: other nodes would drop it once that is
+ * confirmed, and it would replace the private part that is being published. So
+ * it waits for the result, and then gets the number after it.
+ *
+ * The look is taken under the asset's lifecycle lock, right before the number
+ * is given. The wait is outside: the publish needs that lock to record its
+ * result.
+ */
+
+import { ASSERTION_SEAL_PREDICATES, writeAnswerTimeLeftMs, type AssertionSeal } from '@origintrail-official/dkg-core';
+import { readConfirmedGraphKnowledgeAssetMetadataEnvelope, readOpenQueuedTransactions } from '@origintrail-official/dkg-publisher';
+import { tryReplaceSubjectAtomically, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { DKGAgent } from '../dkg-agent.js';
+import { HOLD_BACK_PENDING_MS, bareRoot, holdsBackNewContent, publishInProgress, readOtherPublishes } from '../late-publish-record.js';
+
+/** The daemon answers a write within 25 s, and clients give it 30 s. What follows the wait needs the rest. */
+export const openPublishWait = { timeoutMs: 20_000, answerWithinMs: 25_000, askEveryMs: 1_000 };
+
+/** The asset that gets new content; without `merkleRoot` any open publish of it counts. */
+export interface NewContent {
+  readonly contextGraphId: string;
+  readonly name: string;
+  readonly agentAddress: string;
+  readonly subGraphName?: string;
+  readonly kaUal: string;
+  readonly merkleRoot?: Uint8Array;
+}
+
+class OtherPublishOpen extends Error {
+  constructor(readonly content: NewContent) { super(`Another publish of ${content.kaUal} is open`); }
+}
+
+/** What is open for other content, without the transactions that hold nobody back any more. */
+async function readOpen(agent: DKGAgent, content: NewContent, settled: ReadonlySet<string>) {
+  const root = content.merkleRoot && ethers.hexlify(content.merkleRoot);
+  const { isRunning, sent: kept } = await readOtherPublishes(agent, content.kaUal, root);
+  if (isRunning) return { isRunning, sent: [], queued: [] };
+  let sent = kept.filter(({ txHash }) => !settled.has(txHash));
+  // The queue finds out by itself what became of its transactions. One that was dropped can stay open there for good.
+  let queued = (await readOpenQueuedTransactions(agent.store, content)).filter(({ merkleRoot, sentAtMs }) =>
+    (root === undefined || merkleRoot?.toLowerCase() !== root) && Date.now() - sentAtMs < HOLD_BACK_PENDING_MS);
+  if (sent.length > 0 || queued.length > 0) {
+    // The asset is marked as published, and only the note of the transaction or the job is not done yet.
+    const { contextGraphId, name, agentAddress, subGraphName } = content;
+    const published = (await agent.assertion.history(contextGraphId, name, { agentAddress, subGraphName }))?.vmCurrentAssertion;
+    const isOpen = (merkleRoot?: string) => !published || bareRoot(merkleRoot) !== bareRoot(published);
+    sent = sent.filter(({ request }) => isOpen(request.sealMerkleRoot));
+    queued = queued.filter(({ merkleRoot }) => isOpen(merkleRoot));
+  }
+  return { isRunning, sent, queued };
+}
+
+/** Returns once nothing is open; throws the retryable answer at `endsAt`. */
+async function waitForResult(agent: DKGAgent, content: NewContent, settled: Set<string>, endsAt: number): Promise<void> {
+  for (;;) {
+    const { isRunning, sent, queued } = await readOpen(agent, content, settled);
+    // The answers of slow endpoints may come later than the client can wait; what they say is then recorded all the same.
+    await Promise.race([
+      Promise.all(sent.map(async (record) => {
+        // Before anything is written: the content can be the one that a mined transaction still needs to be recorded.
+        if (!await holdsBackNewContent(agent, record, content.merkleRoot === undefined)) settled.add(record.txHash);
+      })),
+      delay(Math.max(0, endsAt - Date.now()), undefined, { ref: false }),
+    ]);
+    if (!isRunning && queued.length === 0 && sent.every(({ txHash }) => settled.has(txHash))) return;
+    const left = endsAt - Date.now();
+    if (left <= 0) {
+      const transaction = sent.find(({ txHash }) => !settled.has(txHash))?.txHash;
+      throw Object.assign(publishInProgress(content.kaUal,
+        `This node is publishing an earlier version of ${content.kaUal}${transaction ? ` with transaction ${transaction}` : ''}, and the `
+          + 'result is not known yet. New content gets the version after it, so it waits for that. Nothing was changed. Try again in a few seconds.'),
+      { retryable: true });
+    }
+    await delay(Math.min(left, openPublishWait.askEveryMs));
+  }
+}
+
+const waitEnd = (): number => {
+  const { timeoutMs, answerWithinMs } = openPublishWait;
+  return Date.now() + Math.max(0, Math.min(timeoutMs, (writeAnswerTimeLeftMs() ?? Infinity) - (answerWithinMs - timeoutMs)));
+};
+
+/**
+ * Run `finalize`, which calls `assertFree` under the asset's lock before it writes anything. When a publish of other
+ * content is open, it is run again once that has its result.
+ */
+export async function afterOpenPublish<T>(
+  agent: DKGAgent, finalize: (assertFree: (content: NewContent) => Promise<void>) => Promise<T>,
+): Promise<T> {
+  const settled = new Set<string>();
+  let endsAt: number | undefined;
+  for (;;) {
+    try {
+      return await finalize(async (content) => {
+        const { isRunning, sent, queued } = await readOpen(agent, content, settled);
+        if (isRunning || sent.length > 0 || queued.length > 0) throw new OtherPublishOpen(content);
+      });
+    } catch (error) {
+      if (!(error instanceof OtherPublishOpen)) throw error;
+      endsAt ??= waitEnd();
+      await waitForResult(agent, error.content, settled, endsAt);
+    }
+  }
+}
+
+/** For a caller that writes content before it finalizes: wait first, so that the retryable answer leaves the draft as it was. */
+export const waitForOpenPublish = (agent: DKGAgent, content: NewContent): Promise<void> =>
+  waitForResult(agent, content, new Set(), waitEnd());
+
+/**
+ * The number of a draft that was finalized before: its own, or the next one if other content was published with that
+ * number since. The number is not signed, so the seal stays valid.
+ */
+export async function numberOfSealedDraft(store: TripleStore, contextGraphId: string, seal: AssertionSeal): Promise<string> {
+  const published = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(store, { contextGraphId, ual: seal.kaUal! });
+  if (published.state !== 'confirmed') return seal.assertionVersion!;
+  const { assertionVersion, merkleRoot } = published.envelope;
+  const isUsedUp = BigInt(assertionVersion) >= BigInt(seal.assertionVersion!) && ethers.hexlify(merkleRoot) !== ethers.hexlify(seal.merkleRoot);
+  return isUsedUp ? `${BigInt(assertionVersion) + 1n}` : seal.assertionVersion!;
+}
+
+/** Give a seal another number, in one step where the store can: a seal without a number is of no use. */
+export async function renumberSeal(store: TripleStore, graph: string, sealQuads: readonly Quad[], assertionVersion: string): Promise<void> {
+  const quads = sealQuads.map((quad) => ({ ...quad, graph, object: quad.predicate === ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION
+    ? `"${assertionVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>` : quad.object }));
+  const { subject } = quads[0]!;
+  if (await tryReplaceSubjectAtomically(store, graph, subject, quads)) return;
+  await store.deleteByPattern({ graph, subject });
+  await store.insert(quads);
+}
