@@ -343,25 +343,31 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const chain = sharedChain();
     const one = await startNode('One', chain);
     const two = await startNode('Two', chain);
+    const three = await startNode('Three', chain);
     const { agent, address } = await startNode('Member', chain);
-    await connect(agent, one.agent);
-    await connect(agent, two.agent);
+    for (const node of [one, two, three]) await connect(agent, node.agent);
     const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
     const took = { delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: true, status: 'pending' })) };
     const sent = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue(took);
     const delegation = await agent.signJoinRequest(graph, address);
-    const send = (to: DKGAgent) => (byNode
-      ? agent.forwardAutomaticJoinRequest(graph, address, to.peerId, unconditionally)
-      : agent.forwardJoinRequest(graph, delegation, undefined, to.peerId));
-    await send(one.agent);
-    await send(two.agent);
-    // One more attempt at the first node, which cannot be reached, changes nothing.
-    sent.mockRejectedValueOnce(new Error('out of reach'));
-    if (byNode) await send(one.agent);
+    const send = async (to: DKGAgent) => {
+      if (!byNode) return agent.forwardJoinRequest(graph, delegation, undefined, to.peerId);
+      const result = await agent.forwardAutomaticJoinRequest(graph, address, to.peerId, unconditionally);
+      return result.kind === 'delivery' ? result.delivery : result;
+    };
+    expect(await send(one.agent)).toEqual({ delivered: 1, errors: [] });
+    expect(await send(two.agent)).toEqual({ delivered: 1, errors: [] });
     const asked = (await joinState(agent, graph, address))!;
     expect(asked).toMatchObject({ status: 'pending', curatorPeerId: two.agent.peerId });
+    // The third node never gets it, now or later, so it has no say.
+    sent.mockRejectedValueOnce(new Error('out of reach'));
+    expect(await send(three.agent)).toEqual({ delivered: 0, errors: [expect.stringContaining('out of reach')] });
+    expect(sent.mock.calls.map(([peerId]) => peerId)).toEqual([one, two, three].map((node) => node.agent.peerId));
+    // Only what the store holds.
+    agent.requesterJoinStateCache().clear();
+    expect(await joinState(agent, graph, address)).toEqual(asked);
     const decide = (peerId: string) => agent.decideRequesterJoinRequest(graph, address, asked.requestGeneration, 'rejected', peerId);
-    expect(await decide(STRANGER)).toEqual({ kind: 'stale' });
+    for (const peerId of [three.agent.peerId, STRANGER]) expect(await decide(peerId)).toEqual({ kind: 'stale' });
     expect(await decide(one.agent.peerId)).toEqual({ kind: byNode ? 'rejected' : 'stale' });
     expect(await joinState(agent, graph, address))
       .toEqual(byNode ? { ...asked, status: 'rejected', curatorPeerId: one.agent.peerId } : asked);
