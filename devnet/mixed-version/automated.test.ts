@@ -54,7 +54,7 @@ import {
   type DevnetNode,
   type DevnetState,
 } from '../_bootstrap/harness.js';
-import { releaseLayoutFailures } from './release-layout.js';
+import { differentBuilds, releaseLayoutFailures } from './release-layout.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const NODE_COUNT = Number(process.env.DEVNET_NODE_COUNT ?? 6);
@@ -103,11 +103,11 @@ const cluster = () => versions.map((v) => `node${v.num}=${v.role}:${buildOf(v)}`
 /** A core and an edge that run different builds: every check below needs both. */
 function mixedPair(): { core: NodeVersion; edge: NodeVersion } {
   for (const core of versions.filter((v) => v.role === 'core')) {
-    const edge = versions.find((v) => v.role === 'edge' && buildOf(v) !== buildOf(core));
+    const edge = versions.find((v) => v.role === 'edge' && differentBuilds(v, core));
     if (edge) return { core, edge };
   }
   throw new Error(
-    `no core and edge with different builds (${cluster() || 'no node'}). ` +
+    `no core and edge with different builds (${cluster() || 'no node'}); with equal versions both have to name their commit. ` +
       'Start with DEVNET_VERSION_LAYOUT="all:current,edges:prev" ./scripts/devnet.sh start 6.',
   );
 }
