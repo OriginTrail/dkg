@@ -81,13 +81,13 @@ import {
 import { prepareQueryCatalogExecution } from '@origintrail-official/dkg-core/query-catalog';
 import {
   channelConfigFingerprint,
-  extractUserTextFromContent,
   formatRecalledMemoryBlock,
   inferContentTypeFromExtension,
   isValidEthAddressString,
   pickShareableMultiaddr,
   slugify,
 } from './dkg-node-plugin-helpers.js';
+import { recallQuery } from './recall-query.js';
 import { failedOneShotShare, unfinishedOneShotShare, withPartialPublishWarning } from './partial-outcomes.js';
 import {
   AUTO_RECALL_QUERY_MAX_CHARS,
@@ -2584,14 +2584,14 @@ export class DkgNodePlugin {
   /**
    * W3 — auto-recall handler for the `before_prompt_build` typed hook.
    *
-   * Fires every turn. Takes the last user message from the run, calls
+   * Fires every turn. Takes what the user has just written (`recallQuery`), calls
    * `DkgMemorySearchManager.searchNarrow` (WM-only, top 5, 250ms budget
    * via `Promise.race`), and returns an `appendSystemContext` block that
    * OpenClaw merges into the system prompt.
    *
    * Returns `undefined` (not `{}` or empty string) on any of:
    *   - no memoryPlugin registered
-   *   - no user message in event.messages
+   *   - no text from the user
    *   - query shorter than 2 chars
    *   - timeout exceeded
    *   - zero hits returned
@@ -2637,12 +2637,8 @@ export class DkgNodePlugin {
       /* non-fatal; retained by DkgMemoryPlugin itself */
     }
 
-    const messages: any[] = Array.isArray(event?.messages) ? event.messages : [];
-    const lastUser = [...messages].reverse().find((m) => m?.role === 'user');
-    if (!lastUser) return undefined;
-
-    const rawQuery = extractUserTextFromContent(lastUser.content);
-    if (!rawQuery || rawQuery.length < 2) return undefined;
+    const rawQuery = recallQuery(event);
+    if (rawQuery.length < 2) return undefined;
     // R16.3 — Cap the auto-recall query to bound SPARQL fan-out cost.
     // `DkgMemorySearchManager.runSearch` expands every 2+ char token into
     // the SPARQL filter; a pasted log/code block (multi-KB) would generate
