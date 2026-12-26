@@ -111,6 +111,8 @@ export default defineConfig({
       "test/context-graph-discovery-options.test.ts",
       "test/context-graph-access-rows-source.test.ts",
       "test/private-graph-member-proof.test.ts",
+      "test/rfc64-curator-name-lookups.test.ts",
+      "test/private-graph-pass-ends.test.ts",
       "test/context-graph-meta-projection.test.ts",
       "test/context-graph-meta-projection-priority.test.ts",
       "test/manifest-bound-snapshot-walk.test.ts",

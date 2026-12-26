@@ -32,7 +32,7 @@ import { type Rfc64CatalogTargetLeaseV1, Rfc64CatalogTargetTrackerV1, rfc64Catal
 import { evaluateRfc64CatalogCompletionV1 } from './rfc64/catalog-completion-evidence-v1.js';
 export { RFC64_CATALOG_TARGET_MAX_ENTRIES_V1, RFC64_CATALOG_TARGET_MAX_CONTEXT_OVERFLOWS_V1, type Rfc64CatalogTargetLeaseV1, Rfc64CatalogTargetTrackerV1, rfc64CatalogTargetExactIdentityKeyV1, projectRfc64OperationalRowCountsV1 } from './rfc64/catalog-operational-targets-v1.js';
 import { SYSTEM_CONTEXT_GRAPHS, DKGEvent, ZERO_DIGEST32_V1, MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1, contextGraphDataGraphUri, contextGraphMetaGraphUri, assertContextGraphIdV1, assertNetworkIdV1, assertSignedAuthorCatalogBucketEnvelopeV1, assertSignedAuthorCatalogDirectoryNodeEnvelopeV1, assertSignedAuthorCatalogHeadEnvelopeV1, assertSignedAuthorCatalogIssuerDelegationEnvelopeV1, computeAuthorCatalogScopeDigestV1, computeControlSignatureVariantDigestHex, createOperationContext, deriveAuthorCatalogScopeFromHeadV1, type AssertionCoordinateV1, type ByteLengthV1, type CanonicalGraphScopedAuthorSealV1, type CatalogSealDeploymentProfileV1, type OperationContext, type ContextGraphIdV1, type Digest32V1, type EvmAddressV1, type KaIdV1, type NetworkIdV1, type SubGraphNameV1, type TimestampMsV1, type DecimalU64V1, type AuthorCatalogScopeV1, type CountV1, type SignedAuthorCatalogBucketEnvelopeV1, type SignedAuthorCatalogDirectoryNodeEnvelopeV1, type SignedAuthorCatalogHeadEnvelopeV1 } from '@origintrail-official/dkg-core';
-import { assertContextGraphAuthorityIndexId, verifyControlEnvelopeIssuerSignatureV1, withRpcRequestContext, type ContextGraphAuthorityIndexId, type ContextGraphAuthorityIndexRevisionReader, type ContextGraphAuthoritySnapshot, type ContextGraphAuthorityReader, type ContextGraphAuthorityReaderCapability } from '@origintrail-official/dkg-chain';
+import { assertContextGraphAuthorityIndexId, verifyControlEnvelopeIssuerSignatureV1, withRpcRequestContext, type ContextGraphAuthorityIndexId, type ContextGraphAuthorityIndexRevisionReader, type ContextGraphAuthorityReadOptions, type ContextGraphAuthoritySnapshot, type ContextGraphAuthorityReader, type ContextGraphAuthorityReaderCapability } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { resolveChainFinalityConfirmationsV1 } from './chain-finality-confirmations-v1.js';
@@ -1419,6 +1419,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
   async resolveRfc64VerifiedPrivateRosterV1(
     this: DKGAgent,
     contextGraphId: string,
+    options: Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ): Promise<readonly EvmAddressV1[] | null> {
     // The creator's explicit local-first registration marker already proves
     // this graph has no chain roster. Reading the general member-recovery
@@ -1458,7 +1459,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         // store awaits. The general recovery helper would ask the accepted
         // catalog policy to authorize the roster needed to authorize that
         // same catalog transport, leaving cold approved replicas stuck.
-        const before = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId)
+        const before = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, undefined, options)
           .catch(() => undefined);
         if (before === undefined) return null;
         if (before === null) {
@@ -1466,7 +1467,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             .catch(() => null);
           const own = await this.getOwnCgMetaFacts(contextGraphId)
             .catch(() => null);
-          const after = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId)
+          const after = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, undefined, options)
             .catch(() => undefined);
           if (
             merged === null
@@ -1544,6 +1545,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
     authorizationScope?: Readonly<Rfc64CatalogLocalAuthorizationScopeV1>,
+    options: Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ): Promise<EvmAddressV1 | null> {
     // Transport authorization already owns an accepted-current, immutable
     // policy/roster generation. Reuse its exact member set inside this one
@@ -1552,7 +1554,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     const roster = await resolveRfc64CatalogAuthorizationRosterV1(
       contextGraphId as ContextGraphIdV1,
       authorizationScope,
-      () => this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId),
+      () => this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId, options),
     );
     if (roster === null) return null;
     const rosterSet = new Set<EvmAddressV1>();
@@ -1608,7 +1610,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
     signal?: AbortSignal,
-    runOptions: Rfc64AuthorityReadRunOptionsV1 = {},
+    runOptions: Rfc64AuthorityReadRunOptionsV1 & Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ) {
     if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId)) return null;
     return this.rfc64AuthorityReadCoordinatorV1.run(
@@ -1617,7 +1619,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         try {
           const target = await this.resolveFinalizedContextGraphAuthorityTargetV1(
             contextGraphId,
-            evidence.agentResolverReadOptions(readSignal),
+            { ...evidence.agentResolverReadOptions(readSignal), freshness: runOptions.freshness },
           );
           readSignal.throwIfAborted();
           if (target === null) return null;
@@ -1652,20 +1654,20 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
    * per-message catalog admission hook — leave it off: refused, they defer
    * without reaching a provider, and admitting one probe per inbound message
    * for the length of an outage is the stampede the circuit exists to prevent.
+   *
+   * That hook asks with `freshness: 'bounded'`: "not registered" may then come from the node's own
+   * index of the chain, within its age limit. For a join decision it always comes from the chain.
    */
   async readRfc64CurrentCuratorAuthorityBindingV1(
     this: DKGAgent,
     contextGraphId: string,
-    options: { admitWhileOpen?: boolean } = {},
+    options: { admitWhileOpen?: boolean } & Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ): Promise<Readonly<{
     agentAddress: EvmAddressV1;
     authorityEra: DecimalU64V1;
   }> | null> {
-    const registeredAuthority = await this.readRfc64RegisteredAuthoritySnapshotV1(
-      contextGraphId,
-      undefined,
-      options.admitWhileOpen === true ? { admitWhileOpen: true } : {},
-    );
+    const registeredAuthority = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, undefined,
+      options.admitWhileOpen === true ? { admitWhileOpen: true } : { freshness: options.freshness });
     if (registeredAuthority !== null) {
       const { expectedNameHash, snapshot } = registeredAuthority;
       if (!snapshot.active || snapshot.nameHash !== expectedNameHash) return null;
@@ -1693,8 +1695,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     return scopeRfc64CatalogAccessAuthorityV1({
       manual: this.config.rfc64CatalogAccessPolicyAuthority,
       manualContextGraphs: this.config.rfc64CatalogManualTrustRootContextGraphs,
+      // Asked for every catalog message, so this one may answer from the node's own chain index.
       resolveLocalAgentAddress: (contextGraphId, scope) =>
-        this.resolveRfc64CatalogLocalAgentAddressV1(contextGraphId, scope),
+        this.resolveRfc64CatalogLocalAgentAddressV1(contextGraphId, scope, { freshness: 'bounded' }),
       resolveRemoteAgentAddress: (peerId, contextGraphId) =>
         this.resolveRfc64CatalogRemoteAgentAddressV1(peerId, contextGraphId),
     });
@@ -1740,7 +1743,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           && requesterState.curatorAuthorityEra !== undefined
         ) {
           const current = await this.readRfc64CurrentCuratorAuthorityBindingV1(
-            contextGraphId,
+            contextGraphId, { freshness: 'bounded' },
           ).catch(rfc64CatalogLookupFailedAsV1(null));
           if (
             current?.agentAddress === requesterState.curatorAgentAddress
