@@ -149,9 +149,9 @@ describe('a receipt around its landing', () => {
     vi.spyOn(Date, 'now').mockImplementation(() => clock);
   });
   /** What a budget whose balance is 1,000 says to a call of 700, and to one of 900, beside a receipt of 200. */
-  const says = (of: SellerLedger, subscriptionId = SUB) => [700n, 900n].map((maxValueWei) => {
+  const says = (of: SellerLedger, subscriptionId = SUB, before: readonly ServedCall[] = [], used?: ReadonlySet<string>) => [700n, 900n].map((maxValueWei) => {
     const asked = { requestDigest: ethers.id('next'), subscriptionId, budgetIndex: 0 };
-    const answer = of.hold({ ...asked, maxValueWei }, 1_000n);
+    const answer = of.hold({ ...asked, maxValueWei }, 1_000n, before, used);
     of.letGo(asked);
     return answer;
   });
@@ -180,6 +180,27 @@ describe('a receipt around its landing', () => {
     expect([ledger.stateOf(requestDigest), says(ledger)]).toEqual(['landed', LATELY]);
     clock += 10 * MINUTE;
     expect(says(ledger)).toEqual(LONG_AGO);
+  });
+
+  it('stays one that landed lately for a read that began while it was, and counts once', async () => {
+    const [landed, elsewhere] = [call(0), call(0, 5, OTHER)];
+    for (const c of [landed, elsewhere]) {
+      await ledger.recordServed(c);
+      await ledger.recordLanded(null, null, [c.requestDigest]);
+    }
+    const before = ledger.landedLately(SUB, 0);
+    expect(before).toEqual([landed]);
+    expect(says(ledger, SUB, before)).toEqual(LATELY);
+    clock += 10 * MINUTE;
+    expect([says(ledger), says(ledger, SUB, before)]).toEqual([LONG_AGO, LATELY]);
+    // A read at one block then tells: the balance lacks it, or has it.
+    expect(ledger.receiptsOf(SUB, 0, before)).toEqual([{ call: landed, landed: true }]);
+    expect([new Set<string>(), new Set([landed.requestDigest])].map((used) => says(ledger, SUB, before, used))).toEqual([OWED, LONG_AGO]);
+    // One that lands before that read ends counts beside it.
+    const during = call(1);
+    await ledger.recordServed(during);
+    await ledger.recordLanded(null, null, [during.requestDigest]);
+    expect(ledger.landedLately(SUB, 0, before)).toEqual([landed, during]);
   });
 
   it('is as long ago as it was when the ledger is read back, and when it is pruned', async () => {

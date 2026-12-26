@@ -164,6 +164,9 @@ const sumOf = (values: Iterable<bigint>): bigint => {
   return sum;
 };
 
+/** What the receipts of these calls are worth. */
+const worthOf = (calls: readonly ServedCall[]): bigint => sumOf(calls.map(({ receipt }) => BigInt(receipt.valueWei)));
+
 /**
  * Read errors for which the journal stays where it is and the load fails: those that may pass (the disk, or too
  * many open files), and a permission the operator can restore, whose journal still holds the epoch's receipts.
@@ -191,7 +194,7 @@ export class SellerLedger {
   /** subscription id and budget index => the value of its receipts served or sent. */
   private readonly open = new Map<string, bigint>();
   /** The receipts that landed lately, and any that did before and were not dropped yet, by request digest (`landedLately`). */
-  private readonly lately = new Map<string, { budget: string; value: bigint; at: number }>();
+  private readonly lately = new Map<string, { call: ServedCall; at: number }>();
   /**
    * subscription id and budget index => its calls being served, by request digest, each at the most it may cost. In
    * memory alone: a call that a stop cuts short has no receipt, and owes nothing.
@@ -264,18 +267,26 @@ export class SellerLedger {
     return this.unlanded(subscriptionId, budgetIndex) + sumOf(this.serving.get(budgetKey(subscriptionId, budgetIndex))?.values() ?? []);
   }
 
-  /** The receipts that a balance of the budget may have or lack: those not recorded as landed, and those that landed lately. */
-  receiptsOf(subscriptionId: string, budgetIndex: number): { call: ServedCall; state: ReceiptState }[] {
-    const lately = this.landedLately();
-    return [...(this.nonces.get(subscriptionId)?.values() ?? [])].flatMap((digest) => this.calls.get(digest) ?? [])
-      .filter(({ call, state }) => call.budgetIndex === budgetIndex && (isOpen(state) || lately.has(call.requestDigest)));
-  }
-
-  /** The receipts of every budget that landed lately, by request digest. Those that no longer did are dropped. */
-  private landedLately(): ReadonlyMap<string, { budget: string; value: bigint }> {
+  /**
+   * A budget's calls whose receipts landed lately: a balance may lack those that had when its read began, however long that
+   * takes. With them come the ones that had `before`, at such a moment, even if that is long ago by now.
+   */
+  landedLately(subscriptionId: string, budgetIndex: number, before: readonly ServedCall[] = []): ServedCall[] {
     const longAgo = Date.now() - LATELY_MS;
     for (const [digest, { at }] of this.lately) if (at <= longAgo) this.lately.delete(digest);
-    return this.lately;
+    const now = [...this.lately.values()].map(({ call }) => call)
+      .filter((call) => call.subscriptionId === subscriptionId && call.budgetIndex === budgetIndex);
+    return [...new Map([...before, ...now].map((call) => [call.requestDigest, call])).values()];
+  }
+
+  /** A budget's receipts that a balance may have or lack: those not recorded as `landed`, and those `landedLately` gives. */
+  receiptsOf(subscriptionId: string, budgetIndex: number, before: readonly ServedCall[]): { call: ServedCall; landed: boolean }[] {
+    const open = [...(this.nonces.get(subscriptionId)?.values() ?? [])].flatMap((digest) => this.calls.get(digest) ?? [])
+      .filter(({ call, state }) => call.budgetIndex === budgetIndex && isOpen(state));
+    return [
+      ...open.map(({ call }) => ({ call, landed: false })),
+      ...this.landedLately(subscriptionId, budgetIndex, before).map((call) => ({ call, landed: true })),
+    ];
   }
 
   /** The calls in `state`, of `epoch` or of every epoch. */
@@ -357,20 +368,21 @@ export class SellerLedger {
 
   /**
    * Count a call to serve at the most it may cost, until its receipt is recorded or it is let go (`letGo`), if its budget
-   * covers that beside what the budget's other calls may still take. `left` is the budget's balance, which may lack
-   * receipts that landed lately: `'unsure'` when it would not cover the call then. With `used`, the budget's receipts
-   * (`receiptsOf`) known to be in the balance, every other one counts as not in it.
+   * covers that beside what the budget's other calls may still take. `left` is the budget's balance, and `before` the
+   * receipts that had `landedLately` when its read began. It may lack them, or any that landed since: `'unsure'` when it
+   * would not cover the call then. With `used`, the budget's receipts (`receiptsOf`) known to be in the balance, every other
+   * one counts as not in it.
    */
-  hold({ requestDigest, subscriptionId, budgetIndex, maxValueWei }: HeldCall & { maxValueWei: bigint }, left: bigint, used?: ReadonlySet<string>): 'held' | 'short' | 'unsure' {
+  hold(
+    { requestDigest, subscriptionId, budgetIndex, maxValueWei }: HeldCall & { maxValueWei: bigint },
+    left: bigint, before: readonly ServedCall[], used?: ReadonlySet<string>,
+  ): 'held' | 'short' | 'unsure' {
     const budget = budgetKey(subscriptionId, budgetIndex);
     const serving = this.serving.get(budget) ?? new Map<string, bigint>();
-    const receipts = used
-      ? sumOf(this.receiptsOf(subscriptionId, budgetIndex).map(({ call }) => (used.has(call.requestDigest) ? 0n : BigInt(call.receipt.valueWei))))
-      : this.unlanded(subscriptionId, budgetIndex);
-    const over = left - receipts - sumOf(serving.values()) - maxValueWei;
+    const lacking = used && this.receiptsOf(subscriptionId, budgetIndex, before).map(({ call }) => call).filter((call) => !used.has(call.requestDigest));
+    const over = left - (lacking ? worthOf(lacking) : this.unlanded(subscriptionId, budgetIndex)) - sumOf(serving.values()) - maxValueWei;
     if (over < 0n) return 'short';
-    const lately = [...this.landedLately().values()].filter((r) => r.budget === budget);
-    if (!used && over < sumOf(lately.map((r) => r.value))) return 'unsure';
+    if (!lacking && over < worthOf(this.landedLately(subscriptionId, budgetIndex, before))) return 'unsure';
     this.serving.set(budget, serving.set(requestDigest, maxValueWei));
     return 'held';
   }
@@ -544,8 +556,7 @@ export class SellerLedger {
   /** A receipt was recorded as landed `at` a time. Where the journal has none, that was long ago. */
   private landedAt(digest: string, at: unknown): void {
     const call = this.served(digest);
-    if (!call || !isWhole(at)) return;
-    this.lately.set(digest, { budget: budgetKey(call.subscriptionId, call.budgetIndex), value: BigInt(call.receipt.valueWei), at });
+    if (call && isWhole(at)) this.lately.set(digest, { call, at });
   }
 
   /** The value of the receipts these digests name, as a decimal string of wei. */

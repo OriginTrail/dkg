@@ -17,6 +17,7 @@ import {
   MockChainAdapter,
   SERVICE_CLASS_INFERENCE,
   SettlementChanged,
+  SettlementForked,
   hashServiceRequest,
   marketplaceChainOf,
   signServiceRequest,
@@ -472,6 +473,86 @@ describe('a budget that calls at once share', () => {
       later(1);
       expect(await all(800_000n - COST)).toEqual(['ok']);
       expect(reads()).toEqual([2, 1]);
+    });
+
+    /** The last moment at which a receipt that landed before is one that landed lately. */
+    const almostLongAgo = () => later(10 * 60 - 1);
+
+    it.each<[string, (before: SettlementView) => unknown]>([
+      ['has the landing', () => {}],
+      ['is as far behind', (before) => vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => before)],
+    ])('is not spent twice where the landing is no longer a late one by the time the balance is there, and a read at one block %s', async (_what, endpoints) => {
+      const before = await blockNow();
+      await land(600_000n);
+      almostLongAgo();
+      endpoints(before);
+      let asked = 0;
+      vi.spyOn(chain, 'budgetLeft').mockImplementation(async (...of) => {
+        if (++asked === 2) later(2);
+        await until(() => asked === 2);
+        return before.budgetLeft(...of);
+      });
+      expect(await all(300_000n, 300_000n)).toEqual(['BudgetExhausted', 'ok']);
+    });
+
+    it('covers a call for all that is left where the landing is no longer a late one by the time the balance is there', async () => {
+      await land(600_000n);
+      almostLongAgo();
+      const read = chain.budgetLeft.bind(chain);
+      vi.spyOn(chain, 'budgetLeft').mockImplementation(async (...of) => {
+        later(2);
+        return read(...of);
+      });
+      // That balance has it, or so the nonce shows at the block that is read next.
+      expect(await all(400_000n)).toEqual(['ok']);
+    });
+
+    it('is not spent twice where the landing is no longer a late one by the time the read at one block is there', async () => {
+      const before = await blockNow();
+      await land(600_000n);
+      almostLongAgo();
+      behind(before);
+      vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => {
+        later(2);
+        return before;
+      });
+      // 400,000 is left, though both balances say it is all there.
+      expect(await all(500_000n)).toEqual(['BudgetExhausted']);
+    });
+
+    it('is asked for at one block together with the nonces there', async () => {
+      await land(600_000n);
+      const block = await blockNow();
+      const asked = new Set<string>();
+      const once = <A extends unknown[]>(what: string, read: (...of: A) => Promise<bigint>) => async (...of: A) => {
+        asked.add(what);
+        // The one is answered only when the other was asked for too.
+        await until(() => asked.size === 2);
+        return read(...of);
+      };
+      vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () =>
+        ({ ...block, budgetLeft: once('balance', block.budgetLeft), nonceWord: once('nonces', block.nonceWord) }));
+      expect(await all(400_000n)).toEqual(['ok']);
+      expect(asked.size).toBe(2);
+    });
+
+    it('is not asked for again where a nonce shows a fork, though the balance failed before that nonce was asked for', async () => {
+      const before = await blockNow();
+      // In one more word than are read at once.
+      for (let word = 0n; word < 5n; word++) await land(100_000n, { nonce: word << 8n });
+      behind(before);
+      const looks = vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => ({
+        ...before,
+        budgetLeft: noAnswer,
+        nonceWord: async (_id, _seller, word) => {
+          if (word === 4n) throw new SettlementForked('two blocks');
+          // Of the first four, the last one's answer is the last to come.
+          for (let i = 0n; i < word; i++) await settle();
+          return 0n;
+        },
+      }));
+      expect(await all(900_000n)).toEqual(['Unavailable']);
+      expect(looks).toHaveBeenCalledOnce();
     });
 
     it('is not known when the read at one block fails: the call is not served, and holds nothing', async () => {
