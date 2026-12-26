@@ -159,8 +159,11 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
 
   it('are forgotten once the graph is complete', async () => {
     const { deps } = makeDeps({ getKCCount: async () => 3 });
-    const state = createCursorState(3);
-    advanceScan(state, { next: 3, leftOver: [1] }, true);
+    const state = createCursorState(0);
+    advanceScan(state, { next: 2, leftOver: [1] }, true);
+    expect(state).toMatchObject({ scanOrdinal: 2, passedOver: { ordinals: new Set([1]) } });
+    // All three have come another way meanwhile.
+    state.watermark = 3;
 
     await reconcileContextGraph(deps, state, 'cg', 1n);
     expect(state).toMatchObject({ scanOrdinal: 3, passedOver: undefined });
