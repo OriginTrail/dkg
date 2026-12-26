@@ -22,12 +22,14 @@ import {
   computeFlatKCRootV10,
   readLocallyTrustedKnowledgeAssetControlEnvelope,
   readLocallyTrustedKnowledgeAssetControls,
+  replaceLocallyTrustedKnowledgeAssetControlEnvelope,
   resolveKnowledgeAssetWorkspaceHead,
   storeKnowledgeAssetOperationPublicQuads,
   storageAckLedgerEntryQuads,
   workspacePublicQuadsDigest,
   OWNER_TIE_OFFER_OPERATION_PREFIX,
 } from '../src/index.js';
+import { readLocalControlEntry } from '../src/metadata.js';
 import { workspaceOperationSubject } from '../src/workspace-metadata-subjects.js';
 import { SharedMemoryHandler } from '../src/workspace-handler.js';
 
@@ -473,6 +475,25 @@ describe('SharedMemoryHandler graph-scoped KA receiver', () => {
     expect(drift).toMatchObject({ applied: false, retryable: false });
     if (drift.applied) throw new Error('expected policy-drift rejection');
     expect(drift.reason).toContain('CONFLICTING_KA_ASSERTION_VERSION');
+  });
+
+  it('leaves the access settings alone that this node recorded for its own version with the same content', async () => {
+    const store = new OxigraphStore();
+    const merkleRoot = computeFlatKCRootV10([{
+      subject: 'urn:entity:1', predicate: 'urn:predicate:value', object: '"one"', graph: '',
+    }], []);
+    const own = { accessPolicy: 'allowList' as const, allowedPeers: ['peer-a'], publisherPeerId: 'own-peer' };
+    await replaceLocallyTrustedKnowledgeAssetControlEnvelope(store, UAL, { assertionVersion: '1', merkleRoot }, own);
+    const root = Buffer.from(merkleRoot).toString('hex');
+
+    const handler = new SharedMemoryHandler(store, new TypedEventBus());
+    const shared = v2Request({ accessPolicy: 'allowList', allowedPeers: ['peer-b'] });
+    expect((await handler.handle(shared, PEER_ID)).applied).toBe(true);
+    expect(await readLocalControlEntry(store, UAL, '1', root)).toEqual(own);
+
+    // Also when the same share comes again.
+    expect((await handler.handle(shared, PEER_ID)).applied).toBe(true);
+    expect(await readLocalControlEntry(store, UAL, '1', root)).toEqual(own);
   });
 
   it('acknowledges an older equivalent alias without churning SWM state and refreshes controls', async () => {

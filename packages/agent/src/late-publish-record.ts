@@ -16,7 +16,8 @@
 
 import { createRpcTimeoutError, type CanonicalFinalizationReceipt, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
 import {
-  assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, type AssertionSeal,
+  assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri, MemoryLayer,
+  type AssertionSeal,
 } from '@origintrail-official/dkg-core';
 import {
   VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, computePrivateRootV10, isDefinitivePreAcceptanceSendFailure,
@@ -29,6 +30,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ConfirmedCatalogObligationErrorV1 } from './confirmed-catalog-obligation-error.js';
 import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resolver.js';
 import type { DKGAgent } from './dkg-agent.js';
+import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 
@@ -296,8 +298,9 @@ export async function settleEarlierPublish(
     // A publish by name is no repeat of a direct update: that leaves the asset's lifecycle alone, so the share is still
     // open after it, also when it is confirmed in time.
     const isEdited = bareRoot(record.request.sealMerkleRoot) !== root || (direct ? !isSameCall(direct, record.request) : ofDirectUpdate);
-    // A direct update names no version, and the node may have taken the one that it repeats over from the chain already.
-    const isTakenOver = direct !== undefined && !isEdited && BigInt(record.request.assertionVersion!) + 1n === BigInt(assertionVersion);
+    // A direct update names no version, and the node may have taken the one that it repeats over from the chain already,
+    // also under a higher number than the one it was sent with.
+    const isTakenOver = direct !== undefined && !isEdited && BigInt(record.request.assertionVersion!) < BigInt(assertionVersion);
     if (BigInt(record.request.assertionVersion!) !== BigInt(assertionVersion) && !isTakenOver) continue;
     const settlement = await settle(agent, record).catch((error: unknown) => {
       // The asset is recorded, with a catalog update that the timer goes on with: no answer to a publish of other content.
@@ -309,6 +312,14 @@ export async function settleEarlierPublish(
       if (direct) {
         throw staleError(`An earlier update of ${kaUal} is published with transaction ${record.txHash} by now. `
           + 'Nothing was sent. Send this update again to publish it as the next version.');
+      }
+      if (ofDirectUpdate) {
+        // It has taken the place of the share, and its shared copy is cleared by now.
+        throw staleError(`An update of ${kaUal} that was sent with /api/update is published with transaction ${record.txHash}. `
+          + 'It has replaced the share, and nothing was sent. Create the asset under its name again, '
+          + (bareRoot(record.request.sealMerkleRoot) === root
+            ? 'open the published content with wm/pull-from (layer "vm") and edit it' : 'write the content that it should have')
+          + ', then finalize, share and publish it as the next version.');
       }
       throw staleError(`An earlier version of ${kaUal} is published with transaction ${record.txHash}, so this newer `
         + 'content is an update of it. Re-open the shared copy with wm/pull-from (layer "swm"), then finalize, share '
@@ -359,12 +370,12 @@ export async function settleBeforeDirectUpdate(
     const done = await settleEarlier();
     const last = runtimeOf(agent).lastDirect.get(request.kaUal);
     // The node holds the version of the last update by now, so its repeat looks like the next version. It is one if it
-    // came while that update still ran, or if that one was recorded late. Not beside another open transaction: that one
-    // can still replace what it brought.
+    // came while that update still ran, or if that one was recorded late. A late one not beside another open
+    // transaction: that one can still replace what it brought.
     const isRepeat = last && BigInt(last.request.assertionVersion) + 1n === BigInt(request.assertionVersion)
       && bareRoot(last.request.sealMerkleRoot) === bareRoot(request.sealMerkleRoot) && isSameCall(request, last.request)
       && (last.late ? Date.now() - last.atMs < ANSWER_REPEAT_MS : arrivedAtMs < last.atMs);
-    return { done: done ?? (isRepeat && !await hasUnconfirmedPublish(agent.store, request.kaUal) ? last.publish : undefined) };
+    return { done: done ?? (isRepeat && !(last.late && await hasUnconfirmedPublish(agent.store, request.kaUal)) ? last.publish : undefined) };
   } catch (error) {
     if (!(error as Partial<ConfirmedOnlyError>).confirmedOnly) throw error;
     return {
@@ -530,6 +541,7 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
       await recordAsPublished(agent, request, receipt.kaId);
     }
     await keepAccessSettings(agent, request);
+    if (request.name === undefined) await clearSharedCopy(agent, request, record.request.assertionVersion!);
   } catch (error) {
     const newest = await agent['chain'].readKnowledgeAssetVersionSnapshot?.(receipt.kaId, { signal }).catch(() => null);
     if (newest && newest.rootCount > BigInt(request.assertionVersion!)) {
@@ -578,6 +590,29 @@ async function holdsVersion(
   const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: kaUal! });
   return local.state === 'confirmed' && BigInt(local.envelope.assertionVersion) === version.rootCount
     && bareRoot(ethers.hexlify(local.envelope.merkleRoot)) === bareRoot(version.latestRoot);
+}
+
+/**
+ * Take the shared copy of a recorded direct update away, as after one that is confirmed in time: otherwise the name of
+ * an earlier share stays taken. A share with other content stays, also one with the number under which the update was
+ * staged. Never throws: the version is recorded.
+ */
+async function clearSharedCopy(agent: DKGAgent, request: DirectUpdateRequest, stagedVersion: string): Promise<void> {
+  const { contextGraphId, subGraphName, kaUal, privateMerkleRoot } = request;
+  const ctx = createOperationContext('update');
+  try {
+    const scope = createGraphKnowledgeAssetScope(kaUal, request.assertionVersion);
+    const published = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${
+      knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, scope, subGraphName)}> { ?s ?p ?o } }`);
+    if (published.type !== 'quads') throw new Error('the published content could not be read');
+    await clearSharedCopyAfterConfirmedUpdate(agent, agent.publisher, agent['log'], ctx, {
+      contextGraphId, subGraphName, kaUal, assertionVersion: stagedVersion, label: kaUal,
+      sharedMemoryScope: { kind: 'named-lifecycle', identity: { agentAddress: scope.agentAddress, kaNumber: BigInt(scope.kaNumber) } },
+      confirmed: { publicQuads: published.quads, privateMerkleRoot: privateMerkleRoot && ethers.getBytes(privateMerkleRoot) },
+    });
+  } catch (error) {
+    agent['log'].warn(ctx, `The shared copy of ${kaUal} is still there after its late update: ${errorText(error)}`);
+  }
 }
 
 /**

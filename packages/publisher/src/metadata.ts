@@ -456,6 +456,7 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
   version: bigint,
   root: string,
   sidecarQuads: readonly Quad[],
+  replace = false,
 ): Promise<void> {
   const entry = localControlEntrySubject(ual, version, root);
   const controls = sidecarQuads.map((quad) => ({
@@ -473,7 +474,7 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
   if (storedVersion !== version || storedRoot !== root) {
     throw new Error('Locally trusted KA control entry does not match its assertion anchor');
   }
-  await store.insert([
+  const rows = [
     ...controls,
     {
       subject: entry,
@@ -481,7 +482,13 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
       object: ual,
       graph: LOCAL_TRUSTED_KA_CONTROLS_GRAPH,
     },
-  ]);
+  ];
+  if (replace) {
+    await replaceSubjectAtomicallyOrFallback(
+      store, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, entry, rows, { source: 'publisher.localControls.replace' });
+  } else {
+    await store.insert(rows);
+  }
 }
 
 /** Persist locally authored access controls outside sync-visible metadata. */
@@ -511,7 +518,9 @@ export async function replaceLocallyTrustedKnowledgeAssetControls(
 /**
  * Replace one receiver-authenticated local control envelope directly. The
  * caller supplies only the assertion anchor and controls; visible KA metadata
- * is deliberately not part of this local-only persistence contract.
+ * is deliberately not part of this local-only persistence contract. An entry
+ * of the same version and root is replaced: a caller that must not do that
+ * asks first ({@link hasLocalControlEntry}).
  */
 export async function replaceLocallyTrustedKnowledgeAssetControlEnvelope(
   store: TripleStore,
@@ -530,7 +539,7 @@ export async function replaceLocallyTrustedKnowledgeAssetControlEnvelope(
     mq(scope.ual, `${DKG}assertionVersion`, intLit(BigInt(scope.assertionVersion)), graph),
     mq(scope.ual, `${DKG}merkleRoot`, lit(root), graph),
     ...localControlRows(scope.ual, controls),
-  ]);
+  ], true);
 }
 
 /** Read trusted local controls and remap them into the visible metadata commit. */
@@ -704,6 +713,16 @@ export async function readLocalControlEntry(
     localControlEntrySubject(ual, parseControlVersion(assertionVersion), normalizeControlRoot(merkleRoot)),
     options,
   );
+}
+
+/** Whether there is a control entry of exactly one version and root, also one that cannot be read. */
+export async function hasLocalControlEntry(
+  store: TripleStore, ual: string, assertionVersion: string, merkleRoot: string,
+): Promise<boolean> {
+  const entry = localControlEntrySubject(ual, parseControlVersion(assertionVersion), normalizeControlRoot(merkleRoot));
+  const result = await store.query(`ASK { GRAPH <${LOCAL_TRUSTED_KA_CONTROLS_GRAPH}> { <${entry}> ?predicate ?object } }`,
+    { source: 'publisher.localControls.has' });
+  return result.type === 'boolean' && result.value;
 }
 
 /** Read the controls that this node keeps under one subject of its own settings graph. Unclear ones count as none. */

@@ -39,6 +39,7 @@ import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
 import {
+  hasLocalControlEntry,
   replaceLocallyTrustedKnowledgeAssetControlEnvelope,
 } from './metadata.js';
 import { ensureSubGraphRegistration } from './sub-graph-registration.js';
@@ -1519,6 +1520,10 @@ export class SharedMemoryHandler {
             normalized.map((quad) => ({ ...quad, graph: '' })),
             privateMerkleRoot?.length ? [privateMerkleRoot] : [],
           );
+          // A received share never replaces an entry, which can be the one of this node's own publish or update.
+          if (await hasLocalControlEntry(
+            this.store, contentScope.ual, contentScope.assertionVersion, ethers.hexlify(merkleRoot),
+          )) return;
           await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
             this.store,
             contentScope.ual,
