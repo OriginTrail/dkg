@@ -14,7 +14,8 @@
  *   when the admission would take its slice then (for a slot that other sync
  *   work held, or another slot that frees) and no turn is being handed over.
  *   A back-off that ends while the slot is still taken counts as one more
- *   refusal, without a round.
+ *   refusal, without a round. One that ends during a handover starts again at
+ *   the same length. Both put the graph off, so both count as a deferral.
  * So graphs take turns slice by slice, where before the first owner kept the
  * slot until its graph was complete, and a refused graph neither asks again at
  * once nor waits for a trigger once the slot is free. Slots are not all alike
@@ -214,12 +215,15 @@ export class DurableRecoveryTurns {
     return this.clock.setTimeout(() => {
       const waiter = this.line.get(contextGraphId);
       if (waiter?.state !== 'deferred') return;
+      const handingOver = this.handingOver.size > 0;
+      if (!handingOver && waiter.retry.admissible()) {
+        this.wake(contextGraphId, waiter, { retried: true });
+        return;
+      }
+      syncProgressUsage.recordDurableDeferral(contextGraphId);
       // A turn handed over is not raced for: ask again after the same delay.
-      if (this.handingOver.size > 0) waiter.timer = this.retryTimer(contextGraphId, refusals);
-      else if (!waiter.retry.admissible()) {
-        syncProgressUsage.recordDurableDeferral(contextGraphId);
-        this.defer(contextGraphId, refusals + 1, waiter.retry);
-      } else this.wake(contextGraphId, waiter, { retried: true });
+      if (handingOver) waiter.timer = this.retryTimer(contextGraphId, refusals);
+      else this.defer(contextGraphId, refusals + 1, waiter.retry);
     }, durableRecoveryRetryDelayMs(refusals, this.clock.random));
   }
 

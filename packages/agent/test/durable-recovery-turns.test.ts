@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { syncProgressUsage } from '@origintrail-official/dkg-core';
 import {
   DURABLE_RECOVERY_PARKED_IDLE_MS,
   DurableRecoveryTurns,
@@ -7,42 +8,10 @@ import {
 } from '../src/sync/durable-recovery-turns.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
 import { exactRecoveryActionOutcome, type ExactRecoveryActionOutcome } from '../src/sync/durable-recovery-action.js';
+import { manualClock } from './_helpers/manual-clock.js';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { DurableRecoveryRoundOutcome, DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
-
-/** Timers that fire only when the test moves the clock, earliest first. */
-function manualClock() {
-  let now = 0;
-  let nextId = 0;
-  const timers = new Map<number, { at: number; callback: () => void }>();
-  return {
-    clock: {
-      setTimeout: (callback: () => void, ms: number) => {
-        nextId += 1;
-        timers.set(nextId, { at: now + ms, callback });
-        return nextId;
-      },
-      clearTimeout: (timer: unknown) => { timers.delete(timer as number); },
-      now: () => now,
-      random: () => 0,
-    },
-    advance(ms: number) {
-      const end = now + ms;
-      for (let fired = 0; ; fired += 1) {
-        // A timer that keeps re-arming without the clock moving on fails the test instead of spinning.
-        if (fired > 10_000) throw new Error('timers keep firing without the clock moving on');
-        let due: [number, { at: number; callback: () => void }] | undefined;
-        for (const timer of timers) if (timer[1].at <= end && (!due || timer[1].at < due[1].at)) due = timer;
-        if (!due) break;
-        timers.delete(due[0]);
-        now = due[1].at;
-        due[1].callback();
-      }
-      now = end;
-    },
-  };
-}
 
 const macrotask = () => new Promise<void>((resolve) => { setImmediate(resolve); });
 
@@ -110,6 +79,32 @@ describe('durable recovery turns', () => {
     turns.sliceStarting('b');
     advance(1_000);
     expect(runs).toEqual(['b', 'c']);
+  });
+
+  it('counts each ask that puts a waiting graph off, also while a turn is being handed over', () => {
+    const { clock, advance } = manualClock();
+    const turns = new DurableRecoveryTurns(clock);
+    const runs: string[] = [];
+    turns.sliceStarting('a');
+    turns.refused('b', retryOf(runs, 'b'));
+    turns.refused('c', retryOf(runs, 'c'));
+    turns.sliceRan('a');
+    void turns.handOver('a', retryOf(runs, 'a'));
+    expect(runs).toEqual(['b']);
+
+    // b does not start the slice it was handed. c asks again every second: its delay does not grow.
+    syncProgressUsage.reset();
+    for (let second = 1; second <= 5; second += 1) {
+      advance(1_000);
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+      expect(turns.isDeferred('c')).toBe(true);
+    }
+    expect(runs).toEqual(['b']);
+    // The ask that gets a slot puts nothing off.
+    turns.sliceStarting('b');
+    advance(1_000);
+    expect(runs).toEqual(['b', 'c']);
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
   });
 
   it('hands the slot on in the order graphs waited, and lets a continuing owner wait at the back', async () => {
