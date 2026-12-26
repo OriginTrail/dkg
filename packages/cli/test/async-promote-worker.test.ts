@@ -1892,11 +1892,28 @@ describe('createPromoteWorkerSupervisor', () => {
       } finally { await sup.stop(); }
     });
 
-    it('reports an untouched disputed record at startup and skips it during periodic recovery', async () => {
-      const disputed = await seedPostCommitFailure('disputed');
+    it('ends a failed record with a leftover running state at startup and replays it', async () => {
+      const id = await seedPostCommitFailure('leftover');
+      await store.insert([{ subject: jobSubject(id), graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, predicate: PROMOTE_STATE, object: '"running"' }]);
+      const sup = createPromoteWorkerSupervisor({
+        agent: makeAgentStub(async () => ({ promotedCount: 0 })),
+        workerConcurrency: 1, pollIntervalMs: 1_000_000, postCommitRecoveryIntervalMs: 0,
+        heartbeatIntervalMs: 0, log: m => logs.push(m), workerIdPrefix: 'test',
+      });
+      try {
+        await sup.start();
+        expect(logs.some(m => m.includes('recoverOnStartup: manual inspection required') && m.includes(jobSubject(id)))).toBe(true);
+        expect(recoveryEvents()).toEqual([expect.objectContaining({ jobId: id, action: 'requeued' })]);
+        expect((await queue.getStatus(id))?.state).toBe('failed_retrying');
+      } finally { await sup.stop(); }
+    });
+
+    it('reports a disputed record at startup and leaves it untouched while its lease runs', async () => {
+      const disputed = await queue.enqueue(makeRequest('disputed'));
+      expect((await queue.claimNext('other-worker'))?.jobId).toBe(disputed);
       const subject = jobSubject(disputed);
       const graph = DEFAULT_PROMOTE_CONTROL_GRAPH_URI;
-      await store.insert([{ subject, graph, predicate: PROMOTE_STATE, object: '"running"' }]);
+      await store.insert([{ subject, graph, predicate: PROMOTE_STATE, object: '"failed"' }]);
       const states = async () => expectBindings(await store.query(`SELECT ?state WHERE { GRAPH <${graph}> {
         <${subject}> <${PROMOTE_STATE}> ?state } } ORDER BY ?state`));
       const before = await states();

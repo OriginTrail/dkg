@@ -143,6 +143,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // Optional: the asset count out of the persisted one-log, with the block it is true for. The
   // mock keeps no such log; without the method its callers read `getContextGraphKCCount`.
   'getIndexedContextGraphKCCount',
+  // Optional: reads who a conviction account's allocation went to, for a publish result that carries
+  // `convictionCostCovered`. The mock's results never do; the routes leave the field out without it.
+  'readPublishAttribution',
   // Optional: who signed an earlier version. The mock keeps only an asset's latest version; without
   // the method its callers go by the author named in the UAL.
   'getKnowledgeAssetVersionAuthor',
