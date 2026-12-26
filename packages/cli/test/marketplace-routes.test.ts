@@ -539,16 +539,17 @@ describe("the daemon's buyer at boot", () => {
 });
 
 describe('the Marketplace Context Graph at boot', () => {
+  type SavedRow = { subscribed: boolean; onChainId?: string };
   /** A node whose admission reads answer `answers` in turn, as the subscribe route reads them. */
   const nodeAnswering = (...answers: Array<{ outcome: string; onChainId?: bigint }>) => ({
     findLocalAgentForContextGraph: async () => undefined,
     listLocalAgents: () => [],
     getDefaultAgentAddress: () => OTHER,
     resolveContextGraphSubscriptionBootstrapAuthority: vi.fn(async () => answers.shift() ?? { outcome: 'unavailable' }),
-    getSubscribedContextGraphs: vi.fn(() => new Map<string, { subscribed: boolean }>()),
-    subscribeToContextGraph: vi.fn(),
+    getSubscribedContextGraphs: vi.fn(() => new Map<string, SavedRow>()),
+    subscribeToContextGraph: vi.fn((_graph: string, _options: { onChainId?: string }): void => undefined),
     reconcileRfc64CatalogResponsibilityV1: vi.fn(async () => undefined),
-    requestVmReconcilePassAfterSubscribe: vi.fn(() => true),
+    requestVmReconcilePassAfterSubscribe: vi.fn((_graph: string) => true),
   });
   afterEach(() => { vi.useRealTimers(); });
 
@@ -578,10 +579,12 @@ describe('the Marketplace Context Graph at boot', () => {
   ])('asks once for the offers already published, after $name, and not for one the node held before', async ({ saved }) => {
     vi.useFakeTimers();
     const admitted = { outcome: 'allowed', onChainId: 7n };
-    const held = new Map<string, { subscribed: boolean }>(saved);
+    const held = new Map<string, SavedRow>(saved);
     const node = nodeAnswering(admitted, admitted, admitted);
     node.getSubscribedContextGraphs.mockReturnValue(held);
-    node.subscribeToContextGraph.mockImplementation(() => { held.set('graph', { subscribed: true }); });
+    node.subscribeToContextGraph.mockImplementation((graph, { onChainId }) => { held.set(graph, { subscribed: true, onChainId }); });
+    const asked: Array<[string, SavedRow | undefined]> = [];
+    node.requestVmReconcilePassAfterSubscribe.mockImplementation((graph) => { asked.push([graph, held.get(graph)]); return true; });
     // The first attempt ends after it subscribed; the next one completes it, once its catalog refresh ends.
     let endRefresh!: () => void;
     node.reconcileRfc64CatalogResponsibilityV1
@@ -596,7 +599,8 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
     endRefresh();
     await vi.advanceTimersByTimeAsync(0);
-    expect(node.requestVmReconcilePassAfterSubscribe.mock.calls).toEqual([['graph']]);
+    // The pass reads the graph's assets by its number on the chain, so the retry must have kept it.
+    expect(asked).toEqual([['graph', { subscribed: true, onChainId: '7' }]]);
 
     // The node's next start: the subscription is restored before the marketplace runs.
     const onAdmitted = vi.fn();
