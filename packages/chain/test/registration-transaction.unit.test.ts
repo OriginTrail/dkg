@@ -67,8 +67,8 @@ describe('a registration that is sent again', () => {
   const GRAPH = { accessPolicy: 1, publishPolicy: 0, publishAuthorityAccountId: 5n, participantAgents: [WALLET], nameHash: NAME_HASH } as const;
   const current = async () => undefined;
 
-  /** The create got an accepted answer and was then lost. `held`: the endpoint still counts it. */
-  async function lost({ held = false, baseFeePerGas = 100n } = {}) {
+  /** The create got an accepted answer and was then lost. `held`: the endpoint still counts it. `keeps`: how many versions can be stored. */
+  async function lost({ held = false, baseFeePerGas = 100n, keeps = Infinity } = {}) {
     fakeClock();
     const sim = simulatedWalletChain();
     const { adapter, chain } = sim;
@@ -76,9 +76,14 @@ describe('a registration that is sent again', () => {
     const { broadcastTransaction, getTransactionCount, getBlock } = provider;
     const state = { swallow: true, baseFeePerGas };
     const swallowed: ethers.Transaction[] = [];
+    const kept: SentContextGraphRegistration[] = [];
+    /** The registrations that reached the endpoint before they were kept. */
+    const sentUnkept: string[] = [];
     provider.broadcastTransaction = async (signedTx: string) => {
       const tx = ethers.Transaction.from(signedTx);
-      if (!state.swallow || tx.to !== ethers.getAddress(`0x${'cc'.repeat(20)}`)) return broadcastTransaction(signedTx);
+      const isRegistration = tx.to === ethers.getAddress(`0x${'cc'.repeat(20)}`);
+      if (isRegistration && !kept.some(({ txHash }) => txHash === tx.hash)) sentUnkept.push(tx.hash!);
+      if (!state.swallow || !isRegistration) return broadcastTransaction(signedTx);
       swallowed.push(tx);
       return tx;
     };
@@ -89,24 +94,47 @@ describe('a registration that is sent again', () => {
     provider.getBlock = async (tag: string) => ({ ...await getBlock(tag), baseFeePerGas: state.baseFeePerGas });
     provider.getTransaction = async (hash: string) => (chain.receipts.has(hash) ? { hash } : null);
 
-    const kept: SentContextGraphRegistration[] = [];
-    const keep = async (registration: SentContextGraphRegistration) => { kept.push(registration); };
+    const keep = async (registration: SentContextGraphRegistration) => {
+      // Storing takes a while, and a send that doesn't wait for it would come first.
+      await Promise.resolve();
+      if (kept.length >= keeps) throw new Error('the store is down');
+      kept.push(registration);
+    };
     const { error } = await settled(adapter.createOnChainContextGraph({ ...GRAPH, beforeBroadcast: keep }));
     expect(error.message).toContain('timed out');
     expect(sim.sent()).toEqual(['12 approve']);
     state.swallow = false;
     return {
-      ...sim, state, swallowed, kept, keep, mine: broadcastTransaction as (signedTx: string) => Promise<unknown>,
+      ...sim, state, swallowed, kept, keep, sentUnkept, mine: broadcastTransaction as (signedTx: string) => Promise<unknown>,
       again: (sent = kept.at(-1)!, hook = keep, requireCurrent: (call: SentContextGraphRegistrationCall | undefined) => Promise<void> = current) => (
         settled<bigint>(adapter.resendContextGraphRegistration(sent, hook, requireCurrent))),
     };
   }
 
   it('keeps every version with higher fees before it is sent', async () => {
-    const { kept, swallowed } = await lost();
+    const { kept, swallowed, sentUnkept, state, again } = await lost();
     expect(swallowed.length).toBeGreaterThan(1);
     expect(kept.map(({ txHash }) => txHash)).toEqual(swallowed.map(({ hash }) => hash));
     expect(new Set(kept.map(({ nonce }) => nonce))).toEqual(new Set([13]));
+
+    state.swallow = true;
+    const versions = kept.length;
+    await again();
+    expect(kept.length).toBeGreaterThan(versions);
+    expect(kept.at(-1)!.txHash).toBe(swallowed.at(-1)!.hash);
+    expect(sentUnkept).toEqual([]);
+  });
+
+  it('does not send a version with higher fees that could not be kept', async () => {
+    const { kept, swallowed, sentUnkept, state, again } = await lost({ keeps: 1 });
+    expect(kept).toHaveLength(1);
+    expect(swallowed.map(({ hash }) => hash)).toEqual([kept[0]!.txHash]);
+
+    // Sent again, it goes out as it was kept, and no other version does.
+    state.swallow = true;
+    expect((await again()).error.message).toContain('timed out');
+    expect(swallowed.map(({ hash }) => hash)).toEqual([kept[0]!.txHash, kept[0]!.txHash]);
+    expect(sentUnkept).toEqual([]);
   });
 
   it.each([true, false])('uses its own nonce, whether or not the endpoint still counts the first one: %s', async (held) => {
@@ -145,7 +173,7 @@ describe('a registration that is sent again', () => {
   const GWEI = 1_000_000_000n;
 
   it('is sent within the fee limit when that is lower now, with the same nonce', async () => {
-    const { again, state, adapter, kept, sent } = await lost({ baseFeePerGas: 40n * GWEI });
+    const { again, state, adapter, kept, sent, sentUnkept } = await lost({ baseFeePerGas: 40n * GWEI });
     const before = ethers.Transaction.from(kept.at(-1)!.signedTx);
     adapter.maxFeePerGasWei = 30n * GWEI;
     expect(before.maxFeePerGas).toBeGreaterThan(adapter.maxFeePerGasWei);
@@ -163,6 +191,7 @@ describe('a registration that is sent again', () => {
     expect(after.maxPriorityFeePerGas).toBeLessThanOrEqual(30n * GWEI);
     expect(after).toMatchObject({ nonce: before.nonce, data: before.data, to: before.to });
     expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
+    expect(sentUnkept).toEqual([]);
   });
 
   it('is not sent over the fee limit when its fees cannot be signed anew', async () => {

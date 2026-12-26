@@ -775,17 +775,33 @@ describe('the record of a sent registration', () => {
   });
 
   it('is read together with the status in one question, from a Blazegraph store too', async () => {
-    const row = (name: string, value: string) => ({ [name]: { type: 'literal', value } });
-    const answers = [[row('status', 'unregistered')], [row('status', 'unregistered'), row('sent', 'e30')], [row('sent', 'e30')], [row('status', 'registered'), row('sent', 'e30')], []];
-    const asked = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
-      JSON.stringify({ head: { vars: ['status', 'sent'] }, results: { bindings: answers[asked.mock.calls.length - 1] } }),
-      { headers: { 'Content-Type': 'application/sparql-results+json' } },
-    ));
+    // The endpoint answers the question it gets from what it holds.
+    const { store: held, statuses: writer } = open();
+    const asked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const result = await held.query(String(init!.body));
+      const rows = result.type === 'bindings' ? result.bindings : [];
+      const bindings = rows.map((row) => Object.fromEntries(Object.entries(row).map(([name, value]) => [name, { type: 'literal', value: value.replace(/^"|"$/gu, '') }])));
+      return new Response(JSON.stringify({ head: { vars: ['status', 'sent'] }, results: { bindings } }), { headers: { 'Content-Type': 'application/sparql-results+json' } });
+    });
     const statuses = new LocalContextGraphRegistrationStatusStore({ store: new BlazegraphStore('http://store.invalid/sparql'), markProjectionDirty: () => undefined });
-    const read: unknown[] = [];
-    for (const _answer of answers) read.push(await statuses.read(ID));
-    expect(read).toEqual(['unregistered', 'pending', 'pending', 'registered', null]);
-    expect(asked).toHaveBeenCalledTimes(answers.length);
+    const status = (value: string) => ({ ...quad(`"${value}"`), predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, graph: `did:dkg:context-graph:${ID}/_meta` });
+    const read = async () => {
+      const before = asked.mock.calls.length;
+      const answer = await statuses.read(ID);
+      expect(asked).toHaveBeenCalledTimes(before + 1);
+      return answer;
+    };
+    // What another graph has says nothing about this one.
+    await held.insert([status('registered'), encoded(record)].map((other) => ({ ...other, subject: 'did:dkg:context-graph:another' })));
+    expect(await read()).toBeNull();
+    await writer.set(ID, 'unregistered');
+    expect(await read()).toBe('unregistered');
+    await held.insert([encoded(record)]);
+    expect(await read()).toBe('pending');
+    await held.delete([status('unregistered')]);
+    expect(await read()).toBe('pending');
+    await held.insert([status('registered')]);
+    expect(await read()).toBe('registered');
   });
 
   it('is the one with the higher nonce when a stop between two writes left two', async () => {
