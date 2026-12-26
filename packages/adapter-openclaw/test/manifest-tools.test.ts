@@ -2,17 +2,19 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { DkgNodePlugin } from '../src/DkgNodePlugin.js';
+import type { DkgOpenClawConfig, OpenClawPluginApi } from '../src/types.js';
 
 const manifest = JSON.parse(readFileSync(new URL('../openclaw.plugin.json', import.meta.url), 'utf8'));
 
 /** The names of the tools the adapter registers with this configuration. */
-async function registered(config: Record<string, unknown>): Promise<string[]> {
+async function registered(config: Pick<DkgOpenClawConfig, 'memory' | 'channel'>): Promise<string[]> {
   const names: string[] = [];
-  const plugin = new DkgNodePlugin({ daemonUrl: 'http://127.0.0.1:1', dkgHome: '/no-such-home', ...config } as any);
-  plugin.register({
-    config: {}, registrationMode: 'full', registerTool: (tool: { name: string }) => { names.push(tool.name); },
+  const plugin = new DkgNodePlugin({ daemonUrl: 'http://127.0.0.1:1', dkgHome: '/no-such-home', ...config });
+  const api: OpenClawPluginApi = {
+    config: {}, registrationMode: 'full', registerTool: (tool) => { names.push(tool.name); },
     registerHook() {}, registerMemoryCapability() {}, on() {}, logger: { info() {}, warn() {}, debug() {} },
-  } as any);
+  };
+  plugin.register(api);
   await plugin.stop();
   return names;
 }
