@@ -81,13 +81,13 @@ export function startSyncProgressLog(options: {
   const capture = options.capture ?? (() => syncProgressUsage.take());
   const now = options.now ?? (() => Date.now());
   let lastTickAt = options.since ?? now();
+  /** Whether the last line that was made has recovering graphs: then one more follows. */
   let recoveringLogged = false;
   /** The line that is still to be written. Its figures are counted nowhere else any more. */
-  let unwritten: { readonly line: string; readonly recovering: boolean } | undefined;
+  let unwritten: string | undefined;
   const writeOut = (): void => {
     if (unwritten === undefined) return;
-    emit(unwritten.line);
-    recoveringLogged = unwritten.recovering;
+    emit(unwritten);
     unwritten = undefined;
   };
   const write = (): void => {
@@ -100,7 +100,8 @@ export function startSyncProgressLog(options: {
       const intervalSeconds = (at - lastTickAt) / 1000;
       lastTickAt = at;
       if (!recoveringLogged && nothingToSay(sample)) return;
-      unwritten = { line: formatSyncProgressLine(intervalSeconds, sample), recovering: sample.graphsRecovering > 0 };
+      unwritten = formatSyncProgressLine(intervalSeconds, sample);
+      recoveringLogged = sample.graphsRecovering > 0;
       writeOut();
     } catch {
       // A sample that could not be taken or a line that could not be written: the next tick is on time.
