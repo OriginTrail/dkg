@@ -95,13 +95,14 @@ export interface PendingOrdinalRecoveryResult {
 type PendingOrdinalRecoveryDisposition =
   | { kind: 'ordinal-continuation'; continuationOrdinal: number }
   | {
-    kind: 'not-attempted' | 'cooldown' | 'local-admission' | 'provider-continuation' | 'exhausted';
+    kind: 'not-attempted' | 'cooldown' | 'local-admission';
     /**
      * Where the executor would go on: it left some of the pass's ordinals that
      * it could have worked on. One that waits out its own backoff is not such.
      */
     continuationOrdinal?: number;
-  };
+  }
+  | { kind: 'provider-continuation' | 'exhausted'; continuationOrdinal?: never };
 
 /**
  * Normalize the recovery executor's compatibility result once at its boundary.
