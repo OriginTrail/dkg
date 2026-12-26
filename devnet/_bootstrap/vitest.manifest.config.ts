@@ -25,6 +25,7 @@ const suiteHelperTests = [
   'openclaw-persist-turn/settle',
   'mixed-version/release-layout',
   'v10-rs-wallet-rotation/turns',
+  'core-peers-features/share-arrivals',
   'answers-on-every-store/{questions,older-catch-up}',
 ].map(helper => resolve(import.meta.dirname, `../${helper}.test.ts`).replace(/\\/g, '/'));
 
