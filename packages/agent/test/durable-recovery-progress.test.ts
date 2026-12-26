@@ -346,6 +346,25 @@ describe('graphs outside the sync scope', () => {
     expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
   });
 
+  it('are the latest again with each asset stored for them, so that others are forgotten first', () => {
+    progress.assetStored('again');
+    progress.assetStored('once');
+    othersStore(REMEMBERED_OUTSIDE - 2);
+    progress.assetStored('again');
+    progress.assetStored('one more');
+    joinScope('again', 'once');
+    syncProgressUsage.take();
+    // For `again` a peer without it proves nothing. Of `once` the record knows nothing any more.
+    for (const [graph, stored] of [['again', 1], ['once', 0]] as const) {
+      attempt(graph, ['empty'], 'terminal');
+      expect(takeLine()).toMatchObject({ graphsRecovering: stored, graphsReached: 0 });
+      confirm(graph);
+      expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: stored });
+    }
+    confirm('again');
+    expect(takeLine()).toMatchObject({ graphsReached: 0 });
+  });
+
   it('are forgotten from the oldest once there are too many, also those that left the scope', () => {
     const graphs = numbered(REMEMBERED_OUTSIDE + 5);
     joinScope(...graphs);

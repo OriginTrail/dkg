@@ -40,7 +40,8 @@ export class DurableRecoveryProgress {
   private readonly graphs = new Map<string, TrackedGraph>();
   /**
    * The other graphs that sync stored something for: outside the sync scope and without a running
-   * attempt. Only the latest are kept, the oldest first.
+   * attempt. Only the latest are kept, the oldest first: a graph that something is stored for again
+   * is the latest once more.
    */
   private readonly storedOutside = new Set<string>();
 
@@ -137,6 +138,7 @@ export class DurableRecoveryProgress {
     }
     this.graphs.delete(contextGraphId);
     if (!graph.stored) return;
+    this.storedOutside.delete(contextGraphId);
     this.storedOutside.add(contextGraphId);
     for (const oldest of this.storedOutside) {
       if (this.storedOutside.size <= this.maxRememberedOutside) return;
