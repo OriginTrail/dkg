@@ -8,6 +8,8 @@ import type { InspectionScan } from './promote-record-inspection.js';
 // A queue's hint belongs to its store and graph. Alternate wrappers rely on
 // all-writer generation changes. Local coverage may skip scans only during the bounded idle window.
 type Hint = { revision: number; next: number };
+/** A lease that can't be ended yet is looked at again after this time, not on every poll. */
+const RETRY_PENDING_MS = 1_000;
 const storeHints = new WeakMap<TripleStore, Map<string, Hint>>();
 
 export class PromoteLeaseSchedule {
@@ -78,7 +80,7 @@ export class PromoteLeaseSchedule {
         const expiresAt = job.lease?.expiresAt ?? 0;
         if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
         const result = await work.recover(job, now);
-        if (result === 'pending') { next = 0; continue; }
+        if (result === 'pending') { next = Math.min(next, now + RETRY_PENDING_MS); continue; }
         countLeaseRecovery(summary, result);
       }
       // A damaged record can be neither cancelled nor cleared, so its lease ends it as well.
@@ -86,7 +88,7 @@ export class PromoteLeaseSchedule {
         const expiresAt = damagedLeaseExpiry(record);
         if (expiresAt > now) { next = Math.min(next, expiresAt); continue; }
         const result = await work.endDamaged(record, now);
-        if (result === 'pending') { next = 0; continue; }
+        if (result === 'pending') { next = Math.min(next, now + RETRY_PENDING_MS); continue; }
         countLeaseRecovery(summary, result);
       }
       const changed = summary.reclaimed + summary.abandoned > 0;

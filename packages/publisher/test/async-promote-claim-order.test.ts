@@ -660,6 +660,29 @@ describe('claimNext store sequence', () => {
     expect(scans).toBe(2);
   });
 
+  it('looks once a second at a lease that it cannot end yet', async () => {
+    const { queue, inner, recorder, setNow } = await seeded([]);
+    queue.workScheduling.attachScheduler({ onWorkAvailable() {} });
+    // The answer to this share's write got lost, so the asset may have a job: its lane stays taken.
+    const write = inner.replaceSubject.bind(inner);
+    inner.replaceSubject = async () => { throw new Error('no answer'); };
+    await expect(queue.enqueue(row({ id: 'lost', state: 'queued', name: 'asset' }).request)).rejects.toThrow();
+    inner.replaceSubject = write;
+    const held = row({ id: 'held', state: 'running', name: 'asset', leaseExpiresAt: NOW });
+    await inner.insert(serializeJobRecord(held, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+    expect(await queue.claimNext('worker')).toBeNull();
+
+    const before = recorder.calls.length;
+    for (let poll = 1; poll < 10; poll++) {
+      setNow(NOW + poll * 100);
+      expect(await queue.claimNext('worker')).toBeNull();
+    }
+    expect(recorder.calls.slice(before).map(call => call.source)).toEqual([]);
+    setNow(NOW + 1_000);
+    expect(await queue.claimNext('worker')).toBeNull();
+    expect(recorder.calls.length).toBeGreaterThan(before);
+  });
+
   it('uses one active query on a warm poll with no lease due', async () => {
     const { queue, recorder } = await seeded([{ id: 'live', state: 'running' }]);
     await queue.claimNext('worker');
