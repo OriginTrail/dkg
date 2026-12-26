@@ -3,6 +3,8 @@
 import { DKG_ONTOLOGY as D } from '@origintrail-official/dkg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { beginMemberListWatch, forgetMemberList, memberListFacts, watchMemberLists } from '../src/internal/member-list-watch.js';
+import { endReplaySchedule, noteReplayAnswer } from '../src/internal/refused-replay-peers.js';
+import { Rfc64PeerRefusedReplayErrorV1 } from '../src/rfc64/public-catalog-transport-v1.js';
 import { CURATOR_PEER, GRAPH, startPrivateMember } from './_helpers/private-member-agent.js';
 import { RFC64_ROLLOUT_DEPLOYMENT, createRfc64RolloutAgentHarness } from './_helpers/rfc64-rollout-agent-harness.js';
 
@@ -59,6 +61,36 @@ describe('a changed member list of a private graph that is not registered', () =
     for (let time = 0; time < 5; time += 1) await node.fetchOwnersList([], 3);
     await new Promise((resolve) => { setTimeout(resolve, 1_500); });
     expect(node.refreshes).not.toHaveBeenCalled();
+  });
+
+  it('asks a member that still refuses once at once, and starts no new schedule', async () => {
+    const node = await settledMember();
+    const { agent } = node;
+    const service = Reflect.get(agent, 'rfc64PublicCatalogServiceV1');
+    const digest = () => service.acceptedPolicySnapshot(RFC64_ROLLOUT_DEPLOYMENT.networkId, GRAPH).policyDigest;
+    const refusal = new Rfc64PeerRefusedReplayErrorV1('catalog-transport-policy-denied', 'refused');
+    const requests = vi.spyOn(service, 'requestCatalogHeadReplay').mockRejectedValue(refusal);
+    vi.spyOn(Reflect.get(agent, 'node').libp2p, 'getPeers').mockReturnValue(['refusing-member']);
+    const before = digest();
+    // A whole schedule has waited for that member; the round of this pass ends what still ran.
+    noteReplayAnswer(agent, GRAPH, 'refusing-member', true, refusal);
+    endReplaySchedule(agent, GRAPH, before);
+    agent.scheduleRfc64CatalogResponsibilityReconciliationV1(GRAPH);
+    await vi.waitFor(() => expect(requests).toHaveBeenCalled(), soon);
+    // A schedule that still waits for its next round keeps the node's background work from being idle.
+    const idle = () => Promise.race([
+      agent.whenRfc64CatalogResponsibilitiesIdleV1().then(() => true),
+      new Promise<boolean>((resolve) => { setTimeout(() => resolve(false), 3_000); }),
+    ]);
+    expect(await idle()).toBe(true);
+    requests.mockClear();
+
+    await node.fetchOwnersList([LATE], 2);
+    await vi.waitFor(() => expect(node.members()).toContain(LATE), soon);
+    await vi.waitFor(() => expect(requests).toHaveBeenCalled(), soon);
+    expect(await idle()).toBe(true);
+    expect(digest()).toBe(before);
+    expect(requests).toHaveBeenCalledTimes(1);
   });
 
   it('takes effect at once when a message from the owner brings it', async () => {

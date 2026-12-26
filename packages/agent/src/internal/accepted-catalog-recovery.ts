@@ -36,7 +36,7 @@ const runsByAgent = new WeakMap<object, Map<string, RecoveryRun>>();
  * Ask the connected peers for their catalog lists once an authority was
  * accepted, and again on a bounded schedule while something is missing. A
  * demand that arrives while the schedule sleeps gets its round at once and
- * leaves the schedule where it was.
+ * leaves the schedule where it was, unless the round before it failed.
  */
 export function scheduleAcceptedCatalogRecovery(
   agent: object, contextGraphId: string, policyDigest: string,
@@ -88,7 +88,12 @@ async function runRecovery(
       if (signal.aborted) throw signal.reason ?? error;
       failure = { error };
     }
-    if (run.demanded) continue;
+    // A failed round uses up a try also when a demand follows it. Otherwise frequent demands would keep
+    // `quickRetryLeft` true for ever, and a first step that fails would keep the peers from being asked.
+    if (run.demanded) {
+      if (failure !== undefined) attempt += 1;
+      continue;
+    }
     if (complete) return;
     const delayMs = retryDelayMs(run, attempt);
     if (delayMs === undefined) {
@@ -96,7 +101,7 @@ async function runRecovery(
       if (failure !== undefined) throw failure.error;
       return;
     }
-    if (await sleepUnlessWoken(run, delayMs, signal)) attempt += 1;
+    if (await sleepUnlessWoken(run, delayMs, signal) || failure !== undefined) attempt += 1;
   }
 }
 
