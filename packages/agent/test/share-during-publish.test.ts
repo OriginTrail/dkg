@@ -358,6 +358,25 @@ describe('content that is shared while a publish of the same asset is open', () 
     expect(queries.mock.calls.filter(([, options]) => options?.source === 'agent.latePublish.records').length).toBeLessThanOrEqual(20 + due);
   });
 
+  it.each(['chain', 'store'])('is told to try again when a question to the %s does not end, and is shared by the next call', async (asked) => {
+    const { agent, ual, mine } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+    await edit(agent, 'new');
+    Object.assign(openPublishWait, { timeoutMs: 300, askEveryMs: 20 });
+    const endless = vi.fn(() => new Promise<never>(() => {}));
+    if (asked === 'chain') vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(endless);
+    else {
+      const query = store.query.bind(store);
+      let looks = 0;
+      // The first look is the one under the lock, the second the first of those who wait.
+      vi.spyOn(store, 'query').mockImplementation((...args) => (args[1]?.source === 'agent.latePublish.records' && ++looks === 2 ? endless() : query(...args)));
+    }
+    await expect(share(agent)).rejects.toMatchObject(inProgress);
+    expect(endless).toHaveBeenCalledOnce();
+    mine();
+    await expectShared(agent, ual, '2');
+  });
+
   it('can be asked for before anything is written', async () => {
     const { agent, ual, mine } = await timedOutFirst();
     chain.answers.set(hashOf(1), { status: 'pending-mempool' });

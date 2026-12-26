@@ -68,6 +68,7 @@ const questionsByAgent = new WeakMap<DKGAgent, Map<string, Question>>();
 /**
  * Many can wait for the same result: they share the question that is running, and its answer until the next one is due.
  * Only an answer that `keep` accepts is shared after it has come: one that ends the wait is looked at again under the lock.
+ * A question that does not end is asked anew after a while, so that it holds nobody back who comes later.
  */
 function askTogether<T>(agent: DKGAgent, about: string, ask: () => Promise<T>, keep: (answer: T) => boolean): Promise<T> {
   const questions = questionsByAgent.get(agent) ?? new Map<string, Question>();
@@ -77,7 +78,7 @@ function askTogether<T>(agent: DKGAgent, about: string, ask: () => Promise<T>, k
   const present = questions.get(about);
   if (present) return present.answer as Promise<T>;
   const answer = ask();
-  const question: Question = { answer, keepUntilMs: Infinity };
+  const question: Question = { answer, keepUntilMs: now + openPublishWait.askEveryMs * 5 };
   questions.set(about, question);
   // A little less than the time between two questions, so that one who waits alone gets a new answer each time.
   const end = (isKept: boolean) => { question.keepUntilMs = isKept ? now + openPublishWait.askEveryMs * 0.9 : 0; };
@@ -93,20 +94,18 @@ const readOpenTogether = (agent: DKGAgent, content: NewContent) => {
 
 /** Returns once nothing is open; throws the retryable answer at `endsAt`. */
 async function waitForResult(agent: DKGAgent, content: NewContent, settled: Set<string>, endsAt: number): Promise<void> {
+  // The answer of a slow store or endpoint may come later than the client can wait; what the chain says is then recorded all the same.
+  const inTime = <T>(answer: Promise<T>) => Promise.race([answer, delay(Math.max(0, endsAt - Date.now()), undefined, { ref: false })]);
   for (;;) {
-    const { isRunning, sent: kept, queued } = await readOpenTogether(agent, content);
-    const sent = kept.filter(({ txHash }) => !settled.has(txHash));
-    // The answers of slow endpoints may come later than the client can wait; what they say is then recorded all the same.
-    await Promise.race([
-      Promise.all(sent.map(async (record) => {
-        // Before anything is written: the content can be the one that a mined transaction still needs to be recorded.
-        const onlyWithoutResult = content.merkleRoot === undefined;
-        if (!await askTogether(agent, `${record.txHash} ${onlyWithoutResult}`,
-          () => holdsBackNewContent(agent, record, onlyWithoutResult), Boolean)) settled.add(record.txHash);
-      })),
-      delay(Math.max(0, endsAt - Date.now()), undefined, { ref: false }),
-    ]);
-    if (!isRunning && queued.length === 0 && sent.every(({ txHash }) => settled.has(txHash))) return;
+    const open = await inTime(readOpenTogether(agent, content));
+    const sent = open?.sent.filter(({ txHash }) => !settled.has(txHash)) ?? [];
+    await inTime(Promise.all(sent.map(async (record) => {
+      // Before anything is written: the content can be the one that a mined transaction still needs to be recorded.
+      const onlyWithoutResult = content.merkleRoot === undefined;
+      if (!await askTogether(agent, `${record.txHash} ${onlyWithoutResult}`,
+        () => holdsBackNewContent(agent, record, onlyWithoutResult), Boolean)) settled.add(record.txHash);
+    })));
+    if (open && !open.isRunning && open.queued.length === 0 && sent.every(({ txHash }) => settled.has(txHash))) return;
     const left = endsAt - Date.now();
     if (left <= 0) {
       const transaction = sent.find(({ txHash }) => !settled.has(txHash))?.txHash;
