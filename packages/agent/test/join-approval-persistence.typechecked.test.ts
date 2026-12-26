@@ -144,8 +144,8 @@ describe('join approval persistence transaction', () => {
   describe('with what the user chose for a graph the node asked to join', () => {
     type Chosen = Pick<ContextGraphSub, 'subscribed' | 'syncMode'>;
     const alwaysOn: Chosen = { subscribed: true, syncMode: 'always-on' };
-    const approval = (read: () => Chosen | undefined, origin: JoinRequestOrigin = 'automatic', hasLeft = () => false) => {
-      const subscribed = approvedJoinSubscription('cg', origin, read, hasLeft);
+    const approval = async (read: () => Chosen | undefined, origin: JoinRequestOrigin = 'automatic', hasLeft = () => false) => {
+      const subscribed = await approvedJoinSubscription('cg', origin, read, async () => hasLeft);
       if (subscribed === 'withdrawn') throw new Error('nothing to approve');
       return subscribed;
     };
@@ -158,7 +158,7 @@ describe('join approval persistence transaction', () => {
       for (const moment of ['before', 'during', 'after'] as const) {
         const f = fixture();
         let live: Chosen | undefined = alwaysOn;
-        const chosen = approval(() => live);
+        const chosen = await approval(() => live);
         expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
         if (moment === 'before') live = change;
         if (moment === 'during') vi.mocked(f.subscriptionStore.save).mockImplementationOnce(async () => { live = change; });
@@ -176,18 +176,18 @@ describe('join approval persistence transaction', () => {
       }
     });
 
-    it('subscribes for good, whatever is subscribed, when the user sent the request', () => {
+    it('subscribes for good, whatever is subscribed, when the user sent the request', async () => {
       let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
-      const chosen = approval(() => live, 'manual');
+      const chosen = await approval(() => live, 'manual');
       live = undefined;
       expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
       expect(chosen.assertKept).not.toThrow();
     });
 
-    it('subscribes for good, but only until they leave, when the node sent the user\'s request again', () => {
+    it('subscribes for good, but only until they leave, when the node sent the user\'s request again', async () => {
       let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
       let left = false;
-      const chosen = approval(() => live, 'manual-retry', () => left);
+      const chosen = await approval(() => live, 'manual-retry', () => left);
       const expectKept = () => {
         expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
         expect(chosen.assertKept).not.toThrow();
@@ -209,9 +209,17 @@ describe('join approval persistence transaction', () => {
     it.each<[JoinRequestOrigin, Chosen | undefined, boolean]>([
       ['automatic', undefined, false], ['automatic', { ...alwaysOn, subscribed: false }, false],
       ['manual-retry', undefined, true], ['manual-retry', { ...alwaysOn, subscribed: false }, true],
-    ])('has nothing to approve for a request of origin %s with %o, left: %s', (origin, live, left) => {
-      expect(approvedJoinSubscription('cg', origin, () => live, () => left)).toBe('withdrawn');
+    ])('has nothing to approve for a request of origin %s with %o, left: %s', async (origin, live, left) => {
+      expect(await approvedJoinSubscription('cg', origin, () => live, async () => () => left)).toBe('withdrawn');
     });
+
+    it.each<[JoinRequestOrigin, number]>([['manual', 0], ['automatic', 0], ['manual-retry', 1]])(
+      'asks whether they left the graph for a request of origin %s: %i times', async (origin, times) => {
+        const readHasLeft = vi.fn(async () => () => false);
+        expect(await approvedJoinSubscription('cg', origin, () => alwaysOn, readHasLeft)).toMatchObject({ syncMode: 'always-on' });
+        expect(readHasLeft).toHaveBeenCalledTimes(times);
+      },
+    );
   });
 
   it('does not write after a snapshot read fails', async () => {

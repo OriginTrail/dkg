@@ -206,23 +206,25 @@ export interface ApprovedJoinSubscription {
  * - `automatic`: as `readSubscription` has it at the time, because the request
  *   is for that subscription. Without one there is nothing to approve any more
  *   (`withdrawn`).
- * - `manual-retry`: for good as well, unless the user has left the graph since
- *   (`hasLeft`). That there is no subscription does not say so: an on-demand one
- *   ends with a restart too.
+ * - `manual-retry`: for good as well, unless the user has left the graph since.
+ *   That there is no subscription does not say so: an on-demand one ends with a
+ *   restart too. So only this one needs `readHasLeft`, which may ask the store;
+ *   what it returns is asked again at any later moment.
  * The user may leave the graph, or subscribe it another way, while the approval
  * is applied.
  */
-export function approvedJoinSubscription(
+export async function approvedJoinSubscription(
   contextGraphId: string,
   origin: JoinRequestOrigin,
   readSubscription: () => Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
-  hasLeft: () => boolean,
-): ApprovedJoinSubscription | 'withdrawn' {
+  readHasLeft: () => Promise<() => boolean>,
+): Promise<ApprovedJoinSubscription | 'withdrawn'> {
+  const hasLeft = origin === 'manual-retry' ? await readHasLeft() : undefined;
   const current = (): ContextGraphSyncMode | 'withdrawn' => {
     if (origin === 'manual') return 'always-on';
     const subscription = readSubscription();
     const isSubscribed = subscription?.subscribed === true;
-    if (origin === 'manual-retry') return isSubscribed || !hasLeft() ? 'always-on' : 'withdrawn';
+    if (hasLeft !== undefined) return isSubscribed || !hasLeft() ? 'always-on' : 'withdrawn';
     return isSubscribed ? subscription.syncMode ?? 'always-on' : 'withdrawn';
   };
   const syncMode = current();
