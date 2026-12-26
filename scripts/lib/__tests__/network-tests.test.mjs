@@ -134,6 +134,14 @@ test('a suite brings its own command, environment and network settings along', (
   assert.deepEqual(planJobs(suites, { selection: 'rfc49-catalog' })[0].network, {});
 });
 
+test('a word of a command that the shell would split or expand is quoted, so it arrives as it was written', () => {
+  const root = "/my checkout/it's $HOME";
+  const command = suiteCommand({ id: 'a', extra: true, script: 'x.sh', env: { AT: '${REPO_ROOT}/t', NONE: '' }, args: ['${REPO_ROOT}', 'a;b', ''] }, { REPO_ROOT: root });
+  const read = spawnSync('bash', ['-c', `set -- ${command}; printf '<%s>' "$@"`], { encoding: 'utf8' });
+  assert.equal(read.stdout, `<env><AT=${root}/t><NONE=><${root}/x.sh><${root}><a;b><>`, command);
+  assert.ok(command.startsWith('env ') && command.includes(' NONE= '), 'a simple word stands as it is');
+});
+
 test('the previous release is the newest one below this version', () => {
   const tags = ['v10.2.4', 'v10.2.10', 'v9.9.9', 'v10.2.3', 'v10.2.5-rc.1', 'nightly'];
   assert.equal(previousRelease(tags, '10.2.4'), 'v10.2.3');

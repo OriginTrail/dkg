@@ -18,8 +18,8 @@ const suiteFiles = ['v10-rc-validation.sh', '_devnet-full-sweep.sh', 'devnet-tes
     'swm-recovery', 'issue-1580-bounded-outbox-drain', 'issue-1577-ack-outbox-ownership', 'curator-ack-gate',
     'issue-1579-outbox-backoff', 'cg-registration-deposit', 'upgrade'].map(name => `devnet-test-${name}.sh`)];
 
-function setup(t, { missing = [], fail = {}, first = 'exit 0' } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'dkg-comprehensive-'));
+function setup(t, { missing = [], fail = {}, first = 'exit 0', folder = 'dkg-comprehensive-' } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), folder));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, 'scripts/lib/qa'), { recursive: true });
   cpSync(join(scripts, 'devnet-comprehensive.sh'), join(dir, 'scripts/devnet-comprehensive.sh'));
@@ -290,6 +290,15 @@ test('ONLY_SUITES runs the named suites, extras too, in the order of the list, a
   assert.equal(readFileSync(join(dir, 'results/ka-lifecycle-cli.log'), 'utf8'), 'pnpm test:devnet:ka-lifecycle-cli\n');
   assert.equal(receipt.partial, true); assert.equal(receipt.completeSuccess, false);
   assert.deepEqual(receipt.filters, ['ONLY_SUITES=ka-lifecycle-cli devnet-soak-rs rfc49-catalog']);
+});
+
+test('a checkout folder with a space and a quote in its name runs its suites like any other', async t => {
+  const dir = setup(t, { folder: "dkg team's checkout " });
+  writeFileSync(join(dir, 'scripts/libp2p-soak-test.sh'), '#!/bin/bash\necho "$DKG_HOME"\n', { mode: 0o755 });
+  const result = await launch(dir, { ONLY_SUITES: 'rfc49-catalog libp2p-soak-short devnet-soak-rs' }).done;
+  assert.equal(result.status, 0, result.stdout);
+  assert.deepEqual(matchingReports(dir).suites.map(s => s.result), ['PASS', 'PASS', 'PASS']);
+  assert.equal(readFileSync(join(dir, 'results/libp2p-soak-short.log'), 'utf8'), `${join(dir, '.devnet/node1')}\n`);
 });
 
 test('an unknown name in ONLY_SUITES runs nothing', async t => {

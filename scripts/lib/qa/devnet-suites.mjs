@@ -65,6 +65,9 @@ export const needsNetwork = ({ network }) => network !== 'none';
 /** The script of package.json that starts an extra without a script of its own. */
 export const rootScript = (suite) => suite.pnpm ?? `test:devnet:${suite.id}`;
 
+// One word of a command line that bash reads again: quoted when bash would split or expand it.
+const shellWord = (text) => (/^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`);
+
 /** The shell command of a suite, with every ${NAME} filled in from `values`. */
 export function suiteCommand(suite, values) {
   const fill = (text) => text.replace(/\$\{(\w+)\}/g, (_, name) => {
@@ -74,7 +77,7 @@ export function suiteCommand(suite, values) {
   const env = Object.entries(suite.env ?? {}).map(([name, value]) => `${name}=${fill(value)}`);
   const command = suite.script
     ? [...(suite.extra && suite.script.endsWith('.mjs') ? ['node'] : []), fill(`\${REPO_ROOT}/${suite.script}`)] : ['pnpm', rootScript(suite)];
-  return [...(env.length ? ['env', ...env] : []), ...command, ...(suite.args ?? []).map(fill)].join(' ');
+  return [...(env.length ? ['env', ...env] : []), ...command, ...(suite.args ?? []).map(fill)].map(shellWord).join(' ');
 }
 
 // What `minutes` stands for in the soaks; the settings can make them longer.
