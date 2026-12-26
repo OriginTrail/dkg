@@ -237,17 +237,18 @@ describe('a public graph that its subscribe job left unproven is caught up again
       daemonState.catchupRunner = runner;
     }
     const api = await startRoutes(member);
-    const asked: Array<{ contextGraphId: string; jobStatus: string | undefined }> = [];
+    const asked: Array<{ contextGraphId: string; jobStatus: string | undefined; finished: boolean }> = [];
     member.agent.requestVmReconcilePassAfterSubscribe = (contextGraphId) => {
-      asked.push({ contextGraphId, jobStatus: api.job(api.latestJobId()!)?.status });
+      const job = api.job(api.latestJobId()!);
+      asked.push({ contextGraphId, jobStatus: job?.status, finished: job?.finishedAt !== undefined });
       return true;
     };
 
     const firstJobId = await api.subscribe();
     await jobSettled(firstJobId);
 
-    // The job was over by then. A repeat of it asks for nothing more.
-    expect(asked).toEqual([{ contextGraphId: CG, jobStatus: status }]);
+    // The job was over by then, with all it writes after its status. A repeat of it asks for nothing more.
+    expect(asked).toEqual([{ contextGraphId: CG, jobStatus: status, finished: true }]);
     expect(armed()).toHaveLength(repeats ? 1 : 0);
     if (repeats) {
       fire(armed()[0]);
