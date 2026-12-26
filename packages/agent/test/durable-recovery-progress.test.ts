@@ -303,13 +303,15 @@ describe('a graph that leaves or joins the sync scope', () => {
     expect(takeLine().graphsReached).toBe(1);
   });
 
-  it.each<{ ends: string; steps: Step[]; reached: number }>([
-    { ends: 'ends short', steps: ['failed'], reached: 0 },
-    { ends: 'stores something and ends short', steps: [stores('g'), 'failed'], reached: 1 },
-    { ends: 'goes further, then throws', steps: ['answered', 'failed'], reached: 0 },
-  ])('never recovers when it leaves during an attempt that $ends, also once it is back', ({ steps, reached }) => {
+  it.each<{ ends: string; steps: Step[]; outcome: DurableRecoveryExecutionOutcome | undefined; reached: number }>([
+    { ends: 'ends short', steps: ['failed'], outcome: 'no-progress', reached: 0 },
+    { ends: 'stores something and ends short', steps: [stores('g'), 'failed'], outcome: 'no-progress', reached: 1 },
+    { ends: 'goes further, then ends short', steps: ['answered', 'failed'], outcome: 'no-progress', reached: 0 },
+    { ends: 'goes further, then breaks off', steps: ['answered'], outcome: undefined, reached: 0 },
+    { ends: 'is put off after a peer failed', steps: ['failed'], outcome: 'deferred', reached: 0 },
+  ])('never recovers when it leaves during an attempt that $ends, also once it is back', ({ steps, outcome, reached }) => {
     joinScope('g');
-    attempt('g', [() => leaveScope('g'), ...steps], 'no-progress');
+    attempt('g', [() => leaveScope('g'), ...steps], outcome);
     expect(recovering()).toBe(0);
     joinScope('g');
     expect(recovering()).toBe(0);
