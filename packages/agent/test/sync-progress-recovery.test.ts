@@ -576,6 +576,17 @@ describe('graphs recovering', () => {
     expect(takeLine().graphsReached).toBe(0);
   });
 
+  it('counts one finish of a graph that stays outside the sync scope while it is recovered', () => {
+    const finishes = () => {
+      const attempt = progress.startAttempt('g');
+      attempt.actionEnded('complete');
+      attempt.attemptEnded('terminal');
+      return takeLine().graphsReached;
+    };
+    progress.assetStored('g');
+    expect([finishes(), finishes()]).toEqual([1, 0]);
+  });
+
   it('forgets a graph that has just left the sync scope after those that were outside it before', async () => {
     const { recover } = node();
     othersStore();
