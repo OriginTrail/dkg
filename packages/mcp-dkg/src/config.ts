@@ -45,7 +45,7 @@
  *
  * A token kept in a file is sent only to this computer or to the address its
  * own source names (see token-address.ts), whatever `DKG_API` says. A workspace
- * yaml names one only for a token file of its own (see workspace-token.ts).
+ * yaml names one only for a token file of its own (hooks/workspace-token.mjs).
  *
  * Anything declared in YAML beats the env defaults; anything passed as a
  * tool argument beats both. This matters on machines with long-running
@@ -60,7 +60,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { readDkgApiPortSync, resolveDkgHome } from '@origintrail-official/dkg-core';
-import { addressForTokenFile, namedHostApi } from './workspace-token.js';
+import { addressForTokenFile, namedHostApi } from '../hooks/workspace-token.mjs';
 import { MISSING_TOKEN_HELP, heldBackTokenHelp } from './auth-diagnostics.js';
 import { isThisComputer, mayReceiveFileToken } from './token-address.js';
 
@@ -86,10 +86,12 @@ export interface DkgConfig {
   };
   /** Where the config was actually loaded from, for diagnostics. */
   sourcePath: string | null;
-  /** File whose token is not sent to `api`, which its source does not name. */
-  heldBackTokenFile?: string;
-  /** Set with it when a workspace's config.yaml names `api`: the folder whose token files it can use there. */
-  heldBackTokenFolder?: string;
+  /**
+   * `file` holds a token that is not sent to `api`, which its source does not
+   * name. `folder` is set when a workspace's config.yaml names `api` itself: a
+   * token file in that folder can be used there.
+   */
+  heldBackToken?: { file: string; folder?: string };
 }
 
 const DEFAULT_API = 'http://localhost:9200';
@@ -259,7 +261,7 @@ export interface ResolvedCredential {
 export function resolveCredential(cwd: string, choice: CredentialChoice = {}): ResolvedCredential {
   const configured = loadConfiguredCredential(cwd, asString(choice.api));
   // A token chosen for this command replaces whatever was held back.
-  const { heldBackTokenFile: _heldBack, heldBackTokenFolder: _folder, ...config } = configured.config;
+  const { heldBackToken: _heldBack, ...config } = configured.config;
   if (choice.token) return { config: { ...config, token: choice.token }, tokenFile: null };
   if (choice.tokenFile) {
     return { config: { ...config, token: resolveTokenFromFile(choice.tokenFile) ?? '' }, tokenFile: choice.tokenFile };
@@ -297,7 +299,7 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
         const heldBack = !!fileToken && !mayReceiveFileToken(api, namedApi);
         const config: DkgConfig = {
           ...homeDefaults, api, token: envToken ?? (heldBack ? '' : fileToken),
-          ...(heldBack ? { heldBackTokenFile: tokenPath } : {}),
+          ...(heldBack ? { heldBackToken: { file: tokenPath } } : {}),
           defaultProject: envProject ?? defaults.defaultProject, agentUri: envAgent,
           capture: { autoShare: true, defaultPrivacy: 'team', subGraph: 'chat', assertion: 'chat-log' },
         };
@@ -369,11 +371,12 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
     }
   }
   const api = overrideApi ?? nodeApi ?? envApi ?? DEFAULT_API;
-  let heldBackTokenFile: string | null = null;
-  let heldBackTokenFolder: string | null = null;
-  if (token && !mayReceiveFileToken(api, namedApi)) {
-    heldBackTokenFile = tokenFile ?? sourcePath;
-    if (sourcePath && mayReceiveFileToken(api, nodeApi)) heldBackTokenFolder = path.dirname(sourcePath);
+  let heldBackToken: DkgConfig['heldBackToken'];
+  if (token && sourcePath && !mayReceiveFileToken(api, namedApi)) {
+    heldBackToken = {
+      file: tokenFile ?? sourcePath,
+      ...(mayReceiveFileToken(api, nodeApi) ? { folder: path.dirname(sourcePath) } : {}),
+    };
     token = null;
     tokenFile = null;
   }
@@ -391,8 +394,7 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
   const config: DkgConfig = {
     api,
     token: token ?? '',
-    ...(heldBackTokenFile ? { heldBackTokenFile } : {}),
-    ...(heldBackTokenFolder ? { heldBackTokenFolder } : {}),
+    ...(heldBackToken ? { heldBackToken } : {}),
     defaultProject: project,
     agentUri: asString(agent.uri) ?? envAgent ?? null,
     capture: {

@@ -31,7 +31,7 @@ import { createInterface } from 'node:readline/promises';
 import { resolveCredential, tokenFilePath } from '../config.js';
 import { heldBackTokenHelp } from '../auth-diagnostics.js';
 import { isThisComputer, mayReceiveFileToken } from '../token-address.js';
-import { addressForTokenFile } from '../workspace-token.js';
+import { addressForTokenFile } from '../../hooks/workspace-token.mjs';
 import { DkgClient, DkgHttpError } from '../client.js';
 import { fetchManifest } from '../manifest/fetch.js';
 import { planInstall, writeInstall, buildReviewMarkdown } from '../manifest/install.js';
@@ -175,7 +175,20 @@ function workspaceCanUse(tokenFile: string, { workspace, daemonUrl }: JoinOption
   // A file that is still to be saved only needs its place in the .dkg folder.
   return fs.existsSync(file)
     ? mayReceiveFileToken(daemonUrl, addressForTokenFile(file, configPath, daemonUrl))
-    : file.startsWith(path.dirname(configPath) + path.sep);
+    : path.resolve(file).startsWith(path.dirname(configPath) + path.sep);
+}
+
+/**
+ * Name of the file in a workspace's .dkg folder for the token of the node at
+ * `api`. It spells out the whole address, so no two nodes share a file. What a
+ * file system may refuse or not tell apart, such as `:` or a capital letter, is
+ * written as `%` and its code.
+ */
+function tokenFileNameFor(api: string): string {
+  const { protocol, hostname, port, pathname } = new URL(api);
+  const scheme = protocol.slice(0, -1);
+  const address = `${scheme}-${hostname}-${port || (scheme === 'https' ? 443 : 80)}${pathname.replace(/\/$/, '')}`;
+  return `${address.replace(/[^a-z0-9._-]/g, (char) => `%${char.charCodeAt(0).toString(16)}`)}.token`;
 }
 
 export interface ParsedInvite {
@@ -433,16 +446,20 @@ async function cmdJoin(args: string[]): Promise<number> {
   // ── 5. Plan + show preview ──
   // The generated config.yaml names the daemon beside its token file. For a
   // daemon on another computer it names a file that it can use there (see
-  // workspace-token.ts), never this computer's default token file.
+  // hooks/workspace-token.mjs), never this computer's default token file.
   const chosenTokenFile = credential.tokenFile
     ?? (opts.tokenFileExplicit || isThisComputer(opts.daemonUrl) ? opts.tokenFile : null);
-  const daemonTokenFile = chosenTokenFile && workspaceCanUse(chosenTokenFile, opts) ? chosenTokenFile : 'remote-node.token';
-  if (daemonTokenFile === 'remote-node.token') {
+  let daemonTokenFile = chosenTokenFile;
+  if (!daemonTokenFile || !workspaceCanUse(daemonTokenFile, opts)) {
+    daemonTokenFile = tokenFileNameFor(opts.daemonUrl);
+    const saved = path.join(opts.workspace, '.dkg', daemonTokenFile);
     console.log(
-      `[join] ${opts.daemonUrl} is on another computer: set DKG_TOKEN to that node's own token ` +
-      `(or save it in ${path.join(opts.workspace, '.dkg', daemonTokenFile)}, kept out of version control).` +
-      (chosenTokenFile && chosenTokenFile !== daemonTokenFile
-        ? ` The installed config.yaml does not name ${chosenTokenFile}: for such a node it can use only a token file in its own folder.` : ''),
+      `[join] ${opts.daemonUrl} is on another computer: ` +
+      (fs.existsSync(saved) && workspaceCanUse(saved, opts)
+        ? `the installed config.yaml uses the token that is already in ${saved}. Replace it there if that node's token has changed.`
+        : `set DKG_TOKEN to that node's own token, or save it in ${saved} and keep the .dkg folder out of version control.`) +
+      (chosenTokenFile
+        ? ` The installed config.yaml cannot use ${chosenTokenFile}: it needs a file for that node in its own folder, and a link to one elsewhere does not count.` : ''),
     );
   }
   const ctx = {

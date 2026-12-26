@@ -1,7 +1,11 @@
-// Which address a workspace's config.yaml names for its token file: `node.api`,
-// but only for a file in the same `.dkg` folder. The hooks run without a build
-// step, so this repeats src/workspace-token.ts; the tests run both on the same
-// files.
+// Which address a workspace's config.yaml names for its token file. A token
+// written in the config.yaml belongs to `node.api` beside it. A token file does
+// only when it is the workspace's own, saved in the same `.dkg` folder. For a
+// node on another computer, any other token needs the user's own choice:
+// `DKG_TOKEN` or `DKG_HOME`.
+//
+// Plain JavaScript because the hooks run without a build step. The MCP server
+// and `dkg-mcp join` use it too, with the types in workspace-token.d.mts.
 import fs from 'node:fs';
 import path from 'node:path';
 

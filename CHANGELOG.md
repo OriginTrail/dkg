@@ -142,7 +142,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   any other token file out, name it and say what to do: set `DKG_TOKEN` to that
   node's own token, or save the token in the folder and name that file in
   `node.tokenFile`. `dkg-mcp join` records only a file that the workspace can
-  use. A node on this computer works as before. (#4521)
+  use, and otherwise one named after the node's address, such as
+  `.dkg/http-node.example-9200.token` instead of `.dkg/remote-node.token`, so
+  each node has its own. A node on this computer works as before. (#4521)
 
 ### Fixed
 

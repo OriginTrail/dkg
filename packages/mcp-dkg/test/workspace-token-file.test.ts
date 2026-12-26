@@ -67,16 +67,19 @@ async function throughHook(logVariable: string, load: () => Promise<{ api: strin
   return { api, token, said: fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '' };
 }
 
-describe.each<[string, () => Promise<Loaded>]>([
-  ['the MCP server', async () => {
-    const config = loadConfig(workspace);
-    return { api: config.api, token: config.token, said: describeConfig(config) };
-  }],
+type Loader = [name: string, load: () => Promise<Loaded>];
+const server: Loader = ['the MCP server', async () => {
+  const config = loadConfig(workspace);
+  return { api: config.api, token: config.token, said: describeConfig(config) };
+}];
+const captureHook: Loader = ['the capture-chat hook',
   // @ts-expect-error - the hooks are plain .mjs
-  ['the capture-chat hook', () => throughHook('DKG_CAPTURE_LOG', async () => (await import('../hooks/capture-chat.mjs')).loadConfig())],
+  () => throughHook('DKG_CAPTURE_LOG', async () => (await import('../hooks/capture-chat.mjs')).loadConfig())];
+const inboxHook: Loader = ['the inject-inbox hook',
   // @ts-expect-error - the hooks are plain .mjs
-  ['the inject-inbox hook', () => throughHook('DKG_INBOX_LOG', async () => (await import('../hooks/inject-inbox.mjs')).loadDaemonConfig())],
-])('%s', (_name, load) => {
+  () => throughHook('DKG_INBOX_LOG', async () => (await import('../hooks/inject-inbox.mjs')).loadDaemonConfig())];
+
+describe.each([server, captureHook, inboxHook])('%s', (_name, load) => {
   it.each<[string, string, () => string]>([
     ['in the home of the node on this computer', NODE, () => '~/.dkg/auth.token'],
     ['at a relative path out of .dkg', NODE, () => '../../user/.dkg/auth.token'],
@@ -103,6 +106,7 @@ describe.each<[string, () => Promise<Loaded>]>([
     ['at its absolute path', () => dkg('remote-node.token')],
     ['in a folder of .dkg', () => { write(dkg('tokens/node.token'), OWN); return 'tokens/node.token'; }],
     ['through a link that stays in .dkg', () => { link('remote-node.token', dkg('linked.token')); return 'linked.token'; }],
+    ['that join named after an IPv6 address', () => { write(dkg('http-%5b2001%3adb8%3a%3a10%5d-9300.token'), OWN); return 'http-%5b2001%3adb8%3a%3a10%5d-9300.token'; }],
   ])('sends the token of a file %s to the node that config.yaml names', async (_where, place) => {
     configYaml(REMOTE, place());
     const { said, ...loaded } = await load();
@@ -175,7 +179,8 @@ describe('what the MCP server says about a token file that config.yaml cannot us
     configYaml(REMOTE, '~/.dkg/auth.token');
     const config = loadConfig(workspace);
     const file = path.join(fixture.home, '.dkg/auth.token');
-    expect(config).toMatchObject({ token: '', heldBackTokenFile: file, heldBackTokenFolder: dkg() });
+    expect(config.token).toBe('');
+    expect(config.heldBackToken).toEqual({ file, folder: dkg() });
     expect(resolveCredential(workspace).tokenFile).toBeNull();
 
     const fetcher = vi.fn<typeof fetch>(async () => Response.json({ error: 'Unauthorized' }, { status: 401 }));
@@ -192,7 +197,7 @@ describe('what the MCP server says about a token file that config.yaml cannot us
   it('gives the general reason for an address that config.yaml does not name', () => {
     configYaml(REMOTE, '~/.dkg/auth.token');
     const { config } = resolveCredential(workspace, { api: 'https://other.example' });
-    expect(config.heldBackTokenFolder).toBeUndefined();
+    expect(config.heldBackToken).toEqual({ file: path.join(fixture.home, '.dkg/auth.token') });
     expect(describeConfig(config)).toContain('only to this computer or to the address named with it. Set DKG_TOKEN to that node\'s own token.');
   });
 
@@ -201,10 +206,25 @@ describe('what the MCP server says about a token file that config.yaml cannot us
     for (const choice of [{ token: 'chosen-token' }, { tokenFile: path.join(root, 'elsewhere/saved.token') }]) {
       const { config } = resolveCredential(workspace, choice);
       expect(config.token).toBe('token' in choice ? 'chosen-token' : ELSEWHERE);
-      expect(config).not.toHaveProperty('heldBackTokenFile');
-      expect(config).not.toHaveProperty('heldBackTokenFolder');
+      expect(config).not.toHaveProperty('heldBackToken');
     }
   });
+});
+
+it.each([server, inboxHook])('%s uses a node home in DKG_HOME also when its auth.token is a link', async (_name, load) => {
+  const home = path.join(root, 'chosen');
+  const api = 'http://192.0.2.10:9300';
+  nodeHome({ apiHost: '192.0.2.10' }, home);
+  fs.renameSync(path.join(home, 'auth.token'), path.join(root, 'elsewhere/node.token'));
+  link(path.join(root, 'elsewhere/node.token'), path.join(home, 'auth.token'));
+  // For a workspace's config.yaml the folder of the file itself counts, not the one of the link.
+  configYaml(api, path.join(home, 'auth.token'));
+  expect(await load()).toMatchObject({ api, token: '' });
+  vi.stubEnv('DKG_HOME', home);
+  for (const [address, token] of [[api, NODE], ['http://192.0.2.11:9300', '']]) {
+    vi.stubEnv('DKG_API', address);
+    expect(await load()).toMatchObject({ api: address, token });
+  }
 });
 
 it('a config.yaml in DKG_HOME, which the user set, can name a token file anywhere', () => {
