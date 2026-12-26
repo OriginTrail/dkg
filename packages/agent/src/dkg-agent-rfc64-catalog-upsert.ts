@@ -40,6 +40,7 @@ import {
   snapshotAndSortRfc64PublicCatalogSuccessorAssetsV1,
   snapshotRfc64PublicCatalogSuccessorAssetV1,
 } from './rfc64/public-catalog-successor-asset-v1.js';
+import type { Rfc64ListedKaUalsV1 } from './rfc64/swm-inventory-catalog-reconciler-v1.js';
 import { snapshotRfc64PublicCatalogAnnouncementPeersV1 } from './rfc64/catalog-peers-v1.js';
 import { computeRfc64AppliedInventoryDigestV1 } from './rfc64/public-catalog-inventory-completeness-v1.js';
 import type { AnnounceRfc64PublicCatalogHeadResultV1 } from './rfc64/public-catalog-service-v1.js';
@@ -449,15 +450,19 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
     return authority;
   }
 
-  /** The assets an author's catalog holds now, and those with a claim to its free rows (`list-row-claims.ts`). */
+  /**
+   * The assets an author's catalog holds now, those its last version took off, and those with a
+   * claim to its free rows (`list-row-claims.ts`).
+   */
   async readRfc64ListedKaUalsV1(this: DKGAgent, scope: AuthorCatalogScopeV1, claims: ReadonlySet<string> | undefined):
-  Promise<Readonly<{ listed: ReadonlySet<string>; claimed: ReadonlySet<string> }>> {
+  Promise<Rfc64ListedKaUalsV1> {
     const persistence = this.rfc64PersistenceV1;
     if (persistence === undefined) throw new Error('RFC-64 persistence is unavailable');
     const state = await this.readRfc64CatalogMutationStateV1(persistence, scope);
     return {
       listed: new Set((state?.assets ?? []).map(({ seal }) => seal.kaUal)),
-      claimed: claims ?? (state === null ? new Set() : await readKaUalsLeftOutByAppliedHeadV1(persistence, state)),
+      leftOut: state === null ? new Set() : await readKaUalsLeftOutByAppliedHeadV1(persistence, state),
+      claimed: claims ?? new Set(),
     };
   }
 

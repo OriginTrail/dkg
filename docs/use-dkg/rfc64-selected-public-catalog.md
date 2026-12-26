@@ -562,6 +562,10 @@ node reports it as described below.
   every fourth version takes a newer version of a listed asset if one waits,
   and every eighth a removal. So a burst of hundreds of shares reaches the
   members over many minutes, and a newer version need not wait for its end.
+  The assets of one version have at most 64 MiB together. When a new asset has
+  no room beside rows that are about to leave or to get smaller, those go first.
+  One share that cannot be listed at all, for example because its seal is gone,
+  holds up the author's whole catalog until it is shared again or removed.
   Nothing leaves the catalog of a registered private graph. There an inventory
   with too many shares is refused as a whole, and the catalog keeps its last
   head; there the refused projection takes the expired shares out at most once

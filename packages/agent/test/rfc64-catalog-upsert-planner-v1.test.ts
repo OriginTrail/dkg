@@ -14,6 +14,7 @@ import {
   planNextRfc64CatalogExactSetV1,
   type ReconcileRfc64PublicRootCatalogExactSetParamsV1,
 } from '../src/dkg-agent-rfc64-catalog-upsert.js';
+import { RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1 } from '../src/rfc64/public-catalog-native-transport-v1.js';
 import { AuthorCatalogFullErrorV1 } from '../src/internal/author-catalog-capacity.js';
 
 type Asset = ReconcileRfc64PublicRootCatalogExactSetParamsV1['assets'][number];
@@ -138,15 +139,21 @@ describe('RFC-64 exact-set bounded planner v1', () => {
     // A signed list has each number and each name once.
     expect(new Set(nextAssets.map(({ seal }) => seal.reservedKaId)).size).toBe(nextAssets.length);
     expect(new Set(nextAssets.map(({ assertionCoordinate }) => assertionCoordinate)).size).toBe(nextAssets.length);
+    // It is refused over its byte limit, also when only the bytes of its content are counted.
+    expect(nextAssets.reduce((total, { projectionBytes }) => total + projectionBytes.byteLength, 0))
+      .toBeLessThanOrEqual(RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1);
     return { step: `${added ? '+' : '-'}${(added ? targetAsset : currentAsset!).seal.kaUal.split('/').at(-1)}`, nextAssets };
   };
   /** Every version up to the target. */
   const versions = (current: readonly Asset[], target: readonly Asset[]) => {
     const steps: string[] = [];
     let assets = current;
+    let leftOut: ReadonlySet<string> = new Set();
     while (assets.length !== target.length || assets.some((asset, index) => asset !== target[index])) {
-      const { step, nextAssets } = plan(assets, target, steps.length + 1);
+      const { step, nextAssets } = plan(assets, target, steps.length + 1, leftOut);
       steps.push(step);
+      const listed = new Set(nextAssets.map(({ seal }) => seal.kaUal));
+      leftOut = new Set(assets.map(({ seal }) => seal.kaUal).filter((ual) => !listed.has(ual)));
       assets = nextAssets;
     }
     return steps;
@@ -228,6 +235,42 @@ describe('RFC-64 exact-set bounded planner v1', () => {
     const next = await renamed(5_000n, two);
     const taken = plan(full, [next], 1);
     expect([taken.step, plan(taken.nextAssets, [next], 2).step]).toEqual(['-2', '+5000']);
+  });
+
+  describe('near the byte limit of one version, which eight assets of this size reach', () => {
+    const LARGE = new Uint8Array(RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1 / 8 - 10_000);
+    const large = async (...numbers: number[]) => Promise.all(numbers.map(async (n) => (
+      { ...await plannerAsset(BigInt(n)), projectionBytes: LARGE }) as Asset));
+
+    it('takes a leaving row off before it adds an asset that has no room beside it', async () => {
+      expect(versions(await large(1, 2, 3, 4, 5, 6, 7, 8), await large(9)))
+        .toEqual(['-1', '+9', '-2', '-3', '-4', '-5', '-6', '-7', '-8']);
+    });
+
+    it('takes the largest leaving row off, so that one version makes the room', async () => {
+      const small = await Promise.all([1n, 2n, 3n].map((n) => plannerAsset(n)));
+      const kept = await large(5, 6, 7, 8, 9, 10, 11);
+      const [largest, added] = await large(4, 12) as [Asset, Asset];
+      expect(versions([...small, largest, ...kept], [...kept, added])).toEqual(['-4', '+12', '-1', '-2', '-3']);
+    });
+
+    it('changes a row that gets smaller first when none leaves', async () => {
+      const current = await large(1, 2, 3, 4, 5, 6, 7, 8);
+      const [added] = await large(9) as [Asset];
+      const nextVersion = await plannerAsset(3n, '2');
+      const revised = await plannerAsset(3n);
+      const target = (third: Asset) => [...current.slice(0, 2), third, ...current.slice(3), added];
+      expect(versions(current, target(nextVersion))).toEqual(['+3', '+9']);
+      expect(versions(current, target(revised))).toEqual(['-3', '+3', '+9']);
+    });
+
+    it('keeps a revised asset listed until its larger content has room', async () => {
+      const small = await plannerAsset(1n);
+      const [revised] = await large(1) as [Asset];
+      const kept = await large(2, 3, 4, 5, 6, 7, 8);
+      const [leaving] = await large(9) as [Asset];
+      expect(versions([small, ...kept, leaving], [revised, ...kept])).toEqual(['-9', '-1', '+1']);
+    });
   });
 
   // GH#3134 — a full catalog and the share-time projection, at the real cap. Only the rows that
