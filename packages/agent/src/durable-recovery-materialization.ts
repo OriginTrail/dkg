@@ -5,17 +5,16 @@ import type { ContextGraphSub } from './dkg-agent-types.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
 import { authenticateChallengePinnedGraphScopedAssetWithinDeadline } from './durable-recovery-authentication.js';
 import { memoizeRecoveryBindingProof, type DurableRecoveryAuthority } from './durable-recovery-authority.js';
-import { materializeVerifiedGraphScopedAsset, type GraphScopedMaterializationOutcome } from './sync/requester/graph-scoped-materialization.js';
+import { recoverVerifiedGraphScopedAsset, type GraphScopedMaterializationOutcome, type GraphScopedMaterializationRequest } from './sync/requester/graph-scoped-materialization.js';
 import type { reconcileAfterMaterialization } from './sync/requester/post-materialization.js';
 import { createGraphScopedPhysicalOperationFence } from './sync/requester/graph-scoped-operation-fence.js';
 import { yieldStoreBackgroundLane } from './sync/requester/store-lane-yield.js';
 import { contextGraphSubscriptionSyncPremisesEqual, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
 import type { ChallengeExactAssetFetchContext, DurableSyncContext } from './sync/requester/durable-sync.js';
 
-type MaterializationOptions = Parameters<typeof materializeVerifiedGraphScopedAsset>[0];
 export interface RecoveryMaterializationPorts {
   chain(): ChainAdapter;
-  store(): MaterializationOptions['store'];
+  store(): GraphScopedMaterializationRequest['store'];
   isClosed(): boolean;
   subscription(id: string): ContextGraphSub | undefined;
   bindingGeneration(id: string): number;
@@ -25,7 +24,7 @@ export interface RecoveryMaterializationPorts {
   persistSubscription(id: string, subscription: ContextGraphSub, reason: 'on-chain id binding', isCurrent: () => boolean): Promise<void>;
   bindSubscription(id: string, subscription: ContextGraphSub, onChainId: string): void;
   logTiming(ctx: OperationContext, message: string): void;
-  recordDrops: NonNullable<MaterializationOptions['oversizeHooks']>['recordDrops'];
+  recordDrops: NonNullable<GraphScopedMaterializationRequest['oversizeHooks']>['recordDrops'];
   reconcile(asset: Parameters<typeof reconcileAfterMaterialization>[1], ctx: OperationContext): Promise<void>;
   /** An asset was written with content that the node did not hold at that version. */
   assetStored(contextGraphId: string): void;
@@ -194,7 +193,9 @@ export class RecoveryMaterializationOwner {
           const writeStartedAt = Date.now();
           onAtomicCommitStarted?.(asset.contextGraphId, asset.ual);
           assertCurrent();
-          const outcome = await materializeVerifiedGraphScopedAsset({
+          // A recovery that reads again a graph this node already holds (its holdings
+          // check timed out, or the peer sent no manifest) must not rewrite every asset.
+          const { outcome, contentAdded } = await recoverVerifiedGraphScopedAsset({
             store: ports.store(),
             asset: authentication.asset,
             isCurrent: () => (isCurrent?.() ?? true) && isBindingCurrent(),
@@ -205,9 +206,6 @@ export class RecoveryMaterializationOwner {
                   && current !== undefined
                   && current.onChainId !== verifiedOnChainId);
             },
-            // A recovery that reads again a graph this node already holds (its holdings
-            // check timed out, or the peer sent no manifest) must not rewrite every asset.
-            heldCopy: { onContentAdded: () => ports.assetStored(asset.contextGraphId) },
             options: {
               priority: 'background',
               source: 'agent.durableSync.graphScopedMaterialization',
@@ -218,6 +216,8 @@ export class RecoveryMaterializationOwner {
             },
           });
           const storeFinishedAt = Date.now();
+          // Committed: it counts also when the housekeeping below fails.
+          if (contentAdded) ports.assetStored(asset.contextGraphId);
           // A held copy gets the same twin housekeeping as one the holdings check found.
           if (outcome === 'applied' || outcome === 'unchanged') await ports.reconcile(authentication.asset, ctx);
           ports.logTiming(ctx, `Recovery store timing: laneWait=${authenticationStartedAt - storeCallStartedAt}ms `

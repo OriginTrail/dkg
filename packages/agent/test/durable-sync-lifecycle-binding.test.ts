@@ -32,7 +32,7 @@ vi.mock('../src/sync/requester/graph-scoped-materialization.js', async (importOr
   >();
   return {
     ...actual,
-    materializeVerifiedGraphScopedAsset: vi.fn(async () => 'applied' as const),
+    recoverVerifiedGraphScopedAsset: vi.fn(async () => ({ outcome: 'applied' as const, contentAdded: false })),
   };
 });
 
@@ -116,7 +116,7 @@ import {
   type DurableSyncGraphScopedStoreRequest,
 } from '../src/sync/requester/durable-sync.js';
 import {
-  materializeVerifiedGraphScopedAsset,
+  recoverVerifiedGraphScopedAsset,
   type VerifiedGraphScopedAsset,
 } from '../src/sync/requester/graph-scoped-materialization.js';
 import { runSharedMemorySync } from '../src/sync/requester/shared-memory-sync.js';
@@ -138,7 +138,7 @@ const ctx = { kind: 'sync', id: 'lifecycle-binding-test', startedAt: 0 } as Oper
 
 const mockedRunDurableSync = vi.mocked(runDurableSync);
 const mockedRunDurableSyncDetailed = vi.mocked(runDurableSyncDetailed);
-const mockedMaterialize = vi.mocked(materializeVerifiedGraphScopedAsset);
+const mockedMaterialize = vi.mocked(recoverVerifiedGraphScopedAsset);
 const mockedRunSharedMemorySync = vi.mocked(runSharedMemorySync);
 const mockedRecoverContextGraphSwm = vi.mocked(recoverContextGraphSwm);
 const mockedReconcileFinalizedSwmTwin = vi.mocked(reconcileFinalizedSwmTwinFromCommitment);
@@ -2284,7 +2284,7 @@ describe('durable sync lifecycle chain binding', () => {
     const storedAgain = { ...captured, sharedMemorySynced: false, lastReconciledOrdinal: 3 };
     mockedMaterialize.mockImplementationOnce(async request => {
       expect(request.isCurrent?.()).toBe(true);
-      return 'applied';
+      return { outcome: 'applied', contentAdded: false };
     });
     const { pending, agentLike } = await storeWithRowChangeDuringAuthentication(
       captured,

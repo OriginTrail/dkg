@@ -96,9 +96,3 @@ declare const agent: DKGAgent;
 // @ts-expect-error The agent changes it when it subscribes to a graph or leaves one, not for its callers.
 agent.configOwner.replaceSyncContextGraphs([]);
 
-import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
-declare const write: Pick<Parameters<typeof materializeVerifiedGraphScopedAsset>[0], 'store' | 'asset'>;
-void materializeVerifiedGraphScopedAsset(write);
-void materializeVerifiedGraphScopedAsset({ ...write, heldCopy: { onContentAdded: () => {} } });
-// @ts-expect-error One that has the stored copy compared says to whom it tells what the write added.
-void materializeVerifiedGraphScopedAsset({ ...write, heldCopy: {} });

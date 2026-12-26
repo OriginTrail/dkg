@@ -64,9 +64,9 @@ describe('yielding the store background lane between asset writes', () => {
       authenticate: async () => ({ asset, onChainContextGraphId: '1' }),
     } as unknown as DurableRecoveryAuthority;
     const order: string[] = [];
-    vi.spyOn(materialization, 'materializeVerifiedGraphScopedAsset').mockImplementation(async () => {
+    vi.spyOn(materialization, 'recoverVerifiedGraphScopedAsset').mockImplementation(async () => {
       order.push('write');
-      return 'applied';
+      return { outcome: 'applied', contentAdded: false };
     });
     const yields = vi.spyOn(laneYield, 'yieldStoreBackgroundLane').mockImplementation(async () => {
       order.push('yield');
