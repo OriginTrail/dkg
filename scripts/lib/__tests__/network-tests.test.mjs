@@ -195,6 +195,28 @@ test('a key after its name is masked with a colon, an equals sign or a space bet
   assert.equal(mask(`Token: ${address}, admin key ${address}`), 'Token: <wallet-1>, admin key <wallet-1>');
 });
 
+test('a key after a space is hidden whole, also with dots, +, / and = in it; sentences and file paths stay', () => {
+  const mask = createMasker();
+  // Made up: none of them opens anything.
+  for (const value of [
+    `${'Ab3x'.repeat(6)}.${'cD4y'.repeat(5)}.${'eF5z'.repeat(4)}`,
+    `${'a'.repeat(24)}+${'b'.repeat(20)}=`,
+    `${'Qm9+'.repeat(6)}/x9Q==`,
+    'ab.cd+ef/GhIjKlMnOpQrStUvWx==', // punctuation before the 20th character
+    `/9j+${'Kd8/'.repeat(5)}x=`, // starts like a path and is none
+  ]) assert.equal(mask(`token ${value} next`), 'token <hidden> next', value);
+  assert.equal(mask(`(the password ${'k7'.repeat(12)}).`), '(the password <hidden>).');
+  for (const line of [
+    'The secret was not there; the password stays as it is.',
+    'no auth token /home/runner/work/node1/auth.token',
+    'reading the secret ./node1/wallets.json:12',
+    'token .devnet/node1/auth.token',
+    'token devnet/node1/auth.token',
+    'token docs/Setup/How-To-Rotate.md',
+    'password read/write/delete-permissions',
+  ]) assert.equal(mask(line), line);
+});
+
 test('a network without Blazegraph on nodes 3 and 4 is a problem, also when every suite passed', (t) => {
   const dir = temporary(t);
   for (const [node, backend] of Object.entries({ ...STORES, node4: 'oxigraph' })) write(path.join(dir, node, 'config.json'), JSON.stringify({ store: { backend } }));
