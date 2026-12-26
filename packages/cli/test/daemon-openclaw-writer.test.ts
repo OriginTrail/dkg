@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { openClawTurnWriter } from '../src/daemon/routes/openclaw-persist-turn.js';
+import { requestChatMemory } from '../src/daemon/memory-tool-context.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
@@ -13,7 +14,9 @@ describe('OpenClaw working-memory authority', () => {
   } as unknown as RequestContext;
 
   it('keeps the authenticated identity even without an explicit address', () => {
-    expect(openClawTurnWriter(ctx, {})).toEqual({ writer: { address: self } });
+    const memoryManager = requestChatMemory(ctx.memoryManager, ctx.authentication);
+    expect(memoryManager).toEqual({ address: self });
+    expect(openClawTurnWriter({ ...ctx, memoryManager }, {})).toEqual({ writer: memoryManager });
     expect(openClawTurnWriter(ctx, { agentAddress: self })).toEqual({ writer: { address: self } });
   });
 
