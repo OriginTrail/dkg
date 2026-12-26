@@ -197,13 +197,17 @@ interface Reached {
 /** Whether an endpoint that shows less than `reached` may only be behind: from the second epoch after it, the chain alone counts. */
 const stillCounts = (reached: Reached, epoch: number) => epoch <= reached.epoch + 1;
 
-type SentExtension = SentKnowledgeAssetExtension & { epoch: number };
+const isReached = (v: unknown): v is Reached => isObject(v) && Number.isSafeInteger(v.endEpoch) && Number.isSafeInteger(v.epoch);
+
+/** An extension as it was signed, in `epoch`; `again`: the later term `sendAgain` took it for, by its end epoch, and the epoch it did. */
+type SentExtension = SentKnowledgeAssetExtension & { epoch: number; again?: Reached };
 
 /** Whether a kept extension has all it takes to learn what became of it. */
 function isSentExtension(v: unknown): v is SentExtension {
-  const { kaId, endEpoch, epoch, tokenAmount, signedTx, txHashes } = isObject(v) ? v : ({} as Record<string, unknown>);
+  const { kaId, endEpoch, epoch, tokenAmount, signedTx, txHashes, again } = isObject(v) ? v : ({} as Record<string, unknown>);
   return [kaId, tokenAmount].every((n) => typeof n === 'string' && /^\d+$/.test(n)) && Number.isSafeInteger(endEpoch) && Number.isSafeInteger(epoch)
-    && typeof signedTx === 'string' && signedTx !== '' && Array.isArray(txHashes) && txHashes.length > 0 && txHashes.every((h) => typeof h === 'string');
+    && typeof signedTx === 'string' && signedTx !== '' && Array.isArray(txHashes) && txHashes.length > 0 && txHashes.every((h) => typeof h === 'string')
+    && (again === undefined || isReached(again));
 }
 
 const MODEL_TERMS = ['seller', 'serviceId', 'serviceClass', 'unit', 'model', 'provenance', 'tokenizerBundle', 'capacity', 'peerId',
@@ -268,7 +272,7 @@ function recordsOf<O extends SignedOffer>(kind: OfferKind<{ serviceId: string },
     }
     records[serviceId] = {
       kaId, offer: kind.toWire(read), ...(pending === undefined ? {} : { pending }), extending: extending ?? undefined,
-      ...(isObject(reached) && Number.isSafeInteger(reached.endEpoch) && Number.isSafeInteger(reached.epoch) ? { reached: reached as unknown as Reached } : {}),
+      ...(isReached(reached) ? { reached } : {}),
     };
   }
   return records;
@@ -497,10 +501,11 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
             await this.save(serviceId, this.records[serviceId]!, { ...extending, txHashes: [...extending.txHashes, txHash] });
           },
         });
-        validUntilEpoch = extension.endEpoch;
+        // The end epoch is read after the receipt, and that endpoint may be behind it: it is this many more at least.
+        validUntilEpoch = Math.max(extension.endEpoch, validUntilEpoch + TERM_EPOCHS);
         await this.keepPaid(serviceId, {
-          epoch: extension.epoch ?? times.epoch, kaId: record.kaId, tokenAmount: extension.tokenAmount.toString(), endEpoch: extension.endEpoch, txHash: extension.hash,
-        });
+          epoch: extension.epoch ?? times.epoch, kaId: record.kaId, tokenAmount: extension.tokenAmount.toString(), endEpoch: validUntilEpoch, txHash: extension.hash,
+        }, undefined, extension.endEpoch);
       }
     }
     // A withdrawal keeps the schedule published; otherwise it is kept while it prices this epoch and the next as the seller does.
@@ -544,9 +549,11 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
       await this.save(serviceId, this.records[serviceId]!, null);
       return undefined;
     }
-    const { hash, epoch = sent.epoch, endEpoch: shownNow } = outcome.mined;
+    const { hash, endEpoch: shownNow } = outcome.mined;
+    const last = sent.again ?? sent;
+    const epoch = outcome.mined.epoch ?? (shownNow !== undefined && shownNow < last.endEpoch + TERM_EPOCHS ? sent.epoch : last.epoch);
     // Mined before the epoch in which `sendAgain` took it for a later term: that term's end epoch has it already.
-    const reached = shownNow === undefined ? { endEpoch: sent.endEpoch + (epoch < sent.epoch ? 0 : TERM_EPOCHS), epoch } : { endEpoch: shownNow, epoch: now };
+    const reached = shownNow === undefined ? { endEpoch: last.endEpoch + (epoch < last.epoch ? 0 : TERM_EPOCHS), epoch } : { endEpoch: shownNow, epoch: now };
     // The asset moved by less than this one adds: somebody else's extension, and nothing this seller paid.
     if (shownNow !== undefined && shownNow < sent.endEpoch + TERM_EPOCHS) {
       await this.save(serviceId, { ...this.records[serviceId]!, reached }, null);
@@ -559,12 +566,14 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
 
   /**
    * Send an open extension again as it was signed, in case it was dropped, for an asset that lasts through `endEpoch`:
-   * later than when it was signed if somebody else extended it since, and then it is this term's extension. Answers why
-   * it is not on chain: it was refused, or not mined by the epoch after.
+   * later than when it was signed if somebody else extended it since, and then it is this term's extension (`again`),
+   * while what it was signed for stays: by that alone the chain tells whether it was mined before. Answers why it is
+   * not on chain: it was refused, or not mined by the epoch after.
    */
   private async sendAgain(serviceId: string, sent: SentExtension, endEpoch: number, epoch: number): Promise<Error | undefined> {
-    const since = endEpoch > sent.endEpoch ? epoch : sent.epoch;
-    if (endEpoch > sent.endEpoch) await this.save(serviceId, this.records[serviceId]!, { ...sent, endEpoch, epoch });
+    const last = sent.again ?? sent;
+    const since = endEpoch > last.endEpoch ? epoch : last.epoch;
+    if (endEpoch > last.endEpoch) await this.save(serviceId, this.records[serviceId]!, { ...sent, again: { endEpoch, epoch } });
     try {
       await this.deps.chain.rebroadcastReceiptBatch(sent.signedTx);
     } catch (err) {
