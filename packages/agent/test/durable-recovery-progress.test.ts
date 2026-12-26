@@ -411,6 +411,18 @@ it('keeps a graph that joins while another leaves, also when it is the oldest of
   expect(takeLine().graphsReached).toBe(2);
 });
 
+it('follows every graph of one change, also after graphs that it knows nothing of', () => {
+  joinScope('unknown before', 'left');
+  failShort('left', stores('left'));
+  progress.assetStored('joined');
+  setScope(['unknown now', 'joined']);
+  expect(recovering()).toBe(0);
+  // Enough others that a graph outside the scope is forgotten. The one that left is the oldest of them.
+  othersStore();
+  for (const graph of ['joined', 'left']) confirm(graph);
+  expect(takeLine().graphsReached).toBe(1);
+});
+
 it('looks at a write or a change of the sync scope only at its graph and those it displaces, however many the node syncs', () => {
   const graphs = numbered(5_000);
   let asked = 0;
