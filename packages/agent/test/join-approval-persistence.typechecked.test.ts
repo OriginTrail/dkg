@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
-import { persistJoinApprovalTransaction } from '../src/join-approval-persistence.js';
+import { JoinApprovalWithdrawnError, persistJoinApprovalTransaction } from '../src/join-approval-persistence.js';
 import { projectContextGraphJoinSubscriptionRecord, projectContextGraphSubscriptionPersistence } from '../src/context-graph-subscription-policy.js';
 import type { ContextGraphMembershipRecord, ContextGraphMembershipStore, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore, ContextGraphSub } from '../src/dkg-agent-types.js';
 
@@ -109,6 +109,33 @@ describe('join approval persistence transaction', () => {
     await expect(persistJoinApprovalTransaction({ ...f.input, captureSubscriptionGuard: () => () => { throw failure; } })).rejects.toBe(failure);
     expect(f.order).toEqual([]);
   });
+
+  it.each([true, false])('stores nothing once the user has chosen otherwise (subscription store: %s)', async (stored) => {
+    const f = fixture();
+    const left = new JoinApprovalWithdrawnError('cg');
+    // The changed subscription would fail the other guard too, as a change to try again after.
+    await expect(persistJoinApprovalTransaction({ ...f.input,
+      subscriptionStore: stored ? f.subscriptionStore : undefined,
+      assertChoiceKept: () => { throw left; },
+      captureSubscriptionGuard: () => () => { throw new Error('changed'); },
+    })).rejects.toBe(left);
+    expect(f.order).toEqual([]);
+  });
+
+  for (const existing of [false, true]) {
+    it(`takes both rows back when the user chose otherwise during the writes, with ${existing ? 'existing' : 'absent'} snapshots`, async () => {
+      const f = fixture(existing);
+      const left = new JoinApprovalWithdrawnError('cg');
+      const assertChoiceKept = () => { if (f.order.length > 0) throw left; };
+      await expect(persistJoinApprovalTransaction({ ...f.input, assertChoiceKept })).rejects.toBe(left);
+      const restore = existing ? 'save' : 'delete';
+      expect(f.order).toEqual(['membership:save', 'subscription:save', `subscription:${restore}`, `membership:${restore}`]);
+      if (existing) {
+        expect(f.membershipStore.upsert).toHaveBeenLastCalledWith(f.oldMember);
+        expect(f.subscriptionStore.save).toHaveBeenLastCalledWith(f.oldSubscription);
+      }
+    });
+  }
 
   it('does not write after a snapshot read fails', async () => {
     const f = fixture();

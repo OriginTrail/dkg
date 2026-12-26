@@ -9,8 +9,8 @@ import {
   LISTED_MEMBER_JOIN_START_DELAY_MS,
   type ListedMemberJoinDeps,
   type ListedMemberResolution,
-  type OwnJoinRequest,
 } from '../src/listed-member-join.js';
+import type { RequesterJoinRequestSummary } from '../src/requester-join-state-record.js';
 
 const GRAPH = '0x1111111111111111111111111111111111111111/notes';
 const AGENT = '0x2222222222222222222222222222222222222222';
@@ -20,7 +20,7 @@ const CURATOR_NODE = '12D3KooWCuratorNode';
 function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
   const lifetime = new AbortController();
   /** The node's own requests, as `join` records them; the curator decides through `decide`. */
-  let requests: OwnJoinRequest[] = [];
+  let requests: RequesterJoinRequestSummary[] = [];
   const deps = {
     isWaiting: vi.fn<ListedMemberJoinDeps['isWaiting']>(() => true),
     hasConfirmedMetadata: vi.fn<ListedMemberJoinDeps['hasConfirmedMetadata']>(async () => false),
@@ -39,7 +39,7 @@ function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
     ...overrides,
   };
   const joiner = new ListedMemberJoiner(deps, lifetime.signal);
-  const decide = (status: OwnJoinRequest['status']) => { requests = requests.map((request) => ({ ...request, status })); };
+  const decide = (status: RequesterJoinRequestSummary['status']) => { requests = requests.map((request) => ({ ...request, status })); };
   return { deps, joiner, lifetime, decide };
 }
 
@@ -115,17 +115,19 @@ describe('ListedMemberJoiner', () => {
     expect(deps.join.mock.calls.map(([, agent]) => agent.toLowerCase())).toEqual([OTHER_AGENT]);
   });
 
-  it.each<[string, OwnJoinRequest[], string]>([
+  it.each<[string, RequesterJoinRequestSummary[], string]>([
     ['the curator rejected the listed agent', [{ agentAddress: AGENT, status: 'rejected' }], 'rejected'],
     ['the user asked for an agent that is not listed', [{ agentAddress: OTHER_AGENT, status: 'pending' }], AGENT],
     ['that request came after the node\'s own', [
       { agentAddress: AGENT, status: 'pending' }, { agentAddress: OTHER_AGENT, status: 'pending' },
     ], AGENT],
+    ['the agent the user joined with has left the list', [{ agentAddress: OTHER_AGENT, status: 'approved' }], AGENT],
   ])('leaves it to the user, and says so, when %s', async (_name, requests, notice) => {
     const { deps, joiner } = setup({ joinRequests: async () => requests });
     joiner.request(GRAPH);
     await firstAttempt();
     expect(deps.curatorPeerCandidates).not.toHaveBeenCalled();
+    expect(deps.resumeApproval).not.toHaveBeenCalled();
     expect(deps.log.info.mock.calls.map(String)).toEqual([expect.stringContaining(notice)]);
     expect(String(deps.log.info.mock.calls[0])).toContain('request-join');
     expect(vi.getTimerCount()).toBe(0);
@@ -138,6 +140,30 @@ describe('ListedMemberJoiner', () => {
     expect(deps.resumeApproval.mock.calls).toEqual([[GRAPH, AGENT]]);
     expect(deps.curatorPeerCandidates).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['pending', 'approved', 'rejected'] as const)(
+    'asks for the agent on the list although the node\'s own request for one that left it is %s', async (status) => {
+      const { deps, joiner } = setup({
+        joinRequests: async () => [{ agentAddress: OTHER_AGENT, status, automatic: true }],
+      });
+      joiner.request(GRAPH);
+      await firstAttempt();
+      expect(deps.resumeApproval).not.toHaveBeenCalled();
+      expect(deps.join.mock.calls).toEqual([[GRAPH, AGENT, CURATOR_NODE]]);
+    },
+  );
+
+  it('goes on with the approval of the agent that comes first on the list', async () => {
+    const { deps, joiner } = setup({
+      resolveListing: async () => ({ kind: 'listed', agents: [OTHER_AGENT, AGENT] }),
+      joinRequests: async () => [
+        { agentAddress: AGENT, status: 'approved' }, { agentAddress: OTHER_AGENT, status: 'approved' },
+      ],
+    });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.resumeApproval.mock.calls).toEqual([[GRAPH, OTHER_AGENT]]);
   });
 
   it('reads the chain rarely while it names no agent of this node', async () => {

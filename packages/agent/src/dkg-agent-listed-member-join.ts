@@ -21,13 +21,9 @@ import {
   PROTOCOL_CURATOR_NODE_PROOF,
 } from './curator-node-proof.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import type { ContextGraphSyncMode } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
 import { ListedMemberJoiner, type ListedMemberResolution } from './listed-member-join.js';
-import {
-  requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_STATUS, type RequesterJoinRequestState,
-} from './requester-join-state-record.js';
 
 /**
  * Peers of the curator's wallet read from the `agents` directory. Anyone can
@@ -43,8 +39,6 @@ const DIAL_TIMEOUT_MS = 25_000;
 const PROOF_ASK_TIMEOUT_MS = 10_000;
 /** How long an attempt waits for a directory fetch; the fetch itself goes on. */
 const DIRECTORY_WAIT_MS = 30_000;
-/** Agents whose join requests one query reads. */
-const LOCAL_JOIN_REQUEST_READ_BATCH = 200;
 /** Questions answered per minute, for one peer and in all: each costs a signature. */
 const PROOF_ANSWERS_PER_PEER_PER_MINUTE = 30;
 const PROOF_ANSWERS_PER_MINUTE = 600;
@@ -104,9 +98,8 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       isWaiting: (contextGraphId) => this.awaitsSubscribedMetadata(contextGraphId),
       resolveListing: (contextGraphId, signal) => this.resolveMemberListing(contextGraphId, signal),
       hasConfirmedMetadata: (contextGraphId, signal) => this.hasConfirmedMetaState(contextGraphId, { signal }),
-      joinRequests: async (contextGraphId) => (
-        (await this.readLocalJoinRequests(contextGraphId))
-          .map(({ agentAddress, state: { status } }) => ({ agentAddress, status }))
+      joinRequests: (contextGraphId) => (
+        this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()])
       ),
       resumeApproval: (contextGraphId, agentAddress) => this.resumeListedMemberApproval(contextGraphId, agentAddress),
       curatorPeerCandidates: (contextGraphId, attempt, signal) => (
@@ -145,35 +138,6 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
   awaitsSubscribedMetadata(this: DKGAgent, contextGraphId: string): boolean {
     const row = this.subscribedContextGraphs.get(contextGraphId);
     return row?.subscribed === true && (row.metaSynced !== true || row.pendingMeta === true);
-  }
-
-  /** This node's join requests for the graph, one at most for each local agent, in any state. */
-  async readLocalJoinRequests(
-    this: DKGAgent,
-    contextGraphId: string,
-  ): Promise<Array<{ agentAddress: string; state: RequesterJoinRequestState }>> {
-    const bySubject = new Map([...this.localAgents.keys()].map((agentAddress) => (
-      [requesterJoinStateSubject(contextGraphId, agentAddress), agentAddress]
-    )));
-    const subjects = [...bySubject.keys()];
-    const requests: Array<{ agentAddress: string; state: RequesterJoinRequestState }> = [];
-    for (let start = 0; start < subjects.length; start += LOCAL_JOIN_REQUEST_READ_BATCH) {
-      const batch = subjects.slice(start, start + LOCAL_JOIN_REQUEST_READ_BATCH);
-      const result = await this.store.query(
-        `SELECT ?request WHERE {
-          VALUES ?request { ${batch.map((subject) => `<${subject}>`).join(' ')} }
-          GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status . }
-        }`,
-      );
-      if (result.type !== 'bindings') continue;
-      for (const row of result.bindings) {
-        const agentAddress = bySubject.get(row['request'] ?? '');
-        if (agentAddress === undefined) continue;
-        const state = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
-        if (state !== null) requests.push({ agentAddress, state });
-      }
-    }
-    return requests;
   }
 
   /** The key `localAgents` holds this wallet under, or undefined when it is not a local agent. */
@@ -365,67 +329,43 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     }
   }
 
-  /** The ordinary join request, to a peer that has proved it is the curator's. */
+  /**
+   * The ordinary join request, to a peer that has proved it is the curator's.
+   * One that did not go out leaves the agent remembered for this graph as it was
+   * (`rememberJoinIntent`).
+   */
   async sendListedMemberJoin(
     this: DKGAgent,
     contextGraphId: string,
     agentAddress: string,
     curatorPeerId: string,
   ): Promise<{ accepted: true } | { accepted: false; reason: string }> {
-    let previousIntent = this.localApprovedAgentByCG.get(contextGraphId);
-    let reason: string;
     try {
       // As the request-join route does: no request before this node's profile is out.
       await this.ensureProfilePublished();
       if (!this.awaitsSubscribedMetadata(contextGraphId)) return { accepted: false, reason: 'the graph no longer waits for it' };
-      previousIntent = this.localApprovedAgentByCG.get(contextGraphId);
       const delegation = await this.signJoinRequest(contextGraphId, agentAddress);
       const result = await this.forwardJoinRequest(
         contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, { automatic: true },
       );
       if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { accepted: true };
-      reason = result.refusal ?? result.errors[0] ?? 'no reason given';
+      return { accepted: false, reason: result.refusal ?? result.errors[0] ?? 'no reason given' };
     } catch (error: unknown) {
-      reason = reasonOf(error);
+      return { accepted: false, reason: reasonOf(error) };
     }
-    // Signing recorded the agent as this graph's; without a request the earlier choice stands.
-    if (this.localApprovedAgentByCG.get(contextGraphId) === agentAddress.toLowerCase()) {
-      if (previousIntent === undefined) this.localApprovedAgentByCG.delete(contextGraphId);
-      else this.localApprovedAgentByCG.set(contextGraphId, previousIntent);
-    }
-    return { accepted: false, reason };
   }
 
   /**
    * Fetch the metadata of a graph whose curator approved this agent. An
    * approval of an on-demand subscription is not restored after a restart, so
-   * a new subscription goes on from the request state.
+   * a new subscription goes on from the request state. It is read again here,
+   * for its curator, and because the approval may have ended meanwhile.
    */
   async resumeListedMemberApproval(this: DKGAgent, contextGraphId: string, agentAddress: string): Promise<void> {
     const state = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
     if (state?.status !== 'approved' || state.curatorPeerId === undefined) return;
-    if (!this.localApprovedAgentByCG.has(contextGraphId)) {
-      this.localApprovedAgentByCG.set(contextGraphId, agentAddress.toLowerCase());
-    }
+    // The recovery fetches as the agent remembered here, which can be one that is no longer listed.
+    this.localApprovedAgentByCG.set(contextGraphId, agentAddress.toLowerCase());
     nudgeJoinApprovalMetadataRecovery(this, contextGraphId, state.curatorPeerId);
-  }
-
-  /**
-   * How an approval may change the graph's subscription. The user asked for
-   * the join of a request sent by hand, which therefore subscribes the graph
-   * for good. A request the node sent by itself keeps what the user chose:
-   * the subscription's mode, or that there is none any more (`withdrawn`).
-   */
-  async approvedJoinSubscription(
-    this: DKGAgent,
-    contextGraphId: string,
-    agentAddress: string,
-  ): Promise<{ syncMode(): ContextGraphSyncMode; withdrawn(): boolean }> {
-    const automatic = (await this.readRequesterJoinRequestState(contextGraphId, agentAddress))?.automatic === true;
-    const row = () => this.subscribedContextGraphs.get(contextGraphId);
-    return {
-      syncMode: () => (automatic ? row()?.syncMode ?? 'always-on' : 'always-on'),
-      withdrawn: () => automatic && row()?.subscribed !== true,
-    };
   }
 }
