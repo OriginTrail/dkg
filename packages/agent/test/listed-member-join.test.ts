@@ -487,6 +487,19 @@ describe('ListedMemberJoiner', () => {
     expect(sent()).toEqual([[GRAPH, AGENT, 'peer-8']]);
   });
 
+  it('tells the user to ask anew, and stops, when their open request cannot be sent again', async () => {
+    const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'pending', 1)] });
+    deps.join.mockResolvedValue({ kind: 'unrepeatable' });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.join).toHaveBeenCalledTimes(1);
+    expect(deps.log.info.mock.calls.map(String)).toEqual([
+      expect.stringMatching(new RegExp(`^Agent ${AGENT} asked to join .*cannot send that request again.*ask anew.*request-join`)),
+    ]);
+    expect(deps.log.debug).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('says nothing of a request that was not sent because the curator decided meanwhile, and goes by the decision', async () => {
     let requests: RequesterJoinRequestSummary[] = [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: false }];
     const { deps, joiner } = setup({

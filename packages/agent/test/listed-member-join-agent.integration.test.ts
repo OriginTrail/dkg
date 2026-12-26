@@ -197,12 +197,14 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const { agent, address } = await startNode('Member', sharedChain());
     const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
     const requests = {
-      byNode: (digit: number) => startAutomatic(agent, graph, address, `0x${String(digit).repeat(64)}`, 'curator'),
+      byNode: async (digit: number) => {
+        expect(await startAutomatic(agent, graph, address, `0x${String(digit).repeat(64)}`, 'curator')).toMatchObject({ kind: 'started' });
+      },
       byUser: (digit: number) => agent.setRequesterJoinRequestPending(graph, address, `0x${String(digit).repeat(64)}`, 'curator'),
     };
     const stored: unknown[] = [];
-    for (const [index, by] of (['byNode', 'byNode', 'byUser', 'byNode', 'byNode', 'byUser'] as const).entries()) {
-      await requests[by](index + 1);
+    for (const [by, digit] of [['byNode', 1], ['byNode', 1], ['byUser', 2], ['byNode', 2], ['byNode', 2], ['byUser', 3]] as const) {
+      await requests[by](digit);
       agent.requesterJoinStateCache().clear();
       const [summary] = await agent.readRequesterJoinRequestSummaries(graph, [address]);
       stored.push([(await joinState(agent, graph, address))?.origin, summary?.agentChosenByUser]);
@@ -251,10 +253,10 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect((await agent.readRequesterJoinRequestSummaries(graph, [address, second])).map(({ choice }) => choice)).toEqual([3, 4]);
   }, 60_000);
 
-  it('lets each peer decide that it sent the request to, but none that the user replaced, nor one of an earlier request', async () => {
+  it('lets each peer decide that it sent the request to, but none that the user replaced', async () => {
     const { agent, address } = await startNode('Member', sharedChain());
     const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
-    const [first, second] = ['1', '2'].map((digit) => `0x${digit.repeat(64)}`) as [string, string];
+    const first = `0x${'1'.repeat(64)}`;
     /** The peers that may decide, by what the store holds alone. */
     const deciders = async (generation: string) => {
       agent.requesterJoinStateCache().clear();
@@ -272,22 +274,19 @@ describe('the agent\'s side of a listed member\'s join', () => {
     }
     expect(await agent.decideRequesterJoinRequest(graph, address, first, 'rejected', 'a')).toEqual({ kind: 'stale' });
 
-    await startAutomatic(agent, graph, address, second, 'c');
-    expect(await deciders(second)).toBe('c');
-    await startAutomatic(agent, graph, address, second, 'a');
     // The one that decided keeps the others for as long as its decision is not applied.
-    expect(await agent.decideRequesterJoinRequest(graph, address, second, 'rejected', 'c')).toEqual({ kind: 'rejected' });
-    expect(await deciders(second)).toBe('c');
-    expect(await agent.restoreRequesterJoinDecisionAfterFailedApply(graph, address, second, 'rejected')).toBe(true);
-    expect(await deciders(second)).toBe('ac');
+    expect(await agent.decideRequesterJoinRequest(graph, address, first, 'rejected', 'c')).toEqual({ kind: 'rejected' });
+    expect(await deciders(first)).toBe('c');
+    expect(await agent.restoreRequesterJoinDecisionAfterFailedApply(graph, address, first, 'rejected')).toBe(true);
+    expect(await deciders(first)).toBe('bcd');
   }, 60_000);
 
   it.each([
-    ['as it was, also after a restart', 'kept', true],
-    ['as a new one when an earlier version stored it', 'without its time', false],
-    ['as a new one once it has expired', 'expired', false],
-    ['as a new one when the operational key changed', 'another key', false],
-  ] as const)('sends an open request again %s', async (_how, change, same) => {
+    ['sends an open request again as it was, also after a restart', 'kept'],
+    ['sends no other one in place of an open request that an earlier version stored', 'without its time'],
+    ['sends no other one in place of an open request that has expired', 'expired'],
+    ['sends no other one in place of an open request that names another operational key', 'another key'],
+  ] as const)('%s', async (_what, change) => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const { agent, address } = await startNode('Member', chain);
@@ -307,20 +306,27 @@ describe('the agent\'s side of a listed member\'s join', () => {
     } else if (change === 'another key') {
       Object.assign(Reflect.get(agent, 'chain') as object, { signerAddress: ethers.Wallet.createRandom().address });
     }
+    const open = (await joinState(agent, contextGraphId, address))!;
     // Only what the store holds.
     agent.requesterJoinStateCache().clear();
     await sleep(5);
-    expect(await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, unconditionally))
-      .toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
-    const [asked, again] = requests().map(({ message }) => message);
-    const second = (await joinState(agent, contextGraphId, address))!;
-    expect(second).toMatchObject({
-      status: 'pending', origin: 'manual-retry',
-      requestGeneration: again.requestGeneration, issuedAtMs: again.delegation.issuedAtMs,
-    });
-    expect(second.sentAt).toBeGreaterThan(first.sentAt!);
-    expect(again.delegation.issuedAtMs === asked.delegation.issuedAtMs).toBe(same);
-    expect(again.requestGeneration === asked.requestGeneration).toBe(same);
+    const result = await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, unconditionally);
+    agent.requesterJoinStateCache().clear();
+    const now = (await joinState(agent, contextGraphId, address))!;
+    if (change === 'kept') {
+      expect(result).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
+      const [asked, again] = requests().map(({ message: { delegation, requestGeneration } }) => ({ delegation, requestGeneration }));
+      expect(again).toEqual(asked);
+      expect(now).toEqual({ ...first, origin: 'manual-retry', sentAt: expect.any(Number) });
+      expect(now.sentAt).toBeGreaterThan(first.sentAt!);
+    } else {
+      expect(result).toEqual({ kind: 'unrepeatable' });
+      expect(requests()).toHaveLength(1);
+      // It stays open, so a decision on it still counts.
+      expect(now).toEqual(open);
+      expect(await agent.decideRequesterJoinRequest(contextGraphId, address, first.requestGeneration, 'rejected', curator.agent.peerId))
+        .toEqual({ kind: 'rejected' });
+    }
   }, 60_000);
 
   it.each([

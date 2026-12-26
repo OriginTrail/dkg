@@ -45,8 +45,9 @@ export interface JoinObstacle {
    * - `rejected`: the curator rejected it, and the member list names its agent.
    * - `unlisted`: the list does not name its agent.
    * - `key-elsewhere`: nor does this node hold that agent's key.
+   * - `unrepeatable`: see {@link AutomaticJoinRequestDropped}.
    */
-  readonly reason: 'rejected' | 'unlisted' | 'key-elsewhere';
+  readonly reason: 'rejected' | 'unlisted' | 'key-elsewhere' | 'unrepeatable';
   readonly agentAddress: string;
   readonly status: RequesterJoinRequestStatus;
 }
@@ -140,7 +141,14 @@ export type AutomaticJoinRequestDropped =
   /** The curator decided on the one before it meanwhile. */
   | { readonly kind: 'decided'; readonly status: 'approved' | 'rejected' }
   /** The user sent a request of their own meanwhile, so this one is no longer the next. */
-  | { readonly kind: 'superseded' };
+  | { readonly kind: 'superseded' }
+  /**
+   * It is not the open request over again, which cannot be signed again as it
+   * was: it has expired, an earlier version stored it, or the agent's
+   * operational key has changed. The curator may have rejected that one without
+   * this node knowing, so only the user asks anew.
+   */
+  | { readonly kind: 'unrepeatable' };
 
 /**
  * Whether what the node is about to do by itself (ask, or go on with an

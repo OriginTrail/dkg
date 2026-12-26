@@ -19,8 +19,10 @@
  * It starts only from a subscription: being added to a list alone changes
  * nothing on the member's node. It asks nobody unless the chain lists one of
  * this node's agents. A request that no curator decided on is sent again, also
- * one the user sent, because the curator's node approves a listed agent. It
- * stops at a decision on a listed agent.
+ * one the user sent, because the curator's node approves a listed agent. It is
+ * always the same request: once it cannot be signed again as it was, the user is
+ * told to ask anew, because the curator may have rejected it. It stops at a
+ * decision on a listed agent.
  *
  * The agent the user asked for by hand comes before one the node chose
  * (`nextJoinStep`), also once the node's was approved: the node goes on
@@ -145,6 +147,9 @@ function noticeOf(contextGraphId: string, listed: string, { reason, agentAddress
     case 'key-elsewhere':
       return `${asked}, but this node does not hold its key, so it cannot go on by itself. `
         + `To join with agent ${listed}, which is on the member list, ${byHand}`;
+    case 'unrepeatable':
+      return `${asked}, and the curator's decision has not arrived. This node cannot send that request again: it has `
+        + `expired, it was made by an earlier version, or the agent's operational key has changed. To ask anew, ${byHand}`;
     case 'unlisted':
       return `${asked}, but its member list names agent ${listed}. To join with that agent, ${byHand}${status === 'rejected' ? ''
         : `. Otherwise this node goes on with agent ${agentAddress} once the list names it`}`;
@@ -287,6 +292,10 @@ export class ListedMemberJoiner {
         if (!deps.isWaiting(contextGraphId)) return DONE;
         if (joined.kind === 'failed') {
           return { kind: 'retry', tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
+        }
+        if (joined.kind === 'unrepeatable') {
+          deps.log.info(noticeOf(contextGraphId, listed[0], { reason: joined.kind, agentAddress, status: 'pending' }));
+          return DONE;
         }
         return joined.kind === 'decided'
           ? { kind: 'retry', tell: false, reason: `the curator ${joined.status} the request before this one` } : changed;
