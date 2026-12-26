@@ -122,6 +122,8 @@ test('an explicitly configured older build must match the complete pin', async (
   }).subscribe();
   assert.deepEqual(await subscribe(commit), { kind: 'denied' });
   await assert.rejects(subscribe(previous.commit), /HTTP 403/);
+  // The same short commit, another build.
+  await assert.rejects(subscribe(commit.slice(0, 8) + '2'.repeat(32)), /HTTP 403/);
   await assert.rejects(subscribe(commit, { error: 'not authorized' }), /HTTP 403/);
   assert.throws(() => verifiedLegacyBuilds('10.1.0@abc'), /Invalid/);
   assert.throws(() => verifiedLegacyBuilds('10.2.2@' + commit), /conflicting/);
