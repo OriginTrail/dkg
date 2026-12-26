@@ -6,13 +6,10 @@ import type { DurableRecoveryExecutionOutcome } from './durable-recovery-runner.
 /** How many graphs outside the sync scope the node remembers to have stored something for, besides those with a running attempt. */
 const MAX_UNCONFIRMED_GRAPHS = 1_024;
 
-/** The graphs that a node syncs now. The list is replaced when they change, and never edited. */
-export type SyncScope = () => readonly string[] | undefined;
-
 interface TrackedGraph {
   /** Running attempts: one, or two for the moment in which an ended one gives way to the next. */
   attempts: number;
-  /** Durable recovery is known to be short of the graph's terminal verified boundary. */
+  /** Durable recovery is known to be short of the graph's terminal verified boundary. Only ever true in the sync scope. */
   recovering: boolean;
   /** Sync stored something for the graph since it last reached that boundary. */
   stored: boolean;
@@ -70,14 +67,27 @@ export class DurableRecoveryProgress {
   /**
    * Every graph with a running attempt, and every recovering one. Not bounded: leaving some out
    * would let their number reach zero while they still recover, and the runner keeps more than
-   * this for each of them. A graph the node no longer recovers leaves at every read.
+   * this for each of them.
    */
   private readonly graphs = new Map<string, TrackedGraph>();
   private readonly unconfirmed = new UnconfirmedGraphs();
-  private scopeList: ReturnType<SyncScope>;
+  /** The graphs that the node syncs. */
   private scope: ReadonlySet<string> = new Set();
 
-  constructor(private readonly syncScope: SyncScope) {}
+  /**
+   * The node syncs these graphs from now on. One that left recovers no more, also when it comes back:
+   * an attempt has to ask for it again. That something was stored for it is still known. The set is
+   * kept as it is, so the caller must not change it later.
+   */
+  syncScopeChanged(contextGraphIds: ReadonlySet<string>): void {
+    this.scope = contextGraphIds;
+    this.unconfirmed.scopeChanged(this.scope);
+    for (const [contextGraphId, graph] of this.graphs) {
+      if (this.scope.has(contextGraphId)) continue;
+      graph.recovering = false;
+      this.release(contextGraphId, graph);
+    }
+  }
 
   /** Sync wrote an asset with content that the node did not hold at that version. */
   assetStored(contextGraphId: string): void {
@@ -85,12 +95,12 @@ export class DurableRecoveryProgress {
     const graph = this.graphs.get(contextGraphId);
     if (!graph) {
       // No attempt runs: another part of sync stored it, and the graph may be complete.
-      this.unconfirmed.add(contextGraphId, this.currentScope());
+      this.unconfirmed.add(contextGraphId, this.scope);
       return;
     }
     graph.stored = true;
     // From here on until the boundary, also while the transfer that stored it still runs.
-    graph.recovering = true;
+    this.markRecovering(contextGraphId, graph);
   }
 
   /** The runner starts an attempt of the graph. It ends each one once, with `attemptEnded`. */
@@ -99,44 +109,32 @@ export class DurableRecoveryProgress {
       ?? { attempts: 0, recovering: false, stored: this.unconfirmed.delete(contextGraphId) };
     graph.attempts += 1;
     this.graphs.set(contextGraphId, graph);
-    return new RecoveryAttemptProgress(contextGraphId, graph, () => this.release(contextGraphId, graph));
+    return new RecoveryAttemptProgress(contextGraphId, graph, {
+      recovers: () => this.markRecovering(contextGraphId, graph),
+      release: () => this.release(contextGraphId, graph),
+    });
   }
 
   /**
    * How many graphs recover now: their last attempt ended short of the boundary, or a running one
-   * stored assets and has not reached it. A graph that left the sync scope is dropped.
+   * stored assets and has not reached it. Reading it changes nothing.
    */
   recoveringGraphs(): number {
-    const scope = this.currentScope();
     let recovering = 0;
-    for (const [contextGraphId, graph] of this.graphs) {
-      if (!graph.recovering) continue;
-      if (scope.has(contextGraphId)) {
-        recovering += 1;
-        continue;
-      }
-      graph.recovering = false;
-      this.release(contextGraphId, graph);
-    }
+    for (const graph of this.graphs.values()) if (graph.recovering) recovering += 1;
     return recovering;
+  }
+
+  /** The one place that marks a graph. One outside the sync scope is not marked: no change of the scope would clear it. */
+  private markRecovering(contextGraphId: string, graph: TrackedGraph): void {
+    if (this.scope.has(contextGraphId)) graph.recovering = true;
   }
 
   /** Keeps no more of a graph than that it has stored assets, once no attempt runs and it does not recover. */
   private release(contextGraphId: string, graph: TrackedGraph): void {
     if (graph.attempts > 0 || graph.recovering) return;
     this.graphs.delete(contextGraphId);
-    if (graph.stored) this.unconfirmed.add(contextGraphId, this.currentScope());
-  }
-
-  /** The sync scope as a set. It is made anew only once per change: a write of any graph without an attempt asks for it. */
-  private currentScope(): ReadonlySet<string> {
-    const list = this.syncScope();
-    if (list !== this.scopeList) {
-      this.scopeList = list;
-      this.scope = new Set(list);
-      this.unconfirmed.scopeChanged(this.scope);
-    }
-    return this.scope;
+    if (graph.stored) this.unconfirmed.add(contextGraphId, this.scope);
   }
 }
 
@@ -148,7 +146,7 @@ export class RecoveryAttemptProgress {
   constructor(
     private readonly contextGraphId: string,
     private readonly graph: TrackedGraph,
-    private readonly release: () => void,
+    private readonly record: { recovers(): void; release(): void },
   ) {}
 
   actionEnded(observation: RecoveryObservation): void {
@@ -159,7 +157,7 @@ export class RecoveryAttemptProgress {
     }
     if (observation !== 'no-verdict') this.lastPeer = observation === 'failed' ? 'failed' : 'answered';
     // Something stored before the attempt counts from its first answer. Without any, this may be the check of a complete graph.
-    if (this.lastPeer !== undefined && this.graph.stored) this.graph.recovering = true;
+    if (this.lastPeer !== undefined && this.graph.stored) this.record.recovers();
   }
 
   private boundaryReached(): void {
@@ -172,8 +170,8 @@ export class RecoveryAttemptProgress {
   attemptEnded(outcome: DurableRecoveryExecutionOutcome | undefined): void {
     // A wait for a sync slot says nothing about the graph; a peer that failed right before it does.
     const short = outcome === 'deferred' ? this.lastPeer === 'failed' : this.lastPeer !== undefined;
-    if (outcome !== 'terminal' && short) this.graph.recovering = true;
+    if (outcome !== 'terminal' && short) this.record.recovers();
     this.graph.attempts -= 1;
-    this.release();
+    this.record.release();
   }
 }

@@ -5,7 +5,6 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { createOperationContext, ed25519Sign, syncProgressUsage } from '@origintrail-official/dkg-core';
-import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { NetworkAdmissionCoordinator } from '../src/p2p/network-admission-coordinator.js';
 import { NetworkAdmissionService } from '../src/p2p/network-admission.js';
@@ -42,7 +41,7 @@ function recoveryHost() {
   const ensureAdmitted = vi.spyOn(networkAdmissionCoordinator, 'ensureAdmitted');
   const ensurePeerConnected = vi.fn(async (_peerId: string) => undefined);
   const slicedPeerIds: string[] = [];
-  const config = { syncContextGraphs: [CG] };
+  const config = { syncContextGraphs: [] as string[] };
   const host = {
     config,
     started: true,
@@ -54,7 +53,7 @@ function recoveryHost() {
     ensurePeerConnected,
     primeCatchupConnections: async () => undefined,
     ensurePeerAdmittedForRecovery: LifecycleSyncMethods.prototype.ensurePeerAdmittedForRecovery,
-    durableRecovery: new DurableRecoveryRunner({ progress: new DurableRecoveryProgress(() => config.syncContextGraphs) }),
+    durableRecovery: new DurableRecoveryRunner(),
     isPrivateContextGraph: async () => false,
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
@@ -64,8 +63,10 @@ function recoveryHost() {
     },
   };
   stubDurableSync(host as never, host.syncFromPeerDetailed as never);
+  const syncs = (...graphs: string[]) => LifecycleSyncMethods.prototype.replaceSyncContextGraphs.call(host as never, new Set(graphs));
+  syncs(CG);
   return {
-    host, log, sendIdentityProbe, ensureAdmitted, ensurePeerConnected, slicedPeerIds,
+    host, syncs, log, sendIdentityProbe, ensureAdmitted, ensurePeerConnected, slicedPeerIds,
     advance: (ms: number) => { now += ms; },
     makeReachable: () => { reachable = true; },
     recover: () => LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(host as never, CG),
@@ -159,7 +160,7 @@ describe('durable recovery and a peer whose identity probe backs off (GH#3579)',
     await h.recover();
     expect(h.slicedPeerIds).toEqual([PEER]);
     expect(h.recovering()).toBe(1);
-    h.host.config.syncContextGraphs = [];
+    h.syncs();
     expect(h.recovering()).toBe(0);
   });
 

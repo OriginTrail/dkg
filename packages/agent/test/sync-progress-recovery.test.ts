@@ -38,9 +38,10 @@ const ran = (result: Partial<DurableRecoverySlice['result']>, decision: DurableR
 let progress: DurableRecoveryProgress;
 /** The graphs that the node syncs. A node subscribes to a graph when a test first recovers it there. */
 let syncScope: readonly string[];
-/** As an agent does it: a changed scope is a new list. */
-const joinScope = (...graphs: string[]) => { syncScope = [...syncScope, ...graphs]; };
-const leaveScope = (graph: string) => { syncScope = syncScope.filter((id) => id !== graph); };
+/** As an agent does it: its progress record is told of every change. */
+const setScope = (graphs: readonly string[]) => { syncScope = graphs; progress.syncScopeChanged(new Set(graphs)); };
+const joinScope = (...graphs: string[]) => setScope([...syncScope, ...graphs]);
+const leaveScope = (graph: string) => setScope(syncScope.filter((id) => id !== graph));
 
 /** A request that is refused a sync slot counts the deferral itself. */
 const refusedSlot = (graph: string): Partial<DurableRecoverySlice['result']> => {
@@ -145,7 +146,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   syncProgressUsage.reset();
   syncScope = [];
-  progress = new DurableRecoveryProgress(() => syncScope);
+  progress = new DurableRecoveryProgress();
 });
 afterEach(() => { vi.useRealTimers(); });
 
@@ -208,6 +209,26 @@ describe('two sync_progress lines without progress', () => {
     expect(before).toBe(0);
     expect((await recover('a', 'done')).outcome).toBe('deferred');
     expect(takeLine()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+  });
+
+  it('show every waiting graph within any 75 seconds, also once it asks as seldom as it ever does', async () => {
+    // The random part of each delay at its largest.
+    const random = vi.spyOn(Math, 'random').mockReturnValue(1 - Number.EPSILON);
+    try {
+      const { recover, slots } = node();
+      slots.free = false;
+      for (const graph of ['a', 'b', 'c']) expect((await recover(graph, 'done')).outcome).toBe('deferred');
+      syncProgressUsage.reset();
+      const windows: SyncProgressSnapshot[] = [];
+      for (let window = 0; window < 20; window += 1) {
+        await vi.advanceTimersByTimeAsync(75_000);
+        windows.push(syncProgressUsage.take());
+      }
+      expect(windows.map(({ deferredGraphs }) => deferredGraphs)).toEqual(windows.map(() => 3));
+      // The delay grows: many asks in the first window, and one of each graph in the later ones.
+      expect(windows[0]!.durableDeferrals).toBeGreaterThan(9);
+      expect(windows.slice(2).map(({ durableDeferrals }) => durableDeferrals)).toEqual(windows.slice(2).map(() => 3));
+    } finally { random.mockRestore(); }
   });
 
   it('do not appear while one large graph loads slice by slice', async () => {
@@ -372,11 +393,11 @@ describe('graphs recovering', () => {
     expect(takeLine()).toMatchObject({ graphsRecovering: 1, graphsReached: 0 });
   });
 
-  it('still counts the finish of a graph with stored assets that left the sync scope and came back', async () => {
+  it.each([{ read: true }, { read: false }])('still counts the finish of a graph with stored assets that left the sync scope and came back, read meanwhile: $read', async ({ read }) => {
     const { recover } = node();
     await recover('g', { stores: 1, outcome: 'short' });
     leaveScope('g');
-    expect(recovering()).toBe(0);
+    if (read) expect(recovering()).toBe(0);
     joinScope('g');
     // It came back, but no attempt has asked for it since.
     expect(recovering()).toBe(0);
@@ -407,6 +428,33 @@ describe('graphs recovering', () => {
       othersStore();
     }, 'done');
     expect(takeLine().graphsReached).toBe(1);
+  });
+
+  it.each<{ ends: string; steps: Step[]; reached: number }>([
+    { ends: 'ends short', steps: ['short'], reached: 0 },
+    { ends: 'stores something and ends short', steps: [{ stores: 1, outcome: 'short' }], reached: 1 },
+    { ends: 'goes further, then throws', steps: ['reads', 'fails'], reached: 0 },
+  ])('never counts a graph that left the sync scope during an attempt that $ends, also once it is back', async ({ steps, reached }) => {
+    const { recover } = node();
+    await recover('g', () => leaveScope('g'), ...steps);
+    expect(recovering()).toBe(0);
+    joinScope('g');
+    expect(recovering()).toBe(0);
+    // Nothing of it is held for good either: it makes room like any other graph outside the scope.
+    await recover('g', 'done');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: reached });
+    // Back in the scope, it counts as any other graph does.
+    await recover('g', 'short');
+    expect(recovering()).toBe(1);
+  });
+
+  it('changes nothing when it is read', async () => {
+    const { recover } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
+    const read = () => { expect([recovering(), recovering()]).toEqual([1, 1]); };
+    await recover('g', { stores: 1, outcome: 'reads' }, read, 'short', read, 'empty');
+    read();
+    await recover('g', 'done');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
   });
 
   it('takes no late end of an attempt for the end of the next one', () => {
@@ -481,7 +529,7 @@ describe('graphs recovering', () => {
     const graphs = Array.from({ length: SYNC_PROGRESS_MAX_COUNTED_IDS + 5 }, (_, index) => `g${index}`);
     joinScope(...graphs);
     for (const graph of graphs) progress.assetStored(graph);
-    syncScope = [];
+    setScope([]);
     progress.assetStored('one more');
 
     for (const graph of graphs.slice(0, 6)) await recover(graph, 'done');
@@ -518,9 +566,9 @@ describe('graphs recovering', () => {
     { change: 'joined', before: [], after: ['g'] }, { change: 'left', before: ['g'], after: [] },
   ])('counts one finish of a graph that $change the sync scope after it stored something', async ({ before, after }) => {
     const { recover } = node();
-    syncScope = before;
+    setScope(before);
     progress.assetStored('g');
-    syncScope = after;
+    setScope(after);
     expect(recovering()).toBe(0);
     await recover('g', 'done');
     expect(takeLine().graphsReached).toBe(1);
@@ -546,21 +594,16 @@ describe('graphs recovering', () => {
     const graphs = Array.from({ length: SYNC_PROGRESS_MAX_COUNTED_IDS + 5 }, (_, index) => `g${index}`);
     joinScope(...graphs);
     for (const graph of graphs) progress.assetStored(graph);
-    syncScope = [];
+    setScope([]);
     progress.assetStored('g0');
     await recover('g0', 'done');
     expect(takeLine().graphsReached).toBe(1);
   });
 
-  it('reads the sync scope once per change, and at a write no other graph than those it displaces, however many the node syncs', async () => {
+  it('looks at a write only at its graph and those it displaces, however many the node syncs', async () => {
     const { recover } = node();
     const graphs = Array.from({ length: 5_000 }, (_, index) => `g${index}`);
-    let scopeReads = 0;
-    /** The scope as a new list that counts how often it is read whole. */
-    const replaceScope = (ids: readonly string[]) => {
-      syncScope = Object.assign([...ids], { [Symbol.iterator]: () => { scopeReads += 1; return ids[Symbol.iterator](); } });
-    };
-    replaceScope(graphs);
+    setScope(graphs);
     const lookups = vi.spyOn(Set.prototype, 'has');
     let mostLookups = 0;
     const store = (graph: string) => {
@@ -573,12 +616,10 @@ describe('graphs recovering', () => {
       for (const graph of graphs) store(graph);
       for (let index = 0; index < 3_000; index += 1) store(`outside-${index}`);
     } finally { lookups.mockRestore(); }
-    expect(scopeReads).toBe(1);
     expect(mostLookups).toBeLessThan(10);
 
-    replaceScope(graphs.slice(1));
+    setScope(graphs.slice(1));
     for (let index = 0; index < 3_000; index += 1) progress.assetStored(`later-${index}`);
-    expect(scopeReads).toBe(2);
     syncProgressUsage.reset();
     for (const graph of ['g1', 'g4999']) await recover(graph, 'done');
     expect(takeLine().graphsReached).toBe(2);
@@ -637,6 +678,7 @@ it.each<{ name: string; steps: Step[]; exact?: () => ExactRecoveryActionOutcome;
   { name: 'a peer that did not serve', steps: ['short'], showed: ['failed'] },
   { name: 'a peer that denied the graph', steps: ['denied'], showed: ['failed'] },
   { name: 'a slice that threw', steps: ['fails'], showed: ['failed'] },
+  { name: 'a slice that threw after the peer had gone further', steps: ['reads', 'fails'], showed: ['answered', 'failed'] },
   { name: 'a graph that is not synced this way', steps: ['excluded'], showed: ['no-verdict'] },
   { name: 'a peer that is asked again from the start', steps: ['refuses boundary', 'short'], showed: ['no-verdict', 'failed'] },
   { name: 'a peer that has nothing', steps: ['empty'], showed: ['empty'] },

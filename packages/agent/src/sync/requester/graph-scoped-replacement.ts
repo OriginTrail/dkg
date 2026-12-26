@@ -6,9 +6,10 @@ import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js
 
 /**
  * What the store holds of the replacement's version before it is written:
- * - `exact`: just what the replacement would write, so committing it would change nothing;
- * - `same-values`: every value of the replacement and no other, but some in another number of rows. A
- *   store can keep two rows with one value as one, and then writing them again leaves that same copy;
+ * - `exact`: the rows of the replacement, term for term, so committing it would change nothing;
+ * - `same-values`: every value of the replacement and no other, but not the same rows. Writing it again
+ *   can repair a term, such as a time without its zone, or leave the same copy in a store that keeps
+ *   a literal in its own form, or two rows with one value as one. Either way it adds no content;
  * - `other`: other content, another version, or none. Writing the replacement adds or repairs content;
  * - `unknown`: a copy of this version that the store did not let us read, or that nobody asked about.
  */
@@ -61,29 +62,23 @@ type Row = Omit<Quad, 'graph'>;
 
 const termRow = ({ subject, predicate, object }: Row): string => `${subject}\0${predicate}\0${object}`;
 
-/** A graph holds a row once, however often it is written. */
-const distinctRows = (rows: readonly Row[]): Row[] => [...new Map(rows.map(row => [termRow(row), row])).values()];
+/** A row with its object in the canonical form that the protocol hashes into a Merkle leaf. */
+const valueRow = (row: Row): string => termRow({ ...row, object: canonicalizeObjectTermForHash(row.object) });
+
+/** Whether both have the same rows in that form. A graph holds a row once, however often it is written. */
+function sameRows(stored: readonly Row[], expected: readonly Row[], form: (row: Row) => string): boolean {
+  const held = new Set(stored.map(form));
+  const wanted = new Set(expected.map(form));
+  return held.size === wanted.size && [...wanted].every(row => held.has(row));
+}
 
 /**
- * Compares `stored` with `expected`, row for row. Terms are compared in the canonical form that the
- * protocol hashes into a Merkle leaf, because every store may return a literal in its own form of
- * the same value, such as an `xsd:dateTime` with or without `.000`. Two expected rows can have one
- * canonical form, so each stored row stands for one expected row only: the check of held content
- * counts the rows too, and refuses a copy that lacks one of the two.
+ * Only equal terms make a copy exact. One value can have several forms that a store keeps apart, such
+ * as a time with and without `Z`, and which forms it writes in its own way differs from store to store.
  */
 function compareRows(stored: readonly Row[], expected: readonly Row[]): Exclude<HeldCopy, 'unknown'> {
-  const byValue = (rows: readonly Row[]): Map<string, number> => {
-    const counts = new Map<string, number>();
-    for (const row of rows) {
-      const value = termRow({ ...row, object: canonicalizeObjectTermForHash(row.object) });
-      counts.set(value, (counts.get(value) ?? 0) + 1);
-    }
-    return counts;
-  };
-  const held = byValue(stored);
-  const wanted = byValue(expected);
-  if (held.size !== wanted.size || [...wanted.keys()].some(value => !held.has(value))) return 'other';
-  return [...wanted].every(([value, rows]) => held.get(value) === rows) ? 'exact' : 'same-values';
+  if (sameRows(stored, expected, termRow)) return 'exact';
+  return sameRows(stored, expected, valueRow) ? 'same-values' : 'other';
 }
 
 /**
@@ -93,9 +88,9 @@ function compareRows(stored: readonly Row[], expected: readonly Row[]): Exclude<
 async function compareHeldCopy(
   store: TripleStore, replacement: AtomicAssetReplacement, currentMetadata: readonly Quad[], options: QueryOptions,
 ): Promise<HeldCopy> {
-  const metadata = compareRows(currentMetadata, distinctRows(replacement.metadataQuads));
+  const metadata = compareRows(currentMetadata, replacement.metadataQuads);
   if (metadata === 'other') return metadata;
-  const expected = distinctRows(replacement.graphQuads);
+  const expected = replacement.graphQuads;
   let stored: Awaited<ReturnType<TripleStore['query']>>;
   try {
     // One row more than expected tells an extra stored row from an exact copy.

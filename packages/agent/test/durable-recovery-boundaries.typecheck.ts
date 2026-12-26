@@ -83,6 +83,11 @@ const requiredConfirmer: ConfirmHeldAssetsCurrent = confirmation.forRound({ budg
   binding: () => ({ onChainId: '1', generation: 0 }) });
 void requiredConfirmer;
 
+import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
+declare const running: ResolvedDKGAgentConfig;
+// @ts-expect-error What a running node syncs changes only through `replaceSyncContextGraphs`, which tells durable recovery.
+running.syncContextGraphs = [];
+
 import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 declare const write: Pick<Parameters<typeof materializeVerifiedGraphScopedAsset>[0], 'store' | 'asset'>;
 void materializeVerifiedGraphScopedAsset(write);

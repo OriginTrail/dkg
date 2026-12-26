@@ -2,8 +2,11 @@ import { LOCAL_TRUSTED_KA_CONTROLS_GRAPH } from '@origintrail-official/dkg-stora
 import { replaceLocallyTrustedKnowledgeAssetControlEnvelope } from '@origintrail-official/dkg-publisher';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createOperationContext, syncProgressUsage } from '@origintrail-official/dkg-core';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { DKGAgent } from '../src/index.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
 import { classifyDurableProgress } from '../src/sync/durable-progress.js';
+import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
 import { CG, PEER, createHeldProductionHarness, stopHeldProductionAgents } from './_helpers/durable-held-production.js';
@@ -129,16 +132,32 @@ it('counts a graph while its transfer has stored something and still runs, as lo
   syncProgressUsage.reset();
   const recovering = () => h.agent.countRecoveringContextGraphs();
   // The scope is the one of the moment, not the one the agent was made with.
-  h.internal.config.syncContextGraphs = [CG];
+  expect(h.agent.trackSyncContextGraph(CG)).toBe(true);
   const run = h.run();
   await h.entered.promise;
   expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 0, assetsStored: 1 });
   expect(recovering()).toBe(1);
-  h.internal.config.syncContextGraphs = [];
+  h.agent.replaceSyncContextGraphs(new Set());
   expect(recovering()).toBe(0);
   h.release.resolve();
   expect((await run).outcome).toBe('terminal');
   expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 0 });
+}, 15_000);
+
+it('tells durable recovery what the agent syncs from the start, and of every change after it', async () => {
+  const told = vi.spyOn(DurableRecoveryProgress.prototype, 'syncScopeChanged');
+  const lastTold = () => [...told.mock.lastCall![0]];
+  await DKGAgent.create({ name: 'SyncScope', chainAdapter: new MockChainAdapter(), syncContextGraphs: ['configured'] });
+  expect(lastTold()).toEqual(['configured']);
+
+  const { agent } = await createHeldProductionHarness();
+  expect(lastTold()).toEqual([]);
+  agent.subscribeToContextGraph('joined');
+  agent.subscribeToContextGraph('stays');
+  expect(lastTold()).toEqual(['joined', 'stays']);
+  agent.unsubscribeFromContextGraph('joined');
+  expect(lastTold()).toEqual(['stays']);
+  expect(agent.getSyncContextGraphIds()).toEqual(['stays']);
 }, 15_000);
 
 it('retries failed SWM twin cleanup on the next held recovery', async () => {

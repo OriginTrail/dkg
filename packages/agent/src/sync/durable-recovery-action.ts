@@ -19,6 +19,33 @@ export function exactRecoveryActionOutcome(
   return { diagnostics: recoveryActionDiagnostics(result), selection: found && result.complete ? 'complete' : 'incomplete', admission };
 }
 
+/** How the request of an action ended: as far as local admission let it go, or with an error. */
+export type RecoveryRequestEnd = DurableSyncAdmissionOutcome | 'threw';
+
+/** Runs the request of an action. `failed` makes the outcome of one that throws, which is never taken for one that did not start. */
+export async function runRecoveryRequest<T extends { readonly admission: DurableSyncAdmissionOutcome }>(
+  request: () => Promise<T>, failed: (error: unknown) => Omit<T, 'admission'>,
+): Promise<{ readonly outcome: Omit<T, 'admission'>; readonly requestEnd: RecoveryRequestEnd }> {
+  try {
+    const outcome = await request();
+    return { outcome, requestEnd: outcome.admission };
+  } catch (error) { return { outcome: failed(error), requestEnd: 'threw' }; }
+}
+
+/** What the round does after an exact or graph action, and how the action counts for the health of its peer. */
+export type RecoveryActionDecision =
+  /** `boundary`: this node holds everything that the peer lists for the graph, or the peer lists nothing. */
+  | { readonly next: 'terminal'; readonly accounting: 'terminal'; readonly boundary: 'complete' | 'empty' }
+  /** `unchanged`: the same peer is asked again, from its own state. */
+  | { readonly next: 'continue'; readonly accounting: 'success' | 'partial-progress' | 'failure' | 'unchanged' }
+  | { readonly next: 'next-peer'; readonly accounting: 'failure' }
+  | { readonly next: 'deferred'; readonly accounting: 'unchanged' };
+
+export type RecoveryActionOutcome = RecoveryActionDecision & {
+  readonly requestEnd: RecoveryRequestEnd;
+  readonly diagnostics: DurableRecoveryDiagnostics;
+};
+
 /**
  * What an action showed of its graph:
  * - `no-verdict`: nothing. No peer was asked, or the same one is asked again.
@@ -28,13 +55,10 @@ export function exactRecoveryActionOutcome(
  */
 export type RecoveryObservation = 'no-verdict' | 'answered' | 'failed' | 'complete' | 'empty';
 
-/** What the round does after an exact or graph action, how the action counts for the health of its peer, and what it showed. */
-export type RecoveryActionDecision =
-  | { readonly next: 'terminal'; readonly accounting: 'terminal'; readonly observation: 'complete' | 'empty' }
-  | { readonly next: 'continue'; readonly accounting: 'success' | 'partial-progress'; readonly observation: 'answered' | 'no-verdict' }
-  | { readonly next: 'continue'; readonly accounting: 'failure'; readonly observation: 'failed' | 'no-verdict' }
-  | { readonly next: 'continue'; readonly accounting: 'unchanged'; readonly observation: 'no-verdict' }
-  | { readonly next: 'next-peer'; readonly accounting: 'failure'; readonly observation: 'failed' | 'no-verdict' }
-  | { readonly next: 'deferred'; readonly accounting: 'unchanged'; readonly observation: 'no-verdict' };
-
-export type RecoveryActionOutcome = RecoveryActionDecision & { readonly diagnostics: DurableRecoveryDiagnostics };
+/** The one place that says it, from how the request ended and what the round does next. */
+export function observationOf(outcome: RecoveryActionDecision & { readonly requestEnd: RecoveryRequestEnd }): RecoveryObservation {
+  if (outcome.next === 'terminal') return outcome.boundary;
+  const asked = outcome.requestEnd === 'work-started' || outcome.requestEnd === 'threw';
+  if (!asked || outcome.accounting === 'unchanged') return 'no-verdict';
+  return outcome.accounting === 'failure' ? 'failed' : 'answered';
+}

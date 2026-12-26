@@ -5,7 +5,6 @@ import { reconcileAfterMaterialization, reconcileAfterHeldAsset } from './sync/r
 import type { DurableRecoveryHost, RecoveryAdmissionRequest } from './durable-recovery-host.js';
 import { createRecoveryAuthority } from './durable-recovery-authority.js';
 import { RecoveryMaterializationOwner } from './durable-recovery-materialization.js';
-import { DurableRecoveryProgress } from './sync/durable-recovery-progress.js';
 import { DurableRecoveryRunner } from './sync/durable-recovery-runner.js';
 import { createDurableHeldStore } from './durable-recovery-held-store.js';
 import { AgentWorkLifetime } from './agent-work-lifetime.js';
@@ -1422,7 +1421,7 @@ export class DKGAgentBase {
   // chain — which would risk a duplicate profile / double-stake.
   protected profileProvisioningInFlight = false;
   protected readonly config: ResolvedDKGAgentConfig;
-  protected readonly durableRecovery = new DurableRecoveryRunner({ progress: new DurableRecoveryProgress(() => this.config.syncContextGraphs) });
+  protected readonly durableRecovery = new DurableRecoveryRunner();
   protected started = false;
   /**
    * Lazily resolved so partial test hosts built on the prototype (and any
@@ -2091,6 +2090,7 @@ export class DKGAgentBase {
     private readonly heldStoreContentFence?: StoreContentFence,
   ) {
     this.config = config;
+    this.durableRecovery.progress.syncScopeChanged(new Set(config.syncContextGraphs));
     this.wallet = wallet;
     this.node = node;
     this.store = store;

@@ -89,7 +89,7 @@ it('carries peer A’s verified prefix through the real agent owner and paging i
 
 it('keeps a half-loaded graph in the progress figures when the next peer has nothing for it, until a peer that has it confirms it', async () => {
   const { h, prefix, suffix, metadata } = await graphOfTwoAssets();
-  h.internal.config.syncContextGraphs = [CG];
+  expect(h.agent.trackSyncContextGraph(CG)).toBe(true);
   let serves: 'half' | 'nothing' | 'all' = 'half';
   vi.spyOn(h.internal.messenger, 'sendToPeer').mockImplementation(async (_peer, _protocol, bytes) => {
     const request = h.internal.parseSyncRequest(bytes);

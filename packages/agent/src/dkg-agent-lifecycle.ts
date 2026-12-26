@@ -6615,10 +6615,16 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
   /**
    * How many graphs of this node's sync scope durable recovery could not confirm as complete, for
-   * the daemon's `sync_progress` line. Graphs that left the scope are forgotten here.
+   * the daemon's `sync_progress` line.
    */
   countRecoveringContextGraphs(this: DKGAgent): number {
     return this.durableRecovery.progress.recoveringGraphs();
+  }
+
+  /** The only way to change what a running node syncs: what durable recovery knows of its graphs follows it. */
+  replaceSyncContextGraphs(this: DKGAgent, contextGraphIds: ReadonlySet<string>): void {
+    (this.config as { syncContextGraphs?: readonly string[] }).syncContextGraphs = [...contextGraphIds];
+    this.durableRecovery.progress.syncScopeChanged(contextGraphIds);
   }
 
   /**
