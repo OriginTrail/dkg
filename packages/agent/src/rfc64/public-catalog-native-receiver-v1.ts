@@ -2401,6 +2401,7 @@ async function activateExactPublicProjection(
   try {
     readBack = await readExactGraph(store, swmGraph, {
       profile: 'bounded-single-result',
+      askSizeFirst: true,
       expectedQuadCount: expectedTripleCount,
       maxQuadCount: expectedTripleCount,
       // The store may return a term in a longer form than the canonical one.

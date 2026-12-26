@@ -446,10 +446,10 @@ describe('a list that a node already holds', () => {
   }, 60_000);
 
   describe.each([
-    ['in one query from a store that can limit its answers', 'http', 1],
-    ['in pages from one that cannot', 'embedded', 2],
-  ])('with more than one page of triples', (what, kind, queries) => {
-    it(`reads it ${what}`, async () => {
+    ['a store that can limit its answers', 'http'],
+    ['one that cannot, but knows how large they are', 'embedded'],
+  ])('with more than one page of triples', (what, kind) => {
+    it(`reads it in one query from ${what}`, async () => {
       const author = await lists();
       const quads = [...PROJECTION_QUADS, ...Array.from({ length: 300 }, (_, n) => textRow(`line ${n}`))];
       const list = await author.record(await seedDurableWorkspaceAssetV1(author.agent, 'name', 1n, 'public', {
@@ -462,21 +462,21 @@ describe('a list that a node already holds', () => {
         const seen = watch(node.store);
         await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 1 });
         // One look at the empty place, and what was written is read back.
-        expect(seen.reads()[0]).toBe(1 + queries);
+        expect(seen.reads()[0]).toBe(2);
         const listed = await rows();
         expect(listed).toHaveLength(quads.length);
 
         // The same list again: read, and left alone.
         seen.reset();
         await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'existing' });
-        expect([seen.written, seen.reads()[0]]).toEqual([[], queries]);
+        expect([seen.written, seen.reads()[0]]).toEqual([[], 1]);
 
         // A list that is taken back leaves what was there before it.
         await node.store.insert([{ ...textRow('odd'), graph: GRAPH }]);
         const odd = await rows();
         seen.reset();
         await expect(node.receive(list, async () => { throw new Error('not now'); })).rejects.toThrow();
-        expect(seen.reads()[0]).toBe(3 * queries);
+        expect(seen.reads()[0]).toBe(3);
         expect(await rows()).toEqual(odd);
       } finally {
         await endpoint?.close();
