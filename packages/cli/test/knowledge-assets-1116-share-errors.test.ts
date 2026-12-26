@@ -7,6 +7,7 @@ import { createPromotePostCommitFailure, createPromoteRetryableFailure } from '@
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { daemonState } from '../src/daemon/state.js';
 import { runPromoteJob } from '../src/daemon/worker/async-promote-worker.js';
+import { executePromoteRequest } from '../src/daemon/worker/execute-promote-request.js';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME, ROOTLESS_AUTHOR } from './_helpers/knowledge-asset-route.js';
 
 /** The answers that the MCP, OpenClaw and Hermes adapters' tests take for the daemon's. */
@@ -218,9 +219,13 @@ describe('knowledge asset share-errors', () => {
   /** A one-shot create whose share job has failed, with the job's recover, status and clear routes wired to the queue. */
   async function failedOneShotShareJob(promote: (queue: TripleStoreAsyncPromoteQueue) => Promise<unknown>) {
     let queue!: TripleStoreAsyncPromoteQueue;
+    const promotes: Array<{ contextGraphId: string; name: string; options: Record<string, unknown> }> = [];
     const assertion: Record<string, unknown> = { create: async () => 'did:dkg:assertion:held', write: async () => {},
       finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
-      promote: async () => promote(queue) };
+      promote: async (contextGraphId: string, name: string, options: Record<string, unknown>) => {
+        promotes.push({ contextGraphId, name, options });
+        return promote(queue);
+      } };
     await startWith(assertion);
     queue = new TripleStoreAsyncPromoteQueue(harness.shareStore!);
     Object.assign(assertion, { recoverPromoteAsync: (id: string) => queue.recover(id),
@@ -233,7 +238,7 @@ describe('knowledge asset share-errors', () => {
     };
     const first = await share(ASSERTION_NAME);
     expect(first.body).toMatchObject({ recoveryState: 'inspection-required' });
-    return { queue, share, jobRoute, jobId: String(first.body.recoveryJobId), assertion };
+    return { queue, share, jobRoute, jobId: String(first.body.recoveryJobId), assertion, promotes };
   }
 
   it('lets recover-share-job, not another share, get an inspection-required share going again', async () => {
@@ -254,8 +259,13 @@ describe('knowledge asset share-errors', () => {
     const job = (await held.queue.claimNext('worker'))!;
     const outcome = await runPromoteJob({ job, queue: held.queue, workerId: 'worker', now: Date.now,
       heartbeatIntervalMs: 60_000, log: () => {},
-      runPromote: async () => ({ promotedCount: 1, sealed: true, publishReady: true }) });
+      runPromote: (request, executionAuthority) =>
+        executePromoteRequest({ assertion: held.assertion } as never, request, { executionAuthority }) });
     expect(outcome.outcome).toBe('succeeded');
+    // The recovered job shared the asset that was held, once.
+    expect(held.promotes).toHaveLength(2);
+    expect(held.promotes[1]).toMatchObject({ contextGraphId: CG_ID, name: ASSERTION_NAME,
+      options: { agentAddress: ROOTLESS_AUTHOR, recoveryBinding: held.promotes[0]!.options.recoveryBinding } });
     expect((await held.queue.getStatus(held.jobId))?.state).toBe('succeeded');
     expect((await post('swm/share', { contextGraphId: CG_ID })).status).toBe(200);
   });
