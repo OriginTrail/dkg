@@ -212,7 +212,7 @@ describe('a subscription restored unsynced is caught up', () => {
     member.restore({ ...RESTORED_UNSYNCED });
     const runs = runner([cleanEmptyRound]);
     const askForPass = vi.fn(() => true);
-    (member.agent as any).requestVmReconcilePassAfterSubscribe = askForPass;
+    member.agent.requestVmReconcilePassAfterSubscribe = askForPass;
 
     const { catchupTracker, logs } = start(member);
     await waitUntil(() => (member.subscription()?.synced === true ? true : undefined), 'the graph to be proven');
