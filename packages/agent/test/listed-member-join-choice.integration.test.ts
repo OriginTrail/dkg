@@ -190,7 +190,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(await eventually(state, isApproved)).toMatchObject({ status: 'approved', origin: 'manual' });
   }, 90_000);
 
-  it('ends a request that one of the curator\'s nodes has rejected when its answer comes before its notice', async () => {
+  it('ends a request that a node of the curator rejected when its answer comes before its notice', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const other = await startNode('Other', chain);
@@ -200,23 +200,30 @@ describe('what the user chose, across a join the node does by itself', () => {
     withoutChain(curator.agent);
     agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false });
     const state = () => joinState(agent, contextGraphId, address);
-    const send = (to: string) => agent.forwardAutomaticJoinRequest(contextGraphId, address, to, unconditionally);
-    const took = { delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: true, status: 'pending' })) };
-    const sendReliable = vi.spyOn(messengerOf(agent), 'sendReliable');
-    expect(await send(curator.agent.peerId)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
+    const delegation = await agent.signJoinRequest(contextGraphId, address);
+    const sendByHand = (to: string) => agent.forwardJoinRequest(contextGraphId, delegation, undefined, to);
+    expect(await sendByHand(curator.agent.peerId)).toMatchObject({ delivered: 1 });
     const notify = curator.agent.notifyJoinRejection.bind(curator.agent);
     vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementation(async () => {});
     await curator.agent.rejectJoinRequest(contextGraphId, address, curator.address);
-    sendReliable.mockResolvedValueOnce(took);
-    expect(await send(other.agent.peerId)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
+    // The user sends the same request to another node, which alone may decide it from then on.
+    vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValueOnce({
+      delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: true, status: 'pending' })),
+    });
+    expect(await sendByHand(other.agent.peerId)).toMatchObject({ delivered: 1 });
     const asked = (await state())!;
-    expect(asked).toMatchObject({ status: 'pending', curatorPeerId: other.agent.peerId });
+    expect(asked).toMatchObject({ status: 'pending', origin: 'manual', curatorPeerId: other.agent.peerId });
+    expect(asked.sentToPeerIds).toBeUndefined();
 
     const told = vi.spyOn(agent.eventBus, 'emit');
     const rejections = () => told.mock.calls.filter(([event]) => event === DKGEvent.JOIN_REJECTED).map(([, data]) => data);
-    expect(await send(curator.agent.peerId)).toEqual({ kind: 'decided', status: 'rejected' });
+    expect(await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, unconditionally))
+      .toEqual({ kind: 'decided', status: 'rejected' });
     const rejected = await state();
-    expect(rejected).toEqual({ ...asked, status: 'rejected', curatorPeerId: curator.agent.peerId, sentAt: expect.any(Number) });
+    expect(rejected).toEqual({
+      ...asked, status: 'rejected', origin: 'manual-retry', sentAt: expect.any(Number),
+      curatorPeerId: curator.agent.peerId, sentToPeerIds: [other.agent.peerId, curator.agent.peerId],
+    });
     expect(intentsOf(agent).has(contextGraphId)).toBe(false);
     expect(rejections()).toEqual([{ contextGraphId, agentAddress: address, source: 'join-rejected' }]);
     await notify(contextGraphId, address, asked.requestGeneration);
