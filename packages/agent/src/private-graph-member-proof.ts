@@ -25,7 +25,7 @@ import { joinDelegationScope } from './dkg-agent-helpers.js';
 import { strip, stripLiteral } from './dkg-agent-utils.js';
 import type { ContextGraphDelegationMeta, ContextGraphMetaRecord } from './internal/context-graph-meta-record.js';
 import { createMainThreadTimeSlice } from './main-thread-time-slice.js';
-import { FORMER_MEMBER_PREDICATES, judgeFormerMembers, settleFormerMembers, type FormerMembersJudgement } from './member-readmission.js';
+import { FORMER_MEMBER_PREDICATES, judgeFormerMembers, settleFormerMembers, type PendingReadmissions } from './member-readmission.js';
 import { newestStatedGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /**
@@ -320,8 +320,8 @@ export interface AdmittedPeerMetadata {
   readonly quads: Quad[];
   /** The graphs whose member list this node should ask the curator for. */
   readonly askCurator: ReadonlySet<string>;
-  /** What the page says about removed members, by graph. For {@link settlePeerMetadata}. */
-  readonly formerMembers: ReadonlyMap<string, FormerMembersJudgement>;
+  /** What is left to do once the page is stored, by graph. For {@link settlePeerMetadata}. */
+  readonly pending: ReadonlyMap<string, PendingReadmissions>;
 }
 
 /**
@@ -355,7 +355,7 @@ export async function admitPeerMetadata(
     else rows.push(quad);
   }
   const askCurator = new Set<string>();
-  const formerMembers = new Map<string, FormerMembersJudgement>();
+  const pending = new Map<string, PendingReadmissions>();
   const dropped = new Set<Quad>();
   const added: Quad[] = [];
   for (const [contextGraphId, rows] of governed) {
@@ -386,7 +386,7 @@ export async function admitPeerMetadata(
     const unproven = await unprovenDelegations(contextGraphId, host.chain?.deploymentId, rows,
       fromCurator ? undefined : { held: known.delegations, limit: MAX_NEW_DELEGATIONS_PER_INSERT });
     const former = await judgeFormerMembers(host.store, contextGraphId, rows, fromCurator ? 'curator-page' : 'other-node');
-    formerMembers.set(contextGraphId, former);
+    if (former.pending !== undefined) pending.set(contextGraphId, former.pending);
     for (const quad of [...unproven, ...former.outdated]) dropped.add(quad);
     added.push(...former.added);
     if (former.askCurator) askCurator.add(contextGraphId);
@@ -425,10 +425,10 @@ export async function admitPeerMetadata(
     }
   }
   const unchanged = dropped.size === 0 && added.length === 0;
-  return { quads: unchanged ? quads : [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator, formerMembers };
+  return { quads: unchanged ? quads : [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator, pending };
 }
 
 /** The other half of {@link admitPeerMetadata}, once the page is stored: the members it takes back count again. */
-export async function settlePeerMetadata(store: TripleStore, { formerMembers }: AdmittedPeerMetadata): Promise<void> {
-  for (const [contextGraphId, former] of formerMembers) await settleFormerMembers(store, contextGraphId, former);
+export async function settlePeerMetadata(store: TripleStore, { pending }: AdmittedPeerMetadata): Promise<void> {
+  for (const [contextGraphId, readmissions] of pending) await settleFormerMembers(store, contextGraphId, readmissions);
 }

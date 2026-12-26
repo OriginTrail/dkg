@@ -13,7 +13,7 @@ import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { hasLocalMemberList } from '../src/curator-meta-member-list.js';
 import { runCuratorMetaRefreshFromPeer, type CuratorMetaRefreshAgent } from '../src/curator-meta-refresh.js';
 import { agentFromPrivateKey, DKGAgent } from '../src/index.js';
-import { judgeFormerMembers } from '../src/member-readmission.js';
+import { judgeFormerMembers, readmissionTime, removalRows } from '../src/member-readmission.js';
 import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 
@@ -21,6 +21,7 @@ const CURATOR_PEER = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
 const CURATORS_SECOND_PEER = '12D3KooWRdP3mMN9KkQCWKFjFxhgpXp8Q2y8zQZkgRYfGQ4bQh3a';
 const MEMBER_PEER = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
 const DAY_MS = 24 * 60 * 60 * 1_000;
+const LOCAL_READMISSIONS = 'urn:dkg:local:member-readmissions';
 
 const agents: DKGAgent[] = [];
 afterEach(async () => {
@@ -415,14 +416,21 @@ describe('the curator\'s node', () => {
     const { agent, store } = await startNode();
     await agent.createContextGraph({ id, name: 'Private', private: true, allowedAgents: [wallet.address] });
     await (agent as unknown as { persistAgentToStore(record: unknown): Promise<void> }).persistAgentToStore(agentFromPrivateKey(wallet.privateKey, 'member'));
-    const times = async (name: string): Promise<number[]> => {
-      const result = await store.query(`SELECT ?o WHERE { GRAPH <${contextGraphMetaGraphUri(id)}> {
-        <${contextGraphDataGraphUri(id)}> <https://dkg.network/ontology#${name}> ?o } }`);
-      return result.type === 'bindings'
-        ? result.bindings.map((row) => Number(row['o']!.match(new RegExp(`^"${wallet.address.toLowerCase()} ([0-9]{13})"`, 'u'))![1])).sort()
-        : [];
+    // What this node knows of another former member, with later times.
+    const other = rowsOf(id, ethers.Wallet.createRandom().address);
+    const othersRemoval = other.removedAt(Date.now() + 4 * 60_000);
+    await store.insert([other.removed, othersRemoval, { ...other.readmittedAt(Date.now() + 4 * 60_000), graph: LOCAL_READMISSIONS }]);
+    /** The graph's metadata, as this node serves it. */
+    const served = async (): Promise<Quad[]> => {
+      const graph = contextGraphMetaGraphUri(id);
+      const result = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
+      return result.type === 'bindings' ? result.bindings.map((row) => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph })) : [];
     };
-    return { id, agent, member: wallet.address, times };
+    const stated = async (name: string): Promise<string[]> => (await served())
+      .filter(({ predicate }) => predicate === `https://dkg.network/ontology#${name}`).map(({ object }) => object);
+    const times = async (name: string): Promise<number[]> => (await stated(name))
+      .filter((object) => object.startsWith(`"${wallet.address.toLowerCase()} `)).map((object) => Number(/ ([0-9]{13})"/u.exec(object)![1])).sort();
+    return { id, agent, store, member: wallet.address, othersRemoval, served, stated, times };
   }
 
   it('states a later time for each removal and invitation, also when its clock was set back', async () => {
@@ -448,11 +456,11 @@ describe('the curator\'s node', () => {
   }, 60_000);
 
   it('states nothing for a member that was never removed', async () => {
-    const { id, agent, member, times } = await curatorNode();
+    const { id, agent, member, othersRemoval, stated } = await curatorNode();
     const added = ethers.Wallet.createRandom();
     await (agent as unknown as { persistAgentToStore(record: unknown): Promise<void> }).persistAgentToStore(agentFromPrivateKey(added.privateKey, 'added'));
     for (const address of [member, added.address]) await agent.inviteAgentToContextGraph(id, address);
-    expect([await times('readmittedAgentAt'), await times('revokedAgentAt')]).toEqual([[], []]);
+    expect([await stated('readmittedAgentAt'), await stated('revokedAgentAt')]).toEqual([[], [othersRemoval.object]]);
   }, 60_000);
 });
 
@@ -464,8 +472,33 @@ it('looks nothing up for rows that say nothing about removed members', async () 
   const removal = root(DKG_ONTOLOGY.DKG_REVOKED_AGENT, '"0x1"');
   const elsewhere = [{ ...removal, subject: 'urn:elsewhere' }, { ...removal, graph: 'urn:elsewhere' }];
   expect(await judgeFormerMembers(store, id, [listed('0x1'), ...version(1), ...elsewhere], 'curator-page'))
-    .toEqual({ outdated: new Set(), added: [], readmitted: new Map(), reported: new Map(), askCurator: false });
+    .toEqual({ outdated: new Set(), added: [], askCurator: false });
   expect(query).not.toHaveBeenCalled();
+});
+
+it('leaves nothing to do after a page that changes nothing', async () => {
+  const id = 'readmission-nothing';
+  const { readmittedAt } = rowsOf(id, ethers.Wallet.createRandom().address);
+  const row = readmittedAt(Date.now());
+  expect(await judgeFormerMembers(new OxigraphStore(), id, [row], 'other-node'))
+    .toEqual({ outdated: new Set([row]), added: [], pending: undefined, askCurator: false });
+});
+
+it('reads only the rows about the member who is removed or invited', async () => {
+  const id = 'readmission-one';
+  const store = new OxigraphStore();
+  const [member, other] = [1, 2].map(() => ethers.Wallet.createRandom().address);
+  const at = Date.now() + 60_000;
+  await store.insert([[member!, at] as const, [other!, at + 60_000] as const].flatMap(([address, atMs]) => {
+    const { removed, removedAt, readmittedAt } = rowsOf(id, address);
+    return [removed, removedAt(atMs), { ...readmittedAt(atMs), graph: LOCAL_READMISSIONS }];
+  }));
+  const query = vi.spyOn(store, 'query');
+  expect(await readmissionTime(store, id, member!)).toBe(at + 1);
+  expect((await removalRows(store, id, member!)).map(({ object }) => object)).toEqual([`"${member}"`, `"${member!.toLowerCase()} ${at + 1}"`]);
+  for (const { value } of query.mock.results) expect((await value as { bindings: unknown[] }).bindings).toHaveLength(3);
+  await expect(readmissionTime(store, id, '0x1')).rejects.toThrow('invalid address');
+  await expect(removalRows(store, id, '0x1')).rejects.toThrow('invalid address');
 });
 
 it('does not take rows about removed members for a member list', async () => {

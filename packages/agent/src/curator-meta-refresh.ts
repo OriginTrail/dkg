@@ -597,7 +597,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     if (!(await tryReplaceSubjectProjection(agent.store, projection, { source: 'agent.metaRefresh.replace' }))) {
       throw new Error('Triple store does not support atomic curator metadata replacement');
     }
-    await settleFormerMembers(agent.store, contextGraphId, former);
+    if (former.pending !== undefined) await settleFormerMembers(agent.store, contextGraphId, former.pending);
     return true;
   } finally {
     // A decorated store can commit and then throw while appending its changelog.

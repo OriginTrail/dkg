@@ -10,16 +10,15 @@
  * a member back. A node keeps that time in a graph of its own, and leaves out
  * what it still receives of the older removal.
  *
- * A removal and its time are two rows, which can arrive on two pages. As long
- * as a node knows of no readmission the removal counts by itself. After one its
- * time decides, and brings the removal with it.
+ * A removal and its time are two rows, and a node with an earlier version can
+ * lose one of them and pass on the other. As long as a node knows of no
+ * readmission the removal counts by itself. After one its time decides, and
+ * brings the removal with it.
  *
- * A page can also end between an invitation and a later removal. The list's
- * version is served after these rows. When a page of the curator lacks it and
+ * The sync stores a graph's metadata only once all of it has arrived. The list's
+ * version comes after these rows. Should a page of the curator lack it although
  * the list has one, the page takes nobody back, and the node asks the curator
  * for its complete list.
- *
- * Earlier versions pass the two rows with a time on as they are.
  */
 
 import { ethers } from 'ethers';
@@ -78,14 +77,15 @@ function formerMembersIn(rows: readonly Pick<Quad, 'predicate' | 'object'>[]): F
   };
 }
 
-/** What this node holds: the removals in the graph's root `_meta`, and the readmissions it knows itself. */
-async function heldFormerMembers(store: TripleStore, contextGraphId: string): Promise<FormerMembers> {
+/** What this node holds: the removals in the graph's root `_meta`, and the readmissions it knows itself. Of one member, if given. */
+async function heldFormerMembers(store: TripleStore, contextGraphId: string, member?: string): Promise<FormerMembers> {
   const root = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
   const result = await store.query(`SELECT ?predicate ?object WHERE {
     { GRAPH <${assertSafeIri(contextGraphMetaGraphUri(contextGraphId))}> { <${root}> ?predicate ?object }
       VALUES ?predicate { <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}> <${REVOKED_AGENT_AT}> <${RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1}> } }
     UNION
     { GRAPH <${READMISSIONS_GRAPH}> { <${root}> ?predicate ?object } VALUES ?predicate { <${READMITTED_AGENT_AT}> } }
+    ${member === undefined ? '' : `FILTER(STRSTARTS(LCASE(STR(?object)), "${member}"))`}
   }`, { source: 'agent.contextGraph.formerMembers' });
   return formerMembersIn(result.type !== 'bindings' ? []
     : result.bindings.map((row) => ({ predicate: strip(row['predicate'] ?? ''), object: row['object'] ?? '' })));
@@ -100,16 +100,16 @@ function removalRow(contextGraphId: string, agentAddress: string): Quad {
 
 /** The rows with which the curator's node removes a member now. */
 export async function removalRows(store: TripleStore, contextGraphId: string, agentAddress: string): Promise<Quad[]> {
-  const member = agentAddress.toLowerCase();
-  const { readmittedAt } = await heldFormerMembers(store, contextGraphId);
+  const member = ethers.getAddress(agentAddress).toLowerCase();
+  const { readmittedAt } = await heldFormerMembers(store, contextGraphId, member);
   const atMs = Math.max(Date.now(), (readmittedAt.get(member) ?? 0) + 1);
   return [removalRow(contextGraphId, agentAddress), timeRow(contextGraphId, REVOKED_AGENT_AT, member, atMs)];
 }
 
 /** When an invitation the curator makes now takes the agent back. Undefined for an agent without a removal here. */
 export async function readmissionTime(store: TripleStore, contextGraphId: string, agentAddress: string): Promise<number | undefined> {
-  const member = agentAddress.toLowerCase();
-  const { removed, removedAt } = await heldFormerMembers(store, contextGraphId);
+  const member = ethers.getAddress(agentAddress).toLowerCase();
+  const { removed, removedAt } = await heldFormerMembers(store, contextGraphId, member);
   return removed.has(member) ? Math.max(Date.now(), (removedAt.get(member) ?? 0) + 1) : undefined;
 }
 
@@ -121,16 +121,22 @@ export function readmissionRow(contextGraphId: string, agentAddress: string, atM
 /** Who states the rows: the curator with its complete list, a node of the curator with a page, or another node. */
 export type FormerMemberSource = 'curator-list' | 'curator-page' | 'other-node';
 
+/** What is left to do once the rows are stored. */
+export interface PendingReadmissions {
+  /** The curator's readmissions that this node still has to take in, with their time. */
+  readonly readmitted: ReadonlyMap<string, number>;
+  /** The removals that count, with their time. One without a time is here only when another node states it, with 0. */
+  readonly reported: ReadonlyMap<string, number>;
+}
+
 /** What a peer's rows about removed members change on this node. */
 export interface FormerMembersJudgement {
   /** The rows to leave out. */
   readonly outdated: ReadonlySet<Quad>;
   /** The rows to store with the others. */
   readonly added: readonly Quad[];
-  /** The curator's readmissions that this node still has to take in, with their time. For {@link settleFormerMembers}, as the next one. */
-  readonly readmitted: ReadonlyMap<string, number>;
-  /** The removals that count, with their time. One without a time is here only when another node states it, with 0. */
-  readonly reported: ReadonlyMap<string, number>;
+  /** For {@link settleFormerMembers}, if anything is left to do. */
+  readonly pending?: PendingReadmissions;
   /** Whether only the curator's complete list can tell what counts for one of the members. */
   readonly askCurator: boolean;
 }
@@ -146,7 +152,7 @@ export async function judgeFormerMembers(
   const [root, graph] = [contextGraphDataGraphUri(contextGraphId), contextGraphMetaGraphUri(contextGraphId)];
   const rootRows = rows.filter((row) => row.subject === root && row.graph === graph);
   if (!rootRows.some(({ predicate }) => FORMER_MEMBER_PREDICATES.has(predicate))) {
-    return { outdated: new Set(), added, readmitted, reported, askCurator };
+    return { outdated: new Set(), added, askCurator };
   }
 
   const stated = formerMembersIn(rootRows);
@@ -187,12 +193,13 @@ export async function judgeFormerMembers(
     const time = timeIn(object);
     return time === undefined || time.atMs < readmittedAt(time.member);
   };
-  return { outdated: new Set(rootRows.filter(isOutdated)), added, readmitted, reported, askCurator };
+  const pending = readmitted.size + reported.size > 0 ? { readmitted, reported } : undefined;
+  return { outdated: new Set(rootRows.filter(isOutdated)), added, pending, askCurator };
 }
 
 /** Once the rows are stored: take back each member whose readmission this node now knows to be later than the removal. */
 export async function settleFormerMembers(
-  store: TripleStore, contextGraphId: string, { readmitted, reported }: Pick<FormerMembersJudgement, 'readmitted' | 'reported'>,
+  store: TripleStore, contextGraphId: string, { readmitted, reported }: PendingReadmissions,
 ): Promise<void> {
   const takenBack = new Map(readmitted);
   if (reported.size > 0) {
