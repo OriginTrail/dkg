@@ -99,6 +99,8 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
   const failures = new Map<string, PrivatePlacementFailureStateV1>();
   const state = {
     markers, era: '1', active: true, unavailable: undefined as Error | undefined,
+    /** The public inventory scopes a node holds durably; none unless a test adds them. */
+    publicScopes: [] as { contextGraphId: ContextGraphIdV1; authorAddress: EvmAddressV1 }[],
     attempts: [] as Marker[], listings: 0,
     /** Called at each applied-head read, which a pass makes once a full scope. */
     onHeadRead: undefined as (() => void) | undefined,
@@ -131,7 +133,7 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
   };
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }) as never,
-    listDurableInventoryScopes: () => [],
+    listDurableInventoryScopes: () => state.publicScopes,
     listLocalAuthorAddresses: () => [],
     acceptsPublicRootLane: () => true,
     readFinalizedPlacementAuthority: calls.authority,

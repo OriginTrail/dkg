@@ -119,6 +119,18 @@ describe('private repair lifecycle and drain', () => {
     expect(n.calls.place).toHaveBeenCalledOnce();
   });
 
+  it('leaves public work found after a close until the next start', async () => {
+    const n = node([]);
+    await n.pass();
+    await n.owner.close();
+    n.state.publicScopes.push({ contextGraphId: BACKLOG_GRAPH, authorAddress: BACKLOG_AUTHOR });
+    n.owner.refresh(ctx);
+    await n.owner.whenIdle();
+    expect(n.calls.reconcile).not.toHaveBeenCalled();
+    await n.pass();
+    expect(n.calls.reconcile).toHaveBeenCalledOnce();
+  });
+
   it('wakes a cooling public repair during the inventory drain', async () => {
     vi.useFakeTimers();
     const n = node([]);
