@@ -1,5 +1,3 @@
-import { runBoundedOperation, createAbortError, BoundedOperationTimeoutError } from './bounded-operation.js';
-
 export interface SubscriptionRetryRow<T> {
   readonly id: string;
   readonly value: T;
@@ -8,22 +6,18 @@ export interface SubscriptionRetryRow<T> {
   checking: boolean;
   readonly order: number;
 }
+/** What an attempt gets with its row. */
 export interface SubscriptionRetryLease {
+  /** Whether the row still counts. */
   isCurrent(): boolean;
 }
-/** What an attempt gets in a queue that sets `checkTimeoutMs`. */
-export interface TimedSubscriptionRetryLease extends SubscriptionRetryLease {
-  /** Runs `work` for that time at most, and no longer than the row lasts. */
-  check<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T>;
-}
-/** When the row is due again; undefined ends it. */
-type SubscriptionRetryAttempt<T, Lease> =
-  (row: Readonly<SubscriptionRetryRow<T>>, lease: Lease) => Promise<number | undefined>;
 /** What an owner has to say about its queue, and the limits it may set. */
 interface SubscriptionRetryPolicy<T> {
   readonly signal: AbortSignal;
   now(): number;
   readonly maxConcurrent: number;
+  /** When the row is due again; undefined ends it. */
+  attempt(row: Readonly<SubscriptionRetryRow<T>>, lease: SubscriptionRetryLease): Promise<number | undefined>;
   /** The attempt threw, which ends its row. */
   failed(row: Readonly<SubscriptionRetryRow<T>>, error: unknown): void;
   /** Whether the queue still counts; without it, until `signal` aborts. */
@@ -34,16 +28,6 @@ interface SubscriptionRetryPolicy<T> {
   /** Rows it takes at most; without it, as many as its owner gives it. */
   readonly maxRows?: number;
 }
-export interface UntimedSubscriptionRetryOptions<T> extends SubscriptionRetryPolicy<T> {
-  readonly checkTimeoutMs?: undefined;
-  readonly attempt: SubscriptionRetryAttempt<T, SubscriptionRetryLease>;
-}
-export interface TimedSubscriptionRetryOptions<T> extends SubscriptionRetryPolicy<T> {
-  /** The time of one `lease.check`. */
-  readonly checkTimeoutMs: number;
-  readonly attempt: SubscriptionRetryAttempt<T, TimedSubscriptionRetryLease>;
-}
-export type SubscriptionRetryOptions<T> = UntimedSubscriptionRetryOptions<T> | TimedSubscriptionRetryOptions<T>;
 
 /** One bounded keyed queue, one scheduling timer, and explicit due/expiry times.
  * Policy owners retain their own backoff, wake-up and idle-window rules. */
@@ -53,7 +37,7 @@ export class SubscriptionRetryExecutor<T> {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #checking = 0;
   #order = 0;
-  constructor(private readonly policy: SubscriptionRetryOptions<T>) {
+  constructor(private readonly policy: SubscriptionRetryPolicy<T>) {
     policy.signal.addEventListener('abort', () => this.#pump(), { once: true });
   }
 
@@ -93,22 +77,6 @@ export class SubscriptionRetryExecutor<T> {
       && this.policy.now() < row.expiresAt && this.policy.eligible?.(row) !== false;
   }
 
-  #attempt(row: SubscriptionRetryRow<T>): Promise<number | undefined> {
-    const { policy } = this;
-    const lease: SubscriptionRetryLease = { isCurrent: () => this.#valid(row) };
-    if (policy.checkTimeoutMs === undefined) return policy.attempt(row, lease);
-    const { checkTimeoutMs } = policy;
-    return policy.attempt(row, {
-      ...lease,
-      check: async work => {
-        const timeoutMs = Math.min(checkTimeoutMs, row.expiresAt - policy.now());
-        if (!this.#valid(row)) throw createAbortError('Subscription retry retired');
-        if (timeoutMs <= 0) throw new BoundedOperationTimeoutError('Subscription retry', 0);
-        return runBoundedOperation(work, { timeoutMs, signal: policy.signal, label: 'Subscription retry' });
-      },
-    });
-  }
-
   #pump(): void {
     clearTimeout(this.#timer); this.#timer = undefined;
     for (const row of this.#rows.values()) if (!row.checking && !this.#valid(row)) this.#retire(row);
@@ -117,7 +85,7 @@ export class SubscriptionRetryExecutor<T> {
     for (const row of due) {
       if (this.#checking >= this.policy.maxConcurrent) break;
       row.checking = true; this.#checking += 1;
-      const run = Promise.resolve().then(() => this.#valid(row) ? this.#attempt(row) : undefined)
+      const run = Promise.resolve().then(() => this.#valid(row) ? this.policy.attempt(row, { isCurrent: () => this.#valid(row) }) : undefined)
         .then(next => { if (next === undefined) this.#retire(row); else row.dueAt = next; })
         .catch(error => { this.policy.failed(row, error); this.#retire(row); })
         .finally(() => { row.checking = false; this.#checking -= 1; this.#pump(); });
