@@ -16,7 +16,7 @@ import { BlazegraphStore, OxigraphStore, type TripleStore } from '@origintrail-o
 import { DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { DKGAgent } from '../src/index.js';
-import { LocalContextGraphRegistrationStatusStore, type SentRegistrationRecord } from '../src/local-context-graph-registration-status.js';
+import { endPendingContextGraphRegistration, LocalContextGraphRegistrationStatusStore, type SentRegistrationRecord } from '../src/local-context-graph-registration-status.js';
 
 type End = 'mined' | 'refused for its nonce' | 'no answer';
 
@@ -184,6 +184,23 @@ async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord
     /** The same call needs a step before. */
     needsAStep: (reason = /is not sent again/, named: object = {}) => leavesPending(false, reason, named),
   };
+}
+
+/** Registering again is held after its lookup, until `letGo`. */
+async function heldAfterLookup(chain: any, register: () => Promise<any>) {
+  const known = Promise.withResolvers<void>();
+  const letGo = Promise.withResolvers<void>();
+  const lookUp = chain.resolveContextGraphIdsByNameHashes;
+  chain.resolveContextGraphIdsByNameHashes = async (...args: unknown[]) => {
+    chain.resolveContextGraphIdsByNameHashes = lookUp;
+    const answer = await lookUp(...args);
+    known.resolve();
+    await letGo.promise;
+    return answer;
+  };
+  const held = register();
+  await known.promise;
+  return { held, letGo: letGo.resolve };
 }
 
 describe('a registration that is left pending', () => {
@@ -647,6 +664,21 @@ describe('a registration that is left pending', () => {
       }
     });
 
+    it.each([
+      ['may still be mined', 'no answer'],
+      ['can never be mined', 'refused for its nonce'],
+    ] as const)('is registered when that node says so during the lookup, and its transaction %s', async (_case, end) => {
+      const { agent, chain, register, settle, state, status } = await leftOpen(end);
+      state.again = 'mined';
+      if (end === 'refused for its nonce') settle();
+      const { held, letGo } = await heldAfterLookup(chain, register);
+      await refresh(agent(), 'registered');
+      letGo();
+      await expect(held).rejects.toThrow('is already registered on-chain');
+      expect(await status()).toBe('registered');
+      expect([state.sent.length, state.sentAgain.length]).toEqual([1, 0]);
+    });
+
     it('is registered when that node says so, and nothing is sent again', async () => {
       const { agent, register, state, status } = await leftOpen('no answer');
       state.again = 'mined';
@@ -759,6 +791,73 @@ describe('a registration that is left pending', () => {
     await expect(held).rejects.toThrow('has a pending registration outcome');
     expect(state.sent).toHaveLength(2);
     expect(await status()).toBe('pending');
+  });
+
+  it('is not sent again on what was known before the first call was refused for good', async () => {
+    const { chain, state, wallet } = scriptedChain();
+    const agent = await node(chain, new OxigraphStore());
+    await agent.createContextGraph({ id: ID, name: ID, private: true, callerAgentAddress: wallet });
+    const register = () => agent.registerContextGraph(ID, { callerAgentAddress: wallet });
+    const send = chain.createOnChainContextGraph;
+    const kept = Promise.withResolvers<void>();
+    const refuse = Promise.withResolvers<void>();
+    chain.createOnChainContextGraph = async (params) => {
+      chain.createOnChainContextGraph = send;
+      await params.beforeBroadcast?.({ txHash: '0x1', from: wallet, nonce: 5, signedTx: 'signed 0x1' });
+      state.sent.push({ nonce: 5, params });
+      kept.resolve();
+      await refuse.promise;
+      throw Object.assign(new Error('insufficient funds for gas * price + value'), { code: 'INSUFFICIENT_FUNDS', transactionSubmitted: false });
+    };
+    const first = register();
+    await kept.promise;
+    const { held, letGo } = await heldAfterLookup(chain, register);
+    refuse.resolve();
+    await expect(first).rejects.toThrow('insufficient funds');
+    expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('unregistered');
+    letGo();
+
+    // It begins again, so it sends a registration of its own, whose record is kept when the answer is lost.
+    await expect(held).rejects.toThrow('timed out');
+    expect([state.sentAgain.length, state.sent.length]).toEqual([0, 2]);
+    expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('pending');
+  });
+
+  it.each([
+    ['is mined', 'mined', /is already registered on-chain/, [1, 0]],
+    ['is refused for good', 'refused for good', undefined, [1, 0]],
+    ['gets no answer', 'no answer', undefined, [1, 1]],
+  ] as const)('is looked at anew when the second call came before the record of the first one, which then %s', async (_case, end, refusal, sends) => {
+    const { chain, state, wallet } = scriptedChain();
+    const agent = await node(chain, new OxigraphStore());
+    await agent.createContextGraph({ id: ID, name: ID, private: true, callerAgentAddress: wallet });
+    const register = () => agent.registerContextGraph(ID, { callerAgentAddress: wallet });
+    const send = chain.createOnChainContextGraph;
+    const reached = Promise.withResolvers<void>();
+    const goOn = Promise.withResolvers<void>();
+    chain.createOnChainContextGraph = async (params) => {
+      chain.createOnChainContextGraph = send;
+      reached.resolve();
+      await goOn.promise;
+      if (end !== 'refused for good') return send(params);
+      await params.beforeBroadcast?.({ txHash: '0x1', from: wallet, nonce: 5, signedTx: 'signed 0x1' });
+      throw Object.assign(new Error('insufficient funds for gas * price + value'), { code: 'INSUFFICIENT_FUNDS', transactionSubmitted: false });
+    };
+    if (end !== 'refused for good') state.end = end;
+    const first = register();
+    await reached.promise;
+    // The graph is pending already, and there is no record yet.
+    const { held, letGo } = await heldAfterLookup(chain, register);
+    goOn.resolve();
+    await first.catch(() => undefined);
+    Object.assign(state, { end: 'mined', again: 'mined' });
+    letGo();
+
+    if (refusal === undefined) await expect(held).resolves.toMatchObject({ onChainId: '1' });
+    else await expect(held).rejects.toThrow(refusal);
+    expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('registered');
+    expect([state.sent.length, state.sentAgain.length]).toEqual(sends);
+    expect(state.graphs).toBe(1);
   });
 
   it('keeps the nonce of the second one when that is left open as well', async () => {
@@ -922,6 +1021,19 @@ describe('the record of a sent registration', () => {
     expect(await statuses.readSent(ID)).toBeUndefined();
     await statuses.keepSent(ID, record);
     expect(await statuses.readSent(ID)).toEqual(record);
+  });
+
+  it.each([
+    ['the same transaction', {}, 'unregistered'],
+    ['one of another wallet with that nonce', { from: '0xBb' }, 'pending'],
+    ['one on another chain with that nonce', { chainId: 'base:8453' }, 'pending'],
+  ])('ends the pending mark only for its own transaction: %s', async (_case, other, left) => {
+    const { statuses } = open();
+    const kept = { ...record, ...other };
+    await statuses.set(ID, 'pending');
+    await statuses.keepSent(ID, kept);
+    await endPendingContextGraphRegistration(ID, record, statuses, (step) => step());
+    expect([await statuses.read(ID), await statuses.readSent(ID)]).toEqual([left, left === 'pending' ? kept : undefined]);
   });
 
   it.each([['with updates', true], ['without updates', false]])('keeps the graph pending until this node changes the status itself, in a store %s', async (_case, updates) => {

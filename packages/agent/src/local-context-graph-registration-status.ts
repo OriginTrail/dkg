@@ -109,18 +109,29 @@ export async function whileRegistering<T>(running: Set<string>, contextGraphId: 
 }
 
 /**
- * Take the pending mark away, because nothing can be mined with the nonce of `sent` any more. Looks
- * again first: another call may have been faster and have sent a new registration by now, with a
- * higher nonce, whose mark stays.
+ * Whether the graph is still pending with the nonce of `sent`, or still without a record. During a
+ * lookup another call can have ended that or sent a new registration, and metadata of another node
+ * can say that it is registered.
  */
+export async function isStillPending(
+  contextGraphId: string,
+  sent: SentRegistrationRecord | undefined,
+  statuses: Pick<LocalContextGraphRegistrationStatusStore, 'read' | 'readSent'>,
+  storeStep: <T>(step: () => Promise<T>) => Promise<T>,
+): Promise<boolean> {
+  const pending = await storeStep(() => statuses.readSent(contextGraphId));
+  const same = sent === undefined || pending === undefined ? pending === sent : pending.nonce === sent.nonce && sameWallet(pending, sent);
+  return same && await storeStep(() => statuses.read(contextGraphId)) === 'pending';
+}
+
+/** Take the pending mark away, because nothing can be mined with the nonce of `sent` any more, unless it is another one by now. */
 export async function endPendingContextGraphRegistration(
   contextGraphId: string,
   sent: SentRegistrationRecord,
-  statuses: Pick<LocalContextGraphRegistrationStatusStore, 'readSent' | 'set'>,
+  statuses: Pick<LocalContextGraphRegistrationStatusStore, 'read' | 'readSent' | 'set'>,
   storeStep: <T>(step: () => Promise<T>) => Promise<T>,
 ): Promise<void> {
-  const pending = await storeStep(() => statuses.readSent(contextGraphId));
-  if (pending?.nonce === sent.nonce && sameWallet(pending, sent)) await storeStep(() => statuses.set(contextGraphId, 'unregistered'));
+  if (await isStillPending(contextGraphId, sent, statuses, storeStep)) await storeStep(() => statuses.set(contextGraphId, 'unregistered'));
 }
 
 export interface LocalContextGraphRegistrationStatusStoreOptions {

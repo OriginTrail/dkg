@@ -26,7 +26,7 @@ import { BEACON_ACCESS_POLICY_CURATED } from './swm/cg-discovery-beacon.js';
 import { toLibp2pPeerId } from './p2p/peer-id.js';
 import { LOCAL_ACCESS_OPEN, LOCAL_ACCESS_CURATED, EVM_PUBLISH_CURATED, EVM_PUBLISH_OPEN, MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS } from './dkg-agent-constants.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import { beginContextGraphRegistration, endPendingContextGraphRegistration, LocalContextGraphRegistrationStatusStore, requireMembersChangeable, requireNoRunningRegistration, whileRegistering } from './local-context-graph-registration-status.js';
+import { beginContextGraphRegistration, endPendingContextGraphRegistration, isStillPending, LocalContextGraphRegistrationStatusStore, requireMembersChangeable, requireNoRunningRegistration, whileRegistering } from './local-context-graph-registration-status.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { createLocalContextGraphOriginMembershipRecord } from './local-context-graph-provenance.js';
@@ -772,6 +772,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       const asRegistration = <T>(step: () => Promise<T>): Promise<T> => whileRegistering(this.contextGraphRegistrationsInFlight, id, endRegistration, step);
       let reconciledOnChainId: string | null = null, reconciledNameHash: string | null = null;
       const sent = await admitStoreStep(() => registrationStatuses.readSent(id));
+      const stillPending = (): Promise<boolean> => isStillPending(id, sent, registrationStatuses, admitStoreStep);
       let open: OpenContextGraphRegistration | undefined;
       try {
         const claimNow = async () => nameClaimFor(await this.isPrivateContextGraph(id) ? LOCAL_ACCESS_CURATED : LOCAL_ACCESS_OPEN);
@@ -779,7 +780,10 @@ export class ContextGraphMethods extends DKGAgentBase {
         const { nameHash } = claim;
         open = await lookUpOpenContextGraphRegistration(this.chain, claim, sent);
         this.contextGraphRegistrationsUnused.delete(id);
-        open = await sendOpenContextGraphRegistrationAgain(this.chain, claimNow, sent, open, opts ?? {}, keepSent, asRegistration);
+        open = await sendOpenContextGraphRegistrationAgain(this.chain, claimNow, sent, open, opts ?? {}, keepSent, (send) => asRegistration(async () => {
+          if (!await stillPending()) throw new Error('its status has changed meanwhile');
+          return send();
+        }));
         const resolvedOnChainId = open.own?.contextGraphId;
         if (resolvedOnChainId !== undefined) {
           const reconciledIsCurated = open.own?.accessPolicy === LOCAL_ACCESS_CURATED;
@@ -808,6 +812,8 @@ export class ContextGraphMethods extends DKGAgentBase {
       }
       if (reconciledOnChainId === null || reconciledNameHash === null) {
         requireNoRunningRegistration(this.contextGraphRegistrationsInFlight, id);
+        // Another call or node has settled it meanwhile: begin again with what is there now.
+        if (!await stillPending()) return this.registerContextGraph(id, opts);
         if (!open?.neverMined || sent === undefined) throw openContextGraphRegistrationError(id, sent, open);
         await asRegistration(() => endPendingContextGraphRegistration(id, sent, registrationStatuses, admitStoreStep));
         this.log.info(ctx, `Context graph "${id}": its earlier registration ${sent.txHash} is not on chain and can't be mined any more, because nonce ${sent.nonce} of ${sent.from} is used`);
