@@ -94,8 +94,9 @@ from 10.2.6 by restarting. If you use OpenClaw, restart it after the update.
   also when the chain's answer is lost or the node restarts. The node says
   while the outcome isn't known, and tries again after a payment that reverted
   or that the wallet had no gas for. (#4535)
-- OpenClaw 2026.5.2 and newer: agents can use all 40 DKG tools. There is no
-  more warning about the `dkg-ui` channel at every OpenClaw start. (#4540)
+- OpenClaw 2026.5.2 and newer: agents can use all 40 DKG tools. To leave one
+  out, name it in `tools.deny` in OpenClaw's config. There is no more warning
+  about the `dkg-ui` channel at every OpenClaw start. (#4540)
 - OpenClaw agents get memories that fit the message you have just written,
   from the first message of a chat on. (#4545)
 - OpenClaw chats from the dashboard are stored once, in the memory of the
