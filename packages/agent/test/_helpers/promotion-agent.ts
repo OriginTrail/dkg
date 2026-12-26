@@ -22,7 +22,7 @@ export async function createPromotionAgentForTest(
   agent.config = { rfc64CatalogExecutionPlan: { killSwitchActive: false,
     responsibilityDefaultMode: 'legacy', selectedAuthority: {}, contextGraphModes: {} } };
   agent.defaultAgentAddress = agentAddress;
-  agent.node = { peerId: { toString: () => peerId } };
+  agent.node = { peerId };
   agent.store = store;
   agent.publisher = publisher;
   agent.writeLocks = publisher.writeLocks;
