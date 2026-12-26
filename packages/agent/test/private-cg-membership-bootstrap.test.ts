@@ -1111,6 +1111,7 @@ describe('private CG membership bootstrap recovery', () => {
       requestGeneration,
       status: 'pending',
       curatorPeerId: nextCuratorPeerId,
+      origin: 'manual',
       sentAt: expect.any(Number),
     });
 
