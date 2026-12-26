@@ -44,7 +44,7 @@ import { join } from 'node:path';
 import { brief, sleep, waitFor } from '../member-sharing/devnet.mjs';
 import { heldAt } from '../member-sharing/observation.mjs';
 import {
-  admissionPolicyProblem, arrivalWindow, assetsMissing, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableSyncAttempts, pairOutcome,
+  admissionPolicyProblem, arrivalWindow, assetCounts, assetsMissing, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableSyncAttempts, pairOutcome,
   parseAdmissions, slotHolder, transferContended, transferHeldThrough, transferHistory, transferLifetime, transferOccupancy, transferOutcome, transferStandstill,
 } from '../qa/one-graph-promotion.mjs';
 import { settled } from './reports.mjs';
@@ -228,19 +228,18 @@ export async function busyEdge(ctx, main, large, promotions) {
     const judgedUntil = Date.now();
     // The reports can all be there while most of the large graph is missing: the
     // transfer is watched on until edgeB has all of it.
-    const history = () => {
-      const log = devnet.logSince(edgeB, offset);
-      const all = parseAdmissions(log);
-      return { log, all, transfer: transferHistory(log, all, { isTransfer, graph: large.id, assets: large.assets, readings: slots.readings }) };
-    };
-    await waitFor(() => ({ ok: assetsMissing(history().transfer)?.missing === 0 }), ctx.transferMs ?? TRANSFER_MS, 1000);
+    const { id: graph, assets } = large;
+    const complete = () => assetCounts(devnet.logSince(edgeB, offset), { graph, assets }).at(-1)?.missing === 0;
+    await waitFor(() => ({ ok: complete() }), ctx.transferMs ?? TRANSFER_MS, 1000);
     const watchedUntil = Date.now();
     await slots.stop();
     const kept = join(devnet.dir, 'one-graph-promotion', ctx.stamp);
     mkdirSync(kept, { recursive: true });
     writeFileSync(join(kept, `node${edgeB.number}-${edgeB.role}.slot-readings.jsonl`), slots.readings.map(reading => JSON.stringify(reading)).join('\n'));
 
-    const { log, all, transfer } = history();
+    const log = devnet.logSince(edgeB, offset);
+    const all = parseAdmissions(log);
+    const transfer = transferHistory(log, all, { isTransfer, graph, assets, readings: slots.readings });
     const life = transferLifetime(transfer, judgedUntil);
     // Every edgeB receipt counts only while an admission of the transfer held its
     // slot (busyReceiptOutcome). Of the shares, the last decides; an earlier one

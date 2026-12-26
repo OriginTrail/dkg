@@ -153,10 +153,9 @@ test('a transfer that pauses with assets missing stands still; one that is compl
   // The last admission is still in the slot at 15:03:58, by a reading, although it logged nothing since 15:03:18.
   const quiet = [reading(at('15:03:58'), 20, [durable(39_700)])];
   assert.deepEqual(still(lines.slice(-2).join('\n'), '15:04:00', quiet), { ms: 2000, missing: 17, of: 24 });
-  // Without a count, by then or at all, or with none that finds an asset missing, nothing is told of a pause.
+  // Without a count by then nothing is told.
   assert.equal(still(TRANSFER_LOG, '15:02:51'), null);
-  assert.equal(still([...lines.slice(1, 5), lines[5]].join('\n'), '15:01:56'), null);
-  assert.deepEqual(still([lines[1], lines[3], lines[5].replace('pending=17', 'pending=0')].join('\n'), '15:03:10'), { ms: 0, missing: 0, of: 24 });
+  assert.equal(still(lines.slice(1, 6).join('\n'), '15:01:56'), null);
 });
 
 test('a pause of the transfer counts with its whole length, whenever the log counts the assets and whatever comes after', () => {
@@ -165,9 +164,11 @@ test('a pause of the transfer counts with its whole length, whenever the log cou
   const pass = (time, missing) => `2026-12-26 ${time} system p9 [DKGAgent] reconcile 0xabc/one-graph-large-1: watermark held at 0 (head=24, processed=10, reconciled=0, pending=${missing})`;
   const work = lines.slice(1, 5);
   // The first count comes late in the pause (the graph does not grow, so the assets were missing all along), or
-  // only after it, in the pass that went on.
+  // only after it: then the pause counts as well, without a number, also when that count finds the graph complete.
   assert.deepEqual(still([...work, pass('15:02:41', 17), lines.at(-1)].join('\n'), '15:03:20'), { ms: 82_000, missing: 17, of: 24 });
-  assert.deepEqual(still([...work, lines.at(-1), pass('15:03:25', 10)].join('\n'), '15:03:30'), { ms: 82_000, missing: 10, of: 24 });
+  for (const missing of [10, 0]) {
+    assert.deepEqual(still([...work, lines.at(-1), pass('15:03:25', missing)].join('\n'), '15:03:30'), { ms: 82_000, missing: null, of: 24 });
+  }
   // The pause ends when the graph turns out complete, not at the end of the watch, and it counts up to there.
   assert.deepEqual(still([...work, pass('15:01:57', 17), pass('15:02:41', 0)].join('\n'), '15:02:46'), { ms: 45_000, missing: 17, of: 24 });
   // What the log or a reading shows after the watch had ended does not shorten a pause before that.
@@ -184,6 +185,7 @@ test('the transfer passes only once the whole graph is there, without a pause ab
   assert.deepEqual(judged(longest, { missing: 0, of: 24 }), { outcome: 'pass', text: 'brought all 24 assets and never stood still for more than 30 s (longest: 12 s)' });
   assert.deepEqual(judged({ ...longest, ms: 30_000 }, { missing: 0, of: 24 }).outcome, 'pass');
   assert.deepEqual(judged({ ...longest, ms: 45_000 }, { missing: 0, of: 24 }), { outcome: 'fail', text: 'stood still for 45 s with 17 of its 24 assets missing' });
+  assert.deepEqual(judged({ ...longest, ms: 82_000, missing: null }, { missing: 0, of: 24 }), { outcome: 'fail', text: 'stood still for 82 s with some of its 24 assets missing' });
   assert.deepEqual(judged(longest, { missing: 3, of: 24 }), { outcome: 'fail', text: 'not exercised: 3 of its 24 assets are still missing after 187 s, without a pause of more than 30 s' });
   assert.deepEqual(judged(null, null), { outcome: 'fail', text: 'not exercised: the log does not say how many of its assets are missing' });
 });

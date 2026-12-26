@@ -434,6 +434,21 @@ export function slotHolder(reading, admissions, isTransfer) {
 }
 
 /**
+ * How many of a graph's published `assets` a node still had to fetch, by its log
+ * line at the end of each of its passes over them (`reconcile <graph>: watermark
+ * ... (head=24, processed=10, reconciled=7, pending=17)`): all but the ones it
+ * knows of (head) and has. Returns [{ at, missing, of }], in order.
+ */
+export function assetCounts(logText, { graph, assets }) {
+  const marker = new RegExp(`reconcile ${escapeRegExp(graph)}: watermark .*\\(head=(\\d+), .*pending=(\\d+)`);
+  return String(logText ?? '').split('\n').flatMap(line => {
+    const found = marker.exec(line);
+    const time = found && lineTime(line);
+    return time ? [{ at: time.at, missing: assets - (Number(found[1]) - Number(found[2])), of: assets }] : [];
+  });
+}
+
+/**
  * What a node's log and the readings of its sync slots say about its transfer
  * of a large graph, read once for all the questions about it:
  * - `admissions`: the transfer's own to the general slot, in order. A transfer
@@ -443,24 +458,16 @@ export function slotHolder(reading, admissions, isTransfer) {
  *   work ({ from, to }): each of its log lines, with its whole second, and each
  *   reading that shows it in the slot, at the moment the reading was sent (an
  *   admission can be at work without a line);
- * - `counts`: how many of the graph's published `assets` the node still had to
- *   fetch ({ at, missing, of }), by its log line at the end of each of its passes
- *   over them (`reconcile <graph>: watermark ... (head=24, processed=10,
- *   reconciled=7, pending=17)`): all but the ones it knows of (head) and has.
+ * - `counts`: its assetCounts of the graph.
  * `isTransfer` tells an admission of the transfer, and `graph` is the large
  * graph's id.
  */
 export function transferHistory(logText, admissions, { isTransfer, graph, assets, readings = [] }) {
   const own = admissions.filter(admission => !admission.reserved && isTransfer(admission));
   const work = new Map(own.map(admission => [admission.ctx, []]));
-  const counts = [];
-  const marker = new RegExp(`reconcile ${escapeRegExp(graph)}: watermark .*\\(head=(\\d+), .*pending=(\\d+)`);
   for (const line of String(logText ?? '').split('\n')) {
     const time = lineTime(line);
-    if (!time) continue;
-    work.get(time.ctx)?.push({ from: time.at, to: time.at + 999 });
-    const found = marker.exec(line);
-    if (found) counts.push({ at: time.at, missing: assets - (Number(found[1]) - Number(found[2])), of: assets });
+    if (time) work.get(time.ctx)?.push({ from: time.at, to: time.at + 999 });
   }
   for (const reading of readings) {
     const holder = slotHolder(reading, admissions, isTransfer);
@@ -468,7 +475,7 @@ export function transferHistory(logText, admissions, { isTransfer, graph, assets
     const at = Number.isFinite(reading.sentAt) ? reading.sentAt : reading.at;
     for (const { ctx } of holder.candidates) work.get(ctx)?.push({ from: at, to: at });
   }
-  return { admissions: own, work, counts };
+  return { admissions: own, work, counts: assetCounts(logText, { graph, assets }) };
 }
 
 /**
@@ -494,22 +501,22 @@ export function assetsMissing({ counts }, by = Infinity) {
  * node missed assets of the large graph: from the last evidence of one
  * admission's work to the next admission, or to `until` after the last one, and
  * no further than the first pass that found the graph complete. All assets are
- * published before the node subscribes, so those that a pass finds missing were
- * missing all the time before it. Returns { ms, missing, of }, with ms 0
- * when it never stood still, or null when the log gives no count by then.
+ * published before the node subscribes, so until that pass some were missing.
+ * Returns { ms, missing, of }, with the last count of the missing ones by the
+ * pause's end (null without one) and ms 0 when it never stood still, or null
+ * when the log gives no count by `until`.
  */
 export function transferStandstill({ admissions, work, counts }, until) {
   const known = counts.filter(count => count.at <= until);
   if (known.length === 0) return null;
-  const incomplete = known.filter(count => count.missing > 0);
   const complete = known.find(count => count.missing === 0)?.at ?? until;
   const own = admissions.filter(admission => admission.at <= until);
   let longest = { ms: 0, missing: 0, of: known[0].of };
-  if (incomplete.length > 0) own.forEach((admission, i) => {
+  own.forEach((admission, i) => {
     const from = work.get(admission.ctx).reduce((last, seen) => (seen.from <= until ? Math.max(last, seen.from) : last), admission.at);
     const to = Math.min(own[i + 1]?.at ?? until, complete);
-    const { missing, of } = incomplete.findLast(count => count.at <= to) ?? incomplete[0];
-    if (to - from > longest.ms) longest = { ms: to - from, missing, of };
+    const counted = known.findLast(count => count.missing > 0 && count.at <= to);
+    if (to - from > longest.ms) longest = { ms: to - from, missing: counted?.missing ?? null, of: known[0].of };
   });
   return longest;
 }
@@ -524,7 +531,7 @@ export function transferStandstill({ admissions, work, counts }, until) {
 export function transferOutcome({ still, left, allowedMs, watchedMs }) {
   const secs = ms => Math.round(ms / 1000);
   if (!still) return { outcome: 'fail', text: 'not exercised: the log does not say how many of its assets are missing' };
-  if (still.ms > allowedMs) return { outcome: 'fail', text: `stood still for ${secs(still.ms)} s with ${still.missing} of its ${still.of} assets missing` };
+  if (still.ms > allowedMs) return { outcome: 'fail', text: `stood still for ${secs(still.ms)} s with ${still.missing ?? 'some'} of its ${still.of} assets missing` };
   if (left.missing > 0) return { outcome: 'fail', text: `not exercised: ${left.missing} of its ${left.of} assets are still missing after ${secs(watchedMs)} s, without a pause of more than ${secs(allowedMs)} s` };
   return { outcome: 'pass', text: `brought all ${left.of} assets and never stood still for more than ${secs(allowedMs)} s (longest: ${secs(still.ms)} s)` };
 }
