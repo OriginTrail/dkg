@@ -82,3 +82,13 @@ confirmation.forRound({ budget, authenticateHeld, binding: () => ({ generation: 
 const requiredConfirmer: ConfirmHeldAssetsCurrent = confirmation.forRound({ budget, authenticateHeld,
   binding: () => ({ onChainId: '1', generation: 0 }) });
 void requiredConfirmer;
+
+import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
+declare const write: Pick<Parameters<typeof materializeVerifiedGraphScopedAsset>[0], 'store' | 'asset'>;
+void materializeVerifiedGraphScopedAsset(write);
+void materializeVerifiedGraphScopedAsset({ ...write, keepHeldCopy: true });
+void materializeVerifiedGraphScopedAsset({ ...write, keepHeldCopy: true, onContentAdded: () => {} });
+// @ts-expect-error Only a write that reads the stored copy can tell what it added.
+void materializeVerifiedGraphScopedAsset({ ...write, onContentAdded: () => {} });
+// @ts-expect-error Nor can one that says it does not read it.
+void materializeVerifiedGraphScopedAsset({ ...write, keepHeldCopy: false, onContentAdded: () => {} });

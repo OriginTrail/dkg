@@ -7,9 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SYNC_PROGRESS_MAX_COUNTED_IDS, syncProgressUsage, type SyncProgressSnapshot } from '@origintrail-official/dkg-core';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import {
-  exactRecoveryActionOutcome, observationOf, type ExactRecoveryActionOutcome,
+  exactRecoveryActionOutcome, type ExactRecoveryActionOutcome, type RecoveryObservation,
 } from '../src/sync/durable-recovery-action.js';
-import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
+import { DurableRecoveryProgress, RecoveryAttemptProgress } from '../src/sync/durable-recovery-progress.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
@@ -326,6 +326,17 @@ describe('graphs recovering', () => {
     expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
   });
 
+  it('counts a graph with an earlier unconfirmed asset once a peer has nothing for it, until one that has it confirms it', async () => {
+    const { recover } = node();
+    progress.assetStored('g');
+    for (let check = 0; check < 2; check += 1) {
+      expect((await recover('g', 'empty')).outcome).toBe('terminal');
+      expect(takeLine()).toMatchObject({ graphsRecovering: 1, graphsReached: 0 });
+    }
+    await recover('g', 'done');
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
+  });
+
   it('counts a graph from the missing assets it stored until it is confirmed', async () => {
     const { recover } = node();
     await recover('g', 'missing', () => {
@@ -497,6 +508,7 @@ describe('graphs recovering', () => {
     else await expect(attempt).resolves.toMatchObject({ outcome: ending.outcome });
     expect(admit).toHaveBeenCalledOnce();
     leaveScope('g');
+    expect(recovering()).toBe(0);
     othersStore();
     await node().recover('g', 'done');
     expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
@@ -609,24 +621,41 @@ describe('graphs recovering', () => {
   });
 });
 
-it.each([
-  { name: 'a peer that served', decision: { next: 'continue', accounting: 'success' }, observation: 'answered' },
-  { name: 'a slice that went further', decision: { next: 'continue', accounting: 'partial-progress' }, observation: 'answered' },
-  { name: 'a peer that did not serve', decision: { next: 'next-peer', accounting: 'failure' }, observation: 'failed' },
-  { name: 'a slice that threw', decision: { next: 'next-peer', accounting: 'failure' }, admission: 'not-started',
-    diagnostics: { failedPeers: 1 }, observation: 'failed' },
-  { name: 'a graph that is not synced this way', decision: { next: 'next-peer', accounting: 'failure' }, admission: 'not-started',
-    observation: 'no-verdict' },
-  { name: 'a peer that is asked again from the start', decision: { next: 'continue', accounting: 'unchanged' }, observation: 'no-verdict' },
-  { name: 'no free sync slot', decision: { next: 'deferred', accounting: 'unchanged' }, admission: 'local-admission-deferred',
-    observation: 'no-verdict' },
-  { name: 'the terminal boundary', decision: { next: 'terminal', accounting: 'terminal' }, observation: 'complete' },
-  { name: 'a peer that has nothing', decision: { next: 'terminal', accounting: 'terminal' }, diagnostics: { emptyResponses: 1 },
-    observation: 'empty' },
-] as const)('says of an action what it showed: $name', ({ observation, decision, ...outcome }) => {
-  const { admission, diagnostics } = { admission: 'work-started', diagnostics: {}, ...outcome } as const;
-  const { complete: _complete, ...unmoved } = createIncompleteDurableSyncResult();
-  expect(observationOf({ ...decision, admission, diagnostics: { ...unmoved, ...diagnostics } })).toBe(observation);
+it.each<{ name: string; steps: Step[]; exact?: () => ExactRecoveryActionOutcome; showed: RecoveryObservation[] }>([
+  { name: 'a peer that goes further, then the boundary', steps: ['reads', 'done'], showed: ['answered', 'complete'] },
+  { name: 'missing assets, fetched and confirmed', steps: ['missing', 'done'], showed: ['answered', 'answered', 'complete'] },
+  { name: 'missing assets that the peer did not have', steps: ['missing', 'done'],
+    exact: () => exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), true, 'work-started'), showed: ['answered', 'failed', 'complete'] },
+  { name: 'a request for missing assets that threw', steps: ['missing', 'done'],
+    exact: () => { throw new Error('peer reset'); }, showed: ['answered', 'failed', 'complete'] },
+  ...[false, true].map((complete) => ({ name: `a request for ${complete ? 'no longer' : 'still'} missing assets that never reached the peer`,
+    steps: ['missing', 'done'] satisfies Step[],
+    exact: () => exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete }, true, 'not-started'),
+    showed: ['answered', 'no-verdict', 'complete'] satisfies RecoveryObservation[] })),
+  { name: 'a request for missing assets without a slot', steps: ['missing'],
+    exact: () => exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false, 'local-admission-deferred'), showed: ['answered', 'no-verdict'] },
+  { name: 'a peer that did not serve', steps: ['short'], showed: ['failed'] },
+  { name: 'a peer that denied the graph', steps: ['denied'], showed: ['failed'] },
+  { name: 'a slice that threw', steps: ['fails'], showed: ['failed'] },
+  { name: 'a graph that is not synced this way', steps: ['excluded'], showed: ['no-verdict'] },
+  { name: 'a peer that is asked again from the start', steps: ['refuses boundary', 'short'], showed: ['no-verdict', 'failed'] },
+  { name: 'a peer that has nothing', steps: ['empty'], showed: ['empty'] },
+])('says of every action what it showed: $name', async ({ steps, exact, showed }) => {
+  const actions = vi.spyOn(RecoveryAttemptProgress.prototype, 'actionEnded');
+  try {
+    await node({ exact }).recover('g', ...steps);
+    expect(actions.mock.calls.map(([observation]) => observation)).toEqual(showed);
+  } finally { actions.mockRestore(); }
+});
+
+it('says of an action without a free sync slot that it showed nothing', async () => {
+  const actions = vi.spyOn(RecoveryAttemptProgress.prototype, 'actionEnded');
+  try {
+    const { recover, slots } = node();
+    slots.free = false;
+    await recover('g');
+    expect(actions.mock.calls).toEqual([['no-verdict']]);
+  } finally { actions.mockRestore(); }
 });
 
 it('counts a requested peer in probe backoff once for every slice that goes without it', async () => {

@@ -152,12 +152,12 @@ export class RecoveryAttemptProgress {
   ) {}
 
   actionEnded(observation: RecoveryObservation): void {
-    if (observation === 'complete' || observation === 'empty') {
-      // A peer that has nothing for the graph proves nothing about one with stored assets.
-      if (observation === 'complete' || !this.graph.stored) this.boundaryReached();
+    // A peer that has nothing for the graph proves nothing about one with stored assets.
+    if (observation === 'complete' || (observation === 'empty' && !this.graph.stored)) {
+      this.boundaryReached();
       return;
     }
-    if (observation !== 'no-verdict') this.lastPeer = observation;
+    if (observation !== 'no-verdict') this.lastPeer = observation === 'failed' ? 'failed' : 'answered';
     // Something stored before the attempt counts from its first answer. Without any, this may be the check of a complete graph.
     if (this.lastPeer !== undefined && this.graph.stored) this.graph.recovering = true;
   }

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DurableSyncResult } from '../dkg-agent-types.js';
-import type { DurableRecoveryAccounting } from './durable-recovery-peer-health.js';
 import type { DurableSyncAdmissionOutcome } from './requester/admission-boundary.js';
 export type DurableRecoveryDiagnostics = Omit<DurableSyncResult, 'complete'>;
 export interface ExactRecoveryActionOutcome {
@@ -20,21 +19,8 @@ export function exactRecoveryActionOutcome(
   return { diagnostics: recoveryActionDiagnostics(result), selection: found && result.complete ? 'complete' : 'incomplete', admission };
 }
 
-/** What the round does after an exact or graph action, with how the action counts for the health of its peer. */
-export type RecoveryActionDecision =
-  | { readonly next: 'terminal'; readonly accounting: 'terminal' }
-  | { readonly next: 'continue'; readonly accounting: Exclude<DurableRecoveryAccounting, 'terminal'> }
-  | { readonly next: 'next-peer'; readonly accounting: 'failure' }
-  | { readonly next: 'deferred'; readonly accounting: 'unchanged' };
-
-export type RecoveryActionOutcome = RecoveryActionDecision & {
-  readonly diagnostics: DurableRecoveryDiagnostics;
-  /** Whether local admission let the action start. */
-  readonly admission: DurableSyncAdmissionOutcome;
-};
-
 /**
- * What an action showed of its graph, for the figures of the `sync_progress` line:
+ * What an action showed of its graph:
  * - `no-verdict`: nothing. No peer was asked, or the same one is asked again.
  * - `answered` or `failed`: whether the peer that was asked served the graph. More is to come.
  * - `complete`: this node holds everything that the peer lists for the graph.
@@ -42,11 +28,13 @@ export type RecoveryActionOutcome = RecoveryActionDecision & {
  */
 export type RecoveryObservation = 'no-verdict' | 'answered' | 'failed' | 'complete' | 'empty';
 
-export function observationOf({ next, accounting, admission, diagnostics }: RecoveryActionOutcome): RecoveryObservation {
-  if (next === 'terminal') return (diagnostics.emptyResponses ?? 0) > 0 ? 'empty' : 'complete';
-  // A slice that threw reports no admission, but says that its peer failed.
-  const asked = admission === 'work-started' || (diagnostics.failedPeers ?? 0) > 0;
-  // Unchanged: the same peer is asked again, or none was.
-  if (!asked || accounting === 'unchanged') return 'no-verdict';
-  return accounting === 'failure' ? 'failed' : 'answered';
-}
+/** What the round does after an exact or graph action, how the action counts for the health of its peer, and what it showed. */
+export type RecoveryActionDecision =
+  | { readonly next: 'terminal'; readonly accounting: 'terminal'; readonly observation: 'complete' | 'empty' }
+  | { readonly next: 'continue'; readonly accounting: 'success' | 'partial-progress'; readonly observation: 'answered' | 'no-verdict' }
+  | { readonly next: 'continue'; readonly accounting: 'failure'; readonly observation: 'failed' | 'no-verdict' }
+  | { readonly next: 'continue'; readonly accounting: 'unchanged'; readonly observation: 'no-verdict' }
+  | { readonly next: 'next-peer'; readonly accounting: 'failure'; readonly observation: 'failed' | 'no-verdict' }
+  | { readonly next: 'deferred'; readonly accounting: 'unchanged'; readonly observation: 'no-verdict' };
+
+export type RecoveryActionOutcome = RecoveryActionDecision & { readonly diagnostics: DurableRecoveryDiagnostics };

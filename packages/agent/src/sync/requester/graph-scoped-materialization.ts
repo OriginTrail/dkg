@@ -292,30 +292,36 @@ export async function authenticateVerifiedGraphScopedAsset(
   };
 }
 
+/** Whether a write reads the stored copy first. Only then can it tell what it added. */
+export type HeldCopyOptions =
+  | {
+    /**
+     * A same-version replay whose stored copy already is exactly the replacement
+     * (metadata rows and assertion graph rows) is not written again: the outcome
+     * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
+     */
+    keepHeldCopy: true;
+    /**
+     * Called once an applied write is committed, if it added or repaired content: not when
+     * the stored copy of this version had the same values, or could not be read.
+     */
+    onContentAdded?: () => void;
+  }
+  | { keepHeldCopy?: false; onContentAdded?: never };
+
 /**
  * Materialize one already-verified V2 KA as the current version-independent
  * assertion graph and metadata subject. The per-KA lock and version gate make
  * retrying or racing durable pages idempotent, while exact graph replacement
  * heals replicas that were poisoned by the former insert-only path.
  */
-export async function materializeVerifiedGraphScopedAsset(params: {
+export async function materializeVerifiedGraphScopedAsset(params: HeldCopyOptions & {
   store: TripleStore;
   asset: VerifiedGraphScopedAsset;
   isCurrent?: () => boolean;
   shouldQuarantineCommitted?: () => boolean;
   /** Internal composition seam for callers that already hold this asset's shared lock. */
   lockAlreadyHeldByCaller?: boolean;
-  /**
-   * A same-version replay whose stored copy already is exactly the replacement
-   * (metadata rows and assertion graph rows) is not written again: the outcome
-   * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
-   */
-  keepHeldCopy?: boolean;
-  /**
-   * Called once an applied write is committed, if it added or repaired content: not when the stored
-   * copy of this version had the same values, or could not be read. Needs `keepHeldCopy`, which reads it.
-   */
-  onContentAdded?: () => void;
   options?: QueryOptions;
   oversizeHooks?: OversizeGuardHooks;
 }): Promise<GraphScopedMaterializationOutcome> {
