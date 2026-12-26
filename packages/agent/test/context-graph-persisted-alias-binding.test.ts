@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { AgentConfigOwner } from '../src/agent-config-owner.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
 import type {
   ContextGraphSub,
   ContextGraphSubscriptionRecord,
   ContextGraphSubscriptionStore,
+  ResolvedDKGAgentConfig,
 } from '../src/dkg-agent-types.js';
 import {
   partitionSupersededContextGraphNamePlaceholders,
@@ -49,13 +51,13 @@ type AliasMethods = Pick<DKGAgent,
 
 /** Real composed alias methods, before dormant rows enter the live map. */
 function aliasHarness() {
-  const config = { syncContextGraphs: [NAME_HASH] };
+  const durableRecovery = new DurableRecoveryRunner();
+  // As the agent base sets it up.
+  const configOwner = new AgentConfigOwner({ syncContextGraphs: [NAME_HASH] } as unknown as ResolvedDKGAgentConfig, durableRecovery.progress);
   return Object.assign(Object.create(DKGAgent.prototype) as AliasMethods, {
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     wireIdToLocalCgId: new Map<string, string>(),
-    // As the agent base sets it up: one object, which the scope is written to and read from.
-    config, ownConfig: config,
-    durableRecovery: new DurableRecoveryRunner(),
+    configOwner, config: configOwner.view, durableRecovery,
     log: { info: vi.fn() },
   });
 }
@@ -182,7 +184,7 @@ describe('persisted aliases preserve the exact numeric Context Graph slot', () =
 
     // Re-select the saved hash against the new full durable snapshot. A prior
     // alias must not redirect this selection after its slot proof disappears.
-    agent.config.syncContextGraphs = [NAME_HASH];
+    agent.configOwner.replaceSyncContextGraphs([NAME_HASH]);
     agent.recordPersistedContextGraphIdAliases(rows);
     expect(agent.resolveContextGraphIdAlias(NAME_HASH)).toBeNull();
     agent.rewriteContextGraphSyncScopeAliases();

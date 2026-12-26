@@ -4,6 +4,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createOperationContext, syncProgressUsage } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
+import { AgentConfigOwner } from '../src/agent-config-owner.js';
+import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
 import { classifyDurableProgress } from '../src/sync/durable-progress.js';
 import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
@@ -181,6 +183,18 @@ it('tells durable recovery what the agent syncs from the start, and of every cha
     expect(agent.getSyncContextGraphIds()).toEqual(['one', 'two']);
   }
 }, 15_000);
+
+it('changes the sync scope in its own copy of the config, not in the config that it was given', () => {
+  const given = { name: 'node', syncContextGraphs: ['configured'] } as unknown as ResolvedDKGAgentConfig;
+  const syncScopeChanged = vi.fn();
+  const owner = new AgentConfigOwner(given, { syncScopeChanged });
+  const { view } = owner;
+  owner.replaceSyncContextGraphs(['joined']);
+  expect(given.syncContextGraphs).toEqual(['configured']);
+  // Whoever holds the view sees every change.
+  expect(view).toEqual({ name: 'node', syncContextGraphs: ['joined'] });
+  expect(syncScopeChanged.mock.calls).toEqual([[new Set(['configured'])], [new Set(['joined'])]]);
+});
 
 it('retries failed SWM twin cleanup on the next held recovery', async () => {
   const h = await createHeldProductionHarness();
