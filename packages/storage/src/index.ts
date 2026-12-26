@@ -250,6 +250,7 @@ export {
   readExactGraph,
   readExactGraphPaged,
   readExactGraphPagedWithDiscoveredCount,
+  readExactGraphWithDiscoveredCount,
   supportsBoundedExactGraphExport,
   type ExactGraphReadErrorCode,
   type ExactGraphReadErrorKind,

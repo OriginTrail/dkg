@@ -1687,6 +1687,13 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
         object: '"Exact predecessor sentinel"',
         graph: firstGraph,
       },
+      // A row that is there as listed would not be written, and so could not fail.
+      {
+        subject: 'https://example.org/predecessor-only',
+        predicate: 'https://schema.org/name',
+        object: '"Exact predecessor sentinel"',
+        graph: laterGraph,
+      },
       {
         subject: 'https://example.org/transition-foreign',
         predicate: 'https://schema.org/name',

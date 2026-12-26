@@ -25,11 +25,12 @@ import { deleteByPatternWithoutCount, type Quad, type TripleStore } from '@origi
 
 import { parseNQuads } from '../dkg-agent-utils.js';
 import {
-  readExactSealSubjectRowsV1, snapshotRfc64SemanticTransitionV1, type Rfc64SemanticTransitionPreimageV1,
+  readExactSealSubjectRowsV1, snapshotRfc64SemanticTransitionV1,
+  type Rfc64SemanticTransitionLocationV1, type Rfc64SemanticTransitionPreimageV1,
 } from '../rfc64/catalog-semantic-authority-transition-v1.js';
 import { graphHoldsContent, resolveStoredHead, sharedAtOf } from '../sync/requester/swm-stored-head-proof.js';
 
-/** What the store had at a row's place before the list was applied. */
+/** What the store had at a row's place when its turn came, before the list wrote to it. */
 type Held = Readonly<Rfc64SemanticTransitionPreimageV1>;
 type Scope = Readonly<AuthorCatalogScopeV1>;
 type Row = Readonly<AuthorCatalogRowV1>;
@@ -44,13 +45,14 @@ export const listedContentOfKeptRowV1 = (binding: VerifiedCatalogSealBindingV1):
   listedContent.get(binding);
 
 /**
- * What the store has at a place now, for the decision about it. The journal was read before the asset's write lock was
- * taken, and a share can have arrived since then. The journal takes it over, so that a rollback gives back that share.
- * The caller holds the lock.
+ * What the store has at a place now, for the decision about it. The caller holds the asset's write lock, so no share can
+ * arrive before the decision is carried out. The journal takes it, so that a rollback gives back what was there.
  */
-export async function readHeldUnderLockV1(store: TripleStore, journal: Held[], index: number): Promise<Held> {
-  const [held] = await snapshotRfc64SemanticTransitionV1(store, [journal[index]!]);
-  journal[index] = held!;
+export async function readHeldUnderLockV1(
+  store: TripleStore, journal: Held[], place: Readonly<Rfc64SemanticTransitionLocationV1>,
+): Promise<Held> {
+  const [held] = await snapshotRfc64SemanticTransitionV1(store, [place]);
+  journal.push(held!);
   return held!;
 }
 

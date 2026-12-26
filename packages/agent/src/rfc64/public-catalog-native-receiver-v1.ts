@@ -34,7 +34,6 @@ import {
   assertSignedAuthorCatalogHeadEnvelopeV1,
   assertSignedAuthorCatalogIssuerDelegationEnvelopeV1,
   canonicalizeAuthorCatalogBucketPayloadBytesV1,
-  canonicalizeAuthorSealStoreRoundTripRowV1,
   computeAuthorCatalogScopeDigestV1,
   computeControlSignatureVariantDigestHex,
   contextGraphWorkspaceGraphUri,
@@ -68,7 +67,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   quadsToNQuads,
-  readExactGraphPaged,
+  readExactGraph,
   tryReplaceGraphAndSubjectAtomically,
   type TripleStore,
   invalidateSwmMaterializationWitness,
@@ -149,11 +148,12 @@ import {
   planRfc64CatalogOwnedRowRemovalV1 as planOwnedRowRemoval,
   releaseRfc64SupersededCatalogRowsV1 as releaseSupersededRows,
   restoreRfc64SemanticTransitionV1 as restoreSemanticTransitionV1,
-  snapshotRfc64SemanticTransitionV1 as snapshotSemanticTransitionV1,
   transitionLocationFromRfc64RemovalV1 as transitionLocationFromRemoval,
   type Rfc64SemanticTransitionLocationV1,
+  type Rfc64SemanticTransitionPreimageV1,
 } from './catalog-semantic-authority-transition-v1.js';
 import { endedOwnerListRowsV1, removeEndedOwnerListSealV1 } from '../internal/ended-owner-list-rows.js';
+import { holdsSealRowsV1, unchangedListedAssetV1 } from '../internal/unchanged-listed-asset.js';
 import { assertNoOmittedAuthorSealsV1 } from '../internal/first-list-seals.js';
 import { withSignedCopyGraphsV1 } from '../internal/signed-copy-retention.js';
 import {
@@ -1255,23 +1255,22 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         );
       }
 
-      const transitionJournal = [...await snapshotSemanticTransitionV1(this.options.store, transitionLocations)];
+      // What each place held when its turn came, and which of them this list has written to.
+      const transitionJournal: Readonly<Rfc64SemanticTransitionPreimageV1>[] = [];
+      const touched = new Set<Readonly<Rfc64SemanticTransitionPreimageV1>>();
       // With the write lock of each kept place's asset.
-      const kept = new Map<(typeof transitionJournal)[number], string>();
+      const kept = new Map<Readonly<Rfc64SemanticTransitionPreimageV1>, string>();
       const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
       const activatedRows: Rfc64PublicCatalogNativeActivatedRowEvidenceV1[] = [];
       const activatedPrecommitRows: Rfc64PublicCatalogNativePrecommitRowPlanV1[] = [];
       let completion!: ReturnType<typeof verifyRfc64PublicCatalogInventoryCompletenessV1>;
       let activatedTripleCount = 0;
-      let semanticMutationAttempted = false;
       const restoreExactPredecessorAfterFailure = async (
         cause: unknown,
         failureStage: 'semantic transition' | 'catalog applied-head precommit',
       ): Promise<void> => {
         try {
-          if (semanticMutationAttempted) {
-            await restoreSemanticTransitionV1(this.options.store, transitionJournal.filter((place) => !kept.has(place)));
-          }
+          await restoreSemanticTransitionV1(this.options.store, transitionJournal.filter((place) => touched.has(place)));
           await restoreSealsBesideLaterSharesV1(this.options.store, this.options.writeLocks ?? new Map(), kept);
         } catch (rollbackCause) {
           fail(
@@ -1286,30 +1285,34 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           throwIfAborted(signal);
           if (historyDisposition === 'cold-bootstrap') {
             await removeEndedOwnerListSealV1(this.options.store, this.options.writeLocks ?? new Map(),
-              trustedCatalogScope.contextGraphId, removal, transitionJournal[index]!, kept);
+              trustedCatalogScope.contextGraphId, removal, kept);
             continue;
           }
           const lock = swmKaWriteLockKey(head.payload.contextGraphId, undefined, removal.kaUal);
           const outcome = await withKeyedLocks(this.options.writeLocks ?? new Map(), [lock], async () => {
-            const held = await readHeldUnderLockV1(this.options.store, transitionJournal, index);
+            const held = await readHeldUnderLockV1(this.options.store, transitionJournal, transitionLocations[index]!);
             if (await endRowBesideLaterShareV1(this.options.store, trustedCatalogScope, held, kept, endedRows[index]!)) return 'kept-later-share';
-            semanticMutationAttempted = true;
+            touched.add(held);
             return deactivateExactOwnedPublicProjection(this.options.store, removal);
           });
           if (outcome === 'removed') removedRows.push(removal);
         }
         for (const [index, prepared] of preparedRows.entries()) {
           throwIfAborted(signal);
-          semanticMutationAttempted = true;
           const { kaUal, publicTripleCount } = prepared.projectionMetadata;
           const activation = await withKeyedLocks(
             this.options.writeLocks ?? new Map(),
             [swmKaWriteLockKey(head.payload.contextGraphId, undefined, kaUal)],
-            async () => await keepLaterShareThanListedV1(
-              this.options.store, trustedCatalogScope,
-              await readHeldUnderLockV1(this.options.store, transitionJournal, plannedRemovals.length + index), kept, prepared,
-            ) ?? activateExactPublicProjection(this.options.store, head, prepared.row, kaUal,
-              prepared.projectionBytes, Number(publicTripleCount), prepared.sealBinding),
+            async () => {
+              const place = transitionLocations[plannedRemovals.length + index]!;
+              const held = await readHeldUnderLockV1(this.options.store, transitionJournal, place);
+              const unwritten = unchangedListedAssetV1(held, prepared)
+                ?? await keepLaterShareThanListedV1(this.options.store, trustedCatalogScope, held, kept, prepared);
+              if (unwritten !== undefined) return unwritten;
+              touched.add(held);
+              return activateExactPublicProjection(this.options.store, head, prepared.row, kaUal,
+                prepared.projectionBytes, Number(publicTripleCount), prepared.sealBinding);
+            },
           );
           activatedRows.push(Object.freeze({
             ...activation.evidence,
@@ -1373,7 +1376,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           'catalog applied-head precommit',
         ),
         (kaIds) => releaseSupersededRows(this.options.store, this.options.writeLocks ?? new Map(),
-          trustedCatalogScope.contextGraphId, predecessorRows, preparedRows, transitionJournal, kaIds),
+          trustedCatalogScope.contextGraphId, predecessorRows, preparedRows, transitionJournal, touched, kaIds),
       );
 
       let appliedHeadStatus: 'applied' | 'existing';
@@ -2396,7 +2399,8 @@ async function activateExactPublicProjection(
 
   let readBack;
   try {
-    readBack = await readExactGraphPaged(store, swmGraph, {
+    readBack = await readExactGraph(store, swmGraph, {
+      profile: 'bounded-single-result',
       expectedQuadCount: expectedTripleCount,
       maxQuadCount: expectedTripleCount,
       // The store may return a term in a longer form than the canonical one.
@@ -2408,7 +2412,7 @@ async function activateExactPublicProjection(
     fail('catalog-native-receiver-activation', 'exact SWM post-read failed', cause);
   }
   if (!readBackHoldsProjectionV1(projectionBytes, readBack)) {
-    const readBackText = `${quadsToNQuads(readBack)}\n`;
+    const readBackText = `${quadsToNQuads(readBack).split('\n').sort().join('\n')}\n`;
     const digest = (value: string) => createHash('sha256').update(value).digest('hex');
     fail(
       'catalog-native-receiver-activation',
@@ -2443,7 +2447,7 @@ async function assertExactAuthorSealPostRead(
   store: TripleStore,
   binding: VerifiedCatalogSealBindingSnapshotV1,
 ): Promise<void> {
-  const expected = [...binding.sealRows].sort(compareQuads);
+  const expected = binding.sealRows;
   let result;
   try {
     result = await store.query(
@@ -2471,25 +2475,13 @@ async function assertExactAuthorSealPostRead(
       object: row.o,
       graph: binding.placement.metaGraph,
     };
-  }).sort(compareQuads);
-  const normalizedActual = actual.map(canonicalizeAuthorSealStoreRoundTripRowV1);
-  const normalizedExpected = expected.map(canonicalizeAuthorSealStoreRoundTripRowV1);
-  if (quadsToNQuads(normalizedActual) !== quadsToNQuads(normalizedExpected)) {
+  });
+  if (!holdsSealRowsV1(actual, expected)) {
     fail(
       'catalog-native-receiver-activation',
       'author-seal post-read differs from verified seal',
     );
   }
-}
-
-function compareQuads(
-  left: { subject: string; predicate: string; object: string; graph: string },
-  right: { subject: string; predicate: string; object: string; graph: string },
-): number {
-  return left.predicate.localeCompare(right.predicate)
-    || left.object.localeCompare(right.object)
-    || left.subject.localeCompare(right.subject)
-    || left.graph.localeCompare(right.graph);
 }
 
 export function rfc64CatalogSignatureVariantDigestV1(
