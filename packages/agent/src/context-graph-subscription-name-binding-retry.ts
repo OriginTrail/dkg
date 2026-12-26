@@ -148,7 +148,7 @@ export class PersistedSubscriptionNameBindingRetry {
   async #attempt(row: Readonly<SubscriptionRetryRow<HeldRow>>, lease: SubscriptionRetryLease): Promise<number | undefined> {
     const held = row.value;
     held.checks += 1;
-    const limits = { row, lease, timeoutMs: this.#checkTimeoutMs, now: this.#now, signal: this.ports.signal };
+    const limits = { row, timeoutMs: this.#checkTimeoutMs, now: this.#now, signal: this.ports.signal };
     const outcome = await recoverUnavailableSubscriptionRow(row.id, {
       ...this.ports, isCurrent: lease.isCurrent,
       resolveAuthority: saved => checkSubscriptionAuthority(limits, signal => this.ports.resolveAuthority(saved, signal)),
