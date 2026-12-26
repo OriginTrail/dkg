@@ -163,11 +163,17 @@ describe('knowledge asset share-errors', () => {
     if (kind !== 'terminal') expect(body).toMatchObject({ created: true, partial: true, failedPhase: 'swm-share', sealed: true, publishReady: false });
   });
 
+  /** The one share job in the queue: the job that an answer about this asset has to name. */
+  async function onlyShareJobId(): Promise<string> {
+    const jobs = await new TripleStoreAsyncPromoteQueue(harness.shareStore!).list();
+    expect(jobs).toHaveLength(1);
+    return jobs[0]!.jobId;
+  }
+
   /** The adapters read the share job and its status link from the node's answer, so it has to carry both. */
-  function expectShareJob(body: Record<string, unknown>, known: { answer: Record<string, unknown> }) {
-    expect(body.recoveryJobId).toEqual(expect.stringMatching(/\S/));
-    expect(body.recoveryStatusUrl)
-      .toBe(String(known.answer.recoveryStatusUrl).replace(String(known.answer.recoveryJobId), String(body.recoveryJobId)));
+  function expectShareJob(body: Record<string, unknown>, known: { answer: Record<string, unknown> }, jobId: string) {
+    expect(body.recoveryJobId).toBe(jobId);
+    expect(body.recoveryStatusUrl).toBe(String(known.answer.recoveryStatusUrl).replace(String(known.answer.recoveryJobId), jobId));
   }
 
   it('one-shot whose share another call has completed answers the 207 that the adapters read', async () => {
@@ -182,6 +188,7 @@ describe('knowledge asset share-errors', () => {
       return admit(request, workerId);
     };
     expect((await post('swm/share', { contextGraphId: CG_ID })).status).toBe(200);
+    const completed = await onlyShareJobId();
     assertion.admitDurableShare = async () => { throw new PromoteStaleAdmissionError(admittedOperationId); };
 
     const res = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, finalize: true, alsoShareSwm: true,
@@ -191,7 +198,7 @@ describe('knowledge asset share-errors', () => {
     expect(res.status).toBe(known.httpStatus);
     expect(res.body).toMatchObject({ recoveryState: 'completed', publishReady: false, errors: known.answer.errors });
     expect(res.body).not.toHaveProperty('swmShared');
-    expectShareJob(res.body, known);
+    expectShareJob(res.body, known, completed);
   });
 
   it('one-shot whose share job has to be looked at answers the 207 that the adapters read', async () => {
@@ -205,7 +212,7 @@ describe('knowledge asset share-errors', () => {
     const known = partialOutcomes.oneShotShareInspectionRequired;
     expect(res.status).toBe(known.httpStatus);
     expect(res.body).toMatchObject({ recoveryState: 'inspection-required', retryable: false, errors: known.answer.errors });
-    expectShareJob(res.body, known);
+    expectShareJob(res.body, known, await onlyShareJobId());
   });
 
   /** A one-shot create whose share job has failed, with the job's recover, status and clear routes wired to the queue. */
