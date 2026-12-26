@@ -979,7 +979,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     this: DKGAgent,
     params: Readonly<{
       readonly scope: SwmAuthorInventoryScopeV1;
-      readonly expectedRow: Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1;
+      readonly expectedRow: Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1; readonly moreRows?: readonly Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1[];
       /** The caller's cancellation: it ends the wait for the scope and the signer, and no successor commits after it. */
       readonly signal?: AbortSignal;
     }>,
@@ -1006,7 +1006,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
         }
         return removeLaneSwmInventoryV1(persistence.swmAuthorInventory, currentLane, {
           scope: currentScope,
-          expectedRow: params.expectedRow,
+          expectedRow: params.expectedRow, moreRows: params.moreRows,
           issuedAt: Date.now().toString() as TimestampMsV1,
           signer: Object.freeze({
             issuer: signer.address as EvmAddressV1,

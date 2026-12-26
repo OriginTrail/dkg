@@ -2,6 +2,8 @@
 
 import {
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
+  calculateOpaqueKaBundleByteLengthV1,
+  canonicalizeCanonicalGraphScopedAuthorSealBytesV1,
   canonicalizeCanonicalGraphScopedAuthorSealV1,
   compareAuthorCatalogKaIdsV1,
   parseCanonicalGraphScopedAuthorSealV1,
@@ -19,6 +21,16 @@ export interface Rfc64PublicCatalogSuccessorAssetInputV1 {
   readonly assertionCoordinate: AssertionCoordinateV1;
   readonly projectionBytes: Uint8Array;
   readonly seal: CanonicalGraphScopedAuthorSealV1;
+}
+
+/** Bytes of the bundle that carries an asset, without building it. */
+export function rfc64SuccessorAssetBundleByteLengthV1(
+  { projectionBytes, seal }: Pick<Rfc64PublicCatalogSuccessorAssetInputV1, 'projectionBytes' | 'seal'>,
+): bigint {
+  return calculateOpaqueKaBundleByteLengthV1(
+    BigInt(projectionBytes.byteLength),
+    BigInt(canonicalizeCanonicalGraphScopedAuthorSealBytesV1(seal).byteLength),
+  );
 }
 
 export function snapshotRfc64PublicCatalogSuccessorAssetV1(
