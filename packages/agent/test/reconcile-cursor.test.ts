@@ -3,6 +3,8 @@ import {
   createCursorState,
   recordCompletion,
   absorbConfirmed,
+  finishScan,
+  notePassedOver,
   ordinalsToReconcile,
   type CursorState,
 } from '../src/reconcile-cursor.js';
@@ -124,5 +126,43 @@ describe('reconcile-cursor — ordinalsToReconcile (sweep planning)', () => {
     expect(ordinalsToReconcile(s, 45)).toEqual([43]);
     // 43 finally lands → watermark jumps past 44 too.
     expect(recordCompletion(s, { ordinal: 43, blockNumber: 1 }, 1, 0)).toBe(45);
+  });
+});
+
+describe('reconcile-cursor — what the scan went past', () => {
+  /** A scan at ordinal 10 that has gone past `leftOver`. */
+  function scanned(leftOver: number[], progressed: boolean): CursorState {
+    const s = createCursorState(0);
+    s.scanOrdinal = 10;
+    notePassedOver(s, leftOver, progressed);
+    return s;
+  }
+
+  it('starts over at once for an ordinal left behind that is still missing', () => {
+    const s = scanned([1, 2], true);
+    expect(finishScan(s, [2, 14], false)).toBe(true);
+    // The next scan begins with everything missing ahead of it.
+    expect(s).toMatchObject({ scanOrdinal: 0, passedOver: undefined });
+    expect(finishScan(s, [2, 14], true)).toBe(false);
+  });
+
+  it('leaves it to the sweep when nothing was completed since', () => {
+    expect(finishScan(scanned([1, 2], false), [1, 2], false)).toBe(false);
+    expect(finishScan(scanned([1, 2], false), [1, 2], true)).toBe(true);
+    const later = scanned([1, 2], false);
+    notePassedOver(later, [], true);
+    notePassedOver(later, [], false);
+    expect(finishScan(later, [1, 2], false)).toBe(true);
+  });
+
+  it('leaves it to the sweep when what it left behind has come another way', () => {
+    expect(finishScan(scanned([1, 2], true), [14], true)).toBe(false);
+  });
+
+  it('counts only what is behind the scan', () => {
+    expect(finishScan(scanned([10, 14], true), [10, 14], true)).toBe(false);
+    const s = scanned([1], true);
+    notePassedOver(s, [3, 12], true);
+    expect(s.passedOver?.ordinals).toEqual(new Set([1, 3]));
   });
 });

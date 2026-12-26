@@ -43,7 +43,7 @@ afterEach(() => { vi.useRealTimers(); });
  * A host whose reconcile pass is production code down to the exact-fetch wire,
  * and whose wire asks the real one-slot, queue-zero sync admission.
  */
-async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPass: number }) {
+async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPass: number; recentOrdinalsPerPass?: number }) {
   const h = await harness(options.targetCount);
   // The one cast exposes only private host seams. Planning, rotation,
   // reconciliation, the dispatcher, and global admission remain production.
@@ -70,6 +70,7 @@ async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPas
     persistWatermark: deps.persistWatermark,
     confirmationDepth: 0,
     maxOrdinalsPerPass: options.maxOrdinalsPerPass,
+    recentOrdinalsPerPass: options.recentOrdinalsPerPass,
     log: () => undefined,
   });
 
@@ -199,6 +200,61 @@ describe('VM recovery under node-local admission pressure', () => {
     } finally {
       await runtime.close();
       vi.useRealTimers();
+      await h.agent.stop();
+    }
+  });
+
+  it('fetches a whole graph without waiting for the periodic sweep', async () => {
+    // A first download takes the newest assets first, and with large assets a
+    // pass ends before the older ones it chose. The cursor remembers those.
+    const { h, internals, cursor } = await reconcilingHost({
+      targetCount: 24, maxOrdinalsPerPass: 10, recentOrdinalsPerPass: 7,
+    });
+    const recover = internals.recoverVmReconcileBatch;
+    internals.recoverVmReconcileBatch = async (
+      cg: string, onChainCgId: bigint, targets: typeof h.targets, ...rest: unknown[]
+    ) => {
+      const result = await recover.call(h.agent, cg, onChainCgId, targets.slice(0, 8), ...rest);
+      return { ...result, continuationOrdinal: result.continuationOrdinal ?? targets[8]?.ordinal };
+    };
+    const gotten: number[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(
+      async (key, source) => {
+        const result = await internals.executeVmReconcileForCg(key, source);
+        gotten.push(h.recovered.size);
+        return result;
+      },
+      vi.fn(),
+    );
+    internals.vmReconcileScheduling = runtime;
+    vi.useFakeTimers();
+    try {
+      await runtime.dispatch(localCgId, 'live');
+      await runtime.waitForIdle();
+      expect(gotten).toEqual([8, 16, 20, 24]);
+      expect(cursor.watermark).toBe(24);
+    } finally {
+      await runtime.close();
+      vi.useRealTimers();
+      await h.agent.stop();
+    }
+  });
+
+  it('goes back for the assets of a pass that failed as soon as it has got others', async () => {
+    const { h, internals } = await reconcilingHost({ targetCount: 15, maxOrdinalsPerPass: 10 });
+    const look = h.internals.reconcileChainOrdinal;
+    let refuse = true;
+    h.internals.reconcileChainOrdinal = async (...args) => {
+      if (args[2] === 4 && refuse) throw new Error('chain read refused');
+      return look(...args);
+    };
+    const pass = async () => (await internals.executeVmReconcileForCg(localCgId, 'live')).result;
+    try {
+      await expect(pass()).rejects.toThrow('chain read refused');
+      refuse = false;
+      expect(await pass()).toMatchObject({ pending: 5, shouldContinueImmediately: true });
+      expect(await pass()).toMatchObject({ pending: 0, shouldContinueImmediately: false });
+    } finally {
       await h.agent.stop();
     }
   });

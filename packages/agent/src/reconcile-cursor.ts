@@ -80,6 +80,18 @@ export interface CursorState {
    * remain protected by `ahead`, and replay after restart is safe.
    */
   scanOrdinal: number;
+  /**
+   * What the fair scan went past since it last started at the watermark before
+   * a request was left for it. In-memory only, like the scan itself, and absent
+   * while there is nothing to remember.
+   */
+  passedOver?: PassedOverOrdinals;
+}
+
+export interface PassedOverOrdinals {
+  readonly ordinals: ReadonlySet<number>;
+  /** An ordinal was completed in the pass that went past the first of them, or later. */
+  readonly progressed: boolean;
 }
 
 /** A reconciled ordinal plus the chain block its registration was observed at. */
@@ -94,6 +106,40 @@ export function createCursorState(watermark = 0): CursorState {
     ahead: new Map(),
     scanOrdinal: normalizedWatermark,
   };
+}
+
+/** Start the fair scan again at the watermark, with everything still missing ahead of it. */
+export function restartScan(state: CursorState): void {
+  state.scanOrdinal = state.watermark;
+  state.passedOver = undefined;
+}
+
+/**
+ * Remember which `ordinals` of an unfinished pass the scan has gone past, and
+ * whether passes have completed anything since. Those at the scan or after it
+ * are still ahead.
+ */
+export function notePassedOver(state: CursorState, ordinals: readonly number[], progressed: boolean): void {
+  const behind = ordinals.filter((ordinal) => ordinal < state.scanOrdinal);
+  if (behind.length === 0 && !state.passedOver) return;
+  state.passedOver = {
+    ordinals: new Set([...state.passedOver?.ordinals ?? [], ...behind]),
+    progressed: progressed || state.passedOver?.progressed === true,
+  };
+}
+
+/**
+ * The scan has reached the head and starts again at the watermark. True when
+ * that should happen at once: ordinals it went past are still `missing`, and
+ * something was completed since. Every such start needs new progress, so
+ * ordinals that no peer has cannot repeat it.
+ */
+export function finishScan(state: CursorState, missing: readonly number[], progressed: boolean): boolean {
+  const { passedOver } = state;
+  restartScan(state);
+  return passedOver !== undefined
+    && (progressed || passedOver.progressed)
+    && missing.some((ordinal) => passedOver.ordinals.has(ordinal));
 }
 
 function isPastGate(
