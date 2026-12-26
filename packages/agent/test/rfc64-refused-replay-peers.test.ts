@@ -37,6 +37,7 @@ function joinedNode() {
   const dispatcher = new Rfc64BackgroundWorkDispatcherV1(vi.fn());
   const connected = new Set([CURATOR, MEMBER, OUTSIDER]);
   const refusing = new Set([MEMBER]);
+  const unreachable = new Set<string>();
   const asked: string[] = [];
   const answered: string[] = [];
   const host = {
@@ -48,22 +49,26 @@ function joinedNode() {
         if (remotePeerId === OUTSIDER) {
           throw new Rfc64PublicCatalogTransportErrorV1('catalog-transport-policy-denied', 'our own policy does not know it');
         }
+        if (unreachable.has(remotePeerId)) throw new Error('The operation was aborted due to timeout');
         if (refusing.has(remotePeerId)) throw new Rfc64PeerRefusedReplayErrorV1('catalog-transport-policy-denied', 'refused');
         answered.push(remotePeerId);
         return { heads: [] };
       },
     },
+    log: { debug: () => undefined },
     rfc64BackgroundWorkDispatcherV1: dispatcher,
     promoteRfc64OwnerSignedSwmInventoriesV1: async () => undefined,
     rfc64CatalogReplayRecoveryRuntimeV1: () => ({ status: () => ({ failed: false, unverified: false }) }),
     requestRfc64CatalogHeadReplaysFromConnectedPeersV1: async () => {
       const transport = methods.rfc64CatalogReplayTransportV1.call(host as never);
-      const answers = await Promise.all([...connected].map((peer) => transport.requestPeer(GRAPH, peer)));
-      return { requested: answers.filter(({ status }) => status === 'completed').length, failed: 0 };
+      const answers = await Promise.all([...connected].map((peer) => transport.requestPeer(GRAPH, peer)
+        .catch(() => ({ status: 'failed' }))));
+      const count = (wanted: string) => answers.filter(({ status }) => status === wanted).length;
+      return { requested: count('completed'), failed: count('failed') };
     },
   };
   return {
-    connected, refusing, dispatcher,
+    connected, refusing, unreachable, dispatcher,
     recover: (options = { awaitsProviderAuthorization: true, retryIncompletePrivate: true }, digest = `0x${'11'.repeat(32)}`) => {
       methods.scheduleRfc64AuthorityAcceptedCatalogRecoveryV1.call(host as never, GRAPH, digest, options);
     },
@@ -147,6 +152,35 @@ describe('the requests of a joined member while another member refuses it', () =
     expect(node.rounds()).toBe(9);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(node.rounds()).toBe(10);
+    await node.dispatcher.closeAndDrain();
+  });
+
+  it('go on when that member cannot be reached for a moment after it refused', async () => {
+    const node = joinedNode();
+    node.recover();
+    await vi.advanceTimersByTimeAsync(0);
+    node.unreachable.add(MEMBER);
+    await vi.advanceTimersByTimeAsync(1_250);
+    expect(node.member()).toEqual([3, 0]);
+    node.unreachable.clear();
+    node.refusing.clear();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(node.member()).toEqual([4, 1]);
+    await node.dispatcher.closeAndDrain();
+  });
+
+  it('stay at one for each pass when a member that never accepts cannot be reached now and then', async () => {
+    const node = joinedNode();
+    node.recover();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(node.rounds()).toBe(9);
+    for (let pass = 1; pass <= 6; pass += 1) {
+      if (pass % 2 === 1) node.unreachable.add(MEMBER);
+      else node.unreachable.clear();
+      node.recover();
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(node.rounds()).toBe(9 + pass);
+    }
     await node.dispatcher.closeAndDrain();
   });
 
@@ -303,6 +337,11 @@ describe('what a node notes about members that refuse', () => {
     const agent = {};
     beginReplaySchedule(agent, GRAPH, '0x1');
     noteReplayAnswer(agent, GRAPH, MEMBER, false, refusal);
+    expect(awaits(agent)).toBe(false);
+    noteReplayAnswer(agent, GRAPH, MEMBER, true, refusal);
+    expect(awaits(agent)).toBe(true);
+    // A node that our own policy doesn't let us ask isn't waited for.
+    noteReplayAnswer(agent, GRAPH, MEMBER, true, new Rfc64PublicCatalogTransportErrorV1('catalog-transport-policy-denied', 'not in our list'));
     expect(awaits(agent)).toBe(false);
     noteReplayAnswer(agent, GRAPH, MEMBER, true, refusal);
     expect(awaits(agent)).toBe(true);
