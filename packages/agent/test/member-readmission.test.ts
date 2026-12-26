@@ -16,6 +16,7 @@ import { agentFromPrivateKey, DKGAgent } from '../src/index.js';
 import { judgeFormerMembers, readmissionTime, removalRows } from '../src/member-readmission.js';
 import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
+import { sharedMemoryCompletionFields } from '../src/sync/shared-memory-completion.js';
 
 const CURATOR_PEER = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
 const CURATORS_SECOND_PEER = '12D3KooWRdP3mMN9KkQCWKFjFxhgpXp8Q2y8zQZkgRYfGQ4bQh3a';
@@ -206,7 +207,10 @@ describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s l
     expect(await node.counts()).toBe(false);
 
     await node.page([node.listed(node.member), node.readmittedAt(at + 1)], MEMBER_PEER);
+    expect(await node.counts()).toBe(false);
+    expect(await node.removals()).toEqual([node.removed.object, node.removedAt(at).object].sort());
     await node.fromCurator(node.list(2000), CURATORS_SECOND_PEER);
+    expect(await node.counts()).toBe(false);
     // Lists that remove the member again, without a time or at the same time, and one with earlier invitations.
     for (const list of [
       node.list(2000, node.readmittedAt(at + 1), node.removed),
@@ -236,6 +240,26 @@ describe.each<Way>(['page', 'refresh'])('a removed member, with the curator\'s l
     await node.fromCurator(node.list(3000, node.readmittedAt(Date.now())));
     expect(await node.counts()).toBe(true);
     expect(await node.removals()).toEqual([]);
+  }, 60_000);
+
+  it('is removed by the curator\'s newer list, also when the time lies ahead of the clock', async () => {
+    const node = await memberNode(way, 1000);
+    const at = Date.now() - 10_000;
+    await node.fromCurator(node.list(2000, node.readmittedAt(at)));
+    const ahead = node.removedAt(Date.now() + 6 * 60_000);
+    // From another member's node such a time does not count, but the newer list makes this node ask the curator.
+    await node.page(node.version(2000), MEMBER_PEER);
+    expect(await node.asks(node.version(2000), MEMBER_PEER)).toBe(0);
+    expect(await node.asks([node.removed, ahead, ...node.version(3000)], MEMBER_PEER)).toBe(1);
+    expect(await node.counts()).toBe(true);
+
+    // The same list a second time changes nothing.
+    for (let round = 0; round < 2; round += 1) {
+      await node.fromCurator(node.list(3000, node.readmittedAt(at), node.removed, ahead));
+      expect(await node.counts()).toBe(false);
+    }
+    await node.fromCurator(node.list(4000, node.readmittedAt(at), node.readmittedAt(at + 1)));
+    expect(await node.counts()).toBe(true);
   }, 60_000);
 
   it('is not removed for a moment by the older removal on the list with the invitation', async () => {
@@ -370,6 +394,37 @@ describe('a removed member', () => {
     }, 60_000);
   });
 
+  it.each([['no version', undefined], ['a version', 1000]])(
+    'is not back with a sync that ends before all of the curator\'s metadata has arrived, on a node that holds %s', async (_name, heldVersion) => {
+      const node = await memberNode('page', heldVersion);
+      const at = Date.now() - 10_000;
+      await node.page([node.removed], MEMBER_PEER);
+      // The node of an approved member syncs the graph over this lane.
+      vi.spyOn(node.agent, 'rfc64PrivateRootSwmOnLegacyLaneV1').mockResolvedValue(true);
+      const sync = async (metadata: Quad[], completed: boolean): Promise<void> => {
+        const phases: unknown[] = [];
+        vi.spyOn(node.agent, 'fetchSyncPages').mockImplementation(async (_ctx, _peerId, _contextGraphId, _includeSharedMemory, phase) => {
+          phases.push(phase);
+          const quads = phase === 'meta' ? metadata : [];
+          return {
+            quads, bytesReceived: 1, resumedFromOffset: 0, nextOffset: quads.length, checkpointKey: `sync:${phase}`,
+            ...sharedMemoryCompletionFields(completed ? 'completed' : 'timed-out'),
+          };
+        });
+        await node.agent.syncFromPeer(CURATOR_PEER, [node.id]);
+        expect(phases).toEqual(completed ? ['meta', 'data'] : ['meta']);
+      };
+      // A later removal follows, but the transfer breaks off here.
+      await sync([node.listed(node.member), node.readmittedAt(at)], false);
+      expect(await node.counts()).toBe(false);
+      expect(await node.readmissions()).toEqual([]);
+
+      await sync(node.list(2000, node.readmittedAt(at), node.removed, node.removedAt(at + 1)), true);
+      expect(await node.counts()).toBe(false);
+      await sync(node.list(3000, node.readmittedAt(at), node.readmittedAt(at + 2)), true);
+      expect(await node.counts()).toBe(true);
+    }, 60_000);
+
   it('is judged by the curator\'s complete list when a page of the curator ends too early', async () => {
     const node = await memberNode('page', 1000);
     const at = Date.now() - 10_000;
@@ -453,6 +508,31 @@ describe('the curator\'s node', () => {
     await agent.inviteAgentToContextGraph(id, member);
     expect((await times('readmittedAgentAt')).at(-1)).toBeGreaterThan(removed! + 2);
     expect(await agent.getContextGraphAllowedAgents(id)).toContain(member);
+  }, 60_000);
+
+  it('takes back a member who was removed with an earlier version, and so do the other nodes', async () => {
+    const { id, agent, store, member, served, times } = await curatorNode();
+    const replica = await startNode();
+    signedPeerWalletsOf(replica.agent).note(id, CURATOR_PEER, agent.getDefaultAgentAddress()!);
+    const page = (quads: Quad[], fromPeerId: string): Promise<void> => (replica.agent as unknown as {
+      insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options: { fromPeerId: string }): Promise<void>;
+    }).insertSyncedQuadsAndInvalidateListCache(quads, { fromPeerId });
+    const { removed } = rowsOf(id, member);
+    await replica.store.insert([...await served(), removed]);
+    // An earlier version writes the removal without its time.
+    await agent.removeAgentFromContextGraph(id, member);
+    await store.deleteByPattern({ graph: removed.graph, subject: removed.subject, predicate: 'https://dkg.network/ontology#revokedAgentAt' });
+    for (const node of [agent, replica.agent]) expect(await node.getContextGraphAllowedAgents(id)).not.toContain(member);
+
+    const started = Date.now();
+    await agent.inviteAgentToContextGraph(id, member);
+    const [readmitted, ...more] = await times('readmittedAgentAt');
+    expect(readmitted).toBeGreaterThanOrEqual(started);
+    expect(more).toEqual([]);
+    await page(await served(), CURATOR_PEER);
+    for (const node of [agent, replica.agent]) expect(await node.getContextGraphAllowedAgents(id)).toContain(member);
+    await page([removed], MEMBER_PEER);
+    expect(await replica.agent.getContextGraphAllowedAgents(id)).toContain(member);
   }, 60_000);
 
   it('states nothing for a member that was never removed', async () => {
