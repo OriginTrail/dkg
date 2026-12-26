@@ -100,7 +100,7 @@ export { BASE_CAPPED, accountStanding, type AccountStanding } from './account-st
 import type { ResolvedMarketplaceConfig } from './config.js';
 import { Journal } from './journal.js';
 import {
-  addedNothing, applyTopUp, autoTopUpKey, autoTopUpsOf, ownTopUpKey, planAdditionOf, planTopUpKey, recordsOf, revertedTxOf, topUpRequestOf,
+  addedNothing, applyTopUp, autoTopUpKey, autoTopUpsOf, openTopUpAlerts, ownTopUpKey, planAdditionOf, planTopUpKey, recordsOf, revertedTxOf, topUpRequestOf,
   type PlanAddition, type TopUpDone, type TopUpKey, type TopUpRecord,
 } from './top-up-keys.js';
 import {
@@ -448,22 +448,25 @@ export class Buyer {
     }
     // An upgrade: the plan's services that the subscription lacks, for a plan in force at once. The budgets are read in
     // the buyer's queue, once the fundings and top-ups before are done: a service one of them added is not added again.
-    const open = await this.exclusive(async () => {
+    const open: string[] = [];
+    const unknown = await this.exclusive(async () => {
       const upgrade = await this.upgradeNow(plan, subscriptionId, await this.chain.getBudgets(subscriptionId));
-      if (upgrade.add.length === 0) return upgrade.open[0]?.key;
+      open.push(...upgrade.open.map((o) => o.key));
+      if (upgrade.add.length === 0) return open[0];
       const key = planTopUpKey(subscriptionId, upgrade.add);
       try {
         const { cost } = await this.keyedTopUp(subscriptionId.toLowerCase(), upgrade.add, key);
         this.log(`added ${upgrade.add.length} service(s) to epoch ${epoch}, cost ${ethers.formatEther(cost ?? 0n)} TRAC`);
-        return upgrade.open[0]?.key;
+        return open[0];
       } catch (err) {
         // Its key free, nothing went. Else it may have: the next ticks look for it, and send nothing.
         if (!(await this.topUpKeysNow()).has(key)) throw err;
         this.log(`adding ${upgrade.add.length} service(s) to epoch ${epoch}: ${err instanceof Error ? err.message : String(err)}`);
+        open.push(key);
         return key;
       }
-    });
-    if (open !== undefined) throw new MarketplaceRefusal('TopUpOutcomeUnknown', [open]);
+    }).finally(() => openTopUpAlerts(this.told, epoch, open).forEach((alert) => this.alert(alert))); // Also when an addition fails.
+    if (unknown !== undefined) throw new MarketplaceRefusal('TopUpOutcomeUnknown', [unknown]);
   }
 
   /** What the job adds to a subscription whose budgets are `budgets` (`upgradeOf`), and what it waits for (`planAdditionOf`). */
@@ -474,17 +477,16 @@ export class Buyer {
 
   private renewalFailed(epoch: number, at: number, err: unknown): void {
     const refusal = refusalOf(err) ?? { code: 'Error', args: [err instanceof Error ? err.message : String(err)] };
-    const [before, open] = [this.renewals.get(epoch)?.refusal, refusal.code === 'TopUpOutcomeUnknown' ? refusal.args[0] : undefined];
+    const before = this.renewals.get(epoch)?.refusal;
     this.renewals.set(epoch, { at, refusal });
-    // By code alone: the arguments of one reason move (a balance, an RPC error's message). Each open payment is told once.
-    if (open ? this.told.has(open) : before?.code === refusal.code) return;
-    if (open) this.told.add(open);
-    const what = open
-      ? `it is not known yet whether the payment for the services the plan adds to epoch ${epoch} went through, and it is not sent again`
-      : `the plan's subscription for epoch ${epoch} was not funded`;
-    const message = `${what}: ${refusal.code}(${refusal.args.join(', ')})`;
-    this.deps.log?.(`[marketplace] ${message}`);
-    this.deps.onAlert?.({ epoch, code: refusal.code, message });
+    // By code alone: the arguments of one reason move (a balance, an RPC error's message). Open payments: `openTopUpAlerts`.
+    if (before?.code === refusal.code || refusal.code === 'TopUpOutcomeUnknown') return;
+    this.alert({ epoch, code: refusal.code, message: `the plan's subscription for epoch ${epoch} was not funded: ${refusal.code}(${refusal.args.join(', ')})` });
+  }
+
+  private alert(alert: BuyerAlert): void {
+    this.log(alert.message);
+    this.deps.onAlert?.(alert);
   }
 
   /**
@@ -546,8 +548,7 @@ export class Buyer {
     this.topUps.set(epoch, { at, refusal });
     if (before?.code === refusal.code) return;
     const message = `the subscription for epoch ${epoch} was not topped up: ${refusal.code}(${refusal.args.join(', ')})`;
-    this.log(message);
-    this.deps.onAlert?.({ epoch, code: refusal.code, message });
+    this.alert({ epoch, code: refusal.code, message });
   }
 
   /** Budgets due whose limit has nothing left: an alert, once per epoch and service. */
@@ -557,8 +558,7 @@ export class Buyer {
       if (this.capped.services.has(serviceId)) continue;
       this.capped.services.add(serviceId);
       const message = `the automatic top-ups of service ${serviceId} reached the plan's limit for epoch ${epoch}: its calls stop when its budget is used`;
-      this.log(message);
-      this.deps.onAlert?.({ epoch, code: 'TopUpLimitReached', message });
+      this.alert({ epoch, code: 'TopUpLimitReached', message });
     }
   }
 

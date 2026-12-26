@@ -163,6 +163,17 @@ export function planAdditionOf(keys: ReadonlyMap<string, TopUpKey>, subscription
   return { add: missing.filter((s) => !named.has(s.serviceId)), open: [...open] };
 }
 
+/** An alert for each of the open top-ups `keys` that no alert has `told` yet. */
+export function openTopUpAlerts(told: Set<string>, epoch: number, keys: readonly string[]): { epoch: number; code: string; message: string }[] {
+  const untold = keys.filter((key) => !told.has(key));
+  for (const key of untold) told.add(key);
+  return untold.map((key) => ({
+    epoch, code: 'TopUpOutcomeUnknown',
+    message: `it is not known yet whether the payment for the services the plan adds to epoch ${epoch} went through, ` +
+      `and it is not sent again: TopUpOutcomeUnknown(${key})`,
+  }));
+}
+
 /** A request's services, as `topUpRequestOf` wrote them. */
 function servicesOf(request: string): PlannedServiceWire[] {
   return (JSON.parse(request) as { services: PlannedServiceWire[] }).services;

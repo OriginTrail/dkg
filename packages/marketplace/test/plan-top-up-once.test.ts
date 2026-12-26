@@ -159,6 +159,31 @@ describe('a service the plan gains', () => {
     expect(alerts.map((a) => [a.code, [B, C].filter((id) => a.message.includes(id))])).toEqual([['TopUpOutcomeUnknown', [B]], ['TopUpOutcomeUnknown', [C]]]);
   });
 
+  it.each([['nothing to add beside them', false], ['another addition that fails its checks', true]])(
+    'has an alert for each of two payments that were open before the first look, once, with %s', async (_, addition) => {
+      const [buyer, id, D] = [buyerOf(), subscriptionIdOf(SIGNER.address, 1), `0x${'0d'.repeat(32)}`];
+      const sends: Array<ReturnType<typeof loseAnswer>> = [];
+      for (const [serviceId, key] of [[B, 'mine-b'], [C, 'mine-c']] as const) {
+        sends.push(loseAnswer());
+        await expect(buyer.topUpOnce(id, planOf({ [serviceId]: 2n }).services, key)).rejects.toThrow('timed out');
+      }
+      const { trac } = await chain.getWalletBalances(SIGNER.address);
+      await buyer.store.writePlan(planOf({ [A]: 10n, [B]: 5n, [C]: 3n, ...(addition ? { [D]: trac / TRAC + 1n } : {}) }));
+      for (let tick = 0; tick < 3; tick += 1) await buyer.tick();
+      const unknown = alerts.filter((a) => a.code === 'TopUpOutcomeUnknown').map((a) => /\((.*)\)$/.exec(a.message)![1]);
+      expect(unknown).toEqual(['mine-b', 'mine-c']);
+      expect(codes().filter((code) => code !== 'TopUpOutcomeUnknown')).toEqual(addition ? ['ERC20InsufficientBalance'] : []);
+      expect(buyer.renewals.get(1)?.refusal?.code).toBe(addition ? 'ERC20InsufficientBalance' : 'TopUpOutcomeUnknown');
+      // Nothing went but the two, and each of them counts once it lands.
+      expect(chain.topUpFromWallet).toHaveBeenCalledTimes(2);
+      for (const { mine } of sends) await mine();
+      await buyer.store.writePlan(planOf({ [A]: 10n, [B]: 5n, [C]: 3n }));
+      await buyer.tick();
+      expect(await budgets()).toEqual({ [A]: 10n, [B]: 2n, [C]: 2n });
+      expect(buyer.renewals.get(1)?.refusal).toBeNull();
+    },
+  );
+
   it('is not paid again while an endpoint does not show it yet, and nothing is said', async () => {
     const buyer = buyerOf();
     const before = await chain.getBudgets(subscriptionIdOf(SIGNER.address, 1));
