@@ -4,6 +4,18 @@ import {
 } from '@origintrail-official/dkg-core';
 import { isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 
+import { SyncRefusalResponse, readSyncNotServable, type SyncNotServable } from './not-servable.js';
+
+/**
+ * A not-servable reply that came back from the peer: the failure of a request
+ * that was sent. The same words in a failure of this node's own making (building
+ * a request can read the local store) say nothing about the peer.
+ */
+export function readSyncNotServableReply(error: unknown): SyncNotServable | null {
+  if (error instanceof SyncRefusalResponse) return error.details;
+  return isSyncTransportFailure(error) ? readSyncNotServable(error) : null;
+}
+
 type SyncErrorTag =
   | 'syncPeerResponded'
   | 'syncFailedAfterAnswer'
@@ -102,13 +114,17 @@ export function isSyncValidationRejection(error: unknown): boolean {
   return hasSyncErrorTag(error, 'syncValidationRejected');
 }
 
-export function didSyncPeerRespond(error: unknown): boolean {
-  if (hasSyncErrorTag(error, 'syncPeerResponded')) return true;
+/** The peer answered that it doesn't serve this graph to this node. */
+function isSyncDenied(error: unknown): boolean {
   try {
     return Boolean(isTaggableThrowable(error) && (error as { syncDenied?: boolean }).syncDenied);
   } catch {
     return false;
   }
+}
+
+export function didSyncPeerRespond(error: unknown): boolean {
+  return hasSyncErrorTag(error, 'syncPeerResponded') || isSyncDenied(error);
 }
 
 /**
@@ -153,8 +169,10 @@ function syncErrorMessage(error: unknown): string {
  */
 export function isKnownRetryableSyncTransportInterruption(error: unknown): boolean {
   if (
-    isSyncValidationRejection(error)
+    readSyncNotServableReply(error) !== null
+    || isSyncValidationRejection(error)
     || didSyncPeerRespond(error)
+    || error instanceof SyncNotSentError
     || isChainRpcTransportError(error)
     || isSyncLocalRequestFailure(error)
   ) return false;
@@ -204,7 +222,17 @@ export function isSyncTargetSupersededError(error: unknown): error is SyncTarget
   return error instanceof SyncTargetSupersededError;
 }
 
+/** This node decided not to send the request; it says nothing about the peer or the transport. */
+export class SyncNotSentError extends Error {}
+
 export function isSyncBackoffWorthyError(error: unknown): boolean {
+  // Decided before any text is matched: the message of a refusal, or of a
+  // request we held back, names the graph, and a graph can be called
+  // "closed-beta" or "presets".
+  if (isSyncDenied(error) || error instanceof SyncNotSentError) return false;
+  // The peer answered: it cannot serve this one request now. That holds the graph, not the peer.
+  if (readSyncNotServableReply(error) !== null) return false;
+
   if (
     isSyncTransportFailure(error)
     || isChainRpcTransportError(error)

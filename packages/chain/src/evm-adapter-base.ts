@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ValidatedRpcEndpointPool, type RpcEndpoint } from './validated-rpc-endpoint.js';
-
 import { captureRpcActivityObserver, withRpcActivityObserver } from './rpc-activity-observer.js';
 import { readTip } from './rpc-tip-read.js';
-
 /**
  * Shared base class for the EVMChainAdapter mixin split. Holds ALL instance
  * state (providers, signers, caches, config), the constructor, low-level
@@ -50,7 +48,7 @@ import type {
 } from './chain-adapter.js';
 import { HubResolutionCache } from './hub-resolution-cache.js';
 import { SignerTxSerializer } from './signer-tx-serializer.js';
-import { SentNonces } from './sent-nonces.js';
+import { SentNonces } from './sent-nonces.js'; import { beforeReplacement, runBeforeBroadcast, type BeforeRegistrationBroadcast } from './context-graph-registration-transaction.js';
 import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-official/dkg-core';
 import { loadAbi } from './evm-adapter-abi.js';
 import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublisherWalletBalance } from './evm-adapter-errors.js';
@@ -524,7 +522,7 @@ function isTransientThrottle(err: unknown): boolean {
  * longer gates degrade-vs-throw on it (it degrades on everything except a
  * transient throttle, letting the genesis scan arbitrate).
  */
-function isHistoricalStateUnavailable(err: unknown): boolean {
+export function isHistoricalStateUnavailable(err: unknown): boolean {
   if (isTransientThrottle(err)) return false;
 
   const msg = collectEvmErrorText(err);
@@ -535,11 +533,9 @@ function isHistoricalStateUnavailable(err: unknown): boolean {
   // fault as a degrade (a "header not found" caused by pruning is accompanied by a
   // pruned/older-than/archive phrase below, which still degrades).
   return (
-    msg.includes('missing trie node') ||
-    msg.includes('state not available') ||
-    msg.includes('state is not available') ||
-    msg.includes('historical state') ||
-    msg.includes('pruned') ||
+    /missing trie node|historical state|state histories|pruned|unknown state\b|first available state/.test(msg) ||
+    // "state (is) not available" and "no state available for block N" are one condition.
+    /\bno state available|\bstate (is )?(not available|unavailable)|\bmaximum proof window/.test(msg) ||
     // "block is older than the latest N blocks" — the pruned-window shape, not a
     // bare "older than" (which appears in unrelated messages).
     /older than\b[^.]*\bblocks?\b/.test(msg) ||
@@ -670,7 +666,7 @@ export class EVMChainAdapterBase {
    */
   protected readonly signerTxSerializer: SignerTxSerializer;
 
-  private readonly sentNonces = new SentNonces();
+  protected readonly sentNonces = new SentNonces();
   /** Protected: a graph registration checks it, too (evm-adapter-context-graph.ts). */
   protected readonly unminedSpends = new UnminedSpends();
 
@@ -788,11 +784,11 @@ export class EVMChainAdapterBase {
   }
 
   protected knowledgeAssetStorageBindingIsCurrent(
-    contract: Contract,
-    address: string,
+    contract: Contract | undefined,
+    address: string | undefined,
     generation: number,
   ): boolean {
-    return this.contracts.knowledgeAssetStorage === contract
+    return !!contract && !!address && this.contracts.knowledgeAssetStorage === contract
       && this.knowledgeAssetStorageBindingGeneration === generation
       && this.knowledgeAssetStorageBindingAddress(contract) === address;
   }
@@ -1579,7 +1575,10 @@ export class EVMChainAdapterBase {
       : createEvmContextGraphAuthorityIndexRevisionReaderV1({
           index: this.contextGraphAuthorityIndex,
           deploymentId: this.deploymentId,
-          initialize: () => this.init(),
+          initialize: () => {
+            this.sharedInit.assertAlive();
+            return this.init();
+          },
           requireContextGraphStorage: () => this.requireContextGraphStorage(),
           readTipProvider: (label, read, options) => this.readTipProvider(
             label,
@@ -1889,12 +1888,12 @@ export class EVMChainAdapterBase {
   protected async waitForReceiptWithFailover(
     txHash: string,
     label: string,
-    recovery?: StuckTransactionRecovery,
+    recovery?: StuckTransactionRecovery, receiptTimeoutMs = this.receiptTimeoutMs,
   ): Promise<ethers.TransactionReceipt> {
     return waitForRecoverableTransactionReceipt({
       txHash,
       label,
-      receiptTimeoutMs: this.receiptTimeoutMs,
+      receiptTimeoutMs,
       getReceipt: (hash, options) => this.getTransactionReceiptWithFailover(hash, options),
       isReceiptEligible: async (receipt, { deadlineMs }) => (
         await this.receiptFinality.read(receipt, { deadlineMs })
@@ -1903,9 +1902,9 @@ export class EVMChainAdapterBase {
   }
 
   /** Speed-up state for one broadcast transaction; see stuck-transaction-recovery.ts. */
-  protected createStuckTransactionRecovery(target: StuckTransactionTarget): StuckTransactionRecovery | undefined {
+  protected createStuckTransactionRecovery(target: StuckTransactionTarget, receiptTimeoutMs = this.receiptTimeoutMs): StuckTransactionRecovery | undefined {
     return stuckTransactionRecoveryFor(target, {
-      receiptTimeoutMs: this.receiptTimeoutMs,
+      receiptTimeoutMs,
       maxFeePerGasCap: this.maxFeePerGasWei,
       feeFloor: this.feeFloor,
       readHead: (label, read, deadlineMs) => this.readTipProvider(label, read, { deadlineMs }),
@@ -1997,8 +1996,8 @@ export class EVMChainAdapterBase {
      * Lets the receipt wait speed the transaction up while it is stuck: the
      * wallet that signed it, the nonce read at signing, and the lane-progress
      * callback a replacement refreshes. Without it the wait never replaces.
-     */
-    speedUp?: { signer: EvmSigner; nonce: number | undefined; markProgress?: () => void },
+     * A registration also has the hook that keeps each replacement. */
+    speedUp?: { signer: EvmSigner; nonce: number | undefined; markProgress?: () => void; beforeBroadcast?: BeforeRegistrationBroadcast },
   ): Promise<ethers.TransactionReceipt> {
     // Bounded set-retry, BROADCAST phase ONLY: after a full per-endpoint
     // broadcast pass exhausts with a retryable error (a brief all-endpoints-429),
@@ -2011,13 +2010,13 @@ export class EVMChainAdapterBase {
     // stays bounded. A stuck transaction's same-nonce replacement is the
     // receipt wait's own, bounded step (stuck-transaction-recovery.ts).
     await this.broadcastSignedTransactionWithRetries(signedTx, txHash, label);
-    if (speedUp) this.sentNonces.accepted(speedUp.signer.address, speedUp.nonce);
+    if (speedUp?.beforeBroadcast) this.sentNonces.acceptedRegistration(speedUp.signer.address, speedUp.nonce, ethers.Transaction.from(signedTx).data);
+    else if (speedUp) this.sentNonces.accepted(speedUp.signer.address, speedUp.nonce);
     const recovery = speedUp && this.createStuckTransactionRecovery({
       signer: speedUp.signer,
       signedTx,
       txHash,
-      nonce: speedUp.nonce,
-      label,
+      nonce: speedUp.nonce, label, beforeBroadcast: beforeReplacement(speedUp.beforeBroadcast, speedUp.signer.address),
       ...(speedUp.markProgress ? { onReplaced: speedUp.markProgress } : {}),
     });
     const receipt = this.waitForReceiptWithFailover(txHash, label, recovery);
@@ -2026,7 +2025,7 @@ export class EVMChainAdapterBase {
   }
 
   /** Broadcast one immutable signed transaction with bounded endpoint-set retries. */
-  private async broadcastSignedTransactionWithRetries(
+  protected async broadcastSignedTransactionWithRetries(
     signedTx: string,
     txHash: string,
     label: string,
@@ -2055,7 +2054,7 @@ export class EVMChainAdapterBase {
    */
   protected async dispatchSerializedV10Write(
     signer: EvmSigner,
-    label: 'publish' | 'update' | 'receipt batch',
+    label: 'publish' | 'update' | 'receipt batch' | 'extension',
     onBroadcast: ((signal: PreBroadcastSignal) => Promise<void> | void) | undefined,
     buildSignedTx: (ctx: SerializedSignerWriteContext) => Promise<SignedTransactionEnvelope>,
     onNullReceipt: (preBroadcastTxHash: string) => never,
@@ -2252,11 +2251,10 @@ export class EVMChainAdapterBase {
         const prepared = await this.prepareAcrossProviders(contract, method, args, signer, label, opts);
         const { signedTx, txHash, nonce } = await this.signPreparedTransaction(prepared);
         span.setAttribute('dkg.tx_hash', txHash);
-        // No caller of a standalone write keeps its hash before the receipt
-        // returns, so any of its same-nonce replacements may be the one mined.
+        await runBeforeBroadcast(opts?.beforeBroadcast, { txHash, from: signer.address, nonce, signedTx });
+        // No caller relies on the hash alone, so any same-nonce replacement may be the one mined.
         return this.sendSignedTransactionAndWait(signedTx, txHash, label, {
-          signer,
-          nonce,
+          signer, nonce, beforeBroadcast: opts?.beforeBroadcast,
           ...(markProgress ? { markProgress } : {}),
         });
       },
@@ -3302,19 +3300,8 @@ export class EVMChainAdapterBase {
     blockNumber: number,
     options: ChainReadOptions = {},
   ): Promise<number> {
-    // A CONCRETE (already-mined receipt) block — NOT the tip, so it uses normal
-    // endpoint stickiness (the endpoint that produced the receipt is the one most
-    // likely to already have the block). It is NOT a `skipPreferred` tip read:
-    // forcing canonical/primary-first here would instead risk querying a lagging
-    // primary that returns `null` for a block a healthy backup already has, and
-    // `null` isn't a retryable transport error, so it would surface as a bogus
-    // `blockTimestamp: 0`. Treat a `null` block as a FAILOVER condition so another
-    // endpoint that has the block can serve it; only if EVERY endpoint lacks it (or
-    // transport is down) do we fall back to the best-effort `0` callers tolerate.
-    // A `null` block (this endpoint hasn't imported it yet) fails over to another
-    // endpoint that has it; best-effort `0` only when EVERY endpoint lacks it and
-    // no transport error occurred. Non-retryable / transport-exhaustion errors
-    // propagate (never masked as a bogus `0`). Order-independent — see the helper.
+    // Concrete mined heights follow normal endpoint stickiness.
+    // Fail over on missing headers. Return zero only if all responses were empty.
     const block = await this.readProviderRetryingNull(
       'getBlock',
       (p) => p.getBlock(blockNumber),
@@ -3359,14 +3346,21 @@ export class EVMChainAdapterBase {
     });
   }
 
-  // =====================================================================
-  // V10 Publish (KnowledgeAssetsLifecycle → DKGKnowledgeAssets)
-  // =====================================================================
+  // Never reuse the unsealed deployment on another chain or publish a sealed binding into its cache.
+  protected async sealedStorageAt(provider: JsonRpcProvider, blockTag: number | 'latest'): Promise<Contract> {
+    const hub = this.rebindContract(this.contracts.hub, provider);
+    const address = await hub.getAssetStorageAddress('DKGKnowledgeAssets', { blockTag });
+    if (address === ethers.ZeroAddress) throw new Error('No sealed knowledge-asset storage');
+    return new Contract(address, loadAbi('DKGKnowledgeAssets'), provider);
+  }
+
+  async getDKGKnowledgeAssetsAddressAtBlock(blockNumber: number): Promise<string> {
+    return this.readProvider('Hub.getAssetStorageAddress(DKGKnowledgeAssets)', async provider =>
+      String((await this.sealedStorageAt(provider, blockNumber)).target));
+  }
 
   async getDKGKnowledgeAssetsAddress(): Promise<string> {
-    if (!this.contracts.knowledgeAssetStorage) {
-      throw new Error('DKGKnowledgeAssets / DKGKnowledgeAssets not deployed on this chain.');
-    }
+    if (!this.contracts.knowledgeAssetStorage) throw new Error('DKGKnowledgeAssets not deployed on this chain.');
     return this.contracts.knowledgeAssetStorage.target as string;
   }
 
@@ -3988,12 +3982,17 @@ export class EVMChainAdapterBase {
     return this.finalityConfirmations;
   }
 
+  get recoveryIdentity() {
+    return {
+      configuredChainId: this.configuredStaticChainId,
+      validate: (expectedChainId: bigint) => withRpcRequestContext({ expectedChainId }, () =>
+        this.rpcFailover.read(createRpcReadDescriptor('validate configured chainId'), async () => expectedChainId)),
+    };
+  }
+
   async getEvmChainId(): Promise<bigint> {
-    // PR3 / RC11: TTL-cached so an `eth_chainId` rate-limit on the
-    // public RPC (the dzudza failure mode) cannot kill steady-state
-    // publish traffic. Chain id is structurally immutable for a given
-    // provider — once we've read it successfully we know it can't
-    // change without a daemon restart.
+    const expected = activeRpcRequestContext().expectedChainId;
+    if (expected !== undefined) return this.recoveryIdentity.validate(expected);
     const now = Date.now();
     if (EVMChainAdapterBase.preflightCacheFresh(this.cachedChainId, now)) {
       return this.cachedChainId!.value;
@@ -4358,7 +4357,10 @@ export class EVMChainAdapterBase {
       effectiveGasPrice: receipt.gasPrice ? BigInt(receipt.gasPrice) : undefined,
       gasCostWei: receipt.gasUsed && receipt.gasPrice ? BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice) : undefined,
       tokenAmount: params.tokenAmount,
-      ...(convictionCostCovered ? { convictionCostCovered } : {}),
+      ...(convictionCostCovered ? {
+        convictionCostCovered,
+        attributionInput: { signerWallet: txSigner.address, publisherNodeIdentityId: params.publisherNodeIdentityId, blockHash: receipt.blockHash },
+      } : {}),
     };
   }
 

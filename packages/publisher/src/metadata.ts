@@ -6,6 +6,7 @@ export { GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES, parseConfirmedGraphKnowledge
   parseGraphKnowledgeAssetMetadataEnvelope, type ConfirmedGraphKnowledgeAssetMetadataEnvelope,
   type ConfirmedGraphKnowledgeAssetMetadataRead, type GraphKnowledgeAssetMetadataRead } from './graph-metadata-envelope.js';
 import { readStoredAssertionVersions } from './materialization-assertion-version.js';
+import { isPartOfRootScopedAsset } from './root-scoped-metadata.js';
 import { formatUncheckedWorkspaceOperationSubject } from './workspace-metadata-subjects.js';
 import { nextEventId } from './assertion-lifecycle-events.js';
 import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
@@ -449,6 +450,9 @@ function localControlEntrySubject(ual: string, version: bigint, root: string): s
  * Persist one validated local-control entry. Both the rolling-compatible
  * metadata-quad API and the typed envelope API terminate here; neither needs
  * to adapt through the other.
+ *
+ * It replaces an entry of the same version and root: with the settings of two
+ * writers in it, nobody could read it. Entries of other versions or roots stay.
  */
 async function writeLocallyTrustedKnowledgeAssetControlEntry(
   store: TripleStore,
@@ -473,7 +477,7 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
   if (storedVersion !== version || storedRoot !== root) {
     throw new Error('Locally trusted KA control entry does not match its assertion anchor');
   }
-  await store.insert([
+  const rows = [
     ...controls,
     {
       subject: entry,
@@ -481,10 +485,16 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
       object: ual,
       graph: LOCAL_TRUSTED_KA_CONTROLS_GRAPH,
     },
-  ]);
+  ];
+  await replaceSubjectAtomicallyOrFallback(
+    store, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, entry, rows, { source: 'publisher.localControls.replace' });
 }
 
-/** Persist locally authored access controls outside sync-visible metadata. */
+/**
+ * Persist locally authored access controls outside sync-visible metadata. For
+ * this node's own publish or update: its settings replace the entry of the same
+ * version and root, which can be the one of a received share.
+ */
 export async function replaceLocallyTrustedKnowledgeAssetControls(
   store: TripleStore,
   ual: string,
@@ -511,7 +521,9 @@ export async function replaceLocallyTrustedKnowledgeAssetControls(
 /**
  * Replace one receiver-authenticated local control envelope directly. The
  * caller supplies only the assertion anchor and controls; visible KA metadata
- * is deliberately not part of this local-only persistence contract.
+ * is deliberately not part of this local-only persistence contract. An entry
+ * of the same version and root is replaced: a caller that must not do that
+ * asks first ({@link hasLocalControlEntry}).
  */
 export async function replaceLocallyTrustedKnowledgeAssetControlEnvelope(
   store: TripleStore,
@@ -542,6 +554,46 @@ export async function readLocallyTrustedKnowledgeAssetControls(
   options: QueryOptions = {},
 ): Promise<Quad[]> {
   assertSafeGraphIriForSparql(metaGraph);
+  const entry = await pickLocallyTrustedControlEntry(store, ual, incomingMetadataQuads, options);
+  return (entry?.rows ?? [])
+    .filter((quad) => LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(quad.predicate))
+    .map((quad) => ({ ...quad, subject: ual, graph: metaGraph }));
+}
+
+/**
+ * The version that the access settings in an asset's record belong to, when the
+ * record came once more through sync: that of the local entry they were taken
+ * from. Without an entry it is the recorded version.
+ */
+export async function readKnowledgeAssetControlsVersion(
+  store: TripleStore,
+  metaGraph: string,
+  ual: string,
+  options: QueryOptions = {},
+): Promise<bigint | undefined> {
+  assertSafeGraphIriForSparql(metaGraph);
+  assertSafeGraphIriForSparql(ual);
+  const read = async (name: string): Promise<Quad[]> => {
+    const result = await store.query(
+      `SELECT ?object WHERE { GRAPH <${metaGraph}> { <${ual}> <${DKG}${name}> ?object } }`, options,
+    );
+    return result.type === 'bindings' ? result.bindings.map(({ object }) => mq(ual, `${DKG}${name}`, object!, metaGraph)) : [];
+  };
+  const versions = await read('assertionVersion');
+  if (versions.length !== 1) return undefined;
+  const roots = await read('merkleRoot');
+  const entry = roots.length === 1
+    ? await pickLocallyTrustedControlEntry(store, ual, [...versions, ...roots], options) : undefined;
+  return entry?.version ?? parseControlVersion(versions[0]!.object);
+}
+
+/** The newest local entry of the incoming version or an older one. */
+async function pickLocallyTrustedControlEntry(
+  store: TripleStore,
+  ual: string,
+  incomingMetadataQuads: readonly Quad[],
+  options: QueryOptions,
+): Promise<{ version: bigint; rows: Quad[] } | undefined> {
   assertSafeGraphIriForSparql(ual);
   const incomingVersion = parseControlVersion(
     readControlAnchor(incomingMetadataQuads, `${DKG}assertionVersion`, 'assertionVersion'),
@@ -561,7 +613,7 @@ export async function readLocallyTrustedKnowledgeAssetControls(
       }
     }
   `, options);
-  if (result.type !== 'bindings') return [];
+  if (result.type !== 'bindings') return undefined;
   const rowsByEntry = new Map<string, Quad[]>();
   for (const row of result.bindings) {
     const predicate = row.predicate?.replace(/^<|>$/g, '');
@@ -595,16 +647,13 @@ export async function readLocallyTrustedKnowledgeAssetControls(
     if (sidecarVersion === incomingVersion && sidecarRoot !== incomingRoot) continue;
     candidates.push({ version: sidecarVersion, rows });
   }
-  if (candidates.length === 0) return [];
+  if (candidates.length === 0) return undefined;
   const highestVersion = candidates.reduce(
     (highest, candidate) => candidate.version > highest ? candidate.version : highest,
     candidates[0]!.version,
   );
   const highest = candidates.filter((candidate) => candidate.version === highestVersion);
-  if (highest.length !== 1) return [];
-  return highest[0]!.rows
-    .filter((quad) => LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(quad.predicate))
-    .map((quad) => ({ ...quad, subject: ual, graph: metaGraph }));
+  return highest.length === 1 ? highest[0] : undefined;
 }
 
 /** Resolve this KA's trusted sidecar and replace peer-provided control rows in one step. */
@@ -667,6 +716,16 @@ export async function readLocalControlEntry(
     localControlEntrySubject(ual, parseControlVersion(assertionVersion), normalizeControlRoot(merkleRoot)),
     options,
   );
+}
+
+/** Whether there is a control entry of exactly one version and root, also one that cannot be read. */
+export async function hasLocalControlEntry(
+  store: TripleStore, ual: string, assertionVersion: string, merkleRoot: string,
+): Promise<boolean> {
+  const entry = localControlEntrySubject(ual, parseControlVersion(assertionVersion), normalizeControlRoot(merkleRoot));
+  const result = await store.query(`ASK { GRAPH <${LOCAL_TRUSTED_KA_CONTROLS_GRAPH}> { <${entry}> ?predicate ?object } }`,
+    { source: 'publisher.localControls.has' });
+  return result.type === 'boolean' && result.value;
 }
 
 /** Read the controls that this node keeps under one subject of its own settings graph. Unclear ones count as none. */
@@ -1425,8 +1484,9 @@ async function _restateKaPartitionLocked(opts: {
   //    `<ual>/<n> partOf <ual>` (still present in pre-upgrade local stores
   //    and on replicas synced from older nodes).
   const rootsToPurge = new Set<string>(payloadByRoot.keys());
+  // sparql-scan-allow: R4 -- one asset's rows: its parts are bound by partOf, the predicates by VALUES
   const priorRes = await store.query(
-    `SELECT DISTINCT ?root WHERE { GRAPH <${metaGraph}> {
+    `SELECT DISTINCT ?ka ?root WHERE { GRAPH <${metaGraph}> {
        VALUES ?entityPred { <${DKG_ROOT_ENTITY_LEGACY}> <${DKG_ENTITY}> }
        { ?ka <${DKG}partOf> <${ual}> . ?ka ?entityPred ?root . }
        UNION
@@ -1435,8 +1495,9 @@ async function _restateKaPartitionLocked(opts: {
   );
   if (priorRes.type === 'bindings') {
     for (const row of priorRes.bindings) {
+      const ka = row['ka'];
       const r = row['root'];
-      if (r) rootsToPurge.add(r);
+      if (r && (!ka || isPartOfRootScopedAsset(ka, ual))) rootsToPurge.add(r);
     }
   }
   for (const root of rootsToPurge) {
@@ -1454,7 +1515,7 @@ async function _restateKaPartitionLocked(opts: {
   if (priorKaRes.type === 'bindings') {
     for (const row of priorKaRes.bindings) {
       const ka = row['ka'];
-      if (ka && ka !== ual) await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: ka });
+      if (ka && isPartOfRootScopedAsset(ka, ual)) await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: ka });
     }
   }
   for (const pred of [DKG_ROOT_ENTITY_LEGACY, DKG_ENTITY, `${DKG}privateMerkleRoot`, `${DKG}privateTripleCount`]) {
@@ -1594,7 +1655,7 @@ async function _restateLabelGraphForUpdateLocked(opts: {
     for (const row of priorRes.bindings) {
       const ka = row['ka'];
       const root = row['root'];
-      if (ka && root) priorKaRows.push({ ka, root });
+      if (ka && root && (ka === ual || isPartOfRootScopedAsset(ka, ual))) priorKaRows.push({ ka, root });
     }
   }
 

@@ -2,6 +2,7 @@ import { PeerSyncSession } from '../src/sync/peer-sync-session.js';
 import { describe, expect, it, vi } from 'vitest';
 import { PeerCapabilityRegistry } from '../src/p2p/peer-capability.js';
 import { PROTOCOL_SYNC } from '@origintrail-official/dkg-core';
+import { resolveSyncReconcilerTiming } from '../src/sync/reconciler-timing.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { SwmSubstrateMethods } from '../src/dkg-agent-swm-substrate.js';
 import { resolveRfc64CatalogExecutionPlanV1 } from '../src/rfc64/catalog-rollout-authority-v1.js';
@@ -918,8 +919,7 @@ describe('selected RFC-64 SWM lifecycle wiring', () => {
       new PeerSyncSessionTestDriver(() => queueAgent.peerSyncSession)
         .recordFreshness(PEER, { successfulAt: Date.now() });
       queueAgent.lastSyncDisconnectedAt = new Map<string, number>();
-      queueAgent.getSyncOnConnectPeerScheduler =
-        LifecycleSyncMethods.prototype.getSyncOnConnectPeerScheduler;
+      Object.assign(queueAgent.config, { syncReconcilerTiming: resolveSyncReconcilerTiming({}) });
       queueAgent.syncOnConnectDisconnectBoundary =
         LifecycleSyncMethods.prototype.syncOnConnectDisconnectBoundary;
       expect(LifecycleSyncMethods.prototype.queueSyncFromPeerOnConnect.call(

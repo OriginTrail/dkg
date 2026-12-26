@@ -158,15 +158,12 @@ describe('knowledge asset publish-errors', () => {
     expect(enqueueCalls).toBe(0);
   });
 
-  it('vm/publish-async: LIFT_JOB_PENDING_CHAIN_PROOF → 503 { code, error, retryable: true, existingJobId }', async () => {
-    // GH#2270 — a re-submit of a job that failed after a transaction may have been sent is
-    // refused by admission: republishing it could double-publish. That is neither a client
-    // mistake (the 409 conflict above would tell them to re-share for nothing) nor a node
-    // bug — pre-fix this code matched no catch branch and surfaced as a generic 500.
-    //
-    // `retryable: false` is the honest half: NO lane in this build clears the hold by itself
-    // (the chain-recovery loop never re-checks a failed KA-VM publish job), so a client that
-    // kept retrying this enqueue would loop forever. The body says who can end it instead.
+  it.each([undefined, 'generic', 'wallet-adapter-missing', 'publish-lookup-unsupported'] as const)(
+    'vm/publish-async explains a pending chain proof with lookup %s', async lookupUnavailable => {
+    const blocker = lookupUnavailable && {
+      code: 'recovery_not_configured' as const, summary: 'No recovery adapter',
+      ...(lookupUnavailable === 'generic' ? {} : { lookupUnavailable }),
+    };
     await startWith({}, {
       resolveFinalizedAssertionVmPublishIntent: async () => ({
         contextGraphId: CG_ID,
@@ -194,7 +191,7 @@ describe('knowledge asset publish-errors', () => {
           'job-7',
           // PR #2300 r1 — retryable is JOB-SPECIFIC, computed at the publisher's throw site from
           // hasAutomaticRecoveryExit; the route forwards whatever the error carries.
-          true,
+          !blocker, blocker,
         );
       },
     });
@@ -202,6 +199,18 @@ describe('knowledge asset publish-errors', () => {
     const res = await post('vm/publish-async', { contextGraphId: CG_ID });
     expect(res.status).toBe(503);
     expect(res.body.code).toBe('LIFT_JOB_PENDING_CHAIN_PROOF');
+    if (blocker) {
+      expect(res.body).toMatchObject({ retryable: false, blocker, existingJobId: 'job-7' });
+      if (lookupUnavailable === 'wallet-adapter-missing') {
+        expect(res.body.error).toMatch(/Restore the publisher adapter.*independently check the transaction before using POST/);
+        expect(res.body.error).toContain('POST /api/publisher/clear-job {"jobId":"job-7","allowPendingTransaction":true} as the enqueuing agent or node operator');
+      } else {
+        expect(res.body.error).toContain(lookupUnavailable === 'generic' ? 'Restore chain recovery' : 'Configure transaction lookup');
+        if (lookupUnavailable === 'generic') expect(res.body.error).not.toMatch(/clear-job|no automatic exit/);
+        else expect(res.body.error).toContain('independently check the transaction before using POST /api/publisher/clear-job {"jobId":"job-7","allowPendingTransaction":true}');
+      }
+      return;
+    }
     // GH#2270 PR-3 — TRUE when the proof-first dispatcher has a lane for this job (it re-checks
     // it every recover() tick and releases it on a proven verdict). Retrying this enqueue then
     // converges without an operator, which is exactly what `retryable` promises.

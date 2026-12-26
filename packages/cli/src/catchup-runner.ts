@@ -3,12 +3,10 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   authoritativeSyncPeerId, SharedMemoryRequestScope,
-  classifyDurableProgress,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
   type DKGAgent,
   type SwmCatchupDiagnostics,
-  type DurableProgressClassification,
   type DurableSyncDiagnostics,
   type DurableSyncResult,
   type SharedMemorySyncResult,
@@ -22,14 +20,12 @@ const DURABLE_CATCHUP_PHASE_HEADROOM_MS = 1_000;
 const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
-import type { CatchupPhaseProgress, CatchupPlaneCompletionEvidence } from './catchup-proof.js';
-import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
+import type { CatchupPlaneCompletionEvidence } from './catchup-proof.js';
+import { catalogOwnsDurablePlane, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
 import { catchupPeersQuietForGrace, catchupPeersThatDeliveredRows } from './catchup-straggler-settle.js';
 import {
   SelectedLaneActivationWait,
-  SelectedLaneCoverage,
-  legacySharedMemoryLaneAllowed,
-  selectedSharedMemoryLaneActive,
+  SelectedLaneCoverage, dispatchSelectedCatchup,
 } from './catchup-selected-lane.js';
 
 export {
@@ -130,16 +126,9 @@ export interface CatchupRunRequest {
 }
 
 /**
- * Why the host bridge did not run a requested catch-up plane.
- *
- * - `catalog-authoritative`: legacy durable sync drops a catalog-authoritative
- *   graph before sending any request (`syncFromPeerDetailed`).
- * - `selected-lane-refused`: no accepted RFC-64 public policy was active for the
- *   graph, also after the job's wait for one, or the recovery lease revoked it.
+ * Durable RPCs carry DurableSyncResult directly. This tag is SWM-only.
  */
-export type CatchupPlaneNotAttemptedReason =
-  | 'catalog-authoritative'
-  | 'selected-lane-refused';
+export type CatchupPlaneNotAttemptedReason = 'selected-lane-refused';
 
 /**
  * A plane the host declined to run. Neither reason is an answer from the peer,
@@ -168,13 +157,6 @@ function catchupPlaneNotAttempted(
   reason: CatchupPlaneNotAttemptedReason,
 ): CatchupPlaneNotAttempted {
   return { kind: 'catchup-plane-not-attempted', reason };
-}
-
-/** `Rfc64SwmRecoveryTargetRevokedErrorV1`, thrown by a selected lane whose lease is not current. */
-function isRfc64SwmRecoveryLeaseRefusal(error: unknown): boolean {
-  return typeof error === 'object'
-    && error !== null
-    && (error as { code?: unknown }).code === 'RFC64_SWM_RECOVERY_TARGET_REVOKED';
 }
 
 export type DurableLegDiagnostics = DurableSyncDiagnostics
@@ -325,7 +307,7 @@ async function awaitDetailedDurableSettlement<T>(
  */
 export function summarizeDurableLeg(result: DurableSyncResult): DurableLegSummary {
   const normalized = normalizeDurableSyncResult(result);
-  const { insertedTriples, complete, ...diagnostics } = normalized;
+  const { insertedTriples, complete, notAttempted: _skipped, ...diagnostics } = normalized;
   const failureReasons = [
     ['failedPeers', diagnostics.failedPeers],
     ['failedPhases', diagnostics.failedPhases],
@@ -560,63 +542,6 @@ export function classifyDurableCatchupRequest(
   };
 }
 
-export function catchupPeerSucceeded(
-  durable: CatchupPhaseProgress | null | undefined,
-  shared: CatchupPhaseProgress | null | undefined,
-  peerDenied: boolean,
-  durableComplete?: boolean,
-  sharedCompletion?: {
-    progress: DurableProgressClassification;
-    /** This lane requires an explicit terminal boundary, not just clean I/O. */
-    terminalBoundaryRequired: boolean;
-  },
-): boolean {
-  const durableProgress = classifyDurableProgress(durable, { complete: durableComplete });
-  const sharedProgress = shared
-    ? sharedCompletion?.progress ?? classifyDurableProgress(shared)
-    : null;
-  if (
-    !catchupPeerResponded(durable, shared)
-    || peerDenied
-    || durableProgress.denied
-    || Boolean(sharedProgress?.denied)
-  ) return false;
-  if (durableProgress.deferredByBackpressure || sharedProgress?.deferredByBackpressure) return false;
-  const peerTransportFailed = durableProgress.transportFailed || Boolean(sharedProgress?.transportFailed);
-  if (peerTransportFailed) return false;
-  const peerPhaseFailed = durableProgress.phaseFailed || Boolean(sharedProgress?.phaseFailed);
-  if (peerPhaseFailed) return false;
-  if (durableProgress.integrityRejected || sharedProgress?.integrityRejected) return false;
-  if (sharedCompletion?.terminalBoundaryRequired
-    && !sharedCompletion.progress.completedWithoutFailure) return false;
-  const peerMadeProgress = durableProgress.madeReadinessProgress
-    || Boolean(sharedProgress?.madeReadinessProgress);
-  const peerMetadataOnly = !peerMadeProgress
-    && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
-  const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
-  return !peerTimedOut && (peerMadeProgress || !peerMetadataOnly);
-}
-
-export function catchupPeerResponded(
-  durable: CatchupPhaseProgress | null | undefined,
-  shared: CatchupPhaseProgress | null | undefined,
-): boolean {
-  // A plane the walk deliberately skipped (already proven by an earlier peer)
-  // is absent, not silent: it must not be read as this peer having answered.
-  const phaseResponded = (phase: CatchupPhaseProgress | null | undefined): boolean => {
-    if (!phase) return false;
-    const progress = classifyDurableProgress(phase);
-    if (progress.transportFailed) return false;
-    if (!progress.deferredByBackpressure) return true;
-    return (phase.bytesReceived ?? 0) > 0
-      || (phase.completedPhases ?? 0) > 0
-      || (phase.emptyResponses ?? 0) > 0
-      || (phase.insertedMetaTriples ?? 0) > 0
-      || (phase.insertedDataTriples ?? phase.insertedTriples ?? 0) > 0;
-  };
-  return phaseResponded(durable) || phaseResponded(shared);
-}
-
 export interface CatchupRunner {
   run(request: CatchupRunRequest): Promise<CatchupJobResult>;
   close(): Promise<void>;
@@ -661,9 +586,11 @@ class WorkerCatchupRunner implements CatchupRunner {
   private readonly worker: Worker;
   private nextRunId = 0;
   private readonly pendingRuns = new Map<number, PendingRun>();
-  /** Set once the worker dies; every later run fails fast instead of hanging. */
-  private workerFailure: Error | undefined;
-  private readonly selectedLaneWait = new SelectedLaneActivationWait();
+  /** First terminal cause also cancels pending bridge invocations. */
+  private readonly lifetime = new AbortController();
+  private readonly selectedLaneWait = new SelectedLaneActivationWait(this.lifetime.signal, undefined, undefined, message => {
+    (this.agent as any).log?.info?.(createOperationContext('sync'), message);
+  });
   private readonly selectedLaneCoverage = new SelectedLaneCoverage();
 
   constructor(private readonly agent: DKGAgent) {
@@ -672,6 +599,7 @@ class WorkerCatchupRunner implements CatchupRunner {
     const workerUrl = existsSync(fileURLToPath(jsWorkerUrl)) ? jsWorkerUrl : tsWorkerUrl;
     this.worker = new Worker(fileURLToPath(workerUrl), { env: workerThreadEnv() });
     this.worker.on('message', (message: WorkerMessage) => {
+      if (this.lifetime.signal.aborted) return;
       if (message.type === 'run-result') {
         const pending = this.pendingRuns.get(message.runId);
         if (!pending) return;
@@ -702,14 +630,15 @@ class WorkerCatchupRunner implements CatchupRunner {
 
   /** Latch the terminal failure and settle everything waiting on the worker. */
   private fail(error: Error): void {
-    this.workerFailure ??= error;
+    if (this.lifetime.signal.aborted) return;
+    this.lifetime.abort(error);
     const pending = [...this.pendingRuns.values()];
     this.pendingRuns.clear();
     for (const run of pending) run.reject(error);
   }
 
   run(request: CatchupRunRequest): Promise<CatchupJobResult> {
-    if (this.workerFailure) return Promise.reject(this.workerFailure);
+    if (this.lifetime.signal.aborted) return Promise.reject(this.lifetime.signal.reason);
     const runId = this.nextRunId++;
     const job = new Promise<CatchupJobResult>((resolve, reject) => {
       this.pendingRuns.set(runId, { resolve, reject, contextGraphId: request.contextGraphId, scopes: new Map() });
@@ -731,11 +660,13 @@ class WorkerCatchupRunner implements CatchupRunner {
   }
 
   async close(): Promise<void> {
-    this.selectedLaneWait.close();
+    this.fail(new Error('Catch-up worker exited on close before the run completed'));
     await this.worker.terminate();
   }
 
   private async handleInvoke(message: Extract<WorkerMessage, { type: 'invoke' }>): Promise<void> {
+    const { signal } = this.lifetime;
+    if (signal.aborted) return;
     try {
       const { method, args, runId } = message;
       const pending = runId === undefined ? undefined : this.pendingRuns.get(runId);
@@ -745,8 +676,9 @@ class WorkerCatchupRunner implements CatchupRunner {
       const scope = pending && method === 'syncSharedMemory' ? new SharedMemoryRequestScope() : undefined;
       if (scope && pending) pending.scopes.set(args[0] as string, scope);
       const result = await (scope ? scope.run(invoke) : invoke());
-      this.worker.postMessage({ type: 'invoke-result', invokeId: message.invokeId, result });
+      if (!signal.aborted) this.worker.postMessage({ type: 'invoke-result', invokeId: message.invokeId, result });
     } catch (error) {
+      if (signal.aborted) return;
       this.worker.postMessage({
         type: 'invoke-result',
         invokeId: message.invokeId,
@@ -776,6 +708,8 @@ class WorkerCatchupRunner implements CatchupRunner {
         const [contextGraphId, includeSharedMemory = true] = args as [string, boolean?];
         if (includeSharedMemory) this.selectedLaneWait.begin(contextGraphId);
         const isPrivateContextGraph = await agent.isPrivateContextGraph(contextGraphId);
+        // Only the owner's peer serves a private graph's shared memory: find it first.
+        if (isPrivateContextGraph && includeSharedMemory) await agent.connectPrivateGraphOwner?.(contextGraphId);
         // ONE resolution, two notions. Ranking uses whatever peer is available;
         // letting one peer's answer stand for the whole graph requires the
         // stricter notion, because a join-approval bootstrap hint is
@@ -865,10 +799,7 @@ class WorkerCatchupRunner implements CatchupRunner {
         const [peerId, contextGraphId, priority, source] = args as [
           string, string, number | undefined, unknown,
         ];
-        if (!(await legacyDurableSyncAllowed(agent, contextGraphId))) {
-          return this.durableNotAttempted(contextGraphId);
-        }
-        return agent.syncFromPeerDetailed(
+        const result = await agent.syncFromPeerDetailed(
           peerId,
           [contextGraphId],
           undefined,
@@ -885,12 +816,10 @@ class WorkerCatchupRunner implements CatchupRunner {
             ),
           },
         );
+        return result;
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
-        if (!(await legacyDurableSyncAllowed(agent, contextGraphId))) {
-          return this.durableNotAttempted(contextGraphId);
-        }
         const recovery = await this.agent.syncDurableRecoveryContextGraph(contextGraphId, {
           candidatePeerIds: [peerId],
           candidatesAreSyncCapable: true,
@@ -907,71 +836,20 @@ class WorkerCatchupRunner implements CatchupRunner {
             typeof source === 'string' ? source : undefined,
           ),
         };
-        const runLegacyFallback = async (): Promise<CatchupLegacySharedMemoryFallback> => ({
-          kind: 'legacy-shared-memory-fallback',
-          shared: await agent.syncSharedMemoryFromPeerDetailed(
-            peerId,
-            [contextGraphId],
-            admission,
-          ),
+        if (selected !== true) return this.agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission);
+        const outcome = await dispatchSelectedCatchup({
+          graph: contextGraphId, agent: this.agent, peerId, admission,
+          signal: this.lifetime.signal, activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
         });
-        // One bridge operation owns producer selection. The Worker supplies a
-        // closed boolean, and only literal `true` may enter the selected lane;
-        // malformed structured-clone values retain ordinary behavior.
-        if (selected === true) {
-          // Checked on every call, never once per job: a first subscribe
-          // commits the graph's RFC-64 authority in the background while the
-          // job is still preparing, and a later peer's call must then run.
-          // The walk can be over before that commit, so the calls of a job
-          // whose graph has an accepted public policy wait for it, together
-          // and bounded (`SelectedLaneActivationWait`).
-          if (!selectedSharedMemoryLaneActive(agent, contextGraphId)) {
-            if (await legacySharedMemoryLaneAllowed(agent, contextGraphId)) {
-              return runLegacyFallback();
-            }
-            if (!await this.selectedLaneWait.untilActive(agent, contextGraphId)) {
-              return { ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
-                selectedLaneFoundInactive: true };
-            }
-          }
-          try {
-            const execution = await this.agent.syncSelectedSharedMemoryFromPeerDetailed(
-              peerId,
-              [contextGraphId],
-              {
-                ...admission,
-                selectedSwmPriority: true,
-                requestedScope: {
-                  kind: 'selected-public',
-                  targets: [{ contextGraphId, lane: 'selected-public' }],
-                },
-                coveredElsewhere: (id: string) => this.selectedLaneCoverage.covered(id),
-              },
-            );
-            this.selectedLaneCoverage.note(contextGraphId, execution);
-            return execution;
-          } catch (error) {
-            // Revoked after the check above. The lease refused the lane for
-            // this graph, which says nothing about the peer. A stale lease
-            // can also follow a selected-provider refresh: only a now-inactive
-            // selected lane permits legacy fallback. Any other error keeps
-            // its failure semantics.
-            if (!isRfc64SwmRecoveryLeaseRefusal(error)) throw error;
-            if (!selectedSharedMemoryLaneActive(agent, contextGraphId)
-              && await legacySharedMemoryLaneAllowed(agent, contextGraphId)) {
-              return runLegacyFallback();
-            }
-            return this.selectedLaneNotAttempted(
-              contextGraphId,
-              'refused by its RFC-64 recovery lease',
-            );
-          }
+        switch (outcome.kind) {
+          case 'selected-shared-memory':
+          case 'legacy-shared-memory-fallback': return outcome;
+          case 'lease-refused': return this.selectedLaneNotAttempted(contextGraphId, 'refused by its RFC-64 recovery lease');
+          case 'inactive': return {
+            ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
+            selectedLaneFoundInactive: true,
+          } satisfies CatchupPlaneNotAttempted;
         }
-        return agent.syncSharedMemoryFromPeerDetailed(
-          peerId,
-          [contextGraphId],
-          admission,
-        );
       }
       case 'logCatchupPass': {
         // The pass loop runs inside the Worker, which has no logger of its own,
@@ -1003,15 +881,6 @@ class WorkerCatchupRunner implements CatchupRunner {
       default:
         throw new Error(`Unknown catch-up worker invoke method: ${method}`);
     }
-  }
-
-  /** The agent would drop this graph from legacy durable sync without a request. */
-  private durableNotAttempted(contextGraphId: string): CatchupPlaneNotAttempted {
-    (this.agent as any).log?.debug?.(
-      createOperationContext('sync'),
-      `Catch-up for "${contextGraphId}": catalog-authoritative graph, legacy durable sync not attempted`,
-    );
-    return catchupPlaneNotAttempted('catalog-authoritative');
   }
 
   /** The selected SWM lane cannot run for this graph on this call. */

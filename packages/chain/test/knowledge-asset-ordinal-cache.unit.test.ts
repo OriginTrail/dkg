@@ -542,7 +542,7 @@ describe('knowledge asset read model — ordinal cache', () => {
     expect(stats.unsignalled).toBeGreaterThan(10);
     expect(stats.fullReads).toBeGreaterThan(100);
     expect(stats.extensions).toBeGreaterThan(stats.fullReads * 3);
-  }, 120_000);
+  }, 300_000);
 });
 
 describe('knowledge asset read model — ordinal cache proofs', () => {

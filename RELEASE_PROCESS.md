@@ -65,6 +65,14 @@ git pull --ff-only origin main
 git rev-parse --short HEAD
 ```
 
+The devnet of this gate must have a node on Blazegraph. `devnet.sh start` puts nodes 3 and 4 on it when Docker can run the pinned image and otherwise falls back to Oxigraph with a note; the suite's `issue-3198-content-shapes` entry fails on such a devnet, because a store that returns a literal in another form than it was given is exactly what an all-Oxigraph devnet cannot show. Where the image cannot run (Apple silicon), start the native server before the devnet, add `DEVNET_BLAZEGRAPH_CTX=blazegraph` to the `devnet.sh start` line below, and stop it after `devnet.sh stop`:
+
+```bash
+BLAZEGRAPH_JAR=/path/to/blazegraph.jar ./scripts/devnet-blazegraph-native.sh start
+# ... the gate, with DEVNET_BLAZEGRAPH_CTX=blazegraph on the start line ...
+./scripts/devnet-blazegraph-native.sh stop
+```
+
 Run the comprehensive devnet suite on that checkout:
 
 ```bash
@@ -75,6 +83,12 @@ DEVNET_ENABLE_PUBLISHER=1 ./scripts/devnet.sh start 6
 ```
 
 Keep the generated devnet report with the release notes. If this gate fails, fix `main` through PR review and rerun the gate before tagging.
+
+The run ends with the regression scripts and the upgrade suite (`scripts/devnet-test-upgrade.sh`). The upgrade suite replaces the devnet with one on the previous release (`DEVNET_UPGRADE_FROM`, by default the newest release tag that is not above the workspace version), writes through it on every store, restarts every node on this checkout's build with the same data, and requires that the network still serves what it held and can publish and receive again. It needs Docker, and the first run on a tag builds that tag once under `.devnet-versions/`.
+
+A suite that could not test anything is reported as `SKIPPED` and the run as `INCONCLUSIVE`. That is not a pass: remove the cause (for example a devnet started without `DEVNET_ENABLE_PUBLISHER=1`) and run the gate again.
+
+The workflow "Network tests" runs the same suites side by side on GitHub's machines, for an earlier answer or to repeat a single suite (see [`scripts/lib/qa/README.md`](./scripts/lib/qa/README.md#side-by-side-on-githubs-machines)). It does not replace this gate.
 
 ## 5) Canary tagging workflow
 

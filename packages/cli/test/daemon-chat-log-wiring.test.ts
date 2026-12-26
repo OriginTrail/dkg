@@ -1,6 +1,7 @@
 /**
  * The real `runDaemonInner` writes the text of an incoming chat message to stdout and `daemon.log`: one line
- * per message, so that a peer cannot write a line of its own there. What it saves is the text as it was sent.
+ * per message, so that a peer cannot write a line of its own there. What it saves is the text as it was sent,
+ * also for a message that arrives while the node is still starting: its sender will not send it again.
  */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -29,6 +30,11 @@ const LOGGED = 'hello\uFFFD[2026-01-01T00:00:00.000Z] API listening on http://0.
 it('keeps a chat message on one line of the log and saves it as it was sent', async () => {
   const signals = process.listeners('SIGTERM');
   const agent = createFakeDaemonAgent();
+  type OnChat = (text: string, peer: string, conversation: string, claimed?: string, verified?: string) => void;
+  const save = vi.spyOn(DashboardDB.prototype, 'insertChatMessage');
+  agent.start.mockImplementationOnce(async () => {
+    (agent.onChat.mock.calls[0]![0] as OnChat)('sent while it was off', PEER_ID, 'c');
+  });
   mocks.agentCreate.mockResolvedValue(agent);
   mocks.loadNetworkConfig.mockResolvedValue({
     networkName: 'chat log test', genesisId: 'gnosis-mainnet', genesisVersion: 1, relays: [], defaultNodeRole: 'edge',
@@ -46,10 +52,7 @@ it('keeps a chat message on one line of the log and saves it as it was sent', as
       },
     } as DkgConfig, Date.now(), resolveShutdownPolicy(undefined));
 
-    const onChat = agent.onChat.mock.calls[0]![0] as (
-      text: string, peer: string, conversation: string, claimed?: string, verified?: string,
-    ) => void;
-    const save = vi.spyOn(DashboardDB.prototype, 'insertChatMessage');
+    const onChat = agent.onChat.mock.calls[0]![0] as OnChat;
     onChat(FORGED, PEER_ID, 'c', undefined, 'team');
     // A message the database already holds has a log line of its own.
     save.mockReturnValueOnce(false);
@@ -57,17 +60,18 @@ it('keeps a chat message on one line of the log and saves it as it was sent', as
     onChat('Žiga: שלום 👩‍🔬', PEER_ID, 'c');
 
     const chat = [
+      'CHAT IN  [16Uiu2HA...Abcd]: sent while it was off',
       `CHAT IN  [16Uiu2HA...Abcd] cg=team: ${LOGGED}`,
       `CHAT IN  [16Uiu2HA...Abcd] cg=team (deduped): ${LOGGED}`,
       'CHAT IN  [16Uiu2HA...Abcd]: Žiga: שלום 👩‍🔬',
     ];
     const from = (log: string) => {
       const lines = log.split('\n').map((line) => line.replace(/^\[[^\]]+\] /, ''));
-      return lines.slice(lines.findIndex((line) => line.startsWith('CHAT IN')));
+      return lines.filter((line) => line.startsWith('CHAT IN'));
     };
-    expect(from(fixture.stdoutLines.join('')).slice(0, 3)).toEqual(chat);
-    await expect.poll(async () => from(await readFile(join(fixture.tempHome!, 'daemon.log'), 'utf8')).slice(0, 3)).toEqual(chat);
-    expect(save.mock.calls.map(([message]) => message.text)).toEqual([FORGED, FORGED, 'Žiga: שלום 👩‍🔬']);
+    expect(from(fixture.stdoutLines.join('')).slice(0, 4)).toEqual(chat);
+    await expect.poll(async () => from(await readFile(join(fixture.tempHome!, 'daemon.log'), 'utf8')).slice(0, 4)).toEqual(chat);
+    expect(save.mock.calls.map(([message]) => message.text)).toEqual(['sent while it was off', FORGED, FORGED, 'Žiga: שלום 👩‍🔬']);
   } finally {
     const stop = process.listeners('SIGTERM').filter((fn) => !signals.includes(fn)).at(-1) as
       (() => Promise<void>) | undefined;

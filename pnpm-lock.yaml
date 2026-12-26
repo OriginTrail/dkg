@@ -139,6 +139,12 @@ importers:
         specifier: ^4.0.18
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
 
+  devnet/absent-member:
+    devDependencies:
+      vitest:
+        specifier: ^4.0.18
+        version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
+
   devnet/ack-candidate-isolation:
     dependencies:
       ethers:
@@ -160,6 +166,18 @@ importers:
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
 
   devnet/agent-restart-gossip:
+    devDependencies:
+      vitest:
+        specifier: ^4.0.18
+        version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
+
+  devnet/answers-expired-shares:
+    devDependencies:
+      vitest:
+        specifier: ^4.0.18
+        version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
+
+  devnet/answers-on-every-store:
     devDependencies:
       vitest:
         specifier: ^4.0.18
@@ -258,6 +276,9 @@ importers:
         specifier: ^6.16.0
         version: 6.16.0(bufferutil@4.1.0)(utf-8-validate@5.0.10)
     devDependencies:
+      '@types/better-sqlite3':
+        specifier: ^7
+        version: 7.6.13
       vitest:
         specifier: ^4.0.18
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
@@ -371,6 +392,16 @@ importers:
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
 
   devnet/public-cg-hash-subscription:
+    dependencies:
+      ethers:
+        specifier: ^6.16.0
+        version: 6.16.0(bufferutil@4.1.0)(utf-8-validate@5.0.10)
+    devDependencies:
+      vitest:
+        specifier: ^4.0.18
+        version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
+
+  devnet/publish-under-trouble:
     dependencies:
       ethers:
         specifier: ^6.16.0
@@ -734,6 +765,9 @@ importers:
       '@vitest/coverage-v8':
         specifier: ^4.0.18
         version: 4.1.12(vitest@4.1.12)
+      main-event:
+        specifier: 1.0.5
+        version: 1.0.5
       vitest:
         specifier: ^4.0.18
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))

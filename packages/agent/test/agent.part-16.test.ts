@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { stubDurableSync } from './_helpers/stub-durable-sync.js';
 import { describe, it, expect, beforeAll, afterAll, DKGAgentWallet, buildAgentProfile, collectPublishableMultiaddrs, CclEvaluator, DiscoveryClient, ProfileManager, encrypt, decrypt, ed25519ToX25519Private, ed25519ToX25519Public, x25519SharedSecret, DKGAgent as RealDKGAgent, AGENT_REGISTRY_CONTEXT_GRAPH, parseCclPolicy, OxigraphStore, getGenesisQuads, computeNetworkId, PROTOCOL_SYNC, PROTOCOL_STORAGE_ACK, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY, contextGraphDataGraphUri, contextGraphWorkspaceGraphUri, contextGraphMetaUri, sparqlString, DKGQueryEngine, sha256, EVMChainAdapter, MockChainAdapter, createEVMAdapter, getSharedContext, createProvider, takeSnapshot, revertSnapshot, HARDHAT_KEYS, mintTokens, ethers, tmpdir, mkdtemp, readFile, readdir, rm, join, fileURLToPath, _wrapAgentPublisherForSeal, CapturingContextGraphChainAdapter, AsyncSignerAddressContextGraphChainAdapter, SignerListContextGraphChainAdapter, PcaCuratedRegistrationChainAdapter, NonRegisteringACKChainAdapter, FlakyRegistrationACKChainAdapter, TransientIdentityFailureChainAdapter, BrandNewCoreTransientChainAdapter, PermanentProfileFailureChainAdapter, RetryPathPermanentFailureChainAdapter, ContextAuthorizedPublisherChainAdapter, buildSnapshotFactQuads, ReferenceEvaluator, loadYaml, CCL_FACT_NS, OperationalKeyOnlyPublishChainAdapter, ExternalOperationalKeyPublishChainAdapter, AddressOnlyExternalOperationalKeyPublishChainAdapter, AsyncAddressSignMessageAsPublishChainAdapter, GenericSignMessageExternalOperationalKeyPublishChainAdapter, MultiSignerGenericSignMessagePublishChainAdapter, SingleAddressMismatchedGenericSignMessagePublishChainAdapter, SingleSignerAdapterPublishChainAdapter, ReservingAuthorityContextGraphChainAdapter, type Quad, type ChainAdapter, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type OnChainPublishResult, type V10PublishDirectParams } from './agent.shared';
 import { DKGEvent } from '@origintrail-official/dkg-core';
@@ -141,13 +142,13 @@ describe('DKGAgent config — syncContextGraphs and queryAccess warning', () => 
           { remotePeer } as any,
         ]);
 
-        let peerStoreReads = 0;
+        // The agent's own loops read the peer store too: only this call's reads count, and only they see the protocol.
+        const thisCall = new AsyncLocalStorage<{ reads: number }>();
+        const counted = { reads: 0 };
         (agent.node.libp2p.peerStore as any).get = recorder(async () => {
-          peerStoreReads += 1;
-          if (peerStoreReads < 3) {
-            return { protocols: [] } as any;
-          }
-          return { protocols: [PROTOCOL_SYNC] } as any;
+          const call = thisCall.getStore();
+          if (call) call.reads += 1;
+          return { protocols: call && call.reads >= 3 ? [PROTOCOL_SYNC] : [] } as any;
         });
 
         // `syncContextGraphFromConnectedPeers` dispatches through the private
@@ -191,12 +192,12 @@ describe('DKGAgent config — syncContextGraphs and queryAccess warning', () => 
         }));
         (agent as any).syncSharedMemoryFromPeerDetailed = syncSharedMemoryFromPeerDetailed;
 
-        const recovery = await agent.syncContextGraphFromConnectedPeers('runtime-contextGraph', {
+        const recovery = await thisCall.run(counted, () => agent.syncContextGraphFromConnectedPeers('runtime-contextGraph', {
           includeSharedMemory: true,
-        });
+        }));
         const result = recovery;
 
-        expect(peerStoreReads).toBe(3);
+        expect(counted.reads).toBe(3);
         // Background catch-up carries no admission priority override, but it
         // does tag its origin so node-wide scheduler diagnostics can attribute
         // queue pressure to a trigger (issue #2006).

@@ -649,7 +649,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       //
       // Empty projections have a second control-plane health check below;
       // keep that check on every call instead of memoizing only the graph row.
-      if (expected > 0 && materializationMemo.has(descriptor)) return true;
+      if (expected > 0 && materializationMemo.has(descriptor, validationRevision)) return true;
       // 1) Count gate: exact-IRI scope, so bounded — and cheap enough to run
       // every round. Strictly equal: a short graph is a partial write and must
       // be replaced, not treated as already materialized.
@@ -671,7 +671,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       // Deliberately AFTER the count gate, not instead of it. Three paths
       // remove an assertion graph outside this lock — the SWM TTL sweep, VM
       // promote/publish/update (a different lock map), and the chain-reset
-      // wipe, whose scoped delete spares `urn:dkg:local:*` and so leaves the
+      // wipe, whose scoped delete spares the witness graph and so leaves the
       // witness standing over a wiped store. The count catches all three for
       // free. Measured, also skipping the count buys a further 1.5–10.5%,
       // which is not worth trading self-healing for. Do not reorder these.

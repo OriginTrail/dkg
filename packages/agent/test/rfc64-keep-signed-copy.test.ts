@@ -20,14 +20,19 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import { DKGAgent } from '../src/index.js';
 import { holdsOwedSignedCopyV1 } from '../src/internal/signed-copy-retention.js';
+import {
+  commitPreparedRfc64AppliedCatalogAuthorityDeactivationsV1, prepareRfc64AppliedCatalogAuthorityDeactivationV1,
+} from '../src/rfc64/applied-catalog-authority-transition-v1.js';
+import { reconcileRfc64CatalogAuthorityPlanV1 } from '../src/rfc64/catalog-rollout-authority-reconciliation-v1.js';
 import { reconcileFinalizedSwmTwinFromProjection } from '../src/sync/requester/finalized-swm-twin-reconciliation.js';
 import { PUBLISHER, legacyFinalizationChain, reconcileGraphScoped } from './_helpers/graph-finalization-fixture.js';
 import { createNativeGate1FixtureOwner } from './helpers/native-gate1-fixture.js';
-import { AUTHOR, CONTEXT_GRAPH_ID as CG, SECOND_KA_ID, SECOND_KA_NUMBER, SECOND_UAL } from './helpers/native-gate1-fixture-values.js';
+import { AUTHOR, CONTEXT_GRAPH_ID as CG, KA_NUMBER, SECOND_KA_ID, SECOND_KA_NUMBER, SECOND_UAL } from './helpers/native-gate1-fixture-values.js';
 
 const DKG = 'http://dkg.io/ontology/';
 const META = contextGraphSharedMemoryMetaUri(CG);
 const GRAPH = `${contextGraphWorkspaceGraphUri(CG)}/${AUTHOR}/${SECOND_KA_NUMBER}`;
+const FIRST_GRAPH = `${contextGraphWorkspaceGraphUri(CG)}/${AUTHOR}/${KA_NUMBER}`;
 const SEAL = deriveCanonicalGraphScopedAuthorSealPlacementV1({
   contextGraphId: CG, subGraphName: null, authorAddress: AUTHOR, assertionCoordinate: 'gate-2-object' as never,
 });
@@ -206,6 +211,35 @@ describe('a catalog row that ends while a signed copy is owed', () => {
     await store.update(storageAckLedgerMarkUpdate(op, STORAGE_ACK_LEDGER_PREDICATES.unregisteredAt, new Date()));
     await expect(fixture.synchronize(fixture.announcement, receiver)).resolves.toMatchObject({ inventoryRowCount: 1 });
     expect(await stored(store)).toEqual(UPDATED);
+  }, 30_000);
+
+  it.each([[true, 'keeps'], [false, 'removes']] as const)('when the graph leaves the list for good, signed: %s, the start %s the copy', async (signed) => {
+    const { fixture, store, copy } = await twoAssets();
+    const op = signed ? await sign(store, copy) : undefined;
+    const persistence = fixture.receiverPersistence;
+    expect(persistence.inventory.listAppliedCatalogHeadsV1()).toHaveLength(1);
+    await reconcileRfc64CatalogAuthorityPlanV1(persistence, store, {
+      killSwitchActive: false, responsibilityDefaultMode: 'legacy', contextGraphModes: { [CG]: 'legacy' }, legacyContextGraphs: [CG],
+      track2ContextGraphs: [], selectedAuthority: {}, selectedAuthorityByWireId: {}, standaloneTrack2Enabled: false,
+    });
+    expect(await stored(store)).toEqual(signed ? copy : []);
+    if (op !== undefined) expect(await rows(store, STORAGE_ACK_LEDGER_GRAPH, op)).not.toEqual([]);
+    expect(await rows(store, SEAL.metaGraph, SEAL.subject)).toEqual([]);
+    expect(persistence.inventory.listAppliedCatalogHeadsV1()).toEqual([]);
+  }, 30_000);
+
+  it.each([[true, 1], [false, 2]] as const)('when the graph leaves the list for good, signed: %s, %i of its two copies count as removed', async (signed, removedRows) => {
+    const { fixture, store, copy } = await twoAssets();
+    if (signed) await sign(store, copy);
+    expect(await rows(store, FIRST_GRAPH)).not.toEqual([]);
+    const { controlObjects, inventory } = fixture.receiverPersistence;
+    const prepared = await prepareRfc64AppliedCatalogAuthorityDeactivationV1({
+      store, controlObjects, appliedHead: inventory.listAppliedCatalogHeadsV1()[0]!,
+    });
+    await expect(commitPreparedRfc64AppliedCatalogAuthorityDeactivationsV1({ store, inventory, prepared: [prepared] }))
+      .resolves.toEqual({ contextGraphId: CG, removedRows });
+    expect(await rows(store, FIRST_GRAPH)).toEqual([]);
+    expect(await stored(store)).toEqual(signed ? copy : []);
   }, 30_000);
 
   it('hands the kept copy to the shared-memory expiry, which waits until the chain is known not to have it', async () => {

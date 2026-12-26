@@ -584,10 +584,10 @@ describe('restart with a saved name-hash subscription', () => {
   it('never treats a hash-shaped cleartext row as a placeholder', () => {
     const hashShapedCleartext = `0x${'ab'.repeat(32)}`;
     const rows = [
-      { id: hashShapedCleartext, onChainHash: ethers.keccak256(ethers.toUtf8Bytes(hashShapedCleartext)) },
+      { subscribed: true, id: hashShapedCleartext, onChainHash: ethers.keccak256(ethers.toUtf8Bytes(hashShapedCleartext)) },
       // The saved placeholder must own the same slot as the durable cleartext
       // row before cleanup can establish that they are the same graph.
-      { id: NAME_HASH, onChainHash: NAME_HASH, onChainId: ON_CHAIN_ID },
+      { subscribed: true, id: NAME_HASH, onChainHash: NAME_HASH, onChainId: ON_CHAIN_ID },
     ];
     // No row is the preimage of NAME_HASH, so the placeholder stays active.
     expect(partitionSupersededContextGraphNamePlaceholders(rows).superseded).toEqual([]);
@@ -759,6 +759,26 @@ describe('retiring the hash id after adoption (Base #34 canary)', () => {
     );
     // Work continues under the cleartext id.
     await waitFor(() => triggered.mock.calls.some(([id]) => id === CLEARTEXT));
+  });
+
+  it('runs the pass that a subscribe asks for under the name the graph got meanwhile, and none for the hash', async () => {
+    const internals = await boot({ accessPolicy: 0 });
+    internals.workLifetime.open();
+    internals.openVmReconcileRotationState();
+    subscribeByNameHash(internals);
+    const run = vi.spyOn(internals, 'executeVmReconcileForCg').mockResolvedValue({});
+    const scheduling = internals.ensureVmReconcileScheduling();
+    await internals.adoptVerifiedContextGraphCleartext(target, CLEARTEXT, 'peer-ontology');
+    // The adoption starts a pass of its own, once its catch-up is over.
+    await waitFor(() => run.mock.calls.length > 0);
+    await scheduling.waitForIdle();
+    run.mockClear();
+    expect(internals.subscribedContextGraphs.get(CLEARTEXT)).toMatchObject({ subscribed: true, onChainId: ON_CHAIN_ID });
+
+    expect(internals.requestVmReconcilePassAfterSubscribe(NAME_HASH)).toBe(false);
+    expect(internals.requestVmReconcilePassAfterSubscribe(CLEARTEXT)).toBe(true);
+    await scheduling.waitForIdle();
+    expect(run.mock.calls).toEqual([[CLEARTEXT, 'live']]);
   });
 
   it('drops a reconcile queued for the hash before adoption without resolving a target', async () => {

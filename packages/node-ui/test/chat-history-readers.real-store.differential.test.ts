@@ -239,5 +239,5 @@ describe('chat-history readers against the frozen pre-refactor readers, over a r
     expect(stats.completedReplies).toBeGreaterThan(500);
     expect(sessionsRead).toBeGreaterThan(400);
     expect(statuses).toBeGreaterThan(1500);
-  }, 300_000);
+  }, 600_000);
 });

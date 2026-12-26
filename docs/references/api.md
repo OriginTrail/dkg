@@ -37,9 +37,47 @@ The node UI asks for the node token once per browser tab. `auth.dashboardAutoSig
 
 Since 10.2.0, a request that changes state is refused with `403 ORIGIN_NOT_ALLOWED` when it comes from a web page whose origin the node doesn't allow. Add that exact origin to `corsOrigins` in `config.json`. With authentication off, the node answers only requests sent to a loopback address, such as `127.0.0.1`, and others get `403 HOST_NOT_LOOPBACK`. Keep authentication on for remote access.
 
+## Limits
+
+The node limits how much it takes on at once. Change the values in `config.json` and restart the node.
+
+| Setting | Default | Beyond it, a client gets |
+| --- | --- | --- |
+| `rateLimit.requestsPerMinute` | 120 a minute for each client address | `429` with `Retry-After: 60`. Requests to `/api/` from the node's own machine aren't counted. |
+| `maxInFlightRequests` | 64 requests at the same time, from all clients together | `503` with `Retry-After: 1` |
+| `maxConnections` | 256 open connections | No answer: the node closes the connection. |
+
+`rateLimit.exempt` lists the paths that are never counted. It takes the place of the default list, `/api/status` and `/.well-known/skill.md`. The environment variables `DKG_MAX_INFLIGHT` and `DKG_MAX_CONNECTIONS` win over the file.
+
+## Subscribe and catch-up answers
+
+Check the status and `code` of these answers, not the wording of `error`. The codes are new in 10.2.7; an older node sends the `403` and `404` answers with `error` alone.
+
+| Request | Answer | Meaning |
+| --- | --- | --- |
+| `POST /api/context-graph/subscribe` | `403 CONTEXT_GRAPH_READ_DENIED` | No agent of this caller may read the graph. Ask its curator for an invitation. |
+| `GET /api/sync/catchup-status?contextGraphId=<id>` | `404 CATCHUP_GRAPH_JOB_NOT_FOUND` | No catch-up job for this graph that the caller may see. |
+| `GET /api/sync/catchup-status?contextGraphId=<id>` | `404 CATCHUP_GRAPH_JOB_EVICTED` | There was one, and the node no longer keeps it. Subscribe with `forceCatchup: true` for a new one. |
+| `GET /api/sync/catchup-status?jobId=<id>` | `404 CATCHUP_JOB_NOT_FOUND` | No job with this id that the caller may see. |
+
+With both `jobId` and `contextGraphId`, `jobId` decides. An empty `jobId` gets a `400`; before 10.2.7 it got a `404` when `contextGraphId` was there too.
+
+## Chat with the local agents
+
+A message to the operator's own OpenClaw, Hermes or Prime Agent arrives in the operator's session. `POST /api/openclaw-channel/send`, `/api/hermes-channel/send`, `/api/prime-agent-channel/send` and their `/stream` variants therefore need the node token, or a signed request from an agent in `auth.operatorAgentAddresses`; an agent's token gets `403`.
+
 ## Marketplace status
 
 `GET /api/marketplace/status` takes any valid token and also answers while buying and selling are off. Without a chain connection or Marketplace contracts it answers `503 MarketplaceOff`. See [what each field means](../use-dkg/marketplace.md#check-the-status).
+
+## Peer diagnostics
+
+`GET /api/peer-info?peerId=<peer id>` answers what the node knows about one peer: its connections, protocols and sync state. For a node admin it also holds `syncGraphHolds`: the context graphs this node waits to fetch again from that peer, after the peer could not serve a whole-graph sync of them. Other callers don't get the field.
+
+- `total` counts them. `entries` lists up to 64, soonest release first.
+- Each entry has `contextGraphId`, `scope`, `reason` (`store-deadline` or `too-large`), `refusals` and `heldUntil` (epoch milliseconds).
+
+A hold is about one graph at one peer. The node goes on syncing other graphs with that peer, and the held graph with other peers.
 
 ## Knowledge Asset Lifecycle
 

@@ -19,15 +19,19 @@ import { handleRequest, type HandleRequestInput } from '../src/daemon/handle-req
 const CG = '0x1111111111111111111111111111111111111111/reports-graph';
 const originalWait = { ...writeReadinessWait };
 
-/** Creates an asset in a sub-graph of a graph that is caught up after `catchupMs`; what the lookup had left. */
+/** Creates an asset in a sub-graph of a graph that is caught up `catchupMs` after the write first asked for it; what the lookup had left. */
 async function timeLeftForTheLookup(catchupMs: number): Promise<number | undefined> {
   const subscription = { subscribed: true, synced: catchupMs === 0 };
   const stopProgress = registerContextGraphCatchupProgress({ catchingUp: (id) => id === CG });
-  if (catchupMs > 0) setTimeout(() => { subscription.synced = true; }, catchupMs);
+  let asked = false;
   const seen: Array<number | undefined> = [];
   const agent = {
     resolveAgentAddress: () => '0x2222222222222222222222222222222222222222',
-    getSubscribedContextGraphs: () => new Map([[CG, subscription]]),
+    getSubscribedContextGraphs: () => {
+      if (!asked && catchupMs > 0) setTimeout(() => { subscription.synced = true; }, catchupMs);
+      asked = true;
+      return new Map([[CG, subscription]]);
+    },
     listContextGraphs: async () => [{ id: CG, uri: `did:dkg:context-graph:${CG}`, name: CG, ...subscription }],
     contextGraphExists: async () => true,
     contextGraphHasLocalContent: async () => false,

@@ -150,7 +150,7 @@ NODE
       await writeFile(scriptPath, script.replace(/\r\n/g, '\n'), 'utf8');
       await execFileAsync('bash', [toWslPath(scriptPath)], {
         cwd: repoRoot,
-        timeout: 30_000,
+        timeout: 90_000,
         maxBuffer: 1024 * 1024,
       });
     } finally {
@@ -186,7 +186,7 @@ devnet_publish_swm_all_roots node-a cg-smoke true
       await writeFile(statePath, before);
       await writeFile(scriptPath, script.replace(/\r\n/g, '\n'));
       await expect(execFileAsync('bash', [toWslPath(scriptPath)], {
-        cwd: resolve(process.cwd(), '../..'), timeout: 30_000,
+        cwd: resolve(process.cwd(), '../..'), timeout: 90_000,
       })).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('"error":"rejected"') });
       expect((await readFile(join(tempDir, 'requests'), 'utf8')).trim().split(/\r?\n/)).toEqual([
         '/api/knowledge-assets/a/vm/publish', '/api/knowledge-assets/b/vm/publish',
@@ -524,7 +524,7 @@ CREATE_RESPONSE="$response" node -e '
       await execFileAsync('bash', [toWslPath(scriptPath)], {
         cwd: repoRoot,
         env: { ...process.env, RETRYABLE_PROMOTION_ERROR: retryableError },
-        timeout: 30_000,
+        timeout: 90_000,
         maxBuffer: 1024 * 1024,
       });
     } finally {

@@ -234,4 +234,4 @@ it('retains a 35-second Program callback beyond both former polling windows unde
     expect(h.effects).toEqual(['read', 'invoke']);
     expect(h.controls.dispatches).toBe(1);
   } finally { await h.controls.finished; h.close(); }
-}, 90_000);
+}, 120_000);

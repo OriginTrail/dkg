@@ -1138,6 +1138,28 @@ describe('reconcileContextGraph — sweep', () => {
     expect(persisted).toEqual([{ cg: 'cg', watermark: 1 }]);
   });
 
+  it('goes on with the oldest gaps after a pass that failed among the newest assets', async () => {
+    const attempts: number[][] = [];
+    const { deps } = makeDeps({
+      getKCCount: async () => 12,
+      maxOrdinalsPerPass: 4,
+      recentOrdinalsPerPass: 3,
+      reconcileOrdinal: async (_cg, _onchain, ordinal) => {
+        attempts[attempts.length - 1]!.push(ordinal);
+        if (attempts.length === 1 && ordinal === 10) throw new Error('ordinal 10 exploded');
+        return { status: 'already', blockNumber: 0 };
+      },
+    });
+    const state = createCursorState(0);
+
+    attempts.push([]);
+    await expect(reconcileContextGraph(deps, state, 'cg', 1n)).rejects.toThrow('ordinal 10 exploded');
+    attempts.push([]);
+    await reconcileContextGraph(deps, state, 'cg', 1n);
+
+    expect(attempts).toEqual([[0, 9, 10], [1, 8, 10, 11]]);
+  });
+
   it('keeps worker completions when batch recovery rejects under the same binding', async () => {
     let current = true;
     let flipBindingDuringRecovery = false;

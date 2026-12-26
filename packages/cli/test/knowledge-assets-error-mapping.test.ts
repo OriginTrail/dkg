@@ -260,6 +260,26 @@ describe('knowledge-assets mutation error mapping', () => {
 
   });
 
+  it.each([
+    ['SNAPSHOT_STORAGE_CAPACITY', 'the node has less free disk space than it keeps in reserve', 'Insufficient capacity: 12 bytes available'],
+    ['DISK_FULL', "the node's disk is full", "ENOSPC: no space left on device, open '/srv/node-home/snapshot.nq.tmp'"],
+  ])('names the lack of room behind a committed share beside the code: %s', (causeCode, words, message) => {
+    const { record, res } = fakeResponse();
+    const cause = Object.assign(new Error(message), { code: causeCode === 'DISK_FULL' ? 'ENOSPC' : causeCode });
+    respondAssertionError(res, {
+      code: 'PROMOTE_POST_COMMIT_FAILURE',
+      message: 'A promote post-commit step failed after Shared Memory was committed',
+      cause: Object.assign(new Error('inner step'), { cause }),
+    }, { contextGraphId: 'cg', name: 'same-asset', phase: 'share' });
+    expect(record.status).toBe(503);
+    expect(JSON.parse(record.body)).toEqual({
+      code: 'PROMOTE_POST_COMMIT_FAILURE', causeCode, retryable: true,
+      error: `A promote post-commit step failed after Shared Memory was committed: ${words}`,
+      retryAction: 'resume_existing_knowledge_asset', retryPhase: 'swm-share',
+      contextGraphId: 'cg', retryKnowledgeAssetName: 'same-asset',
+    });
+  });
+
   describe('a share whose prerequisite is temporarily unavailable', () => {
     it('answers a retryable 503 that names the asset to share again', () => {
       const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
@@ -283,6 +303,19 @@ describe('knowledge-assets mutation error mapping', () => {
         subGraphName: 'sub',
       });
       expect(stderr).toHaveBeenCalled();
+    });
+
+    it('logs a full disk under the same code as the answer', () => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const { record, res } = fakeResponse();
+      respondAssertionError(res, {
+        code: 'PROMOTE_RETRYABLE_FAILURE', message: 'A promote prerequisite is temporarily unavailable',
+        cause: Object.assign(new Error('write failed'), { code: 'ENOSPC' }),
+      }, { contextGraphId: 'cg', name: 'same-asset', phase: 'swm-share' });
+      expect(JSON.parse(record.body).causeCode).toBe('DISK_FULL');
+      expect(loggedEvents(stderr)).toMatchObject([
+        { event: 'knowledge_asset_share_prerequisite_unavailable', causeCode: 'DISK_FULL' },
+      ]);
     });
 
     it('does not report that nothing started, because the draft is already sealed', () => {
@@ -498,7 +531,9 @@ describe('knowledge-assets mutation error mapping', () => {
     ['KA_NOT_FOUND', 'wm-discard', 404, { code: 'KA_NOT_FOUND' }],
     ['LEGACY_KA_READ_ONLY', 'wm-discard', 409, { code: 'LEGACY_KA_READ_ONLY' }],
     ['LEGACY_KA_READ_ONLY', 'wm-import-file', 409, { code: 'LEGACY_KA_READ_ONLY' }],
-    ['LEGACY_KA_READ_ONLY', 'wm-write', 500, {}],
+    ['LEGACY_KA_READ_ONLY', 'wm-write', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-finalize', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'swm-share', 409, { code: 'LEGACY_KA_READ_ONLY' }],
   ])('answers %s in %s with %i', (code, phase, status, typed) => {
     const { record, res } = fakeResponse();
     respondAssertionError(res, { code, message: 'the reason' }, { contextGraphId: 'cg', name: 'a', phase });

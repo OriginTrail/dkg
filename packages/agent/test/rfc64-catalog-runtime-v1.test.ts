@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import {
-  Rfc64CatalogRuntimeV1,
+  Rfc64CatalogRuntimeV1, DeferredCatalogResetV1,
   type Rfc64CatalogRuntimeOptionsV1,
 } from '../src/rfc64/catalog-runtime-v1.js';
 
@@ -45,6 +45,7 @@ function runtimeOptions(
       whenIdle: callback('bootstrap.whenIdle'),
       close: callback('bootstrap.close'),
     }, {
+      closeAdmission: vi.fn(),
       start: vi.fn(() => { calls.push('projection.start'); }),
       whenIdle: callback('projection.whenIdle'),
       close: callback('projection.close'),
@@ -53,6 +54,32 @@ function runtimeOptions(
 }
 
 describe('Rfc64CatalogRuntimeV1', () => {
+  it.each([false, true])('fences admissions before observers close and keeps draining on error (%s)', async fail => {
+    const calls: string[] = [];
+    const options = runtimeOptions(calls);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const close = options.workloads[1]!.close;
+    options.workloads[1]!.close = async () => { await close(); await gate; };
+    options.workloads[1]!.closeAdmission = () => {
+      calls.push('projection.fence');
+      if (fail) throw new Error('fence failed');
+    };
+    const runtime = new Rfc64CatalogRuntimeV1(options);
+    runtime.start(createOperationContext('system'));
+    calls.length = 0;
+    const drain = runtime.close();
+    expect(calls).toEqual(['projection.fence', 'inventoryObservers.close']);
+    try {
+      await vi.waitFor(() => expect(calls).toContain('projection.close'));
+      expect(calls).toEqual(expect.arrayContaining(['publicCatalog.closeReceiverAdmission', 'publicCatalog.close', 'bootstrap.close']));
+      expect(options.mutationPersistence.close).not.toHaveBeenCalled();
+    } finally { release(); }
+    if (fail) await expect(drain).rejects.toThrow('fence failed');
+    else await drain;
+    expect(calls.at(-1)).toBe('mutationPersistence.close');
+  });
+
   const failurePoints = [
     'inventoryObservers.close',
     'publicCatalog.closeReceiverAdmission',
@@ -101,6 +128,22 @@ describe('Rfc64CatalogRuntimeV1', () => {
     expect(options.publicCatalog.whenIdle).toHaveBeenCalledOnce();
     expect(options.workloads[0]!.whenIdle).toHaveBeenCalledOnce();
     expect(options.workloads[1]!.whenIdle).toHaveBeenCalledOnce();
+  });
+
+  it('keeps restart fenced if a deferred reset coincides with a persistence close failure', async () => {
+    const calls: string[] = [];
+    const options = runtimeOptions(calls, 'mutationPersistence.close');
+    const deferred = new DeferredCatalogResetV1('reset deferred');
+    vi.mocked(options.workloads[1]!.close).mockRejectedValueOnce(deferred);
+    const runtime = new Rfc64CatalogRuntimeV1(options);
+    const ctx = createOperationContext('system');
+    runtime.start(ctx);
+    await expect(runtime.close()).rejects.toMatchObject({
+      errors: [deferred, expect.objectContaining({ message: 'failed mutationPersistence.close' })],
+    });
+    const retired = calls.slice();
+    expect(() => runtime.start(ctx)).toThrow('cannot start while close is in progress');
+    expect(calls).toEqual(retired);
   });
 
   it('observes blocked public-catalog work and owns one idempotent close/restart fence', async () => {
@@ -365,6 +408,7 @@ describe('Rfc64CatalogRuntimeV1', () => {
 
     expect(firstWorkload.close).toHaveBeenCalledOnce();
     expect(neverAttemptedWorkload.start).not.toHaveBeenCalled();
+    expect(neverAttemptedWorkload.closeAdmission).not.toHaveBeenCalled();
     expect(neverAttemptedWorkload.close).not.toHaveBeenCalled();
     expect(options.publicCatalog.close).toHaveBeenCalledOnce();
     expect(options.mutationPersistence.close).toHaveBeenCalledOnce();

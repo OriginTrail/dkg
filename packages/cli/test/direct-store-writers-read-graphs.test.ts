@@ -9,6 +9,8 @@
  *   graph included, in the same request as the graphs read graphs are built
  *   from. The scoped delete covers every `did:dkg:context-graph:` graph, and
  *   `DROP ALL` covers everything. These tests run both requests on a real engine.
+ *   The scoped delete also takes the agent's records of sent transactions, which
+ *   speak of the old chain, and spares every other `urn:dkg:local:` graph.
  * - **The identity check** writes only its tag graph, which is no context
  *   graph's, so no read graph covers it. The reachability probe only reads.
  */
@@ -20,12 +22,16 @@ import { MemoryLayer, isReadGraphPartitionIri, readGraphIri, readScope } from '@
 import {
   CURRENT_READ_GRAPH_VERSIONS,
   OxigraphStore,
+  SWM_MATERIALIZATION_WITNESS_GRAPH,
   parseReadGraphStateRows,
   readGraphStateReset,
   readGraphStateRowsQuery,
 } from '@origintrail-official/dkg-storage';
+import { hasUnconfirmedPublish } from '../../agent/src/late-publish-record.js';
+import { LocalContextGraphRegistrationStatusStore } from '../../agent/src/local-context-graph-registration-status.js';
 import { chainResetWipe } from '../src/daemon/chain-reset-wipe.js';
 import { checkExternalStoreReachable, checkOrSetStoreIdentity } from '../src/daemon/store-health-check.js';
+import { ListedOwnerPeers } from '../../agent/src/private-graph-owner-peer.js';
 
 const CONTEXT_GRAPH = 'chain-reset-read-graphs';
 const ROOT = `did:dkg:context-graph:${CONTEXT_GRAPH}`;
@@ -125,6 +131,33 @@ describe('direct store writers before the agent starts', () => {
     expect(graphs).toEqual(remaining);
   });
 
+  it('the scoped delete takes the records of sent transactions, so a graph created again under the same id is not pending', async () => {
+    const statuses = new LocalContextGraphRegistrationStatusStore({ store, markProjectionDirty: () => {} });
+    await statuses.set(CONTEXT_GRAPH, 'pending');
+    await statuses.keepSent(CONTEXT_GRAPH, { txHash: '0x01', from: '0x02', nonce: 7, signedTx: '0x03', chainId: 'test:1' });
+    const [asset, publishes] = ['did:dkg:test/1/1', 'urn:dkg:local:unconfirmed-publishes'];
+    await store.insert([
+      { graph: publishes, subject: `${publishes}:0x04`, predicate: `${publishes}:ual`, object: `"${asset}"` },
+      { graph: publishes, subject: `${publishes}:0x04`, predicate: `${publishes}:record`, object: `"${Buffer.from('{"signedAtMs":1}').toString('base64url')}"` },
+      { graph: SWM_MATERIALIZATION_WITNESS_GRAPH, subject: 'urn:test:witness', predicate: 'urn:test:digest', object: '"1"' },
+    ]);
+    expect(await statuses.read(CONTEXT_GRAPH)).toBe('pending');
+    expect(await hasUnconfirmedPublish(store, asset)).toBe(true);
+
+    const result = await chainResetWipe({
+      dataDir,
+      currentMarker: 'chain-reset-sent-transactions-marker',
+      storeConfig: { backend: 'sparql-http', options: ENDPOINT },
+      fetch: endpointOver(store).fetch,
+      log: () => {},
+    });
+
+    expect(result.status).toBe('completed');
+    expect(await storedGraphs(store)).toEqual([SWM_MATERIALIZATION_WITNESS_GRAPH]);
+    expect(await statuses.read(CONTEXT_GRAPH)).toBeNull();
+    expect(await hasUnconfirmedPublish(store, asset)).toBe(false);
+  });
+
   it('the identity check writes only its tag graph, which no context graph holds', async () => {
     const { fetch, requests } = endpointOver(store);
 
@@ -146,5 +179,28 @@ describe('direct store writers before the agent starts', () => {
 
     expect(health.ok).toBe(true);
     expect(requests.map((request) => request.field)).toEqual(['query']);
+  });
+
+  it('the scoped delete takes the marks of listed peers, and spares the other local graphs', async () => {
+    const [wallet, peerId] = [`0x${'a7'.repeat(20)}`, '12D3KooWListedPeer'];
+    let listed: { agentAddress: string; peerId: string }[] = [];
+    await new ListedOwnerPeers(store).whileFetching(async () => listed, () => true, async () => {
+      listed = [{ agentAddress: wallet, peerId }];
+    });
+    const other = 'urn:dkg:local:something-else';
+    await store.insert([{ graph: other, subject: 'urn:test:s', predicate: 'urn:test:p', object: '"1"' }]);
+    expect(await new ListedOwnerPeers(store).isLeftOut(wallet, peerId)).toBe(true);
+
+    const result = await chainResetWipe({
+      dataDir,
+      currentMarker: 'chain-reset-listed-peers-marker',
+      storeConfig: { backend: 'sparql-http', options: ENDPOINT },
+      fetch: endpointOver(store).fetch,
+      log: () => {},
+    });
+
+    expect(result.status).toBe('completed');
+    expect(await storedGraphs(store)).toEqual([other]);
+    expect(await new ListedOwnerPeers(store).isLeftOut(wallet, peerId)).toBe(false);
   });
 });

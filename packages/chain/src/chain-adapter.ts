@@ -1,5 +1,9 @@
+import type { AttributionInput, PublishAttribution } from './publish-attribution.js';
+export type { AttributionInput, PublishAttribution };
 import type { PublisherPublishPlan } from './publisher-plan.js';
 export type { PublisherPublishPlan } from './publisher-plan.js';
+import type { EventScanHorizonLease } from './event-scan-capabilities.js';
+export type { EventScanHorizonLease } from './event-scan-capabilities.js';
 import type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 export type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 import type { PreBroadcastSignal, ReplacementBroadcastSignal } from './transaction-broadcast-types.js';
@@ -10,6 +14,7 @@ import type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-a
 export type { ContextGraphAuthorityIndexRevisionReader } from './context-graph-authority-index-reader.js';
 import type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
 export type { IndexedContextGraphCount, IndexedContextGraphCountReader } from './indexed-context-graph-count.js';
+import type { BeforeRegistrationBroadcast, ContextGraphNameLookupOptions, ContextGraphRegistrationTransactionReader } from './context-graph-registration-transaction.js';
 import type { RandomSamplingAvailability } from './random-sampling-availability.js';
 import type { RandomSamplingReadContextReader } from './random-sampling-read-context.js';
 import type { KnowledgeAssetVersionSnapshotReadOptions } from './ka-version-snapshot-report.js';
@@ -22,7 +27,6 @@ import type { ContextGraphAuthorityProjectionServedEvidence } from
   './context-graph-authority-index-projection.js';
 export type { ContextGraphAuthorityIndexId } from
   './context-graph-authority-index-id.js';
-
 /**
  * The Publishing-Conviction-Account read methods the funded-wallet selector
  * needs from the conviction mixin. Declared as a shared interface so a rename or
@@ -40,7 +44,6 @@ export interface ConvictionReader {
   /** @deprecated Use requestBrowserWalletRpc for new browser-read features. */
   requestPublishingConvictionRpc?(method: PcaRpcMethod, params?: unknown[]): Promise<unknown>;
 }
-
 /** Inputs for one adapter-owned, cost-aware publisher planning decision. */
 export interface PublisherPublishPlanRequest {
   contextGraphId: bigint;
@@ -61,7 +64,6 @@ export interface PublisherPublishPlanRequest {
   /** Exact signer pin for an explicit publisher address/private key. */
   publisherAddress?: string;
 }
-
 /** Normalize the current and deprecated planning names to one exact quantity. */
 export function publisherPublishPlanByteSize(
   request: PublisherPublishPlanRequest,
@@ -306,14 +308,9 @@ export interface OnChainPublishResult {
   effectiveGasPrice?: bigint;
   gasCostWei?: bigint;
   tokenAmount?: bigint;
-  /**
-   * B8 — present only when this publish drew on a Publishing Conviction
-   * Account (the `CostCovered` event was emitted). The cost fields are bigint
-   * (serialized as decimal strings via the daemon's bigint→string JSON replacer);
-   * `epoch` is a small int (number). The UI derives the discount bps from
-   * `baseCost`/`discountedCost`. Absent for a normal (non-PCA) publish → the
-   * confirmed-discount badge degrades hidden.
-   */
+  /** What {@link ChainAdapter.readPublishAttribution} needs besides this result, for a PCA-covered publish. */
+  attributionInput?: AttributionInput;
+  /** Confirmed CostCovered amounts, in wei, when the PCA actually paid. */
   convictionCostCovered?: {
     accountId: bigint;
     epoch: number;
@@ -489,29 +486,18 @@ export interface FinalizedChainProofSnapshot {
 }
 
 export interface KAUpdateVerification {
+  knowledgeAssetsContract?: string; // Storage which emitted the verified V10 event.
   verified: boolean;
   /** The merkle root stored on-chain for this batch (from KnowledgeBatchUpdated event). */
   onChainMerkleRoot?: Uint8Array;
-  /** The block number of the on-chain update transaction. */
+  /** The block number and the canonical block hash of the on-chain update transaction. */
   blockNumber?: number;
-  /** The canonical block hash of the on-chain update transaction. */
   blockHash?: string;
   /** The transaction index within the block (for deterministic same-block ordering). */
   txIndex?: number;
   /** Chain-truth Merkle-root array length after this update. */
   merkleRootCount?: bigint;
-}
-
-/**
- * A process-local lease over one conservative background event-scan boundary, with no chain-head,
- * finality or authorization meaning (`blocksBehindHead` is for log lines only). Consumers must re-check
- * `holds()` after every awaited dispatch and immediately before advancing or persisting their cursor.
- */
-export interface EventScanHorizonLease {
-  readonly throughBlockNumber: number;
-  readonly coveredFromBlock?: number; // the first block the log holds; below it a scan reads from an endpoint
-  readonly blocksBehindHead?: number;
-  holds(): Promise<boolean>;
+  authorAddress?: string; // who signed this version, from the update event; after a transfer not the UAL's author
 }
 
 /**
@@ -880,12 +866,12 @@ export interface CreateOnChainContextGraphParams {
    * required for registered CGs.
    *
    * Omit (or pass `'0x' + '0'.repeat(64)`) to opt out — host-mode
-   * discovery for that CG then relies on the gossip-beacon path
-   * (Option β) exclusively. We recommend always passing a non-zero
-   * hash; the opt-out branch exists only to keep the contract
-   * surface forward-compatible.
+   * discovery for that CG then relies on the gossip-beacon path (Option β) exclusively. We
+   * recommend always passing a non-zero hash; the opt-out keeps the contract surface forward-compatible.
    */
   nameHash?: string;
+  /** Gets the signed registration before it is sent; see {@link BeforeRegistrationBroadcast}. */
+  beforeBroadcast?: BeforeRegistrationBroadcast;
 }
 
 export interface CreateOnChainContextGraphResult extends Omit<TxResult, 'contextGraphId'> {
@@ -1373,8 +1359,8 @@ export interface IdentityReadOptions extends ChainReadOptions {
   ownership?: 'shared' | 'independent';
 }
 
-/** Read options for resolving one publish transaction's receipt. */
 export interface PublishReceiptReadOptions extends ChainReadOptions {
+  sealedLifecycleAddress?: string;
   /**
    * The caller never reads `blockTimestamp`. The adapter then skips the extra
    * block-header lookup that only that field needs, which keeps the lookup at
@@ -1401,6 +1387,8 @@ export interface KnowledgeAssetVersionSnapshot {
   blockHash?: string;
   knowledgeAssetStorageAddress?: string;
   knowledgeAssetStorageGeneration?: number;
+  /** Receipt-pinned snapshots keep their address independently of live generations. */
+  receiptPinned?: true;
 }
 
 /** Options honored only by the shared live-authority read. */
@@ -1520,7 +1508,7 @@ export function operationalSigningOf(
  * V9 introduces publisher-namespaced UALs: did:dkg:{chainId}/{publisherAddress}/{localKAId}
  * Publishers reserve ID ranges via their signer address, then batch-mint KAs from those ranges.
  */
-export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraphCountReader {
+export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraphCountReader, ContextGraphRegistrationTransactionReader {
   /** Complete coherent public chain evidence for explicit snapshot recovery. */
   readPublicGraphSnapshot?(contextGraphId: string, onChainId: string, options?: ChainReadOptions): Promise<import('./public-graph-snapshot.js').PublicGraphSnapshot>;
 
@@ -1606,7 +1594,7 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    */
   resolvePublishTransaction?(
     txHash: string,
-    options?: ChainReadOptions,
+    options?: PublishReceiptReadOptions,
   ): Promise<PublishTransactionResolution>;
 
   /**
@@ -1651,9 +1639,15 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * unpinned reads.
    */
   readFinalizedChainProofSnapshot?(
-    params: { address: string; kaId: bigint },
+    params: { address: string; kaId: bigint; lifecycleAddress?: string },
     options?: ChainReadOptions,
   ): Promise<FinalizedChainProofSnapshot | null>;
+
+  /**
+   * Signer and allocation facts of a publish that a conviction account paid for. Up to 2 s of reads, so
+   * only for a caller that shows them, and only once the publish is recorded.
+   */
+  readPublishAttribution?(result: OnChainPublishResult): Promise<PublishAttribution | undefined>;
 
   /**
    * Recovery-only receipt capability with mandatory canonical ordering.
@@ -1682,7 +1676,7 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
     txHash: string,
     batchId: bigint,
     publisherAddress: string,
-    options?: ChainReadOptions,
+    options?: PublishReceiptReadOptions,
   ): Promise<KAUpdateVerification>;
 
   /**
@@ -1702,6 +1696,9 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
     eventTypes: readonly string[],
   ): Promise<EventScanHorizonLease | undefined>;
 
+  /** Opaque live-event source epoch. Undefined disables poll-local scan reuse.
+   * Must change when contract bindings reset; indexed reads need their own lease. */
+  getEventScanSourceId?(): string | undefined;
   // Events
   listenForEvents(filter: EventFilter): AsyncIterable<ChainEvent>;
 
@@ -2069,6 +2066,8 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
 
   /** Deployed `DKGKnowledgeAssets` (or legacy `KnowledgeCollectionStorage`) address. */
   getDKGKnowledgeAssetsAddress?(): Promise<string>;
+  /** Fallback for old receipts without an emitter. Never use this as proof of the emitter. */
+  getDKGKnowledgeAssetsAddressAtBlock?(blockNumber: number): Promise<string>;
 
   /**
    * Live ERC-721 owner of a V10 Knowledge Asset. Update preparation requires
@@ -2258,11 +2257,10 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
   getKnowledgeAssetsLifecycleAddress(): Promise<string>;
 
   /**
-   * Returns the numeric EVM chain id (e.g. 31337n for hardhat). Distinct
-   * from `chainId` above, which is namespaced (`evm:31337`, `mock:31337`)
-   * and not directly parseable with `BigInt()`. Required — used by the
-   * publisher to build the H5-prefixed publish digests.
+   * Adapters with endpoint validation need no startup observation.
    */
+  readonly recoveryIdentity?: { readonly configuredChainId?: bigint; validate(expected: bigint): Promise<bigint> };
+  /** Numeric chain ID for publisher digests, distinct from the namespaced chainId. */
   getEvmChainId(): Promise<bigint>;
 
   /**
@@ -2398,7 +2396,7 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
   knowledgeAssetVersionSnapshotIsCurrent?(
     kaId: bigint,
     snapshot: KnowledgeAssetVersionSnapshot,
-    options?: ChainReadOptions,
+    options?: KnowledgeAssetVersionSnapshotReadOptions,
   ): Promise<boolean>;
 
   /**
@@ -2480,6 +2478,9 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * "no attestation on file" rather than as a valid author claim.
    */
   getLatestMerkleRootAuthor?(kaId: bigint, options?: ChainReadOptions): Promise<string>;
+
+  /** The same for one version of `kaId`, counted from 1. Rejects when the chain has no such version. */
+  getKnowledgeAssetVersionAuthor?(kaId: bigint, version: bigint): Promise<string>;
 
   /**
    * Context graph id that hosts `kaId`, sourced from
@@ -2682,14 +2683,13 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * Request-scoped bulk equivalent of the exact current name-hash lookup.
    * Returns every unique lowercase bytes32 key supplied by the caller,
    * including null for proven misses. A partial or ambiguous batch MUST reject.
-   * Absence from a returned map is never proof of non-registration.
-   * Implementations page historical creation inventory by block range and
-   * share fences across the complete input batch. They must not reuse a
-   * persistent negative snapshot for an independent call.
+   * Absence from a returned map is never proof of non-registration. The historical
+   * creation inventory is paged by block range, with fences shared by the batch.
+   * A persistent negative snapshot must not be reused for an independent call.
    */
   resolveContextGraphIdsByNameHashes?(
     nameHashes: readonly string[],
-    options?: ChainReadOptions,
+    options?: ContextGraphNameLookupOptions,
   ): Promise<ReadonlyMap<string, bigint | null>>;
 }
 

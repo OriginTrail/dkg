@@ -17,12 +17,13 @@ import {
   type Digest32V1,
   type KaIdV1,
 } from '@origintrail-official/dkg-core';
+import { swmKaWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import {
   deleteByPatternWithoutCount,
   invalidateSwmMaterializationWitness,
   quadsToNQuads,
-  readExactGraphPaged,
-  readExactGraphPagedWithDiscoveredCount,
+  readExactGraph,
+  readExactGraphWithDiscoveredCount,
   tryReplaceGraphAndSubjectAtomically,
   type Quad,
   type TripleStore,
@@ -60,6 +61,12 @@ export interface Rfc64SemanticTransitionPreimageV1
   extends Rfc64SemanticTransitionLocationV1 {
   readonly graphQuads: readonly Readonly<Quad>[];
   readonly sealQuads: readonly Readonly<Quad>[];
+}
+
+/** A row of the new head whose content this transition wrote. */
+export interface Rfc64ActivatedCatalogRowV1 {
+  readonly row: Readonly<AuthorCatalogRowV1>;
+  readonly projectionMetadata: { readonly kaUal: string };
 }
 
 export function planRfc64CatalogOwnedRowRemovalV1(
@@ -161,6 +168,54 @@ export async function restoreRfc64SemanticTransitionV1(
 }
 
 /**
+ * Take back the activation of rows whose finalized version somebody else
+ * signed: the asset was transferred, and the lane's author does not speak for
+ * it any more. The same goes for a row that is older than its author's own
+ * finalized version. Whoever reads shared memory must not get the row's content
+ * beside, or in place of, what was shared or published after it. The location
+ * gets back what it held before this transition, unless that was already a
+ * version from this lane (the applied rows and those of the new head); then
+ * nothing stays there. Each row is released under the asset's write lock, and
+ * only while the location still holds it: what arrived since then stays.
+ * `touched` takes each released place, because a row that was there already may
+ * not have been written, and a rollback has to bring it back all the same.
+ */
+export async function releaseRfc64SupersededCatalogRowsV1(
+  store: TripleStore,
+  writeLocks: Map<string, Promise<void>>,
+  contextGraphId: ContextGraphIdV1,
+  appliedRows: readonly Readonly<AuthorCatalogRowV1>[],
+  activated: readonly Rfc64ActivatedCatalogRowV1[],
+  journal: readonly Readonly<Rfc64SemanticTransitionPreimageV1>[],
+  touched: Set<Readonly<Rfc64SemanticTransitionPreimageV1>>,
+  supersededKaIds: readonly KaIdV1[],
+): Promise<void> {
+  const laneRows = [...appliedRows, ...activated.map(({ row }) => row)];
+  for (const kaId of supersededKaIds) {
+    const target = activated.find(({ row }) => row.kaId === kaId);
+    const swmGraph = deriveRfc64PublicSwmGraphV1(contextGraphId, kaId);
+    const preimage = journal.find((entry) => entry.swmGraph === swmGraph);
+    if (target === undefined || preimage === undefined) {
+      throw new Error(`superseded KA ${kaId} is not part of this semantic transition`);
+    }
+    const heldLaneVersion = laneRows.some((row) => row.kaId === kaId
+      && graphHoldsCatalogProjectionV1(preimage.graphQuads, row.projectionDigest));
+    const lock = swmKaWriteLockKey(contextGraphId, undefined, target.projectionMetadata.kaUal);
+    await withKeyedLocks(writeLocks, [lock], async () => {
+      const [current] = await snapshotRfc64SemanticTransitionV1(store, [preimage]);
+      if (!graphHoldsCatalogProjectionV1(current?.graphQuads ?? [], target.row.projectionDigest)) return;
+      touched.add(preimage);
+      await restoreRfc64SemanticTransitionV1(store, [
+        heldLaneVersion ? { ...preimage, graphQuads: [], sealQuads: [] } : preimage,
+      ]);
+      await invalidateSwmMaterializationWitness(store, swmGraph, {
+        source: 'rfc64-public-catalog-superseded-row.witnessInvalidate',
+      }).catch(() => {});
+    });
+  }
+}
+
+/**
  * Apply the end of one catalog row. A row also ends when its asset was just
  * published, and the row does not say which. So a graph that holds exactly the
  * copy this node signed a StorageACK for, and still owes, stays: only the seal,
@@ -199,17 +254,19 @@ export async function deactivateRfc64CatalogOwnedProjectionV1(
   return 'removed';
 }
 
-/** Relinquish catalog authority only while its exact semantic row still owns the location. */
+/**
+ * Relinquish catalog authority only while its exact semantic row still owns the location.
+ * As at the end of a row, a signed copy that this node still owes stays without the seal.
+ */
 export async function deactivateRfc64CatalogOwnedProjectionIfStillOwnedV1(
   store: TripleStore,
   removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>,
   preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
-): Promise<'removed' | 'preserved-divergent'> {
+): Promise<'removed' | 'kept-signed-copy' | 'preserved-divergent'> {
   if (!semanticPreimageBelongsToCatalogRowV1(removal, preimage)) {
     return 'preserved-divergent';
   }
-  await removeRfc64CatalogOwnedProjectionV1(store, removal);
-  return 'removed';
+  return deactivateRfc64CatalogOwnedProjectionV1(store, removal);
 }
 
 async function removeRfc64CatalogOwnedProjectionV1(
@@ -268,26 +325,28 @@ async function removeRfc64CatalogOwnedProjectionV1(
   }
 }
 
+function graphHoldsCatalogProjectionV1(
+  graphQuads: readonly Readonly<Quad>[],
+  projectionDigest: Digest32V1,
+): boolean {
+  if (graphQuads.length === 0) return false;
+  try {
+    return computeKaProjectionDigestV1(encodeCanonicalCgSharedPublicRootProjectionV1(
+      graphQuads.map(({ subject, predicate, object }) => ({ subject, predicate, object })),
+    )) === projectionDigest;
+  } catch {
+    // Content that is no canonical projection did not come from a catalog row.
+    return false;
+  }
+}
+
 /** Whether the store has exactly the row there: the content and the author's seal that came with it. */
 export function semanticPreimageBelongsToCatalogRowV1(
   removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>,
   preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
 ): boolean {
-  try {
-    const projectionBytes = encodeCanonicalCgSharedPublicRootProjectionV1(
-      preimage.graphQuads.map(({ subject, predicate, object }) => ({
-        subject,
-        predicate,
-        object,
-      })),
-    );
-    return computeKaProjectionDigestV1(projectionBytes) === removal.projectionDigest
-      && semanticPreimageHasSealOfCatalogRowV1(removal, preimage);
-  } catch {
-    // Missing, malformed, or later-written content is not owned by the stale
-    // applied catalog row and must survive authority relinquishment.
-    return false;
-  }
+  return graphHoldsCatalogProjectionV1(preimage.graphQuads, removal.projectionDigest)
+    && semanticPreimageHasSealOfCatalogRowV1(removal, preimage);
 }
 
 /** Whether the seal at the list's own place is the one of the row. */
@@ -322,7 +381,9 @@ async function assertExactSemanticTransitionPreimageV1(
   preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
 ): Promise<void> {
   const [graphQuads, sealQuads] = await Promise.all([
-    readExactGraphPaged(store, preimage.swmGraph, {
+    readExactGraph(store, preimage.swmGraph, {
+      profile: 'bounded-single-result',
+      askSizeFirst: true,
       expectedQuadCount: preimage.graphQuads.length,
       maxQuadCount: MAX_TRANSITION_GRAPH_QUADS_V1,
       maxNQuadsBytes: MAX_TRANSITION_GRAPH_NQUADS_BYTES_V1,
@@ -343,7 +404,8 @@ async function assertExactSemanticTransitionPreimageV1(
 }
 
 function readExactTransitionGraphV1(store: TripleStore, swmGraph: string): Promise<Quad[]> {
-  return readExactGraphPagedWithDiscoveredCount(store, swmGraph, {
+  return readExactGraphWithDiscoveredCount(store, swmGraph, {
+    askSizeFirst: true,
     maxQuadCount: MAX_TRANSITION_GRAPH_QUADS_V1,
     maxNQuadsBytes: MAX_TRANSITION_GRAPH_NQUADS_BYTES_V1,
     outputGraph: swmGraph,
@@ -351,7 +413,7 @@ function readExactTransitionGraphV1(store: TripleStore, swmGraph: string): Promi
   });
 }
 
-async function readExactSealSubjectRowsV1(
+export async function readExactSealSubjectRowsV1(
   store: TripleStore,
   metaGraph: string,
   subject: string,

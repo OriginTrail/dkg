@@ -1894,6 +1894,8 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       contextGraphId: CONTEXT_GRAPH_ID,
       ownerAddress: AUTHOR,
     });
+    const activity = vi.fn();
+    provider.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, activity);
     const providerPeerId = provider.peerId;
     const author = await startNativeAgentWithOptions({
       name: 'selected-public-author-lifecycle',
@@ -1975,6 +1977,13 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       catalogVersion: '1',
       inventoryRowCount: '1',
     });
+    expect(activity).toHaveBeenCalledExactlyOnceWith({ contextGraphId: CONTEXT_GRAPH_ID, layers: ['swm'], activity: false });
+    await provider.synchronizeRfc64PublicCatalogFromProviderV1({
+      remotePeerId: author.peerId,
+      scope: { networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID,
+        subGraphName: null, authorAddress: AUTHOR, catalogEra: '0' },
+    });
+    expect(activity).toHaveBeenCalledTimes(1); // An unchanged applied head is not fresh data.
   }, 60_000);
 
   it('projects an ordinary selected-private SWM promotion through its exact complete providers', async () => {
@@ -3998,8 +4007,11 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
 
     await expect(recovery).resolves.toMatchObject({
       insertedDataTriples: 0,
-      failedPeers: 1,
-      backoffWorthyFailures: 1,
+      completedPhases: 0,
+      failedPhases: 1,
+      // This node ended the recovery; the peer did nothing wrong.
+      failedPeers: 0,
+      backoffWorthyFailures: 0,
     });
     expect(dataFetch).not.toHaveBeenCalled();
     const stored = await store.query(

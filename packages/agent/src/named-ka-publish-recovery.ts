@@ -220,10 +220,8 @@ export async function normalizeRecoveredNamedKaPublish(input: {
   if (!equalsIgnoreCase(ual, localUal)) {
     let expectedReceiptUal: string;
     try {
-      if (!chain.getDKGKnowledgeAssetsAddress) {
-        throw new Error('the configured chain adapter cannot resolve the DKGKnowledgeAssets address');
-      }
-      const knowledgeAssetsContract = await chain.getDKGKnowledgeAssetsAddress();
+      const knowledgeAssetsContract = recovery.publishProof.knowledgeAssetsContract ?? await chain.getDKGKnowledgeAssetsAddress?.();
+      if (!knowledgeAssetsContract) throw new Error('the configured chain adapter cannot resolve the DKGKnowledgeAssets address');
       expectedReceiptUal = buildKnowledgeAssetUal(
         chain.chainId,
         ethers.getAddress(knowledgeAssetsContract),
@@ -276,13 +274,17 @@ export async function normalizeRecoveredNamedKaPublish(input: {
   // Why the adapter answered `null`, when it says: which endpoint gave no view. It is carried
   // on the deferral below so the log can name it; nothing here decides from it.
   const versionRead: { unavailable?: KnowledgeAssetVersionSnapshotUnavailable } = {};
-  const versionView = await chain
+  const storage = proof.knowledgeAssetsContract;
+  const view = await chain
     .readKnowledgeAssetVersionSnapshot?.(reservedKaId, {
+      ...(storage ? { receiptStorageAddress: storage } : {}),
       signal,
       onUnavailable: (report) => { versionRead.unavailable = report; },
     })
     .catch(() => null);
   throwIfRecoveryDeadlineReached(signal, versionRead.unavailable);
+  const versionView = storage && view?.knowledgeAssetStorageAddress?.toLowerCase() !== storage.toLowerCase()
+    ? null : view;
   if (versionView) input.onVersionView?.();
   // r21 (🔴 3816769865) — the position is derived HERE, above the no-view guard, because the
   // guard has to key off the DERIVED position and not merely a persisted `merkleRootCount`. A
@@ -294,7 +296,7 @@ export async function normalizeRecoveredNamedKaPublish(input: {
   const recoveredPosition = proof.merkleRootCount !== undefined
     ? BigInt(proof.merkleRootCount)
     : (proof.operationKind === 'create' ? 1n : undefined);
-  if (!versionView && recoveredPosition !== undefined) {
+  if (!versionView && (storage || recoveredPosition !== undefined)) {
     throw Object.assign(inconsistent(
       'the current KA version could not be established from a single coherent chain view; '
       + 'recovery is deferred rather than deciding supersession from a weaker signal'

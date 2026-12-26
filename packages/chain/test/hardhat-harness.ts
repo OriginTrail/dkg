@@ -66,6 +66,14 @@ export async function waitForNode(url: string, timeoutMs = 30_000): Promise<bool
   return false;
 }
 
+/** A deploy compiles the contracts by itself. Do it first where two deploys run at once: they write the same files. */
+export async function compileContracts(): Promise<void> {
+  const hardhatCli = require.resolve('hardhat/internal/cli/bootstrap', { paths: [EVM_MODULE_DIR] });
+  const proc = spawn(process.execPath, [hardhatCli, 'compile', '--config', 'hardhat.node.config.ts'],
+    { cwd: EVM_MODULE_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+  await ownProcess(proc, { label: 'Compile' }).waitForExit();
+}
+
 export async function deployContracts(rpcUrl: string): Promise<string> {
   const deploymentsDirectory = await mkdtemp(path.join(tmpdir(), 'dkg-hardhat-deploy-'));
   try {
@@ -329,6 +337,9 @@ export async function startHardhatNode(startupTimeout = process.env.CI ? 120_000
   return { owner, rpcUrl };
 }
 
+/** `HUB_ROTATION_REORG_BUFFER_BLOCKS` of `evm-adapter-base.ts`: the blocks every look for changed contracts reads again. */
+export const HUB_SCAN_REPEAT_BLOCKS = 50;
+
 /** Start an isolated chain, deploy contracts, and seed the four fixture profiles. */
 export async function spawnHardhatEnv(): Promise<HardhatContext> {
   const { owner, rpcUrl } = await startHardhatNode();
@@ -386,6 +397,11 @@ export async function spawnHardhatEnv(): Promise<HardhatContext> {
     // own `beforeAll`. Production stays at 3 via the deployer script,
     // independently of this harness default.
     await setMinimumRequiredSignatures(provider, hubAddress, HARDHAT_KEYS.DEPLOYER, 1);
+
+    // An adapter looks for changed contracts every 30 seconds and reads the last 50 blocks again each time. Without
+    // these blocks its first look finds this deployment, and an update it prepares at that moment is refused. One call
+    // a block: inside a `hardhat_mine` range Hardhat doesn't know which contracts there were.
+    await Promise.all(Array.from({ length: HUB_SCAN_REPEAT_BLOCKS + 10 }, () => provider.send('evm_mine', [])));
 
     return {
       owner,

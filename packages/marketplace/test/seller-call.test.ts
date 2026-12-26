@@ -795,7 +795,12 @@ describe("a call service's ledger and Operate", () => {
     await seller.callOffers!.run();
     const status = await sellerStatusView(seller);
     expect(status.offerings).toEqual([expect.objectContaining({ serviceId: CALL, connector: 'up', price: '50', listing: expect.objectContaining({ listed: true }) })]);
+    const now = vi.spyOn(seller.callOffers!, 'publishNow');
     expect(await setNextPriceView(seller, CALL, 70n)).toMatchObject({ serviceId: CALL, price: '50', nextPrice: '70' });
+    // Published now, whatever its offer's last run waits for.
+    expect(now.mock.calls).toEqual([[CALL]]);
+    await seller.callOffers!.run();
+    expect(offerOf(published.at(-1)!.quads).nextPricePerUnit).toBe(70n);
     await expect(setNextPriceView(seller, `0x${'99'.repeat(32)}`, 70n)).rejects.toThrow(/ServiceNotFound/);
   });
 });

@@ -1,0 +1,439 @@
+import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationReceipt, type CanonicalFinalizationReceiptReadOptions, type CanonicalFinalizationReceiptResolution, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
+import { MemoryLayer, TypedEventBus, buildUpdateAuthorAttestationTypedData, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri, startWriteAnswerDeadline, withWriteAnswerClock } from '@origintrail-official/dkg-core';
+import { TripleStoreAsyncLiftPublisher, generateGraphKnowledgeAssetMetadata, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
+import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DKGAgent } from '../src/dkg-agent.js';
+import { openPublishWait, waitForOpenPublish } from '../src/internal/open-publish-wait.js';
+import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
+import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
+import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
+import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
+
+const contextGraphId = 'share-during-publish';
+const name = 'asset';
+const wallet = new ethers.Wallet(`0x${'42'.repeat(32)}`);
+const contract = `0x${'11'.repeat(20)}`;
+const MINUTE = 60_000;
+const realNow = Date.now.bind(Date);
+const hashOf = (send: number) => `0x${send.toString(16).padStart(64, '0')}`;
+const inProgress = { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS', retryable: true, message: expect.stringContaining('Nothing was changed') };
+
+const runWithTimeLeft = <T>(ms: number, run: () => Promise<T>) => withWriteAnswerClock({}, () => { startWriteAnswerDeadline(ms); return run(); });
+
+/** What the queue hands over once it finds the transaction mined. */
+const recoveryOf = (request: { sealMerkleRoot: string; kaUal?: string }, jobId: string, kaId: bigint) => ({
+  walletId: 'wallet', request, job: { jobId, status: 'broadcast' }, lookup: { operationKind: 'create', txHash: hashOf(1) },
+  recovery: {
+    inclusion: { txHash: hashOf(1), blockNumber: 7, blockHash: `0x${'cd'.repeat(32)}` },
+    finalization: { mode: 'published', txHash: hashOf(1), ual: request.kaUal, batchId: `${kaId}`, startKAId: `${kaId}`, endKAId: `${kaId}`,
+      publisherAddress: wallet.address },
+    publishProof: { merkleRoot: request.sealMerkleRoot, authorAddress: wallet.address, txIndex: 0, operationKind: 'create' },
+  },
+});
+
+/** A transaction is signed, and then waits for `mined`. Without a result in time the node stops waiting for it. */
+class Chain extends MockChainAdapter {
+  sent: string[] = [];
+  mined: Promise<boolean> = Promise.resolve(true);
+  answers = new Map<string, PublishTransactionResolution>();
+  receipts = new Map<string, CanonicalFinalizationReceipt>();
+  constructor() { super('mock:31337', wallet.address); }
+  override async getEvmChainId() { return 31337n; }
+  override async getKnowledgeAssetsLifecycleAddress() { return contract; }
+  async getKnowledgeAssetOwner() { return wallet.address; }
+  async getContextGraphAccessPolicy() { return 0; }
+  /** Sign and send one transaction; `keep` is what the node does with its hash before the send. */
+  async send(keep: (txHash: string) => Promise<unknown> | undefined): Promise<string> {
+    const txHash = hashOf(this.sent.length + 1);
+    await keep(txHash);
+    this.sent.push(txHash);
+    if (!await this.mined) throw createRpcTimeoutError(`tx ${txHash} timed out waiting for a receipt`, { txHash });
+    return txHash;
+  }
+  override async updateKnowledgeCollectionV10(params: Parameters<MockChainAdapter['updateKnowledgeCollectionV10']>[0]) {
+    const hash = await this.send(async (txHash) => params.onBroadcast?.({ txHash } as never));
+    return { success: true, hash, blockNumber: 7, txIndex: 0, publisherAddress: wallet.address };
+  }
+  override async resolvePublishTransaction(hash: string) { return this.answers.get(hash) ?? { status: 'not-found' as const }; }
+  override async resolveCanonicalFinalizationReceipt(
+    hash: string, options: CanonicalFinalizationReceiptReadOptions = {},
+  ): Promise<CanonicalFinalizationReceiptResolution> {
+    const receipt = this.receipts.get(hash);
+    return receipt && options.includeKnowledgeAssetUpdates ? { status: 'confirmed', receipt } : { status: 'rejected' };
+  }
+  /** The chain has `merkleRoot` as this version of the asset. */
+  has(merkleRoot: Uint8Array, version: bigint) {
+    this.readKnowledgeAssetVersionSnapshot = async () => ({ latestRoot: ethers.hexlify(merkleRoot), rootCount: version,
+      latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 7 });
+    this.getMerkleRootCount = async () => version;
+    this.getLatestMerkleRoot = async () => merkleRoot;
+    this.getLatestMerkleRootAuthor = async () => wallet.address;
+    this.getKAContextGraphId = async () => 5n;
+    this.isContextGraphActiveOnChain = async () => true;
+  }
+  /** The first transaction, which made the asset, is mined after the node stopped waiting for it. */
+  mineFirst(merkleRoot: Uint8Array, kaId: bigint) {
+    const receipt: CanonicalFinalizationReceipt = { txHash: hashOf(1), blockNumber: 7, blockHash: `0x${'cd'.repeat(32)}`, txIndex: 0, merkleRoot,
+      publisherAddress: wallet.address, authorAddress: wallet.address, batchId: kaId, kaId, startKAId: kaId, endKAId: kaId };
+    this.has(merkleRoot, 1n);
+    this.answers.set(hashOf(1), { status: 'confirmed', publish: { ...receipt, blockTimestamp: 0 }, canonicalReceipt: receipt });
+  }
+}
+
+describe('content that is shared while a publish of the same asset is open', () => {
+  let store: OxigraphStore;
+  let chain: Chain;
+  const allocator = makeTestKaNumberAllocator();
+  const { timeoutMs, askEveryMs } = openPublishWait;
+  beforeEach(() => { store = new OxigraphStore(); chain = new Chain(); openPublishWait.askEveryMs = 20; });
+  afterEach(() => { vi.restoreAllMocks(); Object.assign(openPublishWait, { timeoutMs, askEveryMs }); return store.close(); });
+  /** The clock goes on from there. */
+  const later = (ms: number) => { const ahead = Date.now() + ms - realNow(); vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ahead); };
+
+  /** A node process over the same store. The lifecycle locks are those of the publisher, as on a node. */
+  async function startNode() {
+    const { agent, publisher } = await createPromotionAgentForTest(store, { agentAddress: wallet.address, peerId: 'peer', chain });
+    delete agent.prepareAtomicAssertionShare;
+    Object.assign(agent, {
+      kaNumberAllocator: allocator, reconciledKaAuthors: new Set(),
+      localAgents: new Map([[wallet.address, { mode: 'custodial', privateKey: wallet.privateKey }]]),
+      eventBus: new TypedEventBus(), namedKaRecoveryPendingLog: new NamedKaRecoveryPendingLog(),
+      resolveFinalizedAssertionPublishAuthor: async () => wallet.address, _resolveInlineEncryption: async () => ({}),
+      createV10UpdateACKProvider: () => undefined, createV10ACKProvider: () => undefined, node: { peerId: 'peer' }, getContextGraphOnChainId: async () => '5',
+      invalidateListContextGraphsCache: () => {}, observeRfc64ConfirmedVmV1: async () => {}, retireLegacySwmAfterVerifiedVmTwin: async () => {},
+      publishedNamedKaVmLifecycleWriter: (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) => applyPublishedNamedKaVmLifecycle(store, input),
+      // A first publish without the network: signed, sent and, once it is mined, the published copy and its record.
+      publishFromSharedMemory: async (_graph: string, _selection: string, options: any) => {
+        const { kaUal: ual, assertionVersion, reservedKaId, sharedMemoryScope, publicTripleCount, privateTripleCount, privateMerkleRoot } = options;
+        const assertionGraph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, assertionVersion));
+        const content: Quad[] = await agent._loadSelectedSWMQuads(contextGraphId, 'all', undefined, sharedMemoryScope);
+        const txHash = await chain.send((hash) => options.onPhase?.(`chain:txsigned:tx-${hash}`, 'start'));
+        await store.insert([...content.map(quad => ({ ...quad, graph: assertionGraph })), ...generateGraphKnowledgeAssetMetadata(
+          { ual, contextGraphId, assertionVersion, assertionGraph, merkleRoot: options.precomputedAttestation.expectedMerkleRoot, publicTripleCount,
+            privateTripleCount, privateMerkleRoot, publisherPeerId: 'peer', accessPolicy: 'ownerOnly', timestamp: new Date(0) },
+          { status: 'confirmed', confirmation: { kind: 'finalized-materialization',
+            provenance: { batchId: reservedKaId, materializedVersion: { blockNumber: 1, txIndex: 0 } } } })]);
+        await publisher.clearPublishedKnowledgeAssetSwm(contextGraphId, sharedMemoryScope, undefined, createOperationContext('publishFromSWM'), ual, assertionVersion,
+          { publicQuads: content, privateMerkleRoot });
+        return { kaId: reservedKaId, ual, status: 'confirmed', kaManifest: [], onChainResult: { txHash, blockNumber: 7, batchId: reservedKaId, publisherAddress: wallet.address } };
+      },
+    });
+    return agent as DKGAgent;
+  }
+  const history = (agent: DKGAgent) => agent.assertion.history(contextGraphId, name, { agentAddress: wallet.address });
+  const write = (agent: DKGAgent, label: string, withPrivatePart = true) => agent.assertion.write(contextGraphId, name, {
+    public: { '@id': 'urn:asset', 'urn:label': label }, ...(withPrivatePart ? { private: { '@id': 'urn:asset', 'urn:secret': `secret ${label}` } } : {}),
+  } as never);
+  const share = (agent: DKGAgent) => agent.assertion.promote(contextGraphId, name, { authorAgentAddress: wallet.address } as never);
+  /** The sealed content as the publish takes it. */
+  const intent = (agent: DKGAgent) => agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name);
+  const secretsOf = async (ual: string, version: string) => (await new PrivateContentStore(store, new GraphManager(store))
+    .getKnowledgeAssetPrivateTriples(contextGraphId, createGraphKnowledgeAssetScope(ual, version))).map(({ object }) => object);
+  /** Re-open the asset and replace its content. */
+  async function edit(agent: DKGAgent, label: string, from: 'swm' | 'vm' = 'swm', withPrivatePart = true) {
+    await agent.assertion.pullFrom(contextGraphId, name, from, { onConflict: 'replace' });
+    await agent.assertion.discard(contextGraphId, name);
+    await agent.assertion.create(contextGraphId, name);
+    await write(agent, label, withPrivatePart);
+  }
+  async function sharedFirst() {
+    const agent = await startNode();
+    await agent.assertion.create(contextGraphId, name);
+    await write(agent, 'first');
+    await share(agent);
+    return agent;
+  }
+  async function publishedFirst() {
+    const agent = await sharedFirst();
+    chain.has(ethers.getBytes((await intent(agent)).sealMerkleRoot), 1n);
+    await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).resolves.toMatchObject({ status: 'confirmed' });
+    return agent;
+  }
+  /** `/api/update` with this content, signed by the asset's owner. */
+  async function directUpdate(agent: DKGAgent, kaId: bigint, label: string) {
+    const quad = (predicate: string, object: string): Quad => ({ subject: 'urn:asset', predicate, object: `"${object}"`, graph: '' });
+    const send = async (root: Uint8Array) => {
+      const typed = buildUpdateAuthorAttestationTypedData({ chainId: 31337n, kav10Address: contract, kaId, newMerkleRoot: root, authorAddress: wallet.address, schemeVersion: 1 });
+      const signature = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
+      return agent.update(kaId, contextGraphId, [quad('urn:label', label)], [quad('urn:secret', `secret ${label}`)], { precomputedUpdateAttestation: {
+        expectedNewMerkleRoot: root, authorAddress: wallet.address, schemeVersion: 1,
+        signature: { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) } } });
+    };
+    // The refusal of a wrong root names the right one.
+    const refusal: Error = await send(new Uint8Array(32)).then(() => { throw new Error('not refused'); }, (error: Error) => error);
+    return send(ethers.getBytes(/yielded (0x[0-9a-f]{64})/.exec(refusal.message)![1]!));
+  }
+  const queueOf = (agent: DKGAgent, execute?: (hooks: any) => Promise<never>) => new TripleStoreAsyncLiftPublisher(store, { knowledgeAssetVmPublishHandler: {
+    preflight: ({ request }) => agent.preflightQueuedKnowledgeAssetVmPublishExecution(request),
+    execute: ({ request, publishOptions }) => execute ? execute(publishOptions) : agent.publishQueuedKnowledgeAssetVmPublish(request, publishOptions),
+  } });
+
+  const lanes = {
+    'a first publish': async () => { const agent = await sharedFirst(); return { agent, version: 1, send: () => agent.publishFromFinalizedAssertion(contextGraphId, name) }; },
+    'an update by name': async () => {
+      const agent = await publishedFirst();
+      await edit(agent, 'sent', 'vm');
+      await share(agent);
+      return { agent, version: 2, send: () => agent.publishFromFinalizedAssertion(contextGraphId, name) };
+    },
+    'a queued update': async () => {
+      const agent = await publishedFirst();
+      await edit(agent, 'sent', 'vm');
+      await share(agent);
+      const queue = queueOf(agent);
+      await queue.enqueueKnowledgeAssetVmPublish(await intent(agent));
+      return { agent, version: 2, send: () => queue.processNext('wallet') };
+    },
+    'a direct update': async () => {
+      const agent = await publishedFirst();
+      const { reservedUal, kaNumber } = (await history(agent))!;
+      expect(reservedUal).toEqual(expect.any(String));
+      return { agent, version: 2, send: () => directUpdate(agent, BigInt(wallet.address) << 96n | BigInt(kaNumber!), 'sent') };
+    },
+  };
+  /** Begin to publish, and stop where the transaction is sent and not mined. */
+  async function publishing(lane: keyof typeof lanes) {
+    const { agent, version, send } = await lanes[lane]();
+    let mine = (_inTime: boolean) => {};
+    chain.mined = new Promise((resolve) => { mine = resolve; });
+    const before = chain.sent.length;
+    const result = send().catch((error: Error) => error);
+    await vi.waitFor(() => expect(chain.sent).toHaveLength(before + 1), 5_000);
+    return { agent, version, result, mine, ual: (await history(agent))!.reservedUal! };
+  }
+
+  it.each(Object.keys(lanes) as (keyof typeof lanes)[])('beside %s waits for it and gets the number after it, with its own private part', async (lane) => {
+    const { agent, version, result, mine, ual } = await publishing(lane);
+    await edit(agent, 'new', lane === 'a direct update' ? 'vm' : 'swm');
+    const shared = share(agent);
+    let isOver = false;
+    void shared.finally(() => { isOver = true; }).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(isOver).toBe(false);
+    const sent = lane === 'a first publish' ? 'secret first' : 'secret sent';
+    expect(await secretsOf(ual, `${version}`)).toEqual([`"${sent}"`]);
+
+    mine(true);
+    expect(await result).toMatchObject({ status: lane === 'a queued update' ? 'finalized' : 'confirmed' });
+    await expect(shared).resolves.toMatchObject({ sealed: true, publishReady: true });
+    const head = await resolveKnowledgeAssetWorkspaceHead({ store, graphManager: new GraphManager(store), contextGraphId, kaUal: ual });
+    expect(head).toMatchObject({ assertionVersion: `${version + 1}`, privateTripleCount: 1 });
+    expect(await secretsOf(ual, `${version}`)).toEqual([`"${sent}"`]);
+    expect(await secretsOf(ual, `${version + 1}`)).toEqual(['"secret new"']);
+    expect(await intent(agent)).toMatchObject({ kaUal: ual, assertionVersion: `${version + 1}`, vmCurrentAssertion: expect.any(String) });
+    chain.mined = Promise.resolve(true);
+    await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).resolves.toMatchObject({ status: 'confirmed' });
+  });
+
+  /** The first publish was sent, and the node stopped waiting for it. */
+  async function timedOutFirst() {
+    const agent = await sharedFirst();
+    const { kaUal, sealMerkleRoot } = await intent(agent);
+    chain.mined = Promise.resolve(false);
+    await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).rejects.toThrow('timed out');
+    chain.mined = Promise.resolve(true);
+    return { agent, ual: kaUal!, mine: () => chain.mineFirst(ethers.getBytes(sealMerkleRoot), BigInt(wallet.address) << 96n | BigInt(kaUal!.split('/').at(-1)!)) };
+  }
+  const expectShared = async (agent: DKGAgent, ual: string, version: string) => {
+    await expect(share(agent)).resolves.toMatchObject({ sealed: true, publishReady: true });
+    expect(await intent(agent)).toMatchObject({ kaUal: ual, assertionVersion: version });
+    expect(await secretsOf(ual, version)).toEqual(['"secret new"']);
+  };
+
+  it('is told to try again when the result takes too long, keeps its draft, and is shared later by the same call', async () => {
+    const { agent, ual, mine } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+    await edit(agent, 'new');
+    openPublishWait.timeoutMs = 60;
+    const before = await history(agent);
+    await expect(share(agent)).rejects.toMatchObject({ ...inProgress, message: expect.stringContaining(hashOf(1)) });
+    expect(await history(agent)).toEqual(before);
+    expect(await secretsOf(ual, '1')).toEqual(['"secret first"']);
+    // More can be written to the draft, as to any other.
+    await agent.assertion.write(contextGraphId, name, { public: { '@id': 'urn:asset', 'urn:note': 'more' } } as never);
+    mine();
+    await expectShared(agent, ual, '2');
+  });
+
+  it('waits after a restart as well, and for no longer than the request has', async () => {
+    const { agent: stopped, ual, mine } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+    await edit(stopped, 'new');
+    const agent = await startNode();
+    const tooLate = runWithTimeLeft(5_050, () => share(agent));
+    await expect(tooLate).rejects.toMatchObject(inProgress);
+    const shared = share(agent);
+    setTimeout(mine, 60);
+    await expect(shared).resolves.toMatchObject({ publishReady: true });
+    expect(await intent(agent)).toMatchObject({ kaUal: ual, assertionVersion: '2' });
+  });
+
+  it('gets the same number when the chain refused the transaction', async () => {
+    const { agent, ual } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'reverted' });
+    await edit(agent, 'new');
+    await expectShared(agent, ual, '1');
+  });
+
+  it.each([
+    ['no node knows the transaction', 3, undefined],
+    ['the transaction is still not mined', 16, { status: 'pending-mempool' }],
+    ['the chain cannot be asked', 16, 'error'],
+  ] as const)('is shared after a while when %s', async (_case, minutes, answer) => {
+    const { agent, ual } = await timedOutFirst();
+    if (answer === 'error') chain.resolvePublishTransaction = async () => { throw new Error('no answer'); };
+    else if (answer) chain.answers.set(hashOf(1), answer);
+    await edit(agent, 'new');
+    openPublishWait.timeoutMs = 60;
+    await expect(share(agent)).rejects.toMatchObject(inProgress);
+    later(minutes * MINUTE);
+    await expectShared(agent, ual, '1');
+  });
+
+  it('waits when it was finalized before the transaction was sent, and then gets the number after it', async () => {
+    const { agent } = await lanes['a direct update']();
+    await edit(agent, 'new', 'vm', false);
+    await agent.assertion.finalize(contextGraphId, name, { authorAgentAddress: wallet.address });
+    const { reservedUal: ual, kaNumber } = (await history(agent))!;
+    let mine = (_inTime: boolean) => {};
+    chain.mined = new Promise((resolve) => { mine = resolve; });
+    const result = directUpdate(agent, BigInt(wallet.address) << 96n | BigInt(kaNumber!), 'sent');
+    await vi.waitFor(() => expect(chain.sent).toHaveLength(2), 5_000);
+    const shared = share(agent);
+    setTimeout(() => mine(true), 60);
+    await expect(shared).resolves.toMatchObject({ publishReady: true });
+    await expect(result).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await intent(agent)).toMatchObject({ kaUal: ual, assertionVersion: '3' });
+    expect(await secretsOf(ual!, '2')).toEqual(['"secret sent"']);
+    await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).resolves.toMatchObject({ status: 'confirmed' });
+  });
+
+  it.each([[2, true], [20, true], [2, false]])('succeeds for each of %i calls that wait together (with a public part: %s)', async (calls, withPublicPart) => {
+    const { agent, result, mine, ual } = await publishing('an update by name');
+    await edit(agent, 'new');
+    if (!withPublicPart) {
+      await agent.assertion.discard(contextGraphId, name);
+      await agent.assertion.create(contextGraphId, name);
+      await agent.assertion.write(contextGraphId, name, { private: { '@id': 'urn:asset', 'urn:secret': 'secret new' } } as never);
+    }
+    const shared = Promise.all(Array.from({ length: calls }, () => share(agent)));
+    setTimeout(() => mine(true), 60);
+    for (const each of await shared) expect(each).toMatchObject({ sealed: true, publishReady: true });
+    await expect(result).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await history(agent)).toMatchObject({ memoryLayer: 'SWM' });
+    expect(await intent(agent)).toMatchObject({ kaUal: ual, assertionVersion: '3' });
+    expect(await secretsOf(ual, '3')).toEqual(['"secret new"']);
+  });
+
+  it.each(['the draft was discarded', 'the store does not answer'])('fails when %s in the meantime', async (problem) => {
+    const { agent, mine } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+    await edit(agent, 'new');
+    const asked = vi.spyOn(chain, 'resolvePublishTransaction');
+    const shared = share(agent).then((value) => ({ value }), (error: Error) => ({ error: error.message }));
+    await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+    if (problem.startsWith('the draft')) await agent.assertion.discard(contextGraphId, name);
+    else vi.spyOn(agent.publisher, 'assertionQueryPrivate').mockRejectedValue(new Error(problem));
+    mine();
+    expect(await shared).toEqual({ error: problem.startsWith('the draft') ? 'Graph-scoped KA sharing requires a finalized v2 assertion seal' : problem });
+  });
+
+  it('asks the chain and the store as often for twenty calls as for one', async () => {
+    const { agent } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+    await edit(agent, 'new');
+    Object.assign(openPublishWait, { timeoutMs: 1_000, askEveryMs: 100 });
+    const asked = vi.spyOn(chain, 'resolvePublishTransaction');
+    const queries = vi.spyOn(store, 'query');
+    const start = Date.now();
+    const answers = await Promise.allSettled(Array.from({ length: 20 }, () => share(agent)));
+    // One question is due every 90 ms; without sharing it is twenty.
+    const due = (Date.now() - start) / 90 + 2;
+    for (const answer of answers) expect(answer).toMatchObject({ status: 'rejected', reason: inProgress });
+    expect(asked.mock.calls.length).toBeGreaterThan(2);
+    expect(asked.mock.calls.length).toBeLessThanOrEqual(due);
+    // Each call looks once more by itself, under the lock.
+    expect(queries.mock.calls.filter(([, options]) => options?.source === 'agent.latePublish.records').length).toBeLessThanOrEqual(20 + due);
+  });
+
+  it.each(['chain', 'store'])('is told to try again when a question to the %s does not end, and is shared by the next call', async (asked) => {
+    const { agent, ual, mine } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+    await edit(agent, 'new');
+    Object.assign(openPublishWait, { timeoutMs: 300, askEveryMs: 20 });
+    const endless = vi.fn(() => new Promise<never>(() => {}));
+    if (asked === 'chain') vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(endless);
+    else {
+      const query = store.query.bind(store);
+      let looks = 0;
+      // The first look is the one under the lock, the second the first of those who wait.
+      vi.spyOn(store, 'query').mockImplementation((...args) => (args[1]?.source === 'agent.latePublish.records' && ++looks === 2 ? endless() : query(...args)));
+    }
+    await expect(share(agent)).rejects.toMatchObject(inProgress);
+    expect(endless).toHaveBeenCalledOnce();
+    mine();
+    await expectShared(agent, ual, '2');
+  });
+
+  it('can be asked for before anything is written', async () => {
+    const { agent, ual, mine } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+    openPublishWait.timeoutMs = 60;
+    const content = { contextGraphId, name, agentAddress: wallet.address, kaUal: ual };
+    await expect(waitForOpenPublish(agent, content)).rejects.toMatchObject(inProgress);
+    mine();
+    await expect(waitForOpenPublish(agent, content)).resolves.toBeUndefined();
+  });
+
+  describe('through the queue', () => {
+    /** A job whose transaction was sent, and that failed before its result was known. */
+    async function sentJob() {
+      const agent = await sharedFirst();
+      const request = await intent(agent);
+      const queue = queueOf(agent, async (hooks) => {
+        await hooks.onBeforeBroadcast({ txHash: hashOf(1), nonce: 1, operationKind: 'create' });
+        throw createRpcTimeoutError('timed out', { txHash: hashOf(1) });
+      });
+      const jobId = await queue.enqueueKnowledgeAssetVmPublish(request);
+      await queue.processNext('wallet');
+      expect(await queue.getStatus(jobId)).toMatchObject({ status: 'broadcast', broadcast: { txHash: hashOf(1) } });
+      await edit(agent, 'new');
+      openPublishWait.timeoutMs = 60;
+      await expect(share(agent)).rejects.toMatchObject(inProgress);
+      return { agent, request, queue, jobId, ual: request.kaUal! };
+    }
+
+    it('gives way to it while nothing is sent', async () => {
+      const agent = await sharedFirst();
+      const queue = queueOf(agent);
+      await queue.enqueueKnowledgeAssetVmPublish(await intent(agent));
+      await edit(agent, 'new');
+      await expectShared(agent, (await history(agent))!.reservedUal!, '1');
+      expect(await queue.processNext('wallet')).toMatchObject({ status: 'failed', failure: { code: 'publish_intent_stale' } });
+      expect(chain.sent).toEqual([]);
+    });
+
+    it('holds it back for at most 15 minutes after a transaction it learns nothing about', async () => {
+      const { agent, ual, queue, jobId } = await sentJob();
+      later(14 * MINUTE);
+      // It keeps the job for as long as nothing is known of the transaction, if need be for good.
+      expect(await queue.recordPublishFailure(jobId, { error: new Error('no answer'), failedFromState: 'broadcast', errorPayloadRef: 'urn:error' }))
+        .toMatchObject({ status: 'failed' });
+      await expect(share(agent)).rejects.toMatchObject(inProgress);
+      later(2 * MINUTE);
+      await expectShared(agent, ual, '1');
+    });
+
+    it('records the mined version beside the draft, which then gets the number after it', async () => {
+      const { agent, request, jobId, ual } = await sentJob();
+      const kaId = BigInt(wallet.address) << 96n | BigInt(ual.split('/').at(-1)!);
+      chain.mineFirst(ethers.getBytes(request.sealMerkleRoot), kaId);
+      await agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(recoveryOf(request, jobId, kaId) as never);
+      expect(await history(agent)).toMatchObject({ memoryLayer: 'WM', vmCurrentAssertion: expect.any(String) });
+      later(16 * MINUTE);
+      await expectShared(agent, ual, '2');
+    });
+  });
+});

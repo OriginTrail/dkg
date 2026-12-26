@@ -610,12 +610,12 @@ describe('DKGAgent sync fetch coalescing', () => {
     let failParser = true;
     const agent = await createAgentWithSend(async () => {
       sends++;
-      return new TextEncoder().encode('<not-valid-nquads>');
+      // The retry receives an explicit EOF. A nonempty, unparseable DATA page is not EOF.
+      return new TextEncoder().encode(failParser ? '<not-valid-nquads>' : '');
     });
     (agent as any).getOrCreateSyncVerifyWorker = () => ({
       parseAndFilter: async () => {
-        if (failParser) throw new Error('parse failed');
-        return { quads: [], totalQuads: 0 };
+        throw new Error('parse failed');
       },
     });
 
@@ -2338,6 +2338,26 @@ describe('DKGAgent sync fetch coalescing', () => {
     }
   });
 
+  it.each([false, true])('counts only real responses when the catalog skips legacy sync (shared=%s)', async shared => {
+    const agent = await createAgentWithSend(async () => new Uint8Array(0));
+    try {
+      await agent.start();
+      const host = agent as any;
+      host.config.syncContextGraphs = [];
+      host.waitForSyncProtocol = async () => true;
+      host.refreshMetaSyncedFlags = async () => undefined;
+      host.resolveRfc64CatalogReceiverAuthorityV1 = () => ({ legacySyncAllowed: false });
+      host.rfc64PrivateRootSwmOnLegacyLaneV1 = async () => false;
+      host.syncSharedMemoryFromPeerDetailed = async () => cleanSharedMemorySyncResult();
+      const result = await host.runCatchupOverPeers('coalesced-cg', shared, [{ toString: () => PEER_A }],
+        { swmCatchupPassConfig: { budgetMs: 0, maxPasses: 1 } });
+      expect(result.peersResponded).toBe(shared ? 1 : 0);
+      expect(result.peersSucceeded).toBe(shared ? 1 : 0);
+    } finally {
+      await agent.stop();
+    }
+  });
+
   it('counts every shared-memory peer attempted by graph-owned durable recovery', async () => {
     const agent = await createAgentWithSend(async () => new Uint8Array(0));
     const peerIds = [PEER_A, PEER_B, '12D3KooWGraphOwnerPeerC'];
@@ -2360,7 +2380,7 @@ describe('DKGAgent sync fetch coalescing', () => {
       });
       (agent as any).syncSharedMemoryFromPeerDetailed = async (peerId: string) => {
         sharedSyncPeers.push(peerId);
-        return cleanSharedMemorySyncResult();
+        return { ...cleanSharedMemorySyncResult(), failedPeers: peerId === PEER_B ? 1 : 0 };
       };
 
       const result = await (agent as any).runCatchupOverPeers(
@@ -2372,8 +2392,8 @@ describe('DKGAgent sync fetch coalescing', () => {
 
       expect(sharedSyncPeers.sort()).toEqual([...peerIds].sort());
       expect(result.peersTried).toBe(3);
-      expect(result.peersTried).toBeGreaterThanOrEqual(result.peersResponded);
-      expect(result.peersTried).toBeGreaterThanOrEqual(result.peersSucceeded);
+      expect(result.peersResponded).toBe(2);
+      expect(result.peersSucceeded).toBe(2);
     } finally {
       await agent.stop().catch(() => {});
     }
@@ -2437,6 +2457,7 @@ describe('DKGAgent sync fetch coalescing', () => {
       expect(result.diagnostics.sharedMemory.swmCoverage).toEqual(coverage(3));
       expect(result.diagnostics.sharedMemory.continuationPasses).toBe(1);
       expect(result.diagnostics.sharedMemory.continuationStopReason).toBe('no-capable-peers');
+      expect(recovery.peersSucceeded).toBe(1);
       expect(recovery.cleanSharedMemoryPeerIds).toEqual([PEER_A]);
     } finally {
       await agent.stop().catch(() => {});
@@ -2493,6 +2514,7 @@ describe('DKGAgent sync fetch coalescing', () => {
 
       expect(sharedCalls).toBe(2);
       expect(result.diagnostics.sharedMemory.continuationPasses).toBe(1);
+      expect(result.peersSucceeded).toBe(0);
       expect(result.cleanSharedMemoryPeerIds).toEqual([]);
     } finally {
       await agent.stop().catch(() => {});

@@ -86,6 +86,13 @@ export interface GraphOwnerConnectionPorts {
   inConnectOrder(peerIds: readonly string[]): readonly string[];
   connectFailed(peerId: string): void;
   connectSucceeded(peerId: string): void;
+  /**
+   * Whether the peer has shown that it is a node of the owner. Set by a search
+   * that takes no other peer: it goes on to the next one then.
+   */
+  isOwnersNode?(peerId: string, signal: AbortSignal): Promise<boolean>;
+  /** Whether such a search has asked the peer in vain: then it waits for its turn, connected or not. */
+  wasAskedInVain?(peerId: string): boolean;
 }
 
 export interface GraphOwnerRoutePorts extends GraphOwnerConnectionPorts {
@@ -115,7 +122,11 @@ export async function routeShareToGraphOwner(
   return routed;
 }
 
-/** Bounded owner discovery and connection shared by pulls and share routing. Never throws. */
+/**
+ * Bounded owner discovery and connection shared by pulls and share routing.
+ * `attempts` counts the connections that fail; peers that are reached and have
+ * not shown that they are the owner's are bounded by the deadline. Never throws.
+ */
 export async function connectToGraphOwner(
   ports: GraphOwnerConnectionPorts,
   contextGraphId: string,
@@ -126,24 +137,30 @@ export async function connectToGraphOwner(
     (signal) => ports.ownerPeerIds(contextGraphId, signal ?? deadline),
     deadline,
   ).catch(() => null) ?? [];
-  let routed = owners.filter((peerId) => ports.isConnected(peerId));
-  if (routed.length === 0) {
-    const candidates = ports.inConnectOrder(owners.filter((peerId) => ports.mayConnect(peerId)));
-    for (const peerId of candidates.slice(0, options.attempts ?? GRAPH_OWNER_CONNECT_ATTEMPTS)) {
-      if (deadline.aborted) break;
-      const reached = await resolveWithinAbort(
-        (signal) => ports.connect(peerId, signal ?? deadline),
-        deadline,
-      ).catch(() => false);
-      if (reached === true) {
-        ports.connectSucceeded(peerId);
-        routed = [peerId];
-        break;
-      }
+  const isTaken = async (peerId: string): Promise<boolean> => ports.isOwnersNode === undefined
+    || await resolveWithinAbort((signal) => ports.isOwnersNode!(peerId, signal ?? deadline), deadline).catch(() => false) === true;
+  const connected = owners.filter((peerId) => ports.isConnected(peerId) && ports.wasAskedInVain?.(peerId) !== true);
+  // All at the same time, so that a silent one does not hold up the others.
+  const taken = await Promise.all(connected.map(isTaken));
+  const routed = connected.filter((_peerId, index) => taken[index]);
+  if (routed.length > 0) return routed;
+  const candidates = ports.inConnectOrder(owners.filter((peerId) => !connected.includes(peerId) && ports.mayConnect(peerId)));
+  let attemptsLeft = options.attempts ?? GRAPH_OWNER_CONNECT_ATTEMPTS;
+  for (const peerId of candidates) {
+    if (deadline.aborted || attemptsLeft <= 0) break;
+    const reached = await resolveWithinAbort(
+      (signal) => ports.connect(peerId, signal ?? deadline),
+      deadline,
+    ).catch(() => false);
+    if (reached !== true) {
       ports.connectFailed(peerId);
+      attemptsLeft -= 1;
+      continue;
     }
+    ports.connectSucceeded(peerId);
+    if (await isTaken(peerId)) return [peerId];
   }
-  return routed;
+  return [];
 }
 
 /** Owner peers that were found are reused for this long. */
@@ -156,6 +173,8 @@ export class GraphOwnerPeers {
   readonly #now: () => number;
   readonly #byGraph = new Map<string, { readonly at: number; readonly peerIds: readonly string[] }>();
   readonly #failedAt = new Map<string, number>();
+  /** How many look-ups of each graph run now. {@link forget} takes the entry out: their answers are not kept. */
+  readonly #running = new Map<string, { count: number }>();
 
   constructor(
     resolve: (contextGraphId: string, signal?: AbortSignal) => Promise<readonly string[]>,
@@ -176,11 +195,34 @@ export class GraphOwnerPeers {
     const cached = this.#byGraph.get(contextGraphId);
     const reuseFor = cached?.peerIds.every((peerId) => this.failedRecently(peerId)) ? GRAPH_OWNER_RETRY_AFTER_MS : GRAPH_OWNER_PEERS_TTL_MS;
     if (cached !== undefined && this.#now() - cached.at < reuseFor) return cached.peerIds;
-    const peerIds = await this.#resolve(contextGraphId, signal).catch((): readonly string[] => []);
+    return this.lookUp(contextGraphId, signal);
+  }
+
+  /** The owner's peers, looked up now whatever is remembered; the answer is what {@link of} reuses. */
+  async lookUp(contextGraphId: string, signal?: AbortSignal, resolve = this.#resolve): Promise<readonly string[]> {
+    const running = this.#running.get(contextGraphId) ?? { count: 0 };
+    running.count += 1;
+    this.#running.set(contextGraphId, running);
+    const peerIds = await resolve(contextGraphId, signal).catch((): readonly string[] => []);
+    running.count -= 1;
+    if (this.#running.get(contextGraphId) !== running) return peerIds;
+    if (running.count === 0) this.#running.delete(contextGraphId);
     this.#byGraph.delete(contextGraphId);
     if (this.#byGraph.size >= MAX_CACHED_GRAPHS) this.#byGraph.delete(this.#byGraph.keys().next().value as string);
     this.#byGraph.set(contextGraphId, { at: this.#now(), peerIds });
     return peerIds;
+  }
+
+  /** The owner was looked up less than {@link GRAPH_OWNER_RETRY_AFTER_MS} ago, whether or not it was found. */
+  lookedUpLately(contextGraphId: string): boolean {
+    const cached = this.#byGraph.get(contextGraphId);
+    return cached !== undefined && this.#now() - cached.at < GRAPH_OWNER_RETRY_AFTER_MS;
+  }
+
+  /** Something changed that can make the owner known: the next look-up does not wait for the pause, and what look-ups that run now find is not kept. */
+  forget(contextGraphId: string): void {
+    this.#byGraph.delete(contextGraphId);
+    this.#running.delete(contextGraphId);
   }
 
   mayConnect(peerId: string): boolean {

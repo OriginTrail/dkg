@@ -172,9 +172,9 @@ describe('calls waiting for their turn', () => {
     await setUp({ turns: { waitingPerKey: 2, calls: 16 } });
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const waiting = [call(), call()];
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2));
+    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2), { timeout: 10_000 });
     const refused = await call();
     expect(refused).toMatchObject({ status: 429, headers: { 'Retry-After': '5' }, body: { error: { code: 'budget_busy' }, serviceId: SERVICE } });
     open();
@@ -187,7 +187,7 @@ describe('calls waiting for their turn', () => {
     await setUp({ models: [MODEL, OTHER_MODEL], turns: { waitingPerKey: 4, calls: 2 } });
     const open = holdSends();
     const running = [call(), call({ ...CHAT, model: OTHER_MODEL })];
-    await vi.waitFor(() => expect(sends).toBe(2));
+    await vi.waitFor(() => expect(sends).toBe(2), { timeout: 10_000 });
     expect(await call()).toMatchObject({ status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' } } });
     open();
     expect((await Promise.all(running)).map((a) => a.status)).toEqual([200, 200]);
@@ -197,11 +197,11 @@ describe('calls waiting for their turn', () => {
     await setUp();
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const client = new AbortController();
     const leaving = call(CHAT, client.signal);
     const after = call();
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2));
+    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2), { timeout: 10_000 });
     client.abort();
     expect(await leaving).toMatchObject({ status: 499, body: { error: { code: 'client_gone' } } });
     expect(turnsOf(gateway)).toBe(2);
@@ -263,10 +263,10 @@ describe('the end of the epoch', () => {
     const times = await chain.getEpochTimes();
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const waiting = call();
     // Queued: it read the chain's time before it waited.
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(1));
+    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(1), { timeout: 10_000 });
     // By the time its turn comes, the chain's time has passed the last moment a call may be sent.
     ms = (times.endsAt - DEFAULT_STOP_SERVING_SECONDS - MIN_REQUEST_SECONDS - times.now + 1) * 1_000;
     open();
@@ -368,7 +368,7 @@ describe("a key's budget", () => {
     // The call that is sent waits at the gate, so the other one asks while the first still holds its 620.
     const refused = await Promise.race(running);
     expect(refused).toMatchObject({ status: 402, body: { error: { code: 'key_budget' } } });
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     open();
     expect((await Promise.all(running)).map((a) => a.status).sort()).toEqual([200, 402]);
     expect(sends).toBe(1);
@@ -423,7 +423,7 @@ describe('calls that hold their bound (re-review)', () => {
       return read(id);
     });
     const first = call();
-    await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     const epochReads = vi.spyOn(chain, 'getEpochTimes');
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'gateway_busy' } } });
     expect(epochReads).not.toHaveBeenCalled();

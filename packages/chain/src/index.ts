@@ -114,6 +114,7 @@ export {
   FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1,
   FinalizedVmChainInventoryLimitErrorV1,
   createFinalizedVmChainScannerV1,
+  readFinalizedKnowledgeAssetOwnersInSnapshotV1,
   scanFinalizedVmChainInventoryInSnapshotV1,
   type FinalizedVmChainScanRequestV1,
   type FinalizedVmChainScannerConfigV1,
@@ -354,6 +355,7 @@ export {
   type RpcEndpointExhaustionKind,
   type RpcEndpointsExhaustedErrorLike,
 } from './chain-rpc-transport-error.js';
+export { isSurelyNotSent } from './unmined-spends.js';
 export {
   CHAIN_WRITE_AHEAD_HOOK_FAILED_CODE,
   ChainWriteAheadHookError,
@@ -366,6 +368,11 @@ export {
   markContextGraphRegistrationNotSubmitted,
   type ContextGraphRegistrationFailureDisposition,
 } from './context-graph-registration-error.js';
+export type {
+  ContextGraphNameLookupOptions,
+  BeforeRegistrationBroadcast, SentContextGraphRegistrationCall,
+  SentContextGraphRegistration,
+} from './context-graph-registration-transaction.js';
 export {
   // Surfaced for the daemon /api/status counter + the CLI failover loop.
   // Test-only hook exported so cross-package route tests can reset the exact
@@ -381,6 +388,7 @@ export {
   // GH#2942 — the publisher persists a transport failure's message and must reduce any URL in
   // it (a configured RPC URL can carry an API key) to its host first.
   hostOnlyRpcText,
+  shortRpcText,
 } from './rpc-failover-log.js';
 export {
   // Why a KA version snapshot could not be established: which endpoint gave no view (host

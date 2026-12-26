@@ -21,6 +21,7 @@ import type { DurableSyncResult } from '../src/dkg-agent-types.js';
 import { DKGAgent } from '../src/index.js';
 import { AGENT_PROFILE_RESEND_DELAYS_MS } from '../src/p2p/agent-profile-resends.js';
 import { AGENT_REGISTRY_GRAPH, buildAgentProfile } from '../src/profile.js';
+import { listedNodesOfWallet } from '../src/sub-graph-lookup-peers.js';
 import { connectToGraphOwner, GRAPH_OWNER_RETRY_AFTER_MS, routeShareToGraphOwner } from '../src/swm/relay-only-share-routes.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
@@ -72,7 +73,7 @@ function ownerProfile(peerId: string, lastSeen: string): Quad[] {
 
 type Mutable = Record<string, any>;
 
-async function createEdge(name: string, options: { reachable?: readonly string[]; agentsSync?: () => Promise<DurableSyncResult> } = {}) {
+async function createEdge(name: string, options: { reachable?: readonly string[]; agentsSync?: (peerId: string) => Promise<DurableSyncResult> } = {}) {
   const harness = await createVmRecoveryHostHarness<any>({
     name,
     localCgId: CG,
@@ -100,9 +101,9 @@ async function createEdge(name: string, options: { reachable?: readonly string[]
     if ((options.reachable ?? []).includes(peerId)) connected.add(peerId);
   });
   internals.onDemandAgentsPhonebookEnabled = () => true;
-  const agentsSync = vi.fn(options.agentsSync ?? (async () => durableResult(0)));
-  vi.spyOn(agent, 'syncFromPeerDetailed').mockImplementation(async (_peerId, contextGraphIds) => {
-    if (contextGraphIds[0] === SYSTEM_CONTEXT_GRAPHS.AGENTS) return agentsSync();
+  const agentsSync = vi.fn(options.agentsSync ?? (async (_peerId: string) => durableResult(0)));
+  vi.spyOn(agent, 'syncFromPeerDetailed').mockImplementation(async (peerId, contextGraphIds) => {
+    if (contextGraphIds[0] === SYSTEM_CONTEXT_GRAPHS.AGENTS) return agentsSync(peerId);
     throw new Error(`unexpected sync of ${contextGraphIds.join(',')}`);
   });
   return { agent, internals, connected, dials, agentsSync };
@@ -183,6 +184,50 @@ describe('the owner route on a wallet with stale and live peers', () => {
     await expect(routeShareToGraphOwner(agent.graphOwnerRoutePortsV1(), CG)).resolves.toEqual([]);
     expect(dials).toEqual([]);
     expect(agentsSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not count this node\'s own entry as a peer of its wallet, and fetches the phonebook for another one', async () => {
+    let edge!: Awaited<ReturnType<typeof createEdge>>;
+    edge = await createEdge('OwnEntryIsNoPeer', {
+      agentsSync: async () => {
+        const quads = pairedProfile(LIVE, ago(60_000));
+        await (edge.agent as unknown as Mutable).insertSyncedQuadsAndInvalidateListCache(quads);
+        return durableResult(quads.length);
+      },
+    });
+    agents.push(edge.agent);
+    await edge.agent.store.insert(pairedProfile(edge.agent.peerId, ago(1_000)));
+
+    await expect(edge.agent.ensureAgentsInOnDemandPhonebook([OWNER], undefined, 'peer')).resolves.toEqual(new Set([OWNER.toLowerCase()]));
+    expect(edge.agentsSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches the phonebook for a wallet with a connected peer only when asked to, until a Core lists another one, and then keeps the pause', async () => {
+    const SECOND_CORE = '12D3KooWSecondCore';
+    let edge!: Awaited<ReturnType<typeof createEdge>>;
+    edge = await createEdge('FetchEvenIfKnown', {
+      agentsSync: async (peerId) => {
+        if (peerId !== SECOND_CORE) return durableResult(0);
+        const quads = pairedProfile(DEAD_1, ago(30_000));
+        await (edge.agent as unknown as Mutable).insertSyncedQuadsAndInvalidateListCache(quads);
+        return durableResult(quads.length);
+      },
+    });
+    agents.push(edge.agent);
+    await edge.agent.store.insert(pairedProfile(LIVE, ago(60_000)));
+    edge.connected.add(SECOND_CORE);
+    edge.connected.add(LIVE);
+    const ensure = (evenIfKnown?: boolean) => edge.agent.ensureAgentsInOnDemandPhonebook([OWNER], undefined, 'peer', evenIfKnown);
+    const listed = () => listedNodesOfWallet(edge.agent, OWNER, new AbortController().signal);
+
+    await ensure();
+    expect(edge.agentsSync).not.toHaveBeenCalled();
+    expect(await listed()).toEqual([LIVE]);
+    await expect(ensure(true)).resolves.toEqual(new Set([OWNER.toLowerCase()]));
+    expect(edge.agentsSync.mock.calls).toEqual([[CORE], [SECOND_CORE]]);
+    expect(await listed()).toEqual([LIVE, DEAD_1]);
+    await ensure(true);
+    expect(edge.agentsSync).toHaveBeenCalledTimes(2);
   });
 
   it('does not count a wallet whose peers all failed lately as resolved, unless one is connected', async () => {

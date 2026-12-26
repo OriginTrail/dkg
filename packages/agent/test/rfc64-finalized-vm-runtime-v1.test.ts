@@ -15,6 +15,7 @@ import type {
   StrictCurrentFinalizedEvmSnapshotScopeV1,
 } from '@origintrail-official/dkg-chain';
 import {
+  CurrentFinalizedEvmCallErrorV1,
   FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1,
   FinalizedVmChainInventoryLimitErrorV1,
 } from '@origintrail-official/dkg-chain';
@@ -36,6 +37,7 @@ import type { AcceptedRfc64CatalogAccessSnapshotV1 } from '../src/rfc64/catalog-
 import { keepLaterShareThanListedV1 } from '../src/internal/later-share-than-listed.js';
 import { readVerifiedAuthorCatalogRowAuthorshipV1 } from '../src/rfc64/catalog-row-authorship.js';
 import {
+  FinalizedVmNotHeldErrorV1,
   FinalizedVmRuntimeErrorV1,
   createFinalizedVmRuntimeV1,
   type FinalizedVmMaterializationReceiptV1,
@@ -207,11 +209,17 @@ describe('RFC-64 finalized VM runtime', () => {
     expect(materialize).not.toHaveBeenCalled();
   });
 
-  it('reports known-incomplete when chain truth contains private author bytes not in the catalog', async () => {
+  it('reports known-incomplete when private author bytes are neither in the catalog nor held', async () => {
     const placement = await createRfc64FinalizedVmPlacementFixture({ kaNumber: 1n });
     const transport = snapshotTransport({ accessPolicy: 1, kaNumbers: [1n, 2n] });
     const materialize = vi.fn<FinalizedVmMaterializerV1>(async () => receipt());
-    const runtime = createFinalizedVmRuntimeV1(runtimeConfig(transport.snapshot, materialize));
+    const runtime = createFinalizedVmRuntimeV1({
+      ...runtimeConfig(transport.snapshot, materialize),
+      verifyExistingMaterialization: async ({ candidate, reason }) => {
+        expect({ kaId: candidate.kaId, reason }).toEqual({ kaId: rfc64VmPackKaId(2n), reason: 'no-row' });
+        throw new FinalizedVmNotHeldErrorV1('absent');
+      },
+    });
 
     await expect(runtime(privateRequest(placement))).rejects.toThrow(
       /known-incomplete: no-authorized-provider/u,
@@ -237,6 +245,27 @@ describe('RFC-64 finalized VM runtime', () => {
     expect(refusal).toMatchObject({ code: 'resource-limit' });
     expect(materialize).not.toHaveBeenCalled();
     expect(transport.isOpen()).toBe(false);
+  });
+
+  it('refuses with the same error when the scan leaves no read for the owner of an asset that another owner updated', async () => {
+    const placement = await createRfc64FinalizedVmPlacementFixture({ assertionVersion: '3' });
+    const transport = snapshotTransport({ accessPolicy: 1, attestedAuthor: RFC64_VM_PUBLISHER });
+    const ownerOf = ethers.id('ownerOf(uint256)').slice(0, 10);
+    const runtime = createFinalizedVmRuntimeV1(runtimeConfig(
+      (snapshotRequest, consume) => transport.snapshot(snapshotRequest, (session) => consume({
+        ...session,
+        read: async (calls) => {
+          if (calls.some(({ data }) => data.startsWith(ownerOf))) {
+            throw new CurrentFinalizedEvmCallErrorV1('resource-limit', 'scan budget');
+          }
+          return session.read(calls);
+        },
+      })),
+      async () => receipt(),
+    ));
+
+    await expect(runtime(privateRequest(placement))).rejects.toBeInstanceOf(FinalizedVmChainInventoryLimitErrorV1);
+    expect(transport.reads()).toBe(4);
   });
 
   it('atomically promotes the verified catalog projection into an exact VM graph', async () => {
@@ -396,13 +425,13 @@ describe('RFC-64 finalized VM runtime', () => {
 
     const { row } = readVerifiedAuthorCatalogRowAuthorshipV1(placement.authorship);
     const held = { swmGraph, sealMetaGraph: '', sealSubject: '', graphQuads, sealQuads: [] };
-    const kept = new Set<typeof held>();
+    const kept = new Map<typeof held, string>();
     const scope = { networkId: RFC64_VM_NETWORK_ID, contextGraphId: RFC64_VM_CONTEXT_GRAPH_NAME, subGraphName: null };
-    await expect(keepLaterShareThanListedV1(store, scope as unknown as AuthorCatalogScopeV1, held, kept as never, {
+    await expect(keepLaterShareThanListedV1(store, scope as unknown as AuthorCatalogScopeV1, held, kept, {
       row, sealBinding: readVerifiedCatalogSealBindingV1(placement.sealBinding), sealBindingCapability: placement.sealBinding,
       projectionBytes: encodeCanonicalCgSharedPublicRootProjectionV1(listed), expectedEvidence: 'listed',
     })).resolves.toMatchObject({ swmGraph, evidence: 'listed' });
-    expect([...kept]).toEqual([held]);
+    expect([...kept.keys()]).toEqual([held]);
 
     for (const status of ['materialized', 'existing']) {
       const runtime = createFinalizedVmRuntimeV1(runtimeConfig(
@@ -921,6 +950,8 @@ function snapshotTransport(options: {
   readonly accessPolicy?: 0 | 1;
   readonly nameHash?: string;
   readonly assertionRoot?: string;
+  /** Who signed the latest version, when it is not the lane's author. */
+  readonly attestedAuthor?: string;
   readonly kaNumbers?: readonly bigint[];
   /** The graph's asset count on chain, when it is not the number of `kaNumbers`. */
   readonly kaCount?: bigint;
@@ -993,7 +1024,7 @@ function snapshotTransport(options: {
           [options.assertionRoot ?? RFC64_VM_ASSERTION_ROOT],
         );
       case KA.getFunction('getLatestMerkleRootAuthor')!.selector:
-        return KA.encodeFunctionResult('getLatestMerkleRootAuthor', [RFC64_VM_AUTHOR]);
+        return KA.encodeFunctionResult('getLatestMerkleRootAuthor', [options.attestedAuthor ?? RFC64_VM_AUTHOR]);
       case KA.getFunction('getLatestMerkleRootPublisher')!.selector:
         return KA.encodeFunctionResult('getLatestMerkleRootPublisher', [RFC64_VM_PUBLISHER]);
       default:

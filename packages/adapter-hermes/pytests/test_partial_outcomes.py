@@ -80,6 +80,13 @@ def test_one_shot_create_with_an_unfinished_share(call, daemon, outcome):
     assert daemon.posts == [CREATE]
 
 
+@pytest.mark.parametrize("key", ["oneShotShareCompleted", "oneShotShareInspectionRequired"])
+def test_a_207_with_a_recovery_state_names_the_job_and_what_is_known(call, daemon, key):
+    outcome = OUTCOMES[key]
+    daemon.answers[CREATE] = (outcome["httpStatus"], outcome["answer"])
+    assert call("dkg_knowledge_asset_create", ONE_SHOT)["error"] == outcome["reply"]
+
+
 def test_a_create_that_did_nothing_is_still_a_failure(call, daemon):
     daemon.answers[CREATE] = (503, {"code": "STORE_BUSY", "error": "The store is busy", "retryable": True})
     result = call("dkg_knowledge_asset_create", ONE_SHOT)

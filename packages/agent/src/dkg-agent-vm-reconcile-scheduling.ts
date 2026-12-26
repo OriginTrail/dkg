@@ -5,6 +5,7 @@
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { settleUnconfirmedPublishes } from './late-publish-record.js';
+import { repairSampledCatalog } from './sampled-catalog-repair.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import { SYSTEM_CONTEXT_GRAPHS, createOperationContext } from '@origintrail-official/dkg-core';
 
@@ -106,6 +107,8 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     sweep.scheduling.scheduleSweep(sweep.bound, sweep.unbound, sweep.isLifecycleCurrent);
     // #2976 — a publish of this node whose transaction outlived its wait.
     void this.workLifetime.track(settleUnconfirmedPublishes(this, sweep.lifecycleSignal));
+    // #4505 — a private graph's catalog that this Core's last proof lacked.
+    void this.workLifetime.track(repairSampledCatalog(this, sweep.lifecycleSignal));
   }
 
   /** Complete one finite selected rotation and its bounded discovery allowance. */
@@ -118,6 +121,36 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
       sweep.isLifecycleCurrent,
       sweep.lifecycleSignal,
     );
+  }
+
+  /**
+   * Ask once for a pass of a graph the user has just subscribed this node to.
+   * The assets already published in it set off no chain event any more, so
+   * without this they arrive only when the periodic sweep reaches the graph.
+   * Call it after the subscription's catch-up: a pass works on the graph's row
+   * as it found it, and a catch-up that stores the row again stops the pass.
+   * Not for subscriptions restored at a node's start (see
+   * VM_RECONCILE_STARTUP_MAX_DELAY_MS).
+   *
+   * Only for a graph with a known on-chain id that the sweep would take too;
+   * looking a name up on chain stays with the sweep. The pass goes through the
+   * bounded queue and makes the same checks as any other. Never throws. False
+   * when no pass was queued: the graph then waits for the sweep.
+   */
+  requestVmReconcilePassAfterSubscribe(this: DKGAgent, contextGraphId: string): boolean {
+    try {
+      const sweep = this.prepareVmReconcileSweep();
+      return sweep !== undefined
+        && sweep.bound.includes(contextGraphId)
+        && sweep.scheduling.triggerLive(contextGraphId);
+    } catch (err) {
+      this.log.warn(
+        createOperationContext('system'),
+        `VM reconcile for "${contextGraphId}" waits for the periodic sweep: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
   }
 
   /**

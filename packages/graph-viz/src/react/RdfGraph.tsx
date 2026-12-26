@@ -155,7 +155,7 @@ export function RdfGraph({
 
       // Apply per-node color overrides (e.g. trust-level coloring)
       if (rendering.current.nodeColors) {
-        viz.styleEngine.setNodeColors(rendering.current.nodeColors);
+        viz.styleEngine.replaceNodeColors(rendering.current.nodeColors);
       }
 
       // Apply view config after loading data
@@ -211,10 +211,12 @@ export function RdfGraph({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [styleSignature]);
 
+  // The prop holds every per-node colour, so a node that is no longer in it
+  // goes back to its class, namespace or default colour.
   useEffect(() => {
     const viz = vizRef.current;
     if (!viz) return;
-    viz.styleEngine.setNodeColors(options.style?.nodeColors ?? {});
+    viz.styleEngine.replaceNodeColors(options.style?.nodeColors ?? {});
     viz.refresh();
   }, [options.style?.nodeColors]);
 

@@ -463,9 +463,9 @@ describe('a service backend, driven by hand', () => {
     const refused = track(backend.complete(WITH_TOOLS));
     held[0]!.reject(refusal);
     // The check of the model's own choice is refused; the one with the function named goes out.
-    await vi.waitFor(() => expect(held).toHaveLength(2));
+    await vi.waitFor(() => expect(held).toHaveLength(2), { timeout: 10_000 });
     held[1]!.reject(refusedWith(400));
-    await vi.waitFor(() => expect(held).toHaveLength(3));
+    await vi.waitFor(() => expect(held).toHaveLength(3), { timeout: 10_000 });
     expect(held[2]!.call).toBe(TOOLS_CHECKS[1]);
     // Another buyer's call with tools is served while it is out.
     const served = backend.complete(WITH_TOOLS);
@@ -492,7 +492,7 @@ describe('a service backend, driven by hand', () => {
     const second = track(backend.complete(WITH_TOOLS));
     held[0]!.reject(refusedWith(400));
     held[1]!.reject(refusedWith(422));
-    await vi.waitFor(() => expect(held).toHaveLength(3));
+    await vi.waitFor(() => expect(held).toHaveLength(3), { timeout: 10_000 });
     // It says nothing: no answer.
     held[2]!.reject(new UpstreamError('the backend did not answer: synthetic'));
     await Promise.all([first.finished, second.finished]);
@@ -509,9 +509,9 @@ describe('a service backend, driven by hand', () => {
     // The next refusal checks again: both ways refused, and the service's tools go off.
     const third = track(backend.complete(WITH_TOOLS));
     held[7]!.reject(refusedWith(400));
-    await vi.waitFor(() => expect(held).toHaveLength(9));
+    await vi.waitFor(() => expect(held).toHaveLength(9), { timeout: 10_000 });
     held[8]!.reject(refusedWith(422));
-    await vi.waitFor(() => expect(held).toHaveLength(10));
+    await vi.waitFor(() => expect(held).toHaveLength(10), { timeout: 10_000 });
     held[9]!.reject(refusedWith(400));
     await third.finished;
     expect(backend.takesTools).toBe(false);

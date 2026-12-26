@@ -60,7 +60,7 @@ import { withRpcUsageConsumer } from './rpc-usage.js';
 
 import { readEvmContextGraphAuthorityIndexRpcV1, readOwnedAuthorityIndexRpcV1, retryCachedAuthorityIndexHeadV1 } from './evm-context-graph-authority-index-rpc.js';
 export { readEvmContextGraphAuthorityIndexRpcV1 } from './evm-context-graph-authority-index-rpc.js';
-import { contextGraphAuthorityAnchorUnavailableV1 } from './context-graph-authority-index-errors.js';
+import { ContextGraphAuthorityIndexClearedError, contextGraphAuthorityAnchorUnavailableV1 } from './context-graph-authority-index-errors.js';
 export { contextGraphAuthorityAnchorUnavailableV1 } from './context-graph-authority-index-errors.js';
 
 /** A local log revision moved; this is not evidence of an RPC outage. */
@@ -427,6 +427,23 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     const lookup = await dependencies.resolveContractDeployBlock(address, label, 'ContextGraphStorage');
     return { lookup, coverageFrom: await dependencies.index.deploymentCoverageFromBlockNumber(scope, lookup) };
   };
+  /**
+   * Runs a read again when the index was reset under it, for example because the
+   * Hub names another contract. No endpoint failed then, and the next round asks
+   * for the contracts anew. Every round needs a reset of its own. A read that
+   * only waited for another one's scan fails on the contract that changed.
+   */
+  const startOverAfterReset = async <T>(read: () => Promise<T>): Promise<T> => {
+    for (;;) {
+      const { resets } = dependencies.index;
+      try {
+        return await read();
+      } catch (error) {
+        if (closed || !(error instanceof ContextGraphAuthorityIndexClearedError
+          || (resets !== dependencies.index.resets && isContextGraphAuthorityIndexRetryableError(error)))) throw error;
+      }
+    }
+  };
   const rescanFinalizedProjection = async <T>(
     operationLabel: string,
     options: ContextGraphAuthorityReadOptions,
@@ -679,7 +696,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       {
         signal: options.signal,
         isRetryable: (error: unknown) => (
-          !options.signal?.aborted && (
+          !options.signal?.aborted && !(error instanceof ContextGraphAuthorityIndexClearedError) && (
             isContextGraphAuthorityIndexRetryableError(error)
             || isRpcEndpointFailoverEligible(error)
           )
@@ -771,7 +788,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
    * must advance the durable cursor every pass and feeds only the servable
    * durable snapshot.
    */
-  const readFinalizedProjection = async <T>(
+  const readFinalizedProjectionOnce = async <T>(
     operationLabel: string,
     options: ContextGraphAuthorityReadOptions,
     read: (projection: ContextGraphAuthorityIndexProjection) => Readonly<{
@@ -906,6 +923,9 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     options.signal?.throwIfAborted();
     return projected;
   };
+  const readFinalizedProjection = <T>(...input: Parameters<typeof readFinalizedProjectionOnce<T>>): Promise<T> => (
+    startOverAfterReset(() => readFinalizedProjectionOnce(...input))
+  );
 
   // An absent name binding is reusable only at the SAME finalized block and
   // hash. A live caller proves that against the provider. A bounded caller may
@@ -1026,11 +1046,11 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         return dependencies.index.exportSnapshot(request);
       },
       async refresh(options: ContextGraphAuthorityReadOptions = {}): Promise<void> {
-        const result = await rescanFinalizedProjection(
+        const result = await startOverAfterReset(() => rescanFinalizedProjection(
           'refreshContextGraphAuthorityIndex',
           options,
           (scan) => dependencies.index.refresh(scan),
-        );
+        ));
         // This call supplies no log admission predicate, so the fault arm is
         // unreachable. Keep the guard at the boundary if that ever changes.
         if (isContextGraphAuthorityIndexProjectionFault(result)) throw result.fault;

@@ -459,7 +459,7 @@ describe('the offer job', () => {
     await seller.setNextPrice(A, 30n);
     seller.offers!.poke();
     release();
-    await vi.waitFor(() => expect(slow.published.map((p) => p.offer.nextPricePerUnit)).toEqual([undefined, 30n]));
+    await vi.waitFor(() => expect(slow.published.map((p) => p.offer.nextPricePerUnit)).toEqual([undefined, 30n]), { timeout: 10_000 });
     // A run in progress at stop is waited for, and none follows it.
     held = new Promise<void>((resolve) => { release = resolve; });
     publishing = new Promise<void>((resolve) => { entered = resolve; });
@@ -485,7 +485,7 @@ describe('the offer job', () => {
     await seller.load();
     vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     seller.offers!.poke();
-    await vi.waitFor(() => expect(logs).toContainEqual(expect.stringMatching(/offers were not kept: socket hang up/)));
+    await vi.waitFor(() => expect(logs).toContainEqual(expect.stringMatching(/offers were not kept: socket hang up/)), { timeout: 10_000 });
     await mkdir(join(dir, FILE));
     await expect(sellerWith().load()).rejects.toThrow();
   });

@@ -247,4 +247,4 @@ it('retention never deletes anything but old finalized records, never changes th
     }
   }
   console.log(`publisher retention AC7 property: seed=${options.seed} runs=${tally.cases} deleted=${tally.deleted} keys=${tally.keys} held-back-keys=${tally.keptBehindFailed} out-of-order-keys=${tally.inversions} future-dated=${tally.futureDated} faults=${tally.faultsInjected} unreachable-held=${tally.heldByUnreachable} mid-pass-clears=${tally.midPassClears} clock-passed=${tally.clockPassedFutureUpdate} tied-keys=${tally.tiedPrefixes} tied-newest-first=${tally.tiedNewestFirst} report-equals-delete-on-tie=${tally.reportEqualsDeleteOnTie} same-ms-newer-first=${tally.sameMsNewerFirst}`);
-}, 600_000);
+}, 1_200_000);

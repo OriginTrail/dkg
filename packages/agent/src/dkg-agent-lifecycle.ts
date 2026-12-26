@@ -1,3 +1,5 @@
+import { captureCatalogSelection } from './internal/catalog-selection-transition.js';
+import { catchupPeerVerdict, classifyCatchupPlane } from './sync/catchup-proof.js';
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
@@ -16,6 +18,7 @@ import { runExactRecovery } from './exact-recovery-execution.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
 import { DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
+import type { PersistedNameBinding } from './context-graph-persisted-name-aliases.js';
 import type { ExactKnowledgeAssetSyncOptions, ExactKnowledgeAssetRefreshSyncOptions, DurableSyncOptions, ExactKnowledgeAssetSyncResult, PhysicalDurableSyncResult, AdmittedDurableSyncResult, LegacyDurableContextGraphOptions } from './durable-recovery-types.js';
 export type { DurableSyncOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
 import { registerPublicBulkGraph } from './sync/responder/bulk-graph-stream.js';
@@ -27,7 +30,7 @@ import { createRemoteQueryHandler } from "./remote-query-handler.js";
 import { observedReadAuthorityDecision } from './internal/context-graph-authority/unanswered-authority-read.js';
 import { resolveSharedMemoryAdmission, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed, type SwmReadAdmission } from './swm-read-admission.js';
 import { syncReconcilerEnabled, syncOnConnectEnabled, durableSyncEnabled } from './internal/lifecycle-sync-policy.js';
-import { startRecentSharedMemoryPullsIfEnabled } from './recent-shared-memory-pull-runtime.js';
+import { startRecentSharedMemoryPullsIfEnabled, type RecentSharedMemoryPullAgent } from './recent-shared-memory-pull-runtime.js';
 import { emptySwmRecoveryResult } from './sync/shared-memory-completion.js';
 
 import { createRandomSamplingEligibilityResolver } from './random-sampling-eligibility.js';
@@ -55,7 +58,7 @@ import {
 } from './bounded-curator-roster-traversal.js';
 
 import { setTimeout as waitForPeerEventTurn } from 'node:timers/promises';
-import { PeerSyncSession } from './sync/peer-sync-session.js';
+import { PeerSyncSession, type PeerSyncWork } from './sync/peer-sync-session.js';
 import { captureExactBatchStreamRefusalScope } from './sync/exact-batch-stream-capability.js';
 import { createStorageACKRegistrationPlan } from './p2p/storage-ack-registrar.js';
 import { isRedundantLimitedConnection, syncOpenedPeerConnection, syncClosedPeerConnection, type PeerConnectionSyncPorts } from './sync/peer-connection.js';
@@ -173,7 +176,7 @@ import {
   type SyncPageResult,
 } from './sync/requester/page-fetch.js';
 import {
-  describeSyncPeerGraphHold, observeSyncPageFetch, syncPeerGraphHoldScope, syncPeerGraphHoldsFor, SyncPeerGraphHeldError,
+  describeSyncPeerGraphHold, trackSyncWalk, syncPeerGraphHoldsFor,
 } from './sync/requester/peer-graph-holds.js';
 import { sharedMemoryPeerDeliveriesFor } from './sync/shared-memory-peer-deliveries.js';
 import {
@@ -217,6 +220,7 @@ import  {
   mergeSamePeerSharedMemoryDiagnostics,
   recordSharedMemoryPhaseFailure,
 } from './sync/shared-memory-diagnostics.js';
+import { recordSharedMemorySyncError } from './sync/requester/shared-memory-error-accounting.js';
 import {
   createSelectedSwmMetaFetcher,
   type SelectedSwmMetaFetcher,
@@ -247,7 +251,7 @@ import {
   SyncOnConnectPeerScheduler,
 } from './sync/on-connect/peer-scheduler.js';
 import {
-  captureSyncOnConnectAttempt,
+  captureSyncOnConnectAttempt, prepareSelectedAttempt, type PeerQueueRetries, type SelectedWork,
   type SyncReconcilerAttemptOutcome,
 } from './sync/on-connect/attempt-accounting.js';
 import { ReconciledSyncOnConnectPeerJobRunner } from
@@ -262,6 +266,7 @@ import type {
 } from './sync/shared-memory-freshness.js';
 import {
   formatPrivateRecoverySkip,
+  privateRecoveryNotAsked,
   planPrivateRecoverySource,
 } from './sync/private-recovery-source-planner.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
@@ -293,10 +298,9 @@ import {
   applySelectedSwmFreshnessResolution,
 } from './sync/shared-memory-freshness.js';
 import {
-  classifyDurableProgress,
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
-  createIncompleteDurableSyncResult,
+  createIncompleteDurableSyncResult, skippedDurableSync,
   durableSyncAccumulatorHasTerminalBoundary,
   durableSyncAccumulatorFromResult,
   finalizeDurableSyncCompletion,
@@ -416,10 +420,9 @@ const MAX_POST_APPROVAL_CURATOR_SYNC_ROUNDS = 64;
 /** A recovery owner stops starting new assets after this scheduling quantum. */
 const DURABLE_RECOVERY_SETTLEMENT_SLICE_TIMEOUT_MS = 120_000;
 
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// pending-join-approvals.ts reads the approvals that still wait in the
+// substrate outbox, for listPendingJoinApprovalRetries(), and exports the
+// type of its entries. This local copy of that type is not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -449,7 +452,6 @@ import {
   SYNC_DENIED_RESPONSE,
   GOSSIP_DIAL_COOLDOWN_MS,
   GOSSIP_DIAL_TIMEOUT_MS,
-  CATCHUP_ON_CONNECT_COOLDOWN_MS,
   SYNC_RECONNECT_FLAP_GRACE_MS,
   MESSAGE_OUTBOX_TICK_MS,
   AGENT_PROFILE_HEARTBEAT_MS,
@@ -492,7 +494,8 @@ import {
   projectContextGraphSubscriptionPersistenceWithSavedHosting,
   readPreservedContextGraphCoreHosting,
   isContextGraphSubscriptionPersistenceTargetCurrent,
-  projectContextGraphJoinSubscriptionRecord,
+  JoinApprovalWithdrawnError,
+  projectJoinApprovalSubscriptionRecord,
   contextGraphSubscriptionClearTargets,
   continueContextGraphSubscriptionLine,
 } from './context-graph-subscription-policy.js';
@@ -507,7 +510,7 @@ import { runCuratorMetaRefreshFromPeer } from './curator-meta-refresh.js';
 import { ensureCoreHostedDefinition, noteCoreHostedOwnerShare, refreshCoreHostedDefinitionBeforeServing } from './core-hosted-definition.js';
 import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
-import { projectContextGraphSubscriptionWrite, type ContextGraphSubscriptionWriteOptions, type SubscriptionWriteResult } from './context-graph-subscription-writer.js';
+import { projectContextGraphSubscriptionWrite, type ContextGraphSubscriptionWriteOptions, type SubscriptionWriteResult, type SubscriptionCommit } from './context-graph-subscription-writer.js';
 import { projectDormantContextGraphIdentities } from './context-graph-dormant-identity.js';
 import {
   normalizeAgentDid,
@@ -992,8 +995,10 @@ function nextSelectedSwmMetaRequesterScope(): SelectedSwmMetaRetentionScope {
 
 function waitForSyncPageFetch(
   entry: InFlightSyncPageFetch,
-  signal: AbortSignal | undefined,
+  { signal, lifetime }: Pick<SyncPageFetchOptions, 'signal' | 'lifetime'>,
 ): Promise<SyncPageResult> {
+  // Publish the physical lifetime before this waiter can detach.
+  lifetime?.trackPhysicalFetch(entry.promise);
   if (signal?.aborted) return Promise.reject(asSyncFetchAbortError(signal.reason));
   entry.waiters += 1;
 
@@ -1039,6 +1044,8 @@ function jitteredIntervalMs(intervalMs: number, ratio: number | undefined): numb
 
 type SharedMemorySyncContextGraphPlan = {
   readonly targets: readonly Readonly<Rfc64SwmRecoveryTargetV1>[];
+  /** Why the peer is not asked for a private graph that was left out. */
+  readonly notAsked?: string;
 };
 
 function sharedMemoryPlanContextGraphIds(
@@ -1575,7 +1582,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // can enqueue recovery. Connection listeners below retain this same session.
     this.peerSyncSession.close();
     const peerEvents = new PeerSyncSession({
-      createJob: (remotePeer, session) => this.createSyncOnConnectPeerJobRunner(remotePeer, {}, session),
+      createJob: (remotePeer, session, admission, retries) => this.createSyncOnConnectPeerJobRunner(remotePeer, { admission, retries }, session),
       onInternalError: (remotePeer, error, stage, session) => {
         if (!session.checkpoint()) return;
         const detail = error instanceof Error ? error.message : String(error);
@@ -2663,7 +2670,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             }
             trustedDecisionInProgress = true;
-            const decisionApplied = await this.applyRequesterJoinDecision(
+            const decision = await this.decideRequesterJoinRequest(
               contextGraphId,
               approvedAddr,
               requestGeneration,
@@ -2677,13 +2684,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                 }
                 : undefined,
             );
-            if (!decisionApplied) {
+            // Withdrawn: the request stays pending, so a new subscription asks again.
+            if (decision.kind === 'withdrawn') return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
+            if (decision.kind !== 'approved') {
               this.log.warn(
                 createOperationContext('system'),
                 `Dropping join-approved for "${contextGraphId}" from ${peerId.toString()} — request generation is stale, unknown, or already terminal`,
               );
               return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             }
+            // The user may leave the graph, or subscribe it another way, at any await below.
+            const chosen = decision.subscription;
             const existingApprovedSubscription =
               this.subscribedContextGraphs.get(contextGraphId);
             const wireOnlySubscription =
@@ -2706,7 +2717,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                 onChainHash: wireOnlySubscription.wireId,
               } : {}),
               ...existingApprovedSubscription,
-              syncMode: 'always-on',
+              syncMode: chosen.syncMode,
               subscribed: true,
               pendingMeta: true,
               metaSynced: false,
@@ -2749,6 +2760,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                 contextGraphId,
                 approvedMembership,
                 approvedSubscription,
+                chosen.assertKept,
               );
             } catch (error) {
               try {
@@ -2768,13 +2780,20 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                   `${originalMessage}; requester decision rollback failed: ${rollbackMessage}`,
                 );
               }
+              if (error instanceof JoinApprovalWithdrawnError) {
+                return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
+              }
               throw error;
             }
-            this.preferredSyncPeers.set(contextGraphId, peerId.toString());
             // Curator just confirmed `approvedAddr` is the principal — record
             // it before the sync kick so the first post-approval request claims
             // the right agent on multi-agent nodes.
-            this.localApprovedAgentByCG.set(contextGraphId, approvedAddr.toLowerCase());
+            await this.rememberApprovedAgent(contextGraphId, approvedAddr, () => chosen.current() === 'withdrawn');
+            // The approval is stored as a whole. Who leaves from here on leaves an approved graph:
+            // their own write follows, and a new subscription goes on from the approval.
+            const liveSyncMode = chosen.current();
+            if (liveSyncMode === 'withdrawn') return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
+            this.preferredSyncPeers.set(contextGraphId, peerId.toString());
             this.log.info(createOperationContext('system'), `Join request approved for "${contextGraphId}" — auto-subscribing`);
             // Defer the SWM gossip subscribe specifically: the curator's
             // allowlist hasn't synced into our local `_meta` yet, so a
@@ -2786,9 +2805,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             // no spurious denial. Other gossip topics (publish/app/
             // update/finalization) wire up immediately as before.
             const wirePredecessor = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
-            this.subscribeToContextGraph(contextGraphId, {
+            const { syncMode } = this.subscribeToContextGraph(contextGraphId, {
               deferSharedMemoryGossipSubscribe: true,
-              syncMode: 'always-on',
+              syncMode: liveSyncMode,
               // The exact approval snapshot was committed above. Scheduling
               // the ordinary background persistence here would reintroduce
               // untracked writes around the compensating transaction.
@@ -2813,7 +2832,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             // guards exist to prevent. Lex review on PR #517 round 2 + Codex.
             this.setContextGraphSubscription(
               contextGraphId,
-              approvedSubscription,
+              { ...approvedSubscription, syncMode },
               { persist: false },
             );
             if (wirePredecessor && !this.subscribedContextGraphs.has(wirePredecessor.localId)) {
@@ -3139,9 +3158,15 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       queueSync: (remotePeer, onError) => this.queueSyncFromPeerOnConnect(remotePeer, onError),
     };
     this.node.libp2p.addEventListener('connection:open', (evt) => {
-      void peerEvents.run(() => syncOpenedPeerConnection({
-        ports: connectionSyncPorts, session: peerEvents, ctx, log: this.log,
-      }, evt.detail), (error) => handleSyncError(evt.detail.remotePeer.toString(), error));
+      void peerEvents.run(() => {
+        // Before the sync it queues: the peer may answer now what it refused before.
+        if (!connectionSyncPorts.isRedundantConnection(evt.detail)) {
+          syncPeerGraphHoldsFor(this).peerConnected(evt.detail.remotePeer.toString());
+        }
+        return syncOpenedPeerConnection({
+          ports: connectionSyncPorts, session: peerEvents, ctx, log: this.log,
+        }, evt.detail);
+      }, (error) => handleSyncError(evt.detail.remotePeer.toString(), error));
     }, { signal });
 
     this.node.libp2p.addEventListener('connection:close', (evt) => {
@@ -3175,6 +3200,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // Subscriptions known only by an on-chain name hash sync nothing until the
     // cleartext id is found; serve and resolve names for this node's lifetime.
     this.startContextGraphNameResolution(signal);
+    this.startListedMemberJoin(signal);
     this.startPublicGraphSnapshots();
 
     // Reconnect-on-gossip: when a gossip message arrives from a peer we're
@@ -3264,7 +3290,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     } else {
       this.log.warn(ctx, `Skipping periodic sync reconciler startup (DKG_SYNC_RECONCILER_ENABLED=0)`);
     }
-    this.recentSharedMemoryPulls = startRecentSharedMemoryPullsIfEnabled(this); // #3251
+    this.recentSharedMemoryPulls = startRecentSharedMemoryPullsIfEnabled(this.config, this.recentSharedMemoryPullPortsV1(), this.node.stopSignal ?? undefined); // #3251
 
     // A.4-lite+: keep a small set of Core nodes warm (connection pinned +
     // auto-redialed by libp2p) so catch-up / chain reconciliation never pays
@@ -3799,7 +3825,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this: DKGAgent,
     remotePeer: string,
     options: Readonly<{
-      initialProbe?: SyncReconcilerProbe;
+      initialProbe?: SyncReconcilerProbe; retries?: PeerQueueRetries;
+      admission?: 'retained';
       source?: SyncAdmissionSource;
     }> = {},
     session: PeerSyncSession = this.peerSyncSession,
@@ -3808,42 +3835,27 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     SyncReconcilerProbe
   > {
     const source = options.source ?? 'on-connect';
-    const jobAdmittedByInitialProbe = options.initialProbe !== undefined;
-    const automaticSelectedContextGraphIds = syncOnConnectEnabled(this.config)
+    const alreadyAdmitted = options.initialProbe !== undefined || options.admission === 'retained';
+    const cooling = () => Date.now() < (session.backoffFor(remotePeer)?.nextRetryAt ?? 0);
+    const automaticSelectedContextGraphIds = !(options.admission === 'retained' && cooling()) && syncOnConnectEnabled(this.config)
       && (this.config.syncSharedMemoryOnConnect ?? true)
       ? this.selectedSwmBootstrapContextGraphIdsForPeer(remotePeer)
       : [];
     return new ReconciledSyncOnConnectPeerJobRunner({
       acquireProbe: async () => {
-        // A supplied probe means the reconciler already admitted this whole
-        // peer-job transaction. Refresh later phase probes, but do not let the
-        // backoff that was explicitly bypassed suppress its invariant ordinary
-        // phase after optional selected work consumes the initial probe.
-        if (!jobAdmittedByInitialProbe) {
-          const backoff = session.backoffFor(remotePeer);
-          if (backoff && Date.now() < backoff.nextRetryAt) return null;
-        }
+        // Refresh the probe, but keep admission for phases and pending work
+        // accepted before the preceding runner committed peer backoff.
+        if (!alreadyAdmitted && cooling()) return null;
         return this.getSyncReconcilerProbe(remotePeer);
       },
-      runSelected: (recoveryPlan) => captureSyncOnConnectAttempt(
-        (onSyncAccounting) => this.trySelectedSwmRetryFromPeer(
-          remotePeer,
-          onSyncAccounting,
-          source,
-          recoveryPlan,
-        ),
+      runSelected: plan => prepareSelectedAttempt(
+        account => this.prepareSelectedSwmRetry(remotePeer, account, source, plan),
       ),
-      ...(automaticSelectedContextGraphIds.length === 0
-        ? {}
-        : {
-          runAutomaticSelected: () => captureSyncOnConnectAttempt(
-            (onSyncAccounting) => this.trySelectedSwmRetryFromPeer(
-              remotePeer,
-              onSyncAccounting,
-              source,
-            ),
-          ),
-        }),
+      ...(automaticSelectedContextGraphIds.length === 0 ? {} : {
+        runAutomaticSelected: () => prepareSelectedAttempt(
+          account => this.prepareSelectedSwmRetry(remotePeer, account, source),
+        ),
+      }),
       runOrdinary: (contextGraphIds) => captureSyncOnConnectAttempt(
         (onSyncAccounting) => this.trySyncFromPeer(
           remotePeer,
@@ -3885,83 +3897,20 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): boolean {
     if (!this.peerSyncSession.checkpoint()) return false;
     const syncTiming = this.config.syncReconcilerTiming;
-    const selectedSwmRetryRequired = options.rfc64RecoveryPlan !== undefined
-      || (
-        options.selectedSwmRetry === true
-        && this.selectedSwmBootstrapAdmission.isRetryRequired(remotePeer)
-      );
-    if (!syncOnConnectEnabled(this.config) && !selectedSwmRetryRequired) return false;
-    if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
-      return false;
-    }
-    const authorityScopeChanged = options.authorityCatchup !== undefined;
-    const ordinaryScope: SyncOnConnectGraphScope = options.authorityCatchup?.contextGraphIds ?? null;
-    if (authorityScopeChanged) this.peerSyncSession.clearBackoff(remotePeer);
+    const reason = options.authorityCatchup ? 'authority' : 'connect';
+    const work: PeerSyncWork = options.rfc64RecoveryPlan !== undefined
+      ? { reason, kind: 'exact', plan: options.rfc64RecoveryPlan }
+      : options.selectedSwmRetry && this.selectedSwmBootstrapAdmission.isRetryRequired(remotePeer)
+        ? { reason, kind: 'selected' }
+        : { reason, kind: 'ordinary', contextGraphIds: options.authorityCatchup?.contextGraphIds ?? null };
+    if (!syncOnConnectEnabled(this.config) && work.kind === 'ordinary') return false;
+    if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) return false;
     const now = Date.now();
-    const disconnectBoundary = this.syncOnConnectDisconnectBoundary(remotePeer, now);
-    const exactRecoveryPlan = options.rfc64RecoveryPlan;
-    const admissionState = this.peerSyncSession.admissionState(remotePeer);
-    const { lastExactQueued } = admissionState;
-    if (
-      exactRecoveryPlan !== undefined
-      && lastExactQueued > disconnectBoundary
-      && now - lastExactQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS
-    ) {
-      return false;
-    }
-    const { lastSuccessfulSync } = admissionState;
-    if (
-      !selectedSwmRetryRequired &&
-      !authorityScopeChanged &&
-      lastSuccessfulSync != null &&
-      lastSuccessfulSync > disconnectBoundary &&
-      now - lastSuccessfulSync < syncTiming.stalenessThresholdMs
-    ) {
-      return false;
-    }
-
-    const scheduler = this.getSyncOnConnectPeerScheduler();
-    if (scheduler.has(remotePeer)) {
-      if (exactRecoveryPlan !== undefined) {
-        const enqueued = scheduler.enqueueSelected(
-          remotePeer,
-          handleSyncError,
-          delayMs,
-          exactRecoveryPlan,
-        );
-        if (enqueued) this.peerSyncSession.recordExactQueued(remotePeer, now);
-        return enqueued;
-      }
-      return selectedSwmRetryRequired
-        ? false
-        : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope);
-    }
-
-    const { lastQueued, backoff } = admissionState;
-    if (lastQueued > disconnectBoundary && now - lastQueued < CATCHUP_ON_CONNECT_COOLDOWN_MS) {
-      // One exact post-catalog recovery may arrive just after an ordinary
-      // timer completed. Its dedicated timestamp above permits that upgrade
-      // once while keeping subsequent periodic exact plans bounded.
-      if (exactRecoveryPlan === undefined && !authorityScopeChanged) return false;
-    }
-
-    if (!authorityScopeChanged && backoff && now < backoff.nextRetryAt) {
-      return false;
-    }
-
-    // A graph-scoped pass leaves the peer's other graphs unsynced, so it must
-    // not hold off the next whole-scope on-connect pass.
-    if (ordinaryScope === null || selectedSwmRetryRequired) {
-      this.peerSyncSession.recordQueued(remotePeer, now, exactRecoveryPlan !== undefined);
-    }
-    return selectedSwmRetryRequired
-      ? scheduler.enqueueSelected(
-        remotePeer,
-        handleSyncError,
-        delayMs,
-        exactRecoveryPlan,
-      )
-      : scheduler.enqueueOrdinary(remotePeer, handleSyncError, delayMs, ordinaryScope);
+    return this.peerSyncSession.enqueue({
+      remotePeer, work, handleSyncError, delayMs, now,
+      disconnectBoundary: this.syncOnConnectDisconnectBoundary(remotePeer, now),
+      stalenessThresholdMs: syncTiming.stalenessThresholdMs,
+    });
   }
 
   async attemptSyncFromPeerWithReconcilerAccounting(
@@ -4210,12 +4159,23 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     source: SyncAdmissionSource = 'on-connect',
     recoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>,
   ): Promise<SyncOnConnectOutcome | 'not-started'> {
+    const work = this.prepareSelectedSwmRetry(remotePeer, onSyncAccounting, source, recoveryPlan);
+    if (!work) return 'not-started';
+    return work.execute();
+  }
+
+  protected prepareSelectedSwmRetry(
+    this: DKGAgent, remotePeer: string,
+    onSyncAccounting: ((outcome: SyncOnConnectPeerOutcome) => void) | undefined,
+    source: SyncAdmissionSource,
+    recoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>,
+  ): SelectedWork | undefined {
     const session = this.peerSyncSession;
     const { signal } = session;
-    if (!session.checkpoint()) return 'not-started';
-    if (!this.started) return 'not-started';
+    if (!session.checkpoint()) return;
+    if (!this.started) return;
     if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
-      return 'not-started';
+      return;
     }
     const validatedRecoveryPlan = recoveryPlan === undefined
       ? null
@@ -4241,7 +4201,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const requestedContextGraphIds = requestedTargets.map(({ contextGraphId }) => contextGraphId);
     if (requestedContextGraphIds.length === 0) {
       this.selectedSwmBootstrapAdmission.request(remotePeer, requestedContextGraphIds);
-      return 'not-started';
+      return;
     }
     if (
       requestedScope.kind === 'selected-public'
@@ -4249,8 +4209,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         remotePeer,
         requestedContextGraphIds,
       )
-    ) return 'not-started';
-    return runSelectedSharedMemoryRetry({
+    ) return;
+    const execute = () => runSelectedSharedMemoryRetry({
       remotePeer,
       syncingPeers: session,
       signal,
@@ -4286,6 +4246,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }
       },
     });
+    return { targets: requestedTargets, execute };
   }
 
   async planSharedMemorySyncContextGraphs(
@@ -4303,6 +4264,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // AND pollutes the curator back (proven on devnet). PUBLIC CGs keep the union path
     // (correct for cold-start / empty target).
     const targets: Rfc64SwmRecoveryTargetV1[] = [];
+    let notAsked: string | undefined;
     // Memoized agent-registry lookup: resolve a curator WALLET -> its libp2p peer
     // via the AGENTS registry (the authoritative agent->peer map), bypassing the
     // dkg:curator/dkg:creator `_meta` triples — a member that pre-created the CG
@@ -4407,8 +4369,20 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               cachedAgents = undefined;
               curatorPeers = await resolveAgentPeers(structuralAgent);
             }
+            // While the approval of this node's join holds, the peer that gave it is
+            // the owner's, also when the phonebook names other peers, or none.
+            const known = curatorPeers.length > 0;
+            if (
+              this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true
+              && !curatorPeers.includes(remotePeerId)
+            ) {
+              if (await this.approvedJoinAsOwner(contextGraphId, structuralAgent, remotePeerId)) return [...curatorPeers, remotePeerId];
+              // Not waited for: the pull from the owner is one of its own.
+              void this.pullFromPrivateGraphOwnerIfDue(contextGraphId, known);
+            }
             return curatorPeers;
           },
+          isLeftOut: () => this.leavesOutListedOwnerPeer(contextGraphId, remotePeerId),
           resolveLegacyCuratorPeer: async () => {
             let curatorPeerId = await this.resolveCuratorPeerId(contextGraphId);
             if (!curatorPeerId) {
@@ -4434,6 +4408,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             remotePeerId,
           );
           this.log[skipLog.level](ctx, skipLog.message);
+          notAsked = privateRecoveryNotAsked(recoverySource) ?? notAsked;
         }
         continue;
       }
@@ -4462,7 +4437,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       targets.push({ contextGraphId, lane: 'selected-public' });
     }
     return enforceRfc64CompleteProviderAuthority(
-      { targets },
+      { targets, ...(notAsked === undefined ? {} : { notAsked }) },
       remotePeerId,
       (contextGraphId) => this.resolveRfc64CompleteSwmProviderPeerIdsV1(contextGraphId),
       (contextGraphId, peerId) => this.log.debug(
@@ -4982,6 +4957,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       && await this.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId) === true;
   }
 
+  async durableSyncRefusalV1(this: DKGAgent, contextGraphId: string): Promise<DurableSyncResult['notAttempted']> {
+    if (!durableSyncEnabled(this.config)) return 'durable-disabled';
+    const canUse = this.canUseLegacyDurableSyncForContextGraphV1
+      ?? LifecycleSyncMethods.prototype.canUseLegacyDurableSyncForContextGraphV1;
+    return await canUse.call(this, contextGraphId) ? undefined : 'catalog-authoritative';
+  }
+
   async syncFromPeerDetailed(this: DKGAgent,
     remotePeerId: string,
     contextGraphIds: string[],
@@ -4995,21 +4977,16 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const ctx = createOperationContext('sync');
     if (!durableSyncEnabled(this.config)) {
       this.log.warn(ctx, `Skipping durable sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
-      return createIncompleteDurableSyncResult();
+      return skippedDurableSync('durable-disabled');
     }
     const requestedContextGraphCount = contextGraphIds.length;
-    const legacyDurableAllowed = await Promise.all(contextGraphIds.map((contextGraphId) =>
-      LifecycleSyncMethods.prototype.canUseLegacyDurableSyncForContextGraphV1.call(
-        this, contextGraphId,
-      )));
-    contextGraphIds = contextGraphIds.filter((_, index) => legacyDurableAllowed[index]);
+    const refusals = await Promise.all(contextGraphIds.map(id =>
+      LifecycleSyncMethods.prototype.durableSyncRefusalV1.call(this, id)));
+    contextGraphIds = contextGraphIds.filter((_, index) => !refusals[index]);
     if (contextGraphIds.length !== requestedContextGraphCount) {
-      this.log.debug(
-        ctx,
-        `Skipped ${requestedContextGraphCount - contextGraphIds.length} catalog-authoritative CG(s) from legacy durable sync`,
-      );
+      this.log.debug(ctx, `Skipped ${requestedContextGraphCount - contextGraphIds.length} CG(s) from legacy durable sync`);
     }
-    if (contextGraphIds.length === 0) return createIncompleteDurableSyncResult();
+    if (!contextGraphIds.length) return skippedDurableSync(refusals[0] ?? true);
     // OT-RFC-59 — peel off the public CGs this peer serves via the O(delta) changelog
     // lane; the rest fall through to the legacy full-scan lane below. STRICTLY ADDITIVE:
     // gated on this node's `store.changelog` flag, and ANY failure returns every CG to
@@ -5620,12 +5597,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       maxAcceptedQuads,
       maxAcceptedHeapBytesEstimate,
     } = options;
-    // A whole-graph fetch this peer could not serve is not sent again until its
-    // hold ends. Every caller comes through here, so every caller is covered.
     const holds = syncPeerGraphHoldsFor(this);
-    const holdScope = syncPeerGraphHoldScope({ includeSharedMemory, phase, assetUals, recovery, sinceBatchId });
-    const held = holdScope === undefined ? undefined : holds.current(remotePeerId, contextGraphId, holdScope);
-    if (held) return Promise.reject(new SyncPeerGraphHeldError(held));
+    const report = (hold: Parameters<typeof describeSyncPeerGraphHold>[0]) => this.log.warn(ctx, describeSyncPeerGraphHold(hold));
+    const walk = trackSyncWalk(holds, remotePeerId, contextGraphId, {
+      includeSharedMemory, phase, assetUals, recovery, sinceBatchId,
+      userStarted: activeSyncAdmissionSource() === 'catchup-foreground',
+    }, report);
+    if (walk.heldAtStart) return Promise.reject(walk.heldAtStart);
     const effectiveWorkAdmission = workAdmission ?? composeSyncWorkAdmission({
       deadline,
       fetchSharingIdentity: defaultPageFetchSharingIdentity,
@@ -5691,7 +5669,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           ownerSource: existing.ownerSource,
           joinerSource: pageFetchSource,
         });
-        return waitForSyncPageFetch(existing, signal);
+        return waitForSyncPageFetch(existing, options);
       }
       if (coalescingKey && existingLane) {
         existingLane.delete(coalescingKey);
@@ -5719,6 +5697,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     let entry!: InFlightSyncPageFetch;
     let coalescingLane: Map<string, InFlightSyncPageFetch> | undefined;
     const sharedFetch = fetchSyncPages({
+      pageHold: walk.page,
       ctx,
       remotePeerId,
       contextGraphId,
@@ -5812,10 +5791,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // Observing it keeps that from becoming unhandled while failures still
     // reach active waiters through the original promise; a peer that could not
     // serve a whole-graph durable fetch is held for it.
-    void observeSyncPageFetch(
-      holds, { peerId: remotePeerId, contextGraphId, scope: holdScope }, sharedFetch,
-      (hold) => this.log.warn(ctx, describeSyncPeerGraphHold(hold)),
-    );
+    void walk.observe(sharedFetch);
     entry = { promise: sharedFetch, controller, waiters: 0, ownerSource: pageFetchSource };
     if (coalescingKey && fetchSharingIdentity) {
       coalescingLane = inFlight.get(fetchSharingIdentity);
@@ -5825,7 +5801,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       coalescingLane.set(coalescingKey, entry);
     }
-    return waitForSyncPageFetch(entry, signal);
+    return waitForSyncPageFetch(entry, options);
   }
 
   /**
@@ -6060,7 +6036,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       : { kind: 'ordinary-shared-memory', shared };
     if (!durableSyncEnabled(this.config)) {
       this.log.warn(ctx, `Skipping shared-memory sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
-      return execution(emptySharedMemorySyncResult());
+      return execution({ ...emptySharedMemorySyncResult(), notAttempted: 'durable-disabled' });
     }
     const recoveryExecutor = this.createSwmTargetExecutorSessionV1();
     const recoverPrivateContextGraph = async (
@@ -6298,11 +6274,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             } catch (error) {
               if (getSyncBackpressureBusyError(error)) throw error;
               this.log.warn(ctx, `Curator-recovery for private CG "${contextGraphId}" from ${remotePeerId} failed: ${error instanceof Error ? error.message : String(error)}`);
-              return {
-                ...emptySharedMemorySyncResult(),
-                failedPeers: 1,
-                backoffWorthyFailures: 1,
-              };
+              // A refusal concerns this graph alone: the peer is not paused for it.
+              const result = emptySharedMemorySyncResult();
+              recordSharedMemorySyncError(result, error);
+              return result;
             }
           },
         });
@@ -6367,10 +6342,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }),
         // Mirrors the durable fanout: a failed CG round is already recorded in
         // the merged counters and must not cost the remaining CGs their turn.
-        // `failedPeers` is the peer-never-responded signal on the public lane;
-        // the private curator-recovery lane also reports it for its whole-round
-        // failures, which the consecutive-failure guard bounds instead of
-        // aborting on the first one.
+        // `failedPeers` is the peer-never-responded signal on both lanes, which
+        // the consecutive-failure guard bounds instead of aborting on the first
+        // one. A refused private recovery is an answer and doesn't count here.
         isPeerTransportFailure: (part) => Boolean(
           stopOnBackoffWorthyFailure && part.failedPeers > 0,
         ),
@@ -6391,7 +6365,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             `Selected RFC-64 SWM continuation from ${remotePeerId.slice(-8)} stopped on local backpressure`,
           );
         }
-        return execution(initialSummary, completedTargetKeys);
+        return execution(
+          work.length === 0 && plan.notAsked ? { ...initialSummary, notAsked: plan.notAsked } : initialSummary,
+          completedTargetKeys,
+        );
       }
 
       const continuationExecution = await runSelectedSwmContinuations({
@@ -6543,6 +6520,27 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     );
   }
 
+  /** Compiler-checked boundary for the safety-net scheduler's protected dependencies. */
+  recentSharedMemoryPullPortsV1(this: DKGAgent): RecentSharedMemoryPullAgent {
+    return {
+      node: this.node, subscribedContextGraphs: this.subscribedContextGraphs,
+      networkAdmissionCoordinator: this.networkAdmissionCoordinator,
+      eventBus: this.eventBus, log: this.log, localAgents: this.localAgents,
+      resolveOwnerPeer: async (id, signal) => (await resolveBoundedCuratorSyncPeer(
+        this, this.preferredSyncPeers, id, { signal },
+      )).peerId,
+      isPrivateContextGraph: id => this.isPrivateContextGraph(id),
+      isCuratorOf: id => this.isCuratorOf(id),
+      getCgMeta: id => this.getCgMeta(id),
+      graphOwnerConnectionPortsV1: () => this.graphOwnerConnectionPortsV1(),
+      canUseSharedMemoryForContextGraph: id => this.canUseSharedMemoryForContextGraph(id),
+      selectCatchupPeers: peers => this.selectCatchupPeers(peers),
+      rfc64LegacySwmGossipAllowedForContextGraph: id => this.rfc64LegacySwmGossipAllowedForContextGraph(id),
+      syncSharedMemoryFromPeerDetailed: (peer, ids, options) => this.syncSharedMemoryFromPeerDetailed(peer, ids, options),
+      requestRfc64CatalogHeadReplaysFromConnectedPeersV1: (id, signal) => this.requestRfc64CatalogHeadReplaysFromConnectedPeersV1(id, signal),
+    };
+  }
+
   /**
    * Join or create the one durable VM-recovery owner for a Context Graph.
    *
@@ -6563,6 +6561,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       candidatesAreSyncCapable?: boolean;
     } = {},
   ): Promise<DurableRecoveryExecution> {
+    if (!durableSyncEnabled(this.config)) {
+      return {
+        outcome: 'no-progress', result: skippedDurableSync('durable-disabled'),
+        peerResults: [], slices: 0, safeOffset: 0,
+      };
+    }
     const ctx = createOperationContext('sync');
     return durableRecoveryRunnerFor(this).run({
       contextGraphId,
@@ -6594,10 +6598,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isSyncCapable: (peerId) => this.waitForSyncProtocol({
           toString: () => peerId,
         }),
+        graphRoundRefusal: () => LifecycleSyncMethods.prototype.durableSyncRefusalV1.call(this, contextGraphId),
         executeSlice: async (peerId, recovery) => {
-          if (!durableSyncEnabled(this.config) || !await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)) {
-            return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' }, admission: 'not-started' };
-          }
           return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,
             recovery,
             options: { stopOnBackoffWorthyFailure: true, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
@@ -6678,6 +6680,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
     return runSyncSingleFlight(this, singleFlightKey, async (): Promise<ContextGraphCatchupResult> => {
       const isPrivateContextGraph = await this.isPrivateContextGraph(contextGraphId);
+      if (isPrivateContextGraph && includeSharedMemory && mode === 'foreground') await this.connectPrivateGraphOwner(contextGraphId);
 
       const preferredPeerId = await this.resolvePreferredSyncPeerId(contextGraphId);
       if (preferredPeerId && await this.ensurePeerAdmittedForRecovery(preferredPeerId, ctx, 'Preferred catchup peer')) {
@@ -6919,7 +6922,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // and the result array is unchanged (input order, one entry per peer) — the
     // load is just staggered into waves.
     let results: Array<{
-      durable: DurableSyncResult;
+      durable: DurableSyncResult | undefined;
       shared: SharedMemorySyncResult | null;
     }>;
     if (coordinatedRecovery && syncCapable.length > 0) {
@@ -6945,7 +6948,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         catchupPeers,
         CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
         async (remotePeerId) => ({
-          durable: durableByPeer.get(remotePeerId) ?? createIncompleteDurableSyncResult(),
+          durable: durableByPeer.get(remotePeerId),
           shared: includeSharedMemory
             ? await runCatchupPlaneWithPolicy(
                 stats?.mode ?? 'background',
@@ -7000,40 +7003,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // or cleanly completed empty. Empty responses still count as a
       // legitimate host response, but a no-progress timeout must not make the
       // subscribe/VM catch-up path report a successful peer.
-      const durableProgress = classifyDurableProgress(r.durable, {
-        complete: r.durable.complete,
-      });
-      const sharedProgress = r.shared ? classifyDurableProgress(r.shared) : null;
+      const durable = r.durable;
+      const durablePlane = classifyCatchupPlane(durable, durable?.complete);
+      const verdict = catchupPeerVerdict(durablePlane, classifyCatchupPlane(r.shared));
       if (r.shared) sharedRounds.fold(remotePeerId, r.shared);
-      const durableFailed = durableProgress.transportFailed;
-      const sharedFailed = Boolean(sharedProgress?.transportFailed);
-      const durablePhaseFailed = durableProgress.phaseFailed;
-      const sharedPhaseFailed = Boolean(sharedProgress?.phaseFailed);
-      const durableDeferred = durableProgress.deferredByBackpressure;
-      const sharedDeferred = Boolean(sharedProgress?.deferredByBackpressure);
-      const peerDeferred = durableDeferred || sharedDeferred;
-      const peerDeniedRound = durableProgress.denied || Boolean(sharedProgress?.denied);
-      const peerMadeProgress = durableProgress.madeReadinessProgress
-        || Boolean(sharedProgress?.madeReadinessProgress);
-      const peerMetadataOnly = !peerMadeProgress
-        && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
-      const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
-      // A deferred plane only counts as a response when the peer actually
-      // delivered something before local admission pressure stopped the batch.
-      const durableResponded = !durableFailed && (!durableDeferred || (
-        r.durable.bytesReceived > 0
-        || r.durable.completedPhases > 0
-        || r.durable.emptyResponses > 0
-        || r.durable.insertedMetaTriples > 0
-        || r.durable.insertedDataTriples > 0
-      ));
-      const sharedResponded = Boolean(r.shared && !sharedFailed && (!sharedDeferred || (
-        r.shared.bytesReceived > 0
-        || r.shared.completedPhases > 0
-        || r.shared.emptyResponses > 0
-        || r.shared.insertedMetaTriples > 0
-        || r.shared.insertedDataTriples > 0
-      )));
       // Readiness is a per-plane, per-peer proof. Keep aggregate failures in
       // diagnostics, but do not let a stale/denied peer erase the completed
       // snapshot delivered by another peer. Requiring the inserts and clean
@@ -7041,89 +7014,52 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // against promoting a partially inserted, subsequently timed-out round.
       // A plane deferred by local admission pressure did not complete, so it
       // cannot stand as readiness evidence either.
-      const durableCompletedCleanly = durableProgress.completedReadinessCleanly;
-      if (durableCompletedCleanly) {
-        cleanDurableDataSynced += r.durable.insertedDataTriples;
+      deferredBackpressure += r.shared?.deferredBackpressure ?? 0;
+      if (verdict.denied) accessDeniedPeers.add(remotePeerId);
+      if (verdict.responded) peersResponded.add(remotePeerId);
+      if (verdict.succeeded) peersSucceeded.add(remotePeerId);
+      if (!durablePlane || !durable) continue;
+      if (durablePlane.progress.completedReadinessCleanly) {
+        cleanDurableDataSynced += durable.insertedDataTriples;
         cleanDurablePrivateOnlyCompletions +=
-          durableProgress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
-        cleanDurableHeldAssets += r.durable.verifiedHeldAssets ?? 0;
+          durablePlane.progress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
+        cleanDurableHeldAssets += durable.verifiedHeldAssets ?? 0;
       }
-      if (durableResponded || sharedResponded) {
-        peersResponded.add(remotePeerId);
-      }
-      if (
-        !durableFailed &&
-        !sharedFailed &&
-        !durablePhaseFailed &&
-        !sharedPhaseFailed &&
-        !peerDeniedRound &&
-        // Mirrors `catchupPeerSucceeded` in the CLI runner exactly, so the
-        // inline and worker-backed catch-up paths classify a peer identically.
-        !peerDeferred &&
-        !peerTimedOut &&
-        !durableProgress.integrityRejected &&
-        (peerMadeProgress || !peerMetadataOnly)
-      ) {
-        peersSucceeded.add(remotePeerId);
-      }
-      dataSynced += r.durable.insertedDataTriples;
-      diagnostics.durable.fetchedMetaTriples += r.durable.fetchedMetaTriples;
-      diagnostics.durable.fetchedDataTriples += r.durable.fetchedDataTriples;
-      diagnostics.durable.insertedMetaTriples += r.durable.insertedMetaTriples;
-      diagnostics.durable.insertedDataTriples += r.durable.insertedDataTriples;
-      diagnostics.durable.bytesReceived += r.durable.bytesReceived;
-      diagnostics.durable.resumedPhases += r.durable.resumedPhases;
-      diagnostics.durable.timedOutPhases += r.durable.timedOutPhases;
-      diagnostics.durable.completedPhases += r.durable.completedPhases;
-      diagnostics.durable.checkpointAdvances += r.durable.checkpointAdvances;
-      diagnostics.durable.emptyResponses += r.durable.emptyResponses;
-      diagnostics.durable.metaOnlyResponses += r.durable.metaOnlyResponses;
+      dataSynced += durable.insertedDataTriples;
+      diagnostics.durable.fetchedMetaTriples += durable.fetchedMetaTriples;
+      diagnostics.durable.fetchedDataTriples += durable.fetchedDataTriples;
+      diagnostics.durable.insertedMetaTriples += durable.insertedMetaTriples;
+      diagnostics.durable.insertedDataTriples += durable.insertedDataTriples;
+      diagnostics.durable.bytesReceived += durable.bytesReceived;
+      diagnostics.durable.resumedPhases += durable.resumedPhases;
+      diagnostics.durable.timedOutPhases += durable.timedOutPhases;
+      diagnostics.durable.completedPhases += durable.completedPhases;
+      diagnostics.durable.checkpointAdvances += durable.checkpointAdvances;
+      diagnostics.durable.emptyResponses += durable.emptyResponses;
+      diagnostics.durable.metaOnlyResponses += durable.metaOnlyResponses;
       diagnostics.durable.verifiedPrivateOnlyResponses +=
-        r.durable.verifiedPrivateOnlyResponses;
-      diagnostics.durable.dataRejectedMissingMeta += r.durable.dataRejectedMissingMeta;
-      diagnostics.durable.rejectedKcs += r.durable.rejectedKcs;
-      diagnostics.durable.failedPeers += r.durable.failedPeers;
-      diagnostics.durable.failedPhases += r.durable.failedPhases ?? 0;
+        durable.verifiedPrivateOnlyResponses;
+      diagnostics.durable.dataRejectedMissingMeta += durable.dataRejectedMissingMeta;
+      diagnostics.durable.rejectedKcs += durable.rejectedKcs;
+      diagnostics.durable.failedPeers += durable.failedPeers;
+      diagnostics.durable.failedPhases += durable.failedPhases ?? 0;
       diagnostics.durable.deferredBackpressure = (diagnostics.durable.deferredBackpressure ?? 0)
-        + (r.durable.deferredBackpressure ?? 0);
-      deferredBackpressure += r.durable.deferredBackpressure ?? 0;
-      let peerDenied = durableProgress.denied;
-      if (r.shared) {
-        deferredBackpressure += r.shared.deferredBackpressure ?? 0;
-        peerDenied = peerDenied || Boolean(sharedProgress?.denied);
-      }
-      if (peerDenied) accessDeniedPeers.add(remotePeerId);
+        + (durable.deferredBackpressure ?? 0);
+      deferredBackpressure += durable.deferredBackpressure ?? 0;
+
     }
 
     const accumulateContinuationShared = (
       remotePeerId: string,
       shared: SharedMemorySyncResult,
     ): void => {
-      const progress = classifyDurableProgress(shared);
       sharedRounds.fold(remotePeerId, shared);
       deferredBackpressure += shared.deferredBackpressure ?? 0;
 
-      const responded = !progress.transportFailed
-        && (!progress.deferredByBackpressure || (
-          shared.bytesReceived > 0
-          || shared.completedPhases > 0
-          || shared.emptyResponses > 0
-          || shared.insertedMetaTriples > 0
-          || shared.insertedDataTriples > 0
-        ));
-      if (responded) peersResponded.add(remotePeerId);
-      if (
-        !progress.transportFailed
-        && !progress.phaseFailed
-        && !progress.denied
-        && !progress.deferredByBackpressure
-        && !progress.timedOut
-        && !progress.integrityRejected
-        && (progress.madeReadinessProgress || !progress.hasMetadataEvidence)
-      ) {
-        peersSucceeded.add(remotePeerId);
-      }
-      if (progress.denied) accessDeniedPeers.add(remotePeerId);
+      const verdict = catchupPeerVerdict(undefined, classifyCatchupPlane(shared));
+      if (verdict.responded) peersResponded.add(remotePeerId);
+      if (verdict.succeeded) peersSucceeded.add(remotePeerId);
+      if (verdict.denied) accessDeniedPeers.add(remotePeerId);
 
     };
 
@@ -7507,7 +7443,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const current = this.subscribedContextGraphs.get(contextGraphId);
     if (!current?.subscribed || stopping()) return 'stop';
     this.subscribeToContextGraph(contextGraphId, {
-      persist: false,
+      activity: false, persist: false,
       syncMode: current.syncMode,
     });
     this.persistLocalNodeMembership(contextGraphId, 'rehydrated-subscription');
@@ -7762,27 +7698,38 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
   }
 
-  setContextGraphSubscription(this: DKGAgent,
-    contextGraphId: string,
-    next: ContextGraphSubInput,
-    options?: ContextGraphSubscriptionWriteOptions,
-  ): ContextGraphSub {
+  setContextGraphSubscription(this: DKGAgent, contextGraphId: string, next: ContextGraphSubInput,
+    options?: ContextGraphSubscriptionWriteOptions): ContextGraphSub {
     return this.writeContextGraphSubscription(contextGraphId, next, options).subscription;
   }
 
-  /** Project once, then apply all effects synchronously through their existing owners. */
-  writeContextGraphSubscription(this: DKGAgent,
-    contextGraphId: string, next: ContextGraphSubInput, options?: ContextGraphSubscriptionWriteOptions,
-  ): SubscriptionWriteResult {
+  writeContextGraphSubscription(this: DKGAgent, id: string, next: ContextGraphSubInput,
+    options?: ContextGraphSubscriptionWriteOptions): SubscriptionWriteResult {
+    return this.commitContextGraphSubscription(id, { action: 'ordinary', next, options });
+  }
+
+  protected commitContextGraphSubscription(this: DKGAgent, id: string, write: SubscriptionCommit & { action: 'ordinary' }): SubscriptionWriteResult;
+  protected commitContextGraphSubscription(this: DKGAgent, id: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined;
+  protected commitContextGraphSubscription(this: DKGAgent, contextGraphId: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined {
     const previous = this.subscribedContextGraphs.get(contextGraphId);
-    const wireOnlySubscription = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
-    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, next, wireOnlySubscription,
+    const options = write.action === 'ordinary' ? write.options : { preserveAdmittedWireBinding: true };
+    const replacement = write.action === 'host'
+      ? this.contextGraphBindingState.prepareAuthoritative(contextGraphId, previous, write.hosted.onChainId, 'replacement') : undefined;
+    const plan = projectContextGraphSubscriptionWrite({ contextGraphId, previous, replacement,
+      routeOwner: wireId => {
+        const owner = this.wireIdToLocalCgId.get(wireId);
+        return owner === undefined || owner === contextGraphId ? undefined : this.subscribedContextGraphs.get(owner);
+      }, wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(contextGraphId),
+      next: write.action === 'ordinary' ? write.next : write.hosted,
+      hostingBlockedBy: write.action === 'ordinary' ? undefined : id => this.contextGraphSubscriptionActivations.isInstalling(id),
       localWireId: this.contextGraphNameCommitment(contextGraphId),
-      normalizeWireId: hash => this.contextGraphWireId(hash),
+      normalizeWireId: hash => this.contextGraphWireId(hash), isDormantMember: id => this.contextGraphSubscriptionActivations.isDormantMember(id),
       syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId), options });
-    const { subscription: canonicalNext, adoptedWire, previousWireId, nextWireId, retainsInactiveBinding } = plan;
+    const { subscription: canonicalNext, custody, previousWireId, nextWireId } = plan;
+    if (custody.kind === 'defer') return undefined;
+    const adoptedWire = custody.kind === 'retire' ? custody.predecessor : undefined;
     this.invalidateListContextGraphsCache();
-    if (options?.retireNamePlaceholder === true) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
+    if (options?.retireNamePlaceholder && canonicalNext.subscribed) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
     if (adoptedWire) {
       // Retire authenticated wire custody before installing the canonical binding.
       this.deleteContextGraphSubscription(adoptedWire.id);
@@ -7790,32 +7737,26 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.log.info(createOperationContext('system'),
         `Promoted wire-only Context Graph ${adoptedWire.id.slice(0, 18)}… to local identity "${contextGraphId}"`);
     }
+    const publishSelection = captureCatalogSelection(this, this.config, contextGraphId, { kind: 'subscription',
+      previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
     if (plan.continuesLine) continueContextGraphSubscriptionLine(previous!, canonicalNext);
-    const bindingFacts = this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId);
+    const ordinary = write.action === 'ordinary'
+      ? this.contextGraphBindingState.applySubscriptionTransition(contextGraphId, previous, canonicalNext, nextWireId) : undefined;
+    if (replacement) this.commitAuthoritativeBinding(contextGraphId, replacement);
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
       this.wireIdToLocalCgId.delete(previousWireId);
     this.subscribedContextGraphs.set(contextGraphId, canonicalNext);
-    const wireOwnerId = this.wireIdToLocalCgId.get(nextWireId);
-    const wireOwner = wireOwnerId === undefined ? undefined : this.subscribedContextGraphs.get(wireOwnerId);
-    const preserveWireOwner = options?.deferWireAdoption === true || (
-      (options?.preserveAdmittedWireBinding === true || retainsInactiveBinding)
-      && wireOwnerId !== contextGraphId && (wireOwner?.subscribed === true || wireOwner?.coreHosted === true)
-      && (retainsInactiveBinding || wireOwner.onChainId !== canonicalNext.onChainId));
-    if (!preserveWireOwner) this.wireIdToLocalCgId.set(nextWireId, contextGraphId);
+    if (custody.route === 'claim') this.wireIdToLocalCgId.set(nextWireId, contextGraphId);
     if (plan.requestsNameResolution) this.requestContextGraphNameResolutionFor(contextGraphId);
 
     if (this.contextGraphSubscriptionActivations.updateReadiness(contextGraphId, canonicalNext, options?.rollbackSlotRelease))
       this.log.info(createOperationContext('init'),
         `Rehydrated context-graph subscription "${contextGraphId}" released its rolling activation slot`);
 
-    if (this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId] !== undefined
-      && (this.config.nodeRole ?? 'edge') === 'edge') {
-      this.handleRfc64CatalogReceiverSelectionTransitionV1(contextGraphId, { kind: 'subscription',
-        previousSubscribed: previous?.subscribed === true, nextSubscribed: canonicalNext.subscribed === true });
-    }
+    publishSelection?.();
     if (plan.reconcilesResponsibility) this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
-    if (bindingFacts.reverseCandidateCleared) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
-    else if (!bindingFacts.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
+    if (ordinary?.requiresReverseCursorReset) this.forceClearVmReconcileStateForContextGraph(contextGraphId);
+    else if (ordinary && !ordinary.admitted) this.clearVmReconcileStateForContextGraph(contextGraphId);
 
     const { persistence } = plan;
     if (options?.persist !== false && persistence.action !== 'skip') {
@@ -7831,16 +7772,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     return { subscription: canonicalNext, adoptedWire };
   }
 
-  /**
-   * Find the chain-created hash-only placeholder authenticated by the exact
-   * commitment of a newly learned local id. A hash-shaped cleartext id is not
-   * mistaken for a placeholder: the reverse index must point to the raw wire
-   * key and that row must explicitly claim the same `onChainHash`.
-   */
-  resolveWireOnlyContextGraphSubscription(
-    this: DKGAgent,
-    contextGraphId: string,
-  ): { localId: string; wireId: string; subscription: ContextGraphSub } | null {
+  /** Adopt only an authenticated hash-only placeholder. A hash-shaped cleartext id is distinct. */
+  resolveWireOnlyContextGraphSubscription(this: DKGAgent, contextGraphId: string):
+    { localId: string; wireId: string; subscription: ContextGraphSub } | null {
     const wireId = this.contextGraphNameCommitment(contextGraphId);
     const localId = this.wireIdToLocalCgId.get(wireId);
     if (localId === undefined || localId === contextGraphId || localId !== wireId) {
@@ -7970,23 +7904,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.invalidateListContextGraphsCache();
     this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     const previous = this.subscribedContextGraphs.get(contextGraphId);
+    const publishSelection = captureCatalogSelection(this, this.config, contextGraphId, { kind: 'subscription',
+      previousSubscribed: previous?.subscribed === true, nextSubscribed: false });
     const deleted = this.subscribedContextGraphs.delete(contextGraphId);
     if (deleted) {
-      const configuredRfc64Authority =
-        this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId];
-      if (
-        configuredRfc64Authority !== undefined
-        && (this.config.nodeRole ?? 'edge') === 'edge'
-      ) {
-        this.handleRfc64CatalogReceiverSelectionTransitionV1(
-          contextGraphId,
-          {
-            kind: 'subscription',
-            previousSubscribed: previous?.subscribed === true,
-            nextSubscribed: false,
-          },
-        );
-      }
+      publishSelection?.();
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
     }
     // Every in-flight binding continuation also captures the subscription
@@ -8002,7 +7924,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   handleRfc64CatalogReceiverSelectionTransitionV1(
     this: DKGAgent,
     contextGraphId: string,
-    transition: Readonly<
+    transition: Readonly<{ wasAuthoring: boolean } & (
       | {
         kind: 'subscription';
         previousSubscribed: boolean;
@@ -8013,7 +7935,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         previousReceiverActive: boolean;
         nextReceiverActive: boolean;
       }
-    >,
+    )>,
   ): void {
     const effects = transition.kind === 'subscription'
       ? this.projectRfc64CatalogSubscriptionTransitionV1(contextGraphId, transition)
@@ -8029,7 +7951,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!receiverSelectionChanged && !recoverySelectionChanged) return;
     // Record the inactive edge synchronously: a same-tick resubscription can
     // otherwise look like an unchanged active lane to repair backoff.
-    this.observeRfc64SwmCatalogProjectionLaneAvailabilityV1(contextGraphId);
+    this.observeRfc64SwmCatalogProjectionLaneAvailabilityV1(contextGraphId,
+      receiverSelectionChanged && !effects.nextReceiverActive && transition.wasAuthoring === true);
     if (receiverSelectionChanged && !effects.nextReceiverActive) {
       this.rfc64PublicCatalogServiceV1?.deactivateReceiverContextGraph(contextGraphId);
       this.clearRfc64CatalogOperationalTargetsV1(contextGraphId);
@@ -8065,7 +7988,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       // The observed inactive edge makes this recovery eligible immediately,
       // including retryIntervalMs=0; duplicate active starts retain cooldown.
-      this.startRfc64SwmCatalogProjectionSupervisorV1(
+      this.refreshRfc64SwmCatalogProjectionSupervisorV1(
         createOperationContext('system'),
       );
     }
@@ -8140,7 +8063,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       updateRehydrationStatus?: boolean;
       preserveInactiveIntent?: boolean;
       preserveDormantHosting?: boolean;
-      retiredNamePredecessor?: Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>;
+      retiredNamePredecessor?: PersistedNameBinding;
     },
   ): Promise<void> {
     this.invalidateListContextGraphsCache();
@@ -8349,11 +8272,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
    * rows before writing and compensate in reverse order when either write
    * fails. Storeless agents retain the historical in-memory path; a configured
    * store failure escapes so Messenger leaves the notification retryable.
+   * So does what `assertChoiceKept` throws once the user has chosen otherwise
+   * than `subscription`: the approval must not outlast that.
    */
   async persistJoinApprovalStateStrict(this: DKGAgent,
     contextGraphId: string,
     membership: ContextGraphMembershipRecord,
     subscription: ContextGraphSub,
+    assertChoiceKept?: () => void,
   ): Promise<void> {
     const membershipStore = this.config.contextGraphMembershipStore;
     const subscriptionStore = this.config.contextGraphSubscriptionStore;
@@ -8368,8 +8294,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           membershipStore,
           subscriptionStore,
           membership: { ...membership, principalId: normalizedPrincipalId },
-          subscriptionRecord: projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription),
+          subscriptionRecord: projectJoinApprovalSubscriptionRecord(contextGraphId, subscription),
           normalizePrincipal: this.normalizeMembershipPrincipal.bind(this),
+          assertChoiceKept,
           captureSubscriptionGuard: () => {
             const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
             const generation = this.contextGraphBindingState.capture(contextGraphId);
@@ -8614,8 +8541,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       persistMembership: (id) => this.persistLocalNodeMembership(id, 'rehydrated-subscription'),
       persistBinding: (id, subscription, syncScoped, isCurrent) =>
         this.persistContextGraphSubscriptionStrict(id, subscription, syncScoped, isCurrent),
-      commit: (id) => {
-        const { subscription, adoptedWire } = this.writeContextGraphSubscription(id, this.subscribedContextGraphs.get(id)!, {
+      commit: (id, current) => {
+        const { subscription, adoptedWire } = this.writeContextGraphSubscription(id, { ...current }, {
           persist: false, preserveAdmittedWireBinding: true, retireNamePlaceholder: true,
         });
         if (adoptedWire) void this.persistContextGraphSubscription(id, { retiredNamePredecessor: adoptedWire });
@@ -8864,17 +8791,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         activationCap: cap,
       });
 
-      // Restore exact saved identity before discovery, independently of every
-      // activation gate (disabled, capped or authority-denied). Inactive rows
-      // cannot admit gossip, sync or RFC-64 authority; installation owns no
-      // subscription, membership or RDF writes. Unbound/invalid rows stay
-      // absent, and the fresh authority gates below still own activation.
-      for (const [id, identity] of projectDormantContextGraphIdentities(rows)) {
+      // Restore saved identity without activating or writing dormant subscriptions.
+      // A literal hash-shaped name only competes for a route if its commitment matches.
+      const identities = projectDormantContextGraphIdentities(rows);
+      for (const [id, identity] of identities) {
         const current = this.subscribedContextGraphs.get(id);
         if (current?.subscribed || current?.coreHosted) continue;
-        this.setContextGraphSubscription(id, identity, {
-          persist: false, preserveAdmittedWireBinding: true,
-        });
+        const wire = identity.onChainHash;
+        const live = wire && this.subscribedContextGraphs.get(wire);
+        const claimant = live && (live.subscribed || live.coreHosted) ? live : wire && identities.get(wire);
+        const deferWireAdoption = !!wire && id !== wire && !!claimant && claimant.onChainHash === wire;
+        this.setContextGraphSubscription(id, identity, { persist: false, preserveAdmittedWireBinding: true, deferWireAdoption });
       }
       if (!this.config.contextGraphSubscriptionRehydrationEnabled) {
         for (const row of rows) this.transitionContextGraphSubscriptionDormancy(row.id, 'rehydrationDisabled');

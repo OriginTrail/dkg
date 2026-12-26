@@ -36,6 +36,7 @@ import {
   type LocalAgentIntegrationRecord,
   type LocalAgentIntegrationTransport,
 } from './dkg-client.js';
+import { otherAgentInChat, refuseMemoryToolOutsideItsTurn } from './agent-chat-scope.js';
 import { homeSetWithAddress, logHeldBackToken, tokenOfConfiguredHome } from './token-address.js';
 import { DkgChannelPlugin } from './DkgChannelPlugin.js';
 import { HookSurface } from './HookSurface.js';
@@ -80,13 +81,13 @@ import {
 import { prepareQueryCatalogExecution } from '@origintrail-official/dkg-core/query-catalog';
 import {
   channelConfigFingerprint,
-  extractUserTextFromContent,
   formatRecalledMemoryBlock,
   inferContentTypeFromExtension,
   isValidEthAddressString,
   pickShareableMultiaddr,
   slugify,
 } from './dkg-node-plugin-helpers.js';
+import { recallQuery } from './recall-query.js';
 import { failedOneShotShare, unfinishedOneShotShare, withPartialPublishWarning } from './partial-outcomes.js';
 import {
   AUTO_RECALL_QUERY_MAX_CHARS,
@@ -374,9 +375,7 @@ export class DkgNodePlugin {
       }
       return {
         projectContextGraphId,
-        // Mirror the daemon's writer-side priority:
-        // default agent address when known, otherwise the node peerId.
-        agentAddress: this.resolveDefaultAgentAddress(),
+        agentAddress: this.channelPlugin?.getSessionAgentAddress?.(sessionKey) ?? this.resolveDefaultAgentAddress(),
       };
     },
     getDefaultAgentAddress: () => {
@@ -473,11 +472,18 @@ export class DkgNodePlugin {
     };
   }
 
-  private refreshDaemonClientForConfigUpdate(previousConfig: DkgOpenClawConfig): void {
+  /** Reload a rotated daemon token and invalidate identities bound to the previous client. */
+  async refreshAgentIdentity(): Promise<void> {
+    if (!this.initialized) return;
+    this.refreshDaemonClientForConfigUpdate(this.config, true);
+    if (this.memoryResolverApi) await this.refreshMemoryResolverState(this.memoryResolverApi);
+  }
+
+  private refreshDaemonClientForConfigUpdate(previousConfig: DkgOpenClawConfig, force = false): void {
     if (!this.initialized) return;
     const previous = this.resolveDaemonClientOptions(previousConfig);
     const next = this.resolveDaemonClientOptions(this.config);
-    if (previous.daemonUrl === next.daemonUrl && previous.dkgHome === next.dkgHome && homeSetWithAddress(previousConfig) === homeSetWithAddress(this.config)) return;
+    if (!force && previous.daemonUrl === next.daemonUrl && previous.dkgHome === next.dkgHome && homeSetWithAddress(previousConfig) === homeSetWithAddress(this.config)) return;
 
     this.daemonClientGeneration += 1;
     this.resetDaemonScopedCachesForClientChange();
@@ -1088,6 +1094,7 @@ export class DkgNodePlugin {
               this.observedTypedOptions('before_prompt_build'),
             );
           }
+          if (typedNeedsRetry('before_tool_call')) this.installToolGuard();
           if (typedNeedsRetry('agent_end')) {
             this.hookSurface.install(
               'typed',
@@ -1181,6 +1188,7 @@ export class DkgNodePlugin {
       this.observedTypedHandler('before_prompt_build', (ev, ctx) => this.handleBeforePromptBuild(ev, ctx)),
       this.observedTypedOptions('before_prompt_build'),
     );
+    this.installToolGuard();
 
     // W4a — LLM-driven turn capture via typed hooks. `before_compaction`
     // and `before_reset` are rare on healthy gateways; tag them so the
@@ -1322,6 +1330,13 @@ export class DkgNodePlugin {
   private observedTypedHookSinceInstall(event: string): () => boolean {
     const generationAtInstall = this.typedHookFireGeneration.get(event) ?? 0;
     return () => (this.typedHookFireGeneration.get(event) ?? 0) > generationAtInstall;
+  }
+
+  private installToolGuard(): void {
+    this.hookSurface!.install('typed', 'before_tool_call',
+      this.observedTypedHandler('before_tool_call', (ev, ctx) => refuseMemoryToolOutsideItsTurn(
+        ev, ctx, (key) => this.channelPlugin?.getSessionAgentAddress(key))),
+      this.observedTypedOptions('before_tool_call', { rareFireExpected: true }));
   }
 
   private observedTypedOptions(
@@ -2174,6 +2189,7 @@ export class DkgNodePlugin {
         // the same tick) will await the same peer-ID promise instead
         // of firing a duplicate /api/status call. Codex Bug B9.
         await this.ensureNodePeerId();
+        if (generation !== this.daemonClientGeneration) return;
         // Resolve the daemon's default agent identity through
         // `/api/agent/identity` using the node-level Bearer token already
         // loaded by DkgDaemonClient. Same debouncing pattern as
@@ -2568,14 +2584,14 @@ export class DkgNodePlugin {
   /**
    * W3 — auto-recall handler for the `before_prompt_build` typed hook.
    *
-   * Fires every turn. Takes the last user message from the run, calls
+   * Fires every turn. Takes what the user has just written (`recallQuery`), calls
    * `DkgMemorySearchManager.searchNarrow` (WM-only, top 5, 250ms budget
    * via `Promise.race`), and returns an `appendSystemContext` block that
    * OpenClaw merges into the system prompt.
    *
    * Returns `undefined` (not `{}` or empty string) on any of:
    *   - no memoryPlugin registered
-   *   - no user message in event.messages
+   *   - no text from the user
    *   - query shorter than 2 chars
    *   - timeout exceeded
    *   - zero hits returned
@@ -2621,12 +2637,8 @@ export class DkgNodePlugin {
       /* non-fatal; retained by DkgMemoryPlugin itself */
     }
 
-    const messages: any[] = Array.isArray(event?.messages) ? event.messages : [];
-    const lastUser = [...messages].reverse().find((m) => m?.role === 'user');
-    if (!lastUser) return undefined;
-
-    const rawQuery = extractUserTextFromContent(lastUser.content);
-    if (!rawQuery || rawQuery.length < 2) return undefined;
+    const rawQuery = recallQuery(event);
+    if (rawQuery.length < 2) return undefined;
     // R16.3 — Cap the auto-recall query to bound SPARQL fan-out cost.
     // `DkgMemorySearchManager.runSearch` expands every 2+ char token into
     // the SPARQL filter; a pasted log/code block (multi-KB) would generate
@@ -2659,18 +2671,18 @@ export class DkgNodePlugin {
     // still hanging on the daemon, the next turn must NOT be
     // suppressed under the old key — it would lose project-scoped
     // recall for the new project.
-    const projectCgForKey =
-      this.memorySessionResolver.getSession(ctx?.sessionKey)?.projectContextGraphId ?? '';
-    const recallSessionKey = JSON.stringify([
-      ctx?.channelId ?? 'unknown',
-      ctx?.accountId ?? '',
-      ctx?.conversationId ?? '',
-      ctx?.sessionKey ?? '__default__',
-      projectCgForKey,
-    ]);
-    if (this.autoRecallInFlight.has(recallSessionKey)) return undefined;
-
     try {
+      const projectCgForKey =
+        this.memorySessionResolver.getSession(ctx?.sessionKey)?.projectContextGraphId ?? '';
+      const recallSessionKey = JSON.stringify([
+        ctx?.channelId ?? 'unknown',
+        ctx?.accountId ?? '',
+        ctx?.conversationId ?? '',
+        ctx?.sessionKey ?? '__default__',
+        projectCgForKey,
+      ]);
+      if (this.autoRecallInFlight.has(recallSessionKey)) return undefined;
+
       const manager = new DkgMemorySearchManager({
         client: this.client,
         resolver: this.memorySessionResolver,
@@ -2899,6 +2911,13 @@ export class DkgNodePlugin {
     let agentAddress = typeof rawAgentAddress === 'string'
       ? rawAgentAddress.trim()
       : undefined;
+    // A chat with one agent reads that agent's memory, whatever the model asks for.
+    const chatAgent = this.channelPlugin?.getSessionAgentAddress?.(undefined);
+    if (chatAgent) {
+      const refused = otherAgentInChat(agentAddress, chatAgent);
+      if (refused) return { error: this.error(refused) };
+      if (view === 'working-memory') agentAddress = chatAgent;
+    }
     if (view === 'working-memory' && agentAddress === undefined) {
       if (this.nodeAgentAddress === undefined) {
         await this.ensureNodeAgentAddress().catch(() => {});

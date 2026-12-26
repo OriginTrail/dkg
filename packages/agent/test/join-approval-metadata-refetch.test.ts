@@ -414,7 +414,7 @@ describe('metadata of a join approved while the node runs (#3109)', () => {
     const member = approve(agent, contextGraphId);
     const requestGeneration = `0x${'8'.repeat(64)}`;
     await agent.setRequesterJoinRequestPending(contextGraphId, member, requestGeneration, CURATOR_PEER);
-    await agent.applyRequesterJoinDecision(contextGraphId, member, requestGeneration, 'approved', CURATOR_PEER);
+    await agent.decideRequesterJoinRequest(contextGraphId, member, requestGeneration, 'approved', CURATOR_PEER);
     // The curator's complete snapshot holds the definition and lists another
     // agent, not this member: the curator no longer counts it as a member.
     const otherAgent = '0x00000000000000000000000000000000000000b2';
@@ -611,6 +611,28 @@ describe('metadata of a join approved while the node runs (#3109)', () => {
 
       // The nudge neither started a second recovery nor asked this one to run again.
       expect(recover).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts no recovery beside the sync right after an approval when nudged, and one when that ends without the metadata', async () => {
+      const { member, sync, recover } = await approvedMember(false);
+      let finish!: () => void;
+      sync.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+
+      const running = runPostApprovalSyncWithMetadataRecovery(member, contextGraphId, CURATOR_PEER, dialAddress);
+      nudgeJoinApprovalMetadataRecovery(member, contextGraphId, CURATOR_PEER);
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(recover).not.toHaveBeenCalled();
+      // It holds up no recovery from another curator peer.
+      nudgeJoinApprovalMetadataRecovery(member, contextGraphId, '12D3KooWAnotherCuratorPeer');
+      expect(recover.mock.calls).toEqual([[contextGraphId, '12D3KooWAnotherCuratorPeer', undefined]]);
+      recover.mockClear();
+      finish();
+      await running;
+      expect(recover.mock.calls).toEqual([[contextGraphId, CURATOR_PEER, dialAddress]]);
+
+      // The sync has ended, so a nudge starts a recovery again.
+      nudgeJoinApprovalMetadataRecovery(member, contextGraphId, CURATOR_PEER);
+      expect(recover).toHaveBeenCalledTimes(2);
     });
 
     it('ends a retry wait at once when nudged after the floor, and reports a stop', async () => {

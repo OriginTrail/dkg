@@ -34,6 +34,33 @@ export function loadIncidentRecords(root) {
       return records;
     });
 }
+const replayFixtures = [
+  'packages/agent/test/_helpers/rfc64-rollout-agent-harness.ts',
+  'packages/agent/test/_helpers/rfc64-live-replay-pair.ts',
+];
+
+function observedAssertion(root, proof, report, side) {
+  if (report.retainedReport === undefined) {
+    assert.notEqual(proof.id, 'GH-3502', 'GH-3502 requires a retained report');
+    assert.equal(report.assertions.length, 1, 'proof must execute exactly the selected test');
+    return report.assertions[0];
+  }
+  const retained = JSON.parse(bound(root, report.retainedReport));
+  const executed = retained.testResults.flatMap(suite => suite.assertionResults
+    .filter(assertion => assertion.status !== 'pending' && assertion.status !== 'skipped')
+    .map(assertion => ({ file: suite.name, assertion })));
+  assert.equal(executed.length, 1, 'proof must execute exactly the selected test');
+  assert.equal(executed[0].file, '<checkout>/' + proof.test.file, 'wrong proof file');
+  assert.equal(retained.success, side === 'green', 'retained report exit mismatch');
+  // A record may repeat the outcome beside its report. Then both have to say the same.
+  if (report.assertions !== undefined) {
+    assert.deepEqual(report.assertions.map(({ fullName, status }) => ({ fullName, status })),
+      [{ fullName: executed[0].assertion.fullName, status: executed[0].assertion.status }],
+      'the recorded outcome contradicts its retained report');
+  }
+  return executed[0].assertion;
+}
+
 export function validateIncidentClosure(root, records, inventory, { discover = discoverIncidentTests, shards } = {}) {
   assert.ok(Array.isArray(records) && records.length, 'empty incident register');
   assert.equal(new Set(records.map(row => row.id)).size, records.length, 'duplicate incident');
@@ -64,10 +91,14 @@ export function validateIncidentClosure(root, records, inventory, { discover = d
     assert.ok(proof.mutation.old && proof.mutation.old !== proof.mutation.new
       && production.split(proof.mutation.old).length === 2, 'mutation no longer identifies one production guard');
     assert.ok(record.detectors.some(row => row.file === proof.test.file && proof.test.fullName === withDerivedNames(row).fullName), 'proof tests another detector');
+    if (proof.id === 'GH-3502') {
+      const files = new Set(proof.fixtures?.map(fixture => fixture.file));
+      for (const file of replayFixtures) assert.ok(files.has(file), 'missing replay fixture: ' + file);
+    }
+    for (const fixture of proof.fixtures ?? []) bound(root, fixture);
     for (const side of ['red','green']) {
       const report = JSON.parse(bound(root, proof[side]));
-      assert.equal(report.assertions.length, 1, 'proof must execute exactly the selected test');
-      const observed = report.assertions[0];
+      const observed = observedAssertion(root, proof, report, side);
       assert.equal(observed.fullName, proof.test.fullName, 'proof assertion mismatch');
       assert.equal(observed.status, side === 'red' ? 'failed' : 'passed', 'wrong proof outcome');
       if (side === 'red') {

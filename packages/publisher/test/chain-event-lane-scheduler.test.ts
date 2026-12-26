@@ -1,4 +1,5 @@
 import { liveTailCursorPolicy } from '../src/chain-event-cursor-policy.js';
+import { chainEventReplayIdentity } from '../src/chain-event-boundary.js';
 import { describe, expect, it } from 'vitest';
 import {
   activeRpcRequestContext,
@@ -74,7 +75,7 @@ describe('ChainEventPoller scheduler', () => {
     const runner = new ChainEventLaneRunner({ chain: adapter,
       lanes: [{ name: 'allowListUpdates', enabled: () => true, eventTypes: () => ['AllowListUpdated'],
         cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }), cadenceMs: 20,
-        replayLookbackBlocks: 64, dispatch: async (event) => { seen.push(event); } }],
+        replay: { lookbackBlocks: 64, identity: chainEventReplayIdentity }, dispatch: async (event) => { seen.push(event); } }],
       maxRange: 9_000, clock: () => now, log: { info() {}, warn() {}, error() {} } as any });
     await runner.poll();
     expect(seen).toEqual(events);

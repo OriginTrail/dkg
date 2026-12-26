@@ -22,6 +22,7 @@ import {
   GraphManager,
   ExactGraphReadError,
   OxigraphStore,
+  PrivateContentStore,
   StoreSchedulerBusyError,
   type Quad,
   type QueryResult,
@@ -33,6 +34,7 @@ import {
   computePrivateRootV10,
   generateAssertionCreatedMetadata,
   generateGraphKnowledgeAssetMetadata,
+  generateKCMetadata,
   replaceLocallyTrustedKnowledgeAssetControls,
   resolveKnowledgeAssetWorkspaceHead,
   storeKnowledgeAssetOperationPublicQuads,
@@ -347,6 +349,36 @@ describe('graph-scoped finalization handler', () => {
       `ASK { GRAPH <${metaGraph}> { ?s <http://dkg.io/ontology/rootEntity> ?root } }`,
     );
     expect(legacyRoots).toMatchObject({ type: 'boolean', value: false });
+  });
+
+  it.each([
+    { source: 'a finalization message', privatePart: true },
+    { source: 'the chain', privatePart: true },
+    { source: 'a finalization message', privatePart: false },
+    { source: 'the chain', privatePart: false },
+  ])('replaces a root-scoped asset from $source only when its private part is not here (here: $privatePart)', async ({ source, privatePart }) => {
+    const { message, vmGraph } = await stageGraph();
+    const member = 'urn:asset:one';
+    await store.insert(generateKCMetadata(
+      { ual: UAL, contextGraphId: CG, merkleRoot: message.kcMerkleRoot, publisherPeerId: '12D3KooWOwner', accessPolicy: 'ownerOnly', timestamp: new Date(0) },
+      [{ rootEntity: member, kcUal: UAL, tokenId: 1n, publicTripleCount: 1, privateTripleCount: 1 }],
+    ));
+    if (privatePart) {
+      await new PrivateContentStore(store, graphManager).storePrivateTriples(
+        CG, member, [{ subject: member, predicate: 'urn:predicate:value', object: '"hidden"', graph: '' }],
+      );
+    }
+
+    if (source === 'the chain') {
+      expect(await reconcileGraphScoped(makePublicReconcileHandler(message), message)).toBe(privatePart ? 'stale-target' : 'promoted');
+    } else {
+      await handler.handleFinalizationMessage(encodeFinalizationMessage(message), CG, '12D3KooWPublisher');
+    }
+
+    await expectGraphScopedMetadata(`<http://dkg.io/ontology/rootEntity> <${member}> ; <http://dkg.io/ontology/publisherPeerId> "12D3KooWOwner" .`, privatePart);
+    await expectGraphScopedMetadata('<http://dkg.io/ontology/assertionVersion> ?version .', !privatePart);
+    // What the fixture left in this graph is still there exactly when nothing was replaced.
+    await expect(store.query(`ASK { GRAPH <${vmGraph}> { <urn:stale:must-be-replaced> ?p ?o } }`)).resolves.toMatchObject({ value: privatePart });
   });
 
   it('accepts adapter batch metadata when the singleton KA range matches the UAL', async () => {

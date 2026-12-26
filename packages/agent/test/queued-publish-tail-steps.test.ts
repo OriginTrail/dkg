@@ -126,6 +126,7 @@ function harness(options: {
       query: async () => ({ type: 'bindings', bindings: [] }),
       insert: call('stampProvenance()'),
     },
+    writeLocks: new Map(),
     gossip: { publish: call('gossip()') },
     getContextGraphOnChainId: async () => {
       calls.push('readGraphId()');
@@ -199,7 +200,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect((await execute(queued)).localFinalizationComplete).toBe(true);
     expect(clear).toHaveBeenCalledWith(queued.contextGraphId, {
       kind: 'named-lifecycle', identity: { agentAddress: AUTHOR, kaNumber: KA_NUMBER },
-    }, 'documents', expect.any(Object), UAL, '1');
+    }, 'documents', expect.any(Object), UAL, '1', { publicQuads: QUADS, privateMerkleRoot: undefined });
     expect(marker).toHaveBeenCalledWith(queued.contextGraphId, queued.name, effectiveAuthor, 'documents');
     const assertionUri = contextGraphAssertionUri(queued.contextGraphId, effectiveAuthor, queued.name, queued.subGraphName);
     expect(writtenQuads.some(quad => quad.subject === assertionUri)).toBe(true);

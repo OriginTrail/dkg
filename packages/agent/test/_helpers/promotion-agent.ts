@@ -22,9 +22,10 @@ export async function createPromotionAgentForTest(
   agent.config = { rfc64CatalogExecutionPlan: { killSwitchActive: false,
     responsibilityDefaultMode: 'legacy', selectedAuthority: {}, contextGraphModes: {} } };
   agent.defaultAgentAddress = agentAddress;
-  agent.node = { peerId: { toString: () => peerId } };
+  agent.node = { peerId };
   agent.store = store;
   agent.publisher = publisher;
+  agent.writeLocks = publisher.writeLocks;
   if (chain) agent.chain = chain;
   agent.log = { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() };
   agent.prepareAtomicAssertionShare = async () => undefined;

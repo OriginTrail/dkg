@@ -39,6 +39,7 @@ export type ConfirmedCatalogObligationPendingResponseV1 = ConfirmedCatalogObliga
 export type KnowledgeAssetPublishResponse = OrdinaryKnowledgeAssetPublishResponse | ConfirmedCatalogObligationPendingResponseV1;
 
 export interface OrdinaryKnowledgeAssetPublishResponse {
+  publishAttribution?: import('@origintrail-official/dkg-chain').PublishAttribution;
   readonly catalogObligationPending?: false;
   readonly code?: string;
   kaId?: string;

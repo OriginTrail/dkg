@@ -4,8 +4,7 @@
 // legacy durable lane, or the graph's RFC-64 catalog receiver. The host bridge
 // asks the agent; the worker keeps the answers of one run.
 
-import type { DurableSyncResult } from '@origintrail-official/dkg-agent';
-import type { CatchupPlaneNotAttempted } from './catchup-runner.js';
+import { catchupPhaseResponded, type DurableSyncResult } from '@origintrail-official/dkg-agent';
 
 /**
  * A requested plane that no peer was asked for, because this node does not
@@ -13,13 +12,14 @@ import type { CatchupPlaneNotAttempted } from './catchup-runner.js';
  * skipped as already proven.
  *
  * `durable: 'catalog-owned'`: the graph's active RFC-64 catalog receiver owns
- * its VM here, so the agent refused the legacy durable lane on every request
+ * its VM here, including when legacy sync is disabled. The host declined every request
  * of the run and no peer ran it. The catalog delivers the VM on its own. The
  * run holds no evidence about the VM either way, and nothing marks the plane
  * verified from it.
  */
 export interface CatchupPlanesNotAttempted {
-  readonly durable?: 'catalog-owned';
+  readonly durable?: 'catalog-owned' | 'disabled';
+  readonly sharedMemory?: 'disabled';
 }
 
 /**
@@ -53,22 +53,25 @@ export async function catalogOwnsDurablePlane(agent: any, contextGraphId: string
     && !(await legacyDurableSyncAllowed(agent, contextGraphId));
 }
 
-/** One durable answer across the Worker RPC: a peer's result, or the host's refusal. */
-type DurableAnswer = DurableSyncResult | CatchupPlaneNotAttempted;
-
-/** The host's refusal of a durable request (`isCatchupPlaneNotAttempted`). */
-function isRefusal(answer: DurableAnswer): answer is CatchupPlaneNotAttempted {
-  return 'kind' in answer && answer.kind === 'catchup-plane-not-attempted';
-}
+export type DurableReply = DurableSyncResult;
+export type CatchupDurableResult = Omit<DurableSyncResult, 'notAttempted'>;
 
 /**
  * The host's answers to one run's durable requests. The run reports its VM
  * plane as the catalog's only when no peer ran the plane (a failed attempt
- * ran it), the host refused its durable requests as catalog-authoritative,
+ * ran it), the host reported a disabled or catalog-authoritative lane,
  * and the host confirms ownership once the walk is over.
  */
+function admissionOnly(answer: CatchupDurableResult): boolean {
+  return !!answer.deferredBackpressure && !catchupPhaseResponded(answer) && !answer.deniedPhases
+    && !answer.checkpointAdvances && !answer.failedPeers && !answer.fetchedDataTriples
+    && !answer.fetchedMetaTriples && !answer.insertedTriples && !answer.timedOutPhases;
+}
+
 export class CatchupDurableRequests {
   #refusedAsCatalogAuthoritative = 0;
+  #disabled = false;
+  #skipped = false;
 
   #attempted = 0;
 
@@ -81,12 +84,12 @@ export class CatchupDurableRequests {
    * Ask one peer and {@link record} its answer, noting what the walk needs
    * before it leaves a peer still answering (`catchup-straggler-settle.ts`).
    */
-  async ask(peerId: string, send: () => Promise<DurableAnswer>): Promise<DurableAnswer> {
+  async ask(peerId: string, send: () => Promise<DurableReply>): Promise<CatchupDurableResult | null> {
     this.#open.add(peerId);
     try {
-      const answer = await send();
-      if (!isRefusal(answer)) this.#ran.add(peerId);
-      return this.record(answer);
+      const answer = this.record(await send());
+      if (answer && !admissionOnly(answer)) this.#ran.add(peerId);
+      return answer;
     } finally {
       this.#open.delete(peerId);
     }
@@ -98,18 +101,20 @@ export class CatchupDurableRequests {
   }
 
   /**
-   * Count one answer. A refusal is returned as it came. A peer's result may
+   * Count one answer. A local refusal supplies no peer evidence. A peer's result may
    * arrive without `verifiedPrivateOnlyResponses` (the RPC is structured-cloned
    * from the host, which proves nothing about the shape), so it is set to a
    * number here and accumulation never has to guard it.
    */
-  record(answer: DurableAnswer): DurableAnswer {
-    if (isRefusal(answer)) {
-      if (answer.reason === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;
-      return answer;
+  record(reply: DurableReply): CatchupDurableResult | null {
+    if (reply.notAttempted) {
+      if (reply.notAttempted === 'durable-disabled') this.#disabled = true;
+      if (reply.notAttempted === true) this.#skipped = true;
+      if (reply.notAttempted === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;
+      return null;
     }
-    this.#attempted += 1;
-    return { ...answer, verifiedPrivateOnlyResponses: answer.verifiedPrivateOnlyResponses ?? 0 };
+    if (!admissionOnly(reply)) this.#attempted += 1;
+    return { ...reply, verifiedPrivateOnlyResponses: reply.verifiedPrivateOnlyResponses ?? 0 };
   }
 
   /**
@@ -122,8 +127,12 @@ export class CatchupDurableRequests {
   async report(
     catalogOwns: () => Promise<unknown>,
   ): Promise<{ planesNotAttempted?: CatchupPlanesNotAttempted }> {
-    if (this.#refusedAsCatalogAuthoritative === 0 || this.#attempted > 0) return {};
-    const owned = await catalogOwns().then((answer) => answer === true, () => false);
-    return owned ? { planesNotAttempted: { durable: 'catalog-owned' } } : {};
+    if (this.#attempted > 0) return {};
+    if ((this.#refusedAsCatalogAuthoritative > 0 || this.#disabled)
+      && await catalogOwns().then(answer => answer === true, () => false)) {
+      return { planesNotAttempted: { durable: 'catalog-owned' } };
+    }
+    return this.#disabled && !this.#skipped && !this.#refusedAsCatalogAuthoritative
+      ? { planesNotAttempted: { durable: 'disabled' } } : {};
   }
 }

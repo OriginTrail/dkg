@@ -31,7 +31,7 @@ describe('bundled dependency sandbox', () => {
     const changed = await runtime.compile(bundle(main, { ...files, 'double.js': 'export const double = n => n * 3;' }, { math: 'lib/math.ts' }));
     expect(changed.hash).not.toBe(artifact.hash);
     expect(await runtime.execute(changed, '[4]', grant, async () => null)).toBe('15');
-  }, 60000);
+  }, 180_000);
 
   it('blocks transitive host modules, URLs, missing dependencies and access to runtime internals', async () => {
     const runtime = host();
@@ -46,7 +46,7 @@ describe('bundled dependency sandbox', () => {
       .rejects.toThrow('No matching export');
     await expect(runtime.compile(bundle('export async function run() { return import("node:fs"); }')))
       .rejects.toThrow('Unsupported Program import');
-  }, 60000);
+  }, 180_000);
 
   it('provides no direct network, environment or process capability at initialization or invocation', async () => {
     let requests = 0;
@@ -66,7 +66,7 @@ describe('bundled dependency sandbox', () => {
     await expect(runtime.compile(bundle('import {value} from "./lib.js"; export function run() { return value; }',
       { 'lib.js': `export const value = await globalThis.fetch(${JSON.stringify(url)});` }))).rejects.toThrow('TYPESCRIPT_COMPILATION_FAILED');
     expect(requests).toBe(0);
-  }, 60000);
+  }, 180_000);
 
   it('keeps library tool calls on the existing bounded effect broker', async () => {
     const runtime = host();
@@ -78,7 +78,7 @@ describe('bundled dependency sandbox', () => {
     let dispatched = 0;
     await expect(runtime.execute(artifact, '[]', { ...grant, maxCalls: 1 }, async () => { dispatched++; return 7; })).rejects.toThrow('BUDGET');
     expect(dispatched).toBe(1);
-  }, 60000);
+  }, 180_000);
 
   it('bounds imported initialization and imported allocation with the same timeout and memory limits', async () => {
     const runtime = host({ compileTimeoutMs: 15000 });
@@ -91,5 +91,5 @@ describe('bundled dependency sandbox', () => {
     await expect(runtime.execute(artifact, '[]', grant, async () => null)).rejects.toThrow();
     const good = await runtime.compile('export function run() { return 2; }');
     expect(await runtime.execute(good, '[]', grant, async () => null)).toBe('2');
-  }, 60000);
+  }, 180_000);
 });

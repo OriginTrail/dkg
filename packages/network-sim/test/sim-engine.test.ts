@@ -1,6 +1,6 @@
 /**
  * Unit tests for sim-engine: devnetAuthTokenPath, fmtError, and HTTP handler.
- * E2E test (when devnet is running) is in sim-engine.e2e.test.ts.
+ * The server routes and their answers are in sim-engine-execution.test.ts.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Readable } from 'node:stream';

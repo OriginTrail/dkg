@@ -25,7 +25,8 @@ import { joinDelegationScope } from './dkg-agent-helpers.js';
 import { strip, stripLiteral } from './dkg-agent-utils.js';
 import type { ContextGraphDelegationMeta, ContextGraphMetaRecord } from './internal/context-graph-meta-record.js';
 import { createMainThreadTimeSlice } from './main-thread-time-slice.js';
-import { parsePrivateRosterGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
+import { FORMER_MEMBER_PREDICATES, judgeFormerMembers, settleFormerMembers, type PendingReadmissions } from './member-readmission.js';
+import { newestStatedGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /**
  * The whole signed delegation in one row of its subject, next to the plain rows.
@@ -225,7 +226,7 @@ function heldListChecksOf(host: object): Map<string, number> {
 }
 
 /** Ask each graph's curator for its member list, in the background; without an answer nothing changes. */
-export function askCuratorsForMembers(host: PeerMetadataHost, contextGraphIds: readonly string[]): void {
+export function askCuratorsForMembers(host: PeerMetadataHost, contextGraphIds: Iterable<string>): void {
   for (const id of contextGraphIds) {
     void host.refreshMetaFromCurator(id)
       .then((answered) => { if (answered) heldListChecksOf(host).set(id, Infinity); }, () => {});
@@ -249,6 +250,7 @@ export async function approvingCuratorPeerId(host: object, contextGraphId: strin
 }
 
 export interface PeerMetadataHost extends CuratorPeerHost {
+  readonly store: TripleStore;
   readonly localAgents: ReadonlyMap<string, unknown>;
   readonly chain?: { readonly deploymentId?: string };
   getCgMeta(contextGraphId: string): Promise<ContextGraphMetaRecord>;
@@ -258,9 +260,9 @@ export interface PeerMetadataHost extends CuratorPeerHost {
 }
 
 const META_GRAPH = /^did:dkg:context-graph:(.+)\/_meta$/u;
-/** Taking access away needs no proof, so revocations are not here. */
+/** The rows about removed members admit nobody; {@link judgeFormerMembers} compares them. */
 const MEMBER_ROWS: ReadonlySet<string> = new Set(
-  [...ACCESS_ROW_ROOT_PREDICATES].filter((predicate) => predicate !== DKG_ONTOLOGY.DKG_REVOKED_AGENT),
+  [...ACCESS_ROW_ROOT_PREDICATES].filter((predicate) => !FORMER_MEMBER_PREDICATES.has(predicate)),
 );
 /** Who is asked for the member list: the first definition a node holds keeps them. */
 const OWNER_ROWS: ReadonlySet<string> = new Set([DKG_ONTOLOGY.DKG_CREATOR, DKG_ONTOLOGY.DKG_CURATOR]);
@@ -271,7 +273,7 @@ const walletOfDid = (did: string): string | undefined => {
 };
 
 /** The one wallet this node takes as the graph's curator: the id's own, unless the held definition differs. */
-function curatorWalletOf(contextGraphId: string, own: ContextGraphMetaRecord): string | undefined {
+export function curatorWalletOf(contextGraphId: string, own: ContextGraphMetaRecord): string | undefined {
   const structural = walletOfDid(deriveCuratorDidFromCgId(contextGraphId) ?? '');
   const held = own.curators.map(walletOfDid);
   if (structural !== undefined) return held.length === 0 || held.includes(structural) ? structural : undefined;
@@ -280,12 +282,10 @@ function curatorWalletOf(contextGraphId: string, own: ContextGraphMetaRecord): s
 
 /** Whether one of the list versions a page states is newer than the one held, or the held one can't be read. */
 async function statesNewerList(host: PeerMetadataHost, contextGraphId: string, stated: readonly Quad[]): Promise<boolean> {
-  const versions = stated.flatMap(({ object }) => {
-    try { return [parsePrivateRosterGeneration(object)]; } catch { return []; }
-  });
-  if (versions.length === 0) return false;
+  const newest = newestStatedGeneration(stated);
+  if (newest === undefined) return false;
   const held = await host.readRfc64PrivateRosterVersionV1(contextGraphId).then((version) => BigInt(version), () => undefined);
-  return held === undefined || versions.some((version) => version > held);
+  return held === undefined || newest > held;
 }
 
 /**
@@ -315,9 +315,17 @@ export async function unprovenDelegations(
   return unproven;
 }
 
+export interface AdmittedPeerMetadata {
+  /** The part of the page this node stores. */
+  readonly quads: Quad[];
+  /** The graphs whose member list this node should ask the curator for. */
+  readonly askCurator: ReadonlySet<string>;
+  /** What is left to do once the page is stored, by graph. For {@link settlePeerMetadata}. */
+  readonly pending: ReadonlyMap<string, PendingReadmissions>;
+}
+
 /**
- * The part of a peer's metadata page this node stores, and the graphs whose
- * member list it should ask the curator for.
+ * Decide what this node takes from a peer's metadata page. Nothing is stored here.
  *
  * A private graph's member list comes from its curator: with the curator's
  * refresh, or in a page from a peer proven to be the curator's. Any other page
@@ -331,13 +339,13 @@ export async function admitPeerMetadata(
   host: PeerMetadataHost,
   quads: Quad[],
   fromPeerId: string | undefined,
-): Promise<{ readonly quads: Quad[]; readonly askCurator: readonly string[] }> {
+): Promise<AdmittedPeerMetadata> {
   const governed = new Map<string, Quad[]>();
   for (const quad of quads) {
     const contextGraphId = META_GRAPH.exec(quad.graph)?.[1];
     if (contextGraphId === undefined) continue;
     const isRootRow = quad.subject === contextGraphDataGraphUri(contextGraphId)
-      && (MEMBER_ROWS.has(quad.predicate) || OWNER_ROWS.has(quad.predicate)
+      && (ACCESS_ROW_ROOT_PREDICATES.has(quad.predicate) || OWNER_ROWS.has(quad.predicate)
         || quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
     const isDelegation = quad.predicate === SIGNED_DELEGATION_PREDICATE && quad.subject.startsWith(memberDelegationPrefix(contextGraphId));
     // Join requests are the curator's own records; no node serves them.
@@ -346,11 +354,10 @@ export async function admitPeerMetadata(
     if (rows === undefined) governed.set(contextGraphId, [quad]);
     else rows.push(quad);
   }
-  if (governed.size === 0) return { quads, askCurator: [] };
-
+  const askCurator = new Set<string>();
+  const pending = new Map<string, PendingReadmissions>();
   const dropped = new Set<Quad>();
   const added: Quad[] = [];
-  const askCurator: string[] = [];
   for (const [contextGraphId, rows] of governed) {
     const known = await host.getCgMeta(contextGraphId);
     const policy = known.accessPolicy?.trim().toLowerCase();
@@ -374,21 +381,24 @@ export async function admitPeerMetadata(
     if (holdsOthers && known.onChainId === undefined && (own.creators.length === 1 || approvingPeerId !== undefined)
       && (checks.get(contextGraphId) ?? 0) <= Date.now()) {
       checks.set(contextGraphId, Date.now() + HELD_LIST_CHECK_RETRY_MS);
-      askCurator.push(contextGraphId);
+      askCurator.add(contextGraphId);
     }
     const unproven = await unprovenDelegations(contextGraphId, host.chain?.deploymentId, rows,
       fromCurator ? undefined : { held: known.delegations, limit: MAX_NEW_DELEGATIONS_PER_INSERT });
-    for (const quad of unproven) dropped.add(quad);
+    const former = await judgeFormerMembers(host.store, contextGraphId, rows, fromCurator ? 'curator-page' : 'other-node');
+    if (former.pending !== undefined) pending.set(contextGraphId, former.pending);
+    for (const quad of [...unproven, ...former.outdated]) dropped.add(quad);
+    added.push(...former.added);
+    if (former.askCurator) askCurator.add(contextGraphId);
     if (fromCurator) {
       if (!holdsOthers) checks.set(contextGraphId, Infinity);
       continue;
     }
     let gated = known.hasAgentGate || known.hasPeerGate;
     let droppedMemberRow = false;
-    const listVersions = rows.filter((quad) => quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
-    if (!askCurator.includes(contextGraphId) && await statesNewerList(host, contextGraphId, listVersions)) askCurator.push(contextGraphId);
+    if (!askCurator.has(contextGraphId) && await statesNewerList(host, contextGraphId, rows)) askCurator.add(contextGraphId);
     for (const quad of rows) {
-      if (quad.predicate === SIGNED_DELEGATION_PREDICATE) continue;
+      if (quad.predicate === SIGNED_DELEGATION_PREDICATE || FORMER_MEMBER_PREDICATES.has(quad.predicate)) continue;
       const value = stripLiteral(quad.object);
       if (OWNER_ROWS.has(quad.predicate) && quad.subject === contextGraphDataGraphUri(contextGraphId)) {
         const held = heldOwner.get(quad.predicate);
@@ -404,7 +414,7 @@ export async function admitPeerMetadata(
       dropped.add(quad);
       if (!MEMBER_ROWS.has(quad.predicate)) continue;
       droppedMemberRow = true;
-      if (!heldMembers.has(value.toLowerCase()) && !askCurator.includes(contextGraphId)) askCurator.push(contextGraphId);
+      if (!heldMembers.has(value.toLowerCase())) askCurator.add(contextGraphId);
     }
     // Without a policy, a member list is what makes a graph private: keep it gated, for nobody.
     const root = contextGraphDataGraphUri(contextGraphId);
@@ -414,6 +424,11 @@ export async function admitPeerMetadata(
       added.push({ subject: root, predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: `"${ZERO_ADDRESS}"`, graph: rows[0]!.graph });
     }
   }
-  if (dropped.size === 0) return { quads, askCurator };
-  return { quads: [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator };
+  const unchanged = dropped.size === 0 && added.length === 0;
+  return { quads: unchanged ? quads : [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator, pending };
+}
+
+/** The other half of {@link admitPeerMetadata}, once the page is stored: the members it takes back count again. */
+export async function settlePeerMetadata(store: TripleStore, { pending }: AdmittedPeerMetadata): Promise<void> {
+  for (const [contextGraphId, readmissions] of pending) await settleFormerMembers(store, contextGraphId, readmissions);
 }

@@ -7,8 +7,9 @@
 #
 #   1. REQUEST VALIDATION — verify-batch without explicit quads is
 #      rejected because local graph reconstruction is not batch-scoped.
-#      The happy path then calls verify-batch with exact caller-supplied
-#      plaintext quads and must return ok=true.
+#      The happy path first reads the 5 published quads in the member's
+#      own verifiable memory, then calls verify-batch with them and must
+#      return ok=true for every published root.
 #
 #   2. ROOT-MISMATCH — Member calls verify-batch with a forged set of
 #      quads (adds an injected triple) but the real expectedRoot.
@@ -17,7 +18,11 @@
 #   3. REJECTION GOSSIP — On the failed verify, member calls
 #      POST /api/knowledge-assets/batch-rejections/report. The endpoint
 #      writes a structured BatchRejected record into SWM. We then query
-#      the local SWM via /api/query and confirm the record is present.
+#      the member's SWM via /api/query and confirm the record is present.
+#      This script can't show that the record reaches another node: it runs
+#      the member in the legacy receiver lane, and the other nodes, in the
+#      catalog lane, reject root-scope shares of that lane for a public CG.
+#      devnet-test-rfc38-e2e.sh reads a record on a node that didn't report it.
 #
 # Talks ONLY to the daemon HTTP API + Hardhat RPC.
 
@@ -29,11 +34,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
 # shellcheck source=devnet-curated-join-helpers.sh
 source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
 MEMBER_NODE=6
-EVM_RPC="http://127.0.0.1:8545"
+EVM_RPC="http://127.0.0.1:${HARDHAT_PORT:-8545}"
 
 log()  { echo "[lu8-validate] $*"; }
 warn() { echo "[lu8-validate] WARN: $*" >&2; }
@@ -180,23 +187,7 @@ log "✓ published txHash=$TX_HASH merkleRoot=$MERKLE_ROOT"
 # seeing its metadata. Install the curator's registered graph through the
 # replica subscription route; a foreign wallet-scoped create cannot do that.
 log "Member subscribes to the curator's registered public CG..."
-SUBSCRIBED=""
-for attempt in $(seq 1 12); do
-  SUB_RESPONSE_WITH_STATUS=$(api_call_with_status "$MEMBER_NODE" POST /api/context-graph/subscribe "$(cat <<EOF
-{ "contextGraphId": "$PUB_CG", "includeSharedMemory": true }
-EOF
-)")
-  SUB_STATUS=$(printf '%s\n' "$SUB_RESPONSE_WITH_STATUS" | tail -n 1)
-  SUB_RESPONSE=$(printf '%s\n' "$SUB_RESPONSE_WITH_STATUS" | sed '$d')
-  SUBSCRIBED=$(parse_json "$SUB_RESPONSE" '.subscribed' 2>/dev/null || true)
-  [ "$SUB_STATUS" = 200 ] && [ "$SUBSCRIBED" = "$PUB_CG" ] && break
-  case "$SUB_STATUS" in
-    429|503) log "member subscribe attempt $attempt deferred (HTTP $SUB_STATUS)" ;;
-    *) fail "member subscribe failed (HTTP $SUB_STATUS): $SUB_RESPONSE" ;;
-  esac
-  sleep 5
-done
-[ "$SUBSCRIBED" = "$PUB_CG" ] || fail "member did not subscribe to the curator graph: $SUB_RESPONSE"
+rfc38_subscribe "$MEMBER_NODE" "$PUB_CG"
 MEMBER_ACTIVE=false
 for _ in $(seq 1 30); do
   MEMBER_ACTIVE=$(api_call "$MEMBER_NODE" GET /api/context-graph/subscriptions | \
@@ -266,17 +257,14 @@ else
   fail "verify-batch missing-quads response did not mention explicit quads requirement: $VERIFY_MISSING_QUADS"
 fi
 
-# Exercise the explicit-quads path (caller-supplied plaintext). This is the
-# path a member uses after catchup once they've decrypted ciphertext, and is
-# the only path that's batch-scoped for the verifier API.
-log "Calling verify-batch with explicit caller-supplied quads (member-side simulation)..."
-if devnet_verify_each_published_root "$MEMBER_NODE" "$PUB_CG" "$QUADS"; then
-  EXPLICIT_OK=true
-  log "✓ Scenario 1b: explicit-quads verify ok=true for all published roots (member can verify once it has the plaintext)"
-else
-  EXPLICIT_OK=false
-  warn "explicit-quads verify failed for one or more roots"
-fi
+# Exercise the explicit-quads path, the only one that's batch-scoped for the
+# verifier API. The member verifies what it holds: the verify call alone would
+# say nothing about the member, as it only hashes what the caller passes.
+RFC38_LAYER=verifiable-memory rfc38_wait_quads "$MEMBER_NODE" "$PUB_CG" "$QUADS" member
+log "Calling verify-batch with the quads the member holds..."
+devnet_verify_each_published_root "$MEMBER_NODE" "$PUB_CG" "$QUADS" \
+  || fail "explicit-quads verify failed for one or more roots"
+log "✓ Scenario 1b: explicit-quads verify ok=true for all published roots"
 
 # ===========================================================================
 # SCENARIO 2 — Root-mismatch detection.
@@ -358,25 +346,9 @@ for attempt in $(seq 1 36); do
 done
 [ -n "$REPORT_DIGEST" ] || fail "member graph declaration did not recover for rejection reporting: $REPORT_RESP"
 log "report response: $REPORT_RESP"
-REPORT_GOSSIPED=$(parse_json "$REPORT_RESP" '.gossiped')
-log "✓ Rejection record minted: digest=$REPORT_DIGEST gossiped=$REPORT_GOSSIPED"
-
-sleep 2
-
-log "Querying member's local SWM for the rejection record..."
-QUERY_RESP=$(api_call "$MEMBER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$PUB_CG",
-  "graphSuffix": "_shared_memory",
-  "sparql": "SELECT ?p ?o WHERE { <did:dkg:batch-rejection:$REPORT_DIGEST> ?p ?o }" }
-EOF
-)")
-log "rejection record query: $QUERY_RESP"
-BINDING_COUNT=$(printf '%s' "$QUERY_RESP" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{const j=JSON.parse(d);console.log((j?.result?.bindings||[]).length)}catch{console.log(0)}})')
-if [ "$BINDING_COUNT" -ge 4 ]; then
-  log "✓ Scenario 3: BatchRejection record present in SWM ($BINDING_COUNT triples)"
-else
-  warn "expected ≥4 triples for the rejection record; got $BINDING_COUNT"
-fi
+[ "$(parse_json "$REPORT_RESP" '.gossiped')" = true ] || fail "the rejection record was not written to shared memory: $REPORT_RESP"
+rfc38_wait_rejection_record "$MEMBER_NODE" "$PUB_CG" "$REPORT_DIGEST" "the reporting member"
+log "✓ Scenario 3: rejection record minted and shared: digest=$REPORT_DIGEST"
 
 log ""
 log "================================================================"
@@ -385,7 +357,7 @@ log "================================================================"
 log "  Public CG:    did:dkg:context-graph:$PUB_CG (onChainId=$ON_CHAIN_ID)"
 log "  Tx Hash:      $TX_HASH"
 log "  MerkleRoot:   $MERKLE_ROOT"
-log "  Verify ok:    $EXPLICIT_OK  (scenario 1b)"
+log "  Verify ok:    true for all roots, with the member's own data  (scenario 1b)"
 log "  Forged reason: $BAD_REASON  (scenario 2)"
 log "  Rejection digest: $REPORT_DIGEST  (scenario 3)"
 log "================================================================"

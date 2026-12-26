@@ -121,7 +121,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
     });
     await agent.setRequesterJoinRequestPending(CONTEXT_GRAPH, member, generation('1'), CURATOR_PEER);
     if (options.approve !== false) {
-      await agent.applyRequesterJoinDecision(CONTEXT_GRAPH, member, generation('1'), 'approved', CURATOR_PEER);
+      await agent.decideRequesterJoinRequest(CONTEXT_GRAPH, member, generation('1'), 'approved', CURATOR_PEER);
       internalsOf(agent).localApprovedAgentByCG.set(CONTEXT_GRAPH, member);
     }
     const acceptance = await publicAcceptance(member);
@@ -288,6 +288,21 @@ describe('a join approval whose member list is pending (#3421)', () => {
       await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, { reRequest: true }))
         .resolves.toEqual({ delivered: 1, errors: [] });
       expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER);
+    });
+
+    it('is what a request of the node\'s own comes to as well, which then counts as sent', async () => {
+      const { member, address } = await approvedMember();
+      vi.spyOn(member, 'ensureProfilePublished').mockResolvedValue(undefined);
+      const recorded = vi.spyOn(member, 'setAutomaticJoinRequestPending');
+      const automatic = { isNext: () => true, isWanted: () => true };
+
+      await expect(member.forwardAutomaticJoinRequest(CONTEXT_GRAPH, address, CURATOR_PEER, automatic)).resolves.toEqual({
+        kind: 'delivery',
+        delivery: expect.objectContaining({ delivered: 0, alreadyMember: true, approvedMetadataPending: true }),
+      });
+      await expect(member.sendListedMemberJoin(CONTEXT_GRAPH, address, CURATOR_PEER, automatic))
+        .resolves.toEqual({ kind: 'sent' });
+      expect(recorded).not.toHaveBeenCalled();
     });
   });
 
@@ -458,7 +473,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const settle = await watchCuratorSnapshotForApprovedMember(member, CONTEXT_GRAPH, CURATOR_PEER, acceptance);
       // The member asked again and the curator approved the new request.
       await member.setRequesterJoinRequestPending(CONTEXT_GRAPH, address, generation('2'), CURATOR_PEER);
-      await member.applyRequesterJoinDecision(CONTEXT_GRAPH, address, generation('2'), 'approved', CURATOR_PEER);
+      await member.decideRequesterJoinRequest(CONTEXT_GRAPH, address, generation('2'), 'approved', CURATOR_PEER);
 
       await settle!(snapshot('public', [CURATOR_AGENT]));
 
@@ -474,7 +489,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const settle = await watchCuratorSnapshotForApprovedMember(member, CONTEXT_GRAPH, CURATOR_PEER, acceptance);
       // The same signed request went to another curator, which approved it.
       await member.setRequesterJoinRequestPending(CONTEXT_GRAPH, address, generation('1'), OTHER_CURATOR_PEER);
-      await member.applyRequesterJoinDecision(CONTEXT_GRAPH, address, generation('1'), 'approved', OTHER_CURATOR_PEER);
+      await member.decideRequesterJoinRequest(CONTEXT_GRAPH, address, generation('1'), 'approved', OTHER_CURATOR_PEER);
 
       await settle!(snapshot('public', [CURATOR_AGENT]));
 

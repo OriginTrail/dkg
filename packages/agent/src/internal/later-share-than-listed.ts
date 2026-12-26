@@ -20,17 +20,22 @@ import {
   computeKaProjectionDigestV1, encodeCanonicalCgSharedPublicRootProjectionV1, unpackDeterministicRootlessKnowledgeAssetId,
   type AuthorCatalogRowV1, type AuthorCatalogScopeV1, type VerifiedCatalogSealBindingSnapshotV1, type VerifiedCatalogSealBindingV1,
 } from '@origintrail-official/dkg-core';
-import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
+import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
-import type { Rfc64SemanticTransitionPreimageV1 } from '../rfc64/catalog-semantic-authority-transition-v1.js';
+import {
+  readExactSealSubjectRowsV1, snapshotRfc64SemanticTransitionV1,
+  type Rfc64SemanticTransitionLocationV1, type Rfc64SemanticTransitionPreimageV1,
+} from '../rfc64/catalog-semantic-authority-transition-v1.js';
 import { graphHoldsContent, resolveStoredHead, sharedAtOf } from '../sync/requester/swm-stored-head-proof.js';
 
-/** What the store had at a row's place before the list was applied. */
+/** What the store had at a row's place when its turn came, before the list wrote to it. */
 type Held = Readonly<Rfc64SemanticTransitionPreimageV1>;
 type Scope = Readonly<AuthorCatalogScopeV1>;
 type Row = Readonly<AuthorCatalogRowV1>;
+/** The places that a list did not write to, each with the write lock of its asset. */
+type Kept = Map<Held, string>;
 
 /** The listed content of the rows whose later share this node kept. */
 const listedContent = new WeakMap<VerifiedCatalogSealBindingV1, readonly Quad[]>();
@@ -40,12 +45,24 @@ export const listedContentOfKeptRowV1 = (binding: VerifiedCatalogSealBindingV1):
   listedContent.get(binding);
 
 /**
+ * What the store has at a place now, for the decision about it. The caller holds the asset's write lock, so no share can
+ * arrive before the decision is carried out. The journal takes it, so that a rollback gives back what was there.
+ */
+export async function readHeldUnderLockV1(
+  store: TripleStore, journal: Held[], place: Readonly<Rfc64SemanticTransitionLocationV1>,
+): Promise<Held> {
+  const [held] = await snapshotRfc64SemanticTransitionV1(store, [place]);
+  journal.push(held!);
+  return held!;
+}
+
+/**
  * How a listed row counts as applied while this node keeps its later share, or
  * undefined if the listed content has to be written. `kept` takes the places
  * that the list did not touch: a rollback leaves them alone, too.
  */
 export async function keepLaterShareThanListedV1<Evidence>(
-  store: TripleStore, scope: Scope, held: Held, kept: Set<Held>,
+  store: TripleStore, scope: Scope, held: Held, kept: Kept,
   listed: Readonly<{
     row: Row; sealBinding: VerifiedCatalogSealBindingSnapshotV1; sealBindingCapability: VerifiedCatalogSealBindingV1;
     projectionBytes: Uint8Array; expectedEvidence: Evidence;
@@ -53,7 +70,7 @@ export async function keepLaterShareThanListedV1<Evidence>(
 ): Promise<Readonly<{ swmGraph: string; publicQuadsDigest: string; evidence: Evidence }> | undefined> {
   const finishedAt = Date.parse(listed.sealBinding.seal.assertionFinalizedAt);
   if (!await holdsOtherShare(store, scope, held, listed.row, finishedAt)) return undefined;
-  kept.add(held);
+  kept.set(held, writeLockOf(scope, listed.row));
   const quads = parseNQuads(new TextDecoder().decode(listed.projectionBytes));
   listedContent.set(listed.sealBindingCapability, quads);
   return { swmGraph: held.swmGraph, publicQuadsDigest: workspacePublicQuadsDigest(quads), evidence: listed.expectedEvidence };
@@ -65,19 +82,37 @@ export async function keepLaterShareThanListedV1<Evidence>(
  * Only the seal goes then. It came with the row, and a seal that no row names
  * would stop the first list that this node takes after it has lost its place.
  */
-export async function endRowBesideLaterShareV1(store: TripleStore, scope: Scope, held: Held, kept: Set<Held>, row: Row): Promise<boolean> {
+export async function endRowBesideLaterShareV1(store: TripleStore, scope: Scope, held: Held, kept: Kept, row: Row): Promise<boolean> {
   if (!await holdsOtherShare(store, scope, held, row, 0)) return false;
-  kept.add(held);
+  kept.set(held, writeLockOf(scope, row));
   await deleteByPatternWithoutCount(store, { graph: held.sealMetaGraph, subject: held.sealSubject },
     { source: 'rfc64-public-catalog-native-deactivation' });
   return true;
 }
 
-/** When a list is taken back, the kept shares stay as they are, and their rows have their seals again. */
-export async function restoreSealsBesideLaterSharesV1(store: TripleStore, kept: ReadonlySet<Held>): Promise<void> {
-  const seals = [...kept].flatMap(({ sealQuads }) => sealQuads.map(quad => ({ ...quad })));
-  if (seals.length > 0) await store.insert(seals, { source: 'rfc64-public-catalog-transition-rollback' });
+/**
+ * When a list is taken back, the kept shares stay as they are, and their rows
+ * have their seals again. A share that arrived since then may have brought a
+ * seal of its own to the same place. That one stays, because the rows of two
+ * seals together are not a valid seal.
+ */
+export async function restoreSealsBesideLaterSharesV1(
+  store: TripleStore, writeLocks: Map<string, Promise<void>>, kept: ReadonlyMap<Held, string>,
+): Promise<void> {
+  const source = 'rfc64-public-catalog-transition-rollback';
+  for (const [{ sealMetaGraph, sealSubject, sealQuads }, lock] of kept) {
+    if (sealQuads.length === 0) continue;
+    await withKeyedLocks(writeLocks, [lock], async () => {
+      const now = await readExactSealSubjectRowsV1(store, sealMetaGraph, sealSubject, source);
+      // What a removal that was cut short has left of the same seal is completed.
+      const isOther = now.some(row => !sealQuads.some(quad => quad.predicate === row.predicate && quad.object === row.object));
+      if (!isOther && now.length < sealQuads.length) await store.insert(sealQuads.map(quad => ({ ...quad })), { source });
+    });
+  }
 }
+
+const writeLockOf = (scope: Scope, row: Row): string => swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName ?? undefined,
+  unpackDeterministicRootlessKnowledgeAssetId(scope.networkId, BigInt(row.kaId)).ual);
 
 /** Whether the store has a share of the row's asset, with its content, that is newer or was made after `since`. */
 async function holdsOtherShare(store: TripleStore, scope: Scope, held: Held, row: Row, since: number): Promise<boolean> {

@@ -12,8 +12,12 @@
  */
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
+import { EVMChainAdapter } from '@origintrail-official/dkg-chain';
+import { Interface } from 'ethers';
+import { startLoopbackRpc } from '../../chain/test/loopback-rpc-harness.js';
 import type { ChainAdapter, PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import {
+  activeRpcRequestAbortSignal, activeRpcRequestContext,
   ChainRpcTransportError,
   RpcEndpointsExhaustedError,
   createRpcTimeoutError,
@@ -23,14 +27,15 @@ import type { AsyncLiftChainProofLookup, DKGPublisher, LiftJob } from '@origintr
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   createChainProofResolver,
-  hasChainPublishLookup,
+  hasChainPublishLookup, walletRecoveryProbe, RecoveryChains, runRecoveryRepair,
   hasChainRecoveryCapabilityFor,
   type PublisherChainAdapters,
 } from '../src/publisher-chain-proof.js';
+import { walletResources } from '../src/publisher-wallet-index.js';
 import { createKnowledgeAssetVmPublishRecoveryResolver } from '../src/publisher-runner.js';
 
 const TX_HASH = `0x${'ab'.repeat(32)}` as `0x${string}`;
-const WALLET = '0x1111111111111111111111111111111111111111';
+const WALLET = `0x${'ab'.repeat(20)}`;
 const KA_ID = (BigInt(WALLET) << 96n) | 7n;
 const KA_CONTRACT = '0xABCDEFabcdefABCDEFabcdefABCDEFabcdefABCD';
 
@@ -53,12 +58,12 @@ function onChainPublish() {
 
 /** The wallet→adapter map the factories take, exposing exactly the members passed in. */
 function publishersWith(chain: Record<string, unknown> | undefined): PublisherChainAdapters {
-  return new Map(chain ? [[WALLET, chain as unknown as ChainAdapter]] : []);
+  return new Map(chain ? [[WALLET.replaceAll('a', 'A'), Object.assign({ getEvmChainId: async () => 31337n }, chain) as unknown as ChainAdapter]] : []);
 }
 
 function triStateAdapter(resolution: PublishTransactionResolution, extra: Record<string, unknown> = {}) {
   return {
-    chainId: 'evm:31337',
+    chainId: 'evm:31337', getEvmChainId: async () => 31337n,
     resolvePublishTransaction: vi.fn(async () => resolution),
     ...extra,
   };
@@ -70,7 +75,7 @@ function triStateAdapter(resolution: PublishTransactionResolution, extra: Record
  * carry it, and the two that do say so.
  */
 const SIGNED_NONCE = 41;
-const lookup: AsyncLiftChainProofLookup = { txHash: TX_HASH, walletId: WALLET };
+const lookup: AsyncLiftChainProofLookup = { txHash: TX_HASH, walletId: WALLET, sealChainId: '31337', operationKind: 'create' };
 const lookupWithNonce: AsyncLiftChainProofLookup = { ...lookup, nonce: SIGNED_NONCE };
 
 /**
@@ -97,7 +102,153 @@ function proofSnapshot(
 }
 
 describe('GH#2270 runner chain-proof resolution', () => {
+  it('resolves missing CREATE deployment metadata at the receipt block', async () => {
+    const address = vi.fn(async (height?: number) => height === 77 ? KA_CONTRACT : WALLET);
+    const publish = { ...onChainPublish(), knowledgeAssetsContract: undefined };
+    const adapter = triStateAdapter({ status: 'confirmed', publish: publish as never }, { getDKGKnowledgeAssetsAddressAtBlock: address });
+    const result = await createChainProofResolver(publishersWith(adapter))({
+      ...lookup, publishIdentityKaId: KA_ID.toString(),
+    });
+    expect(address.mock.calls).toEqual([[77]]);
+    expect(result.status === 'recovered' && result.recovery.finalization.ual.toLowerCase()).toContain(KA_CONTRACT.toLowerCase());
+  });
   describe('reports the chain fact instead of collapsing it', () => {
+    it('keeps observations with the runtime that read the chain', async () => {
+      const chain = Object.assign(triStateAdapter({ status: 'pending-mempool' }), proofSnapshot(null), {
+        resolveCanonicalFinalizationReceipt: async () => null, isReceiptBlockFinalAndCanonical: async () => true,
+      }) as unknown as ChainAdapter;
+      const wallets = new Map([[WALLET, chain]]);
+      const live = new RecoveryChains();
+      const probe = walletRecoveryProbe(wallets, live);
+      const other = walletRecoveryProbe(wallets);
+      const binding = { kind: 'sealed', sealChainId: '31338' } as const;
+      expect(probe(WALLET, 'create', binding).available).toBe(true);
+      expect(await createChainProofResolver(wallets, live)({ ...lookup, sealChainId: binding.sealChainId }))
+        .toEqual({ status: 'inconclusive' });
+      expect(probe(WALLET, 'create', binding).available).toBe(false);
+      expect(other(WALLET, 'create', binding).available).toBe(true);
+      expect(probe(WALLET, 'create', { kind: 'capability' }).available).toBe(true);
+    });
+
+    it('uses a fresh sealed endpoint despite a different dynamic network at startup', async () => {
+      let eligible = true;
+      const source = triStateAdapter({ status: 'confirmed', publish: onChainPublish() as never }, {
+        ...proofSnapshot(null), resolveCanonicalFinalizationReceipt: async () => null,
+        isReceiptBlockFinalAndCanonical: async () => true,
+        recoveryIdentity: { validate: async (expected: bigint) =>
+          activeRpcRequestContext().expectedChainId === expected && eligible ? expected : 31338n },
+      });
+      const chain = source as unknown as ChainAdapter;
+      const observations = new RecoveryChains();
+      const observe = vi.spyOn(chain, 'getEvmChainId');
+      await observations.prime([{ chain }]);
+      expect(observe).not.toHaveBeenCalled();
+      const wallets = new Map([[WALLET, chain]]);
+      const probe = walletRecoveryProbe(wallets, observations);
+      expect(probe(WALLET, 'create', { kind: 'sealed', sealChainId: '31337' }).available).toBe(true);
+      const resolve = createChainProofResolver(wallets, observations);
+      expect(await resolve(lookup)).toMatchObject({ status: 'recovered', recovery: { inclusion: { txHash: TX_HASH } } });
+      eligible = false;
+      expect(await resolve(lookup)).toEqual({ status: 'inconclusive' });
+      expect(source.resolvePublishTransaction).toHaveBeenCalledOnce();
+      Object.assign(chain.recoveryIdentity!, { configuredChainId: 31338n });
+      expect(probe(WALLET, 'create', { kind: 'sealed', sealChainId: '31337' }).available).toBe(false);
+    });
+
+    it('cancels a stalled optional observation on daemon shutdown', async () => {
+      const shutdown = new AbortController();
+      let observed: AbortSignal | undefined;
+      const chain = { resolvePublishTransaction() {}, getEvmChainId() {
+        observed = activeRpcRequestAbortSignal();
+        return new Promise<bigint>(() => {});
+      } } as unknown as ChainAdapter;
+      const priming = new RecoveryChains().prime([{ chain }], shutdown.signal);
+      shutdown.abort(new Error('stopped'));
+      await expect(priming).rejects.toThrow('stopped');
+      expect(observed?.aborted).toBe(true);
+    });
+
+    it('preserves the sealed lifecycle for repair without changing the ordinary context', async () => {
+      const lifecycle = '0x2222222222222222222222222222222222222222';
+      const job = { request: { jobType: 'knowledge-asset-vm-publish', knowledgeAssetVmPublish: {
+        sealChainId: '31337', sealKav10Address: lifecycle,
+      } } } as Parameters<typeof runRecoveryRepair>[1]['job'];
+      const identity = await runRecoveryRepair(walletResources(new Map([[WALLET, 'publisher']])),
+        { walletId: WALLET, job }, async () => {
+          await Promise.resolve();
+          return activeRpcRequestContext();
+        });
+      expect(identity).toMatchObject({ expectedChainId: 31337n, recoveryLifecycle: lifecycle });
+      expect(activeRpcRequestContext().recoveryLifecycle).toBeUndefined();
+    });
+
+    it('carries the seal into both lookup and failover snapshot reads', async () => {
+      const seen: (bigint | undefined)[] = [];
+      const chain = {
+        getEvmChainId: async () => 31337n,
+        resolvePublishTransaction: async () => {
+          seen.push(activeRpcRequestContext().expectedChainId);
+          return { status: 'not-found' };
+        },
+        readFinalizedChainProofSnapshot: async () => {
+          seen.push(activeRpcRequestContext().expectedChainId);
+          throw new Error('wrong network');
+        },
+      } as unknown as ChainAdapter;
+      expect(await createChainProofResolver(new Map([[WALLET, chain]]))({
+        ...lookupWithNonce, publishIdentityKaId: KA_ID.toString(),
+      })).toMatchObject({ status: 'inconclusive' });
+      expect(seen).toEqual([31337n, 31337n]);
+    });
+
+    it('propagates cancellation to a cold chain read before transaction lookup', async () => {
+      const source = triStateAdapter({ status: 'pending-mempool' });
+      const abort = new AbortController();
+      const stopped = vi.fn();
+      source.getEvmChainId = () => new Promise<bigint>((_, reject) => {
+        const signal = activeRpcRequestAbortSignal();
+        if (!signal) return reject(new Error('missing abort signal'));
+        signal.addEventListener('abort', () => { stopped(); reject(signal.reason); }, { once: true });
+      });
+      const resolve = createChainProofResolver(new Map([[WALLET, source as unknown as ChainAdapter]]));
+      const pending = resolve(lookup, { signal: abort.signal });
+      abort.abort();
+      expect(await pending).toEqual({ status: 'inconclusive' });
+      expect(stopped).toHaveBeenCalledOnce();
+      expect(source.resolvePublishTransaction).not.toHaveBeenCalled();
+    });
+
+    it('matches persisted EVM signer casing without folding other wallet identifiers', async () => {
+      const source = triStateAdapter({ status: 'pending-mempool' });
+      const chain = source as unknown as ChainAdapter;
+      const address = '0x' + 'aB'.repeat(20);
+      const resolve = createChainProofResolver(new Map([[address, chain], ['Wallet-A', chain]]));
+      expect(await resolve({ ...lookup, walletId: address.toLowerCase() })).toEqual({ status: 'pending-mempool' });
+      expect(source.resolvePublishTransaction).toHaveBeenCalledWith(TX_HASH, undefined);
+      const alias = { ...lookup, walletId: address.toLowerCase() };
+      const probe = walletRecoveryProbe(new Map([[address, Object.assign(chain, proofSnapshot(null), {
+        resolveCanonicalFinalizationReceipt: async () => null, isReceiptBlockFinalAndCanonical: async () => true,
+      })]]));
+      expect(probe(alias.walletId, 'create', { kind: 'unsealed' })).toEqual({ available: false });
+      expect(probe(address, 'create', { kind: 'unsealed' })).toEqual({ available: true });
+      expect(probe(alias.walletId, 'create', { kind: 'sealed', sealChainId: '0x7a69' })).toEqual({ available: true });
+      expect(await resolve({ ...alias, sealChainId: '0x7a6a' })).toEqual({ status: 'inconclusive' });
+      expect(await resolve({ ...alias, sealChainId: '0x7a69' })).toEqual({ status: 'pending-mempool' });
+      expect(await resolve({ ...alias, sealChainId: undefined })).toEqual({ status: 'inconclusive' });
+      const second = triStateAdapter({ status: 'not-found' }) as unknown as ChainAdapter;
+      const ordered = createChainProofResolver(new Map([[address, chain], [address.toLowerCase(), second]]));
+      expect(await ordered({ ...lookup, walletId: address.replace('a', 'A') })).toEqual({ status: 'pending-mempool' });
+      source.resolvePublishTransaction.mockClear();
+      source.getEvmChainId = async () => { throw createRpcTimeoutError('chainId validation timeout'); };
+      expect(await resolve(alias)).toEqual({ status: 'inconclusive', reason: 'rpc-unavailable' });
+      source.getEvmChainId = async () => { throw new Error('RPC unavailable'); };
+      expect(await resolve(alias)).toEqual({ status: 'inconclusive' });
+      expect(source.resolvePublishTransaction).not.toHaveBeenCalled();
+      expect(await resolve({ ...lookup, walletId: 'wallet-a' })).toEqual({ status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' });
+      const exact = createChainProofResolver(new Map([[address, chain], [address.toLowerCase(), {} as ChainAdapter]]));
+      expect(await exact({ ...lookup, walletId: address.toLowerCase() })).toMatchObject({ lookupUnavailable: 'publish-lookup-unsupported' });
+    });
+
     // Each of these produced the SAME `null` before. They pass through untouched: none of them is
     // an absence claim, so none needs earning.
     it.each([
@@ -158,7 +309,7 @@ describe('GH#2270 runner chain-proof resolution', () => {
       );
 
       expect(await createChainProofResolver(publishersWith(adapter))({
-        ...lookupWithNonce,
+        ...lookupWithNonce, walletId: WALLET.replace(/b/, 'B'),
         publishIdentityKaId: KA_ID.toString(),
       })).toEqual({ status: 'not-found' });
       // r21 (3816664753) — every adapter read now carries the dispatch signal as a second
@@ -355,6 +506,47 @@ describe('GH#2270 runner chain-proof resolution', () => {
       blockNumber: 88,
       blockHash: `0x${'ef'.repeat(32)}`,
       txIndex: 2,
+    });
+
+    it.each([true, false])('builds the UPDATE UAL at the verified deployment (carried %s)', async carried => {
+      const lookup = vi.fn(async (height?: number) => height === 88 ? KA_CONTRACT : WALLET);
+      const adapter = updateChain({
+        verifyKAUpdate: async () => ({ ...verifiedAnswer(), ...(carried && { knowledgeAssetsContract: KA_CONTRACT }) }),
+        getDKGKnowledgeAssetsAddress: undefined,
+        getDKGKnowledgeAssetsAddressAtBlock: lookup,
+      });
+      const result = await createChainProofResolver(publishersWith(adapter))(updateLookup);
+      expect(result.status === 'recovered' && result.recovery.finalization.ual.toLowerCase())
+        .toContain(KA_CONTRACT.toLowerCase());
+      const publishers = publishersWith(adapter);
+      expect(walletRecoveryProbe(publishers)(WALLET, 'update')).toMatchObject({ available: true });
+      const named = await createKnowledgeAssetVmPublishRecoveryResolver(publishers)({
+        status: 'failed',
+        request: { jobType: 'knowledge-asset-vm-publish', knowledgeAssetVmPublish: {
+          contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
+          kaUal: 'did:dkg:31337/0x1111111111111111111111111111111111111111/7',
+          seal: { merkleRoot: INTENDED_ROOT, authorAddress: WALLET, reservedKaId: PINNED_KA_ID },
+          sealMerkleRoot: INTENDED_ROOT,
+        } },
+      } as never, updateLookup, result.status === 'recovered' ? result.recovery : undefined);
+      expect(named).not.toBeNull();
+      expect(named?.publishProof.knowledgeAssetsContract).toBe(carried ? KA_CONTRACT : undefined);
+      expect(lookup.mock.calls).toEqual(carried ? [] : [[88]]);
+    });
+
+    it('uses the normalized signer for verification and finalization without rewriting the journal', async () => {
+      const configured = '0x52908400098527886E0F7030069857D2E4169EE7';
+      const walletId = '0x52908400098527886e0F7030069857D2E4169EE7';
+      const recorded = Object.freeze({ ...updateLookup, walletId });
+      const verifyKAUpdate = vi.fn(async () => verifiedAnswer());
+      const chain = updateChain({ verifyKAUpdate }) as unknown as ChainAdapter;
+      const resolve = createChainProofResolver(new Map([[configured, chain]]));
+      expect(await resolve(recorded)).toMatchObject({
+        status: 'recovered',
+        recovery: { finalization: { publisherAddress: configured.toLowerCase() } },
+      });
+      expect(verifyKAUpdate).toHaveBeenCalledWith(TX_HASH, KA_ID, configured.toLowerCase(), undefined);
+      expect(recorded.walletId).toBe(walletId);
     });
 
     it('recovers a mined update whose receipt proves OUR txHash installed OUR intended root', async () => {
@@ -586,12 +778,14 @@ describe('GH#2270 runner chain-proof resolution', () => {
 
     it('reports inconclusive for an unknown wallet and for an adapter with no publish lookup', async () => {
       const unknownWallet = createChainProofResolver(new Map());
-      const noLookup = createChainProofResolver(publishersWith({ chainId: 'evm:31337' }));
+      const getEvmChainId = vi.fn(async () => 31337n);
+      const noLookup = createChainProofResolver(publishersWith({ chainId: 'evm:31337', getEvmChainId }));
       const noAdapter = createChainProofResolver(publishersWith(undefined));
 
-      expect(await unknownWallet(lookup)).toEqual({ status: 'inconclusive' });
-      expect(await noLookup(lookup)).toEqual({ status: 'inconclusive' });
-      expect(await noAdapter(lookup)).toEqual({ status: 'inconclusive' });
+      expect(await unknownWallet(lookup)).toEqual({ status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' });
+      expect(await noLookup({ ...lookup, sealChainId: '31337' })).toEqual({ status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' });
+      expect(getEvmChainId).not.toHaveBeenCalled();
+      expect(await noAdapter(lookup)).toEqual({ status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' });
     });
 
     it('reports inconclusive when a CONFIRMED publish cannot be mapped to evidence', async () => {
@@ -814,12 +1008,12 @@ describe('GH#2270 runner chain-proof resolution', () => {
       nonce?: number,
       requestOverrides: Record<string, unknown> = {},
       publisherConfig: Record<string, unknown> = {},
+      { interrupted = false, store = new OxigraphStore() } = {},
     ): Promise<{
       publisher: TripleStoreAsyncLiftPublisher;
       jobId: string;
       status: () => Promise<LiftJob | null>;
     }> {
-      const store = new OxigraphStore();
       let now = 1_000;
       let ids = 0;
       const publishers = publishersWith(chain);
@@ -873,13 +1067,129 @@ describe('GH#2270 runner chain-proof resolution', () => {
         ? 'update' as const
         : 'create' as const;
       await publisher.update(jobId, 'broadcast', { broadcast: { txHash: TX_HASH, walletId: WALLET, nonce, operationKind } });
-      await publisher.recordPublishFailure(jobId, {
+      if (!interrupted) await publisher.recordPublishFailure(jobId, {
         error: new Error('RPC endpoint temporarily unavailable'),
         failedFromState: 'broadcast',
         errorPayloadRef: `urn:dkg:test:error:${jobId}`,
       });
       return { publisher, jobId, status: () => publisher.getStatus(jobId) };
     }
+
+    it.each([31337n, 31338n])('binds a case-only CREATE alias to the queued seal on chain %s', async evmId => {
+      const expected = '0x2222222222222222222222222222222222222222';
+      const snapshot = vi.fn(async ({ lifecycleAddress }: { lifecycleAddress?: string }) =>
+        lifecycleAddress === expected ? {
+          accountNonce: SIGNED_NONCE + 1, kaMinted: false, blockNumber: 90, blockHash: `0x${'cd'.repeat(32)}`,
+        } : null);
+      const adapter = triStateAdapter({ status: 'not-found' }, {
+        readFinalizedChainProofSnapshot: snapshot, getEvmChainId: async () => evmId,
+      });
+      const held = await heldJobOn(adapter, SIGNED_NONCE);
+      await held.publisher.recover();
+      expect(snapshot.mock.calls.map(([call]) => call.lifecycleAddress)).toEqual(evmId === 31337n ? [expected] : []);
+      expect(adapter.resolvePublishTransaction).toHaveBeenCalledTimes(evmId === 31337n ? 1 : 0);
+      expect((await held.status())?.status).toBe(evmId === 31337n ? 'accepted' : 'failed');
+    });
+
+    it.each(['matching', 'mismatch', 'reorg'])('checks deployed CREATE storage before requeue (%s)', async mode => {
+      const hub = '0x' + '1'.repeat(40);
+      const lifecycle = '0x' + '2'.repeat(40);
+      const storage = '0x' + '3'.repeat(40);
+      const replaced = '0x' + '4'.repeat(40);
+      const revert = new Interface(['error Error(string)']).encodeErrorResult('Error', ['ERC721: invalid token ID']);
+      const lifecycleReads: unknown[] = [];
+      let nonceRead = false;
+      const rpc = await startLoopbackRpc({
+        results: { eth_getTransactionByHash: null, eth_getTransactionReceipt: null, eth_getLogs: [] },
+        errorFor: ({ method, params }) => method === 'eth_call' && (params[0] as { to: string }).to === storage
+          ? { code: 3, message: 'execution reverted', data: revert } : undefined,
+        respond: ({ method, params }) => {
+          if (method === 'eth_getBlockByNumber') return {
+            number: params[0] === 'latest' ? '0x10' : params[0],
+            hash: nonceRead && mode === 'reorg' ? TX_HASH : '0x' + 'ba'.repeat(32),
+            parentHash: TX_HASH, timestamp: '0x1', nonce: '0x0000000000000000',
+            gasLimit: '0x5208', gasUsed: '0x5208', difficulty: '0x1', extraData: '0x', miner: hub, transactions: [],
+          };
+          if (method === 'eth_getTransactionCount') {
+            nonceRead = true;
+            return Number(params[1]) >= 15 ? '0x2a' : '0x29';
+          }
+          if (method !== 'eth_call') return;
+          const { to } = params[0] as { to: string };
+          if (to === lifecycle) lifecycleReads.push(params[1]);
+          // The token exists in the storage which the lifecycle writes to, not in the registered one.
+          const own = mode === 'mismatch' && to === lifecycle;
+          return '0x' + (to === replaced ? hub : own ? replaced : storage).slice(2).padStart(64, '0');
+        },
+      });
+      const adapter = new EVMChainAdapter({
+        hubAddress: hub, rpcUrl: rpc.url, chainId: 'evm:31337', allowNoAdminSigner: true,
+        privateKey: '0x' + '11'.repeat(32),
+      });
+      try {
+        const held = await heldJobOn({
+          chainId: adapter.chainId,
+          resolvePublishTransaction: adapter.resolvePublishTransaction.bind(adapter),
+          readFinalizedChainProofSnapshot: adapter.readFinalizedChainProofSnapshot.bind(adapter),
+        }, SIGNED_NONCE);
+        await held.publisher.recover();
+        expect(nonceRead).toBe(true);
+        if (mode !== 'reorg') expect(lifecycleReads).toEqual(['0x10']);
+        expect((await held.status())?.status).toBe(mode === 'matching' ? 'accepted' : 'failed');
+      } finally {
+        adapter.destroy();
+        await rpc.close();
+      }
+    });
+
+    it.each([true, false])('finishes a mined CREATE after a restart on one endpoint without older state (interrupted=%s)', async interrupted => {
+      const hub = '0x' + '1'.repeat(40);
+      const lifecycle = '0x' + '2'.repeat(40);
+      const storage = '0x' + '3'.repeat(40);
+      const block = '0x' + 'ba'.repeat(32);
+      const abi = new Interface(['event KnowledgeAssetCreated(uint256 indexed id, address indexed author, string publishOperationId, bytes32 merkleRoot, uint88 byteSize, uint40 startEpoch, uint40 endEpoch, uint96 tokenAmount, bool isImmutable)']);
+      const created = abi.encodeEventLog('KnowledgeAssetCreated', [KA_ID, WALLET, 'op', '0x' + '12'.repeat(32), 1n, 1n, 2n, 1n, false]);
+      const at = { blockHash: block, blockNumber: '0xf', transactionHash: TX_HASH, transactionIndex: '0x0' };
+      const rpc = await startLoopbackRpc({
+        results: { eth_getTransactionReceipt: { ...at, type: '0x2', status: '0x1', from: WALLET, to: lifecycle, contractAddress: null,
+          cumulativeGasUsed: '0x1', gasUsed: '0x1', effectiveGasPrice: '0x1', logsBloom: '0x' + '0'.repeat(512),
+          logs: [{ ...at, ...created, address: storage, logIndex: '0x0', removed: false }] } },
+        errorFor: ({ method, params }) => method === 'eth_call' && params[1] !== 'latest'
+          ? { code: -32000, message: `No state available for block ${String(params[1])}` } : undefined,
+        respond: ({ method, params }) => {
+          if (method === 'eth_getBlockByNumber') return {
+            number: params[0] === 'latest' ? '0x10' : params[0], hash: block, parentHash: TX_HASH, timestamp: '0x1',
+            nonce: '0x0000000000000000', gasLimit: '0x5208', gasUsed: '0x5208', difficulty: '0x1', extraData: '0x', miner: hub, transactions: [],
+          };
+          return method === 'eth_call' ? '0x' + storage.slice(2).padStart(64, '0') : undefined;
+        },
+      });
+      const store = new OxigraphStore();
+      const before = await heldJobOn({}, SIGNED_NONCE, {}, {}, { interrupted, store });
+      expect((await before.status())?.status).toBe(interrupted ? 'broadcast' : 'failed');
+      const adapter = new EVMChainAdapter({
+        hubAddress: hub, rpcUrl: rpc.url, chainId: 'evm:31337', allowNoAdminSigner: true, privateKey: '0x' + '11'.repeat(32),
+      });
+      const execute = vi.fn();
+      const finalizeRecovered = vi.fn(async () => undefined);
+      try {
+        const publishers: PublisherChainAdapters = new Map([[WALLET, adapter]]);
+        const restarted = new TripleStoreAsyncLiftPublisher(store, {
+          now: () => 5_000,
+          chainProofResolver: createChainProofResolver(publishers),
+          knowledgeAssetVmPublishRecoveryResolver: createKnowledgeAssetVmPublishRecoveryResolver(publishers),
+          knowledgeAssetVmPublishHandler: { execute, finalizeRecovered } as never,
+        });
+        await restarted.recover();
+        expect((await restarted.getStatus(before.jobId))?.status).toBe('finalized');
+        expect(finalizeRecovered).toHaveBeenCalledOnce();
+        expect(execute).not.toHaveBeenCalled();
+        expect(rpc.hits('eth_sendRawTransaction')).toBe(0);
+      } finally {
+        adapter.destroy();
+        await rpc.close();
+      }
+    });
 
     it('keeps a held job held when a LEGACY adapter cannot see the mempool', async () => {
       // The cross-package falsifier. `resolvePublishByTxHash` answering null is the shape a
@@ -899,6 +1209,9 @@ describe('GH#2270 runner chain-proof resolution', () => {
       expect(after?.status).toBe('failed');
       expect(after?.status).not.toBe('accepted');
       expect(after?.jobId).toBe(jobId);
+      expect(publisher.lastChainProofCheck(after as never)).toEqual({
+        outcome: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported', at: expect.any(Number),
+      });
     });
 
     it('keeps a held job held when the tx is not found but its NONCE is unspent', async () => {

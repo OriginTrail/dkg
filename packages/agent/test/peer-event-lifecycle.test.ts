@@ -1,3 +1,4 @@
+import { stubSelectedSwmRetry } from './_helpers/stub-selected-swm-retry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,7 +46,7 @@ describe('DKGAgent peer lifecycle integration', () => {
       providerPeerId: '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M',
       targets: [{ contextGraphId: 'selected-cg', lane: 'selected-public' as const }],
     };
-    const selected = vi.spyOn(agent, 'trySelectedSwmRetryFromPeer').mockResolvedValue('not-started');
+    const selected = stubSelectedSwmRetry(agent).mockResolvedValue('not-started');
     const ordinary = vi.spyOn(agent, 'trySyncFromPeer').mockResolvedValue('not-started');
     vi.spyOn(agent, 'getSyncReconcilerProbe').mockResolvedValue(PROBE);
     const errors = vi.fn();
@@ -225,7 +226,7 @@ describe('DKGAgent peer lifecycle integration', () => {
       f.agent.beginShutdown();
       f.state.session.markSkipped(f.peerId);
       f.dispatchUpdate();
-      f.dispatchOpen();
+      f.openConnection();
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(f.agent.node.isStarted).toBe(true);
       expect(sync).not.toHaveBeenCalled();

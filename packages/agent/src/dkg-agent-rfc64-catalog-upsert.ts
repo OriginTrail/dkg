@@ -21,6 +21,8 @@ import type {
   Rfc64CatalogSuccessorAssetInputV1,
 } from './dkg-agent-rfc64-catalog.js';
 import {
+  readKaUalsLeftOutByAppliedHeadV1,
+  rememberKaUalLeftOutV1,
   rfc64CatalogMutationMemoryV1,
   type Rfc64CatalogMutationStateV1,
   type Rfc64CatalogMutationV1,
@@ -39,6 +41,7 @@ import {
   snapshotAndSortRfc64PublicCatalogSuccessorAssetsV1,
   snapshotRfc64PublicCatalogSuccessorAssetV1,
 } from './rfc64/public-catalog-successor-asset-v1.js';
+import type { Rfc64ListedKaUalsV1 } from './rfc64/swm-inventory-catalog-reconciler-v1.js';
 import { snapshotRfc64PublicCatalogAnnouncementPeersV1 } from './rfc64/catalog-peers-v1.js';
 import { computeRfc64AppliedInventoryDigestV1 } from './rfc64/public-catalog-inventory-completeness-v1.js';
 import type { AnnounceRfc64PublicCatalogHeadResultV1 } from './rfc64/public-catalog-service-v1.js';
@@ -405,12 +408,14 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       if (successorsApplied >= hardLimit) {
         throw new Error('RFC-64 exact-set reconciliation exceeded its bounded successor limit');
       }
-      const transition = planNextRfc64CatalogExactSetV1(state.assets, targetAssets);
+      const transition = planNextRfc64CatalogExactSetV1(state.assets, targetAssets, BigInt(state.current?.catalogVersion ?? 0) + 1n,
+        await readKaUalsLeftOutByAppliedHeadV1(persistence, state));
+      const tookOff = transition.nextAssets.length < state.assets.length ? transition.currentAsset?.seal.kaUal : undefined;
       const committed = await withCatalogTransitionVmAuthorizationV1(
         this.store, params.scope, transition, options.source,
         () => this.applyRfc64CatalogSuccessorV1(persistence, state, params, transition.nextAssets, peers, options.stageOnly,
           { signal: options.signal, commitAppliedHead: options.commitAppliedHead,
-            mutation: options.mutation, observer: options.observer }), options.signal,
+            mutation: options.mutation, observer: options.observer, tookOff }), options.signal,
       );
       successorsApplied += 1;
       state = committed.next;
@@ -445,6 +450,22 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       throw new Error('RFC-64 catalog authoring is disabled for legacy-mode CG');
     }
     return authority;
+  }
+
+  /**
+   * The assets an author's catalog holds now, those its last version took off, and those with a
+   * claim to its free rows (`list-row-claims.ts`).
+   */
+  async readRfc64ListedKaUalsV1(this: DKGAgent, scope: AuthorCatalogScopeV1, claims: ReadonlySet<string> | undefined):
+  Promise<Rfc64ListedKaUalsV1> {
+    const persistence = this.rfc64PersistenceV1;
+    if (persistence === undefined) throw new Error('RFC-64 persistence is unavailable');
+    const state = await this.readRfc64CatalogMutationStateV1(persistence, scope);
+    return {
+      listed: new Set((state?.assets ?? []).map(({ seal }) => seal.kaUal)),
+      leftOut: state === null ? new Set() : await readKaUalsLeftOutByAppliedHeadV1(persistence, state),
+      claimed: claims ?? new Set(),
+    };
   }
 
   /**
@@ -585,6 +606,8 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       observer?: Rfc64CatalogMutationObserverV1;
       /** The serialized mutation this successor belongs to, when it runs inside one. */
       mutation?: Rfc64CatalogMutationV1;
+      /** The asset whose row this successor takes off, by UAL. */
+      tookOff?: string;
     }> = {},
   ) {
     const { signal, commitAppliedHead, mutation } = options;
@@ -632,6 +655,7 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
     const next = mutation === undefined
       ? rfc64CatalogMutationMemoryV1(this).advance(state, committed.appliedHead, successor, assets)
       : mutation.committed(state, committed.appliedHead, successor, assets);
+    rememberKaUalLeftOutV1(next, options.tookOff);
     if (!signal?.aborted) {
       // The head is durable. Hand it to the catalog service's delivery owner and return: the
       // fan-out runs outside this serialized mutation, so the next change never waits for a peer

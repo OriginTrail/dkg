@@ -162,6 +162,17 @@ describe('QueryHandler', () => {
       expect(response.error).toContain('SERVICE');
     });
 
+    it('does not call ENTITIES_BY_TYPE results truncated when there are exactly as many as asked for', async () => {
+      const response = await handler.handle(
+        makeRequest({ lookupType: 'ENTITIES_BY_TYPE', rdfType: SCHEMA_PERSON, limit: 2 }),
+        'peer-1',
+      );
+
+      expect(response.entityUris).toHaveLength(2);
+      expect(response.resultCount).toBe(2);
+      expect(response.truncated).toBe(false);
+    });
+
     it('limits ENTITIES_BY_TYPE results', async () => {
       const response = await handler.handle(
         makeRequest({
@@ -290,6 +301,20 @@ describe('QueryHandler', () => {
       const r3 = await handler.handle(makeRequest({ entityUri: ENTITY_A }), 'peer-spammer');
       expect(r3.status).toBe('RATE_LIMITED');
       expect(r3.error).toContain('Retry after');
+    });
+
+    it('answers a peer again a minute after its first question', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const handler = new QueryHandler(engine, { defaultPolicy: 'public', rateLimitPerMinute: 1 });
+        const ask = async () => (await handler.handle(makeRequest({ entityUri: ENTITY_A }), 'peer-a')).status;
+        expect(await ask()).toBe('OK');
+        vi.setSystemTime(Date.now() + 59_999);
+        expect(await ask()).toBe('RATE_LIMITED');
+        vi.setSystemTime(Date.now() + 1);
+        expect(await ask()).toBe('OK');
+        expect(await ask()).toBe('RATE_LIMITED');
+      } finally { vi.useRealTimers(); }
     });
 
     it('does not rate limit different peers', async () => {

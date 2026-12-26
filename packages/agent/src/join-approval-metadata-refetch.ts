@@ -49,6 +49,9 @@ interface RunningRecovery {
 /** Recoveries in flight per agent, by graph and curator peer. */
 const recoveriesByAgent = new WeakMap<object, Map<string, RunningRecovery>>();
 
+/** Syncs in flight right after an approval, per agent, by graph and curator peer. Each goes on to a recovery if it has to. */
+const postApprovalSyncsByAgent = new WeakMap<object, Set<string>>();
+
 /** Per agent, by graph and curator peer: how to end the wait of a recovery between two attempts. */
 const retryWaitNudgesByAgent = new WeakMap<object, Map<string, () => void>>();
 
@@ -118,7 +121,7 @@ export function waitForJoinApprovalMetadataRetry(
  * Ask the join-approval metadata recovery of `contextGraphId` from
  * `curatorPeerId` for an attempt soon (#3421): one that waits between two
  * attempts ends its wait, and one that is not running starts. One in the middle
- * of an attempt goes on with it.
+ * of an attempt goes on with it, as does the sync right after an approval.
  */
 export function nudgeJoinApprovalMetadataRecovery(
   agentObject: object,
@@ -131,7 +134,7 @@ export function nudgeJoinApprovalMetadataRecovery(
     nudge();
     return;
   }
-  if (recoveriesByAgent.get(agentObject)?.has(key)) return;
+  if (recoveriesByAgent.get(agentObject)?.has(key) || postApprovalSyncsByAgent.get(agentObject)?.has(key)) return;
   void runJoinApprovalMetadataRecovery(agentObject, contextGraphId, curatorPeerId);
 }
 
@@ -205,6 +208,10 @@ export async function runPostApprovalSyncWithMetadataRecovery(
   const stopSignal = agent.node.stopSignal;
   const stopping = (): boolean => stopSignal?.aborted === true;
   const refusedDuringSync = watchCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId);
+  let syncs = postApprovalSyncsByAgent.get(agent);
+  if (!syncs) postApprovalSyncsByAgent.set(agent, syncs = new Set());
+  const key = recoveryKey(contextGraphId, curatorPeerId);
+  syncs.add(key);
   try {
     await agent.runImmediatePostApprovalSync(contextGraphId, curatorPeerId);
   } catch (error) {
@@ -212,6 +219,8 @@ export async function runPostApprovalSyncWithMetadataRecovery(
       ctx,
       `Post-approval sync for "${contextGraphId}" failed: ${describeError(error)}`,
     );
+  } finally {
+    syncs.delete(key);
   }
   if (stopping() || agent.subscribedContextGraphs.get(contextGraphId)?.subscribed !== true) return;
   try {

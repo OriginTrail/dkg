@@ -740,6 +740,22 @@ describe('VmRefreshQueue', () => {
     expect(queue.offer(target('0x02', 'ual-2', 170))).toBe('recorded');
   });
 
+  it('counts the maximum age from the newest update of an asset, not from its first', () => {
+    const day = 24 * 60 * 60_000;
+    let now = 0;
+    const queue = queueAt(() => now);
+    queue.offer(target('0x01', 'ual-1', 150));
+    now = day - 1;
+    expect(queue.offer(target('0x02', 'ual-1', 170))).toBe('recorded');
+
+    now = day;
+    expect(queue.expire()).toEqual([]);
+    expect(queue.due(CG, 10)).toMatchObject([{ ual: 'ual-1', merkleRoot: '0x02' }]);
+
+    now = 2 * day - 1;
+    expect(queue.expire()).toMatchObject([{ merkleRoot: '0x02', heldMs: day }]);
+  });
+
   it('holds a target offered with a delay until the delay has passed', () => {
     let now = 5_000;
     const queue = queueAt(() => now);
@@ -1011,7 +1027,7 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
       .resolves.toHaveLength(1);
   });
 
-  it('warns and scans the range again when a busy store refuses the holders read, and counts it (#3578)', async () => {
+  it('warns and retries the retained nudge when a busy store refuses the holders read, and counts it (#3578)', async () => {
     const { internals, kas, updateOnChain } = await bootMember();
     const rootB = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     const events: ChainEvent[] = [{
@@ -1052,12 +1068,15 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
       }
       return query(sparql, options);
     });
-    const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
+    const poll = async () => {
+      await (poller as unknown as { poll(): Promise<void> }).poll();
+      await poller.waitForCurrentPoll();
+    };
 
     await poll();
     expect(error).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(
-      /^Poll lane collectionUpdates: store busy, blocks \d+-200 will be scanned again \(1 in a row\): VM refresh: could not read which local graphs hold KA /,
+      /^Collection update retained for retry: VM refresh: could not read which local graphs hold KA /,
     ));
     expect(internals.getVmRefreshStatus()).toMatchObject({ heldTargets: 0, storeBusyScansTotal: 1 });
 
@@ -2307,7 +2326,10 @@ describe('restart through the update event lane (#2858)', () => {
         await internals.handleKAUpdatedNudge(batchId, merkleRoot, ctx, { eventIdentity });
       },
     });
-    const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
+    const poll = async () => {
+      await (poller as unknown as { poll(): Promise<void> }).poll();
+      await poller.waitForCurrentPoll();
+    };
 
     await poll();
     await internals.runVmRefreshesForCg(CG, CG, () => true);
@@ -2383,14 +2405,18 @@ describe('restart through the update event lane (#2858)', () => {
       },
       collectionUpdatesPersistCeiling: () => internals.vmRefreshPersistCeiling(),
     });
-    const poll = (poller: ChainEventPoller) => (poller as unknown as { poll(): Promise<void> }).poll();
+    const poll = async (poller: ChainEventPoller) => {
+      await (poller as unknown as { poll(): Promise<void> }).poll();
+      await poller.waitForCurrentPoll();
+    };
 
     await poll(newPoller());
     // One target, at the latest root; the saved cursor stays below its event.
     expect(internals.vmRefreshQueue.snapshot()).toEqual([
       expect.objectContaining({ merkleRoot: ethers.hexlify(rootV3), blockNumber: 160 }),
     ]);
-    expect(saved.get('collectionUpdates')).toBe(159);
+    // Persistence precedes callback delivery, so both original events remain recoverable.
+    expect(saved.get('collectionUpdates')).toBe(149);
     await internals.runVmRefreshesForCg(CG, CG, () => true);
     expect(await localVersion(internals.store, ual)).toBe('1');
 

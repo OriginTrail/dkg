@@ -1,53 +1,59 @@
+import { skippedDurableSync } from '@origintrail-official/dkg-agent';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  catchupPeerResponded,
-  catchupPeerSucceeded,
+  summarizeDurableLeg,
   classifyDurableCatchupRequest,
   runDurableCatchupLeg,
 } from '../src/catchup-runner.js';
-import { catchupPlaneCompletedWithoutFailure } from '../src/catchup-proof.js';
+import { catchupPlaneCompletedWithoutFailure, catchupPeerVerdict, classifyCatchupPlane } from '../src/catchup-proof.js';
 
 describe('catchup runner progress accounting', () => {
+  it('does not count a skipped plane or leak its marker into leg diagnostics', () => {
+    const skipped = skippedDurableSync(true);
+    expect(catchupPeerVerdict(classifyCatchupPlane(skipped), undefined).responded).toBe(false);
+    expect(summarizeDurableLeg(skipped).diagnostics).not.toHaveProperty('notAttempted');
+  });
+
   it('does not count timed-out peers as success, including after partial progress', () => {
-    expect(catchupPeerSucceeded({
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 0,
       timedOutPhases: 1,
       completedPhases: 0,
       checkpointAdvances: 0,
-    }, null, false)).toBe(false);
+    }), undefined).succeeded).toBe(false);
 
-    expect(catchupPeerSucceeded({
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 0,
       timedOutPhases: 1,
       completedPhases: 1,
       checkpointAdvances: 0,
       insertedTriples: 0,
-    }, null, false)).toBe(false);
+    }), undefined).succeeded).toBe(false);
 
-    expect(catchupPeerSucceeded({
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 0,
       timedOutPhases: 1,
       completedPhases: 1,
       resumedPhases: 1,
       checkpointAdvances: 0,
       insertedTriples: 0,
-    }, null, false)).toBe(false);
+    }), undefined).succeeded).toBe(false);
 
-    expect(catchupPeerSucceeded({
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 0,
       timedOutPhases: 1,
       completedPhases: 0,
       checkpointAdvances: 1,
-    }, null, false)).toBe(false);
+    }), undefined).succeeded).toBe(false);
 
-    expect(catchupPeerSucceeded({
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 0,
       timedOutPhases: 1,
       completedPhases: 0,
       checkpointAdvances: 0,
       insertedTriples: 1,
       insertedDataTriples: 1,
-    }, null, false)).toBe(false);
+    }), undefined).succeeded).toBe(false);
   });
 
   it('does not count metadata-only delivery as peer success', () => {
@@ -61,16 +67,16 @@ describe('catchup runner progress accounting', () => {
       insertedMetaTriples: 1,
       metaOnlyResponses: 1,
     };
-    expect(catchupPeerResponded(metadataOnly, null)).toBe(true);
-    expect(catchupPeerSucceeded(metadataOnly, null, false)).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(metadataOnly), undefined).responded).toBe(true);
+    expect(catchupPeerVerdict(classifyCatchupPlane(metadataOnly), undefined).succeeded).toBe(false);
 
-    expect(catchupPeerSucceeded({
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 0,
       timedOutPhases: 0,
       completedPhases: 0,
       checkpointAdvances: 0,
       insertedTriples: 0,
-    }, null, false)).toBe(true);
+    }), undefined).succeeded).toBe(true);
   });
 
   it('tracks timeout responses separately from successful peers', () => {
@@ -81,8 +87,8 @@ describe('catchup runner progress accounting', () => {
       checkpointAdvances: 0,
       insertedTriples: 0,
     };
-    expect(catchupPeerResponded(timeoutOnly, null)).toBe(true);
-    expect(catchupPeerSucceeded(timeoutOnly, null, false)).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(timeoutOnly), undefined).responded).toBe(true);
+    expect(catchupPeerVerdict(classifyCatchupPlane(timeoutOnly), undefined).succeeded).toBe(false);
 
     const transportFailure = {
       failedPeers: 1,
@@ -91,8 +97,8 @@ describe('catchup runner progress accounting', () => {
       checkpointAdvances: 0,
       insertedTriples: 0,
     };
-    expect(catchupPeerResponded(transportFailure, null)).toBe(false);
-    expect(catchupPeerSucceeded(transportFailure, null, false)).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(transportFailure), undefined).responded).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(transportFailure), undefined).succeeded).toBe(false);
   });
 
   it('counts either durable or shared-memory transport response as peer responded', () => {
@@ -110,8 +116,8 @@ describe('catchup runner progress accounting', () => {
       checkpointAdvances: 0,
       insertedTriples: 0,
     };
-    expect(catchupPeerResponded(durableAnswered, sharedTransportFailure)).toBe(true);
-    expect(catchupPeerSucceeded(durableAnswered, sharedTransportFailure, false)).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(durableAnswered), classifyCatchupPlane(sharedTransportFailure)).responded).toBe(true);
+    expect(catchupPeerVerdict(classifyCatchupPlane(durableAnswered), classifyCatchupPlane(sharedTransportFailure)).succeeded).toBe(false);
 
     const durableTransportFailure = {
       failedPeers: 1,
@@ -127,48 +133,48 @@ describe('catchup runner progress accounting', () => {
       checkpointAdvances: 0,
       insertedTriples: 0,
     };
-    expect(catchupPeerResponded(durableTransportFailure, sharedAnswered)).toBe(true);
-    expect(catchupPeerSucceeded(durableTransportFailure, sharedAnswered, false)).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(durableTransportFailure), classifyCatchupPlane(sharedAnswered)).responded).toBe(true);
+    expect(catchupPeerVerdict(classifyCatchupPlane(durableTransportFailure), classifyCatchupPlane(sharedAnswered)).succeeded).toBe(false);
   });
 
   it('does not count denied or failed peers as success', () => {
-    expect(catchupPeerSucceeded({
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 0,
       failedPhases: 1,
       timedOutPhases: 0,
       completedPhases: 1,
       checkpointAdvances: 0,
-    }, null, false)).toBe(false);
-    expect(catchupPeerResponded({
+    }), undefined).succeeded).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 0,
       failedPhases: 1,
-    }, null)).toBe(true);
+    }), undefined).responded).toBe(true);
 
-    expect(catchupPeerSucceeded({
-      failedPeers: 0,
+    expect(catchupPeerVerdict(classifyCatchupPlane({
+      failedPeers: 0, deniedPhases: 1,
       timedOutPhases: 0,
       completedPhases: 1,
       checkpointAdvances: 0,
-    }, null, true)).toBe(false);
+    }), undefined).succeeded).toBe(false);
 
-    expect(catchupPeerSucceeded({
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 1,
       timedOutPhases: 0,
       completedPhases: 1,
       checkpointAdvances: 0,
-    }, null, false)).toBe(false);
+    }), undefined).succeeded).toBe(false);
 
-    expect(catchupPeerSucceeded({
+    expect(catchupPeerVerdict(classifyCatchupPlane({
       failedPeers: 0,
       timedOutPhases: 0,
       completedPhases: 1,
       checkpointAdvances: 0,
-    }, {
+    }), classifyCatchupPlane({
       failedPeers: 1,
       timedOutPhases: 0,
       completedPhases: 0,
       checkpointAdvances: 0,
-    }, false)).toBe(false);
+    })).succeeded).toBe(false);
   });
 
   it.each([
@@ -188,9 +194,9 @@ describe('catchup runner progress accounting', () => {
       ...rejection,
     };
 
-    expect(catchupPeerResponded(durable, null)).toBe(true);
+    expect(catchupPeerVerdict(classifyCatchupPlane(durable), undefined).responded).toBe(true);
     expect(catchupPlaneCompletedWithoutFailure(durable)).toBe(false);
-    expect(catchupPeerSucceeded(durable, null, false)).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(durable), undefined).succeeded).toBe(false);
   });
 
   it('treats a clean verified private-only durable response as peer progress', () => {
@@ -212,7 +218,7 @@ describe('catchup runner progress accounting', () => {
     };
 
     expect(catchupPlaneCompletedWithoutFailure(durable)).toBe(true);
-    expect(catchupPeerSucceeded(durable, null, false)).toBe(true);
+    expect(catchupPeerVerdict(classifyCatchupPlane(durable), undefined).succeeded).toBe(true);
   });
 
   it('classifies local scheduler deferral separately from a remote response or success', () => {
@@ -225,8 +231,8 @@ describe('catchup runner progress accounting', () => {
       emptyResponses: 0,
       insertedTriples: 0,
     };
-    expect(catchupPeerResponded(deferredBeforeFetch, null)).toBe(false);
-    expect(catchupPeerSucceeded(deferredBeforeFetch, null, false)).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(deferredBeforeFetch), undefined).responded).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(deferredBeforeFetch), undefined).succeeded).toBe(false);
 
     const partialThenDeferred = {
       ...deferredBeforeFetch,
@@ -234,8 +240,8 @@ describe('catchup runner progress accounting', () => {
       insertedTriples: 1,
       insertedDataTriples: 1,
     };
-    expect(catchupPeerResponded(partialThenDeferred, null)).toBe(true);
-    expect(catchupPeerSucceeded(partialThenDeferred, null, false)).toBe(false);
+    expect(catchupPeerVerdict(classifyCatchupPlane(partialThenDeferred), undefined).responded).toBe(true);
+    expect(catchupPeerVerdict(classifyCatchupPlane(partialThenDeferred), undefined).succeeded).toBe(false);
   });
 });
 
@@ -654,14 +660,14 @@ describe('catch-up peer accounting with a skipped plane', () => {
     // The walk omits the durable plane for peers contacted purely as a
     // shared-memory fallback. An absent plane is not a silent one: it must not
     // manufacture a response for a peer whose only requested plane failed.
-    expect(catchupPeerResponded(null, { failedPeers: 1 })).toBe(false);
-    expect(catchupPeerResponded(null, undefined)).toBe(false);
-    expect(catchupPeerResponded(null, cleanShared)).toBe(true);
+    expect(catchupPeerVerdict(undefined, classifyCatchupPlane({ failedPeers: 1 })).responded).toBe(false);
+    expect(catchupPeerVerdict(undefined, undefined).responded).toBe(false);
+    expect(catchupPeerVerdict(undefined, classifyCatchupPlane(cleanShared)).responded).toBe(true);
   });
 
   it('judges a skipped durable plane purely on the shared-memory outcome', () => {
-    expect(catchupPeerSucceeded(null, cleanShared, false)).toBe(true);
-    expect(catchupPeerSucceeded(null, { ...cleanShared, timedOutPhases: 1 }, false)).toBe(false);
-    expect(catchupPeerSucceeded(null, { failedPeers: 1 }, false)).toBe(false);
+    expect(catchupPeerVerdict(undefined, classifyCatchupPlane(cleanShared)).succeeded).toBe(true);
+    expect(catchupPeerVerdict(undefined, classifyCatchupPlane({ ...cleanShared, timedOutPhases: 1 })).succeeded).toBe(false);
+    expect(catchupPeerVerdict(undefined, classifyCatchupPlane({ failedPeers: 1 })).succeeded).toBe(false);
   });
 });

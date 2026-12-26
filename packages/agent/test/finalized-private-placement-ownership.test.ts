@@ -1,3 +1,4 @@
+import { admittedPlacement } from './support/admitted-placement.js';
 import { pinnedPrivatePlacementAuthorityV1 } from './support/finalized-placement-decision-fixture.js';
 /**
  * GH#3081 — the catalog supervisor alone owns a confirmed private placement once the observer has
@@ -116,13 +117,13 @@ describe('the finalized-private supervisor as the owner of a placement', () => {
         state.listings += 1;
         return state.markers;
       },
-      repairFinalizedPrivatePlacement: async (repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>) => {
+      repairFinalizedPrivatePlacement: admittedPlacement(async (repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>) => {
         repaired.push(repair.assertionCoordinate);
         await parked.pass();
         const failure = state.failures.shift();
         if (failure !== undefined) throw failure;
         state.markers = state.markers.filter((candidate) => candidate.kaUal !== repair.kaUal);
-      },
+      }),
       reconcile: async () => null,
       warn: () => {},
       placementTiming: () => timing,

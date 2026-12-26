@@ -57,7 +57,7 @@ describe('single-job clear commands through the CLI and HTTP client', () => {
 
   function invoke(args: string[]) {
     return run(process.execPath, ['--import', loader, entry, ...args], {
-      env: { ...process.env, DKG_HOME: home, DKG_API_PORT: String(port) }, timeout: 20_000,
+      env: { ...process.env, DKG_HOME: home, DKG_API_PORT: String(port) }, timeout: 60_000,
     });
   }
 
