@@ -382,6 +382,41 @@ describe('VM reconcile pass overtaken by a store of its graph\'s row', () => {
   });
 });
 
+describe('a pass overtaken while it fetches missing assets', () => {
+  it('leaves no pause for the next one when it was sizing a further batch for the peer that has just served', async () => {
+    const h = await createVmRecoveryHostHarness({
+      name: 'VmOvertakenBatch', localCgId, peers: [CORE], targetCount: 8,
+      targetForOrdinal: (ordinal) => ({
+        localCgId, onChainCgId: '1', ordinal, reason: 'no-swm' as const,
+        kaId: String(ordinal), merkleRoot: `root-${ordinal}`,
+        ual: `did:dkg:base:84532/0x0000000000000000000000000000000000000001/${ordinal}`,
+      }),
+      onFetch: (_peerId, requested, recovered) => {
+        for (const { ordinal } of requested) recovered.add(ordinal);
+        return 'found';
+      },
+    });
+    try {
+      let current = true;
+      const readSize = h.chainAdapter.getKnowledgeAssetUpdateContext.bind(h.chainAdapter);
+      h.chainAdapter.getKnowledgeAssetUpdateContext = async (...args) => {
+        if (h.fetched.length === 1) current = false;
+        return readSize(...args);
+      };
+
+      await h.internals.recoverVmReconcileBatch(localCgId, h.contextGraphId, h.targets, 100, () => current);
+
+      // It stopped after the first asset. The pass that is asked again shortly
+      // goes on with the others then, not a sweep later.
+      expect(current).toBe(false);
+      expect(h.fetched.map(({ uals }) => uals.length)).toEqual([1]);
+      expect(h.internals.shouldRunVmReconcileActiveFetch(localCgId)).toBe(true);
+    } finally {
+      await h.agent.stop().catch(() => undefined);
+    }
+  });
+});
+
 describe('graphs deferred for an overtaken pass, in the scheduling runtime', () => {
   /** A graph whose fetch could start: the readiness every waiter is read by. */
   const ready = { isCurrent: () => true, canAdmit: () => true };
