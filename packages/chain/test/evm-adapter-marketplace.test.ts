@@ -364,13 +364,14 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(await seller.budgetLeft(subscriptionId, 0)).toBe(10n ** 9n - 500_000n);
     expect(await seller.budgetLeft(subscriptionId, 1)).toBe(0n);
     expect(await seller.nonceWord(subscriptionId, sellerId, 0n)).toBe(0b111n);
-    const looks = await everyLook(seller);
-    for (const view of looks) {
-      expect(await view.budgetLeft(subscriptionId, 0)).toBe(10n ** 9n - 500_000n);
-      expect(await view.budgetUsed(subscriptionId, 0)).toBe(500_000n);
-      expect(await view.nonceWord(subscriptionId, sellerId, 0n)).toBe(0b111n);
+    const shows = async (view: SettlementView, used: bigint, nonces: bigint) => {
+      expect(await view.budgetLeft(subscriptionId, 0)).toBe(10n ** 9n - used);
+      expect(await view.budgetUsed(subscriptionId, 0)).toBe(used);
+      expect(await view.nonceWord(subscriptionId, sellerId, 0n)).toBe(nonces);
       await view.verifyCanonical();
-    }
+    };
+    const looks = await everyLook(seller);
+    for (const view of looks) await shows(view, 500_000n, 0b111n);
     const { ancestry: snapshot } = looks[0]!;
     const node = await seller.getNodeEpoch(sellerId, epoch);
     expect(node.servedValue).toBe(batch.counted);
@@ -429,11 +430,13 @@ describe('the marketplace mixin on Hardhat', () => {
     for (const reader of await everyLook(seller)) {
       expect(await reader.nonceWord(subscriptionId, sellerId, 0n)).toBe(before);
       expect(await reader.budgetLeft(subscriptionId, 0)).toBe(await previous.budgetLeft(subscriptionId, 0));
-      expect(await reader.budgetUsed(subscriptionId, 0)).toBe(600_000n);
+      await shows(reader, 600_000n, 0b1111n);
       // Of the blocks read before, those of its own chain are behind it.
       expect(await reader.ancestry!.follows(snapshot!.anchor)).toBe(true);
       expect(await reader.ancestry!.follows({ ...snapshot!.anchor, hash: ethers.id('another fork') })).toBe(false);
       expect(await snapshot!.follows(reader.ancestry!.anchor)).toBe(false);
     }
+    // Those from before the last batch landed still show what was there then.
+    for (const view of looks) await shows(view, 500_000n, 0b111n);
   });
 });
