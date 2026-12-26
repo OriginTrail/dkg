@@ -532,6 +532,26 @@ describe('automatic top-ups', () => {
     expect((await valuesOf())[0]![1]).toBeGreaterThan(100n * TRAC + TRAC / 2n);
   });
 
+  it('sends nothing more after one that was mined and reverted, and tries again after one the wallet had no gas for', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const now = await at(18 * DAY);
+    spend(0, 91, TRAC, (await chain.getEpochTimes()).startsAt, now);
+    const send = vi.spyOn(chain, 'topUpFromWallet')
+      .mockRejectedValueOnce(Object.assign(new Error('insufficient funds for gas'), { code: 'INSUFFICIENT_FUNDS' }))
+      // As the receipt wait throws it: a receipt, and no revert data.
+      .mockRejectedValueOnce(Object.assign(new Error('tx 0xab was mined but reverted (status=0)'), { code: 'CALL_EXCEPTION', receipt: { status: 0, hash: '0xab' } }));
+    await buyer.tick();
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(2);
+    await buyer.tick();
+    await buyerWith().tick();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(alerts.map((a) => a.code)).toEqual(['Error', 'TopUpReverted', 'TopUpReverted']);
+    expect((await planView(buyer, (await store.readPlan())!)).topUps).toMatchObject({ refusal: 'TopUpReverted', refusalArgs: ['0xab'] });
+  });
+
   it('sends nothing more once its checks refused it, though the refusal’s cause is gone', async () => {
     const buyer = buyerWith();
     await store.writePlan(parsePlan(planWire()));

@@ -315,6 +315,30 @@ describe('a purchase', () => {
     expect(await purchases.buy(gateway, ON, { ...ask({ serviceId: B }), quoteId: b.quoteId })).toMatchObject({ repeated: false, serviceId: B });
   });
 
+  it('frees a purchase the wallet had no gas for', async () => {
+    const purchases = agentPurchasesOf(buyer);
+    const { quoteId } = await purchases.quote(gateway, ON, ask());
+    vi.spyOn(chain, 'fundFromWallet').mockRejectedValueOnce(Object.assign(new Error('insufficient funds for gas'), { code: 'INSUFFICIENT_FUNDS' }));
+    await expect(purchases.buy(gateway, ON, { ...ask(), quoteId })).rejects.toThrow('insufficient funds');
+    expect(await purchases.spentOn(epoch + 1)).toBe(0n);
+    expect(await purchases.buy(gateway, ON, { ...ask(), quoteId })).toMatchObject({ repeated: false });
+  });
+
+  it('frees one that adds to a subscription the wallet had no gas for, too, and then adds it once', async () => {
+    await operatorFunds(epoch + 1, A);
+    const purchases = agentPurchasesOf(buyer);
+    const order = ask({ serviceId: B });
+    const { quoteId, kind } = await purchases.quote(gateway, ON, order);
+    expect(kind).toBe('top-up');
+    vi.spyOn(chain, 'topUpFromWallet').mockRejectedValueOnce(Object.assign(new Error('insufficient funds for gas'), { code: 'INSUFFICIENT_FUNDS' }));
+    await expect(purchases.buy(gateway, ON, { ...order, quoteId })).rejects.toThrow('insufficient funds');
+    expect(await purchases.spentOn(epoch + 1)).toBe(0n);
+    expect(await purchases.buy(gateway, ON, { ...order, quoteId })).toMatchObject({ repeated: false });
+    expect(await purchases.buy(gateway, ON, { ...order, quoteId })).toMatchObject({ repeated: true });
+    const budgets = await chain.getBudgets(subscriptionIdOf(NODE.address, epoch + 1));
+    expect(budgets.map((b) => [b.serviceId, b.value])).toEqual([[A, 5n * TRAC], [B, 10n * TRAC]]);
+  });
+
   it('keeps the budget the subscription has, and refuses adding to one whose price cap is below every seller', async () => {
     await operatorFunds(epoch + 1, A, 5n);
     const quote = await agentPurchasesOf(buyer).quote(gateway, ON, ask());

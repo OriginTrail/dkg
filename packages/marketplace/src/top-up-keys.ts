@@ -9,13 +9,21 @@
  * - A key's top-up is `sent`, with the request it names, the budgets before
  *   it, the cost its checks found and whether it outlives its epoch; then
  *   `done`, with its answer. One refused before it went is `refused`: its key
- *   is free again. A record written before keys kept a cost has none.
+ *   is free again, as is that of one that surely added nothing
+ *   (`addedNothing`). A record written before keys kept a cost has none.
  * - An automatic top-up refused, by its checks or by the contract, is
  *   `closed`, with its refusal: its key takes no other, so none goes for that
  *   value again until it moves (a top-up by hand) or the epoch ends.
  * - An automatic top-up's key is the subscription's value before it
  *   (`autoTopUpKey`), after `auto/`: a key a caller sends cannot hold a `/`.
+ * - A top-up its caller gave no key gets one of its own (`ownTopUpKey`), after
+ *   `call/`: no repeat names it, and a plan's additions see it.
+ * - The key of a plan's addition to a funded epoch names the subscription and
+ *   the first service added (`planTopUpKey`), after `plan/`. A service that a
+ *   kept key names goes into no other addition (`planAdditionOf`).
  */
+import { randomUUID } from 'node:crypto';
+import { enrichEvmError, isSurelyNotSent } from '@origintrail-official/dkg-chain';
 import type { AutoTopUps } from './auto-top-up.js';
 import { serviceToWire, type PlannedService, type PlannedServiceWire } from './plan.js';
 
@@ -104,6 +112,55 @@ export function autoTopUpsOf(keys: ReadonlyMap<string, TopUpKey>, subscriptionId
     }
   }
   return { added, before };
+}
+
+/** The hash of a transaction that was mined and reverted, from its receipt, which has no revert data to decode. */
+export function revertedTxOf(err: unknown): string | undefined {
+  const { receipt } = (err ?? {}) as { receipt?: { status?: unknown; hash?: unknown } };
+  return receipt?.status === 0 ? String(receipt.hash) : undefined;
+}
+
+/** Whether a payment that failed with `err` surely added nothing: refused by the contract, mined and reverted, or never sent. */
+export function addedNothing(err: unknown): boolean {
+  return enrichEvmError(err) !== null || revertedTxOf(err) !== undefined || isSurelyNotSent(err);
+}
+
+/** The key of a top-up whose caller gave none. */
+export const ownTopUpKey = (): string => `call/${randomUUID()}`;
+
+/** The key of a plan's addition of `services` to a subscription. While it is kept, no other addition has its services. */
+export function planTopUpKey(subscriptionId: string, services: readonly PlannedService[]): string {
+  return `plan/${subscriptionId.toLowerCase()}/${services[0]!.serviceId.toLowerCase()}`;
+}
+
+/** A top-up whose outcome is not known, as it was sent: its key, how many services it pays for, and what it costs, where its record says. */
+export interface OpenTopUp {
+  key: string;
+  services: number;
+  cost?: bigint;
+}
+
+/** What a plan adds to a subscription now, and the top-ups with services of the plan that it waits for. */
+export interface PlanAddition {
+  add: PlannedService[];
+  open: OpenTopUp[];
+}
+
+/**
+ * What a plan adds of the services a subscription is `missing`. One that a top-up kept for the subscription names, whoever
+ * sent it, is not added: it went, though the budgets read do not show it yet, or it may have gone, and that top-up is `open`.
+ */
+export function planAdditionOf(keys: ReadonlyMap<string, TopUpKey>, subscriptionId: string, missing: readonly PlannedService[]): PlanAddition {
+  // By service: the first top-up whose outcome is not known, one object for all its services; `null` when each one went.
+  const named = new Map<string, OpenTopUp | null>();
+  for (const [key, k] of keys) {
+    if (k.subscriptionId !== subscriptionId.toLowerCase() || k.closed) continue;
+    const services = servicesOf(k.request);
+    const open = k.done ? null : { key, services: services.length, ...(k.cost !== undefined ? { cost: BigInt(k.cost) } : {}) };
+    for (const { serviceId } of services) if (!named.get(serviceId.toLowerCase())) named.set(serviceId.toLowerCase(), open);
+  }
+  const open = new Set(missing.flatMap((s) => named.get(s.serviceId) ?? []));
+  return { add: missing.filter((s) => !named.has(s.serviceId)), open: [...open] };
 }
 
 /** A request's services, as `topUpRequestOf` wrote them. */
