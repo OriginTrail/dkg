@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { syncProgressUsage, type SyncProgressSnapshot } from '@origintrail-official/dkg-core';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
-import { exactRecoveryActionOutcome } from '../src/sync/durable-recovery-action.js';
+import { exactRecoveryActionOutcome, type ExactRecoveryActionOutcome } from '../src/sync/durable-recovery-action.js';
 import { createFailedPeerDurableSyncResult, createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
@@ -15,10 +15,11 @@ const LINE_MS = 5 * 60_000;
 
 /**
  * How one slice of a graph ends. `reads` moves the checkpoint over content the node already
- * holds. `empty` is a peer that has nothing for the graph. `excluded`: this node does not sync
- * the graph this way.
+ * holds. `empty` is a peer that has nothing for the graph. `refuses boundary`: its rows did not
+ * fit where the slice resumed, so it is asked again from the start. `excluded`: this node does
+ * not sync the graph this way.
  */
-type Outcome = 'short' | 'done' | 'reads' | 'empty' | 'denied' | 'rejected' | 'fails' | 'missing' | 'excluded';
+type Outcome = 'short' | 'done' | 'reads' | 'empty' | 'denied' | 'rejected' | 'fails' | 'missing' | 'refuses boundary' | 'excluded';
 /**
  * One slice. `stores` is the number of assets it writes that the node lacked, as the store step
  * reports them (durable-recovery-held-copy.test.ts covers that step).
@@ -37,7 +38,7 @@ const refusedSlot = (graph: string): Partial<DurableRecoverySlice['result']> => 
 };
 
 /** One node's recovery runner. Its sync slots are free unless `slots.free` says otherwise. */
-function node(options: { peers?: string[]; backedOff?: string[]; exactFails?: () => void } = {}) {
+function node(options: { peers?: string[]; backedOff?: string[]; exact?: () => ExactRecoveryActionOutcome } = {}) {
   const store = new MemorySyncCheckpointStore();
   const runner = new DurableRecoveryRunner();
   const slots = { free: true };
@@ -60,6 +61,9 @@ function node(options: { peers?: string[]; backedOff?: string[]; exactFails?: ()
       case 'excluded': return { ...ran({}, { strategy: 'not-started' }), admission: 'not-started' };
       case 'denied': return ran({ deniedPhases: 1 }, { strategy: 'not-started' });
       case 'rejected': return ran({ rejectedKcs: 1 }, { strategy: 'full', continuation: 'full-graph' });
+      case 'refuses boundary': return ran({ failedPhases: 1 }, {
+        strategy: 'full', continuation: 'full-graph', resumeRejection: { manifestDigest: `sha256:${'a'.repeat(64)}`, offset: 1 },
+      });
       case 'missing': return ran({}, { strategy: 'exact-missing', batches: [[{ ual: 'did:dkg:test/1/2', assertionVersion: '1' }]] });
       case 'done': case 'empty': return ran({ complete: true, emptyResponses: outcome === 'empty' ? 1 : 0 }, { strategy: 'legacy' });
       default: return ran({}, { strategy: 'full', continuation: 'full-graph' });
@@ -86,10 +90,7 @@ function node(options: { peers?: string[]; backedOff?: string[]; exactFails?: ()
         if (!slots.free) {
           return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), ...refusedSlot(graph) }, true, 'local-admission-deferred');
         }
-        if (options.exactFails) {
-          options.exactFails();
-          return exactRecoveryActionOutcome(createFailedPeerDurableSyncResult(), true, 'work-started');
-        }
+        if (options.exact) return options.exact();
         syncProgressUsage.recordAssetStored(graph);
         return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete: true }, true, 'work-started');
       },
@@ -225,9 +226,18 @@ describe('graphs recovering', () => {
     expect(syncProgressUsage.take()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
   });
 
-  it('counts a graph whose request for missing assets failed before it found no slot', async () => {
-    const { recover, slots } = node({ exactFails: () => { slots.free = false; } });
+  it.each([
+    { name: 'failed', exact: () => { throw new Error('peer reset'); } },
+    { name: 'was answered without them', exact: () => exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), true, 'work-started') },
+  ])('counts a graph whose request for missing assets $name before it found no slot', async ({ exact }) => {
+    const { recover, slots } = node({ exact: () => { slots.free = false; return exact(); } });
     expect((await recover('g', 'missing')).outcome).toBe('deferred');
+    expect(recovering()).toBe(1);
+  });
+
+  it('counts a graph when a peer failed and the next one, asked again from the start, finds no slot', async () => {
+    const { recover, slots } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
+    expect((await recover('g', 'fails', () => { slots.free = false; }, 'refuses boundary')).outcome).toBe('deferred');
     expect(recovering()).toBe(1);
   });
 
