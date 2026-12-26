@@ -26,7 +26,7 @@ import {
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { ListedMemberJoiner, type ListedMemberJoinResult, type ListedMemberResolution } from './listed-member-join.js';
-import type { AutomaticJoinRequest } from './requester-join-state-record.js';
+import type { AutomaticJoinRequest } from './requester-join-policy.js';
 
 /**
  * Peers of the curator's wallet read from the `agents` directory. Anyone can

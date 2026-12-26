@@ -12,8 +12,9 @@ import type { DKGAgent } from '../src/index.js';
 import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
 import { JOIN_DELEGATION_VALIDITY_MS } from '../src/dkg-agent-constants.js';
 import { curatorNodeProofSource, curatorPeerDiscovery, ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
+import { joinRequestOfUser } from '../src/requester-join-policy.js';
 import {
-  joinRequestOfUser, requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
+  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
   type RequesterJoinRequestSummary,
 } from '../src/requester-join-state-record.js';
 import {

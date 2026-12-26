@@ -11,7 +11,7 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
 import { withRequesterJoinGraphLock } from './requester-join-locks.js';
-import { joinRequestOfUser, type IsNextJoinRequest } from './requester-join-state-record.js';
+import { joinRequestOfUser, type IsNextJoinRequest } from './requester-join-policy.js';
 
 export class RequesterJoinIntentMethods extends DKGAgentBase {
   /**

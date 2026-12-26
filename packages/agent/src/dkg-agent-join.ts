@@ -250,10 +250,11 @@ import {
 import {
   isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
-  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type JoinRequestOrigin,
-  type RequesterJoinDecision, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
-  type RequesterJoinRequestSummary,
+  type JoinRequestOrigin, type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
+import type {
+  AutomaticJoinRequest, AutomaticJoinRequestDropped, RequesterJoinDecision,
+} from './requester-join-policy.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import {
   withCuratorJoinRequestStoreLock, withJoinEncryptionKeyCacheLock,
