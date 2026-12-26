@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { syncProgressUsage } from '@origintrail-official/dkg-core';
+import type { SyncScope, SyncScopeChange } from '../agent-config-owner.js';
 import type { RecoveryObservation } from './durable-recovery-action.js';
 import type { DurableRecoveryExecutionOutcome } from './durable-recovery-runner.js';
 
@@ -13,18 +14,6 @@ interface TrackedGraph {
   recovering: boolean;
   /** Sync stored something for the graph since it last reached that boundary. */
   stored: boolean;
-}
-
-/** The graphs that the node syncs, as their owner shows them. */
-export interface SyncScope {
-  has(contextGraphId: string): boolean;
-  /** Tells `follower` of each graph that joins or leaves from now on, once `has` answers accordingly. */
-  follow(follower: SyncScopeFollower): void;
-}
-
-export interface SyncScopeFollower {
-  joined(contextGraphId: string): void;
-  left(contextGraphId: string): void;
 }
 
 /** One recovery attempt of a graph, told of each action and of its end. */
@@ -56,20 +45,7 @@ export class DurableRecoveryProgress {
   private readonly storedOutside = new Set<string>();
 
   constructor(private readonly scope: SyncScope, private readonly maxRememberedOutside = MAX_REMEMBERED_OUTSIDE) {
-    scope.follow({
-      joined: (contextGraphId) => {
-        if (!this.storedOutside.delete(contextGraphId)) return;
-        this.graphs.set(contextGraphId, { attempts: 0, recovering: false, stored: true });
-      },
-      // It recovers no more, also when it comes back: an attempt has to ask for it again. That
-      // something was stored for it is still known.
-      left: (contextGraphId) => {
-        const graph = this.graphs.get(contextGraphId);
-        if (graph === undefined) return;
-        graph.recovering = false;
-        this.keep(contextGraphId, graph);
-      },
-    });
+    scope.follow((change) => this.scopeChanged(change));
   }
 
   /** Sync wrote an asset with content that the node did not hold at that version. */
@@ -135,6 +111,22 @@ export class DurableRecoveryProgress {
     if (graph.stored) syncProgressUsage.recordGraphReached(contextGraphId);
     graph.stored = false;
     graph.recovering = false;
+  }
+
+  private scopeChanged({ joined, left }: SyncScopeChange): void {
+    // First those that joined: one that left may take the place of the oldest in `storedOutside`.
+    for (const contextGraphId of joined) {
+      if (!this.storedOutside.delete(contextGraphId)) continue;
+      this.graphs.set(contextGraphId, { attempts: 0, recovering: false, stored: true });
+    }
+    // These recover no more, also when they come back: an attempt has to ask for them again. That
+    // something was stored for them is still known.
+    for (const contextGraphId of left) {
+      const graph = this.graphs.get(contextGraphId);
+      if (graph === undefined) continue;
+      graph.recovering = false;
+      this.keep(contextGraphId, graph);
+    }
   }
 
   /** The one place that says how much of a graph is kept, and where. Told of each change that may end or start it. */

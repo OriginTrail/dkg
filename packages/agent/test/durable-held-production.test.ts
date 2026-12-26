@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createOperationContext, syncProgressUsage } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
-import { AgentConfigOwner } from '../src/agent-config-owner.js';
+import { AgentConfigOwner, type SyncScopeChange } from '../src/agent-config-owner.js';
 import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
 import { classifyDurableProgress, createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
@@ -228,14 +228,15 @@ const countedOf = (agent: unknown, graphs: string[]) => graphs.filter((graph) =>
   attempt.attemptEnded('terminal');
   return counted;
 });
-/** What a follower of the scope is told, in order. */
+/** The changes that a follower of the scope is told of, each with those of its graphs that the scope had by then. */
 const toldBy = (owner: AgentConfigOwner) => {
-  const told: string[] = [];
-  owner.syncScope.follow({
-    joined: (graph) => { told.push(`${graph} joined: ${owner.syncScope.has(graph)}`); }, left: (graph) => { told.push(`${graph} left: ${!owner.syncScope.has(graph)}`); },
+  const told: Array<SyncScopeChange & { has: string[] }> = [];
+  owner.syncScope.follow((change) => {
+    told.push({ ...change, has: [...change.joined, ...change.left].filter(owner.syncScope.has) });
   });
   return told;
 };
+const scopeChange = (joined: string[], left: string[]) => ({ joined, left, has: joined });
 
 it('counts in durable recovery only what the agent syncs, from the start and after every change', async () => {
   const configured = ['configured'];
@@ -261,7 +262,7 @@ it('no longer syncs a graph this way once its catalog does', async () => {
   vi.spyOn(internal, 'rfc64LegacySwmGossipAllowedForContextGraph').mockImplementation((graph) => graph !== 'catalog');
   for (const graph of ['catalog', 'stays']) agent.subscribeToContextGraph(graph);
   expect(agent.getSyncContextGraphIds()).toEqual(['stays']);
-  expect(told).toEqual(['catalog left: true']);
+  expect(told).toEqual([scopeChange([], ['catalog'])]);
 }, 15_000);
 
 it('changes the sync scope in its own copy of the config, not in the config that it was given', () => {
@@ -285,14 +286,14 @@ it('adds and removes a single graph, and tells of it only when that changed some
   const told = toldBy(owner);
   const change = (edit: () => boolean) => ({ changed: edit(), scope: owner.view.syncContextGraphs, told: told.splice(0) });
   expect(owner.view.syncContextGraphs).toEqual([]);
-  expect(change(() => owner.addSyncContextGraph('a'))).toEqual({ changed: true, scope: ['a'], told: ['a joined: true'] });
-  expect(change(() => owner.addSyncContextGraph('b'))).toEqual({ changed: true, scope: ['a', 'b'], told: ['b joined: true'] });
+  expect(change(() => owner.addSyncContextGraph('a'))).toEqual({ changed: true, scope: ['a'], told: [scopeChange(['a'], [])] });
+  expect(change(() => owner.addSyncContextGraph('b'))).toEqual({ changed: true, scope: ['a', 'b'], told: [scopeChange(['b'], [])] });
   expect(change(() => owner.addSyncContextGraph('a'))).toEqual({ changed: false, scope: ['a', 'b'], told: [] });
-  expect(change(() => owner.removeSyncContextGraph('a'))).toEqual({ changed: true, scope: ['b'], told: ['a left: true'] });
+  expect(change(() => owner.removeSyncContextGraph('a'))).toEqual({ changed: true, scope: ['b'], told: [scopeChange([], ['a'])] });
   expect(change(() => owner.removeSyncContextGraph('a'))).toEqual({ changed: false, scope: ['b'], told: [] });
 });
 
-it('replaces the graphs in the order given, and tells only of the difference, first of those that joined', () => {
+it('replaces the graphs in the order given, and tells only of the difference, all at once', () => {
   const owner = new AgentConfigOwner({ name: 'node', syncContextGraphs: ['leaves', 'stays'] } as unknown as ResolvedDKGAgentConfig);
   const told = toldBy(owner);
   const given = new Set(['one', 'stays']);
@@ -302,7 +303,11 @@ it('replaces the graphs in the order given, and tells only of the difference, fi
   given.delete('stays');
   expect(owner.view.syncContextGraphs).toEqual(['one', 'stays']);
   expect(owner.syncScope.has('later')).toBe(false);
-  expect(told.splice(0)).toEqual(['one joined: true', 'leaves left: true']);
+  expect(told.splice(0)).toEqual([scopeChange(['one'], ['leaves'])]);
+  // The same graphs in another order change the list, not what is synced.
+  owner.replaceSyncContextGraphs(['stays', 'one']);
+  expect(owner.view.syncContextGraphs).toEqual(['stays', 'one']);
+  expect(told).toEqual([]);
 
   // Any iterable will do, and is read once: a list that names a graph twice, or an iterator.
   for (const graphs of [['stays', 'two', 'stays'], new Set(['stays', 'two']).values()]) {
@@ -310,7 +315,7 @@ it('replaces the graphs in the order given, and tells only of the difference, fi
     told.length = 0;
     owner.replaceSyncContextGraphs(graphs);
     expect(owner.view.syncContextGraphs).toEqual(['stays', 'two']);
-    expect(told).toEqual(['two joined: true', 'one left: true']);
+    expect(told).toEqual([scopeChange(['two'], ['one'])]);
   }
 });
 
