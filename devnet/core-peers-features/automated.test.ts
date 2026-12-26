@@ -504,7 +504,9 @@ describe('Phase C — sinceBatchId is additive; normal sync is unaffected', () =
  * in the author's log. A share by a Core never does. The test checks that it is
  * on this way. On a busy network a Core can begin to follow the graph at any
  * moment; then the scene is set up again with a new graph, and after the third
- * time the test says NOT RUN.
+ * time the test says NOT RUN. After forty suites the Cores ask the Edges for the
+ * catalogs of so many graphs that no scene comes about, so this suite is not one
+ * of those that run in a row on one network (`inARow` in devnet/suites.json).
  *
  * The times, from the code:
  *  - one direct send ends after 15 s (SWM_SUBSTRATE_FANOUT_TIMEOUT_MS). The stop

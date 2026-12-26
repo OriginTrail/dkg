@@ -452,7 +452,7 @@ env REPO_ROOT=/r DEVNET_DIR=/d API_PORT_BASE=1 RESULTS=/x SOAK_RECIPIENT_API=u S
   delete env.DEVNET_DIR;
   const run = spawnSync('bash', [path.join(dir, 'scripts/devnet-network-job.sh'), 'run'], { env, encoding: 'utf8' });
   assert.equal(run.status, 1, 'a failed extra fails the job');
-  assert.deepEqual(run.stdout.match(/selection=\[.*\]/g), ['selection=[]', 'selection=[ka-lifecycle-cli core-peers-features marketplace-flows]', 'selection=[upgrade-from-previous-release]']);
+  assert.deepEqual(run.stdout.match(/selection=\[.*\]/g), ['selection=[]', 'selection=[ka-lifecycle-cli marketplace-flows]', 'selection=[upgrade-from-previous-release]']);
   const ranFirst = JSON.parse(fs.readFileSync(path.join(work, 'results/comprehensive/REPORT.json'), 'utf8')).suites.map(({ id }) => id);
   assert.deepEqual(ranFirst, suites.filter(({ extra, group }) => !extra && group !== 'upgrade').map(({ id }) => id));
   const saved = spawnSync(process.execPath, [path.join(dir, 'scripts/devnet-network-job.mjs'), 'save'], { env, encoding: 'utf8' });
