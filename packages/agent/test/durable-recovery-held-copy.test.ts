@@ -66,26 +66,30 @@ async function heldCopy(store = new OxigraphStore()) {
 }
 
 describe('recovering a graph-scoped copy this node already holds', () => {
-  it('does not write a same-version replay the store already holds exactly', async () => {
+  it.each([true, false])('does not write a same-version replay the store already holds exactly: counted %s', async (counts) => {
     const { store, writes } = await heldCopy();
+    const onContentAdded = vi.fn();
     const before = { data: await rows(store, assertionGraph), meta: await rows(store, metaGraph, ual) };
 
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true }))
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true, ...(counts ? { onContentAdded } : {}) }))
       .resolves.toBe('unchanged');
 
     expect(writes).not.toHaveBeenCalled();
     expect({ data: await rows(store, assertionGraph), meta: await rows(store, metaGraph, ual) }).toEqual(before);
+    expect(onContentAdded).not.toHaveBeenCalled();
   });
 
-  it('keeps the first receive time when only this replay was received later', async () => {
+  it.each([true, false])('keeps the first receive time when only this replay was received later: counted %s', async (counts) => {
     const { store, writes } = await heldCopy();
+    const onContentAdded = vi.fn();
 
     await expect(materializeVerifiedGraphScopedAsset({
-      store, asset: asset(1, '2026-11-19T09:30:00.000Z'), keepHeldCopy: true,
+      store, asset: asset(1, '2026-11-19T09:30:00.000Z'), keepHeldCopy: true, ...(counts ? { onContentAdded } : {}),
     })).resolves.toBe('unchanged');
 
     expect(writes).not.toHaveBeenCalled();
     expect(await rows(store, metaGraph, ual)).toContain(`${DKG}publishedAt "2026-11-19T08:00:00Z"^^<${XSD_DATE_TIME}>`);
+    expect(onContentAdded).not.toHaveBeenCalled();
   });
 
   /** The asset with one more value, and with its number of public triples in a form of the peer's. */
@@ -192,8 +196,9 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(heldCopyReads(query)).toHaveLength(1);
     expect(await rows(store, assertionGraph)).toEqual(complete);
     expect(await checked(store, recovered)).toBe('verified');
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true })).resolves.toBe('unchanged');
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true, ...(counts ? { onContentAdded } : {}) })).resolves.toBe('unchanged');
     expect(writes).toHaveBeenCalledOnce();
+    expect(onContentAdded).toHaveBeenCalledTimes(counts && adds ? 1 : 0);
   });
 
   it.each(counted([
@@ -305,37 +310,43 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(onContentAdded).toHaveBeenCalledOnce();
   });
 
-  it('does not write a held copy again because a row was sent twice', async () => {
+  it.each([true, false])('does not write a held copy again because a row was sent twice: counted %s', async (counts) => {
     const { store, writes } = await heldCopy();
+    const onContentAdded = vi.fn();
     const twice = { ...asset(), dataQuads: [...asset().dataQuads, asset().dataQuads[0]!] };
 
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: twice, keepHeldCopy: true })).resolves.toBe('unchanged');
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: twice, keepHeldCopy: true, ...(counts ? { onContentAdded } : {}) })).resolves.toBe('unchanged');
 
     expect(writes).not.toHaveBeenCalled();
+    expect(onContentAdded).not.toHaveBeenCalled();
   });
 
-  it('replaces a held copy that has an extra row', async () => {
+  it.each([true, false])('replaces a held copy that has an extra row: counted %s', async (counts) => {
     const { store, writes } = await heldCopy();
+    const onContentAdded = vi.fn();
     await store.insert([{ subject: 'http://example.com/injected', predicate: 'http://example.com/value',
       object: '"extra"', graph: assertionGraph }]);
 
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true }))
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true, ...(counts ? { onContentAdded } : {}) }))
       .resolves.toBe('applied');
 
     expect(writes).toHaveBeenCalledOnce();
     expect(await rows(store, assertionGraph)).not.toContain('http://example.com/injected http://example.com/value "extra"');
     expect(await rows(store, assertionGraph)).toHaveLength(3);
+    expect(onContentAdded).toHaveBeenCalledTimes(counts ? 1 : 0);
   });
 
-  it('replaces a held copy that lacks a row', async () => {
+  it.each([true, false])('replaces a held copy that lacks a row: counted %s', async (counts) => {
     const { store, writes } = await heldCopy();
+    const onContentAdded = vi.fn();
     await store.delete([dataQuads(1)[0]!]);
 
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true }))
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true, ...(counts ? { onContentAdded } : {}) }))
       .resolves.toBe('applied');
 
     expect(writes).toHaveBeenCalledOnce();
     expect(await rows(store, assertionGraph)).toHaveLength(3);
+    expect(onContentAdded).toHaveBeenCalledTimes(counts ? 1 : 0);
   });
 
   it.each(counted([
@@ -460,12 +471,13 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(onContentAdded).toHaveBeenCalledTimes(counts ? 1 : 0);
   });
 
-  it.each([
+  it.each(counted([
     { name: 'the operation is cancelled during the held-copy read', cancel: true, failure: Object.assign(new Error('cancelled'), { name: 'AbortError' }) },
     { name: 'the operation is cancelled while the store refuses that read', cancel: true, failure: new Error('store busy') },
     { name: 'the store itself cancels that read', cancel: false, failure: Object.assign(new Error('closing'), { name: 'AbortError' }) },
-  ])('stops without writing when $name', async ({ cancel, failure }) => {
+  ]))('stops without writing when $name: counted $counts', async ({ cancel, failure, counts }) => {
     const { store, writes } = await heldCopy();
+    const onContentAdded = vi.fn();
     const controller = new AbortController();
     const query = store.query.bind(store);
     vi.spyOn(store, 'query').mockImplementation(async (sparql: string, options?: QueryOptions) => {
@@ -477,10 +489,11 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     });
 
     await expect(materializeVerifiedGraphScopedAsset({
-      store, asset: asset(), keepHeldCopy: true, options: { signal: controller.signal },
+      store, asset: asset(), keepHeldCopy: true, ...(counts ? { onContentAdded } : {}), options: { signal: controller.signal },
     })).rejects.toMatchObject({ name: 'AbortError' });
 
     expect(writes).not.toHaveBeenCalled();
+    expect(onContentAdded).not.toHaveBeenCalled();
   });
 });
 
