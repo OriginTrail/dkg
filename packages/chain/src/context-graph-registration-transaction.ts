@@ -53,8 +53,9 @@ export interface ContextGraphRegistrationTransactionReader {
    * Send this registration again and wait until it is mined; the graph's id, if the receipt has it.
    * Only ever sends with the nonce of `sent`. A failure says nothing about the first send: the
    * registration can still be mined, whatever the error is. `beforeBroadcast` gets each version
-   * with higher fees before it is sent. `requireCurrent` runs when it is the wallet's turn, with
-   * what the transaction says, or `undefined` if that can't be read. If it fails, nothing is sent.
+   * with higher fees before it is sent. `requireCurrent` runs right before each send, when it is the
+   * wallet's turn, with what the transaction says, or `undefined` if that can't be read. If it fails,
+   * that version is not sent.
    */
   resendContextGraphRegistration?(
     sent: SentContextGraphRegistration,

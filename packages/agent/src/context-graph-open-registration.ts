@@ -47,11 +47,12 @@ export async function lookUpOpenContextGraphRegistration(
 /**
  * Send the registration that `open` did not find again, and look it up once it is mined. Whatever
  * the send answers, the graph stays pending unless the registration is found: a refusal of this send
- * says nothing about the first one.
+ * says nothing about the first one. The policy, name and members to compare with are read right
+ * before each send, because metadata can arrive while the chain is asked or the wallet is busy.
  */
 export async function sendOpenContextGraphRegistrationAgain(
   chain: OpenRegistrationChain,
-  claim: ContextGraphNameClaim,
+  claimNow: () => Promise<ContextGraphNameClaim>,
   sent: SentRegistrationRecord | undefined,
   open: OpenContextGraphRegistration,
   named: NamedRegistrationOptions,
@@ -62,14 +63,14 @@ export async function sendOpenContextGraphRegistrationAgain(
     || typeof chain.resendContextGraphRegistration !== 'function') return open;
   let outdated = '';
   const requireCurrent = async (call: SentContextGraphRegistrationCall | undefined): Promise<void> => {
-    outdated = await outdatedIn(call, claim, named);
+    outdated = await outdatedIn(call, await claimNow(), named);
     if (outdated !== '') throw new Error('the graph has changed since');
   };
   const mined = await whileRegistering(() => chain.resendContextGraphRegistration!(sent, beforeBroadcast, requireCurrent)
     .then((newestContextGraphId) => ({ newestContextGraphId }), (notMined: unknown) => ({ notMined })));
-  if (outdated !== '') return { ...open, outdated };
-  if ('notMined' in mined) return { ...open, ...mined };
-  return { own: await findOwnContextGraphRegistration(chain, { ...claim, ...mined }), neverMined: false };
+  // Mined counts first: the comparison can also have stopped a version with higher fees, after the send of a lower one.
+  if ('notMined' in mined) return outdated === '' ? { ...open, ...mined } : { ...open, outdated };
+  return { own: await findOwnContextGraphRegistration(chain, { ...await claimNow(), ...mined }), neverMined: false };
 }
 
 /**
