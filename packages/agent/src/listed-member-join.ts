@@ -25,7 +25,9 @@
  * agent by itself, when that agent was listed, no longer counts.
  */
 
-import type { RequesterJoinRequestSummary } from './requester-join-state-record.js';
+import type {
+  AutomaticJoinRequestDropped, IsNextJoinRequest, RequesterJoinRequestSummary,
+} from './requester-join-state-record.js';
 
 /**
  * How long a new subscription settles before the first attempt. A public
@@ -45,8 +47,9 @@ export const LISTED_MEMBER_JOIN_RETRY_DELAYS_MS: readonly number[] = Object.free
 export const LISTED_MEMBER_JOIN_SLOW_DELAY_MS = 3_600_000;
 /**
  * The least time a request gets before the next one, also when the graph is
- * subscribed again. A new request replaces it, and an approval still on its
- * way for the old one no longer counts. The curator is notified of each.
+ * subscribed again or the node restarts, and also when the user sent it. A new
+ * request replaces it, and an approval still on its way for the old one no
+ * longer counts. The curator is notified of each.
  */
 export const LISTED_MEMBER_JOIN_DECISION_WAIT_MS = 60_000;
 /** Graphs worked on at the same time: a restart restores all subscriptions at once. */
@@ -63,13 +66,10 @@ export type ListedMemberResolution =
 
 /** What came of one join request. */
 export type ListedMemberJoinResult =
-  | { readonly accepted: true }
-  | {
-    readonly accepted: false;
-    readonly reason: string;
-    /** It was not sent: the curator decided on the one before it while it was prepared. */
-    readonly decided?: true;
-  };
+  /** The curator's node has it, or gets it as soon as it can be reached. */
+  | { readonly kind: 'sent' }
+  | AutomaticJoinRequestDropped
+  | { readonly kind: 'failed'; readonly reason: string };
 
 export interface ListedMemberJoinDeps {
   /** Whether the graph is still subscribed and has no metadata yet. In memory: most subscriptions end here. */
@@ -85,8 +85,10 @@ export interface ListedMemberJoinDeps {
   curatorPeerCandidates(contextGraphId: string, attempt: number, signal: AbortSignal): AsyncIterable<string>;
   /** Whether the peer proved that it is a node of the curator's wallet. */
   provesCuratorNode(peerId: string, contextGraphId: string, signal: AbortSignal): Promise<boolean>;
-  /** Send the signed join request. */
-  join(contextGraphId: string, agentAddress: string, curatorPeerId: string): Promise<ListedMemberJoinResult>;
+  /** Send the signed join request, unless `isNext` says no at the moment it is recorded. */
+  join(
+    contextGraphId: string, agentAddress: string, curatorPeerId: string, isNext: IsNextJoinRequest,
+  ): Promise<ListedMemberJoinResult>;
   readonly log: { info(message: string): void; debug(message: string): void };
 }
 
@@ -94,8 +96,6 @@ interface Entry {
   readonly attempt: number;
   /** Whether the user was told that this listed member is not joined yet. */
   readonly told: boolean;
-  /** When a request last went to the curator's node. */
-  readonly sentAt?: number;
   readonly timer: ReturnType<typeof setTimeout>;
   /** Waiting for a slot, or being worked on. */
   busy: boolean;
@@ -110,20 +110,76 @@ type Outcome =
     readonly reason: string;
     /** Only somebody else can change this, see {@link LISTED_MEMBER_JOIN_SLOW_DELAY_MS}. */
     readonly slow?: boolean;
-    /** A request is with the curator's node, see {@link LISTED_MEMBER_JOIN_DECISION_WAIT_MS}. */
+    /** A request has just gone to the curator's node, see {@link LISTED_MEMBER_JOIN_DECISION_WAIT_MS}. */
     readonly sent?: boolean;
-  };
+  }
+  /** Too early for an attempt: the same one comes again after this time. */
+  | { readonly done: false; readonly tell: false; readonly reason: string; readonly againInMs: number };
 
 const DONE: Outcome = Object.freeze({ done: true });
 
 /** What this node's own requests leave to do for a graph that lists some of its agents. */
-type OwnRequests =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'pending' | 'approved'; readonly agentAddress: string }
+type NextStep =
+  /** `again`: it repeats a request that no curator decided on. */
+  | { readonly kind: 'ask'; readonly agentAddress: string; readonly again: boolean }
+  /** That request has not had its time yet. */
+  | { readonly kind: 'wait'; readonly forMs: number }
+  | { readonly kind: 'resume'; readonly agentAddress: string }
   /** Another request needs the user. */
-  | { readonly kind: 'closed'; readonly notice: string };
+  | { readonly kind: 'stop'; readonly notice: string };
 
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** What is left of the time a request gets for a decision. */
+function decisionTimeLeft(sentAt: number | undefined): number {
+  const elapsed = sentAt === undefined ? Infinity : Date.now() - sentAt;
+  // A time that is still to come says nothing: the clock was set back. It must not hold the graph up until then.
+  return elapsed < 0 ? 0 : Math.max(0, LISTED_MEMBER_JOIN_DECISION_WAIT_MS - elapsed);
+}
+
+/** The one rule for it: it chooses the request to send, and is asked again when that one is recorded. */
+function nextStep(
+  contextGraphId: string,
+  listed: readonly [string, ...string[]],
+  requests: readonly RequesterJoinRequestSummary[],
+): NextStep {
+  const place = new Map(listed.map((address, index) => [address.toLowerCase(), index]));
+  const placeOf = ({ agentAddress }: RequesterJoinRequestSummary) => place.get(agentAddress.toLowerCase()) ?? -1;
+  // An agent earlier on the list comes first: the user picked it for this graph.
+  const ofListed = requests.filter((request) => placeOf(request) !== -1).sort((a, b) => placeOf(a) - placeOf(b));
+  const approved = ofListed.find(({ status }) => status === 'approved');
+  if (approved !== undefined) return { kind: 'resume', agentAddress: approved.agentAddress };
+  const byHand = 'use "dkg context-graph request-join" with the peer id of the curator\'s node';
+  const other = requests.find((request) => placeOf(request) === -1 && request.automatic !== true);
+  if (other !== undefined) {
+    return {
+      kind: 'stop',
+      notice: `Agent ${other.agentAddress} ${other.status === 'approved' ? 'was approved for' : 'asked to join'} private `
+        + `context graph "${contextGraphId}", but its member list names agent ${listed[0]}. To join with that agent, ${byHand}`,
+    };
+  }
+  // The user's own request before the node's: the agent they picked is not remembered across a restart, a request is.
+  const open = ofListed.filter(({ status }) => status === 'pending');
+  const pending = open.find(({ automatic }) => automatic !== true) ?? open[0];
+  if (pending !== undefined) {
+    const forMs = decisionTimeLeft(pending.sentAt);
+    return forMs > 0 ? { kind: 'wait', forMs } : { kind: 'ask', agentAddress: pending.agentAddress, again: true };
+  }
+  const rejected = ofListed[0];
+  if (rejected === undefined) return { kind: 'ask', agentAddress: listed[0], again: false };
+  return {
+    kind: 'stop',
+    notice: `The curator of private context graph "${contextGraphId}" rejected the join request of agent `
+      + `${rejected.agentAddress}, which is on its member list. To ask again, ${byHand}`,
+  };
+}
+
+/** The time from an attempt to the next one. */
+function delayAfter(attempt: number, { slow, sent }: { readonly slow?: boolean; readonly sent?: boolean }): number {
+  const delays = LISTED_MEMBER_JOIN_RETRY_DELAYS_MS;
+  const delayMs = delays[attempt] ?? (slow === true ? LISTED_MEMBER_JOIN_SLOW_DELAY_MS : delays[delays.length - 1]!);
+  return sent === true ? Math.max(delayMs, LISTED_MEMBER_JOIN_DECISION_WAIT_MS) : delayMs;
+}
 
 export class ListedMemberJoiner {
   readonly #deps: ListedMemberJoinDeps;
@@ -149,21 +205,10 @@ export class ListedMemberJoiner {
     const previous = this.#entries.get(contextGraphId);
     if (previous?.busy === true || previous?.attempt === 0) return;
     clearTimeout(previous?.timer);
-    this.#schedule(
-      contextGraphId, { attempt: 0, told: previous?.told ?? false },
-      this.#afterDecisionWait(LISTED_MEMBER_JOIN_START_DELAY_MS, previous?.sentAt),
-    );
+    this.#schedule(contextGraphId, { attempt: 0, told: previous?.told ?? false }, LISTED_MEMBER_JOIN_START_DELAY_MS);
   }
 
-  /** At least `delayMs`, and until the last request had its time. */
-  #afterDecisionWait(delayMs: number, sentAt: number | undefined): number {
-    if (sentAt === undefined) return delayMs;
-    // A clock that is set back must not make this longer.
-    const elapsed = Math.max(0, Date.now() - sentAt);
-    return Math.max(delayMs, LISTED_MEMBER_JOIN_DECISION_WAIT_MS - elapsed);
-  }
-
-  #schedule(contextGraphId: string, next: Pick<Entry, 'attempt' | 'told' | 'sentAt'>, delayMs: number): void {
+  #schedule(contextGraphId: string, next: Pick<Entry, 'attempt' | 'told'>, delayMs: number): void {
     const timer = setTimeout(() => {
       entry.busy = true;
       this.#queue.push(contextGraphId);
@@ -197,18 +242,16 @@ export class ListedMemberJoiner {
       this.#entries.delete(contextGraphId);
       return;
     }
-    const delays = LISTED_MEMBER_JOIN_RETRY_DELAYS_MS;
-    const sentAt = outcome.sent === true ? Date.now() : undefined;
-    const delayMs = this.#afterDecisionWait(
-      delays[entry.attempt] ?? (outcome.slow === true ? LISTED_MEMBER_JOIN_SLOW_DELAY_MS : delays[delays.length - 1]!),
-      sentAt,
-    );
+    const early = 'againInMs' in outcome;
+    const delayMs = early ? outcome.againInMs : delayAfter(entry.attempt, outcome);
     const message = `Context graph "${contextGraphId}": its listed member has not joined yet, ${outcome.reason}. `
       + `Next attempt in ${Math.round(delayMs / 1000)} s`;
     // Once is enough: the attempts go on for as long as the subscription does.
     if (outcome.tell && !entry.told) this.#deps.log.info(message);
     else this.#deps.log.debug(message);
-    this.#schedule(contextGraphId, { attempt: entry.attempt + 1, told: entry.told || outcome.tell, sentAt }, delayMs);
+    this.#schedule(
+      contextGraphId, { attempt: early ? entry.attempt : entry.attempt + 1, told: entry.told || outcome.tell }, delayMs,
+    );
   }
 
   async #attempt(contextGraphId: string, attempt: number): Promise<Outcome> {
@@ -235,38 +278,46 @@ export class ListedMemberJoiner {
   async #joinListed(contextGraphId: string, attempt: number, listed: readonly [string, ...string[]]): Promise<Outcome> {
     const deps = this.#deps;
     const signal = this.#signal;
-    const own = await this.#ownRequests(contextGraphId, listed);
-    if (own.kind === 'closed') {
-      deps.log.info(own.notice);
+    const next = nextStep(contextGraphId, listed, await deps.joinRequests(contextGraphId));
+    if (next.kind === 'stop') {
+      deps.log.info(next.notice);
       return DONE;
     }
-    if (own.kind === 'approved') {
-      await deps.resumeApproval(contextGraphId, own.agentAddress);
+    if (next.kind === 'resume') {
+      await deps.resumeApproval(contextGraphId, next.agentAddress);
       return DONE;
     }
+    if (next.kind === 'wait') {
+      return { done: false, tell: false, reason: 'its join request has just been sent', againInMs: next.forMs };
+    }
+    const { agentAddress, again } = next;
+    const isNext: IsNextJoinRequest = (requests) => {
+      const now = nextStep(contextGraphId, listed, requests);
+      return now.kind === 'ask' && now.agentAddress === agentAddress;
+    };
 
     let asked = 0;
     for await (const peerId of deps.curatorPeerCandidates(contextGraphId, attempt, signal)) {
       signal.throwIfAborted();
       asked += 1;
       if (!await deps.provesCuratorNode(peerId, contextGraphId, signal)) continue;
-      // The search took a while: the user may have unsubscribed or joined by hand.
-      if (!deps.isWaiting(contextGraphId)) return DONE;
-      const now = await this.#ownRequests(contextGraphId, listed);
       signal.throwIfAborted();
-      if (now.kind !== own.kind) {
-        return { done: false, tell: false, sent: true, reason: 'its join request changed during the search' };
-      }
-      const agentAddress = now.kind === 'pending' ? now.agentAddress : listed[0];
-      const joined = await deps.join(contextGraphId, agentAddress, peerId);
-      if (!joined.accepted) {
+      // The search took a while: the user may have unsubscribed, or joined by hand (`isNext`).
+      if (!deps.isWaiting(contextGraphId)) return DONE;
+      const joined = await deps.join(contextGraphId, agentAddress, peerId, isNext);
+      if (joined.kind !== 'sent') {
         // Unsubscribed just before it was sent.
         if (!deps.isWaiting(contextGraphId)) return DONE;
-        // The next attempt goes by the decision.
-        if (joined.decided === true) return { done: false, tell: false, reason: joined.reason };
-        return { done: false, tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
+        if (joined.kind === 'failed') {
+          return { done: false, tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
+        }
+        // Nothing failed, and the next attempt goes by what happened.
+        const reason = joined.kind === 'decided'
+          ? `the curator ${joined.status} the request before this one`
+          : 'this node\'s join requests for it changed meanwhile';
+        return { done: false, tell: false, reason };
       }
-      if (own.kind === 'none') {
+      if (!again) {
         deps.log.info(
           `Agent ${agentAddress} is on the member list of private context graph "${contextGraphId}"; `
           + `sent its join request to the curator's node ${peerId.slice(-8)}`,
@@ -275,7 +326,7 @@ export class ListedMemberJoiner {
       return {
         done: false,
         // The first request is usually approved within seconds.
-        tell: own.kind === 'pending',
+        tell: again,
         slow: true,
         sent: true,
         reason: 'the curator\'s node has its join request and has not approved it',
@@ -284,38 +335,10 @@ export class ListedMemberJoiner {
     return {
       done: false,
       tell: true,
-      reason: own.kind === 'pending'
+      reason: again
         ? `its join request waits for the curator, and no node of the curator answered (${asked} asked)`
         : `no node of the curator answered (${asked} asked). If the curator's node runs an earlier version, or does `
           + 'not hold the key of the wallet in the graph\'s id, join with "dkg context-graph request-join" and that node\'s peer id',
-    };
-  }
-
-  async #ownRequests(contextGraphId: string, listed: readonly string[]): Promise<OwnRequests> {
-    const requests = await this.#deps.joinRequests(contextGraphId);
-    const place = new Map(listed.map((address, index) => [address.toLowerCase(), index]));
-    const placeOf = ({ agentAddress }: RequesterJoinRequestSummary) => place.get(agentAddress.toLowerCase()) ?? -1;
-    // An agent earlier on the list comes first: the user picked it for this graph.
-    const ofListed = requests.filter((request) => placeOf(request) !== -1).sort((a, b) => placeOf(a) - placeOf(b));
-    const approved = ofListed.find(({ status }) => status === 'approved');
-    if (approved !== undefined) return { kind: 'approved', agentAddress: approved.agentAddress };
-    const byHand = 'use "dkg context-graph request-join" with the peer id of the curator\'s node';
-    const other = requests.find((request) => placeOf(request) === -1 && request.automatic !== true);
-    if (other !== undefined) {
-      return {
-        kind: 'closed',
-        notice: `Agent ${other.agentAddress} ${other.status === 'approved' ? 'was approved for' : 'asked to join'} private `
-          + `context graph "${contextGraphId}", but its member list names agent ${listed[0]}. To join with that agent, ${byHand}`,
-      };
-    }
-    const pending = ofListed.find(({ status }) => status === 'pending');
-    if (pending !== undefined) return { kind: 'pending', agentAddress: pending.agentAddress };
-    const rejected = ofListed[0];
-    if (rejected === undefined) return { kind: 'none' };
-    return {
-      kind: 'closed',
-      notice: `The curator of private context graph "${contextGraphId}" rejected the join request of agent `
-        + `${rejected.agentAddress}, which is on its member list. To ask again, ${byHand}`,
     };
   }
 }

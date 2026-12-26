@@ -2,7 +2,9 @@ import { ethers } from 'ethers';
 import { createTestSubscriptionActivations } from './_helpers/subscription-activation-owner.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { describe, expect, it, vi } from 'vitest';
-import { JoinApprovalWithdrawnError } from '../src/join-approval-persistence.js';
+import {
+  approvedJoinSubscription, JoinApprovalWithdrawnError, type ApprovedJoinSubscription,
+} from '../src/context-graph-subscription-policy.js';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
@@ -300,18 +302,23 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     expect(agent.contextGraphSubscriptionPersistence.status()).toMatchObject({ lanes: 0 });
   });
 
-  it.each([
-    ['left the graph', 'withdrawn', JoinApprovalWithdrawnError],
-    ['subscribed it another way', 'on-demand', /changed its sync mode/],
-  ] as const)('stores nothing of an approval once the user %s while it waited for its turn', async (_name, choice, refusal) => {
+  type Chosen = Parameters<typeof approvedJoinSubscription>[2];
+  /** The approval of a request the node sent by itself, for the subscription that `read` returns at the time. */
+  const approvalFor = (read: Chosen) => approvedJoinSubscription('join-cg', { automatic: true }, read) as ApprovedJoinSubscription;
+
+  it.each<[string, ReturnType<Chosen>, typeof JoinApprovalWithdrawnError | RegExp]>([
+    ['left the graph', undefined, JoinApprovalWithdrawnError],
+    ['subscribed it another way', { subscribed: true, syncMode: 'on-demand' }, /changed its sync mode/],
+  ])('stores nothing of an approval once the user %s while it waited for its turn', async (_name, choice, refusal) => {
     const { agent, membership, membershipSaves, subscriptionSaves } = joinAgent();
-    let chosen: 'always-on' | typeof choice = 'always-on';
+    let live: ReturnType<Chosen> = { subscribed: true, syncMode: 'always-on' };
+    const chosen = approvalFor(() => live);
     const held = gate();
     const earlier = agent.enqueueContextGraphSubscriptionPersistWrite('join-cg', () => held.promise);
     const join = agent.persistJoinApprovalStateStrict(
-      'join-cg', membership, sub({ name: 'join-cg', syncMode: 'always-on' }), () => chosen,
+      'join-cg', membership, sub({ name: 'join-cg', syncMode: chosen.syncMode }), chosen.assertKept,
     );
-    chosen = choice;
+    live = choice;
     held.open();
     await expect(join).rejects.toThrow(refusal);
     await earlier;
@@ -342,11 +349,12 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     };
     const approved = sub({ onChainId: '5', onChainHash: HASH, syncMode, ...(coreHosted ? { coreHosted } : {}) });
     const written: unknown[] = [];
-    const persisted = agent.persistJoinApprovalStateStrict('join-cg', membership, approved, () => {
-      if (!left || !calls.includes('save')) return syncMode;
+    const chosen = approvalFor(() => {
+      if (!left || !calls.includes('save')) return { subscribed: true, syncMode };
       written.push(rows.get('join-cg'));
-      return 'withdrawn';
+      return undefined;
     });
+    const persisted = agent.persistJoinApprovalStateStrict('join-cg', membership, approved, chosen.assertKept);
     if (left) await expect(persisted).rejects.toThrow(JoinApprovalWithdrawnError);
     else await persisted;
     expect(membershipSaves).toHaveLength(1);

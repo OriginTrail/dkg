@@ -7,10 +7,14 @@
  * to ask, in which order and how many at a time; it asks nobody.
  */
 
+import { mapWithConcurrency } from './map-with-concurrency.js';
+
 /** Connected peers asked per attempt, of the directory and of the others each. */
 const MAX_CONNECTED_PEERS = 8;
 /** Peers of the directory that are not connected: how many one attempt dials, at the same time. */
 const MAX_DIALED_PEERS = 3;
+/** Connected peers whose protocols are looked up at the same time. */
+const MAX_PROTOCOL_LOOKUPS = 16;
 
 /** What the agent knows of its peers. */
 export interface CuratorPeerDiscovery {
@@ -61,11 +65,10 @@ export async function* curatorPeerCandidates(
     }
   }
   const askable = async (peerIds: readonly string[], mayBeAsked: ProtocolPolicy) => {
-    const peers: string[] = [];
-    for (const peerId of peerIds) {
-      if (mayBeAsked(await discovery.speaksProofProtocol(peerId))) peers.push(peerId);
-    }
-    return turnOf(peers, MAX_CONNECTED_PEERS, attempt);
+    const speaks = await mapWithConcurrency(
+      peerIds, MAX_PROTOCOL_LOOKUPS, (peerId) => discovery.speaksProofProtocol(peerId),
+    );
+    return turnOf(peerIds.filter((_peerId, index) => mayBeAsked(speaks[index])), MAX_CONNECTED_PEERS, attempt);
   };
   const dialed = async (peerIds: readonly string[]) => {
     const turn = turnOf(peerIds, MAX_DIALED_PEERS, attempt).filter((peerId) => !suggested.has(peerId));

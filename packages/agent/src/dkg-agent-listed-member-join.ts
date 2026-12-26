@@ -26,6 +26,7 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
 import { ListedMemberJoiner, type ListedMemberJoinResult, type ListedMemberResolution } from './listed-member-join.js';
+import type { IsNextJoinRequest } from './requester-join-state-record.js';
 
 /**
  * Peers of the curator's wallet read from the `agents` directory. Anyone can
@@ -100,8 +101,8 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       provesCuratorNode: (peerId, contextGraphId, signal) => (
         this.askForCuratorNodeProof(peerId, contextGraphId, signal)
       ),
-      join: (contextGraphId, agentAddress, curatorPeerId) => (
-        this.sendListedMemberJoin(contextGraphId, agentAddress, curatorPeerId)
+      join: (contextGraphId, agentAddress, curatorPeerId, isNext) => (
+        this.sendListedMemberJoin(contextGraphId, agentAddress, curatorPeerId, isNext)
       ),
       log: {
         info: (message) => this.log.info(ctx, message),
@@ -295,31 +296,30 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
 
   /**
    * The ordinary join request, to a peer that has proved it is the curator's.
-   * One that did not go out leaves the agent remembered for this graph as it was
-   * (`rememberJoinIntent`).
+   * The profile and the signature take a while, so `isNext` is asked again when
+   * the request is recorded. One that did not go out leaves the agent remembered
+   * for this graph as it was (`rememberJoinIntent`).
    */
   async sendListedMemberJoin(
     this: DKGAgent,
     contextGraphId: string,
     agentAddress: string,
     curatorPeerId: string,
+    isNext: IsNextJoinRequest,
   ): Promise<ListedMemberJoinResult> {
     try {
       // As the request-join route does: no request before this node's profile is out.
       await this.ensureProfilePublished();
-      if (!this.awaitsSubscribedMetadata(contextGraphId)) return { accepted: false, reason: 'the graph no longer waits for it' };
+      if (!this.awaitsSubscribedMetadata(contextGraphId)) return { kind: 'failed', reason: 'the graph no longer waits for it' };
       const delegation = await this.signJoinRequest(contextGraphId, agentAddress);
-      const result = await this.forwardJoinRequest(
-        contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, { automatic: true },
+      const result = await this.forwardAutomaticJoinRequest(
+        contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, isNext,
       );
-      if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { accepted: true };
-      return {
-        accepted: false,
-        reason: result.refusal ?? result.errors[0] ?? 'no reason given',
-        ...(result.decided === undefined ? {} : { decided: true }),
-      };
+      if (result.kind !== 'delivery') return result;
+      if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { kind: 'sent' };
+      return { kind: 'failed', reason: result.refusal ?? result.errors[0] ?? 'no reason given' };
     } catch (error: unknown) {
-      return { accepted: false, reason: reasonOf(error) };
+      return { kind: 'failed', reason: reasonOf(error) };
     }
   }
 

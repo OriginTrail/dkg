@@ -5,6 +5,7 @@ import type {
   ContextGraphSubscriptionStore,
   ContextGraphSyncMode,
 } from './dkg-agent-types.js';
+import { createAbortError } from './bounded-operation.js';
 import { projectDormantContextGraphIdentities } from './context-graph-dormant-identity.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 import { normalizeContextGraphNameHash, verifyContextGraphNameCandidate } from './context-graph-name-candidate.js';
@@ -180,18 +181,54 @@ export function resolveContextGraphSyncMode(input: {
   return input.requested ?? input.existing?.syncMode ?? 'always-on';
 }
 
+/** The user left the graph before the approval of a request the node sent by itself was stored. */
+export class JoinApprovalWithdrawnError extends Error {
+  constructor(contextGraphId: string) {
+    super(`Context graph "${contextGraphId}" was left before its join approval was stored`);
+    this.name = 'JoinApprovalWithdrawnError';
+  }
+}
+
+/** How one approved join subscribes its graph, from the decision until the graph is subscribed. */
+export interface ApprovedJoinSubscription {
+  /** The mode the approval was decided with, and which it stores. */
+  readonly syncMode: ContextGraphSyncMode;
+  /** The mode as of now; `withdrawn` once the user has left a graph that the node asked for. */
+  current(): ContextGraphSyncMode | 'withdrawn';
+  /** Throws once the user has chosen otherwise than `syncMode`, which the approval must not outlast. */
+  assertKept(): void;
+}
+
 /**
- * How an approved join subscribes its graph. The user asked for the join of a
- * request sent by hand, which therefore subscribes the graph for good. A request
- * the node sent by itself keeps what the user chose, as `subscription` has it
- * now: the mode, or that there is no subscription any more (`withdrawn`).
+ * The user asked for the join of a request sent by hand, which therefore
+ * subscribes the graph for good. A request the node sent by itself keeps what
+ * the user chose, as `readSubscription` has it at the time: they may leave the
+ * graph, or subscribe it another way, while the approval is applied. Without a
+ * subscription there is nothing to approve any more (`withdrawn`).
  */
-export function approvedJoinSyncMode(
+export function approvedJoinSubscription(
+  contextGraphId: string,
   request: { readonly automatic?: true },
-  subscription: Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
-): ContextGraphSyncMode | 'withdrawn' {
-  if (request.automatic !== true) return 'always-on';
-  return subscription?.subscribed === true ? subscription.syncMode ?? 'always-on' : 'withdrawn';
+  readSubscription: () => Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
+): ApprovedJoinSubscription | 'withdrawn' {
+  const current = (): ContextGraphSyncMode | 'withdrawn' => {
+    if (request.automatic !== true) return 'always-on';
+    const subscription = readSubscription();
+    return subscription?.subscribed === true ? subscription.syncMode ?? 'always-on' : 'withdrawn';
+  };
+  const syncMode = current();
+  if (syncMode === 'withdrawn') return 'withdrawn';
+  return {
+    syncMode,
+    current,
+    assertKept: () => {
+      const now = current();
+      if (now === 'withdrawn') throw new JoinApprovalWithdrawnError(contextGraphId);
+      if (now !== syncMode) {
+        throw createAbortError(new Error(`Context graph "${contextGraphId}" changed its sync mode before join persistence`));
+      }
+    },
+  };
 }
 
 export type ContextGraphSubscriptionPersistenceProjection =

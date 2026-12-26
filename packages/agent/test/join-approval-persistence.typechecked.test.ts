@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
-import { JoinApprovalWithdrawnError, persistJoinApprovalTransaction } from '../src/join-approval-persistence.js';
-import { projectContextGraphSubscriptionPersistence, projectJoinApprovalSubscriptionRecord } from '../src/context-graph-subscription-policy.js';
+import { persistJoinApprovalTransaction } from '../src/join-approval-persistence.js';
+import {
+  approvedJoinSubscription, JoinApprovalWithdrawnError,
+  projectContextGraphSubscriptionPersistence, projectJoinApprovalSubscriptionRecord,
+} from '../src/context-graph-subscription-policy.js';
 import type { ContextGraphMembershipRecord, ContextGraphMembershipStore, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore, ContextGraphSub } from '../src/dkg-agent-types.js';
 
 const membership: ContextGraphMembershipRecord = { contextGraphId: 'cg', principalType: 'node', principalId: 'peer', status: 'active' };
@@ -136,6 +139,54 @@ describe('join approval persistence transaction', () => {
       }
     });
   }
+
+  describe('with what the user chose for a graph the node asked to join', () => {
+    type Chosen = Pick<ContextGraphSub, 'subscribed' | 'syncMode'>;
+    const alwaysOn: Chosen = { subscribed: true, syncMode: 'always-on' };
+    const approval = (read: () => Chosen | undefined, request: { automatic?: true } = { automatic: true }) => {
+      const subscribed = approvedJoinSubscription('cg', request, read);
+      if (subscribed === 'withdrawn') throw new Error('nothing to approve');
+      return subscribed;
+    };
+
+    it.each<[string, Chosen | undefined, 'withdrawn' | 'on-demand', string]>([
+      ['has left', undefined, 'withdrawn', 'JoinApprovalWithdrawnError'],
+      ['has unsubscribed', { ...alwaysOn, subscribed: false }, 'withdrawn', 'JoinApprovalWithdrawnError'],
+      ['wants on demand', { ...alwaysOn, syncMode: 'on-demand' }, 'on-demand', 'AbortError'],
+    ])('stores it only while they keep to it: a user who %s', async (_name, change, now, refusal) => {
+      for (const moment of ['before', 'during', 'after'] as const) {
+        const f = fixture();
+        let live: Chosen | undefined = alwaysOn;
+        const chosen = approval(() => live);
+        expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
+        if (moment === 'before') live = change;
+        if (moment === 'during') vi.mocked(f.subscriptionStore.save).mockImplementationOnce(async () => { live = change; });
+        const stored = persistJoinApprovalTransaction({ ...f.input, assertChoiceKept: chosen.assertKept });
+        if (moment === 'after') {
+          await stored;
+          live = change;
+          expect(f.order).toEqual(['membership:save', 'subscription:save']);
+        } else {
+          await expect(stored).rejects.toMatchObject({ name: refusal });
+          expect(f.order).toEqual(moment === 'before' ? [] : ['membership:save', 'subscription:delete', 'membership:delete']);
+        }
+        // What subscribes the graph afterwards goes by the choice of that moment, and the stored one is not rewritten.
+        expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', now]);
+      }
+    });
+
+    it('subscribes for good, whatever is subscribed, when the user sent the request', () => {
+      let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
+      const chosen = approval(() => live, {});
+      live = undefined;
+      expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
+      expect(chosen.assertKept).not.toThrow();
+    });
+
+    it('has nothing to approve without a subscription', () => {
+      expect(approvedJoinSubscription('cg', { automatic: true }, () => undefined)).toBe('withdrawn');
+    });
+  });
 
   it('does not write after a snapshot read fails', async () => {
     const f = fixture();
