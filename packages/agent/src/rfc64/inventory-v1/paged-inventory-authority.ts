@@ -12,6 +12,7 @@ import type {
 } from './swm-author-inventory-contracts.js';
 import { PagedInventoryIndex, PagedInventoryIntegrityError, parsePagedInventoryRoot, type PagedInventoryRoot } from './paged-inventory.js';
 import { decodeStoredPagedInventoryHead, pagedInventoryNamespace, type SignedPagedInventoryHead } from './paged-inventory-head.js';
+import { isExpectedSwmInventoryRowV1 } from '../swm-author-inventory-input-v1.js';
 
 type Root = PagedInventoryRoot | null;
 /** A signed head that passed the stored-head checks as `text`, the exact text it is stored as. */
@@ -230,7 +231,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
         Object.freeze({ namespace, issuer, head, mutation: change, status, after });
       if (mutation.kind === 'remove') {
         const old = this.integrity(() => index.get(root, mutation.expectedRow.kaUal));
-        if (!old || old.assertionVersion !== mutation.expectedRow.assertionVersion || old.sealDigest !== mutation.expectedRow.sealDigest) {
+        if (!old || !isExpectedSwmInventoryRowV1(old, mutation.expectedRow)) {
           return planned('absent', root);
         }
       }

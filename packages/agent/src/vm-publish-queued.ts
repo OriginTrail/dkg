@@ -1,5 +1,6 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
-import { CG_NOT_REGISTERED_CODE } from '@origintrail-official/dkg-core';
+import { runQueuedPublish } from './late-publish-record.js';
+import { beforeFirstPublish, contextGraphNotRegisteredError, isNameWithSeveralNumbers } from './internal/registration-for-publish.js';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
@@ -16,6 +17,16 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 
 export class QueuedVmPublishMethods extends DKGAgentBase {
   async publishQueuedKnowledgeAssetVmPublish(
+    this: DKGAgent,
+    request: KnowledgeAssetVmPublishRequest,
+    publishOptions: PublishOptions,
+    opts?: QueuedKnowledgeAssetVmPublishExecutionOptions,
+  ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
+    return runQueuedPublish(this, request.kaUal, () =>
+      QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts));
+  }
+
+  protected async executeQueuedKnowledgeAssetVmPublish(
     this: DKGAgent,
     inputRequest: KnowledgeAssetVmPublishRequest,
     publishOptions: PublishOptions,
@@ -177,10 +188,11 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       if (onChainCapable) {
         try {
           queuedOnChainContextGraphId = normalizeOptionalContextGraphId(
-            await this.getContextGraphOnChainId(request.contextGraphId),
+            await beforeFirstPublish(request.contextGraphId, () => this.getContextGraphOnChainId(request.contextGraphId)),
           ) ?? queuedSnapshotOnChainContextGraphId;
         } catch (err) {
-          if (!queuedSnapshotOnChainContextGraphId) throw err;
+          // The queued number is from the store, not from the chain, so it can't say which of several numbers there is meant.
+          if (!queuedSnapshotOnChainContextGraphId || isNameWithSeveralNumbers(err)) throw err;
           this.log.warn(
             ctx,
             `Could not verify queued on-chain cgId ${queuedSnapshotOnChainContextGraphId} for "${request.contextGraphId}" ` +
@@ -192,19 +204,18 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
         }
       }
       if (onChainCapable && !queuedOnChainContextGraphId) {
-        throw Object.assign(
-          new Error(`Context graph "${request.contextGraphId}" is not registered on-chain.`),
-          { code: CG_NOT_REGISTERED_CODE },
-        );
+        throw contextGraphNotRegisteredError(request.contextGraphId);
       }
       const publisherPublishOptions = { ...publishOptions };
       delete publisherPublishOptions.publishContextGraphId;
       const publishBindingOptions = queuedOnChainContextGraphId
         ? { aeadBindingContextGraphId: queuedOnChainContextGraphId }
         : undefined;
-      const { encryptInlinePayload: resolvedEncryptInlinePayload, encryptInlineChunked: resolvedEncryptInlineChunked } = await this._resolveInlineEncryption(
+      // This step fails too while the graph is being registered: when that began after the lookup above, or when the
+      // job already has the id, which a registration stores a few writes before its end.
+      const { encryptInlinePayload: resolvedEncryptInlinePayload, encryptInlineChunked: resolvedEncryptInlineChunked } = await beforeFirstPublish(request.contextGraphId, () => this._resolveInlineEncryption(
         request.contextGraphId, request.subGraphName, undefined, undefined, publishBindingOptions,
-      );
+      ), () => this.contextGraphRegistrationsInFlight?.has(request.contextGraphId) === true);
       // #1670 — finalized V2 private assertions seal only the exact submitted
       // RDF. Queued execution must still supply the deterministic catalog
       // capability so the publisher can build independent catalog commitment
@@ -231,6 +242,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
         quads: queuedPublishPreparation.quads,
         privateQuads: snapshotPrivateQuads.length > 0 ? snapshotPrivateQuads : undefined,
         publisherPeerId: publishOptions.publisherPeerId ?? this.peerId,
+        keepPrivateAccess: true,
         subGraphName: request.subGraphName,
         contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
         kaUal: graphScope.ual,

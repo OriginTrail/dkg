@@ -328,8 +328,9 @@ import {
   localAgentChannelFetchInit,
 } from '../local-agent-channel-fetch.js';
 import { writeLocalAgentSseHead } from '../local-agent-sse.js';
+import { requireNodeAdmin } from '../node-admin-guard.js';
 
-import type { RequestContext } from './context.js';
+import { actorFromRequestContext, type RequestContext } from './context.js';
 
 function isOpenClawBridgeTimeoutError(err: any): boolean {
   const message = String(err?.message ?? err ?? '');
@@ -434,9 +435,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     req,
     res,
     agent,
-    publisherControl,
     config,
-    startedAt,
     dashDb,
     opWallets,
     network,
@@ -457,7 +456,6 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     apiPortRef,
     url,
     path,
-    requestAgentAddress,
   } = ctx;
 
 
@@ -686,6 +684,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
   // project context graph so the adapter's memory slot can scope
   // slot-backed recall to the user's current project.
   if (req.method === "POST" && path === "/api/openclaw-channel/send") {
+    if (!requireNodeAdmin(actorFromRequestContext(ctx).authentication, res, 'POST /api/openclaw-channel/send', 'send messages to the operator\'s local agents')) return;
     const body = await readBody(req, SMALL_BODY_BYTES);
     let payload: {
       text?: string;
@@ -816,6 +815,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
   // POST /api/openclaw-channel/stream  { text, correlationId, identity?, persistUserMessage?, attachmentRefs?, attachmentImportResults?, contextEntries?, contextGraphId? }
   // SSE streaming variant — pipes agent response chunks as they arrive.
   if (req.method === "POST" && path === "/api/openclaw-channel/stream") {
+    if (!requireNodeAdmin(actorFromRequestContext(ctx).authentication, res, 'POST /api/openclaw-channel/stream', 'send messages to the operator\'s local agents')) return;
     const body = await readBody(req, SMALL_BODY_BYTES);
     let payload: {
       text?: string;

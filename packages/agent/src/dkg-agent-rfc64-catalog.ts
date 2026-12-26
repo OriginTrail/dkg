@@ -708,6 +708,8 @@ function rfc64CatalogAuthorityGenerationChangedV1(
     && (
       previous.policyDigest !== accepted.policyDigest
       || previous.roster?.version !== accepted.roster?.version
+      // The members can also change at the same version; the registry keeps them in canonical order.
+      || JSON.stringify(previous.roster?.members) !== JSON.stringify(accepted.roster?.members)
     );
 }
 
@@ -4005,9 +4007,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           return token;
         },
         onReconciliationAttemptSuccess: (announcement, token) => {
-          // A retained failed/not-found verified target may later converge
-          // through the ambient lane. Exact retirement must not depend on the
-          // optional attempt-observer bookkeeping still being present.
+          // A retained failed/not-found verified target may later converge through the ambient lane.
+          // Exact retirement must not depend on the optional attempt-observer bookkeeping still being present.
           retireRfc64CatalogTargetAnnouncementV1(this, announcement);
           this.eventBus.emit(DKGEvent.CATALOG_READINESS_CHECK_REQUESTED, {
             contextGraphId: announcement.contextGraphId,
@@ -4066,6 +4067,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           );
         },
         onHeadApplied: (announcement, remotePeerId) => {
+          this.log.info(ctx, `RFC-64 catalog head applied cg=${announcement.contextGraphId} version=${announcement.catalogVersion} from=${remotePeerId.slice(-8)}`);
           const authorAddress = announcement.authorAddress.toLowerCase();
           if (!this.listLocalAgents().some(
             ({ agentAddress }) => agentAddress.toLowerCase() === authorAddress,

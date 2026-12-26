@@ -210,6 +210,8 @@ function nodeSurface(store: OxigraphStore, peerId: string, peers: Peers, connect
     store,
     log,
     peerId,
+    // The owner's wallet is on another node.
+    hasLocalAgent: () => false,
     writeLocks,
     syncCheckpoints,
     fetchSyncPages,
@@ -331,7 +333,14 @@ function memberNode(peers: Peers, options: MemberOptions = {}) {
     refreshMetaSyncedFlags: vi.fn(async () => undefined),
     // The chain attests nothing in this fake: a member without a serving peer holds no definition.
     resolveActivePublicContextGraphChainProof: vi.fn(async () => ({ state: 'unknown', reason: 'unprovable' })),
-    discovery: {},
+    // Its registry and the phonebook list no node of the owner's wallet.
+    discovery: { findCurrentAgentPeerIds: async () => [] },
+    ensureAgentsInOnDemandPhonebook: async () => new Set<string>(),
+    // A dial to an owner it is not connected to succeeds.
+    graphOwnerConnectionPortsV1: () => ({
+      isConnected: () => false, connect: async () => true, mayConnect: () => true, failedRecently: () => false,
+      inConnectOrder: (peerIds: readonly string[]) => peerIds, connectFailed: () => undefined, connectSucceeded: () => undefined,
+    }),
     resolveSubGraphRegistration: ContextGraphRegistryMethods.prototype.resolveSubGraphRegistration,
   };
   const agent = Object.defineProperties(

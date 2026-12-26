@@ -34,11 +34,10 @@ import { resolveAssetUalFromKaIdentity } from './ka-identity.js';
 import { type AgentKeyRecord } from './agent-keystore.js';
 import { externalAuthorGossipSigner, localGossipSigner, signGossipEnvelopeInTime, type WorkspaceGossipSigner } from './external-author-signing.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -3073,10 +3072,10 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
   async decryptWorkspacePayloadWithSenderKey(this: DKGAgent,
     message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext,
   ): Promise<Uint8Array> {
-    let plaintext!: Uint8Array;
-    await this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, async bytes => {
-      plaintext = bytes; return { applied: true };
-    });
+    let plaintext: Uint8Array | undefined;
+    await this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, async bytes => { plaintext = bytes; return { applied: true }; });
+    // A share that was applied before is not opened again.
+    if (!plaintext) throw new Error(`Sender Key replay rejected for index ${uint64ForProto(message.messageIndex)}`);
     return plaintext;
   }
 

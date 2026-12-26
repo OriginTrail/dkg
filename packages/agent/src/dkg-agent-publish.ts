@@ -33,6 +33,7 @@ import { isAdmittedContextGraphSubscription } from './context-graph-subscription
 import { type PublishAuthorSelection, isGraphScopedKnowledgeAssetVmPublishRequest, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
 export { type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { randomUUID } from 'node:crypto';
+import { beforeFirstPublish, hasOnChainIdNow, onChainIdBeforeRegistration, registerOnceForPublish } from './internal/registration-for-publish.js';
 import { assertConfirmedCatalogPublicationAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { preflightKnowledgeAssetVmPublishSnapshot } from './vm-publish-snapshot-preflight.js';
 import { PROTOCOL_SWM_UPDATE, contextGraphPublishTopic, contextGraphWorkspaceTopic, contextGraphUpdateTopic, contextGraphFinalizationTopic, contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphSharedMemoryUri, contextGraphDataUri, contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, contextGraphCatalogUri, deriveCuratorDidFromCgId, MemoryLayer, encodeKAUpdateRequest, encodeFinalizationMessage, type FinalizationMessageMsg, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY, createOperationContext, escapeSparqlLiteral, assertSafeIri, isTrustLevelQuad, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, AUTHOR_SCHEME_VERSION_V1, buildAssertionSealQuads, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, computeSwmSenderKeyMembershipHash, type OperationContext, type EvmAddressV1, withSpan, getMetrics, assertQuadLiteralsMutf8Safe, PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE } from '@origintrail-official/dkg-core';
@@ -124,11 +125,10 @@ import {
   throwIfRecoveryDeadlineReached,
 } from './named-ka-publish-recovery.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -144,6 +144,7 @@ type JoinApprovalRetryEntry = {
 
 import { stripLiteral, jsonLdToQuads, type JsonLdContent } from './dkg-agent-utils.js';
 import { PRIVATE_DATA_ANCHOR } from './dkg-agent-constants.js';
+import { withExpiredShareReleased } from './expired-share-release.js';
 
 
 import { ContextGraphNotFoundError, InvalidContentError, type PreSignedAuthorAttestation, type PublishOpts, type PublishAsyncOpts, type PublishAsyncContent } from './dkg-agent-types.js';
@@ -850,12 +851,12 @@ export class PublishMethods extends DKGAgentBase {
     // Followers are never sent a share into a root that the catalog owns (below).
     const sendsToFollowers = shareScope?.subGraphName !== null
       || this.rfc64LegacySwmApplyAllowedForScope(contextGraphId, null);
-    // A relay-only author reaches the graph's owner only as a follower, and the
-    // Cores it is connected to as holders (below). A captured fan-out is a
-    // private graph's roster, which names its members; a graph whose access
-    // policy cannot be read counts as private.
-    const publicShare = sendsToFollowers && payload.fanout.kind !== 'captured'
+    // A captured fan-out is a private graph's roster, which names its members; a
+    // graph whose access policy cannot be read counts as private.
+    const publicGraph = payload.fanout.kind !== 'captured'
       && !(await this.isPrivateContextGraph(contextGraphId).catch(() => true));
+    // A relay-only author reaches the graph's owner only as a follower, and the Cores it is connected to as holders (below).
+    const publicShare = sendsToFollowers && publicGraph;
     const ownerPeers = publicShare ? await this.routeShareToPublicGraphOwnerV1(contextGraphId, true) : [];
 
     // rc.9 PR-C (SWM reliable fan-out plan, Step 3): tier-switch
@@ -1038,9 +1039,8 @@ export class PublishMethods extends DKGAgentBase {
     //      eligible set is empty (all subscribers behind
     //      limited relays), we publish via gossip and skip
     //      quorum tracking entirely — gossip is best-effort,
-    //      we don't pretend we can verify those deliveries.
-    //      Cross-peer SWM-inbox SPARQL remains the ground-truth
-    //      check.
+    //      we don't pretend we can verify those deliveries. Cross-peer
+    //      SWM-inbox SPARQL remains the ground-truth check.
     // #1227 regression fix: gate + track on the FULL dialable set
     // (`plan.substrateMembers`), NOT the churn-selector-narrowed
     // `substrateMembers` send set. The active-fanout selector only
@@ -1074,6 +1074,7 @@ export class PublishMethods extends DKGAgentBase {
         payload: wireMessage,
         enumerationSource: plan.enumerationSource,
         ...(!plan.useGossip ? { quorumThreshold: 1 } : {}),
+        ...(publicGraph && !sendsToFollowers ? { carriedByCatalog: true } : {}),
         // Also hears of a Core that applied the share only on a later send, such as a watchdog top-up.
         onAcked: (peerId: string) => { if (holderCores.has(peerId)) noteHolderAccepted(peerId); },
         // A root write a peer declines for now (it cannot settle its authority
@@ -1101,10 +1102,9 @@ export class PublishMethods extends DKGAgentBase {
     //      quorum target as gossip-side acks.
     if ((plan.useSubstrate || directPeers.length > 0) && sendMembers.length > 0) {
       const baseBookkeeper = this.substrateFanoutBookkeeper();
-      // PR-J: capture per-peer outcomes for the optional detail
-      // line emitted when anything queues/fails/is rejected. Lets
-      // operators see WHICH peer is failing rather than just an
-      // aggregate "queued=4" with no way to attribute it.
+      // PR-J: capture per-peer outcomes for the optional detail line emitted
+      // when anything queues/fails/is rejected. Lets operators see WHICH peer
+      // is failing rather than just an aggregate "queued=4" with no way to attribute it.
       const perPeerDetail: { peerId: string; outcome: string; error: string }[] = [];
       const substratePromise: Promise<void> = (async () => {
         try {
@@ -1118,6 +1118,7 @@ export class PublishMethods extends DKGAgentBase {
             bookkeeper: {
               recordOutcome: (cgId, record) => {
                 if (trackedQuorum && shareOperationId) {
+                  if (record.outcome === 'rejected') trackedQuorum.noteRefused(shareOperationId, record.peerId);
                   if (record.outcome === 'delivered') {
                     trackedQuorum.onAck(shareOperationId, record.peerId);
                   } else if (record.outcome === 'retryable') {
@@ -1533,11 +1534,9 @@ export class PublishMethods extends DKGAgentBase {
     // content model. Finalize canonicalizes the complete RDF set once, assigns
     // the UAL, and materializes the exact WM graph; promote moves that graph to
     // SWM and persists the immutable operation snapshot consumed by the queue.
-    await this.publisher.assertionCreate(
-      contextGraphId,
-      assertionName,
-      lifecycleAgentAddress,
-      opts?.subGraphName,
+    await withExpiredShareReleased(
+      { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName },
+      () => this.publisher.assertionCreate(contextGraphId, assertionName, lifecycleAgentAddress, opts?.subGraphName),
     );
     if (publicQuads.length > 0) {
       await this.publisher.assertionWrite(
@@ -2266,6 +2265,8 @@ export class PublishMethods extends DKGAgentBase {
         privateTripleCount: canonicalParts.privateQuads.length,
         accessPolicy: opts?.accessPolicy,
         allowedPeers: opts?.allowedPeers,
+        // The version comes from a share, which has recorded who may read its private part.
+        keepPrivateAccess: opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] === true,
         trustedNonManifestCatalogTriples:
           trustedUpdateCatalogTriples,
         v10UpdateACKProvider,
@@ -3122,12 +3123,8 @@ export class PublishMethods extends DKGAgentBase {
       guardedLifecycle ?? await readFinalizeLifecycle(this.store, metaGraph, lifecycleUri, !preSigned);
     let assertionVersion = 1n;
     if (hasConfirmedVm) {
-      if (persistedAssertionVersion === undefined) {
-        throw new Error(
-          `Graph-scoped lifecycle <${lifecycleUri}> is missing its assertion version`,
-        );
-      }
-      assertionVersion = BigInt(persistedAssertionVersion) + 1n;
+      // A node that stopped while it wrote the counter has none; the confirmed record numbers the draft below.
+      if (persistedAssertionVersion !== undefined) assertionVersion = BigInt(persistedAssertionVersion) + 1n;
     } else if (persistedAssertionVersion !== undefined) {
       assertionVersion = BigInt(persistedAssertionVersion);
     }
@@ -3275,11 +3272,11 @@ export class PublishMethods extends DKGAgentBase {
     // record that cannot answer. The number is not signed (the attestation binds merkleRoot,
     // author, reservedKaId and scheme), so deriving it here changes no signature.
     if (hasConfirmedVm) {
-      assertionVersion = await this._nextUpdateVersionOrUndefined(
-        reservedKaId,
-        contextGraphId,
-        opts?.subGraphName,
-      ) ?? assertionVersion;
+      const next = await this._nextUpdateVersionOrUndefined(reservedKaId, contextGraphId, opts?.subGraphName);
+      if (next === undefined && persistedAssertionVersion === undefined) {
+        throw new Error(`Graph-scoped lifecycle <${lifecycleUri}> is missing its assertion version`);
+      }
+      assertionVersion = next ?? assertionVersion;
     }
 
     // 8. Build EIP-712 typed data (binds reservedKaId — OT-RFC-43 §F2).
@@ -4007,42 +4004,49 @@ export class PublishMethods extends DKGAgentBase {
     contextGraphId: string,
     opts?: { callerAgentAddress?: string },
   ): Promise<void> {
-    const existingOnChainId = await this.getContextGraphOnChainId(contextGraphId);
-    if (existingOnChainId) return;
-    // #1085 — the publish path has no request-body policy, so it reads the
-    // stored create-time policy + PCA directly from the canonical store reader
-    // and forwards BOTH. Deliberately NOT wrapped in a catch: a stored-read
-    // failure must propagate (fail-loud) rather than silently register the CG
-    // under the default policy — dropping the create-time policy on-chain is
-    // exactly the #1085 regression, and hard to reverse. (The /register route
-    // owns the best-effort fall-back for its own interactive call site, and
-    // applies its own body-wins override.)
-    const { publishPolicy, publishAuthorityAccountId } = await this.getStoredContextGraphRegistrationOptions(contextGraphId);
-    try {
-      await this.registerContextGraph(contextGraphId, {
-        ...(opts?.callerAgentAddress != null ? { callerAgentAddress: opts.callerAgentAddress } : {}),
-        ...(publishPolicy !== undefined ? { publishPolicy } : {}),
-        ...(publishAuthorityAccountId !== undefined
-          ? { publishAuthorityAccountId }
-          : {}),
-      });
-    } catch (err: any) {
-      // #1116 (round 5) — check-then-act race. Two first-publishers of the same
-      // CG can both pass the `existingOnChainId` check, then one's
-      // registerContextGraph lands first; the loser throws "already registered
-      // on-chain". That's success, not failure — the CG IS registered. Confirm
-      // an on-chain id now exists (the winner's) and return; rethrow anything
-      // else (a genuine registration failure: insufficient TRAC / no signer).
-      // No double-mint: registerContextGraph itself short-circuits on a present
-      // id; this only swallows the benign concurrent-winner rejection.
-      if (
-        /already registered on-chain/i.test(err?.message ?? String(err)) &&
-        (await this.getContextGraphOnChainId(contextGraphId))
-      ) {
-        return;
-      }
-      throw err;
-    }
+    // First publishes that arrive together share one registration.
+    await registerOnceForPublish(this, {
+      contextGraphId,
+      callerAgentAddress: opts?.callerAgentAddress,
+      isRegisteringElsewhere: () => this.contextGraphRegistrationsInFlight?.has(contextGraphId) ?? false,
+      isOutcomeOpen: async () => await this.readLocalContextGraphRegistrationStatus(contextGraphId) === 'pending',
+      register: async () => {
+        const existingOnChainId = await onChainIdBeforeRegistration(() => this.getContextGraphOnChainId(contextGraphId));
+        if (existingOnChainId) return;
+        // #1085 — the publish path has no request-body policy, so it reads the
+        // stored create-time policy + PCA directly from the canonical store reader
+        // and forwards BOTH. Deliberately NOT wrapped in a catch: a stored-read
+        // failure must propagate (fail-loud) rather than silently register the CG
+        // under the default policy — dropping the create-time policy on-chain is
+        // exactly the #1085 regression, and hard to reverse. (The /register route
+        // owns the best-effort fall-back for its own interactive call site, and
+        // applies its own body-wins override.)
+        const { publishPolicy, publishAuthorityAccountId } = await this.getStoredContextGraphRegistrationOptions(contextGraphId);
+        try {
+          await this.registerContextGraph(contextGraphId, {
+            ...(opts?.callerAgentAddress != null ? { callerAgentAddress: opts.callerAgentAddress } : {}),
+            ...(publishPolicy !== undefined ? { publishPolicy } : {}),
+            ...(publishAuthorityAccountId !== undefined ? { publishAuthorityAccountId } : {}),
+          });
+        } catch (err: any) {
+          // #1116 (round 5) — check-then-act race. Two first-publishers of the same
+          // CG can both pass the `existingOnChainId` check, then one's
+          // registerContextGraph lands first; the loser throws "already registered
+          // on-chain". That's success, not failure — the CG IS registered. Confirm
+          // an on-chain id now exists (the winner's) and return; rethrow anything
+          // else (a genuine registration failure: insufficient TRAC / no signer).
+          // No double-mint: registerContextGraph itself short-circuits on a present
+          // id; this only swallows the benign concurrent-winner rejection.
+          if (
+            /already registered on-chain/i.test(err?.message ?? String(err)) &&
+            (await hasOnChainIdNow(contextGraphId, () => this.getContextGraphOnChainId(contextGraphId)))
+          ) {
+            return;
+          }
+          throw err;
+        }
+      },
+    });
   }
 
   /**
@@ -4874,7 +4878,8 @@ export class PublishMethods extends DKGAgentBase {
     // publishes so we don't accidentally trigger the delete.
     const ctxGraphIdStr = effectiveSubCG != null ? String(effectiveSubCG) : undefined;
 
-    const onChainId = ctxGraphIdStr ?? (await this.getContextGraphOnChainId(contextGraphId)) ?? undefined;
+    const onChainId = ctxGraphIdStr
+      ?? (await beforeFirstPublish(contextGraphId, () => this.getContextGraphOnChainId(contextGraphId))) ?? undefined;
 
     const v10ACKProvider = this.createV10ACKProvider(contextGraphId);
 
@@ -4929,10 +4934,11 @@ export class PublishMethods extends DKGAgentBase {
     // (`onChainId`) so consumers using the canonical chain id can
     // decrypt — without this, remap publishes (source SWM cg != target
     // chain cg) produced undecryptable payloads.
-    const { encryptInlinePayload, encryptInlineChunked } = await this._resolveInlineEncryption(
+    // A registration that began since the lookup above makes this step fail too.
+    const { encryptInlinePayload, encryptInlineChunked } = await beforeFirstPublish(contextGraphId, () => this._resolveInlineEncryption(
       contextGraphId, options?.subGraphName, options?.authorAgentAddress, ctxGraphIdStr,
       onChainId ? { aeadBindingContextGraphId: onChainId } : undefined,
-    );
+    ), () => ctxGraphIdStr === undefined && this.contextGraphRegistrationsInFlight?.has(contextGraphId) === true);
     if (encryptInlinePayload) {
       this.log.info(ctx, `LU-5: curated CG ${contextGraphId} — wrapping inline ACK payload with chain-key AEAD`);
     }

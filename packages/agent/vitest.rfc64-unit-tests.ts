@@ -25,6 +25,9 @@ export const RFC64_UNIT_TESTS = [
   // #3052 — a promote waits for the legacy SWM fence in front of it to drop, within two bounds.
   "test/rfc64-legacy-swm-promote-admission.test.ts",
   "test/rfc64-legacy-swm-promote-admission-schedules.test.ts",
+  // The staging of a publish waits for the same fence, for as long as a request can.
+  "test/publish-staging-admission.test.ts",
+  "test/publish-gives-way-to-share.test.ts",
   "test/rfc64-inventory-v1-lifecycle.test.ts",
   // A pre-migration copy and the down-migration let `dkg rollback` return a node to an older release.
   "test/rfc64-inventory-v1-rollback.test.ts",
@@ -54,6 +57,10 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-shadow-observability-v1.test.ts",
   "test/rfc64-catalog-upsert-planner-v1.test.ts",
   "test/rfc64-unpublished-catalog-revision.test.ts",
+  // A list from before the share that a node holds: the receiver keeps the share.
+  "test/rfc64-later-share-than-listed.test.ts",
+  // A list that brings an expired share back: the author's node removes it with the row.
+  "test/rfc64-returned-expired-share.test.ts",
   "test/catalog-asset-vm-boundary.test.ts",
   "test/rfc64-inventory-v1-candidate-plans.test.ts",
   "test/rfc64-inventory-v1-candidate-latency.test.ts",
@@ -106,6 +113,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-native-scoped-read-provider-v1.test.ts",
   "test/rfc64-public-catalog-native-reconciler-v1.test.ts",
   "test/rfc64-public-catalog-native-gate1.integration.test.ts",
+  // A row that ends because its asset was published leaves the copy this node signed for.
+  "test/rfc64-keep-signed-copy.test.ts",
   "test/rfc64-public-catalog-durability.integration.test.ts",
   // #3198: a store that returns a typed literal in its own lexical form still holds the projection.
   "test/rfc64-projection-store-read-back-v1.test.ts",

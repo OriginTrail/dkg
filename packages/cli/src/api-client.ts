@@ -19,7 +19,7 @@ import type {
   LiftJobRetryProjection,
   PersistedLiftJob,
 } from '@origintrail-official/dkg-publisher';
-import { isSafeJobId, SAFE_JOB_ID_ERROR } from '@origintrail-official/dkg-publisher';
+import { isSafeJobId, SAFE_JOB_ID_ERROR, type PrivateContentOpenToAllPage } from '@origintrail-official/dkg-publisher';
 import { DkgHomeFiles, isProcessRunning } from './config.js';
 import type { ContextGraphListOnChainView } from './context-graph-list-format.js';
 import type { ContextGraphJoinResult } from './context-graph-join-result.js';
@@ -717,6 +717,11 @@ export class ApiClient {
     return this.knowledgeAssets.knowledgeAssetRecoverShareJob(...args);
   }
 
+  /** One page of the assets whose private part every node may read. */
+  async openPrivateContent(cursor?: string): Promise<PrivateContentOpenToAllPage> {
+    return this.get(`/api/access/open-private${cursor === undefined ? '' : `?cursor=${encodeURIComponent(cursor)}`}`);
+  }
+
   async knowledgeAssetClearShareJob(...args: Parameters<KnowledgeAssetClient['knowledgeAssetClearShareJob']>): ReturnType<KnowledgeAssetClient['knowledgeAssetClearShareJob']> {
     return this.knowledgeAssets.knowledgeAssetClearShareJob(...args);
   }
@@ -1407,6 +1412,8 @@ export class ApiClient {
     /** Present only when caller passed `register: true`. */
     registered?: boolean;
     onChainId?: string;
+    /** Nothing was sent: the same owner had registered it before. */
+    alreadyOnChain?: true;
     /** Present when `register: true` was requested but the register leg failed. */
     registerError?: string;
     hint?: string;
@@ -1442,6 +1449,8 @@ export class ApiClient {
   }): Promise<{
     registered: string;
     onChainId: string;
+    /** Nothing was sent: the same owner had registered it before. */
+    alreadyOnChain?: true;
     hint?: string;
   }> {
     return this.post('/api/context-graph/register', {
@@ -1551,9 +1560,12 @@ export class ApiClient {
     contextGraphId: string;
     requests: Array<{
       agentAddress: string;
+      /** The requester's own name for itself. */
+      name?: string;
+      signature: string;
+      /** When the requester signed, in milliseconds; 0 when the node could not read it. */
+      timestamp: number;
       status: string;
-      timestamp?: string;
-      agentName?: string;
     }>;
   }> {
     return this.get(`/api/context-graph/${encodeURIComponent(contextGraphId)}/join-requests`);

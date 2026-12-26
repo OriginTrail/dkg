@@ -2,6 +2,7 @@ export { journalEntriesContextGraphId } from './async-lift-control-plane.js';
 export { validateSealedKnowledgeAssetPayload } from './assertion-seal-recovery.js';
 export { parseExactPullSource } from './assertion-draft-recovery.js';
 export type { ExactPullSource, AssertionPullFromOptions, AssertionPullFromResult, AssertionDraftEvidence } from './assertion-draft-recovery.js';
+export type { ReopenEmptyResult } from './assertion-reopen-empty.js';
 export {
   decodeEntityShareMetadata,
   ENTITY_SHARE_METADATA_PREDICATES,
@@ -132,7 +133,7 @@ export {
   type ValidationOptions,
 } from './validation.js';
 export { GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES, generateKCMetadata, generateTentativeMetadata, generateConfirmedFullMetadata, generateGraphKnowledgeAssetMetadata, normalizeGraphKnowledgeAssetConfirmationKindV1, readGraphKnowledgeAssetConfirmationKindV1, readGraphKnowledgeAssetReceiptProvenanceV1, preserveGraphKnowledgeAssetReceiptProvenanceV1, mergeSameVersionGraphKnowledgeAssetMetadataV1, GRAPH_KNOWLEDGE_ASSET_CONFIRMATION_KIND_PREDICATE, replaceLocallyTrustedKnowledgeAssetControls, replaceLocallyTrustedKnowledgeAssetControlEnvelope, readLocallyTrustedKnowledgeAssetControls, overlayLocallyTrustedKnowledgeAssetControls, readLocallyTrustedKnowledgeAssetControlEnvelope, readConfirmedGraphKnowledgeAssetMetadataEnvelope, readGraphKnowledgeAssetMetadataEnvelope, parseConfirmedGraphKnowledgeAssetMetadataEnvelope, parseGraphKnowledgeAssetMetadataEnvelope, type GraphKnowledgeAssetMetadataRead, buildDeterministicTokenRows, compareRootIris, getTentativeStatusQuad, getConfirmedStatusQuad, generateOwnershipQuads, generateShareMetadata, generateWorkspaceMetadata, generateKnowledgeAssetShareMetadata, generateSubGraphRegistration, subGraphDeregistrationSparql, subGraphDiscoverySparql, subGraphWritersSparql, toHex, resolveUalByBatchId, updateMetaMerkleRoot, promoteUpdatedKaToPerCgId, restateKaPartition, restateLabelGraphForUpdate, readMaterializedVersion, shouldApplyMaterialization, writeMaterializedVersion, materializedVersionQuad, withMaterializationLock, compareMaterializedVersion, type MaterializedVersion, generateAssertionCreatedMetadata, generateAssertionWrittenMetadata, generateAssertionPromotedMetadata, generateAssertionUpdatedMetadata, generateAssertionDiscardedMetadata, assertionStateQuad, assertionLayerQuad, deriveStatus, assertionLayerPointerQuad, stampLayerPointerSparql, type LifecycleMetadataOptions, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED, KA_ID_PRED, RESERVED_UAL_PRED, PROV_WAS_REVISION_OF, type KaStatus, type StatusPointers, type KCMetadata, type KAMetadata, type GraphKnowledgeAssetMetadata, type GraphKnowledgeAssetConfirmation, type GraphKnowledgeAssetConfirmationKind, type GraphKnowledgeAssetMetadataState, type GraphKnowledgeAssetReceiptProvenanceV1, type ConfirmedGraphKnowledgeAssetMetadataEnvelope, type ConfirmedGraphKnowledgeAssetMetadataRead, type LocallyTrustedKnowledgeAssetControlAnchor, type LocallyTrustedKnowledgeAssetControlEnvelope, type OnChainProvenance, type ShareMetadata, type WorkspaceMetadata, type KnowledgeAssetShareMetadata, type SubGraphRegistration, type AssertionCreatedMeta, type AssertionWrittenMeta, type AssertionPromotedMeta, type AssertionUpdatedMeta, type AssertionDiscardedMeta } from './metadata.js';
-export { ensureSubGraphRegistration, hasSubGraphRegistration, requireSubGraphRegistration, SubGraphNotFoundError, SUB_GRAPH_NOT_FOUND_CODE, type SubGraphRegistrationOutcome, type SubGraphRegistrationReadOptions, type UnregisteredSubGraphResolution, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
+export { ensureSubGraphRegistration, hasSubGraphRegistration, requireSubGraphRegistration, subGraphRefusal, SubGraphLookupUnavailableError, SubGraphNotFoundError, SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE, SUB_GRAPH_NOT_FOUND_CODE, type SubGraphRegistrationOutcome, type SubGraphRegistrationReadOptions, type UnregisteredSubGraphResolution, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
 export { pruneSupersededAgentRegistryMeta, insertBoundedAgentRegistryMeta } from './agent-registry-meta-retention.js';
 export { PROMOTE_STEP_NAMES, isPromoteStepName, getPromoteStep, tagPromoteError, type PromoteStepName } from './promote-step-tag.js';
 export {
@@ -271,6 +272,7 @@ export {
 } from './verify-collector.js';
 export { VerifyProposalHandler, type VerifyProposalHandlerDeps, type VerifyApprovalSigningDomain } from './verify-proposal-handler.js';
 export { buildVerificationMetadata } from './verification-metadata.js';
+export { removeCopyOfReplacedVersion, listOldVersionCopies, removeOldVersionCopy, type OldVersionCopy, type OldVersionCopyResult } from './replaced-version-copy.js';
 export { PublishHandler, parseSimpleNQuads } from './publish-handler.js';
 export { PublishJournal, type JournalEntry, type PublishJournalStore } from './publish-journal.js';
 export {
@@ -406,6 +408,7 @@ export {
   type PendingTransactionClearOverride,
   type TargetedLiftJobClearOptions,
 } from './terminal-job-clear.js';
+export { refuseBesideQueuedTransaction } from './queued-publish-jobs.js';
 export {
   AsyncLiftJobConflictError,
   LiftJobPendingChainProofError,
@@ -505,6 +508,7 @@ export {
   type PromoteFailureDisposition,
   type PromoteReplaySafeErrorDiagnostic,
 } from './promote-replay-safety.js';
+export { getPromoteSwmCommit } from './promote-swm-commit-evidence.js';
 export { type LegacyWmMigrationResult } from './legacy-wm-migration.js';
 export {
   AsyncLiftRunner,
@@ -528,6 +532,7 @@ export {
   subtractFinalizedExactQuads,
   type ExactQuadSubtractionResult,
 } from './async-lift-subtraction.js';
+export { isDefinitivePreAcceptanceSendFailure } from './async-lift-pre-acceptance.js';
 export {
   mapPublishResultToLiftJobSuccess,
   mapPublishExceptionToLiftJobFailure,
@@ -564,6 +569,11 @@ export { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 export { UpdateHandler } from './update-handler.js';
 export { ChainEventPoller, type ChainEventPollerConfig, type CursorPersistence, type OnContextGraphCreated } from './chain-event-poller.js';
 export { AccessHandler, type AccessPolicy } from './access-handler.js';
+export {
+  listPrivateContentOpenToAll,
+  type PrivateContentOpenToAll,
+  type PrivateContentOpenToAllPage,
+} from './private-content-open-to-all.js';
 export { accessError, isAccessError, ACCESS_ERROR_CODES, type AccessError, type AccessErrorCode } from './access-errors.js';
 export { AccessClient, RequestOwnedAccessClient, type AccessResult, type RequestOwnedAccessResult, type AccessClientRequestOptions, type RequestOwnedAccessSendSurface } from './access-client.js';
 export * from './share-batching.js';
@@ -587,6 +597,7 @@ export { overlayLocallyAuthenticatedGraphKnowledgeAssetMetadataV1 } from './grap
 
 export { withMaterializationLocks } from './materialization-lock-group.js';
 export { readCurrentAssertionVersion } from './materialization-assertion-version.js';
+export { admitRootScopedMetadata, keepsRootScopedMetadata, readStoredAsset } from './root-scoped-metadata.js';
 
 export { classifyQueuedSharePreparation } from './bind-promote-recovery.js';
 export type { ACKDiagnosticSummary } from './ack-diagnostics.js';
@@ -618,8 +629,12 @@ export {
 export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionAccess } from './async-lift-retention-access.js';
 
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
+export { remainsOfShare, type GoneShareInput } from './expired-share.js';
+export { isVmPublishRunning } from './vm-publish-running.js';
+export { whileVmPublishRuns } from './vm-publish-running.js';
 
-export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates } from './assertion-lifecycle-record.js';
+export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+export { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 
 export { readShareCompletionEvidence, tryCreateShareCompletionEvidence, shareEvidenceMatchesRequest, type ShareCompletionEvidence } from './share-completion-evidence.js';
 export { validateShareReconciliationInput, type ShareReconciliationInput, type ShareReconciliationResult } from './share-reconciliation.js';

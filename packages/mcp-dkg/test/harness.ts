@@ -1,6 +1,7 @@
 import { z, type ZodRawShape, type ZodTypeAny } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { DkgClient, PeerInfo } from '../src/client.js';
+import { DkgHttpError } from '../src/http-error.js';
 import type { DkgConfig } from '../src/config.js';
 
 export interface RegisteredTool {
@@ -179,14 +180,23 @@ export class FakeClient {
   async createAssertion(args: { contextGraphId: string; assertionName: string }) {
     if (this.overrides.createAssertion) return this.overrides.createAssertion.call(this, args);
     const key = `${args.contextGraphId}::${args.assertionName}`;
-    if (this.assertions.has(key)) {
-      return { assertionUri: null, alreadyExists: true };
-    }
-    this.assertions.set(key, { quads: [], promotedRoots: new Set(), discarded: false, finalized: false });
+    const existing = this.assertions.get(key);
+    // The daemon names the asset either way; a discarded one gets a new draft.
+    if (!existing || existing.discarded) this.openDraft(key);
     return {
-      assertionUri: `urn:dkg:assertion:${args.contextGraphId}:${args.assertionName}`,
-      alreadyExists: false,
+      assertionUri: this.assertionUri(args.contextGraphId, args.assertionName),
+      alreadyExists: existing !== undefined,
     };
+  }
+
+  private openDraft(key: string) {
+    const cell = { quads: [], promotedRoots: new Set<string>(), discarded: false, finalized: false };
+    this.assertions.set(key, cell);
+    return cell;
+  }
+
+  private assertionUri(contextGraphId: string, name: string): string {
+    return `did:dkg:context-graph:${contextGraphId}/assertion/${'0x' + '11'.repeat(20)}/${name}`;
   }
 
   async writeAssertion(args: {
@@ -310,9 +320,17 @@ export class FakeClient {
   }) {
     if (this.overrides.knowledgeAssetWrite) return this.overrides.knowledgeAssetWrite.call(this, args);
     const key = `${args.contextGraphId}::${args.name}`;
-    const cell = this.assertions.get(key);
-    if (!cell) throw new Error(`assertion not created: ${key}`);
-    if (cell.discarded) throw new Error(`assertion discarded: ${key}`);
+    let cell = this.assertions.get(key);
+    // wm/write creates the asset first when the name is new or was discarded,
+    // and refuses one that is sealed.
+    if (!cell || cell.discarded) cell = this.openDraft(key);
+    if (cell.finalized) {
+      const error = `Knowledge Asset "${args.name}" is already finalized. Resume sharing or publishing the existing assertion; `
+        + 'to change its content, discard it if it was never shared, or reopen its shared or published version with wm/pull-from.';
+      const body = { error, code: 'KA_ASSERTION_ALREADY_FINALIZED' };
+      const route = `/api/knowledge-assets/${args.name}/wm/write`;
+      throw new DkgHttpError(409, body, `POST ${route} → 409: ${error}`);
+    }
     cell.quads.push(...args.quads.map((q) => ({ subject: q.subject, predicate: q.predicate, object: q.object })));
     return { written: args.quads.length };
   }
@@ -346,7 +364,13 @@ export class FakeClient {
       // and is publish-ready.
       cell.finalized = true;
     }
-    return { swmShared: true, promotedCount: cell.promotedRoots.size };
+    return {
+      swmShared: true,
+      promotedCount: cell.promotedRoots.size,
+      sealed: cell.finalized,
+      publishReady: cell.finalized,
+      shareOperationId: 'share-1',
+    };
   }
 
   // ── Seal / publish / pull-from (rc.17 lifecycle) ────────────────
@@ -431,10 +455,10 @@ export class FakeClient {
   }) {
     if (this.overrides.importAssertionFile) return this.overrides.importAssertionFile.call(this, args);
     return {
-      assertionName: args.assertionName,
-      fileName: args.fileName,
-      bytes: args.fileBuffer.byteLength,
-      contentType: args.contentType ?? 'application/octet-stream',
+      assertionUri: this.assertionUri(args.contextGraphId, args.assertionName),
+      fileHash: `keccak256:${'a'.repeat(64)}`,
+      rootEntity: `urn:dkg:file:keccak256:${'a'.repeat(64)}`,
+      detectedContentType: args.contentType ?? 'application/octet-stream',
       extraction: { status: 'completed', tripleCount: 7 },
     };
   }
@@ -513,12 +537,15 @@ export class FakeClient {
   async subscribe(args: { contextGraphId: string; includeSharedMemory?: boolean }) {
     if (this.overrides.subscribe) return this.overrides.subscribe.call(this, args);
     this.subscribed.add(args.contextGraphId);
+    const includeSharedMemory = args.includeSharedMemory ?? true;
     return {
       subscribed: args.contextGraphId,
+      syncMode: 'always-on',
       catchup: {
         jobId: 'job-1',
         status: 'queued',
-        includeSharedMemory: args.includeSharedMemory ?? true,
+        includeWorkspace: includeSharedMemory,
+        includeSharedMemory,
       },
     };
   }

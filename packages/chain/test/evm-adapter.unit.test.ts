@@ -803,7 +803,7 @@ describe('EVMChainAdapter random sampling identity lookup', () => {
     a.init = async () => undefined;
     a.getIdentityId = recorder(async () => cachedIdentityId);
     a.getRandomSampling = async () => ({ rs, rss });
-    a.readContract = readContract;
+    a.readContractWithOptions = readContract;
     a.sendContractTransaction = sendContractTransaction;
     // Keep selection deterministic (this test is about the identity read-back,
     // not wallet rotation) so it doesn't hit a live balance RPC.
@@ -816,7 +816,7 @@ describe('EVMChainAdapter random sampling identity lookup', () => {
     expect(readContract.calls).toHaveLength(1);
     expect(readContract.calls[0][0]).toBe(rss);
     expect(readContract.calls[0][1]).toBe('rss.getNodeChallenge');
-    expect(readContract.calls[0][3]).toBe(challengeIdentityId);
+    expect(readContract.calls[0][3]).toEqual([challengeIdentityId]);
     expect(result.contextGraphId).toBe(contextGraphId);
     expect(result.challenge.knowledgeAssetId).toBe(11n);
   });
@@ -837,7 +837,7 @@ describe('EVMChainAdapter random sampling identity lookup', () => {
     };
     a.init = async () => undefined;
     a.getRandomSampling = async () => ({ rs: { interface: rsInterface }, rss: {} });
-    a.readContract = recorder(async () => challengeRaw);
+    a.readContractWithOptions = recorder(async () => challengeRaw);
     const sendSpy = recorder(async () => receipt);
     a.sendContractTransaction = sendSpy;
     // Force selection to the SECOND operational wallet: if createChallenge were
@@ -891,7 +891,7 @@ describe('EVMChainAdapter random sampling identity lookup', () => {
     };
     a.init = async () => undefined;
     a.getRandomSampling = async () => ({ rs, rss: {} });
-    a.readContract = recorder(async () => challengeRaw);
+    a.readContractWithOptions = recorder(async () => challengeRaw);
     a.nextRandomSamplingSigner = async () => signer;
     a.providers = [provider];
     const { prepare: prepareSpy } = stubPrepareAndSign(a, () => ({ signedTx: '0xdead', txHash: receipt.hash }));
@@ -2069,16 +2069,21 @@ describe('EVMChainAdapter constructor / getters (no init)', () => {
         (err as any).code = 'NONCE_EXPIRED';
         throw err;
       }),
-      getTransactionReceipt: recorder(async () => null),
+      getTransaction: recorder(async () => null), getTransactionReceipt: recorder(async () => null),
     };
     const backup = {
       broadcastTransaction: recorder(async () => ({ hash: txHash })),
-      getTransactionReceipt: recorder(async () => null),
+      getTransaction: recorder(async () => null), getTransactionReceipt: recorder(async () => null),
     };
     (a as any).providers = [primary, backup];
 
-    await expect((a as any).sendSignedTransactionAndWait(signedTx, txHash, 'unit write'))
-      .rejects.toMatchObject({ code: 'NONCE_EXPIRED' });
+    vi.useFakeTimers(); // the endpoints are asked for the transaction twice, 5 seconds apart
+    try {
+      const refused = expect((a as any).sendSignedTransactionAndWait(signedTx, txHash, 'unit write'))
+        .rejects.toMatchObject({ code: 'NONCE_EXPIRED' });
+      await vi.advanceTimersByTimeAsync(6_000);
+      await refused;
+    } finally { vi.useRealTimers(); }
     expect(primary.broadcastTransaction.calls).toHaveLength(1);
     expect(backup.broadcastTransaction.calls).toEqual([]);
     expect(primary.getTransactionReceipt.calls).toEqual([]);
@@ -6155,7 +6160,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
     expect(maxInFlight).toBe(2);
     for (const call of prepareAcross.calls) {
       expect(call[4]).toBe('V10 publish');
-      expect(call[5]).toEqual({ gasLimitBufferBps: 2_500 });
+      expect(call[5]).toEqual({ gasLimitBufferBps: 2_500, spendsTrac: 1n });
     }
   });
 
@@ -6170,7 +6175,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
 
     expect(prepareAcross.calls).toHaveLength(1);
     expect(prepareAcross.calls[0][4]).toBe('V10 update');
-    expect(prepareAcross.calls[0][5]).toEqual({ gasLimitBufferBps: 2_500 });
+    expect(prepareAcross.calls[0][5]).toEqual({ gasLimitBufferBps: 2_500, spendsTrac: 1n });
   });
 
   // The 🔴 fix: BOTH write paths recover from a pre-broadcast

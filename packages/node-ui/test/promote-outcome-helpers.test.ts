@@ -101,6 +101,19 @@ describe('describePromoteError', () => {
     expect(out.message.toLowerCase()).toContain('smaller knowledge assets');
   });
 
+  it('says that a share the node completes by itself is still running, and nothing else', () => {
+    const refusal = (recoveryState?: string) => new HttpError(503, 'A promote post-commit step failed', {
+      code: 'PROMOTE_POST_COMMIT_FAILURE', retryable: true, recoveryJobId: 'promote-7f3a', recoveryState,
+    });
+    const out = describePromoteError('character-sheet', refusal('pending'));
+    expect(out?.kind).toBe('running');
+    expect(out?.message).toMatch(/^character-sheet is still being shared \(A promote post-commit step failed\)\. The node completes this by itself/);
+    for (const state of [undefined, 'inspection-required', 'admission-unconfirmed']) {
+      expect(describePromoteError('character-sheet', refusal(state))).toBeNull();
+    }
+    expect(describePromoteError('x', new HttpError(503, 'HTTP 503'))).toBeNull();
+  });
+
   it('returns null for non-HttpError throwables (network errors, generic Error)', () => {
     expect(describePromoteError('x', new Error('network'))).toBeNull();
     expect(describePromoteError('x', 'string error' as unknown)).toBeNull();

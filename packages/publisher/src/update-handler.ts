@@ -24,10 +24,13 @@ import {
 import { decodeKAUpdateRequest } from '@origintrail-official/dkg-core';
 import { parseSimpleNQuads } from './publish-handler.js';
 import { skolemizeByEntity } from './auto-partition.js';
+import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
 import { assertWritableQuadTerms, validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot } from './merkle.js';
 import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
+import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
+import { keepsRootScopedMetadata } from './root-scoped-metadata.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -338,6 +341,10 @@ export class UpdateHandler {
       }
       if (!ual) {
         ual = await this.deterministicUal(BigInt(batchId));
+      }
+      if (ual && await keepsRootScopedMetadata(this.store, contextGraphId, ual)) {
+        this.log.info(ctx, `KA update skipped: this node keeps the metadata it has for ${ual}`);
+        return;
       }
 
       const updateVersion: MaterializedVersion = {
@@ -674,8 +681,7 @@ export class UpdateHandler {
       batchId: kaId,
       chainId: this.chain.chainId,
     };
-    const accessPolicy = prior.accessPolicy
-      ?? (graphUpdate.privateTripleCount > 0 ? 'ownerOnly' : 'public');
+    const accessPolicy = inheritedAccessPolicy(prior, graphUpdate.privateTripleCount > 0);
     const metadata = generateGraphKnowledgeAssetMetadata(
       {
         ual: graphUpdate.scope.ual,
@@ -716,13 +722,9 @@ export class UpdateHandler {
         ))) {
           return 'stale' as const;
         }
+        await removeCopyOfReplacedVersion(this.store, { ...graphUpdate.scope, assertionGraph: vmGraph, metaGraph });
         const replaced = await this.replaceGraphScopedMaterializationAtomically({
-          vmGraph,
-          metaGraph,
-          ual: graphUpdate.scope.ual,
-          publicQuads,
-          metadata,
-          version: updateVersion,
+          vmGraph, metaGraph, ual: graphUpdate.scope.ual, publicQuads, metadata, version: updateVersion,
         });
         if (!replaced) {
           throw Object.assign(
@@ -816,6 +818,7 @@ export class UpdateHandler {
     ual: string,
   ): Promise<{
     accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
+    hasPrivateContent: boolean;
     allowedPeers: string[];
     publisherPeerId?: string;
     authorAddress?: string;
@@ -824,9 +827,10 @@ export class UpdateHandler {
     contentScopeVersion?: number;
   }> {
     const result = await this.store.query(
-      `SELECT ?policy ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName ?version ?scopeVersion WHERE {
+      `SELECT ?policy ?privateCount ?allowedPeer ?publisherPeerId ?attributedTo ?subGraphName ?version ?scopeVersion WHERE {
          GRAPH <${metaGraph}> {
            OPTIONAL { <${ual}> <${DKG_NS}accessPolicy> ?policy }
+           OPTIONAL { <${ual}> <${DKG_NS}privateTripleCount> ?privateCount }
            OPTIONAL { <${ual}> <${DKG_NS}allowedPeer> ?allowedPeer }
            OPTIONAL { <${ual}> <${DKG_NS}publisherPeerId> ?publisherPeerId }
            OPTIONAL { <${ual}> <${PROV_NS}wasAttributedTo> ?attributedTo }
@@ -836,7 +840,7 @@ export class UpdateHandler {
          }
        }`,
     );
-    if (result.type !== 'bindings') return { allowedPeers: [] };
+    if (result.type !== 'bindings') return { hasPrivateContent: false, allowedPeers: [] };
     const allowedPeers = new Set<string>();
     let accessPolicy: 'public' | 'ownerOnly' | 'allowList' | undefined;
     let publisherPeerId: string | undefined;
@@ -868,12 +872,9 @@ export class UpdateHandler {
     }
     return {
       accessPolicy,
+      hasPrivateContent: storedPrivateContent(result.bindings.map((row) => stripRdfLiteral(row['privateCount']))),
       allowedPeers: [...allowedPeers],
-      publisherPeerId,
-      authorAddress,
-      subGraphName,
-      assertionVersion,
-      contentScopeVersion,
+      publisherPeerId, authorAddress, subGraphName, assertionVersion, contentScopeVersion,
     };
   }
 

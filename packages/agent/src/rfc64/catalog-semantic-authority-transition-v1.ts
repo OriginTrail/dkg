@@ -3,6 +3,7 @@
 import {
   DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1,
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
+  canonicalizeAuthorSealStoreRoundTripRowV1,
   computeCanonicalGraphScopedAuthorSealDigestV1,
   computeKaProjectionDigestV1,
   contextGraphWorkspaceGraphUri,
@@ -17,6 +18,7 @@ import {
   type KaIdV1,
 } from '@origintrail-official/dkg-core';
 import {
+  deleteByPatternWithoutCount,
   invalidateSwmMaterializationWitness,
   quadsToNQuads,
   readExactGraphPaged,
@@ -29,6 +31,7 @@ import {
 import { unpackKnowledgeAssetId } from '../ka-identity.js';
 import { failRfc64PublicCatalogNativeV1 as fail } from
   './public-catalog-native-errors-v1.js';
+import { holdsOwedSignedCopyV1 } from '../internal/signed-copy-retention.js';
 
 const MAX_TRANSITION_JOURNAL_ENTRIES_V1 = MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 * 2;
 const MAX_TRANSITION_GRAPH_QUADS_V1 =
@@ -38,6 +41,7 @@ const MAX_TRANSITION_SEAL_SUBJECT_ROWS_V1 = 15;
 
 export interface Rfc64CatalogOwnedRowRemovalV1 {
   readonly kaId: KaIdV1;
+  readonly kaUal: string;
   readonly swmGraph: string;
   readonly sealMetaGraph: string;
   readonly sealSubject: string;
@@ -59,8 +63,8 @@ export interface Rfc64SemanticTransitionPreimageV1
 }
 
 export function planRfc64CatalogOwnedRowRemovalV1(
-  scope: Readonly<AuthorCatalogScopeV1>,
-  row: Readonly<AuthorCatalogRowV1>,
+  scope: Readonly<Pick<AuthorCatalogScopeV1, 'networkId' | 'contextGraphId' | 'subGraphName' | 'authorAddress'>>,
+  row: Readonly<Pick<AuthorCatalogRowV1, 'kaId' | 'assertionCoordinate' | 'projectionDigest' | 'sealDigest'>>,
 ): Readonly<Rfc64CatalogOwnedRowRemovalV1> {
   const placement = deriveCanonicalGraphScopedAuthorSealPlacementV1({
     contextGraphId: scope.contextGraphId,
@@ -74,8 +78,10 @@ export function planRfc64CatalogOwnedRowRemovalV1(
     authorAddress: scope.authorAddress,
     assertionCoordinate: row.assertionCoordinate,
   });
+  const identity = unpackKnowledgeAssetId(BigInt(row.kaId));
   return Object.freeze({
     kaId: row.kaId,
+    kaUal: `did:dkg:${scope.networkId}/${identity.agentAddress}/${identity.kaNumber}`,
     swmGraph: deriveRfc64PublicSwmGraphV1(scope.contextGraphId, row.kaId),
     sealMetaGraph: placement.metaGraph,
     sealSubject: placement.subject,
@@ -108,16 +114,7 @@ export async function snapshotRfc64SemanticTransitionV1(
   const journal: Rfc64SemanticTransitionPreimageV1[] = [];
   try {
     for (const location of locations) {
-      const graphQuads = await readExactGraphPagedWithDiscoveredCount(
-        store,
-        location.swmGraph,
-        {
-          maxQuadCount: MAX_TRANSITION_GRAPH_QUADS_V1,
-          maxNQuadsBytes: MAX_TRANSITION_GRAPH_NQUADS_BYTES_V1,
-          outputGraph: location.swmGraph,
-          queryOptions: { source: 'rfc64-public-catalog-transition-snapshot' },
-        },
-      );
+      const graphQuads = await readExactTransitionGraphV1(store, location.swmGraph);
       const sealQuads = await readExactSealSubjectRowsV1(
         store,
         location.sealMetaGraph,
@@ -163,11 +160,43 @@ export async function restoreRfc64SemanticTransitionV1(
   }
 }
 
+/**
+ * Apply the end of one catalog row. A row also ends when its asset was just
+ * published, and the row does not say which. So a graph that holds exactly the
+ * copy this node signed a StorageACK for, and still owes, stays: only the seal,
+ * which the catalog wrote, goes. The signed copy then ends as every other one
+ * does: retired once the published version is in place, or expired once the
+ * chain is known not to have it.
+ */
 export async function deactivateRfc64CatalogOwnedProjectionV1(
   store: TripleStore,
   removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>,
-): Promise<void> {
+): Promise<'removed' | 'kept-signed-copy'> {
+  let keep: boolean;
+  try {
+    keep = await holdsOwedSignedCopyV1(
+      store,
+      removal.sealCoordinate.contextGraphId,
+      removal.kaUal,
+      () => readExactTransitionGraphV1(store, removal.swmGraph),
+    );
+    if (keep) {
+      await deleteByPatternWithoutCount(
+        store,
+        { graph: removal.sealMetaGraph, subject: removal.sealSubject },
+        { source: 'rfc64-public-catalog-native-deactivation' },
+      );
+    }
+  } catch (cause) {
+    fail(
+      'catalog-native-receiver-activation',
+      `signed copy of KA ${removal.kaId} could not be told from its catalog row`,
+      cause,
+    );
+  }
+  if (keep) return 'kept-signed-copy';
   await removeRfc64CatalogOwnedProjectionV1(store, removal);
+  return 'removed';
 }
 
 /** Relinquish catalog authority only while its exact semantic row still owns the location. */
@@ -239,7 +268,8 @@ async function removeRfc64CatalogOwnedProjectionV1(
   }
 }
 
-function semanticPreimageBelongsToCatalogRowV1(
+/** Whether the store has exactly the row there: the content and the author's seal that came with it. */
+export function semanticPreimageBelongsToCatalogRowV1(
   removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>,
   preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
 ): boolean {
@@ -251,16 +281,29 @@ function semanticPreimageBelongsToCatalogRowV1(
         object,
       })),
     );
-    if (computeKaProjectionDigestV1(projectionBytes) !== removal.projectionDigest) return false;
+    return computeKaProjectionDigestV1(projectionBytes) === removal.projectionDigest
+      && semanticPreimageHasSealOfCatalogRowV1(removal, preimage);
+  } catch {
+    // Missing, malformed, or later-written content is not owned by the stale
+    // applied catalog row and must survive authority relinquishment.
+    return false;
+  }
+}
+
+/** Whether the seal at the list's own place is the one of the row. */
+export function semanticPreimageHasSealOfCatalogRowV1(
+  removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>,
+  preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
+): boolean {
+  try {
+    // A store may hand the time back in a shorter spelling: `…:00.120Z` as `…:00.12Z`.
     const decoded = decodeCanonicalGraphScopedAuthorSealRenderedRowsV1(
-      preimage.sealQuads,
+      preimage.sealQuads.map(canonicalizeAuthorSealStoreRoundTripRowV1),
       removal.sealCoordinate,
     );
     return computeCanonicalGraphScopedAuthorSealDigestV1(decoded.payload)
       === removal.sealDigest;
   } catch {
-    // Missing, malformed, or later-written content is not owned by the stale
-    // applied catalog row and must survive authority relinquishment.
     return false;
   }
 }
@@ -297,6 +340,15 @@ async function assertExactSemanticTransitionPreimageV1(
     canonicalQuadSetV1(graphQuads) !== canonicalQuadSetV1(preimage.graphQuads)
     || canonicalQuadSetV1(sealQuads) !== canonicalQuadSetV1(preimage.sealQuads)
   ) throw new Error('semantic transition rollback post-read differs from its exact preimage');
+}
+
+function readExactTransitionGraphV1(store: TripleStore, swmGraph: string): Promise<Quad[]> {
+  return readExactGraphPagedWithDiscoveredCount(store, swmGraph, {
+    maxQuadCount: MAX_TRANSITION_GRAPH_QUADS_V1,
+    maxNQuadsBytes: MAX_TRANSITION_GRAPH_NQUADS_BYTES_V1,
+    outputGraph: swmGraph,
+    queryOptions: { source: 'rfc64-public-catalog-transition-snapshot' },
+  });
 }
 
 async function readExactSealSubjectRowsV1(

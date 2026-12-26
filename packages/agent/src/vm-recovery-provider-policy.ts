@@ -25,6 +25,13 @@ export class VmRecoveryProviderPolicy {
   readonly #peers = new Map<string, VmRecoveryPeerState>();
   readonly #consideredPeerIds = new Set<string>();
 
+  /**
+   * A holder is reused once, so that a public graph's work spreads over the
+   * peers that have it. Of a private graph only its members have the assets:
+   * there a holder stays one for as long as it delivers (`keepsHolder`).
+   */
+  constructor(private readonly keepsHolder: () => boolean = () => false) {}
+
   #state(peerId: string): VmRecoveryPeerState {
     let state = this.#peers.get(peerId);
     if (!state) {
@@ -43,6 +50,7 @@ export class VmRecoveryProviderPolicy {
    * `deferredPeerIds` names candidates that cannot be attempted yet. They are
    * passed over, and each keeps a place among the peers this slice may
    * consider, so the peers tried meanwhile cannot crowd it out of the slice.
+   * One place stays free of them, for a peer that can be asked now.
    */
   selectNextCandidate(
     candidatePeerIds: readonly string[],
@@ -51,7 +59,7 @@ export class VmRecoveryProviderPolicy {
   ): string | undefined {
     for (const peerId of candidatePeerIds) {
       if (deferredPeerIds.has(peerId) && !this.#consideredPeerIds.has(peerId)
-        && this.#consideredPeerIds.size < maxPeers) {
+        && this.#consideredPeerIds.size < maxPeers - 1) {
         this.#consideredPeerIds.add(peerId);
       }
     }
@@ -114,7 +122,7 @@ export class VmRecoveryProviderPolicy {
     perUalDispositions: ReadonlyMap<string, VmRecoveryUalDisposition>,
   ): void {
     const state = this.#activeState(attempt);
-    const earnedReuse = state.phase.kind === 'attempting-probe'
+    const earnedReuse = (state.phase.kind === 'attempting-probe' || this.keepsHolder())
       && aggregateDisposition === 'found'
       && perUalDispositions.size > 0
       && [...perUalDispositions.values()].every((disposition) => disposition === 'found');

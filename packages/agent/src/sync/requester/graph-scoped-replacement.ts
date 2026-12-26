@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { assertSafeIri } from '@origintrail-official/dkg-core';
-import { readCurrentAssertionVersion, mergeSameVersionGraphKnowledgeAssetMetadataV1, overlayLocallyTrustedKnowledgeAssetControls } from '@origintrail-official/dkg-publisher';
+import { readStoredAsset, mergeSameVersionGraphKnowledgeAssetMetadataV1, overlayLocallyTrustedKnowledgeAssetControls } from '@origintrail-official/dkg-publisher';
 import type { AtomicAssetReplacement, Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js';
 
@@ -19,9 +19,9 @@ export async function prepareGraphScopedReplacementUnderLock(params: {
 }): Promise<PreparedGraphScopedReplacement | undefined> {
   const { store, asset, options, assertCurrent, requireCurrentMetadata } = params;
   assertCurrent();
-  const version = await readCurrentAssertionVersion(store, asset.metaGraph, asset.ual, options);
+  const { version, keepsMetadata } = await readStoredAsset(store, asset, options);
   assertCurrent();
-  if (version !== undefined && version > asset.assertionVersion) return undefined;
+  if (keepsMetadata || (version !== undefined && version > asset.assertionVersion)) return undefined;
   let metadata = asset.metadataQuads;
   let current: Quad[] | undefined;
   if (version === asset.assertionVersion) {

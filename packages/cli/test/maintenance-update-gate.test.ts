@@ -361,6 +361,7 @@ describe('dkg update command stable-only wiring', () => {
       runPreflight,
       applyUpdate: (updateConfig, version, log) =>
         applyManualUpdate(updateConfig, version, log, installerOps),
+      describeSourceRefusal: vi.fn(async () => ''),
     };
     return {
       config,

@@ -120,12 +120,14 @@ const dataGraphOf = (scope: SwmExpiryScope): string => scope.metaGraph.slice(0, 
 async function readOperations(scope: SwmExpiryScope, subjects: readonly string[]): Promise<ExpiredOperation[]> {
   const operations = new Map(subjects.map((subject): [string, ExpiredOperation] => [subject, { subject, roots: [] }]));
   if (operations.size === 0) return [];
-  // sparql-scan-allow: R4 -- exact meta graph; at most 50 operations and four predicates are bound by VALUES
+  // The predicates are a FILTER: with a VALUES of their own, which shares no variable
+  // with the first, Oxigraph goes through the whole graph.
+  // sparql-scan-allow: R4 -- exact meta graph; at most 50 operations are bound by VALUES, so only their rows are read
   const result = await scope.store.query(
     `SELECT ?op ?p ?o WHERE {
       VALUES ?op { ${iris(subjects)} }
-      VALUES ?p { <${DKG}rootEntity> <${DKG}contentScopeVersion> <${DKG}kaUal> <${DKG}publicSnapshotGraph> }
       GRAPH <${scope.metaGraph}> { ?op ?p ?o }
+      FILTER(?p IN (<${DKG}rootEntity>, <${DKG}contentScopeVersion>, <${DKG}kaUal>, <${DKG}publicSnapshotGraph>))
     }`,
     { source: 'agent.swmCleanup.graphScopedMetadata' },
   );
@@ -238,21 +240,45 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
             OPTIONAL { <${headSubject}> <${DKG}assertionGraph> ?assertionGraph }
             FILTER(?opTs < "${cutoff}"^^<${XSD_DATE_TIME}>)
           }
-          ${scope.storageAckNotRetained(`GRAPH <${metaGraph}> {
-              <${headSubject}> <${DKG}shareOperationId> ?aliasOpId .
-              ?aliasOp <${DKG}shareOperationId> ?aliasOpId ; <${DKG}publishedAt> ?aliasTs .
-              FILTER(?aliasOp != <${subject}>)
-            }`, '?aliasOp', '?aliasTs', 'Alias')}
         } LIMIT 1`,
         { source: 'agent.swmCleanup.currentHeadOwner' },
       );
       if (owned.type !== 'bindings' || owned.bindings.length === 0) return;
+      if (await headIsRetainedByAnother(scope, headSubject, subject)) return;
       const assertionGraph = owned.bindings[0]?.['assertionGraph'];
       if (assertionGraph && isSafeIri(assertionGraph)) await store.dropGraph(assertionGraph);
       await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: headSubject });
     });
   }
   if (snapshotGraph && isSafeIri(snapshotGraph)) await store.dropGraph(snapshotGraph);
+}
+
+/**
+ * Whether the head also names another operation that is a StorageACK copy this
+ * core still owes. The operations are asked for by themselves first, and there
+ * are none as a rule: Oxigraph goes through the operations of the whole graph
+ * when it has to join them inside a `NOT EXISTS`.
+ */
+async function headIsRetainedByAnother(scope: SwmExpiryScope, headSubject: string, subject: string): Promise<boolean> {
+  // With their times: an operation can have two, and one of them may keep it.
+  const others = async (source: string, condition = ''): Promise<string[]> => {
+    const found = await scope.store.query(
+      `SELECT DISTINCT ?aliasOp ?aliasTs WHERE {
+        GRAPH <${scope.metaGraph}> {
+          <${headSubject}> <${DKG}shareOperationId> ?aliasOpId .
+          ?aliasOp <${DKG}shareOperationId> ?aliasOpId ; <${DKG}publishedAt> ?aliasTs .
+          FILTER(?aliasOp != <${subject}>)
+        }
+        ${condition}
+      }`,
+      { source },
+    );
+    return found.type === 'bindings' ? found.bindings.map(({ aliasOp, aliasTs }) => JSON.stringify([aliasOp, aliasTs])) : [];
+  };
+  const all = await others('agent.swmCleanup.headOperations');
+  if (all.length === 0) return false;
+  const free = new Set(await others('agent.swmCleanup.freeHeadOperations', scope.storageAckNotRetained('', '?aliasOp', '?aliasTs', 'Alias')));
+  return all.some((operation) => !free.has(operation));
 }
 
 /** The operations' own rows, then this core's signed-ACK records of them. */

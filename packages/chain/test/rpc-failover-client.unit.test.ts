@@ -41,6 +41,7 @@ import {
 import {
   RPC_READ_STALL_TIMEOUT_MS,
   RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS,
+  RPC_SHARED_READ_SINGLE_RPC_TIMEOUT_MS,
   RPC_LOG_SCAN_TIMEOUT_MS,
   RPC_BROADCAST_ATTEMPT_TIMEOUT_MS,
   RPC_RECEIPT_ATTEMPT_TIMEOUT_MS,
@@ -52,7 +53,7 @@ import {
   isRpcEndpointFailoverEligible,
   isRetryableRpcError,
 } from '../src/evm-adapter-rpc.js';
-import { RpcRequestGovernorQueueFullError } from '../src/rpc-request-governor.js';
+import { DEFAULT_RPC_REQUEST_GOVERNOR_POLICY, RpcRequestGovernorQueueFullError } from '../src/rpc-request-governor.js';
 import { ContextGraphAuthorityIndexBootstrapUnavailableError } from '../src/context-graph-authority-index-snapshot.js';
 import { recorder, retryable429, NEVER_PREPARE, makeClient } from './rpc-failover-test-helpers.js';
 
@@ -119,6 +120,15 @@ describe('resolveCapMs — the named timeout-policy matrix (PLAN §3.2)', () => 
     expect(resolveCapMs('watchdogPointRead', 2)).toBe(RPC_READ_STALL_TIMEOUT_MS);
     expect(resolveCapMs('watchdogWideLogScan', 1)).toBe(RPC_LOG_SCAN_TIMEOUT_MS);
     expect(resolveCapMs('watchdogWideLogScan', 2)).toBe(RPC_LOG_SCAN_TIMEOUT_MS);
+  });
+
+  it('sharedPointRead: caps multi-RPC like a point read, and single-RPC later than a full admission queue', () => {
+    expect(resolveCapMs('sharedPointRead', 2)).toBe(RPC_READ_STALL_TIMEOUT_MS);
+    expect(resolveCapMs('sharedPointRead', 1)).toBe(RPC_SHARED_READ_SINGLE_RPC_TIMEOUT_MS);
+    const { maxQueueSize, maxRequestsPerSecond } = DEFAULT_RPC_REQUEST_GOVERNOR_POLICY;
+    const fullQueueMs = (maxQueueSize / maxRequestsPerSecond) * 1_000;
+    // What is left after the longest wait is what an endpoint gets where there are several.
+    expect(RPC_SHARED_READ_SINGLE_RPC_TIMEOUT_MS - fullQueueMs).toBeGreaterThanOrEqual(RPC_READ_STALL_TIMEOUT_MS);
   });
 
   it('failOpenFundingRead: caps EVERY attempt incl. single-RPC at RPC_READ_STALL_TIMEOUT_MS', () => {
@@ -258,6 +268,25 @@ describe('RpcFailoverClient.read / readContract — policy matrix applied + view
     await vi.advanceTimersByTimeAsync(6_500);
     expect(await p).toBe('ONLY');
     expect(slowView.calls).toHaveLength(1);
+  });
+
+  it.each([
+    ['answers after a long wait', 25_000, 'ONLY'],
+    ['gives up on an endpoint that never answers', Infinity, 'RPC_ENDPOINTS_EXHAUSTED'],
+  ])('readContract SINGLE-RPC sharedPointRead %s', async (_name, answersAfterMs, expected) => {
+    vi.useFakeTimers();
+    const view = recorder(() => new Promise<string>((r) => {
+      if (Number.isFinite(answersAfterMs)) setTimeout(() => r('ONLY'), answersAfterMs);
+    }));
+    const contract = { connect: () => ({ view }) } as any;
+    const client = makeClient([{}], ['https://only.example']);
+
+    const settled = client.readContract('shared view', contract, (c: any) => c.view(), { policy: 'sharedPointRead' })
+      .then((r: unknown) => r, (e: any) => e.code);
+    await vi.advanceTimersByTimeAsync(RPC_SHARED_READ_SINGLE_RPC_TIMEOUT_MS + 1_500);
+
+    expect(await settled).toBe(expected);
+    expect(view.calls).toHaveLength(1);
   });
 
   it('read SINGLE-RPC watchdogPointRead caps background watcher reads', async () => {
@@ -400,11 +429,17 @@ describe('RpcFailoverClient.broadcast — idempotent short-circuit + typed exhau
 
   it('a generic nonce-too-low error is not accepted as proof of the exact signed transaction', async () => {
     const error = Object.assign(new Error('nonce too low'), { code: 'NONCE_EXPIRED' });
-    const primary = { broadcastTransaction: recorder(async () => { throw error; }) };
-    const backup = { broadcastTransaction: recorder(async () => undefined) };
+    const getTransaction = recorder(async () => null);
+    const primary = { broadcastTransaction: recorder(async () => { throw error; }), getTransaction };
+    const backup = { broadcastTransaction: recorder(async () => undefined), getTransaction };
     const client = makeClient([primary, backup], URLS);
 
-    await expect(client.broadcast('0xsigned', '0xhash', 'unit write')).rejects.toBe(error);
+    vi.useFakeTimers(); // the endpoints are asked for the transaction twice, 5 seconds apart
+    try {
+      const refused = expect(client.broadcast('0xsigned', '0xhash', 'unit write')).rejects.toBe(error);
+      await vi.advanceTimersByTimeAsync(6_000);
+      await refused;
+    } finally { vi.useRealTimers(); }
     expect(backup.broadcastTransaction.calls).toEqual([]);
   });
 

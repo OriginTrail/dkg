@@ -54,7 +54,7 @@ const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 import { enrichEvmError, MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent, loadOpWallets } from '@origintrail-official/dkg-agent';
-import { computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, validateContextGraphId, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
+import { computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, validateContextGraphId, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri, withWriteAnswerClock } from '@origintrail-official/dkg-core';
 import { findReservedSubjectPrefix, isSkolemizedUri } from '@origintrail-official/dkg-publisher';
 import {
   DashboardDB,
@@ -358,7 +358,12 @@ export type HandleRequestInput = Omit<
   | 'requestAgentAddress'
 > & { readonly authentication: AllowedHttpAuthentication };
 
-export async function handleRequest(input: HandleRequestInput): Promise<void> {
+/** Routes one request; the waits of a write in it share one deadline (`context-graph-write-readiness.ts`). */
+export function handleRequest(input: HandleRequestInput): Promise<void> {
+  return withWriteAnswerClock(input.res, () => routeRequest(input));
+}
+
+async function routeRequest(input: HandleRequestInput): Promise<void> {
   const { req, res, agent, authentication, ...contextInput } = input;
   const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
   const path = url.pathname;

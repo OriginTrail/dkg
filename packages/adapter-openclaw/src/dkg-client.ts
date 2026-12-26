@@ -7,55 +7,25 @@
  */
 
 import { loadAuthTokenSync } from '@origintrail-official/dkg-core';
+import { heldBackTokenNote, mayUseHomeToken } from './token-address.js';
 import {
   serializeAgentListOptions,
   serializeRawAgentListArgs,
   type AgentListOptions,
 } from './agent-list.js';
 import type { DkgQueryOptions } from './query-options.js';
+import { repeatDaemonRead } from '@origintrail-official/dkg-core/daemon-request-deadlines';
+import { daemonHttpError, DkgDaemonHttpError } from './daemon-http-error.js';
 
 export type { AgentListOptions } from './agent-list.js';
-
-/**
- * Typed daemon HTTP error. Carries the response `status` and the parsed JSON
- * `body` (when the daemon returned JSON) so callers can branch structurally
- * (e.g. a 409 `UNSEALED_SHARE_BLOCKED` recovery hint) instead of re-parsing
- * JSON out of the message string. The human-readable `message` is preserved
- * verbatim (`DKG daemon <path> responded <status>: <text>`) for back-compat
- * with the existing `responded NNN` substring checks (e.g. the chat-turns 404
- * probe and the `wm/import-file` 404 path).
- */
-export class DkgDaemonHttpError extends Error {
-  readonly status: number;
-  readonly body?: unknown;
-  constructor(message: string, status: number, body?: unknown) {
-    super(message);
-    this.name = 'DkgDaemonHttpError';
-    this.status = status;
-    this.body = body;
-  }
-}
-
-/**
- * Build a {@link DkgDaemonHttpError} from a non-2xx daemon response. Attempts to
- * parse `text` as JSON for the typed `body`; a non-JSON body leaves `body`
- * undefined (the raw text still appears in the message). The message format is
- * fixed -- do NOT change it without auditing the `responded ` substring checks.
- */
-function daemonHttpError(message: string, status: number, text: string): DkgDaemonHttpError {
-  let body: unknown;
-  if (text) {
-    try { body = JSON.parse(text); } catch { body = undefined; }
-  }
-  return new DkgDaemonHttpError(message, status, body);
-}
+export { DkgDaemonHttpError } from './daemon-http-error.js';
 
 /** Deadline for reads and quick mutations, which answer from local daemon state. */
 export const DAEMON_DEFAULT_TIMEOUT_MS = 30_000;
 
 /**
- * Deadline for the long synchronous Knowledge Asset mutations: `vm/publish`,
- * `swm/share`, `wm/import-file`, and a create that also shares or publishes.
+ * Deadline for the long synchronous mutations: `vm/publish`, `swm/share`, `wm/import-file`,
+ * a create that also shares or publishes, and the registration of a context graph.
  * `vm/publish` holds the request open for the publisher's storage-ACK window
  * (`ACK_TIMEOUT_MS`, 120 s, in packages/publisher/src/ack-collector.ts) plus chain
  * confirmation, and an auto-register transaction when the context graph is not
@@ -113,10 +83,9 @@ export interface DkgClientOptions {
    * not supplied. Caller (typically `DkgNodePlugin.register`) passes the
    * runtime-resolved home (`resolveDkgHome({daemonUrl})`) so the constructor
    * fallback reads from the right place when the active daemon is in
-   * `~/.dkg-dev` (monorepo) vs `~/.dkg` (npm). Without this, an absent
-   * `auth.token` in the resolved home would silently fall through to the
-   * default `~/.dkg/auth.token`, picking up a stale npm-side token while
-   * the live daemon is at `~/.dkg-dev` (the very bug T70 set out to fix).
+   * `~/.dkg-dev` (monorepo) vs `~/.dkg` (npm); without it the default home's
+   * token would be picked up. The file is read only for an address that
+   * `mayUseHomeToken` allows.
    */
   dkgHome?: string;
   /** Request timeout in ms for reads and quick mutations (default: 30 000). */
@@ -446,6 +415,8 @@ export class DkgDaemonClient {
   private readonly timeoutMs: number;
   private readonly longMutationTimeoutMs: number;
   private readonly apiToken: string | undefined;
+  /** Says what to set, when a home's token is there and not for `baseUrl`. */
+  readonly heldBackNote: string | undefined;
 
   constructor(opts?: DkgClientOptions) {
     this.baseUrl = stripTrailingSlashes(opts?.baseUrl ?? 'http://127.0.0.1:9200');
@@ -455,16 +426,22 @@ export class DkgDaemonClient {
       opts?.longMutationTimeoutMs ?? DAEMON_LONG_MUTATION_TIMEOUT_MS,
       this.timeoutMs,
     );
-    this.apiToken = opts?.apiToken ?? DkgDaemonClient.loadTokenFromFile(opts?.dkgHome);
+    this.apiToken = opts?.apiToken ?? DkgDaemonClient.loadTokenFromFile(this.baseUrl, opts?.dkgHome);
+    this.heldBackNote = this.apiToken ? undefined : heldBackTokenNote(this.baseUrl, opts?.dkgHome);
   }
 
-  private static loadTokenFromFile(dkgHome?: string): string | undefined {
-    return loadAuthTokenSync(dkgHome);
+  private static loadTokenFromFile(baseUrl: string, dkgHome?: string): string | undefined {
+    return mayUseHomeToken(baseUrl, dkgHome) ? loadAuthTokenSync(dkgHome) : undefined;
   }
 
   private authHeaders(): Record<string, string> {
     if (!this.apiToken) return {};
     return { Authorization: `Bearer ${this.apiToken}` };
+  }
+
+  /** Goes after the daemon's own words in a refusal. */
+  private refusalNote(status: number): string {
+    return status === 401 && this.heldBackNote ? ` (${this.heldBackNote})` : '';
   }
 
   getAuthToken(): string | undefined {
@@ -541,7 +518,7 @@ export class DkgDaemonClient {
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    });
+    }, 'default', opts?.once, opts?.notReadyIsFinal);
   }
 
   // ---------------------------------------------------------------------------
@@ -576,9 +553,9 @@ export class DkgDaemonClient {
 
   /**
    * Create a per-agent Working Memory assertion graph inside a context graph.
-   * Idempotent on the client side: 400 `"already exists"` errors from the
-   * daemon are swallowed and returned as `{ assertionUri: null, alreadyExists: true }`.
-   * Any other error surfaces normally.
+   * Idempotent: for a name that is taken the daemon answers with that asset's
+   * `assertionUri` and `alreadyExists: true`. Older daemons refuse with "already
+   * exists", which becomes `{ assertionUri: null, alreadyExists: true }`.
    */
   async createAssertion(
     contextGraphId: string,
@@ -587,11 +564,11 @@ export class DkgDaemonClient {
   ): Promise<{ assertionUri: string | null; alreadyExists: boolean }> {
     const cgId = normalizeContextGraphId(contextGraphId);
     try {
-      const response = await this.post<{ assertionUri: string }>(
+      const response = await this.post<{ assertionUri: string; alreadyExists?: boolean }>(
         '/api/knowledge-assets',
         { contextGraphId: cgId, name, subGraphName: opts?.subGraphName },
       );
-      return { assertionUri: response.assertionUri, alreadyExists: false };
+      return { assertionUri: response.assertionUri, alreadyExists: response.alreadyExists === true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('already exists')) {
@@ -645,7 +622,7 @@ export class DkgDaemonClient {
   /**
    * Discard a Working Memory assertion without promoting it. Returns
    * `{ discarded: true }` on success; the daemon surfaces 400 for invalid
-   * names or missing assertions.
+   * names and 404 for missing assertions.
    */
   async discardAssertion(
     contextGraphId: string,
@@ -776,9 +753,8 @@ export class DkgDaemonClient {
       if (!res.ok) {
         const text = await res.text().catch(() => '');
         throw daemonHttpError(
-          `DKG daemon /api/knowledge-assets/${name}/wm/import-file responded ${res.status}: ${text}`,
-          res.status,
-          text,
+          `DKG daemon /api/knowledge-assets/${name}/wm/import-file responded ${res.status}: ${text}${this.refusalNote(res.status)}`,
+          res, text, { method: 'POST', path },
         );
       }
       return (await res.json()) as Record<string, unknown>;
@@ -1107,7 +1083,7 @@ export class DkgDaemonClient {
     id: string,
     opts?: { accessPolicy?: number },
   ): Promise<{ registered: string; onChainId: string; txHash?: string; hint?: string }> {
-    return this.post('/api/context-graph/register', { id: normalizeContextGraphId(id), ...opts });
+    return this.post('/api/context-graph/register', { id: normalizeContextGraphId(id), ...opts }, 'longMutation');
   }
 
   // ---------------------------------------------------------------------------
@@ -1169,12 +1145,13 @@ export class DkgDaemonClient {
     path: string,
     body: unknown,
     timeoutClass: RequestTimeoutClass = 'default',
+    once = false, notReadyIsFinal = false,
   ): Promise<T> {
     return this.requestJson<T>(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
-    }, timeoutClass);
+    }, timeoutClass, once, notReadyIsFinal);
   }
 
   private async put<T>(path: string, body: unknown): Promise<T> {
@@ -1189,31 +1166,36 @@ export class DkgDaemonClient {
     path: string,
     init: RequestInit,
     timeoutClass: RequestTimeoutClass = 'default',
+    once = false, notReadyIsFinal = false,
   ): Promise<T> {
-    return this.withDeadline(path, timeoutClass, async (signal) => {
-      const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
-      if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}`, res.status, text);
-      }
-      return (await res.json()) as T;
+    const route = { method: init.method ?? 'GET', path };
+    return this.withDeadline(path, timeoutClass, (signal, timeoutMs) => {
+      const send = async (): Promise<T> => {
+        const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          throw daemonHttpError(`DKG daemon ${path} responded ${res.status}: ${text}${this.refusalNote(res.status)}`, res, text, route, notReadyIsFinal);
+        }
+        return (await res.json()) as T;
+      };
+      return once ? send() : repeatDaemonRead(route, timeoutMs, send);
     });
   }
 
   /**
-   * Run one daemon round-trip under its route's deadline. The deadline also covers
-   * reading the body, so a long mutation whose answer never fully arrives is
-   * reported as outcome-unknown rather than as a transport failure.
+   * Run one daemon request under its route's deadline. The deadline also covers
+   * a read's repeats and reading the body, so a long mutation whose answer never
+   * fully arrives is reported as outcome-unknown, not as a transport failure.
    */
   private async withDeadline<T>(
     path: string,
     timeoutClass: RequestTimeoutClass,
-    run: (signal: AbortSignal) => Promise<T>,
+    run: (signal: AbortSignal, timeoutMs: number) => Promise<T>,
   ): Promise<T> {
     const timeoutMs = timeoutClass === 'longMutation' ? this.longMutationTimeoutMs : this.timeoutMs;
     const signal = AbortSignal.timeout(timeoutMs);
     try {
-      return await run(signal);
+      return await run(signal, timeoutMs);
     } catch (err) {
       if (
         timeoutClass === 'longMutation'
