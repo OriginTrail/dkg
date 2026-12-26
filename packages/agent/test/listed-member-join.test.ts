@@ -7,11 +7,10 @@ import {
   LISTED_MEMBER_JOIN_SLOW_DELAY_MS,
   LISTED_MEMBER_JOIN_START_DELAY_MS,
   type ListedMemberJoinDeps,
-  type ListedMemberJoinResult,
   type ListedMemberResolution,
 } from '../src/listed-member-join.js';
 import { curatorPeerCandidates, type CuratorPeerDiscovery } from '../src/curator-peer-candidates.js';
-import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../src/requester-join-policy.js';
+import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS, type AutomaticJoinRequestResult } from '../src/requester-join-policy.js';
 import type { RequesterJoinRequestSummary } from '../src/requester-join-state-record.js';
 
 const GRAPH = '0x1111111111111111111111111111111111111111/notes';
@@ -38,7 +37,7 @@ function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
     ),
     provesCuratorNode: vi.fn<ListedMemberJoinDeps['provesCuratorNode']>(async (peerId) => peerId === CURATOR_NODE),
     join: vi.fn<ListedMemberJoinDeps['join']>(
-      async (graph, agentAddress, _peerId, { isNext }): Promise<ListedMemberJoinResult> => {
+      async (graph, agentAddress, _peerId, { isNext }): Promise<AutomaticJoinRequestResult> => {
         if (!isNext(await deps.joinRequests(graph))) return { kind: 'superseded' };
         requests = [{ agentAddress, status: 'pending', agentChosenByUser: false, sentAt: Date.now() }];
         return { kind: 'sent' };

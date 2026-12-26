@@ -253,8 +253,9 @@ import {
   type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 import {
-  mayDecideJoinRequest, pendingJoinRequest,
-  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type JoinRequestBy, type RequesterJoinDecision,
+  automaticJoinRequestResult, mayDecideJoinRequest, pendingJoinRequest,
+  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type AutomaticJoinRequestResult, type JoinRequestBy,
+  type JoinRequestDelivery, type RequesterJoinDecision,
 } from './requester-join-policy.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import {
@@ -491,28 +492,6 @@ function joinApprovalPayload(
     });
   };
 }
-
-/** What came of sending a join request to the curator's node. */
-interface JoinRequestDelivery {
-  delivered: number;
-  queued?: boolean;
-  errors: string[];
-  refusal?: string;
-  /** The refusal is the curator's rejection of this very request. */
-  rejected?: boolean;
-  alreadyMember?: boolean;
-  autoApproved?: boolean;
-  /** Not sent: the node holds the curator's approval, and fetches the graph's metadata. */
-  approvedMetadataPending?: boolean;
-}
-
-/** A join request that was admitted, and what came of sending it. */
-interface DeliveredJoinRequest {
-  readonly kind: 'delivery';
-  readonly delivery: JoinRequestDelivery;
-}
-/** What came of a join request the node wanted to send by itself. */
-export type AutomaticJoinRequestResult = DeliveredJoinRequest | AutomaticJoinRequestDropped;
 
 /** A request on record. */
 interface RecordedJoinRequest {
@@ -3162,15 +3141,14 @@ export class JoinRequestMethods extends DKGAgentBase {
   ): Promise<AutomaticJoinRequestResult> {
     return withRequesterJoinForwardLock(this, requesterJoinStateKey(contextGraphId, agentAddress), async () => {
       const held = await answerJoinFromHeldApproval(this, contextGraphId, agentAddress, curatorPeerId);
-      if (held !== undefined) return { kind: 'delivery', delivery: held };
+      if (held !== undefined) return automaticJoinRequestResult(held);
       const delegation = await this.signOpenJoinRequest(contextGraphId, agentAddress);
       const by = { kind: 'automatic', ...automatic } as const;
       const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, by);
       if (start.kind !== 'started') return start;
-      const delivery = await this.deliverJoinRequest(
+      return automaticJoinRequestResult(await this.deliverJoinRequest(
         contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, start, by,
-      );
-      return delivery.rejected === true ? { kind: 'decided', status: 'rejected' } : { kind: 'delivery', delivery };
+      ));
     });
   }
 

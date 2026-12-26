@@ -150,6 +150,35 @@ export type AutomaticJoinRequestDropped =
    */
   | { readonly kind: 'unrepeatable' };
 
+/** What came of sending a join request to the curator's node, or of holding its approval already. */
+export interface JoinRequestDelivery {
+  delivered: number;
+  queued?: boolean;
+  errors: string[];
+  refusal?: string;
+  /** The refusal is the curator's rejection of this very request. */
+  rejected?: boolean;
+  alreadyMember?: boolean;
+  autoApproved?: boolean;
+  /** Not sent: the node holds the curator's approval, and fetches the graph's metadata. */
+  approvedMetadataPending?: boolean;
+}
+
+/** What came of a request that the node wanted to send by itself. */
+export type AutomaticJoinRequestResult =
+  /** Nothing is left to send: the curator's node has it, or gets it as soon as it can be reached, or approved it before. */
+  | { readonly kind: 'sent' }
+  | AutomaticJoinRequestDropped
+  | { readonly kind: 'failed'; readonly reason: string };
+
+/** The one reading of a delivery for a request that the node sends by itself. */
+export function automaticJoinRequestResult(delivery: JoinRequestDelivery): AutomaticJoinRequestResult {
+  const { delivered, queued, alreadyMember, rejected, refusal, errors } = delivery;
+  if (rejected === true) return { kind: 'decided', status: 'rejected' };
+  if (delivered > 0 || queued === true || alreadyMember === true) return { kind: 'sent' };
+  return { kind: 'failed', reason: refusal ?? errors[0] ?? 'no reason given' };
+}
+
 /**
  * Whether what the node is about to do by itself (ask, or go on with an
  * approval) is still next, given all of its requests for the graph.

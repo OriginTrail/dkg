@@ -35,7 +35,7 @@
 
 import {
   LISTED_MEMBER_JOIN_DECISION_WAIT_MS, nextJoinStep,
-  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type IsNextJoinRequest, type JoinObstacle,
+  type AutomaticJoinRequest, type AutomaticJoinRequestResult, type IsNextJoinRequest, type JoinObstacle,
 } from './requester-join-policy.js';
 import type { RequesterJoinRequestSummary } from './requester-join-state-record.js';
 import { SubscriptionRetryExecutor } from './subscription-retry-executor.js';
@@ -69,13 +69,6 @@ export type ListedMemberResolution =
   /** This never applies to the graph; `notice` is set when its user has to act. */
   | { readonly kind: 'not-applicable'; readonly notice?: string };
 
-/** What came of one join request. */
-export type ListedMemberJoinResult =
-  /** The curator's node has it, or gets it as soon as it can be reached. */
-  | { readonly kind: 'sent' }
-  | AutomaticJoinRequestDropped
-  | { readonly kind: 'failed'; readonly reason: string };
-
 export interface ListedMemberJoinDeps {
   /** Whether the graph is still subscribed and has no metadata yet. In memory: most subscriptions end here. */
   isWaiting(contextGraphId: string): boolean;
@@ -99,7 +92,7 @@ export interface ListedMemberJoinDeps {
   /** Send the signed join request, unless one of the two questions of `automatic` gets a no on the way. */
   join(
     contextGraphId: string, agentAddress: string, curatorPeerId: string, automatic: AutomaticJoinRequest,
-  ): Promise<ListedMemberJoinResult>;
+  ): Promise<AutomaticJoinRequestResult>;
   readonly log: { info(message: string): void; debug(message: string): void };
 }
 

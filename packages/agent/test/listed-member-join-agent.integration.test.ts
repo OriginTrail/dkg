@@ -384,7 +384,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     agent.requesterJoinStateCache().clear();
     const now = (await joinState(agent, contextGraphId, address))!;
     if (change === 'kept') {
-      expect(result).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
+      expect(result).toEqual({ kind: 'sent' });
       const [asked, again] = requests().map(({ message: { delegation, requestGeneration } }) => ({ delegation, requestGeneration }));
       expect(again).toEqual(asked);
       expect(now).toEqual({ ...first, origin: 'manual-retry', sentAt: expect.any(Number) });
@@ -416,16 +416,17 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const delegation = await agent.signJoinRequest(graph, address);
     const send = async (to: DKGAgent) => {
       if (!byNode) return agent.forwardJoinRequest(graph, delegation, undefined, to.peerId);
-      const result = await agent.forwardAutomaticJoinRequest(graph, address, to.peerId, unconditionally);
-      return result.kind === 'delivery' ? result.delivery : result;
+      return agent.forwardAutomaticJoinRequest(graph, address, to.peerId, unconditionally);
     };
-    expect(await send(one.agent)).toEqual({ delivered: 1, errors: [] });
-    expect(await send(two.agent)).toEqual({ delivered: 1, errors: [] });
+    for (const node of [one, two]) {
+      expect(await send(node.agent)).toEqual(byNode ? { kind: 'sent' } : { delivered: 1, errors: [] });
+    }
     const asked = (await joinState(agent, graph, address))!;
     expect(asked).toMatchObject({ status: 'pending', curatorPeerId: two.agent.peerId });
     // The third node never gets it, now or later, so it has no say.
     sent.mockRejectedValueOnce(new Error('out of reach'));
-    expect(await send(three.agent)).toEqual({ delivered: 0, errors: [expect.stringContaining('out of reach')] });
+    const failure = expect.stringContaining('out of reach');
+    expect(await send(three.agent)).toEqual(byNode ? { kind: 'failed', reason: failure } : { delivered: 0, errors: [failure] });
     expect(requests().map(({ to }) => to)).toEqual([one, two, three].map((node) => node.agent.peerId));
     // Only what the store holds.
     agent.requesterJoinStateCache().clear();

@@ -296,12 +296,12 @@ describe('a join approval whose member list is pending (#3421)', () => {
       const recorded = vi.spyOn(member, 'setRequesterJoinRequestPending');
       const automatic = { isNext: () => true, isWanted: () => true };
 
-      await expect(member.forwardAutomaticJoinRequest(CONTEXT_GRAPH, address, CURATOR_PEER, automatic)).resolves.toEqual({
-        kind: 'delivery',
-        delivery: expect.objectContaining({ delivered: 0, alreadyMember: true, approvedMetadataPending: true }),
-      });
+
+      await expect(member.forwardAutomaticJoinRequest(CONTEXT_GRAPH, address, CURATOR_PEER, automatic))
+        .resolves.toEqual({ kind: 'sent' });
       await expect(member.sendListedMemberJoin(CONTEXT_GRAPH, address, CURATOR_PEER, automatic))
         .resolves.toEqual({ kind: 'sent' });
+      // The approval it holds answers, so there is nothing to put on record or to send.
       expect(recorded).not.toHaveBeenCalled();
     });
   });

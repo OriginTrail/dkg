@@ -27,8 +27,8 @@ import {
 } from './curator-node-proof.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { ListedMemberJoiner, type ListedMemberJoinResult, type ListedMemberResolution } from './listed-member-join.js';
-import type { AutomaticJoinRequest } from './requester-join-policy.js';
+import { ListedMemberJoiner, type ListedMemberResolution } from './listed-member-join.js';
+import type { AutomaticJoinRequest, AutomaticJoinRequestResult } from './requester-join-policy.js';
 
 /**
  * Peers of the curator's wallet read from the `agents` directory. Anyone can
@@ -309,16 +309,12 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     agentAddress: string,
     curatorPeerId: string,
     automatic: AutomaticJoinRequest,
-  ): Promise<ListedMemberJoinResult> {
+  ): Promise<AutomaticJoinRequestResult> {
     try {
       // As the request-join route does: no request before this node's profile is out.
       await this.ensureProfilePublished();
       if (!automatic.isWanted()) return { kind: 'failed', reason: 'the graph no longer waits for it' };
-      const result = await this.forwardAutomaticJoinRequest(contextGraphId, agentAddress, curatorPeerId, automatic);
-      if (result.kind !== 'delivery') return result;
-      const { delivered, queued, alreadyMember, refusal, errors } = result.delivery;
-      if (delivered > 0 || queued === true || alreadyMember === true) return { kind: 'sent' };
-      return { kind: 'failed', reason: refusal ?? errors[0] ?? 'no reason given' };
+      return await this.forwardAutomaticJoinRequest(contextGraphId, agentAddress, curatorPeerId, automatic);
     } catch (error: unknown) {
       return { kind: 'failed', reason: reasonOf(error) };
     }

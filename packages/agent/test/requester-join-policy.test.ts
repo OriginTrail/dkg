@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 /** The one rule for a join request that goes on record, made by the user or by the node itself (#2862). */
 import { describe, expect, it, vi } from 'vitest';
-import { pendingJoinRequest, type JoinRequestBy } from '../src/requester-join-policy.js';
+import {
+  automaticJoinRequestResult, pendingJoinRequest, type AutomaticJoinRequestResult, type JoinRequestBy, type JoinRequestDelivery,
+} from '../src/requester-join-policy.js';
 import { requesterJoinRequestSummary, type RequesterJoinRequestState } from '../src/requester-join-state-record.js';
 
 const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
@@ -50,5 +52,20 @@ describe('what goes on record for a join request', () => {
     expect(pendingJoinRequest(REQUEST, automatic(false), open({ requestGeneration: other }), REQUESTS)).toEqual({ kind: 'superseded' });
     expect(pendingJoinRequest(REQUEST, automatic(false), null, REQUESTS)).toEqual({ kind: 'superseded' });
     expect(pendingJoinRequest(REQUEST, automatic(), open({ requestGeneration: other }), REQUESTS)).toEqual({ kind: 'unrepeatable' });
+  });
+});
+
+describe('what a delivery means for a request that the node sends by itself', () => {
+  const refused = { delivered: 0, errors: ['b: refused'], refusal: 'refused' };
+  it.each<[string, JoinRequestDelivery, AutomaticJoinRequestResult]>([
+    ['the curator\'s node took it', { delivered: 1, errors: [] }, { kind: 'sent' }],
+    ['it waits for the curator\'s node', { delivered: 0, queued: true, errors: [] }, { kind: 'sent' }],
+    ['the node holds the approval', { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true }, { kind: 'sent' }],
+    ['the curator rejected this very request', { ...refused, rejected: true }, { kind: 'decided', status: 'rejected' }],
+    ['the curator\'s node refused it', refused, { kind: 'failed', reason: 'refused' }],
+    ['the curator\'s node was out of reach', { delivered: 0, errors: ['b: dial failed', 'later'] }, { kind: 'failed', reason: 'b: dial failed' }],
+    ['nobody said why', { delivered: 0, errors: [] }, { kind: 'failed', reason: 'no reason given' }],
+  ])('%s', (_what, delivery, result) => {
+    expect(automaticJoinRequestResult(delivery)).toEqual(result);
   });
 });
