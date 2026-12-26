@@ -4374,8 +4374,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               // Not waited for: the pull from the owner is one of its own.
               void this.pullFromPrivateGraphOwnerIfDue(contextGraphId, known);
             }
-            return this.ownerPeersForSyncWith(contextGraphId, remotePeerId, curatorPeers);
+            return curatorPeers;
           },
+          isLeftOut: () => this.leavesOutListedOwnerPeer(contextGraphId, remotePeerId),
           resolveLegacyCuratorPeer: async () => {
             let curatorPeerId = await this.resolveCuratorPeerId(contextGraphId);
             if (!curatorPeerId) {

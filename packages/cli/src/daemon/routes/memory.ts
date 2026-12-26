@@ -734,6 +734,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         await withTimeout(Promise.resolve(agent.connectPrivateGraphOwner?.(cgId)), PER_PEER_SWM_BUDGET_MS, `Owner lookup for ${cgId}`)
           .catch((err: any) => console.warn(`[shared-memory] catch-up goes on without the owner's peer: ${err?.message ?? String(err)}`));
       }
+      if (canUseSharedMemory && peerIdParam) agent.takeNamedOwnerPeer?.(cgId, peerIdParam);
       const baseCandidatePeers = await candidatePeersForContextGraph(cgId);
       // An explicit peerId is an operator-directed bounded probe. libp2p's identify-backed peerStore can lag a live
       // connection, so an absent protocol advertisement must not suppress the wire negotiation the operator requested.

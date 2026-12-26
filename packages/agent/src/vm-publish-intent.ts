@@ -1,4 +1,4 @@
-import { PUBLISH_NOT_FULL_SHARE_CODE, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '@origintrail-official/dkg-core';
+import { PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '@origintrail-official/dkg-core';
 import type { FinalizedAssertionVmPublishIntentOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
@@ -12,7 +12,7 @@ import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludes
 import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
-import { versionGapError, latestShareOperationId } from './vm-publish-workflow-helpers.js';
+import { latestShareOperationId, notFullShareError, versionGapError } from './vm-publish-workflow-helpers.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { readCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
@@ -89,13 +89,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       }
     }
     if (!(await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
-            `resident in Shared Memory. Seal and share the full asset before publishing.`,
-        ),
-        { code: PUBLISH_NOT_FULL_SHARE_CODE },
-      );
+      throw notFullShareError(contextGraphId, name);
     }
 
     const metaGraph = contextGraphMetaUri(contextGraphId);

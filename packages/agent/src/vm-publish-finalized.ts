@@ -1,5 +1,5 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
-import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
+import { notFullShareError } from './vm-publish-workflow-helpers.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
@@ -145,14 +145,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // it on the full share); an UPDATE re-publish re-sets it via the required
     // re-promote (a confirmed publish drained SWM, so a re-publish MUST re-share).
     if (!(await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
-            `resident in Shared Memory. It may be a partial or an unsealed share, or one that has been published ` +
-            `already or has expired. Seal and share the full asset (entities:"all") before publishing.`,
-        ),
-        { code: PUBLISH_NOT_FULL_SHARE_CODE },
-      );
+      throw notFullShareError(contextGraphId, name);
     }
 
     // 2. Cross-check chain target — refuse to publish a sig signed

@@ -102,16 +102,20 @@ export async function readExpiredShare(input: ExpiredShareInput): Promise<Expire
 
   const graphOf = (layer: MemoryLayer) => contextGraphLayerUri(contextGraphId, layer, agentAddress, number, subGraphName);
   const sharedMemoryGraph = graphOf(MemoryLayer.SharedWorkingMemory);
-  const [completed, ...inUse] = await Promise.all([
-    (!input.keepPrivateOnly && only('swmShareComplete', 'true')) || hasPublicContent(store, metaGraph, input),
-    describedInSharedMemory(store, contextGraphId, ual, subGraphName, published === 'none' ? undefined : published.number),
+  const sealed = await sealedPublicContent(store, metaGraph, input);
+  if (sealed !== 'some' && (input.keepPrivateOnly || !only('swmShareComplete', 'true'))) return undefined;
+  // Without public content the shared graph is always empty, so only the head and the operations show that the share is
+  // still there. They count whatever is published: the private content they stand for may be another one.
+  const over = sealed !== 'none' && published !== 'none' ? published.number : undefined;
+  const inUse = await Promise.all([
+    describedInSharedMemory(store, contextGraphId, ual, subGraphName, over),
     input.graphHasQuads(sharedMemoryGraph),
     input.graphHasQuads(graphOf(MemoryLayer.WorkingMemory)),
     input.hasPrivateDraft(),
     input.hasOpenTransaction?.(ual),
     publishUnfinished(store, input),
   ]);
-  if (!completed || inUse.some(Boolean)) return undefined;
+  if (inUse.some(Boolean)) return undefined;
 
   const row = (predicate: string, object: string): Quad => ({ subject: lifecycle, predicate, object, graph: metaGraph });
   return {
@@ -189,7 +193,7 @@ export async function remainsOfShare(store: TripleStore, share: GoneShareInput):
  * The head and the operations of the asset. The clean-up keeps both for a copy that this node still owes. With
  * `published`, those up to this version do not count: they hold nothing any more. Once a version is confirmed, only the
  * operation that the head names is removed. A share that an update overtook leaves its own until it expires, and a
- * share whose number another node published leaves its head as well.
+ * share whose number another node published leaves its head as well. Only for an asset with public content.
  */
 function describedInSharedMemory(
   store: TripleStore, contextGraphId: string, ual: string, subGraphName?: string, published?: bigint,
@@ -215,15 +219,18 @@ async function askOrAssume(store: TripleStore, query: string): Promise<boolean> 
  * public content still has it in the draft, so there the checks above are
  * enough. Without any, only the completion marker tells an interrupted share
  * from an expired one. A share that is tried again after it has expired removes
- * the marker, so it cannot be asked of every asset.
+ * the marker, so it cannot be asked of every asset. `unknown`: there is no
+ * seal, as after a release that was cut short, which has removed it.
  */
-async function hasPublicContent(store: TripleStore, metaGraph: string, input: ExpiredShareInput): Promise<boolean> {
+async function sealedPublicContent(store: TripleStore, metaGraph: string, input: ExpiredShareInput): Promise<'some' | 'none' | 'unknown'> {
   const seal = contextGraphAssertionUri(input.contextGraphId, input.agentAddress, input.name, input.subGraphName);
   const result = await store.query(
-    `ASK { GRAPH <${assertSafeIri(metaGraph)}> { <${assertSafeIri(seal)}> <${ASSERTION_SEAL_PREDICATES.PUBLIC_TRIPLE_COUNT}> ?count FILTER(?count > 0) } }`,
+    `SELECT ?count WHERE { GRAPH <${assertSafeIri(metaGraph)}> { <${assertSafeIri(seal)}> <${ASSERTION_SEAL_PREDICATES.PUBLIC_TRIPLE_COUNT}> ?count } }`,
     { source: 'publisher.expiredShare.publicContent' },
   );
-  return result.type === 'boolean' && result.value;
+  if (result.type !== 'bindings') return 'none';
+  if (result.bindings.length === 0) return 'unknown';
+  return result.bindings.some(row => Number(stripRdfLiteral(row['count'] ?? '')) > 0) ? 'some' : 'none';
 }
 
 /** When the asset was last shared, by its share intent and its promoted events; undefined when they do not tell. */

@@ -38,6 +38,12 @@ export type PrivateRecoverySkipDecision = Readonly<
     authority: 'legacy';
     curatorPeerId: string;
   }
+  | {
+    kind: 'skip';
+    reason: 'owner-not-shown';
+    authority: 'structural';
+    structuralAgent: string;
+  }
 >;
 
 export type PrivateRecoverySourceDecision = Readonly<
@@ -57,6 +63,8 @@ export interface PrivateRecoverySourcePlanInput {
   localPeerId?: string;
   isLegacyLocalCurator: () => Promise<boolean>;
   resolveStructuralCuratorPeers: (structuralAgent: string) => Promise<readonly string[]>;
+  /** Whether the peer, one of those, has not shown yet that it is the owner's and may not be pulled from before. */
+  isLeftOut?: () => Promise<boolean>;
   resolveLegacyCuratorPeer: () => Promise<string | null | undefined>;
 }
 
@@ -91,6 +99,11 @@ export function formatPrivateRecoverySkip(
           ? `SWM recovery deferred for private CG "${contextGraphId.slice(0, 28)}": connecting peer ${remotePeerId.slice(0, 12)} is not among the curator's ${decision.curatorPeerIds.length} registered peer(s)`
           : `SWM recovery deferred for private CG "${contextGraphId.slice(0, 28)}": connecting peer is not the curator`,
       };
+    case 'owner-not-shown':
+      return {
+        level: 'info',
+        message: `SWM recovery deferred for private CG "${contextGraphId.slice(0, 28)}": peer ${remotePeerId.slice(0, 12)} is listed for the curator and has not shown that it is the curator's`,
+      };
     default:
       return unreachableDecision(decision);
   }
@@ -99,6 +112,10 @@ export function formatPrivateRecoverySkip(
 /** What the answer of a catch-up says when the peer was not asked; nothing on the owner's own node. */
 export function privateRecoveryNotAsked(decision: PrivateRecoverySkipDecision): string | undefined {
   if (decision.reason === 'local-curator') return undefined;
+  if (decision.reason === 'owner-not-shown') {
+    return 'not asked: this peer is listed for the private graph\'s owner and has not shown that it is the owner\'s. '
+      + 'If you know that it is, name its peer id in the catch-up (`peerId`)';
+  }
   return decision.reason === 'curator-unresolved'
     ? 'not asked: this node does not know the peer of the private graph\'s owner yet'
     : 'not asked: this peer is not the private graph\'s owner';
@@ -166,6 +183,7 @@ export async function planPrivateRecoverySource(
         curatorPeerIds,
       };
     }
+    if (await input.isLeftOut?.()) return { kind: 'skip', reason: 'owner-not-shown', authority: 'structural', structuralAgent };
     return {
       kind: 'recover',
       source: 'structural-curator',
