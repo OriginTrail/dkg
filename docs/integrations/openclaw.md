@@ -25,7 +25,7 @@ Setup configures and starts the DKG node and registers the adapter. Restart the 
 
 ## Verify
 
-In OpenClaw, call the discovered DKG status tool and list the authorized Context Graphs. In the Node UI, open the connected agent chat and send a message. Reload the UI and check conversation persistence. Then complete the [quickstart](../getting-started/quickstart.md), retrieving the graph fact in a new conversation.
+In OpenClaw, call the discovered DKG status tool and list the authorized Context Graphs. In the Node UI, open the connected agent chat and send a message. Reload the UI and check conversation persistence. Chat from the Node UI needs the node token (`dkg auth show`); with an agent's own token the node answers `403`. Then complete the [quickstart](../getting-started/quickstart.md), retrieving the graph fact in a new conversation.
 
 If the adapter is missing, inspect the plugin registration and gateway logs. If another memory provider owns the slot, inspect that setting rather than assuming setup changed it as intended. Port overrides and channel configuration are covered in the [adapter reference](https://github.com/OriginTrail/dkg/blob/main/packages/adapter-openclaw/README.md).
 

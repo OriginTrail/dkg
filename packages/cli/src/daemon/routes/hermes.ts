@@ -1,4 +1,4 @@
-import type { RequestContext } from './context.js';
+import { actorFromRequestContext, type RequestContext } from './context.js';
 import {
   jsonResponse,
   readBody,
@@ -7,9 +7,8 @@ import {
   SMALL_BODY_BYTES,
 } from '../http-utils.js';
 import { daemonState } from '../state.js';
-import {
-  hasConfiguredLocalAgentChat,
-} from '../local-agents.js';
+import { hasConfiguredLocalAgentChat } from '../local-agents.js';
+import { requireNodeAdmin } from '../node-admin-guard.js';
 import type { OpenClawAttachmentRef } from '../openclaw.js';
 import {
   buildStableHermesTurnId,
@@ -28,9 +27,7 @@ import {
   verifyHermesAttachmentImportResultsProvenance,
   type HermesChatPayload,
 } from '../hermes.js';
-import {
-  buildOpenClawAttachmentImportContextEntries,
-} from '../openclaw.js';
+import { buildOpenClawAttachmentImportContextEntries } from '../openclaw.js';
 import { persistDurableChatTurn } from '../chat-turn-persistence.js';
 import { durableChatTurnResponseBody } from './durable-chat-turn-response.js';
 import { startLocalAgentSseKeepalive, writeLocalAgentSseHead } from '../local-agent-sse.js';
@@ -191,6 +188,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
   } = ctx;
 
   if (req.method === 'POST' && path === '/api/hermes-channel/send') {
+    if (!requireNodeAdmin(actorFromRequestContext(ctx).authentication, res, 'POST /api/hermes-channel/send', 'send messages to the operator\'s local agents')) return;
     if (!ensureHermesIntegrationEnabled(config, res)) return;
 
     const body = await readBody(req, SMALL_BODY_BYTES);
@@ -325,6 +323,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
   }
 
   if (req.method === 'POST' && path === '/api/hermes-channel/stream') {
+    if (!requireNodeAdmin(actorFromRequestContext(ctx).authentication, res, 'POST /api/hermes-channel/stream', 'send messages to the operator\'s local agents')) return;
     if (!ensureHermesIntegrationEnabled(config, res)) return;
 
     const body = await readBody(req, SMALL_BODY_BYTES);

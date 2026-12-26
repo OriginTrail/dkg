@@ -11,6 +11,7 @@ import {
   encodeAccessResponse,
   ed25519Verify,
   assertSafeIri,
+  contextGraphMetaUri,
   createGraphKnowledgeAssetScope,
   parseDeterministicKnowledgeAssetUal,
   type ParsedGraphKnowledgeAssetMetadata,
@@ -27,9 +28,21 @@ import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
 import { PrivateContentAccessRecords } from './private-content-access.js';
 import type { PrivateContentOpenToAll } from './private-content-open-to-all.js';
+import { isSkolemizedUri } from './skolemize.js';
 import { resolveKnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 
 const DKG_NS = 'http://dkg.io/ontology/';
+const PROV_NS = 'http://www.w3.org/ns/prov#';
+/** What a root-scoped asset's metadata says about access. */
+const ACCESS_METADATA = {
+  policy: `${DKG_NS}accessPolicy`,
+  owner: `${DKG_NS}publisherPeerId`,
+  author: `${PROV_NS}wasAttributedTo`,
+  subGraph: `${DKG_NS}subGraphName`,
+  allowedPeer: `${DKG_NS}allowedPeer`,
+} as const;
+/** A member has a handful of these rows, plus the peers of an allow list. */
+const MAX_ACCESS_METADATA_ROWS = 10_000;
 
 export type AccessPolicy = 'public' | 'ownerOnly' | 'allowList';
 
@@ -38,10 +51,6 @@ interface KAMetaBase {
   subGraphName?: string;
   privateMerkleRoot?: Uint8Array;
   privateTripleCount?: number;
-  accessPolicy?: AccessPolicy;
-  hasInvalidExplicitPolicy?: boolean;
-  publisherPeerId?: string;
-  allowedPeers?: string[];
   graphScope?: ReturnType<typeof createGraphKnowledgeAssetScope>;
 }
 
@@ -75,7 +84,18 @@ interface PrivatePayload {
   privateMerkleRoot: Uint8Array;
 }
 
-type PrivatePayloadLoader = () => Promise<PrivatePayload>;
+interface PrivatePayloadLoader {
+  load(): Promise<PrivatePayload>;
+  /** The member whose private triples these are. Only a root-scoped asset has members. */
+  readonly member?: string;
+}
+
+/** A setting for who may read a private part. */
+interface AccessSetting {
+  readonly accessPolicy: string;
+  readonly publisherPeerId?: string;
+  readonly allowedPeers?: readonly string[];
+}
 
 /**
  * Handles incoming /dkg/access/1.0.0 requests on the publisher node.
@@ -111,11 +131,13 @@ export class AccessHandler {
    */
   async privateContentOpenToAll(kaUal: string): Promise<PrivateContentOpenToAll | undefined> {
     const meta = await this.lookupKAMeta(kaUal);
-    if (!meta || meta.hasInvalidExplicitPolicy || !(await this.preparePrivatePayload(meta))) return undefined;
+    const payload = meta && await this.preparePrivatePayload(meta);
+    if (!meta || !payload) return undefined;
     const version = meta.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION ? meta : undefined;
     // Of a version that came from another node, this node knows that it has a private part, but does not have it.
     if (version && !(await this.privateAccess.holds(version))) return undefined;
-    if ((await this.resolveAccess(meta))?.accessPolicy !== 'public') return undefined;
+    const access = await this.resolveAccess(meta, payload);
+    if (access.length === 0 || access.some(({ accessPolicy }) => accessPolicy !== 'public')) return undefined;
     return {
       ual: version?.scope.ual ?? kaUal,
       contextGraphId: meta.contextGraphId,
@@ -143,50 +165,49 @@ export class AccessHandler {
         return this.deny('KA not found');
       }
 
-      if (meta.hasInvalidExplicitPolicy) {
-        return this.deny('Access denied: invalid access policy metadata');
-      }
-
-      const loadPrivatePayload = await this.preparePrivatePayload(meta);
-      if (!loadPrivatePayload) {
+      const payload = await this.preparePrivatePayload(meta);
+      if (!payload) {
         return this.deny('No private triples available for this KA');
       }
 
-      const access = await this.resolveAccess(meta);
-      if (!access) {
-        return this.deny('Access denied: this node has no access record for the private part of this version');
+      const access = await this.resolveAccess(meta, payload);
+      if (access.length === 0) {
+        return this.deny('Access denied: this node has no access record for this private part');
       }
-      const effectivePolicy = access.accessPolicy;
 
       // Enforce access policy (cheap peerId checks first, before expensive crypto)
-      if (effectivePolicy === 'ownerOnly') {
-        if (!access.publisherPeerId || access.publisherPeerId === 'unknown') {
-          return this.deny('Access denied: owner identity missing for owner-only policy');
-        }
-        if (access.publisherPeerId && fromPeerId !== access.publisherPeerId) {
-          this.eventBus.emit(DKGEvent.ACCESS_RESPONSE, {
-            kaUal: request.kaUal,
-            requester: fromPeerId,
-            granted: false,
-          });
-          return this.deny('Access denied: owner-only policy');
-        }
-      } else if (effectivePolicy === 'allowList') {
-        if (!access.allowedPeers || access.allowedPeers.length === 0) {
-          return this.deny('Access denied: allow list missing or empty');
-        }
-        if (!access.allowedPeers.includes(fromPeerId)) {
-          this.eventBus.emit(DKGEvent.ACCESS_RESPONSE, {
-            kaUal: request.kaUal,
-            requester: fromPeerId,
-            granted: false,
-          });
-          return this.deny('Access denied: not on allow list');
+      for (const { accessPolicy, publisherPeerId, allowedPeers } of access) {
+        if (accessPolicy === 'ownerOnly') {
+          if (!publisherPeerId || publisherPeerId === 'unknown') {
+            return this.deny('Access denied: owner identity missing for owner-only policy');
+          }
+          if (fromPeerId !== publisherPeerId) {
+            this.eventBus.emit(DKGEvent.ACCESS_RESPONSE, {
+              kaUal: request.kaUal,
+              requester: fromPeerId,
+              granted: false,
+            });
+            return this.deny('Access denied: owner-only policy');
+          }
+        } else if (accessPolicy === 'allowList') {
+          if (!allowedPeers || allowedPeers.length === 0) {
+            return this.deny('Access denied: allow list missing or empty');
+          }
+          if (!allowedPeers.includes(fromPeerId)) {
+            this.eventBus.emit(DKGEvent.ACCESS_RESPONSE, {
+              kaUal: request.kaUal,
+              requester: fromPeerId,
+              granted: false,
+            });
+            return this.deny('Access denied: not on allow list');
+          }
+        } else if (accessPolicy !== 'public') {
+          return this.deny('Access denied: invalid access policy metadata');
         }
       }
 
       // Verify signature for non-public access policies
-      if (effectivePolicy !== 'public') {
+      if (access.some(({ accessPolicy }) => accessPolicy !== 'public')) {
         if (!request.requesterSignature || request.requesterSignature.length === 0) {
           return this.deny('Access denied: signature required for non-public access');
         }
@@ -207,7 +228,7 @@ export class AccessHandler {
         }
       }
 
-      const { quads: privateQuads, privateMerkleRoot } = await loadPrivatePayload();
+      const { quads: privateQuads, privateMerkleRoot } = await payload.load();
       const nquads = quadsToNQuads(privateQuads);
 
       this.eventBus.emit(DKGEvent.ACCESS_RESPONSE, {
@@ -237,7 +258,7 @@ export class AccessHandler {
     if (meta.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION) {
       if (meta.privateTripleCount <= 0) return null;
 
-      return async () => {
+      return { load: async () => {
         let quads: Quad[];
         try {
           quads = await this.privateStore.getKnowledgeAssetPrivateTriples(
@@ -274,7 +295,7 @@ export class AccessHandler {
           quads,
           privateMerkleRoot: Uint8Array.from(meta.privateMerkleRoot),
         };
-      };
+      } };
     }
 
     // Existing collapsed multi-root KAs have one private bag per root and no
@@ -282,6 +303,8 @@ export class AccessHandler {
     // selecting the first member whose legacy bag exists.
     let servedRootEntity: string | undefined;
     for (const root of meta.rootEntities) {
+      // The name of a blank node is not a member. Its triples belong to the member that its name starts with.
+      if (isSkolemizedUri(root)) continue;
       if (
         this.privateStore.hasPrivateTriples(meta.contextGraphId, root, meta.subGraphName)
         || await this.privateStore.hasPrivateTriplesInStore(
@@ -296,7 +319,7 @@ export class AccessHandler {
     }
     if (!servedRootEntity) return null;
 
-    return async () => {
+    return { member: servedRootEntity, load: async () => {
       const quads = await this.privateStore.getPrivateTriples(
         meta.contextGraphId,
         servedRootEntity,
@@ -310,7 +333,7 @@ export class AccessHandler {
         if (computed) privateMerkleRoot = Uint8Array.from(computed);
       }
       return { quads, privateMerkleRoot };
-    };
+    } };
   }
 
   private async lookupKAMeta(kaUal: string): Promise<KAMeta | null> {
@@ -394,10 +417,6 @@ export class AccessHandler {
         ? hexToBytes(head.privateMerkleRoot)
         : undefined,
       privateTripleCount: head.privateTripleCount,
-      accessPolicy: head.access.accessPolicy,
-      hasInvalidExplicitPolicy: false,
-      publisherPeerId: head.publisherPeerId,
-      allowedPeers: [...head.access.allowedPeers],
     };
   }
 
@@ -413,10 +432,6 @@ export class AccessHandler {
       subGraphName: metadata.subGraphName,
       privateMerkleRoot: metadata.privateMerkleRoot,
       privateTripleCount: metadata.privateTripleCount,
-      accessPolicy: metadata.accessPolicy,
-      hasInvalidExplicitPolicy: false,
-      publisherPeerId: metadata.publisherPeerId ?? metadata.attributedTo,
-      allowedPeers: [...metadata.allowedPeers],
     };
   }
 
@@ -439,7 +454,6 @@ export class AccessHandler {
     const rootEntity = row['rootEntity'];
     const contextGraphUri = row['contextGraph'];
     const contextGraphId = contextGraphUri.replace('did:dkg:context-graph:', '');
-    const kcUal = row['kc'];
 
     // Adversarial review F3 — multi-root pairing hazard on the collapsed
     // shape (RFC ka-metadata-trim P3.1): ALL member `dkg:rootEntity` rows and
@@ -478,36 +492,7 @@ export class AccessHandler {
       ? Number(stripLiteral(row['privateTripleCount']))
       : 0;
 
-    const rawPolicy = row['accessPolicy'];
-    const parsedPolicy = rawPolicy ? stripLiteral(rawPolicy) : undefined;
-    const accessPolicy = isAccessPolicy(parsedPolicy) ? parsedPolicy : undefined;
-    const hasInvalidExplicitPolicy = !!parsedPolicy && !isAccessPolicy(parsedPolicy);
-
-    const publisherPeerId = row['publisherPeerId']
-      ? stripLiteral(row['publisherPeerId'])
-      : row['attributedTo']
-        ? stripLiteral(row['attributedTo'])
-        : undefined;
-
     const subGraphName = row['sgName'] ? stripLiteral(row['sgName']) : undefined;
-
-    const metaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
-    const allowedPeerRes = await this.store.query(
-      `SELECT ?allowedPeer WHERE {
-        GRAPH <${assertSafeIri(metaGraph)}> {
-          <${assertSafeIri(kcUal)}> <${DKG_NS}allowedPeer> ?allowedPeer .
-        }
-      }`,
-    );
-    const allowedPeers =
-      allowedPeerRes.type === 'bindings'
-        ? [...new Set(
-          allowedPeerRes.bindings
-            .map((b) => b['allowedPeer'])
-            .filter(Boolean)
-            .map((s) => stripLiteral(s)),
-        )]
-        : undefined;
 
     return {
       contentScopeVersion: 1,
@@ -517,22 +502,87 @@ export class AccessHandler {
       subGraphName,
       privateMerkleRoot,
       privateTripleCount,
-      accessPolicy,
-      hasInvalidExplicitPolicy,
-      publisherPeerId,
-      allowedPeers,
     };
   }
 
-  /** Who may read the private part: this node's own record of it. A root-scoped asset has only its metadata. */
-  private async resolveAccess(meta: KAMeta): Promise<{
-    accessPolicy: AccessPolicy;
-    publisherPeerId?: string;
-    allowedPeers?: string[];
-  } | undefined> {
-    return meta.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
-      ? this.privateAccess.read(meta, meta.metadataGraph)
-      : { ...meta, accessPolicy: meta.accessPolicy ?? 'ownerOnly' };
+  /**
+   * Who may read the private part: only a reader that every setting allows, and nobody if there is none.
+   *
+   * A version has this node's own record of it, a root-scoped asset has only its metadata.
+   */
+  private async resolveAccess(meta: KAMeta, { member }: PrivatePayloadLoader): Promise<readonly AccessSetting[]> {
+    if (member !== undefined) return this.accessOfMember(meta, member);
+    if (meta.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) return [];
+    const recorded = await this.privateAccess.read(meta, meta.metadataGraph);
+    return recorded ? [recorded] : [];
+  }
+
+  /**
+   * The settings for the private triples of a member, from the metadata of root-scoped assets.
+   *
+   * These triples are stored for the member, not for an asset. So the settings of every asset that has this member in
+   * the same place count, and all the policies and owners of each. A node takes no settings from others, see
+   * `admitRootScopedMetadata`, so an asset without a policy does not count. Settings of others that an earlier release
+   * stored do count.
+   *
+   * For an asset outside sub-graphs, the assets in sub-graphs count as well: a row that names a sub-graph can have been
+   * added to an asset later.
+   */
+  private async accessOfMember({ contextGraphId, subGraphName }: KAMeta, member: string): Promise<AccessSetting[]> {
+    // A name with a slash is that of a context graph or of a sub-graph. The graph with the private triples is the same.
+    const name = subGraphName ? `${contextGraphId}/${subGraphName}` : contextGraphId;
+    const slash = name.lastIndexOf('/');
+    const places: Array<{ id: string; subGraph?: string }> = [{ id: name }];
+    if (slash > 0) places.push({ id: name.slice(0, slash), subGraph: name.slice(slash + 1) });
+    const access: AccessSetting[] = [];
+    for (const { id, subGraph } of places) {
+      for (const rows of (await this.accessMetadataOfMember(contextGraphMetaUri(id), member)).values()) {
+        const values = (kind: keyof typeof ACCESS_METADATA): string[] => [...(rows.get(kind) ?? [])];
+        if (subGraph !== undefined && !values('subGraph').includes(subGraph)) continue;
+        // Without the author's address, the metadata has the owner's peer id in place of the author.
+        const owners = new Set([...values('owner'), ...values('author').filter((author) => !author.startsWith('did:'))]);
+        for (const accessPolicy of values('policy')) {
+          if (accessPolicy === 'ownerOnly' && owners.size > 0) {
+            access.push(...[...owners].map((publisherPeerId) => ({ accessPolicy, publisherPeerId })));
+          } else {
+            access.push({ accessPolicy, allowedPeers: values('allowedPeer') });
+          }
+        }
+      }
+    }
+    return access;
+  }
+
+  /** The values of `ACCESS_METADATA` for each asset with a policy that names the member, itself or in one of its parts. */
+  private async accessMetadataOfMember(
+    metaGraph: string,
+    member: string,
+  ): Promise<Map<string, Map<keyof typeof ACCESS_METADATA, Set<string>>>> {
+    const isMember = `<${DKG_NS}rootEntity> <${assertSafeIri(member)}>`;
+    const kinds = Object.keys(ACCESS_METADATA) as Array<keyof typeof ACCESS_METADATA>;
+    const values = kinds.map((kind) => `<${ACCESS_METADATA.policy}> ?any ; <${ACCESS_METADATA[kind]}> ?${kind}`);
+    const patterns = values.flatMap((value) => [
+      `{ ?asset ${isMember} ; ${value} }`,
+      `{ ?part ${isMember} ; <${DKG_NS}partOf> ?asset . ?asset ${value} }`,
+    ]);
+    const found = await this.store.query(
+      `SELECT DISTINCT ?asset ${kinds.map((kind) => `?${kind}`).join(' ')} WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
+        ${patterns.join('\n        UNION ')}
+      } } LIMIT ${MAX_ACCESS_METADATA_ROWS + 1}`,
+      { source: 'publisher.access.member' },
+    );
+    const rows = found.type === 'bindings' ? found.bindings : [];
+    if (rows.length > MAX_ACCESS_METADATA_ROWS) throw new Error('Access denied: too much access metadata for this KA');
+    const subjects = new Map<string, Map<keyof typeof ACCESS_METADATA, Set<string>>>();
+    for (const row of rows) {
+      const subject = subjects.get(row['asset']!) ?? new Map<keyof typeof ACCESS_METADATA, Set<string>>();
+      subjects.set(row['asset']!, subject);
+      for (const kind of kinds) {
+        const value = row[kind];
+        if (value) subject.set(kind, (subject.get(kind) ?? new Set()).add(stripLiteral(value)));
+      }
+    }
+    return subjects;
   }
 
   private deny(reason: string): Uint8Array {
@@ -563,10 +613,6 @@ function stripLiteral(s: string): string {
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((byte, index) => byte === right[index]);
-}
-
-function isAccessPolicy(value: string | undefined): value is AccessPolicy {
-  return value === 'public' || value === 'ownerOnly' || value === 'allowList';
 }
 
 function legacyTokenAliasBase(kaUal: string): string | undefined {

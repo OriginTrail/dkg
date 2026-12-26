@@ -10,10 +10,11 @@ import {
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
-import { GraphManager } from '@origintrail-official/dkg-storage';
+import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   computeFlatKCRootV10,
+  generateKCMetadata,
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
@@ -500,6 +501,87 @@ describe('GossipPublishHandler', () => {
     });
     expect(agent.getOrCreateGossipPublishHandler().writeLocks).toBe(agent.writeLocks);
     expect(agent.getOrCreateUpdateHandler().writeLocks).toBe(agent.writeLocks);
+  });
+
+  it.each([
+    { version: 'without proof from the chain', proven: false, privatePart: true },
+    { version: 'with proof from the chain', proven: true, privatePart: true },
+    { version: 'where this node has no private part', proven: false, privatePart: false },
+  ])('takes the place of a root-scoped asset only without a private part here: a version $version', async ({ proven, privatePart }) => {
+    const store = new OxigraphStore();
+    const author = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8';
+    const packedKaId = (BigInt(author) << 96n) | 44n;
+    const ual = `did:dkg:base:8453/${author}/44`;
+    const publicQuads: Quad[] = [{ subject: 'urn:member', predicate: 'urn:value', object: '"public"', graph: '' }];
+    const merkleRoot = computeFlatKCRootV10(publicQuads, []);
+    const txHash = `0x${'ab'.repeat(32)}`;
+    const chain = {
+      chainId: 'base:8453',
+      getKAContextGraphId: async () => 8n,
+      async *listenForEvents() {
+        yield { blockNumber: 123, data: { txHash, merkleRoot, publisherAddress: author, startKAId: `${packedKaId}`, endKAId: `${packedKaId}` } };
+      },
+    } as unknown as ChainAdapter;
+    const handler = new GossipPublishHandler(store, chain, new Map(), {
+      contextGraphExists: async () => false, getContextGraphOwner: async () => null, getContextGraphOnChainId: async () => '8',
+    });
+    await store.insert(generateKCMetadata(
+      { ual, contextGraphId: CONTEXT_GRAPH, merkleRoot, publisherPeerId: '12D3KooWOwner', accessPolicy: 'ownerOnly', timestamp: new Date(0) },
+      [{ rootEntity: 'urn:member', kcUal: ual, tokenId: 1n, publicTripleCount: 1, privateTripleCount: 1 }],
+    ));
+    const graphManager = new GraphManager(store);
+    if (privatePart) {
+      await new PrivateContentStore(store, graphManager).storePrivateTriples(
+        CONTEXT_GRAPH, 'urn:member', [{ subject: 'urn:member', predicate: 'urn:value', object: '"private"', graph: '' }],
+      );
+    }
+    const draft = { store, graphManager, contextGraphId: CONTEXT_GRAPH, shareOperationId: 'version-1', kaUal: ual, assertionVersion: '1' };
+    await storeKnowledgeAssetOperationPublicQuads({
+      ...draft, quads: publicQuads, privateTripleCount: 0, publisherPeerId: '12D3KooWOther', accessPolicy: 'public',
+    });
+    await storeKnowledgeAssetWorkspaceHead(draft);
+    const metadata = async () => {
+      const rows = await store.query(`SELECT ?p ?o WHERE { GRAPH <did:dkg:context-graph:${CONTEXT_GRAPH}/_meta> { <${ual}> ?p ?o } } ORDER BY ?p ?o`);
+      return rows.type === 'bindings' ? rows.bindings.map((row) => `${row['p']} ${row['o']}`) : [];
+    };
+    const before = await metadata();
+
+    const vmGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
+    await handler.handlePublishMessage(encodePublishRequest({
+      ual, contextGraphId: CONTEXT_GRAPH, nquads: new TextEncoder().encode(`<urn:member> <urn:value> "public" <${vmGraph}> .`), kas: [],
+      publisherIdentity: new Uint8Array(32), publisherAddress: author, startKAId: packedKaId, endKAId: packedKaId, chainId: 'base:8453',
+      publisherSignatureR: new Uint8Array(0), publisherSignatureVs: new Uint8Array(0), ...(proven ? { txHash, blockNumber: 123 } : {}),
+      contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, assertionVersion: '1', publicTripleCount: 1, privateTripleCount: 0,
+      accessPolicy: 'public', allowedPeers: [],
+    }), CONTEXT_GRAPH, undefined, '12D3KooWOther');
+
+    expect(await store.countQuads(vmGraph)).toBe(privatePart ? 0 : 1);
+    if (privatePart) expect(await metadata()).toEqual(before);
+    else expect((await metadata()).filter((row) => /accessPolicy|rootEntity/.test(row))).toEqual(['http://dkg.io/ontology/accessPolicy "public"']);
+  });
+
+  it.each([false, true])('stores the metadata of a root-scoped asset without access settings (settings here: %s)', async (known) => {
+    const store = new OxigraphStore();
+    const ual = 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/7';
+    const metaGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/_meta`;
+    const own = generateKCMetadata(
+      { ual, contextGraphId: CONTEXT_GRAPH, merkleRoot: new Uint8Array(32), publisherPeerId: '12D3KooWOwner', accessPolicy: 'public', timestamp: new Date(0) },
+      [{ rootEntity: 'urn:member:1', kcUal: ual, tokenId: 1n, publicTripleCount: 1, privateTripleCount: 0 }],
+    );
+    if (known) await store.insert(own);
+
+    await createHandler(store).handler.handlePublishMessage(makePublishMessage({
+      ual, nquads: `<urn:member:2> <urn:value> "public" <did:dkg:context-graph:${CONTEXT_GRAPH}> .`,
+      kas: [{ tokenId: 1, rootEntity: 'urn:member:2', privateMerkleRoot: new Uint8Array(0), privateTripleCount: 0 }],
+    }), CONTEXT_GRAPH, undefined, '12D3KooWOther');
+
+    const values = async (name: string) => {
+      const found = await store.query(`SELECT ?o WHERE { GRAPH <${metaGraph}> { <${ual}> <http://dkg.io/ontology/${name}> ?o } }`);
+      return found.type === 'bindings' ? found.bindings.map((binding) => binding['o']) : [];
+    };
+    expect(await values('status')).toContain('"tentative"');
+    expect(await values('accessPolicy')).toEqual(known ? ['"public"'] : []);
+    expect(await values('rootEntity')).toEqual([known ? 'urn:member:1' : 'urn:member:2']);
   });
 
   it('fails on-chain verification when the KA belongs to another Context Graph', async () => {

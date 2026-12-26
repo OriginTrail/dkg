@@ -251,6 +251,8 @@ client, and payload contracts that call into them.
 | `POST /api/hermes-channel/stream` | Forward a streaming Node UI message and proxy SSE frames back to the UI. |
 | `POST /api/hermes-channel/persist-turn` | Persist a completed Hermes turn through DKG chat memory with duplicate-turn protection. |
 
+`send` and `stream` need the node token; an agent's own token gets `403`.
+
 The daemon forwards Node UI chat to Hermes' OpenAI-compatible API server at
 `http://127.0.0.1:8642` by default. Since Hermes v0.15.0 that API server
 refuses to start without `API_SERVER_KEY`, even on loopback. For the local

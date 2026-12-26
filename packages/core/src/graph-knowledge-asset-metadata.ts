@@ -260,10 +260,10 @@ export function buildLegacyKnowledgeAssetMetadataQuery(ual: string): string {
   } ORDER BY ?ka`;
 }
 
-/** Build the complete trusted legacy metadata lookup used by private access. */
+/** Build the legacy metadata lookup used by private access. It has no access settings. */
 export function buildLegacyKnowledgeAssetAccessMetadataQuery(ual: string): string {
   const safeUal = assertSafeIri(ual);
-  return `SELECT ?rootEntity ?contextGraph ?kc ?privateMerkleRoot ?privateTripleCount ?accessPolicy ?publisherPeerId ?attributedTo ?sgName WHERE {
+  return `SELECT ?rootEntity ?contextGraph ?privateMerkleRoot ?privateTripleCount ?sgName WHERE {
     GRAPH ?g {
       {
         <${safeUal}> <${DKG}rootEntity> ?rootEntity .
@@ -277,9 +277,6 @@ export function buildLegacyKnowledgeAssetAccessMetadataQuery(ual: string): strin
       ?kc <${DKG}contextGraph> ?contextGraph .
       OPTIONAL { <${safeUal}> <${DKG}privateMerkleRoot> ?privateMerkleRoot }
       OPTIONAL { <${safeUal}> <${DKG}privateTripleCount> ?privateTripleCount }
-      OPTIONAL { ?kc <${DKG}accessPolicy> ?accessPolicy }
-      OPTIONAL { ?kc <${DKG}publisherPeerId> ?publisherPeerId }
-      OPTIONAL { ?kc <${PROV}wasAttributedTo> ?attributedTo }
       OPTIONAL { ?kc <${DKG}subGraphName> ?sgName }
       BIND(CONCAT(STR(?contextGraph), "/_meta") AS ?expectedMetaGraph)
       FILTER(STR(?g) = ?expectedMetaGraph)

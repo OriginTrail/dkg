@@ -15,7 +15,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { RequestContext } from './context.js';
+import { actorFromRequestContext, type RequestContext } from './context.js';
 import {
   corsHeaders,
   jsonResponse,
@@ -25,6 +25,7 @@ import {
 } from '../http-utils.js';
 import { daemonState } from '../state.js';
 import { hasConfiguredLocalAgentChat } from '../local-agents.js';
+import { requireNodeAdmin } from '../node-admin-guard.js';
 import {
   PRIME_AGENT_CHANNEL_HARD_TIMEOUT_MS,
   PRIME_AGENT_CHANNEL_RESPONSE_TIMEOUT_MS,
@@ -261,6 +262,7 @@ export async function handlePrimeAgentRoutes(ctx: RequestContext): Promise<void>
   const { req, res, config, bridgeAuthToken, path, requestAgentAddress } = ctx;
 
   if (req.method === 'POST' && path === '/api/prime-agent-channel/send') {
+    if (!requireNodeAdmin(actorFromRequestContext(ctx).authentication, res, 'POST /api/prime-agent-channel/send', 'send messages to the operator\'s local agents')) return;
     if (!ensurePrimeAgentIntegrationEnabled(config, res)) return;
     const payload = await readPayload(ctx);
     if (!payload) return;
@@ -379,6 +381,7 @@ export async function handlePrimeAgentRoutes(ctx: RequestContext): Promise<void>
   }
 
   if (req.method === 'POST' && path === '/api/prime-agent-channel/stream') {
+    if (!requireNodeAdmin(actorFromRequestContext(ctx).authentication, res, 'POST /api/prime-agent-channel/stream', 'send messages to the operator\'s local agents')) return;
     if (!ensurePrimeAgentIntegrationEnabled(config, res)) return;
     const payload = await readPayload(ctx);
     if (!payload) return;

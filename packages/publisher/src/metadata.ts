@@ -6,6 +6,7 @@ export { GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES, parseConfirmedGraphKnowledge
   parseGraphKnowledgeAssetMetadataEnvelope, type ConfirmedGraphKnowledgeAssetMetadataEnvelope,
   type ConfirmedGraphKnowledgeAssetMetadataRead, type GraphKnowledgeAssetMetadataRead } from './graph-metadata-envelope.js';
 import { readStoredAssertionVersions } from './materialization-assertion-version.js';
+import { isPartOfRootScopedAsset } from './root-scoped-metadata.js';
 import { formatUncheckedWorkspaceOperationSubject } from './workspace-metadata-subjects.js';
 import { nextEventId } from './assertion-lifecycle-events.js';
 import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
@@ -1483,8 +1484,9 @@ async function _restateKaPartitionLocked(opts: {
   //    `<ual>/<n> partOf <ual>` (still present in pre-upgrade local stores
   //    and on replicas synced from older nodes).
   const rootsToPurge = new Set<string>(payloadByRoot.keys());
+  // sparql-scan-allow: R4 -- one asset's rows: its parts are bound by partOf, the predicates by VALUES
   const priorRes = await store.query(
-    `SELECT DISTINCT ?root WHERE { GRAPH <${metaGraph}> {
+    `SELECT DISTINCT ?ka ?root WHERE { GRAPH <${metaGraph}> {
        VALUES ?entityPred { <${DKG_ROOT_ENTITY_LEGACY}> <${DKG_ENTITY}> }
        { ?ka <${DKG}partOf> <${ual}> . ?ka ?entityPred ?root . }
        UNION
@@ -1493,8 +1495,9 @@ async function _restateKaPartitionLocked(opts: {
   );
   if (priorRes.type === 'bindings') {
     for (const row of priorRes.bindings) {
+      const ka = row['ka'];
       const r = row['root'];
-      if (r) rootsToPurge.add(r);
+      if (r && (!ka || isPartOfRootScopedAsset(ka, ual))) rootsToPurge.add(r);
     }
   }
   for (const root of rootsToPurge) {
@@ -1512,7 +1515,7 @@ async function _restateKaPartitionLocked(opts: {
   if (priorKaRes.type === 'bindings') {
     for (const row of priorKaRes.bindings) {
       const ka = row['ka'];
-      if (ka && ka !== ual) await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: ka });
+      if (ka && isPartOfRootScopedAsset(ka, ual)) await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: ka });
     }
   }
   for (const pred of [DKG_ROOT_ENTITY_LEGACY, DKG_ENTITY, `${DKG}privateMerkleRoot`, `${DKG}privateTripleCount`]) {
@@ -1652,7 +1655,7 @@ async function _restateLabelGraphForUpdateLocked(opts: {
     for (const row of priorRes.bindings) {
       const ka = row['ka'];
       const root = row['root'];
-      if (ka && root) priorKaRows.push({ ka, root });
+      if (ka && root && (ka === ual || isPartOfRootScopedAsset(ka, ual))) priorKaRows.push({ ka, root });
     }
   }
 

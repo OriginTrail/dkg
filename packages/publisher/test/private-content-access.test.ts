@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { NoChainAdapter } from '@origintrail-official/dkg-chain';
+import { NoChainAdapter, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
   MemoryLayer,
@@ -10,6 +10,7 @@ import {
   decodeAccessResponse,
   ed25519Sign,
   encodeAccessRequest,
+  encodeKAUpdateRequest,
   encodeWorkspacePublishRequest,
   generateEd25519Keypair,
   knowledgeAssetLayerGraphUri,
@@ -18,10 +19,13 @@ import {
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import {
   DKGPublisher,
+  UpdateHandler,
+  admitRootScopedMetadata,
   computeFlatKCRootV10,
   computePrivateRootV10,
   generateGraphKnowledgeAssetMetadata,
   generateKCMetadata,
+  keepsRootScopedMetadata,
   listPrivateContentOpenToAll,
   replaceLocallyTrustedKnowledgeAssetControls,
   resolveKnowledgeAssetWorkspaceHead,
@@ -380,6 +384,298 @@ describe('who may read the private part of a Knowledge Asset', () => {
 
       expect(await ask(asset.kaUal, READER)).toEqual(['"private 1"']);
       expect(await ask(asset.kaUal, OTHER)).toBe('refused');
+    });
+  });
+
+  describe('of a root-scoped asset', () => {
+    const MEMBER = 'urn:member';
+    const BLANK_NODE = `${MEMBER}/.well-known/genid/b0`;
+    const SUB_GRAPH = 'notes';
+    const ual = (number: number) => `did:dkg:31337/${AUTHOR}/${number}`;
+    const row = (subject: string, predicate: string, object: string): Quad => (
+      { subject, predicate: `http://dkg.io/ontology/${predicate}`, object, graph: META }
+    );
+    interface Place { contextGraphId?: string; subGraphName?: string }
+
+    /** The metadata of an asset with one member. An allow list has the reader. */
+    const metadata = (number: number, accessPolicy: Policy, { member = MEMBER, contextGraphId = CG, subGraphName }: Place & { member?: string } = {}) => (
+      generateKCMetadata(
+        {
+          ual: ual(number), contextGraphId, subGraphName, merkleRoot: new Uint8Array(32), publisherPeerId: OWNER, accessPolicy,
+          ...(accessPolicy === 'allowList' ? { allowedPeers: [READER] } : {}), timestamp: new Date(0),
+        },
+        [{ rootEntity: member, kcUal: ual(number), tokenId: 1n, publicTripleCount: 1, privateTripleCount: 1 }],
+      )
+    );
+    async function publishRootScoped(accessPolicy: Policy, { contextGraphId = CG, subGraphName }: Place = {}): Promise<void> {
+      await privateStore.storePrivateTriples(
+        contextGraphId, MEMBER, [triple(MEMBER, 'private 1'), triple(BLANK_NODE, 'private 1')], subGraphName,
+      );
+      await store.insert(metadata(1, accessPolicy, { contextGraphId, subGraphName }));
+    }
+    const list = async () => (await listPrivateContentOpenToAll({
+      store, eventBus: new TypedEventBus(), chainId: '31337', pageSize: 100,
+    })).assets.map((asset) => asset.ual);
+    const PRIVATE_PART = ['"private 1"', '"private 1"'];
+
+    it.each([
+      ['public', [OWNER, READER, OTHER]],
+      ['ownerOnly', [OWNER]],
+      ['allowList', [READER]],
+    ] as const)('is whom its policy names: %s', async (accessPolicy, readers) => {
+      await publishRootScoped(accessPolicy);
+      for (const peer of [OWNER, READER, OTHER]) {
+        expect(await ask(ual(1), peer), peer).toEqual((readers as readonly string[]).includes(peer) ? PRIVATE_PART : 'refused');
+      }
+      expect(await list()).toEqual(accessPolicy === 'public' ? [ual(1)] : []);
+    });
+
+    it.each<[string, Place, () => Quad[]]>([
+      ['it has a second policy', {}, () => [row(ual(1), 'accessPolicy', '"public"')]],
+      ['another asset has the same member', {}, () => metadata(2, 'public')],
+      ['another asset has the same member and one more', {}, () => [
+        ...metadata(2, 'public', { member: 'urn:member:other' }), row(ual(2), 'rootEntity', MEMBER),
+      ]],
+      ['another asset has the same member in the same sub-graph', { subGraphName: SUB_GRAPH }, () => (
+        metadata(2, 'public', { subGraphName: SUB_GRAPH })
+      )],
+      ['a sub-graph has the name of its context graph', { contextGraphId: `${CG}/${SUB_GRAPH}` }, () => (
+        metadata(2, 'public', { subGraphName: SUB_GRAPH })
+      )],
+      ['it is a part of another asset', {}, () => [
+        ...metadata(2, 'public', { member: 'urn:member:other' }), row(ual(1), 'partOf', ual(2)),
+      ]],
+      ['another asset has a blank node of its member', {}, () => metadata(2, 'public', { member: BLANK_NODE })],
+      ['another asset has the same member and no name for its sub-graph', {}, () => [...metadata(2, 'public'), row(ual(2), 'subGraphName', '""')]],
+    ])('is whom each of its settings names when %s', async (_case, place, more) => {
+      await store.insert([{
+        subject: `did:dkg:context-graph:${CG}/${SUB_GRAPH}`, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+        object: 'https://dkg.network/ontology#ContextGraph', graph: contextGraphMetaUri(`${CG}/${SUB_GRAPH}`),
+      }]);
+      await publishRootScoped('allowList', place);
+      await store.insert(more());
+
+      for (const number of [1, 2]) expect(await ask(ual(number), OTHER), ual(number)).toBe('refused');
+      expect(await ask(ual(1), READER)).toEqual(PRIVATE_PART);
+      expect(await list()).toEqual([]);
+    });
+
+    it('is whom the settings in its own sub-graph name when another sub-graph has the same member', async () => {
+      await publishRootScoped('allowList', { subGraphName: SUB_GRAPH });
+      await privateStore.storePrivateTriples(CG, MEMBER, [triple(MEMBER, 'private 2')], 'letters');
+      await store.insert([...metadata(2, 'ownerOnly', { subGraphName: 'letters' }), ...metadata(3, 'ownerOnly')]);
+
+      expect(await ask(ual(1), READER)).toEqual(PRIVATE_PART);
+      expect(await ask(ual(2), OWNER)).toEqual(['"private 2"']);
+      for (const [number, peer] of [[1, OWNER], [1, OTHER], [2, READER], [2, OTHER]] as const) {
+        expect(await ask(ual(number), peer), `${peer} ${ual(number)}`).toBe('refused');
+      }
+    });
+
+    it('is whom the settings in the sub-graphs name as well when it is outside them', async () => {
+      await publishRootScoped('public');
+      await store.insert(metadata(2, 'allowList', { subGraphName: SUB_GRAPH }));
+
+      expect(await ask(ual(1), READER)).toEqual(PRIVATE_PART);
+      expect(await ask(ual(1), OTHER)).toBe('refused');
+      expect(await list()).toEqual([]);
+    });
+
+    describe('keeps its metadata', () => {
+      const INTEGER = 'http://www.w3.org/2001/XMLSchema#integer';
+      const batchId = (id: bigint) => `"${id}"^^<${INTEGER}>`;
+      /** The rows that earlier releases wrote for a member. */
+      const partWithMember = () => [
+        row(`${ual(1)}/1`, 'rootEntity', MEMBER), row(`${ual(1)}/1`, 'partOf', ual(1)), row(`${ual(1)}/1`, 'privateTripleCount', `"1"^^<${INTEGER}>`),
+      ];
+
+      it.each<[boolean, string, () => Promise<unknown>]>([
+        [true, 'its private part is here', () => publishRootScoped('ownerOnly')],
+        [true, 'its private part is here, in a sub-graph', () => publishRootScoped('ownerOnly', { subGraphName: SUB_GRAPH })],
+        [true, 'its private part is here, in a sub-graph whose name has a type', async () => {
+          await publishRootScoped('ownerOnly', { subGraphName: SUB_GRAPH });
+          await store.delete([row(ual(1), 'subGraphName', `"${SUB_GRAPH}"`)]);
+          await store.insert([row(ual(1), 'subGraphName', `"${SUB_GRAPH}"^^<http://example.org/name>`)]);
+        }],
+        [true, 'one of its parts has the member', async () => {
+          await publishRootScoped('ownerOnly');
+          await store.delete([row(ual(1), 'rootEntity', MEMBER)]);
+          await store.insert(partWithMember());
+        }],
+        [true, 'it has too many sub-graphs', () => store.insert([
+          ...metadata(1, 'ownerOnly'), ...Array.from({ length: 33 }, (_, index) => row(ual(1), 'subGraphName', `"notes-${index}"`)),
+        ])],
+        [false, 'its private part is not here', () => store.insert(metadata(1, 'ownerOnly'))],
+        [false, 'it has no private part, and another asset with its member has one', async () => {
+          await publishRootScoped('ownerOnly');
+          await store.insert(metadata(2, 'ownerOnly'));
+          await store.deleteByPattern({ graph: META, subject: ual(1), predicate: 'http://dkg.io/ontology/privateTripleCount' });
+        }],
+        [true, 'its metadata has the root of its private part, and not the count', async () => {
+          await publishRootScoped('ownerOnly');
+          await store.deleteByPattern({ graph: META, subject: ual(1), predicate: 'http://dkg.io/ontology/privateTripleCount' });
+          await store.insert([row(ual(1), 'privateMerkleRoot', '"ab"')]);
+        }],
+        [false, 'only the private part of another member is here', async () => {
+          await publishRootScoped('ownerOnly');
+          await store.delete([row(ual(1), 'rootEntity', MEMBER)]);
+          await store.insert([row(ual(1), 'rootEntity', 'urn:member:other')]);
+        }],
+        [false, 'it has versions', async () => {
+          await publishRootScoped('ownerOnly');
+          await store.insert([row(ual(1), 'assertionVersion', `"1"^^<${INTEGER}>`)]);
+        }],
+        [false, 'this node does not know it', async () => {}],
+      ])('nothing takes the place of its metadata: %s when %s', async (keeps, _case, prepare) => {
+        await prepare();
+        expect(await keepsRootScopedMetadata(store, CG, ual(1))).toBe(keeps);
+      });
+
+      it.each([undefined, SUB_GRAPH])('nothing takes the place of a part of it either (sub-graph: %s)', async (subGraphName) => {
+        await publishRootScoped('ownerOnly', { subGraphName });
+        await store.delete([row(ual(1), 'rootEntity', MEMBER)]);
+        await store.insert(partWithMember());
+        expect(await keepsRootScopedMetadata(store, CG, `${ual(1)}/1`)).toBe(true);
+      });
+
+      it('a message adds no settings. An asset with settings gets no members or parts, and becomes no part of another', async () => {
+        await publishRootScoped('allowList');
+        const added = (asset: string, whole: string): Quad[] => [
+          row(asset, 'rootEntity', 'urn:member:2'), row(asset, 'entity', 'urn:member:2'), row(asset, 'subGraphName', `"${SUB_GRAPH}"`),
+          row(asset, 'batchId', batchId(77n)), row(`${asset}/2`, 'partOf', whole),
+        ];
+        const settings = [row(ual(1), 'allowedPeer', `"${OTHER}"`), row(ual(2), 'accessPolicy', '"public"')];
+        const parts = [row(ual(1), 'partOf', ual(3)), row(`${ual(1)}/1`, 'partOf', ual(3))];
+        const others = [
+          row(ual(1), 'status', '"confirmed"'), row(ual(2), 'status', '"confirmed"'), ...added(ual(2), ual(2)),
+          row(ual(1), 'publisherPeerId', `"${OWNER}"`),
+          row(ual(1), 'batchId', batchId((BigInt(AUTHOR) << 96n) | 1n)),
+          // The settings of a shared draft are in another graph.
+          { ...row('urn:share', 'accessPolicy', '"ownerOnly"'), graph: SWM_META },
+        ];
+        await store.insert([row(`${ual(1)}/1`, 'partOf', ual(1))]);
+
+        const admitted = await admitRootScopedMetadata(store, [
+          ...settings, ...parts, ...added(ual(1), ual(1)), ...added(`${ual(1)}/1`, ual(1)), ...others,
+        ]);
+
+        expect(admitted).toEqual(others);
+      });
+
+      it('a message adds the batch id that is the last part of the address, and no other', async () => {
+        const asset = ual(77);
+        await store.insert([row(asset, 'accessPolicy', '"public"')]);
+        const own = row(asset, 'batchId', batchId(77n));
+        expect(await admitRootScopedMetadata(store, [own, row(asset, 'batchId', batchId(78n))])).toEqual([own]);
+      });
+
+      it('a message about more assets than one query reads adds nothing to those with settings', async () => {
+        await publishRootScoped('ownerOnly');
+        const others = Array.from({ length: 200 }, (_, index) => row(ual(index + 2), 'rootEntity', 'urn:member:2'));
+        expect(await admitRootScopedMetadata(store, [...others, row(ual(1), 'rootEntity', 'urn:member:2')])).toEqual(others);
+      });
+
+      /** An update to one other member, in the format that names an asset by its batch id. */
+      async function update(kaUal: string): Promise<void> {
+        const quads = [{ ...triple('urn:member:other', 'public 2'), graph: CG_URI }];
+        const newMerkleRoot = computeFlatKCRootV10(quads, []);
+        await store.insert([row(kaUal, 'batchId', batchId(77n))]);
+        await new UpdateHandler(store, {
+          chainId: '31337', verifyKAUpdate: async () => ({ verified: true, onChainMerkleRoot: newMerkleRoot, blockNumber: 1, txIndex: 0 }),
+        } as unknown as ChainAdapter, new TypedEventBus()).handle(encodeKAUpdateRequest({
+          contextGraphId: CG, batchId: 77n, manifest: [{ rootEntity: 'urn:member:other', privateTripleCount: 0 }],
+          nquads: new TextEncoder().encode(quads.map((quad) => `<${quad.subject}> <${quad.predicate}> ${quad.object} <${CG_URI}> .`).join('\n')),
+          publisherPeerId: OTHER, publisherAddress: AUTHOR, txHash: '0xabc', blockNumber: 1n, newMerkleRoot, timestampMs: BigInt(Date.now()),
+        }), OTHER);
+      }
+      const members = async () => {
+        const found = await store.query(`SELECT ?member WHERE { GRAPH <${META}> { <${ual(1)}> <http://dkg.io/ontology/rootEntity> ?member } }`);
+        return found.type === 'bindings' ? found.bindings.map((binding) => binding['member']) : [];
+      };
+
+      it('an update leaves its members and its readers as they are', async () => {
+        await publishRootScoped('allowList');
+        await store.insert(metadata(2, 'public'));
+
+        await update(ual(1));
+
+        expect(await members()).toEqual([MEMBER]);
+        for (const number of [1, 2]) expect(await ask(ual(number), OTHER), ual(number)).toBe('refused');
+        expect(await ask(ual(1), READER)).toEqual(PRIVATE_PART);
+      });
+
+      it.each([
+        ['another asset', ual(2)],
+        ['the address in its name', `did:dkg:31337/${AUTHOR}`],
+      ])('an update of %s leaves it as it is', async (_case, whole) => {
+        await publishRootScoped('allowList', { subGraphName: SUB_GRAPH });
+        await store.insert([row(ual(1), 'partOf', whole)]);
+
+        await update(whole);
+
+        expect(await members()).toEqual([MEMBER]);
+        expect(await ask(ual(1), READER)).toEqual(PRIVATE_PART);
+      });
+
+      it('an update still replaces the parts of its own asset', async () => {
+        await store.insert([...metadata(1, 'public'), row(`${ual(1)}/1`, 'rootEntity', MEMBER), row(`${ual(1)}/1`, 'partOf', ual(1))]);
+
+        await update(ual(1));
+
+        expect(await members()).toEqual(['urn:member:other']);
+        const parts = await store.query(`ASK { GRAPH <${META}> { ?part <http://dkg.io/ontology/partOf> ?asset } }`);
+        expect(parts).toMatchObject({ value: false });
+      });
+
+      it('an update applies when the private part is not here', async () => {
+        await store.insert(metadata(1, 'allowList'));
+
+        await update(ual(1));
+
+        expect(await members()).toEqual(['urn:member:other']);
+      });
+    });
+
+    it('is nobody without exactly one owner', async () => {
+      await publishRootScoped('ownerOnly');
+      await store.insert([row(ual(1), 'publisherPeerId', `"${OTHER}"`)]);
+      for (const peer of [OWNER, OTHER]) expect(await ask(ual(1), peer), peer).toBe('refused');
+    });
+
+    it('is whom its own policy names when an asset without one has the same member', async () => {
+      await publishRootScoped('allowList');
+      await store.insert(await admitRootScopedMetadata(store, metadata(2, 'ownerOnly')));
+
+      for (const number of [1, 2]) {
+        expect(await ask(ual(number), READER), ual(number)).toEqual(PRIVATE_PART);
+        expect(await ask(ual(number), OTHER), ual(number)).toBe('refused');
+      }
+    });
+
+    it('is nobody without a policy', async () => {
+      await publishRootScoped('public');
+      await store.deleteByPattern({ graph: META, subject: ual(1), predicate: 'http://dkg.io/ontology/accessPolicy' });
+      await store.insert(await admitRootScopedMetadata(store, metadata(2, 'public')));
+
+      for (const number of [1, 2]) {
+        for (const peer of [OWNER, READER, OTHER]) expect(await ask(ual(number), peer), `${peer} ${ual(number)}`).toBe('refused');
+      }
+      expect(await list()).toEqual([]);
+    });
+
+    it('is whom its policy names, however many assets without one have the same member', async () => {
+      await publishRootScoped('allowList');
+      await store.insert(Array.from({ length: 6_000 }, (_, index) => ual(index + 2)).flatMap((asset) => (
+        [row(asset, 'rootEntity', MEMBER), row(asset, 'publisherPeerId', `"${OTHER}"`)]
+      )));
+      expect(await ask(ual(1), READER)).toEqual(PRIVATE_PART);
+      expect(await ask(ual(1), OTHER)).toBe('refused');
+    });
+
+    it('is nobody when the metadata has more settings than a request reads', async () => {
+      await publishRootScoped('public');
+      await store.insert(Array.from({ length: 10_001 }, (_, index) => row(ual(1), 'allowedPeer', `"peer-${index}"`)));
+      expect(await ask(ual(1), OTHER)).toBe('refused');
     });
   });
 
