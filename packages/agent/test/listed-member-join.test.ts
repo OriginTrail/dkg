@@ -574,14 +574,31 @@ describe('ListedMemberJoiner', () => {
     joiner.request(GRAPH);
     expect(vi.getTimerCount()).toBe(0);
     answer(false);
+    await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[1]! - 1);
+    const attempts = () => deps.curatorPeerCandidates.mock.calls.map(([, attempt]) => attempt);
+    expect(attempts()).toEqual([0, 1]);
+    await advance(1);
+    answer(false);
     await advance(0);
     joiner.request(GRAPH);
     await firstAttempt();
     answer(false);
     await advance(0);
-    expect(deps.curatorPeerCandidates.mock.calls.map(([, attempt]) => attempt)).toEqual([0, 1, 0]);
+    expect(attempts()).toEqual([0, 1, 2, 0]);
     expect(deps.log.info, 'told once, although it started over').toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('starts over only the graph that is subscribed again', async () => {
+    const { deps, joiner } = setup({ provesCuratorNode: vi.fn(async () => false) });
+    const other = `${GRAPH}-other`;
+    for (const graph of [GRAPH, other]) joiner.request(graph);
+    await firstAttempt();
+    joiner.request(other);
+    await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[0]!);
+    const attempts = (id: string) => deps.curatorPeerCandidates.mock.calls.filter(([graph]) => graph === id).map(([, attempt]) => attempt);
+    expect(attempts(GRAPH)).toEqual([0, 1]);
+    expect(attempts(other).slice(0, 2)).toEqual([0, 0]);
   });
 
   it('works on a few graphs at a time and leaves none out', async () => {

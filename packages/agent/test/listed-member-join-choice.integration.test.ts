@@ -27,17 +27,20 @@ describe('what the user chose, across a join the node does by itself', () => {
     // The curator cannot read its chain for a moment, so it leaves the decision to its user.
     const authority = vi.spyOn(curator.agent, 'resolveSwmRegisteredAuthority')
       .mockResolvedValue({ kind: 'unavailable', reason: 'chain-access-policy-unavailable', detail: 'busy' } as never);
+    const onDemand = { onChainId, syncMode: 'on-demand' as const };
     const forwarded = vi.spyOn(member.agent, 'forwardAutomaticJoinRequest');
-    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    member.agent.subscribeToContextGraph(contextGraphId, onDemand);
     expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivered: 1 });
     expect(await joinState(member.agent, contextGraphId, member.address)).toMatchObject({ status: 'pending', automatic: true });
     expect(await curator.agent.listPendingJoinRequests(contextGraphId)).toHaveLength(1);
     authority.mockRestore();
     aMinuteLater();
-    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    member.agent.subscribeToContextGraph(contextGraphId, onDemand);
     expect(await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved))
-      .toMatchObject({ status: 'approved' });
+      .toMatchObject({ status: 'approved', automatic: true });
     expect(await eventually(() => member.agent.hasConfirmedMetaState(contextGraphId), Boolean)).toBe(true);
+    // Sent twice, but always the node's own choice, which asks for no more than the user did.
+    expect(member.agent.subscribedContextGraphs.get(contextGraphId)).toMatchObject({ subscribed: true, syncMode: 'on-demand' });
   }, 90_000);
 
   it('lets a rejection stand that arrives while the node prepares to ask again', async () => {
