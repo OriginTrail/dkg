@@ -603,7 +603,42 @@ describe('ListedMemberJoiner', () => {
     expect(most).toBe(LISTED_MEMBER_JOIN_MAX_CONCURRENT);
   });
 
-  it('ends with the node: no retry, no queued graph, no request afterwards', async () => {
+  it('goes on after its delays when the clock of the computer is set back', async () => {
+    const { deps, joiner } = setup({ provesCuratorNode: vi.fn(async () => false) });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    vi.setSystemTime(Date.now() - 3_600_000);
+    await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[0]!);
+    expect(deps.resolveListing).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([['begins with the graph that waited for a slot', false], ['leaves it alone when the node has stopped', true]])(
+    'when an attempt ends, %s', async (_what, stops) => {
+      const answers: Array<() => void> = [];
+      const { deps, joiner, lifetime } = setup({
+        resolveListing: vi.fn(() => new Promise<ListedMemberResolution>((resolve) => {
+          answers.push(() => resolve({ kind: 'listed', agents: [AGENT] }));
+        })),
+      });
+      const graphs = Array.from({ length: LISTED_MEMBER_JOIN_MAX_CONCURRENT + 1 }, (_, index) => `${GRAPH}-${index}`);
+      for (const graph of graphs) joiner.request(graph);
+      await firstAttempt();
+      const begun = () => deps.resolveListing.mock.calls.map(([graph]) => graph);
+      const first = graphs.slice(0, LISTED_MEMBER_JOIN_MAX_CONCURRENT);
+      expect(begun(), 'every slot is taken').toEqual(first);
+      if (stops) lifetime.abort();
+      for (const answer of answers.splice(0)) answer();
+      await advance(stops ? LISTED_MEMBER_JOIN_SLOW_DELAY_MS : 0);
+      expect(begun()).toEqual(stops ? first : graphs);
+      expect(deps.join).toHaveBeenCalledTimes(stops ? 0 : LISTED_MEMBER_JOIN_MAX_CONCURRENT);
+      if (stops) {
+        expect(vi.getTimerCount()).toBe(0);
+        expect([deps.log.info, deps.log.debug].flatMap(({ mock }) => mock.calls)).toEqual([]);
+      }
+    },
+  );
+
+  it('ends with the node: no retry and no request afterwards', async () => {
     const { deps, joiner, lifetime } = setup({ provesCuratorNode: async () => false });
     joiner.request(GRAPH);
     await firstAttempt();

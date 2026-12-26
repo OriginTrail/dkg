@@ -32,8 +32,10 @@
 
 import {
   joinRequestOfUser,
-  type AutomaticJoinRequestDropped, type IsNextJoinRequest, type RequesterJoinRequestSummary,
+  type AutomaticJoinRequestDropped, type IsNextJoinRequest,
+  type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
+import { SubscriptionRetryExecutor } from './subscription-retry-executor.js';
 
 /**
  * How long a new subscription settles before the first attempt. A public
@@ -103,13 +105,11 @@ export interface ListedMemberJoinDeps {
   readonly log: { info(message: string): void; debug(message: string): void };
 }
 
-interface Entry {
-  readonly attempt: number;
+/** What is kept of a graph between its attempts. */
+interface WaitingGraph {
+  attempt: number;
   /** Whether the user was told that this listed member is not joined yet. */
-  readonly told: boolean;
-  readonly timer: ReturnType<typeof setTimeout>;
-  /** Waiting for a slot, or being worked on. */
-  busy: boolean;
+  told: boolean;
 }
 
 type Outcome =
@@ -160,30 +160,41 @@ function nextStep(
   // Agents that are not listed first, then the list's order: it begins with the agent remembered for this graph.
   const byPlace = [...requests].sort((a, b) => placeOf(a) - placeOf(b));
   const ofListed = byPlace.filter(isListed);
+  const ofUser = byPlace.filter(({ automatic }) => automatic !== true);
+  const firstWith = (status: RequesterJoinRequestStatus, among: readonly RequesterJoinRequestSummary[]) => (
+    among.find((request) => request.status === status)
+  );
+  // The first of these says what comes next.
+  const request = joinRequestOfUser(byPlace)
+    ?? firstWith('approved', ofListed)
+    // Once the curator rejected what the user asked for, only the user asks again, for whichever agent.
+    ?? firstWith('rejected', ofUser)
+    ?? firstWith('pending', ofListed)
+    ?? firstWith('rejected', ofListed);
+  if (request === undefined) return { kind: 'ask', agentAddress: listed[0], again: false };
+  const { agentAddress, status } = request;
   const byHand = 'use "dkg context-graph request-join" with the peer id of the curator\'s node';
-  const chosen = joinRequestOfUser(byPlace) ?? ofListed.find(({ status }) => status === 'approved');
-  if (chosen?.status === 'approved' && isListed(chosen)) return { kind: 'resume', agentAddress: chosen.agentAddress };
-  const other = chosen ?? byPlace.find(({ automatic }) => automatic !== true);
-  if (other !== undefined && !isListed(other)) {
+  if (!isListed(request)) {
     return {
       kind: 'stop',
-      notice: `Agent ${other.agentAddress} ${other.status === 'approved' ? 'was approved for' : 'asked to join'} private `
+      notice: `Agent ${agentAddress} ${status === 'approved' ? 'was approved for' : 'asked to join'} private `
         + `context graph "${contextGraphId}", but its member list names agent ${listed[0]}. To join with that agent, ${byHand}`,
     };
   }
-  // Once the curator rejected what the user asked for (`other`), only the user asks again, for whichever agent.
-  const pending = chosen ?? (other === undefined ? ofListed.find(({ status }) => status === 'pending') : undefined);
-  if (pending !== undefined) {
-    const forMs = decisionTimeLeft(pending.sentAt);
-    return forMs > 0 ? { kind: 'wait', forMs } : { kind: 'ask', agentAddress: pending.agentAddress, again: true };
+  switch (status) {
+    case 'approved':
+      return { kind: 'resume', agentAddress };
+    case 'pending': {
+      const forMs = decisionTimeLeft(request.sentAt);
+      return forMs > 0 ? { kind: 'wait', forMs } : { kind: 'ask', agentAddress, again: true };
+    }
+    case 'rejected':
+      return {
+        kind: 'stop',
+        notice: `The curator of private context graph "${contextGraphId}" rejected the join request of agent `
+          + `${agentAddress}, which is on its member list. To ask again, ${byHand}`,
+      };
   }
-  const rejected = other ?? ofListed[0];
-  if (rejected === undefined) return { kind: 'ask', agentAddress: listed[0], again: false };
-  return {
-    kind: 'stop',
-    notice: `The curator of private context graph "${contextGraphId}" rejected the join request of agent `
-      + `${rejected.agentAddress}, which is on its member list. To ask again, ${byHand}`,
-  };
 }
 
 /** The time from an attempt to the next one. */
@@ -193,77 +204,62 @@ function delayAfter(attempt: number, { slow, sent }: { readonly slow?: boolean; 
   return sent === true ? Math.max(delayMs, LISTED_MEMBER_JOIN_DECISION_WAIT_MS) : delayMs;
 }
 
+/** The clock of the attempts. The wall clock would hold them up when it is set back. */
+const now = (): number => performance.now();
+
+/** Which graphs wait for a join, and what an attempt does for one, over the shared subscription queue. */
 export class ListedMemberJoiner {
   readonly #deps: ListedMemberJoinDeps;
   readonly #signal: AbortSignal;
-  readonly #entries = new Map<string, Entry>();
-  readonly #queue: string[] = [];
-  #running = 0;
+  readonly #graphs: SubscriptionRetryExecutor<WaitingGraph>;
 
   /** `signal` ends every attempt and retry; it is the node's lifetime. */
   constructor(deps: ListedMemberJoinDeps, signal: AbortSignal) {
     this.#deps = deps;
     this.#signal = signal;
-    signal.addEventListener('abort', () => {
-      for (const entry of this.#entries.values()) clearTimeout(entry.timer);
-      this.#entries.clear();
-      this.#queue.length = 0;
-    }, { once: true });
+    this.#graphs = new SubscriptionRetryExecutor<WaitingGraph>({
+      signal,
+      now,
+      maxConcurrent: LISTED_MEMBER_JOIN_MAX_CONCURRENT,
+      attempt: ({ id, value }) => this.#attemptAndPlan(id, value),
+      // Each attempt sees for itself whether its graph still waits. Until then the graph stays, for as long as it takes:
+      // the node's own subscriptions are the bound.
+      eligible: () => true,
+      isCurrent: () => true,
+      maxRows: Infinity,
+      checkTimeoutMs: Infinity,
+      retired: () => {},
+      failed: () => {},
+      track: () => {},
+    });
   }
 
   /** The graph was subscribed (again): look at it soon, and start the delays over. */
   request(contextGraphId: string): void {
-    if (this.#signal.aborted) return;
-    const previous = this.#entries.get(contextGraphId);
-    if (previous?.busy === true || previous?.attempt === 0) return;
-    clearTimeout(previous?.timer);
-    this.#schedule(contextGraphId, { attempt: 0, told: previous?.told ?? false }, LISTED_MEMBER_JOIN_START_DELAY_MS);
+    const dueAt = now() + LISTED_MEMBER_JOIN_START_DELAY_MS;
+    if (this.#graphs.take(contextGraphId, { attempt: 0, told: false }, Infinity, dueAt)) return;
+    this.#graphs.reschedule(({ id, value, checking }) => {
+      if (id !== contextGraphId || checking || value.attempt === 0) return undefined;
+      value.attempt = 0;
+      return { dueAt };
+    });
   }
 
-  #schedule(contextGraphId: string, next: Pick<Entry, 'attempt' | 'told'>, delayMs: number): void {
-    const timer = setTimeout(() => {
-      entry.busy = true;
-      this.#queue.push(contextGraphId);
-      this.#pump();
-    }, delayMs);
-    timer.unref?.();
-    const entry: Entry = { ...next, timer, busy: false };
-    this.#entries.set(contextGraphId, entry);
-  }
-
-  #pump(): void {
-    while (this.#running < LISTED_MEMBER_JOIN_MAX_CONCURRENT) {
-      const contextGraphId = this.#queue.shift();
-      if (contextGraphId === undefined) return;
-      const entry = this.#entries.get(contextGraphId);
-      if (entry === undefined) continue;
-      this.#running += 1;
-      void this.#attempt(contextGraphId, entry.attempt)
-        .catch((error: unknown): Outcome => ({ done: false, tell: false, reason: reasonOf(error) }))
-        .then((outcome) => this.#settle(contextGraphId, entry, outcome))
-        .finally(() => {
-          this.#running -= 1;
-          this.#pump();
-        });
-    }
-  }
-
-  #settle(contextGraphId: string, entry: Entry, outcome: Outcome): void {
-    if (this.#signal.aborted || this.#entries.get(contextGraphId) !== entry) return;
-    if (outcome.done) {
-      this.#entries.delete(contextGraphId);
-      return;
-    }
+  /** One attempt, and when the next one is due; undefined when there is none. An error only delays the graph. */
+  async #attemptAndPlan(contextGraphId: string, graph: WaitingGraph): Promise<number | undefined> {
+    const outcome = await this.#attempt(contextGraphId, graph.attempt)
+      .catch((error: unknown): Outcome => ({ done: false, tell: false, reason: reasonOf(error) }));
+    if (outcome.done || this.#signal.aborted) return undefined;
     const early = 'againInMs' in outcome;
-    const delayMs = early ? outcome.againInMs : delayAfter(entry.attempt, outcome);
+    const delayMs = early ? outcome.againInMs : delayAfter(graph.attempt, outcome);
     const message = `Context graph "${contextGraphId}": its listed member has not joined yet, ${outcome.reason}. `
       + `Next attempt in ${Math.round(delayMs / 1000)} s`;
     // Once is enough: the attempts go on for as long as the subscription does.
-    if (outcome.tell && !entry.told) this.#deps.log.info(message);
+    if (outcome.tell && !graph.told) this.#deps.log.info(message);
     else this.#deps.log.debug(message);
-    this.#schedule(
-      contextGraphId, { attempt: early ? entry.attempt : entry.attempt + 1, told: entry.told || outcome.tell }, delayMs,
-    );
+    graph.told ||= outcome.tell;
+    if (!early) graph.attempt += 1;
+    return now() + delayMs;
   }
 
   async #attempt(contextGraphId: string, attempt: number): Promise<Outcome> {

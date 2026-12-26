@@ -121,7 +121,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     for (const contextGraphId of early) joiner.request(contextGraphId);
   }
 
-  /** The graph has just been subscribed. O(1); the checks run detached. */
+  /** The graph has just been subscribed. Nothing is read here; the checks run detached. */
   requestListedMemberJoin(this: DKGAgent, contextGraphId: string): void {
     const wallet = walletOfContextGraphId(contextGraphId);
     if (wallet === undefined || this.localAgentKeyOf(wallet) !== undefined) return;

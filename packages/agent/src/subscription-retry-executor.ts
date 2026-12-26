@@ -38,9 +38,10 @@ export class SubscriptionRetryExecutor<T> {
     policy.signal.addEventListener('abort', () => this.#pump(), { once: true });
   }
 
-  take(id: string, value: T, expiresAt: number): boolean {
+  /** The first attempt comes at once, or at `dueAt`. */
+  take(id: string, value: T, expiresAt: number, dueAt = this.policy.now()): boolean {
     if (!this.current() || this.#rows.has(id) || this.#rows.size >= this.policy.maxRows) return false;
-    this.#rows.set(id, { id, value, expiresAt, dueAt: this.policy.now(), checking: false, order: this.#order++ });
+    this.#rows.set(id, { id, value, expiresAt, dueAt, checking: false, order: this.#order++ });
     this.#pump();
     return true;
   }
