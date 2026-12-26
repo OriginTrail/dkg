@@ -20,7 +20,9 @@ autoShare: true
 
 node:
   api: http://localhost:9200
-  # Relative to this file; absolute paths also accepted.
+  # Relative to this file; absolute paths also accepted. For a node on another
+  # computer, save its token in this folder, for example as remote-node.token,
+  # and name that file here, or set DKG_TOKEN. A file elsewhere isn't used there.
   tokenFile: ../.devnet/node1/auth.token
 
 agent:

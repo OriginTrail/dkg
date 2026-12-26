@@ -28,9 +28,10 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 
-import { resolveCredential } from '../config.js';
+import { resolveCredential, tokenFilePath } from '../config.js';
 import { heldBackTokenHelp } from '../auth-diagnostics.js';
-import { isThisComputer } from '../token-address.js';
+import { isThisComputer, mayReceiveFileToken } from '../token-address.js';
+import { readTokenFile } from '../../hooks/workspace-token.mjs';
 import { DkgClient, DkgHttpError } from '../client.js';
 import { fetchManifest } from '../manifest/fetch.js';
 import { planInstall, writeInstall, buildReviewMarkdown } from '../manifest/install.js';
@@ -164,6 +165,27 @@ function parseJoinArgs(args: string[]): JoinOptions {
     noSubscribe: values['no-subscribe'],
     skipClaude: values['skip-claude'],
   };
+}
+
+/** Whether the config.yaml that join writes can use `tokenFile` for its daemon, and whether a token is there already. */
+function forWorkspace(tokenFile: string, { workspace, daemonUrl }: JoinOptions): { usable: boolean; saved: boolean } {
+  const configPath = path.join(workspace, '.dkg', 'config.yaml');
+  const { token, namedApi } = readTokenFile(tokenFilePath(tokenFile, configPath), configPath, daemonUrl);
+  const usable = mayReceiveFileToken(daemonUrl, namedApi);
+  return { usable, saved: usable && token !== null };
+}
+
+/**
+ * Name of the file in a workspace's .dkg folder for the token of the node at
+ * `api`. It spells out the whole address, so no two nodes share a file. What a
+ * file system may refuse or not tell apart, such as `:` or a capital letter, is
+ * written as `%` and its code.
+ */
+function tokenFileNameFor(api: string): string {
+  const { protocol, hostname, port, pathname } = new URL(api);
+  const scheme = protocol.slice(0, -1);
+  const address = `${scheme}-${hostname}-${port || (scheme === 'https' ? 443 : 80)}${pathname.replace(/\/$/, '')}`;
+  return `${address.replace(/[^a-z0-9._-]/g, (char) => `%${char.charCodeAt(0).toString(16)}`)}.token`;
 }
 
 export interface ParsedInvite {
@@ -419,15 +441,22 @@ async function cmdJoin(args: string[]): Promise<number> {
   }
 
   // ── 5. Plan + show preview ──
-  // The generated config.yaml names the daemon beside its token file, which
-  // lets that token go there. So a daemon on another computer is not paired
-  // with this computer's default token file.
-  const daemonTokenFile = credential.tokenFile
-    ?? (opts.tokenFileExplicit || isThisComputer(opts.daemonUrl) ? opts.tokenFile : 'remote-node.token');
-  if (daemonTokenFile === 'remote-node.token') {
+  // The generated config.yaml names the daemon beside its token file. For a
+  // daemon on another computer it names a file that it can use there (see
+  // hooks/workspace-token.mjs), never this computer's default token file.
+  const chosenTokenFile = credential.tokenFile
+    ?? (opts.tokenFileExplicit || isThisComputer(opts.daemonUrl) ? opts.tokenFile : null);
+  let daemonTokenFile = chosenTokenFile;
+  if (!daemonTokenFile || !forWorkspace(daemonTokenFile, opts).usable) {
+    daemonTokenFile = tokenFileNameFor(opts.daemonUrl);
+    const file = path.join(opts.workspace, '.dkg', daemonTokenFile);
     console.log(
-      `[join] ${opts.daemonUrl} is on another computer: set DKG_TOKEN to that node's own token ` +
-      `(or save it in ${path.join(opts.workspace, '.dkg', daemonTokenFile)}, kept out of version control).`,
+      `[join] ${opts.daemonUrl} is on another computer: ` +
+      (forWorkspace(daemonTokenFile, opts).saved
+        ? `the installed config.yaml uses the token that is already in ${file}. Replace it there if that node's token has changed.`
+        : `set DKG_TOKEN to that node's own token, or save it in ${file} and keep the .dkg folder out of version control.`) +
+      (chosenTokenFile
+        ? ` The installed config.yaml cannot use ${chosenTokenFile}: it needs a file for that node in its own folder, and a link to one elsewhere does not count.` : ''),
     );
   }
   const ctx = {

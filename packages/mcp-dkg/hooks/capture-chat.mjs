@@ -59,6 +59,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { notSentNote, readTokenFile } from './workspace-token.mjs';
 import { mayReceiveFileToken } from './token-address.mjs';
 import {
   PRIVACY, findConfigFile, isMap, isThere, readAutoShare, readConfigFile, readPrivacy,
@@ -148,7 +149,9 @@ export function loadConfig() {
     }
   }
 
-  const api = fromFile.node?.api ?? envApi ?? DEFAULT_API;
+  const nodeApi = fromFile.node?.api;
+  const api = nodeApi ?? envApi ?? DEFAULT_API;
+  let namedApi = nodeApi;
   let token = envToken ?? fromFile.node?.token ?? '';
   let tokenSource = envToken === undefined && token ? cfgPath : null;
   if (!token && fromFile.node?.tokenFile && cfgPath) {
@@ -165,16 +168,17 @@ export function loadConfig() {
       const abs = path.isAbsolute(tokenFileExpanded)
         ? tokenFileExpanded
         : path.resolve(path.dirname(cfgPath), tokenFileExpanded);
-      const raw = fs.readFileSync(abs, 'utf-8');
-      const line = raw.split('\n').find((l) => l.trim() && !l.startsWith('#'));
-      token = (line ?? '').trim();
+      const read = readTokenFile(abs, cfgPath, nodeApi);
+      if (read.error) throw read.error;
+      token = read.token ?? '';
       tokenSource = abs;
+      namedApi = read.namedApi;
     } catch (err) {
       log(`the file named by node.tokenFile could not be read (${err?.code ?? 'not a path'})`);
     }
   }
-  if (tokenSource && token && !mayReceiveFileToken(api, fromFile.node?.api)) {
-    log(`the token in ${tokenSource} is not sent to ${api}; set DKG_TOKEN to that node's own token`);
+  if (tokenSource && token && !mayReceiveFileToken(api, namedApi)) {
+    log(notSentNote(tokenSource, api, nodeApi && path.dirname(cfgPath)));
     token = process.env.DKG_AUTH ?? '';
   }
 
