@@ -411,25 +411,27 @@ describe('what the user chose, across a join the node does by itself', () => {
       const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
       const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
       const ask = (digit: number) => startAutomatic(agent, graph, address, generation(digit), 'curator');
+      const byHand = (digit: number) => agent.setRequesterJoinRequestPending(graph, address, generation(digit), 'curator');
+      const decide = (digit: number) => agent.decideRequesterJoinRequest(graph, address, generation(digit), status, 'curator');
       agent.setContextGraphSubscription(graph, { subscribed: true, synced: false });
       expect(await ask(1)).toEqual({ kind: 'started', requestGeneration: generation(1), previous: null });
-      const [decision, repeated] = await Promise.all([
-        agent.decideRequesterJoinRequest(graph, address, generation(1), status, 'curator'), ask(2),
-      ]);
+      const [decision, repeated] = await Promise.all([decide(1), ask(2)]);
       expect(decision).toMatchObject({ kind: status });
       expect(repeated).toEqual({ kind: 'decided', status });
       const decided = await joinState(agent, graph, address);
       expect(decided).toMatchObject({ status, requestGeneration: generation(1) });
-      expect(await agent.setRequesterJoinRequestPending(graph, address, generation(3), 'curator'))
-        .toEqual({ kind: 'started', requestGeneration: generation(3), previous: decided });
+      expect(await byHand(3)).toEqual({ kind: 'started', requestGeneration: generation(3), previous: decided });
       expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration: generation(3) });
-      // The other way round the decision names a request that is gone. The one that replaced it waits for its own.
-      const [replaced, late] = await Promise.all([
-        ask(4), agent.decideRequesterJoinRequest(graph, address, generation(3), status, 'curator'),
-      ]);
-      expect(replaced).toMatchObject({ kind: 'started', previous: { requestGeneration: generation(3) } });
+      // The other way round. The node replaces no open request by itself, so a decision on it still counts.
+      const [again, counted] = await Promise.all([ask(4), decide(3)]);
+      expect(again).toEqual({ kind: 'unrepeatable' });
+      expect(counted).toMatchObject({ kind: status });
+      // The user does replace it. A decision on the former one then comes too late, and theirs waits for its own.
+      await byHand(5);
+      const [replaced, late] = await Promise.all([byHand(6), decide(5)]);
+      expect(replaced).toMatchObject({ kind: 'started', previous: { requestGeneration: generation(5) } });
       expect(late).toEqual({ kind: 'stale' });
-      expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration: generation(4) });
+      expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration: generation(6) });
     }, 60_000);
 
   it.each([
