@@ -1376,7 +1376,7 @@ export class PublishMethods extends DKGAgentBase {
   async publishAsync(this: DKGAgent,
     contextGraphIdOrUal: string,
     content: PublishAsyncContent,
-    opts?: PublishAsyncOpts & { onContentWrite?: () => void }, // called once, as the content is about to be written
+    opts?: PublishAsyncOpts & { onContentWrite?: (asset: { name: string; agentAddress: string }) => void }, // once, before writing
   ): Promise<{ captureID: string }> {
     const contextGraphId = normalizePublishContextGraphId(contextGraphIdOrUal);
     const assertionName = `async-${randomUUID()}`;
@@ -1541,7 +1541,7 @@ export class PublishMethods extends DKGAgentBase {
         finishConfirmedPublish: () => this.finishConfirmedPublish(contextGraphId, assertionName, { agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName }) },
       () => this.publisher.assertionCreate(contextGraphId, assertionName, lifecycleAgentAddress, opts?.subGraphName),
     );
-    opts?.onContentWrite?.(); // from here on a failure may leave the content stored: a draft, a share or the job
+    opts?.onContentWrite?.({ name: assertionName, agentAddress: lifecycleAgentAddress }); // from here on it may be stored
     if (publicQuads.length > 0) {
       await this.publisher.assertionWrite(
         contextGraphId,

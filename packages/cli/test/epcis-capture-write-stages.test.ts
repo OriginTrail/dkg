@@ -23,10 +23,11 @@ const DOCUMENT = {
     eventTimeZoneOffset: '+00:00', epcList: ['urn:epc:id:sgtin:4012345.011111.1001'], action: 'ADD' }] },
 };
 
-type Step = 'graphLookup' | 'draft' | 'contentWrite' | 'finalize' | 'share' | 'jobWrite' | 'afterJobWrite';
+type Step = 'graphLookup' | 'draft' | 'contentWrite' | 'finalize' | 'share' | 'publishIntent' | 'jobWrite' | 'afterJobWrite';
 
 /** Capture through the route with `failure` thrown at `step`; also returns the publish jobs that were stored. */
-async function captureFailingAt(step: Step, failure: Error) {
+async function captureFailingAt(step: Step, failure: Error, subGraphName?: string) {
+  let assetName = '';
   const at = <T>(here: Step, value: T) => async () => { if (step === here) throw failure; return value; };
   const inner = new OxigraphStore();
   let jobWritten = false;
@@ -50,18 +51,20 @@ async function captureFailingAt(step: Step, failure: Error) {
     chain: { isV10Ready: () => true, getEvmChainId: async () => 31337n, getKnowledgeAssetsLifecycleAddress: async () => AUTHOR },
     publisher: {
       publisherFallbackAuthorAddress: async () => AUTHOR,
-      assertionCreate: at('draft', 'urn:test:draft'), assertionWrite: at('contentWrite', undefined),
+      assertionCreate: async (_cg: string, name: string) => { assetName = name; return at('draft', 'urn:test:draft')(); },
+      assertionWrite: at('contentWrite', undefined),
       assertionWritePrivate: at('contentWrite', undefined), assertionPromote: at('share', { shareOperationId: 'share-1' }),
     },
     contextGraphExists: at('graphLookup', true), assertionFinalize: at('finalize', undefined),
     admitConfirmedCatalogPublicationV1: () => {}, getDefaultAgentAddress: () => AUTHOR,
     resolveWorkspaceGossipSigningAgent: async () => undefined, buildCuratorAckConfirmer: async () => undefined,
     afterDurableSwmPromotionV1: async () => {},
-    resolveFinalizedAssertionVmPublishIntent: async (contextGraphId: string, name: string) => kaVmPublishRequest({ contextGraphId, name }),
+    resolveFinalizedAssertionVmPublishIntent: async (contextGraphId: string, name: string) =>
+      at('publishIntent', kaVmPublishRequest({ contextGraphId, name }))(),
   };
   for (const [key, value] of Object.entries(fakes)) Object.defineProperty(agent, key, { value, configurable: true });
 
-  const req = Readable.from([Buffer.from(JSON.stringify({ epcisDocument: DOCUMENT, contextGraphId: 'team' }))]);
+  const req = Readable.from([Buffer.from(JSON.stringify({ epcisDocument: DOCUMENT, contextGraphId: 'team', subGraphName }))]);
   Object.assign(req, { method: 'POST', url: '/api/epcis/capture', headers: {} });
   const res = Object.assign(new EventEmitter(), {
     statusCode: 0, headers: {} as Record<string, string>, body: '', writableEnded: false,
@@ -77,7 +80,7 @@ async function captureFailingAt(step: Step, failure: Error) {
 
   const jobs = await new TripleStoreAsyncLiftPublisher(inner).list();
   await inner.close();
-  return { status: res.statusCode, retryAfter: res.headers['Retry-After'], body: JSON.parse(res.body) as Record<string, unknown>, jobs };
+  return { status: res.statusCode, retryAfter: res.headers['Retry-After'], body: JSON.parse(res.body) as Record<string, unknown>, jobs, assetName };
 }
 
 const FAILURES = [
@@ -96,15 +99,33 @@ describe.each(FAILURES)('EPCIS capture stopped by %s', (_case, failure) => {
   });
 
   it.each([
-    ['contentWrite', 0], ['share', 0], ['jobWrite', 0], ['afterJobWrite', 1],
+    ['contentWrite', 0], ['share', 0], ['publishIntent', 0], ['jobWrite', 0], ['afterJobWrite', 1],
   ] as const)('from the content write on (%s), may have been stored', async (step, storedJobs) => {
     const answer = await captureFailingAt(step, failure);
 
     expect(answer.status).toBe(503);
     expect(answer.body).toMatchObject({ error: 'EnqueueFailed', retryable: false });
-    expect(answer.body['message']).toContain(`${failure.message}. The capture may have been stored`);
+    expect(answer.body['message']).toContain(`${failure.message}. The capture may have been stored as the Knowledge Asset ${answer.assetName}`);
     expect(answer.retryAfter).toBeUndefined();
     expect(answer.jobs).toHaveLength(storedJobs);
+  });
+});
+
+describe('what a capture that may have been stored tells its caller', () => {
+  // Shared and without a publish job: the job list alone would read as if nothing had been stored.
+  it.each([undefined, 'lab'])('names the asset to look at and how (sub-graph: %s)', async (subGraphName) => {
+    const answer = await captureFailingAt('publishIntent', new Error('the share could not be resolved'), subGraphName);
+
+    const query = `contextGraphId=team${subGraphName ? `&subGraphName=${subGraphName}` : ''}&agentAddress=${AUTHOR}`;
+    const flags = `--context-graph-id team${subGraphName ? ` --sub-graph-name ${subGraphName}` : ''} --agent-address ${AUTHOR}`;
+    expect(answer.assetName).toMatch(/^async-/);
+    expect(answer.body['message']).toBe(
+      `the share could not be resolved. The capture may have been stored as the Knowledge Asset ${answer.assetName}, and sending `
+      + `it again would add a new asset. First look at that asset: GET /api/knowledge-assets/${answer.assetName}?${query} (or `
+      + `\`dkg ka history ${answer.assetName} ${flags}\`). The status swm-shared or vm-confirmed means that it was shared, also `
+      + 'when it has no publish job: do not send the capture again then. '
+      + `GET /api/publisher/job-by-intent?name=${answer.assetName}&${query} shows its publish job, if it has one.`,
+    );
   });
 });
 
