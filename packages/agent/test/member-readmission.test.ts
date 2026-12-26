@@ -116,13 +116,20 @@ async function memberNode(way: Way, heldVersion?: number) {
     await page(quads, fromPeerId);
     return askCurator.mock.calls.filter(([asked]) => asked === id).length;
   };
-  const fromCurator = async (quads: Quad[], peer = CURATOR_PEER, succeeds = true): Promise<void> => {
-    if (way === 'page') return page(quads, peer);
+  const refresh = async (quads: Quad[], peer = CURATOR_PEER, succeeds = true): Promise<void> => {
     const answered = Object.create(agent, {
       fetchSyncPages: { value: async () => ({ quads, checkpointKey: 'list', resumedFromOffset: 0, completed: true }) },
       node: { value: { libp2p: { getConnections: () => [{ remotePeer: { toString: () => peer } }] } } },
     }) as CuratorMetaRefreshAgent;
     expect(await runCuratorMetaRefreshFromPeer(answered, id, peer, { force: true })).toBe(succeeds);
+  };
+  const fromCurator = way === 'page' ? (quads: Quad[], peer = CURATOR_PEER) => page(quads, peer) : refresh;
+  /** From now on the curator answers this node's questions with that list. */
+  const answersWith = (quads: Quad[]): void => { askCurator.mockImplementation(() => refresh(quads).then(() => true)); };
+  /** Hand a page to this node and wait for the answer to its question, if it asks. */
+  const pageAndAnswer = async (quads: Quad[], fromPeerId: string): Promise<void> => {
+    await page(quads, fromPeerId);
+    await Promise.all(askCurator.mock.results.map(({ value }) => value));
   };
   /** The values of these rows in the graph's root, as this node also serves them. */
   const held = async (...predicates: readonly string[]): Promise<string[]> => {
@@ -131,7 +138,7 @@ async function memberNode(way: Way, heldVersion?: number) {
     return result.type === 'bindings' ? result.bindings.map((row) => row['o']!).sort() : [];
   };
   return {
-    agent, store, id, member, page, asks, fromCurator, list, ...rows,
+    agent, store, id, member, page, asks, answersWith, pageAndAnswer, fromCurator, list, ...rows,
     counts: async () => (await agent.getContextGraphAllowedAgents(id)).some((address) => address.toLowerCase() === member.toLowerCase()),
     /** The number of members this node takes back from now on, each with an update of its own. */
     takenBack: () => {
@@ -489,14 +496,18 @@ describe('a removed member', () => {
     // Another node can hold the time without the removal.
     [time, invitation], [invitation, time],
   ].map((order) => [order.join(', '), order] as const);
-  describe.each([['another member', MEMBER_PEER], ['the curator', CURATOR_PEER]])('with one row per page of %s', (_name, peer) => {
+  describe.each<[string, string, number | undefined]>([
+    ['another member', MEMBER_PEER, undefined], ['the curator', CURATOR_PEER, undefined],
+    // As when a page ends between the two rows.
+    ['another member, the time with the list\'s version', MEMBER_PEER, 1000], ['the curator, the time with the list\'s version', CURATOR_PEER, 1000],
+  ])('whose removal and its time come on pages of their own, from %s', (_name, peer, version) => {
     it.each(orders)('counts by the later time, in this order: %s', async (_order, order) => {
       const node = await memberNode('page', 1000);
       const at = Date.now() - 10_000;
       const other = rowsOf(node.id, ethers.Wallet.createRandom().address);
       const arrive: Record<string, () => Promise<void>> = {
         [removal!]: async () => { for (const rows of [node, other]) await node.page([rows.removed], peer); },
-        [time!]: () => node.page([node.removedAt(at - 1), other.removedAt(at + 1)], peer),
+        [time!]: () => node.page([node.removedAt(at - 1), other.removedAt(at + 1), ...node.version(version)], peer),
         [invitation!]: () => node.fromCurator(node.list(2000, node.readmittedAt(at), other.readmittedAt(at))),
       };
       for (const event of order) await arrive[event]!();
@@ -560,6 +571,26 @@ describe('a removed member', () => {
     expect(await node.asks([node.removed, node.removedAt(at + 1)], CURATOR_PEER)).toBe(0);
     expect(await node.asks([node.readmittedAt(at), node.removed], CURATOR_PEER)).toBe(0);
     expect(await node.counts()).toBe(false);
+  }, 60_000);
+
+  it.each<[string, boolean, (node: MemberNode, at: number) => Quad[]]>([
+    ['is back', true, (node, at) => [node.readmittedAt(at + 1)]],
+    ['stays removed when the curator has removed the member again', false, (node, at) => [node.readmittedAt(at + 1), node.removed, node.removedAt(at + 2)]],
+  ])('%s once the curator answers, after an invitation that came apart from the list\'s version', async (_name, isBack, rows) => {
+    const node = await memberNode('page', 1000);
+    const at = Date.now() - 10_000;
+    await node.page([node.removed, node.removedAt(at)], MEMBER_PEER);
+    // Nothing is decided by the page alone, nor by the version that follows.
+    expect(await node.asks([node.readmittedAt(at + 1)], CURATOR_PEER)).toBe(1);
+    await node.page(node.version(2000), CURATOR_PEER);
+    expect(await node.counts()).toBe(false);
+    expect(await node.readmissions()).toEqual([]);
+
+    node.answersWith(node.list(2000, ...rows(node, at)));
+    await node.pageAndAnswer([node.readmittedAt(at + 1)], CURATOR_PEER);
+    expect(await node.counts()).toBe(isBack);
+    await node.pageAndAnswer(node.version(2000), CURATOR_PEER);
+    expect(await node.counts()).toBe(isBack);
   }, 60_000);
 
   it('is back with a page of the curator when the list has no version', async () => {
