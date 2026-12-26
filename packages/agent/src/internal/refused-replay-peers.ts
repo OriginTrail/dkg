@@ -17,7 +17,12 @@ interface GraphRefusals {
   scheduleUsedUp: boolean;
   /** Each refusing member, and whether a whole schedule of requests has waited for it already. */
   readonly peers: Map<string, boolean>;
+  /** Peers that refused or failed our last request, in any graph, joined or not; the oldest goes first. */
+  readonly unanswered: Set<string>;
 }
+
+/** Per graph; a request goes to at most 64 peers. */
+const MAX_UNANSWERED_PEERS = 256;
 
 const refusalsByAgent = new WeakMap<object, Map<string, GraphRefusals>>();
 
@@ -26,14 +31,15 @@ const refusalsByAgent = new WeakMap<object, Map<string, GraphRefusals>>();
  * by a timeout for example, says nothing new about the peer: what was noted before stays.
  */
 export function noteReplayAnswer(agent: object, contextGraphId: string, peerId: string, joined: boolean, error?: unknown): void {
-  const refusals = refusalsByAgent.get(agent)?.get(contextGraphId);
-  if (!joined || !(error instanceof Rfc64PeerRefusedReplayErrorV1)) {
-    const notAllowedByUs = error instanceof Rfc64PublicCatalogTransportErrorV1 && error.code === 'catalog-transport-policy-denied';
-    if (!joined || error === undefined || notAllowedByUs) refusals?.peers.delete(peerId);
-    return;
-  }
-  const { peers } = refusals ?? refusalsOf(agent, contextGraphId);
-  if (!peers.has(peerId)) peers.set(peerId, false);
+  const refused = error instanceof Rfc64PeerRefusedReplayErrorV1;
+  const notAllowedByUs = !refused && error instanceof Rfc64PublicCatalogTransportErrorV1
+    && error.code === 'catalog-transport-policy-denied';
+  const answeredOrOut = error === undefined || notAllowedByUs;
+  const graph = answeredOrOut ? refusalsByAgent.get(agent)?.get(contextGraphId) : refusalsOf(agent, contextGraphId);
+  if (answeredOrOut) graph?.unanswered.delete(peerId);
+  else if (graph !== undefined) noteUnanswered(graph.unanswered, peerId);
+  if (!joined || answeredOrOut) graph?.peers.delete(peerId);
+  else if (refused && !graph?.peers.has(peerId)) graph?.peers.set(peerId, false);
 }
 
 /**
@@ -67,9 +73,17 @@ export function endReplaySchedule(agent: object, contextGraphId: string, policyD
   for (const peer of graph.peers.keys()) graph.peers.set(peer, true);
 }
 
+/** Whether the peer gave no answer to our last request; a new request is then the caller's. */
+export function takeUnansweredPeer(agent: object, contextGraphId: string, peerId: string): boolean {
+  return refusalsByAgent.get(agent)?.get(contextGraphId)?.unanswered.delete(peerId) === true;
+}
+
 /** The last connection to the peer closed. */
 export function forgetRefusingPeer(agent: object, peerId: string): void {
-  for (const { peers } of refusalsByAgent.get(agent)?.values() ?? []) peers.delete(peerId);
+  for (const { peers, unanswered } of refusalsByAgent.get(agent)?.values() ?? []) {
+    peers.delete(peerId);
+    unanswered.delete(peerId);
+  }
 }
 
 /** This node no longer follows the graph. */
@@ -77,10 +91,16 @@ export function forgetReplayRefusals(agent: object, contextGraphId: string): voi
   refusalsByAgent.get(agent)?.delete(contextGraphId);
 }
 
+function noteUnanswered(unanswered: Set<string>, peerId: string): void {
+  unanswered.delete(peerId);
+  unanswered.add(peerId);
+  if (unanswered.size > MAX_UNANSWERED_PEERS) unanswered.delete(unanswered.values().next().value!);
+}
+
 function refusalsOf(agent: object, contextGraphId: string): GraphRefusals {
   let graphs = refusalsByAgent.get(agent);
   if (graphs === undefined) refusalsByAgent.set(agent, graphs = new Map());
   let graph = graphs.get(contextGraphId);
-  if (graph === undefined) graphs.set(contextGraphId, graph = { scheduleUsedUp: false, peers: new Map() });
+  if (graph === undefined) graphs.set(contextGraphId, graph = { scheduleUsedUp: false, peers: new Map(), unanswered: new Set() });
   return graph;
 }

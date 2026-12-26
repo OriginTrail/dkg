@@ -204,6 +204,36 @@ describe('an agent answering a peer\'s replay request it cannot serve now', () =
     expect(newFollower.mock.calls).toEqual([[CONTEXT_GRAPH_ID, requester.peerId]]);
   });
 
+  it('asks a peer back over the same connection when that peer had not answered, and only then', async () => {
+    const { responder, requester, connect } = await liveReplayPair();
+    const snapshot = requester.readAcceptedRfc64CatalogAccessSnapshotV1(CONTEXT_GRAPH_ID)!;
+    vi.spyOn(requester, 'readAcceptedRfc64CatalogAccessSnapshotV1')
+      .mockReturnValue({ ...snapshot, policy: { ...snapshot.policy, accessPolicy: 1 } } as never);
+    const queue = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
+    const requestPeer = () => (requester as any).rfc64CatalogReplayTransportV1().requestPeer(CONTEXT_GRAPH_ID, responder.peerId);
+    await connect();
+    // The connection's own request first, so that it does not count below.
+    await vi.waitFor(() => expect(queue).toHaveBeenCalled(), { timeout: 5_000 });
+    await requestPeer();
+    queue.mockReturnValue(Object.freeze({ status: 'busy' }) as never);
+    await expect(requestPeer()).rejects.toThrow('catalog-transport-overloaded');
+    queue.mockRestore();
+
+    const answered = vi.spyOn(responder, 'tryQueueRfc64CatalogHeadReplayV1');
+    const askBack = vi.spyOn(requester, 'continueRfc64CatalogHeadReplayRecoveryV1');
+    const askRequester = () => (responder as any).rfc64PublicCatalogServiceV1.requestCatalogHeadReplay({
+      remotePeerId: requester.peerId, networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID,
+    });
+    await askRequester();
+    await vi.waitFor(() => expect(askBack).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    await askBack.mock.results[0]!.value;
+    expect(answered.mock.calls).toEqual([[requester.peerId, expect.objectContaining({ contextGraphId: CONTEXT_GRAPH_ID })]]);
+
+    await askRequester();
+    expect(askBack).toHaveBeenCalledTimes(1);
+    expect(answered).toHaveBeenCalledTimes(1);
+  });
+
   it('GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver', async () => {
     const { startAgent, stopAgent } = replayHarness();
     const requester = await startAgent({ name: 'replay-requester', activation: rfc64RolloutActivation('catalog') });
