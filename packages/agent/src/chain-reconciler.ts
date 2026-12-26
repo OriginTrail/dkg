@@ -327,9 +327,15 @@ function planOrdinalPass(
         return Math.max(currentWatermark, historicalOrdinals[0] ?? currentWatermark);
       }
       if (usesRecentLane) {
-        return hasUnvisitedCandidates
-          ? Math.max(currentWatermark, historicalContinuationOrdinal)
-          : currentWatermark;
+        if (!hasUnvisitedCandidates) return currentWatermark;
+        // The newest assets are fetched first, so the requests can run out before
+        // the older ones of this pass. The next pass starts at the first of those:
+        // passed over, it would wait until the scan starts again at a sweep.
+        const next = recovery.kind === 'ordinal-continuation'
+          && historicalOrdinals.includes(recovery.continuationOrdinal)
+          ? recovery.continuationOrdinal
+          : historicalContinuationOrdinal;
+        return Math.max(currentWatermark, next);
       }
       if (recovery.kind === 'ordinal-continuation') {
         return Math.max(currentWatermark, recovery.continuationOrdinal);
@@ -640,7 +646,8 @@ export async function reconcileContextGraph(
     // continuation is ordered by recovery priority, not by chain ordinal. It
     // must never become the durable scan cursor: on a growing graph that would
     // move the cursor near the head and starve the untouched historical gap.
-    // Advance only from the oldest-side slice. The recovery continuation still
+    // Advance only from the oldest-side slice, and not past an asset of it that
+    // the executor had no request left for. The recovery continuation still
     // contributes to the continuation decision below, while pending outcomes
     // remain in the inventory and are revisited on a later historical cycle.
     const nextScanOrdinal = passPlan.nextScanOrdinal({

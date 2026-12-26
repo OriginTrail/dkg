@@ -473,6 +473,39 @@ describe('reconcileContextGraph — sweep', () => {
     ]]);
   });
 
+  it('goes on with the older assets it had no request left for, without waiting for the next sweep', async () => {
+    // A first download: each pass chooses the oldest three and the newest seven missing assets,
+    // and gets the first eight of them, the newest first.
+    const fetched: number[][] = [];
+    const { deps } = makeDeps({
+      getKCCount: async () => 24,
+      maxOrdinalsPerPass: 10,
+      recentOrdinalsPerPass: 7,
+      reconcileOrdinal: async (_cg, _onchain, ordinal) => ({ status: 'pending', recovery: recoveryTarget(ordinal) }),
+      recoverPendingOrdinals: async (_cg, _onchain, targets) => {
+        const batch = targets.slice(0, 8).map(({ ordinal }) => ordinal);
+        fetched.push(batch);
+        return {
+          outcomes: new Map(batch.map((ordinal) => [ordinal, { status: 'reconciled', blockNumber: 100 } as OrdinalOutcome])),
+          attemptedOrdinals: batch,
+          continuationOrdinal: targets[8]?.ordinal,
+          hasImmediateRecoveryWork: false,
+        };
+      },
+    });
+    const state = createCursorState(0);
+
+    let result = await reconcileContextGraph(deps, state, 'cg', 1n);
+    while (result.shouldContinueImmediately) result = await reconcileContextGraph(deps, state, 'cg', 1n);
+
+    expect(fetched).toEqual([
+      [23, 22, 21, 20, 19, 18, 17, 0],
+      [16, 15, 14, 13, 12, 11, 10, 1],
+      [2, 3, 4, 5, 6, 7, 8, 9],
+    ]);
+    expect(result.pending).toBe(0);
+  });
+
   it('never lets recent recovery continuation starve history while the head grows', async () => {
     let head = 30;
     let pass = 0;
