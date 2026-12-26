@@ -1297,7 +1297,7 @@ export class DKGAgentBase {
   /** Such promotions waiting for a slot. */
   protected readonly storageAckPriorVersionQueue = new Map<string, {
     candidate: import('./vm-promotion-audit.js').StorageAckLedgerCandidate;
-    onChainId: string;
+    onChainId: string; requestingPeerId?: string;
   }>();
   protected readonly hostingNamespace = new HostingNamespaceResolver();
   /** When the gate first declined a namespace for a dormant subscription row. */

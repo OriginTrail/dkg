@@ -26,6 +26,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 import { withOwnedRpcRequestContext, withRpcRequestContext } from '@origintrail-official/dkg-chain';
+import { runBoundedOperation } from './bounded-operation.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
@@ -81,6 +82,8 @@ const STORAGE_ACK_LEDGER_TOUCHED_GRAPHS: readonly string[] =
   Object.freeze([STORAGE_ACK_LEDGER_GRAPH]);
 /** Per-asset promotions requested by declined update ACKs that run at once. */
 const PRIOR_VERSION_PROMOTION_CONCURRENCY = 8;
+/** One asking peer keeps a slot no longer than this; a publisher asks again for about 25 s. */
+const PRIOR_VERSION_FETCH_TIMEOUT_MS = 15_000;
 /** Further requests queue (single-flight per asset); beyond this they are left to the lanes. */
 const PRIOR_VERSION_PROMOTION_QUEUE_MAX = 512;
 /**
@@ -1160,7 +1163,8 @@ export class VmPromotionMethods extends DKGAgentBase {
   /**
    * An update ACK was declined because the version it would replace is not in
    * this core's VM yet. That version is registered on chain (an update needs
-   * it), so promote it now with a per-asset reconcile. A publisher is waiting
+   * it), so promote it now with a per-asset reconcile, or fetch it from the
+   * asking peer when this core's copy is gone. A publisher is waiting
    * on this (about 31 s of retries on 10.0.18), so it runs in the foreground
    * RPC class at authority admission priority and the normal store lane,
    * ahead of the background catch-up walk. Single-flight per asset, a few at
@@ -1192,6 +1196,7 @@ export class VmPromotionMethods extends DKGAgentBase {
         ...(request.subGraphName ? { subGraphName: request.subGraphName } : {}),
       },
       onChainId: request.contextGraphId,
+      ...(request.requestingPeerId ? { requestingPeerId: request.requestingPeerId } : {}),
     });
     this.drainStorageAckPriorVersionQueue();
   }
@@ -1207,11 +1212,12 @@ export class VmPromotionMethods extends DKGAgentBase {
     ) {
       const [key, next] = this.storageAckPriorVersionQueue.entries().next().value as [
         string,
-        { candidate: StorageAckLedgerCandidate; onChainId: string },
+        { candidate: StorageAckLedgerCandidate; onChainId: string; requestingPeerId?: string },
       ];
       this.storageAckPriorVersionQueue.delete(key);
       const flight: Promise<unknown> = this.runStorageAckPriorVersionPromotion(
-        () => this.reconcileStorageAckCopy(next.candidate, next.onChainId),
+        async () => await this.reconcileStorageAckCopy(next.candidate, next.onChainId)
+          || await this.fetchStorageAckPriorVersion(next.candidate, next.requestingPeerId),
       )
         .catch(() => false)
         .finally(() => {
@@ -1222,6 +1228,33 @@ export class VmPromotionMethods extends DKGAgentBase {
         });
       this.storageAckPriorVersionFlights.set(key, flight);
     }
+  }
+
+  /**
+   * The held copy is not the version on chain any more: newer shared content
+   * replaced it before this core had confirmed it. The peer that asks for the
+   * next signature has published that version, so fetch it from there. The
+   * exact fetch checks the content against the chain's root and version before
+   * it stores anything. Returns whether this core now holds the version.
+   */
+  async fetchStorageAckPriorVersion(
+    this: DKGAgent, { namespace, kaUal, assertionVersion }: StorageAckLedgerCandidate, peerId: string | undefined,
+  ): Promise<boolean> {
+    if (!peerId || peerId === this.peerId) return false;
+    const label = `Fetch of version ${assertionVersion} of ${kaUal} from ${peerId.slice(-8)}, which asks for a signature for the next one,`;
+    let outcome = 'did not bring it';
+    try {
+      await runBoundedOperation((signal) => this.fetchContextGraphAssets(namespace, [kaUal],
+        { peerIds: [peerId], signal, exactFetchPurpose: 'vm-update-refresh' }), { timeoutMs: PRIOR_VERSION_FETCH_TIMEOUT_MS, label });
+    } catch (error) {
+      outcome = `failed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    // The fetch reports a copy beside newer shared content as missing, so the confirmed copy is the answer.
+    const local = await this.readVmRefreshLocalState(namespace, kaUal);
+    const isHeld = local.kind === 'confirmed' && local.assertionVersion >= assertionVersion;
+    if (isHeld) await this.store.flush?.({ priority: 'normal', source: 'agent.priorVersionFetch.flush' });
+    this.log.info(createOperationContext('system'), `${label} ${isHeld ? 'brought it' : outcome}`);
+    return isHeld;
   }
 
   /** The lane a declined update's prior-version promotion runs in (see {@link promoteStorageAckPriorVersion}). */

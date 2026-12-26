@@ -3970,7 +3970,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this: DKGAgent,
     localCgId: string,
     requestedUals: readonly string[],
-    options: { peerIds?: readonly string[] } = {},
+    options: { peerIds?: readonly string[]; signal?: AbortSignal; exactFetchPurpose?: 'vm-update-refresh' } = {},
   ): Promise<ContextGraphAssetFetchResult> {
     if (this.started && (!this.vmReconcileRuntimeReady || this.graphScopedStoreClosed)) {
       throw new VmReconcileQueueClosedError();
@@ -3981,7 +3981,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       throw new ContextGraphNotFoundError(localCgId);
     }
     const lifecycleGeneration = this.workLifetime.generation;
-    const signal = this.workLifetime?.signal;
+    const lifetime = this.workLifetime?.signal;
+    const signal = options.signal && lifetime ? AbortSignal.any([options.signal, lifetime]) : options.signal ?? lifetime;
     const isCurrent = (): boolean => {
       const current = this.subscribedContextGraphs.get(localCgId);
       return !this.vmReconcileRotationClosed
@@ -4024,6 +4025,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         isCurrent,
         ...(signal ? { signal } : {}),
         ...(options.peerIds === undefined ? {} : { peerIds: options.peerIds }),
+        ...(options.exactFetchPurpose === undefined ? {} : { exactFetchPurpose: options.exactFetchPurpose }),
         ...(subscription.onChainId ? { expectedOnChainId: subscription.onChainId } : {}),
       },
     );
