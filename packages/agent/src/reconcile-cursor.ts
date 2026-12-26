@@ -108,6 +108,17 @@ export function createCursorState(watermark = 0): CursorState {
   };
 }
 
+/** A copy for one pass to work on. What the live cursor takes over of it is decided when the pass ends. */
+export function copyCursor(state: CursorState): CursorState {
+  return { ...state, ahead: new Map(state.ahead) };
+}
+
+/** Go on scanning where `pass` left off, though never below the watermark. */
+export function adoptScan(state: CursorState, pass: CursorState): void {
+  state.scanOrdinal = Math.max(state.watermark, pass.scanOrdinal);
+  state.passedOver = pass.passedOver;
+}
+
 /** Start the fair scan again at the watermark, with everything still missing ahead of it. */
 export function restartScan(state: CursorState): void {
   state.scanOrdinal = state.watermark;

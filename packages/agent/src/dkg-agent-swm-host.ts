@@ -304,7 +304,7 @@ import {
   askVmReconcileAgainAfterOvertakenPass,
   VmReconcileOvertakenError,
 } from './internal/vm-reconcile-overtaken-pass.js';
-import { CONFIRMATION_AGE_MS, createCursorState, type CursorState } from './reconcile-cursor.js';
+import { adoptScan, CONFIRMATION_AGE_MS, copyCursor, createCursorState, type CursorState } from './reconcile-cursor.js';
 import { resolveVmRecoveryExperimentPolicy } from './vm-recovery-experiment-policy.js';
 import { VmRecoveryTimingObserver } from './vm-recovery-timing-observer.js';
 import {
@@ -4364,12 +4364,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // Reconcile on a private cursor snapshot. The caller-facing abort race may
       // finish before an adapter physically settles; a stale continuation must
       // never mutate the live cursor or persist a watermark into a new binding.
-      const workingCursor: CursorState = {
-        watermark: target.cursor.watermark,
-        ahead: new Map(target.cursor.ahead),
-        scanOrdinal: target.cursor.scanOrdinal,
-        passedOver: target.cursor.passedOver,
-      };
+      const workingCursor = copyCursor(target.cursor);
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
@@ -4406,8 +4401,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
               target.cursor.ahead.set(heldOrdinal, observedBlock);
             }
           }
-          target.cursor.scanOrdinal = Math.max(target.cursor.watermark, workingCursor.scanOrdinal);
-          target.cursor.passedOver = workingCursor.passedOver;
+          adoptScan(target.cursor, workingCursor);
         }
         throw err;
       }
@@ -4435,8 +4429,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       target.cursor.watermark = workingCursor.watermark;
       target.cursor.ahead = new Map(workingCursor.ahead);
-      target.cursor.scanOrdinal = workingCursor.scanOrdinal;
-      target.cursor.passedOver = workingCursor.passedOver;
+      adoptScan(target.cursor, workingCursor);
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {

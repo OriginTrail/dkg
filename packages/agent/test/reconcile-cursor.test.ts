@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
+  adoptScan,
+  copyCursor,
   createCursorState,
   recordCompletion,
   absorbConfirmed,
@@ -164,5 +166,25 @@ describe('reconcile-cursor — what the scan went past', () => {
     const s = scanned([1], true);
     notePassedOver(s, [3, 12], true);
     expect(s.passedOver?.ordinals).toEqual(new Set([1, 3]));
+  });
+
+  it('goes with the copy a pass works on, and back when the pass has ended', () => {
+    const live = scanned([1], false);
+    const pass = copyCursor(live);
+    pass.ahead.set(11, { blockNumber: 7 });
+    pass.scanOrdinal = 13;
+    notePassedOver(pass, [12], true);
+    expect(live).toEqual({ ...scanned([1], false), ahead: new Map() });
+
+    adoptScan(live, pass);
+    expect(live).toMatchObject({
+      watermark: 0, scanOrdinal: 13, passedOver: { ordinals: new Set([1, 12]), progressed: true },
+    });
+    // What the pass completed is not the scan's.
+    expect(live.ahead.size).toBe(0);
+    // The scan never goes on below the watermark.
+    const further = createCursorState(20);
+    adoptScan(further, pass);
+    expect(further.scanOrdinal).toBe(20);
   });
 });

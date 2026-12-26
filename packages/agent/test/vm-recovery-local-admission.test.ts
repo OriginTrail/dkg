@@ -246,16 +246,25 @@ describe('VM recovery under node-local admission pressure', () => {
     const { h, internals } = await reconcilingHost({ targetCount: 15, maxOrdinalsPerPass: 10 });
     const look = h.internals.reconcileChainOrdinal;
     let refuse = true;
+    const looked: number[][] = [];
     h.internals.reconcileChainOrdinal = async (...args) => {
+      looked.at(-1)!.push(args[2]);
       if (args[2] === 4 && refuse) throw new Error('chain read refused');
       return look(...args);
     };
-    const pass = async () => (await internals.executeVmReconcileForCg(localCgId, 'live')).result;
+    const pass = async () => {
+      looked.push([]);
+      return (await internals.executeVmReconcileForCg(localCgId, 'live')).result;
+    };
     try {
       await expect(pass()).rejects.toThrow('chain read refused');
       refuse = false;
       expect(await pass()).toMatchObject({ pending: 5, shouldContinueImmediately: true });
       expect(await pass()).toMatchObject({ pending: 0, shouldContinueImmediately: false });
+      // The scan went on where that pass had to stop, and only then came back for its assets.
+      expect(looked.map((ordinals) => [...new Set(ordinals)])).toEqual([
+        [0, 1, 2, 3, 4], [5, 6, 7, 8, 9, 10, 11, 12, 13, 14], [0, 1, 2, 3, 4],
+      ]);
     } finally {
       await h.agent.stop();
     }
