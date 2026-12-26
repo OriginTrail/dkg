@@ -73,6 +73,15 @@ export class Rfc64SwmInventoryCatalogReconcilerErrorV1 extends Error {
   }
 }
 
+/** Which assets come first when a catalog has too few rows, by their UAL. */
+export interface Rfc64ListedKaUalsV1 {
+  readonly listed: ReadonlySet<string>;
+  /** What the last version took off: a listed asset that is being revised is among them. */
+  readonly leftOut: ReadonlySet<string>;
+  /** Chosen for the catalog before, by a projection that is not finished. */
+  readonly claimed: ReadonlySet<string>;
+}
+
 export interface PrepareRfc64SwmInventoryCatalogTargetInputV1 {
   readonly snapshot: LocalSwmInventorySnapshot | PagedCatalogEvidence;
   readonly signal?: AbortSignal;
@@ -86,10 +95,10 @@ export interface PrepareRfc64SwmInventoryCatalogTargetInputV1 {
    * The assets the author's catalog holds now, for a catalog that may leave shares waiting. An
    * inventory with more shares than a catalog has rows is refused without it. With it the catalog
    * keeps every asset it holds that the author still shares, whatever is shared later. Its free
-   * rows go to the claimed ones first, whose row an unfinished projection has taken off, and then to
-   * the shares that have waited longest.
+   * rows go to what the last version took off, then to what an unfinished projection has chosen, and
+   * then to the shares that have waited longest.
    */
-  readonly listedKaUals?: () => Promise<Readonly<{ listed: ReadonlySet<string>; claimed: ReadonlySet<string> }>>;
+  readonly listedKaUals?: () => Promise<Rfc64ListedKaUalsV1>;
   /** Resolve the exact durable shared projection and seal named by one signed row. */
   readonly resolveAsset: (
     row: Readonly<SwmAuthorInventoryRowV1>,
@@ -180,16 +189,17 @@ export function listableSwmInventoryRowsV1(rows: readonly Readonly<SwmAuthorInve
 
 /**
  * Members drop their copy of an asset that leaves the catalog, so the rows it holds stay first, then
- * those being revised. What is free goes to the oldest of the others, in inventory order where two
- * were shared at one time.
+ * those being revised, whose place no older share may take. What is free goes to the oldest of the
+ * others, in inventory order where two were shared at one time.
  */
 function fillCatalogRows(
   listable: readonly Readonly<SwmAuthorInventoryRowV1>[],
-  { listed, claimed }: Readonly<{ listed: ReadonlySet<string>; claimed: ReadonlySet<string> }>,
+  { listed, leftOut, claimed }: Rfc64ListedKaUalsV1,
 ): readonly Readonly<SwmAuthorInventoryRowV1>[] {
   const chosen = new Set(listable.filter(({ kaUal }) => listed.has(kaUal)));
+  const claim = ({ kaUal }: Readonly<SwmAuthorInventoryRowV1>) => leftOut.has(kaUal) ? 2 : claimed.has(kaUal) ? 1 : 0;
   const waiting = listable.filter((row) => !chosen.has(row)).sort((left, right) => (
-    Number(claimed.has(right.kaUal)) - Number(claimed.has(left.kaUal)) || Number(BigInt(left.sharedAt) - BigInt(right.sharedAt))
+    claim(right) - claim(left) || Number(BigInt(left.sharedAt) - BigInt(right.sharedAt))
   ));
   for (const row of waiting.slice(0, RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1 - chosen.size)) chosen.add(row);
   return listable.filter((row) => chosen.has(row));
