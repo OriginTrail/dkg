@@ -1,6 +1,6 @@
 {
   "name": "@origintrail-official/dkg-network-sim",
-  "version": "10.2.6",
+  "version": "10.2.7",
   "private": true,
   "type": "module",
   "scripts": {
