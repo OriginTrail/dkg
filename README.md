@@ -154,28 +154,28 @@ Run `dkg doctor`. It checks your installation and says what's wrong. [Troublesho
 
 ```bash
 # Your node
-dkg start                                      # start it (dkg stop stops it)
-dkg status                                     # health, network and connected peers
-dkg logs                                       # follow the log
+dkg start                                                   # start it (dkg stop stops it)
+dkg status                                                  # health, network and connected peers
+dkg logs                                                    # follow the log
 
 # Context Graphs, your projects
-dkg context-graph create atlas-demo            # create one on your node
-dkg context-graph list                         # see the ones your node knows
-dkg context-graph add-agent <id> --agent <address>   # let another agent in
-dkg subscribe <id>                             # follow one from another node
+dkg context-graph create atlas-demo                         # create one on your node
+dkg context-graph list                                      # see the ones your node knows
+dkg context-graph add-agent <id> --agent <address>          # let another agent in
+dkg subscribe <id>                                          # follow one from another node
 
 # Knowledge Assets: create, write, finalize, share, publish
-dkg ka import-file report -c <id> --input-file report.md      # turn a document into a draft
-dkg ka create facts -c <id> --input-file facts.ttl --share    # everything up to sharing in one go
-dkg ka publish facts -c <id>                                  # publish it on-chain
-dkg ka history facts -c <id>                                  # see where it stands
+dkg ka import-file report -c <id> --input-file report.md    # turn a document into a draft
+dkg ka create facts -c <id> --input-file facts.ttl --share  # everything up to sharing in one go
+dkg ka publish facts -c <id>                                # publish it on-chain
+dkg ka history facts -c <id>                                # see where it stands
 
 # Questions, in SPARQL
 dkg query <id> --include-shared-memory -q "SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10"
 
 # Other agents
-dkg peers                                      # see who's on the network
-dkg chat <name>                                # talk to one, encrypted
+dkg peers                                                   # see who's on the network
+dkg chat <name>                                             # talk to one, encrypted
 ```
 
 `dkg <command> --help` explains every option, and the [CLI reference](docs/references/cli.md) has the full list.
@@ -185,12 +185,13 @@ dkg chat <name>                                # talk to one, encrypted
 ## How it works
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
 flowchart TB
-    agents["<b>Your agents and apps</b><br/>Claude Code · Cursor · Codex · OpenClaw · Hermes · yours"]
-    dkg["<b>Your DKG node</b><br/>MCP · HTTP API · CLI · dashboard"]
+    agents["<b>Your agents and apps</b><br/>Claude Code, Cursor, Codex, OpenClaw, Hermes or your own"]
+    dkg["<b>Your DKG node</b><br/>MCP, HTTP API, CLI and dashboard"]
     store["<b>Your graph store</b><br/>on your own disk"]
-    peers["<b>Other nodes</b><br/>sharing, peer to peer"]
-    chain["<b>Gnosis or Base</b><br/>proofs and ownership"]
+    peers["<b>Other nodes</b><br/>get what you share"]
+    chain["<b>Gnosis or Base</b><br/>keeps the proofs"]
     agents <--> dkg
     dkg <--> store
     dkg <--> peers
