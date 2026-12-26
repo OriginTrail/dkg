@@ -148,7 +148,7 @@ One graph can also be stuck while the node stores assets for others. If `graphs_
 
 | Field | Meaning |
 | --- | --- |
-| `graphs_recovering` | Graphs that the node could not confirm as complete, read when the line is written: the last attempt asked at least one peer and ended early, or a running attempt has stored assets and is not done. An attempt that ended because no sync slot was free counts only when the last peer it asked had failed or refused. A graph is complete when the node holds everything that the answering peer lists for it. |
+| `graphs_recovering` | Graphs that the node could not confirm as complete, read when the line is written: the last attempt asked at least one peer and ended early, or an attempt has stored assets and the graph is not done, also while the transfer still runs. An attempt that ended because no sync slot was free counts only when the last peer it asked had failed or refused. A graph is complete when the node holds everything that the answering peer lists for it. |
 | `graphs_reached` | Graphs confirmed as complete after durable sync had stored something for them. |
 | `assets_stored`, `stored_graphs` | Knowledge Assets that durable sync stored and whose content the node did not hold in that version, and their graphs. Reading or writing again what the node already holds does not count, nor does writing an asset again whose stored copy could not be read. |
 | `durable_deferrals`, `deferred_graphs` | Times a sync of Verifiable Memory was put off because no sync slot was free, and the graphs. A waiting graph asks again at least every 75 seconds, and each time counts. Checks of complete graphs wait here too. |
@@ -156,11 +156,11 @@ One graph can also be stuck while the node stores assets for others. If `graphs_
 | `probe_failures`, `probe_failed_peers` | Identity probes that failed, for recovery or for other work, and the peers. This includes peers whose identity proof was rejected, for example because they belong to another network. The warnings `Network identity probe for` and `Rejected peer` name the peers and the reason. |
 | `store_busy_scans` | Chain event scans put off because the store was too busy for background work, by poll lane, or `-`. Look at `store` pressure. |
 
-All fields except `graphs_recovering` cover the time since the previous line was due, and in the first five minutes also the start of the daemon. `graphs_recovering` counts every such graph. The other numbers of graphs and peers stop at 1,024; `1024+` means that many or more. The line names no graph and no peer. When no graph is recovering and nothing was counted, no line is logged, except one after the last line with graphs recovering.
+All fields except `graphs_recovering` cover the last `interval_s` seconds, and in the first line after the start also the start of the daemon. `graphs_recovering` counts every such graph. The other numbers of graphs and peers stop at 1,024; `1024+` means that many or more. The line names no graph and no peer. When no graph is recovering and nothing was counted, no line is logged, except one after the last line with graphs recovering.
 
 `graphs_recovering=0` does not prove that every graph is complete. These are not in the line:
 
-- graphs that still wait for their first transfer or have it running;
+- graphs that still wait for their first transfer, or have it running and have stored nothing yet;
 - graphs for which no peer could be asked;
 - graphs of which the node has stored nothing, when the last peer it asked had nothing. The peer that has the graph may have failed just before, so also look for the `Sync for context graph` warning when there is no line;
 - Shared Working Memory, graphs synced through a catalog, and snapshot downloads.

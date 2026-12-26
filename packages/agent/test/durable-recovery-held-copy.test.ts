@@ -139,21 +139,32 @@ describe('recovering a graph-scoped copy this node already holds', () => {
   it('replaces a copy with more rows than expected, although two of the rows read are one value', async () => {
     const { store, writes } = await heldCopy();
     const query = store.query.bind(store);
+    const reads: Array<{ held: string[]; answered: string[] }> = [];
     vi.spyOn(store, 'query').mockImplementation(async (sparql: string, options?: QueryOptions) => {
+      if (!options?.source?.endsWith('.heldCopy')) return query(sparql, options);
       const limit = / LIMIT (\d+)$/.exec(sparql);
-      if (!options?.source?.endsWith('.heldCopy') || limit === null) return query(sparql, options);
-      const result = await query(sparql.slice(0, limit.index), options);
+      const result = await query(limit ? sparql.slice(0, limit.index) : sparql, options);
       if (result.type !== 'bindings') return result;
-      // This store keeps both forms of a value, and a further row that only an unlimited read reaches.
+      // This store keeps both forms of a value, and a further row that only a longer read reaches.
       const [first] = result.bindings;
       const stored = [...result.bindings, { ...first!, o: `${first!.o}^^<${XSD}string>` }, { ...first!, o: '"further"' }];
-      return { ...result, bindings: stored.slice(0, Number(limit[1])) };
+      const bindings = stored.slice(0, limit ? Number(limit[1]) : undefined);
+      reads.push({ held: result.bindings.map(row => row.o!), answered: bindings.map(row => row.o!) });
+      return { ...result, bindings };
     });
+    const onContentAdded = vi.fn();
 
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true }))
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true, onContentAdded }))
       .resolves.toBe('applied');
 
+    // One row more than expected was read, and it is one of the values again: only the number of rows
+    // tells this copy apart, and writing it again adds no content.
+    expect(reads).toHaveLength(1);
+    const { held, answered } = reads[0]!;
+    expect([...held].sort()).toEqual(dataQuads(1).map(quad => quad.object));
+    expect(answered).toEqual([...held, `${held[0]}^^<${XSD}string>`]);
     expect(writes).toHaveBeenCalledOnce();
+    expect(onContentAdded).not.toHaveBeenCalled();
   });
 
   /** One moment in two forms, which Oxigraph keeps as two rows and the Merkle leaf as one. */

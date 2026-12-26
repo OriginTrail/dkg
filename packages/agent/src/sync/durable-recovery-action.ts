@@ -27,6 +27,12 @@ export type RecoveryActionDecision =
   | { readonly next: 'next-peer'; readonly accounting: 'failure' }
   | { readonly next: 'deferred'; readonly accounting: 'unchanged' };
 
+export type RecoveryActionOutcome = RecoveryActionDecision & {
+  readonly diagnostics: DurableRecoveryDiagnostics;
+  /** Whether local admission let the action start. */
+  readonly admission: DurableSyncAdmissionOutcome;
+};
+
 /**
  * What an action showed of its graph, for the figures of the `sync_progress` line:
  * - `no-verdict`: nothing. No peer was asked, or the same one is asked again.
@@ -36,22 +42,7 @@ export type RecoveryActionDecision =
  */
 export type RecoveryObservation = 'no-verdict' | 'answered' | 'failed' | 'complete' | 'empty';
 
-export type RecoveryActionOutcome = RecoveryActionDecision & {
-  readonly diagnostics: DurableRecoveryDiagnostics;
-  /** Whether local admission let the action start. */
-  readonly admission: DurableSyncAdmissionOutcome;
-  readonly observation: RecoveryObservation;
-};
-
-export function recoveryActionOutcome(
-  decision: RecoveryActionDecision, admission: DurableSyncAdmissionOutcome, diagnostics: DurableRecoveryDiagnostics,
-): RecoveryActionOutcome {
-  return { ...decision, admission, diagnostics, observation: observationOf(decision, admission, diagnostics) };
-}
-
-function observationOf(
-  { next, accounting }: RecoveryActionDecision, admission: DurableSyncAdmissionOutcome, diagnostics: DurableRecoveryDiagnostics,
-): RecoveryObservation {
+export function observationOf({ next, accounting, admission, diagnostics }: RecoveryActionOutcome): RecoveryObservation {
   if (next === 'terminal') return (diagnostics.emptyResponses ?? 0) > 0 ? 'empty' : 'complete';
   // A slice that threw reports no admission, but says that its peer failed.
   const asked = admission === 'work-started' || (diagnostics.failedPeers ?? 0) > 0;

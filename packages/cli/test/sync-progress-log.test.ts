@@ -143,7 +143,7 @@ describe('startSyncProgressLog', () => {
     expect(SYNC_PROGRESS_LOG_INTERVAL_MS).toBe(5 * 60_000);
   });
 
-  it('keeps the figures of an interval for the next line when the agent cannot say what recovers', () => {
+  it('keeps an interval, its figures and its time, for the next line when the agent cannot say what recovers', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
     const lines: string[] = [];
     const graphsRecovering = vi.fn(() => 2).mockImplementationOnce(() => { throw new Error('agent stopped'); });
@@ -152,11 +152,13 @@ describe('startSyncProgressLog', () => {
     syncProgressUsage.recordDurableDeferral('graph-1');
     vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS);
     expect(lines).toEqual([]);
-    vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS);
+    vi.advanceTimersByTime(2 * SYNC_PROGRESS_LOG_INTERVAL_MS);
     log.stop();
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain(' graphs_recovering=2 ');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain(' interval_s=600 graphs_recovering=2 ');
     expect(lines[0]).toContain(' durable_deferrals=1 ');
+    expect(lines[1]).toContain(' interval_s=300 graphs_recovering=2 ');
+    expect(lines[1]).toContain(' durable_deferrals=0 ');
   });
 
   it('writes the closing line at the next interval when writing it failed', () => {

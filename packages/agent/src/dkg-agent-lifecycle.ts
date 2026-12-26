@@ -3,7 +3,7 @@ import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
-import { durableRecoveryProgressOf } from './sync/durable-recovery-progress.js';
+import type { DurableRecoveryProgress } from './sync/durable-recovery-progress.js';
 import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -748,10 +748,10 @@ const inFlightSyncPageFetchesByAgent = new WeakMap<DKGAgent, InFlightSyncPageFet
 const syncPageSizeProfilesByAgent = new WeakMap<DKGAgent, SyncPageSizeProfileCache>();
 const alreadyMemberDelegationRefreshChains = new WeakMap<DKGAgent, Map<string, Promise<void>>>();
 const durableRecoveryRunnersByAgent = new WeakMap<DKGAgent, DurableRecoveryRunner>();
-function durableRecoveryRunnerFor(agent: DKGAgent): DurableRecoveryRunner {
+function durableRecoveryRunnerFor(agent: DKGAgent, progress: DurableRecoveryProgress): DurableRecoveryRunner {
   let runner = durableRecoveryRunnersByAgent.get(agent);
   if (!runner) {
-    runner = new DurableRecoveryRunner({ progress: durableRecoveryProgressOf(agent) });
+    runner = new DurableRecoveryRunner({ progress });
     durableRecoveryRunnersByAgent.set(agent, runner);
   }
   return runner;
@@ -6565,7 +6565,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     } = {},
   ): Promise<DurableRecoveryExecution> {
     const ctx = createOperationContext('sync');
-    return durableRecoveryRunnerFor(this).run({
+    return durableRecoveryRunnerFor(this, this.durableRecoveryProgress).run({
       contextGraphId,
       options,
       dependencies: {
@@ -6626,17 +6626,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     });
   }
 
-  /** The graphs that durable sync keeps up to date on this node. */
-  recoverySyncScope(this: DKGAgent): ReadonlySet<string> {
-    return new Set(this.config.syncContextGraphs);
-  }
-
   /**
    * How many graphs of this node's sync scope durable recovery could not confirm as complete, for
    * the daemon's `sync_progress` line. Graphs that left the scope are forgotten here.
    */
   countRecoveringContextGraphs(this: DKGAgent): number {
-    return durableRecoveryProgressOf(this).recoveringGraphs();
+    return this.durableRecoveryProgress.recoveringGraphs();
   }
 
   /**

@@ -39,8 +39,14 @@ export class DurableRecoveryProgress {
   assetStored(contextGraphId: string): void {
     syncProgressUsage.recordAssetStored(contextGraphId);
     const graph = this.graphs.get(contextGraphId);
-    if (graph) graph.stored = true;
-    else this.keepUnconfirmed(contextGraphId);
+    if (!graph) {
+      // No attempt runs: another part of sync stored it, and the graph may be complete.
+      this.keepUnconfirmed(contextGraphId);
+      return;
+    }
+    graph.stored = true;
+    // From here on until the boundary, also while the transfer that stored it still runs.
+    graph.recovering = true;
   }
 
   /** The runner starts an attempt of the graph. It ends each one once, with `attemptEnded`. */
@@ -110,7 +116,7 @@ export class RecoveryAttemptProgress {
       return;
     }
     if (observation !== 'no-verdict') this.lastPeer = observation;
-    // Without a stored asset, the attempt may be the check of a complete graph.
+    // Something stored before the attempt counts from its first answer. Without any, this may be the check of a complete graph.
     if (this.lastPeer !== undefined && this.graph.stored) this.graph.recovering = true;
   }
 
@@ -128,16 +134,4 @@ export class RecoveryAttemptProgress {
     this.graph.attempts -= 1;
     this.release();
   }
-}
-
-const progressByAgent = new WeakMap<object, DurableRecoveryProgress>();
-
-/** The one instance of an agent, which its recovery runner and its store step share. */
-export function durableRecoveryProgressOf(agent: { recoverySyncScope(): ReadonlySet<string> }): DurableRecoveryProgress {
-  let progress = progressByAgent.get(agent);
-  if (!progress) {
-    progress = new DurableRecoveryProgress(() => agent.recoverySyncScope());
-    progressByAgent.set(agent, progress);
-  }
-  return progress;
 }

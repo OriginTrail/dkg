@@ -5,6 +5,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { createOperationContext, ed25519Sign, syncProgressUsage } from '@origintrail-official/dkg-core';
+import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { NetworkAdmissionCoordinator } from '../src/p2p/network-admission-coordinator.js';
 import { NetworkAdmissionService } from '../src/p2p/network-admission.js';
@@ -41,8 +42,9 @@ function recoveryHost() {
   const ensureAdmitted = vi.spyOn(networkAdmissionCoordinator, 'ensureAdmitted');
   const ensurePeerConnected = vi.fn(async (_peerId: string) => undefined);
   const slicedPeerIds: string[] = [];
+  const config = { syncContextGraphs: [CG] };
   const host = {
-    config: { syncContextGraphs: [CG] },
+    config,
     started: true,
     node: { stopSignal: undefined, libp2p: { getConnections: () => [] } },
     syncCheckpoints: new MemorySyncCheckpointStore(),
@@ -52,7 +54,7 @@ function recoveryHost() {
     ensurePeerConnected,
     primeCatchupConnections: async () => undefined,
     ensurePeerAdmittedForRecovery: LifecycleSyncMethods.prototype.ensurePeerAdmittedForRecovery,
-    recoverySyncScope: LifecycleSyncMethods.prototype.recoverySyncScope,
+    durableRecoveryProgress: new DurableRecoveryProgress(() => new Set(config.syncContextGraphs)),
     isPrivateContextGraph: async () => false,
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,

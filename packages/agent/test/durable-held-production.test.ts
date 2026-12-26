@@ -111,6 +111,28 @@ it('fetches and repairs corrupt preexisting content before readiness', async () 
   expect(rows.bindings).toEqual([{ object: '"held"' }]);
 }, 15_000);
 
+it('counts a graph while its transfer has stored something and still runs, as long as the node syncs it', async () => {
+  const h = await createHeldProductionHarness();
+  await h.internal.store.delete(h.data);
+  await h.internal.store.insert([{ ...h.data[0]!, object: '"tampered"' }]);
+  await h.seedSwmTwin('1');
+  h.fetchMissingData();
+  h.pause('reconcile');
+  syncProgressUsage.reset();
+  const recovering = () => h.agent.countRecoveringContextGraphs();
+  // The scope is the one of the moment, not the one the agent was made with.
+  h.internal.config.syncContextGraphs = [CG];
+  const run = h.run();
+  await h.entered.promise;
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 0, assetsStored: 1 });
+  expect(recovering()).toBe(1);
+  h.internal.config.syncContextGraphs = [];
+  expect(recovering()).toBe(0);
+  h.release.resolve();
+  expect((await run).outcome).toBe('terminal');
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 0 });
+}, 15_000);
+
 it('retries failed SWM twin cleanup on the next held recovery', async () => {
   const h = await createHeldProductionHarness();
   await h.seedSwmTwin('1');

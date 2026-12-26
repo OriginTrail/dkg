@@ -81,10 +81,10 @@ export function startSyncProgressLog(options: {
   const write = (): void => {
     try {
       const at = now();
+      // The agent first: a read that fails leaves the interval, its figures and its time, for the next line.
+      const sample = { graphsRecovering: options.graphsRecovering(), ...capture() };
       const intervalSeconds = (at - lastTickAt) / 1000;
       lastTickAt = at;
-      // The agent first: a read that fails leaves the interval's figures for the next line.
-      const sample = { graphsRecovering: options.graphsRecovering(), ...capture() };
       if (!recoveringLogged && nothingToSay(sample)) return;
       emit(formatSyncProgressLine(intervalSeconds, sample));
       recoveringLogged = sample.graphsRecovering > 0;

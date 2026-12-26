@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SYNC_PROGRESS_MAX_COUNTED_IDS, syncProgressUsage, type SyncProgressSnapshot } from '@origintrail-official/dkg-core';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import {
-  exactRecoveryActionOutcome, recoveryActionOutcome, type ExactRecoveryActionOutcome,
+  exactRecoveryActionOutcome, observationOf, type ExactRecoveryActionOutcome,
 } from '../src/sync/durable-recovery-action.js';
 import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
@@ -46,8 +46,8 @@ const refusedSlot = (graph: string): Partial<DurableRecoverySlice['result']> => 
 };
 
 /** Graphs outside the sync scope store single assets: by default as many as the node remembers of them. */
-const othersStore = (graphs = SYNC_PROGRESS_MAX_COUNTED_IDS) => {
-  for (let index = 0; index < graphs; index += 1) progress.assetStored(`single-${index}`);
+const othersStore = (graphs = SYNC_PROGRESS_MAX_COUNTED_IDS, name = 'single') => {
+  for (let index = 0; index < graphs; index += 1) progress.assetStored(`${name}-${index}`);
 };
 
 /** One node's recovery runner. Its sync slots are free unless `slots.free` says otherwise. */
@@ -301,6 +301,28 @@ describe('graphs recovering', () => {
     expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
   });
 
+  it('counts a graph as soon as its first transfer stores something, while that transfer still runs', async () => {
+    const { recover } = node();
+    const during: number[] = [];
+    const look = () => { during.push(recovering()); };
+    await recover('g', look, () => { progress.assetStored('g'); }, look, 'done');
+    expect(during).toEqual([0, 1]);
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
+    // What another part of sync stores says nothing of the graph while no attempt runs.
+    progress.assetStored('g');
+    expect(recovering()).toBe(0);
+  });
+
+  it('counts a graph with an earlier unconfirmed asset from the first answer of its attempt', async () => {
+    const { recover } = node();
+    const during: number[] = [];
+    const look = () => { during.push(recovering()); };
+    progress.assetStored('g');
+    await recover('g', look, 'refuses boundary', look, 'reads', look, 'done');
+    expect(during).toEqual([0, 0, 1]);
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
+  });
+
   it('counts a graph from the missing assets it stored until it is confirmed', async () => {
     const { recover } = node();
     await recover('g', 'missing', () => {
@@ -476,13 +498,15 @@ describe('graphs recovering', () => {
     expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 0 });
   });
 
-  it('still counts finishes after many graphs stored single assets and never finished', async () => {
+  it.each([
+    { newer: SYNC_PROGRESS_MAX_COUNTED_IDS - 1, reached: 1 }, { newer: SYNC_PROGRESS_MAX_COUNTED_IDS, reached: 0 },
+  ])('of the graphs outside the sync scope, knows the finish of one after $newer newer ones: $reached', async ({ newer, reached }) => {
     const { recover } = node();
-    othersStore();
+    othersStore(SYNC_PROGRESS_MAX_COUNTED_IDS, 'older');
     progress.assetStored('g');
-    othersStore(SYNC_PROGRESS_MAX_COUNTED_IDS - 1);
+    othersStore(newer, 'newer');
     await recover('g', 'done');
-    expect(takeLine().graphsReached).toBe(1);
+    expect(takeLine().graphsReached).toBe(reached);
   });
 
   it('counts a graph whose attempt broke off once a peer was asked, and forgets one that broke off before', async () => {
@@ -525,7 +549,7 @@ it.each([
 ] as const)('says of an action what it showed: $name', ({ observation, decision, ...outcome }) => {
   const { admission, diagnostics } = { admission: 'work-started', diagnostics: {}, ...outcome } as const;
   const { complete: _complete, ...unmoved } = createIncompleteDurableSyncResult();
-  expect(recoveryActionOutcome(decision, admission, { ...unmoved, ...diagnostics })).toMatchObject({ ...decision, admission, observation });
+  expect(observationOf({ ...decision, admission, diagnostics: { ...unmoved, ...diagnostics } })).toBe(observation);
 });
 
 it('counts a requested peer in probe backoff once for every slice that goes without it', async () => {

@@ -5,7 +5,7 @@ import { reconcileAfterMaterialization, reconcileAfterHeldAsset } from './sync/r
 import type { DurableRecoveryHost, RecoveryAdmissionRequest } from './durable-recovery-host.js';
 import { createRecoveryAuthority } from './durable-recovery-authority.js';
 import { RecoveryMaterializationOwner } from './durable-recovery-materialization.js';
-import { durableRecoveryProgressOf } from './sync/durable-recovery-progress.js';
+import { DurableRecoveryProgress } from './sync/durable-recovery-progress.js';
 import { deleteSyncPageCheckpoint } from './sync/requester/page-fetch.js';
 import { createDurableHeldStore } from './durable-recovery-held-store.js';
 import { AgentWorkLifetime } from './agent-work-lifetime.js';
@@ -590,7 +590,7 @@ export class DKGAgentBase {
       bindSubscription: (id, subscription, onChainId) => agent.bindSubscriptionOnChainId(id, subscription, onChainId),
       logTiming: (ctx, message) => agent.log.debug(ctx, message),
       recordDrops: (drops, seam) => agent.oversizeTombstoneLog.record(drops, seam),
-      reconcile, assetStored: id => durableRecoveryProgressOf(agent).assetStored(id),
+      reconcile, assetStored: id => agent.durableRecoveryProgress.assetStored(id),
     });
     return {
       owner: agent,
@@ -1422,6 +1422,7 @@ export class DKGAgentBase {
   // chain — which would risk a duplicate profile / double-stake.
   protected profileProvisioningInFlight = false;
   protected readonly config: ResolvedDKGAgentConfig;
+  protected readonly durableRecoveryProgress = new DurableRecoveryProgress(() => new Set(this.config.syncContextGraphs));
   protected started = false;
   /**
    * Lazily resolved so partial test hosts built on the prototype (and any
