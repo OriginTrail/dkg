@@ -231,12 +231,25 @@ test('a network without Blazegraph on nodes 3 and 4 is a problem, also when ever
   write(path.join(dir, 'node4/config.json'), JSON.stringify({ store: { backend: 'blazegraph' } }));
   assert.equal(check(dir).status, 0);
 
+  // The one planned suite passed both times: only the stores differ.
+  const job = { name: 'one', suites: ['one'] };
+  const ran = (on) => summarizeRun([job], [jobResult({ ...job, reportDirs: [path.join(dir, 'results/suites')], stores: on, commit: COMMIT, version: '1.2.3', attempt: 1, problem: null })], COMMIT, 'success');
+  const fallback = ran(stores), right = ran(STORES);
+  assert.equal(fallback.passed, false);
+  assert.match(runTable(fallback), /\| one \| one \| \*\*PASS\*\*; no Blazegraph on node4/);
+  assert.equal(right.passed, true);
+  assert.match(runTable(right), /\| one \| one \| PASS \|/);
+});
+
+test('a planned suite that its job left no result of is not run, and the run does not pass', (t) => {
+  const dir = temporary(t);
+  write(path.join(dir, 'REPORT.json'), JSON.stringify({ suites: [{ id: 'one', result: 'PASS', elapsedSeconds: 90 }] }));
   const job = { name: 'one', suites: ['one', 'two'] };
-  const result = jobResult({ ...job, reportDirs: [path.join(dir, 'results/suites')], stores, commit: COMMIT, version: '1.2.3', attempt: 1, problem: null });
+  const result = jobResult({ ...job, reportDirs: [dir], stores: STORES, commit: COMMIT, version: '1.2.3', attempt: 1, problem: null });
   assert.deepEqual(result.suites, [{ id: 'one', result: 'PASS', seconds: 90, note: '', notRun: 0 }, { id: 'two', result: 'NOT_RUN', seconds: 0, note: '', notRun: 0 }]);
-  const run = summarizeRun([{ name: 'one', suites: ['one'] }], [result], COMMIT, 'success');
+  const run = summarizeRun([job], [result], COMMIT, 'success');
   assert.equal(run.passed, false);
-  assert.match(runTable(run), /\| one \| one \| \*\*PASS\*\*; no Blazegraph on node4/);
+  assert.match(runTable(run), /\| two \| one \| \*\*not run\*\* \|/);
 });
 
 const passing = (name, ids, overrides = {}) => ({ name, commit: COMMIT, version: '1.2.3', attempt: 1, stores: STORES, problem: null,
