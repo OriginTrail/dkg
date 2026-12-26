@@ -27,6 +27,11 @@ describes the asset, including how its public part travels. A version without a
 record is not served. For a version published before these records existed, the
 settings that the node saved at the publish take their place.
 
+A root-scoped asset has no versions, only its metadata. Its private triples are
+stored for its member, so a reader needs the permission of every asset with that
+member in the same context graph or sub-graph. A node keeps the settings of its
+own publishes and takes none from other nodes.
+
 A node operator can list the assets whose private part the node gives to every
 peer, to review them: `dkg ka list-open-private`,
 `GET /api/access/open-private`, or `agent.listPrivateContentOpenToAll` in the
