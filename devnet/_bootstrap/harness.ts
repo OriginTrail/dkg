@@ -519,7 +519,7 @@ export async function nextNonce(
 }
 
 export async function setEth(
-  state: DevnetState,
+  state: Pick<DevnetState, 'provider'>,
   address: string,
   eth = '100',
 ): Promise<void> {
@@ -534,7 +534,7 @@ export async function setEth(
  * Token = Ownable, ERC20, AccessControl → ERC20 _balances mapping at slot 1.
  */
 export async function fundTrac(
-  state: DevnetState,
+  state: Pick<DevnetState, 'provider' | 'token'>,
   address: string,
   trac: bigint,
 ): Promise<void> {
