@@ -1,8 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
+  adoptScan,
+  copyCursor,
   createCursorState,
   recordCompletion,
   absorbConfirmed,
+  advanceScan,
+  finishScan,
   ordinalsToReconcile,
   type CursorState,
 } from '../src/reconcile-cursor.js';
@@ -124,5 +128,68 @@ describe('reconcile-cursor — ordinalsToReconcile (sweep planning)', () => {
     expect(ordinalsToReconcile(s, 45)).toEqual([43]);
     // 43 finally lands → watermark jumps past 44 too.
     expect(recordCompletion(s, { ordinal: 43, blockNumber: 1 }, 1, 0)).toBe(45);
+  });
+});
+
+describe('reconcile-cursor — what the scan went past', () => {
+  /** A scan at ordinal 10 that has gone past `leftOver`. */
+  function scanned(leftOver: number[], progressed: boolean): CursorState {
+    const s = createCursorState(0);
+    advanceScan(s, 10, leftOver, progressed);
+    return s;
+  }
+
+  it('starts over at once for an ordinal left behind that is still missing', () => {
+    const s = scanned([1, 2], true);
+    expect(finishScan(s, [2, 14], false)).toBe(true);
+    // The next scan begins with everything missing ahead of it.
+    expect(s).toMatchObject({ scanOrdinal: 0, passedOver: undefined });
+    expect(finishScan(s, [2, 14], true)).toBe(false);
+  });
+
+  it('leaves it to the sweep when nothing was completed since', () => {
+    expect(finishScan(scanned([1, 2], false), [1, 2], false)).toBe(false);
+    expect(finishScan(scanned([1, 2], false), [1, 2], true)).toBe(true);
+    const later = scanned([1, 2], false);
+    advanceScan(later, 11, [], true);
+    advanceScan(later, 12, [], false);
+    expect(later.scanOrdinal).toBe(12);
+    expect(finishScan(later, [1, 2], false)).toBe(true);
+  });
+
+  it('leaves it to the sweep when what it left behind has come another way', () => {
+    expect(finishScan(scanned([1, 2], true), [14], true)).toBe(false);
+  });
+
+  it('counts only what is behind the scan', () => {
+    expect(finishScan(scanned([10, 14], true), [10, 14], true)).toBe(false);
+    const s = scanned([1], true);
+    advanceScan(s, 11, [3, 12], true);
+    expect(s.passedOver?.ordinals).toEqual(new Set([1, 3]));
+  });
+
+  it('never goes on below the watermark', () => {
+    const s = createCursorState(20);
+    advanceScan(s, 5, [21], false);
+    expect(s).toEqual(createCursorState(20));
+  });
+
+  it('goes with the copy a pass works on, and back when the pass has ended', () => {
+    const live = scanned([1], false);
+    const pass = copyCursor(live);
+    pass.ahead.set(11, { blockNumber: 7 });
+    advanceScan(pass, 13, [12], true);
+    expect(live).toEqual({ ...scanned([1], false), ahead: new Map() });
+
+    adoptScan(live, pass);
+    expect(live).toMatchObject({
+      watermark: 0, scanOrdinal: 13, passedOver: { ordinals: new Set([1, 12]), progressed: true },
+    });
+    // What the pass completed is not the scan's.
+    expect(live.ahead.size).toBe(0);
+    // The scan never goes on below the watermark.
+    const further = createCursorState(20);
+    adoptScan(further, pass);
+    expect(further.scanOrdinal).toBe(20);
   });
 });

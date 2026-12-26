@@ -4,6 +4,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- The first download of a graph with more than a few large assets goes on
+  without breaks. Before, it could stand still for up to a minute at a time:
+  when the graph's subscription changed while the node worked out its next
+  request or waited for its turn, and before the last assets. (#4549)
+
 ## [10.2.7] - 2026-12-28
 
 Fixes and improvements after 10.2.6. Nothing changes on chain, so a node updates

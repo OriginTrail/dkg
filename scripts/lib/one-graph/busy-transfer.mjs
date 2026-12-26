@@ -31,17 +31,21 @@
 // the transfer held the slot at some reading between the promotion and the
 // last read that still missed the delivery (the delivery contended with it),
 // or held it throughout the delivery's window; the watch of each promotion
-// starts before its publish request, so that a fast delivery is dated too. Either receipt must fall within the transfer's life; one
-// that does not, or lacks that evidence, leaves the case not exercised. The
-// readings are kept in the run's folder.
+// starts before its publish request, so that a fast delivery is dated too.
+// Either receipt must fall within the transfer's life; one that does not, or
+// lacks that evidence, leaves the case not exercised. The transfer itself must
+// go on as well: the case watches it until edgeB has the whole large graph, by
+// the count edgeB logs at the end of each of its passes, and fails when it
+// stands still for longer than STANDSTILL_MS before that. The readings are kept
+// in the run's folder.
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { brief, sleep, waitFor } from '../member-sharing/devnet.mjs';
 import { heldAt } from '../member-sharing/observation.mjs';
 import {
-  admissionPolicyProblem, arrivalWindow, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableSyncAttempts, pairOutcome,
-  parseAdmissions, slotHolder, transferContended, transferHeldThrough, transferLifetime, transferOccupancy,
+  admissionPolicyProblem, arrivalWindow, assetCounts, assetsMissing, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableSyncAttempts, pairOutcome,
+  parseAdmissions, slotHolder, transferContended, transferHeldThrough, transferHistory, transferLifetime, transferOccupancy, transferOutcome, transferStandstill,
 } from '../qa/one-graph-promotion.mjs';
 import { settled } from './reports.mjs';
 
@@ -53,6 +57,12 @@ const SHARE_ATTEMPTS = 6;
 // them: after a receipt that does not count, how long edgeA waits for another
 // admission of the transfer before taking the transfer as ended (default).
 const TRANSFER_GAP_MS = 10_000;
+// How long the transfer may stand still while edgeB misses assets of the large
+// graph. Between two of its admissions lie a few seconds; a node that waits for
+// its next periodic sweep to go on stands still for up to a minute.
+const STANDSTILL_MS = 30_000;
+// How long the case waits for the whole large graph once the reports are judged.
+const TRANSFER_MS = 120_000;
 
 /**
  * One reading of a node's sync slots: the running operations of every lane
@@ -95,17 +105,19 @@ function readSlots(devnet, node) {
 }
 
 /**
- * The case. `ctx` is { devnet, edges, graphs, io, report, caseId, boundMs, transferGapMs,
- * stamp, ensureDefinition, promote }; `main` is the graph, `large` the large
- * graph (published), `promotions` the reports the curator promotes while the
+ * The case. `ctx` is { devnet, edges, graphs, io, report, caseId, boundMs, transferGapMs, standstillMs,
+ * transferMs, stamp, ensureDefinition, promote }; `main` is the graph, `large` the large
+ * graph with the number of its published `assets`, `promotions` the reports the curator promotes while the
  * transfer runs. `ensureDefinition(node, graph, caseId)` is the suite's
  * remedy for a subscriber that holds no definition of a graph, and
  * `promote(caseId, record)` its promotion check (which applies the known
  * gaps), resolving to when the promotion was confirmed, or null;
  * `transferGapMs` is how long, after a receipt that does not count, edgeA
  * waits for another admission of the transfer before taking it as ended
- * (default TRANSFER_GAP_MS). Returns the
- * records of the reports shared in the window and the reports promoted, for
+ * (default TRANSFER_GAP_MS), `standstillMs` how long the transfer may stand
+ * still with assets missing (default STANDSTILL_MS), and `transferMs` how long
+ * the case waits for the whole large graph after the reports (default
+ * TRANSFER_MS). Returns the records of the reports shared in the window and the reports promoted, for
  * the cases after it: { shared, promoted }.
  */
 export async function busyEdge(ctx, main, large, promotions) {
@@ -213,6 +225,13 @@ export async function busyEdge(ctx, main, large, promotions) {
     const until = Date.now();
     // One reading taken after the last check, so that the evidence reaches the window's end.
     await readingAfter(until);
+    const judgedUntil = Date.now();
+    // The reports can all be there while most of the large graph is missing: the
+    // transfer is watched on until edgeB has all of it.
+    const { id: graph, assets } = large;
+    const complete = () => assetCounts(devnet.logSince(edgeB, offset), { graph, assets }).at(-1)?.missing === 0;
+    await waitFor(() => ({ ok: complete() }), ctx.transferMs ?? TRANSFER_MS, 1000);
+    const watchedUntil = Date.now();
     await slots.stop();
     const kept = join(devnet.dir, 'one-graph-promotion', ctx.stamp);
     mkdirSync(kept, { recursive: true });
@@ -220,7 +239,8 @@ export async function busyEdge(ctx, main, large, promotions) {
 
     const log = devnet.logSince(edgeB, offset);
     const all = parseAdmissions(log);
-    const life = transferLifetime(log, all, isTransfer, slots.readings);
+    const transfer = transferHistory(log, all, { isTransfer, graph, assets, readings: slots.readings });
+    const life = transferLifetime(transfer, judgedUntil);
     // Every edgeB receipt counts only while an admission of the transfer held its
     // slot (busyReceiptOutcome). Of the shares, the last decides; an earlier one
     // is noted. The other Edges' pairs are ordinary delivery checks.
@@ -244,10 +264,15 @@ export async function busyEdge(ctx, main, large, promotions) {
         const since = delivery ? contentionSince({ answeredAt: pair.from, requestedAt: pair.notBefore, attempts: syncAttempts }) : null;
         held = delivery ? deliveryEvidence(transferContended(since, window?.after, slots.readings, all, isTransfer), through) : through;
       }
-      const verdict = busyReceiptOutcome(result, { received, life, held, delivery });
+      const left = received === null ? null : assetsMissing(transfer, received);
+      const verdict = busyReceiptOutcome(result, { received, life, held, left, delivery });
       if (pair.kind === 'swm' && pair !== lastAttempt) report.note(`case ${caseId}: an earlier share: ${verdict.text}`);
       else (verdict.outcome === 'pass' ? report.pass : report.fail)(caseId, verdict.text);
     }
+    const whole = transferOutcome({
+      still: transferStandstill(transfer, watchedUntil), allowedMs: ctx.standstillMs ?? STANDSTILL_MS, watchedMs: watchedUntil - subscribedAt,
+    });
+    (whole.outcome === 'pass' ? report.pass : report.fail)(caseId, `${edgeB.label}'s transfer of the large graph ${whole.text}`);
     const occupancy = transferOccupancy({ readings: slots.readings, admissions: all, isTransfer, from, until });
     const reserved = all.filter(admission => admission.reserved && admission.label.startsWith(`shared-memory:${main.id}:`) && admission.at >= from - 1000 && admission.at <= until);
     report.note(`case ${caseId}: the transfer ran ${life ? `${life.admissions} admission(s) from ${secs(life.from - subscribedAt)} s to ${secs(life.to - subscribedAt)} s after the subscribe` : 'no admission'}; in the window of ${secs(until - from)} s, ${occupancy.transfer} of ${occupancy.total} slot readings show it in the general slot; ${countLogLines(log, 'Sync backpressure rejected ', { from, until })} sync admission(s) refused, ${reserved.length} pull(s) of the graph in the reserved shared-memory slot`);
