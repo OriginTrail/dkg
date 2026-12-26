@@ -1030,10 +1030,9 @@ describe('private CG membership bootstrap recovery', () => {
     const delegation = await agent.signJoinRequest(contextGraphId, agentAddress);
     const requestGeneration = agent.getJoinRequestGeneration(delegation);
     const state = () => agent!.readRequesterJoinRequestState(contextGraphId, agentAddress);
-    const byNode = { admit: agent.admitAutomaticJoinRequest(contextGraphId, () => true) };
-    const send = (options?: typeof byNode) => agent!.setRequesterJoinRequestPending(
-      contextGraphId, agentAddress, requestGeneration, curatorPeerId, options,
-    );
+    const request = [contextGraphId, agentAddress, requestGeneration, curatorPeerId] as const;
+    const send = () => agent!.setRequesterJoinRequestPending(...request);
+    const sendByNode = () => agent!.setAutomaticJoinRequestPending(...request, { isNext: () => true });
     const refuseQueuedCopy = () => agent!.handleJoinRequestOutboxResponse({
       peerId: curatorPeerId,
       requestPayload: encoder.encode(JSON.stringify({ contextGraphId, delegation, requestGeneration })),
@@ -1045,13 +1044,13 @@ describe('private CG membership bootstrap recovery', () => {
     // The node's own, and the user's that the node has sent again.
     for (const origin of ['automatic', 'manual-retry'] as const) {
       if (origin === 'manual-retry') await send();
-      await send(byNode);
+      await sendByNode();
       await refuseQueuedCopy();
       expect(await state()).toMatchObject({ status: 'pending', origin, requestGeneration });
     }
     // Refused while the node is about to send the user's request again.
     await send();
-    const sentAgain = send(byNode);
+    const sentAgain = sendByNode();
     await refuseQueuedCopy();
     expect(await sentAgain).toMatchObject({ kind: 'started' });
     expect(await state()).toMatchObject({ status: 'pending', origin: 'manual-retry', requestGeneration });
