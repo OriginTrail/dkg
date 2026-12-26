@@ -185,17 +185,24 @@ describe('a member who is removed from a private graph and invited again', () =>
     expect(await counts(reader, returning, id), 'after another member\'s page').toEqual(MEMBER);
     expect(await counts(curator, returning, id), 'on the curator\'s node').toEqual(MEMBER);
 
-    // The reader starts again while the curator's node is off, and gets a page with the removal once more.
+    // The reader starts again while the curator's node is off, and gets the removal once more: as an earlier version
+    // states it, without a time, and then as it was.
     for (const node of [reader, curator]) await stopNode(node);
     expect(receivedFrom(curatorPeer).length > 0, 'whether the reader got a page of the curator since the invitation').toBe(way === 'page');
     const restarted = await startNode('Reader', chain, reader);
-    const marker = newRow(id);
-    await restarted.internals.insertSyncedQuadsAndInvalidateListCache([...removal, marker], { fromPeerId: older.agent.peerId });
-    expect(await holds(restarted, marker), 'the page is stored').toBe(true);
-    expect(await removalRowsOf(restarted, id)).toEqual([]);
-    for (const node of [older, returning]) await connect(node, restarted);
+    await connect(returning, restarted);
+    const untimed = removal.filter(({ predicate }) => predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT);
+    expect([untimed.length, removal.length]).toEqual([1, 2]);
+    for (const rows of [untimed, removal]) {
+      const marker = newRow(id);
+      await restarted.internals.insertSyncedQuadsAndInvalidateListCache([...rows, marker], { fromPeerId: older.agent.peerId });
+      expect(await holds(restarted, marker), 'the page is stored').toBe(true);
+      expect(await removalRowsOf(restarted, id)).toEqual([]);
+      expect(await counts(restarted, returning, id), 'after a restart, without the curator').toEqual(MEMBER);
+    }
+    await connect(older, restarted);
     await fetch(restarted, older);
-    expect(await counts(restarted, returning, id), 'after a restart, without the curator').toEqual(MEMBER);
+    expect(await counts(restarted, returning, id), 'with another member\'s page after the restart').toEqual(MEMBER);
 
     curator = await startNode('Curator', chain, curator);
     for (const node of [restarted, older, returning]) await connect(node, curator);

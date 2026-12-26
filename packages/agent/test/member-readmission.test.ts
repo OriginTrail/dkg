@@ -23,6 +23,8 @@ const CURATORS_SECOND_PEER = '12D3KooWRdP3mMN9KkQCWKFjFxhgpXp8Q2y8zQZkgRYfGQ4bQh
 const MEMBER_PEER = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
+/** The greatest number that looks like a time. */
+const NO_TIME = 9_999_999_999_999;
 const LOCAL_READMISSIONS = 'urn:dkg:local:member-readmissions';
 
 const agents: DKGAgent[] = [];
@@ -866,6 +868,33 @@ describe('the curator\'s node', () => {
     }
   }, 60_000);
 
+  it('takes back a member for good whose removal came with a number that is no time', async () => {
+    const { id, agent, store, member, served, page, otherNode, counts } = await curatorNode();
+    const { removed, removedAt } = rowsOf(id, member);
+    const removal = [removed, removedAt(NO_TIME)];
+    await agent.removeAgentFromContextGraph(id, member);
+    // An earlier version stores such rows as they are.
+    await store.deleteByPattern({ graph: removed.graph, subject: removed.subject, predicate: removal[1]!.predicate });
+    await store.insert(removal);
+    const other = await otherNode();
+    const allCount = async (): Promise<boolean[]> => [await counts(agent), await counts(other.agent)];
+    expect(await allCount()).toEqual([false, false]);
+
+    const inviteAgain = async (): Promise<void> => {
+      await agent.inviteAgentToContextGraph(id, member);
+      await page(other.agent, await served());
+      expect(await allCount()).toEqual([true, true]);
+      // From a node that still has them.
+      for (const node of [agent, other.agent]) await page(node, removal, MEMBER_PEER);
+      expect(await allCount()).toEqual([true, true]);
+    };
+    await inviteAgain();
+    await agent.removeAgentFromContextGraph(id, member);
+    await page(other.agent, await served());
+    expect(await allCount()).toEqual([false, false]);
+    await inviteAgain();
+  }, 60_000);
+
   it('states nothing for a member that was never removed', async () => {
     const { id, agent, member, othersRemoval, stated } = await curatorNode();
     const added = ethers.Wallet.createRandom();
@@ -905,8 +934,8 @@ it('leaves out a time that cannot be read, and keeps one of the curator that lie
   const id = 'readmission-times';
   const member = ethers.Wallet.createRandom().address;
   const { root, removedAt } = rowsOf(id, member);
-  // Too short, too long, no time at all, and an address that is not in lower case.
-  const unreadable = [removedAt(1), removedAt(Date.now() * 10), ...['yesterday', `0x${member.slice(2).toUpperCase()} ${Date.now()}`]
+  // Too short, too long, beyond any clock, no time at all, and an address that is not in lower case.
+  const unreadable = [removedAt(1), removedAt(Date.now() * 10), removedAt(NO_TIME), ...['yesterday', `0x${member.slice(2).toUpperCase()} ${Date.now()}`]
     .map((text) => root(removedAt(1).predicate, `"${text}"`))];
   // The next time that a node of the curator states has to be later than this one.
   const ahead = removedAt(Date.now() + DAY_MS);
@@ -954,8 +983,8 @@ it('reads only the rows about the member who is removed or invited', async () =>
   const id = 'readmission-one';
   const store = new OxigraphStore();
   const [member, other] = [1, 2].map(() => ethers.Wallet.createRandom().address);
-  const [at, last] = [Date.now() + MINUTE_MS, 9_999_999_999_999];
-  for (const [address, atMs] of [[member!, at], [other!, last]] as const) {
+  const at = Date.now() + MINUTE_MS;
+  for (const [address, atMs] of [[member!, at], [other!, NO_TIME]] as const) {
     const { removed, removedAt, readmittedAt } = rowsOf(id, address);
     const known = [atMs, Date.now() - DAY_MS].map((time) => ({ ...readmittedAt(time), graph: LOCAL_READMISSIONS }));
     await store.insert([removed, removedAt(atMs - 1_000), removedAt(atMs), ...known]);
@@ -966,8 +995,8 @@ it('reads only the rows about the member who is removed or invited', async () =>
   expect(await statedAtMs(member!)).toEqual([expect.any(Number), at + 1]);
   expect((await removalRows(store, id, member!)).map(({ object }) => object))
     .toEqual([`"${member}"`, expect.stringContaining(`"${member!.toLowerCase()} `), `"${member!.toLowerCase()} ${at + 1}"`]);
-  // A time keeps its 13 digits.
-  expect(await statedAtMs(other!)).toEqual([expect.any(Number), last]);
+  // No time follows a number that is none.
+  expect(await statedAtMs(other!)).toEqual([expect.any(Number)]);
   for (const { value } of query.mock.results) expect((await value as { bindings: unknown[] }).bindings).toHaveLength(5);
   await expect(prepareReadmission(store, id, '0x1')).rejects.toThrow('invalid address');
   await expect(removalRows(store, id, '0x1')).rejects.toThrow('invalid address');

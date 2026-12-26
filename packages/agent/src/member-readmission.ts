@@ -54,15 +54,15 @@ const READMISSIONS_GRAPH = 'urn:dkg:local:member-readmissions';
 
 /** A time further ahead of this node's clock does not count until the clock comes closer. */
 const MAX_CLOCK_LEAD_MS = 5 * 60 * 1_000;
-/** The last time that has 13 digits. */
-const LAST_MS = 9_999_999_999_999;
+/** What lies a hundred years ahead is no time at all. So there is always room for a later one. */
+const MAX_AHEAD_MS = 100 * 365 * 24 * 60 * 60 * 1_000;
 
 /** A time as it is stored, `"<address> <milliseconds>"`: of one member, the later time is also the greater string. */
 const timeTerm = (member: string, atMs: number): string => `"${member} ${atMs}"`;
 /** The member's lowercased address and the time, if the term is one. */
 const readTime = (term: string): { member: string; atMs: number } | undefined => {
   const [, member, at] = /^(0x[0-9a-f]{40}) ([0-9]{13})$/u.exec(stripLiteral(term)) ?? [];
-  return member === undefined ? undefined : { member, atMs: Number(at) };
+  return member === undefined || Number(at) > Date.now() + MAX_AHEAD_MS ? undefined : { member, atMs: Number(at) };
 };
 
 type Row = Pick<Quad, 'predicate' | 'object'>;
@@ -148,7 +148,7 @@ function timesAfter(earlier: readonly TimedRow[]): number[] {
   for (const { atMs } of [...earlier].sort((a, b) => b.atMs - a.atMs)) {
     if (last.length === 0 || last.at(-1)! - atMs > 60_000) last.push(atMs);
   }
-  return [...new Set([Date.now(), ...last.map((atMs) => Math.min(atMs + 1, LAST_MS))])].sort((a, b) => a - b);
+  return [...new Set([Date.now(), ...last.map((atMs) => atMs + 1)])].sort((a, b) => a - b);
 }
 
 /** A readmission that this node knows can lie ahead, for example after its clock was set back. */
@@ -217,8 +217,8 @@ interface Authority {
   readonly isFromCurator: boolean;
   /** The curator's page lacks the list's version, so rows can be missing, and it takes nobody back. */
   readonly isIncomplete: boolean;
-  /** Each removal is here together with its time. */
-  readonly hasRemovals: boolean;
+  /** The page starts before the removals. A time without its removal then means that the removal has ended. */
+  readonly startsBeforeRemovals: boolean;
   /** It is newer than the list held here, so a removal on it counts without a time. */
   readonly isNewer: boolean;
 }
@@ -251,7 +251,7 @@ function judgeMember(contextGraphId: string, member: string, held: MemberRows, s
   const counts = ({ atMs }: TimedRow): boolean => atMs <= limitMs;
   const [isHeld, isStated] = [held.removals.length > 0, stated.removals.length > 0];
   // The peer's node has ended the removals up to this time, but left their times, as an earlier version does.
-  const endedUntil = list.hasRemovals && !isStated ? latest(stated.removedAt) : 0;
+  const endedUntil = list.startsBeforeRemovals && !isStated ? latest(stated.removedAt) : 0;
   const statedRemovedAt = latest(stated.removedAt.filter((time) => counts(time) && time.atMs > endedUntil));
   const heldRemovedAt = latest(held.removedAt.filter((time) => counts(time) && (isHeld || time.atMs > endedUntil)));
   const lastRemovedAt = Math.max(heldRemovedAt, statedRemovedAt);
@@ -297,9 +297,9 @@ export async function judgeFormerMembers(
   const rootRows = rows.filter((row) => row.subject === root && row.graph === graph);
   const { members, unreadable } = rowsByMember(rootRows);
   // Rows come in the order of their predicates, so a page with a time has its removal too if it starts before the removals.
-  const hasRemovals = rootRows.some(({ predicate }) => predicate < DKG_ONTOLOGY.DKG_REVOKED_AGENT);
+  const startsBeforeRemovals = rootRows.some(({ predicate }) => predicate < DKG_ONTOLOGY.DKG_REVOKED_AGENT);
   const versions = rootRows.filter(({ predicate }) => predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
-  const mayLackRemovals = source === 'curator-page' && versions.length > 0 && !hasRemovals;
+  const mayLackRemovals = source === 'curator-page' && versions.length > 0 && !startsBeforeRemovals;
   if (members.size === 0 && !mayLackRemovals) return { outdated: new Set(unreadable), added: [], askCurator: false };
 
   const here = await heldRows(store, contextGraphId);
@@ -312,7 +312,7 @@ export async function judgeFormerMembers(
   const isFromCurator = source !== 'other-node';
   const isIncomplete = source === 'curator-page' && statedVersion === undefined;
   const list: Authority = {
-    nowMs: Date.now(), isFromCurator, isIncomplete, hasRemovals,
+    nowMs: Date.now(), isFromCurator, isIncomplete, startsBeforeRemovals,
     isNewer: isFromCurator && !isIncomplete
       && (statedVersion === undefined || heldVersion === undefined || statedVersion > heldVersion),
   };
