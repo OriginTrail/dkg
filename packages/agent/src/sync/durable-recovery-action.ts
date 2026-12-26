@@ -43,7 +43,9 @@ export type RecoveryActionDecision =
   | { readonly next: 'next-peer'; readonly accounting: 'failure' }
   | { readonly next: 'deferred'; readonly accounting: 'unchanged' };
 
-export type RecoveryActionOutcome = RecoveryActionDecision & { readonly diagnostics: DurableRecoveryDiagnostics };
+/** An ended action: how its request ended, and what the round does next. */
+export type EndedRecoveryAction = RecoveryActionDecision & { readonly status: RecoveryRequestStatus };
+export type RecoveryActionOutcome = EndedRecoveryAction & { readonly diagnostics: DurableRecoveryDiagnostics };
 
 /**
  * What an action showed of its graph:
@@ -54,10 +56,10 @@ export type RecoveryActionOutcome = RecoveryActionDecision & { readonly diagnost
  */
 export type RecoveryObservation = 'no-verdict' | 'answered' | 'failed' | 'complete' | 'empty';
 
-/** The one place that says it, from how the request ended and what the round does next. */
-export function observationOf(status: RecoveryRequestStatus, decision: RecoveryActionDecision): RecoveryObservation {
-  if (decision.next === 'terminal') return decision.boundary;
-  const asked = status === 'work-started' || status === 'threw';
-  if (!asked || decision.accounting === 'unchanged') return 'no-verdict';
-  return decision.accounting === 'failure' ? 'failed' : 'answered';
+/** The one place that says it. The owner loop asks once per action, when it has ended. */
+export function observationOf(action: EndedRecoveryAction): RecoveryObservation {
+  if (action.next === 'terminal') return action.boundary;
+  const asked = action.status === 'work-started' || action.status === 'threw';
+  if (!asked || action.accounting === 'unchanged') return 'no-verdict';
+  return action.accounting === 'failure' ? 'failed' : 'answered';
 }
