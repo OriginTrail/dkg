@@ -38,6 +38,6 @@ export class MarketplaceExtensionMethods extends MarketplaceMethods {
     const endEpoch = await this.readProviderRetryingNull('marketplace wallet nonce', (provider) => read(provider).catch(() => null)).catch(() => null);
     if (endEpoch === null) return null;
     // Moved, and no endpoint has a receipt any more: it was mined, in an epoch the chain cannot tell now.
-    return endEpoch > sent.endEpoch && receipts.every((receipt) => receipt === null) ? { mined: { hash: sent.txHashes.at(-1)! } } : { never: true };
+    return endEpoch > sent.endEpoch && receipts.every((receipt) => receipt === null) ? { mined: { hash: sent.txHashes.at(-1)!, endEpoch } } : { never: true };
   }
 }

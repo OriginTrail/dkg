@@ -163,7 +163,7 @@ describe('an extension whose answer was lost, on the EVM adapter', () => {
 
   it('was mined, too, when the end epoch moved and no endpoint has a receipt, but not when its receipt says it reverted', async () => {
     const moved = { count: NONCE + 1, endEpoch: 25n };
-    expect((await lost({ endpoints: [moved] })).outcome).toEqual({ mined: { hash: '0x02' } });
+    expect((await lost({ endpoints: [moved] })).outcome).toEqual({ mined: { hash: '0x02', endEpoch: 25 } });
     expect((await lost({ receipts: { '0x01': { status: 0 } }, endpoints: [moved] })).outcome).toEqual({ never: true });
   });
 
@@ -192,9 +192,22 @@ describe('an extension whose answer was lost, on the EVM adapter', () => {
       { kaId: '42', endEpoch: 13, tokenAmount: String(tokenAmount), signedTx: '0xsigned', txHashes: ['0x01'] }, ['sent', '0xsigned'], '0x02',
     ]);
     expect(prepare.mock.calls[0]!.at(-1)).toEqual({ spendsTrac: tokenAmount });
-    // A record that cannot be kept sends nothing.
-    await expect(adapter.extendKnowledgeAssetLifetime(42n, 12, { onBroadcast: () => { throw new Error('disk full'); } })).rejects.toThrow(/disk full/);
-    expect(steps).toHaveLength(3);
+    // It is sent only once the record is kept, and a record that cannot be kept sends nothing.
+    for (const kept of [true, false]) {
+      const writing = Promise.withResolvers<void>();
+      const asked = Promise.withResolvers<void>();
+      const before = steps.length;
+      const extending = expect(adapter.extendKnowledgeAssetLifetime(42n, 12, {
+        onBroadcast: () => { asked.resolve(); return writing.promise; }, onBeforeReplacementBroadcast: () => {},
+      })).rejects.toThrow(kept ? 'no receipt in time' : 'disk full');
+      await asked.promise;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(steps).toHaveLength(before);
+      if (kept) writing.resolve();
+      else writing.reject(new Error('disk full'));
+      await extending;
+      expect(steps.slice(before)).toEqual(kept ? [['sent', '0xsigned']] : []);
+    }
   });
 });
 

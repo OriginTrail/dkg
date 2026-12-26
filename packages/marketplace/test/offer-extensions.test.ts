@@ -191,7 +191,9 @@ describe('an extension whose answer was lost', () => {
         await opts?.onBeforeReplacementBroadcast?.({ txHash: ethers.id(`faster ${hash}`), nonce: 0, replacesTxHashes: [hash] });
         throw new Error('no receipt in time');
       },
-      getKnowledgeAssetExtensionOutcome: async () => outcome,
+      // As on a real chain: by the hashes the seller kept, and by no other.
+      getKnowledgeAssetExtensionOutcome: async ({ txHashes }: SentKnowledgeAssetExtension) => (
+        outcome && 'mined' in outcome && !txHashes.includes(outcome.mined.hash) ? null : outcome),
       rebroadcastReceiptBatch: async (signedTx: string) => { sentAgain.push(signedTx); },
     });
   });
@@ -387,6 +389,45 @@ describe('an extension whose answer was lost', () => {
     expect(sent).toHaveLength(1);
   });
 
+  it('is not followed by another one when an endpoint is behind again after it was settled, nor after a restart', async () => {
+    const s = await extended();
+    await mine();
+    await nextRun(s);
+    expect(await recordOnDisk()).not.toHaveProperty('extending');
+    const count = published.length;
+    const context = chain.getKnowledgeAssetUpdateContext.bind(chain);
+    vi.spyOn(chain, 'getKnowledgeAssetUpdateContext').mockImplementation(async (kaId) => ({ ...await context(kaId), endEpoch: BigInt(sent[0]!.endEpoch) }));
+    await nextRun(s);
+    const again = await restarted();
+    expect(sent).toHaveLength(1);
+    expect(published).toHaveLength(count);
+    expect(await listing(again)).toMatchObject({ listed: true, validUntilEpoch: sent[0]!.endEpoch + TERM_EPOCHS });
+    // The next one goes out in its time.
+    for (let i = 0; i < TERM_EPOCHS; i++) mock.__advanceEpoch();
+    await nextRun(again);
+    expect(sent).toHaveLength(2);
+  });
+
+  it('is not counted when no receipt is left and the asset moved by less than it adds: somebody else extended it', async () => {
+    const s = await extended();
+    await MockChainAdapter.prototype.extendKnowledgeAssetLifetime.call(mock, BigInt(sent[0]!.kaId), 5);
+    outcome = { mined: { hash: sent[0]!.txHashes[0]!, endEpoch: sent[0]!.endEpoch + 5 } };
+    await nextRun(s);
+    expect(await s.offers!.extensionsIn((await chain.getEpochTimes()).epoch)).toEqual({ extended: 0, trac: 0n });
+    expect(await listing(s)).toMatchObject({ listed: true, validUntilEpoch: sent[0]!.endEpoch + 5 });
+    expect(await recordOnDisk()).not.toHaveProperty('extending');
+    expect(sent).toHaveLength(1);
+  });
+
+  it('is counted by the hash of a speed-up alone, after a restart', async () => {
+    await extended();
+    await mine();
+    outcome = { mined: { hash: ethers.id(`faster ${sent[0]!.txHashes[0]}`) } };
+    const s = await restarted();
+    expect(await s.offers!.extensionsIn((await chain.getEpochTimes()).epoch)).toEqual({ extended: 1, trac: 12n });
+    expect(sent).toHaveLength(1);
+  });
+
   it('is counted once when the chain names one of its hashes first and another later', async () => {
     const s = await extended();
     outcome = { mined: { hash: ethers.id(`faster ${sent[0]!.txHashes[0]}`) } };
@@ -396,19 +437,32 @@ describe('an extension whose answer was lost', () => {
     expect(await s.offers!.extensionsIn((await chain.getEpochTimes()).epoch)).toEqual({ extended: 1, trac: 12n });
   });
 
-  it('is left out, and logged, when its record is damaged', async () => {
+  it('holds back the next one, and says so, when its record is damaged, until the asset is stored for longer', async () => {
     await extended();
     const file = join(dir, 'seller-offers-by-graph.json');
     const kept = JSON.parse(await readFile(file, 'utf8'));
     const { extending } = kept['test-marketplace'][A];
-    for (const damaged of [{ signedTx: 5 }, 7, null, { ...extending, txHashes: [] }, { ...extending, tokenAmount: '1e18' }, { ...extending, endEpoch: '13' }]) {
+    for (const damaged of [{ signedTx: 5 }, 7, { ...extending, txHashes: [] }, { ...extending, tokenAmount: '1e18' }, { ...extending, endEpoch: '13' }]) {
       kept['test-marketplace'][A].extending = damaged;
       await writeFile(file, JSON.stringify(kept));
       logs = [];
-      const s = seller(assets);
-      await s.load();
-      expect(logs).toContainEqual(expect.stringMatching(new RegExp(`the extension sent for ${A}'s offer cannot be read, and is left out`)));
-      expect(s.offers!.publishedOf(A)).toBeDefined();
+      const s = await restarted();
+      expect(logs).toContainEqual(expect.stringMatching(new RegExp(`the extension sent for ${A}'s offer cannot be read`)));
+      const price = BigInt(20 + published.length);
+      await s.setNextPrice(A, price);
+      await s.offers!.run();
+      expect(s.offers!.publishedOf(A)!.offer.nextPricePerUnit).toBe(price);
+      expect(sent).toHaveLength(1);
+      expect(await listing(s)).toMatchObject({ listed: true, problem: 'error', message: expect.stringContaining('cannot be read, so no other one is sent') });
+      expect((await recordOnDisk()).extending).toEqual(damaged);
     }
+    // It was mined after all: the asset is stored for longer, and the next extension goes out in its time.
+    await mine();
+    const s = await restarted();
+    expect(await recordOnDisk()).not.toHaveProperty('extending');
+    expect(await listing(s)).not.toHaveProperty('problem');
+    for (let i = 0; i < TERM_EPOCHS; i++) mock.__advanceEpoch();
+    await nextRun(s);
+    expect(sent).toHaveLength(2);
   });
 });
