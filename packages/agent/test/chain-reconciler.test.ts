@@ -547,6 +547,16 @@ describe('reconcileContextGraph — sweep', () => {
       ]);
     });
 
+    it('are remembered from a pass that found nobody to ask', async () => {
+      const { asked, passes } = download(11, (_ordinal, pass) => (pass > 0 ? true : null));
+
+      expect(await passes()).toMatchObject({ pending: 11, shouldContinueImmediately: false });
+      // The sweep comes, and by then there are peers. That pass has a request for
+      // everything ahead of the scan, so only the first one left something behind.
+      expect((await passes()).pending).toBe(0);
+      expect(asked).toEqual([[], [3, 4, 5, 6, 7, 8, 9, 10], [0, 1, 2]]);
+    });
+
     it('do not keep passes running when no peer has them', async () => {
       // Nobody has the oldest six. The scan starts over once for those it went
       // past, asks for each of them, and leaves them to the sweep.

@@ -93,12 +93,15 @@ export interface PendingOrdinalRecoveryResult {
 }
 
 type PendingOrdinalRecoveryDisposition =
-  | { kind: 'not-attempted' }
-  | { kind: 'cooldown'; continuationOrdinal: number | undefined }
-  | { kind: 'local-admission'; continuationOrdinal: number | undefined }
   | { kind: 'ordinal-continuation'; continuationOrdinal: number }
-  | { kind: 'provider-continuation' }
-  | { kind: 'exhausted' };
+  | {
+    kind: 'not-attempted' | 'cooldown' | 'local-admission' | 'provider-continuation' | 'exhausted';
+    /**
+     * Where the executor would go on: it left some of the pass's ordinals that
+     * it could have worked on. One that waits out its own backoff is not such.
+     */
+    continuationOrdinal?: number;
+  };
 
 /**
  * Normalize the recovery executor's compatibility result once at its boundary.
@@ -108,19 +111,11 @@ type PendingOrdinalRecoveryDisposition =
 function recoveryDisposition(
   result: PendingOrdinalRecoveryResult,
 ): PendingOrdinalRecoveryDisposition {
-  if (result.localAdmissionDeferred === true) {
-    return { kind: 'local-admission', continuationOrdinal: result.continuationOrdinal };
-  }
-  if (result.cooldownOnly === true) {
-    return { kind: 'cooldown', continuationOrdinal: result.continuationOrdinal };
-  }
-  if (result.attemptedOrdinals.length === 0) return { kind: 'not-attempted' };
-  if (result.continuationOrdinal !== undefined) {
-    return {
-      kind: 'ordinal-continuation',
-      continuationOrdinal: result.continuationOrdinal,
-    };
-  }
+  const { continuationOrdinal } = result;
+  if (result.localAdmissionDeferred === true) return { kind: 'local-admission', continuationOrdinal };
+  if (result.cooldownOnly === true) return { kind: 'cooldown', continuationOrdinal };
+  if (result.attemptedOrdinals.length === 0) return { kind: 'not-attempted', continuationOrdinal };
+  if (continuationOrdinal !== undefined) return { kind: 'ordinal-continuation', continuationOrdinal };
   if (result.hasImmediateRecoveryWork) return { kind: 'provider-continuation' };
   return { kind: 'exhausted' };
 }
@@ -458,8 +453,6 @@ export async function reconcileContextGraph(
   let reconciled = 0;
   let processed = 0;
   let recovery: PendingOrdinalRecoveryDisposition = { kind: 'not-attempted' };
-  /** The executor had no request left for some of this pass's ordinals. */
-  let unfinished = false;
   const rests = deps.restingOrdinals?.(localCgId, onChainCgId);
   const missingBefore = ordinalsToReconcile(state, head);
   const outstandingBefore = rests ? missingBefore.filter((ordinal) => !rests(ordinal)) : missingBefore;
@@ -608,9 +601,6 @@ export async function reconcileContextGraph(
           outcomes.set(ordinal, outcome);
         }
         recovery = recoveryDisposition(recoveryResult);
-        // The executor names where to go on when it left work it could have done.
-        // An asset that waits out its own backoff is not such work.
-        unfinished = recoveryResult.continuationOrdinal !== undefined;
       }
     }
 
@@ -665,7 +655,7 @@ export async function reconcileContextGraph(
       startsOver = finishScan(state, rests ? missing.filter((ordinal) => !rests(ordinal)) : missing, reconciled > 0);
     } else {
       state.scanOrdinal = nextScanOrdinal;
-      notePassedOver(state, unfinished ? ordinals : [], reconciled > 0);
+      notePassedOver(state, recovery.continuationOrdinal === undefined ? [] : ordinals, reconciled > 0);
     }
   }
 
