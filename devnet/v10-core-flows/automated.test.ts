@@ -55,7 +55,7 @@ import { join, resolve } from 'node:path';
 import * as http from 'node:http';
 import { ethers } from 'ethers';
 import { devnetProvider } from '../_bootstrap/gas-margin-provider';
-import { fundTrac, readNodeConfig, setEth, type DevnetState } from '../_bootstrap/harness';
+import { fundTrac, readNodeConfig, setEth } from '../_bootstrap/harness';
 import * as lifecycle from '../_bootstrap/node-lifecycle';
 import { expectPublishedValues, readPublishedValues } from '../_bootstrap/published-values';
 import { devnetRpc } from '../_bootstrap/devnet-rpc';
@@ -185,8 +185,8 @@ function readDevnetToken(node: number): string {
 async function createPosition(identityId: bigint, lockTier: bigint, trac: string): Promise<Position> {
   const amount = ethers.parseEther(trac);
   const wallet = new ethers.Wallet(ethers.Wallet.createRandom().privateKey, state.provider);
-  await setEth(state as unknown as DevnetState, wallet.address);
-  await fundTrac(state as unknown as DevnetState, wallet.address, amount);
+  await setEth(state, wallet.address);
+  await fundTrac(state, wallet.address, amount);
   // The same wallet sends twice in a row: NonceManager counts by itself, so the second
   // transaction doesn't depend on a count that the chain may not have updated yet.
   const signer = new ethers.NonceManager(wallet);
