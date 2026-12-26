@@ -1,18 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { AgentConfigOwner } from '../src/agent-config-owner.js';
 import { DKGAgent } from '../src/dkg-agent.js';
-import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
 import type {
   ContextGraphSub,
   ContextGraphSubscriptionRecord,
   ContextGraphSubscriptionStore,
-  ResolvedDKGAgentConfig,
 } from '../src/dkg-agent-types.js';
 import {
   partitionSupersededContextGraphNamePlaceholders,
 } from '../src/dkg-agent-cg-name-resolution.js';
+import { syncScopeOwner } from './_helpers/sync-scope.js';
 
 const CLEARTEXT = 'argus-vault';
 const NAME_HASH = ethers.keccak256(ethers.toUtf8Bytes(CLEARTEXT)).toLowerCase();
@@ -51,13 +49,11 @@ type AliasMethods = Pick<DKGAgent,
 
 /** Real composed alias methods, before dormant rows enter the live map. */
 function aliasHarness() {
-  const durableRecovery = new DurableRecoveryRunner();
-  // As the agent base sets it up.
-  const configOwner = new AgentConfigOwner({ syncContextGraphs: [NAME_HASH] } as unknown as ResolvedDKGAgentConfig, durableRecovery.progress);
+  const configOwner = syncScopeOwner(NAME_HASH);
   return Object.assign(Object.create(DKGAgent.prototype) as AliasMethods, {
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     wireIdToLocalCgId: new Map<string, string>(),
-    configOwner, config: configOwner.view, durableRecovery,
+    configOwner, config: configOwner.view,
     log: { info: vi.fn() },
   });
 }

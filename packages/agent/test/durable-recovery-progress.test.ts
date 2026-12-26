@@ -2,21 +2,22 @@
  * #2063: what `DurableRecoveryProgress` knows of the graphs, told directly of stored assets, attempts
  * and changes of the sync scope. sync-progress-recovery.test.ts has what the recovery runner tells it.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { SYNC_PROGRESS_MAX_COUNTED_IDS, syncProgressUsage } from '@origintrail-official/dkg-core';
 import type { RecoveryObservation } from '../src/sync/durable-recovery-action.js';
 import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import type { DurableRecoveryExecutionOutcome } from '../src/sync/durable-recovery-runner.js';
+import { syncScopeOwner } from './_helpers/sync-scope.js';
+
+/** How many graphs outside the sync scope the record remembers. */
+const REMEMBERED_OUTSIDE = 1_024;
 
 let progress: DurableRecoveryProgress;
-/** The graphs that the node syncs. As an agent does it, the record is told of every change. */
-let syncScope: readonly string[];
-const setScope = (graphs: readonly string[], scope: ReadonlySet<string> = new Set(graphs)) => {
-  syncScope = graphs;
-  progress.syncScopeChanged(scope);
-};
-const joinScope = (...graphs: string[]) => setScope([...syncScope, ...graphs]);
-const leaveScope = (graph: string) => setScope(syncScope.filter((id) => id !== graph));
+/** What the node syncs: it tells the record of every change. */
+let owner: ReturnType<typeof syncScopeOwner>;
+const setScope = (graphs: readonly string[]) => owner.replaceSyncContextGraphs(graphs);
+const joinScope = (...graphs: string[]) => { for (const graph of graphs) owner.addSyncContextGraph(graph); };
+const leaveScope = (graph: string) => { owner.removeSyncContextGraph(graph); };
 
 /** What an action of an attempt showed, or something that happens before the next one. */
 type Step = RecoveryObservation | (() => void);
@@ -40,46 +41,15 @@ const recovering = () => progress.recoveringGraphs();
 const takeLine = () => ({ graphsRecovering: recovering(), ...syncProgressUsage.take() });
 
 /** Graphs outside the sync scope store single assets: by default as many as the node remembers of them. */
-const othersStore = (graphs = SYNC_PROGRESS_MAX_COUNTED_IDS, name = 'single') => {
+const othersStore = (graphs = REMEMBERED_OUTSIDE, name = 'single') => {
   for (let index = 0; index < graphs; index += 1) progress.assetStored(`${name}-${index}`);
 };
 const numbered = (graphs: number) => Array.from({ length: graphs }, (_, index) => `g${index}`);
 
-/** A sync scope that counts what is read of it: each lookup, and each graph that a walk over it visits. */
-class CountingScope implements ReadonlySet<string> {
-  private readonly graphs: ReadonlySet<string>;
-  private entriesRead = 0;
-
-  constructor(graphs: readonly string[]) { this.graphs = new Set(graphs); }
-
-  /** How many entries `use` reads. */
-  reads(use: () => void): number {
-    this.entriesRead = 0;
-    use();
-    return this.entriesRead;
-  }
-
-  get size(): number { return this.graphs.size; }
-  has(graph: string): boolean { this.entriesRead += 1; return this.graphs.has(graph); }
-  forEach(visit: (graph: string, same: string, scope: ReadonlySet<string>) => void): void {
-    for (const graph of this) visit(graph, graph, this);
-  }
-  *values(): Generator<string, undefined> {
-    for (const graph of this.graphs) { this.entriesRead += 1; yield graph; }
-    return undefined;
-  }
-  *entries(): Generator<[string, string], undefined> {
-    for (const graph of this) yield [graph, graph];
-    return undefined;
-  }
-  keys() { return this.values(); }
-  [Symbol.iterator]() { return this.values(); }
-}
-
 beforeEach(() => {
   syncProgressUsage.reset();
-  syncScope = [];
-  progress = new DurableRecoveryProgress();
+  owner = syncScopeOwner();
+  progress = new DurableRecoveryProgress(owner.syncScope);
 });
 
 describe('a graph of the sync scope', () => {
@@ -146,7 +116,7 @@ describe('a graph of the sync scope', () => {
   });
 
   it('is known to have stored something, however many others did after it', () => {
-    const graphs = numbered(SYNC_PROGRESS_MAX_COUNTED_IDS + 1);
+    const graphs = numbered(REMEMBERED_OUTSIDE + 1);
     joinScope(...graphs);
     for (const graph of graphs) progress.assetStored(graph);
     othersStore();
@@ -158,7 +128,7 @@ describe('a graph of the sync scope', () => {
     expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: 1 });
 
     for (const graph of graphs.slice(1)) confirm(graph);
-    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: SYNC_PROGRESS_MAX_COUNTED_IDS });
+    expect(takeLine()).toMatchObject({ graphsRecovering: 0, graphsReached: REMEMBERED_OUTSIDE });
   });
 
   it('is known between attempts to have stored assets while it recovers, however many graphs stored something after it', () => {
@@ -324,8 +294,8 @@ describe('a graph that leaves or joins the sync scope', () => {
 
   it.each([
     { change: 'joined', before: [], after: ['g'], others: 0 },
-    { change: 'joined', before: [], after: ['g'], others: SYNC_PROGRESS_MAX_COUNTED_IDS },
-    { change: 'left', before: ['g'], after: [], others: SYNC_PROGRESS_MAX_COUNTED_IDS - 1 },
+    { change: 'joined', before: [], after: ['g'], others: REMEMBERED_OUTSIDE },
+    { change: 'left', before: ['g'], after: [], others: REMEMBERED_OUTSIDE - 1 },
   ])('has one finish counted when it $change after it stored something, also when $others others did later', ({ before, after, others }) => {
     setScope(before);
     progress.assetStored('g');
@@ -377,7 +347,7 @@ describe('graphs outside the sync scope', () => {
   });
 
   it('are forgotten from the oldest once there are too many, also those that left the scope', () => {
-    const graphs = numbered(SYNC_PROGRESS_MAX_COUNTED_IDS + 5);
+    const graphs = numbered(REMEMBERED_OUTSIDE + 5);
     joinScope(...graphs);
     for (const graph of graphs) progress.assetStored(graph);
     setScope([]);
@@ -390,9 +360,9 @@ describe('graphs outside the sync scope', () => {
   });
 
   it.each([
-    { newer: SYNC_PROGRESS_MAX_COUNTED_IDS - 1, reached: 1 }, { newer: SYNC_PROGRESS_MAX_COUNTED_IDS, reached: 0 },
+    { newer: REMEMBERED_OUTSIDE - 1, reached: 1 }, { newer: REMEMBERED_OUTSIDE, reached: 0 },
   ])('have the finish of one counted after $newer newer ones: $reached', ({ newer, reached }) => {
-    othersStore(SYNC_PROGRESS_MAX_COUNTED_IDS, 'older');
+    othersStore(REMEMBERED_OUTSIDE, 'older');
     progress.assetStored('g');
     othersStore(newer, 'newer');
     confirm('g');
@@ -412,7 +382,7 @@ describe('graphs outside the sync scope', () => {
   });
 
   it('are known again once they store something, after the scope lost more graphs than are kept', () => {
-    const graphs = numbered(SYNC_PROGRESS_MAX_COUNTED_IDS + 5);
+    const graphs = numbered(REMEMBERED_OUTSIDE + 5);
     joinScope(...graphs);
     for (const graph of graphs) progress.assetStored(graph);
     setScope([]);
@@ -422,32 +392,36 @@ describe('graphs outside the sync scope', () => {
   });
 });
 
-it('looks at a write only at its graph and those it displaces, however many the node syncs', () => {
-  const graphs = numbered(5_000);
-  const scope = new CountingScope(graphs);
-  setScope(graphs, scope);
-  let mostRead = 0;
-  const store = (graph: string) => { mostRead = Math.max(mostRead, scope.reads(stores(graph))); };
-  // A write that walks over the scope would show, however it does it.
-  const recorded = vi.spyOn(syncProgressUsage, 'recordAssetStored');
-  for (const walk of [() => [...scope], () => new Set(scope), () => scope.forEach(() => {}), () => [...scope.keys()], () => [...scope.entries()]]) {
-    recorded.mockImplementationOnce(() => { walk(); });
-    mostRead = 0;
-    store('g0');
-    expect(mostRead).toBeGreaterThanOrEqual(graphs.length);
-  }
-  recorded.mockRestore();
-  mostRead = 0;
-  for (const graph of graphs) store(graph);
-  for (let index = 0; index < 3_000; index += 1) store(`outside-${index}`);
-  expect(mostRead).toBeLessThan(10);
+it('keeps a graph that joins while another leaves, also when it is the oldest of those outside', () => {
+  joinScope('g');
+  progress.assetStored('g');
+  othersStore();
+  setScope(['single-0']);
+  for (const graph of ['single-0', 'g']) confirm(graph);
+  expect(takeLine().graphsReached).toBe(2);
+});
 
-  setScope(graphs.slice(1));
-  for (let index = 0; index < 3_000; index += 1) progress.assetStored(`later-${index}`);
+it('looks at a write or a change of the sync scope only at its graph and those it displaces, however many the node syncs', () => {
+  const graphs = numbered(5_000);
+  let asked = 0;
+  const { syncScope } = owner;
+  progress = new DurableRecoveryProgress({
+    has: (graph) => { asked += 1; return syncScope.has(graph); }, follow: (follower) => syncScope.follow(follower),
+  });
+  let mostAsked = 0;
+  const counted = (use: () => void) => { asked = 0; use(); mostAsked = Math.max(mostAsked, asked); };
+
+  for (const graph of graphs) counted(() => joinScope(graph));
+  for (const graph of graphs) counted(stores(graph));
+  for (let index = 0; index < 100; index += 1) counted(stores(`outside-${index}`));
+  counted(() => leaveScope('g0'));
+  expect(mostAsked).toBeLessThan(10);
+
+  othersStore();
   syncProgressUsage.reset();
   for (const graph of ['g1', 'g4999']) confirm(graph);
   expect(takeLine().graphsReached).toBe(2);
-  // This one left the scope before the last 3,000 were stored.
+  // This one left the scope before the last ones were stored.
   confirm('g0');
   expect(takeLine().graphsReached).toBe(0);
 });

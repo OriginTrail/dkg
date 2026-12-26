@@ -5,6 +5,7 @@ import { reconcileAfterMaterialization, reconcileAfterHeldAsset } from './sync/r
 import type { DurableRecoveryHost, RecoveryAdmissionRequest } from './durable-recovery-host.js';
 import { createRecoveryAuthority } from './durable-recovery-authority.js';
 import { RecoveryMaterializationOwner } from './durable-recovery-materialization.js';
+import { DurableRecoveryProgress } from './sync/durable-recovery-progress.js';
 import { DurableRecoveryRunner } from './sync/durable-recovery-runner.js';
 import { AgentConfigOwner } from './agent-config-owner.js';
 import { createDurableHeldStore } from './durable-recovery-held-store.js';
@@ -1416,7 +1417,7 @@ export class DKGAgentBase {
   protected readonly configOwner: AgentConfigOwner;
   /** The view of its owner, to read. */
   protected readonly config: ResolvedDKGAgentConfig;
-  protected readonly durableRecovery = new DurableRecoveryRunner();
+  protected readonly durableRecovery: DurableRecoveryRunner;
   protected started = false;
   /**
    * Lazily resolved so partial test hosts built on the prototype (and any
@@ -2084,8 +2085,9 @@ export class DKGAgentBase {
     readonly storageAckCopyCleanup: StorageAckCopyCleanupWriter = input => clearDischargedStorageAckCopies(store, input),
     private readonly heldStoreContentFence?: StoreContentFence,
   ) {
-    this.configOwner = new AgentConfigOwner(config, this.durableRecovery.progress);
+    this.configOwner = new AgentConfigOwner(config);
     this.config = this.configOwner.view;
+    this.durableRecovery = new DurableRecoveryRunner({ progress: new DurableRecoveryProgress(this.configOwner.syncScope) });
     this.wallet = wallet;
     this.node = node;
     this.store = store;

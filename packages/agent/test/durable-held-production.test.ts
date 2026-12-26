@@ -8,7 +8,7 @@ import { AgentConfigOwner } from '../src/agent-config-owner.js';
 import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
 import { classifyDurableProgress, createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
-import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
+import type { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
 import { CG, PEER, createHeldProductionHarness, stopHeldProductionAgents } from './_helpers/durable-held-production.js';
@@ -179,75 +179,100 @@ it('counts an asset that an exact request stored once, and its graph as reached 
   expect(exact.mock.calls[0]!.slice(0, 3)).toEqual([PEER, CG, [ual]]);
 }, 15_000);
 
-it('tells durable recovery what the agent syncs from the start, and of every change after it', async () => {
-  const told = vi.spyOn(DurableRecoveryProgress.prototype, 'syncScopeChanged');
-  const lastTold = () => [...told.mock.lastCall![0]];
+/** Which of these graphs the agent counts as recovering while an attempt of them has stored something. */
+const countedOf = (agent: unknown, graphs: string[]) => graphs.filter((graph) => {
+  const { progress } = (agent as { durableRecovery: { progress: DurableRecoveryProgress } }).durableRecovery;
+  const attempt = progress.startAttempt(graph);
+  progress.assetStored(graph);
+  const counted = progress.recoveringGraphs() === 1;
+  attempt.actionEnded('complete');
+  attempt.attemptEnded('terminal');
+  return counted;
+});
+/** What a follower of the scope is told, in order. */
+const toldBy = (owner: AgentConfigOwner) => {
+  const told: string[] = [];
+  owner.syncScope.follow({
+    joined: (graph) => { told.push(`${graph} joined: ${owner.syncScope.has(graph)}`); }, left: (graph) => { told.push(`${graph} left: ${!owner.syncScope.has(graph)}`); },
+  });
+  return told;
+};
+
+it('counts in durable recovery only what the agent syncs, from the start and after every change', async () => {
   const configured = ['configured'];
   const created = await DKGAgent.create({ name: 'SyncScope', chainAdapter: new MockChainAdapter(), syncContextGraphs: configured });
   configured.push('added by the caller');
-  expect(lastTold()).toEqual(['configured']);
+  expect(countedOf(created, configured)).toEqual(['configured']);
   expect(created.getSyncContextGraphIds()).toEqual(['configured']);
 
   const { agent } = await createHeldProductionHarness();
-  expect(lastTold()).toEqual([]);
-  agent.subscribeToContextGraph('joined');
-  agent.subscribeToContextGraph('stays');
-  expect(lastTold()).toEqual(['joined', 'stays']);
+  const graphs = ['joined', 'stays'];
+  expect(countedOf(agent, graphs)).toEqual([]);
+  for (const graph of graphs) agent.subscribeToContextGraph(graph);
+  expect(countedOf(agent, graphs)).toEqual(graphs);
   agent.unsubscribeFromContextGraph('joined');
-  expect(lastTold()).toEqual(['stays']);
+  expect(countedOf(agent, graphs)).toEqual(['stays']);
   expect(agent.getSyncContextGraphIds()).toEqual(['stays']);
-
-  // The agent keeps its own copy, which both of them follow, whatever becomes of the set it was given.
-  const given = new Set(['stays', 'more']);
-  scopeOwner(agent).replaceSyncContextGraphs(given);
-  given.add('later');
-  given.delete('stays');
-  expect(lastTold()).toEqual(['stays', 'more']);
-  expect(agent.getSyncContextGraphIds()).toEqual(['stays', 'more']);
-
-  // Any iterable will do, and is read once: a list that names a graph twice, or an iterator.
-  for (const graphs of [['one', 'two', 'one'], new Set(['one', 'two']).values()]) {
-    scopeOwner(agent).replaceSyncContextGraphs([]);
-    scopeOwner(agent).replaceSyncContextGraphs(graphs);
-    expect(lastTold()).toEqual(['one', 'two']);
-    expect(agent.getSyncContextGraphIds()).toEqual(['one', 'two']);
-  }
 }, 15_000);
 
 it('no longer syncs a graph this way once its catalog does', async () => {
   const { agent, internal } = await createHeldProductionHarness();
   for (const graph of ['catalog', 'stays']) agent.subscribeToContextGraph(graph);
-  const told = vi.spyOn(DurableRecoveryProgress.prototype, 'syncScopeChanged');
+  const told = toldBy(scopeOwner(agent));
   vi.spyOn(internal, 'rfc64LegacySwmGossipAllowedForContextGraph').mockImplementation((graph) => graph !== 'catalog');
   for (const graph of ['catalog', 'stays']) agent.subscribeToContextGraph(graph);
   expect(agent.getSyncContextGraphIds()).toEqual(['stays']);
-  expect(told.mock.calls).toEqual([[new Set(['stays'])]]);
+  expect(told).toEqual(['catalog left: true']);
 }, 15_000);
 
 it('changes the sync scope in its own copy of the config, not in the config that it was given', () => {
-  const given = { name: 'node', syncContextGraphs: ['configured'] } as unknown as ResolvedDKGAgentConfig;
-  const syncScopeChanged = vi.fn();
-  const owner = new AgentConfigOwner(given, { syncScopeChanged });
+  const given = { name: 'node', syncContextGraphs: ['configured', 'twice', 'twice'] } as unknown as ResolvedDKGAgentConfig;
+  const owner = new AgentConfigOwner(given);
   const { view } = owner;
+  expect(view.syncContextGraphs).toEqual(['configured', 'twice']);
+  const read = view.syncContextGraphs;
   owner.replaceSyncContextGraphs(['joined']);
-  expect(given.syncContextGraphs).toEqual(['configured']);
-  // Whoever holds the view sees every change.
+  expect(given.syncContextGraphs).toEqual(['configured', 'twice', 'twice']);
+  // Whoever holds the view sees every change, and a list that was read from it stays as it was.
   expect(view).toEqual({ name: 'node', syncContextGraphs: ['joined'] });
-  expect(syncScopeChanged.mock.calls).toEqual([[new Set(['configured'])], [new Set(['joined'])]]);
+  owner.addSyncContextGraph('later');
+  owner.removeSyncContextGraph('joined');
+  expect(view.syncContextGraphs).toEqual(['later']);
+  expect(read).toEqual(['configured', 'twice']);
 });
 
-it('adds and removes a single graph, and tells durable recovery only when that changed something', () => {
-  const syncScopeChanged = vi.fn();
-  const owner = new AgentConfigOwner({ name: 'node' } as unknown as ResolvedDKGAgentConfig, { syncScopeChanged });
-  const change = (edit: () => boolean) => {
-    syncScopeChanged.mockClear();
-    return { changed: edit(), scope: owner.view.syncContextGraphs, told: syncScopeChanged.mock.calls.map(([scope]) => [...scope]) };
-  };
-  expect(change(() => owner.addSyncContextGraph('a'))).toEqual({ changed: true, scope: ['a'], told: [['a']] });
-  expect(change(() => owner.addSyncContextGraph('b'))).toEqual({ changed: true, scope: ['a', 'b'], told: [['a', 'b']] });
+it('adds and removes a single graph, and tells of it only when that changed something', () => {
+  const owner = new AgentConfigOwner({ name: 'node' } as unknown as ResolvedDKGAgentConfig);
+  const told = toldBy(owner);
+  const change = (edit: () => boolean) => ({ changed: edit(), scope: owner.view.syncContextGraphs, told: told.splice(0) });
+  expect(owner.view.syncContextGraphs).toEqual([]);
+  expect(change(() => owner.addSyncContextGraph('a'))).toEqual({ changed: true, scope: ['a'], told: ['a joined: true'] });
+  expect(change(() => owner.addSyncContextGraph('b'))).toEqual({ changed: true, scope: ['a', 'b'], told: ['b joined: true'] });
   expect(change(() => owner.addSyncContextGraph('a'))).toEqual({ changed: false, scope: ['a', 'b'], told: [] });
-  expect(change(() => owner.removeSyncContextGraph('a'))).toEqual({ changed: true, scope: ['b'], told: [['b']] });
+  expect(change(() => owner.removeSyncContextGraph('a'))).toEqual({ changed: true, scope: ['b'], told: ['a left: true'] });
   expect(change(() => owner.removeSyncContextGraph('a'))).toEqual({ changed: false, scope: ['b'], told: [] });
+});
+
+it('replaces the graphs in the order given, and tells only of the difference, first of those that joined', () => {
+  const owner = new AgentConfigOwner({ name: 'node', syncContextGraphs: ['leaves', 'stays'] } as unknown as ResolvedDKGAgentConfig);
+  const told = toldBy(owner);
+  const given = new Set(['one', 'stays']);
+  owner.replaceSyncContextGraphs(given);
+  // It keeps its own copy, whatever becomes of the set it was given.
+  given.add('later');
+  given.delete('stays');
+  expect(owner.view.syncContextGraphs).toEqual(['one', 'stays']);
+  expect(owner.syncScope.has('later')).toBe(false);
+  expect(told.splice(0)).toEqual(['one joined: true', 'leaves left: true']);
+
+  // Any iterable will do, and is read once: a list that names a graph twice, or an iterator.
+  for (const graphs of [['stays', 'two', 'stays'], new Set(['stays', 'two']).values()]) {
+    owner.replaceSyncContextGraphs(['one', 'stays']);
+    told.length = 0;
+    owner.replaceSyncContextGraphs(graphs);
+    expect(owner.view.syncContextGraphs).toEqual(['stays', 'two']);
+    expect(told).toEqual(['two joined: true', 'one left: true']);
+  }
 });
 
 it.each([

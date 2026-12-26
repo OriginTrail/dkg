@@ -10,6 +10,7 @@ import { materializeVerifiedGraphScopedAsset, type HeldAssetPolicy, type Verifie
 import { materializedAssetConsumer } from '../src/sync/requester/durable-asset-consumer.js';
 import { createDurableSyncAccumulator } from '../src/sync/durable-progress.js';
 import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
+import { syncScopeOwner } from './_helpers/sync-scope.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -524,8 +525,7 @@ describe('counting an unchanged recovery write', () => {
   function storeStep(recovered: VerifiedGraphScopedAsset, store: unknown = {}) {
     const reconcile = vi.fn(async () => {});
     const timings: string[] = [];
-    const progress = new DurableRecoveryProgress();
-    progress.syncScopeChanged(new Set([contextGraphId]));
+    const progress = new DurableRecoveryProgress(syncScopeOwner(contextGraphId).syncScope);
     const subscription = { onChainId: '1' };
     const ports = {
       store: () => store,

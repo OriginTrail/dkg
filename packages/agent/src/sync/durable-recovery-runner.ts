@@ -175,12 +175,12 @@ export class DurableRecoveryRunner {
 
   private readonly turns: DurableRecoveryTurns;
 
-  /** What it knows of its graphs. The store step of the same agent reports what it writes here. */
+  /** What it knows of its graphs. The store step of the same agent reports what it writes here. Without one given, no graph counts as synced. */
   readonly progress: DurableRecoveryProgress;
 
   constructor(options: { readonly turns?: DurableRecoveryTurns; readonly progress?: DurableRecoveryProgress } = {}) {
     this.turns = options.turns ?? new DurableRecoveryTurns();
-    this.progress = options.progress ?? new DurableRecoveryProgress();
+    this.progress = options.progress ?? new DurableRecoveryProgress({ has: () => false, follow: () => {} });
   }
 
   run(input: {

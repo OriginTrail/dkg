@@ -11,8 +11,10 @@ import { NetworkAdmissionService } from '../src/p2p/network-admission.js';
 import { signNetworkIdentityResponse } from '../src/p2p/network-identity-proof.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
+import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
 import { stubDurableSync } from './_helpers/stub-durable-sync.js';
+import { syncScopeOwner } from './_helpers/sync-scope.js';
 
 const PEER = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
 const SELF = '12D3KooWDCuLesNUYHGEUY5ksEsfJGbShbZ9ep2Pu7uqCNGvgwnb';
@@ -41,7 +43,8 @@ function recoveryHost() {
   const ensureAdmitted = vi.spyOn(networkAdmissionCoordinator, 'ensureAdmitted');
   const ensurePeerConnected = vi.fn(async (_peerId: string) => undefined);
   const slicedPeerIds: string[] = [];
-  const config = { syncContextGraphs: [] as string[] };
+  const scope = syncScopeOwner();
+  const config = scope.view;
   const host = {
     config,
     started: true,
@@ -53,7 +56,7 @@ function recoveryHost() {
     ensurePeerConnected,
     primeCatchupConnections: async () => undefined,
     ensurePeerAdmittedForRecovery: LifecycleSyncMethods.prototype.ensurePeerAdmittedForRecovery,
-    durableRecovery: new DurableRecoveryRunner(),
+    durableRecovery: new DurableRecoveryRunner({ progress: new DurableRecoveryProgress(scope.syncScope) }),
     isPrivateContextGraph: async () => false,
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
@@ -63,11 +66,7 @@ function recoveryHost() {
     },
   };
   stubDurableSync(host as never, host.syncFromPeerDetailed as never);
-  /** What the agent base does when the sync scope changes. */
-  const syncs = (...graphs: string[]) => {
-    config.syncContextGraphs = graphs;
-    host.durableRecovery.progress.syncScopeChanged(new Set(graphs));
-  };
+  const syncs = (...graphs: string[]) => scope.replaceSyncContextGraphs(graphs);
   syncs(CG);
   return {
     host, syncs, log, sendIdentityProbe, ensureAdmitted, ensurePeerConnected, slicedPeerIds,

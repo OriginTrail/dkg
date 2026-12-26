@@ -15,6 +15,18 @@ interface TrackedGraph {
   stored: boolean;
 }
 
+/** The graphs that the node syncs, as their owner shows them. */
+export interface SyncScope {
+  has(contextGraphId: string): boolean;
+  /** Tells `follower` of each graph that joins or leaves from now on, once `has` answers accordingly. */
+  follow(follower: SyncScopeFollower): void;
+}
+
+export interface SyncScopeFollower {
+  joined(contextGraphId: string): void;
+  left(contextGraphId: string): void;
+}
+
 /** One recovery attempt of a graph, told of each action and of its end. */
 export interface RecoveryAttempt {
   actionEnded(observation: RecoveryObservation): void;
@@ -42,26 +54,22 @@ export class DurableRecoveryProgress {
    * attempt. Only the latest are kept, the oldest first.
    */
   private readonly storedOutside = new Set<string>();
-  /** The graphs that the node syncs. */
-  private scope: ReadonlySet<string> = new Set();
 
-  /**
-   * The node syncs these graphs from now on. One that left recovers no more, also when it comes back:
-   * an attempt has to ask for it again. That something was stored for it is still known. The set is
-   * kept as it is, so the caller must not change it later.
-   */
-  syncScopeChanged(contextGraphIds: ReadonlySet<string>): void {
-    this.scope = contextGraphIds;
-    for (const contextGraphId of this.storedOutside) {
-      if (!this.scope.has(contextGraphId)) continue;
-      this.storedOutside.delete(contextGraphId);
-      this.graphs.set(contextGraphId, { attempts: 0, recovering: false, stored: true });
-    }
-    for (const [contextGraphId, graph] of this.graphs) {
-      if (this.scope.has(contextGraphId)) continue;
-      graph.recovering = false;
-      this.keep(contextGraphId, graph);
-    }
+  constructor(private readonly scope: SyncScope) {
+    scope.follow({
+      joined: (contextGraphId) => {
+        if (!this.storedOutside.delete(contextGraphId)) return;
+        this.graphs.set(contextGraphId, { attempts: 0, recovering: false, stored: true });
+      },
+      // It recovers no more, also when it comes back: an attempt has to ask for it again. That
+      // something was stored for it is still known.
+      left: (contextGraphId) => {
+        const graph = this.graphs.get(contextGraphId);
+        if (graph === undefined) return;
+        graph.recovering = false;
+        this.keep(contextGraphId, graph);
+      },
+    });
   }
 
   /** Sync wrote an asset with content that the node did not hold at that version. */

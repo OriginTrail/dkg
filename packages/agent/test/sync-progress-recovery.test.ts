@@ -16,6 +16,7 @@ import type { DurableRecoverySlice } from '../src/sync/durable-recovery-round.js
 import {
   DurableRecoveryRunner, type DurableRecoveryExecutionOutcome, type DurableRecoveryRunnerDependencies,
 } from '../src/sync/durable-recovery-runner.js';
+import { syncScopeOwner } from './_helpers/sync-scope.js';
 
 const LINE_MS = 5 * 60_000;
 
@@ -45,13 +46,8 @@ const exactNeverStarts: ExactRequest = () => { throw new Error('local failure');
 
 /** What the node of a test knows of its graphs: its runner and its store step share it. */
 let progress: DurableRecoveryProgress;
-/** The graphs that the node syncs. A node subscribes to a graph when a test first recovers it there. */
-let syncScope: readonly string[];
-/** As an agent does it: its progress record is told of the change. */
-const joinScope = (graph: string) => {
-  syncScope = [...syncScope, graph];
-  progress.syncScopeChanged(new Set(syncScope));
-};
+/** What the node syncs. It subscribes to a graph when a test first recovers it there. */
+let owner: ReturnType<typeof syncScopeOwner>;
 
 /**
  * A request that is refused a sync slot counts the deferral itself. The real one does so in
@@ -100,7 +96,7 @@ function node(options: {
 
   /** Asks for a recovery of the graph, whose next slices take `steps` in turn; after them every slice ends short. */
   const recover = (graph: string, ...steps: Step[]) => {
-    if (!plans.has(graph) && !syncScope.includes(graph)) joinScope(graph);
+    if (!plans.has(graph)) owner.addSyncContextGraph(graph);
     plans.set(graph, steps);
     const dependencies: DurableRecoveryRunnerDependencies = {
       checkpointStore: store,
@@ -125,7 +121,7 @@ function node(options: {
       },
       logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
       admissionAvailable: () => slots.free,
-      inRecoveryScope: () => syncScope.includes(graph),
+      inRecoveryScope: () => owner.syncScope.has(graph),
     };
     return runner.run({ contextGraphId: graph, options: { candidatePeerIds: options.backedOff ?? [] }, dependencies });
   };
@@ -155,8 +151,8 @@ async function twoLines(during: (interval: number) => Promise<unknown>): Promise
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   syncProgressUsage.reset();
-  syncScope = [];
-  progress = new DurableRecoveryProgress();
+  owner = syncScopeOwner();
+  progress = new DurableRecoveryProgress(owner.syncScope);
 });
 afterEach(() => { vi.useRealTimers(); });
 
