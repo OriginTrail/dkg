@@ -55,7 +55,6 @@ function joinedNode(promote: () => Promise<void> = async () => undefined) {
         return { heads: [] };
       },
     },
-    log: { debug: () => undefined },
     rfc64BackgroundWorkDispatcherV1: dispatcher,
     log: { warn: vi.fn(), debug: vi.fn() },
     promoteRfc64OwnerSignedSwmInventoriesV1: promote,
