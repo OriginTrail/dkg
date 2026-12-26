@@ -31,7 +31,7 @@ import { createInterface } from 'node:readline/promises';
 import { resolveCredential, tokenFilePath } from '../config.js';
 import { heldBackTokenHelp } from '../auth-diagnostics.js';
 import { isThisComputer, mayReceiveFileToken } from '../token-address.js';
-import { addressForTokenFile } from '../../hooks/workspace-token.mjs';
+import { readTokenFile } from '../../hooks/workspace-token.mjs';
 import { DkgClient, DkgHttpError } from '../client.js';
 import { fetchManifest } from '../manifest/fetch.js';
 import { planInstall, writeInstall, buildReviewMarkdown } from '../manifest/install.js';
@@ -167,15 +167,12 @@ function parseJoinArgs(args: string[]): JoinOptions {
   };
 }
 
-/** Whether the config.yaml that join writes can use `tokenFile` for its daemon. */
-function workspaceCanUse(tokenFile: string, { workspace, daemonUrl }: JoinOptions): boolean {
-  if (isThisComputer(daemonUrl)) return true;
+/** Whether the config.yaml that join writes can use `tokenFile` for its daemon, and whether a token is there already. */
+function forWorkspace(tokenFile: string, { workspace, daemonUrl }: JoinOptions): { usable: boolean; saved: boolean } {
   const configPath = path.join(workspace, '.dkg', 'config.yaml');
-  const file = tokenFilePath(tokenFile, configPath);
-  // A file that is still to be saved only needs its place in the .dkg folder.
-  return fs.existsSync(file)
-    ? mayReceiveFileToken(daemonUrl, addressForTokenFile(file, configPath, daemonUrl))
-    : path.resolve(file).startsWith(path.dirname(configPath) + path.sep);
+  const { token, namedApi } = readTokenFile(tokenFilePath(tokenFile, configPath), configPath, daemonUrl);
+  const usable = mayReceiveFileToken(daemonUrl, namedApi);
+  return { usable, saved: usable && token !== null };
 }
 
 /**
@@ -450,14 +447,14 @@ async function cmdJoin(args: string[]): Promise<number> {
   const chosenTokenFile = credential.tokenFile
     ?? (opts.tokenFileExplicit || isThisComputer(opts.daemonUrl) ? opts.tokenFile : null);
   let daemonTokenFile = chosenTokenFile;
-  if (!daemonTokenFile || !workspaceCanUse(daemonTokenFile, opts)) {
+  if (!daemonTokenFile || !forWorkspace(daemonTokenFile, opts).usable) {
     daemonTokenFile = tokenFileNameFor(opts.daemonUrl);
-    const saved = path.join(opts.workspace, '.dkg', daemonTokenFile);
+    const file = path.join(opts.workspace, '.dkg', daemonTokenFile);
     console.log(
       `[join] ${opts.daemonUrl} is on another computer: ` +
-      (fs.existsSync(saved) && workspaceCanUse(saved, opts)
-        ? `the installed config.yaml uses the token that is already in ${saved}. Replace it there if that node's token has changed.`
-        : `set DKG_TOKEN to that node's own token, or save it in ${saved} and keep the .dkg folder out of version control.`) +
+      (forWorkspace(daemonTokenFile, opts).saved
+        ? `the installed config.yaml uses the token that is already in ${file}. Replace it there if that node's token has changed.`
+        : `set DKG_TOKEN to that node's own token, or save it in ${file} and keep the .dkg folder out of version control.`) +
       (chosenTokenFile
         ? ` The installed config.yaml cannot use ${chosenTokenFile}: it needs a file for that node in its own folder, and a link to one elsewhere does not count.` : ''),
     );

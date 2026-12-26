@@ -60,7 +60,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { readDkgApiPortSync, resolveDkgHome } from '@origintrail-official/dkg-core';
-import { addressForTokenFile, namedHostApi } from '../hooks/workspace-token.mjs';
+import { readTokenFile, savedEndpoint } from '../hooks/workspace-token.mjs';
 import { MISSING_TOKEN_HELP, heldBackTokenHelp } from './auth-diagnostics.js';
 import { isThisComputer, mayReceiveFileToken } from './token-address.js';
 
@@ -189,11 +189,11 @@ function readHomeFileDefaults(dkgHome: string): HomeFileDefaults | null {
   } catch (err) {
     process.stderr.write(`[mcp-dkg] warning: could not parse ${jsonPath}: ${err instanceof Error ? err.message : String(err)}\n`);
   }
-  const apiPort = typeof daemonConfig.apiPort === 'number' ? daemonConfig.apiPort : 9200;
+  const { port, namedApi } = savedEndpoint(daemonConfig);
   const contextGraphs = Array.isArray(daemonConfig.contextGraphs) ? daemonConfig.contextGraphs : [];
   return {
-    api: `http://localhost:${apiPort}`,
-    namedApi: namedHostApi(daemonConfig.apiHost, apiPort),
+    api: `http://localhost:${port}`,
+    namedApi,
     token: resolveTokenFromFile(path.join(dkgHome, 'auth.token')) ?? '',
     defaultProject: typeof contextGraphs[0] === 'string' ? contextGraphs[0] : null,
     sourcePath: jsonPath,
@@ -364,10 +364,11 @@ function loadConfiguredCredential(cwd: string, overrideApi: string | null): Reso
     const tokenFileRaw = asString(node.tokenFile);
     if (tokenFileRaw && sourcePath) {
       const abs = tokenFilePath(tokenFileRaw, sourcePath);
-      token = resolveTokenFromFile(abs);
+      const read = readTokenFile(abs, sourcePath, nodeApi);
+      token = read.token;
       if (token) tokenFile = abs;
       // A config.yaml in DKG_HOME is the user's own choice: there `node.api` counts for any token file.
-      if (!dkgHome) namedApi = addressForTokenFile(abs, sourcePath, nodeApi);
+      if (!dkgHome) namedApi = read.namedApi;
     }
   }
   const api = overrideApi ?? nodeApi ?? envApi ?? DEFAULT_API;

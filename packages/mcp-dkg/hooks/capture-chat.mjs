@@ -59,7 +59,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { addressForTokenFile, notSentNote } from './workspace-token.mjs';
+import { notSentNote, readTokenFile } from './workspace-token.mjs';
 import { mayReceiveFileToken } from './token-address.mjs';
 import {
   PRIVACY, findConfigFile, isMap, isThere, readAutoShare, readConfigFile, readPrivacy,
@@ -168,11 +168,11 @@ export function loadConfig() {
       const abs = path.isAbsolute(tokenFileExpanded)
         ? tokenFileExpanded
         : path.resolve(path.dirname(cfgPath), tokenFileExpanded);
-      const raw = fs.readFileSync(abs, 'utf-8');
-      const line = raw.split('\n').find((l) => l.trim() && !l.startsWith('#'));
-      token = (line ?? '').trim();
+      const read = readTokenFile(abs, cfgPath, nodeApi);
+      if (read.error) throw read.error;
+      token = read.token ?? '';
       tokenSource = abs;
-      namedApi = addressForTokenFile(abs, cfgPath, nodeApi);
+      namedApi = read.namedApi;
     } catch (err) {
       log(`the file named by node.tokenFile could not be read (${err?.code ?? 'not a path'})`);
     }

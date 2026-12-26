@@ -77,7 +77,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { addressForTokenFile, namedHostApi, notSentNote } from './workspace-token.mjs';
+import { notSentNote, readTokenFile, savedEndpoint } from './workspace-token.mjs';
 import { mayReceiveFileToken } from './token-address.mjs';
 
 const LOG_FILE = process.env.DKG_INBOX_LOG ?? '/tmp/dkg-inject-inbox.log';
@@ -193,13 +193,13 @@ export function loadDaemonConfig() {
     if (fs.existsSync(jsonPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
-        const apiPort = typeof parsed.apiPort === 'number' ? parsed.apiPort : 9200;
+        const { port, namedApi } = savedEndpoint(parsed);
         const tokenPath = path.join(dkgHome, 'auth.token');
         const fileToken = fs.existsSync(tokenPath) ? tokenFromFile(tokenPath) : null;
-        const api = envApi ?? `http://localhost:${apiPort}`;
+        const api = envApi ?? `http://localhost:${port}`;
         return {
           api,
-          token: envToken ?? fileTokenFor(api, namedHostApi(parsed.apiHost, apiPort), fileToken, tokenPath),
+          token: envToken ?? fileTokenFor(api, namedApi, fileToken, tokenPath),
           source: jsonPath,
         };
       } catch (err) {
@@ -239,8 +239,8 @@ export function loadDaemonConfig() {
     const abs = path.isAbsolute(expanded)
       ? expanded
       : path.resolve(path.dirname(cfgPath), expanded);
-    const namedApi = addressForTokenFile(abs, cfgPath, nodeApi);
-    token = fileTokenFor(api, namedApi, tokenFromFile(abs), abs, nodeApi && path.dirname(cfgPath));
+    const read = readTokenFile(abs, cfgPath, nodeApi);
+    token = fileTokenFor(api, read.namedApi, read.token, abs, nodeApi && path.dirname(cfgPath));
   }
 
   return {

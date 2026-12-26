@@ -52,6 +52,7 @@ beforeEach(() => {
   write(dkg('remote-node.token'), OWN);
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -164,6 +165,57 @@ describe.each([server, captureHook, inboxHook])('%s', (_name, load) => {
     expect((await load()).token).toBe(NODE);
   });
 
+  it.each([
+    ['auth.token', '.', 'saved.token', NODE],
+    ['saved.token', '.', 'saved.token', NODE],
+    // Here the config.json lies beside the link only. The link's place says nothing about the file.
+    ['tokens/saved.token', '.', 'tokens/saved.token', ''],
+    ['node1/auth.token', 'node1', 'saved.token', ''],
+  ])('keeps a node\'s own token with that node when config.yaml names %s, and auth.token in %s of .dkg is a link to %s', async (tokenFile, home, target, atItsAddress) => {
+    nodeHome({ apiHost: '192.0.2.10' }, dkg(home));
+    fs.rmSync(dkg(home, 'auth.token'));
+    link(write(dkg(target), NODE), dkg(home, 'auth.token'));
+    for (const [api, token] of [[REMOTE, ''], [LOCAL, NODE], ['http://192.0.2.10:9300', atItsAddress]]) {
+      configYaml(api, tokenFile);
+      expect(await load()).toMatchObject({ api, token });
+    }
+  });
+
+  it.each([['a file elsewhere', ''], ['its own file', OWN]])('follows a link once: when it leads to %s first, sends %j', async (first, token) => {
+    const targets = [path.join(root, 'elsewhere/saved.token'), dkg('remote-node.token')];
+    if (token) targets.reverse();
+    const change = () => { fs.rmSync(dkg('linked.token'), { force: true }); link(targets[0], dkg('linked.token')); targets.reverse(); };
+    change();
+    // Each use of the link makes it lead to the other file.
+    for (const [owner, method] of [[fs, 'openSync'], [fs, 'readFileSync'], [fs.realpathSync, 'native']] as Array<[any, string]>) {
+      const real = owner[method];
+      vi.spyOn(owner, method).mockImplementation((...args: unknown[]) => {
+        try { return real(...args); } finally { if (path.basename(String(args[0])) === 'linked.token') change(); }
+      });
+    }
+    configYaml(REMOTE, 'linked.token');
+    expect(await load()).toMatchObject({ api: REMOTE, token });
+  });
+
+  it('sends no token when its own file becomes a link after it was found', async () => {
+    const real = fs.realpathSync.native;
+    vi.spyOn(fs.realpathSync, 'native').mockImplementation(((name: string) => {
+      const found = real(name);
+      if (name === dkg('remote-node.token')) { fs.rmSync(name); link(path.join(root, 'elsewhere/saved.token'), name); }
+      return found;
+    }) as typeof real);
+    configYaml(REMOTE, 'remote-node.token');
+    expect(await load()).toMatchObject({ api: REMOTE, token: '' });
+  });
+
+  it('uses a token file whose path can\'t be looked up only for this computer', async () => {
+    vi.spyOn(fs.realpathSync, 'native').mockImplementation(() => { throw new Error('not supported here'); });
+    for (const [api, token] of [[LOCAL, OWN], [REMOTE, '']]) {
+      configYaml(api, 'remote-node.token');
+      expect(await load()).toMatchObject({ api, token });
+    }
+  });
+
   it('sends DKG_TOKEN in place of a token file that it cannot use, and to DKG_API without a config.yaml', async () => {
     configYaml(REMOTE, '~/.dkg/auth.token');
     vi.stubEnv('DKG_TOKEN', 'chosen-token');
@@ -221,6 +273,7 @@ it.each([server, inboxHook])('%s uses a node home in DKG_HOME also when its auth
   configYaml(api, path.join(home, 'auth.token'));
   expect(await load()).toMatchObject({ api, token: '' });
   vi.stubEnv('DKG_HOME', home);
+  expect(await load()).toMatchObject({ api: LOCAL, token: NODE });
   for (const [address, token] of [[api, NODE], ['http://192.0.2.11:9300', '']]) {
     vi.stubEnv('DKG_API', address);
     expect(await load()).toMatchObject({ api: address, token });
