@@ -112,8 +112,8 @@ async function network(graphCount: number, { requestsPerSecond = 10, answerMs = 
   const graphs = Array.from({ length: graphCount }, (_, index) => `members-only-${index}` as ContextGraphIdV1);
   const router = wire();
   const answers = { late: 0, given: 0 };
-  /** The questions of the current pass: how many still wait for an answer, and who got one from whom. */
-  const questions = { open: 0, answered: new Set<string>() };
+  /** The questions of the current pass: how many still wait for an answer, who asked whom, and who got one from whom. */
+  const questions = { open: 0, asked: new Set<string>(), answered: new Set<string>() };
 
   const curator = transport(router(CURATOR_PEER), {
     // The curator's own list needs no lookup of the name.
@@ -155,6 +155,7 @@ async function network(graphCount: number, { requestsPerSecond = 10, answerMs = 
         remotePeerId: string; contextGraphId: ContextGraphIdV1; signal?: AbortSignal;
       }) => {
         questions.open += 1;
+        questions.asked.add(`${self.peerId} ${remotePeerId} ${contextGraphId}`);
         return own.requestCatalogHeadReplay(remotePeerId, {
           kind: RFC64_PUBLIC_CATALOG_HEAD_REPLAY_KIND_V1, networkId: NETWORK, contextGraphId,
           policyDigest: registry.lookup(NETWORK, contextGraphId)!.policyDigest,
@@ -195,8 +196,9 @@ async function network(graphCount: number, { requestsPerSecond = 10, answerMs = 
     members, answers,
     /**
      * One pass of both members and the five minutes after it: the chain requests of the busier
-     * member in each minute, and what was still open or answered after the first one. */
+     * member in each minute, what was still open or answered after the first one, and what was asked in all. */
     pass: async () => {
+      questions.asked.clear();
       questions.answered.clear();
       let running = members.length;
       for (const { pass } of members) void pass().then(() => { running -= 1; });
@@ -208,7 +210,7 @@ async function network(graphCount: number, { requestsPerSecond = 10, answerMs = 
         perMinute.push(Math.max(...members.map(({ chain }, index) => chain.requests - before[index]!)));
         if (minute === 0) afterFirst = { running, open: questions.open, answered: questions.answered.size };
       }
-      return { perMinute, afterFirst };
+      return { perMinute, afterFirst, asked: questions.asked.size, open: questions.open };
     },
   };
 }
@@ -236,13 +238,15 @@ describe('a pass over private graphs that are not registered', () => {
     const net = await network(10, { answerMs: 12_000 });
     for (let pass = 1; pass <= 8; pass += 1) {
       const before = net.answers.given;
-      const { perMinute } = await net.pass();
+      const { perMinute, asked, open } = await net.pass();
+      // Every pass asks both other nodes for each graph again, also the slow one.
+      expect(asked).toBe(40);
       expect(perMinute.reduce((sum, requests) => sum + requests, 0)).toBeLessThanOrEqual(130);
       // Twenty questions. Most were asked again, and that mostly picks up the answer that is still being made.
       expect(net.answers.given - before).toBeLessThanOrEqual(45);
       // The other member refused the very first questions. Until it has answered each of them, or their schedule
       // is used up, the requests overlap with the next passes.
-      if (pass > 6) expect(perMinute.at(-1)).toBe(0);
+      if (pass > 6) expect([perMinute.at(-1), open]).toEqual([0, 0]);
     }
     expect(net.answers.late).toBeGreaterThan(0);
   }, 60_000);
