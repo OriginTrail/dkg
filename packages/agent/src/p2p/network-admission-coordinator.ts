@@ -558,6 +558,7 @@ export class NetworkAdmissionCoordinator {
         return 'cache-only';
       }
     }
+    syncProgressUsage.recordProbeFailure(remotePeer);
     await this.rejectPeer(remotePeer, ctx, `network identity proof rejected: ${verdict.reason ?? 'unknown reason'}`);
     return 'rejected';
   }

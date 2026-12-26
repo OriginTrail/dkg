@@ -30,7 +30,10 @@ export interface SyncProgressSnapshot {
   /** Times recovery went without a peer because a failed identity probe's backoff was open, and the peers. */
   readonly peerSkips: number;
   readonly skippedPeers: number;
-  /** Identity probes that failed, for recovery or not (one per probe, however many callers waited for it), and the peers. */
+  /**
+   * Identity probes that failed or whose proof was rejected, for recovery or not (one per probe, however many
+   * callers waited for it), and the peers.
+   */
   readonly probeFailures: number;
   readonly probeFailedPeers: number;
   /** Chain event scans that a store too busy for background work refused, by poll lane. */

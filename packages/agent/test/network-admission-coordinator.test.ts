@@ -1001,6 +1001,25 @@ describe('NetworkAdmissionCoordinator', () => {
     expect(fixture.deletePeerFromPeerStore).toHaveBeenCalledWith(REMOTE_PEER_ID);
   });
 
+  it('counts a peer whose identity proof is rejected as one failed probe, however many callers waited for it', async () => {
+    const fixture = buildCoordinator({
+      identity,
+      sendIdentityProbe: async () => new TextEncoder().encode(JSON.stringify({
+        version: 1, peerId: REMOTE_PEER_ID, networkId: 'network-b', genesisId: identity.genesisId,
+        proofKind: 'ed25519-peer-id', signature: 'invalid-signature',
+      })),
+    });
+    const admit = () => fixture.coordinator.ensureAdmitted(REMOTE_PEER_ID, createOperationContext('connect'));
+    syncProgressUsage.reset();
+
+    await expect(Promise.all([admit(), admit()])).resolves.toEqual([false, false]);
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 1, probeFailedPeers: 1 });
+
+    // Within the cooldown nothing is probed, so nothing is counted.
+    await expect(admit()).resolves.toBe(false);
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 0, probeFailedPeers: 0 });
+  });
+
   it('re-probes a quarantined peer once the quarantine cooldown elapses', async () => {
     // Quarantine must be a bounded cooldown, not terminal-until-restart: a peer
     // that corrected a mismatched networkId and restarted has to be able to

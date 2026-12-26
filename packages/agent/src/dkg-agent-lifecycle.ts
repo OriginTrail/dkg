@@ -6626,13 +6626,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     });
   }
 
+  /** The graphs that durable sync keeps up to date on this node. */
+  recoverySyncScope(this: DKGAgent): ReadonlySet<string> {
+    return new Set(this.config.syncContextGraphs);
+  }
+
   /**
    * How many graphs of this node's sync scope durable recovery could not confirm as complete, for
    * the daemon's `sync_progress` line. Graphs that left the scope are forgotten here.
    */
   countRecoveringContextGraphs(this: DKGAgent): number {
-    const scope = new Set(this.config.syncContextGraphs ?? []);
-    return durableRecoveryProgressOf(this).recoveringGraphs((contextGraphId) => scope.has(contextGraphId));
+    return durableRecoveryProgressOf(this).recoveringGraphs();
   }
 
   /**

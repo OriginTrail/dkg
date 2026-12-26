@@ -284,6 +284,28 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(await rows(store, metaGraph, ual)).toEqual([]);
   });
 
+  it.each([
+    { copy: 'a fresh asset', quarantine: true }, { copy: 'a fresh asset', quarantine: false },
+    { copy: 'a damaged copy', quarantine: true }, { copy: 'a damaged copy', quarantine: false },
+  ])('reports the content that $copy adds only when it stays: quarantined $quarantine', async ({ copy, quarantine }) => {
+    const store = new OxigraphStore();
+    if (copy === 'a damaged copy') {
+      await heldCopy(store);
+      await store.delete([dataQuads(1)[0]!]);
+    }
+    const writes = vi.spyOn(store, 'replaceGraphAndSubject').mockClear();
+    const onContentAdded = vi.fn();
+
+    await expect(materializeVerifiedGraphScopedAsset({
+      store, asset: asset(), keepHeldCopy: true, onContentAdded, shouldQuarantineCommitted: () => quarantine,
+    })).resolves.toBe(quarantine ? 'quarantined' : 'applied');
+
+    expect(onContentAdded).toHaveBeenCalledTimes(quarantine ? 0 : 1);
+    expect(writes).toHaveBeenCalledTimes(quarantine ? 2 : 1);
+    expect(await rows(store, assertionGraph)).toHaveLength(quarantine ? 0 : 3);
+    expect(await rows(store, metaGraph, ual)).toHaveLength(quarantine ? 0 : 5);
+  });
+
   it('reports no added content for a write whose recovery is no longer current once it is committed', async () => {
     const store = new OxigraphStore();
     const replace = store.replaceGraphAndSubject.bind(store);
@@ -395,7 +417,7 @@ describe('counting an unchanged recovery write', () => {
   function storeStep(recovered: VerifiedGraphScopedAsset, store: unknown = {}) {
     const reconcile = vi.fn(async () => {});
     const timings: string[] = [];
-    const progress = new DurableRecoveryProgress();
+    const progress = new DurableRecoveryProgress(() => new Set([contextGraphId]));
     const subscription = { onChainId: '1' };
     const ports = {
       store: () => store,
