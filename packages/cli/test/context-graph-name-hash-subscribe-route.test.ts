@@ -462,10 +462,10 @@ describe('managing a subscription made by name hash', () => {
       expect(unsubscribed.status, label).toBe(unsubscribeStatus);
       // Unsubscribe follows the hash exactly when subscribe admitted the caller.
       expect(unsubscribed.body.unsubscribed === CLEARTEXT, label).toBe(subscribed.status === 200);
-      // One admission read each, for the same graph, caller and options.
+      // One admission read each, for the same graph and caller. Only subscribe may connect to the graph's owner.
       expect(agent.calls.authority, label).toEqual([CLEARTEXT, CLEARTEXT]);
       expect(agent.calls.authorityOptions, label).toEqual([
-        { callerAgentAddress: OTHER_AGENT_ADDRESS, allowSubscriptionFallback: false },
+        { callerAgentAddress: OTHER_AGENT_ADDRESS, allowSubscriptionFallback: false, connectToOwner: true },
         { callerAgentAddress: OTHER_AGENT_ADDRESS, allowSubscriptionFallback: false },
       ]);
     }

@@ -362,6 +362,8 @@ export class OnDemandAgentsPhonebookFetcher {
     wallets: readonly string[],
     signal?: AbortSignal,
     need: AgentsPhonebookWalletNeed = 'key',
+    /** Fetch, within the same cooldowns, although the local phonebook resolves the wallets: what it has did not help. */
+    evenIfKnown = false,
   ): Promise<ReadonlySet<string>> {
     const wanted = [...new Set(wallets.map((wallet) => wallet.toLowerCase()))];
     const known = new Set<string>();
@@ -372,7 +374,7 @@ export class OnDemandAgentsPhonebookFetcher {
       }
     };
     try {
-      await refresh();
+      if (!evenIfKnown) await refresh();
       if (known.size === wanted.length || this.#closed || !this.#deps.isEnabled()) return known;
       const now = this.#now();
       for (const wallet of wanted) {

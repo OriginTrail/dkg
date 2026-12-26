@@ -94,9 +94,10 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     wallets: readonly string[],
     signal?: AbortSignal,
     need?: AgentsPhonebookWalletNeed,
+    evenIfKnown?: boolean,
   ): Promise<ReadonlySet<string>> {
     try {
-      return await this.onDemandAgentsPhonebook().ensureWallets(wallets, signal, need);
+      return await this.onDemandAgentsPhonebook().ensureWallets(wallets, signal, need, evenIfKnown);
     } catch {
       return new Set();
     }
@@ -220,7 +221,8 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
       phonebookHasWallet: async (wallet, signal) => {
         const route = this.graphOwnerRoutePortsV1();
         const peerIds = await this.discovery.findCurrentAgentPeerIds(wallet, { limit: AGENT_CURRENT_PEERS_LIMIT, signal, isLive: route.isConnected });
-        return peerIds.some((peerId) => route.isConnected(peerId) || !route.failedRecently(peerId));
+        // This node's own entry is no peer: another node of one of its wallets may still be unknown.
+        return peerIds.some((peerId) => peerId !== this.peerId && (route.isConnected(peerId) || !route.failedRecently(peerId)));
       },
       // The same resolution a private share runs: a verified, unrevoked key.
       recipientKeyKnown: async (wallet) => {
