@@ -224,25 +224,39 @@ describe('two sync_progress lines without progress', () => {
     expect(takeLine()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
   });
 
-  it('show every waiting graph within any 75 seconds, also once it asks as seldom as it ever does', async () => {
+  it('show every waiting graph, which asks again at least every 75 seconds, also once it asks as seldom as it ever does', async () => {
     // The random part of each delay at its largest.
     const random = vi.spyOn(Math, 'random').mockReturnValue(1 - Number.EPSILON);
+    const graphs = ['a', 'b', 'c'];
+    // When each graph was put off, from its first refusal on.
+    const putOffAt = new Map<string, number[]>(graphs.map((graph) => [graph, []]));
+    const record = syncProgressUsage.recordDurableDeferral.bind(syncProgressUsage);
+    const deferrals = vi.spyOn(syncProgressUsage, 'recordDurableDeferral').mockImplementation((graph) => {
+      putOffAt.get(graph)!.push(Date.now());
+      record(graph);
+    });
     try {
       const { recover, slots } = node();
       slots.free = false;
-      for (const graph of ['a', 'b', 'c']) expect((await recover(graph, 'done')).outcome).toBe('deferred');
+      for (const graph of graphs) expect((await recover(graph, 'done')).outcome).toBe('deferred');
       syncProgressUsage.reset();
       const windows: SyncProgressSnapshot[] = [];
-      // Enough of them for a delay that is a little too long to leave one empty: with a cap of 62 seconds it is the 31st.
-      for (let window = 0; window < 40; window += 1) {
+      for (let window = 0; window < 10; window += 1) {
         await vi.advanceTimersByTimeAsync(75_000);
         windows.push(syncProgressUsage.take());
+      }
+      for (const graph of graphs) {
+        // The time since the last one counts as well: a graph that no longer asks would show there.
+        const times = [...putOffAt.get(graph)!, Date.now()];
+        const gaps = times.slice(1).map((time, index) => time - times[index]!);
+        expect(gaps[0]).toBe(1_249);
+        expect(Math.max(...gaps)).toBe(74_999);
       }
       expect(windows.map(({ deferredGraphs }) => deferredGraphs)).toEqual(windows.map(() => 3));
       // The delay grows: many asks in the first window, and one of each graph in the later ones.
       expect(windows[0]!.durableDeferrals).toBeGreaterThan(9);
       expect(windows.slice(2).map(({ durableDeferrals }) => durableDeferrals)).toEqual(windows.slice(2).map(() => 3));
-    } finally { random.mockRestore(); }
+    } finally { deferrals.mockRestore(); random.mockRestore(); }
   });
 
   it('do not appear while one large graph loads slice by slice', async () => {
