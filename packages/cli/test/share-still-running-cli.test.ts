@@ -69,7 +69,11 @@ describe('a share that the node completes by itself', () => {
     expect(await refused('createKnowledgeAsset', httpStatus, answer, ['create', 'notes', '-c', 'team', '--input-file', input, '--share'])).toEqual([
       `Created and sealed Knowledge Asset "notes", but the node could not confirm its share to SWM (${answer.error}).`,
       ...(answer.recoveryJobId ? [`  Follow:  dkg ka share-job ${String(answer.recoveryJobId)}`] : []),
-      '  Next:    dkg ka share notes --context-graph-id team shares it; publish after that, and do not create the asset again',
+      ...(answer.recoveryState === 'inspection-required'
+        ? [`  Next:    remove the cause, then dkg ka recover-share-job ${String(answer.recoveryJobId)}; publish once that job has succeeded, `
+            + 'and do not create the asset again',
+          '  Note:    if recovery is refused, as after a partial promote, check what reached SWM before you share the content under another name']
+        : ['  Next:    dkg ka share notes --context-graph-id team shares it; publish after that, and do not create the asset again']),
     ]);
   });
 

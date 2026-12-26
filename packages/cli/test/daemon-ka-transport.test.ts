@@ -200,6 +200,25 @@ describe('knowledge-assets publish routes — transport-status mapping (#1329)',
     expect(historyCalls).toBe(2);
   });
 
+  it('answers draft-open when the create opened a draft under a name that still had an older status', async () => {
+    const agent = publishAgent({
+      assertion: {
+        history: async () => ({ status: 'wm-sealed' }),
+        create: async (_cg: string, _name: string, opts: any) => {
+          opts.onDisposition('created');
+          return 'urn:test:reopened-assertion';
+        },
+      },
+    });
+    const { res, done } = runKaCtx('POST', '/api/knowledge-assets', agent, {
+      contextGraphId: 'cg-1', name: 'half-freed',
+    });
+
+    await done;
+    expect(res.statusCode).toBe(201);
+    expect(JSON.parse(res.body)).toMatchObject({ assertionUri: 'urn:test:reopened-assertion', status: 'draft-open' });
+  });
+
   it('fails closed when a concurrent sealed no-op cannot be read back', async () => {
     const agent = publishAgent({
       assertion: {

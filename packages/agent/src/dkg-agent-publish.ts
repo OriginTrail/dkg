@@ -1373,7 +1373,7 @@ export class PublishMethods extends DKGAgentBase {
   async publishAsync(this: DKGAgent,
     contextGraphIdOrUal: string,
     content: PublishAsyncContent,
-    opts?: PublishAsyncOpts,
+    opts?: PublishAsyncOpts & { onContentWrite?: (asset: { name: string; agentAddress: string }) => void }, // once, before writing
   ): Promise<{ captureID: string }> {
     const contextGraphId = normalizePublishContextGraphId(contextGraphIdOrUal);
     const assertionName = `async-${randomUUID()}`;
@@ -1530,14 +1530,14 @@ export class PublishMethods extends DKGAgentBase {
         })(),
     );
 
-    // Reuse the named-KA lifecycle rather than maintaining a second async
-    // content model. Finalize canonicalizes the complete RDF set once, assigns
-    // the UAL, and materializes the exact WM graph; promote moves that graph to
-    // SWM and persists the immutable operation snapshot consumed by the queue.
+    // Reuse the named-KA lifecycle rather than a second async content model: finalize canonicalizes
+    // the complete RDF set once, assigns the UAL and materializes the exact WM graph; promote moves
+    // that graph to SWM and persists the immutable operation snapshot consumed by the queue.
     await withExpiredShareReleased(
       { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName },
       () => this.publisher.assertionCreate(contextGraphId, assertionName, lifecycleAgentAddress, opts?.subGraphName),
     );
+    opts?.onContentWrite?.({ name: assertionName, agentAddress: lifecycleAgentAddress }); // from here on it may be stored
     if (publicQuads.length > 0) {
       await this.publisher.assertionWrite(
         contextGraphId,

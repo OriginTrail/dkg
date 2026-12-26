@@ -498,7 +498,9 @@ describe('knowledge-assets mutation error mapping', () => {
     ['KA_NOT_FOUND', 'wm-discard', 404, { code: 'KA_NOT_FOUND' }],
     ['LEGACY_KA_READ_ONLY', 'wm-discard', 409, { code: 'LEGACY_KA_READ_ONLY' }],
     ['LEGACY_KA_READ_ONLY', 'wm-import-file', 409, { code: 'LEGACY_KA_READ_ONLY' }],
-    ['LEGACY_KA_READ_ONLY', 'wm-write', 500, {}],
+    ['LEGACY_KA_READ_ONLY', 'wm-write', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'wm-finalize', 409, { code: 'LEGACY_KA_READ_ONLY' }],
+    ['LEGACY_KA_READ_ONLY', 'swm-share', 409, { code: 'LEGACY_KA_READ_ONLY' }],
   ])('answers %s in %s with %i', (code, phase, status, typed) => {
     const { record, res } = fakeResponse();
     respondAssertionError(res, { code, message: 'the reason' }, { contextGraphId: 'cg', name: 'a', phase });

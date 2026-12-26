@@ -217,6 +217,8 @@ const ASSERTION_CODE_STATUS: ReadonlyMap<string, number> = new Map([
   ['KA_RESERVED_ID_MISMATCH', 409],
   ['ASSERTION_EMPTY', 409],
   ['KA_WM_LIFECYCLE_REQUIRED', 409],
+  // An asset of the old kind: it can be read, and no lifecycle step changes it.
+  ['LEGACY_KA_READ_ONLY', 409],
   // A discard of a name that has no record and no contents.
   ['KA_NOT_FOUND', 404],
   ['KA_WM_LIFECYCLE_CORRUPT', 500],
@@ -267,9 +269,6 @@ export function respondSubGraphRefusal(res: RequestContext["res"], e: any): bool
  * VM publishing keeps its own mapping so chain failures remain server errors.
  */
 export function classifyAssertionError(e: any, context?: PromoteRecoveryContext): AssertionFailureResponse {
-  if ((context?.phase === 'wm-discard' || context?.phase === 'wm-import-file') && e?.code === 'LEGACY_KA_READ_ONLY') {
-    return { status: 409, body: { error: e.message, code: e.code } };
-  }
   const recovery = classifyPromoteRecoveryError(e, context);
   if (recovery) return recovery;
   const failure = classifyAssertionErrorBody(e);
@@ -308,6 +307,19 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
   const invalid = e?.name === "ReservedNamespaceError" || msg.includes("not found")
     || msg.includes("Invalid") || msg.includes("Unsafe") || msg.includes("reserved namespace");
   return { status: invalid ? 400 : 500, body: { error: msg } };
+}
+
+/**
+ * For a route with an answer of its own, such as EPCIS capture: whether the
+ * knowledge-asset write routes answer `e` as a retryable 503, and the
+ * `Retry-After` they send with it. It says nothing of what was already written.
+ */
+export function classifyRetryableUnavailable(e: unknown): { headers?: Record<string, string> } | undefined {
+  if (isRetryableContextGraphAuthorityUnavailableError(e)) {
+    return { headers: { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS } };
+  }
+  const { status, body, headers } = classifyAssertionError(e);
+  return status === 503 && body.retryable === true ? { headers } : undefined;
 }
 
 export function respondAssertionError(res: RequestContext["res"], e: any, context?: PromoteRecoveryContext): void {

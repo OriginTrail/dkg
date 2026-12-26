@@ -261,6 +261,17 @@ describe('memory_search names the layers it could not read', () => {
     });
   });
 
+  it('says why nothing was searched while the node\'s agent address is not known', async () => {
+    const { client } = setup({});
+    const unknown = { ...resolver, getSession: () => undefined, getDefaultAgentAddress: () => undefined };
+    const manager = new DkgMemorySearchManager({ client, resolver: unknown });
+    expect(await manager.runSearch('winter plans')).toEqual({
+      hits: [],
+      note: 'Nothing was searched: the node\'s agent address is not known yet. Ask again in a moment.',
+    });
+    expect(client.query).not.toHaveBeenCalled();
+  });
+
   it('adds nothing when every layer answered, and the memory slot still gets a plain list', async () => {
     const complete = await setup({}).search();
     expect(Object.keys(complete)).toEqual(['query', 'count', 'scope', 'hits']);
