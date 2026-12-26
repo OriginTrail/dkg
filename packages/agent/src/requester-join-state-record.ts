@@ -146,6 +146,16 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
   return `urn:dkg:local:requester-join-state:${digest}`;
 }
 
+/** The curator that signed an approval, as a state keeps it, or null when it names none. */
+export function curatorBindingOfRequest(
+  { agentAddress, authorityEra }: { readonly agentAddress: string; readonly authorityEra: string },
+): Required<Pick<RequesterJoinRequestState, 'curatorAgentAddress' | 'curatorAuthorityEra'>> | null {
+  const curatorAgentAddress = agentAddress.trim().toLowerCase();
+  const curatorAuthorityEra = authorityEra.trim();
+  return /^0x[0-9a-f]{40}$/u.test(curatorAgentAddress) && /^(0|[1-9][0-9]*)$/u.test(curatorAuthorityEra)
+    ? { curatorAgentAddress, curatorAuthorityEra } : null;
+}
+
 /** The stored states of `subjects`, each with its subject as `?request`. */
 export function requesterJoinStateQuery(subjects: readonly string[]): string {
   return `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?request WHERE {
@@ -173,10 +183,9 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     || !isJoinRequestGeneration(requestGeneration)
   ) return null;
   const curatorPeerId = value('curatorPeerId');
-  const curatorAgentAddress = value('curatorAgentAddress').toLowerCase();
-  const curatorAuthorityEra = value('curatorAuthorityEra');
-  const hasValidCuratorBinding = /^0x[0-9a-f]{40}$/u.test(curatorAgentAddress)
-    && /^(0|[1-9][0-9]*)$/u.test(curatorAuthorityEra);
+  const curatorBinding = curatorBindingOfRequest({
+    agentAddress: value('curatorAgentAddress'), authorityEra: value('curatorAuthorityEra'),
+  });
   const origin = value('origin');
   const time = (name: string) => (/^[0-9]{1,15}$/u.test(value(name)) ? Number(value(name)) : undefined);
   const sentAt = time('sentAt');
@@ -186,7 +195,7 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     requestGeneration,
     origin: origin === 'automatic' || origin === 'manual-retry' ? origin : 'manual',
     ...(curatorPeerId ? { curatorPeerId } : {}),
-    ...(hasValidCuratorBinding ? { curatorAgentAddress, curatorAuthorityEra } : {}),
+    ...curatorBinding,
     ...(sentAt === undefined ? {} : { sentAt }),
     ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
   };

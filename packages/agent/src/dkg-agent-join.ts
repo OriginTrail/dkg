@@ -252,6 +252,7 @@ import {
   isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
   admitJoinRequestOfUser,
+  curatorBindingOfRequest,
   type AutomaticJoinRequestDropped, type IsNextJoinRequest, type JoinRequestAdmission,
   type RequesterJoinDecision, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
   type RequesterJoinRequestSummary,
@@ -1080,7 +1081,9 @@ export class JoinRequestMethods extends DKGAgentBase {
         ),
       hasRejectedJoinRequest: async (contextGraphId, agentAddress, requestGeneration) =>
         await this.getStoredJoinRequestGeneration(contextGraphId, agentAddress, 'rejected') === requestGeneration,
-      notifyJoinRejection: (...rejected) => void this.notifyJoinRejection(...rejected).catch(() => {}),
+      notifyJoinRejection: (contextGraphId, agentAddress, requestGeneration) => {
+        this.notifyJoinRejection(contextGraphId, agentAddress, requestGeneration).catch(() => {});
+      },
       getJoinRequestStatus: (contextGraphId, agentAddress) =>
         this.getJoinRequestStatus(contextGraphId, agentAddress),
       hasJoinRequestRecord: (contextGraphId, agentAddress) =>
@@ -1407,19 +1410,8 @@ export class JoinRequestMethods extends DKGAgentBase {
         if (current.origin === 'manual' || !sentTo?.has(expectedCuratorPeerId)) return { kind: 'stale' };
         curatorPeerId = expectedCuratorPeerId;
       }
-      const normalizedBinding = curatorBinding === undefined
-        ? undefined
-        : {
-          curatorAgentAddress: curatorBinding.agentAddress.trim().toLowerCase(),
-          curatorAuthorityEra: curatorBinding.authorityEra.trim(),
-        };
-      if (
-        normalizedBinding !== undefined
-        && (
-          !/^0x[0-9a-f]{40}$/u.test(normalizedBinding.curatorAgentAddress)
-          || !/^(0|[1-9][0-9]*)$/u.test(normalizedBinding.curatorAuthorityEra)
-        )
-      ) return { kind: 'stale' };
+      const normalizedBinding = curatorBinding && curatorBindingOfRequest(curatorBinding);
+      if (normalizedBinding === null) return { kind: 'stale' };
       let decided: RequesterJoinDecision = { kind: 'rejected' };
       if (status === 'approved') {
         const subscription = approvedJoinSubscription(
