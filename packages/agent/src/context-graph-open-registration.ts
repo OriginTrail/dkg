@@ -116,6 +116,10 @@ async function outdatedIn(call: SentContextGraphRegistrationCall | undefined, cl
     differs += listAgents('Only in that transaction', agentsMissingFrom(members, call.participantAgents))
       + listAgents('Only on this node', agentsMissingFrom(call.participantAgents, members));
   }
+  // As in a first registration, a call that leaves the account out asks for none.
+  if (named.publishAuthorityAccountId == null && call.publishAuthorityAccountId !== 0n) {
+    differs += ` It has publishAuthorityAccountId ${call.publishAuthorityAccountId}, and this call names none.`;
+  }
   for (const option of ['accessPolicy', 'publishPolicy', 'publishAuthorityAccountId'] as const) {
     const wanted = named[option];
     if (wanted != null && String(wanted) !== String(call[option])) differs += ` It has ${option} ${call[option]}, and this call asks for ${wanted}.`;

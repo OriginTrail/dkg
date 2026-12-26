@@ -150,7 +150,7 @@ async function node(chain: MockChainAdapter, store: TripleStore): Promise<any> {
 const ID = 'left-pending';
 
 /** A graph whose first registration ended like `end`. */
-async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore, members = [] as string[], isPrivate = true } = {}) {
+async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore, members = [] as string[], isPrivate = true, withAccount = false } = {}) {
   const script = scriptedChain(endpoints);
   const { chain, state, wallet } = script;
   Object.assign(state, { end, keepsRecord });
@@ -160,11 +160,13 @@ async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord
   });
   const register = (named: object = {}): Promise<any> => agent.registerContextGraph(ID, { callerAgentAddress: wallet, ...named });
   const status = (): Promise<string> => agent.readLocalContextGraphRegistrationStatus(ID);
-  await expect(register()).rejects.toThrow(end === 'no answer' ? 'timed out' : 'nonce too low');
+  // The publishing account that the first registration names.
+  const account = withAccount ? (await chain.createPublishingConvictionAccount(ethers.parseEther('100000'))).accountId : undefined;
+  await expect(register({ publishAuthorityAccountId: account })).rejects.toThrow(end === 'no answer' ? 'timed out' : 'nonce too low');
   expect(await status()).toBe('pending');
   Object.assign(state, { end: 'mined', keepsRecord: true });
   return {
-    ...script, register, status, agent: () => agent,
+    ...script, register, status, account, agent: () => agent,
     restart: async (reopened: TripleStore = store) => { agent = await node(chain, reopened); },
     /** Registering again leaves the graph pending and sends nothing. The same call can succeed later, or needs a step before. */
     staysPending: async (reason: RegExp = /may still be|check of it/, named: object = {}) => {
@@ -472,6 +474,20 @@ describe('a registration that is left pending', () => {
       expect(await staysPending(undefined, named)).toContain(differs);
       expect(state.sentAgain).toHaveLength(0);
       await expect(register({ accessPolicy: 1, publishPolicy: 0 })).resolves.toMatchObject({ onChainId: '1' });
+      expect(state.sentAgain).toHaveLength(1);
+    });
+
+    it('is not sent again for a call that leaves out the publishing account it names, and is for one that names it, too', async () => {
+      const { account, state, staysPending, register } = await leftOpen('no answer', { withAccount: true });
+      state.again = 'mined';
+      expect(state.sent[0]!.params.publishAuthorityAccountId).toBe(account);
+      for (const named of [{}, { publishPolicy: 0 }, { publishPolicy: 0, publishAuthorityAccountId: undefined }]) {
+        const answer = await staysPending(/is not sent again/, named);
+        expect(answer).toContain(`It has publishAuthorityAccountId ${account}, and this call names none.`);
+        expect(answer).toMatch(/you can also register again with those of that transaction\.$/);
+      }
+      expect([state.sentAgain.length, state.graphs]).toEqual([0, 0]);
+      await expect(register({ publishPolicy: 0, publishAuthorityAccountId: account })).resolves.toMatchObject({ onChainId: '1' });
       expect(state.sentAgain).toHaveLength(1);
     });
 
