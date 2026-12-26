@@ -349,6 +349,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
     const took = { delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: true, status: 'pending' })) };
     const sent = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue(took);
+    const requests = joinMessagesOf(agent);
     const delegation = await agent.signJoinRequest(graph, address);
     const send = async (to: DKGAgent) => {
       if (!byNode) return agent.forwardJoinRequest(graph, delegation, undefined, to.peerId);
@@ -362,7 +363,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     // The third node never gets it, now or later, so it has no say.
     sent.mockRejectedValueOnce(new Error('out of reach'));
     expect(await send(three.agent)).toEqual({ delivered: 0, errors: [expect.stringContaining('out of reach')] });
-    expect(sent.mock.calls.map(([peerId]) => peerId)).toEqual([one, two, three].map((node) => node.agent.peerId));
+    expect(requests().map(({ to }) => to)).toEqual([one, two, three].map((node) => node.agent.peerId));
     // Only what the store holds.
     agent.requesterJoinStateCache().clear();
     expect(await joinState(agent, graph, address)).toEqual(asked);
