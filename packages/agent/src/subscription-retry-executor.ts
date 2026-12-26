@@ -1,4 +1,4 @@
-import { runBoundedOperation, createAbortError, BoundedOperationTimeoutError } from './bounded-operation.js';
+import { runBoundedOperation, untilOperationAborted, createAbortError, BoundedOperationTimeoutError } from './bounded-operation.js';
 
 export interface SubscriptionRetryRow<T> {
   readonly id: string;
@@ -12,19 +12,30 @@ export interface SubscriptionRetryLease {
   isCurrent(): boolean;
   check<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T>;
 }
-interface SubscriptionRetryPolicy<T> {
-  signal: AbortSignal;
+/** What a queue may leave out: then it has no such limit, and nobody is told. */
+interface SubscriptionRetryLimits<T> {
   isCurrent(): boolean;
   eligible(row: Readonly<SubscriptionRetryRow<T>>): boolean;
-  attempt(row: Readonly<SubscriptionRetryRow<T>>, lease: SubscriptionRetryLease): Promise<number | undefined>;
   retired(row: Readonly<SubscriptionRetryRow<T>>, expired: boolean): void;
+  /** The attempt threw, which ends its row. Without this the attempt has to see to its errors itself. */
   failed(row: Readonly<SubscriptionRetryRow<T>>, error: unknown): void;
   track(run: Promise<unknown>): void;
-  now(): number;
   maxRows: number;
-  maxConcurrent: number;
   checkTimeoutMs: number;
 }
+interface SubscriptionRetryPolicy<T> extends SubscriptionRetryLimits<T> {
+  signal: AbortSignal;
+  /** When the row is due again; undefined ends it. */
+  attempt(row: Readonly<SubscriptionRetryRow<T>>, lease: SubscriptionRetryLease): Promise<number | undefined>;
+  now(): number;
+  maxConcurrent: number;
+}
+type SubscriptionRetryOptions<T> =
+  Omit<SubscriptionRetryPolicy<T>, keyof SubscriptionRetryLimits<T>> & Partial<SubscriptionRetryLimits<T>>;
+const NO_LIMITS: SubscriptionRetryLimits<unknown> = {
+  isCurrent: () => true, eligible: () => true, retired: () => {}, failed: () => {}, track: () => {},
+  maxRows: Infinity, checkTimeoutMs: Infinity,
+};
 
 /** One bounded keyed queue, one scheduling timer, and explicit due/expiry times.
  * Policy owners retain their own backoff, wake-up and idle-window rules. */
@@ -34,8 +45,10 @@ export class SubscriptionRetryExecutor<T> {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #checking = 0;
   #order = 0;
-  constructor(private readonly policy: SubscriptionRetryPolicy<T>) {
-    policy.signal.addEventListener('abort', () => this.#pump(), { once: true });
+  private readonly policy: SubscriptionRetryPolicy<T>;
+  constructor(options: SubscriptionRetryOptions<T>) {
+    this.policy = { ...NO_LIMITS, ...options };
+    options.signal.addEventListener('abort', () => this.#pump(), { once: true });
   }
 
   /** The first attempt comes at once, or at `dueAt`. */
@@ -87,6 +100,7 @@ export class SubscriptionRetryExecutor<T> {
           const timeoutMs = Math.min(this.policy.checkTimeoutMs, row.expiresAt - this.policy.now());
           if (!this.#valid(row)) throw createAbortError('Subscription retry retired');
           if (timeoutMs <= 0) throw new BoundedOperationTimeoutError('Subscription retry', 0);
+          if (timeoutMs === Infinity) return untilOperationAborted(work(this.policy.signal), this.policy.signal);
           return runBoundedOperation(work, { timeoutMs, signal: this.policy.signal,
             label: 'Subscription retry' });
         },

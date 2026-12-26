@@ -248,10 +248,10 @@ import {
   selectCuratorJoinDialAddress,
 } from './curator-dial-address.js';
 import {
-  isJoinRequestGeneration, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
+  isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
   type AutomaticJoinRequestDropped, type AutomaticJoinRequestStart, type IsNextJoinRequest,
-  type RequesterJoinDecision, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
+  type JoinRequestOrigin, type RequesterJoinDecision, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
   type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
@@ -1171,8 +1171,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     return agentAddresses.flatMap((agentAddress) => {
       const state = cached(agentAddress) ?? stored.get(requesterJoinStateSubject(contextGraphId, agentAddress));
       if (!state) return [];
-      const { status, automatic, sentAt } = state;
-      return [{ agentAddress, status, ...(automatic && { automatic }), ...(sentAt === undefined ? {} : { sentAt }) }];
+      return [requesterJoinRequestSummary(agentAddress, state)];
     });
   }
 
@@ -1296,7 +1295,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     return withRequesterJoinStateLock(this, key, async () => {
       const previous = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
-      await this.writePendingRequesterJoinRequest(contextGraphId, agentAddress, requestGeneration, curatorPeerId);
+      await this.writePendingRequesterJoinRequest(contextGraphId, agentAddress, requestGeneration, curatorPeerId, 'manual');
       return previous;
     });
   }
@@ -1305,7 +1304,7 @@ export class JoinRequestMethods extends DKGAgentBase {
    * The same for a request the node sends by itself. It never replaces a
    * decision, which may have arrived while the request was prepared, and
    * `isNext` has the last word, on what the user asked for until now. A request
-   * of the user's that it replaces stays their choice of agent (`repeated`).
+   * of the user's that it replaces stays their choice of agent (`manual-retry`).
    */
   async startAutomaticJoinRequest(
     this: DKGAgent,
@@ -1323,7 +1322,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       if (!isNext(requests)) return { kind: 'superseded' };
       await this.writePendingRequesterJoinRequest(
         contextGraphId, agentAddress, requestGeneration, curatorPeerId,
-        previous === null || previous.automatic === true ? { automatic: true } : { repeated: true },
+        previous === null || previous.origin === 'automatic' ? 'automatic' : 'manual-retry',
       );
       return { kind: 'started', previous };
     });
@@ -1335,7 +1334,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentAddress: string,
     requestGeneration: string,
     curatorPeerId: string,
-    byNode: Pick<RequesterJoinRequestState, 'automatic' | 'repeated'> = {},
+    origin: JoinRequestOrigin,
   ): Promise<void> {
     if (!isJoinRequestGeneration(requestGeneration)) {
       throw new Error('Invalid join request generation');
@@ -1348,7 +1347,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       requestGeneration,
       status: 'pending',
       curatorPeerId: trustedCuratorPeerId,
-      ...byNode,
+      origin,
       sentAt: Date.now(),
     });
   }
@@ -1408,7 +1407,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       let decided: RequesterJoinDecision = { kind: 'rejected' };
       if (status === 'approved') {
         const subscription = approvedJoinSubscription(
-          contextGraphId, current, () => this.subscribedContextGraphs.get(contextGraphId),
+          contextGraphId, current.origin, () => this.subscribedContextGraphs.get(contextGraphId),
         );
         if (subscription === 'withdrawn') return { kind: 'withdrawn' };
         decided = { kind: 'approved', subscription };

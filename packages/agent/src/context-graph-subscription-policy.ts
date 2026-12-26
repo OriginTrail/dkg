@@ -6,6 +6,7 @@ import type {
   ContextGraphSyncMode,
 } from './dkg-agent-types.js';
 import { createAbortError } from './bounded-operation.js';
+import type { JoinRequestOrigin } from './requester-join-state-record.js';
 import { projectDormantContextGraphIdentities } from './context-graph-dormant-identity.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 import { normalizeContextGraphNameHash, verifyContextGraphNameCandidate } from './context-graph-name-candidate.js';
@@ -200,24 +201,24 @@ export interface ApprovedJoinSubscription {
 }
 
 /**
- * The user asked for the join of a request sent by hand, which therefore
+ * The user asked for the join of a `manual` request, which therefore
  * subscribes the graph for good. What the node sent by itself is for a
  * subscription, as `readSubscription` has it at the time: the user may leave the
  * graph, or subscribe it another way, while the approval is applied. Without a
  * subscription there is nothing to approve any more (`withdrawn`). With one, a
- * request of the user's that the node repeated still subscribes it for good, and
- * one with an agent the node chose keeps the mode.
+ * `manual-retry` still subscribes it for good, and an `automatic` request keeps
+ * the mode.
  */
 export function approvedJoinSubscription(
   contextGraphId: string,
-  request: { readonly automatic?: true; readonly repeated?: true },
+  origin: JoinRequestOrigin,
   readSubscription: () => Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
 ): ApprovedJoinSubscription | 'withdrawn' {
   const current = (): ContextGraphSyncMode | 'withdrawn' => {
-    if (request.automatic !== true && request.repeated !== true) return 'always-on';
+    if (origin === 'manual') return 'always-on';
     const subscription = readSubscription();
     if (subscription?.subscribed !== true) return 'withdrawn';
-    return request.repeated === true ? 'always-on' : subscription.syncMode ?? 'always-on';
+    return origin === 'manual-retry' ? 'always-on' : subscription.syncMode ?? 'always-on';
   };
   const syncMode = current();
   if (syncMode === 'withdrawn') return 'withdrawn';

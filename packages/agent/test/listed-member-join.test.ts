@@ -38,7 +38,7 @@ function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
     join: vi.fn<ListedMemberJoinDeps['join']>(
       async (graph, agentAddress, _peerId, isNext): Promise<ListedMemberJoinResult> => {
         if (!isNext(await deps.joinRequests(graph))) return { kind: 'superseded' };
-        requests = [{ agentAddress, status: 'pending', automatic: true, sentAt: Date.now() }];
+        requests = [{ agentAddress, status: 'pending', agentChosenByUser: false, sentAt: Date.now() }];
         return { kind: 'sent' };
       },
     ),
@@ -47,7 +47,7 @@ function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
   };
   const joiner = new ListedMemberJoiner(deps, lifetime.signal);
   const decide = (status: RequesterJoinRequestSummary['status']) => { requests = requests.map((request) => ({ ...request, status })); };
-  const ask = (agentAddress: string) => { requests = [...requests, { agentAddress, status: 'pending', sentAt: Date.now() }]; };
+  const ask = (agentAddress: string) => { requests = [...requests, { agentAddress, status: 'pending', agentChosenByUser: true, sentAt: Date.now() }]; };
   /** What went out, to whom. */
   const sent = () => deps.join.mock.calls.map(([graph, agentAddress, peerId]) => [graph, agentAddress, peerId]);
   /** The approvals it went on with. */
@@ -131,10 +131,10 @@ describe('ListedMemberJoiner', () => {
     expect(deps.join).toHaveBeenCalledTimes(2);
   });
 
-  it.each([['the node', { automatic: true as const }], ['the user', {}]])(
-    'leaves a request that %s sent before a restart the rest of its time', async (_name, sender) => {
+  it.each([['the node', false], ['the user', true]])(
+    'leaves a request that %s sent before a restart the rest of its time', async (_name, agentChosenByUser) => {
       const { deps, joiner, sent } = setup({
-        joinRequests: vi.fn(async () => [{ agentAddress: AGENT, status: 'pending' as const, ...sender, sentAt }]),
+        joinRequests: vi.fn(async () => [{ agentAddress: AGENT, status: 'pending' as const, agentChosenByUser, sentAt }]),
         join: vi.fn(async () => ({ kind: 'sent' as const })),
       });
       const sentAt = Date.now() - 20_000;
@@ -156,7 +156,7 @@ describe('ListedMemberJoiner', () => {
     ['still to come, as after the clock was set back', () => Date.now() + 3_600_000], ['not known', () => undefined],
   ])('does not wait for a request whose time is %s', async (_name, sentAt) => {
     const { deps, joiner } = setup({
-      joinRequests: async () => [{ agentAddress: AGENT, status: 'pending', automatic: true, sentAt: sentAt() }],
+      joinRequests: async () => [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: false, sentAt: sentAt() }],
     });
     joiner.request(GRAPH);
     await firstAttempt();
@@ -167,7 +167,7 @@ describe('ListedMemberJoiner', () => {
     const { joiner, sent } = setup({
       resolveListing: async () => ({ kind: 'listed', agents: [AGENT, OTHER_AGENT] }),
       joinRequests: async () => [
-        { agentAddress: AGENT, status: 'pending', automatic: true }, { agentAddress: OTHER_AGENT, status: 'pending' },
+        { agentAddress: AGENT, status: 'pending', agentChosenByUser: false }, { agentAddress: OTHER_AGENT, status: 'pending', agentChosenByUser: true },
       ],
     });
     joiner.request(GRAPH);
@@ -177,12 +177,12 @@ describe('ListedMemberJoiner', () => {
 
   it.each<[string, boolean, RequesterJoinRequestSummary[]]>([
     ['nothing changed', true, []],
-    ['a request of its own for this agent is on record', true, [{ agentAddress: AGENT, status: 'pending', automatic: true }]],
-    ['the user asked for an agent that is not listed', false, [{ agentAddress: OTHER_AGENT, status: 'pending' }]],
-    ['the user asked for another listed agent', false, [{ agentAddress: SECOND_AGENT, status: 'pending' }]],
-    ['the user has just asked for this agent', false, [{ agentAddress: AGENT, status: 'pending', sentAt: 0 }]],
-    ['the curator rejected this agent', false, [{ agentAddress: AGENT, status: 'rejected', automatic: true }]],
-    ['the curator approved another listed agent', false, [{ agentAddress: SECOND_AGENT, status: 'approved' }]],
+    ['a request of its own for this agent is on record', true, [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: false }]],
+    ['the user asked for an agent that is not listed', false, [{ agentAddress: OTHER_AGENT, status: 'pending', agentChosenByUser: true }]],
+    ['the user asked for another listed agent', false, [{ agentAddress: SECOND_AGENT, status: 'pending', agentChosenByUser: true }]],
+    ['the user has just asked for this agent', false, [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: true, sentAt: 0 }]],
+    ['the curator rejected this agent', false, [{ agentAddress: AGENT, status: 'rejected', agentChosenByUser: false }]],
+    ['the curator approved another listed agent', false, [{ agentAddress: SECOND_AGENT, status: 'approved', agentChosenByUser: true }]],
   ])('is asked for its choice again when the request is recorded: %s → %s', async (_name, stands, requests) => {
     vi.setSystemTime(0);
     const { deps, joiner } = setup({ resolveListing: async () => ({ kind: 'listed', agents: [AGENT, SECOND_AGENT] }) });
@@ -196,7 +196,7 @@ describe('ListedMemberJoiner', () => {
   it('goes on with the listed agent the user asked for, and says so when no curator answers', async () => {
     const { deps, joiner } = setup({
       resolveListing: async () => ({ kind: 'listed', agents: [AGENT, OTHER_AGENT] }),
-      joinRequests: async () => [{ agentAddress: OTHER_AGENT.toUpperCase().replace('0X', '0x'), status: 'pending' }],
+      joinRequests: async () => [{ agentAddress: OTHER_AGENT.toUpperCase().replace('0X', '0x'), status: 'pending', agentChosenByUser: true }],
       provesCuratorNode: vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(false)
         .mockResolvedValue(true),
     });
@@ -208,12 +208,12 @@ describe('ListedMemberJoiner', () => {
   });
 
   it.each<[string, RequesterJoinRequestSummary[], string]>([
-    ['the curator rejected the listed agent', [{ agentAddress: AGENT, status: 'rejected' }], 'rejected'],
-    ['the user asked for an agent that is not listed', [{ agentAddress: OTHER_AGENT, status: 'pending' }], AGENT],
+    ['the curator rejected the listed agent', [{ agentAddress: AGENT, status: 'rejected', agentChosenByUser: true }], 'rejected'],
+    ['the user asked for an agent that is not listed', [{ agentAddress: OTHER_AGENT, status: 'pending', agentChosenByUser: true }], AGENT],
     ['that request came after the node\'s own', [
-      { agentAddress: AGENT, status: 'pending' }, { agentAddress: OTHER_AGENT, status: 'pending' },
+      { agentAddress: AGENT, status: 'pending', agentChosenByUser: true }, { agentAddress: OTHER_AGENT, status: 'pending', agentChosenByUser: true },
     ], AGENT],
-    ['the agent the user joined with has left the list', [{ agentAddress: OTHER_AGENT, status: 'approved' }], AGENT],
+    ['the agent the user joined with has left the list', [{ agentAddress: OTHER_AGENT, status: 'approved', agentChosenByUser: true }], AGENT],
   ])('leaves it to the user, and says so, when %s', async (_name, requests, notice) => {
     const { deps, joiner } = setup({ joinRequests: async () => requests });
     joiner.request(GRAPH);
@@ -226,7 +226,7 @@ describe('ListedMemberJoiner', () => {
   });
 
   it('goes on with an approval whose metadata has not arrived, without asking for a new one', async () => {
-    const { deps, joiner, resumed } = setup({ joinRequests: async () => [{ agentAddress: AGENT, status: 'approved' }] });
+    const { deps, joiner, resumed } = setup({ joinRequests: async () => [{ agentAddress: AGENT, status: 'approved', agentChosenByUser: true }] });
     joiner.request(GRAPH);
     await firstAttempt();
     expect(resumed()).toEqual([[GRAPH, AGENT]]);
@@ -237,7 +237,7 @@ describe('ListedMemberJoiner', () => {
   it.each(['pending', 'approved', 'rejected'] as const)(
     'asks for the agent on the list although the node\'s own request for one that left it is %s', async (status) => {
       const { deps, joiner, sent } = setup({
-        joinRequests: async () => [{ agentAddress: OTHER_AGENT, status, automatic: true }],
+        joinRequests: async () => [{ agentAddress: OTHER_AGENT, status, agentChosenByUser: false }],
       });
       joiner.request(GRAPH);
       await firstAttempt();
@@ -247,10 +247,10 @@ describe('ListedMemberJoiner', () => {
   );
 
   const byHand = (agentAddress: string, status: RequesterJoinRequestSummary['status'], sentAt?: number) => (
-    { agentAddress, status, ...(sentAt === undefined ? {} : { sentAt }) }
+    { agentAddress, status, agentChosenByUser: true, ...(sentAt === undefined ? {} : { sentAt }) }
   );
   const bySelf = (agentAddress: string, status: RequesterJoinRequestSummary['status'], sentAt = 0) => (
-    { agentAddress, status, automatic: true as const, sentAt }
+    { agentAddress, status, agentChosenByUser: false, sentAt }
   );
   it.each<[string, RequesterJoinRequestSummary[], 'goes on with' | 'asks for' | 'leaves it to the user', string?]>([
     ['the approval of the agent that comes first on the list',
@@ -409,11 +409,11 @@ describe('ListedMemberJoiner', () => {
   });
 
   it('says nothing of a request that was not sent because the curator decided meanwhile, and goes by the decision', async () => {
-    let requests: RequesterJoinRequestSummary[] = [{ agentAddress: AGENT, status: 'pending', automatic: true }];
+    let requests: RequesterJoinRequestSummary[] = [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: false }];
     const { deps, joiner } = setup({
       joinRequests: async () => requests,
       join: vi.fn(async () => {
-        requests = [{ agentAddress: AGENT, status: 'rejected', automatic: true }];
+        requests = [{ agentAddress: AGENT, status: 'rejected', agentChosenByUser: false }];
         return { kind: 'decided' as const, status: 'rejected' as const };
       }),
     });

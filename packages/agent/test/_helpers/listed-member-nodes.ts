@@ -13,6 +13,7 @@ import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.js';
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
+import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
 import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../../src/listed-member-join.js';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 
@@ -207,6 +208,12 @@ export function joinMessagesOf(agent: DKGAgent) {
         : { type: settled!.type, ...answer, ...(response === undefined ? {} : { response: decoded(response) }) },
     }];
   });
+}
+
+/** The peers that the node asks from now on to prove they are the curator's. */
+export function proofQuestionsOf(agent: DKGAgent): () => string[] {
+  const { mock } = vi.spyOn(agent.router, 'send');
+  return () => mock.calls.flatMap(([peerId, protocol]) => (protocol === PROTOCOL_CURATOR_NODE_PROOF ? [peerId] : []));
 }
 
 export const intentsOf = (agent: DKGAgent) => Reflect.get(agent, 'localApprovedAgentByCG') as Map<string, string>;

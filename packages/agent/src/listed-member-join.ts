@@ -160,7 +160,7 @@ function nextStep(
   // Agents that are not listed first, then the list's order: it begins with the agent remembered for this graph.
   const byPlace = [...requests].sort((a, b) => placeOf(a) - placeOf(b));
   const ofListed = byPlace.filter(isListed);
-  const ofUser = byPlace.filter(({ automatic }) => automatic !== true);
+  const ofUser = byPlace.filter(({ agentChosenByUser }) => agentChosenByUser);
   const firstWith = (status: RequesterJoinRequestStatus, among: readonly RequesterJoinRequestSummary[]) => (
     among.find((request) => request.status === status)
   );
@@ -222,15 +222,8 @@ export class ListedMemberJoiner {
       now,
       maxConcurrent: LISTED_MEMBER_JOIN_MAX_CONCURRENT,
       attempt: ({ id, value }) => this.#attemptAndPlan(id, value),
-      // Each attempt sees for itself whether its graph still waits. Until then the graph stays, for as long as it takes:
-      // the node's own subscriptions are the bound.
-      eligible: () => true,
-      isCurrent: () => true,
-      maxRows: Infinity,
-      checkTimeoutMs: Infinity,
-      retired: () => {},
-      failed: () => {},
-      track: () => {},
+      // No other limit: each attempt sees for itself whether its graph still waits, and the node's own subscriptions
+      // are the bound.
     });
   }
 

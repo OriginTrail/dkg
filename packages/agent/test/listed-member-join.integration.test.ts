@@ -14,7 +14,7 @@ import {
 import type { ContextGraphSubscriptionRecord } from '../src/index.js';
 import { LISTED_MEMBER_JOIN_START_DELAY_MS } from '../src/listed-member-join.js';
 import {
-  connect, eventually, isApproved, joinMessagesOf, joinState, privateGraph, received, share, sharedChain, shareKeyWith, sleep,
+  connect, eventually, isApproved, joinMessagesOf, joinState, privateGraph, proofQuestionsOf, received, share, sharedChain, shareKeyWith, sleep,
   startNode, subscribeAndLook, stopNodesAfterEach,
 } from './_helpers/listed-member-nodes.js';
 
@@ -27,7 +27,7 @@ describe('a member listed by wallet address (#2862)', () => {
     const curator = await startNode('Curator', chain, { signer: ethers.Wallet.createRandom().address });
     const member = await startNode('Member', chain);
     const looked = vi.spyOn(member.agent, 'awaitsSubscribedMetadata');
-    const asked = vi.spyOn(member.agent, 'askForCuratorNodeProof');
+    const asked = proofQuestionsOf(member.agent);
     const requests = joinMessagesOf(member.agent);
     await connect(member.agent, curator.agent);
     await shareKeyWith(curator.agent, member.agent, member.address);
@@ -42,19 +42,21 @@ describe('a member listed by wallet address (#2862)', () => {
     // Without a subscription that changes nothing there: in the time of an attempt none begins, and nothing goes out.
     await sleep(LISTED_MEMBER_JOIN_START_DELAY_MS + 1_500);
     expect(looked).not.toHaveBeenCalled();
-    expect(asked).not.toHaveBeenCalled();
+    expect(asked()).toEqual([]);
     expect(requests()).toEqual([]);
     expect(await joinState(member.agent, contextGraphId, member.address)).toBeNull();
 
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
     expect(await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved))
       .toMatchObject({ status: 'approved', curatorPeerId: curator.agent.peerId });
-    expect([looked, asked].map(({ mock }) => mock.calls.length > 0)).toEqual([true, true]);
+    expect(looked).toHaveBeenCalled();
+    expect(asked()).toEqual([curator.agent.peerId]);
     expect(requests()).toMatchObject([{ message: { contextGraphId, delegation: { agentAddress: member.address } } }]);
     expect(await eventually(() => member.agent.hasConfirmedMetaState(contextGraphId), Boolean)).toBe(true);
+    // The graph is quiet until then: no later update brings it.
+    expect(await received(member.agent, contextGraphId, 'before', 60_000)).toBe(1);
     await share(curator.agent, contextGraphId, 'after');
     expect(await received(member.agent, contextGraphId, 'after')).toBe(1);
-    expect(await received(member.agent, contextGraphId, 'before', 60_000)).toBe(1);
   }, 150_000);
 
   it('brings the curator the member\'s encryption key, without which it cannot share at all', async () => {
@@ -80,11 +82,11 @@ describe('a member listed by wallet address (#2862)', () => {
     const member = await startNode('Member', chain);
     await connect(member.agent, curator.agent);
     const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
-    const asked = vi.spyOn(member.agent, 'askForCuratorNodeProof');
+    const asked = proofQuestionsOf(member.agent);
     await subscribeAndLook(
       member.agent, contextGraphId, onChainId, { kind: 'not-yet', unlisted: true }, 'names no agent whose key this node holds',
     );
-    expect(asked).not.toHaveBeenCalled();
+    expect(asked()).toEqual([]);
     expect(await curator.agent.listPendingJoinRequests(contextGraphId)).toEqual([]);
 
     await shareKeyWith(curator.agent, member.agent, member.address);
@@ -171,9 +173,9 @@ describe('a member listed by wallet address (#2862)', () => {
     await chain.viewOf(curator.address).__transferContextGraphOwnership(
       BigInt(onChainId), ethers.Wallet.createRandom().address,
     );
-    const asked = vi.spyOn(member.agent, 'askForCuratorNodeProof');
+    const asked = proofQuestionsOf(member.agent);
     await subscribeAndLook(member.agent, contextGraphId, onChainId, { kind: 'not-applicable' }, 'has changed owner');
-    expect(asked).not.toHaveBeenCalled();
+    expect(asked()).toEqual([]);
     expect(await joinState(member.agent, contextGraphId, member.address)).toBeNull();
   }, 60_000);
 
@@ -191,11 +193,11 @@ describe('a member listed by wallet address (#2862)', () => {
       () => joinState(member.agent, contextGraphId, member.address), (state) => state?.status === 'rejected',
     )).toMatchObject({ status: 'rejected' });
     await curator.agent.inviteAgentToContextGraph(contextGraphId, member.address, curator.address);
-    const asked = vi.spyOn(member.agent, 'askForCuratorNodeProof');
+    const asked = proofQuestionsOf(member.agent);
     await subscribeAndLook(
       member.agent, contextGraphId, onChainId, { kind: 'listed', agents: [member.address] }, 'rejected the join request',
     );
-    expect(asked).not.toHaveBeenCalled();
+    expect(asked()).toEqual([]);
   }, 60_000);
 
   it('still joins a curator on an earlier version by hand', async () => {

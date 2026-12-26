@@ -5,6 +5,7 @@ import {
   approvedJoinSubscription, JoinApprovalWithdrawnError,
   projectContextGraphSubscriptionPersistence, projectJoinApprovalSubscriptionRecord,
 } from '../src/context-graph-subscription-policy.js';
+import type { JoinRequestOrigin } from '../src/requester-join-state-record.js';
 import type { ContextGraphMembershipRecord, ContextGraphMembershipStore, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore, ContextGraphSub } from '../src/dkg-agent-types.js';
 
 const membership: ContextGraphMembershipRecord = { contextGraphId: 'cg', principalType: 'node', principalId: 'peer', status: 'active' };
@@ -143,9 +144,8 @@ describe('join approval persistence transaction', () => {
   describe('with what the user chose for a graph the node asked to join', () => {
     type Chosen = Pick<ContextGraphSub, 'subscribed' | 'syncMode'>;
     const alwaysOn: Chosen = { subscribed: true, syncMode: 'always-on' };
-    type Sent = Parameters<typeof approvedJoinSubscription>[1];
-    const approval = (read: () => Chosen | undefined, request: Sent = { automatic: true }) => {
-      const subscribed = approvedJoinSubscription('cg', request, read);
+    const approval = (read: () => Chosen | undefined, origin: JoinRequestOrigin = 'automatic') => {
+      const subscribed = approvedJoinSubscription('cg', origin, read);
       if (subscribed === 'withdrawn') throw new Error('nothing to approve');
       return subscribed;
     };
@@ -178,7 +178,7 @@ describe('join approval persistence transaction', () => {
 
     it('subscribes for good, whatever is subscribed, when the user sent the request', () => {
       let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
-      const chosen = approval(() => live, {});
+      const chosen = approval(() => live, 'manual');
       live = undefined;
       expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
       expect(chosen.assertKept).not.toThrow();
@@ -186,7 +186,7 @@ describe('join approval persistence transaction', () => {
 
     it('subscribes for good, but only until they leave, when the node sent the user\'s request again', () => {
       let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
-      const chosen = approval(() => live, { repeated: true });
+      const chosen = approval(() => live, 'manual-retry');
       expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
       expect(chosen.assertKept).not.toThrow();
       live = { ...live, subscribed: false };
@@ -194,8 +194,8 @@ describe('join approval persistence transaction', () => {
       expect(chosen.assertKept).toThrow(JoinApprovalWithdrawnError);
     });
 
-    it.each<Sent>([{ automatic: true }, { repeated: true }])('has nothing to approve without a subscription: %o', (request) => {
-      expect(approvedJoinSubscription('cg', request, () => undefined)).toBe('withdrawn');
+    it.each(['automatic', 'manual-retry'] as const)('has nothing to approve without a subscription: %s', (origin) => {
+      expect(approvedJoinSubscription('cg', origin, () => undefined)).toBe('withdrawn');
     });
   });
 
