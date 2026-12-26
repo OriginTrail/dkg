@@ -360,19 +360,78 @@ describe('a registration that is left pending', () => {
       expect((await agent().getCgMeta(ID)).accessPolicy).toBe('public');
     });
 
-    it('is not used for the graph when the access policy changes while it is mined', async () => {
-      const { agent, chain, register, state, status } = await leftOpen('no answer', { isPrivate: false });
+    /** The transaction is mined when it is sent again, and the graph here changes in that moment. */
+    const minedWhile = (chain: any, state: { again: unknown }, change: () => Promise<void>) => {
       state.again = 'mined';
-      const resend = (chain as any).resendContextGraphRegistration;
+      const resend = chain.resendContextGraphRegistration;
       Object.assign(chain, {
         resendContextGraphRegistration: async (...args: unknown[]) => {
           const id = await resend(...args);
-          await setAccess(agent(), 'private');
+          await change();
           return id;
         },
       });
-      await expect(register()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: expect.stringContaining('its registration 1 is public, the graph on this node is private') });
+    };
+    /** What the node does with the event of the registration, which it reads from the chain by itself. */
+    const readsEvent = (agent: any, owner: string, accessPolicy: number) => agent.applyOnChainContextGraphObservation(
+      { contextGraphId: '1', owner, accessPolicy, publishPolicy: 0, nameHash: agent.contextGraphNameCommitment(ID), observedAtBlock: 1 }, { source: 'event' },
+    );
+
+    it.each(['public', 'private'] as const)('says that it is on chain when the access policy changes to %s while it is mined, and how both agree again', async (here) => {
+      const there = here === 'public' ? 'private' : 'public';
+      const { agent, chain, register, state, status, wallet } = await leftOpen('no answer', { isPrivate: there === 'private' });
+      minedWhile(chain, state, () => setAccess(agent(), here));
+      const text = `Context graph "${ID}" is on chain as number 1, registered by ${wallet}, so its registration does not have to be paid again. ` +
+        `This node does not use it yet, because that registration is ${there} and the graph on this node is ${here}. Both have to be the same. ` +
+        'The policy on chain cannot change, and no call changes the one on this node: it comes with the metadata of another node of the owner. ' +
+        `Once that node has sent the graph as ${there} again, register again, which uses number 1 and sends nothing. ` +
+        `Only if the graph has to be ${here}, create it under another id, which is a new registration and is paid again.`;
+      // The second call sends nothing and knows as much.
+      for (let call = 0; call < 2; call += 1) await expect(register()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: text });
       expect(await status()).toBe('pending');
+
+      await setAccess(agent(), there);
+      await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+      expect([state.sent.length, state.sentAgain.length, state.graphs, await status()]).toEqual([1, 1, 1, 'registered']);
+    });
+
+    it.each(['removed', 'added'] as const)('says that it is on chain when a member was %s while it is mined, and the members can be changed after a moment', async (how) => {
+      const { agent, chain, register, state, status, wallet } = await leftOpen('no answer', { members: [ANA] });
+      const member: string = how === 'removed' ? ANA : (await agent().registerAgent('joiner', { framework: 'test' })).agentAddress;
+      minedWhile(chain, state, () => note(agent(), how === 'removed' ? DKG_ONTOLOGY.DKG_REVOKED_AGENT : DKG_ONTOLOGY.DKG_ALLOWED_AGENT, member));
+      const change = () => (how === 'removed'
+        ? agent().removeAgentFromContextGraph(ID, member, wallet) : agent().inviteAgentToContextGraph(ID, member, wallet));
+      const text = `Context graph "${ID}" is on chain as number 1, registered by ${wallet}, so its registration does not have to be paid again. ` +
+        'This node does not use it yet, because its participants, who get the content of a private graph, are not the agents this node allows. ' +
+        `${how === 'removed' ? 'On chain only' : 'On this node only'}: ${member}. Add or remove agents, here or on a node that uses the registration, until both ` +
+        'lists are the same, and register again, which uses number 1 and sends nothing. Here agents can be changed once this node has learned ' +
+        'the number from the chain, which it does by itself, usually within a minute.';
+      for (let call = 0; call < 2; call += 1) {
+        await expect(register()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_NAME_TAKEN', message: text });
+        await expect(change()).rejects.toMatchObject({
+          code: 'CONTEXT_GRAPH_REGISTRATION_PENDING', retryable: true,
+          message: `Context graph "${ID}" is on chain as number 1, so its registration does not have to be paid again. Its members can be changed ` +
+            'here once this node has learned that number from the chain, which it does by itself, usually within a minute. Try again then.',
+        });
+      }
+      expect(agent().subscribedContextGraphs.get(ID)?.onChainId).toBeUndefined();
+
+      readsEvent(agent(), wallet, 1);
+      await change();
+      expect(lower((await chain.getContextGraphParticipantAgents(1n))!).includes(member.toLowerCase())).toBe(how === 'added');
+      await expect(register()).resolves.toMatchObject({ onChainId: '1' });
+      expect([state.sent.length, state.sentAgain.length, state.graphs, await status()]).toEqual([1, 1, 1, 'registered']);
+    });
+
+    it('says that its own transaction may still be mined until its nonce is used for good', async () => {
+      const { agent, mineFirst, register, settle } = await leftOpen('no answer', { members: [ANA] });
+      await mineFirst();
+      await note(agent(), DKG_ONTOLOGY.DKG_REVOKED_AGENT, ANA);
+      const open = 'If another node made that registration, the one that this node has sent before may still be mined, so it sends no second one.';
+      const answer = async () => (await register().catch((error: Error) => error)).message;
+      expect(await answer()).toContain(open);
+      settle();
+      expect(await answer()).toMatch(/is on chain as number 1.*usually within a minute\.$/);
     });
 
     it('is sent again when only the order and the case of the members differ', async () => {

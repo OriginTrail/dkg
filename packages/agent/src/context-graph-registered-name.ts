@@ -66,6 +66,15 @@ function registrationLookupError(contextGraphId: string, cause: unknown): Contex
   ), { cause });
 }
 
+/** A registration of this owner that this node doesn't use yet, because the graph here is not the same. */
+export interface DifferentRegistration {
+  readonly number: string;
+  readonly owner: string;
+  /** What is different, as the reason why it isn't used. */
+  readonly because: string;
+  readonly wayOut: string;
+}
+
 /**
  * The name is on chain, but this node can't use that registration. The message
  * avoids the phrase "already registered", which clients read as success.
@@ -76,15 +85,28 @@ export class ContextGraphNameTakenError extends Error {
   /** The answer when that registration can also be from an earlier transaction of this node. */
   readonly #pendingMessage: string;
 
-  constructor(contextGraphId: string, reason: string, advice = ' Create the graph under another id.', pendingAdvice = advice) {
+  /** Known: no earlier transaction of this node can still be mined. */
+  nothingOpen = false;
+
+  constructor(
+    readonly contextGraphId: string, reason: string, advice = ' Create the graph under another id.', pendingAdvice = advice,
+    readonly different?: DifferentRegistration,
+  ) {
     const refusal = `Context graph "${contextGraphId}" was not registered and nothing was sent: ${reason}`;
     super(refusal + advice);
     this.name = 'ContextGraphNameTakenError';
     this.#pendingMessage = refusal + pendingAdvice;
   }
 
-  /** The same answer after an earlier transaction of this node whose outcome is not known. */
+  /** The answer after an earlier transaction of this node, which may be the one that is on chain. */
   whilePending(): this {
+    if (this.different !== undefined) {
+      const { number, owner, because, wayOut } = this.different;
+      this.message = `Context graph "${this.contextGraphId}" is on chain as number ${number}, registered by ${owner}, so its registration ` +
+        `does not have to be paid again. This node does not use it yet, because ${because} ${wayOut}` +
+        (this.nothingOpen ? '' : ' If another node made that registration, the one that this node has sent before may still be mined, so it sends no second one.');
+      return this;
+    }
     this.message = `${this.#pendingMessage} An earlier registration of this graph from this node may still be mined, so the ` +
       'node keeps it as pending and sends no second one. Registering again only checks the chain.';
     return this;
@@ -271,11 +293,20 @@ async function requireOwnRegistration(
   }
   if (entry.accessPolicy !== accessPolicy) {
     const policyName = (policy: number) => (policy === LOCAL_ACCESS_CURATED ? 'private' : 'public');
+    const [there, here] = [policyName(entry.accessPolicy), policyName(accessPolicy)];
     throw new ContextGraphNameTakenError(
       contextGraphId,
-      `its registration ${onChainId} is ${policyName(entry.accessPolicy)}, the graph on this node is ` +
-      `${policyName(accessPolicy)}, and the access policy of a registration cannot change.`,
+      `its registration ${onChainId} is ${there}, the graph on this node is ` +
+      `${here}, and the access policy of a registration cannot change.`,
       ' To use the registered graph, subscribe to it instead of creating it. Otherwise create this one under another id.',
+      undefined,
+      {
+        number: onChainId, owner: entry.owner,
+        because: `that registration is ${there} and the graph on this node is ${here}. Both have to be the same.`,
+        wayOut: 'The policy on chain cannot change, and no call changes the one on this node: it comes with the metadata of another node ' +
+          `of the owner. Once that node has sent the graph as ${there} again, register again, which uses number ${onChainId} and sends ` +
+          `nothing. Only if the graph has to be ${here}, create it under another id, which is a new registration and is paid again.`,
+      },
     );
   }
   if (accessPolicy === LOCAL_ACCESS_CURATED) {
@@ -283,12 +314,21 @@ async function requireOwnRegistration(
     const onChainOnly = agentsMissingFrom(members, latest.participantAgents);
     const localOnly = agentsMissingFrom(latest.participantAgents, members);
     if (onChainOnly.length > 0 || localOnly.length > 0) {
+      const differences = `${listAgents('On chain only', onChainOnly)}${listAgents('On this node only', localOnly)}`;
       throw new ContextGraphNameTakenError(
         contextGraphId,
         `the participants of its registration ${onChainId} are not the agents this node allows. The participants on ` +
-        `chain get the content of a private graph.${listAgents('On chain only', onChainOnly)}${listAgents('On this node only', localOnly)}`,
+        `chain get the content of a private graph.${differences}`,
         ' Add or remove agents, here or on a node that uses the registration, until both lists are the same, and ' +
         'register again. Otherwise create the graph under another id.',
+        undefined,
+        {
+          number: onChainId, owner: entry.owner,
+          because: `its participants, who get the content of a private graph, are not the agents this node allows.${differences}`,
+          wayOut: 'Add or remove agents, here or on a node that uses the registration, until both lists are the same, and register again, ' +
+            `which uses number ${onChainId} and sends nothing. Here agents can be changed once this node has learned the number from ` +
+            'the chain, which it does by itself, usually within a minute.',
+        },
       );
     }
   }

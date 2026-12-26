@@ -17,7 +17,7 @@ import { rfc64AuthorDigestSignerV1 } from './rfc64/control-envelope-signer-v1.js
 import { resolveContextGraphRegistrationOwner, storeContextGraphRegistrationOwner } from './context-graph-registration-owner.js';
 import { addRegistrationParticipantAgent, heldBackRegistrationRoster } from './context-graph-registration-roster.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
-import { lookUpOpenContextGraphRegistration, openContextGraphRegistrationError, sendOpenContextGraphRegistrationAgain, type OpenContextGraphRegistration } from './context-graph-open-registration.js';
+import { lookUpOpenContextGraphRegistration, openContextGraphRegistrationError, sendOpenContextGraphRegistrationAgain, unusedWhilePending, type OpenContextGraphRegistration } from './context-graph-open-registration.js';
 import { ContextGraphNameTakenError, findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1, mintRfc64UnregisteredReplicaAuthoritySeedV1, type Rfc64MintedUnregisteredReplicaAuthoritySeedV1 } from './rfc64/unregistered-replica-authority-v1.js';
 import { type SignedAgentDelegation } from './auth/agent-delegation.js';
@@ -778,6 +778,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         const claim = await claimNow();
         const { nameHash } = claim;
         open = await lookUpOpenContextGraphRegistration(this.chain, claim, sent);
+        this.contextGraphRegistrationsUnused.delete(id);
         open = await sendOpenContextGraphRegistrationAgain(this.chain, claimNow, sent, open, opts ?? {}, keepSent, asRegistration);
         const resolvedOnChainId = open.own?.contextGraphId;
         if (resolvedOnChainId !== undefined) {
@@ -802,7 +803,7 @@ export class ContextGraphMethods extends DKGAgentBase {
           reconciledNameHash = nameHash;
         }
       } catch (error) {
-        if (error instanceof ContextGraphNameTakenError) throw error.whilePending();
+        if (error instanceof ContextGraphNameTakenError) throw unusedWhilePending(error, this.contextGraphRegistrationsUnused);
         this.log.warn(ctx, `Context graph "${id}" pending registration could not be reconciled: ${shortRpcText(error instanceof Error ? error.message : String(error))}`);
       }
       if (reconciledOnChainId === null || reconciledNameHash === null) {
@@ -1584,7 +1585,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       );
     }
     this.assertCallerIsOwner(owner, callerAgentAddress, 'manage invitations');
-    await requireMembersChangeable(this.contextGraphRegistrationsInFlight, contextGraphId, this.subscribedContextGraphs.get(contextGraphId)?.onChainId, () => this.readLocalContextGraphRegistrationStatus(contextGraphId));
+    await requireMembersChangeable(this.contextGraphRegistrationsInFlight, contextGraphId, this.subscribedContextGraphs.get(contextGraphId)?.onChainId, () => this.readLocalContextGraphRegistrationStatus(contextGraphId), this.contextGraphRegistrationsUnused?.get(contextGraphId)?.number);
 
     const existingParticipants = await this.getPrivateContextGraphParticipants(contextGraphId);
     const alreadyAllowed = existingParticipants?.some(
@@ -1880,7 +1881,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       );
     }
     this.assertCallerIsOwner(owner, callerAgentAddress, 'manage participants');
-    await requireMembersChangeable(this.contextGraphRegistrationsInFlight, contextGraphId, this.subscribedContextGraphs.get(contextGraphId)?.onChainId, () => this.readLocalContextGraphRegistrationStatus(contextGraphId));
+    await requireMembersChangeable(this.contextGraphRegistrationsInFlight, contextGraphId, this.subscribedContextGraphs.get(contextGraphId)?.onChainId, () => this.readLocalContextGraphRegistrationStatus(contextGraphId), this.contextGraphRegistrationsUnused?.get(contextGraphId)?.number);
 
     const cgMetaGraph = contextGraphMetaGraphUri(contextGraphId);
     const contextGraphUri = contextGraphDataGraphUri(contextGraphId);

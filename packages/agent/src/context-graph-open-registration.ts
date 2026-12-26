@@ -12,7 +12,7 @@
 import { shortRpcText, type BeforeRegistrationBroadcast, type ChainAdapter, type ContextGraphStorageEntry, type SentContextGraphRegistrationCall } from '@origintrail-official/dkg-chain';
 import { runBoundedOperation } from './bounded-operation.js';
 import { LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
-import { agentsMissingFrom, findOwnContextGraphRegistration, listAgents, type ContextGraphNameClaim, type NameLookupChain } from './context-graph-registered-name.js';
+import { agentsMissingFrom, ContextGraphNameTakenError, findOwnContextGraphRegistration, listAgents, type ContextGraphNameClaim, type NameLookupChain } from './context-graph-registered-name.js';
 import { ContextGraphRegistrationPendingError, type SentRegistrationRecord } from './local-context-graph-registration-status.js';
 
 type OpenRegistrationChain = NameLookupChain
@@ -32,6 +32,32 @@ export interface OpenContextGraphRegistration {
 /** What a call to register names itself. */
 type NamedRegistrationOptions = Partial<Pick<SentContextGraphRegistrationCall, 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId'>>;
 
+/** The number of a graph that was found on chain and isn't used yet, and whether no transaction of this node is open any more. */
+export type UnusedRegistrations = Map<string, Pick<ContextGraphNameTakenError, 'nothingOpen'> & { readonly number: string }>;
+
+/** The lookup when no earlier transaction of this node can be mined any more. */
+async function findOwnWithNothingOpen(chain: NameLookupChain, claim: ContextGraphNameClaim): Promise<ContextGraphStorageEntry | null> {
+  try {
+    return await findOwnContextGraphRegistration(chain, claim);
+  } catch (error) {
+    if (error instanceof ContextGraphNameTakenError) error.nothingOpen = true;
+    throw error;
+  }
+}
+
+/** The answer when the name of a pending graph is on chain and not used. What is known of it is kept for the next calls. */
+export function unusedWhilePending(error: ContextGraphNameTakenError, unused: UnusedRegistrations): ContextGraphNameTakenError {
+  const { contextGraphId, different } = error;
+  const before = unused.get(contextGraphId);
+  if (different === undefined) {
+    unused.delete(contextGraphId);
+  } else {
+    if (before?.number === different.number && before.nothingOpen) error.nothingOpen = true;
+    unused.set(contextGraphId, { number: different.number, nothingOpen: error.nothingOpen });
+  }
+  return error.whilePending();
+}
+
 /** Look the name up, in a registry that is as new as the block at which the nonce was used. */
 export async function lookUpOpenContextGraphRegistration(
   chain: OpenRegistrationChain,
@@ -40,7 +66,7 @@ export async function lookUpOpenContextGraphRegistration(
 ): Promise<OpenContextGraphRegistration> {
   const registry = sent === undefined ? null : await readRegistryPast(chain, sent, claim.timeoutMs);
   if (registry === null) return { own: await findOwnContextGraphRegistration(chain, claim), neverMined: false };
-  const own = await findOwnContextGraphRegistration(chain, { ...claim, newestContextGraphId: registry.newestContextGraphId });
+  const own = await findOwnWithNothingOpen(chain, { ...claim, newestContextGraphId: registry.newestContextGraphId });
   return { own, neverMined: own === null };
 }
 
@@ -70,7 +96,7 @@ export async function sendOpenContextGraphRegistrationAgain(
     .then((newestContextGraphId) => ({ newestContextGraphId }), (notMined: unknown) => ({ notMined })));
   // Mined counts first: the comparison can also have stopped a version with higher fees, after the send of a lower one.
   if ('notMined' in mined) return outdated === '' ? { ...open, ...mined } : { ...open, outdated };
-  return { own: await findOwnContextGraphRegistration(chain, { ...await claimNow(), ...mined }), neverMined: false };
+  return { own: await findOwnWithNothingOpen(chain, { ...await claimNow(), ...mined }), neverMined: false };
 }
 
 /**
