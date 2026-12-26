@@ -26,7 +26,8 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
 import { ListedMemberJoiner, type ListedMemberJoinResult, type ListedMemberResolution } from './listed-member-join.js';
-import type { IsNextJoinRequest } from './requester-join-state-record.js';
+import { withRequesterJoinGraphLock } from './requester-join-locks.js';
+import { joinRequestOfUser, type IsNextJoinRequest } from './requester-join-state-record.js';
 
 /**
  * Peers of the curator's wallet read from the `agents` directory. Anyone can
@@ -94,15 +95,17 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       joinRequests: (contextGraphId) => (
         this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()])
       ),
-      resumeApproval: (contextGraphId, agentAddress) => this.resumeListedMemberApproval(contextGraphId, agentAddress),
+      resumeApproval: (contextGraphId, agentAddress, isNext) => (
+        this.resumeListedMemberApproval(contextGraphId, agentAddress, isNext)
+      ),
       curatorPeerCandidates: (contextGraphId, attempt, signal) => (
         curatorPeerCandidates(this.curatorPeerDiscovery(contextGraphId), attempt, signal)
       ),
       provesCuratorNode: (peerId, contextGraphId, signal) => (
         this.askForCuratorNodeProof(peerId, contextGraphId, signal)
       ),
-      join: (contextGraphId, agentAddress, curatorPeerId, isNext) => (
-        this.sendListedMemberJoin(contextGraphId, agentAddress, curatorPeerId, isNext)
+      join: (contextGraphId, agentAddress, curatorPeerId, isNext, isWanted) => (
+        this.sendListedMemberJoin(contextGraphId, agentAddress, curatorPeerId, isNext, isWanted)
       ),
       log: {
         info: (message) => this.log.info(ctx, message),
@@ -297,8 +300,8 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
   /**
    * The ordinary join request, to a peer that has proved it is the curator's.
    * The profile and the signature take a while, so `isNext` is asked again when
-   * the request is recorded. One that did not go out leaves the agent remembered
-   * for this graph as it was (`rememberJoinIntent`).
+   * the request is recorded, and `isWanted` when it goes out. One that did not go
+   * out leaves the agent remembered for this graph as it was (`rememberJoinIntent`).
    */
   async sendListedMemberJoin(
     this: DKGAgent,
@@ -306,14 +309,15 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     agentAddress: string,
     curatorPeerId: string,
     isNext: IsNextJoinRequest,
+    isWanted: () => boolean,
   ): Promise<ListedMemberJoinResult> {
     try {
       // As the request-join route does: no request before this node's profile is out.
       await this.ensureProfilePublished();
-      if (!this.awaitsSubscribedMetadata(contextGraphId)) return { kind: 'failed', reason: 'the graph no longer waits for it' };
+      if (!isWanted()) return { kind: 'failed', reason: 'the graph no longer waits for it' };
       const delegation = await this.signJoinRequest(contextGraphId, agentAddress);
       const result = await this.forwardAutomaticJoinRequest(
-        contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, isNext,
+        contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, isNext, isWanted,
       );
       if (result.kind !== 'delivery') return result;
       if (result.delivered > 0 || result.queued === true || result.alreadyMember === true) return { kind: 'sent' };
@@ -328,12 +332,42 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
    * approval of an on-demand subscription is not restored after a restart, so
    * a new subscription goes on from the request state. It is read again here,
    * for its curator, and because the approval may have ended meanwhile.
+   * Resolves false, and changes nothing, when `isNext` says no: the user may
+   * have asked for another agent, or left the graph.
    */
-  async resumeListedMemberApproval(this: DKGAgent, contextGraphId: string, agentAddress: string): Promise<void> {
-    const state = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
-    if (state?.status !== 'approved' || state.curatorPeerId === undefined) return;
-    // The recovery fetches as the agent remembered here, which can be one that is no longer listed.
-    this.localApprovedAgentByCG.set(contextGraphId, agentAddress.toLowerCase());
-    nudgeJoinApprovalMetadataRecovery(this, contextGraphId, state.curatorPeerId);
+  async resumeListedMemberApproval(
+    this: DKGAgent, contextGraphId: string, agentAddress: string, isNext: IsNextJoinRequest,
+  ): Promise<boolean> {
+    return withRequesterJoinGraphLock(this, contextGraphId, async () => {
+      const state = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
+      // Read last: a request made by hand waits for this lock, and the user can leave the graph at any await.
+      const requests = await this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()]);
+      if (!isNext(requests)) return false;
+      if (state?.status !== 'approved' || state.curatorPeerId === undefined) return true;
+      // The recovery fetches as the agent remembered here, which can be one that is no longer listed.
+      this.localApprovedAgentByCG.set(contextGraphId, agentAddress.toLowerCase());
+      nudgeJoinApprovalMetadataRecovery(this, contextGraphId, state.curatorPeerId);
+      return true;
+    });
+  }
+
+  /**
+   * The curator approved this agent: the graph is fetched as it from now on.
+   * An approval of a request that the node sent by itself leaves the graph to
+   * the agent the user asked for by hand meanwhile, and is not remembered once
+   * `isWithdrawn` says that the user has left.
+   */
+  async rememberApprovedAgent(
+    this: DKGAgent, contextGraphId: string, agentAddress: string, isWithdrawn: () => boolean,
+  ): Promise<void> {
+    const approved = agentAddress.toLowerCase();
+    await withRequesterJoinGraphLock(this, contextGraphId, async () => {
+      const requests = await this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()]);
+      const bySelf = requests.some((request) => (
+        request.automatic === true && request.agentAddress.toLowerCase() === approved
+      ));
+      if (isWithdrawn() || (bySelf && joinRequestOfUser(requests) !== undefined)) return;
+      this.localApprovedAgentByCG.set(contextGraphId, approved);
+    });
   }
 }

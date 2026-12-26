@@ -2779,15 +2779,15 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               }
               throw error;
             }
+            // Curator just confirmed `approvedAddr` is the principal — record
+            // it before the sync kick so the first post-approval request claims
+            // the right agent on multi-agent nodes.
+            await this.rememberApprovedAgent(contextGraphId, approvedAddr, () => chosen.current() === 'withdrawn');
             // The approval is stored as a whole. Who leaves from here on leaves an approved graph:
             // their own write follows, and a new subscription goes on from the approval.
             const liveSyncMode = chosen.current();
             if (liveSyncMode === 'withdrawn') return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             this.preferredSyncPeers.set(contextGraphId, peerId.toString());
-            // Curator just confirmed `approvedAddr` is the principal — record
-            // it before the sync kick so the first post-approval request claims
-            // the right agent on multi-agent nodes.
-            this.localApprovedAgentByCG.set(contextGraphId, approvedAddr.toLowerCase());
             this.log.info(createOperationContext('system'), `Join request approved for "${contextGraphId}" — auto-subscribing`);
             // Defer the SWM gossip subscribe specifically: the curator's
             // allowlist hasn't synced into our local `_meta` yet, so a

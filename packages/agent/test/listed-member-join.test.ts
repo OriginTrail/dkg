@@ -8,6 +8,7 @@ import {
   LISTED_MEMBER_JOIN_SLOW_DELAY_MS,
   LISTED_MEMBER_JOIN_START_DELAY_MS,
   type ListedMemberJoinDeps,
+  type ListedMemberJoinResult,
   type ListedMemberResolution,
 } from '../src/listed-member-join.js';
 import type { RequesterJoinRequestSummary } from '../src/requester-join-state-record.js';
@@ -27,16 +28,20 @@ function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
     hasConfirmedMetadata: vi.fn<ListedMemberJoinDeps['hasConfirmedMetadata']>(async () => false),
     resolveListing: vi.fn<ListedMemberJoinDeps['resolveListing']>(async () => ({ kind: 'listed', agents: [AGENT] })),
     joinRequests: vi.fn<ListedMemberJoinDeps['joinRequests']>(async () => requests),
-    resumeApproval: vi.fn<ListedMemberJoinDeps['resumeApproval']>(async () => {}),
+    resumeApproval: vi.fn<ListedMemberJoinDeps['resumeApproval']>(
+      async (graph, _agent, isNext): Promise<boolean> => isNext(await deps.joinRequests(graph)),
+    ),
     curatorPeerCandidates: vi.fn<ListedMemberJoinDeps['curatorPeerCandidates']>(
       async function* () { yield 'stranger'; yield CURATOR_NODE; yield 'never-reached'; },
     ),
     provesCuratorNode: vi.fn<ListedMemberJoinDeps['provesCuratorNode']>(async (peerId) => peerId === CURATOR_NODE),
-    join: vi.fn<ListedMemberJoinDeps['join']>(async (_graph, agentAddress, _peerId, isNext) => {
-      if (!isNext(requests)) return { kind: 'superseded' };
-      requests = [{ agentAddress, status: 'pending', automatic: true, sentAt: Date.now() }];
-      return { kind: 'sent' };
-    }),
+    join: vi.fn<ListedMemberJoinDeps['join']>(
+      async (graph, agentAddress, _peerId, isNext): Promise<ListedMemberJoinResult> => {
+        if (!isNext(await deps.joinRequests(graph))) return { kind: 'superseded' };
+        requests = [{ agentAddress, status: 'pending', automatic: true, sentAt: Date.now() }];
+        return { kind: 'sent' };
+      },
+    ),
     log: { info: vi.fn(), debug: vi.fn() },
     ...overrides,
   };
@@ -45,7 +50,9 @@ function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
   const ask = (agentAddress: string) => { requests = [...requests, { agentAddress, status: 'pending', sentAt: Date.now() }]; };
   /** What went out, to whom. */
   const sent = () => deps.join.mock.calls.map(([graph, agentAddress, peerId]) => [graph, agentAddress, peerId]);
-  return { deps, joiner, lifetime, decide, ask, sent };
+  /** The approvals it went on with. */
+  const resumed = () => deps.resumeApproval.mock.calls.map(([graph, agentAddress]) => [graph, agentAddress]);
+  return { deps, joiner, lifetime, decide, ask, sent, resumed };
 }
 
 describe('ListedMemberJoiner', () => {
@@ -70,7 +77,7 @@ describe('ListedMemberJoiner', () => {
   });
 
   it('sends its request again while the curator does not decide, but leaves each one its time', async () => {
-    const { deps, joiner, decide, sent } = setup();
+    const { deps, joiner, decide, sent, resumed } = setup();
     joiner.request(GRAPH);
     await firstAttempt();
     await advance(LISTED_MEMBER_JOIN_DECISION_WAIT_MS - 1);
@@ -89,7 +96,7 @@ describe('ListedMemberJoiner', () => {
     decide('approved');
     await advance(LISTED_MEMBER_JOIN_SLOW_DELAY_MS);
     expect(deps.join).toHaveBeenCalledTimes(count + 10);
-    expect(deps.resumeApproval.mock.calls).toEqual([[GRAPH, AGENT]]);
+    expect(resumed()).toEqual([[GRAPH, AGENT]]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -219,10 +226,10 @@ describe('ListedMemberJoiner', () => {
   });
 
   it('goes on with an approval whose metadata has not arrived, without asking for a new one', async () => {
-    const { deps, joiner } = setup({ joinRequests: async () => [{ agentAddress: AGENT, status: 'approved' }] });
+    const { deps, joiner, resumed } = setup({ joinRequests: async () => [{ agentAddress: AGENT, status: 'approved' }] });
     joiner.request(GRAPH);
     await firstAttempt();
-    expect(deps.resumeApproval.mock.calls).toEqual([[GRAPH, AGENT]]);
+    expect(resumed()).toEqual([[GRAPH, AGENT]]);
     expect(deps.curatorPeerCandidates).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -239,16 +246,100 @@ describe('ListedMemberJoiner', () => {
     },
   );
 
-  it('goes on with the approval of the agent that comes first on the list', async () => {
-    const { deps, joiner } = setup({
-      resolveListing: async () => ({ kind: 'listed', agents: [OTHER_AGENT, AGENT] }),
-      joinRequests: async () => [
-        { agentAddress: AGENT, status: 'approved' }, { agentAddress: OTHER_AGENT, status: 'approved' },
-      ],
+  const byHand = (agentAddress: string, status: RequesterJoinRequestSummary['status'], sentAt?: number) => (
+    { agentAddress, status, ...(sentAt === undefined ? {} : { sentAt }) }
+  );
+  const bySelf = (agentAddress: string, status: RequesterJoinRequestSummary['status'], sentAt = 0) => (
+    { agentAddress, status, automatic: true as const, sentAt }
+  );
+  it.each<[string, RequesterJoinRequestSummary[], 'goes on with' | 'asks for' | 'leaves it to the user', string?]>([
+    ['the approval of the agent that comes first on the list',
+      [bySelf(SECOND_AGENT, 'approved'), bySelf(AGENT, 'approved')], 'goes on with', AGENT],
+    ['the user\'s later request for an agent that is not listed, over an approval of the node\'s',
+      [bySelf(AGENT, 'approved', 1), byHand(OTHER_AGENT, 'pending', 2)], 'leaves it to the user'],
+    ['such a request also when it is the older one',
+      [bySelf(AGENT, 'approved', 2), byHand(OTHER_AGENT, 'pending', 1)], 'leaves it to the user'],
+    ['an approved one as well',
+      [bySelf(AGENT, 'approved', 2), byHand(OTHER_AGENT, 'approved', 1)], 'leaves it to the user'],
+    ['the user\'s request for another listed agent, over an approval of the node\'s',
+      [bySelf(AGENT, 'approved', 2), byHand(SECOND_AGENT, 'pending', 1)], 'asks for', SECOND_AGENT],
+    ['the approval of the agent the user asked for last',
+      [byHand(AGENT, 'approved', 2), byHand(OTHER_AGENT, 'pending', 1)], 'goes on with', AGENT],
+    ['also of the one that is further down the list',
+      [byHand(AGENT, 'approved', 1), byHand(SECOND_AGENT, 'approved', 2)], 'goes on with', SECOND_AGENT],
+    ['the last request of the user over an approval they asked for before',
+      [byHand(AGENT, 'approved', 1), byHand(OTHER_AGENT, 'pending', 2)], 'leaves it to the user'],
+    ['their last request for a listed agent over one for another agent',
+      [byHand(OTHER_AGENT, 'pending', 1), byHand(AGENT, 'pending', 2)], 'asks for', AGENT],
+    ['a request without a time as the oldest',
+      [byHand(OTHER_AGENT, 'pending'), byHand(AGENT, 'approved', 1)], 'goes on with', AGENT],
+    ['of two requests without a time the one for the agent that is not listed',
+      [byHand(AGENT, 'approved'), byHand(OTHER_AGENT, 'pending')], 'leaves it to the user'],
+    ['an approval of the node\'s once the curator rejected the user\'s request',
+      [bySelf(AGENT, 'approved', 1), byHand(OTHER_AGENT, 'rejected', 2)], 'goes on with', AGENT],
+    ['the same when that was for a listed agent',
+      [bySelf(SECOND_AGENT, 'approved', 1), byHand(AGENT, 'rejected', 2)], 'goes on with', SECOND_AGENT],
+    ['but asks for nobody after such a rejection',
+      [bySelf(AGENT, 'pending', 1), byHand(OTHER_AGENT, 'rejected', 2)], 'leaves it to the user'],
+  ])('takes %s', async (_name, requests, does, agent) => {
+    for (const known of [requests, [...requests].reverse()]) {
+      const { deps, joiner, sent, resumed } = setup({
+        resolveListing: async () => ({ kind: 'listed', agents: [AGENT, SECOND_AGENT] }), joinRequests: async () => known,
+      });
+      joiner.request(GRAPH);
+      await firstAttempt();
+      expect(resumed()).toEqual(does === 'goes on with' ? [[GRAPH, agent]] : []);
+      expect(sent()).toEqual(does === 'asks for' ? [[GRAPH, agent, CURATOR_NODE]] : []);
+      expect(await deps.join.mock.results[0]?.value).toEqual(does === 'asks for' ? { kind: 'sent' } : undefined);
+      const notices = deps.log.info.mock.calls.map(String).filter((message) => message.includes('To join with that agent'));
+      expect(notices).toEqual(does === 'leaves it to the user' ? [expect.stringContaining(`Agent ${OTHER_AGENT} `)] : []);
+    }
+  });
+
+  it('gives the graph to no agent whose approval no longer comes next, and goes by what the user asked for', async () => {
+    let requests: RequesterJoinRequestSummary[] = [bySelf(AGENT, 'approved')];
+    const { deps, joiner, resumed } = setup({ joinRequests: async () => requests });
+    deps.resumeApproval.mockImplementationOnce(async (_graph, _agent, isNext) => {
+      requests = [...requests, byHand(OTHER_AGENT, 'pending', Date.now())];
+      return isNext(requests);
     });
     joiner.request(GRAPH);
     await firstAttempt();
-    expect(deps.resumeApproval.mock.calls).toEqual([[GRAPH, OTHER_AGENT]]);
+    expect(deps.log.info).not.toHaveBeenCalled();
+    expect(String(deps.log.debug.mock.calls[0])).toContain('join requests for it changed meanwhile');
+    await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[0]!);
+    expect(resumed()).toEqual([[GRAPH, AGENT]]);
+    expect(deps.log.info.mock.calls.map(String)).toEqual([expect.stringContaining(`Agent ${OTHER_AGENT} asked to join`)]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['the user leaves the graph', 'asks'], ['the node stops', 'asks'],
+    ['the user leaves the graph', 'goes on'], ['the node stops', 'goes on'],
+  ])('takes back what it was about to do when %s while it %s', async (what, does) => {
+    const requests = does === 'asks' ? [] : [bySelf(AGENT, 'approved')];
+    let waiting = true;
+    const { deps, joiner, lifetime } = setup({ isWaiting: () => waiting, joinRequests: async () => requests });
+    const end = () => {
+      if (what === 'the node stops') lifetime.abort();
+      else waiting = false;
+    };
+    deps.resumeApproval.mockImplementation(async (_graph, _agent, isNext) => {
+      expect.soft(isNext(requests)).toBe(true);
+      end();
+      return isNext(requests);
+    });
+    deps.join.mockImplementation(async (_graph, _agent, _peer, isNext, isWanted) => {
+      expect.soft([isNext(requests), isWanted()]).toEqual([true, true]);
+      end();
+      return isNext(requests) || isWanted() ? { kind: 'sent' } : { kind: 'superseded' };
+    });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    const [call] = does === 'asks' ? deps.join.mock.settledResults : deps.resumeApproval.mock.settledResults;
+    expect(call).toEqual({ type: 'fulfilled', value: does === 'asks' ? { kind: 'superseded' } : false });
+    expect(deps.log.info).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('reads the chain rarely while it names no agent of this node', async () => {

@@ -20,13 +20,19 @@
  * nothing on the member's node. It asks nobody unless the chain lists one of
  * this node's agents. A request that no curator decided on is sent again, also
  * one the user sent, because the curator's node approves a listed agent. It
- * stops at a decision on a listed agent, and at a request the user made for an
- * agent that is not listed, whatever came of it. One the node made for such an
- * agent by itself, when that agent was listed, no longer counts.
+ * stops at a decision on a listed agent.
+ *
+ * The agent the user asked for by hand comes before one the node chose
+ * (`joinRequestOfUser`), also once the node's was approved: a listed one is
+ * gone on with, and one that is not listed is left to the user. If the curator
+ * rejected it, the node still goes on with an approval it has, but asks for
+ * nobody else. A request the node made by itself for an agent that has left the
+ * list no longer counts.
  */
 
-import type {
-  AutomaticJoinRequestDropped, IsNextJoinRequest, RequesterJoinRequestSummary,
+import {
+  joinRequestOfUser,
+  type AutomaticJoinRequestDropped, type IsNextJoinRequest, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 
 /**
@@ -79,15 +85,20 @@ export interface ListedMemberJoinDeps {
   hasConfirmedMetadata(contextGraphId: string, signal: AbortSignal): Promise<boolean>;
   /** This node's join requests for the graph, also those of agents that are not listed. */
   joinRequests(contextGraphId: string): Promise<readonly RequesterJoinRequestSummary[]>;
-  /** Go on with a request the curator approved while the graph's metadata is missing. */
-  resumeApproval(contextGraphId: string, agentAddress: string): Promise<void>;
+  /**
+   * Go on with a request the curator approved while the graph's metadata is
+   * missing. Resolves false, and changes nothing, when `isNext` says no at the
+   * moment the graph is given to that agent.
+   */
+  resumeApproval(contextGraphId: string, agentAddress: string, isNext: IsNextJoinRequest): Promise<boolean>;
   /** Peers that may be the curator's, each once, the likeliest first. Only a suggestion: each has to prove it. */
   curatorPeerCandidates(contextGraphId: string, attempt: number, signal: AbortSignal): AsyncIterable<string>;
   /** Whether the peer proved that it is a node of the curator's wallet. */
   provesCuratorNode(peerId: string, contextGraphId: string, signal: AbortSignal): Promise<boolean>;
-  /** Send the signed join request, unless `isNext` says no at the moment it is recorded. */
+  /** Send the signed join request, unless `isNext` says no when it is recorded, or `isWanted` when it goes out. */
   join(
-    contextGraphId: string, agentAddress: string, curatorPeerId: string, isNext: IsNextJoinRequest,
+    contextGraphId: string, agentAddress: string, curatorPeerId: string,
+    isNext: IsNextJoinRequest, isWanted: () => boolean,
   ): Promise<ListedMemberJoinResult>;
   readonly log: { info(message: string): void; debug(message: string): void };
 }
@@ -137,7 +148,7 @@ function decisionTimeLeft(sentAt: number | undefined): number {
   return elapsed < 0 ? 0 : Math.max(0, LISTED_MEMBER_JOIN_DECISION_WAIT_MS - elapsed);
 }
 
-/** The one rule for it: it chooses the request to send, and is asked again when that one is recorded. */
+/** The one rule for it. What it chooses is asked again at the moment it takes effect. */
 function nextStep(
   contextGraphId: string,
   listed: readonly [string, ...string[]],
@@ -145,22 +156,22 @@ function nextStep(
 ): NextStep {
   const place = new Map(listed.map((address, index) => [address.toLowerCase(), index]));
   const placeOf = ({ agentAddress }: RequesterJoinRequestSummary) => place.get(agentAddress.toLowerCase()) ?? -1;
-  // An agent earlier on the list comes first: the user picked it for this graph.
-  const ofListed = requests.filter((request) => placeOf(request) !== -1).sort((a, b) => placeOf(a) - placeOf(b));
-  const approved = ofListed.find(({ status }) => status === 'approved');
-  if (approved !== undefined) return { kind: 'resume', agentAddress: approved.agentAddress };
+  const isListed = (request: RequesterJoinRequestSummary) => placeOf(request) !== -1;
+  // Agents that are not listed first, then the list's order: it begins with the agent remembered for this graph.
+  const byPlace = [...requests].sort((a, b) => placeOf(a) - placeOf(b));
+  const ofListed = byPlace.filter(isListed);
   const byHand = 'use "dkg context-graph request-join" with the peer id of the curator\'s node';
-  const other = requests.find((request) => placeOf(request) === -1 && request.automatic !== true);
-  if (other !== undefined) {
+  const chosen = joinRequestOfUser(byPlace) ?? ofListed.find(({ status }) => status === 'approved');
+  if (chosen?.status === 'approved' && isListed(chosen)) return { kind: 'resume', agentAddress: chosen.agentAddress };
+  const other = chosen ?? byPlace.find(({ automatic }) => automatic !== true);
+  if (other !== undefined && !isListed(other)) {
     return {
       kind: 'stop',
       notice: `Agent ${other.agentAddress} ${other.status === 'approved' ? 'was approved for' : 'asked to join'} private `
         + `context graph "${contextGraphId}", but its member list names agent ${listed[0]}. To join with that agent, ${byHand}`,
     };
   }
-  // The user's own request before the node's: the agent they picked is not remembered across a restart, a request is.
-  const open = ofListed.filter(({ status }) => status === 'pending');
-  const pending = open.find(({ automatic }) => automatic !== true) ?? open[0];
+  const pending = chosen ?? ofListed.find(({ status }) => status === 'pending');
   if (pending !== undefined) {
     const forMs = decisionTimeLeft(pending.sentAt);
     return forMs > 0 ? { kind: 'wait', forMs } : { kind: 'ask', agentAddress: pending.agentAddress, again: true };
@@ -283,18 +294,24 @@ export class ListedMemberJoiner {
       deps.log.info(next.notice);
       return DONE;
     }
-    if (next.kind === 'resume') {
-      await deps.resumeApproval(contextGraphId, next.agentAddress);
-      return DONE;
-    }
     if (next.kind === 'wait') {
       return { done: false, tell: false, reason: 'its join request has just been sent', againInMs: next.forMs };
     }
-    const { agentAddress, again } = next;
+    const { agentAddress } = next;
+    // Until it takes effect the user may leave the graph or ask for an agent by hand, and the node may stop.
+    const isWanted = () => !signal.aborted && deps.isWaiting(contextGraphId);
     const isNext: IsNextJoinRequest = (requests) => {
+      if (!isWanted()) return false;
       const now = nextStep(contextGraphId, listed, requests);
-      return now.kind === 'ask' && now.agentAddress === agentAddress;
+      return now.kind === next.kind && now.agentAddress === agentAddress;
     };
+    // Nothing failed, and the next attempt goes by what happened.
+    const changed: Outcome = { done: false, tell: false, reason: 'this node\'s join requests for it changed meanwhile' };
+    if (next.kind === 'resume') {
+      const resumed = await deps.resumeApproval(contextGraphId, agentAddress, isNext);
+      return resumed || !deps.isWaiting(contextGraphId) ? DONE : changed;
+    }
+    const { again } = next;
 
     let asked = 0;
     for await (const peerId of deps.curatorPeerCandidates(contextGraphId, attempt, signal)) {
@@ -302,20 +319,17 @@ export class ListedMemberJoiner {
       asked += 1;
       if (!await deps.provesCuratorNode(peerId, contextGraphId, signal)) continue;
       signal.throwIfAborted();
-      // The search took a while: the user may have unsubscribed, or joined by hand (`isNext`).
+      // The search took a while.
       if (!deps.isWaiting(contextGraphId)) return DONE;
-      const joined = await deps.join(contextGraphId, agentAddress, peerId, isNext);
+      const joined = await deps.join(contextGraphId, agentAddress, peerId, isNext, isWanted);
       if (joined.kind !== 'sent') {
         // Unsubscribed just before it was sent.
         if (!deps.isWaiting(contextGraphId)) return DONE;
         if (joined.kind === 'failed') {
           return { done: false, tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
         }
-        // Nothing failed, and the next attempt goes by what happened.
-        const reason = joined.kind === 'decided'
-          ? `the curator ${joined.status} the request before this one`
-          : 'this node\'s join requests for it changed meanwhile';
-        return { done: false, tell: false, reason };
+        return joined.kind === 'decided'
+          ? { done: false, tell: false, reason: `the curator ${joined.status} the request before this one` } : changed;
       }
       if (!again) {
         deps.log.info(

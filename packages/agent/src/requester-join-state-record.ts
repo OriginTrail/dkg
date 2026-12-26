@@ -41,6 +41,24 @@ export interface RequesterJoinRequestSummary {
   readonly sentAt?: number;
 }
 
+/**
+ * The request the user stands by: the last one they made by hand that no
+ * curator rejected. Its agent is the graph's, also after an approval of a
+ * request that the node sent by itself. A request of an earlier version has no
+ * time and counts as the oldest; of two with the same time the first in
+ * `requests` counts.
+ */
+export function joinRequestOfUser(
+  requests: readonly RequesterJoinRequestSummary[],
+): RequesterJoinRequestSummary | undefined {
+  let last: RequesterJoinRequestSummary | undefined;
+  for (const request of requests) {
+    if (request.automatic === true || request.status === 'rejected') continue;
+    if (last === undefined || (request.sentAt ?? 0) > (last.sentAt ?? 0)) last = request;
+  }
+  return last;
+}
+
 /** What became of a curator's decision, judged and written under the lock of the request it names. */
 export type RequesterJoinDecision =
   /** `subscription`: how the graph is subscribed with it, now and until that is done. */
@@ -63,7 +81,10 @@ export type AutomaticJoinRequestStart =
   | { readonly kind: 'started'; readonly previous: RequesterJoinRequestState | null }
   | AutomaticJoinRequestDropped;
 
-/** Whether a request the node is about to send by itself is still the next one, given all of this node's for the graph. */
+/**
+ * Whether what the node is about to do by itself (ask, or go on with an
+ * approval) is still next, given all of its requests for the graph.
+ */
 export type IsNextJoinRequest = (requests: readonly RequesterJoinRequestSummary[]) => boolean;
 
 const JOIN_REQUEST_GENERATION_RE = /^0x[0-9a-f]{64}$/i;

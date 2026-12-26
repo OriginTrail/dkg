@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * The agent's side of a listed member's join (#2862): whom it asks, which agent
+ * it joins with, how it reads its own requests, and what it remembers of them.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { generateKeyPair } from '@libp2p/crypto/keys';
+import { peerIdFromPrivateKey } from '@libp2p/peer-id';
+import { ethers } from 'ethers';
+import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
+import {
+  joinRequestOfUser, requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
+  type RequesterJoinRequestSummary,
+} from '../src/requester-join-state-record.js';
+import {
+  always, connect, eventually, intentsOf, isApproved, joinState, messengerOf, privateGraph, sharedChain,
+  sleep, startNode, stopNodesAfterEach,
+} from './_helpers/listed-member-nodes.js';
+
+stopNodesAfterEach();
+
+describe('the agent\'s side of a listed member\'s join', () => {
+  it('dials a curator that only the directory names, with the time a join by hand gives it', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const member = await startNode('Member', chain);
+    const { contextGraphId, onChainId } = await privateGraph(
+      curator.agent, curator.address, { allowedAgents: [member.address] },
+    );
+    vi.spyOn(member.agent.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([curator.agent.peerId]);
+    const resolver = Reflect.get(member.agent, 'peerResolver') as { connect(...args: unknown[]): Promise<unknown> };
+    const dial = vi.spyOn(resolver, 'connect').mockImplementationOnce(async () => {
+      await connect(member.agent, curator.agent);
+      return { status: 'connected' };
+    });
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    expect(await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved))
+      .toMatchObject({ status: 'approved', curatorPeerId: curator.agent.peerId });
+    expect(dial.mock.calls[0]?.[0]).toBe(curator.agent.peerId);
+    // Finding the address alone takes longer than a proof question may.
+    expect(dial.mock.calls[0]?.[1]).toMatchObject({ recovery: { resolverTimeoutMs: 15_000 } });
+
+    // A failed dial only means that this peer is not asked; the end of the node ends the search.
+    const stop = new AbortController();
+    const again = () => member.agent.dialCuratorCandidate(curator.agent.peerId, stop.signal);
+    dial.mockRejectedValue(new Error('no route'));
+    expect(await again()).toBe(false);
+    stop.abort();
+    await expect(again()).rejects.toThrow();
+  }, 60_000);
+
+  it('knows its peers from its connections, the directory and what they told of themselves', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const member = await startNode('Member', chain);
+    await connect(member.agent, curator.agent);
+    const wallet = curator.address.toLowerCase();
+    const near = curator.agent.peerId;
+    const [far, rejected] = await Promise.all(Array.from({ length: 2 }, async () => (
+      peerIdFromPrivateKey(await generateKeyPair('Ed25519')).toString()
+    )));
+    const directory = vi.spyOn(member.agent.discovery, 'findCurrentAgentPeerIds')
+      .mockResolvedValue([far, member.agent.peerId, rejected, near]);
+    vi.spyOn(member.agent.networkAdmissionCoordinator, 'isRejectedPeer').mockImplementation((peerId) => peerId === rejected);
+    const fetched = vi.spyOn(member.agent, 'ensureAgentsInOnDemandPhonebook').mockResolvedValue(new Set());
+    const dialed = vi.spyOn(member.agent, 'dialCuratorCandidate').mockResolvedValue(true);
+    const { signal } = new AbortController();
+    const peers = member.agent.curatorPeerDiscovery(`${wallet}/notes`);
+    expect(peers.connectedPeers()).toEqual([near]);
+    expect(await peers.directoryPeers(signal)).toEqual([far, near]);
+    const [asked, options] = directory.mock.calls[0]!;
+    expect(asked).toBe(wallet);
+    expect([far, near].map((peerId) => options!.isLive!(peerId))).toEqual([false, true]);
+    expect(await Promise.all([near, far].map((peerId) => peers.speaksProofProtocol(peerId)))).toEqual([true, undefined]);
+
+    const found: string[] = [];
+    for await (const peerId of curatorPeerCandidates(peers, 0, signal)) found.push(peerId);
+    expect(found).toEqual([near, far]);
+    expect(dialed.mock.calls).toEqual([[far, signal]]);
+    expect(fetched.mock.calls).toEqual([[[wallet], expect.any(AbortSignal), 'peer']]);
+    // A directory that cannot be read names nobody.
+    directory.mockRejectedValue(new Error('store busy'));
+    expect(await peers.directoryPeers(signal)).toEqual([]);
+  }, 60_000);
+
+  it('puts the agent its user picked first, then the default one, and leaves out agents without a key', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const member = await startNode('Member', chain);
+    const second = await member.agent.registerAgent('second', { framework: 'test' });
+    const third = await member.agent.registerAgent('third', { framework: 'test' });
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {
+      allowedAgents: [third.agentAddress, second.agentAddress, member.address],
+    });
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    const listing = () => member.agent.resolveMemberListing(contextGraphId, new AbortController().signal);
+    expect(await listing()).toMatchObject({ kind: 'listed', agents: [member.address, expect.any(String), expect.any(String)] });
+    Reflect.set(member.agent, 'defaultAgentAddress', second.agentAddress);
+    expect(await listing()).toMatchObject({ kind: 'listed', agents: [second.agentAddress, member.address, third.agentAddress] });
+    await member.agent.rememberJoinIntent(contextGraphId, third.agentAddress);
+    expect(await listing()).toMatchObject({
+      kind: 'listed', agents: [third.agentAddress, second.agentAddress, member.address],
+    });
+    for (const agent of member.agent.localAgents.values()) agent.privateKey = undefined;
+    expect(await listing()).toMatchObject({ kind: 'not-yet' });
+  }, 60_000);
+
+  it('reads the join requests of all agents with one query, and has them as the single read does', async () => {
+    const { agent } = await startNode('Member', sharedChain());
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const addresses = Array.from({ length: 5 }, () => ethers.Wallet.createRandom().address);
+    const [none, asked, approved, rejected, unusable] = addresses;
+    const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
+    const store = Reflect.get(agent, 'store') as {
+      query(sparql: string): Promise<unknown>; insert(quads: unknown[]): Promise<void>;
+    };
+    await agent.startAutomaticJoinRequest(graph, asked, generation(1), 'curator', always);
+    for (const [address, digit, status] of [[approved, 2, 'approved'], [rejected, 3, 'rejected']] as const) {
+      await sleep(5); // Each request has a time of its own.
+      await agent.setRequesterJoinRequestPending(graph, address, generation(digit), 'curator');
+      expect(await agent.decideRequesterJoinRequest(graph, address, generation(digit), status, 'curator'))
+        .toMatchObject({ kind: status });
+    }
+    await store.insert(requesterJoinStateRows({ status: 'approved', requestGeneration: 'none' }).map(
+      ([predicate, object]) => ({
+        graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinStateSubject(graph, unusable), predicate, object,
+      }),
+    ));
+    // As they were written, before anything is read back.
+    const [askedAt, approvedAt, rejectedAt] = await Promise.all(
+      [asked, approved, rejected].map((address) => joinState(agent, graph, address).then((state) => state!.sentAt!)),
+    );
+    expect(askedAt).toBeLessThan(approvedAt!);
+    expect(approvedAt).toBeLessThan(rejectedAt!);
+    agent.requesterJoinStateCache().clear();
+    const query = vi.spyOn(store, 'query');
+    const reads = () => query.mock.calls.filter(([sparql]) => sparql.includes(REQUESTER_JOIN_STATE_GRAPH)).length;
+    const read = () => agent.readRequesterJoinRequestSummaries(graph, addresses);
+    const summaries = [
+      { agentAddress: asked, status: 'pending', automatic: true, sentAt: askedAt },
+      { agentAddress: approved, status: 'approved', sentAt: approvedAt },
+      { agentAddress: rejected, status: 'rejected', sentAt: rejectedAt },
+    ];
+    expect(await read()).toEqual(summaries);
+    expect(reads()).toBe(1);
+    // That read keeps nothing, so each single one goes to the store as well.
+    expect(agent.requesterJoinStateCache().size).toBe(0);
+    const single = await Promise.all(addresses.map((address) => joinState(agent, graph, address)));
+    expect(single).toEqual([
+      null, ...summaries.map(({ agentAddress: _address, ...state }) => expect.objectContaining(state)), null,
+    ]);
+    expect(none).toBe(addresses[0]);
+    // A change is seen at once, and only what is not known is read.
+    await agent.setRequesterJoinRequestPending(graph, none, generation(5), 'curator');
+    const { sentAt } = (await joinState(agent, graph, none))!;
+    expect(sentAt).toBeGreaterThan(rejectedAt!);
+    expect(await read()).toEqual([{ agentAddress: none, status: 'pending', sentAt }, ...summaries]);
+  }, 60_000);
+
+  it('fetches as the agent whose approval it goes on with, not as one that has left the list', async () => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = `0x${'1'.repeat(64)}`;
+    const intents = intentsOf(agent);
+    intents.set(graph, ethers.Wallet.createRandom().address.toLowerCase());
+    const fetchedAs: unknown[] = [];
+    const recovered = vi.spyOn(agent, 'recoverPendingJoinApprovalMetadata').mockImplementation(async () => {
+      fetchedAs.push(intents.get(graph));
+    });
+    await agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
+    expect(await agent.resumeListedMemberApproval(graph, address, always)).toBe(true);
+    expect(recovered, 'not approved yet').not.toHaveBeenCalled();
+    await agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator');
+    // Not once something else comes first.
+    const picked = intents.get(graph);
+    expect(await agent.resumeListedMemberApproval(graph, address, () => false)).toBe(false);
+    expect(recovered).not.toHaveBeenCalled();
+    expect(intents.get(graph)).toBe(picked);
+    expect(await agent.resumeListedMemberApproval(graph, address, always)).toBe(true);
+    expect(recovered.mock.calls).toEqual([[graph, 'curator', undefined]]);
+    expect(fetchedAs).toEqual([address.toLowerCase()]);
+  }, 60_000);
+
+  it.each(['before the node reads its approval', 'while the node reads it'] as const)(
+    'leaves the graph to the agent the user asks for %s', async (when) => {
+      const chain = sharedChain();
+      const curator = await startNode('Curator', chain);
+      const { agent, address } = await startNode('Member', chain);
+      await connect(agent, curator.agent);
+      const { agentAddress: second } = await agent.registerAgent('second', { framework: 'test' });
+      const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
+      const generation = `0x${'1'.repeat(64)}`;
+      agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false });
+      await agent.startAutomaticJoinRequest(contextGraphId, address, generation, curator.agent.peerId, always);
+      expect(await agent.decideRequesterJoinRequest(contextGraphId, address, generation, 'approved', curator.agent.peerId))
+        .toMatchObject({ kind: 'approved' });
+      const recovered = vi.spyOn(agent, 'recoverPendingJoinApprovalMetadata').mockResolvedValue();
+      const byHand = await agent.signJoinRequest(contextGraphId, second);
+      const ask = () => agent.forwardJoinRequest(contextGraphId, byHand, 'second', curator.agent.peerId);
+      const isNext = vi.fn((requests: readonly RequesterJoinRequestSummary[]) => joinRequestOfUser(requests) === undefined);
+      let asked: ReturnType<typeof ask> | undefined;
+      const early = when === 'before the node reads its approval';
+      if (early) {
+        expect(await ask()).toMatchObject({ delivered: 1 });
+      } else {
+        const read = agent.readRequesterJoinRequestState.bind(agent);
+        vi.spyOn(agent, 'readRequesterJoinRequestState').mockImplementationOnce(async (...args) => {
+          asked = ask();
+          await sleep(200);
+          return read(...args);
+        });
+      }
+      // The user's request waits until the graph is with one agent or the other, and then takes it.
+      expect(await agent.resumeListedMemberApproval(contextGraphId, address, isNext)).toBe(!early);
+      expect(isNext.mock.calls.map(([requests]) => requests.length)).toEqual([early ? 2 : 1]);
+      expect(recovered).toHaveBeenCalledTimes(early ? 0 : 1);
+      if (!early) expect(await asked).toMatchObject({ delivered: 1 });
+      expect(intentsOf(agent).get(contextGraphId)).toBe(second.toLowerCase());
+      expect(await joinState(agent, contextGraphId, second)).toMatchObject({ status: 'pending' });
+      expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: 'approved', automatic: true });
+    }, 60_000,
+  );
+
+  it('does not read the chain for a graph that is public or not registered as far as the node knows', async () => {
+    const member = await startNode('Member', sharedChain());
+    const read = vi.spyOn(member.agent, 'readRfc64RegisteredAuthoritySnapshotV1');
+    const listing = (id: string) => member.agent.resolveMemberListing(id, new AbortController().signal);
+    const foreign = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    member.agent.subscribeToContextGraph(foreign);
+    expect(await listing(foreign)).toMatchObject({ kind: 'not-yet' });
+    member.agent.setContextGraphSubscription(foreign, { subscribed: true, synced: false, onChainId: '77' });
+    (Reflect.get(member.agent, 'onChainAccessPolicyCache') as Map<string, number>).set('77', 0);
+    expect(await listing(foreign)).toEqual({ kind: 'not-applicable' });
+    expect(read).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it('remembers the agent it asks for only while the request or its approval stands', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const member = await startNode('Member', chain);
+    await connect(member.agent, curator.agent);
+    const { contextGraphId } = await privateGraph(curator.agent, curator.address, { allowedAgents: [member.address] });
+    member.agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false });
+    const own = member.address.toLowerCase();
+    const intents = intentsOf(member.agent);
+    const messenger = messengerOf(member.agent);
+    const deliver = messenger.sendReliable.bind(messenger);
+    const request = vi.spyOn(messenger, 'sendReliable').mockResolvedValue({
+      delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: false, error: 'busy' })),
+    });
+    const send = () => member.agent.sendListedMemberJoin(contextGraphId, member.address, curator.agent.peerId, always, always);
+    expect(await send()).toEqual({ kind: 'failed', reason: 'busy' });
+    expect(intents.has(contextGraphId)).toBe(false);
+    // A choice made before stays.
+    intents.set(contextGraphId, own);
+    await send();
+    expect(intents.get(contextGraphId)).toBe(own);
+    // So does another agent's, also after an error.
+    intents.set(contextGraphId, '0x1');
+    request.mockRejectedValueOnce(new Error('connection lost'));
+    expect(await send()).toEqual({ kind: 'failed', reason: expect.stringContaining('connection lost') });
+    expect(intents.get(contextGraphId)).toBe('0x1');
+    // Without a profile no request goes out, the choice stays, and the user is told why.
+    const sent = request.mock.calls.length;
+    vi.spyOn(member.agent, 'ensureProfilePublished').mockRejectedValueOnce(new Error('profile not out'));
+    expect(await send()).toEqual({ kind: 'failed', reason: 'profile not out' });
+    expect(request).toHaveBeenCalledTimes(sent);
+    expect(intents.get(contextGraphId)).toBe('0x1');
+    // The curator approves, but its answer to the request is lost on the way.
+    intents.delete(contextGraphId);
+    request.mockImplementationOnce(async (...args) => {
+      await deliver(...args);
+      await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved);
+      throw new Error('connection lost');
+    });
+    expect(await send()).toEqual({ kind: 'failed', reason: expect.stringContaining('connection lost') });
+    expect(await joinState(member.agent, contextGraphId, member.address)).toMatchObject({ status: 'approved' });
+    expect(intents.get(contextGraphId)).toBe(own);
+  }, 60_000);
+
+  it('proves a node only for a graph its own wallet still curates', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
+    const foreign = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    curator.agent.subscribeToContextGraph(foreign);
+    curator.agent.subscribeToContextGraph('no-wallet-in-this-id');
+    expect(curator.agent.contextGraphsOfLocalWallets()).toEqual([contextGraphId]);
+    expect(await curator.agent.curatorProofSigner(contextGraphId))
+      .toEqual({ address: curator.address, privateKey: curator.wallet.privateKey });
+    expect(await curator.agent.curatorProofSigner(foreign)).toBeNull();
+    expect(await curator.agent.curatorProofSigner('no-wallet-in-this-id')).toBeNull();
+    vi.spyOn(curator.agent, 'getContextGraphOwner')
+      .mockResolvedValue(`did:dkg:agent:${ethers.Wallet.createRandom().address}`);
+    expect(await curator.agent.curatorProofSigner(contextGraphId)).toBeNull();
+  }, 60_000);
+});
