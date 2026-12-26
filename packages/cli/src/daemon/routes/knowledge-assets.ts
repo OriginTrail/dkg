@@ -4,7 +4,7 @@ import { admitShareWhileConnected } from '../share-admission-lifetime.js';
 import { handleKnowledgeAssetPullFrom } from './knowledge-asset-pull-from.js';
 import { handleShareJobCollection } from './share-job-collection.js';
 import { handlePublishedDescriptorRepair } from './published-descriptor-repair.js';
-import { historyForWrite } from '../history-for-write.js';
+import { awaitOpenPublishOf, historyForWrite } from '../history-for-write.js';
 import { promoteConflictResponse } from './promote-admission-response.js';
 import { partialDurableShareFailure, classifySynchronousShareFailure, synchronousShareFailureDecision } from './durable-share-response.js';
 import { durableSynchronousShare, shareOperationFields, synchronousShareSuccessBody } from './durable-synchronous-share.js';
@@ -828,11 +828,11 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       } catch {
         /* treat a failed lookup as "does not exist yet" */
       }
-      // OT-RFC-43 §F2 — the kaId is stamped (in the author's namespace) at
-      // create. It MUST match the author the seal is later finalized under, or
-      // finalize throws KaIdNamespaceMismatch. So stamp under the same resolved
-      // author the finalize uses: the body author, else the token's agent (else
-      // undefined → the daemon's default agent for node/admin tokens).
+      // Before anything is written: the same request can then be sent again.
+      if (shouldFinalize && prior) await awaitOpenPublishOf(agent, resolvedContextGraphId, name, prior, { subGraphName, ...atomicAuthorLane });
+      // OT-RFC-43 §F2 — the kaId is stamped (in the author's namespace) at create. It MUST match the author the
+      // seal is later finalized under, or finalize throws KaIdNamespaceMismatch: the body author, else the token's
+      // agent (else undefined → the daemon's default agent for node/admin tokens).
       let createDisposition: 'created' | 'sealed-noop' | undefined;
       const assertionUri = await agent.assertion.create(resolvedContextGraphId, name, {
         subGraphName,

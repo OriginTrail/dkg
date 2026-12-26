@@ -9,3 +9,13 @@ export async function historyForWrite(agent: DKGAgent, ...asset: Parameters<Hist
   return history?.state === 'promoted' && await agent.assertion.releaseExpiredShare(...asset)
     ? agent.assertion.history(...asset) : history;
 }
+
+/** For a create that brings content for a draft and finalizes it: wait while an earlier version is being published. */
+export async function awaitOpenPublishOf(
+  agent: DKGAgent, contextGraphId: string, name: string,
+  prior: { readonly status?: string; readonly state?: string; readonly reservedUal?: string; readonly agentAddress: string },
+  lane: { readonly subGraphName?: string; readonly agentAddress?: string },
+): Promise<void> {
+  if (!prior.reservedUal || (prior.status !== 'draft-open' && prior.state !== 'discarded')) return;
+  await agent.waitForOpenPublish({ contextGraphId, name, agentAddress: prior.agentAddress, ...lane, kaUal: prior.reservedUal });
+}

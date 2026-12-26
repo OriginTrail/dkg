@@ -378,6 +378,8 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
 
   it('holds newer content back, and is recorded once its own content, which that replaced, is shared again', async () => {
     const { first, second, ...node } = await timedOutUpdate();
+    // No node knows the transaction for a while, so newer content is shared. Then it turns up again.
+    later(3 * MINUTE);
     await shareVersion(node, 'third', 'swm');
     chain.answers.set(hashOf(1), { status: 'pending-mempool' });
     await expect(node.publish()).rejects.toThrow('No second transaction was sent');
