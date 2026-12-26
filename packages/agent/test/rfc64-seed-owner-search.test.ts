@@ -12,7 +12,8 @@
  * selection of the peers to ask, the agent registry's rows and queries, the
  * owner search, and the memory of failed connections. Stand-ins: the chain's
  * answer that the name is not registered, each peer's answer, the dials, the
- * fetch of the agent phonebook, and the acceptance of stored settings.
+ * fetch of the agent phonebook, and the acceptance of stored settings, which
+ * is apart from their storage.
  */
 import type { ContextGraphIdV1, EvmAddressV1, NetworkIdV1 } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
@@ -81,7 +82,9 @@ interface NodeOptions {
   readonly ownWallets?: readonly string[];
   /** How long a peer takes to answer when it is asked for the settings. */
   readonly answers?: Readonly<Record<string, number>>;
-  /** What the fetch of the agent phonebook does. */
+  /** Stored settings are not accepted. */
+  readonly refusesSettings?: true;
+  /** What the fetch of the agent phonebook does; `list` takes only entries of a wallet that was asked for. */
   readonly phonebook?: (list: (entry: Quad[]) => Promise<void>) => Promise<unknown>;
 }
 
@@ -100,8 +103,12 @@ async function subscribingNode(options: NodeOptions = {}) {
   const dialled: string[] = [];
   const asked: string[] = [];
   const stored = new Map<string, Uint8Array>();
-  const phonebookFetch = vi.fn(async () => {
-    await options.phonebook?.(list);
+  const accepted = new Set<string>();
+  const phonebookFetch = vi.fn(async (wallets: readonly string[]) => {
+    await options.phonebook?.(async (entry) => {
+      const wallet = entry.find((quad) => quad.predicate.endsWith('agentAddress'))!.object.replaceAll('"', '');
+      if (wallets.some((wanted) => wanted.toLowerCase() === wallet.toLowerCase())) await list(entry);
+    });
     return new Set<string>();
   });
   const agent = Object.assign(Object.create(Rfc64SeedFetchMethods.prototype), {
@@ -134,13 +141,14 @@ async function subscribingNode(options: NodeOptions = {}) {
     persistVerifiedRfc64UnregisteredAuthoritySeedV1: async (input: { contextGraphId: string; canonicalEnvelopeBytes: Uint8Array }) => {
       stored.set(input.contextGraphId, input.canonicalEnvelopeBytes);
     },
-    // The settings count once they are stored: how they are accepted is not part of this.
-    hasAcceptedRfc64PublicUnregisteredAuthorityV1: (contextGraphId: string) => stored.has(contextGraphId),
-    resolveRegisteredContextGraphAuthority: async (contextGraphId: string) => stored.has(contextGraphId)
+    hasAcceptedRfc64PublicUnregisteredAuthorityV1: (contextGraphId: string) => accepted.has(contextGraphId),
+    resolveRegisteredContextGraphAuthority: async (contextGraphId: string) => accepted.has(contextGraphId)
       ? { kind: 'unregistered', unregisteredEvidence: 'accepted-rfc64-finalized-absence' }
       : { kind: 'unavailable', reason: 'finalized-name-absence-unaccepted', detailCode: 'no-accepted-authority' },
     reconcileRfc64CatalogAccessAuthorityV1: async (contextGraphId: string) => {
       if (!stored.has(contextGraphId)) throw new Error(NO_SETTINGS);
+      if (options.refusesSettings === true) throw new Error('the stored settings are not accepted');
+      accepted.add(contextGraphId);
     },
     resolveRfc64PrivateReadRosterV1: () => undefined,
   });
@@ -189,6 +197,15 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     expect(node.dialled).toEqual([OWNER_NODE]);
     expect(node.stored.get(GRAPH)).toEqual(node.seed.canonicalEnvelopeBytes);
     expect(node.phonebookFetch).not.toHaveBeenCalled();
+  });
+
+  it('still refuses the subscribe when the settings from the owner\'s node are stored but not accepted', async () => {
+    const node = await subscribingNode({ registry: [ownerEntry(OWNER_NODE)], holders: [OWNER_NODE], refusesSettings: true });
+
+    const answer = await node.subscribe();
+    expect(node.stored.get(GRAPH)).toEqual(node.seed.canonicalEnvelopeBytes);
+    expect(answer).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+    expect(answer).not.toHaveProperty('ownerSearch');
   });
 
   it('dials nobody when a connected peer has the settings', async () => {
@@ -340,6 +357,7 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     const node = await subscribingNode({ holders: [OWNER_NODE], phonebook: (list) => list(ownerEntry(OWNER_NODE)) });
 
     await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'allowed' });
+    expect(node.phonebookFetch.mock.calls).toEqual([[[OWNER], undefined, 'peer']]);
     expect(node.dialled).toEqual([OWNER_NODE]);
   });
 
