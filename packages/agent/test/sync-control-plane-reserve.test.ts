@@ -5,9 +5,10 @@ import {
   contextGraphMetaGraphUri,
   createOperationContext,
   DKG_ONTOLOGY,
+  PROTOCOL_SYNC_CHANGELOG,
   syncProgressUsage,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { ChangelogStore, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DEFAULT_SYNC_SHARED_MEMORY_QUEUE_LIMIT } from '../src/sync/shared-memory-reserve.js';
 import { ControlPlaneRefusalSummary, syncRefusalReporter } from '../src/sync/control-plane-refusals.js';
 import {
@@ -549,7 +550,7 @@ const BOOTSTRAP_REFRESH = Object.freeze({
  * admission path (`runContextGraphSyncWithBackpressure`) under a real curator
  * metadata refresh. Only the network edge (`fetchSyncPages`) is stubbed.
  */
-function createOneSlotMember(store: OxigraphStore, contextGraphId: string) {
+function createOneSlotMember(store: TripleStore, contextGraphId: string) {
   const fetches: string[] = [];
   const noop = () => {};
   const log = { info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
@@ -741,6 +742,39 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
       advance(2_000);
       await vi.waitFor(() => expect(rounds).toHaveBeenCalledTimes(2));
       expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
+    } finally {
+      await store.close();
+    }
+  }));
+
+  it('counts a changelog sync that finds no slot once, beside the line that its admission logs', () => withHolds(async (keep) => {
+    const contextGraphId = `${OWNER}/refused-changelog`;
+    const store = new ChangelogStore(new OxigraphStore());
+    try {
+      const member = createOneSlotMember(store, contextGraphId);
+      const runLegacyDurableSync = vi.fn();
+      // The durable sync entry, its changelog lane and the admission are the production ones.
+      const agent = Object.assign(member.agent, {
+        getPeerProtocols: async () => [PROTOCOL_SYNC_CHANGELOG],
+        isPrivateContextGraph: async () => false,
+        runChangelogLane: LifecycleSyncMethods.prototype.runChangelogLane,
+        runLegacyDurableSync,
+      });
+      Object.assign(agent.config, { rfc64CatalogExecutionPlan: { killSwitchActive: true } });
+      await running(keep(member.admit('urn:cg:other-verified', 'durable:urn:cg:other-verified:peer', 'on-connect')));
+
+      syncProgressUsage.reset();
+      member.log.info.mockClear();
+      await expect(LifecycleSyncMethods.prototype.syncFromPeerDetailed.call(agent as never, SERVING_PEER_ID, [contextGraphId]))
+        .resolves.toMatchObject({ deferredBackpressure: 1, complete: false });
+
+      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+      expect(member.log.info.mock.calls.map(([, message]) => message)).toEqual([
+        expect.stringMatching(/^Sync backpressure rejected changelog:/),
+        expect.stringMatching(/^Deferring changelog sync at CG /),
+      ]);
+      expect(runLegacyDurableSync).not.toHaveBeenCalled();
+      expect(member.fetches).toEqual([]);
     } finally {
       await store.close();
     }

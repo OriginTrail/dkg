@@ -5294,10 +5294,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         recordDurableSyncDiagnostics(summary, { deferredBackpressure: 1 });
         return markDurableTerminalBoundary(summary, false);
       },
-      onDeferred: (item, error) => this.log.info(
-        ctx,
-        `Deferring changelog sync at CG ${item.contextGraphId} due to local backpressure: ${error.message}`,
-      ),
+      onDeferred: (item, error) => {
+        syncProgressUsage.recordDurableDeferral(item.contextGraphId);
+        this.log.info(
+          ctx,
+          `Deferring changelog sync at CG ${item.contextGraphId} due to local backpressure: ${error.message}`,
+        );
+      },
     });
     const result = durableSyncAccumulatorHasTerminalBoundary(accumulator)
       ? finalizeDurableSyncCompletion(accumulator)
