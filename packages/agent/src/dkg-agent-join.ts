@@ -1338,13 +1338,8 @@ export class JoinRequestMethods extends DKGAgentBase {
    * of the user's that it replaces stays their choice of agent (`manual-retry`).
    */
   async setAutomaticJoinRequestPending(
-    this: DKGAgent,
-    contextGraphId: string,
-    agentAddress: string,
-    requestGeneration: string,
-    curatorPeerId: string,
-    { isNext }: Pick<AutomaticJoinRequest, 'isNext'>,
-    issuedAtMs?: number,
+    this: DKGAgent, contextGraphId: string, agentAddress: string, requestGeneration: string, curatorPeerId: string,
+    { isNext }: Pick<AutomaticJoinRequest, 'isNext'>, issuedAtMs?: number,
   ): Promise<RecordedJoinRequest | AutomaticJoinRequestDropped> {
     return withRequesterJoinStateLock(this, requesterJoinStateKey(contextGraphId, agentAddress), async () => {
       const previous = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
@@ -1359,15 +1354,10 @@ export class JoinRequestMethods extends DKGAgentBase {
 
   /** The caller holds the lock of the request, and has read `previous` under it. */
   private async recordPendingJoinRequest(
-    this: DKGAgent,
-    contextGraphId: string,
-    agentAddress: string,
-    { requestGeneration, curatorPeerId, issuedAtMs, origin }: {
-      readonly requestGeneration: string;
-      readonly curatorPeerId: string;
-      readonly issuedAtMs: number | undefined;
-      readonly origin: JoinRequestOrigin;
-    },
+    this: DKGAgent, contextGraphId: string, agentAddress: string,
+    { requestGeneration, curatorPeerId, issuedAtMs, origin }: Readonly<{
+      requestGeneration: string; curatorPeerId: string; issuedAtMs: number | undefined; origin: JoinRequestOrigin;
+    }>,
     previous: RequesterJoinRequestState | null,
   ): Promise<RecordedJoinRequest> {
     if (!isJoinRequestGeneration(requestGeneration)) {
