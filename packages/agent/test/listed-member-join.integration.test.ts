@@ -493,6 +493,8 @@ describe('what the user chose, across a join the node does by itself', () => {
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
     await ended(decided);
     await sleep(1_000);
+    // The curator's node got its answer. An error would make it send the approval again at once.
+    expect(decided).toHaveBeenCalledTimes(1);
     expect(member.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed).not.toBe(true);
     expect(saved.subscriptions.get(contextGraphId)?.subscribed).not.toBe(true);
     const approvals = () => [...saved.memberships.values()].filter(({ source }) => source === 'join-approved');
