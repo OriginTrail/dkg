@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { captureRetryAfter } from './capture-frame.mjs';
 import { AUTHORITY_RETRY_MAX_DELAY_MS, retryAfterMs } from './authority-retry.mjs';
+import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -258,7 +259,7 @@ export function subscriptionFlow({ graph, request, legacyBuilds, now = () => per
   return { subscribe, checkDenied, admit, expectRefusal, approvedCatchup };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [, , mode, node, graph, budgetName, limit, intervalName, interval] = process.argv;
   try {
     if (intervalName !== '--interval-seconds' || budgetName !== (mode === 'approved' ? '--polls' : '--timeout-seconds')

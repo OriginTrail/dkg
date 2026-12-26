@@ -3,7 +3,7 @@ import { legacyMissing, verifiedLegacyBuilds } from '../qa/devnet-subscription-l
 import { decodeCaptureFrame } from '../qa/capture-frame.mjs';
 import { subscriptionFlow, curlRequest } from '../qa/devnet-subscription.mjs';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
@@ -374,6 +374,14 @@ test('elapsed request time and per-request timeout both constrain refusal pollin
   await assert.rejects(flow.checkDenied('job-a', 5, 1.5), /Timed out/);
   assert.deepEqual(trace, [['request', 2], ['sleep', 1.5], ['request', 1.5], ['sleep', 0.5]]);
   assert.equal(clock, 5);
+});
+
+test('the helper also runs from a checkout that is reached through a link', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'devnet-link-')), link = join(directory, 'checkout');
+  t.after(() => rmSync(directory, { recursive: true }));
+  symlinkSync(fileURLToPath(new URL('../../..', import.meta.url)), link);
+  await assert.rejects(promisify(execFile)(process.execPath, [join(link, 'scripts/lib/qa/devnet-subscription.mjs'), 'refusal']),
+    { code: 1, stderr: 'Invalid subscription poll budget\n' });
 });
 
 test('shell forwards independent subscribe and observation budgets to curl', async t => {
