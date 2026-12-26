@@ -150,6 +150,15 @@ the Hermes plugin, run `dkg hermes setup` once after the update.
 - Discarding a name that has no draft answers `404 KA_NOT_FOUND`, and an asset
   of an older version `409 LEGACY_KA_READ_ONLY`. Before, both answered 500.
   (#4524)
+- For a node on another computer, a workspace's `.dkg/config.yaml` uses only a
+  token of its own: `node.token`, or a token file in the same `.dkg` folder. A
+  link to a file elsewhere doesn't count. The MCP server and its hooks leave
+  any other token file out, name it and say what to do: set `DKG_TOKEN` to that
+  node's own token, or save the token in the folder and name that file in
+  `node.tokenFile`. `dkg-mcp join` records only a file that the workspace can
+  use, and otherwise one named after the node's address, such as
+  `.dkg/http-node.example-9200.token` instead of `.dkg/remote-node.token`, so
+  each node has its own. A node on this computer works as before. (#4521)
 
 ### Fixed
 
