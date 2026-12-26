@@ -25,6 +25,7 @@ import type { ContextGraphSyncMode } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
 import { ListedMemberJoiner, type ListedMemberResolution } from './listed-member-join.js';
+import { listedOwnerPeersOf, ownerOf } from './private-graph-owner-peer.js';
 import {
   requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_STATUS, type RequesterJoinRequestState,
 } from './requester-join-state-record.js';
@@ -306,7 +307,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     yield* await dialed(named.filter((peerId) => !connected.has(peerId)));
 
     await this.ensureAgentsInOnDemandPhonebook(
-      [wallet], AbortSignal.any([signal, AbortSignal.timeout(DIRECTORY_WAIT_MS)]), 'peer',
+      [wallet], AbortSignal.any([signal, AbortSignal.timeout(DIRECTORY_WAIT_MS)]), 'owner',
     );
     signal.throwIfAborted();
     const added = (await directoryPeers()).filter((peerId) => !known.has(peerId));
@@ -354,7 +355,9 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
         { timeoutMs: PROOF_ASK_TIMEOUT_MS, signal, maxReadBytes: CURATOR_NODE_PROOF_MAX_RESPONSE_BYTES },
       );
       const proof = decodeCuratorNodeProofResponse(response);
-      return proof !== null && verifiesCuratorNodeProof(proof, { deploymentId, contextGraphId, peerId, curatorAddress });
+      const isOwners = proof !== null && verifiesCuratorNodeProof(proof, { deploymentId, contextGraphId, peerId, curatorAddress });
+      if (isOwners) await listedOwnerPeersOf(this).forget(ownerOf(contextGraphId), peerId);
+      return isOwners;
     } catch (error: unknown) {
       if (signal.aborted) throw error;
       this.log.debug(

@@ -310,7 +310,7 @@ describe('pulling a private graph from the peer that approved the join', () => {
     expect(asked).not.toHaveBeenCalled();
     connected = CORE_PEER;
     await h.agent.connectPrivateGraphOwner(GRAPH);
-    expect(asked).toHaveBeenCalledExactlyOnceWith([OWNER], expect.anything(), 'peer');
+    expect(asked).toHaveBeenCalledExactlyOnceWith([OWNER], expect.anything(), 'owner');
   });
 
   it('changes nothing for a member who was listed without a join request', async () => {

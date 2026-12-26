@@ -199,11 +199,11 @@ export class GraphOwnerPeers {
   }
 
   /** The owner's peers, looked up now whatever is remembered; the answer is what {@link of} reuses. */
-  async lookUp(contextGraphId: string, signal?: AbortSignal): Promise<readonly string[]> {
+  async lookUp(contextGraphId: string, signal?: AbortSignal, resolve = this.#resolve): Promise<readonly string[]> {
     const running = this.#running.get(contextGraphId) ?? { count: 0 };
     running.count += 1;
     this.#running.set(contextGraphId, running);
-    const peerIds = await this.#resolve(contextGraphId, signal).catch((): readonly string[] => []);
+    const peerIds = await resolve(contextGraphId, signal).catch((): readonly string[] => []);
     running.count -= 1;
     if (this.#running.get(contextGraphId) !== running) return peerIds;
     if (running.count === 0) this.#running.delete(contextGraphId);

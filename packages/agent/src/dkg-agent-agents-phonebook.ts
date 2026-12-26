@@ -125,7 +125,8 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
   /**
    * Fetch the `agents` phonebook for agents a caller cannot resolve, and wait
    * for it: a private share with no key for a recipient (#2849), or with `need`
-   * at `peer` a route with no current peer of an owner. Resolves with the
+   * at `peer` a route with no current peer of an owner, or at `owner` a search
+   * for the owner's node: what that fetch brings is marked. Resolves with the
    * lower-cased wallets that resolve afterwards; never throws.
    */
   async ensureAgentsInOnDemandPhonebook(
@@ -184,14 +185,15 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
    * The peers of a graph's owner for the owner route, newest first and without
    * stale ones. An Edge keeps no `agents` phonebook, so when no peer is left
    * that is connected or has not failed lately, this fetches the owner's profile
-   * from a Core's and looks the owner's peers up again. A peer that a search for
-   * the owner has asked in vain counts as none.
+   * from a Core's and looks the owner's peers up again. For a search for the
+   * owner's node, a peer that it has asked in vain counts as none.
    */
   async lookUpGraphOwnerPeers(
     this: DKGAgent,
     contextGraphId: string,
     peers: Pick<GraphOwnerRoutePorts, 'isConnected' | 'failedRecently'>,
     signal?: AbortSignal,
+    need: 'peer' | 'owner' = 'peer',
   ): Promise<readonly string[]> {
     const ownerDid = deriveCuratorDidFromCgId(contextGraphId);
     const wallet = ownerDid === null ? undefined : ownerDid.slice(AGENT_DID_PREFIX.length);
@@ -204,10 +206,10 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
       return { fromPhonebook, peerIds: peerIds.filter((peerId) => peerId !== this.peerId) };
     };
     const owner = await lookUp();
-    const noneLeft = owner.peerIds.every((peerId) => listedOwnerPeersOf(this).wasAskedInVain(ownerOf(contextGraphId), peerId)
+    const noneLeft = owner.peerIds.every((peerId) => (need === 'owner' && listedOwnerPeersOf(this).wasAskedInVain(ownerOf(contextGraphId), peerId))
       || (!peers.isConnected(peerId) && peers.failedRecently(peerId)));
     if (wallet === undefined || !owner.fromPhonebook || !noneLeft) return owner.peerIds;
-    await this.ensureAgentsInOnDemandPhonebook([wallet], signal, 'peer');
+    await this.ensureAgentsInOnDemandPhonebook([wallet], signal, need);
     return (await lookUp()).peerIds;
   }
 
@@ -272,18 +274,15 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
       const listed = listedOwnerPeersOf(this);
       const wallet = ownerOf(contextGraphId);
       /** The peers that the search has connected, with what was remembered of each: showing it ends that. */
-      const dialled = new Map<string, ReturnType<typeof listed.get>>();
+      const dialled = new Map<string, Awaited<ReturnType<typeof listed.get>>>();
       const owners = await connectToGraphOwner({
         ...ports,
-        ownerPeerIds: (_id, signal) => listed.whileLookingUp(
-          wallet,
-          () => this.listedPeersOf(wallet),
-          () => this.graphOwnerPeers().lookUp(contextGraphId, signal),
-          async () => this.onDemandAgentsPhonebook().whenIdle(),
+        ownerPeerIds: (_id, signal) => this.graphOwnerPeers().lookUp(
+          contextGraphId, signal, (id, until) => this.lookUpGraphOwnerPeers(id, ports, until, 'owner'),
         ),
         inConnectOrder: (peerIds) => listed.inAskOrder(wallet, ports.inConnectOrder(peerIds)),
         connect: async (peerId, signal) => {
-          if (!ports.isConnected(peerId)) dialled.set(peerId, listed.get(wallet, peerId));
+          if (!ports.isConnected(peerId)) dialled.set(peerId, await listed.get(wallet, peerId).catch(() => undefined));
           return await ports.connect(peerId, signal)
             && await this.waitForSyncProtocol({ toString: () => peerId }, signal);
         },
@@ -305,12 +304,6 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     return lookup;
   }
 
-  /** Every peer that a profile lists for the wallet, as the planner of a sync reads them. */
-  async listedPeersOf(this: DKGAgent, wallet: string): Promise<Set<string>> {
-    const agents = await this.discovery.findAgents();
-    return new Set(agents.filter((agent) => agent.agentAddress?.toLowerCase() === wallet).map((agent) => agent.peerId));
-  }
-
   /**
    * Whether a sync with the peer, which is listed for the graph's owner, is to
    * leave the graph out; see {@link ListedOwnerPeers}. The graph then waits for
@@ -320,15 +313,15 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
     const listed = listedOwnerPeersOf(this);
     if (!await listed.isLeftOut(ownerOf(contextGraphId), peerId).catch(() => true)) return false;
     if (await isKnownOwnerPeer(this, contextGraphId, peerId).catch(() => false)) return false;
-    const entry = listed.get(ownerOf(contextGraphId), peerId);
+    const entry = await listed.get(ownerOf(contextGraphId), peerId).catch(() => undefined);
     if (entry !== undefined) entry.passedOver = true;
     if (this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true) void this.pullFromPrivateGraphOwnerIfDue(contextGraphId, false);
     return true;
   }
 
   /** The user names the peer to pull the graph from: if it is listed for the graph's owner, it no longer has to show it. */
-  takeNamedOwnerPeer(this: DKGAgent, contextGraphId: string, peerId: string): void {
-    listedOwnerPeersOf(this).forget(ownerOf(contextGraphId), peerId);
+  async takeNamedOwnerPeer(this: DKGAgent, contextGraphId: string, peerId: string): Promise<void> {
+    await listedOwnerPeersOf(this).forget(ownerOf(contextGraphId), peerId);
   }
 
   /**
@@ -443,11 +436,16 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
         const subscription = this.subscribedContextGraphs.get(contextGraphId);
         return subscription?.subscribed === true || subscription?.coreHosted === true;
       },
-      phonebookHasWallet: async (wallet, signal) => {
-        const route = this.graphOwnerRoutePortsV1();
+      whileFetching: (findsOwner, fetch) => listedOwnerPeersOf(this).whileFetching(() => this.discovery.findAgents(), findsOwner, fetch),
+      phonebookHasWallet: async (wallet, signal, need) => {
+        const ports = this.graphOwnerRoutePortsV1();
+        const isUsedUp = (peerId: string) => need === 'owner' && listedOwnerPeersOf(this).wasAskedInVain(wallet.toLowerCase(), peerId);
+        const route = {
+          isConnected: (peerId: string) => !isUsedUp(peerId) && ports.isConnected(peerId),
+          failedRecently: (peerId: string) => isUsedUp(peerId) || ports.failedRecently(peerId),
+        };
         const peerIds = await this.discovery.findCurrentAgentPeerIds(wallet, { limit: AGENT_CURRENT_PEERS_LIMIT, signal, isLive: route.isConnected });
-        return peerIds.some((peerId) => !listedOwnerPeersOf(this).wasAskedInVain(wallet.toLowerCase(), peerId)
-          && (route.isConnected(peerId) || !route.failedRecently(peerId)));
+        return peerIds.some((peerId) => route.isConnected(peerId) || !route.failedRecently(peerId));
       },
       // The same resolution a private share runs: a verified, unrevoked key.
       recipientKeyKnown: async (wallet) => {

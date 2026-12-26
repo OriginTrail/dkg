@@ -164,7 +164,7 @@ const PUBLISHER_GRAPH_PREFIX = 'urn:dkg:publisher:';
 const SPARQL_SCOPED_DELETE =
   'DELETE { GRAPH ?g { ?s ?p ?o } } ' +
   'WHERE { GRAPH ?g { ?s ?p ?o } ' +
-  `FILTER(strstarts(str(?g), "${V10_GRAPH_PREFIX}") || strstarts(str(?g), "${PUBLISHER_GRAPH_PREFIX}") || str(?g) = "${CHANGELOG_GRAPH}") }`;
+  `FILTER(strstarts(str(?g), "${V10_GRAPH_PREFIX}") || strstarts(str(?g), "${PUBLISHER_GRAPH_PREFIX}") || str(?g) = "${CHANGELOG_GRAPH}" || str(?g) = "urn:dkg:local:listed-owner-peers") }`;
 
 interface ChainResetWipeEffects {
   /** Files removed during the wipe (relative to dataDir). Empty when no wipe ran. */

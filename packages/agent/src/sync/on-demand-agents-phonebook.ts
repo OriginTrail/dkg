@@ -53,9 +53,10 @@ export type AgentsPhonebookAccessPolicy = 'public' | 'not-public' | 'unknown';
 
 /**
  * What a wallet's entry must give a caller that waits for the phonebook: `key`,
- * a usable encryption key for a private share; `peer`, a peer to route to.
+ * a usable encryption key for a private share; `peer`, a peer to route to;
+ * `owner`, a peer that has not been asked in vain whether it is the wallet's.
  */
-export type AgentsPhonebookWalletNeed = 'key' | 'peer';
+export type AgentsPhonebookWalletNeed = 'key' | 'peer' | 'owner';
 
 export interface OnDemandAgentsPhonebookPolicyOptions extends AutomaticSystemContextGraphSyncOptions {
   /** `DKGAgentConfig.onDemandAgentsPhonebook`. */
@@ -180,7 +181,7 @@ export interface OnDemandAgentsPhonebookDeps {
    * to which a connection did not fail lately. A wallet listed only with others
    * is not resolved.
    */
-  phonebookHasWallet(wallet: string, signal: AbortSignal): Promise<boolean>;
+  phonebookHasWallet(wallet: string, signal: AbortSignal, need?: AgentsPhonebookWalletNeed): Promise<boolean>;
   /**
    * The local store holds a usable authenticated encryption key for the
    * agent. A profile alone is not enough: it can predate the agent's key.
@@ -197,6 +198,8 @@ export interface OnDemandAgentsPhonebookDeps {
     peerId: string,
     options: { signal: AbortSignal; totalTimeoutMs: number },
   ): Promise<AgentsPhonebookPeerSyncResult>;
+  /** Runs one fetch. `findsOwner` tells, also while it runs, whether a caller that needs an `owner` waits for it. */
+  whileFetching(findsOwner: () => boolean, fetch: () => Promise<void>): Promise<void>;
   /** The wanted graphs whose curator now resolves; schedule their recovery. */
   onCuratorsResolved(contextGraphIds: readonly string[]): void;
   logInfo(message: string): void;
@@ -277,6 +280,7 @@ export class OnDemandAgentsPhonebookFetcher {
   #closed = false;
   #lifetime = new AbortController();
   #inFlight: Promise<void> | undefined;
+  #findsOwner = false;
   #nextEligibleAt = 0;
   /** Partial fetches in a row; any other outcome resets it. */
   #partialsInRow = 0;
@@ -357,7 +361,7 @@ export class OnDemandAgentsPhonebookFetcher {
    * fetches nothing and only reports, so the cost stays within the existing
    * cooldowns. The share is judged on the keys it then finds, never on this
    * answer alone. Never throws; aborting `signal` stops the wait, not a fetch
-   * other callers share. With `need` at `peer` the same holds for a current peer
+   * other callers share. With `need` at `peer` or `owner` the same holds for a current peer
    * of each wallet, and a complete Core phonebook that gave none stops the wallet
    * from asking for {@link AGENTS_PHONEBOOK_CURATOR_MISS_SUPPRESSION_MS}.
    */
@@ -379,13 +383,14 @@ export class OnDemandAgentsPhonebookFetcher {
       if (known.size === wanted.length || this.#closed || !this.#deps.isEnabled()) return known;
       const now = this.#now();
       for (const wallet of wanted) {
-        if (known.has(wallet) || (need === 'peer' && (this.#walletPeerMissUntil.get(wallet) ?? 0) > now)) continue;
+        if (known.has(wallet) || (need !== 'key' && (this.#walletPeerMissUntil.get(wallet) ?? 0) > now)) continue;
         const needs = this.#wantedWallets.get(wallet) ?? new Set<AgentsPhonebookWalletNeed>();
         needs.add(need);
         setBounded(this.#wantedWallets, wallet, needs, this.#maxStateEntries);
       }
       this.#maybeStart();
       const inFlight = this.#inFlight;
+      if (inFlight !== undefined && need === 'owner') this.#findsOwner = true;
       if (inFlight !== undefined) await waitUnlessAborted(inFlight, signal);
       await refresh();
     } catch {
@@ -468,12 +473,15 @@ export class OnDemandAgentsPhonebookFetcher {
       return;
     }
     this.#clearRecheck();
-    const fetch = this.#fetch()
+    const fetch = this.#deps.whileFetching(() => this.#findsOwner, async () => {
+      if (!this.#closed) await this.#fetch();
+    })
       .catch((error: unknown) => {
         this.#deps.logDebug(`On-demand agents phonebook fetch stopped: ${errorMessage(error)}`);
       })
       .finally(() => {
         if (this.#inFlight === fetch) this.#inFlight = undefined;
+        this.#findsOwner = false;
         // A share that asked late already has its answer and retries itself.
         this.#wantedWallets.clear();
         if (this.#closed || this.#wants.size === 0) return;
@@ -611,7 +619,7 @@ export class OnDemandAgentsPhonebookFetcher {
         );
       }
       for (const [wallet, needs] of unresolvedWallets) {
-        if (!needs.has('peer')) continue;
+        if (!needs.has('peer') && !needs.has('owner')) continue;
         setBounded(this.#walletPeerMissUntil, wallet, now + this.#curatorMissSuppressionMs, this.#maxStateEntries);
       }
     }
@@ -671,7 +679,7 @@ export class OnDemandAgentsPhonebookFetcher {
   }
 
   #walletResolved(wallet: string, need: AgentsPhonebookWalletNeed, signal: AbortSignal): Promise<boolean> {
-    const read = need === 'key' ? this.#deps.recipientKeyKnown(wallet, signal) : this.#deps.phonebookHasWallet(wallet, signal);
+    const read = need === 'key' ? this.#deps.recipientKeyKnown(wallet, signal) : this.#deps.phonebookHasWallet(wallet, signal, need);
     return read.catch(() => false);
   }
 
