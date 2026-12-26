@@ -1,6 +1,7 @@
 import { createTestSubscriptionActivations } from './_helpers/subscription-activation-owner.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { describe, expect, it, vi } from 'vitest';
+import { JoinApprovalWithdrawnError } from '../src/join-approval-persistence.js';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
@@ -296,6 +297,25 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     expect(subscriptionSaves).toEqual([expect.objectContaining({ id: 'join-cg', subscribed: true })]);
     expect(agent.contextGraphMembershipPersistence.status()).toMatchObject({ lanes: 0 });
     expect(agent.contextGraphSubscriptionPersistence.status()).toMatchObject({ lanes: 0 });
+  });
+
+  it.each([
+    ['left the graph', 'withdrawn', JoinApprovalWithdrawnError],
+    ['subscribed it another way', 'on-demand', /changed its sync mode/],
+  ] as const)('stores nothing of an approval once the user %s while it waited for its turn', async (_name, choice, refusal) => {
+    const { agent, membership, membershipSaves, subscriptionSaves } = joinAgent();
+    let chosen: 'always-on' | typeof choice = 'always-on';
+    const held = gate();
+    const earlier = agent.enqueueContextGraphSubscriptionPersistWrite('join-cg', () => held.promise);
+    const join = agent.persistJoinApprovalStateStrict(
+      'join-cg', membership, sub({ name: 'join-cg', syncMode: 'always-on' }), () => chosen,
+    );
+    chosen = choice;
+    held.open();
+    await expect(join).rejects.toThrow(refusal);
+    await earlier;
+    expect(membershipSaves).toEqual([]);
+    expect(subscriptionSaves).toEqual([]);
   });
 
   it('keeps a later subscription write behind the complete join transaction', async () => {

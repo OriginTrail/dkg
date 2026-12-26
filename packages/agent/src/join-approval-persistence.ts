@@ -8,6 +8,14 @@ import type {
 } from './dkg-agent-types.js';
 import { readPreservedContextGraphCoreHosting } from './context-graph-subscription-policy.js';
 
+/** The user left the graph while the approval of a request the node sent by itself was stored. */
+export class JoinApprovalWithdrawnError extends Error {
+  constructor(contextGraphId: string) {
+    super(`Context graph "${contextGraphId}" was left before its join approval was stored`);
+    this.name = 'JoinApprovalWithdrawnError';
+  }
+}
+
 /**
  * Apply a join approval inside the caller's strict membership and subscription
  * lanes. The stores cannot share a transaction: snapshot before applying and
@@ -23,9 +31,15 @@ export async function persistJoinApprovalTransaction(input: {
   normalizePrincipal: (type: ContextGraphMemberPrincipalType, id: string) => string;
   /** Capture after snapshots; assert after the hosting read, before mutation. */
   captureSubscriptionGuard: () => () => void;
+  /**
+   * Throws once the user has chosen otherwise than the approval stores. Asked
+   * before the first mutation and after the last one: what came before this
+   * write is not overridden, and what comes during it leaves nothing behind.
+   */
+  assertChoiceKept?: () => void;
 }): Promise<void> {
   const { membershipStore, subscriptionStore, membership, subscriptionRecord,
-    normalizePrincipal, captureSubscriptionGuard } = input;
+    normalizePrincipal, captureSubscriptionGuard, assertChoiceKept } = input;
   const contextGraphId = subscriptionRecord.id;
   const normalizedPrincipalId = membership.principalId;
   let previousMembership: (ContextGraphMembershipRecord & {
@@ -57,6 +71,7 @@ export async function persistJoinApprovalTransaction(input: {
     const hostedRecord = subscriptionStore
       ? await readPreservedContextGraphCoreHosting(subscriptionStore, subscriptionRecord, previousSubscription)
       : subscriptionRecord;
+    assertChoiceKept?.();
     if (subscriptionStore) assertCurrent();
     if (membershipStore) {
       membershipAttempted = true;
@@ -70,6 +85,7 @@ export async function persistJoinApprovalTransaction(input: {
       subscriptionAttempted = true;
       await subscriptionStore.save(hostedRecord);
     }
+    assertChoiceKept?.();
   } catch (error) {
     const rollbackFailures: unknown[] = [];
     if (subscriptionAttempted && subscriptionStore) {

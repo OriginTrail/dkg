@@ -20,9 +20,12 @@
  * nothing on the member's node. It asks nobody unless the chain lists one of
  * this node's agents. A request that no curator decided on is sent again, also
  * one the user sent, because the curator's node approves a listed agent. It
- * stops at a decision, and at a request the user made for an agent that is not
- * listed.
+ * stops at a decision on a listed agent, and at a request the user made for an
+ * agent that is not listed, whatever came of it. One the node made for such an
+ * agent by itself, when that agent was listed, no longer counts.
  */
+
+import type { RequesterJoinRequestSummary } from './requester-join-state-record.js';
 
 /**
  * How long a new subscription settles before the first attempt. A public
@@ -58,12 +61,6 @@ export type ListedMemberResolution =
   /** This never applies to the graph; `notice` is set when its user has to act. */
   | { readonly kind: 'not-applicable'; readonly notice?: string };
 
-/** A join request this node holds for one of its agents. */
-export interface OwnJoinRequest {
-  readonly agentAddress: string;
-  readonly status: 'pending' | 'approved' | 'rejected';
-}
-
 export interface ListedMemberJoinDeps {
   /** Whether the graph is still subscribed and has no metadata yet. In memory: most subscriptions end here. */
   isWaiting(contextGraphId: string): boolean;
@@ -71,7 +68,7 @@ export interface ListedMemberJoinDeps {
   /** Whether the store holds metadata that already confirms the graph here. */
   hasConfirmedMetadata(contextGraphId: string, signal: AbortSignal): Promise<boolean>;
   /** This node's join requests for the graph, also those of agents that are not listed. */
-  joinRequests(contextGraphId: string): Promise<readonly OwnJoinRequest[]>;
+  joinRequests(contextGraphId: string): Promise<readonly RequesterJoinRequestSummary[]>;
   /** Go on with a request the curator approved while the graph's metadata is missing. */
   resumeApproval(contextGraphId: string, agentAddress: string): Promise<void>;
   /** Peers that may be the curator's, the likeliest first. Only a suggestion: each has to prove it. */
@@ -285,22 +282,24 @@ export class ListedMemberJoiner {
 
   async #ownRequests(contextGraphId: string, listed: readonly string[]): Promise<OwnRequests> {
     const requests = await this.#deps.joinRequests(contextGraphId);
-    const approved = requests.find(({ status }) => status === 'approved');
+    const place = new Map(listed.map((address, index) => [address.toLowerCase(), index]));
+    const placeOf = ({ agentAddress }: RequesterJoinRequestSummary) => place.get(agentAddress.toLowerCase()) ?? -1;
+    // An agent earlier on the list comes first: the user picked it for this graph.
+    const ofListed = requests.filter((request) => placeOf(request) !== -1).sort((a, b) => placeOf(a) - placeOf(b));
+    const approved = ofListed.find(({ status }) => status === 'approved');
     if (approved !== undefined) return { kind: 'approved', agentAddress: approved.agentAddress };
-    const onList = new Set(listed.map((address) => address.toLowerCase()));
-    const isListed = ({ agentAddress }: OwnJoinRequest) => onList.has(agentAddress.toLowerCase());
     const byHand = 'use "dkg context-graph request-join" with the peer id of the curator\'s node';
-    const other = requests.find((request) => !isListed(request));
+    const other = requests.find((request) => placeOf(request) === -1 && request.automatic !== true);
     if (other !== undefined) {
       return {
         kind: 'closed',
-        notice: `Agent ${other.agentAddress} asked to join private context graph "${contextGraphId}", but its member list `
-          + `names agent ${listed[0]}. To join with that agent, ${byHand}`,
+        notice: `Agent ${other.agentAddress} ${other.status === 'approved' ? 'was approved for' : 'asked to join'} private `
+          + `context graph "${contextGraphId}", but its member list names agent ${listed[0]}. To join with that agent, ${byHand}`,
       };
     }
-    const pending = requests.find(({ status }) => status === 'pending');
+    const pending = ofListed.find(({ status }) => status === 'pending');
     if (pending !== undefined) return { kind: 'pending', agentAddress: pending.agentAddress };
-    const rejected = requests[0];
+    const rejected = ofListed[0];
     if (rejected === undefined) return { kind: 'none' };
     return {
       kind: 'closed',
