@@ -17,6 +17,7 @@ import {
 } from '../_bootstrap/harness';
 import * as lifecycle from '../_bootstrap/node-lifecycle';
 import { literalText } from '../_bootstrap/published-values';
+import { arrivalDelay, timeOf } from './share-arrivals';
 
 const PATHS: lifecycle.DevnetPaths = { repoRoot: REPO_ROOT, devnetDir: DEVNET_DIR };
 const RUN = Date.now().toString(36);
@@ -262,25 +263,14 @@ function linesSince(num: number, marks: Map<number, number>): string[] {
   }
 }
 
-/** The time of a log line in ms of the epoch; to the second, as the log has it. */
-function timeOf(line: string): number {
-  const at = Date.parse(line.slice(0, 19).replace(' ', 'T'));
-  if (Number.isNaN(at)) throw new Error(`a log line without a time: ${line}`);
-  return at;
-}
-
-/** When `core` applied the share that `author` sent to it, in ms of the epoch. */
-function appliedAt(core: number, author: Author, sent: Share): number | null {
-  const line = linesSince(core, sent.marks).find((text) => text.includes(' event=swm_update_applied ')
-    && text.includes(` peer=${author.peerId} `) && text.includes(` shareOperationId=${sent.op} `));
-  return line === undefined ? null : timeOf(line);
-}
-
-/** How long after the share each of these Cores applied it, looked at until all did or the limit is over. */
+/** How long after the share each of these Cores applied it, by its own log, looked at until all did or the limit is over. */
 export async function arrivals(cores: readonly number[], author: Author, sent: Share, limitMs: number): Promise<Map<number, number>> {
   const seen = new Map<number, number>();
   for (;;) {
-    for (const core of cores) if (!seen.has(core) && appliedAt(core, author, sent) !== null) seen.set(core, Date.now() - sent.at);
+    for (const core of cores) {
+      const delay = seen.has(core) ? null : arrivalDelay(linesSince(core, sent.marks), author.peerId, sent, limitMs);
+      if (delay !== null) seen.set(core, delay);
+    }
     if (seen.size === cores.length || Date.now() - sent.at >= limitMs) return seen;
     await sleep(200);
   }

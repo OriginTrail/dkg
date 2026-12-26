@@ -19,7 +19,8 @@
  * chain is mined to the next proof period as soon as the observed core has
  * proved the present one. Then:
  *   1. every Random Sampling transaction of the core comes from one of its
- *      registered operational wallets, and each comes from the next in turn;
+ *      registered operational wallets, each comes from the next in turn, and
+ *      every wallet has its turn;
  *   2. a wallet that is taken off the identity on chain, without telling the
  *      node, signs nothing more, and the others go on in turn;
  *   3. put back through the node, it takes its turns again. (`afterAll` puts it
@@ -49,6 +50,7 @@ import {
   type DevnetNode,
   type DevnetState,
 } from '../_bootstrap/harness.js';
+import { neighbours, withoutTurns, type FailedTick, type Turn } from './turns.js';
 
 const OBSERVED_NODE = 1;
 // Not the observed node: its own publishes would move its wallet cursor.
@@ -62,14 +64,6 @@ const RS_IFACE = new ethers.Interface([
   'function getActiveProofingPeriodDurationInBlocks() view returns (uint16)',
 ]);
 
-/** One transaction of the observed node. `other`: anything but a Random Sampling write. */
-interface Turn {
-  block: number;
-  from: string;
-  call: 'createChallenge' | 'submitProof' | 'other';
-  succeeded: boolean;
-}
-
 let state: DevnetState;
 let node: DevnetNode;
 let identityStorage: ethers.Contract;
@@ -82,7 +76,7 @@ let nodeKeys: Set<string>;
 let takenOff: string | undefined;
 
 /** Ticks that may have spent a wallet's turn without a transaction, at the block they were seen. */
-const failedTicks: Array<{ block: number; at: string; kind: string }> = [];
+const failedTicks: Array<FailedTick & { at: string; kind: string }> = [];
 let lastTick = 'none seen';
 
 const headBlock = async (): Promise<number> => Number(await state.provider.send('eth_blockNumber', []));
@@ -151,29 +145,27 @@ async function turnsAfter(after: number): Promise<Turn[]> {
   }));
 }
 
-/** Two Random Sampling writes in a row, with no other write or failed tick between them. */
-function neighbours(turns: Turn[]): Array<[Turn, Turn]> {
-  return turns.slice(1)
-    .map((second, i): [Turn, Turn] => [turns[i]!, second])
-    .filter(([first, second]) => first.call !== 'other' && second.call !== 'other'
-      && !failedTicks.some(({ block }) => block >= first.block && block < second.block));
-}
-
 const describeTurns = (turns: Turn[]): string => turns
   .map(({ block, call, from, succeeded }) => `block ${block} ${call}${succeeded ? '' : ' (reverted)'} from ${from}`)
   .join('\n  ') || 'none';
 
-/** Mine from period to period until the node has landed `proofs` proofs and `pairs` pairs of neighbours after block `after`. */
-async function takeTurns(after: number, { proofs, pairs }: { proofs: number; pairs: number }): Promise<Turn[]> {
+/** What a node has to land: proofs, pairs of neighbours, and `each` successful writes from every one of `signers`. */
+interface Wanted { proofs: number; pairs: number; signers: string[]; each: number }
+
+/** Mine from period to period until the node has landed all of that after block `after`. */
+async function takeTurns(after: number, { proofs, pairs, signers, each }: Wanted): Promise<Turn[]> {
   for (const deadline = Date.now() + TURNS_WAIT_MS; ;) {
     await provesPeriod((await currentPeriod()).start, PROOF_WAIT_MS);
     const turns = await turnsAfter(after);
     const proved = turns.filter(({ call, succeeded }) => call === 'submitProof' && succeeded).length;
-    if (proved >= proofs && neighbours(turns).length >= pairs) return turns;
+    const pairsSeen = neighbours(turns, failedTicks).length;
+    const missing = withoutTurns(turns, signers, each);
+    if (proved >= proofs && pairsSeen >= pairs && missing.length === 0) return turns;
     if (Date.now() >= deadline) {
       throw new Error(
-        `node${node.num} landed ${proved} of ${proofs} proofs and ${neighbours(turns).length} of ${pairs} pairs of ` +
-        `neighbouring writes within ${TURNS_WAIT_MS / 1000} s after block ${after}; last tick: ${lastTick}; ` +
+        `node${node.num} landed ${proved} of ${proofs} proofs and ${pairsSeen} of ${pairs} pairs of ` +
+        `neighbouring writes within ${TURNS_WAIT_MS / 1000} s after block ${after}; ` +
+        `wallets that signed fewer than ${each}: ${missing.join(', ') || 'none'}; last tick: ${lastTick}; ` +
         `its transactions:\n  ${describeTurns(turns)}`,
       );
     }
@@ -190,7 +182,7 @@ async function expectTurns(after: number, turns: Turn[], order: string[]): Promi
     expect(wallets, `${call} in block ${block} is not signed by an operational wallet of node${node.num}`).toContain(from);
     expect(await identityOf(from, block), `${call} in block ${block}: identity of ${from} at that block`).toBe(node.identityId);
   }
-  const outOfTurn = neighbours(turns).flatMap(([first, second]) => {
+  const outOfTurn = neighbours(turns, failedTicks).flatMap(([first, second]) => {
     const expected = order[(order.indexOf(first.from) + 1) % order.length]!;
     return order.includes(first.from) && second.from === expected
       ? [] : [`block ${second.block}: ${second.from} after ${first.from}, expected ${expected}`];
@@ -242,7 +234,7 @@ beforeAll(async () => {
     Array.from({ length: 20 }, (_, i) => ({ predicate: `https://schema.org/value${i}`, object: `"rotation ${i}"` })));
   const published = await publishViaCli(state.nodes[PUBLISHING_NODE]!, CONTEXT_GRAPH, path);
   expect(published.status, published.raw).toBe('confirmed');
-  await takeTurns(before, { proofs: 1, pairs: 0 });
+  await takeTurns(before, { proofs: 1, pairs: 0, signers: [], each: 0 });
 });
 
 afterAll(async () => {
@@ -252,8 +244,8 @@ afterAll(async () => {
 describe('V10 Random Sampling — operational-wallet rotation', () => {
   it('signs each write with the next of its registered operational wallets', async () => {
     const after = await headBlock();
-    // Two rounds, so every wallet has its turn twice, over at least three proof periods.
-    const turns = await takeTurns(after, { proofs: 3, pairs: 2 * wallets.length });
+    // Two rounds, over at least three proof periods.
+    const turns = await takeTurns(after, { proofs: 3, pairs: 2 * wallets.length, signers: wallets, each: 2 });
     await expectTurns(after, turns, wallets);
   });
 
@@ -273,7 +265,7 @@ describe('V10 Random Sampling — operational-wallet rotation', () => {
     expect(await identityOf(wallet), `identity of ${wallet} after its removal`).toBe(0n);
 
     const others = wallets.filter((other) => other !== wallet);
-    const turns = await takeTurns(after, { proofs: 2, pairs: 2 * others.length });
+    const turns = await takeTurns(after, { proofs: 2, pairs: 2 * others.length, signers: others, each: 2 });
     expect(turns.filter(({ from }) => from === wallet), `transactions of ${wallet} after its removal`).toEqual([]);
     await expectTurns(after, turns, others);
   });
@@ -281,7 +273,8 @@ describe('V10 Random Sampling — operational-wallet rotation', () => {
   it('gives the wallet its turns again once it is put back', async () => {
     expect(takenOff, 'the test before this one takes a wallet off').toBeDefined();
     const after = await putBack(takenOff!);
-    const turns = await takeTurns(after, { proofs: 2, pairs: wallets.length });
+    // One round is enough: the wallet that was put back is one of those that have to sign.
+    const turns = await takeTurns(after, { proofs: 2, pairs: wallets.length, signers: wallets, each: 1 });
     await expectTurns(after, turns, wallets);
   });
 });

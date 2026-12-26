@@ -17,7 +17,8 @@ follows, in the node's own order, the one used last. A wallet is passed over
 when it isn't registered for the node, has no gas, or still has another write
 under way. All writes of the node share one cursor, so the turn is exact
 between two Random Sampling writes with no other write in between; only such
-pairs are compared.
+pairs are compared. They don't show that every wallet takes part, so the writes
+of each wallet are counted too.
 
 ## What it asserts
 
@@ -29,7 +30,8 @@ pairs are compared.
    without telling the node) signs nothing more. The node goes on proving, and
    the other wallets go on in turn.
 3. Put back through `POST /api/operational-wallets`, the wallet takes its turns
-   again. If a test fails in between, the suite still puts it back.
+   again: it signs at least one write, and so does every other wallet. If a test
+   fails in between, the suite still puts it back.
 
 There is no skip: the suite passes or it fails.
 
