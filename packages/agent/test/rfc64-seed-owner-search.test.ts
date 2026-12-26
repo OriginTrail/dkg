@@ -30,7 +30,6 @@ import { DiscoveryClient } from '../src/discovery.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { mintRfc64UnregisteredReplicaAuthoritySeedV1 } from '../src/rfc64/unregistered-replica-authority-v1.js';
 import { OWNER_SEARCH_CONNECT_TIMEOUT_MS, OWNER_SEARCH_PHONEBOOK_WAIT_MS } from '../src/rfc64-seed-owner-search.js';
-import { GRAPH_OWNER_RETRY_AFTER_MS } from '../src/swm/relay-only-share-routes.js';
 
 const NO_SETTINGS = 'no settings signed by the owner are stored here';
 // The stand-in for the acceptance fails with this error, not with the class the real one keeps to itself.
@@ -361,6 +360,21 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     expect(node.dialled).toEqual([OWNER_NODE]);
   });
 
+  it('finds the owner\'s new node in the phonebook of a Core when the only listed one cannot be reached', async () => {
+    const node = await subscribingNode({
+      registry: [ownerEntry(OWNER_NODE)],
+      holders: [SECOND_OWNER_NODE],
+      dials: { [OWNER_NODE]: { ms: 1, fails: true } },
+      phonebook: (list) => list(ownerEntry(SECOND_OWNER_NODE)),
+    });
+
+    await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'unavailable', ownerSearch: 'owner-node-unreachable' });
+    expect(node.phonebookFetch).not.toHaveBeenCalled();
+    await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
+    expect(node.phonebookFetch).toHaveBeenCalledOnce();
+    expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE]);
+  });
+
   it('shares one dial between calls at the same time and does not repeat it for a minute', async () => {
     useFakeTime();
     const node = await subscribingNode({ registry: [ownerEntry(OWNER_NODE)], offline: [OWNER_NODE] });
@@ -375,7 +389,15 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     await expect(node.subscribe()).resolves.toMatchObject({ ownerSearch: 'owner-node-unreachable' });
     expect(node.dialled).toEqual([OWNER_NODE]);
 
-    vi.setSystemTime(Date.now() + GRAPH_OWNER_RETRY_AFTER_MS);
+    // The minute is written out here: a shorter pause must not go unnoticed.
+    const failedAt = Date.now();
+    for (const seconds of [15, 59]) {
+      vi.setSystemTime(failedAt + seconds * 1_000);
+      await expect(node.subscribe(`${OWNER}/after-${seconds}`)).resolves.toMatchObject({ ownerSearch: 'owner-node-unreachable' });
+      expect(node.dialled).toEqual([OWNER_NODE]);
+    }
+
+    vi.setSystemTime(failedAt + 60_000);
     const later = node.subscribe();
     await vi.waitFor(() => expect(node.dialled).toEqual([OWNER_NODE, OWNER_NODE]), { timeout: 5_000 });
     await vi.advanceTimersByTimeAsync(OWNER_SEARCH_CONNECT_TIMEOUT_MS);

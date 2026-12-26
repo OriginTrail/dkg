@@ -37,7 +37,8 @@ export const OWNER_SEARCH_CONNECT_TIMEOUT_MS = 10_000;
 export const OWNER_SEARCH_CONNECT_MIN_MS = 8_000;
 /**
  * How long a search waits for the agent phonebook when this node knows no node
- * of the owner (an Edge keeps none and fetches it on demand). The fetch has
+ * of the owner, or only ones that it lately failed to connect to (an Edge keeps
+ * no phonebook of its own and fetches it on demand). The fetch has
  * its own bounds and goes on afterwards, for the next try.
  */
 export const OWNER_SEARCH_PHONEBOOK_WAIT_MS = 5_000;
@@ -68,16 +69,17 @@ export interface OwnerSearchInput {
 /** Throws only when the caller's signal ends the search, or when `ask` does. */
 export async function askOwnerNodesForSeed(agent: DKGAgent, input: OwnerSearchInput): Promise<'fetched' | OwnerSearchMiss> {
   const signal = input.signal ?? new AbortController().signal;
+  const ports = agent.graphOwnerConnectionPortsV1();
   let listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
-  if (listed.length === 0) {
-    // Also for a wallet of this node: another node may have the wallet, too.
+  if (listed.every((peerId) => !ports.isConnected(peerId) && ports.failedRecently(peerId))) {
+    // The owner may have a newer node than the listed ones. Also for a wallet of this node: another node may have it, too.
     await waitForPhonebook(agent, input.ownerAddress, signal);
     listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
   }
   if (listed.length === 0) return agent.hasLocalAgent(input.ownerAddress) ? 'owner-is-this-node' : 'owner-node-unknown';
 
   // Neither a node that was asked already nor one that just failed takes the place of another.
-  const nodes = agent.graphOwnerConnectionPortsV1()
+  const nodes = ports
     .inConnectOrder(listed.filter((peerId) => !input.asked.has(peerId)))
     .slice(0, SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES);
   // Only connecting counts: a node that takes long to answer leaves the next one its time.
