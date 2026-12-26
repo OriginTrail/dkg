@@ -98,7 +98,7 @@ describe('a key that renews with the plan, through the gateway', () => {
     const most = unitsBound(CHAT) * PRICE;
     // Room for one call at its most, not for a second after the first cost what it did.
     const key: AccessKey = (await keys.make({ label: 'agent', budget: most + 50n, services: null, rps: 1_000, expiresAt: null, renewsWithPlan: true }, 0)).key;
-    const reserve = vi.spyOn(keys, 'reserve');
+    const reserve = vi.spyOn(keys, 'reserveOrLack');
     expect((await gateway.chatCompletion({ key }, CHAT)).status).toBe(200);
     expect(reserve).toHaveBeenCalledWith(key.keyId, most, epoch);
     const [listed] = await keys.list(epoch);

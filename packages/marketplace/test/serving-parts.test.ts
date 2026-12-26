@@ -83,6 +83,12 @@ describe('the wire', () => {
     expect(quoteResponseFromWire({ ...quote, offers: [] }).offers).toEqual([]);
   });
 
+  it('reads how many calls a seller says it runs at once, and takes what is no such number as not said', () => {
+    const said = (parallelCalls: unknown) => quoteResponseFromWire({ ...quote, offers: [{ ...offer, parallelCalls }] }).offers[0]!;
+    expect([said(1).parallelCalls, said(16).parallelCalls]).toEqual([1, 16]);
+    for (const none of [undefined, null, 0, -1, 1.5, '4', Infinity]) expect(said(none)).not.toHaveProperty('parallelCalls');
+  });
+
   it.each([
     ['not an object', null],
     ['offers not a list', { ...quote, offers: 'none' }],
@@ -322,6 +328,13 @@ describe('the journal and the lock', () => {
 });
 
 describe("the seller's settings", () => {
+  it('run as many calls of a subscription at once as set', () => {
+    const set = (parallelCalls?: number) => resolveSellerConfig({ seller: { enabled: true, services: [service], parallelCalls } })!;
+    expect(set(16).parallelCalls).toBe(16);
+    // Not set is told apart from set to the default: only a number the operator chose counts for llama.cpp.
+    for (const none of [undefined, null as never]) expect(set(none)).not.toHaveProperty('parallelCalls');
+  });
+
   const service = { model: 'urn:test:model:a', pricePerUnit: '1000', backend: { kind: 'llamacpp' as const, baseUrl: 'http://127.0.0.1:8080/v1', model: 'm' } };
 
   it('are off unless enabled, and take their defaults', () => {
@@ -349,6 +362,8 @@ describe("the seller's settings", () => {
     [{ services: [{ ...service, backend: { ...service.backend, apiKeyEnv: 'lower' } }] }, /environment variable/],
     [{ services: [service], stopServingSeconds: -1 }, /stopServingSeconds/],
     [{ services: [service], tickSeconds: 0 }, /tickSeconds/],
+    [{ services: [service], parallelCalls: 0 }, /marketplace\.seller\.parallelCalls must be a whole number from 1 to 16/],
+    [{ services: [service], parallelCalls: 17 }, /seller\.parallelCalls/],
     [{ services: [{ ...service, backend: { ...service.backend, baseUrl: 'not a url' } }] }, /baseUrl/],
     [{ services: [{ ...service, backend: { ...service.backend, model: '' } }] }, /backend's model/],
     [{ services: [{ ...service, pricePerUnit: 5 }] }, /pricePerUnit/],

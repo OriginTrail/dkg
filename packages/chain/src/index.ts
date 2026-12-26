@@ -290,6 +290,7 @@ export {
   isHubBindingNotFoundError,
 } from './hub-contract-not-found-error.js';
 export * from './marketplace.js';
+export { readAtSettlement } from './marketplace-settlement-reader.js';
 export type { EventScanFile } from './incremental-event-scan.js';
 export {
   OperationalKeyUnavailableError,

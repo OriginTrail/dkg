@@ -187,6 +187,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'serviceSubscriptionsStorage.grantEnd', 'serviceSubscriptionsStorage.grantNonce',
   'serviceSubscriptionsStorage.getServiceSpending', 'serviceSubscriptionsStorage.maxBudgetsPerSubscription',
   'serviceSubscriptionsStorage.buyerCount', 'serviceSubscriptionsStorage.buyerAt',
+  'queryInferenceSettlement.queryInferenceStorage', 'queryInferenceSettlement.verifyCanonical',
   'queryInferenceSettlement.budgetLeft', 'queryInferenceSettlement.stakeFactor',
   'queryInferenceSettlement.epochPool', 'queryInferenceSettlement.queryInferenceGross',
   'queryInferenceStorage.batchState', 'queryInferenceStorage.nonceWord', 'queryInferenceStorage.budgetUsed',
@@ -263,7 +264,8 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * v6 adds `serviceSubscriptions.version` and `publishingConviction.version`,
  * which the marketplace reads for an account scheduled in full.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 7 as const;
+/** v8 adds settlement storage selection and canonical block verification. */
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 8 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

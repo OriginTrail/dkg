@@ -34,6 +34,17 @@ answer before the first byte. The seller does not send individual tokens.
 Charges are the same as for a plain call. Refusals keep their HTTP status
 and JSON body.
 
+## Several calls at once
+
+A node runs up to four calls for one service at the same time. To change that, set `marketplace.parallelCalls` in `config.json`, from 1 to 16, and restart the node.
+
+- **What the seller takes.** A seller's quote says how many calls it runs at once for one buyer, and the node sends no more than that. A seller on an earlier release does not say, so it gets one call at a time, whatever service the call is for. When a seller changes its number, the node learns of it with the next quote, within five minutes.
+- **Waiting calls.** Up to five more calls wait for each service. The next one is refused with HTTP 429 `budget_busy` and a `Retry-After` header. Over all services the node takes 16 calls, running or waiting, or twice `parallelCalls` if that is more. Past that it answers 503 `gateway_busy`.
+- **Apps on another machine.** The node also takes at most 120 requests a minute from each address outside its own machine, whatever they ask for, and answers more with HTTP 429 `Too many requests`. An app that sends many short calls can reach that first. To raise it, set `rateLimit.requestsPerMinute` in `config.json` and restart the node.
+- **Several access keys.** Where several calls run at once, one access key never takes every place, so a busy key cannot shut the others out. With four places, one key runs at most three calls, and has at most seven of the nine that run or wait. A place that comes free goes to the key with the fewest calls running.
+- **Budgets still hold.** Before a call is sent, the node sets aside the most it may cost, from the service's budget and from the key's. A call that does not fit only because of what other calls have set aside waits for one of them to end. If it would not fit without them either, it is refused with HTTP 402 `soft_ceiling` or `key_budget`. While the chain does not answer what the budget has left, such a call gets 503 `gateway_busy` with a `Retry-After` header instead. So does any call at a moment when the node's RPC endpoints disagree on a block, as nobody can say then what the budget has left.
+- **What it asks of an RPC endpoint.** The node reads what a budget has left at one block, by the block's hash or by its number. At least one of its RPC endpoints has to answer contract calls for a block it names, up to 16 blocks back. While none does, every call gets that 503.
+
 ## How the node pays
 
 - **Up front, for each epoch.** The plan pays each service's monthly amount for the next epoch, shortly before that epoch begins. A plan saved with `dkg marketplace plan set` starts with the next epoch, unless you name a later one with `--from`. `dkg marketplace plan schedule` lists the payments to come.

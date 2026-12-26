@@ -11,6 +11,19 @@ All notable changes to the DKG V10 node are documented here. The format is based
   chats no longer have to be cut. The default stays 15 minutes. (#3891)
 - When a publish isn't covered by your conviction account, the node's log now
   says so, and why if it can tell. (#1499)
+- A buyer node now runs several marketplace calls for one service at the
+  same time: up to four, or as many as `marketplace.parallelCalls` says,
+  from 1 to 16. Before, they ran one after the other, however many clients
+  the node served. A seller runs up to `marketplace.seller.parallelCalls`
+  calls of one subscription at once for each service, also four by default,
+  and says so in its quotes. A small `capacity` means fewer, and llama.cpp
+  stays at one unless both that number and the service's `capacity` are set.
+  A seller on an earlier release still gets one call at a time. Calls at once
+  never pass a service's budget or an access key's, and where several run at
+  once, one access key never takes every place. To see what a budget has
+  left, the buyer node asks for a block it names, so at least one of its RPC
+  endpoints has to answer contract calls for a block up to 16 back, by its
+  hash or its number. (#4349)
 - `dkg ka list-open-private` lists the Knowledge Assets on a node whose
   private part every node may read, so that their owner can check them. A node
   operator gets the same list in pages from `GET /api/access/open-private`.
@@ -285,6 +298,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   still comes from `dkg:lastSeen`. (#4449)
 - A peer seen recently is no longer left out because another profile of the
   same wallet holds an older date for it. (#4461)
+- More than ten requests sent to a peer in the same instant on a new
+  connection closed it, and all of them were lost. That could happen when a
+  connection failed and the requests under way were sent again. A node now
+  takes up to 64 streams while it sets up its side of a connection. (#4349)
 - The log event `async_promote_attempt_failed` now names the cause of a share
   that failed after it was committed to shared memory. Its field
   `swmCommitObserved` was always `false`; it is now `true`, `false` or, when

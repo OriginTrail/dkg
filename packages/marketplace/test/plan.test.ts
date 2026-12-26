@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
 import {
+  Buyer,
   DEFAULT_PREFUND_LEAD_MINUTES,
   PlanError,
   budgetsOf,
@@ -11,6 +12,7 @@ import {
   planDigestOf,
   planToWire,
   resolveMarketplaceConfig,
+  type BuyerDeps,
   type StandingPlanWire,
 } from '../src/index.js';
 
@@ -30,9 +32,9 @@ const wire: StandingPlanWire = {
 };
 
 describe('the marketplace config', () => {
-  it('defaults to off, the primary wallet, a 120-minute prefund lead and a 300-second tick', () => {
+  it('defaults to off, the primary wallet, a 120-minute prefund lead, a 300-second tick and four calls at once', () => {
     expect(resolveMarketplaceConfig(undefined, [WALLET, OTHER])).toEqual({
-      enabled: false, buyerWallet: WALLET, prefundLeadSeconds: DEFAULT_PREFUND_LEAD_MINUTES * 60, tickSeconds: 300,
+      enabled: false, buyerWallet: WALLET, prefundLeadSeconds: DEFAULT_PREFUND_LEAD_MINUTES * 60, tickSeconds: 300, parallelCalls: 4,
     });
     expect(resolveMarketplaceConfig({ enabled: true, buyerWallet: OTHER.toLowerCase(), prefundLeadMinutes: 1.5 }, [WALLET, OTHER]))
       .toMatchObject({ enabled: true, buyerWallet: OTHER, prefundLeadSeconds: 90 });
@@ -43,6 +45,21 @@ describe('the marketplace config', () => {
     expect(() => resolveMarketplaceConfig(undefined, [])).toThrow(/no operational wallet/);
     expect(() => resolveMarketplaceConfig({ prefundLeadMinutes: 0 }, [WALLET])).toThrow(/prefundLeadMinutes/);
     expect(() => resolveMarketplaceConfig({ tickSeconds: 0.5 }, [WALLET])).toThrow(/tickSeconds/);
+  });
+
+  it('runs one to sixteen calls at once, and refuses any other number', () => {
+    for (const parallelCalls of [1, 2, 16]) expect(resolveMarketplaceConfig({ parallelCalls }, [WALLET]).parallelCalls).toBe(parallelCalls);
+    for (const parallelCalls of [0, 17, 1.5, -1, Number.NaN, '4' as unknown as number]) {
+      expect(() => resolveMarketplaceConfig({ parallelCalls }, [WALLET])).toThrow('marketplace.parallelCalls must be a whole number from 1 to 16');
+    }
+  });
+
+  it('is read by a buyer also as it was before there was the setting of calls at once, which then has its default', () => {
+    const config = { enabled: true, buyerWallet: WALLET, prefundLeadSeconds: 7_200, tickSeconds: 300 };
+    const buyerWith = (over: Partial<BuyerDeps['config']>) => new Buyer({ store: { dir: '/nowhere' }, config: { ...config, ...over } } as BuyerDeps).config;
+    expect(buyerWith({})).toEqual({ ...config, parallelCalls: 4 });
+    expect(buyerWith({ parallelCalls: undefined })).toEqual({ ...config, parallelCalls: 4 });
+    expect(buyerWith({ parallelCalls: 2 })).toEqual({ ...config, parallelCalls: 2 });
   });
 });
 

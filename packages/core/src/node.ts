@@ -31,7 +31,7 @@ import { createLibp2p, type Libp2p } from 'libp2p';
 import { tcp } from '@libp2p/tcp';
 import { webSockets } from '@libp2p/websockets';
 import { noise } from '@libp2p/noise';
-import { yamux } from '@libp2p/yamux';
+import { streamMuxer } from './stream-muxer.js';
 import { bootstrap } from '@libp2p/bootstrap';
 import { kadDHT, type KadDHT } from '@libp2p/kad-dht';
 import { gossipsub, type GossipSub } from '@libp2p/gossipsub';
@@ -1003,7 +1003,7 @@ export class DKGNode {
       },
       transports: transports as any,
       connectionEncrypters: [noise()],
-      streamMuxers: [yamux()],
+      streamMuxers: [streamMuxer()],
       peerDiscovery,
       services,
       connectionGater: this.createConnectionGater(

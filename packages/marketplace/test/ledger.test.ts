@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * The seller's ledger on its own: each state a receipt goes through, the value
- * a budget has not landed, a batch's record from its send to its landing, and
- * pruning an ended epoch to its summary and the batches that landed, read
- * back from disk.
+ * a budget has not landed, a batch's record from its send to its landing,
+ * how a budget counts a receipt around its landing, and pruning an ended epoch
+ * to its summary and the batches that landed, read back from disk.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { SellerLedger, type ServedCall } from '../src/index.js';
+import { Journal, SellerLedger, type ServedCall } from '../src/index.js';
 
 const SUB = ethers.id('subscription');
 const OTHER = ethers.id('another subscription');
@@ -36,8 +36,14 @@ beforeEach(async () => {
   await ledger.load();
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   await rm(dir, { recursive: true, force: true });
 });
+async function readBack(): Promise<SellerLedger> {
+  const reread = new SellerLedger(dir);
+  await reread.load();
+  return reread;
+}
 
 describe("the seller's ledger", () => {
   it('follows each receipt from served to landed, refused or missed, and what a budget has not landed', async () => {
@@ -132,5 +138,110 @@ describe("the seller's ledger", () => {
     await reread.prune(6);
     expect(reread.epochReport(5).summary.counts.landed).toBe(1);
     expect(reread.epochReport(4).summary).toEqual(before.summary);
+  });
+});
+
+describe('a receipt around its landing', () => {
+  const MINUTE = 60_000;
+  let clock: number;
+  beforeEach(() => {
+    clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+  });
+  /** What a budget whose balance is 1,000 says to a call of 700, and to one of 900, beside a receipt of 200. */
+  const says = (of: SellerLedger, subscriptionId = SUB, before: readonly ServedCall[] = [], used?: ReadonlySet<string>) => [700n, 900n].map((maxValueWei) => {
+    const asked = { requestDigest: ethers.id('next'), subscriptionId, budgetIndex: 0 };
+    const answer = of.hold({ ...asked, maxValueWei }, 1_000n, before, used);
+    of.letGo(asked);
+    return answer;
+  });
+  const OWED = ['held', 'short'];
+  /** The balance may have the receipt or not. */
+  const LATELY = ['held', 'unsure'];
+  const LONG_AGO = ['held', 'held'];
+
+  it('counts as owed until its landing is on disk, and from then on as one that landed lately, for ten minutes', async () => {
+    const { requestDigest } = call(0);
+    await ledger.recordServed(call(0));
+    expect(says(ledger)).toEqual(OWED);
+    // The disk is full, and nothing has changed.
+    const append = vi.spyOn(Journal.prototype, 'append').mockRejectedValueOnce(new Error('no space left on the disk'));
+    await expect(ledger.recordLanded(null, null, [requestDigest])).rejects.toThrow('no space left');
+    expect([ledger.stateOf(requestDigest), says(ledger)]).toEqual(['served', OWED]);
+    // It is written, which takes a while.
+    let written!: () => void;
+    append.mockImplementationOnce(() => new Promise<void>((resolve) => { written = resolve; }));
+    const recorded = ledger.recordLanded(null, null, [requestDigest]);
+    await vi.waitFor(() => expect(append).toHaveBeenCalledTimes(2), { timeout: 10_000 });
+    clock += MINUTE;
+    expect([ledger.stateOf(requestDigest), says(ledger)]).toEqual(['served', OWED]);
+    written();
+    await recorded;
+    expect([ledger.stateOf(requestDigest), says(ledger)]).toEqual(['landed', LATELY]);
+    clock += 10 * MINUTE;
+    expect(says(ledger)).toEqual(LONG_AGO);
+  });
+
+  it('stays one that landed lately for a read that began while it was, and counts once', async () => {
+    const [landed, elsewhere] = [call(0), call(0, 5, OTHER)];
+    for (const c of [landed, elsewhere]) {
+      await ledger.recordServed(c);
+      await ledger.recordLanded(null, null, [c.requestDigest]);
+    }
+    const before = ledger.landedLately(SUB, 0);
+    expect(before).toEqual([landed]);
+    expect(says(ledger, SUB, before)).toEqual(LATELY);
+    clock += 10 * MINUTE;
+    expect([says(ledger), says(ledger, SUB, before)]).toEqual([LONG_AGO, LATELY]);
+    // A read at one block then tells: the balance lacks it, or has it.
+    expect(ledger.receiptsOf(SUB, 0, before)).toEqual([{ call: landed, landed: true }]);
+    expect([new Set<string>(), new Set([landed.requestDigest])].map((used) => says(ledger, SUB, before, used))).toEqual([OWED, LONG_AGO]);
+    // One that lands before that read ends counts beside it.
+    const during = call(1);
+    await ledger.recordServed(during);
+    await ledger.recordLanded(null, null, [during.requestDigest]);
+    expect(ledger.landedLately(SUB, 0, before)).toEqual([landed, during]);
+  });
+
+  it('is as long ago as it was when the ledger is read back, and when it is pruned', async () => {
+    const [ended, first, second] = [call(1, 4), call(0), call(0, 5, OTHER)];
+    for (const c of [ended, first, second]) await ledger.recordServed(c);
+    for (const c of [ended, first]) await ledger.recordLanded(null, null, [c.requestDigest]);
+    clock += MINUTE;
+    await ledger.recordLanded(null, null, [second.requestDigest]);
+    clock += 9 * MINUTE - 1;
+    await ledger.prune(5);
+    const ledgers = [ledger, await readBack()];
+    const both = () => ledgers.map((l) => [says(l), says(l, OTHER)]);
+    expect(both()).toEqual([[LATELY, LATELY], [LATELY, LATELY]]);
+    clock += 1;
+    expect(both()).toEqual([[LONG_AGO, LATELY], [LONG_AGO, LATELY]]);
+    clock += MINUTE;
+    expect(both()).toEqual([[LONG_AGO, LONG_AGO], [LONG_AGO, LONG_AGO]]);
+  });
+
+  it('still landed lately once the clock is set back, and keeps no other from having landed long ago', async () => {
+    const [first, second] = [call(0), call(0, 5, OTHER)];
+    for (const c of [first, second]) await ledger.recordServed(c);
+    await ledger.recordLanded(null, null, [first.requestDigest]);
+    clock -= 60 * MINUTE;
+    await ledger.recordLanded(null, null, [second.requestDigest]);
+    const ledgers = [ledger, await readBack()];
+    const both = () => ledgers.map((l) => [says(l), says(l, OTHER)]);
+    expect(both()).toEqual([[LATELY, LATELY], [LATELY, LATELY]]);
+    clock += 10 * MINUTE;
+    expect(both()).toEqual([[LATELY, LONG_AGO], [LATELY, LONG_AGO]]);
+  });
+
+  it.each([
+    ['no time, as by an earlier release', () => undefined],
+    ['a time that is no number', () => String(clock)],
+  ])('is long ago where the journal has it with %s', async (_what, recordedAt) => {
+    const { requestDigest } = call(0);
+    await ledger.recordServed(call(0));
+    const entry = { type: 'landed', batchId: null, tx: null, digests: [requestDigest], counted: {}, recordedAt: recordedAt() };
+    await appendFile(join(dir, 'seller-ledger.jsonl'), `${JSON.stringify(entry)}\n`);
+    const reread = await readBack();
+    expect([reread.stateOf(requestDigest), says(reread)]).toEqual(['landed', LONG_AGO]);
   });
 });

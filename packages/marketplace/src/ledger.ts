@@ -113,7 +113,11 @@ type Entry =
   | ({ type: 'served' } & ServedCall)
   | { type: 'sent'; batchId: string; epoch: number; at: number; hash: string; wallet: string; nonce: number | null; digests: string[]; signedTx?: string }
   | { type: 'speedup'; batchId: string; hash: string }
-  | { type: 'landed'; batchId: string | null; tx: { hash: string; blockNumber: number; gasUsed: string; gasPrice?: string } | null; digests: string[]; counted: Record<string, string> }
+  | {
+    type: 'landed'; batchId: string | null; tx: { hash: string; blockNumber: number; gasUsed: string; gasPrice?: string } | null; digests: string[]; counted: Record<string, string>;
+    /** When it was recorded, by this host's clock, in ms: none in entries of earlier releases. */
+    recordedAt?: number;
+  }
   | { type: 'reverted'; batchId: string }
   | { type: 'refused'; digest: string; fault: string }
   | { type: 'missed'; digests: string[] }
@@ -152,6 +156,17 @@ interface CallState {
 
 const isOpen = (state: ReceiptState) => state === 'served' || state === 'sent';
 
+const budgetKey = (subscriptionId: string, budgetIndex: number) => `${subscriptionId}:${budgetIndex}`;
+
+const sumOf = (values: Iterable<bigint>): bigint => {
+  let sum = 0n;
+  for (const value of values) sum += value;
+  return sum;
+};
+
+/** What the receipts of these calls are worth. */
+const worthOf = (calls: readonly ServedCall[]): bigint => sumOf(calls.map(({ receipt }) => BigInt(receipt.valueWei)));
+
 /**
  * Read errors for which the journal stays where it is and the load fails: those that may pass (the disk, or too
  * many open files), and a permission the operator can restore, whose journal still holds the epoch's receipts.
@@ -159,6 +174,15 @@ const isOpen = (state: ReceiptState) => state === 'served' || state === 'sent';
 const KEEPING_READ_ERRORS = new Set(['EAGAIN', 'EBUSY', 'EINTR', 'EIO', 'EMFILE', 'ENFILE', 'ENOMEM', 'EACCES', 'EPERM']);
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * How long a receipt recorded as landed is one that landed lately, in ms, also over a restart: a balance read by then may
+ * lack it still, from an endpoint that is behind. One further behind than that would be of no use to a node at all.
+ */
+const LATELY_MS = 10 * 60_000;
+
+/** A call as its budget counts it while it is served. */
+type HeldCall = Pick<ServedCall, 'requestDigest' | 'subscriptionId' | 'budgetIndex'>;
 
 export class SellerLedger {
   private readonly journal: Journal<unknown>;
@@ -169,6 +193,13 @@ export class SellerLedger {
   private readonly nonces = new Map<string, Map<string, string>>();
   /** subscription id and budget index => the value of its receipts served or sent. */
   private readonly open = new Map<string, bigint>();
+  /** The receipts that landed lately, and any that did before and were not dropped yet, by request digest (`landedLately`). */
+  private readonly lately = new Map<string, { call: ServedCall; at: number }>();
+  /**
+   * subscription id and budget index => its calls being served, by request digest, each at the most it may cost. In
+   * memory alone: a call that a stop cuts short has no receipt, and owes nothing.
+   */
+  private readonly serving = new Map<string, Map<string, bigint>>();
 
   constructor(dir: string, private readonly log?: (message: string) => void) {
     this.journal = new Journal(join(dir, 'seller-ledger.jsonl'));
@@ -228,7 +259,34 @@ export class SellerLedger {
 
   /** The value of a budget's receipts that have not landed, nor been refused or missed. */
   unlanded(subscriptionId: string, budgetIndex: number): bigint {
-    return this.open.get(`${subscriptionId}:${budgetIndex}`) ?? 0n;
+    return this.open.get(budgetKey(subscriptionId, budgetIndex)) ?? 0n;
+  }
+
+  /** What a budget's calls may still take of it: its receipts not landed, and the most its calls being served may cost. */
+  owed(subscriptionId: string, budgetIndex: number): bigint {
+    return this.unlanded(subscriptionId, budgetIndex) + sumOf(this.serving.get(budgetKey(subscriptionId, budgetIndex))?.values() ?? []);
+  }
+
+  /**
+   * A budget's calls whose receipts landed lately: a balance may lack those that had when its read began, however long that
+   * takes. With them come the ones that had `before`, at such a moment, even if that is long ago by now.
+   */
+  landedLately(subscriptionId: string, budgetIndex: number, before: readonly ServedCall[] = []): ServedCall[] {
+    const longAgo = Date.now() - LATELY_MS;
+    for (const [digest, { at }] of this.lately) if (at <= longAgo) this.lately.delete(digest);
+    const now = [...this.lately.values()].map(({ call }) => call)
+      .filter((call) => call.subscriptionId === subscriptionId && call.budgetIndex === budgetIndex);
+    return [...new Map([...before, ...now].map((call) => [call.requestDigest, call])).values()];
+  }
+
+  /** A budget's receipts that a balance may have or lack: those not recorded as `landed`, and those `landedLately` gives. */
+  receiptsOf(subscriptionId: string, budgetIndex: number, before: readonly ServedCall[]): { call: ServedCall; landed: boolean }[] {
+    const open = [...(this.nonces.get(subscriptionId)?.values() ?? [])].flatMap((digest) => this.calls.get(digest) ?? [])
+      .filter(({ call, state }) => call.budgetIndex === budgetIndex && isOpen(state));
+    return [
+      ...open.map(({ call }) => ({ call, landed: false })),
+      ...this.landedLately(subscriptionId, budgetIndex, before).map((call) => ({ call, landed: true })),
+    ];
   }
 
   /** The calls in `state`, of `epoch` or of every epoch. */
@@ -308,6 +366,36 @@ export class SellerLedger {
 
   // -------------------------------------------------------------- writes
 
+  /**
+   * Count a call to serve at the most it may cost, until its receipt is recorded or it is let go (`letGo`), if its budget
+   * covers that beside what the budget's other calls may still take. `left` is the budget's balance, and `before` the
+   * receipts that had `landedLately` when its read began. It may lack them, or any that landed since: `'unsure'` when it
+   * would not cover the call then. With `used`, the budget's receipts (`receiptsOf`) known to be in the balance, every other
+   * one counts as not in it.
+   */
+  hold(
+    { requestDigest, subscriptionId, budgetIndex, maxValueWei }: HeldCall & { maxValueWei: bigint },
+    left: bigint, before: readonly ServedCall[], used?: ReadonlySet<string>,
+  ): 'held' | 'short' | 'unsure' {
+    const budget = budgetKey(subscriptionId, budgetIndex);
+    const serving = this.serving.get(budget) ?? new Map<string, bigint>();
+    const lacking = used && this.receiptsOf(subscriptionId, budgetIndex, before).map(({ call }) => call).filter((call) => !used.has(call.requestDigest));
+    const over = left - (lacking ? worthOf(lacking) : this.unlanded(subscriptionId, budgetIndex)) - sumOf(serving.values()) - maxValueWei;
+    if (over < 0n) return 'short';
+    if (!lacking && over < worthOf(this.landedLately(subscriptionId, budgetIndex, before))) return 'unsure';
+    this.serving.set(budget, serving.set(requestDigest, maxValueWei));
+    return 'held';
+  }
+
+  /** A call no longer served: what it still held is given back. */
+  letGo({ requestDigest, subscriptionId, budgetIndex }: HeldCall): void {
+    const budget = budgetKey(subscriptionId, budgetIndex);
+    const calls = this.serving.get(budget);
+    calls?.delete(requestDigest);
+    if (calls?.size === 0) this.serving.delete(budget);
+  }
+
+  /** A call served, with its receipt, whose value counts from then in place of what the call held. */
   async recordServed(call: ServedCall): Promise<void> {
     await this.write({ type: 'served', ...call });
   }
@@ -330,7 +418,7 @@ export class SellerLedger {
   async recordLanded(batchId: string | null, tx: LandedTx | null, digests: string[], counted: Record<string, string> = {}): Promise<void> {
     if (digests.length === 0 && !batchId) return;
     const landedTx = tx ? { hash: tx.hash, blockNumber: tx.blockNumber, gasUsed: tx.gasUsed.toString(), ...(tx.gasPrice === undefined ? {} : { gasPrice: tx.gasPrice.toString() }) } : null;
-    await this.write({ type: 'landed', batchId, tx: landedTx, digests, counted });
+    await this.write({ type: 'landed', batchId, tx: landedTx, digests, counted, recordedAt: Date.now() });
   }
 
   async recordReverted(batchId: string): Promise<void> {
@@ -361,7 +449,7 @@ export class SellerLedger {
         if (entry.type !== 'summary' && !(epoch !== undefined && ended.has(epoch))) kept.push(entry);
       }
       await this.journal.replace(kept);
-      for (const map of [this.calls, this.batches, this.summaries, this.nonces, this.open]) map.clear();
+      for (const map of [this.calls, this.batches, this.summaries, this.nonces, this.open, this.lately]) map.clear();
       for (const entry of kept) this.apply(entry);
     });
   }
@@ -398,6 +486,8 @@ export class SellerLedger {
         const index = this.nonces.get(call.subscriptionId) ?? new Map<string, string>();
         index.set(call.request.nonce, call.requestDigest);
         this.nonces.set(call.subscriptionId, index);
+        // In one step, so a check of the budget meanwhile counts the call once: at what it held, or at its receipt's value.
+        this.letGo(call);
         this.addOpen(call, 1n);
         return;
       }
@@ -428,6 +518,8 @@ export class SellerLedger {
             ...(counted === undefined ? {} : { counted: BigInt(counted) }),
             ...(batch?.txHash ? { tx: batch.txHash } : {}),
           });
+          // In the step that ends its counting as owed, so a check of the budget counts it as the one or the other.
+          this.landedAt(d, entry.recordedAt);
         }
         return;
       }
@@ -461,13 +553,19 @@ export class SellerLedger {
     this.calls.set(digest, { ...c, state, ...more });
   }
 
+  /** A receipt was recorded as landed `at` a time. Where the journal has none, that was long ago. */
+  private landedAt(digest: string, at: unknown): void {
+    const call = this.served(digest);
+    if (call && isWhole(at)) this.lately.set(digest, { call, at });
+  }
+
   /** The value of the receipts these digests name, as a decimal string of wei. */
   private valueOf(digests: readonly string[]): string {
     return digests.reduce((v, d) => v + BigInt(this.calls.get(d)?.call.receipt.valueWei ?? '0'), 0n).toString();
   }
 
   private addOpen(call: ServedCall, sign: bigint): void {
-    const key = `${call.subscriptionId}:${call.budgetIndex}`;
+    const key = budgetKey(call.subscriptionId, call.budgetIndex);
     this.open.set(key, (this.open.get(key) ?? 0n) + sign * BigInt(call.receipt.valueWei));
   }
 }

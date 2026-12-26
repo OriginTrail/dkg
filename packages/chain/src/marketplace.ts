@@ -481,6 +481,8 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
+  /** Open a fresh view of the settlement for a look at it: at the newest block, unless another is asked for. Fails as `SettlementUnreadable` says. */
+  settlementSnapshot(look?: SettlementLook): Promise<SettlementView>;
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
   getConvictionAccountLockDurationEpochs: AdapterMethod<'getConvictionAccountLockDurationEpochs'>;
   getPublishingConvictionAgents: AdapterMethod<'getPublishingConvictionAgents'>;
@@ -495,6 +497,9 @@ export interface MarketplaceChainAdapter extends MarketplaceChain {
   getKnowledgeAssetUpdateContext: AdapterMethod<'getKnowledgeAssetUpdateContext'>;
   getRequiredPublishTokenAmount: AdapterMethod<'getRequiredPublishTokenAmount'>;
 }
+
+/** What `readAtSettlement` reads: the settlement at one block. */
+export type SettlementSource = Pick<MarketplaceChainAdapter, 'settlementSnapshot'>;
 
 /** The marketplace's one member of `ChainAdapter`. */
 export interface MarketplaceCapability {
@@ -680,4 +685,62 @@ export function receiptBatchFaultOf(
   const args = Array.from((err as { revert: { args: ArrayLike<unknown> } }).revert.args, Number);
   const fault = RECEIPT_BATCH_FAULTS[args[args.length - 1]!] ?? 'None';
   return { groupIndex: args[0]!, itemIndex: name === 'ReceiptFault' ? args[1]! : null, fault };
+}
+
+/**
+ * A look at the settlement, at one block: the `newest`, by its hash; an `older` one by its hash, which every endpoint should
+ * have by now; or that one by its number (`numbered`), for endpoints that take no hash.
+ */
+export type SettlementLook = 'newest' | 'older' | 'numbered';
+
+/** A block the settlement was read at, and the storage contract it was read from. */
+export interface SettlementAnchor {
+  readonly number: number;
+  readonly hash: string;
+  readonly storage: string;
+}
+
+/** The block a view reads at, and what is behind it. */
+export interface SettlementAncestry {
+  readonly anchor: SettlementAnchor;
+  /**
+   * Whether its block is `earlier`, or comes after it on the same chain, with the same storage: a nonce used there is
+   * used here too. `false` also where no endpoint has both blocks.
+   */
+  follows(earlier: SettlementAnchor): Promise<boolean>;
+}
+
+/** Every read belongs to one anchored block. Confirm the anchor before using the result. */
+export type SettlementView = Pick<MarketplaceChain, 'budgetLeft' | 'nonceWord' | 'budgetUsed'> & {
+  verifyCanonical(): Promise<void>;
+  /** Nothing read from a view without it says anything of a later view. */
+  readonly ancestry?: SettlementAncestry;
+};
+
+/** What was read does not belong together: its block changed meanwhile, or what the settlement is bound to. */
+export class SettlementChanged extends Error {}
+
+/** An endpoint has another block at the height that was read. Which of the two stays cannot be told, so neither counts. */
+export class SettlementForked extends SettlementChanged {}
+
+/**
+ * Why no endpoint answers at a look's block: one says that it takes no such reference (`unsupported`), each lacks the block
+ * or cannot read there yet (`behind`), or neither can be told (`unknown`).
+ */
+export type UnreadableReason = 'unsupported' | 'behind' | 'unknown';
+
+/** No endpoint answers at a look's block. Which one `readAtSettlement` takes next is by the reason. */
+export class SettlementUnreadable extends Error {
+  constructor(message: string, readonly reason: UnreadableReason, options?: ErrorOptions) {
+    super(message, options);
+  }
+}
+
+/**
+ * A read of the settlement at one block. `anchored`, by the block's hash: every answer is of that block. `rechecked`, by its
+ * number: the endpoint had that block before and after each answer, which another node behind the same address may have given.
+ */
+export interface SettlementRead {
+  readonly evidence: 'anchored' | 'rechecked';
+  readonly reader: SettlementView;
 }

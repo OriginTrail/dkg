@@ -24,6 +24,7 @@
 
 import { ethers, type Contract, type JsonRpcProvider } from 'ethers';
 import type { TxResult } from './chain-adapter.js';
+import { settlementReader } from './marketplace-settlement-reader.js';
 import { storageDomainHistory } from './marketplace-domain-history.js';
 import { loadAbi } from './evm-adapter-abi.js';
 import { enrichEvmError } from './evm-adapter-errors.js';
@@ -59,6 +60,7 @@ import {
   type ReceiptsLanded,
   type ServiceBudget,
   type ServiceSpending,
+  type SettlementLook,
   type Subscription,
   type SubscriptionFunding,
   type SubscriptionTopUp,
@@ -153,7 +155,6 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     yield* storageDomainHistory(blocks, this.hubAddress, await this.getEvmChainId(),
       read => this.readTipProvider('historical marketplace domains', read));
   }
-
   async getMarketplaceContracts(): Promise<MarketplaceContracts> {
     await this.init();
     const contracts = await Promise.all([
@@ -176,7 +177,6 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
       grantDomain: grantDomain(chainId, ss!),
     };
   }
-
   async getEpochTimes(): Promise<EpochTimes> {
     await this.init();
     const chronos = await this.resolveContract('Chronos');
@@ -198,7 +198,6 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
       () => this.resolveContract('ServiceSubscriptions'), 'setServiceSpending', [accountId, enabled], opts,
     ));
   }
-
   async addBuyer(
     terms: BuyerGrantTerms,
     ownerSignature: string,
@@ -210,7 +209,6 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
       () => this.resolveContract('ServiceSubscriptions'), 'addBuyer', [t, ownerSignature, buyerSignature], opts,
     ));
   }
-
   async removeBuyer(accountId: bigint, buyer: string, opts?: MarketplaceWriteOptions): Promise<TxResult> {
     return txResultOf(await this.marketplaceSend(
       () => this.resolveContract('ServiceSubscriptions'), 'removeBuyer', [accountId, buyer], opts,
@@ -634,20 +632,20 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
     return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
-
-
+  async settlementSnapshot(look?: SettlementLook) {
+    await this.init();
+    return settlementReader(this.hubAddress, (label, read, opts) => this.readTipProvider(label, read, opts), look);
+  }
   async budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint> {
     await this.init();
     const qs = await this.resolveContract('QueryInferenceSettlement');
     return BigInt(await this.readContract(qs, 'queryInferenceSettlement.budgetLeft', 'budgetLeft', subscriptionId, budgetIndex));
   }
-
   async stakeFactor(identityId: bigint): Promise<bigint> {
     await this.init();
     const qs = await this.resolveContract('QueryInferenceSettlement');
     return BigInt(await this.readContract(qs, 'queryInferenceSettlement.stakeFactor', 'stakeFactor', identityId));
   }
-
   async epochPool(epoch: number): Promise<bigint> {
     await this.init();
     const qs = await this.resolveContract('QueryInferenceSettlement');
@@ -668,7 +666,6 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const s = await this.readContract(qis, 'queryInferenceStorage.batchState', 'batchState');
     return { activationEpoch: Number(s.activation), paused: Boolean(s.isPaused), maxGroups: Number(s.maxGroups), maxItems: Number(s.maxItems) };
   }
-
   async nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint> {
     await this.init();
     const qis = await this.resolveContract('QueryInferenceStorage');
