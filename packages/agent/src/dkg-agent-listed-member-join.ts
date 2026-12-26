@@ -219,6 +219,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       joinRequests: (contextGraphId) => (
         this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()])
       ),
+      holdsKeyOf: (agentAddress) => Boolean(this.localAgents.get(agentAddress)?.privateKey),
       resumeApproval: (contextGraphId, agentAddress, isNext) => (
         this.resumeListedMemberApproval(contextGraphId, agentAddress, isNext)
       ),

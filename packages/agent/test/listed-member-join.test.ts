@@ -29,6 +29,7 @@ function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
     hasConfirmedMetadata: vi.fn<ListedMemberJoinDeps['hasConfirmedMetadata']>(async () => false),
     resolveListing: vi.fn<ListedMemberJoinDeps['resolveListing']>(async () => ({ kind: 'listed', agents: [AGENT] })),
     joinRequests: vi.fn<ListedMemberJoinDeps['joinRequests']>(async () => requests),
+    holdsKeyOf: vi.fn<ListedMemberJoinDeps['holdsKeyOf']>(() => true),
     resumeApproval: vi.fn<ListedMemberJoinDeps['resumeApproval']>(
       async (graph, _agent, isNext): Promise<boolean> => isNext(await deps.joinRequests(graph)),
     ),
@@ -256,6 +257,24 @@ describe('ListedMemberJoiner', () => {
       expect(resumed()).toEqual(approved ? [[GRAPH, OTHER_AGENT]] : []);
     }
   });
+
+  // Such an agent is never among the listed ones, also when the curator has added it.
+  it.each(['pending', 'approved', 'rejected'] as const)(
+    'leaves it to the user when their request, which is %s, is for an agent that signs elsewhere', async (status) => {
+      const { deps, joiner } = setup({
+        joinRequests: async () => [byHand(OTHER_AGENT, status), bySelf(AGENT, 'pending')],
+        holdsKeyOf: (agent) => agent !== OTHER_AGENT,
+      });
+      joiner.request(GRAPH);
+      await firstAttempt();
+      expect(deps.log.info.mock.calls.map(String)).toEqual([
+        expect.stringMatching(new RegExp(`^Agent ${OTHER_AGENT} .*does not hold its key.*agent ${AGENT}.*request-join`)),
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(deps.curatorPeerCandidates).not.toHaveBeenCalled();
+      expect(deps.resumeApproval).not.toHaveBeenCalled();
+    },
+  );
 
   it('tells the user of each agent that they ask for and that is not listed', async () => {
     let requests = [byHand(OTHER_AGENT, 'pending', 1)];

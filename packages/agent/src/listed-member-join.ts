@@ -25,10 +25,10 @@
  * The agent the user asked for by hand comes before one the node chose
  * (`joinRequestOfUser`), also once the node's was approved: the node goes on
  * with a listed one, and while the list does not name it, asks for nobody else
- * and looks again, because the curator may still add it. If the curator
- * rejected it, the node still goes on with an approval it has, but asks for
- * nobody else. A request the node made by itself for an agent that has left the
- * list no longer counts.
+ * and looks again, because the curator may still add it. One whose key this node
+ * does not hold is left to the user. If the curator rejected it, the node still
+ * goes on with an approval it has, but asks for nobody else. A request the node
+ * made by itself for an agent that has left the list no longer counts.
  */
 
 import {
@@ -89,6 +89,8 @@ export interface ListedMemberJoinDeps {
   hasConfirmedMetadata(contextGraphId: string, signal: AbortSignal): Promise<boolean>;
   /** This node's join requests for the graph, also those of agents that are not listed. */
   joinRequests(contextGraphId: string): Promise<readonly RequesterJoinRequestSummary[]>;
+  /** Whether this node can sign for one of its agents. For one that signs elsewhere the user sends the request. */
+  holdsKeyOf(agentAddress: string): boolean;
   /**
    * Go on with a request the curator approved while the graph's metadata is
    * missing. Resolves false, and changes nothing, when `isNext` says no at the
@@ -146,7 +148,7 @@ type NextStep =
   | { readonly kind: 'resume'; readonly agentAddress: string }
   /** The user asked for this agent, which is not one of them. Until the curator adds it, no other is asked for. */
   | { readonly kind: 'unlisted'; readonly agentAddress: string; readonly notice: string }
-  /** The curator rejected the request that counts, so only the user can go on. */
+  /** Only the user can go on: the curator rejected the request that counts, or this node cannot sign for its agent. */
   | { readonly kind: 'stop'; readonly notice: string };
 
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -163,6 +165,7 @@ function nextStep(
   contextGraphId: string,
   listed: readonly [string, ...string[]],
   requests: readonly RequesterJoinRequestSummary[],
+  holdsKeyOf: ListedMemberJoinDeps['holdsKeyOf'],
 ): NextStep {
   const place = new Map(listed.map((address, index) => [address.toLowerCase(), index]));
   const placeOf = ({ agentAddress }: RequesterJoinRequestSummary) => place.get(agentAddress.toLowerCase()) ?? -1;
@@ -186,8 +189,15 @@ function nextStep(
   const byHand = 'use "dkg context-graph request-join" with the peer id of the curator\'s node';
   if (!isListed(request)) {
     const had = { approved: 'was approved for', pending: 'asked to join', rejected: 'was rejected for' }[status];
-    const notice = `Agent ${agentAddress} ${had} private context graph "${contextGraphId}", but its member list names `
-      + `agent ${listed[0]}. To join with that agent, ${byHand}`;
+    const asked = `Agent ${agentAddress} ${had} private context graph "${contextGraphId}"`;
+    if (!holdsKeyOf(agentAddress)) {
+      return {
+        kind: 'stop',
+        notice: `${asked}, but this node does not hold its key, so it cannot go on by itself. `
+          + `To join with agent ${listed[0]}, which is on the member list, ${byHand}`,
+      };
+    }
+    const notice = `${asked}, but its member list names agent ${listed[0]}. To join with that agent, ${byHand}`;
     if (status === 'rejected') return { kind: 'stop', notice };
     return {
       kind: 'unlisted', agentAddress,
@@ -303,7 +313,7 @@ export class ListedMemberJoiner {
   async #joinListed(contextGraphId: string, graph: WaitingGraph, listed: readonly [string, ...string[]]): Promise<Outcome> {
     const deps = this.#deps;
     const signal = this.#signal;
-    const next = nextStep(contextGraphId, listed, await deps.joinRequests(contextGraphId));
+    const next = nextStep(contextGraphId, listed, await deps.joinRequests(contextGraphId), deps.holdsKeyOf);
     if (next.kind === 'stop') {
       deps.log.info(next.notice);
       return DONE;
@@ -321,7 +331,7 @@ export class ListedMemberJoiner {
     const isWanted = () => !signal.aborted && deps.isWaiting(contextGraphId);
     const isNext: IsNextJoinRequest = (requests) => {
       if (!isWanted()) return false;
-      const now = nextStep(contextGraphId, listed, requests);
+      const now = nextStep(contextGraphId, listed, requests, deps.holdsKeyOf);
       return now.kind === next.kind && now.agentAddress === agentAddress;
     };
     // Nothing failed, and the next attempt goes by what happened.

@@ -695,8 +695,9 @@ describe('what the user chose, across a join the node does by itself', () => {
   }, 120_000);
 
   it.each([
-    ['', false], [', although the curator approved the listed one before', true],
-  ])('leaves the graph to the user who asked for an agent that is not listed%s', async (_when, approvedBefore) => {
+    ['is not listed', false, true], ['is not listed, although the curator approved the listed one before', true, true],
+    ['signs elsewhere', false, false],
+  ])('leaves the graph to the user who asked for an agent that %s', async (_which, approvedBefore, holdsKey) => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const member = await startNode('Member', chain);
@@ -721,11 +722,14 @@ describe('what the user chose, across a join the node does by itself', () => {
     );
     expect((await member.agent.readRequesterJoinRequestSummaries(contextGraphId, [member.address, second])).at(-1))
       .toEqual({ agentAddress: second, status: 'pending', agentChosenByUser: true, sentAt: expect.any(Number) });
+    if (!holdsKey) member.agent.localAgents.get(second)!.privateKey = undefined;
     const asked = proofQuestionsOf(member.agent);
     const recovered = vi.spyOn(member.agent, 'recoverPendingJoinApprovalMetadata');
     await subscribeAndLook(
       member.agent, contextGraphId, onChainId,
-      { kind: 'listed', agents: [member.address] }, `Agent ${second} asked to join`,
+      { kind: 'listed', agents: [member.address] },
+      `Agent ${second} asked to join private context graph "${contextGraphId}", but ${
+        holdsKey ? `its member list names agent ${member.address}` : 'this node does not hold its key'}`,
     );
     expect(asked()).toEqual([]);
     expect(recovered).not.toHaveBeenCalled();
