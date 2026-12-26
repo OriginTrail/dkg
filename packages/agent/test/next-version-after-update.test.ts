@@ -28,7 +28,7 @@ const GRAPH = 'next-version-cg';
 const ON_CHAIN_ID = '55';
 const kaId = (BigInt(AUTHOR) << 96n) | 7n;
 const ual = `did:dkg:otp:20430/${AUTHOR}/7`;
-const publisherPeer = 'publisher-peer';
+const publisherPeer = 'publisher-peer', otherPeer = 'other-peer';
 
 const graphOf = (layer: MemoryLayer, version: number) => knowledgeAssetLayerGraphUri(GRAPH, layer, createGraphKnowledgeAssetScope(ual, version));
 const contentOf = (version: number, layer = MemoryLayer.VerifiableMemory): Quad[] =>
@@ -40,16 +40,16 @@ describe('the next version of an asset right after an update', () => {
   afterEach(async () => { vi.restoreAllMocks(); await agent?.stop().catch(() => undefined); agent = undefined; });
 
   /** A core whose graph is known, and whose asking peer answers an exact fetch with `answer`. */
-  async function startCore(answer: (version: number) => Promise<void> | void) {
+  async function startCore(answer: (version: number, peerId: string, asset: string) => Promise<void> | void) {
     const chain = new MockChainAdapter('otp:20430') as MockChainAdapter & Record<string, any>;
     agent = await DKGAgent.create({ name: 'NextVersionCore', chainAdapter: chain, nodeRole: 'core' });
     const core = agent as DKGAgent & Record<string, any>;
-    core.node = { peerId: '12D3KooWNextVersionCore', libp2p: { getPeers: () => [], getConnections: () => [{ remotePeer: { toString: () => publisherPeer } }] } };
+    core.node = { peerId: '12D3KooWNextVersionCore', libp2p: { getPeers: () => [], getConnections: () => [publisherPeer, otherPeer].map((id) => ({ remotePeer: { toString: () => id } })) } };
     chain.isContextGraphActiveOnChain = async () => true;
     chain.getContextGraphAccessPolicy = async () => 0;
     chain.getContextGraphNameHash = async () => ethers.keccak256(ethers.toUtf8Bytes(GRAPH)).toLowerCase();
     let onChain = 0;
-    const fetches = vi.fn(async (_peerId: string, _graph: string, _uals: readonly string[]) => { await answer(onChain); return { result: {}, disposition: 'found' }; });
+    const fetches = vi.fn(async (peerId: string, _graph: string, uals: readonly string[]) => { await answer(onChain, peerId, uals[0]!); return { result: {}, disposition: 'found' }; });
     Object.assign(core, {
       canReadContextGraph: async () => true, ensurePeerConnected: async () => {}, waitForSyncProtocol: async () => true,
       ensurePeerAdmittedForRecovery: async () => true, syncExactKnowledgeAssetsFromPeerDetailed: fetches,
@@ -92,7 +92,18 @@ describe('the next version of an asset right after an update', () => {
       await core.store.dropGraph(graphOf(MemoryLayer.SharedWorkingMemory, version));
       await core.store.insert(contentOf(version, MemoryLayer.SharedWorkingMemory));
     }
-    const fetched = async () => { await Promise.all(core.storageAckPriorVersionFlights.values()); };
+    const fetched = async () => {
+      await Promise.all(core.storageAckPriorVersionFlights.values());
+      await Promise.all(core.storageAckPriorVersionFetches.values());
+      expect(core.storageAckPriorVersionFetches.size).toBe(0);
+    };
+    /** `peerId` asks for the next version of `count` other assets, whose first version this core does not have. */
+    function othersAsked(count: number, peerId: string) {
+      for (let number = 100; number < 100 + count; number += 1) {
+        chain.__registerKC({ kaId: (BigInt(AUTHOR) << 96n) | BigInt(number), contextGraphId: BigInt(ON_CHAIN_ID), merkleRootHex: ethers.hexlify(rootOf(1)), chunks: [] });
+        core.promoteStorageAckPriorVersion({ contextGraphId: ON_CHAIN_ID, swmGraphId: GRAPH, kaUal: ual.replace(/7$/, `${number}`), assertionVersion: '1', requestingPeerId: peerId });
+      }
+    }
     /** Sign and mine every version up to `last`; the core has confirmed all but that one. */
     async function minedUpTo(last: number) {
       for (let version = 1; version <= last; version += 1) {
@@ -107,7 +118,7 @@ describe('the next version of an asset right after an update', () => {
         GRAPH <${graphOf(MemoryLayer.VerifiableMemory, 1)}> { ?asset ?is ?name } }`);
       return found.type === 'bindings' ? found.bindings.map(({ version, name }) => `${/\d+/.exec(version!)![0]}: ${name}`) : [];
     };
-    return { core, isSigned, newerContentArrives, minedUpTo, fetched, fetches, confirmed };
+    return { core, isSigned, othersAsked, newerContentArrives, minedUpTo, fetched, fetches, confirmed };
   }
 
   /** What a fetch stores once it has checked the peer's answer against the chain. */
@@ -168,5 +179,56 @@ describe('the next version of an asset right after an update', () => {
     await fetched();
     expect(fetches).toHaveBeenCalledTimes(1);
     expect(await isSigned(3)).toBe(true);
+  });
+
+  /** A fetch that ends when its time is over or the core stops. */
+  const never = () => new Promise<void>(() => {});
+
+  it('is signed while the most fetches of another peer are open, which have places of their own', async () => {
+    const { core, isSigned, othersAsked, minedUpTo, fetches } = await startCore((version, peerId) => peerId === otherPeer ? never() : store(version));
+    await minedUpTo(1);
+    othersAsked(8, otherPeer);
+    await vi.waitFor(() => expect(fetches.mock.calls.length).toBeGreaterThanOrEqual(4));
+    // This core holds the version before itself, and confirms it without a fetch.
+    expect(await isSigned(2)).toBe(false);
+    await vi.waitFor(async () => expect(await isSigned(2)).toBe(true), 3_000);
+    // At most four for one peer. The others were left out, and nothing of them stays.
+    expect(fetches).toHaveBeenCalledTimes(4);
+    expect([core.storageAckPriorVersionFetches.size, core.storageAckPriorVersionFlights.size, core.storageAckPriorVersionQueue.size]).toEqual([4, 0, 0]);
+    // None begins once the core stops.
+    core.coreHostRecordingsClosed = true;
+    core.startStorageAckPriorVersionFetch('asset', {}, publisherPeer);
+    expect(core.storageAckPriorVersionFetches.size).toBe(4);
+  });
+
+  it('stays signed when the held copy comes back before the fetch ends', async () => {
+    let goOn = () => {};
+    const { core, isSigned, newerContentArrives, minedUpTo, fetched, fetches, confirmed } = await startCore(async (version) => {
+      await new Promise<void>((resolve) => { goOn = resolve; });
+      await store(version);
+    });
+    await minedUpTo(2);
+    await newerContentArrives(3);
+    expect(await isSigned(3)).toBe(false);
+    await vi.waitFor(() => expect(fetches).toHaveBeenCalledTimes(1));
+    await newerContentArrives(2);
+    await vi.waitFor(async () => expect(await isSigned(3)).toBe(true), 3_000);
+    goOn();
+    await fetched();
+    expect(fetches).toHaveBeenCalledTimes(1);
+    expect(await confirmed()).toEqual(['2: "version 2"']);
+    // The copy of the version that was signed meanwhile is still there.
+    const held = await core.store.query(`SELECT ?o WHERE { GRAPH <${graphOf(MemoryLayer.SharedWorkingMemory, 3)}> { ?s ?p ?o } }`);
+    expect(held).toMatchObject({ bindings: [{ o: '"version 3"' }] });
+  });
+
+  it('is fetched from each peer that asks for it', async () => {
+    const { isSigned, newerContentArrives, minedUpTo, fetches } = await startCore((version, peerId) => peerId === otherPeer ? never() : store(version));
+    await minedUpTo(2);
+    await newerContentArrives(3);
+    expect(await isSigned(3, otherPeer)).toBe(false);
+    await vi.waitFor(() => expect(fetches).toHaveBeenCalledTimes(1));
+    await vi.waitFor(async () => expect(await isSigned(3)).toBe(true), 3_000);
+    expect(fetches.mock.calls.map(([peerId]) => peerId)).toEqual([otherPeer, publisherPeer]);
   });
 });

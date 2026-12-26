@@ -54,7 +54,7 @@ export interface StorageAckPriorVersionRequest {
   readonly kaUal: string;
   readonly assertionVersion: string;
   readonly subGraphName?: string;
-  /** The peer that asked for the signature. It publishes the asset, so it holds the version this core waits for. */
+  /** The peer that asked for the signature. The one that publishes the asset has the version this core waits for. */
   readonly requestingPeerId?: string;
 }
 

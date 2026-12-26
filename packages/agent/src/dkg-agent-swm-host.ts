@@ -3995,23 +3995,17 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (!isCurrent()) throw new VmReconcileQueueClosedError();
     // Exact-asset recovery is another VM materialization entry point and must
     // not trust the persisted subscription bit as membership proof.
-    const authorityRead = (async () => {
-      try {
-        return await withRpcUsageSite(
-          CG_AUTH_RPC_SITES.exactAssetFetch,
-          () => this.canReadContextGraph(localCgId, {
-            allowSubscriptionFallback: false,
-            signal,
-          }),
-        );
-      } finally {
-        // A bounded caller may return while shared durable index work remains.
-        // Keep that physical read in the VM lifecycle drain before releasing
-        // the exact-asset worker.
-        await this.chain.contextGraphAuthorityIndexRevisionReader?.whenIdle();
-      }
-    })();
-    this.workLifetime.track(authorityRead);
+    const authorityRead = (async () => withRpcUsageSite(
+      CG_AUTH_RPC_SITES.exactAssetFetch,
+      () => this.canReadContextGraph(localCgId, {
+        allowSubscriptionFallback: false,
+        signal,
+      }),
+    ))();
+    // Shared index work can go on after the answer, also for other graphs. The
+    // lifecycle drain waits for it, the fetch only for its own answer.
+    const whenIndexIdle = async () => { await this.chain.contextGraphAuthorityIndexRevisionReader?.whenIdle(); };
+    this.workLifetime.track(authorityRead.then(whenIndexIdle, whenIndexIdle));
     const canRead = await raceVmReconcileAbort(authorityRead, signal).catch(() => false);
     if (!isCurrent()) throw new VmReconcileQueueClosedError();
     if (!canRead) throw new ContextGraphNotFoundError(localCgId);

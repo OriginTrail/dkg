@@ -82,7 +82,10 @@ const STORAGE_ACK_LEDGER_TOUCHED_GRAPHS: readonly string[] =
   Object.freeze([STORAGE_ACK_LEDGER_GRAPH]);
 /** Per-asset promotions requested by declined update ACKs that run at once. */
 const PRIOR_VERSION_PROMOTION_CONCURRENCY = 8;
-/** One asking peer keeps a slot no longer than this; a publisher asks again for about 25 s. */
+/** Fetches of such versions from the peers that ask have places of their own, so that a promotion never waits for a peer. */
+const PRIOR_VERSION_FETCH_CONCURRENCY = 8;
+const PRIOR_VERSION_FETCHES_PER_PEER = 4;
+/** The longest one fetch keeps its place; a publisher asks again for about 25 s. */
 const PRIOR_VERSION_FETCH_TIMEOUT_MS = 15_000;
 /** Further requests queue (single-flight per asset); beyond this they are left to the lanes. */
 const PRIOR_VERSION_PROMOTION_QUEUE_MAX = 512;
@@ -1163,8 +1166,8 @@ export class VmPromotionMethods extends DKGAgentBase {
   /**
    * An update ACK was declined because the version it would replace is not in
    * this core's VM yet. That version is registered on chain (an update needs
-   * it), so promote it now with a per-asset reconcile, or fetch it from the
-   * asking peer when this core's copy is gone. A publisher is waiting
+   * it), so promote it now with a per-asset reconcile. When this core's copy
+   * is gone, a fetch from the asking peer follows. A publisher is waiting
    * on this (about 31 s of retries on 10.0.18), so it runs in the foreground
    * RPC class at authority admission priority and the normal store lane,
    * ahead of the background catch-up walk. Single-flight per asset, a few at
@@ -1216,9 +1219,9 @@ export class VmPromotionMethods extends DKGAgentBase {
       ];
       this.storageAckPriorVersionQueue.delete(key);
       const flight: Promise<unknown> = this.runStorageAckPriorVersionPromotion(
-        async () => await this.reconcileStorageAckCopy(next.candidate, next.onChainId)
-          || await this.fetchStorageAckPriorVersion(next.candidate, next.requestingPeerId),
+        () => this.reconcileStorageAckCopy(next.candidate, next.onChainId),
       )
+        .then((isHeld) => { if (!isHeld) this.startStorageAckPriorVersionFetch(key, next.candidate, next.requestingPeerId); })
         .catch(() => false)
         .finally(() => {
           if (this.storageAckPriorVersionFlights.get(key) === flight) {
@@ -1230,17 +1233,30 @@ export class VmPromotionMethods extends DKGAgentBase {
     }
   }
 
+  /** Without a free place the fetch is left out: the next request for the signature tries again. */
+  startStorageAckPriorVersionFetch(
+    this: DKGAgent, assetKey: string, candidate: StorageAckLedgerCandidate, peerId: string | undefined,
+  ): void {
+    if (!peerId || peerId === this.peerId || !this.vmPromotionAuditActive()) return;
+    const fetches = this.storageAckPriorVersionFetches;
+    const ofPeer = `${peerId}\0`, key = `${ofPeer}${assetKey}`;
+    if (fetches.has(key) || fetches.size >= PRIOR_VERSION_FETCH_CONCURRENCY) return;
+    if ([...fetches.keys()].filter((other) => other.startsWith(ofPeer)).length >= PRIOR_VERSION_FETCHES_PER_PEER) return;
+    fetches.set(key, this.runStorageAckPriorVersionPromotion(() => this.fetchStorageAckPriorVersion(candidate, peerId))
+      .catch(() => false)
+      .finally(() => { fetches.delete(key); }));
+  }
+
   /**
    * The held copy is not the version on chain any more: newer shared content
-   * replaced it before this core had confirmed it. The peer that asks for the
-   * next signature has published that version, so fetch it from there. The
+   * replaced it before this core had confirmed it. The publisher asks for the
+   * next signature and has that version, so fetch it from the asking peer. The
    * exact fetch checks the content against the chain's root and version before
    * it stores anything. Returns whether this core now holds the version.
    */
   async fetchStorageAckPriorVersion(
-    this: DKGAgent, { namespace, kaUal, assertionVersion }: StorageAckLedgerCandidate, peerId: string | undefined,
+    this: DKGAgent, { namespace, kaUal, assertionVersion }: StorageAckLedgerCandidate, peerId: string,
   ): Promise<boolean> {
-    if (!peerId || peerId === this.peerId) return false;
     const label = `Fetch of version ${assertionVersion} of ${kaUal} from ${peerId.slice(-8)}, which asks for a signature for the next one,`;
     let outcome = 'did not bring it';
     try {
