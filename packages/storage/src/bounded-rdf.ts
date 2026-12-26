@@ -225,10 +225,6 @@ async function readExactGraphSingleResult(
     || options.expectedQuadCount > EXACT_GRAPH_EXPORT_MAX_ROWS
     || !supportsBoundedExactGraphExport(store)) return null;
   const { graph, expectedQuadCount, maxQuadCount, maxNQuadsBytes } = exactGraphReadLimits(graphIri, options);
-  const countOptions = {
-    ...options.queryOptions,
-    maxResponseBytes: Math.min(options.queryOptions?.maxResponseBytes ?? 64 * 1024, 64 * 1024),
-  };
   // The bounded SELECT validates the exact row count with an overflow sentinel.
   // A separate preflight COUNT would repeat that check. Keep the postflight count
   // to detect changes after the payload; fallback restarts with its own fences.
@@ -242,7 +238,7 @@ async function readExactGraphSingleResult(
     },
   });
   if (payload.status === 'refused') return null;
-  await verifyExactGraphCount(store, graph, expectedQuadCount, maxQuadCount, countOptions);
+  await verifyExactGraphCount(store, graph, expectedQuadCount, maxQuadCount, exactGraphCountOptions(options));
   return payload.quads;
 }
 
@@ -267,6 +263,27 @@ export async function readExactGraphPagedWithDiscoveredCount(
   options: ReadExactGraphPagedWithDiscoveredCountOptions = {},
 ): Promise<Quad[]> {
   return readExactGraphPagedInternal(store, graphIri, options);
+}
+
+/**
+ * The same for a caller that wants the graph in one unsorted answer. The rows
+ * have no order. A store that cannot limit its answers before it builds them,
+ * and a graph beyond the limits of one answer, are read in pages.
+ */
+export async function readExactGraphWithDiscoveredCount(
+  store: TripleStore,
+  graphIri: string,
+  options: ReadExactGraphPagedWithDiscoveredCountOptions = {},
+): Promise<Quad[]> {
+  // The pages find the count themselves.
+  if (!supportsBoundedExactGraphExport(store)) return readExactGraphPagedInternal(store, graphIri, options);
+  const { graph, maxQuadCount } = exactGraphReadLimits(graphIri, options);
+  const expectedQuadCount = await verifyExactGraphCount(store, graph, undefined, maxQuadCount, exactGraphCountOptions(options));
+  return readExactGraph(store, graph, { ...options, expectedQuadCount, profile: 'bounded-single-result' });
+}
+
+function exactGraphCountOptions({ queryOptions }: Pick<ReadExactGraphPagedOptions, 'queryOptions'>): QueryOptions {
+  return { ...queryOptions, maxResponseBytes: Math.min(queryOptions?.maxResponseBytes ?? 64 * 1024, 64 * 1024) };
 }
 
 async function readExactGraphPagedInternal(

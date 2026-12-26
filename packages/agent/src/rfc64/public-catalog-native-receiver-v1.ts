@@ -67,7 +67,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   quadsToNQuads,
-  readExactGraphPaged,
+  readExactGraph,
   tryReplaceGraphAndSubjectAtomically,
   type TripleStore,
   invalidateSwmMaterializationWitness,
@@ -2399,7 +2399,8 @@ async function activateExactPublicProjection(
 
   let readBack;
   try {
-    readBack = await readExactGraphPaged(store, swmGraph, {
+    readBack = await readExactGraph(store, swmGraph, {
+      profile: 'bounded-single-result',
       expectedQuadCount: expectedTripleCount,
       maxQuadCount: expectedTripleCount,
       // The store may return a term in a longer form than the canonical one.
@@ -2411,7 +2412,7 @@ async function activateExactPublicProjection(
     fail('catalog-native-receiver-activation', 'exact SWM post-read failed', cause);
   }
   if (!readBackHoldsProjectionV1(projectionBytes, readBack)) {
-    const readBackText = `${quadsToNQuads(readBack)}\n`;
+    const readBackText = `${quadsToNQuads(readBack).split('\n').sort().join('\n')}\n`;
     const digest = (value: string) => createHash('sha256').update(value).digest('hex');
     fail(
       'catalog-native-receiver-activation',

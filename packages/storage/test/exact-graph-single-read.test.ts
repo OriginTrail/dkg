@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { BlazegraphStore, readExactGraph, type QueryOptions, type QueryResult } from '../src/index.js';
+import {
+  BlazegraphStore, OxigraphStore, readExactGraph, readExactGraphWithDiscoveredCount, SparqlHttpStore,
+  type QueryOptions, type QueryResult, type TripleStore,
+} from '../src/index.js';
+import { startOxigraphSparqlEndpoint } from './helpers/oxigraph-sparql-endpoint.js';
 
 const graph = 'urn:test:single-read';
 const row = { s: 'urn:s', p: 'urn:p', o: '"value"' };
@@ -62,5 +66,82 @@ describe('bounded exact graph verification', () => {
       queryOptions: { signal: controller.signal } }))
       .rejects.toThrow('cancelled verification');
     expect(query).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('an exact graph whose count the caller does not know', () => {
+  const quads = (count: number) => Array.from({ length: count }, (_, n) => (
+    { subject: `urn:s:${n}`, predicate: 'urn:p', object: `"line ${n}"`, graph }));
+  const sorted = (rows: { subject: string }[]) => [...rows].sort((a, b) => (a.subject < b.subject ? -1 : 1));
+  /** The questions a store gets: its counts, its unsorted reads and its pages. */
+  function asked(store: TripleStore) {
+    const query = vi.spyOn(store, 'query');
+    return () => query.mock.calls.map(([sparql]) => (
+      sparql.includes('COUNT(*)') ? 'count' : sparql.includes('CONSTRUCT') ? 'document' : sparql.includes('ORDER BY') ? 'page' : 'whole'));
+  }
+  async function onEndpoint(run: (store: TripleStore) => Promise<void>) {
+    const endpoint = await startOxigraphSparqlEndpoint();
+    try { await run(new SparqlHttpStore({ ...endpoint })); } finally { await endpoint.close(); }
+  }
+
+  it.each([0, 1, 600])('reads %i rows in one answer between two counts', async (count) => {
+    await onEndpoint(async (store) => {
+      await store.insert(quads(count));
+      const questions = asked(store);
+      const read = await readExactGraphWithDiscoveredCount(store, graph, { outputGraph: 'urn:out', queryOptions: { source: 'test' } });
+      expect(sorted(read)).toEqual(sorted(quads(count).map(quad => ({ ...quad, graph: 'urn:out' }))));
+      expect(questions()).toEqual(['count', 'whole', 'count']);
+      for (const [, options] of vi.mocked(store.query).mock.calls) expect(options?.source).toBe('test');
+    });
+  });
+
+  it('reads pages from a store that cannot limit its answers, without another count', async () => {
+    const store = new OxigraphStore();
+    await store.insert(quads(600));
+    const questions = asked(store);
+    expect(sorted(await readExactGraphWithDiscoveredCount(store, graph))).toEqual(sorted(quads(600)));
+    expect(questions()).toEqual(['count', 'page', 'page', 'page', 'count']);
+  });
+
+  it('starts again with pages where one answer is too large, and reads blank nodes in one document', async () => {
+    await onEndpoint(async (store) => {
+      const long = quads(18).map((quad, n) => ({ ...quad, object: `"${String(n).padEnd(10_000, 'x')}"` }));
+      await store.insert(long);
+      const questions = asked(store);
+      const queryOptions = { maxResponseBytes: 100_000 };
+      const pages = readExactGraphWithDiscoveredCount(store, graph, { queryOptions, pageSize: 5 });
+      expect(sorted(await pages)).toEqual(sorted(long));
+      expect(questions()).toEqual(['count', 'whole', 'count', 'page', 'page', 'page', 'page', 'count']);
+    });
+    await onEndpoint(async (store) => {
+      await store.insert([{ subject: '_:a', predicate: 'urn:p', object: '"value"', graph }]);
+      const questions = asked(store);
+      expect(await readExactGraphWithDiscoveredCount(store, graph)).toMatchObject([{ predicate: 'urn:p', object: '"value"', graph }]);
+      expect(questions()).toContain('document');
+    });
+  });
+
+  it('keeps the limits and the kinds of error of the pages', async () => {
+    const embedded = new OxigraphStore();
+    await embedded.insert(quads(3));
+    await onEndpoint(async (store) => {
+      await store.insert(quads(3));
+      for (const either of [store, embedded]) {
+        await expect(readExactGraphWithDiscoveredCount(either, graph, { maxQuadCount: 2 }))
+          .rejects.toMatchObject({ kind: 'limit', code: 'QUAD_COUNT_LIMIT_EXCEEDED', actual: 3, limit: 2 });
+        await expect(readExactGraphWithDiscoveredCount(either, graph, { maxNQuadsBytes: 60 }))
+          .rejects.toMatchObject({ kind: 'limit', code: 'NQUADS_BYTE_LIMIT_EXCEEDED', limit: 60 });
+      }
+      // A row that arrives after the first count.
+      const query = store.query.bind(store);
+      let isFirst = true;
+      vi.spyOn(store, 'query').mockImplementation(async (...args) => {
+        const result = await query(...args);
+        if (isFirst) { isFirst = false; await store.insert([{ ...quads(1)[0]!, object: '"late"' }]); }
+        return result;
+      });
+      await expect(readExactGraphWithDiscoveredCount(store, graph))
+        .rejects.toMatchObject({ kind: 'integrity', code: 'QUAD_COUNT_MISMATCH', expected: 3, actual: 4 });
+    });
   });
 });

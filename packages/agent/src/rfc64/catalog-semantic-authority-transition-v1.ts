@@ -22,8 +22,8 @@ import {
   deleteByPatternWithoutCount,
   invalidateSwmMaterializationWitness,
   quadsToNQuads,
-  readExactGraphPaged,
-  readExactGraphPagedWithDiscoveredCount,
+  readExactGraph,
+  readExactGraphWithDiscoveredCount,
   tryReplaceGraphAndSubjectAtomically,
   type Quad,
   type TripleStore,
@@ -381,7 +381,8 @@ async function assertExactSemanticTransitionPreimageV1(
   preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
 ): Promise<void> {
   const [graphQuads, sealQuads] = await Promise.all([
-    readExactGraphPaged(store, preimage.swmGraph, {
+    readExactGraph(store, preimage.swmGraph, {
+      profile: 'bounded-single-result',
       expectedQuadCount: preimage.graphQuads.length,
       maxQuadCount: MAX_TRANSITION_GRAPH_QUADS_V1,
       maxNQuadsBytes: MAX_TRANSITION_GRAPH_NQUADS_BYTES_V1,
@@ -402,7 +403,7 @@ async function assertExactSemanticTransitionPreimageV1(
 }
 
 function readExactTransitionGraphV1(store: TripleStore, swmGraph: string): Promise<Quad[]> {
-  return readExactGraphPagedWithDiscoveredCount(store, swmGraph, {
+  return readExactGraphWithDiscoveredCount(store, swmGraph, {
     maxQuadCount: MAX_TRANSITION_GRAPH_QUADS_V1,
     maxNQuadsBytes: MAX_TRANSITION_GRAPH_NQUADS_BYTES_V1,
     outputGraph: swmGraph,

@@ -14,9 +14,10 @@ import {
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
-import type { Quad } from '@origintrail-official/dkg-storage';
+import { SparqlHttpStore, type Quad } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
 
+import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import type { DKGAgent } from '../src/index.js';
 import { unchangedListedAssetV1 } from '../src/internal/unchanged-listed-asset.js';
 import type { Rfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
@@ -107,6 +108,7 @@ async function lists() {
   };
   return {
     agent,
+    record,
     share: async (share: Share) => record(await hold(agent, share)),
     /** Another asset of the author joins the list. */
     shareOther: async () => record(await seedDurableWorkspaceAssetV1(agent, 'other', 2n)),
@@ -143,7 +145,7 @@ async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store
     store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks,
     ...(store && { resolveColdBootstrapLegacySwmGraphAllowlist: async () => new Set([GRAPH]) }),
   }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
-  return { agent, receive };
+  return { agent, receive, store: store ?? agent.store };
 }
 
 describe('a list from before the share that a node holds', () => {
@@ -332,6 +334,7 @@ describe('a list that a node already holds', () => {
     const query = vi.spyOn(store, 'query');
     return {
       written,
+      reset: () => { written.length = 0; query.mockClear(); },
       reads: () => PLACES.map(graph => query.mock.calls.filter(([text]) => /^\s*SELECT \?s \?p \?o\s/.test(text) && text.includes(`<${graph}>`)).length),
     };
   }
@@ -441,6 +444,45 @@ describe('a list that a node already holds', () => {
     expect(inBetween).toEqual({ text: [], listed: undefined });
     expect(await holding(node.agent)).toEqual(has(OLD, OLD));
   }, 60_000);
+
+  describe.each([
+    ['in one query from a store that can limit its answers', 'http', 1],
+    ['in pages from one that cannot', 'embedded', 2],
+  ])('with more than one page of triples', (what, kind, queries) => {
+    it(`reads it ${what}`, async () => {
+      const author = await lists();
+      const quads = [...PROJECTION_QUADS, ...Array.from({ length: 300 }, (_, n) => textRow(`line ${n}`))];
+      const list = await author.record(await seedDurableWorkspaceAssetV1(author.agent, 'name', 1n, 'public', {
+        quads, seal: await authorSealV1(1n, '1', quads),
+      }));
+      const endpoint = kind === 'http' ? await startOxigraphSparqlEndpoint() : undefined;
+      try {
+        const node = await receiving(author.agent, `large-${kind}`, endpoint && new SparqlHttpStore({ ...endpoint, consistencyProfile: 'atomic-readback' }));
+        const rows = async () => (await node.store.query(`SELECT ?o WHERE { GRAPH <${GRAPH}> { ?s ?p ?o } } ORDER BY ?o`) as { bindings: unknown[] }).bindings;
+        const seen = watch(node.store);
+        await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 1 });
+        // One look at the empty place, and what was written is read back.
+        expect(seen.reads()[0]).toBe(1 + queries);
+        const listed = await rows();
+        expect(listed).toHaveLength(quads.length);
+
+        // The same list again: read, and left alone.
+        seen.reset();
+        await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'existing' });
+        expect([seen.written, seen.reads()[0]]).toEqual([[], queries]);
+
+        // A list that is taken back leaves what was there before it.
+        await node.store.insert([{ ...textRow('odd'), graph: GRAPH }]);
+        const odd = await rows();
+        seen.reset();
+        await expect(node.receive(list, async () => { throw new Error('not now'); })).rejects.toThrow();
+        expect(seen.reads()[0]).toBe(3 * queries);
+        expect(await rows()).toEqual(odd);
+      } finally {
+        await endpoint?.close();
+      }
+    }, 60_000);
+  });
 
   it('knows its content in the spelling of the store', () => {
     const row = (time: string): Quad => ({ subject: 'urn:a', predicate: 'urn:at', object: `"${time}"^^<http://www.w3.org/2001/XMLSchema#dateTime>`, graph: '' });
