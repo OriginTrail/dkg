@@ -157,6 +157,30 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
     expect(looked).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 4]);
   });
 
+  it.each([
+    { they: 'come next', got: 'something', again: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] },
+    { they: 'are left to the sweep', got: 'nothing', again: [] },
+  ])('$they when a pass that failed midway got $got and the one after it nothing', async ({ got, again }) => {
+    const looked: number[] = [];
+    const { deps } = makeDeps({
+      getKCCount: async () => 15,
+      maxOrdinalsPerPass: 10,
+      reconcileOrdinal: async (_cg, _onchain, ordinal) => {
+        looked.push(ordinal);
+        if (ordinal === 4 && looked.length === 5) throw new Error('chain read refused');
+        // Nobody has the newer ones, so the passes after it get none of them.
+        return got === 'something' && ordinal < 5 ? { status: 'reconciled', blockNumber: 100 } : { status: 'pending' };
+      },
+    });
+    const state = createCursorState(0);
+
+    await expect(reconcileContextGraph(deps, state, 'cg', 1n)).rejects.toThrow('chain read refused');
+    let result = await reconcileContextGraph(deps, state, 'cg', 1n);
+    expect(result.reconciled).toBe(0);
+    while (result.shouldContinueImmediately && looked.length < 100) result = await reconcileContextGraph(deps, state, 'cg', 1n);
+    expect(looked).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, ...again]);
+  });
+
   it('are forgotten once the graph is complete', async () => {
     const { deps } = makeDeps({ getKCCount: async () => 3 });
     const state = createCursorState(0);

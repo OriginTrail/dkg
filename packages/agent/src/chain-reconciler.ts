@@ -353,19 +353,23 @@ function planOrdinalPass(
  * in `ahead` like any out-of-order completion, and the next pass absorbs them
  * through the usual contiguity and confirmation-depth gate. Without this, one
  * ordinal that keeps throwing re-reads its settled siblings on every pass.
+ * True when there was any that did not wait there yet.
  */
 function holdCompletedOrdinals(
   state: CursorState,
   ordinals: readonly number[],
   outcomes: ReadonlyMap<number, OrdinalOutcome>,
   observedAtMs: number,
-): void {
+): boolean {
+  let held = false;
   for (const ordinal of ordinals) {
     const outcome = outcomes.get(ordinal);
     if (outcome?.status !== 'reconciled' && outcome?.status !== 'already') continue;
     if (ordinal < state.watermark || state.ahead.has(ordinal)) continue;
     state.ahead.set(ordinal, { blockNumber: outcome.blockNumber, kaId: outcome.kaId, observedAtMs });
+    held = true;
   }
+  return held;
 }
 
 /**
@@ -503,9 +507,9 @@ export async function reconcileContextGraph(
     // and the scan resumes past what it dispatched, so the ordinals that threw
     // or stayed pending are retried with the next cycle like any other gap.
     const keepRejectedPassProgress = (): void => {
-      holdCompletedOrdinals(state, ordinals, outcomes, now());
+      const progressed = holdCompletedOrdinals(state, ordinals, outcomes, now());
       if (highestDispatched === undefined) return;
-      advanceScan(state, passPlan.scanAfterFailure(highestDispatched), false);
+      advanceScan(state, passPlan.scanAfterFailure(highestDispatched), progressed);
     };
 
     const runOrdinalWorker = async (): Promise<void> => {
