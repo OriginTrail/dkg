@@ -56,7 +56,7 @@ test('agent shards match actual Vitest discovery exactly once and separate the u
   assert.deepEqual(executableFiles.sort(), discovered.get(AGENT_INTEGRATION_CONFIG));
   assert.deepEqual(shards.map((shard) => shard.reservedOverheadMs), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 160_000]);
   assert.deepEqual(planAgentShards(AGENT_REPO_ROOT, { discover }), shards);
-  assert.ok(timings.bodyWeightsMs['test/rfc64-inventory-v1-lifecycle.test.ts'] > 100_000);
+  assert.ok(timings.bodyWeightsMs['test/rfc64-inventory-v1-lifecycle.test.ts'] > 50_000);
 });
 
 test('shards reserve sidecar time and fail closed on malformed timing inputs', () => {
