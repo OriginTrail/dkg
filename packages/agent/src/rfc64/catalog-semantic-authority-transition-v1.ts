@@ -383,6 +383,7 @@ async function assertExactSemanticTransitionPreimageV1(
   const [graphQuads, sealQuads] = await Promise.all([
     readExactGraph(store, preimage.swmGraph, {
       profile: 'bounded-single-result',
+      askSizeFirst: true,
       expectedQuadCount: preimage.graphQuads.length,
       maxQuadCount: MAX_TRANSITION_GRAPH_QUADS_V1,
       maxNQuadsBytes: MAX_TRANSITION_GRAPH_NQUADS_BYTES_V1,
@@ -404,6 +405,7 @@ async function assertExactSemanticTransitionPreimageV1(
 
 function readExactTransitionGraphV1(store: TripleStore, swmGraph: string): Promise<Quad[]> {
   return readExactGraphWithDiscoveredCount(store, swmGraph, {
+    askSizeFirst: true,
     maxQuadCount: MAX_TRANSITION_GRAPH_QUADS_V1,
     maxNQuadsBytes: MAX_TRANSITION_GRAPH_NQUADS_BYTES_V1,
     outputGraph: swmGraph,
