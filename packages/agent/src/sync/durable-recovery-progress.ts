@@ -55,7 +55,7 @@ export class DurableRecoveryProgress {
    */
   private readonly storedOutside = new Set<string>();
 
-  constructor(private readonly scope: SyncScope) {
+  constructor(private readonly scope: SyncScope, private readonly maxRememberedOutside = MAX_REMEMBERED_OUTSIDE) {
     scope.follow({
       joined: (contextGraphId) => {
         if (!this.storedOutside.delete(contextGraphId)) return;
@@ -147,7 +147,7 @@ export class DurableRecoveryProgress {
     if (!graph.stored) return;
     this.storedOutside.add(contextGraphId);
     for (const oldest of this.storedOutside) {
-      if (this.storedOutside.size <= MAX_REMEMBERED_OUTSIDE) return;
+      if (this.storedOutside.size <= this.maxRememberedOutside) return;
       this.storedOutside.delete(oldest);
     }
   }

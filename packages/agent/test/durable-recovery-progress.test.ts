@@ -9,8 +9,8 @@ import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.j
 import type { DurableRecoveryExecutionOutcome } from '../src/sync/durable-recovery-runner.js';
 import { syncScopeOwner } from './_helpers/sync-scope.js';
 
-/** How many graphs outside the sync scope the record remembers. */
-const REMEMBERED_OUTSIDE = 1_024;
+/** How many graphs outside the sync scope the record of these tests remembers. The interval's figures have a limit of their own. */
+const REMEMBERED_OUTSIDE = 8;
 
 let progress: DurableRecoveryProgress;
 /** What the node syncs: it tells the record of every change. */
@@ -49,7 +49,7 @@ const numbered = (graphs: number) => Array.from({ length: graphs }, (_, index) =
 beforeEach(() => {
   syncProgressUsage.reset();
   owner = syncScopeOwner();
-  progress = new DurableRecoveryProgress(owner.syncScope);
+  progress = new DurableRecoveryProgress(owner.syncScope, REMEMBERED_OUTSIDE);
 });
 
 describe('a graph of the sync scope', () => {
@@ -392,6 +392,16 @@ describe('graphs outside the sync scope', () => {
   });
 });
 
+it('remembers 1,024 graphs outside the sync scope unless told otherwise', () => {
+  for (const { newer, reached } of [{ newer: 1_023, reached: 1 }, { newer: 1_024, reached: 0 }]) {
+    progress = new DurableRecoveryProgress(syncScopeOwner().syncScope);
+    progress.assetStored('g');
+    othersStore(newer);
+    confirm('g');
+    expect(takeLine().graphsReached).toBe(reached);
+  }
+});
+
 it('keeps a graph that joins while another leaves, also when it is the oldest of those outside', () => {
   joinScope('g');
   progress.assetStored('g');
@@ -407,7 +417,7 @@ it('looks at a write or a change of the sync scope only at its graph and those i
   const { syncScope } = owner;
   progress = new DurableRecoveryProgress({
     has: (graph) => { asked += 1; return syncScope.has(graph); }, follow: (follower) => syncScope.follow(follower),
-  });
+  }, REMEMBERED_OUTSIDE);
   let mostAsked = 0;
   const counted = (use: () => void) => { asked = 0; use(); mostAsked = Math.max(mostAsked, asked); };
 
