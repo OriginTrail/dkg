@@ -207,7 +207,7 @@ export class RecoveryMaterializationOwner {
             },
             // A recovery that reads again a graph this node already holds (its holdings
             // check timed out, or the peer sent no manifest) must not rewrite every asset.
-            heldCopy: { compare: 'content', onContentAdded: () => ports.assetStored(asset.contextGraphId) },
+            heldCopy: { onContentAdded: () => ports.assetStored(asset.contextGraphId) },
             options: {
               priority: 'background',
               source: 'agent.durableSync.graphScopedMaterialization',

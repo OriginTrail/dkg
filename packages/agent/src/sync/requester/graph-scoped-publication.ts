@@ -5,22 +5,17 @@ import type { VerifiedGraphScopedAsset, GraphScopedMaterializationOutcome } from
 import { prepareGraphScopedReplacementUnderLock } from './graph-scoped-replacement.js';
 
 /**
- * How a publication compares the copies that the store already holds of the same versions. Under either
- * policy, nothing is written when every copy already is exactly the replacement (metadata rows and assertion
- * graph rows), unless the binding changed meanwhile. Any other copy, a poisoned one included, is still replaced.
+ * Asks a publication to compare the copies that the store already holds of the same versions. Then nothing
+ * is written when every copy already is exactly the replacement (metadata rows and assertion graph rows),
+ * unless the binding changed meanwhile. Any other copy, a poisoned one included, is still replaced.
  */
-export type HeldCopyPolicy =
-  /** Reads only what tells whether a copy is exact. */
-  | { readonly compare: 'exact' }
-  /** Can read more of a copy, to tell whether the write adds or repairs content. */
-  | {
-    readonly compare: 'content';
-    /**
-     * Called for each asset of an applied write, once it is committed, whose content was added or repaired: not
-     * when the stored copy of its version had the same values, could not be read, or has too many rows to tell.
-     */
-    onContentAdded(asset: VerifiedGraphScopedAsset): void;
-  };
+export interface HeldCopyComparison {
+  /**
+   * Called for each asset of an applied write, once it is committed, whose content was added or repaired: not
+   * when the stored copy of its version had the same values, could not be read, or has too many rows to tell.
+   */
+  onContentAdded(asset: VerifiedGraphScopedAsset): void;
+}
 
 /** One physical publication lifetime for singleton and grouped recovery. */
 export async function executeGraphScopedPublication<T extends GraphScopedMaterializationOutcome>(params: {
@@ -30,11 +25,11 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
   stale(): T;
   complete(): T;
   /** With the outcome when nothing is written. Without it, every asset is written and no stored copy is compared. */
-  heldCopy?: HeldCopyPolicy & { unchanged(): T };
+  heldCopy?: HeldCopyComparison & { unchanged(): T };
   publish(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
   quarantine(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
 }): Promise<T | 'quarantined'> {
-  const { assets, options, assertCurrent, heldCopy: policy } = params;
+  const { assets, options, assertCurrent, heldCopy: comparison } = params;
   const apply = async (): Promise<T | 'quarantined'> => {
     assertCurrent();
     // Keep the complete lock set, but never queue this group's reads behind its
@@ -49,7 +44,7 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
       const prepared = await Promise.allSettled(batch.map(asset =>
         prepareGraphScopedReplacementUnderLock({ store: params.store, asset, options,
           assertCurrent, requireCurrentMetadata: params.requireCurrentMetadata,
-          compareHeldCopy: policy?.compare })));
+          compareHeldCopy: comparison !== undefined })));
       for (const [index, result] of prepared.entries()) {
         if (result.status === 'rejected') throw result.reason;
         if (!result.value) return params.stale();
@@ -59,7 +54,7 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
       }
     }
     assertCurrent();
-    if (policy && everyCopyExact && !params.shouldQuarantineCommitted?.()) return policy.unchanged();
+    if (comparison && everyCopyExact && !params.shouldQuarantineCommitted?.()) return comparison.unchanged();
     for (const asset of assets) {
       await removeCopyOfReplacedVersion(params.store, asset);
       // A run cancelled meanwhile stops here, with the version the node holds still in place.
@@ -73,7 +68,7 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
       return 'quarantined';
     }
     const outcome = params.complete();
-    if (outcome === 'applied' && policy?.compare === 'content') for (const asset of lackedContent) policy.onContentAdded(asset);
+    if (outcome === 'applied' && comparison) for (const asset of lackedContent) comparison.onContentAdded(asset);
     return outcome;
   };
   return params.lockAlreadyHeldByCaller ? apply()

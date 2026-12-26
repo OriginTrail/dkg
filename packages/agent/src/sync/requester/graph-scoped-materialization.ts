@@ -1,6 +1,6 @@
 import { prepareGraphScopedChainViewRead, validateGraphScopedChainEvidence, type GraphScopedChainEvidence, type VerifyContextGraphBinding } from './graph-scoped-chain-views.js';
 import { packKnowledgeAssetIdFromIdentity } from '../../ka-identity.js';
-import { executeGraphScopedPublication, type HeldCopyPolicy } from './graph-scoped-publication.js';
+import { executeGraphScopedPublication, type HeldCopyComparison } from './graph-scoped-publication.js';
 import {
   parseDeterministicKnowledgeAssetUal,
 } from '@origintrail-official/dkg-core';
@@ -306,7 +306,7 @@ export async function materializeVerifiedGraphScopedAsset(params: {
   /** Internal composition seam for callers that already hold this asset's shared lock. */
   lockAlreadyHeldByCaller?: boolean;
   /** Without it, the asset is written and no stored copy is compared. */
-  heldCopy?: HeldCopyPolicy;
+  heldCopy?: HeldCopyComparison;
   options?: QueryOptions;
   oversizeHooks?: OversizeGuardHooks;
 }): Promise<GraphScopedMaterializationOutcome> {

@@ -12,12 +12,9 @@ import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js
  *   a literal in its own form, or two rows with one value as one. Either way it adds no content;
  * - `other`: other content, another version, or none. Writing the replacement adds or repairs content;
  * - `unknown`: a copy of this version of which no more is known: the store did not let us read it, it has more
- *   rows than we read, or nobody asked for more than whether it is exact.
+ *   rows than we read, or nobody asked for a comparison.
  */
 export type HeldCopy = 'exact' | 'same-values' | 'other' | 'unknown';
-
-/** How closely a stored copy is compared: only whether it is `exact`, or also whether the write adds or repairs `content`. */
-export type HeldCopyComparison = 'exact' | 'content';
 
 export interface PreparedGraphScopedReplacement {
   readonly replacement: AtomicAssetReplacement;
@@ -28,8 +25,8 @@ export interface PreparedGraphScopedReplacement {
 export async function prepareGraphScopedReplacementUnderLock(params: {
   store: TripleStore; asset: VerifiedGraphScopedAsset; options: QueryOptions;
   assertCurrent: () => void; requireCurrentMetadata: boolean;
-  /** On a same-version replay, read the stored copy and compare it this closely with the replacement. */
-  compareHeldCopy?: HeldCopyComparison;
+  /** On a same-version replay, read the stored copy and compare it with the replacement. */
+  compareHeldCopy: boolean;
 }): Promise<PreparedGraphScopedReplacement | undefined> {
   const { store, asset, options, assertCurrent, requireCurrentMetadata } = params;
   assertCurrent();
@@ -49,10 +46,7 @@ export async function prepareGraphScopedReplacementUnderLock(params: {
   const replacement = { graphUri: asset.assertionGraph, graphQuads: asset.dataQuads,
     metaGraphUri: asset.metaGraph, metadataSubject: asset.ual, metadataQuads: metadata };
   let heldCopy: HeldCopy = version === asset.assertionVersion ? 'unknown' : 'other';
-  if (params.compareHeldCopy && current) {
-    const compare = params.compareHeldCopy === 'content' ? compareContent : compareExactly;
-    heldCopy = await compare(store, replacement, current, options);
-  }
+  if (params.compareHeldCopy && current) heldCopy = await compareHeldCopy(store, replacement, current, options);
   assertCurrent();
   return { replacement, heldCopy };
 }
@@ -95,21 +89,13 @@ function compareRows(stored: readonly Row[], expected: readonly Row[]): Exclude<
 }
 
 /**
- * Both compare the stored copy of the replacement's version, the subject's metadata rows and the rows
- * of its assertion graph, with the replacement. A blank node makes it another copy.
+ * Compares the stored copy of the replacement's version, the subject's metadata rows and the rows of its
+ * assertion graph, with the replacement. A blank node makes it another copy.
  */
-type CompareHeldCopy = (
-  store: TripleStore, replacement: AtomicAssetReplacement, currentMetadata: readonly Quad[], options: QueryOptions,
-) => Promise<HeldCopy>;
-
-const compareExactly: CompareHeldCopy = async (store, { graphUri, graphQuads, metadataQuads }, currentMetadata, options) => {
-  if (!sameRows(currentMetadata, metadataQuads, termRow)) return 'unknown';
-  // One row more than expected tells an extra stored row from an exact copy.
-  const stored = await readStoredRows(store, graphUri, graphQuads.length + 1, options);
-  return stored && sameRows(stored, graphQuads, termRow) ? 'exact' : 'unknown';
-};
-
-const compareContent: CompareHeldCopy = async (store, { graphUri, graphQuads, metadataQuads }, currentMetadata, options) => {
+async function compareHeldCopy(
+  store: TripleStore, { graphUri, graphQuads, metadataQuads }: AtomicAssetReplacement,
+  currentMetadata: readonly Quad[], options: QueryOptions,
+): Promise<HeldCopy> {
   const metadata = compareRows(currentMetadata, metadataQuads);
   if (metadata === 'other') return metadata;
   // Room for every value in two forms, and one row more. The read stays in proportion to the replacement, however large the copy is.
@@ -119,7 +105,7 @@ const compareContent: CompareHeldCopy = async (store, { graphUri, graphQuads, me
   if (!stored || (stored.length === limit && hasOnlyValuesOf(stored, graphQuads))) return 'unknown';
   const data = compareRows(stored, graphQuads);
   return data === 'exact' ? metadata : data;
-};
+}
 
 /** At most `limit` rows of a graph, or undefined when the store does not let us read them. */
 async function readStoredRows(store: TripleStore, graphUri: string, limit: number, options: QueryOptions): Promise<Row[] | undefined> {
