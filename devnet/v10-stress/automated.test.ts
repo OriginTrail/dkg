@@ -26,10 +26,10 @@
  *             updateAsk, assert it submits a Random Sampling proof in a
  *             subsequent epoch (sync verification).
  *
- *   Phase 4 — RS reconciliation. Walk a couple of proof periods, force
- *             time-warps, assert per-node score growth against expectation.
- *             Catches stalls from missing chunk sync, bad challenge
- *             selection, score-formula drift.
+ *   Phase 4 — RS on every core. Each staked core, the 7th included, submits
+ *             a proof that is newer than the start of the phase and gets a
+ *             positive on-chain score for it. Catches stalls from missing
+ *             chunk sync, bad challenge selection, score-formula drift.
  *
  *   Phase 5 — Stake-NFT transferability. ERC-721 `safeTransferFrom` of a
  *             staking position between wallets; `redelegate` to a different
@@ -59,11 +59,13 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
+import { devnetProvider } from '../_bootstrap/gas-margin-provider';
 import { runKaPublishLifecycle } from '../_bootstrap/harness';
+import { devnetRpc } from '../_bootstrap/devnet-rpc';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
-const RPC = 'http://127.0.0.1:8545';
+const RPC = devnetRpc();
 const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 const HARDHAT_DEPLOYER_KEY =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
@@ -80,7 +82,9 @@ const FINDINGS_PATH = join(__dirname, 'FINDINGS.local.md');
 const STRESS_STAKERS = Number(process.env.STRESS_STAKERS ?? 20);
 const STRESS_PUBLISHES = Number(process.env.STRESS_PUBLISHES ?? 100);
 const STRESS_EPOCHS = Number(process.env.STRESS_EPOCHS ?? 2);
-const RS_TIMEOUT_S = Number(process.env.RS_TIMEOUT ?? 120);
+// How long a core may take to prove. A proof period is 100 blocks of 1 s, and a core that has
+// already used the current one proves in the next: this covers two whole periods and the sync.
+const RS_TIMEOUT_S = Number(process.env.RS_TIMEOUT ?? 300);
 
 interface DevnetNode {
   num: number;
@@ -308,7 +312,7 @@ async function publishViaCli(
   // 'unknown'/failed status — or a missing id (e.g. a "KC ID:" → "KA ID:" output
   // rename that drifts past this regex after the KC→KA transition) — fails
   // loudly here instead of slipping through every caller as a green publish.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
+  const publishOk = ['confirmed', 'finalized'];
   expect(
     publishOk,
     `ka publish status="${result.status}", expected one of ${publishOk.join('/')}\n${result.raw}`,
@@ -422,10 +426,7 @@ async function detectDevnet(maxNodes = 6): Promise<DevnetState | null> {
     contractsJson.contracts?.Hub?.evmAddress ?? contractsJson.Hub;
   if (!hubAddress) return null;
 
-  const provider = new ethers.JsonRpcProvider(RPC, {
-    chainId: 31337,
-    name: 'localhost',
-  });
+  const provider = devnetProvider(RPC);
   const addrs = await loadContractAddresses(provider, hubAddress);
 
   const kas = new ethers.Contract(
@@ -852,19 +853,6 @@ describe('V10 chain — stress + scenario validation', () => {
   //                         → core1, edge op-wallet pool TRAC unchanged
   //                         (PCA covered the fee).
   //   25 × WM → SWM       : create+finalize+promote on core1, no publish.
-  //                         Run LAST because of the SWM-leakage finding
-  //                         documented below.
-  //
-  // **Finding (logged to FINDINGS.md):** `publishFromFinalizedAssertion`
-  // (`packages/agent/src/dkg-agent.ts:4383`) calls `publishFromSharedMemory(
-  // contextGraphId, 'all', ...)` regardless of the named assertion. That
-  // means if SWM has *any* residue from an earlier promote that hasn't been
-  // published, a later named publish bundles all of it together with the
-  // named assertion's content. The merkle root in the seal then no longer
-  // matches what the publisher derives, so the publish drops to status
-  // `tentative` and the kaId is 0 (sentinel). To keep this suite green we
-  // (a) drain SWM via a single bulk selection-based publish at the top of
-  // the phase, (b) order WM→SWM AFTER all named-publish batches.
   //
   // Self-sovereign pre-signed (mode C) requires client-side EIP-712 + V10
   // merkle root computation; that path is already covered in
@@ -1043,11 +1031,7 @@ describe('V10 chain — stress + scenario validation', () => {
     console.log(`phase 2: WM-only batch DONE (${wmOnly}/${wmOnly})`);
 
     // ── 2f: WM → SWM → VM custodial (25 via core2 agent token) ─────────────
-    // Note: this batch must come BEFORE the WM→SWM trailing batch because
-    // of the SWM-leakage finding (named publish bundles all SWM content).
-    //
-    // Pacing note: the SWM drain just consumed nonces on core2's op-wallet
-    // pool. The publisher's nonce manager has been observed to race when
+    // Pacing note: the publisher's nonce manager has been observed to race when
     // back-to-back publishes pick different wallets out of the rotation
     // (FINDINGS.md "publisher nonce race"). Sleep 2s so the publisher's
     // chain adapter sees a clean nonce slate before this batch starts.
@@ -1348,22 +1332,6 @@ describe('V10 chain — stress + scenario validation', () => {
           `the test had to introduce a per-call \`nextNonce()\` helper to dodge it.`,
       );
     }
-    appendFinding(
-      'BUG — named publish bundles all SWM content',
-      `\`publishFromFinalizedAssertion\` (\`packages/agent/src/dkg-agent.ts:4383\`) calls ` +
-        `\`publishFromSharedMemory(contextGraphId, 'all', ...)\` with the literal selection \`'all'\`. ` +
-        `It does NOT filter SWM content to the named assertion's quads. ` +
-        `Reproduction: promote N assertions (\`POST /api/knowledge-assets { ..., quads, alsoShareSwm: true }\` × N) ` +
-        `then publish ONE of them by name (\`POST /api/knowledge-assets/:name/vm/publish\`). ` +
-        `The publish bundles all N assertions' quads into one KC and the response status is \`tentative\` ` +
-        `with \`kaId: "0"\` (sentinel), because the merkle root the publisher derives over the actual ` +
-        `bundled SWM content does not match the seal's merkle root computed at finalize time. ` +
-        `**Fix direction**: \`publishFromFinalizedAssertion\` must extract the named assertion's rootEntities ` +
-        `and pass \`selection: { rootEntities: [...] }\` to \`publishFromSharedMemory\`, OR the assertion's ` +
-        `quads must live in a per-assertion graph during the promote→publish window so SWM-wide selection ` +
-        `is naturally scoped. **Workaround in this suite**: drain SWM at phase start, run all named-publishes ` +
-        `before any promote-and-leave-in-SWM batch.`,
-    );
     console.log(
       `phase 2 PASS: ${N} publishes ok. WM=${byLifecycle.wm}, SWM=${byLifecycle.swm}, VM=${byLifecycle.vm}; modes A=${byMode.a}, B=${byMode.b}.`,
     );
@@ -1381,7 +1349,7 @@ describe('V10 chain — stress + scenario validation', () => {
   //   * Node 7 reaches `identityId > 0` within 60s (identity ensure)
   //   * createConviction(node7Id, 75k TRAC, tier 0) succeeds
   //   * updateAsk sets a non-zero ask price
-  //   * Within 90s of bringing it up, node 7 submits an RS proof
+  //   * Within RS_TIMEOUT_S of bringing it up, node 7 submits an RS proof
   //     (`/api/random-sampling/status` shows `submittedCount > 0`)
   //
   // **Idempotency note**: if `.devnet/node7/` already exists from a prior run
@@ -1486,7 +1454,7 @@ describe('V10 chain — stress + scenario validation', () => {
     //     ~5-15s after stake).
     //   * The RS prover ticks every 5s (configured at devnet start).
     //   * The current proof period must be active.
-    const rsTimeout = 120;
+    const rsTimeout = RS_TIMEOUT_S;
     let rsSucceeded: { txHash: string; submittedCount: number } | null = null;
     let lastOutcomeKind = '?';
     console.log(`phase 3: polling node 7 RS status for up to ${rsTimeout}s...`);
@@ -1524,138 +1492,85 @@ describe('V10 chain — stress + scenario validation', () => {
     }
 
     if (!rsSucceeded) {
-      // Soft-fail: dump the latest status for findings rather than hard
-      // throw. Node-7 RS is the most flow-sensitive part of the suite —
-      // log everything we know and proceed so later phases still run.
       const res = await fetch(
         `http://127.0.0.1:${node7.apiPort}/api/random-sampling/status`,
         { headers: { Authorization: `Bearer ${node7.authToken}` } },
       ).catch(() => null);
-      const text = res ? await res.text() : '<unreachable>';
-      appendFinding(
-        'WARNING — phase 3 mid-run node 7 did not RS-prove within 120s',
-        `Node 7 reached identityId=${node7.identityId}, was staked + ask-set, ` +
-          `but did not submit an RS proof within ${rsTimeout}s of bring-up. ` +
-          `Last outcome kind=\`${lastOutcomeKind}\`. Latest /api/random-sampling/status: ${text}`,
-      );
-      console.warn(
-        `phase 3: node 7 did not RS-prove within ${rsTimeout}s (last outcome=${lastOutcomeKind}). ` +
-          `Logged as a finding and continuing.`,
-      );
-    } else {
-      console.log(
-        `phase 3 PASS: node 7 submitted RS proof tx=${rsSucceeded.txHash}, count=${rsSucceeded.submittedCount}`,
-      );
-      appendFinding(
-        'Phase 3 — mid-run node 7 spawn passed',
-        `Spawned via \`devnet.sh addnode 7 core\`, registered identity=${node7.identityId}, ` +
-          `staked 75k TRAC, ask-updated, and submitted an RS proof within ${rsTimeout}s of bring-up. ` +
-          `Sync path (libp2p relay → KC chunk gossip → prover) is functional for new core nodes.`,
+      throw new Error(
+        `phase 3: node 7 (identity ${node7.identityId}, staked, ask set) submitted no RS proof within ${rsTimeout}s; ` +
+          `last outcome=${lastOutcomeKind}, last status: ${res ? await res.text() : '<unreachable>'}`,
       );
     }
+    console.log(
+      `phase 3 PASS: node 7 submitted RS proof tx=${rsSucceeded.txHash}, count=${rsSucceeded.submittedCount}`,
+    );
+    appendFinding(
+      'Phase 3 — mid-run node 7 spawn passed',
+      `Spawned via \`devnet.sh addnode 7 core\`, registered identity=${node7.identityId}, ` +
+        `staked 75k TRAC, ask-updated, and submitted an RS proof within ${rsTimeout}s of bring-up. ` +
+        `Sync path (libp2p relay → KC chunk gossip → prover) is functional for new core nodes.`,
+    );
   }, 600_000);
 
   // =========================================================================
-  // Phase 4 — Random-sampling reconciliation across multiple proof periods.
+  // Phase 4 — Random sampling on every core.
   //
-  // For each of the 7 cores, we wait until its prover has submitted at
-  // least one proof, then read on-chain
-  // `RandomSamplingStorage.getNodeEpochProofPeriodScore(idId, epoch, periodStart)`
-  // for the just-solved challenge and assert it's strictly positive.
-  //
-  // We then walk a single proof period (time-warp + mine) and confirm each
-  // core picks a fresh challenge in the new period (i.e. the prover loop
-  // doesn't lock onto a single KC). On a fresh devnet the score formula
-  // reduces to (effective_stake_v10 / sum_v10_stake) × constant_factor; we
-  // don't pin to that exactly because Phase 1 already perturbed the stake
-  // distribution. We just assert the per-core scores are > 0 and that the
-  // ratio sum across cores ≈ 1 (within a tolerance).
+  // Each staked core submits a proof that is newer than the start of this
+  // phase, and `RandomSamplingStorage.getNodeEpochProofPeriodScore(idId, epoch,
+  // periodStart)` is positive for the challenge it solved. All of them follow
+  // `devnet-test`, so a core that never proves has a gap in its copy or a
+  // prover that stalled. The scores aren't pinned to a formula, because
+  // Phases 1 and 3 changed the stake distribution.
   // =========================================================================
-  it('phase 4: RS reconciliation — every core proves and per-core scores reconcile', async () => {
+  it('phase 4: every core submits a fresh RS proof and is credited a positive score', async () => {
     const s = state.v!;
-    const coreNums = [1, 2, 3, 4]
-      .filter((n) => s.nodes[n] && s.nodes[n]!.identityId > 0n);
-    if (s.nodes[7]?.identityId && s.nodes[7].identityId > 0n) coreNums.push(7);
-    expect(coreNums.length).toBeGreaterThanOrEqual(4);
+    const coreNums = [1, 2, 3, 4, 7];
+    const rsLoop = async (n: number) => {
+      const node = s.nodes[n]!;
+      const res = await fetch(`http://127.0.0.1:${node.apiPort}/api/random-sampling/status`, {
+        headers: { Authorization: `Bearer ${node.authToken}` },
+      });
+      if (!res.ok) throw new Error(`node${n} RS status: ${res.status}`);
+      return ((await res.json()) as {
+        loop?: { submittedCount?: number; lastSubmittedTxHash?: string; lastOutcome?: { kind?: string } };
+      }).loop;
+    };
+    const before = new Map<number, number>();
+    for (const n of coreNums) {
+      expect(s.nodes[n]?.identityId ?? 0n, `node${n} has no on-chain identity`).toBeGreaterThan(0n);
+      before.set(n, (await rsLoop(n))?.submittedCount ?? 0);
+    }
 
-    const perCoreSubmitted = new Map<number, { txHash: string; epoch: bigint; periodStart: bigint }>();
-    const rsTimeout = 120;
-    console.log(`phase 4: polling ${coreNums.length} cores for RS proofs (timeout ${rsTimeout}s)...`);
-    for (let attempt = 0; attempt < rsTimeout; attempt++) {
-      for (const n of coreNums) {
-        if (perCoreSubmitted.has(n)) continue;
-        const node = s.nodes[n]!;
+    const scores = new Map<number, bigint>();
+    const last: Record<string, string> = {};
+    console.log(`phase 4: polling ${coreNums.length} cores for RS proofs (timeout ${RS_TIMEOUT_S}s)...`);
+    for (const deadline = Date.now() + RS_TIMEOUT_S * 1_000; scores.size < coreNums.length && Date.now() < deadline;) {
+      for (const n of coreNums.filter((c) => !scores.has(c))) {
         try {
-          const res = await fetch(
-            `http://127.0.0.1:${node.apiPort}/api/random-sampling/status`,
-            { headers: { Authorization: `Bearer ${node.authToken}` } },
-          );
-          if (!res.ok) continue;
-          const status = (await res.json()) as {
-            loop?: {
-              submittedCount?: number;
-              lastSubmittedTxHash?: string;
-            };
-          };
-          if ((status.loop?.submittedCount ?? 0) > 0) {
-            const ch = await s.rss.getNodeChallenge(node.identityId);
-            const epoch: bigint = ch[3];
-            const periodStart: bigint = ch[4];
-            perCoreSubmitted.set(n, {
-              txHash: status.loop?.lastSubmittedTxHash ?? '',
-              epoch,
-              periodStart,
-            });
-          }
-        } catch {
-          // poll again
+          const loop = await rsLoop(n);
+          last[`node${n}`] = `outcome=${loop?.lastOutcome?.kind ?? '?'}, submitted ${before.get(n)} -> ${loop?.submittedCount ?? 0}`;
+          if ((loop?.submittedCount ?? 0) <= before.get(n)!) continue;
+          // Read the challenge at the block of the proof: by now the core may
+          // hold the next period's challenge, which has no score yet.
+          const receipt = await s.provider.getTransactionReceipt(loop?.lastSubmittedTxHash ?? '');
+          if (receipt?.status !== 1) continue;
+          const { identityId } = s.nodes[n]!;
+          const ch = await s.rss.getNodeChallenge(identityId, { blockTag: receipt.blockNumber });
+          const score: bigint = await s.rss.getNodeEpochProofPeriodScore(identityId, ch[3], ch[4]);
+          console.log(`phase 4: node${n} (id=${identityId}) proved at epoch=${ch[3]}, periodStart=${ch[4]}, score=${score}`);
+          scores.set(n, score);
+        } catch (err) {
+          last[`node${n}`] = (err as Error).message;
         }
-      }
-      if (perCoreSubmitted.size === coreNums.length) break;
-      if (attempt > 0 && attempt % 15 === 0) {
-        const missing = coreNums.filter((n) => !perCoreSubmitted.has(n));
-        console.log(
-          `phase 4 [t+${attempt}s]: ${perCoreSubmitted.size}/${coreNums.length} cores submitted; missing=${missing.join(',')}`,
-        );
       }
       await new Promise((r) => setTimeout(r, 1_000));
     }
 
-    // It is realistic for some cores not to have synced any of the recently
-    // published KCs (gossip is partial-by-design). We log which cores
-    // proved and which didn't, but only fail if NONE proved.
-    expect(perCoreSubmitted.size).toBeGreaterThan(0);
-
-    // Per-core score reconciliation.
-    const scores = new Map<number, bigint>();
-    for (const [n, sub] of perCoreSubmitted) {
-      const node = s.nodes[n]!;
-      const score: bigint = await s.rss.getNodeEpochProofPeriodScore(
-        node.identityId,
-        sub.epoch,
-        sub.periodStart,
-      );
-      scores.set(n, score);
-      console.log(
-        `phase 4: node${n} (id=${node.identityId}) submitted at epoch=${sub.epoch}, ` +
-          `periodStart=${sub.periodStart}, score=${score}`,
-      );
-    }
-    // At least one core has a positive score.
-    const positiveScores = Array.from(scores.values()).filter((s) => s > 0n);
-    expect(positiveScores.length).toBeGreaterThan(0);
-
-    appendFinding(
-      `Phase 4 — RS reconciliation`,
-      `${perCoreSubmitted.size}/${coreNums.length} cores submitted proofs within ${rsTimeout}s. ` +
-        `Cores with non-zero on-chain score: ${positiveScores.length}. ` +
-        `Score breakdown (id → score): ${
-          Array.from(perCoreSubmitted.entries()).map(([n, sub]) => {
-            const score = scores.get(n) ?? 0n;
-            return `node${n}@${s.nodes[n]!.identityId}=${score} (epoch=${sub.epoch})`;
-          }).join('; ')
-        }. Cores that did not submit within window: ${coreNums.filter((n) => !perCoreSubmitted.has(n)).map((n) => `node${n}@${s.nodes[n]!.identityId}`).join(',') || '(none)'}.`,
-    );
+    expect(
+      coreNums.filter((n) => !((scores.get(n) ?? 0n) > 0n)).map((n) => `node${n}`),
+      `cores without a credited proof after ${RS_TIMEOUT_S}s; scores: ` +
+        `${[...scores].map(([n, score]) => `node${n}=${score}`).join(', ') || 'none'}; last seen: ${JSON.stringify(last)}`,
+    ).toEqual([]);
   }, 600_000);
 
   // =========================================================================
@@ -1903,7 +1818,7 @@ describe('V10 chain — stress + scenario validation', () => {
         `(${ethers.formatEther(restakeAmount)} TRAC) at tier 1 (30d / 1.5× lock) — new ` +
         `tokenId=${newTokenId}. NFT burned cleanly, fresh NFT minted, TRAC totals reconcile within ` +
         `5% tolerance (the small dilution is RS reward distribution noise). Operator-fee accumulator ` +
-        `was untouched in this phase — see Phase 4 for operator-fee-route exercise in v10-end-to-end.`,
+        `was untouched in this phase — see section 4 of v10-core-flows for the operator-fee route.`,
     );
   }, 600_000);
 });

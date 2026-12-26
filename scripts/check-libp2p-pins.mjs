@@ -1,17 +1,15 @@
 #!/usr/bin/env node
 // Fails when a published package's libp2p family dependency is not the exact
 // version in pnpm-lock.yaml. See scripts/lib/libp2p-pins.mjs.
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { discoverPublishablePackages } from './lib/release-policy.mjs';
 import { findLibp2pPinViolations, lockfileFamily } from './lib/libp2p-pins.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const manifests = readdirSync(join(root, 'packages'))
-  .map((dir) => join(root, 'packages', dir, 'package.json'))
-  .filter((file) => existsSync(file))
-  .map((file) => JSON.parse(readFileSync(file, 'utf8')))
-  .filter((manifest) => !manifest.private);
+const manifests = discoverPublishablePackages(root)
+  .map(({ packageJsonPath }) => JSON.parse(readFileSync(packageJsonPath, 'utf8')));
 const lockFamily = lockfileFamily(readFileSync(join(root, 'pnpm-lock.yaml'), 'utf8'));
 const violations = findLibp2pPinViolations({ manifests, lockFamily });
 for (const violation of violations) console.error(`libp2p pins: ${violation}`);
