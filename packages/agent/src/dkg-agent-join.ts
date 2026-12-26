@@ -1363,12 +1363,14 @@ export class JoinRequestMethods extends DKGAgentBase {
       agentAddress: string;
       authorityEra: string;
     }>,
+    onlyManual = false, // Leaves a request alone that the node sends again by itself.
   ): Promise<RequesterJoinDecision> {
     if (!isJoinRequestGeneration(requestGeneration)) return { kind: 'stale' };
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     return withRequesterJoinStateLock(this, key, async () => {
       const current = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
       if (!current || current.requestGeneration !== requestGeneration) return { kind: 'stale' };
+      if (onlyManual && current.origin !== 'manual') return { kind: 'stale' };
       // Request generations are derived from the signed delegation, not the
       // invite-supplied curator. A user can therefore re-forward the same
       // generation to another curator while an older response is in flight.
@@ -1445,12 +1447,17 @@ export class JoinRequestMethods extends DKGAgentBase {
       source: 'join-rejected' | 'join-request-outbox-response';
     },
   ): Promise<boolean> {
+    // What refuses a queued copy may be a limit, or a chain that did not answer.
+    // The node sends its own requests again, so that decides nothing for them: the
+    // curator's rejection comes as `join-rejected`.
     const decision = await this.decideRequesterJoinRequest(
       input.contextGraphId,
       input.agentAddress,
       input.requestGeneration,
       'rejected',
       input.expectedCuratorPeerId,
+      undefined,
+      input.source === 'join-request-outbox-response',
     );
     if (decision.kind !== 'rejected') return false;
 

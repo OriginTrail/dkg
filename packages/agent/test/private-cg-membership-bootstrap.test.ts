@@ -1022,6 +1022,48 @@ describe('private CG membership bootstrap recovery', () => {
     warn.mockRestore();
   });
 
+  it('leaves a request to its next attempt that the node sends by itself, when a queued copy is refused', async () => {
+    ({ agent } = await createAgent('PrivateBootstrapRepeatedQueuedNack'));
+    const contextGraphId = 'private-bootstrap-repeated-queued-nack';
+    const agentAddress = agent.getDefaultAgentAddress()!;
+    const curatorPeerId = '12D3KooWPrivateBootstrapRepeatedCurator';
+    const delegation = await agent.signJoinRequest(contextGraphId, agentAddress);
+    const requestGeneration = agent.getJoinRequestGeneration(delegation);
+    const state = () => agent!.readRequesterJoinRequestState(contextGraphId, agentAddress);
+    const byNode = { admit: agent.admitAutomaticJoinRequest(contextGraphId, () => true) };
+    const send = (options?: typeof byNode) => agent!.setRequesterJoinRequestPending(
+      contextGraphId, agentAddress, requestGeneration, curatorPeerId, options,
+    );
+    const refuseQueuedCopy = () => agent!.handleJoinRequestOutboxResponse({
+      peerId: curatorPeerId,
+      requestPayload: encoder.encode(JSON.stringify({ contextGraphId, delegation, requestGeneration })),
+      response: encoder.encode(JSON.stringify({ ok: false, error: 'Join-request agent rate limit exceeded; retry later.' })),
+    });
+    const announced = vi.spyOn((agent as any).eventBus, 'emit');
+    const rejections = () => announced.mock.calls.filter(([event]) => event === DKGEvent.JOIN_REJECTED).length;
+
+    // The node's own, and the user's that the node has sent again.
+    for (const origin of ['automatic', 'manual-retry'] as const) {
+      if (origin === 'manual-retry') await send();
+      await send(byNode);
+      await refuseQueuedCopy();
+      expect(await state()).toMatchObject({ status: 'pending', origin, requestGeneration });
+    }
+    // Refused while the node is about to send the user's request again.
+    await send();
+    const sentAgain = send(byNode);
+    await refuseQueuedCopy();
+    expect(await sentAgain).toMatchObject({ kind: 'started' });
+    expect(await state()).toMatchObject({ status: 'pending', origin: 'manual-retry', requestGeneration });
+    expect(rejections()).toBe(0);
+
+    // The user's own waits for nothing else, so its refusal is told.
+    await send();
+    await refuseQueuedCopy();
+    expect(await state()).toMatchObject({ status: 'rejected', origin: 'manual' });
+    expect(rejections()).toBe(1);
+  });
+
   it('ignores queued NACKs from unrelated peers and stale generations', async () => {
     ({ agent } = await createAgent('PrivateBootstrapGuardQueuedNack'));
     const contextGraphId = 'private-bootstrap-guard-queued-nack';

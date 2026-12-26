@@ -191,7 +191,10 @@ export async function subscribeAndLook(
   expect(said).toContainEqual(expect.stringContaining(outcome));
 }
 
-type Messenger = { sendReliable(peerId: string, protocol: string, payload: Uint8Array, options?: object): Promise<unknown> };
+type Messenger = {
+  sendReliable(peerId: string, protocol: string, payload: Uint8Array, options?: object): Promise<unknown>;
+  processOutboxTick(now: number): Promise<void>;
+};
 export const messengerOf = (agent: DKGAgent) => Reflect.get(agent, 'messenger') as Messenger;
 export const decoded = (bytes: unknown) => JSON.parse(new TextDecoder().decode(bytes as Uint8Array));
 
