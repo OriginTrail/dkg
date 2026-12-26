@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { PROTOCOL_STORAGE_ACK, createOperationContext } from '@origintrail-official/dkg-core';
 import {
   getSyncBackpressureBusyError,
   getSyncBackpressureSnapshot,
@@ -22,9 +22,9 @@ function emptyResult(overrides: Record<string, number | boolean> = {}) {
   };
 }
 
-async function harness(targetCount = 3) {
+async function harness(targetCount = 3, footprintForOrdinal?: () => { byteSize: bigint; merkleLeafCount: bigint }) {
   return createVmRecoveryHostHarness({
-    name: 'VmLocalAdmission', localCgId, peers: [preferred, fallback], targetCount,
+    name: 'VmLocalAdmission', localCgId, peers: [preferred, fallback], targetCount, footprintForOrdinal,
     targetForOrdinal: (ordinal) => ({
       localCgId, onChainCgId: '1', ordinal, reason: 'no-swm' as const,
       kaId: String(ordinal), merkleRoot: `root-${ordinal}`,
@@ -43,8 +43,16 @@ afterEach(() => { vi.useRealTimers(); });
  * A host whose reconcile pass is production code down to the exact-fetch wire,
  * and whose wire asks the real one-slot, queue-zero sync admission.
  */
-async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPass: number; recentOrdinalsPerPass?: number }) {
-  const h = await harness(options.targetCount);
+async function reconcilingHost(options: {
+  targetCount: number; maxOrdinalsPerPass: number; recentOrdinalsPerPass?: number;
+  /** One request takes seven of these assets, and the preferred peer is a Core. */
+  largeAssets?: boolean;
+}) {
+  const h = await harness(options.targetCount, options.largeAssets
+    ? () => ({ byteSize: 64_000n, merkleLeafCount: 550n }) : undefined);
+  if (options.largeAssets) {
+    h.internals.peerCapabilityRegistry.observe(preferred, { source: 'identify-snapshot', protocols: [PROTOCOL_STORAGE_ACK] });
+  }
   // The one cast exposes only private host seams. Planning, rotation,
   // reconciliation, the dispatcher, and global admission remain production.
   const internals = h.agent as any;
@@ -205,18 +213,12 @@ describe('VM recovery under node-local admission pressure', () => {
   });
 
   it('fetches a whole graph without waiting for the periodic sweep', async () => {
-    // A first download takes the newest assets first, and with large assets a
-    // pass ends before the older ones it chose. The cursor remembers those.
+    // A pass chooses ten assets, fetches seven or eight of the newest from one
+    // Core and yields. The executor says that it left some of the ten, and the
+    // cursor remembers those: 1 and 2 of the first pass, 3 to 5 of the second.
     const { h, internals, cursor } = await reconcilingHost({
-      targetCount: 24, maxOrdinalsPerPass: 10, recentOrdinalsPerPass: 7,
+      targetCount: 24, maxOrdinalsPerPass: 10, recentOrdinalsPerPass: 7, largeAssets: true,
     });
-    const recover = internals.recoverVmReconcileBatch;
-    internals.recoverVmReconcileBatch = async (
-      cg: string, onChainCgId: bigint, targets: typeof h.targets, ...rest: unknown[]
-    ) => {
-      const result = await recover.call(h.agent, cg, onChainCgId, targets.slice(0, 8), ...rest);
-      return { ...result, continuationOrdinal: result.continuationOrdinal ?? targets[8]?.ordinal };
-    };
     const gotten: number[] = [];
     const runtime = new VmReconcileSchedulingRuntime(
       async (key, source) => {
@@ -231,7 +233,7 @@ describe('VM recovery under node-local admission pressure', () => {
     try {
       await runtime.dispatch(localCgId, 'live');
       await runtime.waitForIdle();
-      expect(gotten).toEqual([8, 16, 20, 24]);
+      expect(gotten).toEqual([8, 15, 19, 24]);
       expect(cursor.watermark).toBe(24);
     } finally {
       await runtime.close();
