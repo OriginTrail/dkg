@@ -407,11 +407,17 @@ describe('multi-RPC read failover (real loopback providers)', () => {
 
   it('reads the repair graph from the sealed lifecycle despite a different cached network', async () => {
     const primary = trackServer(await startLoopbackRpc({ results: { eth_chainId: '0x7a6a' } }));
+    const binding = new Interface(['function kaToContextGraph(uint256) view returns (uint256)'])
+      .encodeFunctionData('kaToContextGraph', [1n]);
     const secondary = trackServer(await startLoopbackRpc({ respond: ({ method, params }) => {
       if (method === 'eth_getBlockByNumber') return receiptBlock(params[0] === 'latest' ? '0x10' : params[0]);
       if (method !== 'eth_call') return;
       if (isHubGetter(params[0])) return hubWord;
-      return word((params[0] as { to: string }).to === AUTHOR ? KAS : '0x2a');
+      const tx = params[0] as { to: string; data: string };
+      if (tx.to === AUTHOR) return word(KAS);
+      // The graph is 42 only in the storage the sealed lifecycle names, asked at the pinned block.
+      // The address the adapter has cached answers too, with another graph.
+      return word(tx.to === KAS && tx.data === binding && params[1] === '0x10' ? '0x2a' : '0x07');
     } }));
     const adapter = track(new EVMChainAdapter(minimalConfig({ rpcUrl: primary.url, rpcUrls: [secondary.url], staticNetwork: false })));
     const cache = (adapter as unknown as { contracts: Record<string, Contract> }).contracts;
@@ -500,6 +506,51 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       expect(result).not.toHaveProperty('knowledgeAssetsContract');
     });
     expect(primary.hits('eth_call')).toBe(0);
+  });
+
+  it.each([true, false])('does not confirm an update from root histories split between two endpoints (receipt block first=%s)', async first => {
+    const abi = new Interface(loadAbi('DKGKnowledgeAssets'));
+    const root = '0x' + '12'.repeat(32);
+    const updated = abi.encodeEventLog(abi.getEvent('KnowledgeAssetUpdated')!, [1n, AUTHOR, 'update', root, 10n, 100n]);
+    const receipt = { ...reverted, to: AUTHOR, status: '0x1', logs: [{
+      ...updated, address: KAS, blockHash: BLOCK_HASH, blockNumber: '0x10',
+      logIndex: '0x0', transactionHash: TX_HASH, transactionIndex: '0x0', removed: false,
+    }] };
+    const history = [[AUTHOR, TX_HASH, 0n], [AUTHOR, root, 1n]];
+    const asked: unknown[] = [];
+    /** An endpoint that holds the roots only at the listed blocks. */
+    const endpoint = async (holds: string[]) => trackServer(await startLoopbackRpc({
+      results: { eth_getTransactionReceipt: receipt },
+      errorFor: ({ method, params }) => {
+        if (method !== 'eth_call') return;
+        asked.push(params[1]);
+        return holds.includes(String(params[1])) ? undefined : { code: -32000, message: 'missing trie node' };
+      },
+      respond: ({ method, params }) => method === 'eth_getBlockByNumber' ? receiptBlock(params[0])
+        : method === 'eth_call'
+          ? abi.encodeFunctionResult('getMerkleRoots', [params[1] === '0xf' ? history.slice(0, 1) : history])
+          : undefined,
+    }));
+    const adapter = (...[one, ...others]: LoopbackRpc[]) => {
+      const a = track(new EVMChainAdapter(minimalConfig({ rpcUrl: one.url, rpcUrls: others.map(rpc => rpc.url) })));
+      (a as unknown as { contracts: Record<string, Contract> }).contracts.knowledgeAssetStorage = new Contract(KAS, abi);
+      return a;
+    };
+    const atReceipt = await endpoint(['0x10']);
+    const before = await endpoint(['0xf']);
+    const split = adapter(...(first ? [atReceipt, before] : [before, atReceipt]));
+    const complete = adapter(atReceipt, before, await endpoint(['0x10', '0xf']));
+    const options = { includeKnowledgeAssetUpdates: true, sealedLifecycleAddress: AUTHOR };
+    await withRpcRequestContext({ expectedChainId: 31337n }, async () => {
+      expect(await split.verifyKAUpdate(TX_HASH, 1n, AUTHOR, { sealedLifecycleAddress: AUTHOR })).toEqual({ verified: false });
+      expect(await split.resolveCanonicalFinalizationReceipt(TX_HASH, options)).toEqual({ status: 'rejected' });
+      // Both halves of the history were asked for, so neither refusal came before the reads.
+      expect(asked).toEqual(expect.arrayContaining(['0x10', '0xf']));
+      // One endpoint that holds both is enough.
+      expect(await complete.verifyKAUpdate(TX_HASH, 1n, AUTHOR, { sealedLifecycleAddress: AUTHOR }))
+        .toMatchObject({ verified: true, merkleRootCount: 2n });
+      expect(await complete.resolveCanonicalFinalizationReceipt(TX_HASH, options)).toMatchObject({ status: 'confirmed' });
+    });
   });
 
   it('control: a healthy 2-RPC adapter resolves chainId over real loopback providers', async () => {
