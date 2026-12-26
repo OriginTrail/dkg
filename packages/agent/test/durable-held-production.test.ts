@@ -1,12 +1,22 @@
 import { LOCAL_TRUSTED_KA_CONTROLS_GRAPH } from '@origintrail-official/dkg-storage';
 import { replaceLocallyTrustedKnowledgeAssetControlEnvelope } from '@origintrail-official/dkg-publisher';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, syncProgressUsage } from '@origintrail-official/dkg-core';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { DKGAgent } from '../src/index.js';
+import type { AgentConfigOwner, SyncScopeChange } from '../src/agent-config-owner.js';
+import type { AgentGraphOwnedRecoveryRequest } from '../src/durable-recovery-owned-round.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
-import { classifyDurableProgress } from '../src/sync/durable-progress.js';
+import { classifyDurableProgress, createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
+import type { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
+import type { DurableRecoveryRoundDecision } from '../src/sync/durable-recovery-round.js';
+import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
+import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
+import type { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
 import { CG, PEER, createHeldProductionHarness, stopHeldProductionAgents } from './_helpers/durable-held-production.js';
+import { manualClock } from './_helpers/manual-clock.js';
 
 afterEach(async () => { await stopHeldProductionAgents(); vi.restoreAllMocks(); });
 
@@ -14,8 +24,11 @@ it('verifies unchanged held content once and skips payload reconciliation withou
   const h = await createHeldProductionHarness();
   const verify = vi.spyOn(contentVerifier, 'verifyExactGraphContent');
   const query = vi.spyOn(h.internal.store, 'query');
+  syncProgressUsage.reset();
   const recovered = await h.run();
   expect(recovered.outcome).toBe('terminal');
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 0, assetsStored: 0 });
+  expect(h.agent.countRecoveringContextGraphs()).toBe(0);
   expect(recovered.result.verifiedHeldAssets).toBe(1);
   expect(verify).toHaveBeenCalledOnce();
   expect(query.mock.calls.some(([, options]) =>
@@ -96,12 +109,187 @@ it('fetches and repairs corrupt preexisting content before readiness', async () 
   await h.internal.store.delete(h.data);
   await h.internal.store.insert([{ ...h.data[0]!, object: '"tampered"' }]);
   h.fetchMissingData();
+  syncProgressUsage.reset();
   const recovered = await h.run();
+  // The store step and the recovery runner share this agent's record of the graph.
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 1, storedGraphs: 1 });
+  expect(h.agent.countRecoveringContextGraphs()).toBe(0);
   expect(h.dataRequests()).toBeGreaterThan(0);
   expect(recovered.result.verifiedHeldAssets ?? 0).toBe(0);
   expect(recovered.outcome).toBe('terminal');
   const rows = await h.internal.store.query(`SELECT ?object WHERE { GRAPH <${h.graph}> { ?subject ?predicate ?object } }`);
   expect(rows.bindings).toEqual([{ object: '"held"' }]);
+
+  // So does every later round of the agent: one that stores nothing finishes nothing.
+  expect((await h.run()).outcome).toBe('terminal');
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 0, assetsStored: 0 });
+  await h.internal.store.delete(h.data);
+  await h.internal.store.insert([{ ...h.data[0]!, object: '"tampered again"' }]);
+  expect((await h.run()).outcome).toBe('terminal');
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 1 });
+}, 15_000);
+
+/** As the agent's own methods see it: they change the sync scope there. */
+const scopeOwner = (agent: unknown) => (agent as { configOwner: AgentConfigOwner }).configOwner;
+
+it('counts a graph while its transfer has stored something and still runs, as long as the node syncs it', async () => {
+  const h = await createHeldProductionHarness();
+  await h.internal.store.delete(h.data);
+  await h.internal.store.insert([{ ...h.data[0]!, object: '"tampered"' }]);
+  await h.seedSwmTwin('1');
+  h.fetchMissingData();
+  h.pause('reconcile');
+  syncProgressUsage.reset();
+  const recovering = () => h.agent.countRecoveringContextGraphs();
+  // The scope is the one of the moment, not the one the agent was made with.
+  expect(h.agent.trackSyncContextGraph(CG)).toBe(true);
+  const run = h.run();
+  await h.entered.promise;
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 0, assetsStored: 1 });
+  expect(recovering()).toBe(1);
+  scopeOwner(h.agent).replaceSyncContextGraphs([]);
+  expect(recovering()).toBe(0);
+  h.release.resolve();
+  expect((await run).outcome).toBe('terminal');
+  expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 0 });
+}, 15_000);
+
+it('counts an asset that an exact request stored once, and its graph as reached only when a round confirms it', async () => {
+  const h = await createHeldProductionHarness({ missingAsset: true });
+  const { ual, graph } = h.missing!;
+  h.agent.trackSyncContextGraph(CG);
+  const exact = vi.spyOn(h.internal, 'syncExactKnowledgeAssetsFromPeerDetailed');
+  const look = async () => {
+    const { graphsReached, assetsStored } = syncProgressUsage.take();
+    const { bindings } = await h.internal.store.query(`SELECT ?object WHERE { GRAPH <${graph}> { ?subject ?predicate ?object } }`);
+    return { stored: bindings.map((row: { object: string }) => row.object), assetsStored, graphsReached,
+      recovering: h.agent.countRecoveringContextGraphs(), exactRequests: exact.mock.calls.length };
+  };
+  // What the daemon's line would say before each round of the graph, and at the end.
+  const lines: Array<Awaited<ReturnType<typeof look>>> = [];
+  const round = h.internal.runGraphOwnedDurableRecoveryRound.bind(h.internal);
+  vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound').mockImplementation(async (...args: unknown[]) => {
+    lines.push(await look());
+    return round(...args);
+  });
+  syncProgressUsage.reset();
+
+  expect((await h.run()).outcome).toBe('terminal');
+
+  expect([...lines, await look()]).toEqual([
+    { stored: [], assetsStored: 0, graphsReached: 0, recovering: 0, exactRequests: 0 },
+    { stored: ['"missing"'], assetsStored: 1, graphsReached: 0, recovering: 1, exactRequests: 1 },
+    { stored: ['"missing"'], assetsStored: 0, graphsReached: 1, recovering: 0, exactRequests: 1 },
+  ]);
+  expect(exact.mock.calls[0]!.slice(0, 3)).toEqual([PEER, CG, [ual]]);
+}, 15_000);
+
+it('counts an exact request that finds no sync slot once, after the round before it had one, and asks again later', async () => {
+  const h = await createHeldProductionHarness({ missingAsset: true, oneSyncSlot: true });
+  h.agent.trackSyncContextGraph(CG);
+  const { clock, advance } = manualClock();
+  h.internal.durableRecovery = new DurableRecoveryRunner({
+    progress: h.internal.durableRecovery.progress, turns: new DurableRecoveryTurns(clock),
+  });
+  const runs = vi.spyOn(h.internal.durableRecovery, 'run');
+  const rounds = vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound');
+  // Between the round and the exact request that it asks for, another graph's transfer takes the only slot.
+  const transfer = { end: () => {}, done: Promise.resolve() };
+  const request = h.internal.syncExactKnowledgeAssetsFromPeerDetailed.bind(h.internal);
+  const exact = vi.spyOn(h.internal, 'syncExactKnowledgeAssetsFromPeerDetailed').mockImplementationOnce(async (...args: unknown[]) => {
+    await new Promise<void>((started) => {
+      transfer.done = h.internal.runContextGraphSyncWithBackpressure(createOperationContext('sync'), 'other', 'durable', 'durable:other',
+        () => new Promise<void>((end) => { transfer.end = end; started(); }), { source: 'on-connect' });
+    });
+    return request(...args);
+  });
+  syncProgressUsage.reset();
+
+  expect((await h.run()).outcome).toBe('deferred');
+  expect(rounds).toHaveBeenCalledOnce();
+  expect(exact).toHaveBeenCalledOnce();
+  expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1, assetsStored: 0, graphsReached: 0 });
+
+  // Once the slot is free, the retry fetches the asset, and counts no refusal.
+  transfer.end();
+  await transfer.done;
+  advance(1_000);
+  await vi.waitFor(() => expect(runs).toHaveBeenCalledTimes(2));
+  await expect(runs.mock.results[1]!.value).resolves.toMatchObject({ outcome: 'terminal' });
+  expect(exact).toHaveBeenCalledTimes(2);
+  expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0, assetsStored: 1, graphsReached: 1 });
+}, 15_000);
+
+/** Which of these graphs the agent counts as recovering while an attempt of them has stored something. */
+const countedOf = (agent: unknown, graphs: string[]) => graphs.filter((graph) => {
+  const { progress } = (agent as { durableRecovery: { progress: DurableRecoveryProgress } }).durableRecovery;
+  const attempt = progress.startAttempt(graph);
+  progress.assetStored(graph);
+  const counted = progress.recoveringGraphs() === 1;
+  attempt.actionEnded('complete');
+  attempt.attemptEnded('terminal');
+  return counted;
+});
+
+it('counts in durable recovery only what the agent syncs, from the start and after every change', async () => {
+  const configured = ['configured'];
+  const created = await DKGAgent.create({ name: 'SyncScope', chainAdapter: new MockChainAdapter(), syncContextGraphs: configured });
+  configured.push('added by the caller');
+  expect(countedOf(created, configured)).toEqual(['configured']);
+  expect(created.getSyncContextGraphIds()).toEqual(['configured']);
+
+  const { agent } = await createHeldProductionHarness();
+  const graphs = ['joined', 'stays'];
+  expect(countedOf(agent, graphs)).toEqual([]);
+  for (const graph of graphs) agent.subscribeToContextGraph(graph);
+  expect(countedOf(agent, graphs)).toEqual(graphs);
+  agent.unsubscribeFromContextGraph('joined');
+  expect(countedOf(agent, graphs)).toEqual(['stays']);
+  expect(agent.getSyncContextGraphIds()).toEqual(['stays']);
+}, 15_000);
+
+it('no longer syncs a graph this way once its catalog does', async () => {
+  const { agent, internal } = await createHeldProductionHarness();
+  for (const graph of ['catalog', 'stays']) agent.subscribeToContextGraph(graph);
+  const told: SyncScopeChange[] = [];
+  scopeOwner(agent).syncScope.follow((change) => { told.push(change); });
+  vi.spyOn(internal, 'rfc64LegacySwmGossipAllowedForContextGraph').mockImplementation((graph) => graph !== 'catalog');
+  for (const graph of ['catalog', 'stays']) agent.subscribeToContextGraph(graph);
+  expect(agent.getSyncContextGraphIds()).toEqual(['stays']);
+  expect(told).toEqual([{ joined: [], left: ['catalog'] }]);
+}, 15_000);
+
+it.each([
+  { request: 'round', fails: 'before the agent admits it', recovering: 0 },
+  { request: 'round', fails: 'once its work has started', recovering: 1 },
+  { request: 'exact request', fails: 'before the agent admits it', recovering: 0 },
+  { request: 'exact request', fails: 'once its work has started', recovering: 1 },
+])('counts $recovering graphs when a $request fails $fails', async ({ request, fails, recovering }) => {
+  const h = await createHeldProductionHarness();
+  h.agent.trackSyncContextGraph(CG);
+  if (request === 'exact request') {
+    // A peer that served the graph, then no free slot: only the exact request between them can make the graph count.
+    const round = (decision: DurableRecoveryRoundDecision, report: (admission: DurableSyncAdmissionBoundary) => void) => (
+      async (...args: unknown[]) => {
+        report((args[0] as AgentGraphOwnedRecoveryRequest).options!.admission!);
+        return { result: createIncompleteDurableSyncResult(), decision };
+      });
+    vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound')
+      .mockImplementationOnce(round({ strategy: 'exact-missing', batches: [[{ ual: h.ual, assertionVersion: '1' }]] }, (admission) => admission.startWork()))
+      .mockImplementation(round({ strategy: 'not-started' }, (admission) => admission.defer()));
+  }
+  const failure = new Error(fails);
+  const admit = h.internal.runContextGraphSyncWithBackpressure.bind(h.internal);
+  const admission = vi.spyOn(h.internal, 'runContextGraphSyncWithBackpressure').mockImplementation(async (...args: unknown[]) => {
+    if (recovering === 0) throw failure;
+    const [ctx, contextGraphId, lane, label, , options] = args;
+    return admit(ctx, contextGraphId, lane, label, async () => { throw failure; }, options);
+  });
+  const warn = vi.spyOn(h.internal.log, 'warn');
+  expect((await h.run()).outcome).toBe(request === 'round' ? 'no-progress' : 'deferred');
+  expect(admission).toHaveBeenCalledOnce();
+  expect(warn.mock.calls.filter(([, message]) => String(message).endsWith(`failed: ${fails}`))).toHaveLength(1);
+  expect(h.agent.countRecoveringContextGraphs()).toBe(recovering);
 }, 15_000);
 
 it('retries failed SWM twin cleanup on the next held recovery', async () => {

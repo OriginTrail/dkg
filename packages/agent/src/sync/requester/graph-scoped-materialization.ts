@@ -1,6 +1,6 @@
 import { prepareGraphScopedChainViewRead, validateGraphScopedChainEvidence, type GraphScopedChainEvidence, type VerifyContextGraphBinding } from './graph-scoped-chain-views.js';
 import { packKnowledgeAssetIdFromIdentity } from '../../ka-identity.js';
-import { executeGraphScopedPublication } from './graph-scoped-publication.js';
+import { executeGraphScopedPublication, type HeldCopyComparison } from './graph-scoped-publication.js';
 import {
   parseDeterministicKnowledgeAssetUal,
 } from '@origintrail-official/dkg-core';
@@ -305,12 +305,8 @@ export async function materializeVerifiedGraphScopedAsset(params: {
   shouldQuarantineCommitted?: () => boolean;
   /** Internal composition seam for callers that already hold this asset's shared lock. */
   lockAlreadyHeldByCaller?: boolean;
-  /**
-   * A same-version replay whose stored copy already is exactly the replacement
-   * (metadata rows and assertion graph rows) is not written again: the outcome
-   * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
-   */
-  keepHeldCopy?: boolean;
+  /** Without it, the asset is written and no stored copy is compared. */
+  heldCopy?: HeldCopyComparison;
   options?: QueryOptions;
   oversizeHooks?: OversizeGuardHooks;
 }): Promise<GraphScopedMaterializationOutcome> {
@@ -320,7 +316,7 @@ export async function materializeVerifiedGraphScopedAsset(params: {
     isCurrent,
     shouldQuarantineCommitted,
     lockAlreadyHeldByCaller = false,
-    keepHeldCopy = false,
+    heldCopy,
     options = {},
     oversizeHooks,
   } = params;
@@ -350,8 +346,9 @@ export async function materializeVerifiedGraphScopedAsset(params: {
   };
   return executeGraphScopedPublication<GraphScopedMaterializationOutcome>({ store, assets: [asset], options, assertCurrent,
     shouldQuarantineCommitted, lockAlreadyHeldByCaller, requireCurrentMetadata: false,
-    stale: () => 'stale', complete: () => isCurrent?.() === false ? 'quarantined' : 'applied',
-    ...(keepHeldCopy ? { unchanged: () => 'unchanged' as const } : {}),
+    stale: () => 'stale',
+    complete: () => isCurrent?.() === false ? 'quarantined' : 'applied',
+    heldCopy: heldCopy && { ...heldCopy, unchanged: () => 'unchanged' },
     publish: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic data/metadata replacement'),
     quarantine: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic stale-binding quarantine'),
   });

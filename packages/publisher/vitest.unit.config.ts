@@ -207,6 +207,7 @@ export default defineConfig({
       'test/workspace-handler-repeated-share.test.ts',
       'test/knowledge-asset-swm-staging.test.ts',
       'test/durable-root-atomic-companion.test.ts',
+      'test/chain-event-lane-store-busy.test.ts',
     ],
     testTimeout: 60_000,
     maxWorkers: 1,

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { OperationContext } from '@origintrail-official/dkg-core';
+import { syncProgressUsage, type OperationContext } from '@origintrail-official/dkg-core';
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import type { DurableRecoverySchedulingOptions } from './durable-recovery-types.js';
+import type { SyncBackpressureBusyError } from './sync/backpressure.js';
 import { DurableSyncAdmissionBoundary } from './sync/requester/admission-boundary.js';
 import { createDurableSyncFetchTimeoutMs } from './sync/requester/durable-sync-budget.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
@@ -127,7 +128,7 @@ export function durableSyncSingleFlightKey(params: {
   syncAgentsMeta: boolean;
   hasPhaseCallback: boolean;
   hasAtomicCommitCallback: boolean;
-  hasWorkStartedCallback: boolean;
+  hasAdmissionReport: boolean;
   hasAccessDeniedCallback: boolean;
   hasSinceBatchIdResolver: boolean;
   hasSignal: boolean;
@@ -143,7 +144,7 @@ export function durableSyncSingleFlightKey(params: {
   if (
     params.hasPhaseCallback
     || params.hasAtomicCommitCallback
-    || params.hasWorkStartedCallback
+    || params.hasAdmissionReport
     || params.hasAccessDeniedCallback
     || params.hasSinceBatchIdResolver
     || params.hasSignal
@@ -180,7 +181,7 @@ export function createDurableGraphScheduler(input: {
   const { host, ctx, remotePeerId, options } = input;
   const operation = createDurableSyncOperationBoundary({ totalTimeoutMs: options?.totalTimeoutMs,
     maximumTimeoutMs: input.maximumTimeoutMs, signal: options?.signal });
-  const admission = new DurableSyncAdmissionBoundary(options?.onWorkStarted);
+  const admission = options?.admission ?? new DurableSyncAdmissionBoundary(options?.onWorkStarted);
   const graphOptions = {
     stopOnBackoffWorthyFailure: options?.stopOnBackoffWorthyFailure,
     onAtomicCommitStarted: options?.onAtomicCommitStarted, isCurrent: options?.isCurrent,
@@ -198,4 +199,17 @@ export function createDurableGraphScheduler(input: {
         source: options?.source, onWorkStarted: admission.startWork,
       }), operation.signal);
   return { operation, admission, graphOptions, runGraph };
+}
+
+/**
+ * The one report of a refused legacy sync or recovery round; the changelog lane has its own, in
+ * `runChangelogLane`. Every refusal counts for the `sync_progress` line. Admission logs a refusal itself, directly or in its summary, unless it
+ * says that it did not: only that one needs a line of its own.
+ */
+export function reportDurableDeferral(
+  host: Pick<DurableRecoveryHost, 'log'>, ctx: OperationContext, contextGraphId: string, refusal: SyncBackpressureBusyError,
+): void {
+  syncProgressUsage.recordDurableDeferral(contextGraphId);
+  if (refusal.reported !== 'not-reported') return;
+  host.log.info(ctx, `Deferring durable sync at CG ${contextGraphId} due to local backpressure: ${refusal.message}`);
 }

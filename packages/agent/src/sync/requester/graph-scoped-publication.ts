@@ -4,46 +4,57 @@ import { storeLaneInflightLimit, type AtomicAssetReplacement, type QueryOptions,
 import type { VerifiedGraphScopedAsset, GraphScopedMaterializationOutcome } from './graph-scoped-materialization.js';
 import { prepareGraphScopedReplacementUnderLock } from './graph-scoped-replacement.js';
 
+/**
+ * Asks a publication to compare the copies that the store already holds of the same versions. Then nothing
+ * is written when every copy already is exactly the replacement (metadata rows and assertion graph rows),
+ * unless the binding changed meanwhile. Any other copy, a poisoned one included, is still replaced.
+ */
+export interface HeldCopyComparison {
+  /**
+   * Called for each asset of an applied write, once it is committed, whose content was added or repaired: not
+   * when the stored copy of its version had the same values, could not be read, or has too many rows to tell.
+   */
+  onContentAdded(asset: VerifiedGraphScopedAsset): void;
+}
+
 /** One physical publication lifetime for singleton and grouped recovery. */
 export async function executeGraphScopedPublication<T extends GraphScopedMaterializationOutcome>(params: {
   store: TripleStore; assets: readonly VerifiedGraphScopedAsset[]; options: QueryOptions;
   assertCurrent(): void; shouldQuarantineCommitted?(): boolean;
   lockAlreadyHeldByCaller?: boolean; requireCurrentMetadata: boolean;
-  stale(): T; complete(): T;
-  /**
-   * Given, the outcome when every asset is a same-version replay the store
-   * already holds exactly: nothing is written. A binding that changed
-   * meanwhile still writes and quarantines, as for any other copy.
-   */
-  unchanged?(): T;
+  stale(): T;
+  complete(): T;
+  /** With the outcome when nothing is written. Without it, every asset is written and no stored copy is compared. */
+  heldCopy?: HeldCopyComparison & { unchanged(): T };
   publish(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
   quarantine(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
 }): Promise<T | 'quarantined'> {
-  const { assets, options, assertCurrent } = params;
+  const { assets, options, assertCurrent, heldCopy: comparison } = params;
   const apply = async (): Promise<T | 'quarantined'> => {
     assertCurrent();
     // Keep the complete lock set, but never queue this group's reads behind its
     // own preparations. Unknown lane capacity conservatively permits one member.
     const width = storeLaneInflightLimit(params.store, options.priority) ?? 1;
     const replacements: AtomicAssetReplacement[] = [];
-    let held = 0;
+    const lackedContent: VerifiedGraphScopedAsset[] = [];
+    let everyCopyExact = true;
     for (let offset = 0; offset < assets.length; offset += width) {
       // Drain every started preparation before inspecting failures or releasing locks.
-      const prepared = await Promise.allSettled(assets.slice(offset, offset + width).map(asset =>
+      const batch = assets.slice(offset, offset + width);
+      const prepared = await Promise.allSettled(batch.map(asset =>
         prepareGraphScopedReplacementUnderLock({ store: params.store, asset, options,
           assertCurrent, requireCurrentMetadata: params.requireCurrentMetadata,
-          detectHeldCopy: params.unchanged !== undefined })));
-      for (const result of prepared) {
+          compareHeldCopy: comparison !== undefined })));
+      for (const [index, result] of prepared.entries()) {
         if (result.status === 'rejected') throw result.reason;
         if (!result.value) return params.stale();
         replacements.push(result.value.replacement);
-        if (result.value.held) held += 1;
+        everyCopyExact &&= result.value.heldCopy === 'exact';
+        if (result.value.heldCopy === 'other') lackedContent.push(batch[index]!);
       }
     }
     assertCurrent();
-    if (params.unchanged && held === replacements.length && !params.shouldQuarantineCommitted?.()) {
-      return params.unchanged();
-    }
+    if (comparison && everyCopyExact && !params.shouldQuarantineCommitted?.()) return comparison.unchanged();
     for (const asset of assets) {
       await removeCopyOfReplacedVersion(params.store, asset);
       // A run cancelled meanwhile stops here, with the version the node holds still in place.
@@ -56,7 +67,9 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
       await params.quarantine(replacements.map(a => ({ ...a, graphQuads: [], metadataQuads: [] })), commitOptions);
       return 'quarantined';
     }
-    return params.complete();
+    const outcome = params.complete();
+    if (outcome === 'applied' && comparison) for (const asset of lackedContent) comparison.onContentAdded(asset);
+    return outcome;
   };
   return params.lockAlreadyHeldByCaller ? apply()
     : withMaterializationLocks(assets, apply, { signal: options.signal });

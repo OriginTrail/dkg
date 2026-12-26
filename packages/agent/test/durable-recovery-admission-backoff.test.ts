@@ -4,15 +4,17 @@
  * ask to connect and admit the peer on every round inside the window.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { createOperationContext, ed25519Sign } from '@origintrail-official/dkg-core';
+import { createOperationContext, ed25519Sign, syncProgressUsage } from '@origintrail-official/dkg-core';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { NetworkAdmissionCoordinator } from '../src/p2p/network-admission-coordinator.js';
 import { NetworkAdmissionService } from '../src/p2p/network-admission.js';
 import { signNetworkIdentityResponse } from '../src/p2p/network-identity-proof.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
+import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
 import { stubDurableSync } from './_helpers/stub-durable-sync.js';
+import { syncScopeOwner } from './_helpers/sync-scope.js';
 
 const PEER = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
 const SELF = '12D3KooWDCuLesNUYHGEUY5ksEsfJGbShbZ9ep2Pu7uqCNGvgwnb';
@@ -41,8 +43,10 @@ function recoveryHost() {
   const ensureAdmitted = vi.spyOn(networkAdmissionCoordinator, 'ensureAdmitted');
   const ensurePeerConnected = vi.fn(async (_peerId: string) => undefined);
   const slicedPeerIds: string[] = [];
+  const scope = syncScopeOwner();
+  const config = scope.view;
   const host = {
-    config: {},
+    config,
     started: true,
     node: { stopSignal: undefined, libp2p: { getConnections: () => [] } },
     syncCheckpoints: new MemorySyncCheckpointStore(),
@@ -52,6 +56,7 @@ function recoveryHost() {
     ensurePeerConnected,
     primeCatchupConnections: async () => undefined,
     ensurePeerAdmittedForRecovery: LifecycleSyncMethods.prototype.ensurePeerAdmittedForRecovery,
+    durableRecovery: new DurableRecoveryRunner({ progress: new DurableRecoveryProgress(scope.syncScope) }),
     isPrivateContextGraph: async () => false,
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
@@ -61,11 +66,14 @@ function recoveryHost() {
     },
   };
   stubDurableSync(host as never, host.syncFromPeerDetailed as never);
+  const syncs = (...graphs: string[]) => scope.replaceSyncContextGraphs(graphs);
+  syncs(CG);
   return {
-    host, log, sendIdentityProbe, ensureAdmitted, ensurePeerConnected, slicedPeerIds,
+    host, syncs, log, sendIdentityProbe, ensureAdmitted, ensurePeerConnected, slicedPeerIds,
     advance: (ms: number) => { now += ms; },
     makeReachable: () => { reachable = true; },
     recover: () => LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(host as never, CG),
+    recovering: () => LifecycleSyncMethods.prototype.countRecoveringContextGraphs.call(host as never),
     admit: (label: string) => LifecycleSyncMethods.prototype.ensurePeerAdmittedForRecovery
       .call(host as never, PEER, createOperationContext('sync'), label),
   };
@@ -120,6 +128,45 @@ describe('durable recovery and a peer whose identity probe backs off (GH#3579)',
     expect(h.log.debug).toHaveBeenCalledOnce();
   });
 
+  it('counts a failed probe once however many callers waited for it, and each ask that its backoff then skips', async () => {
+    const h = recoveryHost();
+    syncProgressUsage.reset();
+
+    await expect(Promise.all([h.admit('Sync reconciler'), h.admit('Connected catchup peer')])).resolves.toEqual([false, false]);
+    expect(h.sendIdentityProbe).toHaveBeenCalledOnce();
+    expect(syncProgressUsage.take()).toMatchObject({
+      probeFailures: 1, probeFailedPeers: 1, peerSkips: 0, skippedPeers: 0,
+    });
+
+    for (let call = 0; call < 3; call += 1) await expect(h.admit('Sync reconciler')).resolves.toBe(false);
+    // A recovery round leaves the peer out before it asks.
+    await expect(h.recover()).resolves.toMatchObject({ outcome: 'no-progress' });
+    expect(syncProgressUsage.take()).toMatchObject({
+      probeFailures: 0, peerSkips: 4, skippedPeers: 1,
+    });
+    // Nobody was asked for the graph, so the node says nothing about it.
+    expect(h.recovering()).toBe(0);
+
+    // The next probe fails too. Its warning is suppressed, and it counts all the same.
+    h.advance(20_000);
+    await expect(h.admit('Sync reconciler')).resolves.toBe(false);
+    expect(h.sendIdentityProbe).toHaveBeenCalledTimes(2);
+    expect(h.log.warn).toHaveBeenCalledOnce();
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 1, probeFailedPeers: 1, peerSkips: 0 });
+
+    // An admitted peer is neither.
+    h.advance(60_000);
+    h.makeReachable();
+    await expect(h.admit('Sync reconciler')).resolves.toBe(true);
+    expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 0, peerSkips: 0 });
+    // Its answer ends short: now the graph recovers, for as long as the node syncs it.
+    await h.recover();
+    expect(h.slicedPeerIds).toEqual([PEER]);
+    expect(h.recovering()).toBe(1);
+    h.syncs();
+    expect(h.recovering()).toBe(0);
+  });
+
   it('still warns for an admission failure that no other owner logs, and rethrows a caller abort', async () => {
     const failure = new Error('admission state unavailable');
     const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn() };
@@ -171,7 +218,8 @@ describe('a durable recovery round with peers in admission backoff', () => {
       isPrivateContextGraph: async () => false,
       orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
-      executeSlice: async (peerId) => {
+      executeSlice: async (peerId, _recovery, admission) => {
+        admission.startWork();
         sliced.push(peerId);
         return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } };
       },

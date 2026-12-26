@@ -17,6 +17,7 @@ import { ContextGraphResolveMethods } from '../../src/dkg-agent-cg-resolve.js';
 import { LifecycleSyncMethods } from '../../src/dkg-agent-lifecycle.js';
 import { SyncVerifyWorker } from '../../src/sync-verify-worker.js';
 import { createDurableSyncAccumulator, finalizeDurableSyncCompletion } from '../../src/sync/durable-progress.js';
+import { DurableRecoveryRunner } from '../../src/sync/durable-recovery-runner.js';
 import { createChallengePinnedExactAssetSelection, createUalOnlyExactAssetSelection } from '../../src/sync/exact-assets.js';
 import { EXACT_BATCH_STREAM_PROTOCOL, EXACT_BATCH_FRAME_KIND as K, type ExactBatchFrame } from '../../src/sync/exact-batch-stream-contract.js';
 import type { ExactBatchAgentSession } from '../../src/sync/requester/exact-batch-stream.js';
@@ -82,6 +83,7 @@ export function createExactBatchHostFixture(cleanups: Array<() => Promise<void>>
     fetchSyncPages: vi.fn(), insertSyncedQuadsAndInvalidateListCache: vi.fn(),
     subscribedContextGraphs: new Map([[CG, { onChainId: '14' }]]),
     contextGraphBindingState: new ContextGraphBindingState(), graphScopedStoreClosed: false,
+    durableRecovery: new DurableRecoveryRunner(),
     workLifetime: new AgentWorkLifetime(),
     captureExperimentalExactBatchRefusalScope: LifecycleSyncMethods.prototype.captureExperimentalExactBatchRefusalScope,
     requireLocalCgMatchesOnChainSlot: vi.fn(async (cg: string, id: string) => cg === CG && id === '14'),

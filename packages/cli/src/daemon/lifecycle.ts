@@ -54,6 +54,7 @@ import {
   startDaemonLogRotationChecks,
 } from './log-rotation.js';
 import { startResourceUsageLog } from './resource-usage-log.js';
+import { startSyncProgressLog } from './sync-progress-log.js';
 import { readAsyncQueueDepth, startAsyncAdmissionUsageLog } from './async-admission-usage-log.js';
 import { resolveUpdateTelemetryVersionStatus } from './update-telemetry-status.js';
 const { homedir } = osModule;
@@ -2995,6 +2996,8 @@ async function runDaemonInnerWithStartupOwnership(
   });
   // Memory, store lanes and sync slots, one `resource_usage` line every 5 minutes.
   const resourceUsageLog = startResourceUsageLog();
+  // Is sync catching up or stuck? One `sync_progress` line every 5 minutes while sync has something to report.
+  const syncProgressLog = startSyncProgressLog({ since: startedAt, graphsRecovering: () => agent.countRecoveringContextGraphs() });
   // How the async share and publish queues are doing, one `async_admission_usage` line every 5 minutes.
   const asyncAdmissionUsageLog = startAsyncAdmissionUsageLog({
     readDepth: (signal) => readAsyncQueueDepth(agent.store, signal),
@@ -3779,6 +3782,7 @@ async function runDaemonInnerWithStartupOwnership(
         clearInterval(pruneTimer);
         daemonLogRotationChecks.stop();
         resourceUsageLog.stop();
+        syncProgressLog.stop();
         asyncAdmissionUsageLog.stop();
         await daemonRetention?.stop();
         await runChainDiscoveryScan.close().catch((err: unknown) => {

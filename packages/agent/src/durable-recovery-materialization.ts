@@ -27,6 +27,8 @@ export interface RecoveryMaterializationPorts {
   logTiming(ctx: OperationContext, message: string): void;
   recordDrops: NonNullable<MaterializationOptions['oversizeHooks']>['recordDrops'];
   reconcile(asset: Parameters<typeof reconcileAfterMaterialization>[1], ctx: OperationContext): Promise<void>;
+  /** An asset was written with content that the node did not hold at that version. */
+  assetStored(contextGraphId: string): void;
 }
 export interface RecoveryMaterializationScope {
   readonly ctx: OperationContext;
@@ -205,7 +207,7 @@ export class RecoveryMaterializationOwner {
             },
             // A recovery that reads again a graph this node already holds (its holdings
             // check timed out, or the peer sent no manifest) must not rewrite every asset.
-            keepHeldCopy: true,
+            heldCopy: { onContentAdded: () => ports.assetStored(asset.contextGraphId) },
             options: {
               priority: 'background',
               source: 'agent.durableSync.graphScopedMaterialization',

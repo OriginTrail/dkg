@@ -20,7 +20,7 @@ import { orderContextGraphIdsByPriority } from './sync/policy.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import type { DurableRecoveryOptions, AdmittedDurableSyncResult } from './durable-recovery-types.js';
 import { runSyncSingleFlight } from './sync-single-flight.js';
-import { createDurableGraphScheduler, durableSyncSingleFlightKey, DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
+import { createDurableGraphScheduler, durableSyncSingleFlightKey, reportDurableDeferral, DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
 
 export interface DurableRecoveryRequest {
   readonly host: DurableRecoveryHost;
@@ -144,11 +144,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
         stopOnBackoffWorthyFailure
         && durableSyncAccumulatorHasPeerTransportFailure(part),
       ),
-      onDeferred: (item, error) => {
-        // Admission owns summary/direct reporting; diagnostics do not imply it was reported.
-        if (error.reported !== 'not-reported') return;
-        host.log.info(ctx, `Deferring durable sync at CG ${item.contextGraphId} due to local backpressure: ${error.message}`);
-      },
+      onDeferred: (item, error) => reportDurableDeferral(host, ctx, item.contextGraphId, error),
     });
     return {
       admission: admissionBoundary.snapshot(),
@@ -175,7 +171,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
     syncAgentsMeta,
     hasPhaseCallback: Boolean(onPhase),
     hasAtomicCommitCallback: Boolean(options?.onAtomicCommitStarted),
-    hasWorkStartedCallback: Boolean(options?.onWorkStarted),
+    hasAdmissionReport: Boolean(options?.onWorkStarted ?? options?.admission),
     hasAccessDeniedCallback: Boolean(onAccessDenied),
     hasSinceBatchIdResolver: Boolean(sinceBatchIdFor),
     hasSignal: Boolean(operationBoundary.signal),

@@ -1948,8 +1948,7 @@ export type ResolvedDKGAgentConfig =
     DKGAgentConfig,
     | 'DKG_Core_chain_cache' | 'coreChainCacheNetworks'
     | 'storageAckTiming'
-    | 'ackHandlerDeadlineMs'
-    | 'ackSendTimeoutMs'
+    | 'ackHandlerDeadlineMs' | 'ackSendTimeoutMs' | 'syncContextGraphs'
     | 'syncReconcilerIntervalMs'
     | 'syncStalenessThresholdMs'
     | 'syncBackoffBaseMs'
@@ -1964,6 +1963,8 @@ export type ResolvedDKGAgentConfig =
     | 'contextGraphSubscriptionRehydrationEnabled'
   > & {
     readonly coreChainCacheNetworks: readonly CoreChainCacheNetwork[];
+    /** What the node syncs now. Only the agent's `configOwner` changes it. */
+    readonly syncContextGraphs?: readonly string[];
     contextGraphSubscriptionRehydrationEnabled: boolean;
     storageAckTiming: StorageAckTiming;
     syncReconcilerTiming: SyncReconcilerTiming;

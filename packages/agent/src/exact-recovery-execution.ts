@@ -30,7 +30,6 @@ export async function runExactRecovery(request: ExactRecoveryRequest): Promise<E
       stopOnBackoffWorthyFailure: true,
       priority: VM_RECOVERY_SYNC_PRIORITY,
       source: 'vm-recovery',
-      onWorkStarted: options.onWorkStarted,
       signal: options.signal,
       isCurrent: options.isCurrent,
     },

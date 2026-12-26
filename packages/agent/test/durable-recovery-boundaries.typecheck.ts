@@ -13,13 +13,12 @@ void invalidPlan;
 // @ts-expect-error A round must state its decision, including when execution never started.
 const missingDecision: DurableRecoveryRoundOutcome = { result: createIncompleteDurableSyncResult() };
 void missingDecision;
-import type { DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
-// @ts-expect-error A slice must state whether local admission let it start.
-const missingAdmission: DurableRecoverySlice = { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } };
-void missingAdmission;
-import { exactRecoveryActionOutcome } from '../src/sync/durable-recovery-action.js';
-// @ts-expect-error An exact request's outcome must state whether local admission let it start.
-void exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false);
+import type { DurableAdmissionReport } from '../src/durable-recovery-types.js';
+import type { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
+declare const admission: DurableSyncAdmissionBoundary;
+void ({ admission } satisfies DurableAdmissionReport);
+// @ts-expect-error An operation with its caller's boundary reports there, never also to a callback.
+void ({ admission, onWorkStarted: () => {} } satisfies DurableAdmissionReport);
 
 import type { DetailedDurableSyncResult } from '../src/sync/requester/durable-sync-result.js';
 declare const physical: DetailedDurableSyncResult;
@@ -82,3 +81,24 @@ confirmation.forRound({ budget, authenticateHeld, binding: () => ({ generation: 
 const requiredConfirmer: ConfirmHeldAssetsCurrent = confirmation.forRound({ budget, authenticateHeld,
   binding: () => ({ onChainId: '1', generation: 0 }) });
 void requiredConfirmer;
+
+import type { DKGAgentConfig, ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
+import type { DKGAgent } from '../src/dkg-agent.js';
+// Before it creates an agent, a caller may put the list of graphs together step by step.
+const requested: DKGAgentConfig = { name: 'node', syncContextGraphs: [] };
+requested.syncContextGraphs!.push('joined');
+declare const running: ResolvedDKGAgentConfig;
+// @ts-expect-error What a running node syncs changes only in its agent, which tells durable recovery.
+running.syncContextGraphs = [];
+// @ts-expect-error Nor can a graph be added to the list in place.
+running.syncContextGraphs?.push('joined');
+declare const agent: DKGAgent;
+// @ts-expect-error The agent changes it when it subscribes to a graph or leaves one, not for its callers.
+agent.configOwner.replaceSyncContextGraphs([]);
+
+import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
+declare const write: Pick<Parameters<typeof materializeVerifiedGraphScopedAsset>[0], 'store' | 'asset'>;
+void materializeVerifiedGraphScopedAsset(write);
+void materializeVerifiedGraphScopedAsset({ ...write, heldCopy: { onContentAdded: () => {} } });
+// @ts-expect-error One that has the stored copy compared says to whom it tells what the write added.
+void materializeVerifiedGraphScopedAsset({ ...write, heldCopy: {} });

@@ -57,6 +57,7 @@ describe('yielding the store background lane between asset writes', () => {
       recordDrops: () => {},
       logTiming: () => {},
       reconcile: async () => {},
+      assetStored: () => {},
     } as unknown as RecoveryMaterializationPorts;
     const authority = {
       coalescing: 'owner-only', admitVerifiedPage() {}, isRegisteredPublic: () => true,

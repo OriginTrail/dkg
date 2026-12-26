@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createOperationContext, PROTOCOL_SYNC_CHANGELOG, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
+import { createOperationContext, PROTOCOL_SYNC_CHANGELOG, syncProgressUsage, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import {
   runDurableSync,
   type DurableSyncFetchRequest,
@@ -192,15 +192,19 @@ describe('requester per-CG priority admission', () => {
       return work();
     });
     (agent.log as { info: (ctx: unknown, message: string) => void }).info = (_ctx, message) => { lines.push(message); };
+    syncProgressUsage.reset();
     const summary = await (LifecycleSyncMethods.prototype.runLegacyDurableSync as any).call(agent, ctx, 'peer', ['first', 'second']);
     expect(summary.deferredBackpressure).toBe(1);
+    // Counted for the `sync_progress` line whoever reported it, once, for the graph that was put off.
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
     expect(lines.filter((line) => line.startsWith('Deferring'))).toEqual(count === 0 ? [] : [
       'Deferring durable sync at CG second due to local backpressure: busy',
     ]);
   });
 
-  it('marks changelog admission pressure deferred without routing that graph to legacy', async () => {
+  it.each(['summary', 'logged', 'not-reported'] as const)('marks changelog admission pressure deferred without routing that graph to legacy, and counts it once: %s', async (reported) => {
     const admissions: string[] = [];
+    const lines: string[] = [];
     const emptyResult = {
       insertedTriples: 0,
       fetchedMetaTriples: 0,
@@ -235,13 +239,14 @@ describe('requester per-CG priority admission', () => {
       ) => {
         admissions.push(contextGraphId);
         if (contextGraphId === 'second') {
-          throw new SyncBackpressureBusyError('queue full');
+          throw Object.assign(new SyncBackpressureBusyError('queue full'), { reported });
         }
         return work();
       },
       runChangelogSyncForCg: async () => ({ ...emptyResult, completedPhases: 1 }),
-      log: { info: noop, warn: noop },
+      log: { info: (_ctx: unknown, message: string) => { lines.push(message); }, warn: noop },
     };
+    syncProgressUsage.reset();
 
     const lane = await (LifecycleSyncMethods.prototype.runChangelogLane as any).call(
       agent,
@@ -254,6 +259,9 @@ describe('requester per-CG priority admission', () => {
     expect(lane.result.completedPhases).toBe(1);
     expect(lane.result.deferredBackpressure).toBe(1);
     expect(lane.remainingLegacyCgs).toEqual([]);
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+    // This lane has its line in every case, as before.
+    expect(lines).toEqual(['Deferring changelog sync at CG second due to local backpressure: queue full']);
   });
 
   it('preserves completed shared-memory progress when a later admission is deferred', async () => {

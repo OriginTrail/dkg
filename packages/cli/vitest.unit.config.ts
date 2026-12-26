@@ -320,6 +320,8 @@ export default defineConfig({
           'test/event-loop-delay-monitor.test.ts',
           // The periodic `resource_usage` line: its fields and its schedule.
           'test/resource-usage-log.test.ts',
+          // The periodic `sync_progress` line: its fields, its schedule and when it is silent.
+          'test/sync-progress-log.test.ts',
           // The periodic `async_admission_usage` line, the HTTP admission trace behind it and
           // the routes' phase labels.
           'test/async-admission-usage-log.test.ts',
@@ -568,6 +570,7 @@ export default defineConfig({
           'test/peer-text-output.test.ts',
           'test/daemon-chat-log-wiring.test.ts',
           'test/daemon-published-operation-wiring.test.ts',
+          'test/daemon-sync-progress-wiring.test.ts',
           'test/context-graph-list-filter-route.test.ts',
           'test/historical-context-graph-discovery.test.ts',
           'test/context-graph-subscriptions-route.test.ts',

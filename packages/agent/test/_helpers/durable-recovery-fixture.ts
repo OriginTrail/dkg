@@ -179,7 +179,7 @@ export function createRecoveryFixture(serving: RecoveryPeers, options: RecoveryF
     bindingGeneration: () => options.lifecycle?.bindingGeneration?.() ?? 0, isBindingGenerationCurrent: (_id, captured) => captured === (options.lifecycle?.bindingGeneration?.() ?? 0),
     track: () => {}, verifyBinding: async () => true,
     persistSubscription: async () => { throw new Error('already bound'); },
-    bindSubscription: () => { throw new Error('already bound'); }, recordDrops: () => {}, reconcile: async () => {},
+    bindSubscription: () => { throw new Error('already bound'); }, recordDrops: () => {}, reconcile: async () => {}, assetStored: () => {},
   }).forOperation({ ctx, contextGraphId: CG, authority: {
     coalescing: 'owner-only', admitVerifiedPage() {}, isRegisteredPublic: () => true,
     authenticate: () => { throw new Error('materialization supplied below'); },

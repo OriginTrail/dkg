@@ -124,6 +124,48 @@ The daemon also logs a `resource_usage` line every five minutes, with memory and
 
 For one investigation, two traces add detail. Start the daemon with `DKG_ASYNC_PROMOTE_ADMISSION_TRACE=1` for share admission, or `DKG_ASYNC_PUBLISH_TRACE=1` for publisher claims. Both are off by default. The share admission trace also samples event-loop use, observes garbage collection and outgoing store HTTP timing, and logs several lines per share plus any share-queue lock held for a second or more, so keep it to the investigation window.
 
+## Sync progress line
+
+Every five minutes in which sync has something to report, the daemon logs one `sync_progress` line. Two lines in a row usually tell you whether the node is catching up or is stuck:
+
+```text
+sync_progress interval_s=300 graphs_recovering=12 graphs_reached=31 assets_stored=5210 stored_graphs=36 durable_deferrals=1240 deferred_graphs=37 peer_skips=310 skipped_peers=12 probe_failures=14 probe_failed_peers=12 store_busy_scans=collectionUpdates:2
+sync_progress interval_s=300 graphs_recovering=9 graphs_reached=14 assets_stored=4875 stored_graphs=17 durable_deferrals=1105 deferred_graphs=30 peer_skips=290 skipped_peers=12 probe_failures=12 probe_failed_peers=12 store_busy_scans=-
+```
+
+This node is catching up: it stored thousands of Knowledge Assets in both intervals, and graphs are finished. The deferrals only mean that graphs take turns on the sync slots.
+
+**A node is stuck when `graphs_recovering` is above zero and both `assets_stored` and `graphs_reached` are `0` in two lines in a row.** Durable sync then stored nothing that the node lacked for ten minutes. Before you act, rule out these cases:
+
+- **One long transfer.** It can run for up to 11 minutes and stores nothing until its data has arrived. With few sync slots, all other graphs wait for it. Look at the third line.
+- **No free sync slot.** With `durable_deferrals` above zero, the graphs may only be waiting. Look at `sync-global` pressure for the work that holds the slots.
+- **Peers that refuse or fail.** A graph that every peer refuses to serve to this node stays in `graphs_recovering` for as long as the node is subscribed to it. So does a complete graph whose last check failed at every peer it asked, until a check succeeds, and a graph with stored assets when only peers without that graph are left. The rest of the node can be fine.
+- **Data in the older format,** which is not kept as one graph per Knowledge Asset. It is not counted in `assets_stored`, so a graph with such data can load without showing progress.
+- **Data that arrives through the changelog,** on a node whose configuration sets `store.changelog`. Its waits for a slot are in `durable_deferrals`, but what it stores is not in `assets_stored`.
+
+The warning `Sync for context graph "…" from … failed: …` names the graph, the peer and the reason.
+
+One graph can also be stuck while the node stores assets for others. If `graphs_recovering` does not fall over many lines, look for that warning, even when `assets_stored` is above zero.
+
+| Field | Meaning |
+| --- | --- |
+| `graphs_recovering` | Graphs that the node could not confirm as complete, read when the line is written: the last attempt asked at least one peer and ended early, an attempt has stored assets and the graph is not done, also while the transfer still runs, or a peer had nothing for a graph of which sync has stored assets since it was last complete. An attempt that ended because no sync slot was free counts only when the last peer it asked had failed or refused. When that peer had served the graph, an earlier failure counts no longer either. A graph is complete when the node holds everything that the answering peer lists for it. |
+| `graphs_reached` | Graphs confirmed as complete after durable sync had stored something for them. |
+| `assets_stored`, `stored_graphs` | Knowledge Assets that durable sync stored and whose content the node did not hold in that version, and their graphs. Reading or writing again what the node already holds does not count, nor does writing an asset again whose stored copy could not be read or has too many rows to compare. |
+| `durable_deferrals`, `deferred_graphs` | Times a sync of Verifiable Memory was put off because no sync slot was free, and the graphs. A waiting graph asks again at least every 75 seconds, and each time counts. Checks of complete graphs wait here too. |
+| `peer_skips`, `skipped_peers` | Times recovery went without a peer that had just failed its network identity probe, and the peers. One attempt can count the same peer several times, once for each of its transfers. |
+| `probe_failures`, `probe_failed_peers` | Identity probes that failed, for recovery or for other work, and the peers. This includes peers whose identity proof was rejected, for example because they belong to another network. The warnings `Network identity probe for` and `Rejected peer` name the peers and the reason. |
+| `store_busy_scans` | Chain event scans put off because the store was too busy for background work, by poll lane, or `-`. Look at `store` pressure. |
+
+All fields except `graphs_recovering` cover the last `interval_s` seconds. In the first interval that includes the start of the daemon, so it is longer than the others. `graphs_recovering` counts every such graph. The other numbers of graphs and peers stop at 1,024; `1024+` means that many or more. The line names no graph and no peer. When no graph is recovering and nothing was counted, no line is logged, except one after the last line with graphs recovering. A line that could not be written is written at the next interval, unchanged, and what happened meanwhile is in the line after it.
+
+`graphs_recovering=0` does not prove that every graph is complete. These are not in the line:
+
+- graphs that still wait for their first transfer, or have it running and have stored nothing yet;
+- graphs for which no peer could be asked, also because of a fault on the node itself. The warning `Durable recovery slice … failed: …` gives the reason;
+- graphs of which the node has stored nothing, when the last peer it asked had nothing. The peer that has the graph may have failed just before, so also look for the `Sync for context graph` warning when there is no line;
+- Shared Working Memory, graphs synced through a catalog, and snapshot downloads.
+
 ## Tuning foreground catch-up
 
 On `sync-global`, the operation label reads `<work class>:<source>`. The source is what started the work:

@@ -32,6 +32,7 @@ function fixture() {
     bindSubscription: () => { throw new Error('already bound'); },
     recordDrops: () => {},
       logTiming: () => {},
+    assetStored: () => {},
     reconcile: (asset, ctx) => cleanup.reconcileAfterMaterialization(
       {} as Parameters<typeof cleanup.reconcileAfterMaterialization>[0], asset, ctx),
   };
