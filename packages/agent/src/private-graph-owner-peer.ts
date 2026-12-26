@@ -12,7 +12,8 @@
  * member list before a share (`curator-meta-refresh.ts`) go by this.
  */
 
-import { deriveCuratorDidFromCgId } from '@origintrail-official/dkg-core';
+import { createOperationContext, deriveCuratorDidFromCgId, Logger } from '@origintrail-official/dkg-core';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 
 import { rememberBounded } from './bounded-map.js';
 import { CURATOR_NODE_PROOF_VALIDITY_MS, PROTOCOL_CURATOR_NODE_PROOF } from './curator-node-proof.js';
@@ -20,7 +21,12 @@ import {
   approvingCuratorPeerId, curatorWalletOf, signedPeerWalletsOf, type PeerMetadataHost,
 } from './private-graph-member-proof.js';
 
+type ListedOwnerPeersStore = Pick<TripleStore, 'query' | 'insert' | 'delete'>;
+/** An entry of the phonebook. */
+type ListedPeer = { readonly agentAddress?: string; readonly peerId: string };
+
 export interface OwnerPeerHost extends Pick<PeerMetadataHost, 'getOwnCgMetaFacts'> {
+  readonly store: ListedOwnerPeersStore;
   /** False when the peer is known not to support the protocol; undefined when that is not known. */
   peerAdvertisesProtocol(peerId: string, protocol: string): Promise<boolean | undefined>;
   /** False also for a graph whose id names no wallet. */
@@ -28,10 +34,21 @@ export interface OwnerPeerHost extends Pick<PeerMetadataHost, 'getOwnCgMetaFacts
 }
 
 const MAX_PROVEN_PEERS = 1_024;
-const MAX_LISTED_PEERS = 4_096;
-/** A peer that was asked and has not shown it is not asked again by a search for this long. */
-export const OWNER_PEER_ASK_AGAIN_AFTER_MS = 10 * 60_000;
+/** Marks in the store; the phonebook of Base mainnet had about 1,900 entries in September 2026. */
+const MAX_KEPT_MARKS = 10_000;
+/** A peer that was asked and has not shown it is not asked again by a search for this long: after the first time, and later. */
+const OWNER_PEER_FIRST_ASK_AGAIN_AFTER_MS = 60_000;
+const OWNER_PEER_ASK_AGAIN_AFTER_MS = 10 * 60_000;
+/** Node-local: `urn:dkg:local:*` graphs are never served or synced. A chain reset clears this one (`chain-reset-wipe.ts`). */
+const GRAPH = 'urn:dkg:local:listed-owner-peers';
+const WALLET = `${GRAPH}:wallet`;
 const keyOf = (graphOrOwner: string, peerId: string): string => `${peerId}\n${graphOrOwner}`;
+/** The key of an entry with a peer id and a wallet that can be real. */
+const LISTED_PEER = /^[1-9A-HJ-NP-Za-km-z]{1,128}\n0x[0-9a-f]{40}$/;
+const markOf = (key: string): Quad => {
+  const [peerId, wallet] = key.split('\n');
+  return { graph: GRAPH, subject: `${GRAPH}:${peerId}`, predicate: WALLET, object: `"${wallet}"` };
+};
 
 /** Per node: when each peer answered the proof question of a graph. */
 const provenAt = new WeakMap<object, Map<string, number>>();
@@ -39,7 +56,7 @@ const provenAt = new WeakMap<object, Map<string, number>>();
 /** Whether this node knows without asking that the peer is a node of the graph's owner. */
 export async function isKnownOwnerPeer(host: OwnerPeerHost, contextGraphId: string, peerId: string): Promise<boolean> {
   const isKnown = await hasShownOwner(host, contextGraphId, peerId);
-  if (isKnown) listedOwnerPeersOf(host).forget(ownerOf(contextGraphId), peerId);
+  if (isKnown) await listedOwnerPeersOf(host).forget(ownerOf(contextGraphId), peerId);
   return isKnown;
 }
 
@@ -66,7 +83,6 @@ export async function showsOwnerPeer(
     const proven = provenAt.get(host) ?? new Map<string, number>();
     provenAt.set(host, proven);
     rememberBounded(proven, keyOf(contextGraphId, peerId), Date.now(), MAX_PROVEN_PEERS);
-    listedOwnerPeersOf(host).forget(ownerOf(contextGraphId), peerId);
     return true;
   } catch {
     return false;
@@ -79,107 +95,149 @@ export const ownerOf = (contextGraphId: string): string =>
 
 /** What is remembered of a peer that is listed for an owner and has not shown yet that it is the owner's. */
 interface ListedOwnerPeer {
-  /** Its profile came with this node's own search. Then no sync pulls the owner's graphs from it. */
+  /** The mark: its profile came with a fetch for the look-up of an owner. Then no sync pulls the owner's graphs from it. */
   isLeftOut: boolean;
-  /** Whether a sync has left a graph out because of that. */
+  /** Whether the store has the mark. */
+  isKept: boolean;
+  /** Whether a sync has left a graph out because of the mark. */
   passedOver: boolean;
-  /** When a search asked it in vain. */
+  /** When a search asked it in vain the last time, and how often that was. */
   askedAt?: number;
+  timesAsked: number;
 }
 
 /**
- * The peers that the phonebook lists for an owner's wallet and that have not
- * shown yet that they are the owner's. A sync leaves such a peer out for all
- * graphs of the owner if its profile came with this node's own search. An entry
- * ends when the peer shows it, or when the user names the peer; the end of a
- * connection changes nothing.
+ * The peers that the phonebook lists for a wallet and that have not shown yet
+ * that they are the owner's. A sync leaves a marked peer out for all graphs of
+ * the owner. The marks are kept in the store, for the next start. An entry ends
+ * when the peer shows it, or when the user names the peer.
  */
 export class ListedOwnerPeers {
   readonly #entries = new Map<string, ListedOwnerPeer>();
-  /** The look-ups that run now, by owner, with the peers that were listed before them. */
-  readonly #lookUps = new Map<string, { readonly before: Promise<Set<string>>; count: number }>();
+  readonly #store: ListedOwnerPeersStore;
+  readonly #maxKept: number;
+  readonly #log = new Logger('ListedOwnerPeers');
+  #loading: Promise<void> | undefined;
+  #writes: Promise<void> = Promise.resolve();
+  #saidFull = false;
+  /** The fetch that runs, and the list it started with. It stays when the list could not be read at the end. */
+  #fetch: { readonly before: Set<string>; findsOwner: () => boolean } | undefined;
 
-  /**
-   * Runs a search's look-up, and remembers the peers that `listed` names after
-   * it and not before. A phonebook fetch can go on when the look-up has ended:
-   * what it brings until `fetched` counts, too.
-   */
-  async whileLookingUp<T>(
-    owner: string, listed: () => Promise<Set<string>>, lookUp: () => Promise<T>, fetched: () => Promise<void>,
-  ): Promise<T> {
-    const run = this.#lookUps.get(owner) ?? { before: listed(), count: 0 };
-    this.#lookUps.set(owner, run);
-    run.count += 1;
-    const rememberNew = async (): Promise<void> => {
-      const before = await run.before;
-      for (const peerId of await listed()) if (!before.has(peerId)) this.#entry(owner, peerId, true);
-    };
-    let isFetching = true;
-    let rest: Promise<void> | undefined;
+  constructor(store: ListedOwnerPeersStore, maxKept = MAX_KEPT_MARKS) {
+    this.#store = store;
+    this.#maxKept = maxKept;
+  }
+
+  /** Runs a fetch of the phonebook. If it is for the look-up of an owner, the peers it brings are marked, for every wallet. */
+  async whileFetching(
+    listed: () => Promise<readonly ListedPeer[]>, findsOwner: () => boolean, fetch: () => Promise<void>,
+  ): Promise<void> {
+    const keys = async (): Promise<string[]> => (await listed())
+      .map(({ agentAddress, peerId }) => keyOf(agentAddress?.toLowerCase() ?? '', peerId)).filter((key) => LISTED_PEER.test(key));
+    const run = this.#fetch ??= { before: new Set(await keys()), findsOwner };
     try {
-      await run.before;
-      const found = await lookUp();
-      const end = fetched().catch(() => undefined).finally(() => { isFetching = false; });
-      await new Promise(setImmediate);
-      if (isFetching) rest = end.then(rememberNew);
-      await rememberNew();
-      return found;
+      await fetch();
     } finally {
-      void Promise.resolve(rest).catch(() => undefined).finally(() => {
-        run.count -= 1;
-        if (run.count === 0) this.#lookUps.delete(owner);
-      });
+      if (run.findsOwner()) {
+        run.findsOwner = () => true;
+        for (const key of await keys()) if (!run.before.has(key)) this.#entry(key).isLeftOut = true;
+        await this.#write(() => this.#keepMarks());
+      }
+      this.#fetch = undefined;
     }
   }
 
   /** Whether a sync with the peer is to leave the owner's graphs out. */
   async isLeftOut(owner: string, peerId: string): Promise<boolean> {
-    const entry = this.get(owner, peerId);
-    if (entry !== undefined) return entry.isLeftOut;
-    const run = this.#lookUps.get(owner);
-    return run !== undefined && !(await run.before).has(peerId);
+    if ((await this.get(owner, peerId))?.isLeftOut) return true;
+    return this.#fetch !== undefined && !this.#fetch.before.has(keyOf(owner, peerId)) && this.#fetch.findsOwner();
   }
 
-  get(owner: string, peerId: string): ListedOwnerPeer | undefined {
+  async get(owner: string, peerId: string): Promise<ListedOwnerPeer | undefined> {
+    await this.#load();
     return this.#entries.get(keyOf(owner, peerId));
   }
 
   askedInVain(owner: string, peerId: string): void {
-    this.#entry(owner, peerId, false).askedAt = Date.now();
+    const entry = this.#entry(keyOf(owner, peerId));
+    entry.askedAt = Date.now();
+    entry.timesAsked += 1;
   }
 
   wasAskedInVain(owner: string, peerId: string): boolean {
-    return this.get(owner, peerId)?.askedAt !== undefined;
+    return this.#entries.get(keyOf(owner, peerId))?.askedAt !== undefined;
   }
 
   wasAskedLately(owner: string, peerId: string): boolean {
-    const askedAt = this.get(owner, peerId)?.askedAt;
-    return askedAt !== undefined && Date.now() - askedAt < OWNER_PEER_ASK_AGAIN_AFTER_MS;
+    const { askedAt, timesAsked } = this.#entries.get(keyOf(owner, peerId)) ?? {};
+    return askedAt !== undefined
+      && Date.now() - askedAt < (timesAsked === 1 ? OWNER_PEER_FIRST_ASK_AGAIN_AFTER_MS : OWNER_PEER_ASK_AGAIN_AFTER_MS);
   }
 
   /** In their order, with those that were asked in vain last, the longest-asked first. */
   inAskOrder(owner: string, peerIds: readonly string[]): readonly string[] {
-    const askedAt = (peerId: string): number => this.get(owner, peerId)?.askedAt ?? 0;
+    const askedAt = (peerId: string): number => this.#entries.get(keyOf(owner, peerId))?.askedAt ?? 0;
     return [...peerIds].sort((left, right) => askedAt(left) - askedAt(right));
   }
 
-  /** The peer has shown that it is the owner's, or the user says so. A look-up that runs does not remember it again. */
-  forget(owner: string, peerId: string): void {
-    this.#entries.delete(keyOf(owner, peerId));
-    void this.#lookUps.get(owner)?.before.then((before) => before.add(peerId), () => undefined);
+  /** The peer has shown that it is the owner's, or the user says so. A fetch that runs does not mark it again. */
+  async forget(owner: string, peerId: string): Promise<void> {
+    const key = keyOf(owner, peerId);
+    this.#fetch?.before.add(key);
+    const entry = await this.get(owner, peerId).catch(() => undefined);
+    this.#entries.delete(key);
+    if (entry?.isLeftOut) void this.#write(() => this.#store.delete([markOf(key)]));
   }
 
-  #entry(owner: string, peerId: string, isLeftOut: boolean): ListedOwnerPeer {
-    const entry = this.get(owner, peerId) ?? { isLeftOut, passedOver: false };
-    rememberBounded(this.#entries, keyOf(owner, peerId), entry, MAX_LISTED_PEERS);
+  #entry(key: string): ListedOwnerPeer {
+    const entry = this.#entries.get(key) ?? { isLeftOut: false, isKept: false, passedOver: false, timesAsked: 0 };
+    this.#entries.set(key, entry);
     return entry;
+  }
+
+  #load(): Promise<void> {
+    return this.#loading ??= (async () => {
+      const found = await this.#store.query(`SELECT ?peer ?wallet WHERE { GRAPH <${GRAPH}> { ?peer <${WALLET}> ?wallet } }`);
+      for (const { peer, wallet } of found.type === 'bindings' ? found.bindings : []) {
+        const key = keyOf(/0x[0-9a-f]{40}/.exec(wallet!)?.[0] ?? '', peer!.slice(GRAPH.length + 1));
+        Object.assign(this.#entry(key), { isLeftOut: true, isKept: true });
+      }
+    })().catch((error: unknown) => {
+      this.#loading = undefined;
+      throw error;
+    });
+  }
+
+  /** Writes the marks that the store does not have yet, as far as there is room. The others hold until the node stops. */
+  async #keepMarks(): Promise<void> {
+    await this.#load();
+    const marks = [...this.#entries].filter(([, { isLeftOut }]) => isLeftOut);
+    const missing = marks.filter(([, { isKept }]) => !isKept);
+    const room = this.#maxKept - (marks.length - missing.length);
+    if (missing.length > room && !this.#saidFull) {
+      this.#saidFull = true;
+      this.#log.warn(createOperationContext('sync'), `The store keeps ${this.#maxKept} listed peers that have not shown `
+        + 'whose they are, and takes no more. Further ones are remembered until this node stops');
+    }
+    const kept = missing.slice(0, Math.max(room, 0));
+    if (kept.length === 0) return;
+    await this.#store.insert(kept.map(([key]) => markOf(key)));
+    for (const [, entry] of kept) entry.isKept = true;
+  }
+
+  /** One write after the other. A mark that can't be written still holds, and is written with the next ones. */
+  #write(work: () => Promise<void>): Promise<void> {
+    return this.#writes = this.#writes.then(work).catch((error: unknown) => {
+      this.#log.warn(createOperationContext('sync'), 'Could not update the listed peers in the store: '
+        + `${error instanceof Error ? error.message : String(error)}`);
+    });
   }
 }
 
 const listedOwnerPeers = new WeakMap<object, ListedOwnerPeers>();
 
-export function listedOwnerPeersOf(host: object): ListedOwnerPeers {
+export function listedOwnerPeersOf(host: Pick<OwnerPeerHost, 'store'>): ListedOwnerPeers {
   let peers = listedOwnerPeers.get(host);
-  if (peers === undefined) listedOwnerPeers.set(host, peers = new ListedOwnerPeers());
+  if (peers === undefined) listedOwnerPeers.set(host, peers = new ListedOwnerPeers(host.store));
   return peers;
 }

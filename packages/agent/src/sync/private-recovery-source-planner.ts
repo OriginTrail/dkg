@@ -114,7 +114,7 @@ export function privateRecoveryNotAsked(decision: PrivateRecoverySkipDecision): 
   if (decision.reason === 'local-curator') return undefined;
   if (decision.reason === 'owner-not-shown') {
     return 'not asked: this peer is listed for the private graph\'s owner and has not shown that it is the owner\'s. '
-      + 'If you know that it is, name its peer id in the catch-up (`peerId`)';
+      + 'If you know that it is, name its peer id in the catch-up (`peerId`): that counts for all graphs of this owner';
   }
   return decision.reason === 'curator-unresolved'
     ? 'not asked: this node does not know the peer of the private graph\'s owner yet'

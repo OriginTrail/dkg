@@ -85,6 +85,7 @@ function createHarness(
       syncCalls.push({ peerId, ...syncOptions });
       return sync(peerId, syncOptions);
     }),
+    whileFetching: (_findsOwner, fetch) => fetch(),
     onCuratorsResolved: (contextGraphIds) => { resolvedBatches.push([...contextGraphIds]); },
     logInfo: (message) => { info.push(message); },
     logDebug: (message) => { debug.push(message); },

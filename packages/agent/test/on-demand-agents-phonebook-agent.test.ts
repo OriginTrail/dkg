@@ -620,6 +620,7 @@ describe('on-demand agents phonebook across stop()', () => {
         syncSettledAt = performance.now();
         return { fetchedTriples: 0, insertedTriples: 0, complete: false };
       },
+      whileFetching: (_findsOwner, fetch) => fetch(),
       onCuratorsResolved: () => undefined,
       logInfo: () => undefined,
       logDebug: () => undefined,

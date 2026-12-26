@@ -156,15 +156,15 @@ const SPARQL_DROP_ALL = 'DROP ALL';
 // reset (stale old-chain tx hashes in the journal would otherwise read as phantom
 // submissions on the new chain), so wipe the whole prefix in one disjunct.
 const PUBLISHER_GRAPH_PREFIX = 'urn:dkg:publisher:';
-// The agent's records of sent registrations and publishes go for the same reason.
+// The agent's records of sent registrations and publishes go for the same reason, and so do its marks of listed peers.
 // By name: every other `urn:dkg:local:*` graph is spared on purpose.
-const SENT_TRANSACTION_GRAPHS = '<urn:dkg:local:sent-registrations>, <urn:dkg:local:unconfirmed-publishes>';
+const LOCAL_CHAIN_GRAPHS = '<urn:dkg:local:sent-registrations>, <urn:dkg:local:unconfirmed-publishes>, <urn:dkg:local:listed-owner-peers>';
 // Also clears the OT-RFC-59 changelog graph, a reserved `urn:` graph outside the CG
 // prefix: stale markers referencing now-deleted CG graphs must not survive.
 const SPARQL_SCOPED_DELETE =
   'DELETE { GRAPH ?g { ?s ?p ?o } } ' +
   'WHERE { GRAPH ?g { ?s ?p ?o } ' +
-  `FILTER(strstarts(str(?g), "${V10_GRAPH_PREFIX}") || strstarts(str(?g), "${PUBLISHER_GRAPH_PREFIX}") || str(?g) = "${CHANGELOG_GRAPH}" || ?g IN (${SENT_TRANSACTION_GRAPHS})) }`;
+  `FILTER(strstarts(str(?g), "${V10_GRAPH_PREFIX}") || strstarts(str(?g), "${PUBLISHER_GRAPH_PREFIX}") || str(?g) = "${CHANGELOG_GRAPH}" || ?g IN (${LOCAL_CHAIN_GRAPHS})) }`;
 
 interface ChainResetWipeEffects {
   /** Files removed during the wipe (relative to dataDir). Empty when no wipe ran. */

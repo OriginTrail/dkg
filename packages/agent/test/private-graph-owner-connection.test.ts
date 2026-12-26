@@ -10,11 +10,12 @@
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { createOperationContext, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
+import { createOperationContext, Logger, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
+import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { createCuratorNodeProofHandler, PROTOCOL_CURATOR_NODE_PROOF } from '../src/curator-node-proof.js';
 import { DKGAgent } from '../src/index.js';
 import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
-import { OWNER_PEER_ASK_AGAIN_AFTER_MS } from '../src/private-graph-owner-peer.js';
+import { ListedOwnerPeers } from '../src/private-graph-owner-peer.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS } from '../src/sync/on-demand-agents-phonebook.js';
 import { emptyDetailedSync } from './_helpers/sync-on-connect-test-fixture.js';
@@ -24,6 +25,9 @@ const OWNER = OWNER_WALLET.address.toLowerCase();
 const MEMBER = '0x00000000000000000000000000000000000000b1';
 const GRAPH = `${OWNER}/listed-from-the-start`;
 const GRAPH_2 = `${OWNER}/another-one`;
+/** A private graph of somebody else. */
+const OTHER_OWNER = '0x00000000000000000000000000000000000000c2';
+const OTHER_GRAPH = `${OTHER_OWNER}/of-another-owner`;
 const OWNER_PEER = '12D3KooWHgiPDA9sub2NCvWnCM1hAgK6YcXZYBzi7hALYMHGtgxm';
 /** The phonebook names this one for the owner's wallet too, with a newer profile. */
 const OTHER_PEER = '12D3KooWDCuLesNUYHGEUY5ksEsfJGbShbZ9ep2Pu7uqCNGvgwnb';
@@ -43,13 +47,14 @@ describe('connecting to the owner of a private graph', () => {
   });
 
   /** An Edge connected to one Core, whose phonebook lists the owner unless `listed` is false. */
-  async function createMember(options: { listed?: boolean; beforeAnswer?: Promise<void> } = {}) {
+  async function createMember(options: { listed?: boolean; beforeAnswer?: Promise<void>; store?: TripleStore } = {}) {
     const agent = await DKGAgent.create({
       name: 'ListedMember',
       nodeRole: 'edge',
       listenHost: '127.0.0.1',
       chainAdapter: new MockChainAdapter(),
       rfc64CatalogActivation: { enabled: false },
+      ...(options.store === undefined ? {} : { store: options.store }),
     });
     agents.push(agent);
     const internals = agent as unknown as Record<string, any>;
@@ -96,8 +101,10 @@ describe('connecting to the owner of a private graph', () => {
       dials.push(peerId);
       connected.add(peerId);
     };
+    /** The wallets of the peers that are not listed for the owner's. */
+    const walletOf = new Map<string, string>();
     const profileOf = (peerId: string) => buildAgentProfile({
-      peerId, name: 'owner', skills: [], nodeRole: 'edge', agentAddress: OWNER,
+      peerId, name: 'owner', skills: [], nodeRole: 'edge', agentAddress: walletOf.get(peerId) ?? OWNER,
       lastSeen: new Date(Date.now() + (peerId === OWNER_PEER ? 0 : 1_000)).toISOString(),
     }).quads;
     /** The peers that the Core's phonebook lists for the owner's wallet. */
@@ -131,7 +138,8 @@ describe('connecting to the owner of a private graph', () => {
     const settled = () => Promise.all(background);
     /** This node has the owner's profile, without a search. */
     const listOwner = () => agent.store.insert(profileOf(OWNER_PEER));
-    return { agent, internals, connected, owner, proofs, dials, phonebookReads, plan, settled, listOwner, phonebook };
+    const list = (peerId: string) => agent.store.insert(profileOf(peerId));
+    return { agent, internals, connected, owner, proofs, dials, phonebookReads, plan, settled, listOwner, phonebook, walletOf, list };
   }
 
   it('asks the phonebook for the owner\'s peer, connects to it and then pulls from it alone', async () => {
@@ -364,11 +372,17 @@ describe('connecting to the owner of a private graph', () => {
     const h = await createMember();
     h.owner.answers = false;
     await h.agent.connectPrivateGraphOwner(GRAPH);
-    vi.setSystemTime(Date.now() + OWNER_PEER_ASK_AGAIN_AFTER_MS - 1);
-    await h.agent.connectPrivateGraphOwner(GRAPH);
-    expect(h.proofs).toEqual([OWNER_PEER]);
+    // After the first time in vain a minute, after the second ten.
+    for (const [minutes, asked] of [[1, 2], [10, 3]] as const) {
+      vi.setSystemTime(Date.now() + minutes * 60_000 - 1);
+      await h.agent.connectPrivateGraphOwner(GRAPH);
+      expect(h.proofs).toHaveLength(asked - 1);
+      vi.setSystemTime(Date.now() + 1);
+      await h.agent.connectPrivateGraphOwner(GRAPH);
+      expect(h.proofs).toHaveLength(asked);
+    }
     h.owner.answers = true;
-    vi.setSystemTime(Date.now() + 1);
+    vi.setSystemTime(Date.now() + 10 * 60_000);
     expect((await h.agent.connectPrivateGraphOwner(GRAPH)).unreached).toBe(false);
     expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
   });
@@ -424,11 +438,95 @@ describe('connecting to the owner of a private graph', () => {
   it('says so when a listed peer has not shown it, and pulls from it once the user names it', async () => {
     const h = await reachedInVain();
     const refused = await h.agent.syncSharedMemoryFromPeerDetailed(OWNER_PEER, [GRAPH]);
-    expect(refused.notAsked).toMatch(/is listed for the private graph's owner and has not shown .* name its peer id/);
-    h.agent.takeNamedOwnerPeer(GRAPH, OWNER_PEER);
+    expect(refused.notAsked).toMatch(/is listed for the private graph's owner and has not shown .* name its peer id .* counts for all graphs of this owner/);
+    await h.agent.takeNamedOwnerPeer(GRAPH, OWNER_PEER);
     expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
     await h.agent.connectPrivateGraphOwner(GRAPH);
     expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
+  });
+
+  /** The entries that the fetch of a search for GRAPH's owner brings, one of them of another owner. */
+  const withAnotherOwner = async (store?: TripleStore) => {
+    const h = await createMember({ store });
+    h.phonebook.push(OTHER_PEER);
+    h.walletOf.set(OTHER_PEER, OTHER_OWNER);
+    h.internals.subscribedContextGraphs.set(OTHER_GRAPH, { subscribed: true });
+    return h;
+  };
+
+  it('leaves the listed peers of every owner out that one fetch brings, until each has shown it or is named', async () => {
+    const h = await withAnotherOwner();
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
+    expect(await h.plan(OTHER_PEER, [OTHER_GRAPH])).toEqual([]);
+    await h.agent.takeNamedOwnerPeer(OTHER_GRAPH, OTHER_PEER);
+    expect(await h.plan(OTHER_PEER, [OTHER_GRAPH])).toEqual([OTHER_GRAPH]);
+  });
+
+  it('goes on pulling from a peer of another owner across such a fetch', async () => {
+    const h = await withAnotherOwner();
+    await h.list(OTHER_PEER);
+    await h.agent.connectPrivateGraphOwner(GRAPH);
+    expect(h.phonebookReads).toEqual([CORE_PEER]);
+    expect(await h.plan(OTHER_PEER, [OTHER_GRAPH])).toEqual([OTHER_GRAPH]);
+  });
+
+  it('leaves a listed peer out that the fetch of an automatic join brings, until it has shown it', async () => {
+    const h = await createMember();
+    h.internals.node.libp2p.peerId = { toString: () => MEMBER_PEER };
+    h.internals.dialCuratorCandidate = async () => true;
+    const candidates: string[] = [];
+    const { signal } = new AbortController();
+    for await (const peerId of h.agent.curatorPeerCandidates(GRAPH, 0, signal)) candidates.push(peerId);
+    expect(candidates).toContain(OWNER_PEER);
+    expect(await h.plan(OWNER_PEER)).toEqual([]);
+    expect(await h.agent.askForCuratorNodeProof(OWNER_PEER, GRAPH, signal)).toBe(true);
+    expect(await h.plan(OWNER_PEER)).toEqual([GRAPH]);
+  });
+
+  it.each([
+    ['a share route', false, [GRAPH]],
+    ['a share route and a search together', true, []],
+  ])('reads the phonebook once for %s', async (_whom, searches, planned) => {
+    let answer!: () => void;
+    const h = await createMember({ beforeAnswer: new Promise<void>((resolve) => { answer = resolve; }) });
+    h.owner.answers = false;
+    const other = h.agent.ensureAgentsInOnDemandPhonebook([OWNER], undefined, 'peer');
+    await vi.waitFor(() => expect(h.phonebookReads).toEqual([CORE_PEER]));
+    const search = searches ? h.agent.connectPrivateGraphOwner(GRAPH) : undefined;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    answer();
+    await Promise.all([other, search]);
+    expect(h.phonebookReads).toEqual([CORE_PEER]);
+    expect(await h.plan(OWNER_PEER)).toEqual(planned);
+  });
+
+  it('still leaves a listed peer out after a restart, unless the user had named it', async () => {
+    const store = new OxigraphStore();
+    const before = await withAnotherOwner(store);
+    before.owner.answers = false;
+    await before.agent.connectPrivateGraphOwner(GRAPH);
+    await before.agent.takeNamedOwnerPeer(OTHER_GRAPH, OTHER_PEER);
+
+    const after = await withAnotherOwner(store);
+    const pull = vi.spyOn(after.internals, 'syncSharedMemoryFromPeerDetailed').mockResolvedValue(PULLED);
+    expect(await after.plan(OTHER_PEER, [OTHER_GRAPH])).toEqual([OTHER_GRAPH]);
+    expect(await after.plan(OWNER_PEER)).toEqual([]);
+    // That started a search, and the peer can show it now.
+    await after.settled();
+    expect(after.phonebookReads).toEqual([]);
+    expect(after.proofs).toEqual([OWNER_PEER]);
+    expect(await after.plan(OWNER_PEER)).toEqual([GRAPH]);
+    expect(pull).not.toHaveBeenCalledWith(OTHER_PEER, expect.anything(), expect.anything());
+  });
+
+  it('keeps the owner of a public graph for a share after a search for a private graph of the same owner in vain', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = await reachedInVain();
+    vi.setSystemTime(Date.now() + AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+    const route = h.internals.graphOwnerRoutePortsV1();
+    expect(await route.ownerPeerIds(`${OWNER}/a-public-one`, new AbortController().signal)).toEqual([OWNER_PEER]);
+    expect(h.phonebookReads).toEqual([CORE_PEER]);
   });
 
   it('pulls once the owner\'s wallet has signed a sync request on such a connection', async () => {
@@ -513,5 +611,78 @@ describe('connecting to the owner of a private graph', () => {
     await h.listOwner();
     const otherPeer = await h.agent.syncSharedMemoryFromPeerDetailed(CORE_PEER, [GRAPH]);
     expect(otherPeer.notAsked).toMatch(/is not the private graph's owner/);
+  });
+});
+
+describe('the listed peers that have not shown whose they are', () => {
+  const PEERS = ['12D3KooWA', '12D3KooWB', '12D3KooWC'];
+  /** A fetch for the look-up of an owner, after which these peers are listed. */
+  const fetchBrings = (peers: ListedOwnerPeers, ...peerIds: string[]) => {
+    let listed: { agentAddress: string; peerId: string }[] = [];
+    return peers.whileFetching(async () => listed, () => true, async () => {
+      listed = peerIds.map((peerId) => ({ agentAddress: OWNER, peerId }));
+    });
+  };
+  const leftOut = async (peers: ListedOwnerPeers) => (
+    (await Promise.all(PEERS.map(async (peerId) => (await peers.isLeftOut(OWNER, peerId) ? peerId.slice(-1) : '')))).join('')
+  );
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('are remembered until the node stops when the store has no room for more, and the log says so once', async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const store = new OxigraphStore();
+    const peers = new ListedOwnerPeers(store, 1);
+    await fetchBrings(peers, PEERS[0]!);
+    expect(warn).not.toHaveBeenCalled();
+    await fetchBrings(peers, PEERS[1]!);
+    await fetchBrings(peers, PEERS[2]!);
+    expect(await leftOut(peers)).toBe('ABC');
+    expect(await leftOut(new ListedOwnerPeers(store, 1))).toBe('A');
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.stringContaining('The store keeps 1 listed peers'));
+    await store.close();
+  });
+
+  it('are remembered when the store does not take them, and written the next time', async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const store = new OxigraphStore();
+    const peers = new ListedOwnerPeers(store);
+    vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('store busy'));
+    await fetchBrings(peers, PEERS[0]!);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.stringContaining('store busy'));
+    expect(await leftOut(peers)).toBe('A');
+    expect(await leftOut(new ListedOwnerPeers(store))).toBe('');
+    await fetchBrings(peers, PEERS[1]!);
+    expect(await leftOut(new ListedOwnerPeers(store))).toBe('AB');
+    await store.close();
+  });
+
+  it('are told apart by the next fetch when the phonebook could not be read after one', async () => {
+    const store = new OxigraphStore();
+    const peers = new ListedOwnerPeers(store);
+    const reads = vi.fn(async () => PEERS.slice(0, 2).map((peerId) => ({ agentAddress: OWNER, peerId })))
+      .mockResolvedValueOnce([{ agentAddress: OWNER, peerId: PEERS[0]! }])
+      .mockRejectedValueOnce(new Error('store busy'));
+    await expect(peers.whileFetching(reads, () => true, async () => undefined)).rejects.toThrow('store busy');
+    expect(await leftOut(peers)).toBe('BC');
+    await peers.whileFetching(reads, () => false, async () => undefined);
+    expect(await leftOut(peers)).toBe('B');
+    await store.close();
+  });
+
+  it('are read again when the store could not be read, and a name that the user gives in a fetch holds after it', async () => {
+    const store = new OxigraphStore();
+    await fetchBrings(new ListedOwnerPeers(store), PEERS[0]!);
+    const peers = new ListedOwnerPeers(store);
+    vi.spyOn(store, 'query').mockRejectedValueOnce(new Error('store busy'));
+    await expect(peers.isLeftOut(OWNER, PEERS[0]!)).rejects.toThrow('store busy');
+    expect(await leftOut(peers)).toBe('A');
+    let listed: { agentAddress: string; peerId: string }[] = [];
+    await peers.whileFetching(async () => listed, () => true, async () => {
+      listed = PEERS.map((peerId) => ({ agentAddress: OWNER, peerId }));
+      expect(await leftOut(peers)).toBe('ABC');
+      await peers.forget(OWNER, PEERS[1]!);
+    });
+    expect(await leftOut(peers)).toBe('AC');
+    await store.close();
   });
 });

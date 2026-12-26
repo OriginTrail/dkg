@@ -31,6 +31,7 @@ import { hasUnconfirmedPublish } from '../../agent/src/late-publish-record.js';
 import { LocalContextGraphRegistrationStatusStore } from '../../agent/src/local-context-graph-registration-status.js';
 import { chainResetWipe } from '../src/daemon/chain-reset-wipe.js';
 import { checkExternalStoreReachable, checkOrSetStoreIdentity } from '../src/daemon/store-health-check.js';
+import { ListedOwnerPeers } from '../../agent/src/private-graph-owner-peer.js';
 
 const CONTEXT_GRAPH = 'chain-reset-read-graphs';
 const ROOT = `did:dkg:context-graph:${CONTEXT_GRAPH}`;
@@ -178,5 +179,28 @@ describe('direct store writers before the agent starts', () => {
 
     expect(health.ok).toBe(true);
     expect(requests.map((request) => request.field)).toEqual(['query']);
+  });
+
+  it('the scoped delete takes the marks of listed peers, and spares the other local graphs', async () => {
+    const [wallet, peerId] = [`0x${'a7'.repeat(20)}`, '12D3KooWListedPeer'];
+    let listed: { agentAddress: string; peerId: string }[] = [];
+    await new ListedOwnerPeers(store).whileFetching(async () => listed, () => true, async () => {
+      listed = [{ agentAddress: wallet, peerId }];
+    });
+    const other = 'urn:dkg:local:something-else';
+    await store.insert([{ graph: other, subject: 'urn:test:s', predicate: 'urn:test:p', object: '"1"' }]);
+    expect(await new ListedOwnerPeers(store).isLeftOut(wallet, peerId)).toBe(true);
+
+    const result = await chainResetWipe({
+      dataDir,
+      currentMarker: 'chain-reset-listed-peers-marker',
+      storeConfig: { backend: 'sparql-http', options: ENDPOINT },
+      fetch: endpointOver(store).fetch,
+      log: () => {},
+    });
+
+    expect(result.status).toBe('completed');
+    expect(await storedGraphs(store)).toEqual([other]);
+    expect(await new ListedOwnerPeers(store).isLeftOut(wallet, peerId)).toBe(false);
   });
 });
