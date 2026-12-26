@@ -19,23 +19,9 @@ export function exactRecoveryActionOutcome(
   return { diagnostics: recoveryActionDiagnostics(result), selection: found && result.complete ? 'complete' : 'incomplete', admission };
 }
 
-/** The ended request of an action. Its result can be read either way: one that threw has the result of a failed request. */
-export interface EndedRecoveryRequest<T> {
-  readonly result: T;
-  /** Whether a peer was asked, as far as the node knows. */
-  readonly peerAsked: boolean;
-}
-
-export async function runRecoveryRequest<T extends { readonly admission: DurableSyncAdmissionOutcome }>(
-  request: () => Promise<T>, failed: (error: unknown) => T,
-): Promise<EndedRecoveryRequest<T>> {
-  try {
-    const result = await request();
-    return { result, peerAsked: result.admission === 'work-started' };
-  } catch (error) {
-    // It may have reached the peer, so it is never taken for one that did not start.
-    return { result: failed(error), peerAsked: true };
-  }
+/** The result of an action's request. One that threw ends with the result that `failed` makes of its error. */
+export async function runRecoveryRequest<T>(request: () => Promise<T>, failed: (error: unknown) => T): Promise<T> {
+  try { return await request(); } catch (error) { return failed(error); }
 }
 
 /** What the round does after an exact or graph action, and how the action counts for the health of its peer. */
@@ -47,8 +33,8 @@ export type RecoveryActionDecision =
   | { readonly next: 'next-peer'; readonly accounting: 'failure' }
   | { readonly next: 'deferred'; readonly accounting: 'unchanged' };
 
-/** An ended action: what the round does next, and whether a peer was asked. */
-export type EndedRecoveryAction = RecoveryActionDecision & Pick<EndedRecoveryRequest<unknown>, 'peerAsked'>;
+/** An ended action: what the round does next, and how far local admission let its request go. */
+export type EndedRecoveryAction = RecoveryActionDecision & { readonly admission: DurableSyncAdmissionOutcome };
 export type RecoveryActionOutcome = EndedRecoveryAction & { readonly diagnostics: DurableRecoveryDiagnostics };
 
 /**
@@ -63,6 +49,6 @@ export type RecoveryObservation = 'no-verdict' | 'answered' | 'failed' | 'comple
 /** The one place that says it. The owner loop asks once per action, when it has ended. */
 export function observationOf(action: EndedRecoveryAction): RecoveryObservation {
   if (action.next === 'terminal') return action.boundary;
-  if (!action.peerAsked || action.accounting === 'unchanged') return 'no-verdict';
+  if (action.admission !== 'work-started' || action.accounting === 'unchanged') return 'no-verdict';
   return action.accounting === 'failure' ? 'failed' : 'answered';
 }

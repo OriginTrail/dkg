@@ -401,19 +401,22 @@ export class DurableRecoveryRunner {
       | { readonly kind: DurableRecoveryContinuationOutcome };
     // No free local sync slot: the slice never started, so it says nothing about the peer.
     const deferred: RecoveryActionDecision = { next: 'deferred', accounting: 'unchanged' };
-    const failedSlice = (peerId: string, error: unknown): DurableSyncResult => {
+    /** A request that threw may have reached the peer, so it is never taken for one that did not start. */
+    const failedRequest = (peerId: string, error: unknown) => {
       deps.logWarn(`Durable recovery slice ${slices} for "${contextGraphId}" from ${peerId.slice(-8)} failed: ${error instanceof Error ? error.message : String(error)}`);
-      return createFailedPeerDurableSyncResult();
+      return { result: createFailedPeerDurableSyncResult(), admission: 'work-started' } as const;
     };
 
     const executeExactAction = async (action: Extract<DurableRecoveryAction, { kind: 'exact-batch' }>): Promise<RecoveryActionOutcome> => {
-      const { result: exact, peerAsked } = await runRecoveryRequest(
+      const { selection, ...ended } = await runRecoveryRequest(
         () => deps.executeExactSlice!(action.peerId, action.assets.map(asset => asset.ual)),
-        (error) => exactRecoveryActionOutcome(failedSlice(action.peerId, error), false, 'work-started'),
+        (error) => {
+          const { result, admission } = failedRequest(action.peerId, error);
+          return exactRecoveryActionOutcome(result, false, admission);
+        },
       );
-      const ended = { peerAsked, diagnostics: exact.diagnostics };
-      if (exact.admission === 'local-admission-deferred') return { ...ended, ...deferred };
-      const selectionComplete = exact.selection === 'complete';
+      if (ended.admission === 'local-admission-deferred') return { ...ended, ...deferred };
+      const selectionComplete = selection === 'complete';
       fetchPolicy.recordExact(selectionComplete);
       if (selectionComplete) {
         attemptedWithoutProgress.clear();
@@ -435,11 +438,7 @@ export class DurableRecoveryRunner {
         deps.logInfo(`Durable recovery for "${contextGraphId}" offers ${action.peerId.slice(-8)} verified offset ${seed.boundary.offset}`);
       }
       const before = deps.checkpointStore.get(checkpointKey);
-      // A round that threw may still have moved the checkpoint, so it is judged like any other.
-      const failedRound = (error: unknown): DurableRecoverySlice => (
-        { result: failedSlice(action.peerId, error), decision: { strategy: 'not-started' }, admission: 'work-started' }
-      );
-      const { result: round, peerAsked } = await runRecoveryRequest(async () => {
+      const round = await runRecoveryRequest(async () => {
         let metaContinuation = metaContinuations.get(action.peerId);
         if (!metaContinuation) {
           metaContinuation = this.createMetaContinuation();
@@ -452,10 +451,11 @@ export class DurableRecoveryRunner {
           confirmation,
         };
         return deps.executeSlice(action.peerId, recovery);
-      }, failedRound);
-      const { result } = round;
-      const ended = { peerAsked, diagnostics: recoveryActionDiagnostics(result) };
-      if (round.admission === 'local-admission-deferred') return { ...ended, ...deferred };
+        // A round that threw may still have moved the checkpoint, so it is judged like any other.
+      }, (error): DurableRecoverySlice => ({ ...failedRequest(action.peerId, error), decision: { strategy: 'not-started' } }));
+      const { result, admission } = round;
+      const ended = { admission, diagnostics: recoveryActionDiagnostics(result) };
+      if (admission === 'local-admission-deferred') return { ...ended, ...deferred };
       const after = deps.checkpointStore.get(checkpointKey);
       resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
         rejection: round.decision.resumeRejection, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
