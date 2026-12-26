@@ -1378,6 +1378,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       if (status === 'approved') {
         const subscription = approvedJoinSubscription(
           contextGraphId, current.origin, () => this.subscribedContextGraphs.get(contextGraphId),
+          await this.readGraphLeft(contextGraphId),
         );
         if (subscription === 'withdrawn') return { kind: 'withdrawn' };
         decided = { kind: 'approved', subscription };

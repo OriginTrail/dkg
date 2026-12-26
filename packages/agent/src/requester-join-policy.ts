@@ -131,7 +131,7 @@ export type RequesterJoinDecision =
   /** `subscription`: how the graph is subscribed with it, now and until that is done. */
   | { readonly kind: 'approved'; readonly subscription: ApprovedJoinSubscription }
   | { readonly kind: 'rejected' }
-  /** An approval nobody waits for: the node sent the request by itself, and the user has left the graph. */
+  /** An approval nobody waits for any more, of a request that the node sent (`approvedJoinSubscription`). */
   | { readonly kind: 'withdrawn' }
   /** Of another generation or curator, or decided otherwise before. */
   | { readonly kind: 'stale' };

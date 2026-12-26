@@ -144,8 +144,8 @@ describe('join approval persistence transaction', () => {
   describe('with what the user chose for a graph the node asked to join', () => {
     type Chosen = Pick<ContextGraphSub, 'subscribed' | 'syncMode'>;
     const alwaysOn: Chosen = { subscribed: true, syncMode: 'always-on' };
-    const approval = (read: () => Chosen | undefined, origin: JoinRequestOrigin = 'automatic') => {
-      const subscribed = approvedJoinSubscription('cg', origin, read);
+    const approval = (read: () => Chosen | undefined, origin: JoinRequestOrigin = 'automatic', hasLeft = () => false) => {
+      const subscribed = approvedJoinSubscription('cg', origin, read, hasLeft);
       if (subscribed === 'withdrawn') throw new Error('nothing to approve');
       return subscribed;
     };
@@ -186,16 +186,31 @@ describe('join approval persistence transaction', () => {
 
     it('subscribes for good, but only until they leave, when the node sent the user\'s request again', () => {
       let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
-      const chosen = approval(() => live, 'manual-retry');
-      expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
-      expect(chosen.assertKept).not.toThrow();
-      live = { ...live, subscribed: false };
+      let left = false;
+      const chosen = approval(() => live, 'manual-retry', () => left);
+      const expectKept = () => {
+        expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
+        expect(chosen.assertKept).not.toThrow();
+      };
+      expectKept();
+      // A restart ends an on-demand subscription, and a graph that the node only knows of has none either.
+      for (const row of [undefined, { ...live, subscribed: false }]) {
+        live = row;
+        expectKept();
+      }
+      left = true;
       expect(chosen.current()).toBe('withdrawn');
       expect(chosen.assertKept).toThrow(JoinApprovalWithdrawnError);
+      // Subscribed again, whoever saw it first.
+      live = { subscribed: true, syncMode: 'on-demand' };
+      expectKept();
     });
 
-    it.each(['automatic', 'manual-retry'] as const)('has nothing to approve without a subscription: %s', (origin) => {
-      expect(approvedJoinSubscription('cg', origin, () => undefined)).toBe('withdrawn');
+    it.each<[JoinRequestOrigin, Chosen | undefined, boolean]>([
+      ['automatic', undefined, false], ['automatic', { ...alwaysOn, subscribed: false }, false],
+      ['manual-retry', undefined, true], ['manual-retry', { ...alwaysOn, subscribed: false }, true],
+    ])('has nothing to approve for a request of origin %s with %o, left: %s', (origin, live, left) => {
+      expect(approvedJoinSubscription('cg', origin, () => live, () => left)).toBe('withdrawn');
     });
   });
 

@@ -304,7 +304,7 @@ describe('persistJoinApprovalStateStrict nesting', () => {
 
   type Chosen = Parameters<typeof approvedJoinSubscription>[2];
   /** The approval of a request the node sent by itself, for the subscription that `read` returns at the time. */
-  const approvalFor = (read: Chosen) => approvedJoinSubscription('join-cg', 'automatic', read) as ApprovedJoinSubscription;
+  const approvalFor = (read: Chosen) => approvedJoinSubscription('join-cg', 'automatic', read, () => false) as ApprovedJoinSubscription;
 
   it.each<[string, ReturnType<Chosen>, typeof JoinApprovalWithdrawnError | RegExp]>([
     ['left the graph', undefined, JoinApprovalWithdrawnError],

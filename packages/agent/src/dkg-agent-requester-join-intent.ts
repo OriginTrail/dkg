@@ -4,16 +4,68 @@
  * Which of this node's agents a graph belongs to: the one it asks to join with,
  * or was approved as. The graph is fetched as that agent. A join by hand and one
  * that the node does by itself (`listed-member-join.ts`) share these rules.
+ * Also whether the user has left a graph that they asked to join.
  */
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
+import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
 import { withRequesterJoinGraphLock } from './requester-join-locks.js';
 import { joinRequestOfUser, type IsNextJoinRequest } from './requester-join-policy.js';
+import {
+  requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_GRAPH_LEFT,
+} from './requester-join-state-record.js';
+
+/** Whether the user left a graph or subscribed it, as this process saw it last. It goes before what is stored. */
+const graphsLeft = new WeakMap<DKGAgent, Map<string, boolean>>();
+
+async function isStoredAsLeft(store: Pick<TripleStore, 'query'>, contextGraphId: string): Promise<boolean> {
+  const result = await store.query(`SELECT ?left WHERE {
+    GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { <${requesterJoinGraphSubject(contextGraphId)}> <${REQUESTER_JOIN_STATE_GRAPH_LEFT}> ?left . }
+  } LIMIT 1`);
+  return result.type === 'bindings' && result.bindings.length > 0;
+}
 
 export class RequesterJoinIntentMethods extends DKGAgentBase {
+  /**
+   * The user has left the graph (`left`), or subscribed it. It counts at once
+   * for an approval that is being applied, and is stored for one that arrives
+   * after a restart, which ends an on-demand subscription without the user
+   * leaving. It is written in the graph's line of subscription writes: they keep
+   * their order, and a stop waits for them.
+   */
+  noteGraphLeft(this: DKGAgent, contextGraphId: string, left: boolean): void {
+    if (!this.isOfAnotherCurator(contextGraphId)) return;
+    const known = graphsLeft.get(this) ?? new Map<string, boolean>();
+    graphsLeft.set(this, known.set(contextGraphId, left));
+    void this.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {
+      if (await isStoredAsLeft(this.store, contextGraphId) === left) return;
+      const subject = requesterJoinGraphSubject(contextGraphId);
+      if (!left) {
+        await deleteByPatternWithoutCount(this.store, { graph: REQUESTER_JOIN_STATE_GRAPH, subject });
+      } else {
+        // Without a request no approval can come.
+        if ((await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return;
+        await this.store.insert([
+          { graph: REQUESTER_JOIN_STATE_GRAPH, subject, predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT, object: '"true"' },
+        ]);
+      }
+      await this.store.flush?.();
+    }).catch((error: unknown) => this.log.warn(
+      createOperationContext('system'),
+      `Could not store that "${contextGraphId}" was ${left ? 'left' : 'subscribed'}: ${error instanceof Error ? error.message : String(error)}`,
+    ));
+  }
+
+  /** Whether the user has left the graph, to be asked again at any later moment. */
+  async readGraphLeft(this: DKGAgent, contextGraphId: string): Promise<() => boolean> {
+    const known = () => graphsLeft.get(this)?.get(contextGraphId);
+    const stored = known() ?? await isStoredAsLeft(this.store, contextGraphId);
+    return () => known() ?? stored;
+  }
+
   /**
    * Remember which local agent asks to join, so that the first sync after the
    * approval is made as that agent. The last request wins. The returned call

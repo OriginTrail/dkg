@@ -16,7 +16,7 @@ export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
  * - `manual-retry`: the node sent a pending request of the user's again, for a
  *   subscription. The agent stays the user's choice, and the approval
  *   subscribes the graph as the approval of theirs would, unless they have left
- *   it by then.
+ *   it by then (`noteGraphLeft`).
  */
 export type JoinRequestOrigin = 'manual' | 'automatic' | 'manual-retry';
 
@@ -111,6 +111,17 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
     .update(requesterJoinStateKey(contextGraphId, agentAddress))
     .digest('hex');
   return `urn:dkg:local:requester-join-state:${digest}`;
+}
+
+/** On a subject of its own, per graph: the user left it, and has not subscribed it since. */
+export const REQUESTER_JOIN_STATE_GRAPH_LEFT = 'urn:dkg:local:requester-join-state:graph-left';
+
+/**
+ * Not a row of a request, because it outlives what happens to one: a request
+ * that did not go out gets back the state from before it.
+ */
+export function requesterJoinGraphSubject(contextGraphId: string): string {
+  return `urn:dkg:local:requester-join-state:graph:${createHash('sha256').update(contextGraphId).digest('hex')}`;
 }
 
 /** The stored states of `subjects`, each with its subject as `?request`. */

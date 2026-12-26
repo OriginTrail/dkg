@@ -806,47 +806,97 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(await eventually(() => after.agent.hasConfirmedMetaState(contextGraphId), Boolean, 60_000)).toBe(true);
   }, 120_000);
 
-  it.each([
-    ['does not subscribe a graph again', 'the node sent again', true], ['still subscribes a graph', 'only the user sent', false],
-  ])('%s after the user left it, for a request by hand that %s, also after a restart', async (_what, _who, again) => {
+  it.each<[string, { again?: true; before: readonly ('leaves' | 'comes back')[]; after?: 'leaves'; subscribes: boolean }]>([
+    ['subscribes the graph after they left it, for one that only they sent', { before: ['leaves'], subscribes: true }],
+    ['does nothing after they left it, for one the node sent again', { again: true, before: ['leaves'], subscribes: false }],
+    ['subscribes the graph when only the restart ended their subscription', { again: true, before: [], subscribes: true }],
+    ['does nothing once they leave it after the restart', { again: true, before: [], after: 'leaves', subscribes: false }],
+    ['subscribes the graph after they left it and came back', { again: true, before: ['leaves', 'comes back'], subscribes: true }],
+  ])('an approval after a restart, of a request the user made by hand: %s', async (_what, { again, before: steps, after: last, subscribes }) => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const saved = savedRows();
     const before = await startNode('Member', chain, saved);
     await connect(before.agent, curator.agent);
     const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
+    // Until the next start: the node keeps nothing of it.
+    const subscribe = () => before.agent.subscribeToContextGraph(contextGraphId, { onChainId, syncMode: 'on-demand' });
     await before.agent.forwardJoinRequest(
       contextGraphId, await before.agent.signJoinRequest(contextGraphId), 'member', curator.agent.peerId,
     );
-    before.agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false, onChainId });
+    subscribe();
     if (again) {
       await before.agent.forwardAutomaticJoinRequest(contextGraphId, before.address, curator.agent.peerId, unconditionally);
     }
     const sent = await joinState(before.agent, contextGraphId, before.address);
     expect(sent).toMatchObject({ status: 'pending', origin: again ? 'manual-retry' : 'manual' });
-    before.agent.unsubscribeFromContextGraph(contextGraphId);
-    await before.agent.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {}); // What is queued.
+    for (const step of steps) {
+      if (step === 'leaves') before.agent.unsubscribeFromContextGraph(contextGraphId);
+      else subscribe();
+    }
     await before.agent.stop();
+    expect(saved.subscriptions.has(contextGraphId)).toBe(false);
 
     // The curator decides after the restart.
     const after = await startNode('Member', chain, { wallet: before.wallet, dataDir: before.dataDir, ...saved });
     await connect(after.agent, curator.agent);
     const isSubscribed = () => after.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed === true;
     expect(isSubscribed()).toBe(false);
+    if (last === 'leaves') after.agent.unsubscribeFromContextGraph(contextGraphId);
     const decided = vi.spyOn(after.agent, 'decideRequesterJoinRequest');
     const approvals = joinMessagesOf(curator.agent);
     await curator.agent.approveJoinRequest(contextGraphId, after.address, curator.address);
-    expect(await answerOf(decided)).toMatchObject({ kind: again ? 'withdrawn' : 'approved' });
+    expect(await answerOf(decided)).toMatchObject({ kind: subscribes ? 'approved' : 'withdrawn' });
     expect(await eventually(approvals, ([first]) => first?.answer !== undefined)).toMatchObject([{
       message: { type: 'join-approved', contextGraphId, agentAddress: after.address },
-      answer: { type: 'fulfilled', delivered: true, response: { ok: true, ...(again ? { skipped: true } : {}) } },
+      answer: { type: 'fulfilled', delivered: true, response: { ok: true, ...(subscribes ? {} : { skipped: true }) } },
     }]);
-    expect(isSubscribed()).toBe(!again);
-    expect(saved.subscriptions.get(contextGraphId)?.subscribed === true).toBe(!again);
-    expect([...saved.memberships.values()].filter(({ source }) => source === 'join-approved')).toHaveLength(again ? 0 : 1);
+    expect(isSubscribed()).toBe(subscribes);
+    expect(saved.subscriptions.get(contextGraphId)?.subscribed === true).toBe(subscribes);
+    expect([...saved.memberships.values()].filter(({ source }) => source === 'join-approved')).toHaveLength(subscribes ? 1 : 0);
     expect(await joinState(after.agent, contextGraphId, after.address)).toEqual(
-      again ? sent : expect.objectContaining({ status: 'approved' }),
+      subscribes ? expect.objectContaining({ status: 'approved' }) : sent,
     );
+  }, 120_000);
+
+  it.each([
+    ['after a restart, without a subscription', true], ['with an on-demand subscription', false],
+  ])('stays out of a graph that the user left right after its approval was stored: %s', async (_when, restarts) => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    await connect(member.agent, curator.agent);
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
+    await member.agent.forwardJoinRequest(
+      contextGraphId, await member.agent.signJoinRequest(contextGraphId), 'member', curator.agent.peerId,
+    );
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId, syncMode: 'on-demand' });
+    await member.agent.forwardAutomaticJoinRequest(contextGraphId, member.address, curator.agent.peerId, unconditionally);
+    const restart = async () => {
+      await member.agent.stop();
+      member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
+      await connect(member.agent, curator.agent);
+    };
+    if (restarts) await restart();
+    const { agent, address } = member;
+    const remember = agent.rememberApprovedAgent.bind(agent);
+    const stored: boolean[] = [];
+    vi.spyOn(agent, 'rememberApprovedAgent').mockImplementationOnce(async (...args) => {
+      stored.push(saved.subscriptions.get(contextGraphId)?.subscribed === true);
+      agent.unsubscribeFromContextGraph(contextGraphId);
+      await remember(...args);
+    });
+    const approvals = joinMessagesOf(curator.agent);
+    await curator.agent.approveJoinRequest(contextGraphId, address, curator.address);
+    expect(await eventually(approvals, ([first]) => first?.answer !== undefined)).toMatchObject([{
+      answer: { type: 'fulfilled', delivered: true, response: { ok: true, skipped: true } },
+    }]);
+    expect(stored).toEqual([true]);
+    expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: 'approved', origin: 'manual-retry' });
+    await restart();
+    expect(saved.subscriptions.get(contextGraphId)?.subscribed).not.toBe(true);
+    expect(member.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed).not.toBe(true);
   }, 120_000);
 
   it.each([

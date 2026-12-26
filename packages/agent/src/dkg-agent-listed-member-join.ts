@@ -231,10 +231,15 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     for (const contextGraphId of early) joiner.request(contextGraphId);
   }
 
+  /** Whether the id names a curator, and it is none of this node's agents. Only such a graph is joined here. */
+  isOfAnotherCurator(this: DKGAgent, contextGraphId: string): boolean {
+    const wallet = walletOfContextGraphId(contextGraphId);
+    return wallet !== undefined && localAgentKeyOf(this.localAgents, wallet) === undefined;
+  }
+
   /** The graph has just been subscribed. Nothing is read here; the checks run detached. */
   requestListedMemberJoin(this: DKGAgent, contextGraphId: string): void {
-    const wallet = walletOfContextGraphId(contextGraphId);
-    if (wallet === undefined || localAgentKeyOf(this.localAgents, wallet) !== undefined) return;
+    if (!this.isOfAnotherCurator(contextGraphId)) return;
     const state = stateOf(this);
     if (state.joiner === undefined) state.early.add(contextGraphId);
     else state.joiner.request(contextGraphId);

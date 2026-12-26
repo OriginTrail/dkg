@@ -8,13 +8,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { generateKeyPair } from '@libp2p/crypto/keys';
 import { peerIdFromPrivateKey } from '@libp2p/peer-id';
 import { ethers } from 'ethers';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../src/index.js';
 import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
 import { JOIN_DELEGATION_VALIDITY_MS } from '../src/dkg-agent-constants.js';
 import { ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
 import { joinRequestOfUser } from '../src/requester-join-policy.js';
 import {
-  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
+  requesterJoinGraphSubject, requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
   type RequesterJoinRequestSummary,
 } from '../src/requester-join-state-record.js';
 import {
@@ -258,6 +259,68 @@ describe('the agent\'s side of a listed member\'s join', () => {
       expect(await agent.decideRequesterJoinRequest(graph, approved, generation(digit), 'approved', 'curator')).toMatchObject({ kind: 'approved' });
       expect(await chosen()).toBe(second);
     }
+  }, 60_000);
+
+  it.each([
+    ['has left it, also when the last request did not go out', 'withdrawn'],
+    ['only has it under another id now', 'approved'],
+  ] as const)('goes after a restart by whether the user left the graph: a user who %s', async (_what, kind) => {
+    const chain = sharedChain();
+    const before = await startNode('Member', chain);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = `0x${'1'.repeat(64)}`;
+    await before.agent.setRequesterJoinRequestPending(graph, before.address, generation, 'curator');
+    before.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    await startAutomatic(before.agent, graph, before.address, generation, 'curator');
+    const last = await startAutomatic(before.agent, graph, before.address, generation, 'curator');
+    if (last.kind !== 'started') throw new Error(last.kind);
+    if (kind === 'withdrawn') {
+      before.agent.unsubscribeFromContextGraph(graph);
+      // What was stored of the request comes back, and does not bring the graph back.
+      expect(await before.agent.restoreRequesterJoinStateAfterFailedForward(graph, before.address, generation, last.previous)).toBe(true);
+    } else {
+      before.agent.unsubscribeFromContextGraph(graph, { persist: false, supersededBy: 'another-id' });
+    }
+    await before.agent.stop();
+    const after = await startNode('Member', chain, { wallet: before.wallet, dataDir: before.dataDir });
+    expect(await joinState(after.agent, graph, after.address)).toMatchObject({ status: 'pending', origin: 'manual-retry' });
+    expect(await after.agent.decideRequesterJoinRequest(graph, after.address, generation, 'approved', 'curator')).toMatchObject({ kind });
+  }, 60_000);
+
+  it('stores that the user left a graph only beside a request, and counts it also when it cannot be stored', async () => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const [none, asked] = [1, 2].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string];
+    const store = Reflect.get(agent, 'store') as TripleStore;
+    const stored = async (graph: string) => {
+      await agent.enqueueContextGraphSubscriptionPersistWrite(graph, async () => {}); // What is queued.
+      const result = await store.query(
+        `SELECT ?left WHERE { GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { <${requesterJoinGraphSubject(graph)}> ?p ?left } }`,
+      );
+      return result.type === 'bindings' ? result.bindings.length : undefined;
+    };
+    const warnings = vi.spyOn(Reflect.get(agent, 'log') as { warn(...args: unknown[]): void }, 'warn');
+    const said = () => warnings.mock.calls.map(([, message]) => String(message)).filter((message) => message.includes('Could not store that'));
+    const generation = `0x${'1'.repeat(64)}`;
+    await agent.setRequesterJoinRequestPending(asked, address, generation, 'curator');
+    await startAutomatic(agent, asked, address, generation, 'curator');
+    for (const [graph, count] of [[none, 0], [asked, 1]] as const) {
+      agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+      expect(await stored(graph)).toBe(0);
+      agent.unsubscribeFromContextGraph(graph);
+      expect(await stored(graph)).toBe(count);
+      agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+      expect(await stored(graph)).toBe(0);
+    }
+    expect(said()).toEqual([]);
+    const insert = store.insert.bind(store);
+    vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
+      if (quads.some(({ subject }) => subject === requesterJoinGraphSubject(asked))) throw new Error('the disk is full');
+      return insert(quads, ...rest);
+    });
+    agent.unsubscribeFromContextGraph(asked);
+    expect(await stored(asked)).toBe(0);
+    expect(said()).toEqual([expect.stringMatching(/was left: the disk is full$/u)]);
+    expect(await agent.decideRequesterJoinRequest(asked, address, generation, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
   }, 60_000);
 
   it('lets each peer decide that it sent the request to, but none that the user replaced', async () => {

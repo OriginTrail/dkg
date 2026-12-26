@@ -194,31 +194,36 @@ export class JoinApprovalWithdrawnError extends Error {
 export interface ApprovedJoinSubscription {
   /** The mode the approval was decided with, and which it stores. */
   readonly syncMode: ContextGraphSyncMode;
-  /** The mode as of now; `withdrawn` once the user has left a graph that the node asked for. */
+  /** The mode as of now; `withdrawn` once nobody waits for the graph any more. */
   current(): ContextGraphSyncMode | 'withdrawn';
   /** Throws once the user has chosen otherwise than `syncMode`, which the approval must not outlast. */
   assertKept(): void;
 }
 
 /**
- * The user asked for the join of a `manual` request, which therefore
- * subscribes the graph for good. What the node sent by itself is for a
- * subscription, as `readSubscription` has it at the time: the user may leave the
- * graph, or subscribe it another way, while the approval is applied. Without a
- * subscription there is nothing to approve any more (`withdrawn`). With one, a
- * `manual-retry` still subscribes it for good, and an `automatic` request keeps
- * the mode.
+ * How the approval of a request subscribes its graph, by who sent it:
+ * - `manual`: for good, because the user asked for the join.
+ * - `automatic`: as `readSubscription` has it at the time, because the request
+ *   is for that subscription. Without one there is nothing to approve any more
+ *   (`withdrawn`).
+ * - `manual-retry`: for good as well, unless the user has left the graph since
+ *   (`hasLeft`). That there is no subscription does not say so: an on-demand one
+ *   ends with a restart too.
+ * The user may leave the graph, or subscribe it another way, while the approval
+ * is applied.
  */
 export function approvedJoinSubscription(
   contextGraphId: string,
   origin: JoinRequestOrigin,
   readSubscription: () => Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
+  hasLeft: () => boolean,
 ): ApprovedJoinSubscription | 'withdrawn' {
   const current = (): ContextGraphSyncMode | 'withdrawn' => {
     if (origin === 'manual') return 'always-on';
     const subscription = readSubscription();
-    if (subscription?.subscribed !== true) return 'withdrawn';
-    return origin === 'manual-retry' ? 'always-on' : subscription.syncMode ?? 'always-on';
+    const isSubscribed = subscription?.subscribed === true;
+    if (origin === 'manual-retry') return isSubscribed || !hasLeft() ? 'always-on' : 'withdrawn';
+    return isSubscribed ? subscription.syncMode ?? 'always-on' : 'withdrawn';
   };
   const syncMode = current();
   if (syncMode === 'withdrawn') return 'withdrawn';
