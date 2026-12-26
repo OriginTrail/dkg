@@ -226,6 +226,29 @@ describe('catch-up status looked up by a resolved name hash', () => {
     expect(JSON.parse(pinned.text).code).toBe('CATCHUP_JOB_NOT_FOUND');
   }, 60_000);
 
+  it('answers an evicted job as no job when the admission read is unavailable', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    const noJob = await node.member.catchupStatus(UNKNOWN_HASH);
+    expect(noJob).toMatchObject(NO_JOB);
+    node.catchupTracker.jobs.delete(node.jobId);
+    const admission = vi.spyOn(node.agent, 'resolveContextGraphSubscriptionBootstrapAuthority')
+      .mockResolvedValue({
+        outcome: 'unavailable',
+        source: 'registered-chain',
+        reason: 'chain-name-binding-unavailable',
+        metadataBootstrap: 'eligible',
+      });
+    for (const id of [CLEARTEXT, NAME_HASH, '#' + node.onChainId]) {
+      admission.mockClear();
+      expect(await node.member.catchupStatus(id)).toEqual(noJob);
+      expect(admission).toHaveBeenCalledTimes(1);
+    }
+
+    // The index still names the evicted job: the admitted agent is told so once the read completes.
+    admission.mockRestore();
+    expect(JSON.parse((await node.member.catchupStatus(CLEARTEXT)).text).code).toBe('CATCHUP_GRAPH_JOB_EVICTED');
+  }, 60_000);
+
   it('does not replace an explicit job selector with the graph’s latest job', async () => {
     const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
     const original = node.catchupTracker.jobs.get(node.jobId)!;
