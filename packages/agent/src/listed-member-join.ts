@@ -61,6 +61,16 @@ export type ListedMemberResolution =
   /** This never applies to the graph; `notice` is set when its user has to act. */
   | { readonly kind: 'not-applicable'; readonly notice?: string };
 
+/** What came of one join request. */
+export type ListedMemberJoinResult =
+  | { readonly accepted: true }
+  | {
+    readonly accepted: false;
+    readonly reason: string;
+    /** It was not sent: the curator decided on the one before it while it was prepared. */
+    readonly decided?: true;
+  };
+
 export interface ListedMemberJoinDeps {
   /** Whether the graph is still subscribed and has no metadata yet. In memory: most subscriptions end here. */
   isWaiting(contextGraphId: string): boolean;
@@ -71,12 +81,12 @@ export interface ListedMemberJoinDeps {
   joinRequests(contextGraphId: string): Promise<readonly RequesterJoinRequestSummary[]>;
   /** Go on with a request the curator approved while the graph's metadata is missing. */
   resumeApproval(contextGraphId: string, agentAddress: string): Promise<void>;
-  /** Peers that may be the curator's, the likeliest first. Only a suggestion: each has to prove it. */
+  /** Peers that may be the curator's, each once, the likeliest first. Only a suggestion: each has to prove it. */
   curatorPeerCandidates(contextGraphId: string, attempt: number, signal: AbortSignal): AsyncIterable<string>;
   /** Whether the peer proved that it is a node of the curator's wallet. */
   provesCuratorNode(peerId: string, contextGraphId: string, signal: AbortSignal): Promise<boolean>;
-  /** Send the signed join request; the reason when the curator's node did not take it. */
-  join(contextGraphId: string, agentAddress: string, curatorPeerId: string): Promise<{ readonly accepted: true } | { readonly accepted: false; readonly reason: string }>;
+  /** Send the signed join request. */
+  join(contextGraphId: string, agentAddress: string, curatorPeerId: string): Promise<ListedMemberJoinResult>;
   readonly log: { info(message: string): void; debug(message: string): void };
 }
 
@@ -235,11 +245,10 @@ export class ListedMemberJoiner {
       return DONE;
     }
 
-    const asked = new Set<string>();
+    let asked = 0;
     for await (const peerId of deps.curatorPeerCandidates(contextGraphId, attempt, signal)) {
       signal.throwIfAborted();
-      if (asked.has(peerId)) continue;
-      asked.add(peerId);
+      asked += 1;
       if (!await deps.provesCuratorNode(peerId, contextGraphId, signal)) continue;
       // The search took a while: the user may have unsubscribed or joined by hand.
       if (!deps.isWaiting(contextGraphId)) return DONE;
@@ -253,6 +262,8 @@ export class ListedMemberJoiner {
       if (!joined.accepted) {
         // Unsubscribed just before it was sent.
         if (!deps.isWaiting(contextGraphId)) return DONE;
+        // The next attempt goes by the decision.
+        if (joined.decided === true) return { done: false, tell: false, reason: joined.reason };
         return { done: false, tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
       }
       if (own.kind === 'none') {
@@ -274,8 +285,8 @@ export class ListedMemberJoiner {
       done: false,
       tell: true,
       reason: own.kind === 'pending'
-        ? `its join request waits for the curator, and no node of the curator answered (${asked.size} asked)`
-        : `no node of the curator answered (${asked.size} asked). If the curator's node runs an earlier version, or does `
+        ? `its join request waits for the curator, and no node of the curator answered (${asked} asked)`
+        : `no node of the curator answered (${asked} asked). If the curator's node runs an earlier version, or does `
           + 'not hold the key of the wallet in the graph\'s id, join with "dkg context-graph request-join" and that node\'s peer id',
     };
   }

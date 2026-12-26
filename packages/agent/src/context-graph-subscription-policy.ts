@@ -277,14 +277,24 @@ export function projectContextGraphSubscriptionPersistence(input: {
   };
 }
 
-/** Join approval owns this exact durable snapshot, including sync scope. */
-export function projectContextGraphJoinSubscriptionRecord(
+/**
+ * What a join approval stores of the subscription it makes: the row, or null
+ * when it leaves the store alone. The canonical projection decides, for a graph
+ * in sync scope: always-on is stored whole, on-demand only as a Core's hosting
+ * obligation, if there is one, because a stored member is restored as always-on.
+ * An approval subscribes, so it deletes no row.
+ *
+ * Hosting that only the saved row knows of is added when the row is written
+ * (`readPreservedContextGraphCoreHosting`), in that write's lane.
+ */
+export function projectJoinApprovalSubscriptionRecord(
   contextGraphId: string,
   subscription: ContextGraphSub,
-): ContextGraphSubscriptionRecord {
-  return projectContextGraphSubscriptionRecord(contextGraphId, subscription, {
-    persistMemberIntent: true, syncScoped: true,
+): ContextGraphSubscriptionRecord | null {
+  const projection = projectContextGraphSubscriptionPersistence({
+    contextGraphId, subscription: { ...subscription, subscribed: true }, syncScoped: true,
   });
+  return projection.action === 'save' ? projection.record : null;
 }
 
 /** One field projection; callers own which member intent is durable. */

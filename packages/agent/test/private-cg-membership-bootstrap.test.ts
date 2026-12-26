@@ -826,12 +826,12 @@ describe('private CG membership bootstrap recovery', () => {
       previousGeneration,
       curatorPeerId,
     );
-    expect(await agent.applyRequesterJoinDecision(
+    expect(await agent.decideRequesterJoinRequest(
       contextGraphId,
       agentAddress,
       previousGeneration,
       'rejected',
-    )).toBe(true);
+    )).toEqual({ kind: 'rejected' });
 
     const delegation = await agent.signJoinRequest(contextGraphId, agentAddress);
     const currentGeneration = agent.getJoinRequestGeneration(delegation);
@@ -1077,7 +1077,7 @@ describe('private CG membership bootstrap recovery', () => {
     );
 
     const originalRead = agent.readRequesterJoinRequestState.bind(agent);
-    let nextCuratorWrite: Promise<void> | undefined;
+    let nextCuratorWrite: Promise<unknown> | undefined;
     vi.spyOn(agent, 'readRequesterJoinRequestState').mockImplementation(async (...args) => {
       const current = await originalRead(...args);
       if (!nextCuratorWrite && current?.curatorPeerId === oldCuratorPeerId) {
@@ -1114,16 +1114,45 @@ describe('private CG membership bootstrap recovery', () => {
     });
 
     // A replay after the replacement is durable is a normal drop and cannot
-    // reject the same generation now owned by the new curator.
+    // reject the same generation now owned by the new curator, nor announce it.
+    const announced = vi.spyOn((agent as any).eventBus, 'emit');
     await agent.handleJoinRequestOutboxResponse({
       peerId: oldCuratorPeerId,
       requestPayload,
       response: nack,
     });
+    expect(announced.mock.calls.filter(([event]) => event === DKGEvent.JOIN_REJECTED)).toEqual([]);
     expect(await originalRead(contextGraphId, agentAddress)).toMatchObject({
       status: 'pending',
       curatorPeerId: nextCuratorPeerId,
     });
+  });
+
+  it('goes back to a rejection that arrives while the request after it is prepared', async () => {
+    ({ agent } = await createAgent('PrivateBootstrapRejectionBeforeRequest'));
+    const contextGraphId = 'private-bootstrap-rejection-before-request';
+    const agentAddress = agent.getDefaultAgentAddress()!;
+    const curatorPeerId = '12D3KooWRejectingCurator';
+    const generation = `0x${'c'.repeat(64)}`;
+    await agent.setRequesterJoinRequestPending(contextGraphId, agentAddress, generation, curatorPeerId);
+    (agent.node.libp2p as any).getPeers = () => [];
+    (agent as any).messenger.sendReliable = vi.fn(async () => ({
+      delivered: true, response: encoder.encode(JSON.stringify({ ok: false, error: 'unknown CG' })),
+    }));
+    const start = agent.setRequesterJoinRequestPending.bind(agent);
+    vi.spyOn(agent, 'setRequesterJoinRequestPending').mockImplementation(async (...args) => {
+      expect(await agent!.decideRequesterJoinRequest(contextGraphId, agentAddress, generation, 'rejected', curatorPeerId))
+        .toEqual({ kind: 'rejected' });
+      return start(...args);
+    });
+
+    const refused = await agent.forwardJoinRequest(
+      contextGraphId, await agent.signJoinRequest(contextGraphId, agentAddress), 'requester', curatorPeerId,
+    );
+
+    expect(refused).toMatchObject({ delivered: 0, refusal: 'unknown CG' });
+    expect(await agent.readRequesterJoinRequestState(contextGraphId, agentAddress))
+      .toMatchObject({ status: 'rejected', requestGeneration: generation });
   });
 
   it('accepts an immediate curator decision that arrives before the request ACK', async () => {
@@ -1572,7 +1601,7 @@ describe('private CG membership bootstrap recovery', () => {
         previousGeneration,
         '12D3KooWPreviousUnavailableCurator',
       );
-      await agent.applyRequesterJoinDecision(
+      await agent.decideRequesterJoinRequest(
         contextGraphId,
         agentAddress,
         previousGeneration,

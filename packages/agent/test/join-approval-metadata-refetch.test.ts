@@ -414,7 +414,7 @@ describe('metadata of a join approved while the node runs (#3109)', () => {
     const member = approve(agent, contextGraphId);
     const requestGeneration = `0x${'8'.repeat(64)}`;
     await agent.setRequesterJoinRequestPending(contextGraphId, member, requestGeneration, CURATOR_PEER);
-    await agent.applyRequesterJoinDecision(contextGraphId, member, requestGeneration, 'approved', CURATOR_PEER);
+    await agent.decideRequesterJoinRequest(contextGraphId, member, requestGeneration, 'approved', CURATOR_PEER);
     // The curator's complete snapshot holds the definition and lists another
     // agent, not this member: the curator no longer counts it as a member.
     const otherAgent = '0x00000000000000000000000000000000000000b2';

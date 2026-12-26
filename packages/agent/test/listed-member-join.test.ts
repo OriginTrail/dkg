@@ -187,15 +187,30 @@ describe('ListedMemberJoiner', () => {
     expect(deps.join).not.toHaveBeenCalled();
   });
 
-  it('asks a peer that is suggested twice once per attempt', async () => {
-    const provesCuratorNode = vi.fn(async () => false);
-    const { joiner } = setup({
-      provesCuratorNode,
-      curatorPeerCandidates: async function* () { yield 'a'; yield 'a'; yield 'b'; },
+  it('asks every suggested peer, and says how many did not prove it', async () => {
+    const { deps, joiner } = setup({ provesCuratorNode: vi.fn(async () => false) });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.provesCuratorNode).toHaveBeenCalledTimes(3);
+    expect(deps.log.info.mock.calls.map(String)).toEqual([expect.stringContaining('(3 asked)')]);
+  });
+
+  it('says nothing of a request that was not sent because the curator decided meanwhile, and goes by the decision', async () => {
+    let requests: RequesterJoinRequestSummary[] = [{ agentAddress: AGENT, status: 'pending', automatic: true }];
+    const { deps, joiner } = setup({
+      joinRequests: async () => requests,
+      join: vi.fn(async () => {
+        requests = [{ agentAddress: AGENT, status: 'rejected', automatic: true }];
+        return { accepted: false as const, decided: true as const, reason: 'the curator rejected the request before this one' };
+      }),
     });
     joiner.request(GRAPH);
     await firstAttempt();
-    expect(provesCuratorNode).toHaveBeenCalledTimes(2);
+    expect(deps.log.info).not.toHaveBeenCalled();
+    await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[0]!);
+    expect(deps.log.info.mock.calls.map(String)).toEqual([expect.stringContaining('rejected the join request')]);
+    expect(deps.join).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each<[string, Partial<ListedMemberJoinDeps>]>([

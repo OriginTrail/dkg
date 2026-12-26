@@ -44,6 +44,13 @@ export type RequesterJoinDecision =
   /** Of another generation or curator, or decided otherwise before. */
   | { readonly kind: 'stale' };
 
+/** What became of a new request of this node's own, judged and written under the same lock. */
+export type RequesterJoinRequestStart =
+  /** `previous`: the state it replaced. */
+  | { readonly kind: 'started'; readonly previous: RequesterJoinRequestState | null }
+  /** One the node repeats by itself is not recorded over a decision. */
+  | { readonly kind: 'decided'; readonly status: 'approved' | 'rejected' };
+
 const JOIN_REQUEST_GENERATION_RE = /^0x[0-9a-f]{64}$/i;
 
 export function isJoinRequestGeneration(value: unknown): value is string {
