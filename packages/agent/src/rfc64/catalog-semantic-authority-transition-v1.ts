@@ -199,17 +199,19 @@ export async function deactivateRfc64CatalogOwnedProjectionV1(
   return 'removed';
 }
 
-/** Relinquish catalog authority only while its exact semantic row still owns the location. */
+/**
+ * Relinquish catalog authority only while its exact semantic row still owns the location.
+ * As at the end of a row, a signed copy that this node still owes stays without the seal.
+ */
 export async function deactivateRfc64CatalogOwnedProjectionIfStillOwnedV1(
   store: TripleStore,
   removal: Readonly<Rfc64CatalogOwnedRowRemovalV1>,
   preimage: Readonly<Rfc64SemanticTransitionPreimageV1>,
-): Promise<'removed' | 'preserved-divergent'> {
+): Promise<'removed' | 'kept-signed-copy' | 'preserved-divergent'> {
   if (!semanticPreimageBelongsToCatalogRowV1(removal, preimage)) {
     return 'preserved-divergent';
   }
-  await removeRfc64CatalogOwnedProjectionV1(store, removal);
-  return 'removed';
+  return deactivateRfc64CatalogOwnedProjectionV1(store, removal);
 }
 
 async function removeRfc64CatalogOwnedProjectionV1(
