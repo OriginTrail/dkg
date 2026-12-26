@@ -218,7 +218,8 @@ describe('a durable recovery round with peers in admission backoff', () => {
       isPrivateContextGraph: async () => false,
       orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
-      executeSlice: async (peerId) => {
+      executeSlice: async (peerId, _recovery, admission) => {
+        admission.startWork();
         sliced.push(peerId);
         return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } };
       },

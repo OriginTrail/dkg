@@ -4,7 +4,7 @@ import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import type { DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import type { DurableRecoverySchedulingOptions } from './durable-recovery-types.js';
 import type { GraphOwnedRecoveryInput } from './sync/requester/graph-owned-recovery.js';
-import type { DurableRecoverySlice } from './sync/durable-recovery-round.js';
+import type { DurableRecoveryRoundOutcome } from './sync/durable-recovery-round.js';
 import { createIncompleteDurableSyncResult } from './sync/durable-progress.js';
 import { getSyncBackpressureBusyError } from './sync/backpressure.js';
 import { runAdmittedGraphOwnedDurableGraph } from './durable-recovery-graph.js';
@@ -22,24 +22,23 @@ export interface GraphOwnedDurableRecoveryRequest {
 }
 export type AgentGraphOwnedRecoveryRequest = Omit<GraphOwnedDurableRecoveryRequest, 'host' | 'authority'>;
 
-export async function runGraphOwnedDurableRecovery(request: GraphOwnedDurableRecoveryRequest): Promise<DurableRecoverySlice> {
+/** How far local admission let the round go is for the boundary in its options to say. */
+export async function runGraphOwnedDurableRecovery(request: GraphOwnedDurableRecoveryRequest): Promise<DurableRecoveryRoundOutcome> {
   const { host, authority, ctx, remotePeerId, contextGraphId, recovery, options } = request;
   const scheduler = createDurableGraphScheduler({ host, ctx, remotePeerId, options,
     exactRecovery: false, extendedRecovery: options?.settlementSliceTimeoutMs !== undefined,
     maximumTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS });
   const { operation, admission } = scheduler;
-  const notStarted = (deferredBackpressure = 0): DurableRecoverySlice => ({
+  const notStarted = (deferredBackpressure = 0): DurableRecoveryRoundOutcome => ({
     result: { ...createIncompleteDurableSyncResult(), deferredBackpressure }, decision: { strategy: 'not-started' },
-    admission: admission.snapshot(),
   });
   try {
     if (operation.signal?.aborted) return notStarted();
     // Mutable owner continuation is never shared by single-flight coalescing.
     // The same physical graph lock and capacity admission as ordinary sync still apply.
-    const detailed = await scheduler.runGraph(contextGraphId, () => runAdmittedGraphOwnedDurableGraph({
+    return await scheduler.runGraph(contextGraphId, () => runAdmittedGraphOwnedDurableGraph({
       host, authority, ctx, remotePeerId, contextGraphId, recovery, options: scheduler.graphOptions,
     }));
-    return { ...detailed, admission: 'work-started' };
   } catch (error) {
     if (operation.signal?.aborted) return notStarted();
     const busy = getSyncBackpressureBusyError(error);

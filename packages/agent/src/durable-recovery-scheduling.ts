@@ -128,7 +128,7 @@ export function durableSyncSingleFlightKey(params: {
   syncAgentsMeta: boolean;
   hasPhaseCallback: boolean;
   hasAtomicCommitCallback: boolean;
-  hasWorkStartedCallback: boolean;
+  hasAdmissionReport: boolean;
   hasAccessDeniedCallback: boolean;
   hasSinceBatchIdResolver: boolean;
   hasSignal: boolean;
@@ -144,7 +144,7 @@ export function durableSyncSingleFlightKey(params: {
   if (
     params.hasPhaseCallback
     || params.hasAtomicCommitCallback
-    || params.hasWorkStartedCallback
+    || params.hasAdmissionReport
     || params.hasAccessDeniedCallback
     || params.hasSinceBatchIdResolver
     || params.hasSignal
@@ -181,7 +181,7 @@ export function createDurableGraphScheduler(input: {
   const { host, ctx, remotePeerId, options } = input;
   const operation = createDurableSyncOperationBoundary({ totalTimeoutMs: options?.totalTimeoutMs,
     maximumTimeoutMs: input.maximumTimeoutMs, signal: options?.signal });
-  const admission = new DurableSyncAdmissionBoundary(options?.onWorkStarted);
+  const admission = options?.admission ?? new DurableSyncAdmissionBoundary(options?.onWorkStarted);
   const graphOptions = {
     stopOnBackoffWorthyFailure: options?.stopOnBackoffWorthyFailure,
     onAtomicCommitStarted: options?.onAtomicCommitStarted, isCurrent: options?.isCurrent,

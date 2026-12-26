@@ -12,10 +12,11 @@ import {
 } from '../src/sync/durable-recovery-action.js';
 import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
-import type { DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
+import type { DurableRecoveryRoundOutcome } from '../src/sync/durable-recovery-round.js';
 import {
   DurableRecoveryRunner, type DurableRecoveryExecutionOutcome, type DurableRecoveryRunnerDependencies,
 } from '../src/sync/durable-recovery-runner.js';
+import type { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import { syncScopeOwner } from './_helpers/sync-scope.js';
 
 const LINE_MS = 5 * 60_000;
@@ -36,13 +37,17 @@ type Slice = Outcome | { stores: number; outcome: 'short' | 'done' | 'reads' };
 /** A slice, or something that happens before the next one. */
 type Step = Slice | (() => void);
 
-const ran = (result: Partial<DurableRecoverySlice['result']>, decision: DurableRecoverySlice['decision']): DurableRecoverySlice => (
-  { result: { ...createIncompleteDurableSyncResult(), ...result }, decision, admission: 'work-started' });
+const round = (result: Partial<DurableRecoveryRoundOutcome['result']>, decision: DurableRecoveryRoundOutcome['decision']): DurableRecoveryRoundOutcome => (
+  { result: { ...createIncompleteDurableSyncResult(), ...result }, decision });
 
-/** An exact request, which says when its work starts. */
-type ExactRequest = (onWorkStarted: () => void) => ExactRecoveryActionOutcome;
-const exactReset: ExactRequest = (onWorkStarted) => { onWorkStarted(); throw new Error('peer reset'); };
+/** An exact request, which says when its work starts or that it is put off. */
+type ExactRequest = (admission: DurableSyncAdmissionBoundary) => ExactRecoveryActionOutcome;
+const exactReset: ExactRequest = (admission) => { admission.startWork(); throw new Error('peer reset'); };
 const exactNeverStarts: ExactRequest = () => { throw new Error('local failure'); };
+const exactWithoutThem: ExactRequest = (admission) => {
+  admission.startWork();
+  return exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), true);
+};
 
 /** What the node of a test knows of its graphs: its runner and its store step share it. */
 let progress: DurableRecoveryProgress;
@@ -53,7 +58,8 @@ let owner: ReturnType<typeof syncScopeOwner>;
  * A request that is refused a sync slot counts the deferral itself. The real one does so in
  * sync-control-plane-reserve.test.ts, through the node's sync admission.
  */
-const refusedSlot = (graph: string): Partial<DurableRecoverySlice['result']> => {
+const refusedSlot = (graph: string, admission: DurableSyncAdmissionBoundary): Partial<DurableRecoveryRoundOutcome['result']> => {
+  admission.defer();
   syncProgressUsage.recordDurableDeferral(graph);
   return { deferredBackpressure: 1 };
 };
@@ -67,14 +73,15 @@ function node(options: {
   const slots = { free: true };
   const plans = new Map<string, Step[]>();
 
-  const slice = (graph: string, peerId: string, onWorkStarted: () => void): DurableRecoverySlice => {
-    if (!slots.free) return { ...ran(refusedSlot(graph), { strategy: 'not-started' }), admission: 'local-admission-deferred' };
+  const slice = (graph: string, peerId: string, admission: DurableSyncAdmissionBoundary): DurableRecoveryRoundOutcome => {
+    if (!slots.free) return round(refusedSlot(graph, admission), { strategy: 'not-started' });
     const plan = plans.get(graph)!;
     let next = plan.shift() ?? 'short';
     while (typeof next === 'function') { next(); next = plan.shift() ?? 'short'; }
     const { stores, outcome } = typeof next === 'object' ? next : { stores: 0, outcome: next };
     if (outcome === 'never starts') throw new Error('local failure');
-    onWorkStarted();
+    if (outcome === 'excluded') return round({}, { strategy: 'not-started' });
+    admission.startWork();
     for (let asset = 0; asset < stores; asset += 1) progress.assetStored(graph);
     if (outcome === 'reads') {
       const key = getSyncCheckpointKey(peerId, graph, false, 'data');
@@ -82,15 +89,14 @@ function node(options: {
     }
     switch (outcome) {
       case 'fails': throw new Error('peer reset');
-      case 'excluded': return { ...ran({}, { strategy: 'not-started' }), admission: 'not-started' };
-      case 'denied': return ran({ deniedPhases: 1 }, { strategy: 'not-started' });
-      case 'rejected': return ran({ rejectedKcs: 1 }, { strategy: 'full', continuation: 'full-graph' });
-      case 'refuses boundary': return ran({ failedPhases: 1 }, {
+      case 'denied': return round({ deniedPhases: 1 }, { strategy: 'not-started' });
+      case 'rejected': return round({ rejectedKcs: 1 }, { strategy: 'full', continuation: 'full-graph' });
+      case 'refuses boundary': return round({ failedPhases: 1 }, {
         strategy: 'full', continuation: 'full-graph', resumeRejection: { manifestDigest: `sha256:${'a'.repeat(64)}`, offset: 1 },
       });
-      case 'missing': return ran({}, { strategy: 'exact-missing', batches: [[{ ual: 'did:dkg:test/1/2', assertionVersion: '1' }]] });
-      case 'done': case 'empty': return ran({ complete: true, emptyResponses: outcome === 'empty' ? 1 : 0 }, { strategy: 'legacy' });
-      default: return ran({}, { strategy: 'full', continuation: 'full-graph' });
+      case 'missing': return round({}, { strategy: 'exact-missing', batches: [[{ ual: 'did:dkg:test/1/2', assertionVersion: '1' }]] });
+      case 'done': case 'empty': return round({ complete: true, emptyResponses: outcome === 'empty' ? 1 : 0 }, { strategy: 'legacy' });
+      default: return round({}, { strategy: 'full', continuation: 'full-graph' });
     }
   };
 
@@ -110,14 +116,15 @@ function node(options: {
       isPrivateContextGraph: async () => false,
       orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
-      executeSlice: async (peerId, _recovery, onWorkStarted) => slice(graph, peerId, onWorkStarted),
-      executeExactSlice: async (_peerId, _assetUals, onWorkStarted) => {
+      executeSlice: async (peerId, _recovery, admission) => slice(graph, peerId, admission),
+      executeExactSlice: async (_peerId, _assetUals, admission) => {
         if (!slots.free) {
-          return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), ...refusedSlot(graph) }, true, 'local-admission-deferred');
+          return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), ...refusedSlot(graph, admission) }, true);
         }
-        if (options.exact) return options.exact(onWorkStarted);
+        if (options.exact) return options.exact(admission);
+        admission.startWork();
         progress.assetStored(graph);
-        return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete: true }, true, 'work-started');
+        return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete: true }, true);
       },
       logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
       admissionAvailable: () => slots.free,
@@ -280,10 +287,10 @@ describe('graphs recovering', () => {
 
   it.each([
     { name: 'failed', exact: exactReset, recovers: 1 },
-    { name: 'was answered without them', exact: () => exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), true, 'work-started'), recovers: 1 },
+    { name: 'was answered without them', exact: exactWithoutThem, recovers: 1 },
     { name: 'never started', exact: exactNeverStarts, recovers: 0 },
   ])('of a graph whose request for missing assets $name before it found no slot, counts $recovers', async ({ exact, recovers }) => {
-    const { recover, slots } = node({ exact: (onWorkStarted) => { slots.free = false; return exact(onWorkStarted); } });
+    const { recover, slots } = node({ exact: (admission) => { slots.free = false; return exact(admission); } });
     expect((await recover('g', 'missing')).outcome).toBe('deferred');
     expect(recovering()).toBe(recovers);
   });
@@ -446,17 +453,17 @@ it.each<{ name: string; steps: Step[]; exact?: ExactRequest; showed: RecoveryObs
   { name: 'a peer that goes further, then the boundary', steps: ['reads', 'done'], showed: ['answered', 'complete'] },
   { name: 'missing assets, fetched and confirmed', steps: ['missing', 'done'], showed: ['answered', 'answered', 'complete'] },
   { name: 'missing assets that the peer did not have', steps: ['missing', 'done'],
-    exact: () => exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), true, 'work-started'), showed: ['answered', 'failed', 'complete'] },
+    exact: exactWithoutThem, showed: ['answered', 'failed', 'complete'] },
   { name: 'a request for missing assets that threw', steps: ['missing', 'done'],
     exact: exactReset, showed: ['answered', 'failed', 'complete'] },
   { name: 'a request for missing assets that threw before its work started', steps: ['missing', 'done'],
     exact: exactNeverStarts, showed: ['answered', 'no-verdict', 'complete'] },
   ...[false, true].map((complete) => ({ name: `a request for ${complete ? 'no longer' : 'still'} missing assets that never reached the peer`,
     steps: ['missing', 'done'] satisfies Step[],
-    exact: () => exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete }, true, 'not-started'),
+    exact: () => exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete }, true),
     showed: ['answered', 'no-verdict', 'complete'] satisfies RecoveryObservation[] })),
   { name: 'a request for missing assets without a slot', steps: ['missing'],
-    exact: () => exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false, 'local-admission-deferred'), showed: ['answered', 'no-verdict'] },
+    exact: (admission) => { admission.defer(); return exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false); }, showed: ['answered', 'no-verdict'] },
   { name: 'a peer that did not serve', steps: ['short'], showed: ['failed'] },
   { name: 'a peer that denied the graph', steps: ['denied'], showed: ['failed'] },
   { name: 'a slice that threw', steps: ['fails'], showed: ['failed'] },

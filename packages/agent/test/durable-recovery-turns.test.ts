@@ -11,7 +11,8 @@ import { exactRecoveryActionOutcome, type ExactRecoveryActionOutcome } from '../
 import { manualClock } from './_helpers/manual-clock.js';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
-import type { DurableRecoveryRoundOutcome, DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
+import type { DurableRecoveryRoundOutcome } from '../src/sync/durable-recovery-round.js';
+import type { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 
 const macrotask = () => new Promise<void>((resolve) => { setImmediate(resolve); });
 
@@ -347,8 +348,10 @@ describe('durable recovery turns', () => {
 });
 
 const PEERS = ['peer-aaaaaaaa', 'peer-bbbbbbbb'];
-/** A round that ran in a slot, as its owner receives it. */
-const inSlot = (round: DurableRecoveryRoundOutcome): DurableRecoverySlice => ({ ...round, admission: 'work-started' });
+/** What a round or an exact request came to, once it has told its owner's boundary whether it got a slot. */
+type Request<T> = (admission: DurableSyncAdmissionBoundary) => T;
+const inSlot = <T>(outcome: T): Request<T> => (admission) => { admission.startWork(); return outcome; };
+const refusedSlot = <T>(outcome: T): Request<T> => (admission) => { admission.defer(); return outcome; };
 const ASSET = { ual: 'did:dkg:test/1/2', assertionVersion: '1' };
 /** What the runner has recorded about one peer of one graph. */
 const peerHealth = (runner: DurableRecoveryRunner, graph: string, peerId: string) => (
@@ -392,15 +395,17 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
     isPrivateContextGraph: async () => false,
     orderPeerIds: (peerIds) => [...peerIds],
     isSyncCapable: async () => true,
-    executeSlice: async (peerId, recovery): Promise<DurableRecoverySlice> => {
+    executeSlice: async (peerId, recovery, admission): Promise<DurableRecoveryRoundOutcome> => {
       attempts.push({ graph, peerId });
       if (!selected.has(graph)) {
         if (holder !== undefined) {
           refused.push(graph);
-          return { result: deferredResult(), decision: { strategy: 'not-started' }, admission: 'local-admission-deferred' };
+          admission.defer();
+          return { result: deferredResult(), decision: { strategy: 'not-started' } };
         }
         holder = graph;
       }
+      admission.startWork();
       await new Promise<void>((release) => { pending.push({ graph, release }); });
       if (!selected.has(graph)) holder = undefined;
       ran.push(graph);
@@ -409,25 +414,27 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
         ? { checkpointKey: `meta:${graph}`, quads: [], bytesReceived: 0, nextOffset: 1, rawNextOffset: 1 }
         : undefined;
       if (step === 'done') {
-        return inSlot({ result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } });
+        return { result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } };
       }
       if (step === 'missing') {
         // Other work takes the slot before the owner's exact request.
         holder = 'other';
-        return inSlot({ result: createIncompleteDurableSyncResult(), decision: { strategy: 'exact-missing', batches: [[ASSET]] } });
+        return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'exact-missing', batches: [[ASSET]] } };
       }
-      if (step === 'meta') return inSlot({ result: { ...createIncompleteDurableSyncResult(), checkpointAdvances: 1 }, decision: { strategy: 'full', continuation: 'full-graph' } });
+      if (step === 'meta') return { result: { ...createIncompleteDurableSyncResult(), checkpointAdvances: 1 }, decision: { strategy: 'full', continuation: 'full-graph' } };
       const key = getSyncCheckpointKey(peerId, graph, false, 'data');
       store.set(key, (store.get(key)?.offset ?? 0) + 1);
-      return inSlot({ result: createIncompleteDurableSyncResult(), decision: { strategy: 'full', continuation: 'full-graph' } });
+      return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'full', continuation: 'full-graph' } };
     },
-    executeExactSlice: async () => {
+    executeExactSlice: async (_peerId, _assetUals, admission) => {
       attempts.push({ graph, peerId: 'exact' });
       if (holder !== undefined) {
         refused.push(graph);
-        return exactRecoveryActionOutcome(deferredResult(), false, 'local-admission-deferred');
+        admission.defer();
+        return exactRecoveryActionOutcome(deferredResult(), false);
       }
-      return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete: true }, true, 'work-started');
+      admission.startWork();
+      return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), complete: true }, true);
     },
     logDebug: () => {},
     logInfo: () => {},
@@ -459,8 +466,8 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
   };
 }
 
-/** One owner: its first slice leaves a missing asset to it, its exact request comes back as `exact`, and any later slice completes the graph. */
-async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
+/** One owner: its first slice leaves a missing asset to it, its exact request ends as `exact`, and any later slice completes the graph. */
+async function ownerWithExactRequest(exact: Request<ExactRecoveryActionOutcome>) {
   const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
   const slices: Array<{ peerId: string; ownerFetchesMissingAssets?: boolean }> = [];
   const warnings: string[] = [];
@@ -470,13 +477,13 @@ async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
     connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
     admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
     isSyncCapable: async () => true,
-    executeSlice: async (peerId, { holdings }) => {
+    executeSlice: async (peerId, { holdings }, admission) => {
       slices.push({ peerId, ownerFetchesMissingAssets: holdings.ownerFetchesMissingAssets });
-      return inSlot(slices.length === 1
+      return inSlot<DurableRecoveryRoundOutcome>(slices.length === 1
         ? { result: createIncompleteDurableSyncResult(), decision: { strategy: 'exact-missing', batches: [[ASSET]] } }
-        : { result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } });
+        : { result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } })(admission);
     },
-    executeExactSlice: async () => { exactRequests += 1; return exact; },
+    executeExactSlice: async (_peerId, _assetUals, admission) => { exactRequests += 1; return exact(admission); },
     logDebug: () => {}, logInfo: () => {}, logWarn: (message) => { warnings.push(message); },
   } });
   return { execution, slices, warnings, exactRequests, health: peerHealth(runner, 'g', PEERS[0]!) };
@@ -646,11 +653,11 @@ describe('durable recovery under local backpressure', () => {
 
   it('reads a deferral from the slice\'s admission, not from its diagnostics', async () => {
     const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
-    const slices: DurableRecoverySlice[] = [
+    const slices: Array<Request<DurableRecoveryRoundOutcome>> = [
       // Admitted work whose diagnostics carry a deferral of something else: an ordinary slice without progress.
-      { result: { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 }, decision: { strategy: 'full', continuation: 'full-graph' }, admission: 'work-started' },
+      inSlot({ result: { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 }, decision: { strategy: 'full', continuation: 'full-graph' } }),
       // Refused by admission with no deferral counted: the round still ends deferred, and says so.
-      { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' }, admission: 'local-admission-deferred' },
+      refusedSlot({ result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } }),
     ];
     const peers: string[] = [];
     const execution = await runner.run({ contextGraphId: 'g', dependencies: {
@@ -658,7 +665,7 @@ describe('durable recovery under local backpressure', () => {
       connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
       admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
-      executeSlice: async (peerId) => { peers.push(peerId); return slices.shift()!; },
+      executeSlice: async (peerId, _recovery, admission) => { peers.push(peerId); return slices.shift()!(admission); },
       logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
     } });
 
@@ -676,10 +683,10 @@ describe('durable recovery under local backpressure', () => {
       connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
       admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
-      executeSlice: async (peerId) => {
+      executeSlice: async (peerId, _recovery, admission) => {
         peers.push(peerId);
         if (peers.length > 4) throw new Error('the round did not end');
-        return inSlot({ result: createIncompleteDurableSyncResult(), decision: { strategy: 'exact-missing', batches: [[ASSET]] } });
+        return inSlot<DurableRecoveryRoundOutcome>({ result: createIncompleteDurableSyncResult(), decision: { strategy: 'exact-missing', batches: [[ASSET]] } })(admission);
       },
       logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
     } });
@@ -703,7 +710,7 @@ describe('durable recovery under local backpressure', () => {
 
   it('ends the round when admission refuses an exact request, even with no deferral in its diagnostics', async () => {
     const { execution, slices, warnings, exactRequests, health } = await ownerWithExactRequest(
-      exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false, 'local-admission-deferred'),
+      refusedSlot(exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false)),
     );
 
     expect(execution.outcome).toBe('deferred');
@@ -720,7 +727,7 @@ describe('durable recovery under local backpressure', () => {
 
   it('falls back to full-graph rounds when an admitted exact request is incomplete, even with a deferral in its diagnostics', async () => {
     const { execution, slices, warnings, exactRequests, health } = await ownerWithExactRequest(
-      exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 }, false, 'work-started'),
+      inSlot(exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 }, false)),
     );
 
     expect(execution.outcome).toBe('terminal');

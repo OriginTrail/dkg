@@ -9,11 +9,13 @@ export function stubDurableSync(
   Object.assign(agent, {
     syncFromPeerDetailed: sync,
     canUseLegacyDurableSyncForContextGraphV1: async () => true,
-    runGraphOwnedDurableRecoveryRound: async (request: AgentGraphOwnedRecoveryRequest) => ({
-      result: await sync(request.remotePeerId, [request.contextGraphId], undefined, undefined, undefined, request.options),
-      decision: { strategy: 'legacy' },
-      admission: 'work-started',
-    }),
+    runGraphOwnedDurableRecoveryRound: async (request: AgentGraphOwnedRecoveryRequest) => {
+      request.options?.admission?.startWork();
+      return {
+        result: await sync(request.remotePeerId, [request.contextGraphId], undefined, undefined, undefined, request.options),
+        decision: { strategy: 'legacy' },
+      };
+    },
     runLegacyDurableSyncDetailed: async (_ctx: unknown, ...args: Parameters<typeof sync>) => ({
       result: await sync(...args),
     }),

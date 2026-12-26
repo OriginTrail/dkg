@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type DurableRecoveryInput } from './durable-recovery-authority.js';
 import type { ExactBatchStreamOutcome, ExactRecoveryTransportMode } from './sync/requester/exact-recovery-transport.js';
-import { type DurableSyncAdmissionOutcome } from './sync/requester/admission-boundary.js';
+import { type DurableSyncAdmissionBoundary, type DurableSyncAdmissionOutcome } from './sync/requester/admission-boundary.js';
 import { type ChallengePinnedGraphScopedAsset } from './sync/requester/graph-scoped-materialization.js';
 import { type PhaseCallback } from '@origintrail-official/dkg-publisher';
 import { type ExactAssetSelection } from './sync/exact-assets.js';
@@ -12,8 +12,14 @@ import {
 import { type SyncAdmissionSource } from './sync/policy.js';
 import { type DurableSyncResult } from './dkg-agent-types.js';
 
-export type ExactRecoveryOptions = {
-  onWorkStarted?: () => void;
+/** Who hears how far local admission lets an operation go. */
+export type DurableAdmissionReport =
+  /** Called synchronously when local capacity admits physical work. */
+  | { onWorkStarted?: () => void; admission?: undefined }
+  /** The caller's boundary for this one operation: it knows the same when the operation throws. */
+  | { admission: DurableSyncAdmissionBoundary; onWorkStarted?: undefined };
+
+export type ExactRecoveryOptions = DurableAdmissionReport & {
   signal?: AbortSignal;
   isCurrent?: () => boolean;
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
@@ -30,7 +36,7 @@ export type ExactKnowledgeAssetRefreshSyncOptions = ExactKnowledgeAssetSyncOptio
   exactFetchPurpose?: 'vm-update-refresh';
 };
 
-export type DurableRecoverySchedulingOptions = {
+export type DurableRecoverySchedulingOptions = DurableAdmissionReport & {
   stopOnBackoffWorthyFailure?: boolean;
   /**
    * Outer wall-clock budget for the complete legacy durable operation.
@@ -51,8 +57,6 @@ export type DurableRecoverySchedulingOptions = {
    * materialization check it before any subsequent commit boundary.
    */
   signal?: AbortSignal;
-  /** Called synchronously when local capacity admits physical work. */
-  onWorkStarted?: () => void;
   /** Internal lifecycle fence for exact VM recovery. */
   isCurrent?: () => boolean;
   /**

@@ -5,30 +5,29 @@ export type DurableRecoveryDiagnostics = Omit<DurableSyncResult, 'complete'>;
 export interface ExactRecoveryActionOutcome {
   readonly diagnostics: DurableRecoveryDiagnostics;
   readonly selection: 'complete' | 'incomplete';
-  /** Whether local admission let the request start. */
-  readonly admission: DurableSyncAdmissionOutcome;
 }
 /** Strip lane completion at the action boundary; graph completion belongs to the owner. */
 export function recoveryActionDiagnostics(result: DurableSyncResult): DurableRecoveryDiagnostics {
   const { complete: _complete, ...diagnostics } = result;
   return diagnostics;
 }
-export function exactRecoveryActionOutcome(
-  result: DurableSyncResult, found: boolean, admission: DurableSyncAdmissionOutcome,
-): ExactRecoveryActionOutcome {
-  return { diagnostics: recoveryActionDiagnostics(result), selection: found && result.complete ? 'complete' : 'incomplete', admission };
+export function exactRecoveryActionOutcome(result: DurableSyncResult, found: boolean): ExactRecoveryActionOutcome {
+  return { diagnostics: recoveryActionDiagnostics(result), selection: found && result.complete ? 'complete' : 'incomplete' };
 }
 
 /**
- * The result of an action's request, which calls `onWorkStarted` when local admission lets its work
- * start. One that threw ends with the result that `failed` makes of its error and of how far it got.
+ * The result of an action's request, and how far local admission let it go. The request takes an
+ * admission boundary of its own to whatever admits its work. Only that boundary is asked, so nothing
+ * depends on whether the request threw: then `failed` makes the result of its error.
  */
-export async function runRecoveryRequest<T>(
-  request: (onWorkStarted: () => void) => Promise<T>,
-  failed: (error: unknown, admission: DurableSyncAdmissionOutcome) => T,
-): Promise<T> {
+export async function runRecoveryRequest<T extends object>(
+  request: (admission: DurableSyncAdmissionBoundary) => Promise<T>,
+  failed: (error: unknown) => T,
+): Promise<T & { readonly admission: DurableSyncAdmissionOutcome }> {
   const admission = new DurableSyncAdmissionBoundary();
-  try { return await request(admission.startWork); } catch (error) { return failed(error, admission.snapshot()); }
+  let result: T;
+  try { result = await request(admission); } catch (error) { result = failed(error); }
+  return { ...result, admission: admission.snapshot() };
 }
 
 /** What the round does after an exact or graph action, and how the action counts for the health of its peer. */

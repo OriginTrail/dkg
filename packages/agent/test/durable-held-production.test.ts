@@ -5,12 +5,15 @@ import { createOperationContext, syncProgressUsage } from '@origintrail-official
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
 import { AgentConfigOwner, type SyncScopeChange } from '../src/agent-config-owner.js';
+import type { AgentGraphOwnedRecoveryRequest } from '../src/durable-recovery-owned-round.js';
 import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
 import { classifyDurableProgress, createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
+import type { DurableRecoveryRoundDecision } from '../src/sync/durable-recovery-round.js';
 import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
 import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
+import type { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
 import { CG, PEER, createHeldProductionHarness, stopHeldProductionAgents } from './_helpers/durable-held-production.js';
@@ -329,10 +332,14 @@ it.each([
   h.agent.trackSyncContextGraph(CG);
   if (request === 'exact request') {
     // A peer that served the graph, then no free slot: only the exact request between them can make the graph count.
-    const round = (decision: object, admission: string) => ({ result: createIncompleteDurableSyncResult(), decision, admission });
+    const round = (decision: DurableRecoveryRoundDecision, report: (admission: DurableSyncAdmissionBoundary) => void) => (
+      async (...args: unknown[]) => {
+        report((args[0] as AgentGraphOwnedRecoveryRequest).options!.admission!);
+        return { result: createIncompleteDurableSyncResult(), decision };
+      });
     vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound')
-      .mockResolvedValueOnce(round({ strategy: 'exact-missing', batches: [[{ ual: h.ual, assertionVersion: '1' }]] }, 'work-started'))
-      .mockResolvedValue(round({ strategy: 'not-started' }, 'local-admission-deferred'));
+      .mockImplementationOnce(round({ strategy: 'exact-missing', batches: [[{ ual: h.ual, assertionVersion: '1' }]] }, (admission) => admission.startWork()))
+      .mockImplementation(round({ strategy: 'not-started' }, (admission) => admission.defer()));
   }
   const failure = new Error(fails);
   const admit = h.internal.runContextGraphSyncWithBackpressure.bind(h.internal);

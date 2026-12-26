@@ -13,13 +13,12 @@ void invalidPlan;
 // @ts-expect-error A round must state its decision, including when execution never started.
 const missingDecision: DurableRecoveryRoundOutcome = { result: createIncompleteDurableSyncResult() };
 void missingDecision;
-import type { DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
-// @ts-expect-error A slice must state whether local admission let it start.
-const missingAdmission: DurableRecoverySlice = { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } };
-void missingAdmission;
-import { exactRecoveryActionOutcome } from '../src/sync/durable-recovery-action.js';
-// @ts-expect-error An exact request's outcome must state whether local admission let it start.
-void exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false);
+import type { DurableAdmissionReport } from '../src/durable-recovery-types.js';
+import type { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
+declare const admission: DurableSyncAdmissionBoundary;
+void ({ admission } satisfies DurableAdmissionReport);
+// @ts-expect-error An operation with its caller's boundary reports there, never also to a callback.
+void ({ admission, onWorkStarted: () => {} } satisfies DurableAdmissionReport);
 
 import type { DetailedDurableSyncResult } from '../src/sync/requester/durable-sync-result.js';
 declare const physical: DetailedDurableSyncResult;

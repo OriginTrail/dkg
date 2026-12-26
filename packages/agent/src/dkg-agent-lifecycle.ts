@@ -8,7 +8,7 @@ import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.
 // SPDX-License-Identifier: Apache-2.0
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
 import { isCommittedSubscription, waitForSubscriptionActivation, type OwnedSubscriptionActivation } from './context-graph-subscription-activation-state.js';
-import type { DurableRecoverySlice } from './sync/durable-recovery-round.js';
+import type { DurableRecoveryRoundOutcome } from './sync/durable-recovery-round.js';
 import { normalizeExactAssetFetchPolicy } from './sync/requester/durable-sync-compat.js';
 import { exactAssetFetchSessionPolicy, requireUalOnlyExactAssetSelection } from './sync/requester/exact-durable-fetch.js';
 import { runDurableRecovery } from './durable-recovery-execution.js';
@@ -5081,7 +5081,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     )).result;
   }
 
-  async runGraphOwnedDurableRecoveryRound(this: DKGAgent, request: AgentGraphOwnedRecoveryRequest): Promise<DurableRecoverySlice> {
+  async runGraphOwnedDurableRecoveryRound(this: DKGAgent, request: AgentGraphOwnedRecoveryRequest): Promise<DurableRecoveryRoundOutcome> {
     const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
     return runGraphOwnedDurableRecovery({ ...request, host,
       authority: host.resolveOrdinaryAuthority(request.ctx, {}) });
@@ -6585,22 +6585,22 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isSyncCapable: (peerId) => this.waitForSyncProtocol({
           toString: () => peerId,
         }),
-        executeSlice: async (peerId, recovery, onWorkStarted) => {
+        executeSlice: async (peerId, recovery, admission) => {
           if (!durableSyncEnabled(this.config) || !await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)) {
-            return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' }, admission: 'not-started' };
+            return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } };
           }
           return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,
             recovery,
             options: { stopOnBackoffWorthyFailure: true, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
               settlementSliceTimeoutMs: DURABLE_RECOVERY_SETTLEMENT_SLICE_TIMEOUT_MS,
-              signal: this.node.stopSignal ?? undefined, onWorkStarted, priority: FOREGROUND_CATCHUP_SYNC_PRIORITY, source: 'vm-recovery' },
+              signal: this.node.stopSignal ?? undefined, admission, priority: FOREGROUND_CATCHUP_SYNC_PRIORITY, source: 'vm-recovery' },
           });
         },
-        executeExactSlice: async (peerId, assetUals, onWorkStarted) => {
+        executeExactSlice: async (peerId, assetUals, admission) => {
           const exact = await this.syncExactKnowledgeAssetsFromPeerDetailed(peerId, contextGraphId, assetUals, {
-            signal: this.node.stopSignal, onWorkStarted, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
+            signal: this.node.stopSignal, admission, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
           });
-          return exactRecoveryActionOutcome(exact.result, exact.disposition === 'found', exact.admission);
+          return exactRecoveryActionOutcome(exact.result, exact.disposition === 'found');
         },
         logDebug: (message) => this.log.debug(ctx, message),
         logInfo: (message) => this.log.info(ctx, message),

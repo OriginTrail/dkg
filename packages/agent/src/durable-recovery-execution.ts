@@ -171,7 +171,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
     syncAgentsMeta,
     hasPhaseCallback: Boolean(onPhase),
     hasAtomicCommitCallback: Boolean(options?.onAtomicCommitStarted),
-    hasWorkStartedCallback: Boolean(options?.onWorkStarted),
+    hasAdmissionReport: Boolean(options?.onWorkStarted ?? options?.admission),
     hasAccessDeniedCallback: Boolean(onAccessDenied),
     hasSinceBatchIdResolver: Boolean(sinceBatchIdFor),
     hasSignal: Boolean(operationBoundary.signal),
