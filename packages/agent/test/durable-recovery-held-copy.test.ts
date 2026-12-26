@@ -348,14 +348,18 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(onContentAdded).toHaveBeenCalledOnce();
   });
 
-  it('stops without writing when the operation is cancelled during the held-copy read', async () => {
+  it.each([
+    { name: 'the operation is cancelled during the held-copy read', cancel: true, failure: Object.assign(new Error('cancelled'), { name: 'AbortError' }) },
+    { name: 'the operation is cancelled while the store refuses that read', cancel: true, failure: new Error('store busy') },
+    { name: 'the store itself cancels that read', cancel: false, failure: Object.assign(new Error('closing'), { name: 'AbortError' }) },
+  ])('stops without writing when $name', async ({ cancel, failure }) => {
     const { store, writes } = await heldCopy();
     const controller = new AbortController();
     const query = store.query.bind(store);
     vi.spyOn(store, 'query').mockImplementation(async (sparql: string, options?: QueryOptions) => {
       if (options?.source?.endsWith('.heldCopy')) {
-        controller.abort(Object.assign(new Error('cancelled'), { name: 'AbortError' }));
-        throw Object.assign(new Error('cancelled'), { name: 'AbortError' });
+        if (cancel) controller.abort(Object.assign(new Error('cancelled'), { name: 'AbortError' }));
+        throw failure;
       }
       return query(sparql, options);
     });

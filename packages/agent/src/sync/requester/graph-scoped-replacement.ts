@@ -104,7 +104,8 @@ async function compareHeldCopy(
       { ...options, source: `${options.source ?? 'agent.durableSync.graphScopedMaterialization'}.heldCopy` },
     );
   } catch (error) {
-    // A cancelled run stops here; any other refusal only means that the copy is written again.
+    // A cancelled run stops here, whatever the store made of it. Any other refusal only means that the copy is written again.
+    options.signal?.throwIfAborted();
     if (error instanceof Error && error.name === 'AbortError') throw error;
     return 'unknown';
   }
