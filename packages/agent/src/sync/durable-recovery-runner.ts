@@ -4,7 +4,7 @@ import {
   type DurableRecoveryDiagnostics, type ExactRecoveryActionOutcome, type RecoveryActionDecision, type RecoveryActionOutcome,
   type RecoveryObservation,
 } from './durable-recovery-action.js';
-import { DurableRecoveryProgress } from './durable-recovery-progress.js';
+import type { RecoveryAttemptObserver } from './durable-recovery-progress.js';
 import { accountDurableRecoveryAction, type MutableDurableRecoveryPeerHealth } from './durable-recovery-peer-health.js';
 import type { DurableRecoveryRoundOutcome } from './durable-recovery-round.js';
 import type { DurableSyncAdmissionBoundary } from './requester/admission-boundary.js';
@@ -177,12 +177,12 @@ export class DurableRecoveryRunner {
 
   private readonly turns: DurableRecoveryTurns;
 
-  /** What it knows of its graphs. The store step of the same agent reports what it writes here. Without one given, no graph counts as synced. */
-  readonly progress: DurableRecoveryProgress;
+  private readonly observer: RecoveryAttemptObserver | undefined;
 
-  constructor(options: { readonly turns?: DurableRecoveryTurns; readonly progress?: DurableRecoveryProgress } = {}) {
+  /** `observer` hears of each attempt of a graph, if someone wants to. */
+  constructor(options: { readonly turns?: DurableRecoveryTurns; readonly observer?: RecoveryAttemptObserver } = {}) {
     this.turns = options.turns ?? new DurableRecoveryTurns();
-    this.progress = options.progress ?? new DurableRecoveryProgress({ has: () => false, follow: () => {} });
+    this.observer = options.observer;
   }
 
   run(input: {
@@ -215,13 +215,13 @@ export class DurableRecoveryRunner {
     return this.coordinator.join({
       contextGraphId,
       runOwner: async (owner) => {
-        const progress = this.progress.startAttempt(contextGraphId);
+        const attempt = this.observer?.startAttempt(contextGraphId);
         let execution: DurableRecoveryExecution | undefined;
         try {
           execution = await this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry,
-            (observation) => progress.actionEnded(observation));
+            (observation) => attempt?.actionEnded(observation));
           return execution;
-        } finally { progress.attemptEnded(execution?.outcome); }
+        } finally { attempt?.attemptEnded(execution?.outcome); }
       },
       onOwnerSettled: () => this.turns.roundEnded(contextGraphId),
     });

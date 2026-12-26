@@ -45,6 +45,7 @@ function recoveryHost() {
   const slicedPeerIds: string[] = [];
   const scope = syncScopeOwner();
   const config = scope.view;
+  const durableRecoveryProgress = new DurableRecoveryProgress(scope.syncScope);
   const host = {
     config,
     started: true,
@@ -56,7 +57,7 @@ function recoveryHost() {
     ensurePeerConnected,
     primeCatchupConnections: async () => undefined,
     ensurePeerAdmittedForRecovery: LifecycleSyncMethods.prototype.ensurePeerAdmittedForRecovery,
-    durableRecovery: new DurableRecoveryRunner({ progress: new DurableRecoveryProgress(scope.syncScope) }),
+    durableRecoveryProgress, durableRecovery: new DurableRecoveryRunner({ observer: durableRecoveryProgress }),
     isPrivateContextGraph: async () => false,
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,

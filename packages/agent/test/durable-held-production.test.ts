@@ -189,7 +189,7 @@ it('counts an exact request that finds no sync slot once, after the round before
   h.agent.trackSyncContextGraph(CG);
   const { clock, advance } = manualClock();
   h.internal.durableRecovery = new DurableRecoveryRunner({
-    progress: h.internal.durableRecovery.progress, turns: new DurableRecoveryTurns(clock),
+    observer: h.internal.durableRecoveryProgress, turns: new DurableRecoveryTurns(clock),
   });
   const runs = vi.spyOn(h.internal.durableRecovery, 'run');
   const rounds = vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound');
@@ -222,7 +222,7 @@ it('counts an exact request that finds no sync slot once, after the round before
 
 /** Which of these graphs the agent counts as recovering while an attempt of them has stored something. */
 const countedOf = (agent: unknown, graphs: string[]) => graphs.filter((graph) => {
-  const { progress } = (agent as { durableRecovery: { progress: DurableRecoveryProgress } }).durableRecovery;
+  const progress = (agent as { durableRecoveryProgress: DurableRecoveryProgress }).durableRecoveryProgress;
   const attempt = progress.startAttempt(graph);
   progress.assetStored(graph);
   const counted = progress.recoveringGraphs() === 1;

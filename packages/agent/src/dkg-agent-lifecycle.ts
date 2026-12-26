@@ -6621,7 +6621,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
    * the daemon's `sync_progress` line.
    */
   countRecoveringContextGraphs(this: DKGAgent): number {
-    return this.durableRecovery.progress.recoveringGraphs();
+    return this.durableRecoveryProgress.recoveringGraphs();
   }
 
   /**

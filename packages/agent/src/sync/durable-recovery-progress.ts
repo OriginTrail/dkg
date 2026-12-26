@@ -23,6 +23,12 @@ export interface RecoveryAttempt {
   attemptEnded(outcome: DurableRecoveryExecutionOutcome | undefined): void;
 }
 
+/** Hears of each recovery attempt of a graph. */
+export interface RecoveryAttemptObserver {
+  /** The attempt starts. The runner ends each one once, with `attemptEnded`. */
+  startAttempt(contextGraphId: string): RecoveryAttempt;
+}
+
 /**
  * What one agent's durable recovery knows of its graphs for the daemon's `sync_progress` line:
  * which of them it could not confirm as complete, and which finish followed stored assets. The
@@ -30,7 +36,7 @@ export interface RecoveryAttempt {
  *
  * It holds only a map and a set in memory: nothing here reads the store or the chain, or can fail sync.
  */
-export class DurableRecoveryProgress {
+export class DurableRecoveryProgress implements RecoveryAttemptObserver {
   /**
    * Every graph with a running attempt, and every one in the sync scope that recovers or that sync
    * stored something for. None of these may be forgotten: the number that recover could reach zero
@@ -60,7 +66,6 @@ export class DurableRecoveryProgress {
     this.keep(contextGraphId, graph);
   }
 
-  /** The runner starts an attempt of the graph. It ends each one once, with `attemptEnded`. */
   startAttempt(contextGraphId: string): RecoveryAttempt {
     const graph = this.graphs.get(contextGraphId)
       ?? { attempts: 0, recovering: false, stored: this.storedOutside.delete(contextGraphId) };

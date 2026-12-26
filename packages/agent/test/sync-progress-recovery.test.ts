@@ -69,7 +69,7 @@ function node(options: {
   peers?: string[]; backedOff?: string[]; admit?: () => Promise<boolean>; exact?: ExactRequest;
 } = {}) {
   const store = new MemorySyncCheckpointStore();
-  const runner = new DurableRecoveryRunner({ progress });
+  const runner = new DurableRecoveryRunner({ observer: progress });
   const slots = { free: true };
   const plans = new Map<string, Step[]>();
 

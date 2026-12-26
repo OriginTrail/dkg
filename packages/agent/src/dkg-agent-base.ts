@@ -582,7 +582,7 @@ export class DKGAgentBase {
       bindSubscription: (id, subscription, onChainId) => agent.bindSubscriptionOnChainId(id, subscription, onChainId),
       logTiming: (ctx, message) => agent.log.debug(ctx, message),
       recordDrops: (drops, seam) => agent.oversizeTombstoneLog.record(drops, seam),
-      reconcile, assetStored: id => agent.durableRecovery.progress.assetStored(id),
+      reconcile, assetStored: id => agent.durableRecoveryProgress.assetStored(id),
     });
     return {
       owner: agent,
@@ -1417,6 +1417,8 @@ export class DKGAgentBase {
   protected readonly configOwner: AgentConfigOwner;
   /** The view of its owner, to read. */
   protected readonly config: ResolvedDKGAgentConfig;
+  /** The runner reports its attempts here and the store step what it stored; `sync_progress` reads it. */
+  protected readonly durableRecoveryProgress: DurableRecoveryProgress;
   protected readonly durableRecovery: DurableRecoveryRunner;
   protected started = false;
   /**
@@ -2087,7 +2089,8 @@ export class DKGAgentBase {
   ) {
     this.configOwner = new AgentConfigOwner(config);
     this.config = this.configOwner.view;
-    this.durableRecovery = new DurableRecoveryRunner({ progress: new DurableRecoveryProgress(this.configOwner.syncScope) });
+    this.durableRecoveryProgress = new DurableRecoveryProgress(this.configOwner.syncScope);
+    this.durableRecovery = new DurableRecoveryRunner({ observer: this.durableRecoveryProgress });
     this.wallet = wallet;
     this.node = node;
     this.store = store;
