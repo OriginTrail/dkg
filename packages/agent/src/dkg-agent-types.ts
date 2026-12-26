@@ -1963,7 +1963,7 @@ export type ResolvedDKGAgentConfig =
     | 'contextGraphSubscriptionRehydrationEnabled'
   > & {
     readonly coreChainCacheNetworks: readonly CoreChainCacheNetwork[];
-    /** What the node syncs now. The agent base owns it: only its `replaceSyncContextGraphs` changes it. */
+    /** What the node syncs now. Only the agent's `configOwner` changes it. */
     readonly syncContextGraphs?: readonly string[];
     contextGraphSubscriptionRehydrationEnabled: boolean;
     storageAckTiming: StorageAckTiming;

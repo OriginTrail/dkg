@@ -500,8 +500,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       // legacy publish/update/finalization authority. The 10.0.16 catalog owns
       // this CG's ROOT SWM scope, while named subgraphs retain a disjoint legacy
       // compatibility lane until RFC-64 indexes/replay support non-null scope.
-      const syncSet = new Set<string>(this.config.syncContextGraphs ?? []);
-      if (syncSet.delete(contextGraphId)) this.replaceSyncContextGraphs(syncSet);
+      this.configOwner.removeSyncContextGraph(contextGraphId);
       const subscription = this.setContextGraphSubscription(
         contextGraphId,
         nextSubscription(),
@@ -622,8 +621,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
 
     // Drop from the active sync scope so background sweeps no longer treat
     // this as a subscribed CG to keep current.
-    const syncSet = new Set<string>(this.config.syncContextGraphs ?? []);
-    if (syncSet.delete(contextGraphId)) this.replaceSyncContextGraphs(syncSet);
+    this.configOwner.removeSyncContextGraph(contextGraphId);
 
     // Tear down the per-CG gossip topics. These four carry only the member
     // handlers installed by `subscribeToContextGraph`, so a topic-wide
@@ -1225,10 +1223,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (systemContextGraphs.has(contextGraphId)) return false;
     if (!this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)) return false;
 
-    const syncSet = new Set<string>(this.config.syncContextGraphs ?? []);
-    if (syncSet.has(contextGraphId)) return false;
-    this.replaceSyncContextGraphs(syncSet.add(contextGraphId));
-    return true;
+    return this.configOwner.addSyncContextGraph(contextGraphId);
   }
 
   /**

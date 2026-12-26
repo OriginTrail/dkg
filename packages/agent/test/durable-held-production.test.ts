@@ -124,8 +124,8 @@ it('fetches and repairs corrupt preexisting content before readiness', async () 
   expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 1 });
 }, 15_000);
 
-/** The agent as its own methods see it: they change the sync scope there. */
-const scopeOwner = (agent: unknown) => agent as { replaceSyncContextGraphs(contextGraphIds: Iterable<string>): void };
+/** As the agent's own methods see it: they change the sync scope there. */
+const scopeOwner = (agent: unknown) => (agent as { configOwner: AgentConfigOwner }).configOwner;
 
 it('counts a graph while its transfer has stored something and still runs, as long as the node syncs it', async () => {
   const h = await createHeldProductionHarness();
@@ -194,6 +194,20 @@ it('changes the sync scope in its own copy of the config, not in the config that
   // Whoever holds the view sees every change.
   expect(view).toEqual({ name: 'node', syncContextGraphs: ['joined'] });
   expect(syncScopeChanged.mock.calls).toEqual([[new Set(['configured'])], [new Set(['joined'])]]);
+});
+
+it('adds and removes a single graph, and tells durable recovery only when that changed something', () => {
+  const syncScopeChanged = vi.fn();
+  const owner = new AgentConfigOwner({ name: 'node' } as unknown as ResolvedDKGAgentConfig, { syncScopeChanged });
+  const change = (edit: () => boolean) => {
+    syncScopeChanged.mockClear();
+    return { changed: edit(), scope: owner.view.syncContextGraphs, told: syncScopeChanged.mock.calls.map(([scope]) => [...scope]) };
+  };
+  expect(change(() => owner.addSyncContextGraph('a'))).toEqual({ changed: true, scope: ['a'], told: [['a']] });
+  expect(change(() => owner.addSyncContextGraph('b'))).toEqual({ changed: true, scope: ['a', 'b'], told: [['a', 'b']] });
+  expect(change(() => owner.addSyncContextGraph('a'))).toEqual({ changed: false, scope: ['a', 'b'], told: [] });
+  expect(change(() => owner.removeSyncContextGraph('a'))).toEqual({ changed: true, scope: ['b'], told: [['b']] });
+  expect(change(() => owner.removeSyncContextGraph('a'))).toEqual({ changed: false, scope: ['b'], told: [] });
 });
 
 it.each([

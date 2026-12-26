@@ -1412,7 +1412,8 @@ export class DKGAgentBase {
   // re-submitting `ensureProfile()` while a prior one may still be settling on
   // chain — which would risk a duplicate profile / double-stake.
   protected profileProvisioningInFlight = false;
-  private readonly configOwner: AgentConfigOwner;
+  /** The only way to change what the node syncs. */
+  protected readonly configOwner: AgentConfigOwner;
   /** The view of its owner, to read. */
   protected readonly config: ResolvedDKGAgentConfig;
   protected readonly durableRecovery = new DurableRecoveryRunner();
@@ -2119,11 +2120,6 @@ export class DKGAgentBase {
     this.publisher.setWorkspaceSenderKeyEncryptor((input) => (this as unknown as DKGAgent).encryptWorkspacePayloadWithSenderKey(input));
     this.syncCheckpoints = config.syncCheckpointStore ?? this.syncCheckpoints;
     this.changelogCursors = config.changelogCursorStore ?? this.changelogCursors;
-  }
-
-  /** The only way to change what the node syncs. */
-  protected replaceSyncContextGraphs(contextGraphIds: Iterable<string>): void {
-    this.configOwner.replaceSyncContextGraphs(contextGraphIds);
   }
 
   /** Bind stable requester ports once at concrete-agent construction. */

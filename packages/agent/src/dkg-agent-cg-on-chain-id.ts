@@ -240,8 +240,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     if (subscription !== undefined && !this.isNumericContextGraphAlias(onChainId, subscription, nameHash)) {
       return null;
     }
-    const scope = new Set(this.config.syncContextGraphs ?? []);
-    if (scope.delete(onChainId)) this.replaceSyncContextGraphs(scope);
+    this.configOwner.removeSyncContextGraph(onChainId);
     if (subscription === undefined) return null;
     this.unsubscribeFromContextGraph(onChainId, { persist: true });
     this.deleteContextGraphSubscription(onChainId);
