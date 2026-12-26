@@ -72,6 +72,12 @@ function sameRows(stored: readonly Row[], expected: readonly Row[], form: (row: 
   return held.size === wanted.size && [...wanted].every(row => held.has(row));
 }
 
+/** Whether every stored row has, in that form, an expected one. */
+function hasOnlyValuesOf(stored: readonly Row[], expected: readonly Row[]): boolean {
+  const wanted = new Set(expected.map(valueRow));
+  return stored.every(row => wanted.has(valueRow(row)));
+}
+
 /**
  * Only equal terms make a copy exact. One value can have several forms that a store keeps apart, such
  * as a time with and without `Z`, and which forms it writes in its own way differs from store to store.
@@ -94,13 +100,12 @@ async function compareHeldCopy(
   // One row more than expected tells an extra stored row from an exact copy.
   const limit = expected.length + 1;
   let stored = await readStoredRows(store, replacement.graphUri, options, limit);
-  let data = stored && compareRows(stored, expected);
-  if (data === 'same-values' && stored?.length === limit) {
-    // The row too many is a second form of a value. One that was not read may still be another value.
+  if (stored?.length === limit && hasOnlyValuesOf(stored, expected)) {
+    // Second forms of the values take up the room, so a row that was not read may be an expected one, or another value.
     stored = await readStoredRows(store, replacement.graphUri, options);
-    data = stored && compareRows(stored, expected);
   }
-  if (data === undefined) return 'unknown';
+  if (stored === undefined) return 'unknown';
+  const data = compareRows(stored, expected);
   return data === 'exact' ? metadata : data;
 }
 

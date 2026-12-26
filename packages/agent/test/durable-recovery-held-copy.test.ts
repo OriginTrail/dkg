@@ -191,15 +191,19 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(writes).toHaveBeenCalledOnce();
   });
 
-  // Oxigraph holds these rows itself. The order in which it answers is its own, so the extra rows are put last.
+  // Oxigraph holds these rows itself. The order in which it answers is its own, so the rows of `last` are put there.
   it.each([
-    { holds: 'a second form of a value', extra: [moment('08', '')], read: [5, 5], adds: 0 },
-    { holds: 'another value', extra: ['"further"'], read: [5], adds: 1 },
-    { holds: 'a second form of a value, and another value after it', extra: [moment('08', ''), '"further"'], read: [5, 6], adds: 1 },
-    { holds: 'both forms of a value it should not hold', extra: [moment('09', ''), moment('09', 'Z')], read: [5], adds: 1 },
-  ])('replaces a held copy that also $holds, which repairs content $adds times', async ({ extra, read, adds }) => {
+    { holds: 'a second form of a value', values: ['08'], extra: [moment('08', '')], read: [5, 5], adds: 0 },
+    { holds: 'another value', values: ['08'], extra: ['"further"'], read: [5], adds: 1 },
+    { holds: 'a second form of a value, and another value after it', values: ['08'], extra: [moment('08', ''), '"further"'], read: [5, 6], adds: 1 },
+    { holds: 'both forms of a value it should not hold', values: ['08'], extra: [moment('09', ''), moment('09', 'Z')], read: [5], adds: 1 },
+    { holds: 'second forms of two values, which leave no room for an expected row', values: ['08', '09'],
+      extra: [moment('08', ''), moment('09', '')], last: [dataQuads(1)[0]!.object], read: [6, 7], adds: 0 },
+    { holds: 'second forms of two values, and another value after an expected row', values: ['08', '09'],
+      extra: [moment('08', ''), moment('09', ''), '"further"'], last: [dataQuads(1)[0]!.object, '"further"'], read: [6, 8], adds: 1 },
+  ])('replaces a held copy that also holds $holds, which repairs content $adds times', async ({ values, extra, last = extra, read, adds }) => {
     const store = new OxigraphStore();
-    const recovered = withValues([moment('08', 'Z')]);
+    const recovered = withValues(values.map((hour) => moment(hour, 'Z')));
     await materializeVerifiedGraphScopedAsset({ store, asset: recovered });
     const complete = await rows(store, assertionGraph);
     await store.insert(valueQuads(extra));
@@ -211,7 +215,7 @@ describe('recovering a graph-scoped copy this node already holds', () => {
       const limit = / LIMIT (\d+)$/.exec(sparql);
       const result = await query(limit ? sparql.slice(0, limit.index) : sparql, options);
       if (result.type !== 'bindings') return result;
-      const place = (row: Record<string, string>) => extra.indexOf(row.o!);
+      const place = (row: Record<string, string>) => last.indexOf(row.o!);
       const bindings = [...result.bindings].sort((a, b) => place(a) - place(b)).slice(0, limit ? Number(limit[1]) : undefined);
       answered.push(bindings.map((row) => row.o!));
       return { ...result, bindings };
@@ -222,9 +226,9 @@ describe('recovering a graph-scoped copy this node already holds', () => {
 
     await expect(replay()).resolves.toBe('applied');
 
-    // One row more than expected is read first, and the rest only when that row says nothing of it.
+    // One row more than expected is read first, and the rest only when those rows have no value of their own.
     expect(answered.map((objects) => objects.length)).toEqual(read);
-    expect(answered[0]!.filter((object) => extra.includes(object))).toEqual([extra[0]]);
+    expect(answered[0]!.filter((object) => last.includes(object))).toEqual(last.slice(0, last === extra ? 1 : 0));
     expect(onContentAdded).toHaveBeenCalledTimes(adds);
     expect(await rows(store, assertionGraph)).toEqual(complete);
     await expect(replay()).resolves.toBe('unchanged');
