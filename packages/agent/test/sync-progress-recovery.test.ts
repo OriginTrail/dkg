@@ -243,7 +243,8 @@ describe('two sync_progress lines without progress', () => {
       for (const graph of ['a', 'b', 'c']) expect((await recover(graph, 'done')).outcome).toBe('deferred');
       syncProgressUsage.reset();
       const windows: SyncProgressSnapshot[] = [];
-      for (let window = 0; window < 20; window += 1) {
+      // Enough of them for a delay that is a little too long to leave one empty: with a cap of 62 seconds it is the 31st.
+      for (let window = 0; window < 40; window += 1) {
         await vi.advanceTimersByTimeAsync(75_000);
         windows.push(syncProgressUsage.take());
       }
