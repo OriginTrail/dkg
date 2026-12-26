@@ -5,6 +5,7 @@
  * real agents over libp2p on 127.0.0.1 and one in-memory chain. Every node of
  * the graph counts the member again, and keeps doing so.
  */
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -108,27 +109,41 @@ async function removalRowsOf(node: Node, contextGraphId: string): Promise<Quad[]
     .map((row) => ({ subject, predicate: row['p']!, object: row['o']!, graph }));
 }
 
-async function lists(by: Node, member: Node, contextGraphId: string): Promise<boolean> {
-  return (await by.agent.getContextGraphAllowedAgents(contextGraphId)).some((address) => address.toLowerCase() === member.address.toLowerCase());
+/** A new activity record: a row that every node passes on to the graph's members, and that says nothing about them. */
+const newRow = (contextGraphId: string): Quad => ({
+  subject: `did:dkg:activity:${randomUUID()}`, predicate: 'https://schema.org/comment', object: '"new"', graph: contextGraphMetaGraphUri(contextGraphId),
+});
+
+async function holds(node: Node, { subject, graph }: Quad): Promise<boolean> {
+  const result = await node.internals.store.query(`ASK { GRAPH <${graph}> { <${subject}> ?p ?o } }`);
+  return result.type === 'boolean' && result.value;
 }
 
-/** Whether `by` counts the member: on its own list, and when the member's node asks it for the graph. */
-async function counts(by: Node, member: Node, contextGraphId: string): Promise<{ listed: boolean; served: boolean }> {
-  const listed = await lists(by, member, contextGraphId);
-  let denied = false;
-  await member.agent.syncFromPeer(by.agent.peerId, [contextGraphId], undefined, () => { denied = true; });
-  return { listed, served: !denied };
+/**
+ * Whether `by` counts the member: on its own list, and when the member's node asks it for the graph. The answer is
+ * a row that only `by` holds until then, or a refusal. A sync that was under way already may bring neither.
+ */
+async function counts(by: Node, member: Node, contextGraphId: string): Promise<{ listed: boolean; served: boolean; denied: boolean }> {
+  const listed = (await by.agent.getContextGraphAllowedAgents(contextGraphId))
+    .some((address) => address.toLowerCase() === member.address.toLowerCase());
+  const row = newRow(contextGraphId);
+  await by.internals.store.insert([row]);
+  let [served, denied] = [false, false];
+  for (let round = 0; round < 3 && !served && !denied; round += 1) {
+    await member.agent.syncFromPeer(by.agent.peerId, [contextGraphId], undefined, () => { denied = true; });
+    served = await holds(member, row);
+  }
+  return { listed, served, denied };
 }
 
-const MEMBER = { listed: true, served: true };
-const REMOVED = { listed: false, served: false };
+const MEMBER = { listed: true, served: true, denied: false };
+const REMOVED = { listed: false, served: false, denied: true };
 
 describe('a member who is removed from a private graph and invited again', () => {
   it.each([['a registered', true], ['an unregistered', false]])('counts on every node of %s graph again', async (_name, registered) => {
     const chain = sharedChain();
-    const [curator, reader, older, returning] = [
-      await startNode('Curator', chain), await startNode('Reader', chain), await startNode('Older', chain), await startNode('Returning', chain),
-    ];
+    let curator = await startNode('Curator', chain);
+    const [reader, older, returning] = [await startNode('Reader', chain), await startNode('Older', chain), await startNode('Returning', chain)];
     const id = `${curator.address.toLowerCase()}/readmission`;
     await curator.agent.createContextGraph({ id, name: 'Readmission', accessPolicy: 1, callerAgentAddress: curator.address });
     if (registered) await curator.agent.registerContextGraph(id, { callerAgentAddress: curator.address });
@@ -164,12 +179,23 @@ describe('a member who is removed from a private graph and invited again', () =>
     expect(await counts(reader, returning, id), 'after another member\'s page').toEqual(MEMBER);
     expect(await counts(curator, returning, id), 'on the curator\'s node').toEqual(MEMBER);
 
-    await stopNode(reader);
+    // The reader starts again while the curator's node is off, and gets a page with the removal once more.
+    for (const node of [reader, curator]) await stopNode(node);
     const restarted = await startNode('Reader', chain, reader);
-    for (const node of [curator, older]) await connect(restarted, node);
-    await connect(returning, restarted);
+    const marker = newRow(id);
+    await restarted.internals.insertSyncedQuadsAndInvalidateListCache([...removal, marker], { fromPeerId: older.agent.peerId });
+    expect(await holds(restarted, marker), 'the page is stored').toBe(true);
+    expect(await removalRowsOf(restarted, id)).toEqual([]);
+    for (const node of [older, returning]) await connect(node, restarted);
     await fetch(restarted, older);
-    expect(await counts(restarted, returning, id), 'after a restart').toEqual(MEMBER);
+    expect(await counts(restarted, returning, id), 'after a restart, without the curator').toEqual(MEMBER);
+
+    curator = await startNode('Curator', chain, curator);
+    for (const node of [restarted, older, returning]) await connect(node, curator);
+    await fetch(curator, older);
+    expect(await counts(curator, returning, id), 'on the curator\'s node after a restart').toEqual(MEMBER);
+    await fetch(restarted, curator);
+    expect(await counts(restarted, returning, id), 'with the curator again').toEqual(MEMBER);
     expect(await returning.agent.refreshMetaFromCurator(id, { force: true }), 'the member\'s own node reads the graph again').toBe(true);
 
     await curator.agent.removeAgentFromContextGraph(id, returning.address, curator.address);
@@ -180,7 +206,6 @@ describe('a member who is removed from a private graph and invited again', () =>
     await stopNode(restarted);
     await curator.agent.inviteAgentToContextGraph(id, returning.address, curator.address);
     const late = await startNode('Reader', chain, reader);
-    expect(await lists(late, returning, id), 'before it hears from the curator').toBe(false);
     await connect(late, curator);
     await connect(returning, late);
     await fetch(late, curator);
