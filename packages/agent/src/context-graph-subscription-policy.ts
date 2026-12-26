@@ -207,6 +207,20 @@ export function resolveContextGraphSyncMode(input: {
   return input.requested ?? input.existing?.syncMode ?? 'always-on';
 }
 
+/**
+ * How an approved join subscribes its graph. The user asked for the join of a
+ * request sent by hand, which therefore subscribes the graph for good. A request
+ * the node sent by itself keeps what the user chose, as `subscription` has it
+ * now: the mode, or that there is no subscription any more (`withdrawn`).
+ */
+export function approvedJoinSyncMode(
+  request: { readonly automatic?: true },
+  subscription: Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
+): ContextGraphSyncMode | 'withdrawn' {
+  if (request.automatic !== true) return 'always-on';
+  return subscription?.subscribed === true ? subscription.syncMode ?? 'always-on' : 'withdrawn';
+}
+
 export type ContextGraphSubscriptionPersistenceProjection =
   | { action: 'skip'; persistMemberIntent: false }
   | { action: 'delete'; persistMemberIntent: true }

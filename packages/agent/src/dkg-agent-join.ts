@@ -249,12 +249,13 @@ import {
   selectCuratorJoinDialAddress,
 } from './curator-dial-address.js';
 import {
-  requesterJoinStateKey, requesterJoinStateRows, requesterJoinStateSubject,
-  REQUESTER_JOIN_STATE_AUTOMATIC, REQUESTER_JOIN_STATE_CURATOR, REQUESTER_JOIN_STATE_CURATOR_AGENT,
-  REQUESTER_JOIN_STATE_CURATOR_ERA, REQUESTER_JOIN_STATE_GENERATION, REQUESTER_JOIN_STATE_GRAPH,
-  REQUESTER_JOIN_STATE_STATUS, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
+  isJoinRequestGeneration, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
+  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
+  type RequesterJoinDecision, type RequesterJoinRequestState, type RequesterJoinRequestStatus,
+  type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
+import { approvedJoinSyncMode } from './context-graph-subscription-policy.js';
 import { recoverCuratorConnectionBeforeQueueing } from './curator-peer-connection.js';
 import { buildCclPolicyQuads, buildPolicyApprovalQuads, buildPolicyRevocationQuads, hashCclPolicy, type CclPolicyRecord, type PolicyApprovalBinding } from './ccl-policy.js';
 import { CclEvaluator, parseCclPolicy, validateCclPolicy, type CclEvaluationResult, type CclFactTuple } from './ccl-evaluator.js';
@@ -433,7 +434,6 @@ function joinAdmissionRepairKey(
 }
 
 const JOIN_REQUEST_GENERATION_PREDICATE = 'https://dkg.network/ontology#requestGeneration';
-const JOIN_REQUEST_GENERATION_RE = /^0x[0-9a-f]{64}$/i;
 const JOIN_ENCRYPTION_KEY_CACHE_GRAPH = 'urn:dkg:local:join-encryption-key-cache';
 const JOIN_ENCRYPTION_KEY_CACHE_ISSUED_AT =
   'urn:dkg:local:join-encryption-key-cache:issued-at-ms';
@@ -441,6 +441,8 @@ const JOIN_ENCRYPTION_KEY_CACHE_KEY_SET_DIGEST =
   'urn:dkg:local:join-encryption-key-cache:key-set-digest';
 const JOIN_ENCRYPTION_KEY_CACHE_DIGEST_RE = /^0x[0-9a-f]{64}$/i;
 
+/** Agents whose join requests one query reads. */
+const REQUESTER_JOIN_STATE_READ_BATCH = 200;
 const requesterJoinStateCache = new WeakMap<DKGAgent, Map<string, RequesterJoinRequestState>>();
 const requesterJoinStateTails = new WeakMap<DKGAgent, Map<string, Promise<void>>>();
 const requesterJoinForwardTails = new WeakMap<DKGAgent, Map<string, Promise<void>>>();
@@ -458,10 +460,6 @@ function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>): b
     if (!right.has(value)) return false;
   }
   return true;
-}
-
-function isJoinRequestGeneration(value: unknown): value is string {
-  return typeof value === 'string' && JOIN_REQUEST_GENERATION_RE.test(value);
 }
 
 function deriveJoinRequestGeneration(delegation: SignedAgentDelegation): string {
@@ -1215,53 +1213,41 @@ export class JoinRequestMethods extends DKGAgentBase {
     if (cached) return cached;
 
     const subject = requesterJoinStateSubject(contextGraphId, agentAddress);
-    const result = await this.store.query(
-      `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra ?automatic WHERE {
-        GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
-          <${subject}> <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
-                      <${REQUESTER_JOIN_STATE_GENERATION}> ?generation .
-          OPTIONAL {
-            <${subject}> <${REQUESTER_JOIN_STATE_CURATOR}> ?curatorPeerId .
-          }
-          OPTIONAL {
-            <${subject}> <${REQUESTER_JOIN_STATE_CURATOR_AGENT}> ?curatorAgentAddress .
-          }
-          OPTIONAL {
-            <${subject}> <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra .
-          }
-          OPTIONAL {
-            <${subject}> <${REQUESTER_JOIN_STATE_AUTOMATIC}> ?automatic .
-          }
-        }
-      } LIMIT 1`, options,
-    );
-    if (result.type !== 'bindings' || result.bindings.length === 0) return null;
-    const status = stripLiteral(result.bindings[0]['status'] ?? '');
-    const requestGeneration = stripLiteral(result.bindings[0]['generation'] ?? '');
-    const curatorPeerId = stripLiteral(result.bindings[0]['curatorPeerId'] ?? '').trim();
-    const curatorAgentAddress = stripLiteral(
-      result.bindings[0]['curatorAgentAddress'] ?? '',
-    ).trim().toLowerCase();
-    const curatorAuthorityEra = stripLiteral(
-      result.bindings[0]['curatorAuthorityEra'] ?? '',
-    ).trim();
-    if (
-      (status !== 'pending' && status !== 'approved' && status !== 'rejected') ||
-      !isJoinRequestGeneration(requestGeneration)
-    ) {
-      return null;
-    }
-    const hasValidCuratorBinding = /^0x[0-9a-f]{40}$/u.test(curatorAgentAddress)
-      && /^(0|[1-9][0-9]*)$/u.test(curatorAuthorityEra);
-    const state: RequesterJoinRequestState = {
-      status,
-      requestGeneration,
-      ...(curatorPeerId ? { curatorPeerId } : {}),
-      ...(hasValidCuratorBinding ? { curatorAgentAddress, curatorAuthorityEra } : {}),
-      ...(stripLiteral(result.bindings[0]['automatic'] ?? '') === 'true' ? { automatic: true } : {}),
-    };
+    const result = await this.store.query(requesterJoinStateQuery([subject]), options);
+    const state = result.type === 'bindings' && result.bindings[0] !== undefined
+      ? requesterJoinStateFromRow(result.bindings[0])
+      : null;
+    if (state === null) return null;
     this.requesterJoinStateCache().set(key, state);
     return state;
+  }
+
+  /**
+   * This node's join requests for the graph, one at most for each of `agentAddresses`, in their order and in any
+   * state. One query reads all that are not cached, whatever the number of agents that have one. It leaves the
+   * cache alone: a request can change while the query runs.
+   */
+  async readRequesterJoinRequestSummaries(
+    this: DKGAgent,
+    contextGraphId: string,
+    agentAddresses: readonly string[],
+  ): Promise<RequesterJoinRequestSummary[]> {
+    const cache = this.requesterJoinStateCache();
+    const cached = (agentAddress: string) => cache.get(requesterJoinStateKey(contextGraphId, agentAddress));
+    const unread = agentAddresses.filter((agentAddress) => cached(agentAddress) === undefined)
+      .map((agentAddress) => requesterJoinStateSubject(contextGraphId, agentAddress));
+    const stored = new Map<string, RequesterJoinRequestState | null>();
+    for (let start = 0; start < unread.length; start += REQUESTER_JOIN_STATE_READ_BATCH) {
+      const result = await this.store.query(
+        requesterJoinStateQuery(unread.slice(start, start + REQUESTER_JOIN_STATE_READ_BATCH)),
+      );
+      if (result.type !== 'bindings') continue;
+      for (const row of result.bindings) stored.set(row['request'] ?? '', requesterJoinStateFromRow(row));
+    }
+    return agentAddresses.flatMap((agentAddress) => {
+      const state = cached(agentAddress) ?? stored.get(requesterJoinStateSubject(contextGraphId, agentAddress));
+      return state ? [{ agentAddress, status: state.status, ...(state.automatic && { automatic: true as const }) }] : [];
+    });
   }
 
   async writeRequesterJoinRequestState(
@@ -1401,8 +1387,10 @@ export class JoinRequestMethods extends DKGAgentBase {
    * Apply a trusted curator decision only to the generation it names.
    * Terminal states are immutable; a duplicate of the same decision is an
    * idempotent success, while stale or conflicting decisions are ignored.
+   * An approval also carries how the request it decided subscribes the graph,
+   * and is not applied when the user has left a graph the node asked for.
    */
-  async applyRequesterJoinDecision(
+  async decideRequesterJoinRequest(
     this: DKGAgent,
     contextGraphId: string,
     agentAddress: string,
@@ -1413,12 +1401,12 @@ export class JoinRequestMethods extends DKGAgentBase {
       agentAddress: string;
       authorityEra: string;
     }>,
-  ): Promise<boolean> {
-    if (!isJoinRequestGeneration(requestGeneration)) return false;
+  ): Promise<RequesterJoinDecision> {
+    if (!isJoinRequestGeneration(requestGeneration)) return { kind: 'stale' };
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     return withRequesterJoinStateLock(this, key, async () => {
       const current = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
-      if (!current || current.requestGeneration !== requestGeneration) return false;
+      if (!current || current.requestGeneration !== requestGeneration) return { kind: 'stale' };
       // Request generations are derived from the signed delegation, not the
       // invite-supplied curator. A user can therefore re-forward the same
       // generation to another curator while an older response is in flight.
@@ -1431,7 +1419,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         current.curatorPeerId !== undefined &&
         current.curatorPeerId !== expectedCuratorPeerId
       ) {
-        return false;
+        return { kind: 'stale' };
       }
       const normalizedBinding = curatorBinding === undefined
         ? undefined
@@ -1445,7 +1433,12 @@ export class JoinRequestMethods extends DKGAgentBase {
           !/^0x[0-9a-f]{40}$/u.test(normalizedBinding.curatorAgentAddress)
           || !/^(0|[1-9][0-9]*)$/u.test(normalizedBinding.curatorAuthorityEra)
         )
-      ) return false;
+      ) return { kind: 'stale' };
+      const syncMode = approvedJoinSyncMode(current, this.subscribedContextGraphs.get(contextGraphId));
+      if (status === 'approved' && syncMode === 'withdrawn') return { kind: 'withdrawn' };
+      const decided = (request: RequesterJoinRequestState): RequesterJoinDecision => (
+        status === 'approved' && syncMode !== 'withdrawn' ? { kind: 'approved', request, syncMode } : { kind: 'rejected' }
+      );
       if (current.status === status) {
         if (
           status === 'approved'
@@ -1455,21 +1448,25 @@ export class JoinRequestMethods extends DKGAgentBase {
             || current.curatorAuthorityEra !== normalizedBinding.curatorAuthorityEra
           )
         ) {
-          await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, {
-            ...current,
-            ...normalizedBinding,
-          });
+          const bound = { ...current, ...normalizedBinding };
+          await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, bound);
+          return decided(bound);
         }
-        return true;
+        return decided(current);
       }
-      if (current.status !== 'pending') return false;
-      await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, {
-        ...current,
-        status,
-        ...(status === 'approved' ? normalizedBinding : undefined),
-      });
-      return true;
+      if (current.status !== 'pending') return { kind: 'stale' };
+      const next = { ...current, status, ...(status === 'approved' ? normalizedBinding : undefined) };
+      await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, next);
+      return decided(next);
     });
+  }
+
+  /** {@link decideRequesterJoinRequest}, as whether the decision is in effect. */
+  async applyRequesterJoinDecision(
+    this: DKGAgent,
+    ...decision: Parameters<JoinRequestMethods['decideRequesterJoinRequest']>
+  ): Promise<boolean> {
+    return (await this.decideRequesterJoinRequest(...decision)).kind === decision[3];
   }
 
   /**

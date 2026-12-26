@@ -4,6 +4,8 @@
 
 import { createHash } from 'node:crypto';
 import { escapeSparqlLiteral } from '@origintrail-official/dkg-core';
+import { stripLiteral } from './dkg-agent-utils.js';
+import type { ContextGraphSyncMode } from './dkg-agent-types.js';
 
 export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
 
@@ -22,6 +24,30 @@ export interface RequesterJoinRequestState {
    * user made.
    */
   automatic?: true;
+}
+
+/** What tells one of this node's own requests for a graph from another. */
+export interface RequesterJoinRequestSummary {
+  readonly agentAddress: string;
+  readonly status: RequesterJoinRequestStatus;
+  /** As in {@link RequesterJoinRequestState}. */
+  readonly automatic?: true;
+}
+
+/** What became of a curator's decision, judged and written under the lock of the request it names. */
+export type RequesterJoinDecision =
+  /** `syncMode`: how the graph is subscribed with it (`approvedJoinSyncMode`), as of the decision. */
+  | { readonly kind: 'approved'; readonly request: RequesterJoinRequestState; readonly syncMode: ContextGraphSyncMode }
+  | { readonly kind: 'rejected' }
+  /** An approval nobody waits for: the node sent the request by itself, and the user has left the graph. */
+  | { readonly kind: 'withdrawn' }
+  /** Of another generation or curator, or decided otherwise before. */
+  | { readonly kind: 'stale' };
+
+const JOIN_REQUEST_GENERATION_RE = /^0x[0-9a-f]{64}$/i;
+
+export function isJoinRequestGeneration(value: unknown): value is string {
+  return typeof value === 'string' && JOIN_REQUEST_GENERATION_RE.test(value);
 }
 
 // Requester-side decisions must never live in a context graph's `_meta`
@@ -47,6 +73,44 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
     .update(requesterJoinStateKey(contextGraphId, agentAddress))
     .digest('hex');
   return `urn:dkg:local:requester-join-state:${digest}`;
+}
+
+/** The stored states of `subjects`, each with its subject as `?request`. */
+export function requesterJoinStateQuery(subjects: readonly string[]): string {
+  return `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra ?automatic ?request WHERE {
+    VALUES ?request { ${subjects.map((subject) => `<${subject}>`).join(' ')} }
+    GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
+      ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
+               <${REQUESTER_JOIN_STATE_GENERATION}> ?generation .
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CURATOR}> ?curatorPeerId . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CURATOR_AGENT}> ?curatorAgentAddress . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_AUTOMATIC}> ?automatic . }
+    }
+  }`;
+}
+
+/** The state in one row of {@link requesterJoinStateQuery}, or null for one this version cannot use. */
+export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>): RequesterJoinRequestState | null {
+  const value = (name: string) => stripLiteral(row[name] ?? '').trim();
+  const status = value('status');
+  const requestGeneration = value('generation');
+  if (
+    (status !== 'pending' && status !== 'approved' && status !== 'rejected')
+    || !isJoinRequestGeneration(requestGeneration)
+  ) return null;
+  const curatorPeerId = value('curatorPeerId');
+  const curatorAgentAddress = value('curatorAgentAddress').toLowerCase();
+  const curatorAuthorityEra = value('curatorAuthorityEra');
+  const hasValidCuratorBinding = /^0x[0-9a-f]{40}$/u.test(curatorAgentAddress)
+    && /^(0|[1-9][0-9]*)$/u.test(curatorAuthorityEra);
+  return {
+    status,
+    requestGeneration,
+    ...(curatorPeerId ? { curatorPeerId } : {}),
+    ...(hasValidCuratorBinding ? { curatorAgentAddress, curatorAuthorityEra } : {}),
+    ...(value('automatic') === 'true' ? { automatic: true } : {}),
+  };
 }
 
 /** The stored rows of a state: predicate and literal, for its subject. */
