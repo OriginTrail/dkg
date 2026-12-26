@@ -139,6 +139,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- A member who was removed from a private context graph and is invited again
+  is a member on every node of the graph again, and stays one after a refresh
+  or a restart. The curator's node now states when it removed a member and
+  when it took one back, and the later of the two counts. If somebody who was
+  invited again before this update is still left out on some nodes, update the
+  curator's nodes, then remove and invite that member once more. (#4523)
 - Queries with a `UNION` at the top level of `WHERE` now read every asset of
   the context graph. Before, such a query without a `view` read only the
   context graph's own graph and left out the other assets without saying so.

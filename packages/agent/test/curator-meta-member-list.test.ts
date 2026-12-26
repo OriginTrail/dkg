@@ -390,6 +390,27 @@ describe.each(['subject replacement', 'staged update'] as const)('a node\'s memb
     expect(await projectionOf(store)).toEqual(keysOf([...servedDefinition(), ...HELD_MEMBER_LIST]));
   });
 
+  it('takes a removed member back from the curator\'s list, and not from a relayed one', async () => {
+    const at = Date.now() - 1_000;
+    const readmissionOf = (member: string) => rootRow('https://dkg.network/ontology#readmittedAgentAt', literal(`${member} ${at + 1}`));
+    const readmission = readmissionOf(REVOKED);
+    const list = [...servedDefinition(OWNER), rootRow(DKG_ONTOLOGY.DKG_ALLOWED_AGENT, literal(REVOKED))];
+    const removal = [LOCAL_REVOCATION, rootRow('https://dkg.network/ontology#revokedAgentAt', literal(`${REVOKED} ${at}`))];
+    const memberList = [...HELD_MEMBER_LIST, ...removal, readmissionOf(HELD_MEMBER)];
+    const holdsList = await holding(memberList);
+    await runCuratorMetaRefreshFromPeer(refreshAgent(asSeenThrough(holdsList, path), [...list, readmission]), contextGraphId, SERVING_PEER_ID, RELAYED);
+    expect(await projectionOf(holdsList)).toEqual(keysOf([...servedDefinition(OWNER), ...memberList]));
+
+    const store = await holding(removal);
+    const agent = refreshAgent(asSeenThrough(store, path), [...list, readmission]);
+
+    await expect(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED)).resolves.toBe(true);
+    expect(await projectionOf(store)).toEqual(keysOf([...list, ...removal]));
+
+    await expect(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, { force: true })).resolves.toBe(true);
+    expect(await projectionOf(store)).toEqual(keysOf([...list, readmission]));
+  });
+
   it('is replaced by the curator refresh, as before', async () => {
     const store = await holding(HELD_MEMBER_LIST);
     const agent = refreshAgent(asSeenThrough(store, path), served(OWNER));

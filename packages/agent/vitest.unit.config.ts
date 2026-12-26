@@ -108,6 +108,8 @@ export default defineConfig({
       "test/context-graph-list-budget-error.test.ts",
       "test/context-graph-discovery-options.test.ts",
       "test/context-graph-access-rows-source.test.ts",
+      "test/member-readmission.test.ts",
+      "test/member-readmission.integration.test.ts",
       "test/private-graph-member-proof.test.ts",
       "test/context-graph-meta-projection.test.ts",
       "test/context-graph-meta-projection-priority.test.ts",
