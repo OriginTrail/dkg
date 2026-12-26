@@ -17,6 +17,8 @@ export interface AssertionFinalizeOptions {
 
 export interface InternalFinalizeOptions extends AssertionFinalizeOptions {
   executionAuthority?: PromoteExecutionAuthority;
+  /** For a share: throw `NoDraftLeft` when there is no draft, also where an earlier seal has a private part. */
+  onlyDraft?: boolean;
 }
 
 export type FinalizeOutcome = 'sealed' | 'already_sealed';

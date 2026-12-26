@@ -35,6 +35,9 @@ export interface NewContent {
   readonly merkleRoot?: Uint8Array;
 }
 
+/** What a share gets when its draft is gone once it has the lock: another call that waited as well has shared it, or it was discarded. */
+export class NoDraftLeft extends Error {}
+
 class OtherPublishOpen extends Error {
   constructor(readonly content: NewContent) { super(`Another publish of ${content.kaUal} is open`); }
 }
@@ -59,15 +62,47 @@ async function readOpen(agent: DKGAgent, content: NewContent, settled: ReadonlyS
   return { isRunning, sent, queued };
 }
 
+type Question = { readonly answer: Promise<unknown>; keepUntilMs: number };
+const questionsByAgent = new WeakMap<DKGAgent, Map<string, Question>>();
+
+/**
+ * Many can wait for the same result: they share the question that is running, and its answer until the next one is due.
+ * Only an answer that `keep` accepts is shared after it has come: one that ends the wait is looked at again under the lock.
+ */
+function askTogether<T>(agent: DKGAgent, about: string, ask: () => Promise<T>, keep: (answer: T) => boolean): Promise<T> {
+  const questions = questionsByAgent.get(agent) ?? new Map<string, Question>();
+  questionsByAgent.set(agent, questions);
+  const now = Date.now();
+  for (const [key, { keepUntilMs }] of questions) if (keepUntilMs <= now) questions.delete(key);
+  const present = questions.get(about);
+  if (present) return present.answer as Promise<T>;
+  const answer = ask();
+  const question: Question = { answer, keepUntilMs: Infinity };
+  questions.set(about, question);
+  // A little less than the time between two questions, so that one who waits alone gets a new answer each time.
+  const end = (isKept: boolean) => { question.keepUntilMs = isKept ? now + openPublishWait.askEveryMs * 0.9 : 0; };
+  void answer.then((value) => end(keep(value)), () => end(false));
+  return answer;
+}
+
+const readOpenTogether = (agent: DKGAgent, content: NewContent) => {
+  const { contextGraphId, name, agentAddress, subGraphName, kaUal, merkleRoot } = content;
+  return askTogether(agent, JSON.stringify([contextGraphId, name, agentAddress, subGraphName, kaUal, merkleRoot && ethers.hexlify(merkleRoot)]),
+    () => readOpen(agent, content, new Set()), ({ isRunning, sent, queued }) => isRunning || sent.length > 0 || queued.length > 0);
+};
+
 /** Returns once nothing is open; throws the retryable answer at `endsAt`. */
 async function waitForResult(agent: DKGAgent, content: NewContent, settled: Set<string>, endsAt: number): Promise<void> {
   for (;;) {
-    const { isRunning, sent, queued } = await readOpen(agent, content, settled);
+    const { isRunning, sent: kept, queued } = await readOpenTogether(agent, content);
+    const sent = kept.filter(({ txHash }) => !settled.has(txHash));
     // The answers of slow endpoints may come later than the client can wait; what they say is then recorded all the same.
     await Promise.race([
       Promise.all(sent.map(async (record) => {
         // Before anything is written: the content can be the one that a mined transaction still needs to be recorded.
-        if (!await holdsBackNewContent(agent, record, content.merkleRoot === undefined)) settled.add(record.txHash);
+        const onlyWithoutResult = content.merkleRoot === undefined;
+        if (!await askTogether(agent, `${record.txHash} ${onlyWithoutResult}`,
+          () => holdsBackNewContent(agent, record, onlyWithoutResult), Boolean)) settled.add(record.txHash);
       })),
       delay(Math.max(0, endsAt - Date.now()), undefined, { ref: false }),
     ]);

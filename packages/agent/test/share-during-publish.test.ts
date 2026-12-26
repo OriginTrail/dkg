@@ -310,6 +310,54 @@ describe('content that is shared while a publish of the same asset is open', () 
     await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).resolves.toMatchObject({ status: 'confirmed' });
   });
 
+  it.each([[2, true], [20, true], [2, false]])('succeeds for each of %i calls that wait together (with a public part: %s)', async (calls, withPublicPart) => {
+    const { agent, result, mine, ual } = await publishing('an update by name');
+    await edit(agent, 'new');
+    if (!withPublicPart) {
+      await agent.assertion.discard(contextGraphId, name);
+      await agent.assertion.create(contextGraphId, name);
+      await agent.assertion.write(contextGraphId, name, { private: { '@id': 'urn:asset', 'urn:secret': 'secret new' } } as never);
+    }
+    const shared = Promise.all(Array.from({ length: calls }, () => share(agent)));
+    setTimeout(() => mine(true), 60);
+    for (const each of await shared) expect(each).toMatchObject({ sealed: true, publishReady: true });
+    await expect(result).resolves.toMatchObject({ status: 'confirmed' });
+    expect(await history(agent)).toMatchObject({ memoryLayer: 'SWM' });
+    expect(await intent(agent)).toMatchObject({ kaUal: ual, assertionVersion: '3' });
+    expect(await secretsOf(ual, '3')).toEqual(['"secret new"']);
+  });
+
+  it.each(['the draft was discarded', 'the store does not answer'])('fails when %s in the meantime', async (problem) => {
+    const { agent, mine } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+    await edit(agent, 'new');
+    const asked = vi.spyOn(chain, 'resolvePublishTransaction');
+    const shared = share(agent).then((value) => ({ value }), (error: Error) => ({ error: error.message }));
+    await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+    if (problem.startsWith('the draft')) await agent.assertion.discard(contextGraphId, name);
+    else vi.spyOn(agent.publisher, 'assertionQueryPrivate').mockRejectedValue(new Error(problem));
+    mine();
+    expect(await shared).toEqual({ error: problem.startsWith('the draft') ? 'Graph-scoped KA sharing requires a finalized v2 assertion seal' : problem });
+  });
+
+  it('asks the chain and the store as often for twenty calls as for one', async () => {
+    const { agent } = await timedOutFirst();
+    chain.answers.set(hashOf(1), { status: 'pending-mempool' });
+    await edit(agent, 'new');
+    Object.assign(openPublishWait, { timeoutMs: 1_000, askEveryMs: 100 });
+    const asked = vi.spyOn(chain, 'resolvePublishTransaction');
+    const queries = vi.spyOn(store, 'query');
+    const start = Date.now();
+    const answers = await Promise.allSettled(Array.from({ length: 20 }, () => share(agent)));
+    // One question is due every 90 ms; without sharing it is twenty.
+    const due = (Date.now() - start) / 90 + 2;
+    for (const answer of answers) expect(answer).toMatchObject({ status: 'rejected', reason: inProgress });
+    expect(asked.mock.calls.length).toBeGreaterThan(2);
+    expect(asked.mock.calls.length).toBeLessThanOrEqual(due);
+    // Each call looks once more by itself, under the lock.
+    expect(queries.mock.calls.filter(([, options]) => options?.source === 'agent.latePublish.records').length).toBeLessThanOrEqual(20 + due);
+  });
+
   it('can be asked for before anything is written', async () => {
     const { agent, ual, mine } = await timedOutFirst();
     chain.answers.set(hashOf(1), { status: 'pending-mempool' });

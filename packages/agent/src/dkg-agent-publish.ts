@@ -18,7 +18,7 @@ import { isTransientInventorySignerFailure } from './internal/promote/share-inve
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
 import { clearSharedCopyAfterConfirmedUpdate, noteVersionBesideNewerContent, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
-import { afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
+import { NoDraftLeft, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
 import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
 /**
@@ -2718,21 +2718,14 @@ export class PublishMethods extends DKGAgentBase {
     },
   ): Promise<void> {
     const [publicDraft, privateDraft] = await Promise.all([
-      this.publisher.assertionQuery(
-        contextGraphId,
-        name,
-        agentAddress,
-        opts?.subGraphName,
-      ),
-      this.publisher.assertionQueryPrivate(
-        contextGraphId,
-        name,
-        agentAddress,
-        opts?.subGraphName,
-      ),
+      this.publisher.assertionQuery(contextGraphId, name, agentAddress, opts?.subGraphName),
+      this.publisher.assertionQueryPrivate(contextGraphId, name, agentAddress, opts?.subGraphName),
     ]);
     if (publicDraft.length === 0 && privateDraft.length === 0) return;
-    await this.assertionFinalize(contextGraphId, name, agentAddress, opts);
+    // The draft can be gone after the wait for an open publish. That is seen under the lock, so every other failure stays one.
+    await this.assertionFinalize(contextGraphId, name, agentAddress, { ...opts, onlyDraft: true }).catch((error: unknown) => {
+      if (!(error instanceof NoDraftLeft)) throw error;
+    });
   }
 
   /**
@@ -2876,6 +2869,7 @@ export class PublishMethods extends DKGAgentBase {
       agentAddress,
       opts?.subGraphName,
     );
+    if (opts?.onlyDraft && rawQuads.length === 0 && rawPrivateQuads.length === 0) throw new NoDraftLeft();
     if (
       rawPrivateQuads.length === 0
       && existingSeal?.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
