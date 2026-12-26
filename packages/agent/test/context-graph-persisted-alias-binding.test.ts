@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/dkg-agent.js';
+import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
 import type {
   ContextGraphSub,
   ContextGraphSubscriptionRecord,
@@ -52,6 +53,7 @@ function aliasHarness() {
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     wireIdToLocalCgId: new Map<string, string>(),
     config: { syncContextGraphs: [NAME_HASH] },
+    durableRecovery: new DurableRecoveryRunner(),
     log: { info: vi.fn() },
   });
 }
