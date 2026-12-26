@@ -9,7 +9,7 @@ import { getSyncCheckpointKey, MemorySyncCheckpointStore } from '../src/sync/che
 import {
   exactRecoveryActionOutcome, type ExactRecoveryActionOutcome, type RecoveryObservation,
 } from '../src/sync/durable-recovery-action.js';
-import { DurableRecoveryProgress, RecoveryAttemptProgress } from '../src/sync/durable-recovery-progress.js';
+import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
@@ -550,6 +550,20 @@ describe('graphs recovering', () => {
     expect(takeLine().graphsReached).toBe(1);
   });
 
+  it('goes in each of two attempts that overlap by the peers that this one asked', () => {
+    joinScope('g');
+    const [unasked, failed] = [progress.startAttempt('g'), progress.startAttempt('g')];
+    failed.actionEnded('failed');
+    unasked.attemptEnded('no-progress');
+    expect(recovering()).toBe(0);
+    const answered = progress.startAttempt('g');
+    answered.actionEnded('answered');
+    answered.attemptEnded('deferred');
+    expect(recovering()).toBe(0);
+    failed.attemptEnded('deferred');
+    expect(recovering()).toBe(1);
+  });
+
   it.each([
     { ending: 'its finish', steps: ['done'], line: { graphsRecovering: 0, graphsReached: 1 } },
     { ending: 'a peer that has nothing for it', steps: ['short', 'empty'], line: { graphsRecovering: 1, graphsReached: 0 } },
@@ -769,6 +783,17 @@ describe('graphs recovering', () => {
   });
 });
 
+/** What the runner reports of the actions of every attempt from now on. */
+function observations(): readonly RecoveryObservation[] {
+  const reported: RecoveryObservation[] = [];
+  const startAttempt = progress.startAttempt.bind(progress);
+  progress.startAttempt = (graph) => {
+    const attempt = startAttempt(graph);
+    return { ...attempt, actionEnded: (observation) => { reported.push(observation); attempt.actionEnded(observation); } };
+  };
+  return reported;
+}
+
 it.each<{ name: string; steps: Step[]; exact?: ExactRequest; showed: RecoveryObservation[] }>([
   { name: 'a peer that goes further, then the boundary', steps: ['reads', 'done'], showed: ['answered', 'complete'] },
   { name: 'missing assets, fetched and confirmed', steps: ['missing', 'done'], showed: ['answered', 'answered', 'complete'] },
@@ -793,21 +818,17 @@ it.each<{ name: string; steps: Step[]; exact?: ExactRequest; showed: RecoveryObs
   { name: 'a peer that is asked again from the start', steps: ['refuses boundary', 'short'], showed: ['no-verdict', 'failed'] },
   { name: 'a peer that has nothing', steps: ['empty'], showed: ['empty'] },
 ])('says of every action what it showed: $name', async ({ steps, exact, showed }) => {
-  const actions = vi.spyOn(RecoveryAttemptProgress.prototype, 'actionEnded');
-  try {
-    await node({ exact }).recover('g', ...steps);
-    expect(actions.mock.calls.map(([observation]) => observation)).toEqual(showed);
-  } finally { actions.mockRestore(); }
+  const reported = observations();
+  await node({ exact }).recover('g', ...steps);
+  expect(reported).toEqual(showed);
 });
 
 it('says of an action without a free sync slot that it showed nothing', async () => {
-  const actions = vi.spyOn(RecoveryAttemptProgress.prototype, 'actionEnded');
-  try {
-    const { recover, slots } = node();
-    slots.free = false;
-    await recover('g');
-    expect(actions.mock.calls).toEqual([['no-verdict']]);
-  } finally { actions.mockRestore(); }
+  const reported = observations();
+  const { recover, slots } = node();
+  slots.free = false;
+  await recover('g');
+  expect(reported).toEqual(['no-verdict']);
 });
 
 it('counts a requested peer in probe backoff once for every slice that goes without it', async () => {

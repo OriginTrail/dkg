@@ -15,6 +15,13 @@ interface TrackedGraph {
   stored: boolean;
 }
 
+/** One recovery attempt of a graph, told of each action and of its end. */
+export interface RecoveryAttempt {
+  actionEnded(observation: RecoveryObservation): void;
+  /** `undefined`: the attempt threw. */
+  attemptEnded(outcome: DurableRecoveryExecutionOutcome | undefined): void;
+}
+
 /**
  * What one agent's durable recovery knows of its graphs for the daemon's `sync_progress` line:
  * which of them it could not confirm as complete, and which finish followed stored assets. The
@@ -69,15 +76,36 @@ export class DurableRecoveryProgress {
   }
 
   /** The runner starts an attempt of the graph. It ends each one once, with `attemptEnded`. */
-  startAttempt(contextGraphId: string): RecoveryAttemptProgress {
+  startAttempt(contextGraphId: string): RecoveryAttempt {
     const graph = this.graphs.get(contextGraphId)
       ?? { attempts: 0, recovering: false, stored: this.storedOutside.delete(contextGraphId) };
     graph.attempts += 1;
     this.keep(contextGraphId, graph);
-    return new RecoveryAttemptProgress(contextGraphId, graph, {
-      recovers: () => this.markRecovering(contextGraphId, graph),
-      ended: () => this.keep(contextGraphId, graph),
-    });
+    // What came of the last peer asked. Before one is asked, the attempt says nothing about the graph.
+    let lastPeer: 'answered' | 'failed' | undefined;
+    return {
+      actionEnded: (observation) => {
+        // A peer that has nothing for the graph proves nothing about one with stored assets.
+        if (observation === 'complete' || (observation === 'empty' && !graph.stored)) {
+          this.boundaryReached(contextGraphId, graph);
+          return;
+        }
+        if (observation !== 'no-verdict') lastPeer = observation === 'failed' ? 'failed' : 'answered';
+        // Something stored before the attempt counts from its first answer. Without any, this may be the check of a complete graph.
+        if (lastPeer !== undefined && graph.stored) this.markRecovering(contextGraphId, graph);
+      },
+      attemptEnded: (outcome) => {
+        if (outcome === 'deferred' && lastPeer === 'answered') {
+          // A wait for a sync slot says nothing about the graph, and the peer asked right before it served
+          // the graph. So an earlier failure counts no longer, and only assets stored since the boundary do.
+          graph.recovering &&= graph.stored;
+        } else if (outcome !== 'terminal' && lastPeer !== undefined) {
+          this.markRecovering(contextGraphId, graph);
+        }
+        graph.attempts -= 1;
+        this.keep(contextGraphId, graph);
+      },
+    };
   }
 
   /**
@@ -95,6 +123,12 @@ export class DurableRecoveryProgress {
     if (this.scope.has(contextGraphId)) graph.recovering = true;
   }
 
+  private boundaryReached(contextGraphId: string, graph: TrackedGraph): void {
+    if (graph.stored) syncProgressUsage.recordGraphReached(contextGraphId);
+    graph.stored = false;
+    graph.recovering = false;
+  }
+
   /** The one place that says how much of a graph is kept, and where. Told of each change that may end or start it. */
   private keep(contextGraphId: string, graph: TrackedGraph): void {
     if (graph.attempts > 0 || graph.recovering || (graph.stored && this.scope.has(contextGraphId))) {
@@ -108,47 +142,5 @@ export class DurableRecoveryProgress {
       if (this.storedOutside.size <= MAX_REMEMBERED_OUTSIDE) return;
       this.storedOutside.delete(oldest);
     }
-  }
-}
-
-/** One recovery attempt of a graph, told of each action and of its end. */
-export class RecoveryAttemptProgress {
-  /** What came of the last peer asked. Before one is asked, the attempt says nothing about the graph. */
-  private lastPeer: 'answered' | 'failed' | undefined;
-
-  constructor(
-    private readonly contextGraphId: string,
-    private readonly graph: TrackedGraph,
-    private readonly record: { recovers(): void; ended(): void },
-  ) {}
-
-  actionEnded(observation: RecoveryObservation): void {
-    // A peer that has nothing for the graph proves nothing about one with stored assets.
-    if (observation === 'complete' || (observation === 'empty' && !this.graph.stored)) {
-      this.boundaryReached();
-      return;
-    }
-    if (observation !== 'no-verdict') this.lastPeer = observation === 'failed' ? 'failed' : 'answered';
-    // Something stored before the attempt counts from its first answer. Without any, this may be the check of a complete graph.
-    if (this.lastPeer !== undefined && this.graph.stored) this.record.recovers();
-  }
-
-  private boundaryReached(): void {
-    if (this.graph.stored) syncProgressUsage.recordGraphReached(this.contextGraphId);
-    this.graph.stored = false;
-    this.graph.recovering = false;
-  }
-
-  /** `undefined`: the attempt threw. */
-  attemptEnded(outcome: DurableRecoveryExecutionOutcome | undefined): void {
-    if (outcome === 'deferred' && this.lastPeer === 'answered') {
-      // A wait for a sync slot says nothing about the graph, and the peer asked right before it served
-      // the graph. So an earlier failure counts no longer, and only assets stored since the boundary do.
-      this.graph.recovering &&= this.graph.stored;
-    } else if (outcome !== 'terminal' && this.lastPeer !== undefined) {
-      this.record.recovers();
-    }
-    this.graph.attempts -= 1;
-    this.record.ended();
   }
 }
