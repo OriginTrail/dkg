@@ -92,9 +92,18 @@ export function stopAgentsAfterEach(): void {
   });
 }
 
-export async function startAgent(name: string, announcementPeers: readonly string[] = []): Promise<DKGAgent> {
+/** Where a node keeps its data. */
+export interface NodeDataV1 { readonly dataDir: string; readonly store: OxigraphStore }
+
+export async function nodeData(name: string): Promise<NodeDataV1> {
   const dataDir = await mkdtemp(join(tmpdir(), `dkg-rfc64-${name}-`));
   tempDirs.push(dataDir);
+  return { dataDir, store: new OxigraphStore() };
+}
+
+/** With the `data` of an agent that was stopped, this is the same node after a restart. */
+export async function startAgent(name: string, announcementPeers: readonly string[] = [], data?: NodeDataV1): Promise<DKGAgent> {
+  const { dataDir, store } = data ?? await nodeData(name);
   const agent = await DKGAgent.create({
     name,
     dataDir,
@@ -102,7 +111,7 @@ export async function startAgent(name: string, announcementPeers: readonly strin
     listenPort: 0,
     bootstrapPeers: [],
     nodeRole: 'edge',
-    store: new OxigraphStore(),
+    store,
     syncSharedMemoryOnConnect: false,
     syncReconcilerEnabled: false,
     vmReconcilerEnabled: false,
@@ -159,6 +168,8 @@ export async function share(
   privateOnly = false,
   /** Another text under the same version: a share that is revised before it is published. */
   revision = '',
+  /** Shares are a second apart, in the order of their numbers, unless the test says otherwise. */
+  sharedAt?: Date,
 ): Promise<SharedAssetV1> {
   const quads: readonly Quad[] = privateOnly ? [] : [{
     subject: `https://example.org/member-asset-${kaNumber}`,
@@ -205,8 +216,7 @@ export async function share(
     publisherPeerId: agent.peerId,
     accessPolicy,
     agentAddress: MEMBER,
-    // Shares are a second apart, in the order of their numbers.
-    timestamp: new Date(Date.parse(seal.assertionFinalizedAt) + Number(kaNumber) * 1000),
+    timestamp: sharedAt ?? new Date(Date.parse(seal.assertionFinalizedAt) + Number(kaNumber) * 1000),
   });
   await storeKnowledgeAssetWorkspaceHead({
     store: agent.store,

@@ -170,14 +170,24 @@ export async function healFinalizedSwmInventoryRowsV1(
         }
       }
     }
-    if (together.length === 1) {
-      const outcome = await input.removeRow(together[0]!);
-      if (outcome === 'failed') throw new Error(`the inventory row of ${together[0]!.kaUal} could not be removed`);
+    // Collecting the part took a read or more for each row. Ask again right before the removal, as
+    // above: a publish of a share may have started meanwhile, or its shared copy may have returned.
+    const going: Readonly<SwmAuthorInventoryRowV1>[] = [];
+    for (let offset = 0; offset < together.length; offset += ELIGIBILITY_BATCH_SIZE) {
+      const batch = together.slice(offset, offset + ELIGIBILITY_BATCH_SIZE);
+      const still = await mapWithConcurrencyDrained(batch, concurrency, eligible);
+      await giveOthersATurn();
+      going.push(...batch.filter((_, index) => still[index]));
+    }
+    input.signal?.throwIfAborted();
+    if (going.length === 1) {
+      const outcome = await input.removeRow(going[0]!);
+      if (outcome === 'failed') throw new Error(`the inventory row of ${going[0]!.kaUal} could not be removed`);
       if (outcome === 'removed') removed = 1;
-    } else if (together.length > 1) {
+    } else if (going.length > 1) {
       // Signing the rest of a large inventory anew is one long step.
       await yieldMainThread();
-      removed = await input.removePart!(together);
+      removed = await input.removePart!(going);
       await yieldMainThread();
     }
   } finally {

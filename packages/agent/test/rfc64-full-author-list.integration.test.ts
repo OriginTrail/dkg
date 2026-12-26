@@ -18,12 +18,6 @@ vi.mock('../src/rfc64/public-catalog-native-transport-v1.js', async (importOrigi
     return total + BigInt(more);
   },
 }));
-/** A node that has just started has no claims in memory. */
-const memory = vi.hoisted(() => ({ lost: false }));
-vi.mock('../src/internal/list-row-claims.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/internal/list-row-claims.js')>();
-  return { ...actual, listRowClaimsV1: (...of: Parameters<typeof actual.listRowClaimsV1>) => memory.lost ? undefined : actual.listRowClaimsV1(...of) };
-});
 
 import {
   asFinalizedPrivateLane,
@@ -35,6 +29,7 @@ import {
   inventoryRows,
   memberCatalog,
   neverExpires,
+  nodeData,
   projectionRepair,
   share,
   sharedCopy,
@@ -110,10 +105,13 @@ describe('an author with more shares than the list has room for', () => {
     const held = (shares: readonly SharedAssetV1[]) => Promise.all(shares.map((asset) => sharedCopy(receiver, asset)));
     await connectBothWays(author, receiver);
     const listed = await shareMany(author, 11, 14);
-    // One of the later shares has the lowest number, which comes first in the list, and the earliest date.
-    const [last] = await shareMany(author, 16, 16);
-    const [middle] = await shareMany(author, 15, 15);
-    const [first] = await shareMany(author, 1, 1);
+    // Neither their numbers nor the order in which they come say who has waited longest: the dates do.
+    const waiting = (n: number, hour: string) => (
+      share(author, BigInt(n), `asset-${n}`, '1', true, 'public', false, '', new Date(`2026-07-20T${hour}:00:00.000Z`))
+    );
+    const last = await waiting(15, '12');
+    const first = await waiting(16, '10');
+    const middle = await waiting(1, '11');
     await whenDelivered(author, receiver);
     expect(memberCatalog(receiver)).toMatchObject({ inventoryRowCount: '4', catalogVersion: '4' });
     expect(await held([...listed, first!, middle!, last!])).toEqual([true, true, true, true, false, false, false]);
@@ -139,7 +137,6 @@ describe('an author with more shares than the list has room for', () => {
   it.each([
     'another share comes in between',
     'the second step fails',
-    'the second step fails and the node restarts',
   ])('keeps the row of a listed share that is revised when %s', async (event) => {
     const receiver = await startAgent('full-list-revised-receiver');
     const author = await startAgent('full-list-revised-author', [receiver.peerId]);
@@ -167,15 +164,66 @@ describe('an author with more shares than the list has room for', () => {
     expect(taken).toBe(2);
     applied.mockRestore();
     if (!between) {
-      memory.lost = event.endsWith('restarts');
       older.push(...await shareMany(author, 1, 1));
-      memory.lost = false;
     }
     await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
     await whenDelivered(author, receiver);
     expect(memberCatalog(receiver)).toMatchObject({ inventoryRowCount: '4' });
     expect(await Promise.all([listed[0]!, listed[1]!, revised, listed[3]!, older[0]!].map((asset) => sharedCopy(receiver, asset))))
       .toEqual([true, true, true, true, false]);
+  }, 120_000);
+
+  it('keeps the row of a listed share that is being revised when the node restarts', async () => {
+    const receiver = await startAgent('full-list-restart-receiver');
+    const data = await nodeData('full-list-restart-author');
+    const before = await startAgent('full-list-restart-author', [receiver.peerId], data);
+    await connectBothWays(before, receiver);
+    const listed = await shareMany(before, 11, 14);
+    await whenDelivered(before, receiver);
+    // Its row goes, and nothing is signed after that until the node stops.
+    const steps = before as unknown as { applyRfc64CatalogSuccessorV1: (...of: unknown[]) => Promise<unknown> };
+    const step = steps.applyRfc64CatalogSuccessorV1.bind(before);
+    let taken = 0;
+    vi.spyOn(steps, 'applyRfc64CatalogSuccessorV1').mockImplementation(async (...of) => {
+      taken += 1;
+      if (taken > 1) throw new Error('the store is busy');
+      return step(...of);
+    });
+    const revised = await share(before, 13n, 'asset-13', '1', true, 'public', false, '-revised');
+    const [older] = await shareMany(before, 1, 1);
+    expect(memberCatalog(before)).toMatchObject({ inventoryRowCount: '3' });
+    await before.stop();
+
+    const author = await startAgent('full-list-restart-author', [receiver.peerId], data);
+    await connectBothWays(author, receiver);
+    const [newest] = await shareMany(author, 20, 20);
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    await whenDelivered(author, receiver);
+    expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '4' });
+    expect(await Promise.all([listed[0]!, listed[1]!, revised, listed[3]!, older!, newest!].map((asset) => sharedCopy(receiver, asset))))
+      .toEqual([true, true, true, true, false, false]);
+  }, 120_000);
+
+  it.each([
+    'is the only one whose time is up',
+    'is found before another one whose time is up, but whose copy is still there',
+  ])('goes on without a refusal after it took out an expired share that %s', async (event) => {
+    const author = await startAgent('full-list-public-goes-on');
+    const warnings = captured(author, 'warn');
+    const alone = event.startsWith('is the only one');
+    const now = new Date();
+    const recent = (n: number) => share(author, BigInt(n), `asset-${n}`, '1', true, 'public', false, '', now);
+    await shareMany(author, 1, alone ? 1 : 2);
+    for (let n = alone ? 2 : 3; n <= 7; n++) await recent(n);
+    // The first one has a row on the list. Without it there are still more than the list has room for.
+    await expect(expireShares(author)).resolves.toBe(alone ? 1 : 2);
+    if (!alone) await shareMany(author, 2, 2);
+    await recent(8);
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(inventoryRows(author)).toHaveLength(7);
+    expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '4' });
+    expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled' });
+    expect(fullLines(warnings).filter((line) => 'refused' in line)).toEqual([]);
   }, 120_000);
 
   it('lists a new share before it takes the expired ones off a full list', async () => {

@@ -273,6 +273,7 @@ export class FullCatalogParkingV1 {
     error: unknown,
   ): boolean {
     if (catalogRepairDiagnosticV1(error).kind !== 'catalog_full') return false;
+    if (error instanceof Rfc64SwmInventoryCatalogReconcilerErrorV1 && error.sweepGoesOn) return true;
     let parkedPlacements = 0;
     for (const scopeKey of this.#parked.values()) {
       const scope = this.#scopes.get(scopeKey);

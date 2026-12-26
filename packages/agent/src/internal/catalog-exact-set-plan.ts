@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import {
-  MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
-  calculateOpaqueKaBundleByteLengthV1,
-  canonicalizeCanonicalGraphScopedAuthorSealBytesV1,
-} from '@origintrail-official/dkg-core';
+import { MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 } from '@origintrail-official/dkg-core';
 import type { Rfc64CatalogSuccessorAssetInputV1 } from '../dkg-agent-rfc64-catalog.js';
-import { compareRfc64PublicCatalogSuccessorAssetsByKaIdV1, sameRfc64SuccessorAssetV1 } from '../rfc64/public-catalog-successor-asset-v1.js';
+import {
+  compareRfc64PublicCatalogSuccessorAssetsByKaIdV1,
+  rfc64SuccessorAssetBundleByteLengthV1,
+  sameRfc64SuccessorAssetV1,
+} from '../rfc64/public-catalog-successor-asset-v1.js';
 import { RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1 } from '../rfc64/public-catalog-native-transport-v1.js';
 import { AuthorCatalogFullErrorV1 } from './author-catalog-capacity.js';
 
@@ -60,8 +60,7 @@ const BUNDLE_BYTES_V1 = new WeakMap<Rfc64CatalogSuccessorAssetInputV1, bigint>()
 function bundleBytesOf(asset: Rfc64CatalogSuccessorAssetInputV1): bigint {
   let bytes = BUNDLE_BYTES_V1.get(asset);
   if (bytes === undefined) {
-    bytes = calculateOpaqueKaBundleByteLengthV1(BigInt(asset.projectionBytes.byteLength),
-      BigInt(canonicalizeCanonicalGraphScopedAuthorSealBytesV1(asset.seal).byteLength));
+    bytes = rfc64SuccessorAssetBundleByteLengthV1(asset);
     BUNDLE_BYTES_V1.set(asset, bytes);
   }
   return bytes;
