@@ -2,7 +2,7 @@
  * Combined V10 chain validation against a live 6-node devnet.
  *
  * Confirms end-to-end that the V10 chain rebuild ships a functional
- * publish + sampling + staking pipeline. Four phases run in declared
+ * publish + sampling + staking pipeline. Three phases run in declared
  * order against shared devnet state:
  *
  *   Phase 1 — Random sampling pipeline. Runs first by design — the RS
@@ -32,13 +32,8 @@
  *             no separate finalize for tier-0 positions). Asserts the
  *             NFT is gone, TRAC returned to delegator, node stake dropped.
  *
- *   Phase 4 — Operator-fee withdrawal lifecycle.
- *             Skipped on freshly-bootstrapped devnets (operator fee
- *             balance is zero until KPI claims accumulate); when the
- *             balance is non-zero, exercises requestOperatorFeeWithdrawal
- *             → time-warp past stakeWithdrawalDelay (reused for the
- *             operator-fee cooldown) → finalizeOperatorFeeWithdrawal,
- *             asserting TRAC returned to the admin wallet.
+ * The operator fee (accrual, request, waiting time, payment) is covered by
+ * section 4 of `devnet/v10-core-flows/`, which earns a fee first.
  *
  * **Preconditions**: `./scripts/devnet.sh start 6` must already be running.
  *
@@ -51,7 +46,7 @@
  * Companion to `devnet/agent-provenance/` (which exercises
  * the publish-author attribution modes a/b/c/d). This file's Phase 1
  * is the lightweight equivalent of mode (a) just to confirm the
- * publish+PCA stack still works against current code; Phases 2-4
+ * publish+PCA stack still works against current code; Phases 2-3
  * exercise the staking/sampling subsystems that agent-provenance does
  * not touch.
  */
@@ -65,10 +60,12 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
+import { devnetProvider } from '../_bootstrap/gas-margin-provider.js';
 import { runKaPublishLifecycle } from '../_bootstrap/harness.js';
+import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
 
 const REPO_ROOT = resolve(__dirname, '../..');
-const RPC = 'http://127.0.0.1:8545';
+const RPC = devnetRpc();
 const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 const HARDHAT_DEPLOYER_KEY =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
@@ -99,7 +96,6 @@ interface DevnetState {
   stakingV10: ethers.Contract;
   convictionStakingStorage: ethers.Contract;
   stakingNft: ethers.Contract;
-  parametersStorage: ethers.Contract;
   identityStorage: ethers.Contract;
   profileStorage: ethers.Contract;
   nodes: Record<number, DevnetNode>;
@@ -266,7 +262,7 @@ async function publishViaCli(
   // rename that drifts past this regex after the KC→KA transition) — fails
   // loudly here instead of slipping through every caller as a green publish.
   // (helper returns `status` already lowercased)
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
+  const publishOk = ['confirmed', 'finalized'];
   expect(
     publishOk,
     `ka publish status="${result.status}", expected one of ${publishOk.join('/')}\n${result.raw}`,
@@ -303,7 +299,6 @@ async function loadContractAddresses(
       'ConvictionStakingStorage',
     ),
     stakingNftAddress: await hub.getContractAddress('DKGStakingConvictionNFT'),
-    parametersAddress: await hub.getContractAddress('ParametersStorage'),
     identityStorageAddress: await hub.getContractAddress('IdentityStorage'),
     profileStorageAddress: await hub.getContractAddress('ProfileStorage'),
   };
@@ -354,10 +349,7 @@ async function detectDevnet(): Promise<DevnetState | null> {
     return null;
   }
 
-  const provider = new ethers.JsonRpcProvider(RPC, {
-    chainId: 31337,
-    name: 'localhost',
-  });
+  const provider = devnetProvider(RPC);
   const addrs = await loadContractAddresses(provider, hubAddress);
 
   const kas = new ethers.Contract(
@@ -447,18 +439,6 @@ async function detectDevnet(): Promise<DevnetState | null> {
     provider,
   );
 
-  // V10 reuses `stakeWithdrawalDelay` for the operator-fee request →
-  // finalize cooldown — there is no separate `operatorFeeWithdrawalDelay`
-  // parameter (see StakingV10.sol comment around line 538).
-  const parametersStorage = new ethers.Contract(
-    addrs.parametersAddress,
-    [
-      'function stakeWithdrawalDelay() view returns (uint256)',
-      'function minimumStake() view returns (uint96)',
-    ],
-    provider,
-  );
-
   const identityStorage = new ethers.Contract(
     addrs.identityStorageAddress,
     [
@@ -500,7 +480,6 @@ async function detectDevnet(): Promise<DevnetState | null> {
     stakingV10,
     convictionStakingStorage,
     stakingNft,
-    parametersStorage,
     identityStorage,
     profileStorage,
     nodes,
@@ -638,14 +617,6 @@ async function fundTokenBalance(
   }
 }
 
-async function timeWarpSeconds(
-  provider: ethers.JsonRpcProvider,
-  seconds: number,
-): Promise<void> {
-  await provider.send('evm_increaseTime', [seconds]);
-  await provider.send('evm_mine', []);
-}
-
 // --- suite ------------------------------------------------------------------
 
 describe('V10 chain — combined end-to-end devnet validation', () => {
@@ -681,8 +652,8 @@ describe('V10 chain — combined end-to-end devnet validation', () => {
   // an edge node first, the cores get assigned a challenge for that KC and
   // can't sync the chunks locally, blocking the test. By running RS first
   // and publishing the only KC FROM a core node (node1), at least node1
-  // is guaranteed to have the data locally and submit a proof. Phases 2/3/4
-  // (publish, staking, operator-fee) run after and don't depend on RS state.
+  // is guaranteed to have the data locally and submit a proof. Phases 2/3
+  // (publish, staking) run after and don't depend on RS state.
   // =========================================================================
   it(
     'phase 1 (RS): random sampling — at least one core node submits a proof; on-chain solved=true',
@@ -931,8 +902,8 @@ describe('V10 chain — combined end-to-end devnet validation', () => {
   // a tier-0 (no-lock) position, withdraw works immediately.
   //
   // We test the canonical happy path here. Lock-tiered positions and the
-  // operator-fee request → cooldown → finalize lifecycle (which DOES use
-  // `parametersStorage.stakeWithdrawalDelay`) are covered in Phase 4.
+  // operator-fee request → cooldown → finalize lifecycle are covered in
+  // `devnet/v10-core-flows/`, sections 3 and 4.
   // =========================================================================
   it(
     'phase 3: V10 NFT staking lifecycle — createConviction → withdraw returns TRAC, burns NFT',
@@ -1068,83 +1039,5 @@ describe('V10 chain — combined end-to-end devnet validation', () => {
       );
     },
     300_000,
-  );
-
-  // =========================================================================
-  // Phase 4 — Operator fee withdrawal lifecycle
-  // =========================================================================
-  it(
-    'phase 4: operator fee request → finalize lifecycle returns TRAC to admin',
-    async () => {
-      const s = state.v!;
-      const core1 = s.nodes[1]!;
-      if (core1.identityId === 0n) throw new Error('core1 has no identity');
-
-      // Operator fee balance is accumulated via the staking-rewards path
-      // (KPI claims, PCA-discounted publishes that route a fee cut, etc.)
-      // and tracked in ConvictionStakingStorage.getOperatorFeeBalance.
-      // On a freshly-bootstrapped devnet that hasn't claimed any KPI rewards
-      // yet, this is 0 — and that's fine: the staking lifecycle (Phase 3)
-      // is the load-bearing assertion. We test the request → finalize
-      // round-trip only when there's a real balance to withdraw.
-      const balance: bigint =
-        await s.convictionStakingStorage.getOperatorFeeBalance(
-          core1.identityId,
-        );
-      if (balance === 0n) {
-        console.log(
-          `phase 4: core1 operator fee balance is 0 (no KPI claims yet on this devnet) — skipping the request → finalize round-trip. ` +
-            `Phase 3's stake/withdraw/claim already proved the V10 conviction-staking lifecycle works; this phase is only meaningful once rewards have accumulated.`,
-        );
-        return;
-      }
-
-      // Withdraw 1 wei of fee — predictable, doesn't deplete the pool.
-      const withdrawAmount = 1n;
-      const adminWallet = new ethers.Wallet(
-        core1.admin.privateKey,
-        s.provider,
-      );
-      const stakingV10AsAdmin = s.stakingV10.connect(
-        adminWallet,
-      ) as ethers.Contract;
-
-      const beforeAdminBalance: bigint = await s.token.balanceOf(
-        adminWallet.address,
-      );
-
-      const reqTx = await stakingV10AsAdmin.requestOperatorFeeWithdrawal(
-        core1.identityId,
-        withdrawAmount,
-      );
-      const reqReceipt = await reqTx.wait();
-      expect(reqReceipt?.status).toBe(1);
-      console.log(
-        `phase 4: requestOperatorFeeWithdrawal(${core1.identityId}, ${withdrawAmount}) OK`,
-      );
-
-      // V10 reuses stakeWithdrawalDelay for the operator-fee cooldown
-      // (StakingV10.sol comment around line 538 — no separate parameter).
-      const delay: bigint = await s.parametersStorage.stakeWithdrawalDelay();
-      await timeWarpSeconds(s.provider, Number(delay) + 60);
-      console.log(
-        `phase 4: time-warped ${delay + 60n}s past stakeWithdrawalDelay (operator-fee cooldown reuses this)`,
-      );
-
-      const finalTx = await stakingV10AsAdmin.finalizeOperatorFeeWithdrawal(
-        core1.identityId,
-      );
-      const finalReceipt = await finalTx.wait();
-      expect(finalReceipt?.status).toBe(1);
-
-      const afterAdminBalance: bigint = await s.token.balanceOf(
-        adminWallet.address,
-      );
-      expect(afterAdminBalance - beforeAdminBalance).toBe(withdrawAmount);
-      console.log(
-        `phase 4 PASS: admin balance +${withdrawAmount} wei TRAC after finalize`,
-      );
-    },
-    240_000,
   );
 });

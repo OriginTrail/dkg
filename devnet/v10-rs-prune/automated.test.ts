@@ -37,10 +37,11 @@ import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
 import { runKaPublishLifecycle } from '../_bootstrap/harness.js';
+import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
-const RPC = 'http://127.0.0.1:8545';
+const RPC = devnetRpc();
 const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 // Well-known hardhat account #0 — funded; the keeper is permissionless so any
 // funded wallet can call it (that is the point of the test).
@@ -157,7 +158,7 @@ async function publish(node: DevnetNode, cg: string, name: string, epochs: numbe
     inputFile: file,
     publishArgs: ['--publish-epochs', String(epochs)],
   });
-  expect(['confirmed', 'finalized', 'tentative'], `ka publish ${name} status=${r.status}\n${r.raw}`).toContain(r.status);
+  expect(['confirmed', 'finalized'], `ka publish ${name} status=${r.status}\n${r.raw}`).toContain(r.status);
   expect(r.kaId, `ka publish ${name} surfaced no KA ID\n${r.raw}`).toBeDefined();
   return r.kaId!;
 }

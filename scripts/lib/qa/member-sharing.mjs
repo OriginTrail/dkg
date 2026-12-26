@@ -225,13 +225,9 @@ export const describe = record => `"${record.value}" by ${record.author.label} i
  * One pair's result (a write, and a node that must hold it), as an ordinary
  * check with its evidence: held when both reads found the write within the
  * bound; missing otherwise, with what each read last saw; or refused, with
- * whether its author is a member, the refusal's structured code, whether the
- * author held the graph's definition right after it, and `definitionSeen`:
- * whether anything ever showed the author holding it, a snapshot of its
- * history taken when the write is judged (observation.mjs keeps it), so that
- * a definition obtained and lost after the subscription counts.
+ * whether its author is a member and the refusal's structured code.
  */
-export function pairResult(pair, { boundMs, definitionSeen }) {
+export function pairResult(pair, { boundMs }) {
   const secs = ms => Math.round(ms / 1000);
   const what = `${describe(pair.record)} at ${pair.node.label}`;
   const { record } = pair;
@@ -240,7 +236,7 @@ export function pairResult(pair, { boundMs, definitionSeen }) {
       check: 'write-refused', outcome: 'fail', text: `${what}: not written, ${record.error}`,
       evidence: {
         registered: record.graph.registered, private: record.graph.private, member: record.author.member === true,
-        definitionHeld: record.definitionHeld, definitionSeen, errorCode: record.errorCode,
+        errorCode: record.errorCode,
       },
     };
   }
@@ -260,4 +256,41 @@ function readDetail(read) {
   if (read.different) return ` (holds another value: ${read.different})`;
   if (read.error) return ` (${read.error})`;
   return '';
+}
+
+// A worker logs the first when it starts, and the second the moment it is asked to stop.
+const WORKER_START = /^\[([^\]]+)\] Starting DKG \S+ node "/;
+const WORKER_STOP = /^\[[^\]]+\] Shutting down\.\.\.$/;
+
+/**
+ * The workers that left without stopping, from a daemon's log, read once the
+ * node is stopped. A start with no `Shutting down...` since the start before it
+ * follows a worker that left some other way, and only its supervisor can have
+ * started the next: { restartedAt }. A last start with no such line after it is
+ * a worker that left and was not started again: { restartedAt: null }.
+ */
+export function workersThatLeft(log) {
+  const left = [];
+  let running = false;
+  for (const line of log.split('\n')) {
+    const started = WORKER_START.exec(line);
+    if (started) {
+      if (running) left.push({ restartedAt: started[1] });
+      running = true;
+    } else if (WORKER_STOP.test(line)) running = false;
+  }
+  if (running) left.push({ restartedAt: null });
+  return left;
+}
+
+/** Each worker that ended other than cleanly as its supervisor saw it, from worker-exits.jsonl (worker-exit-trace.cjs). */
+export function workerEnds(trace) {
+  const ends = [];
+  for (const line of trace.split('\n')) {
+    let entry = null;
+    try { entry = JSON.parse(line); } catch { /* not a whole line: a process died writing it */ }
+    if (entry?.event !== 'worker-exit' || entry.code === 0) continue;
+    ends.push(`worker ${entry.worker} end at ${entry.at} with ${entry.signal ? `signal ${entry.signal}` : `exit code ${entry.code}`}`);
+  }
+  return ends;
 }

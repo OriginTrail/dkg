@@ -55,7 +55,7 @@ test('release CLI profile binds the clean build, loaded entrypoint, and process 
   assert.equal(build.schemaVersion, 'dkg-rfc64-release-cli-runtime-manifest-v1');
   assert.equal(
     build.manifestDigest,
-    '0x3049d37d55239005f0fcfa577a571df697fc8ddc9e9f56c122622ae6258400eb',
+    '0x0661ed1bddccfc103fd93239f05d13c34fef68402f0c5f7c3c038469944761c3',
   );
   assert.deepEqual(build.build, {
     buildArgs: [
@@ -88,7 +88,7 @@ test('release CLI profile binds the clean build, loaded entrypoint, and process 
   assert.equal(provenance.schemaVersion, 'dkg-rfc64-gate2-runtime-provenance-v2');
   assert.equal(
     provenance.provenanceDigest,
-    '0xc84f08cd3dd6a39a890f56419f7f03f42ae2d496a8a0d656d22e16860e28a403',
+    '0xc2da50145a475c4d9adb9b24845419cce9d29d6e2cf2a0f239ea9295c4c5372b',
   );
 });
 

@@ -1,6 +1,6 @@
 // Tests of the one-graph promotion suite's checks of promotions, publishes,
-// subscriptions and sub-graph writes, and of the known gaps applied to them
-// (scripts/lib/qa/known-gaps.mjs).
+// subscriptions and sub-graph writes, and of the verdicts they get in a report
+// (scripts/lib/qa/known-gaps.mjs; no gap is open, so a failure is a failure).
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -63,66 +63,48 @@ const probeOf = (error, refusal = error ? { phase: 'create', status: 500, error:
 
 const verdictOf = result => classify(result).verdict;
 
-const gapOf = result => classify(result).gap?.issue ?? null;
-
-test('#3293: a write into the sub-graph refused with HTTP 500 for the unregistered sub-graph is the known gap; anything else is not', () => {
+test('a write into the sub-graph that is refused fails, whatever the writer\'s listing said and whatever the refusal was', () => {
   const refused = subGraphWriteResult({ node, graph: { key: 'main' }, record: probeOf(subGraphRefusal), listed: false });
   assert.equal(refused.check, 'sub-graph-write');
   assert.deepEqual(refused.evidence, { definitionHeld: true, subGraphListed: false, httpStatus: 500, unregisteredSubGraph: true });
   assert.match(refused.text, /^node9 \(edgeB\) could not write into main\/reports before registering the sub-graph itself \(its listing does not name it\): the author refused/);
-  assert.deepEqual([verdictOf(refused), gapOf(refused)], ['xfail', '#3293']);
-  // The sub-graph listed and the same refusal: not this gap.
+  assert.equal(verdictOf(refused), 'fail');
   const listedRefused = subGraphWriteResult({ node, graph: { key: 'main' }, record: probeOf(subGraphRefusal), listed: true });
   assert.equal(verdictOf(listedRefused), 'fail');
-  assert.match(classify(listedRefused).text, /the writer lists the sub-graph, so this is not #3293$/);
   // Another refusal: another status, a 500 that names no unregistered sub-graph, or a share job that failed.
   for (const [error, refusal] of [
     ['the author refused the asset: HTTP 404 {"code":"CONTEXT_GRAPH_NOT_FOUND"}', { phase: 'create', status: 404, error: 'Unknown contextGraphId', code: 'CONTEXT_GRAPH_NOT_FOUND' }],
     ['the author refused the asset: HTTP 500 {"error":"store unavailable"}', { phase: 'create', status: 500, error: 'store unavailable' }],
     ['the share job ended failed: null', { phase: 'share' }],
-    // The printed message names the refusal, but the evidence does not: the message is never read.
-    [subGraphRefusal, { phase: 'share' }],
   ]) assert.equal(verdictOf(subGraphWriteResult({ node, graph: { key: 'main' }, record: probeOf(error, refusal), listed: false })), 'fail', error);
-  // The evidence decides, whatever the printed message looks like.
-  const reworded = subGraphWriteResult({ node, graph: { key: 'main' }, record: probeOf('create refused (500)', { phase: 'create', status: 500, error: serverRefusal }), listed: false });
-  assert.deepEqual([verdictOf(reworded), gapOf(reworded)], ['xfail', '#3293']);
-  // The write went through: the gap's check held.
-  const written = subGraphWriteResult({ node, graph: { key: 'main' }, record: probeOf(null), listed: false });
-  assert.deepEqual([written.outcome, verdictOf(written), gapOf(written)], ['pass', 'xpass', '#3293']);
-  // A writer that already listed the sub-graph (learned from shared-memory sync) never met the gap: a plain pass.
-  const learned = subGraphWriteResult({ node, graph: { key: 'main' }, record: probeOf(null), listed: true });
-  assert.deepEqual([learned.outcome, verdictOf(learned), gapOf(learned)], ['pass', 'pass', null]);
+  // The write went through, whether the writer's listing named the sub-graph, did not, or could not be read.
+  for (const listed of [false, true, null]) {
+    const written = subGraphWriteResult({ node, graph: { key: 'main' }, record: probeOf(null), listed });
+    assert.deepEqual([written.outcome, verdictOf(written)], ['pass', 'pass']);
+  }
 });
 
-test('#3294: the curator\'s promotion of another Edge\'s report refused as not resident is the known gap only with the report in its shared memory', () => {
+test('the curator\'s promotion of another Edge\'s report fails when it is refused, and names what the curator held', () => {
   const notResident = { status: 409, json: { code: 'ASSERTION_AUTHOR_NOT_RESIDENT', error: 'selected author 0xaa has no finalized knowledge asset with this name' }, text: '{}' };
   const memberReport = { author, graph: { key: 'main' }, sub: 'reports', value: 'edgeA report 1 (3)' };
   const refused = (heldByCurator, answer = notResident) => promotionResult({
     record: memberReport, curator: curatorNode, outcome: promotionOutcome(answer, { authorAddress: author.agentAddress }), answer, heldByCurator,
   });
-  const gap = refused(true);
-  assert.equal(gap.check, 'member-promotion');
-  assert.deepEqual(gap.evidence, { authorIsCurator: false, heldByCurator: true, code: 'ASSERTION_AUTHOR_NOT_RESIDENT', httpStatus: 409 });
-  assert.match(gap.text, /^the curator could not promote "edgeA report 1 \(3\)" by node8 \(edgeA\) in main\/reports: HTTP 409 /);
-  assert.deepEqual([verdictOf(gap), gapOf(gap)], ['xfail', '#3294']);
-  assert.match(classify(refused(false)).text, /the curator never held the report, so this is not #3294$/);
+  const notHeld = refused(true);
+  assert.equal(notHeld.check, 'member-promotion');
+  assert.deepEqual(notHeld.evidence, { authorIsCurator: false, heldByCurator: true, code: 'ASSERTION_AUTHOR_NOT_RESIDENT', httpStatus: 409 });
+  assert.match(notHeld.text, /^the curator could not promote "edgeA report 1 \(3\)" by node8 \(edgeA\) in main\/reports: HTTP 409 /);
+  assert.equal(verdictOf(notHeld), 'fail');
   assert.equal(verdictOf(refused(false)), 'fail');
   assert.equal(verdictOf(refused(true, { status: 502, json: { status: 'tentative' }, text: 'did not confirm' })), 'fail');
-  // The same code with another status than the documented 409 is not the gap, nor is the share that depends on it.
-  for (const status of [500, 400, 200]) {
-    const odd = refused(true, { ...notResident, status });
-    assert.equal(verdictOf(odd), 'fail', String(status));
-    assert.match(classify(odd).text, new RegExp(`the refusal came with HTTP ${status}, not 409, so this is not #3294$`));
-    const dependent = postPromotionCheck({ author, report: { ...memberReport, error: null }, promoted: false, promotion: odd });
-    assert.equal(verdictOf(dependent), 'fail', String(status));
-  }
-  assert.deepEqual(verdictOf(postPromotionCheck({ author, report: { ...memberReport, error: null }, promoted: false, promotion: gap })), 'xfail');
-  // A member's report promoted: the gap's check held.
+  // So does the share that depends on it.
+  assert.equal(verdictOf(postPromotionCheck({ author, report: { ...memberReport, error: null }, promoted: false, promotion: notHeld })), 'fail');
+  // A member's report promoted.
   const confirmed = { status: 200, json: { status: 'confirmed', ual: 'did:dkg:evm:31337/0xaa/1', authorAddress: author.agentAddress } };
   const held = refused(true, confirmed);
-  assert.deepEqual([held.outcome, verdictOf(held), gapOf(held)], ['pass', 'xpass', '#3294']);
+  assert.deepEqual([held.outcome, verdictOf(held)], ['pass', 'pass']);
   assert.equal(held.text, 'the curator promoted "edgeA report 1 (3)" by node8 (edgeA) in main/reports: did:dkg:evm:31337/0xaa/1');
-  // The curator's own report is no member's: never this gap, either way.
+  // The curator's own report is a check of its own.
   const own = { author: curatorNode, graph: { key: 'main' }, sub: 'reports', value: 'curator report 1 (1)' };
   const ownResult = answer => promotionResult({ record: own, curator: curatorNode, outcome: promotionOutcome(answer, { authorAddress: curatorNode.agentAddress }), answer, heldByCurator: true });
   assert.equal(ownResult(confirmed).check, 'curator-promotion');
@@ -130,18 +112,17 @@ test('#3294: the curator\'s promotion of another Edge\'s report refused as not r
   assert.equal(verdictOf(ownResult(notResident)), 'fail');
 });
 
-test('an expected failure of a known gap does not fail its case, and the summary names the gap', () => {
+test('a refused sub-graph write and a refused promotion fail their cases in the report', () => {
   const lines = [];
   const report = createReport({ 2: 'subscriptions', 4: 'promotion' }, { print: line => lines.push(line) });
   report.record(2, subGraphWriteResult({ node, graph: { key: 'main' }, record: probeOf(subGraphRefusal), listed: false }));
   report.pass(2, 'a report held');
   const answer = { status: 409, json: { code: 'ASSERTION_AUTHOR_NOT_RESIDENT', error: 'x' } };
   report.record(4, promotionResult({ record: { author, graph: { key: 'main' }, sub: 'reports', value: 'v' }, curator: curatorNode, outcome: promotionOutcome(answer, { authorAddress: author.agentAddress }), answer, heldByCurator: true }));
-  assert.deepEqual(report.summary('Results'), []);
-  assert.ok(lines.some(line => line.startsWith('  [XFAIL] case 2: node9 (edgeB) could not write into main/reports') && line.includes('expected failure: #3293')), lines.join('\n'));
-  assert.ok(lines.some(line => line.startsWith('  [XFAIL] case 4: the curator could not promote') && line.includes('expected failure: #3294')), lines.join('\n'));
-  assert.ok(lines.some(line => line.includes('known gap #3293') && line.includes('1 check(s) failed as expected')), lines.join('\n'));
-  assert.ok(lines.some(line => line.includes('every case passed, apart from the expected failures of known gaps')), lines.join('\n'));
+  assert.deepEqual(report.summary('Results'), ['2', '4']);
+  assert.ok(lines.some(line => line.startsWith('  [FAIL] case 2: node9 (edgeB) could not write into main/reports')), lines.join('\n'));
+  assert.ok(lines.some(line => line.startsWith('  [FAIL] case 4: the curator could not promote')), lines.join('\n'));
+  assert.ok(!lines.some(line => /XFAIL|XPASS|known gap/.test(line)), lines.join('\n'));
 });
 
 test('a refused create keeps its HTTP status and the server\'s own error, through createReports.share', async () => {
@@ -154,7 +135,7 @@ test('a refused create keeps its HTTP status and the server\'s own error, throug
   const record = await io.share(author, { key: 'main', id: '0xabc/one-graph-main-1' }, 'edgeA write before its sub-graph');
   assert.match(record.error, /^the author refused the asset: HTTP 500 /);
   assert.deepEqual(record.refusal, { phase: 'create', status: 500, error: serverRefusal, code: undefined });
-  assert.equal(verdictOf(subGraphWriteResult({ node, graph: { key: 'main' }, record, listed: false })), 'xfail');
+  assert.equal(verdictOf(subGraphWriteResult({ node, graph: { key: 'main' }, record, listed: false })), 'fail');
 });
 
 test('case 5 runs only for an author whose report was promoted; a refused promotion leaves it not exercised', () => {
@@ -166,7 +147,7 @@ test('case 5 runs only for an author whose report was promoted; a refused promot
   assert.equal(dependent.check, 'post-promotion-share');
   assert.equal(dependent.outcome, 'fail');
   assert.match(dependent.text, /^node8 \(edgeA\): not exercised: its report was never promoted, so no share of it follows a promotion \(the curator could not promote/);
-  assert.deepEqual([verdictOf(dependent), gapOf(dependent)], ['xfail', '#3294']);
+  assert.equal(verdictOf(dependent), 'fail');
   // A refusal for another reason, or no promotion at all: a failure, never a pass.
   const other = { status: 502, json: { status: 'tentative' }, text: 'did not confirm' };
   const failed = promotionResult({ record: first, curator: curatorNode, outcome: promotionOutcome(other, { authorAddress: author.agentAddress }), answer: other, heldByCurator: true });
@@ -204,14 +185,14 @@ const CATCHUP_LOG = [
   `2026-10-16 14:50:17 sync a2c6 [DKGAgent] Catch-up SWM pass loop for "${CG}" stopped after 1 pass(es): no-capable-peers; 7/7 snapshots from ...MBWbbV5g`,
 ].join('\n');
 
-test('#3296: what a node\'s catch-up inserted after its last subscribe, from its log', () => {
+test('what a node\'s catch-up inserted after its last subscribe, from its log', () => {
   assert.deepEqual(catchupDataTriples(CATCHUP_LOG, CG), { passes: 2, data: 0 });
   assert.equal(catchupDataTriples(CATCHUP_LOG, '0xabc/never-subscribed'), null);
   assert.deepEqual(catchupDataTriples(`${CATCHUP_LOG}\n2026-10-16 14:50:20 sync b [DKGAgent] SWM sync for "${CG}": 3 data + 10 meta triples`, CG), { passes: 3, data: 3 });
   assert.deepEqual(catchupDataTriples(`[subscribe] contextGraph=${CG} includeSharedMemory=true`, CG), { passes: 0, data: 0 });
 });
 
-test('#3296: a node held the reports at its subscribe only when every read found them at its first try, right after it', () => {
+test('a node held the reports at its subscribe only when every read found them at its first try, right after it', () => {
   const from = 1_000_000;
   const found = sentAt => ({ lastMissSentAt: null, hit: { sentAt, completedAt: sentAt + 30 } });
   const pairAt = (dating, progress = { view: 30, partitions: 40 }) => ({ from, progress, dating });
@@ -229,56 +210,37 @@ test('#3296: a node held the reports at its subscribe only when every read found
   assert.equal(heldAtSubscribe([pairAt({ view: found(from + 5), partitions: { lastMissSentAt: null, hit: null } }, { view: 30, partitions: null })]), false);
 });
 
-test('#3296: a late Edge that held the reports at its subscribe, never marked synced while its catch-up inserted nothing, is the known gap', () => {
+test('an Edge that is not listed as synced at the end fails, whatever it held and its catch-up inserted', () => {
   const late = { label: 'node10 (late)' };
   const graph = { key: 'main' };
   const listed = (synced, defined = true) => ({ readable: true, entry: { subscribed: true, synced }, defined });
   const catchup = catchupDataTriples(CATCHUP_LOG, CG);
   const stuck = syncedAtEndResult({ node: late, graph, listed: listed(false), everSynced: false, heldAtSubscribe: true, catchup });
   assert.equal(stuck.text, 'node10 (late): lists main as subscribed=true synced=false at the end');
-  assert.deepEqual([verdictOf(stuck), gapOf(stuck)], ['xfail', '#3296']);
-  assert.match(classify(stuck).text, /; it held the graph's reports at its subscribe, and its catch-up's 2 shared-memory pass\(es\) inserted no data$/);
-  // Without the gap's evidence: a plain failure.
-  for (const [result, because] of [
-    [syncedAtEndResult({ node: late, graph, listed: listed(false, false), everSynced: false, heldAtSubscribe: true, catchup }), /holds no definition of the graph, so this is not #3296$/],
-    [syncedAtEndResult({ node: late, graph, listed: { readable: true, entry: { subscribed: false, synced: false }, defined: true }, everSynced: false, heldAtSubscribe: true, catchup }), /not subscribed to the graph, so this is not #3296$/],
-    [syncedAtEndResult({ node: late, graph, listed: listed(false), everSynced: false, heldAtSubscribe: true, catchup: { passes: 2, data: 18 } }), /inserted 18 data triple\(s\), so this is not #3296$/],
-    [syncedAtEndResult({ node: late, graph, listed: listed(false), everSynced: false, heldAtSubscribe: true, catchup: { passes: 0, data: 0 } }), /no shared-memory catch-up after its last subscribe/],
-    [syncedAtEndResult({ node: late, graph, listed: listed(false), everSynced: false, heldAtSubscribe: true, catchup: null }), /no shared-memory catch-up after its last subscribe/],
-  ]) {
-    assert.equal(verdictOf(result), 'fail');
-    assert.match(classify(result).text, because);
+  assert.equal(verdictOf(stuck), 'fail');
+  for (const result of [
+    syncedAtEndResult({ node: late, graph, listed: { readable: true, entry: { subscribed: false, synced: false }, defined: true }, everSynced: false, heldAtSubscribe: true, catchup }),
+    syncedAtEndResult({ node: late, graph, listed: listed(false), everSynced: false, heldAtSubscribe: true, catchup: { passes: 2, data: 18 } }),
+    syncedAtEndResult({ node: late, graph, listed: listed(false), everSynced: true, heldAtSubscribe: true, catchup }),
+    syncedAtEndResult({ node: late, graph, listed: listed(false), heldAtSubscribe: false, catchup: null }),
+  ]) assert.equal(verdictOf(result), 'fail');
+  for (const held of [false, true]) {
+    const synced = syncedAtEndResult({ node: late, graph, listed: listed(true), everSynced: false, heldAtSubscribe: held, catchup: held ? catchup : null });
+    assert.deepEqual([synced.text, verdictOf(synced)], ['node10 (late): lists main as synced at the end', 'pass']);
   }
-  // A node listed as synced before, which lost it, is another failure; so is one whose history is not known.
-  const lost = syncedAtEndResult({ node: late, graph, listed: listed(false), everSynced: true, heldAtSubscribe: true, catchup });
-  assert.deepEqual([verdictOf(lost), gapOf(lost)], ['fail', null]);
-  assert.match(classify(lost).text, /the node was listed as synced before and lost it, so this is not #3296$/);
-  const unknown = syncedAtEndResult({ node: late, graph, listed: listed(false), everSynced: undefined, heldAtSubscribe: true, catchup });
-  assert.match(classify(unknown).text, /it is not known whether the node was ever listed as synced, so this is not known to be #3296$/);
-  assert.equal(verdictOf(unknown), 'fail');
-  // A node that did not hold the reports at its subscribe is not in the gap's state: a plain pass or failure.
-  const other = syncedAtEndResult({ node: late, graph, listed: listed(false), heldAtSubscribe: false, catchup: null });
-  assert.deepEqual([verdictOf(other), gapOf(other)], ['fail', null]);
-  const synced = syncedAtEndResult({ node: late, graph, listed: listed(true), heldAtSubscribe: false, catchup: null });
-  assert.deepEqual([synced.text, verdictOf(synced), gapOf(synced)], ['node10 (late): lists main as synced at the end', 'pass', null]);
-  // Synced in the gap's state: the gap's check held. Synced after a catch-up that inserted data: a plain pass.
-  const fixed = syncedAtEndResult({ node: late, graph, listed: listed(true), everSynced: false, heldAtSubscribe: true, catchup });
-  assert.deepEqual([verdictOf(fixed), gapOf(fixed)], ['xpass', '#3296']);
-  assert.equal(verdictOf(syncedAtEndResult({ node: late, graph, listed: listed(true), everSynced: false, heldAtSubscribe: true, catchup: { passes: 2, data: 18 } })), 'pass');
   // A listing that cannot be read fails, whatever the node held.
   const unread = syncedAtEndResult({ node: late, graph, listed: { readable: false, why: 'HTTP 0 timeout' }, everSynced: false, heldAtSubscribe: true, catchup });
   assert.deepEqual([unread.text, verdictOf(unread)], ['node10 (late): its listing could not be read at the end (HTTP 0 timeout)', 'fail']);
-  // Through the report: the expected failure does not fail case 8, and the gap is summed up.
+  // Through the report: the one Edge fails case 8.
   const lines = [];
   const caseReport = createReport({ 8: 'the synced flag of every Edge' }, { print: line => lines.push(line) });
   caseReport.record(8, stuck);
   caseReport.record(8, syncedAtEndResult({ node: { label: 'node8 (edgeA)' }, graph, listed: listed(true), heldAtSubscribe: false, catchup: null }));
-  assert.deepEqual(caseReport.summary('Results'), []);
-  assert.ok(lines.some(line => line.startsWith('  [XFAIL] case 8: node10 (late): lists main as subscribed=true synced=false at the end')), lines.join('\n'));
-  assert.ok(lines.some(line => line.includes('known gap #3296') && line.includes('1 check(s) failed as expected')), lines.join('\n'));
+  assert.deepEqual(caseReport.summary('Results'), ['8']);
+  assert.ok(lines.some(line => line.startsWith('  [FAIL] case 8: node10 (late): lists main as subscribed=true synced=false at the end')), lines.join('\n'));
 });
 
-test('#3296: snapshots a catch-up materialized are data it inserted, counted once a round; a recovery round counts too', () => {
+test('snapshots a catch-up materialized are data it inserted, counted once a round; a recovery round counts too', () => {
   const op = 'f5cac4a3-28b6-4309-8e55-3458b4aba4a0';
   const materialized = [
     `[subscribe] contextGraph=${CG} includeSharedMemory=true syncMode=always-on forceCatchup=true`,
@@ -294,13 +256,8 @@ test('#3296: snapshots a catch-up materialized are data it inserted, counted onc
   // A recovery round's data.
   const recovered = `${CATCHUP_LOG}\n2026-10-16 14:50:20 sync r1 [DKGAgent] SWM recovery for "${CG}" from 12D3KooWPeer: replaced 1 roots, 2 exact graphs, 4 data + 9 meta triples`;
   assert.deepEqual(catchupDataTriples(recovered, CG), { passes: 3, data: 4 });
-  // The reviewer's case: snapshots totalling 3 triples, then a round of 0 data: not the gap.
-  const late = { label: 'node10 (late)' };
-  const listed = { readable: true, entry: { subscribed: true, synced: false }, defined: true };
-  const withSnapshot = syncedAtEndResult({ node: late, graph: { key: 'main' }, listed, everSynced: false, heldAtSubscribe: true,
-    catchup: catchupDataTriples(`${CATCHUP_LOG}\n2026-10-16 14:50:30 sync s1 [DKGAgent] SWM sync for "${CG}": materialized 1 graph-scoped KA snapshot(s) totalling 3 triples`, CG) });
-  assert.equal(verdictOf(withSnapshot), 'fail');
-  assert.match(classify(withSnapshot).text, /its catch-up inserted 3 data triple\(s\), so this is not #3296$/);
+  // Snapshots after a round of 0 data count as well.
+  assert.deepEqual(catchupDataTriples(`${CATCHUP_LOG}\n2026-10-16 14:50:30 sync s1 [DKGAgent] SWM sync for "${CG}": materialized 1 graph-scoped KA snapshot(s) totalling 3 triples`, CG), { passes: 2, data: 3 });
 });
 
 test('the synced flag after the remedy must show within its deadline, apart from the flag at the end', () => {
@@ -318,12 +275,10 @@ test('the synced flag after the remedy must show within its deadline, apart from
     assert.equal(slow.text, 'node10 (late): lists main as synced only 120 s after it subscribed again with forceCatchup, past the 90 s');
     assert.equal(verdictOf(slow), 'fail');
   }
-  assert.match(classify(judged({ ok: true, listed: listed(true), completedAt: from + 120_000 }, true)).text, /marked synced, only late, so this is not #3296$/);
-  // Never synced: #3296 with its evidence, a plain failure without.
+  // Never synced.
   const never = judged({ ok: false, listed: listed(false), completedAt: from + 89_000 }, true);
   assert.equal(never.text, 'node10 (late): lists main as subscribed=true synced=false 90 s after it subscribed again with forceCatchup');
-  assert.deepEqual([verdictOf(never), gapOf(never)], ['xfail', '#3296']);
-  assert.deepEqual([verdictOf(judged({ ok: false, listed: listed(false), completedAt: from + 89_000 })), gapOf(judged({ ok: false, listed: listed(false), completedAt: from + 89_000 }))], ['fail', null]);
+  assert.equal(verdictOf(never), 'fail');
   assert.equal(verdictOf(judged({ ok: false, listed: { readable: false, why: 'HTTP 503' }, completedAt: from + 5000 }, true)), 'fail');
   // Through the report: a flag that came late fails case 8, though the flag at the end holds.
   const lines = [];
@@ -350,7 +305,7 @@ test('a deadline poll reads until just before its deadline, never a whole interv
   assert.equal(polls, 1);
 });
 
-test('#3296: snapshots a recovery committed are data it inserted, even when the recovery then stopped incomplete', () => {
+test('snapshots a recovery committed are data it inserted, even when the recovery then stopped incomplete', () => {
   const op = '7b1c0d2e-recovery';
   const incomplete = [
     `[subscribe] contextGraph=${CG} includeSharedMemory=true syncMode=always-on forceCatchup=true`,
@@ -359,11 +314,6 @@ test('#3296: snapshots a recovery committed are data it inserted, even when the 
     `2026-10-16 14:50:13 sync ${op} [DKGAgent] SWM recovery for "${CG}" from 12D3KooWPeer: graph-scoped public snapshot fetch incomplete — skipped, will retry`,
   ].join('\n');
   assert.deepEqual(catchupDataTriples(incomplete, CG), { passes: 1, data: 3 });
-  const late = { label: 'node10 (late)' };
-  const listed = { readable: true, entry: { subscribed: true, synced: false }, defined: true };
-  const stuck = syncedAtEndResult({ node: late, graph: { key: 'main' }, listed, everSynced: false, heldAtSubscribe: true, catchup: catchupDataTriples(incomplete, CG) });
-  assert.equal(verdictOf(stuck), 'fail');
-  assert.match(classify(stuck).text, /its catch-up inserted 3 data triple\(s\), so this is not #3296$/);
   // A recovery that commits its snapshots and completes counts them once, beside its summary.
   const completed = [
     `[subscribe] contextGraph=${CG} includeSharedMemory=true syncMode=always-on forceCatchup=true`,
@@ -374,7 +324,7 @@ test('#3296: snapshots a recovery committed are data it inserted, even when the 
   assert.deepEqual(catchupDataTriples(completed, CG), { passes: 1, data: 6 });
 });
 
-test('#3293: an unreadable sub-graph listing is no evidence that the writer lacks the sub-graph', () => {
+test('a sub-graph listing that cannot be read is told apart from one that does not name the sub-graph', () => {
   const listing = (status, json) => subGraphListing(status, json, 'reports');
   assert.deepEqual(listing(200, { subGraphs: [{ name: 'reports' }] }), { readable: true, listed: true, why: 'it lists reports' });
   assert.deepEqual(listing(200, { subGraphs: [] }), { readable: true, listed: false, why: 'it lists no sub-graph' });
@@ -382,16 +332,7 @@ test('#3293: an unreadable sub-graph listing is no evidence that the writer lack
   for (const [status, json] of [[503, { error: 'unavailable' }], [0, null], [200, {}], [200, { subGraphs: 'reports' }], [200, { subGraphs: [{ id: 'x' }] }]]) {
     assert.equal(listing(status, json).readable, false, JSON.stringify([status, json]));
   }
-  // The documented refusal from a writer whose listing could not be read: a plain failure, not #3293.
-  const refused = { author, graph: { key: 'main' }, sub: 'reports', value: 'edgeA write before its sub-graph (3)', error: 'the author refused the asset: HTTP 500',
-    refusal: { phase: 'create', status: 500, error: 'Sub-graph "reports" has not been registered in context graph "0xabc/one-graph-main-1".' } };
-  const unread = subGraphWriteResult({ node, graph: { key: 'main' }, record: refused, listed: null });
+  const unread = subGraphWriteResult({ node, graph: { key: 'main' }, record: probeOf(subGraphRefusal), listed: null });
   assert.match(unread.text, /\(its listing could not be read\)/);
-  assert.deepEqual([verdictOf(unread), gapOf(unread)], ['fail', null]);
-  assert.match(classify(unread).text, /the writer's sub-graph listing could not be read, so this is not known to be #3293$/);
-  // With a readable listing that names no sub-graph, the same refusal is the gap.
-  assert.deepEqual([verdictOf(subGraphWriteResult({ node, graph: { key: 'main' }, record: refused, listed: false })), gapOf(subGraphWriteResult({ node, graph: { key: 'main' }, record: refused, listed: false }))], ['xfail', '#3293']);
-  // A write that went through from a writer whose listing could not be read is a plain pass, not an XPASS.
-  const written = subGraphWriteResult({ node, graph: { key: 'main' }, record: { ...refused, error: null, refusal: undefined }, listed: null });
-  assert.deepEqual([written.outcome, verdictOf(written)], ['pass', 'pass']);
+  assert.equal(verdictOf(unread), 'fail');
 });

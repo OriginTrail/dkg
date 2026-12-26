@@ -3,6 +3,7 @@
 // under its case, the known gaps applied to every result before it is
 // reported (../qa/known-gaps.mjs), and the summary at the end.
 
+import { watched } from './observation.mjs';
 import { classify, gapSummaries, xfailLine, xpassLine } from '../qa/known-gaps.mjs';
 import { caseVerdicts, pairResult, subscriptionResults } from '../qa/member-sharing.mjs';
 
@@ -38,12 +39,8 @@ export function createReport(cases, { print = console.log } = {}) {
     return undefined; // a quiet pass: a precondition that held
   }
 
-  /**
-   * One pair's result (a write, a node that must hold it), under its case.
-   * `definitionSeen` is the snapshot of the author's history with the graph's
-   * definition, taken now (observation.mjs).
-   */
-  const reportPair = (pair, { boundMs, definitionSeen }) => record(pair.caseId, pairResult(pair, { boundMs, definitionSeen }));
+  /** One pair's result (a write, a node that must hold it), under its case. */
+  const reportPair = (pair, { boundMs }) => record(pair.caseId, pairResult(pair, { boundMs }));
 
   /** An observed subscription: the definition under `caseId`, the synced flag under case 8. */
   function reportSubscription(caseId, { node, graph, observation }, deadlines) {
@@ -69,4 +66,11 @@ export function createReport(cases, { print = console.log } = {}) {
   }
 
   return { say, note, pass, fail, record, reportPair, reportSubscription, anyFailed, summary };
+}
+
+/** The runner's settlement path: wait for real watches, then report every pair. */
+export function createPairSettler(report, { boundMs }) {
+  return async (handles) => {
+    for (const pair of await watched(handles)) report.reportPair(pair, { boundMs });
+  };
 }

@@ -38,7 +38,12 @@
 #      reclaimed.
 #
 # The query is a bounded cross product of inline VALUES lists, so its cost does
-# not depend on what the store holds. It is calibrated at run time to take about
+# not depend on how much the store holds. But a context graph without any
+# published asset is answered by the node without asking the store at all, and no
+# size of the query would ever take long: on such a network the script publishes
+# one small asset first, and every answer has to carry the expected count. The
+# query goes to curl through a file, because Linux limits the length of one
+# command argument. It is calibrated at run time to take about
 # CALIBRATE_MIN_MS on this machine, so the abort at ABORT_AFTER_MS reliably lands
 # after dispatch and before completion. It is scoped to one context graph
 # (DEVNET_CONTEXT_GRAPH, default devnet-test): the daemon refuses unscoped
@@ -189,18 +194,23 @@ cross_product() { # <L> <ARMS>
   printf '%s }' "$q"
 }
 now_ms() { node -e 'process.stdout.write(String(Date.now()))'; }
-query_body() { node -e 'process.stdout.write(JSON.stringify({ sparql: process.argv[1], contextGraphId: process.argv[2] }))' "$1" "$CONTEXT_GRAPH"; }
 node_url="http://127.0.0.1:$(node_port "$target_node")/api/query"
 node_auth="Authorization: Bearer $(node_token "$target_node")"
 body_file="$(mktemp "${TMPDIR:-/tmp}/oxigraph-abort-body-XXXXXX")"
-trap 'rm -f "$body_file"' EXIT
+request_file="$(mktemp "${TMPDIR:-/tmp}/oxigraph-abort-request-XXXXXX")"
+trap 'rm -f "$body_file" "$request_file"' EXIT
 
-run_query() { # <sparql> <curl --max-time secs> -> "<http code> <elapsed ms>"; the body lands in $body_file
+run_query() { # <curl --max-time secs>, the SPARQL on stdin -> "<http code> <elapsed ms>"; the body lands in $body_file
   local t0 t1 code
+  CONTEXT_GRAPH="$CONTEXT_GRAPH" node -e 'let q="";process.stdin.on("data",c=>q+=c);process.stdin.on("end",()=>process.stdout.write(JSON.stringify({sparql:q,contextGraphId:process.env.CONTEXT_GRAPH})))' > "$request_file"
+  : > "$body_file"
   t0="$(now_ms)"
-  code="$(curl -sS -o "$body_file" -w '%{http_code}' --max-time "$2" -X POST -H "$node_auth" -H 'Content-Type: application/json' --data "$(query_body "$1")" "$node_url" 2>/dev/null || true)"
+  code="$(curl -sS -o "$body_file" -w '%{http_code}' --max-time "$1" -X POST -H "$node_auth" -H 'Content-Type: application/json' --data-binary "@$request_file" "$node_url" 2>/dev/null || true)"
   t1="$(now_ms)"
   echo "${code:-000} $(( t1 - t0 ))"
+}
+counted_rows() { # -> the ?n of the last answer, 0 when it has none
+  node -e 'let n="0";try{const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).result.bindings[0].n;n=String(r.value??r).match(/\d+/)[0]}catch{}process.stdout.write(n)' "$body_file"
 }
 
 # --- calibrate: find a cross-product size whose WARM run takes between
@@ -217,11 +227,12 @@ target=$(( (CALIBRATE_MIN_MS + max_ok) / 2 ))
 
 measure() { # <L> -> code, elapsed (the faster of two runs; a second run only if the first was not already too slow)
   local c1 e1 c2 e2
-  read -r c1 e1 <<<"$(run_query "$(cross_product "$1" "$COMPLETING_ARMS")" 15)"
+  read -r c1 e1 <<<"$(cross_product "$1" "$COMPLETING_ARMS" | run_query 15)"
   code="$c1"; elapsed="$e1"
+  if [ "$c1" = "200" ] && [ "$(counted_rows)" = 0 ]; then code="200 without asking the store"; return; fi
   if [ "$c1" = "200" ] && [ "$e1" -lt "$max_ok" ]; then
-    read -r c2 e2 <<<"$(run_query "$(cross_product "$1" "$COMPLETING_ARMS")" 15)"
-    if [ "$c2" = "200" ] && [ "$e2" -lt "$e1" ]; then elapsed="$e2"; fi
+    read -r c2 e2 <<<"$(cross_product "$1" "$COMPLETING_ARMS" | run_query 15)"
+    if [ "$c2" != "200" ]; then code="$c2"; elapsed="$e2"; elif [ "$e2" -lt "$e1" ]; then elapsed="$e2"; fi
   fi
 }
 next_limit() { # <L> <elapsed ms> -> the size expected to take about $target ms (cost grows with L^ARMS)
@@ -234,20 +245,58 @@ next_limit() { # <L> <elapsed ms> -> the size expected to take about $target ms 
   ' "$1" "$target" "$2" "$COMPLETING_ARMS"
 }
 
-read -r code elapsed <<<"$(run_query "$(cross_product 4 "$COMPLETING_ARMS")" 25)"
-[ "$code" = "200" ] || fail "warm-up query returned HTTP ${code} after ${elapsed}ms for context graph '${CONTEXT_GRAPH}': $(head -c 300 "$body_file")"
+# A size that overran the client deadline gets the server restarted, as it
+# should. Wait for the end of that before the next size, or that one meets a
+# store which is only just coming back.
+settle() {
+  local since="$1" until_ms ready='' _
+  until_ms=$(( $(now_ms) + CLIENT_TIMEOUT_MS ))
+  while [ "$(restart_lines_since "$since")" -eq 0 ] && [ "$(now_ms)" -lt "$until_ms" ]; do sleep 1; done
+  for _ in $(seq 1 60); do
+    read -r code took <<<"$(cross_product 4 "$COMPLETING_ARMS" | run_query 10)"
+    if [ "$code" = 200 ] && [ "$(counted_rows)" != 0 ] && [ -n "$(listener_pid)" ]; then ready=1; break; fi
+    sleep 2
+  done
+  [ -n "$ready" ] || fail "the store did not answer again after a calibration query that took too long (HTTP ${code}): $(head -c 300 "$body_file")"
+  STORE_PID="$(listener_pid)"
+}
+
+warm_up() {
+  read -r code elapsed <<<"$(cross_product 4 "$COMPLETING_ARMS" | run_query 25)"
+  [ "$code" = "200" ] || fail "warm-up query returned HTTP ${code} after ${elapsed}ms for context graph '${CONTEXT_GRAPH}': $(head -c 300 "$body_file")"
+  [ "$(counted_rows)" != 0 ]
+}
+if ! warm_up; then
+  say "context graph '${CONTEXT_GRAPH}' holds no published asset on node${target_node}, so its queries do not reach the store: publishing one"
+  asset="oxigraph-abort-$(date +%s)-$$"
+  share_statement "$target_node" "$CONTEXT_GRAPH" "$asset" "urn:oxigraph-abort:$asset" "caller abort probe" || fail "could not share an asset on node${target_node}"
+  published=''
+  for _ in $(seq 1 10); do
+    published="$(api "$target_node" POST "/api/knowledge-assets/$asset/vm/publish" "{\"contextGraphId\":\"$CONTEXT_GRAPH\"}")"
+    [ "$(code_of "$published")" = 200 ] && break
+    sleep 5
+  done
+  [ "$(code_of "$published")" = 200 ] || fail "could not publish an asset on node${target_node}: ${published}"
+  reached=''
+  for _ in $(seq 1 30); do if warm_up; then reached=1; break; fi; sleep 2; done
+  [ -n "$reached" ] || fail "queries of context graph '${CONTEXT_GRAPH}' still count nothing after a publish: $(head -c 300 "$body_file")"
+fi
 say "warm-up query answered in ${elapsed}ms"
 limit=8
 calibrated=""
 for step in $(seq 1 30); do
+  log_before="$(log_len)"
   measure "$limit"
-  # curl reports 000 when its own --max-time expired: that size is far too slow.
-  if [ "$code" != "200" ] && ! { [ "$code" = "000" ] && [ "$elapsed" -ge 14000 ]; }; then
-    fail "calibration query (${COMPLETING_ARMS} VALUES lists of ${limit}) returned HTTP ${code} after ${elapsed}ms: $(head -c 300 "$body_file")"
-  fi
   say "calibration step ${step}: ${COMPLETING_ARMS} VALUES lists of ${limit} -> ${elapsed}ms (HTTP ${code})"
   if [ "$code" = "200" ] && [ "$elapsed" -ge "$CALIBRATE_MIN_MS" ] && [ "$elapsed" -le "$max_ok" ]; then calibrated="$limit"; break; fi
-  limit="$(next_limit "$limit" "$elapsed")"
+  next="$(next_limit "$limit" "$elapsed")"
+  if [ "$code" != "200" ]; then
+    # Far too slow: curl gave up on it (000), or the store was restarted under it (503).
+    { [ "$code" = "000" ] || [ "$code" = "503" ]; } && [ "$elapsed" -ge 14000 ] \
+      || fail "calibration query (${COMPLETING_ARMS} VALUES lists of ${limit}) returned HTTP ${code} after ${elapsed}ms: $(head -c 300 "$body_file")"
+    settle "$log_before"
+  fi
+  limit="$next"
 done
 [ -n "$calibrated" ] || fail "could not find a cross-product size taking ${CALIBRATE_MIN_MS}-${max_ok}ms on this node (last size ${limit}, ${elapsed}ms)"
 say "calibrated: ${COMPLETING_ARMS} VALUES lists of ${calibrated} take ${elapsed}ms to complete on node${target_node}"
@@ -259,7 +308,7 @@ abort_secs="$(node -e 'process.stdout.write(String(Number(process.argv[1]) / 100
 say "sending ${ABORT_REQUESTS} reads whose client disconnects after ${ABORT_AFTER_MS}ms (the query takes ~${elapsed}ms, so each is abandoned mid-flight) ..."
 disconnected=0
 for _ in $(seq 1 "$ABORT_REQUESTS"); do
-  read -r code took <<<"$(run_query "$(cross_product "$calibrated" "$COMPLETING_ARMS")" "$abort_secs")"
+  read -r code took <<<"$(cross_product "$calibrated" "$COMPLETING_ARMS" | run_query "$abort_secs")"
   # curl reports 000 when --max-time expires; a 200 means the query beat the abort.
   if [ "$code" = "000" ]; then disconnected=$((disconnected + 1)); fi
 done
@@ -288,7 +337,7 @@ if [ "$restart_seen" = "1" ]; then
   fail "node${target_node} restarted its managed Oxigraph after caller-aborted reads that had completed: $(tail -n "+$(( log_before + 1 ))" "$target_log" | grep -a "$RESTART_LINE" | head -1)"
 fi
 [ "$(listener_pid)" = "$STORE_PID" ] || fail "the Oxigraph listener pid changed from ${STORE_PID} to $(listener_pid) with no logged restart"
-read -r code took <<<"$(run_query 'ASK { ?s ?p ?o }' 20)"
+read -r code took <<<"$(echo 'ASK { ?s ?p ?o }' | run_query 20)"
 [ "$code" = "200" ] || fail "the node could not answer a plain ASK after the abandoned reads (HTTP ${code})"
 say "OK: no supervised-recovery restart, listener pid ${STORE_PID} unchanged, and the store still answers"
 
@@ -303,7 +352,7 @@ fi
 # restarted to reclaim it.
 log_before="$(log_len)"
 say "sending a runaway query (${RUNAWAY_ARMS} VALUES lists of ${calibrated}, at least ${calibrated}^3 times the calibrated cost) and waiting for its client deadline ..."
-read -r code took <<<"$(run_query "$(cross_product "$calibrated" "$RUNAWAY_ARMS")" $(( CLIENT_TIMEOUT_MS / 1000 + 30 )))"
+read -r code took <<<"$(cross_product "$calibrated" "$RUNAWAY_ARMS" | run_query $(( CLIENT_TIMEOUT_MS / 1000 + 30 )))"
 say "the runaway query ended with HTTP ${code} after ${took}ms"
 [ "$code" != "200" ] || fail "the runaway query completed; it must overrun the ${CLIENT_TIMEOUT_MS}ms client deadline (${RUNAWAY_ARMS} VALUES lists of ${calibrated})"
 restarted=0
@@ -325,7 +374,7 @@ done
 say "OK: supervised recovery brought the store back (pid ${STORE_PID} -> ${recovered})"
 healthy=""
 for _ in $(seq 1 15); do
-  read -r code took <<<"$(run_query 'ASK { ?s ?p ?o }' 20)"
+  read -r code took <<<"$(echo 'ASK { ?s ?p ?o }' | run_query 20)"
   [ "$code" = "200" ] && { healthy=1; break; }
   sleep 2
 done
