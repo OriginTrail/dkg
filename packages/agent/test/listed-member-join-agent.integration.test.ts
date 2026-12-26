@@ -473,16 +473,19 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const byHand = await agent.signJoinRequest(contextGraphId, second);
     const remembered = () => intentsOf(agent).get(contextGraphId);
     const byUser = nextRequestOf(agent);
+    // Looked at during the approval and checked after it, which takes an error in this read for a busy store.
+    const onRecord: boolean[] = [];
     let asked: ReturnType<typeof agent.forwardJoinRequest> | undefined;
     const read = agent.readRequesterJoinRequestSummaries.bind(agent);
     vi.spyOn(agent, 'readRequesterJoinRequestSummaries').mockImplementationOnce(async (...args) => {
       const before = await read(...args);
       asked = agent.forwardJoinRequest(contextGraphId, byHand, 'second', curator.agent.peerId);
       await byUser.isWaiting;
-      expect(byUser.isOnRecord(), 'it waits for the approval').toBe(false);
+      onRecord.push(byUser.isOnRecord());
       return before;
     });
     await agent.rememberApprovedAgent(contextGraphId, address, () => false);
+    expect(onRecord, 'it waits for the approval').toEqual([false]);
     expect(await asked).toMatchObject({ delivered: 1 });
     expect(byUser.isOnRecord()).toBe(true);
     expect(remembered()).toBe(second.toLowerCase());
