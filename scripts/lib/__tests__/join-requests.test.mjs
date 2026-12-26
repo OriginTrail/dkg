@@ -47,7 +47,7 @@ test('the node still writes the other lines that the check of a listed member wa
   const written = {
     decidedAgainst: ['dkg-agent-join.ts', '`Join request rejected for "${input.contextGraphId}"`'],
     notAskingAgain: ['listed-member-join.ts', '`The curator of private context graph "${contextGraphId}" rejected the join request of agent `'],
-    nobodyAnswered: ['listed-member-join.ts', '`no node of the curator answered (${asked.size} asked). If '],
+    nobodyAnswered: ['listed-member-join.ts', '`no node of the curator answered (${asked} asked). If '],
     keyLookup: ['sync/on-demand-agents-phonebook.ts', '`On-demand agents phonebook fetch: trigger=${trigger} `'],
   };
   assert.deepEqual(Object.keys(written).sort(), Object.keys(JOIN_LOG).sort());
