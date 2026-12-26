@@ -38,6 +38,7 @@ function joinedNode(promote: () => Promise<void> = async () => undefined) {
   const connected = new Set([CURATOR, MEMBER, OUTSIDER]);
   const refusing = new Set([MEMBER]);
   const asked: string[] = [];
+  const answered: string[] = [];
   const host = {
     config: { rfc64CatalogDeploymentProfile: { networkId: 'otp:20430' } },
     isRfc64JoinDerivedAcceptedAuthorityV1: () => true,
@@ -48,6 +49,7 @@ function joinedNode(promote: () => Promise<void> = async () => undefined) {
           throw new Rfc64PublicCatalogTransportErrorV1('catalog-transport-policy-denied', 'our own policy does not know it');
         }
         if (refusing.has(remotePeerId)) throw new Rfc64PeerRefusedReplayErrorV1('catalog-transport-policy-denied', 'refused');
+        answered.push(remotePeerId);
         return { heads: [] };
       },
     },
@@ -72,6 +74,8 @@ function joinedNode(promote: () => Promise<void> = async () => undefined) {
     },
     forget: () => forgetReplayRefusals(host, GRAPH),
     rounds: () => asked.filter((peer) => peer === CURATOR).length,
+    /** How often the member was asked, and how often it answered. */
+    member: () => [asked, answered].map((peers) => peers.filter((peer) => peer === MEMBER).length),
   };
 }
 
@@ -81,11 +85,14 @@ describe('the requests of a joined member while another member refuses it', () =
     node.recover();
     await vi.advanceTimersByTimeAsync(1_250);
     expect(node.rounds()).toBe(3);
+    expect(node.member()).toEqual([3, 0]);
     node.refusing.clear();
     await vi.advanceTimersByTimeAsync(4_000);
     expect(node.rounds()).toBe(4);
+    expect(node.member()).toEqual([4, 1]);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(node.rounds()).toBe(4);
+    expect(node.member()).toEqual([4, 1]);
     await node.dispatcher.closeAndDrain();
   });
 
@@ -110,17 +117,21 @@ describe('the requests of a joined member while another member refuses it', () =
     expect(node.rounds()).toBe(10);
     await vi.advanceTimersByTimeAsync(60 * 60_000);
     expect(node.rounds()).toBe(10 + 12);
+    expect(node.member()).toEqual([10 + 12, 0]);
     clearInterval(passes);
 
     // Another policy is a reason to wait for that member again.
     node.recover(undefined, `0x${'22'.repeat(32)}`);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(node.rounds()).toBe(10 + 12 + 9);
-    // So is following the graph anew.
-    node.forget();
-    node.recover();
+    node.recover(undefined, `0x${'22'.repeat(32)}`);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
-    expect(node.rounds()).toBe(10 + 12 + 9 + 9);
+    expect(node.rounds()).toBe(10 + 12 + 9 + 1);
+    // So is following the graph anew, also under the same policy.
+    node.forget();
+    node.recover(undefined, `0x${'22'.repeat(32)}`);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(node.rounds()).toBe(10 + 12 + 9 + 1 + 9);
     await node.dispatcher.closeAndDrain();
   });
 
@@ -132,10 +143,40 @@ describe('the requests of a joined member while another member refuses it', () =
     node.recover();
     await vi.advanceTimersByTimeAsync(0);
     expect(node.rounds()).toBe(9);
-    await vi.advanceTimersByTimeAsync(239_000);
+    // The last round is due 240 seconds after the eighth one, which came after 230.25 seconds.
+    await vi.advanceTimersByTimeAsync(235_000);
     expect(node.rounds()).toBe(9);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(node.rounds()).toBe(10);
+    await node.dispatcher.closeAndDrain();
+  });
+
+  it('end after nine rounds also when new demands keep arriving, and each demand makes one', async () => {
+    const node = joinedNode();
+    node.recover();
+    const demands = setInterval(() => node.recover(), 100_000);
+    await vi.advanceTimersByTimeAsync(1_000_000);
+    clearInterval(demands);
+    expect(node.rounds()).toBe(9 + 10);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(node.rounds()).toBe(9 + 10);
+    await node.dispatcher.closeAndDrain();
+  });
+
+  it('ask a member that refuses for the first time in the last round again with the next pass', async () => {
+    const node = joinedNode();
+    node.connected.delete(MEMBER);
+    node.refusing.add('another member');
+    node.connected.add('another member');
+    node.recover();
+    await vi.advanceTimersByTimeAsync(400_000);
+    node.connected.add(MEMBER);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(node.member()).toEqual([1, 0]);
+    node.refusing.delete(MEMBER);
+    node.recover();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(node.member()).toEqual([2, 1]);
     await node.dispatcher.closeAndDrain();
   });
 
@@ -194,11 +235,13 @@ describe('the requests of a joined member while another member refuses it', () =
     const dispatcher = new Rfc64BackgroundWorkDispatcherV1(vi.fn());
     const agent = {};
     const started = Date.now();
+    const quickRetries: boolean[] = [];
     const asked: number[] = [];
     const ask = () => scheduleAcceptedCatalogRecovery(agent, GRAPH, '0x1', {}, {
       schedule: (workKey, work) => { dispatcher.scheduleKeyed(workKey, work); },
       // What comes before the request to the peers fails, and is left out only when no quick retry is left.
       request: async (_signal, { quickRetryLeft }) => {
+        quickRetries.push(quickRetryLeft);
         if (requestMs > 0) {
           if (quickRetryLeft) ask();
           await new Promise((resolve) => { setTimeout(resolve, requestMs); });
@@ -213,6 +256,8 @@ describe('the requests of a joined member while another member refuses it', () =
     const demands = setInterval(ask, 3_000);
     await vi.advanceTimersByTimeAsync(5_500);
     clearInterval(demands);
+    // The short schedule has three more tries: each failed round used up one, and then the peers were asked.
+    expect(quickRetries.slice(0, 4)).toEqual([true, true, true, false]);
     expect(asked.length).toBeGreaterThan(0);
     await dispatcher.closeAndDrain();
   });

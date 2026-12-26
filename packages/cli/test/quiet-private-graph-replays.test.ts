@@ -135,10 +135,12 @@ describe('a member of a private graph that is not registered, while nobody share
     await vi.waitFor(() => expect(node.row()).toMatchObject(READY), 20_000);
     await expectQuiet(node);
     const second = await node.curatorShares('2');
+    node.requests.mockClear();
     // What the timer of the refresh loop does every five minutes.
     Reflect.get(node.agent, 'rfc64PublicCatalogOwnerV1').requestAuthorityRefresh();
-    // Asked for again and again while it is missing.
-    await vi.waitFor(() => expect(node.requests.mock.calls.length).toBeGreaterThanOrEqual(2), 10_000);
+    // Asked for again while it is missing.
+    await vi.waitFor(() => expect(node.askedOf(CURATOR_PEER)).toBeGreaterThanOrEqual(2), 10_000);
+    expect(node.requests.mock.calls.length).toBe(node.askedOf(CURATOR_PEER));
     node.applies(second, first);
     await seconds(5);
     await expectQuiet(node);
