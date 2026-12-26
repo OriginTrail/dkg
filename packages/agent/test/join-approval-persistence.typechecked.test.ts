@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
 import { persistJoinApprovalTransaction } from '../src/join-approval-persistence.js';
-import { projectContextGraphJoinSubscriptionRecord, projectContextGraphSubscriptionPersistence } from '../src/context-graph-subscription-policy.js';
+import {
+  approvedJoinSubscription, JoinApprovalWithdrawnError,
+  projectContextGraphSubscriptionPersistence, projectJoinApprovalSubscriptionRecord,
+} from '../src/context-graph-subscription-policy.js';
+import type { JoinRequestOrigin } from '../src/requester-join-state-record.js';
 import type { ContextGraphMembershipRecord, ContextGraphMembershipStore, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore, ContextGraphSub } from '../src/dkg-agent-types.js';
 
 const membership: ContextGraphMembershipRecord = { contextGraphId: 'cg', principalType: 'node', principalId: 'peer', status: 'active' };
@@ -110,6 +114,106 @@ describe('join approval persistence transaction', () => {
     expect(f.order).toEqual([]);
   });
 
+  it.each([true, false])('stores nothing once the user has chosen otherwise (subscription store: %s)', async (stored) => {
+    const f = fixture();
+    const left = new JoinApprovalWithdrawnError('cg');
+    // The changed subscription would fail the other guard too, as a change to try again after.
+    await expect(persistJoinApprovalTransaction({ ...f.input,
+      subscriptionStore: stored ? f.subscriptionStore : undefined,
+      assertChoiceKept: () => { throw left; },
+      captureSubscriptionGuard: () => () => { throw new Error('changed'); },
+    })).rejects.toBe(left);
+    expect(f.order).toEqual([]);
+  });
+
+  for (const existing of [false, true]) {
+    it(`takes both rows back when the user chose otherwise during the writes, with ${existing ? 'existing' : 'absent'} snapshots`, async () => {
+      const f = fixture(existing);
+      const left = new JoinApprovalWithdrawnError('cg');
+      const assertChoiceKept = () => { if (f.order.length > 0) throw left; };
+      await expect(persistJoinApprovalTransaction({ ...f.input, assertChoiceKept })).rejects.toBe(left);
+      const restore = existing ? 'save' : 'delete';
+      expect(f.order).toEqual(['membership:save', 'subscription:save', `subscription:${restore}`, `membership:${restore}`]);
+      if (existing) {
+        expect(f.membershipStore.upsert).toHaveBeenLastCalledWith(f.oldMember);
+        expect(f.subscriptionStore.save).toHaveBeenLastCalledWith(f.oldSubscription);
+      }
+    });
+  }
+
+  describe('with what the user chose for a graph the node asked to join', () => {
+    type Chosen = Pick<ContextGraphSub, 'subscribed' | 'syncMode'>;
+    const alwaysOn: Chosen = { subscribed: true, syncMode: 'always-on' };
+    const approval = (read: () => Chosen | undefined, origin: JoinRequestOrigin = 'automatic', hasLeft = () => false) => {
+      const subscribed = approvedJoinSubscription('cg', origin, read, hasLeft);
+      if (subscribed === 'withdrawn') throw new Error('nothing to approve');
+      return subscribed;
+    };
+
+    it.each<[string, Chosen | undefined, 'withdrawn' | 'on-demand', string]>([
+      ['has left', undefined, 'withdrawn', 'JoinApprovalWithdrawnError'],
+      ['has unsubscribed', { ...alwaysOn, subscribed: false }, 'withdrawn', 'JoinApprovalWithdrawnError'],
+      ['wants on demand', { ...alwaysOn, syncMode: 'on-demand' }, 'on-demand', 'AbortError'],
+    ])('stores it only while they keep to it: a user who %s', async (_name, change, now, refusal) => {
+      for (const moment of ['before', 'during', 'after'] as const) {
+        const f = fixture();
+        let live: Chosen | undefined = alwaysOn;
+        const chosen = approval(() => live);
+        expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
+        if (moment === 'before') live = change;
+        if (moment === 'during') vi.mocked(f.subscriptionStore.save).mockImplementationOnce(async () => { live = change; });
+        const stored = persistJoinApprovalTransaction({ ...f.input, assertChoiceKept: chosen.assertKept });
+        if (moment === 'after') {
+          await stored;
+          live = change;
+          expect(f.order).toEqual(['membership:save', 'subscription:save']);
+        } else {
+          await expect(stored).rejects.toMatchObject({ name: refusal });
+          expect(f.order).toEqual(moment === 'before' ? [] : ['membership:save', 'subscription:delete', 'membership:delete']);
+        }
+        // What subscribes the graph afterwards goes by the choice of that moment, and the stored one is not rewritten.
+        expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', now]);
+      }
+    });
+
+    it('subscribes for good, whatever is subscribed, when the user sent the request', () => {
+      let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
+      const chosen = approval(() => live, 'manual');
+      live = undefined;
+      expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
+      expect(chosen.assertKept).not.toThrow();
+    });
+
+    it('subscribes for good, but only until they leave, when the node sent the user\'s request again', () => {
+      let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
+      let left = false;
+      const chosen = approval(() => live, 'manual-retry', () => left);
+      const expectKept = () => {
+        expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
+        expect(chosen.assertKept).not.toThrow();
+      };
+      expectKept();
+      // A restart ends an on-demand subscription, and a graph that the node only knows of has none either.
+      for (const row of [undefined, { ...live, subscribed: false }]) {
+        live = row;
+        expectKept();
+      }
+      left = true;
+      expect(chosen.current()).toBe('withdrawn');
+      expect(chosen.assertKept).toThrow(JoinApprovalWithdrawnError);
+      // Subscribed again, whoever saw it first.
+      live = { subscribed: true, syncMode: 'on-demand' };
+      expectKept();
+    });
+
+    it.each<[JoinRequestOrigin, Chosen | undefined, boolean]>([
+      ['automatic', undefined, false], ['automatic', { ...alwaysOn, subscribed: false }, false],
+      ['manual-retry', undefined, true], ['manual-retry', { ...alwaysOn, subscribed: false }, true],
+    ])('has nothing to approve for a request of origin %s with %o, left: %s', (origin, live, left) => {
+      expect(approvedJoinSubscription('cg', origin, () => live, () => left)).toBe('withdrawn');
+    });
+  });
+
   it('does not write after a snapshot read fails', async () => {
     const f = fixture();
     const failure = new Error('read failed');
@@ -124,8 +228,26 @@ describe('join approval persistence transaction', () => {
     const expected = { id: 'cg', name: 'name', subscribed: true, synced: true,
       sharedMemorySynced: true, metaSynced: true, onChainId: '5', onChainHash: 'hash',
       lastReconciledOrdinal: 7, coreHosted: true, syncScoped: true };
-    expect(projectContextGraphJoinSubscriptionRecord('cg', sub)).toEqual(expected);
+    expect(projectJoinApprovalSubscriptionRecord('cg', sub)).toEqual(expected);
     expect(projectContextGraphSubscriptionPersistence({ contextGraphId: 'cg', subscription: sub, syncScoped: true }))
       .toEqual({ action: 'save', persistMemberIntent: true, record: expected });
+  });
+
+  it('stores an approved on-demand subscription only as the hosting of a Core', () => {
+    const onDemand: ContextGraphSub = { name: 'name', syncMode: 'on-demand', subscribed: true, synced: true,
+      sharedMemorySynced: true, metaSynced: true, onChainId: '5', onChainHash: 'hash', lastReconciledOrdinal: 7 };
+    expect(projectJoinApprovalSubscriptionRecord('cg', onDemand)).toBeNull();
+    expect(projectJoinApprovalSubscriptionRecord('cg', { ...onDemand, coreHosted: true })).toEqual({
+      id: 'cg', name: 'name', subscribed: false, synced: false, sharedMemorySynced: false, metaSynced: false,
+      onChainId: '5', onChainHash: 'hash', lastReconciledOrdinal: 7, coreHosted: true, syncScoped: false,
+    });
+  });
+
+  it('neither reads nor writes the subscription store when there is no row to store', async () => {
+    const f = fixture(true);
+    const changed = () => { throw new Error('changed'); };
+    await persistJoinApprovalTransaction({ ...f.input, subscriptionRecord: null, captureSubscriptionGuard: () => changed });
+    expect(f.order).toEqual(['membership:save']);
+    for (const call of Object.values(f.subscriptionStore)) expect(call).not.toHaveBeenCalled();
   });
 });

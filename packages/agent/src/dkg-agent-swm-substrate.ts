@@ -418,8 +418,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (options?.deferWireAdoption !== true) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
     const subscription = this.installContextGraphSubscription(contextGraphId, options);
     this.contextGraphSubscriptionActivations.replaceLiveIntent(contextGraphId, subscription);
-    // An explicit subscribe, not a start-up restore: the graph is in use here (#3251).
-    if (options?.persist !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
+    // An explicit subscribe, not a start-up restore: the graph is in use here (#3251), so its user has not left it.
+    if (options?.persist !== false) { this.recentSharedMemoryPulls?.noteActivity(contextGraphId); this.noteGraphLeft(contextGraphId, false); }
     return subscription;
   }
 
@@ -463,6 +463,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     // holders: ask for one bounded fetch. Startup rehydration subscribes
     // through here too. The request is O(1) and does its checks detached.
     this.requestOnDemandAgentsPhonebook(contextGraphId, 'subscribe');
+    this.requestListedMemberJoin(contextGraphId); // A member added by wallet address joins by itself (#2862).
     return subscription;
   }
 
@@ -608,6 +609,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   unsubscribeFromContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
     this.removeContextGraphSubscriptionNetwork(contextGraphId, options);
     this.contextGraphSubscriptionActivations.unsubscribe(contextGraphId);
+    if (options?.supersededBy === undefined) this.noteGraphLeft(contextGraphId, true);
   }
 
   /** Internal rollback primitive: removes network effects while retaining the activation owner. */
