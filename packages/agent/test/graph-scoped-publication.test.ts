@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { AtomicAssetReplacement, TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 import { executeGraphScopedPublication } from '../src/sync/requester/graph-scoped-publication.js';
-import { prepareGraphScopedReplacementUnderLock, type HeldCopy } from '../src/sync/requester/graph-scoped-replacement.js';
+import { prepareGraphScopedReplacementUnderLock, type HeldCopy, type HeldCopyComparison } from '../src/sync/requester/graph-scoped-replacement.js';
 vi.mock('../src/sync/requester/graph-scoped-replacement.js', () => ({ prepareGraphScopedReplacementUnderLock: vi.fn() }));
 afterEach(() => vi.resetAllMocks());
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
@@ -55,14 +55,14 @@ it('skips the write only when the caller allows it, every member is held, and th
     assertCurrent: () => {}, requireCurrentMetadata: true, stale: () => 'stale' as const, complete: () => 'applied' as const };
   const publish = vi.fn(async () => {});
   const quarantine = vi.fn(async () => {});
-  const unchanged = () => 'unchanged' as const;
+  const heldCopy = { compare: 'exact', unchanged: () => 'unchanged' } as const;
 
   const compared = () => vi.mocked(prepareGraphScopedReplacementUnderLock).mock.calls.splice(0).map(([{ compareHeldCopy }]) => compareHeldCopy);
-  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, unchanged })).resolves.toBe('unchanged');
+  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, heldCopy })).resolves.toBe('unchanged');
   expect(publish).not.toHaveBeenCalled();
   expect(compared()).toEqual(['exact', 'exact']);
   // Only a caller that counts what it writes has the content compared.
-  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, unchanged, countContent: true })).resolves.toBe('unchanged');
+  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, heldCopy: { ...heldCopy, compare: 'content' } })).resolves.toBe('unchanged');
   expect(publish).not.toHaveBeenCalled();
   expect(compared()).toEqual(['content', 'content']);
   // Without the caller's leave the stored copies are not even compared.
@@ -70,29 +70,36 @@ it('skips the write only when the caller allows it, every member is held, and th
   expect(publish).toHaveBeenCalledTimes(1);
   expect(compared()).toEqual([undefined, undefined]);
   // One member that is not held writes every member, as before.
-  copies[1] = 'other';
-  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, unchanged })).resolves.toBe('applied');
+  copies[1] = 'unknown';
+  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, heldCopy })).resolves.toBe('applied');
   expect(publish).toHaveBeenLastCalledWith(replacements, {});
   // A binding that changed meanwhile is written and quarantined, as before.
   copies[1] = 'exact';
-  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, unchanged, shouldQuarantineCommitted: () => true }))
+  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, heldCopy, shouldQuarantineCommitted: () => true }))
     .resolves.toBe('quarantined');
   expect(publish).toHaveBeenCalledTimes(3);
   expect(quarantine).toHaveBeenCalledOnce();
 });
-it.each<[HeldCopy, boolean]>([['other', true], ['same-values', false], ['unknown', false]])(
-  'writes every member when one stored copy is %s, and says whether that added content: %s', async (copy, contentAdded) => {
-    vi.mocked(prepareGraphScopedReplacementUnderLock).mockImplementation(async ({ asset }) => {
-      const index = assets.findIndex(a => a.ual === asset.ual);
-      return { replacement: replacements[index]!, heldCopy: index === 0 ? 'exact' : copy };
-    });
-    const publish = vi.fn(async () => {});
-    const complete = vi.fn((_contentAdded: boolean) => 'applied' as const);
-    await expect(executeGraphScopedPublication({
-      store: { getPressureSnapshot: () => ({ normalInflightLimit: 2 }) } as TripleStore, assets, options: {}, assertCurrent: () => {},
-      requireCurrentMetadata: true, stale: () => 'stale' as const, complete, unchanged: () => 'unchanged' as const,
-      publish, quarantine: async () => {},
-    })).resolves.toBe('applied');
-    expect(publish).toHaveBeenCalledExactlyOnceWith(replacements, {});
-    expect(complete).toHaveBeenCalledExactlyOnceWith(contentAdded);
+it.each<{ copy: HeldCopy; compare?: HeldCopyComparison; contentAdded: boolean }>([
+  { copy: 'other', compare: 'content', contentAdded: true },
+  { copy: 'same-values', compare: 'content', contentAdded: false },
+  { copy: 'unknown', compare: 'content', contentAdded: false },
+  { copy: 'other', compare: 'exact', contentAdded: false },
+  { copy: 'other', contentAdded: false },
+])('writes every member when one stored copy is $copy, and with comparison $compare says that this added content: $contentAdded', async ({ copy, compare, contentAdded }) => {
+  // As the preparation does: only a comparison of the content tells more of a copy than whether it is exact.
+  vi.mocked(prepareGraphScopedReplacementUnderLock).mockImplementation(async ({ asset, compareHeldCopy }) => {
+    const index = assets.findIndex(a => a.ual === asset.ual);
+    const compared = index === 0 && compareHeldCopy ? 'exact' : compareHeldCopy === 'content' ? copy : 'unknown';
+    return { replacement: replacements[index]!, heldCopy: compared };
   });
+  const publish = vi.fn(async () => {});
+  const complete = vi.fn((_contentAdded: boolean) => 'applied' as const);
+  await expect(executeGraphScopedPublication({
+    store: { getPressureSnapshot: () => ({ normalInflightLimit: 2 }) } as TripleStore, assets, options: {}, assertCurrent: () => {},
+    requireCurrentMetadata: true, stale: () => 'stale' as const, complete, publish, quarantine: async () => {},
+    heldCopy: compare && { compare, unchanged: () => 'unchanged' as const },
+  })).resolves.toBe('applied');
+  expect(publish).toHaveBeenCalledExactlyOnceWith(replacements, {});
+  expect(complete).toHaveBeenCalledExactlyOnceWith(contentAdded);
+});

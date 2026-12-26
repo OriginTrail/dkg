@@ -2,7 +2,19 @@
 import { removeCopyOfReplacedVersion, withMaterializationLocks } from '@origintrail-official/dkg-publisher';
 import { storeLaneInflightLimit, type AtomicAssetReplacement, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset, GraphScopedMaterializationOutcome } from './graph-scoped-materialization.js';
-import { prepareGraphScopedReplacementUnderLock, type HeldCopy } from './graph-scoped-replacement.js';
+import { prepareGraphScopedReplacementUnderLock, type HeldCopy, type HeldCopyComparison } from './graph-scoped-replacement.js';
+
+/** What a publication does with the copies that the store already holds of the same versions. */
+export interface HeldCopyPolicy<T> {
+  /** How closely they are compared. Telling whether the write adds content can read more of them. */
+  readonly compare: HeldCopyComparison;
+  /**
+   * The outcome when every asset is a same-version replay the store already
+   * holds exactly: nothing is written. A binding that changed meanwhile still
+   * writes and quarantines, as for any other copy.
+   */
+  unchanged(): T;
+}
 
 /** One physical publication lifetime for singleton and grouped recovery. */
 export async function executeGraphScopedPublication<T extends GraphScopedMaterializationOutcome>(params: {
@@ -10,16 +22,10 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
   assertCurrent(): void; shouldQuarantineCommitted?(): boolean;
   lockAlreadyHeldByCaller?: boolean; requireCurrentMetadata: boolean;
   stale(): T;
-  /** `contentAdded`: an asset's stored copy is known to have lacked content that was written now. Says so of a replay only with `countContent`. */
+  /** `contentAdded`: an asset's stored copy is known to have lacked content that was written now. Of a replay, only a comparison of the content tells. */
   complete(contentAdded: boolean): T;
-  /**
-   * Given, the outcome when every asset is a same-version replay the store
-   * already holds exactly: nothing is written. A binding that changed
-   * meanwhile still writes and quarantines, as for any other copy.
-   */
-  unchanged?(): T;
-  /** Compare the stored copies closely enough to tell what the write adds, which can read more of them. */
-  countContent?: boolean;
+  /** Without it, every asset is written and no stored copy is compared. */
+  heldCopy?: HeldCopyPolicy<T>;
   publish(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
   quarantine(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
 }): Promise<T | 'quarantined'> {
@@ -36,7 +42,7 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
       const prepared = await Promise.allSettled(assets.slice(offset, offset + width).map(asset =>
         prepareGraphScopedReplacementUnderLock({ store: params.store, asset, options,
           assertCurrent, requireCurrentMetadata: params.requireCurrentMetadata,
-          compareHeldCopy: params.countContent ? 'content' : params.unchanged && 'exact' })));
+          compareHeldCopy: params.heldCopy?.compare })));
       for (const result of prepared) {
         if (result.status === 'rejected') throw result.reason;
         if (!result.value) return params.stale();
@@ -45,8 +51,8 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
       }
     }
     assertCurrent();
-    if (params.unchanged && heldCopies.every(copy => copy === 'exact') && !params.shouldQuarantineCommitted?.()) {
-      return params.unchanged();
+    if (params.heldCopy && heldCopies.every(copy => copy === 'exact') && !params.shouldQuarantineCommitted?.()) {
+      return params.heldCopy.unchanged();
     }
     for (const asset of assets) {
       await removeCopyOfReplacedVersion(params.store, asset);

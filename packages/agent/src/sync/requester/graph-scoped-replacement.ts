@@ -16,6 +16,9 @@ import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js
  */
 export type HeldCopy = 'exact' | 'same-values' | 'other' | 'unknown';
 
+/** How closely a stored copy is compared: only whether it is `exact`, or also whether the write adds or repairs `content`. */
+export type HeldCopyComparison = 'exact' | 'content';
+
 export interface PreparedGraphScopedReplacement {
   readonly replacement: AtomicAssetReplacement;
   readonly heldCopy: HeldCopy;
@@ -25,11 +28,8 @@ export interface PreparedGraphScopedReplacement {
 export async function prepareGraphScopedReplacementUnderLock(params: {
   store: TripleStore; asset: VerifiedGraphScopedAsset; options: QueryOptions;
   assertCurrent: () => void; requireCurrentMetadata: boolean;
-  /**
-   * On a same-version replay, read the stored copy and compare it with the replacement: only whether
-   * it is `exact`, or also whether writing the replacement adds or repairs `content`.
-   */
-  compareHeldCopy?: 'exact' | 'content';
+  /** On a same-version replay, read the stored copy and compare it this closely with the replacement. */
+  compareHeldCopy?: HeldCopyComparison;
 }): Promise<PreparedGraphScopedReplacement | undefined> {
   const { store, asset, options, assertCurrent, requireCurrentMetadata } = params;
   assertCurrent();

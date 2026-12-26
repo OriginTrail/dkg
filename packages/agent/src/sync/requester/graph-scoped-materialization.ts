@@ -368,7 +368,7 @@ export async function materializeVerifiedGraphScopedAsset(params: HeldCopyOption
       if (contentAdded) onContentAdded?.();
       return 'applied';
     },
-    ...(keepHeldCopy ? { unchanged: () => 'unchanged' as const, countContent: onContentAdded !== undefined } : {}),
+    heldCopy: keepHeldCopy ? { compare: onContentAdded ? 'content' : 'exact', unchanged: () => 'unchanged' } : undefined,
     publish: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic data/metadata replacement'),
     quarantine: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic stale-binding quarantine'),
   });
