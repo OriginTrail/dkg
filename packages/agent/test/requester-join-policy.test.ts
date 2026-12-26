@@ -2,7 +2,8 @@
 /** The one rule for a join request that goes on record, made by the user or by the node itself (#2862). */
 import { describe, expect, it, vi } from 'vitest';
 import {
-  automaticJoinRequestResult, pendingJoinRequest, type AutomaticJoinRequestResult, type JoinRequestBy, type JoinRequestDelivery,
+  automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, type AutomaticJoinRequestResult, type JoinRequestDelivery,
+  type PendingJoinRequest,
 } from '../src/requester-join-policy.js';
 import { requesterJoinRequestSummary, type RequesterJoinRequestState } from '../src/requester-join-state-record.js';
 
@@ -13,8 +14,7 @@ const open = (over: Partial<RequesterJoinRequestState> = {}): RequesterJoinReque
 });
 /** Another agent, which the user picked third. */
 const REQUESTS = [requesterJoinRequestSummary('0xother', open({ origin: 'manual', choice: 3 }))];
-const manual: JoinRequestBy = { kind: 'manual' };
-const automatic = (isNext = true) => ({ kind: 'automatic' as const, isNext: vi.fn(() => isNext), isWanted: () => true });
+const automatic = (isNext = true) => automaticJoinRequest(() => isNext);
 
 describe('what goes on record for a join request', () => {
   it.each<[string, RequesterJoinRequestState | null]>([
@@ -23,7 +23,9 @@ describe('what goes on record for a join request', () => {
     ['an approval', open({ status: 'approved', curatorAgentAddress: '0xcurator' })],
     ['a rejection of another one', open({ status: 'rejected', requestGeneration: generation(2) })],
   ])('the user\'s own replaces %s, and is their last choice', (_what, previous) => {
-    expect(pendingJoinRequest(REQUEST, manual, previous, REQUESTS))
+    // Its type says that it always goes on record.
+    const pending: PendingJoinRequest = manualJoinRequest(REQUEST, previous, REQUESTS);
+    expect(pending)
       .toEqual({ kind: 'pending', state: { ...REQUEST, status: 'pending', origin: 'manual', choice: 4 } });
   });
 
@@ -36,22 +38,22 @@ describe('what goes on record for a join request', () => {
     ['the user\'s once more', open({ origin: 'manual-retry', choice: 2, curatorPeerId: 'b' }), { origin: 'manual-retry', choice: 2 }],
     ['one of an earlier version, whose node is not known', open({ origin: 'manual', curatorPeerId: undefined }), { origin: 'manual-retry' }],
   ])('the node sends %s', (_what, previous, state) => {
-    const by = automatic();
-    const pending = pendingJoinRequest(REQUEST, by, previous, REQUESTS);
+    const isNext = vi.fn(() => true);
+    const pending = automaticJoinRequest(isNext)(REQUEST, previous, REQUESTS);
     expect(pending).toStrictEqual({ kind: 'pending', state: { ...REQUEST, status: 'pending', ...state } });
-    expect(by.isNext.mock.calls).toEqual([[REQUESTS]]);
+    expect(isNext.mock.calls).toEqual([[REQUESTS]]);
   });
 
   it('the node drops one that was decided, then one that no longer comes next, then one in place of an open request', () => {
     const other = generation(2);
     for (const status of ['approved', 'rejected'] as const) {
       for (const requestGeneration of [REQUEST.requestGeneration, other]) {
-        expect(pendingJoinRequest(REQUEST, automatic(false), open({ status, requestGeneration }), REQUESTS)).toEqual({ kind: 'decided', status });
+        expect(automatic(false)(REQUEST, open({ status, requestGeneration }), REQUESTS)).toEqual({ kind: 'decided', status });
       }
     }
-    expect(pendingJoinRequest(REQUEST, automatic(false), open({ requestGeneration: other }), REQUESTS)).toEqual({ kind: 'superseded' });
-    expect(pendingJoinRequest(REQUEST, automatic(false), null, REQUESTS)).toEqual({ kind: 'superseded' });
-    expect(pendingJoinRequest(REQUEST, automatic(), open({ requestGeneration: other }), REQUESTS)).toEqual({ kind: 'unrepeatable' });
+    expect(automatic(false)(REQUEST, open({ requestGeneration: other }), REQUESTS)).toEqual({ kind: 'superseded' });
+    expect(automatic(false)(REQUEST, null, REQUESTS)).toEqual({ kind: 'superseded' });
+    expect(automatic()(REQUEST, open({ requestGeneration: other }), REQUESTS)).toEqual({ kind: 'unrepeatable' });
   });
 });
 

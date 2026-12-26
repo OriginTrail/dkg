@@ -14,7 +14,7 @@ import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.js';
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
 import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
-import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS, type AutomaticJoinRequest } from '../../src/requester-join-policy.js';
+import { automaticJoinRequest, LISTED_MEMBER_JOIN_DECISION_WAIT_MS, type AutomaticJoinRequest } from '../../src/requester-join-policy.js';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 
 const NAME = 'http://schema.org/name';
@@ -226,7 +226,7 @@ export const unconditionally: AutomaticJoinRequest = { isNext: always, isWanted:
 export const startAutomatic = (
   agent: DKGAgent, contextGraphId: string, address: string, generation: string, curatorPeerId: string,
 ) => agent.setRequesterJoinRequestPending(
-  contextGraphId, address, generation, curatorPeerId, undefined, { kind: 'automatic', ...unconditionally },
+  contextGraphId, address, generation, curatorPeerId, undefined, automaticJoinRequest(always),
 );
 
 /**
