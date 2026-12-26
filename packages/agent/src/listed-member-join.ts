@@ -23,7 +23,7 @@
  * stops at a decision on a listed agent.
  *
  * The agent the user asked for by hand comes before one the node chose
- * (`joinRequestOfUser`), also once the node's was approved: the node goes on
+ * (`nextJoinStep`), also once the node's was approved: the node goes on
  * with a listed one, and while the list does not name it, asks for nobody else
  * and looks again, because the curator may still add it. One whose key this node
  * does not hold is left to the user. If the curator rejected it, the node still
@@ -32,9 +32,10 @@
  */
 
 import {
-  joinRequestOfUser, type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type IsNextJoinRequest,
+  LISTED_MEMBER_JOIN_DECISION_WAIT_MS, nextJoinStep,
+  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type IsNextJoinRequest, type JoinObstacle,
 } from './requester-join-policy.js';
-import type { RequesterJoinRequestStatus, RequesterJoinRequestSummary } from './requester-join-state-record.js';
+import type { RequesterJoinRequestSummary } from './requester-join-state-record.js';
 import { SubscriptionRetryExecutor } from './subscription-retry-executor.js';
 
 /**
@@ -54,13 +55,6 @@ export const LISTED_MEMBER_JOIN_RETRY_DELAYS_MS: readonly number[] = Object.free
  * it.
  */
 export const LISTED_MEMBER_JOIN_SLOW_DELAY_MS = 3_600_000;
-/**
- * The least time a request gets before it is sent again, also when the graph is
- * subscribed again or the node restarts, and also when the user sent it. The
- * curator is told of it each time. It stays the same request, so a decision on
- * its way counts whichever time it was sent.
- */
-export const LISTED_MEMBER_JOIN_DECISION_WAIT_MS = 60_000;
 /** Graphs worked on at the same time: a restart restores all subscriptions at once. */
 export const LISTED_MEMBER_JOIN_MAX_CONCURRENT = 2;
 
@@ -137,84 +131,23 @@ interface Unfinished {
 
 const DONE: Outcome = Object.freeze({ kind: 'done' });
 
-/** What this node's own requests leave to do for a graph that lists some of its agents. */
-type NextStep =
-  /** `again`: it repeats a request that no curator decided on. */
-  | { readonly kind: 'ask'; readonly agentAddress: string; readonly again: boolean }
-  /** That request has not had its time yet. */
-  | { readonly kind: 'wait'; readonly forMs: number }
-  | { readonly kind: 'resume'; readonly agentAddress: string }
-  /** The user asked for this agent, which is not one of them. Until the curator adds it, no other is asked for. */
-  | { readonly kind: 'unlisted'; readonly agentAddress: string; readonly notice: string }
-  /** Only the user can go on: the curator rejected the request that counts, or this node cannot sign for its agent. */
-  | { readonly kind: 'stop'; readonly notice: string };
-
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** What is left of the time a request gets for a decision. */
-function decisionTimeLeft(sentAt: number | undefined): number {
-  const elapsed = sentAt === undefined ? Infinity : Date.now() - sentAt;
-  // A time that is still to come says nothing: the clock was set back. It must not hold the graph up until then.
-  return elapsed < 0 ? 0 : Math.max(0, LISTED_MEMBER_JOIN_DECISION_WAIT_MS - elapsed);
-}
-
-/** The one rule for it. What it chooses is asked again at the moment it takes effect. */
-function nextStep(
-  contextGraphId: string,
-  listed: readonly [string, ...string[]],
-  requests: readonly RequesterJoinRequestSummary[],
-  holdsKeyOf: ListedMemberJoinDeps['holdsKeyOf'],
-): NextStep {
-  const place = new Map(listed.map((address, index) => [address.toLowerCase(), index]));
-  const placeOf = ({ agentAddress }: RequesterJoinRequestSummary) => place.get(agentAddress.toLowerCase()) ?? -1;
-  const isListed = (request: RequesterJoinRequestSummary) => placeOf(request) !== -1;
-  // Agents that are not listed first, then the list's order: it begins with the agent remembered for this graph.
-  const byPlace = [...requests].sort((a, b) => placeOf(a) - placeOf(b));
-  const ofListed = byPlace.filter(isListed);
-  const ofUser = byPlace.filter(({ agentChosenByUser }) => agentChosenByUser);
-  const firstWith = (status: RequesterJoinRequestStatus, among: readonly RequesterJoinRequestSummary[]) => (
-    among.find((request) => request.status === status)
-  );
-  // The first of these says what comes next.
-  const request = joinRequestOfUser(byPlace)
-    ?? firstWith('approved', ofListed)
-    // Once the curator rejected what the user asked for, only the user asks again, for whichever agent.
-    ?? firstWith('rejected', ofUser)
-    ?? firstWith('pending', ofListed)
-    ?? firstWith('rejected', ofListed);
-  if (request === undefined) return { kind: 'ask', agentAddress: listed[0], again: false };
-  const { agentAddress, status } = request;
+/** What the user reads when only they or the curator can go on. `listed` is this node's agent on the member list. */
+function noticeOf(contextGraphId: string, listed: string, { reason, agentAddress, status }: JoinObstacle): string {
   const byHand = 'use "dkg context-graph request-join" with the peer id of the curator\'s node';
-  if (!isListed(request)) {
-    const had = { approved: 'was approved for', pending: 'asked to join', rejected: 'was rejected for' }[status];
-    const asked = `Agent ${agentAddress} ${had} private context graph "${contextGraphId}"`;
-    if (!holdsKeyOf(agentAddress)) {
-      return {
-        kind: 'stop',
-        notice: `${asked}, but this node does not hold its key, so it cannot go on by itself. `
-          + `To join with agent ${listed[0]}, which is on the member list, ${byHand}`,
-      };
-    }
-    const notice = `${asked}, but its member list names agent ${listed[0]}. To join with that agent, ${byHand}`;
-    if (status === 'rejected') return { kind: 'stop', notice };
-    return {
-      kind: 'unlisted', agentAddress,
-      notice: `${notice}. Otherwise this node goes on with agent ${agentAddress} once the list names it`,
-    };
-  }
-  switch (status) {
-    case 'approved':
-      return { kind: 'resume', agentAddress };
-    case 'pending': {
-      const forMs = decisionTimeLeft(request.sentAt);
-      return forMs > 0 ? { kind: 'wait', forMs } : { kind: 'ask', agentAddress, again: true };
-    }
+  const had = { approved: 'was approved for', pending: 'asked to join', rejected: 'was rejected for' }[status];
+  const asked = `Agent ${agentAddress} ${had} private context graph "${contextGraphId}"`;
+  switch (reason) {
     case 'rejected':
-      return {
-        kind: 'stop',
-        notice: `The curator of private context graph "${contextGraphId}" rejected the join request of agent `
-          + `${agentAddress}, which is on its member list. To ask again, ${byHand}`,
-      };
+      return `The curator of private context graph "${contextGraphId}" rejected the join request of agent `
+        + `${agentAddress}, which is on its member list. To ask again, ${byHand}`;
+    case 'key-elsewhere':
+      return `${asked}, but this node does not hold its key, so it cannot go on by itself. `
+        + `To join with agent ${listed}, which is on the member list, ${byHand}`;
+    case 'unlisted':
+      return `${asked}, but its member list names agent ${listed}. To join with that agent, ${byHand}${status === 'rejected' ? ''
+        : `. Otherwise this node goes on with agent ${agentAddress} once the list names it`}`;
   }
 }
 
@@ -311,13 +244,13 @@ export class ListedMemberJoiner {
   async #joinListed(contextGraphId: string, graph: WaitingGraph, listed: readonly [string, ...string[]]): Promise<Outcome> {
     const deps = this.#deps;
     const signal = this.#signal;
-    const next = nextStep(contextGraphId, listed, await deps.joinRequests(contextGraphId), deps.holdsKeyOf);
+    const next = nextJoinStep(listed, await deps.joinRequests(contextGraphId), deps.holdsKeyOf);
     if (next.kind === 'stop') {
-      deps.log.info(next.notice);
+      deps.log.info(noticeOf(contextGraphId, listed[0], next));
       return DONE;
     }
-    if (next.kind === 'unlisted') {
-      if (graph.toldUnlisted !== next.agentAddress) deps.log.info(next.notice);
+    if (next.kind === 'look-again') {
+      if (graph.toldUnlisted !== next.agentAddress) deps.log.info(noticeOf(contextGraphId, listed[0], next));
       graph.toldUnlisted = next.agentAddress;
       return { kind: 'unlisted', tell: false, reason: `the user asked for agent ${next.agentAddress}, which its member list does not name` };
     }
@@ -329,7 +262,7 @@ export class ListedMemberJoiner {
     const isWanted = () => !signal.aborted && deps.isWaiting(contextGraphId);
     const isNext: IsNextJoinRequest = (requests) => {
       if (!isWanted()) return false;
-      const now = nextStep(contextGraphId, listed, requests, deps.holdsKeyOf);
+      const now = nextJoinStep(listed, requests, deps.holdsKeyOf);
       return now.kind === next.kind && now.agentAddress === agentAddress;
     };
     // Nothing failed, and the next attempt goes by what happened.

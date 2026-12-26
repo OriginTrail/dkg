@@ -14,8 +14,7 @@ import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.js';
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
 import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
-import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../../src/listed-member-join.js';
-import type { AutomaticJoinRequest } from '../../src/requester-join-policy.js';
+import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS, type AutomaticJoinRequest } from '../../src/requester-join-policy.js';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 
 const NAME = 'http://schema.org/name';

@@ -2,7 +2,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ListedMemberJoiner,
-  LISTED_MEMBER_JOIN_DECISION_WAIT_MS,
   LISTED_MEMBER_JOIN_MAX_CONCURRENT,
   LISTED_MEMBER_JOIN_RETRY_DELAYS_MS,
   LISTED_MEMBER_JOIN_SLOW_DELAY_MS,
@@ -12,6 +11,7 @@ import {
   type ListedMemberResolution,
 } from '../src/listed-member-join.js';
 import { curatorPeerCandidates, type CuratorPeerDiscovery } from '../src/curator-peer-candidates.js';
+import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../src/requester-join-policy.js';
 import type { RequesterJoinRequestSummary } from '../src/requester-join-state-record.js';
 
 const GRAPH = '0x1111111111111111111111111111111111111111/notes';
