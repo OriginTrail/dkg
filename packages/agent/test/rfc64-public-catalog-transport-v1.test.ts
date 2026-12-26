@@ -27,6 +27,7 @@ import {
   RFC64_PUBLIC_CATALOG_HEAD_REPLAY_KIND_V1,
   RFC64_PUBLIC_CATALOG_HEAD_REPLAY_PROTOCOL_V1,
   RFC64_PUBLIC_CATALOG_HEAD_REPLAY_PROTOCOL_V2,
+  Rfc64PeerRefusedReplayErrorV1,
   Rfc64PublicCatalogTransportV1,
   encodeRfc64PublicCatalogHeadAnnouncementV1,
   encodeRfc64PublicCatalogHeadReplayCompletionV2,
@@ -632,8 +633,9 @@ describe('RFC-64 author catalog transport v1', () => {
       wait,
     });
 
-    await expect(requester.requestCatalogHeadReplay('provider-peer', replayRequest()))
-      .rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
+    const refusal = await requester.requestCatalogHeadReplay('provider-peer', replayRequest()).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(Rfc64PeerRefusedReplayErrorV1);
+    expect(refusal).toMatchObject({ code: 'catalog-transport-policy-denied' });
     expect(send).toHaveBeenCalledOnce();
     expect(wait).not.toHaveBeenCalled();
   });
@@ -650,8 +652,10 @@ describe('RFC-64 author catalog transport v1', () => {
       policyDigest: POLICY_DIGEST,
     }) : null);
 
-    await expect(requester.requestCatalogHeadReplay('provider-peer', replayRequest()))
-      .rejects.toMatchObject({ code: 'catalog-transport-policy-denied' });
+    // Our own policy said no here, not the peer.
+    const denial = await requester.requestCatalogHeadReplay('provider-peer', replayRequest()).catch((error: unknown) => error);
+    expect(denial).not.toBeInstanceOf(Rfc64PeerRefusedReplayErrorV1);
+    expect(denial).toMatchObject({ code: 'catalog-transport-policy-denied' });
     expect(send).toHaveBeenCalledOnce();
     expect(wait).toHaveBeenCalledOnce();
   });

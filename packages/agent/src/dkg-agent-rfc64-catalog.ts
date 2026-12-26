@@ -2,6 +2,9 @@ import { captureCatalogSelection } from './internal/catalog-selection-transition
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
+import { forgetRefusingPeer, forgetReplayRefusals, noteReplayAnswer } from './internal/refused-replay-peers.js';
+import { scheduleAcceptedCatalogRecovery } from './internal/accepted-catalog-recovery.js';
+import { beginMemberListWatch, forgetMemberList, memberListFacts, watchMemberLists } from './internal/member-list-watch.js';
 import { createCatalogReplayTransportV1, type CatalogReplayTransportV1 } from './rfc64/catalog-replay-transport-v1.js';
 import { Rfc64CatalogReplayRunReporterV1 } from './rfc64/catalog-replay-run-reporter-v1.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -407,23 +410,6 @@ const RFC64_SCHEDULED_RESPONSIBILITY_QUIET_MS_V1 = 25;
 const RFC64_SCHEDULED_RESPONSIBILITY_MAX_COALESCE_MS_V1 = 1_000;
 const RFC64_SCHEDULED_RESPONSIBILITY_RETRY_MS_V1 = 30_000;
 const RFC64_SCHEDULED_FINALIZED_ABSENCE_RETRY_DELAYS_MS_V1 = Object.freeze([
-  30_000,
-  60_000,
-  120_000,
-  240_000,
-]);
-const RFC64_AUTHORITY_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1 = Object.freeze([
-  250,
-  1_000,
-  4_000,
-]);
-/**
- * A join-approved replica can accept its policy before its providers have the
- * roster that names it. Only that replica keeps asking for this long.
- */
-const RFC64_JOIN_DERIVED_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1 = Object.freeze([
-  ...RFC64_AUTHORITY_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1,
-  15_000,
   30_000,
   60_000,
   120_000,
@@ -906,11 +892,13 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             contextGraphId: contextGraphId as ContextGraphIdV1,
             ...(signal === undefined ? {} : { signal }),
           });
+          noteReplayAnswer(this, contextGraphId, remotePeerId, true);
           return Object.freeze({
             status: 'completed' as const,
             targets: completion.heads,
           });
         } catch (error) {
+          noteReplayAnswer(this, contextGraphId, remotePeerId, this.isRfc64JoinDerivedAcceptedAuthorityV1(contextGraphId), error);
           if (
             error instanceof Rfc64PublicCatalogTransportErrorV1
             && error.code === 'catalog-transport-policy-denied'
@@ -2086,6 +2074,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     const publishSelection = captureCatalogSelection(this, this.config, contextGraphId,
       { kind: 'responsibility', removing: reason === null });
     const transition = registry.setResponsibility(contextGraphId, reason);
+    if (!transition.next.active) forgetReplayRefusals(this, contextGraphId);
+    if (!this.subscribedContextGraphs.has(contextGraphId)) forgetMemberList(this, contextGraphId);
+    else if (transition.next.responsibilityReason === 'private-membership') beginMemberListWatch(this, contextGraphId);
     publishSelection?.(transition);
     // Authority acceptance has its own wake; responsibility only wakes on activation.
     if (transition.changed && transition.next.active && transition.next.mode !== 'legacy') {
@@ -3378,55 +3369,14 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       retryIncompletePrivate?: boolean;
     }> = {},
   ): void {
-    const awaitsProviderAuthorization = options.awaitsProviderAuthorization === true;
-    const retryDelays = awaitsProviderAuthorization
-      ? RFC64_JOIN_DERIVED_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1
-      : RFC64_AUTHORITY_CATALOG_RECOVERY_RETRY_DELAYS_MS_V1;
-    const workKey = `authority-catalog-recovery\0${contextGraphId}\0${policyDigest}`;
-    this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(workKey, async (signal) => {
-      for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
-        try {
-          await carryOverOwnerLists(this, { contextGraphId, key: workKey, quickRetryLeft: attempt < retryDelays.length, signal, log: this.log });
-          signal.throwIfAborted();
-          const replay = await this.requestRfc64CatalogHeadReplaysFromConnectedPeersV1(
-            contextGraphId,
-            signal,
-          );
-          // A private join may accept its owner-signed policy before both
-          // peers have the current member roster. A peer may answer replay
-          // while the subsequent native fetch is still denied. The replay
-          // runtime's settled parity, not an answered request alone, is the
-          // evidence that the promised catalog rows were applied, so that
-          // replica keeps this bounded demand alive until the parity is clean.
-          if (!awaitsProviderAuthorization && !options.retryIncompletePrivate) return;
-          const progress = this.rfc64CatalogReplayRecoveryRuntimeV1().status(
-            contextGraphId,
-            policyDigest,
-          );
-          const incomplete = progress?.failed === true || progress?.unverified === true;
-          // A private graph can finish receiving every row while its replay
-          // drain times out or an authorized peer is temporarily unavailable.
-          // Its first accepted-authority pass must not leave that unverified
-          // witness standing until another authority revision happens. Retry
-          // only this observed incomplete state, under the existing short
-          // budget. Ordinary public and already-clean graphs still do one
-          // pass; the longer join-derived budget remains join-only.
-          if (!awaitsProviderAuthorization) {
-            if (!options.retryIncompletePrivate || !incomplete) return;
-          } else if (replay.requested > 0 && !incomplete) {
-            return;
-          }
-        } catch (error) {
-          if (signal.aborted) throw signal.reason ?? error;
-          const retryDelayMs = retryDelays[attempt];
-          if (retryDelayMs === undefined) throw error;
-          await waitForRfc64ScheduledResponsibilityDelayV1(signal, retryDelayMs);
-          continue;
-        }
-        const retryDelayMs = retryDelays[attempt];
-        if (retryDelayMs === undefined) return;
-        await waitForRfc64ScheduledResponsibilityDelayV1(signal, retryDelayMs);
-      }
+    scheduleAcceptedCatalogRecovery(this, contextGraphId, policyDigest, options, {
+      schedule: (workKey, work) => { this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(workKey, work); },
+      request: async (signal, round) => {
+        await carryOverOwnerLists(this, { contextGraphId, ...round, signal, log: this.log });
+        signal.throwIfAborted();
+        return this.requestRfc64CatalogHeadReplaysFromConnectedPeersV1(contextGraphId, signal);
+      },
+      status: () => this.rfc64CatalogReplayRecoveryRuntimeV1().status(contextGraphId, policyDigest),
     });
   }
 
@@ -3826,11 +3776,31 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
   /** Connection lifetime owns the last-close boundary; cooldown state is retained. */
   noteRfc64CatalogReplayPeerDisconnectedV1(this: DKGAgent, peerId: string): void {
     rfc64CatalogReplayConnectionRuntimesV1.get(this)?.disconnected(peerId);
+    forgetRefusingPeer(this, peerId);
   }
 
   /** Start the complete agent-owned RFC-64 catalog runtime. */
   startRfc64CatalogRuntimeV1(this: DKGAgent, ctx: OperationContext): void {
     this.rfc64CatalogRuntimeV1.start(ctx);
+    this.contextGraphMetaProjection.onFactsWritten = watchMemberLists(this, {
+      watches: (contextGraphId) => {
+        const row = this.subscribedContextGraphs.get(contextGraphId);
+        return row !== undefined && row.onChainId === undefined && (this.localApprovedAgentByCG.has(contextGraphId)
+          || rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan)
+            .read(contextGraphId).responsibilityReason === 'private-membership'
+          || this.readAcceptedRfc64CatalogAccessPolicyV1(contextGraphId) === 'private');
+      },
+      schedule: (workKey, work) => { this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(workKey, work); },
+      readFacts: async (contextGraphId, signal) => {
+        const approvedAgent = this.localApprovedAgentByCG.get(contextGraphId);
+        return memberListFacts(
+          await this.getCgMeta(contextGraphId, { signal }),
+          await readPrivateRosterGeneration(this.store, contextGraphId),
+          approvedAgent && await this.readRequesterJoinRequestState(contextGraphId, approvedAgent, { signal }),
+        );
+      },
+      refresh: (contextGraphId) => { this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId); },
+    });
   }
 
   /**

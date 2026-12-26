@@ -737,9 +737,14 @@ export async function persistCatalogReadiness(input: {
         durableVerified: previous.version >= CONTEXT_GRAPH_READINESS_VERSION && previous.durableVerified,
         sharedMemoryVerified: true,
       });
-      input.agent.markContextGraphSubscriptionState(contextGraphId, {
-        synced: true, sharedMemorySynced: true, metaSynced: true, pendingMeta: false,
-      });
+      // Every write of the row refreshes the graph's authority, which asks all peers for their
+      // lists again and ends here: only a row that does not say it yet is written.
+      const row = input.agent.getSubscribedContextGraphs().get(contextGraphId);
+      if (!row?.synced || !row.sharedMemorySynced || !row.metaSynced || row.pendingMeta) {
+        input.agent.markContextGraphSubscriptionState(contextGraphId, {
+          synced: true, sharedMemorySynced: true, metaSynced: true, pendingMeta: false,
+        });
+      }
       input.agent.eventBus.emit(DKGEvent.PROJECT_SYNCED, {
         contextGraphId, dataSynced: 0, sharedMemorySynced: 0,
       });

@@ -115,6 +115,8 @@ export default defineConfig({
       "test/context-graph-meta-projection-priority.test.ts",
       "test/manifest-bound-snapshot-walk.test.ts",
       "test/private-swm-recovery-budget.test.ts",
+      "test/member-list-takes-effect.test.ts",
+      "test/rfc64-refused-replay-peers.test.ts",
       "test/swm-expiry.test.ts",
       "test/expired-share-name.test.ts",
       "test/rfc64-full-inventory-sweep.test.ts",
