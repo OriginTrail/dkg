@@ -1,12 +1,12 @@
 import type { GraphOwnedRecoveryInput } from './requester/graph-owned-recovery.js';
 import {
-  observationOf, recoveryActionDiagnostics, runRecoveryRequest,
+  exactRecoveryActionOutcome, observationOf, recoveryActionDiagnostics, runRecoveryRequest,
   type DurableRecoveryDiagnostics, type ExactRecoveryActionOutcome, type RecoveryActionDecision, type RecoveryActionOutcome,
   type RecoveryObservation,
 } from './durable-recovery-action.js';
 import { DurableRecoveryProgress } from './durable-recovery-progress.js';
 import { accountDurableRecoveryAction, type MutableDurableRecoveryPeerHealth } from './durable-recovery-peer-health.js';
-import type { DurableRecoveryRoundOutcome, DurableRecoverySlice } from './durable-recovery-round.js';
+import type { DurableRecoverySlice } from './durable-recovery-round.js';
 import { HeldAssetsConfirmationRun, type MissingDurableAsset } from './requester/durable-data-holdings.js';
 import type { DurableSyncResult } from '../dkg-agent-types.js';
 import {
@@ -407,12 +407,13 @@ export class DurableRecoveryRunner {
     };
 
     const executeExactAction = async (action: Extract<DurableRecoveryAction, { kind: 'exact-batch' }>): Promise<RecoveryActionOutcome> => {
-      const request = await runRecoveryRequest(() => deps.executeExactSlice!(action.peerId, action.assets.map(asset => asset.ual)));
-      const diagnostics = request.status === 'threw'
-        ? recoveryActionDiagnostics(failedSlice(action.peerId, request.error)) : request.result.diagnostics;
-      const ended = { status: request.status, diagnostics };
-      if (request.status === 'local-admission-deferred') return { ...ended, ...deferred };
-      const selectionComplete = request.status !== 'threw' && request.result.selection === 'complete';
+      const { result: exact, peerAsked } = await runRecoveryRequest(
+        () => deps.executeExactSlice!(action.peerId, action.assets.map(asset => asset.ual)),
+        (error) => exactRecoveryActionOutcome(failedSlice(action.peerId, error), false, 'work-started'),
+      );
+      const ended = { peerAsked, diagnostics: exact.diagnostics };
+      if (exact.admission === 'local-admission-deferred') return { ...ended, ...deferred };
+      const selectionComplete = exact.selection === 'complete';
       fetchPolicy.recordExact(selectionComplete);
       if (selectionComplete) {
         attemptedWithoutProgress.clear();
@@ -434,7 +435,11 @@ export class DurableRecoveryRunner {
         deps.logInfo(`Durable recovery for "${contextGraphId}" offers ${action.peerId.slice(-8)} verified offset ${seed.boundary.offset}`);
       }
       const before = deps.checkpointStore.get(checkpointKey);
-      const request = await runRecoveryRequest(async () => {
+      // A round that threw may still have moved the checkpoint, so it is judged like any other.
+      const failedRound = (error: unknown): DurableRecoverySlice => (
+        { result: failedSlice(action.peerId, error), decision: { strategy: 'not-started' }, admission: 'work-started' }
+      );
+      const { result: round, peerAsked } = await runRecoveryRequest(async () => {
         let metaContinuation = metaContinuations.get(action.peerId);
         if (!metaContinuation) {
           metaContinuation = this.createMetaContinuation();
@@ -447,13 +452,10 @@ export class DurableRecoveryRunner {
           confirmation,
         };
         return deps.executeSlice(action.peerId, recovery);
-      });
-      // A round that threw may still have moved the checkpoint, so it is judged like any other.
-      const round: DurableRecoveryRoundOutcome = request.status === 'threw'
-        ? { result: failedSlice(action.peerId, request.error), decision: { strategy: 'not-started' } } : request.result;
+      }, failedRound);
       const { result } = round;
-      const ended = { status: request.status, diagnostics: recoveryActionDiagnostics(result) };
-      if (request.status === 'local-admission-deferred') return { ...ended, ...deferred };
+      const ended = { peerAsked, diagnostics: recoveryActionDiagnostics(result) };
+      if (round.admission === 'local-admission-deferred') return { ...ended, ...deferred };
       const after = deps.checkpointStore.get(checkpointKey);
       resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
         rejection: round.decision.resumeRejection, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
