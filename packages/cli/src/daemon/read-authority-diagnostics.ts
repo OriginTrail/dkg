@@ -51,7 +51,7 @@ export function decodeReadAuthorityAttribution(err: unknown): ContextGraphReadAu
  * characters of it, so the advice has to come before that.
  */
 const OWNER_SEARCH_MESSAGES: ReadonlyMap<string, string> = new Map([
-  ['owner-is-this-node', 'The graph id starts with a wallet of this node, which has no public graph with that name. Check the id.'],
+  ['owner-is-this-node', 'The id starts with a wallet of this node, which has no public graph with that name. Check the id, or try again soon if another node with this wallet made it.'],
   ['owner-node-unknown', "No connected node has this graph's settings; its owner's node isn't known yet. Check the id and that the node is online. Try again soon; it may take hours."],
   ['owner-node-unreachable', "No connected node has this graph's settings; its owner's node could not be reached. Make sure it is online and try again in a minute."],
   ['owner-node-without-settings', "The owner's node gave no settings for this graph. Try again in a minute. If that doesn't help, check the id and ask the owner whether the graph is public."],

@@ -44,7 +44,7 @@ export const OWNER_SEARCH_PHONEBOOK_WAIT_MS = 5_000;
 
 /**
  * Why the owner's node did not give the settings: the owner's wallet is one of
- * this node's, and no other node is listed for it; the agent registry lists no
+ * this node's, and no other node of it is known yet; the agent registry lists no
  * current node for the wallet; no listed node could be reached, now or less
  * than a minute ago; or one was asked and gave none, whatever its reason.
  */
@@ -70,12 +70,11 @@ export async function askOwnerNodesForSeed(agent: DKGAgent, input: OwnerSearchIn
   const signal = input.signal ?? new AbortController().signal;
   let listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
   if (listed.length === 0) {
-    // Fetching the registry for a wallet of this node would only use up the pause between fetches.
-    if (agent.hasLocalAgent(input.ownerAddress)) return 'owner-is-this-node';
+    // Also for a wallet of this node: another node may have the wallet, too.
     await waitForPhonebook(agent, input.ownerAddress, signal);
     listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
   }
-  if (listed.length === 0) return 'owner-node-unknown';
+  if (listed.length === 0) return agent.hasLocalAgent(input.ownerAddress) ? 'owner-is-this-node' : 'owner-node-unknown';
 
   // Neither a node that was asked already nor one that just failed takes the place of another.
   const nodes = agent.graphOwnerConnectionPortsV1()

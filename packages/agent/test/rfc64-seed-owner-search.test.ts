@@ -289,14 +289,14 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE, THIRD_OWNER_NODE]);
   });
 
-  it('fetches no registry for a wallet of this node, and still asks another node of that wallet', async () => {
+  it('looks in the phonebook of a Core for another node of its own wallet, and says so when there is none', async () => {
     const alone = await subscribingNode({ ownWallets: [OWNER], registry: [ownerEntry(SELF)] });
     await expect(alone.subscribe()).resolves.toMatchObject({ outcome: 'unavailable', ownerSearch: 'owner-is-this-node' });
-    expect(alone.phonebookFetch).not.toHaveBeenCalled();
+    expect(alone.phonebookFetch).toHaveBeenCalledOnce();
     expect(alone.dialled).toEqual([]);
 
     const two = await subscribingNode({
-      ownWallets: [OWNER], registry: [ownerEntry(SELF), ownerEntry(OWNER_NODE)], holders: [OWNER_NODE],
+      ownWallets: [OWNER], registry: [ownerEntry(SELF)], holders: [OWNER_NODE], phonebook: (list) => list(ownerEntry(OWNER_NODE)),
     });
     await expect(two.subscribe()).resolves.toMatchObject({ outcome: 'allowed' });
     expect(two.dialled).toEqual([OWNER_NODE]);
