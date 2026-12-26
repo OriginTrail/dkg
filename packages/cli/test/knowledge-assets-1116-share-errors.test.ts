@@ -163,6 +163,13 @@ describe('knowledge asset share-errors', () => {
     if (kind !== 'terminal') expect(body).toMatchObject({ created: true, partial: true, failedPhase: 'swm-share', sealed: true, publishReady: false });
   });
 
+  /** The adapters read the share job and its status link from the node's answer, so it has to carry both. */
+  function expectShareJob(body: Record<string, unknown>, known: { answer: Record<string, unknown> }) {
+    expect(body.recoveryJobId).toEqual(expect.stringMatching(/\S/));
+    expect(body.recoveryStatusUrl)
+      .toBe(String(known.answer.recoveryStatusUrl).replace(String(known.answer.recoveryJobId), String(body.recoveryJobId)));
+  }
+
   it('one-shot whose share another call has completed answers the 207 that the adapters read', async () => {
     let admittedOperationId = '';
     const assertion: Record<string, unknown> = { create: async () => 'did:dkg:assertion:completed', write: async () => {},
@@ -184,6 +191,7 @@ describe('knowledge asset share-errors', () => {
     expect(res.status).toBe(known.httpStatus);
     expect(res.body).toMatchObject({ recoveryState: 'completed', publishReady: false, errors: known.answer.errors });
     expect(res.body).not.toHaveProperty('swmShared');
+    expectShareJob(res.body, known);
   });
 
   it('one-shot whose share job has to be looked at answers the 207 that the adapters read', async () => {
@@ -197,7 +205,7 @@ describe('knowledge asset share-errors', () => {
     const known = partialOutcomes.oneShotShareInspectionRequired;
     expect(res.status).toBe(known.httpStatus);
     expect(res.body).toMatchObject({ recoveryState: 'inspection-required', retryable: false, errors: known.answer.errors });
-    expect(res.body.recoveryJobId).toEqual(expect.any(String));
+    expectShareJob(res.body, known);
   });
 
   /** A one-shot create whose share job has failed, with the job's recover, status and clear routes wired to the queue. */
