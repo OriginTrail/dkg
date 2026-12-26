@@ -75,9 +75,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
         // Its own request is not read from the store: the approval has just been recorded.
         const own = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
         if (own?.origin !== 'manual') {
-          const ofUser = joinRequestOfUser(
-            await this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()]),
-          );
+          const ofUser = joinRequestOfUser(await this.readRequesterJoinRequestSummaries(contextGraphId));
           isOthers = ofUser !== undefined && ofUser.agentAddress.toLowerCase() !== approved;
         }
       } catch (error) {
@@ -106,7 +104,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     return withRequesterJoinGraphLock(this, contextGraphId, async () => {
       const state = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
       // Read last: a request made by hand waits for this lock, and the user can leave the graph at any await.
-      const requests = await this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()]);
+      const requests = await this.readRequesterJoinRequestSummaries(contextGraphId);
       if (!isNext(requests)) return false;
       if (state?.status !== 'approved' || state.curatorPeerId === undefined) return true;
       // The recovery fetches as the agent remembered here, which can be one that is no longer listed.

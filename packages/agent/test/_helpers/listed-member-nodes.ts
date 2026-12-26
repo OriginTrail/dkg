@@ -15,6 +15,7 @@ import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.j
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
 import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
 import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../../src/listed-member-join.js';
+import type { AutomaticJoinRequest } from '../../src/requester-join-state-record.js';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 
 const NAME = 'http://schema.org/name';
@@ -198,14 +199,15 @@ type Messenger = {
 export const messengerOf = (agent: DKGAgent) => Reflect.get(agent, 'messenger') as Messenger;
 export const decoded = (bytes: unknown) => JSON.parse(new TextDecoder().decode(bytes as Uint8Array));
 
-/** What the node sends over the join protocol from now on; `answer` once it is known, with its response decoded. */
+/** What the node sends over the join protocol from now on, and to which peer; `answer` once it is known, with its response decoded. */
 export function joinMessagesOf(agent: DKGAgent) {
   const { mock } = vi.spyOn(messengerOf(agent), 'sendReliable');
-  return () => mock.calls.flatMap(([, protocol, payload], index) => {
+  return () => mock.calls.flatMap(([to, protocol, payload], index) => {
     if (protocol !== PROTOCOL_JOIN_REQUEST) return [];
     const settled = mock.settledResults[index];
     const { response, ...answer } = (settled?.type === 'fulfilled' ? settled.value : {}) as { response?: Uint8Array };
     return [{
+      to,
       message: decoded(payload),
       answer: (settled?.type ?? 'incomplete') === 'incomplete' ? undefined
         : { type: settled!.type, ...answer, ...(response === undefined ? {} : { response: decoded(response) }) },
@@ -221,13 +223,13 @@ export function proofQuestionsOf(agent: DKGAgent): () => string[] {
 
 export const intentsOf = (agent: DKGAgent) => Reflect.get(agent, 'localApprovedAgentByCG') as Map<string, string>;
 export const always = () => true;
+/** Lets a request that the node sends by itself go on whatever happened meanwhile. */
+export const unconditionally: AutomaticJoinRequest = { isNext: always, isWanted: always };
 
 /** Puts a request on record as one that the node sends by itself, without sending it. */
 export const startAutomatic = (
   agent: DKGAgent, contextGraphId: string, address: string, generation: string, curatorPeerId: string,
-) => agent.setRequesterJoinRequestPending(
-  contextGraphId, address, generation, curatorPeerId, { admit: agent.admitAutomaticJoinRequest(contextGraphId, always) },
-);
+) => agent.setAutomaticJoinRequestPending(contextGraphId, address, generation, curatorPeerId, unconditionally);
 
 /**
  * The curator's node cannot tell who is on the list until this is restored, so it leaves each decision to its user.

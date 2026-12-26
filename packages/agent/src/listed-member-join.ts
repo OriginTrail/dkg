@@ -33,7 +33,7 @@
 
 import {
   joinRequestOfUser,
-  type AutomaticJoinRequestDropped, type IsNextJoinRequest,
+  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type IsNextJoinRequest,
   type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 import { SubscriptionRetryExecutor } from './subscription-retry-executor.js';
@@ -101,10 +101,9 @@ export interface ListedMemberJoinDeps {
   curatorPeerCandidates(contextGraphId: string, attempt: number, signal: AbortSignal): AsyncIterable<string>;
   /** Whether the peer proved that it is a node of the curator's wallet. */
   provesCuratorNode(peerId: string, contextGraphId: string, signal: AbortSignal): Promise<boolean>;
-  /** Send the signed join request, unless `isNext` says no when it is recorded, or `isWanted` when it goes out. */
+  /** Send the signed join request, unless one of the two questions of `automatic` gets a no on the way. */
   join(
-    contextGraphId: string, agentAddress: string, curatorPeerId: string,
-    isNext: IsNextJoinRequest, isWanted: () => boolean,
+    contextGraphId: string, agentAddress: string, curatorPeerId: string, automatic: AutomaticJoinRequest,
   ): Promise<ListedMemberJoinResult>;
   readonly log: { info(message: string): void; debug(message: string): void };
 }
@@ -350,7 +349,7 @@ export class ListedMemberJoiner {
       signal.throwIfAborted();
       // The search took a while.
       if (!deps.isWaiting(contextGraphId)) return DONE;
-      const joined = await deps.join(contextGraphId, agentAddress, peerId, isNext, isWanted);
+      const joined = await deps.join(contextGraphId, agentAddress, peerId, { isNext, isWanted });
       if (joined.kind !== 'sent') {
         // Unsubscribed just before it was sent.
         if (!deps.isWaiting(contextGraphId)) return DONE;

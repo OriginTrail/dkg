@@ -96,21 +96,22 @@ export type AutomaticJoinRequestDropped =
   | { readonly kind: 'superseded' };
 
 /**
- * Whether a request may go on record in place of `previous`, and as whose.
- * Asked under the lock of the request, right before it is written. Only one that
- * the node wants to send by itself is ever dropped.
- */
-export type JoinRequestAdmission = (previous: RequesterJoinRequestState | null) =>
-  Promise<{ readonly kind: 'admitted'; readonly origin: JoinRequestOrigin } | AutomaticJoinRequestDropped>;
-
-/** The user's own request always goes on record. */
-export const admitJoinRequestOfUser: JoinRequestAdmission = async () => ({ kind: 'admitted', origin: 'manual' });
-
-/**
  * Whether what the node is about to do by itself (ask, or go on with an
  * approval) is still next, given all of its requests for the graph.
  */
 export type IsNextJoinRequest = (requests: readonly RequesterJoinRequestSummary[]) => boolean;
+
+/**
+ * What a request that the node sends by itself is asked on its way, because
+ * preparing and delivering it take a while. One that the user makes is asked
+ * nothing.
+ */
+export interface AutomaticJoinRequest {
+  /** Asked when it goes on record. */
+  readonly isNext: IsNextJoinRequest;
+  /** Asked right before it goes out: whether the graph still waits for it. */
+  readonly isWanted: () => boolean;
+}
 
 const JOIN_REQUEST_GENERATION_RE = /^0x[0-9a-f]{64}$/i;
 

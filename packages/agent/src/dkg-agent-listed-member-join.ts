@@ -27,7 +27,7 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { ListedMemberJoiner, type ListedMemberJoinResult, type ListedMemberResolution } from './listed-member-join.js';
 import { listedOwnerPeersOf, ownerOf } from './private-graph-owner-peer.js';
-import type { IsNextJoinRequest } from './requester-join-state-record.js';
+import type { AutomaticJoinRequest } from './requester-join-state-record.js';
 
 /**
  * Peers of the curator's wallet read from the `agents` directory. Anyone can
@@ -224,9 +224,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       isWaiting: (contextGraphId) => this.awaitsSubscribedMetadata(contextGraphId),
       resolveListing: (contextGraphId, signal) => this.resolveMemberListing(contextGraphId, signal),
       hasConfirmedMetadata: (contextGraphId, signal) => this.hasConfirmedMetaState(contextGraphId, { signal }),
-      joinRequests: (contextGraphId) => (
-        this.readRequesterJoinRequestSummaries(contextGraphId, [...this.localAgents.keys()])
-      ),
+      joinRequests: (contextGraphId) => this.readRequesterJoinRequestSummaries(contextGraphId),
       holdsKeyOf: (agentAddress) => Boolean(this.localAgents.get(agentAddress)?.privateKey),
       resumeApproval: (contextGraphId, agentAddress, isNext) => (
         this.resumeListedMemberApproval(contextGraphId, agentAddress, isNext)
@@ -237,8 +235,8 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       provesCuratorNode: (peerId, contextGraphId, signal) => (
         askForCuratorNodeProof(host, peerId, contextGraphId, signal)
       ),
-      join: (contextGraphId, agentAddress, curatorPeerId, isNext, isWanted) => (
-        this.sendListedMemberJoin(contextGraphId, agentAddress, curatorPeerId, isNext, isWanted)
+      join: (contextGraphId, agentAddress, curatorPeerId, automatic) => (
+        this.sendListedMemberJoin(contextGraphId, agentAddress, curatorPeerId, automatic)
       ),
       log: {
         info: (message) => this.log.info(ctx, message),
@@ -326,14 +324,13 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     contextGraphId: string,
     agentAddress: string,
     curatorPeerId: string,
-    isNext: IsNextJoinRequest,
-    isWanted: () => boolean,
+    automatic: AutomaticJoinRequest,
   ): Promise<ListedMemberJoinResult> {
     try {
       // As the request-join route does: no request before this node's profile is out.
       await this.ensureProfilePublished();
-      if (!isWanted()) return { kind: 'failed', reason: 'the graph no longer waits for it' };
-      const result = await this.forwardAutomaticJoinRequest(contextGraphId, agentAddress, curatorPeerId, isNext, isWanted);
+      if (!automatic.isWanted()) return { kind: 'failed', reason: 'the graph no longer waits for it' };
+      const result = await this.forwardAutomaticJoinRequest(contextGraphId, agentAddress, curatorPeerId, automatic);
       if (result.kind !== 'delivery') return result;
       const { delivered, queued, alreadyMember, refusal, errors } = result.delivery;
       if (delivered > 0 || queued === true || alreadyMember === true) return { kind: 'sent' };

@@ -10,7 +10,7 @@ import type { ContextGraphSubscriptionRecord } from '../src/index.js';
 import {
   always, aMinuteLater, answerOf, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState,
   logOf, messengerOf, privateGraph, proofQuestionsOf, received, savedRows, share, sharedChain, sleep, startAutomatic,
-  startNode, subscribeAndLook, stopNodesAfterEach, withoutChain,
+  startNode, subscribeAndLook, stopNodesAfterEach, unconditionally, withoutChain,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -302,7 +302,7 @@ describe('what the user chose, across a join the node does by itself', () => {
         });
       }
       const automatic = agent.forwardAutomaticJoinRequest(
-        contextGraphId, address, curator.agent.peerId, (known) => known.length === 0, always,
+        contextGraphId, address, curator.agent.peerId, { isNext: (known) => known.length === 0, isWanted: always },
       );
       await reached;
       const byHand = agent.forwardJoinRequest(
@@ -369,7 +369,7 @@ describe('what the user chose, across a join the node does by itself', () => {
       const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
       const ask = (digit: number) => startAutomatic(agent, graph, address, generation(digit), 'curator');
       agent.setContextGraphSubscription(graph, { subscribed: true, synced: false });
-      expect(await ask(1)).toEqual({ kind: 'started', previous: null });
+      expect(await ask(1)).toEqual({ kind: 'started', requestGeneration: generation(1), previous: null });
       const [decision, repeated] = await Promise.all([
         agent.decideRequesterJoinRequest(graph, address, generation(1), status, 'curator'), ask(2),
       ]);
@@ -378,7 +378,7 @@ describe('what the user chose, across a join the node does by itself', () => {
       const decided = await joinState(agent, graph, address);
       expect(decided).toMatchObject({ status, requestGeneration: generation(1) });
       expect(await agent.setRequesterJoinRequestPending(graph, address, generation(3), 'curator'))
-        .toEqual({ kind: 'started', previous: decided });
+        .toEqual({ kind: 'started', requestGeneration: generation(3), previous: decided });
       expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration: generation(3) });
       // The other way round the decision names a request that is gone. The one that replaced it waits for its own.
       const [replaced, late] = await Promise.all([
@@ -447,7 +447,7 @@ describe('what the user chose, across a join the node does by itself', () => {
       if (step !== 'rememberJoinIntent') expect(await eventually(isPending, Boolean)).toBe(true);
       return run(...args);
     });
-    await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, always, always);
+    await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, unconditionally);
     expect(await eventually(approvals, ([first]) => first?.answer !== undefined)).toMatchObject([{
       message: { type: 'join-approved', agentAddress: address },
       answer: { type: 'fulfilled', delivered: true, response: { ok: true } },
@@ -658,7 +658,7 @@ describe('what the user chose, across a join the node does by itself', () => {
       contextGraphId, await member.agent.signJoinRequest(contextGraphId), 'member', curator.agent.peerId,
     ] as const;
     const byNode = () => member.agent.forwardAutomaticJoinRequest(
-      contextGraphId, member.address, curator.agent.peerId, always, always,
+      contextGraphId, member.address, curator.agent.peerId, unconditionally,
     );
     const state = () => joinState(member.agent, contextGraphId, member.address);
     await byNode();
@@ -701,7 +701,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     );
     before.agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false, onChainId });
     if (again) {
-      await before.agent.forwardAutomaticJoinRequest(contextGraphId, before.address, curator.agent.peerId, always, always);
+      await before.agent.forwardAutomaticJoinRequest(contextGraphId, before.address, curator.agent.peerId, unconditionally);
     }
     const sent = await joinState(before.agent, contextGraphId, before.address);
     expect(sent).toMatchObject({ status: 'pending', origin: again ? 'manual-retry' : 'manual' });

@@ -38,7 +38,7 @@ function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
     ),
     provesCuratorNode: vi.fn<ListedMemberJoinDeps['provesCuratorNode']>(async (peerId) => peerId === CURATOR_NODE),
     join: vi.fn<ListedMemberJoinDeps['join']>(
-      async (graph, agentAddress, _peerId, isNext): Promise<ListedMemberJoinResult> => {
+      async (graph, agentAddress, _peerId, { isNext }): Promise<ListedMemberJoinResult> => {
         if (!isNext(await deps.joinRequests(graph))) return { kind: 'superseded' };
         requests = [{ agentAddress, status: 'pending', agentChosenByUser: false, sentAt: Date.now() }];
         return { kind: 'sent' };
@@ -196,7 +196,7 @@ describe('ListedMemberJoiner', () => {
     const { deps, joiner } = setup({ resolveListing: async () => ({ kind: 'listed', agents: [AGENT, SECOND_AGENT] }) });
     joiner.request(GRAPH);
     await firstAttempt();
-    const [, agentAddress, , isNext] = deps.join.mock.calls[0]!;
+    const [, agentAddress, , { isNext }] = deps.join.mock.calls[0]!;
     expect(agentAddress).toBe(AGENT);
     expect(isNext(requests)).toBe(stands);
   });
@@ -392,7 +392,7 @@ describe('ListedMemberJoiner', () => {
   ])('does not $planned once something else comes next for the same agent', async ({ known, now }) => {
     const { deps, joiner } = setup({ joinRequests: async () => known });
     const judged: boolean[] = [];
-    deps.join.mockImplementationOnce(async (_graph, _agent, _peer, isNext) => {
+    deps.join.mockImplementationOnce(async (_graph, _agent, _peer, { isNext }) => {
       judged.push(isNext(known), isNext(now));
       return { kind: 'superseded' };
     });
@@ -421,7 +421,7 @@ describe('ListedMemberJoiner', () => {
       end();
       return isNext(requests);
     });
-    deps.join.mockImplementation(async (_graph, _agent, _peer, isNext, isWanted) => {
+    deps.join.mockImplementation(async (_graph, _agent, _peer, { isNext, isWanted }) => {
       expect.soft([isNext(requests), isWanted()]).toEqual([true, true]);
       end();
       return isNext(requests) || isWanted() ? { kind: 'sent' } : { kind: 'superseded' };

@@ -18,7 +18,7 @@ import {
 } from '../src/requester-join-state-record.js';
 import {
   always, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, messengerOf, privateGraph, received,
-  share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach,
+  share, sharedChain, shareKeyWith, sleep, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -239,7 +239,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     // Only what the store holds.
     agent.requesterJoinStateCache().clear();
     await sleep(5);
-    expect(await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, always, always))
+    expect(await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, unconditionally))
       .toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
     const [asked, again] = requests().map(({ message }) => message);
     const second = (await joinState(agent, contextGraphId, address))!;
@@ -267,7 +267,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const sent = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue(took);
     const delegation = await agent.signJoinRequest(graph, address);
     const send = (to: DKGAgent) => (byNode
-      ? agent.forwardAutomaticJoinRequest(graph, address, to.peerId, always, always)
+      ? agent.forwardAutomaticJoinRequest(graph, address, to.peerId, unconditionally)
       : agent.forwardJoinRequest(graph, delegation, undefined, to.peerId));
     await send(one.agent);
     await send(two.agent);
@@ -463,7 +463,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const request = vi.spyOn(messenger, 'sendReliable').mockResolvedValue({
       delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: false, error: 'busy' })),
     });
-    const send = () => member.agent.sendListedMemberJoin(contextGraphId, member.address, curator.agent.peerId, always, always);
+    const send = () => member.agent.sendListedMemberJoin(contextGraphId, member.address, curator.agent.peerId, unconditionally);
     expect(await send()).toEqual({ kind: 'failed', reason: 'busy' });
     expect(intents.has(contextGraphId)).toBe(false);
     // A choice made before stays.
