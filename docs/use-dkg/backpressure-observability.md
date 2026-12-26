@@ -141,6 +141,7 @@ This node is catching up: it stored thousands of Knowledge Assets in both interv
 - **No free sync slot.** With `durable_deferrals` above zero, the graphs may only be waiting. Look at `sync-global` pressure for the work that holds the slots.
 - **Peers that refuse or fail.** A graph that every peer refuses to serve to this node stays in `graphs_recovering` for as long as the node is subscribed to it. So does a complete graph whose last check failed at every peer it asked, until a check succeeds, and a graph with stored assets when only peers without that graph are left. The rest of the node can be fine.
 - **Data in the older format,** which is not kept as one graph per Knowledge Asset. It is not counted in `assets_stored`, so a graph with such data can load without showing progress.
+- **Data that arrives through the changelog,** on a node whose configuration sets `store.changelog`. Its waits for a slot are in `durable_deferrals`, but what it stores is not in `assets_stored`.
 
 The warning `Sync for context graph "…" from … failed: …` names the graph, the peer and the reason.
 
