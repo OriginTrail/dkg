@@ -127,6 +127,8 @@ describe('a service the plan gains', () => {
     await buyerOf().store.writePlan(planOf({ [A]: 10n, [B]: 5n, [C]: 3n }));
     await buyerOf().tick();
     const buyer = buyerOf();
+    // One row, though both services are missing.
+    expect((await steps(buyer)).filter((s) => s.fromEpoch === 1)).toMatchObject([{ refusal: 'TopUpOutcomeUnknown', budgets: 2, each: String(8n * TRAC) }]);
     await buyer.store.writePlan(planOf({ [A]: 10n, [C]: 3n }));
     await buyer.tick();
     expect(chain.topUpFromWallet).toHaveBeenCalledTimes(1);
@@ -151,6 +153,10 @@ describe('a service the plan gains', () => {
       { fromEpoch: 1, refusal: 'TopUpOutcomeUnknown', budgets: 1, each: String(3n * TRAC) },
       { fromEpoch: 2, state: 'scheduled' },
     ]);
+    // An alert for each, once.
+    await buyer.tick();
+    await buyer.tick();
+    expect(alerts.map((a) => [a.code, [B, C].filter((id) => a.message.includes(id))])).toEqual([['TopUpOutcomeUnknown', [B]], ['TopUpOutcomeUnknown', [C]]]);
   });
 
   it('is not paid again while an endpoint does not show it yet, and nothing is said', async () => {
@@ -235,13 +241,24 @@ describe('a service the plan gains', () => {
     const first = await buyer.topUp(id, services);
     expect(first).toMatchObject({ success: true, value: 2n * TRAC, cost: 2n * TRAC });
     const append = Journal.prototype.append;
-    vi.spyOn(Journal.prototype, 'append').mockImplementation(async function append_(this: Journal<unknown>, record: unknown) {
+    const failing = vi.spyOn(Journal.prototype, 'append').mockImplementation(async function append_(this: Journal<unknown>, record: unknown) {
       if ((record as { type?: string }).type === 'done') throw new Error('disk full');
       return append.call(this, record);
     });
     expect((await buyer.topUp(id, services)).hash).not.toBe(first.hash);
     expect(logs.join('\n')).toContain("a top-up's answer was not recorded: TopUpNotRecorded: disk full");
     expect(await budgets()).toEqual({ [A]: 10n, [B]: 4n });
+    // One whose answer was never recorded still counts for the plan, after a restart and before the budgets show it.
+    const before = await chain.getBudgets(id);
+    await buyer.topUp(id, planOf({ [C]: 3n }).services);
+    failing.mockRestore();
+    await buyer.store.writePlan(planOf({ [A]: 10n, [B]: 4n, [C]: 3n }));
+    const sends = vi.spyOn(chain, 'topUpFromWallet');
+    const reads = vi.spyOn(chain, 'getBudgets').mockResolvedValue(before);
+    await buyerOf().tick();
+    expect(sends).not.toHaveBeenCalled();
+    reads.mockRestore();
+    expect(await budgets()).toEqual({ [A]: 10n, [B]: 4n, [C]: 3n });
   });
 
   it('is paid with the next epoch as a whole, whatever became of the payment before it', async () => {

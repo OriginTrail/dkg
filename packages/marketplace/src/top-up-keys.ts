@@ -151,6 +151,7 @@ export interface PlanAddition {
  * sent it, is not added: it went, though the budgets read do not show it yet, or it may have gone, and that top-up is `open`.
  */
 export function planAdditionOf(keys: ReadonlyMap<string, TopUpKey>, subscriptionId: string, missing: readonly PlannedService[]): PlanAddition {
+  // By service: the first top-up whose outcome is not known, one object for all its services; `null` when each one went.
   const named = new Map<string, OpenTopUp | null>();
   for (const [key, k] of keys) {
     if (k.subscriptionId !== subscriptionId.toLowerCase() || k.closed) continue;

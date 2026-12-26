@@ -223,6 +223,7 @@ export class Buyer {
   readonly nodeWallets: readonly string[];
   /** The last renewal outcome per epoch: `null` for success. */
   readonly renewals = new Map<number, { at: number; refusal: { code: string; args: string[] } | null }>();
+  private readonly told = new Set<string>(); // The payments, by key, whose unknown outcome an alert has told.
   /**
    * The last automatic top-up outcome per epoch: `null` for one sent. A refusal is `past` once a later decision found
    * nothing blocking: no longer what stops the next, though kept, so that its alert is not raised again.
@@ -473,11 +474,12 @@ export class Buyer {
 
   private renewalFailed(epoch: number, at: number, err: unknown): void {
     const refusal = refusalOf(err) ?? { code: 'Error', args: [err instanceof Error ? err.message : String(err)] };
-    const before = this.renewals.get(epoch)?.refusal;
+    const [before, open] = [this.renewals.get(epoch)?.refusal, refusal.code === 'TopUpOutcomeUnknown' ? refusal.args[0] : undefined];
     this.renewals.set(epoch, { at, refusal });
-    // By code alone: the arguments of one reason move (a balance, an RPC error's message).
-    if (before?.code === refusal.code) return;
-    const what = refusal.code === 'TopUpOutcomeUnknown'
+    // By code alone: the arguments of one reason move (a balance, an RPC error's message). Each open payment is told once.
+    if (open ? this.told.has(open) : before?.code === refusal.code) return;
+    if (open) this.told.add(open);
+    const what = open
       ? `it is not known yet whether the payment for the services the plan adds to epoch ${epoch} went through, and it is not sent again`
       : `the plan's subscription for epoch ${epoch} was not funded`;
     const message = `${what}: ${refusal.code}(${refusal.args.join(', ')})`;
