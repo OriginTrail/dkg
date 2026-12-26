@@ -9,6 +9,7 @@ import {
   decodeOpaqueKaBundleV1,
   encodeOpaqueKaBundleV1,
   parseCanonicalGraphScopedAuthorSealV1,
+  unpackDeterministicRootlessKnowledgeAssetId,
   type AuthorCatalogScopeV1,
   type Digest32V1,
 } from '@origintrail-official/dkg-core';
@@ -370,8 +371,6 @@ export class Rfc64CatalogMutationMemoryV1 {
       assets: Object.freeze([...assets].sort(compareRfc64PublicCatalogSuccessorAssetsByKaIdV1)),
       expectedCurrentCatalogHeadDigest: applied.currentCatalogHeadDigest,
     });
-    const listed = new Set<string>(assets.map(({ seal }) => seal.kaUal));
-    LEFT_OUT_V1.set(next, new Set(previous.assets.flatMap(({ seal }) => listed.has(seal.kaUal) ? [] : [seal.kaUal])));
     const origin = this.#origins.get(previous);
     if (origin === undefined) return next;
     if (this.#namesTheSignedSet(applied, successor, next.assets)) {
@@ -625,6 +624,10 @@ export async function readVerifiedRfc64CatalogMutationStateV1(
 /** What the version of a state took off, for a state this process signed. */
 const LEFT_OUT_V1 = new WeakMap<Rfc64CatalogMutationStateV1, ReadonlySet<string>>();
 
+export function rememberKaUalLeftOutV1(state: Rfc64CatalogMutationStateV1, kaUal: string | undefined): void {
+  LEFT_OUT_V1.set(state, new Set(kaUal === undefined ? [] : [kaUal]));
+}
+
 /**
  * The assets that the version before the applied head listed and the applied head does not, by their
  * UAL. None when that version cannot be read: they only decide who is first in line for a free row.
@@ -647,8 +650,10 @@ export async function readKaUalsLeftOutByAppliedHeadV1(
       signatureVariantDigest: computeControlSignatureVariantDigestHex(previousHeadDigest!, before.envelope.signature) as Digest32V1,
     });
     const listed = new Set<string>(state.assets.map(({ seal }) => seal.reservedKaId));
-    const leftOut = (history.previousBucket?.payload.rows ?? []).filter(({ kaId }) => !listed.has(kaId));
-    return new Set((await loadRfc64CatalogRowAssetsV1(persistence, leftOut)).map(({ seal }) => seal.kaUal));
+    const { networkId } = history.previousHead.payload;
+    return new Set((history.previousBucket?.payload.rows ?? []).flatMap(({ kaId }) => (
+      listed.has(kaId) ? [] : [unpackDeterministicRootlessKnowledgeAssetId(networkId, BigInt(kaId)).ual]
+    )));
   } catch {
     return new Set();
   }

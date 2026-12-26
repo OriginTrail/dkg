@@ -22,6 +22,7 @@ import type {
 } from './dkg-agent-rfc64-catalog.js';
 import {
   readKaUalsLeftOutByAppliedHeadV1,
+  rememberKaUalLeftOutV1,
   rfc64CatalogMutationMemoryV1,
   type Rfc64CatalogMutationStateV1,
   type Rfc64CatalogMutationV1,
@@ -409,11 +410,12 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       }
       const transition = planNextRfc64CatalogExactSetV1(state.assets, targetAssets, BigInt(state.current?.catalogVersion ?? 0) + 1n,
         await readKaUalsLeftOutByAppliedHeadV1(persistence, state));
+      const tookOff = transition.nextAssets.length < state.assets.length ? transition.currentAsset?.seal.kaUal : undefined;
       const committed = await withCatalogTransitionVmAuthorizationV1(
         this.store, params.scope, transition, options.source,
         () => this.applyRfc64CatalogSuccessorV1(persistence, state, params, transition.nextAssets, peers, options.stageOnly,
           { signal: options.signal, commitAppliedHead: options.commitAppliedHead,
-            mutation: options.mutation, observer: options.observer }), options.signal,
+            mutation: options.mutation, observer: options.observer, tookOff }), options.signal,
       );
       successorsApplied += 1;
       state = committed.next;
@@ -604,6 +606,8 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       observer?: Rfc64CatalogMutationObserverV1;
       /** The serialized mutation this successor belongs to, when it runs inside one. */
       mutation?: Rfc64CatalogMutationV1;
+      /** The asset whose row this successor takes off, by UAL. */
+      tookOff?: string;
     }> = {},
   ) {
     const { signal, commitAppliedHead, mutation } = options;
@@ -651,6 +655,7 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
     const next = mutation === undefined
       ? rfc64CatalogMutationMemoryV1(this).advance(state, committed.appliedHead, successor, assets)
       : mutation.committed(state, committed.appliedHead, successor, assets);
+    rememberKaUalLeftOutV1(next, options.tookOff);
     if (!signal?.aborted) {
       // The head is durable. Hand it to the catalog service's delivery owner and return: the
       // fan-out runs outside this serialized mutation, so the next change never waits for a peer
