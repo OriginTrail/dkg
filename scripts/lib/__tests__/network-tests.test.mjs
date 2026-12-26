@@ -135,10 +135,10 @@ test('a suite brings its own command, environment and network settings along', (
 });
 
 test('a word of a command that the shell would split or expand is quoted, so it arrives as it was written', () => {
-  const root = "/my checkout/it's $HOME";
-  const command = suiteCommand({ id: 'a', extra: true, script: 'x.sh', env: { AT: '${REPO_ROOT}/t', NONE: '' }, args: ['${REPO_ROOT}', 'a;b', ''] }, { REPO_ROOT: root });
+  const checkout = "/my checkout/it's $HOME";
+  const command = suiteCommand({ id: 'a', extra: true, script: 'x.sh', env: { AT: '${REPO_ROOT}/t', NONE: '' }, args: ['${REPO_ROOT}', 'a;b', ''] }, { REPO_ROOT: checkout });
   const read = spawnSync('bash', ['-c', `set -- ${command}; printf '<%s>' "$@"`], { encoding: 'utf8' });
-  assert.equal(read.stdout, `<env><AT=${root}/t><NONE=><${root}/x.sh><${root}><a;b><>`, command);
+  assert.equal(read.stdout, `<env><AT=${checkout}/t><NONE=><${checkout}/x.sh><${checkout}><a;b><>`, command);
   assert.ok(command.startsWith('env ') && command.includes(' NONE= '), 'a simple word stands as it is');
 });
 
