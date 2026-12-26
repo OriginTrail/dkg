@@ -2,7 +2,10 @@ import {
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
   assertCanonicalGraphScopedAuthorSealV1,
   buildAuthorAttestationTypedData,
+  canonicalizeCanonicalGraphScopedAuthorSealBytesV1,
+  encodeOpaqueKaBundleV1,
   type CanonicalGraphScopedAuthorSealV1,
+  type DecimalU64V1,
   type Digest32V1,
   type EvmAddressV1,
 } from '@origintrail-official/dkg-core';
@@ -14,7 +17,10 @@ import {
   planNextRfc64CatalogExactSetV1,
   type ReconcileRfc64PublicRootCatalogExactSetParamsV1,
 } from '../src/dkg-agent-rfc64-catalog-upsert.js';
-import { RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1 } from '../src/rfc64/public-catalog-native-transport-v1.js';
+import {
+  RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1,
+  addRfc64PublicCatalogExactSetBundleBytesV1,
+} from '../src/rfc64/public-catalog-native-transport-v1.js';
 import { AuthorCatalogFullErrorV1 } from '../src/internal/author-catalog-capacity.js';
 
 type Asset = ReconcileRfc64PublicRootCatalogExactSetParamsV1['assets'][number];
@@ -62,6 +68,20 @@ async function plannerAsset(kaNumber: bigint, assertionVersion = '1'): Promise<A
     seal,
   });
 }
+
+/** What the bundle of an asset has beside its content: the seal and the frame, as they are encoded. */
+const overheads = new WeakMap<object, number>();
+function overheadOf({ seal }: Asset): number {
+  const known = overheads.get(seal);
+  if (known !== undefined) return known;
+  const { bundleBytes } = encodeOpaqueKaBundleV1(new Uint8Array(), canonicalizeCanonicalGraphScopedAuthorSealBytesV1(seal));
+  overheads.set(seal, bundleBytes.byteLength);
+  return bundleBytes.byteLength;
+}
+/** The bytes of a version, added up as when it is signed: over the limit this throws. */
+const bundleBytesOf = (assets: readonly Asset[]): bigint => assets.reduce((total, asset) => (
+  addRfc64PublicCatalogExactSetBundleBytesV1(total, String(asset.projectionBytes.byteLength + overheadOf(asset)) as DecimalU64V1)
+), 0n);
 
 describe('RFC-64 exact-set bounded planner v1', () => {
   it('preserves catalog-only rows and replaces same-KA inventory rows in union mode', async () => {
@@ -139,9 +159,8 @@ describe('RFC-64 exact-set bounded planner v1', () => {
     // A signed list has each number and each name once.
     expect(new Set(nextAssets.map(({ seal }) => seal.reservedKaId)).size).toBe(nextAssets.length);
     expect(new Set(nextAssets.map(({ assertionCoordinate }) => assertionCoordinate)).size).toBe(nextAssets.length);
-    // It is refused over its byte limit, also when only the bytes of its content are counted.
-    expect(nextAssets.reduce((total, { projectionBytes }) => total + projectionBytes.byteLength, 0))
-      .toBeLessThanOrEqual(RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1);
+    // Over its byte limit it would be refused.
+    expect(() => bundleBytesOf(nextAssets)).not.toThrow();
     return { step: `${added ? '+' : '-'}${(added ? targetAsset : currentAsset!).seal.kaUal.split('/').at(-1)}`, nextAssets };
   };
   /** Every version up to the target. */
@@ -252,6 +271,18 @@ describe('RFC-64 exact-set bounded planner v1', () => {
       const kept = await large(5, 6, 7, 8, 9, 10, 11);
       const [largest, added] = await large(4, 12) as [Asset, Asset];
       expect(versions([...small, largest, ...kept], [...kept, added])).toEqual(['-4', '+12', '-1', '-2', '-3']);
+    });
+
+    it('counts the whole bundles, to the last byte', async () => {
+      const kept = await large(1, 2, 3, 4, 5, 6, 7, 8);
+      const leaving = await plannerAsset(9n);
+      const added = await plannerAsset(10n);
+      const room = RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1 - Number(bundleBytesOf([...kept, leaving])) - overheadOf(added);
+      const steps = (contentBytes: number) => (
+        versions([...kept, leaving], [...kept, { ...added, projectionBytes: new Uint8Array(contentBytes) }])
+      );
+      expect(steps(room)).toEqual(['+10', '-9']);
+      expect(steps(room + 1)).toEqual(['-9', '+10']);
     });
 
     it('changes a row that gets smaller first when none leaves', async () => {
