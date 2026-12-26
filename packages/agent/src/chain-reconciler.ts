@@ -331,12 +331,9 @@ function planOrdinalPass(
         // Both lanes are full, so some candidates are always left for later passes.
         return { next: historicalContinuationOrdinal, leftOver };
       }
-      if (recovery.kind === 'ordinal-continuation') {
-        return { next: recovery.continuationOrdinal, leftOver };
-      }
       if (
-        recovery.kind === 'cooldown'
-        && recovery.continuationOrdinal !== undefined
+        recovery.continuationOrdinal !== undefined
+        && (recovery.kind === 'ordinal-continuation' || recovery.kind === 'cooldown')
       ) {
         return { next: recovery.continuationOrdinal, leftOver };
       }
@@ -655,15 +652,17 @@ export async function reconcileContextGraph(
   const recoveryAttempted = recovery.kind === 'ordinal-continuation'
     || recovery.kind === 'provider-continuation'
     || recovery.kind === 'exhausted';
-  const hasImmediateRecoveryContinuation = recovery.kind === 'ordinal-continuation'
-    || recovery.kind === 'provider-continuation';
+  // Work that goes on at once, also after a pass that completed nothing itself.
+  const goesOnAtOnce = recovery.kind === 'ordinal-continuation'
+    || recovery.kind === 'provider-continuation'
+    || startsOver;
   const hasMore = !headUnavailable
     && !staleTarget
     && recovery.kind !== 'cooldown'
     && recovery.kind !== 'local-admission'
-    && (hasImmediateRecoveryContinuation || hasUnvisitedCandidates || startsOver);
+    && (goesOnAtOnce || hasUnvisitedCandidates);
   const shouldContinueImmediately = staleTarget
-    || (hasMore && (reconciled > 0 || hasImmediateRecoveryContinuation || startsOver));
+    || (hasMore && (reconciled > 0 || goesOnAtOnce));
 
   if (state.watermark !== before) {
     deps.persistWatermark(localCgId, state.watermark);
