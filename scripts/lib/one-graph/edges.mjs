@@ -163,7 +163,7 @@ export class OneGraphEdges extends TemporaryEdges {
 
   /** The cleanup of TemporaryEdges, after the logs of a failing run are kept here. */
   cleanup({ keep, failed, offsets = new Map() }) {
-    if (failed) {
+    if (true) {
       const kept = this.keepLogs(offsets);
       if (kept) this.log.say(`kept the logs of the failing run in ${kept}`);
     }

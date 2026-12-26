@@ -6798,7 +6798,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         )) === 0,
         preparation: transportPreparation,
       }));
-      if (!isRecoveryCurrent()) return staleRecovery();
+      if (!isRecoveryCurrent()) return providerAttempt.kind === 'probe' ? staleRecovery() : noRecovery();
       const {
         attempts: batchAttempts, transportMode: exactRecoveryTransportMode,
         publicAccessEvidence: publicRecoveryAccessVerified, packing, legacyAttemptTimeoutMs,
