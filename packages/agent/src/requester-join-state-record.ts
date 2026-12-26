@@ -26,6 +26,12 @@ export interface RequesterJoinRequestState {
   origin: JoinRequestOrigin;
   /** Invite-supplied curator authorised to decide this exact generation. */
   curatorPeerId?: string;
+  /**
+   * All peers that the node sent this generation to, once there are several:
+   * each may decide it (`mayDecideJoinRequest`), also after a restart. Absent
+   * on a `manual` request, which goes to one peer.
+   */
+  sentToPeerIds?: readonly string[];
   /** Curator address authenticated by the approval sender for this generation. */
   curatorAgentAddress?: string;
   /** Ownership generation paired with curatorAgentAddress. */
@@ -73,6 +79,8 @@ export const REQUESTER_JOIN_STATE_GRAPH = 'urn:dkg:local:requester-join-state';
 export const REQUESTER_JOIN_STATE_STATUS = 'urn:dkg:local:requester-join-state:status';
 export const REQUESTER_JOIN_STATE_GENERATION = 'urn:dkg:local:requester-join-state:generation';
 export const REQUESTER_JOIN_STATE_CURATOR = 'urn:dkg:local:requester-join-state:curator-peer-id';
+/** One literal, with a space between the peer ids. */
+export const REQUESTER_JOIN_STATE_SENT_TO = 'urn:dkg:local:requester-join-state:sent-to-peer-ids';
 export const REQUESTER_JOIN_STATE_CURATOR_AGENT =
   'urn:dkg:local:requester-join-state:curator-agent-address';
 export const REQUESTER_JOIN_STATE_CURATOR_ERA =
@@ -95,12 +103,13 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
 
 /** The stored states of `subjects`, each with its subject as `?request`. */
 export function requesterJoinStateQuery(subjects: readonly string[]): string {
-  return `SELECT ?status ?generation ?curatorPeerId ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?request WHERE {
+  return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?request WHERE {
     VALUES ?request { ${subjects.map((subject) => `<${subject}>`).join(' ')} }
     GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
       ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
                <${REQUESTER_JOIN_STATE_GENERATION}> ?generation .
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CURATOR}> ?curatorPeerId . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_SENT_TO}> ?sentTo . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CURATOR_AGENT}> ?curatorAgentAddress . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CURATOR_ERA}> ?curatorAuthorityEra . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_ORIGIN}> ?origin . }
@@ -120,6 +129,7 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     || !isJoinRequestGeneration(requestGeneration)
   ) return null;
   const curatorPeerId = value('curatorPeerId');
+  const sentToPeerIds = value('sentTo').split(' ').filter(Boolean);
   const curatorAgentAddress = value('curatorAgentAddress').toLowerCase();
   const curatorAuthorityEra = value('curatorAuthorityEra');
   const hasValidCuratorBinding = /^0x[0-9a-f]{40}$/u.test(curatorAgentAddress)
@@ -133,6 +143,7 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     requestGeneration,
     origin: origin === 'automatic' || origin === 'manual-retry' ? origin : 'manual',
     ...(curatorPeerId ? { curatorPeerId } : {}),
+    ...(sentToPeerIds.length === 0 ? {} : { sentToPeerIds }),
     ...(hasValidCuratorBinding ? { curatorAgentAddress, curatorAuthorityEra } : {}),
     ...(sentAt === undefined ? {} : { sentAt }),
     ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
@@ -141,13 +152,14 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
 
 /** The stored rows of a state: predicate and literal, for its subject. */
 export function requesterJoinStateRows(state: RequesterJoinRequestState): Array<readonly [predicate: string, object: string]> {
-  const { curatorPeerId, curatorAgentAddress, curatorAuthorityEra, sentAt, issuedAtMs } = state;
+  const { curatorPeerId, sentToPeerIds, curatorAgentAddress, curatorAuthorityEra, sentAt, issuedAtMs } = state;
   return [
     [REQUESTER_JOIN_STATE_STATUS, `"${state.status}"`],
     [REQUESTER_JOIN_STATE_GENERATION, `"${state.requestGeneration}"`],
     ...(curatorPeerId
       ? [[REQUESTER_JOIN_STATE_CURATOR, `"${escapeSparqlLiteral(curatorPeerId)}"`] as const]
       : []),
+    ...(sentToPeerIds === undefined ? [] : [[REQUESTER_JOIN_STATE_SENT_TO, `"${escapeSparqlLiteral(sentToPeerIds.join(' '))}"`] as const]),
     ...(curatorAgentAddress && curatorAuthorityEra ? [
       [REQUESTER_JOIN_STATE_CURATOR_AGENT, `"${curatorAgentAddress}"`] as const,
       [REQUESTER_JOIN_STATE_CURATOR_ERA, `"${curatorAuthorityEra}"`] as const,

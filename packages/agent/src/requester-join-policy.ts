@@ -2,12 +2,12 @@
 
 /**
  * What decides about a node's own join requests (`requester-join-state-record.ts`
- * says how they are stored): which one the user stands by, what a
- * decision did, and whether one that the node makes by itself still goes on.
+ * says how they are stored): which one the user stands by, who may decide one,
+ * and whether one that the node makes by itself still goes on.
  */
 
 import type { ApprovedJoinSubscription } from './context-graph-subscription-policy.js';
-import type { RequesterJoinRequestSummary } from './requester-join-state-record.js';
+import type { RequesterJoinRequestState, RequesterJoinRequestSummary } from './requester-join-state-record.js';
 
 /**
  * The request the user stands by: the last one they made by hand that no
@@ -25,6 +25,17 @@ export function joinRequestOfUser(
     if (last === undefined || (request.sentAt ?? 0) > (last.sentAt ?? 0)) last = request;
   }
   return last;
+}
+
+/**
+ * Whether this peer may decide the request: the one it is with, and while it is
+ * open also the other nodes of the curator that the node sent it to.
+ */
+export function mayDecideJoinRequest(
+  { status, curatorPeerId, sentToPeerIds }: Pick<RequesterJoinRequestState, 'status' | 'curatorPeerId' | 'sentToPeerIds'>,
+  peerId: string,
+): boolean {
+  return peerId === curatorPeerId || (status === 'pending' && sentToPeerIds?.includes(peerId) === true);
 }
 
 /** What became of a curator's decision, judged and written under the lock of the request it names. */

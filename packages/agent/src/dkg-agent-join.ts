@@ -252,8 +252,8 @@ import {
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
   type JoinRequestOrigin, type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
-import type {
-  AutomaticJoinRequest, AutomaticJoinRequestDropped, RequesterJoinDecision,
+import {
+  mayDecideJoinRequest, type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type RequesterJoinDecision,
 } from './requester-join-policy.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import {
@@ -1315,6 +1315,7 @@ export class JoinRequestMethods extends DKGAgentBase {
    * decision, which may have arrived while the request was prepared, and
    * `isNext` has the last word, on what the user asked for until now. A request
    * of the user's that it replaces stays their choice of agent (`manual-retry`).
+   * The same request, sent to one more node of the curator, stays with the others.
    */
   async setAutomaticJoinRequestPending(
     this: DKGAgent,
@@ -1330,8 +1331,10 @@ export class JoinRequestMethods extends DKGAgentBase {
       if (previous !== null && previous.status !== 'pending') return { kind: 'decided', status: previous.status };
       if (!isNext(await this.readRequesterJoinRequestSummaries(contextGraphId))) return { kind: 'superseded' };
       const origin = previous === null || previous.origin === 'automatic' ? 'automatic' : 'manual-retry';
+      const sentBefore = previous?.requestGeneration !== requestGeneration ? []
+        : previous.sentToPeerIds ?? (previous.curatorPeerId === undefined ? [] : [previous.curatorPeerId]);
       return this.recordPendingJoinRequest(
-        contextGraphId, agentAddress, { requestGeneration, curatorPeerId, issuedAtMs, origin }, previous,
+        contextGraphId, agentAddress, { requestGeneration, curatorPeerId, issuedAtMs, origin }, previous, sentBefore,
       );
     });
   }
@@ -1348,6 +1351,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       readonly origin: JoinRequestOrigin;
     },
     previous: RequesterJoinRequestState | null,
+    sentBefore: readonly string[] = [],
   ): Promise<RecordedJoinRequest> {
     if (!isJoinRequestGeneration(requestGeneration)) {
       throw new Error('Invalid join request generation');
@@ -1356,10 +1360,12 @@ export class JoinRequestMethods extends DKGAgentBase {
     if (!trustedCuratorPeerId) {
       throw new Error('Requester join state requires a curator peer id');
     }
+    const sentToPeerIds = [...new Set([...sentBefore, trustedCuratorPeerId])];
     await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, {
       requestGeneration,
       status: 'pending',
       curatorPeerId: trustedCuratorPeerId,
+      ...(sentToPeerIds.length > 1 ? { sentToPeerIds } : {}),
       origin,
       sentAt: Date.now(),
       ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
@@ -1402,11 +1408,8 @@ export class JoinRequestMethods extends DKGAgentBase {
       // A request that the node sent again may be with several nodes of the
       // curator, and each of them may decide it.
       let { curatorPeerId } = current;
-      if (expectedCuratorPeerId && curatorPeerId !== undefined && curatorPeerId !== expectedCuratorPeerId) {
-        const sentTo = this.joinRequestAcceptedBy.get(
-          this.joinRequestTrackingKey(contextGraphId, agentAddress, requestGeneration),
-        );
-        if (current.origin === 'manual' || !sentTo?.has(expectedCuratorPeerId)) return { kind: 'stale' };
+      if (expectedCuratorPeerId && curatorPeerId !== undefined) {
+        if (!mayDecideJoinRequest(current, expectedCuratorPeerId)) return { kind: 'stale' };
         curatorPeerId = expectedCuratorPeerId;
       }
       const normalizedBinding = curatorBinding === undefined
@@ -3333,11 +3336,9 @@ export class JoinRequestMethods extends DKGAgentBase {
       set.add(remotePeerId);
     };
 
-    // A node of the curator that took this request before may still decide it.
-    const tookItBefore = this.joinRequestAcceptedBy.get(acceptedKey)?.has(curatorPeerId) === true;
     const forgetAcceptedBy = (remotePeerId: string): void => {
       const set = this.joinRequestAcceptedBy.get(acceptedKey);
-      if (!set || tookItBefore) return;
+      if (!set) return;
       set.delete(remotePeerId);
       if (set.size === 0) this.joinRequestAcceptedBy.delete(acceptedKey);
     };
