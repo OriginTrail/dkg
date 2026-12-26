@@ -26,7 +26,8 @@
  * A waiting owner holds no admission. It stops waiting, and its round ends
  * deferred, when no graph-owned slice has run in a slot for
  * {@link DURABLE_RECOVERY_PARKED_IDLE_MS} and none holds a turn: other work
- * holds the slot, and the owner's callers are not kept waiting for it.
+ * holds the slot, and the owner's callers are not kept waiting for it. That
+ * puts its graph off too, and counts as one deferral.
  */
 
 import { syncProgressUsage } from '@origintrail-official/dkg-core';
@@ -239,6 +240,7 @@ export class DurableRecoveryTurns {
         );
         return;
       }
+      syncProgressUsage.recordDurableDeferral(contextGraphId);
       this.defer(contextGraphId, waiter.refusals + 1, waiter.retry);
       waiter.resume(false);
     }, ms);

@@ -297,6 +297,54 @@ describe('durable recovery turns', () => {
     expect(runs).toEqual(['d1', 'd2', 'd2']);
   });
 
+  it('counts one deferral for a parked owner that stops waiting, and none for a hand-over or a stop', async () => {
+    const { clock, advance } = manualClock();
+    const turns = new DurableRecoveryTurns(clock);
+    const runs: string[] = [];
+    // The slot is free when a's slice releases it, and b's round takes it. Then other work holds it.
+    let free = true;
+    const fits = () => free;
+    const park = (stop?: AbortSignal) => {
+      free = true;
+      turns.sliceStarting('a');
+      turns.refused('b', retryOf(runs, 'b', fits));
+      turns.sliceRan('a');
+      const turn = turns.handOver('a', retryOf(runs, 'a', fits), stop);
+      turns.sliceStarting('b');
+      turns.sliceRan('b');
+      free = false;
+      return turn;
+    };
+    syncProgressUsage.reset();
+
+    // b ends its round while the slot is free: a goes on, and nothing was put off.
+    const resumed = park();
+    free = true;
+    turns.roundEnded('b');
+    await expect(resumed).resolves.toBe(true);
+    // The node stops while a waits.
+    const stop = new AbortController();
+    const stopped = park(stop.signal);
+    stop.abort();
+    await expect(stopped).resolves.toBe(false);
+    turns.roundEnded('b');
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
+
+    // Other work holds the slot until a stops waiting. Its first retry then finds the slot free.
+    const parked = park();
+    turns.roundEnded('b');
+    advance(DURABLE_RECOVERY_PARKED_IDLE_MS - 1);
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0 });
+    advance(1);
+    await expect(parked).resolves.toBe(false);
+    expect(turns.isDeferred('a')).toBe(true);
+    runs.length = 0;
+    free = true;
+    advance(1_000);
+    expect(runs).toEqual(['a']);
+    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+  });
+
   it('keeps time with the process clock by default', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
