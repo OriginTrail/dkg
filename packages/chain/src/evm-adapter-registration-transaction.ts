@@ -114,11 +114,21 @@ export class RegistrationTransactionMethods extends EVMChainAdapterBase {
     return createdContextGraphId(this.contracts.contextGraphStorage, receipt);
   }
 
-  /** The transaction as it is, or with higher fees when the base fee has left it behind and endpoints may refuse it. */
+  /**
+   * The transaction as it is, or with other fees: higher ones when the base fee has left it behind and
+   * endpoints may refuse it, and lower ones when it offers more than the node's fee limit allows now.
+   */
   private async pricedForNow(signedTx: string, beforeBroadcast: BeforeRegistrationBroadcast): Promise<{
     signedTx: string; txHash: string; /** The wallet's next nonce on chain. */ nextNonce: number; maxReplacements?: number;
   }> {
     const fees = signedEip1559Fees(signedTx);
+    const limit = this.maxFeePerGasWei;
+    // Only an EIP-1559 transaction is signed with other fees.
+    const { gasPrice } = ethers.Transaction.from(signedTx);
+    if (fees === undefined && limit !== undefined && gasPrice !== null && gasPrice > limit) {
+      throw new Error(`it offers a gas price of ${gasPrice} wei, and chain.maxFeePerGasWei allows ${limit}. Raise that limit to send it`);
+    }
+    const overLimit = fees !== undefined && limit !== undefined && fees.maxFeePerGas > limit;
     const { baseFeePerGas, tip, nextNonce } = await this.readTipProvider('registration fee', async (provider) => ({
       baseFeePerGas: (await provider.getBlock('latest'))?.baseFeePerGas ?? 0n, tip: await readSuggestedPriorityFee(provider),
       nextNonce: await provider.getTransactionCount(this.signer.address, 'latest'),
@@ -127,14 +137,14 @@ export class RegistrationTransactionMethods extends EVMChainAdapterBase {
     // Every try starts from the version of the last one, so without a limit the fees would add up.
     const enough = fees !== undefined && fees.maxFeePerGas >= market.maxFeePerGas * MAX_FEES_OVER_MARKET
       && fees.maxPriorityFeePerGas >= market.maxPriorityFeePerGas * MAX_FEES_OVER_MARKET;
-    if (fees === undefined || fees.maxFeePerGas >= baseFeePerGas) {
+    if (fees === undefined || (!overLimit && fees.maxFeePerGas >= baseFeePerGas)) {
       return { signedTx, txHash: ethers.keccak256(signedTx), nextNonce, ...(enough ? { maxReplacements: 0 } : {}) };
     }
-    const higher = replacementFees(fees, market);
-    const request = replacementTransactionRequest(signedTx, higher);
+    // The nonce stays the same, so at most one of the versions is mined, whichever fees it has.
+    const request = replacementTransactionRequest(signedTx, overLimit ? fees : replacementFees(fees, market));
     const signed = await this.signPreparedTransaction({
       signer: this.signer,
-      transaction: this.maxFeePerGasWei === undefined ? request : applyTransactionFeeCap(request, this.maxFeePerGasWei, baseFeePerGas),
+      transaction: limit === undefined ? request : applyTransactionFeeCap(request, limit, baseFeePerGas),
     });
     await runBeforeBroadcast(beforeBroadcast, { ...signed, from: this.signer.address });
     return { ...signed, nextNonce };

@@ -68,13 +68,13 @@ describe('a registration that is sent again', () => {
   const current = async () => undefined;
 
   /** The create got an accepted answer and was then lost. `held`: the endpoint still counts it. */
-  async function lost({ held = false } = {}) {
+  async function lost({ held = false, baseFeePerGas = 100n } = {}) {
     fakeClock();
     const sim = simulatedWalletChain();
     const { adapter, chain } = sim;
     const provider = adapter.providers[0];
     const { broadcastTransaction, getTransactionCount, getBlock } = provider;
-    const state = { swallow: true, baseFeePerGas: 100n };
+    const state = { swallow: true, baseFeePerGas };
     const swallowed: ethers.Transaction[] = [];
     provider.broadcastTransaction = async (signedTx: string) => {
       const tx = ethers.Transaction.from(signedTx);
@@ -143,6 +143,41 @@ describe('a registration that is sent again', () => {
   });
 
   const GWEI = 1_000_000_000n;
+
+  it('is sent within the fee limit when that is lower now, with the same nonce', async () => {
+    const { again, state, adapter, kept, sent } = await lost({ baseFeePerGas: 40n * GWEI });
+    const before = ethers.Transaction.from(kept.at(-1)!.signedTx);
+    adapter.maxFeePerGasWei = 30n * GWEI;
+    expect(before.maxFeePerGas).toBeGreaterThan(adapter.maxFeePerGasWei);
+
+    // Nothing within the limit can be mined now, and the one over it isn't sent.
+    const versions = kept.length;
+    expect((await again()).error.message).toBe('chain.maxFeePerGasWei is below the current base fee');
+    expect(kept).toHaveLength(versions);
+    expect(sent()).toEqual(['12 approve']);
+
+    state.baseFeePerGas = 10n * GWEI;
+    expect(await again()).toMatchObject({ value: 7n });
+    const after = ethers.Transaction.from(kept.at(-1)!.signedTx);
+    expect(after.maxFeePerGas).toBe(30n * GWEI);
+    expect(after.maxPriorityFeePerGas).toBeLessThanOrEqual(30n * GWEI);
+    expect(after).toMatchObject({ nonce: before.nonce, data: before.data, to: before.to });
+    expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
+  });
+
+  it('is not sent over the fee limit when its fees cannot be signed anew', async () => {
+    const { again, adapter, kept, sent } = await lost();
+    const { chainId, gasLimit, to, data } = ethers.Transaction.from(kept[0]!.signedTx);
+    const signedTx = await adapter.signer.signTransaction({ type: 0, chainId, gasLimit, to, data, nonce: 13, gasPrice: 40n * GWEI });
+    const older = { ...kept[0]!, signedTx, txHash: ethers.keccak256(signedTx) };
+    kept.push(older);
+    adapter.maxFeePerGasWei = 30n * GWEI;
+    expect((await again(older)).error.message).toBe('it offers a gas price of 40000000000 wei, and chain.maxFeePerGasWei allows 30000000000. Raise that limit to send it');
+    expect(sent()).toEqual(['12 approve']);
+    adapter.maxFeePerGasWei = 40n * GWEI;
+    expect(await again(older)).toMatchObject({ value: 7n });
+    expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
+  });
 
   it('is the first one when that was mined meanwhile', async () => {
     const { again, mine, kept, sent } = await lost();
