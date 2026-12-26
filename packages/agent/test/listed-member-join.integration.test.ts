@@ -479,6 +479,13 @@ describe('what the user chose, across a join the node does by itself', () => {
       expect(decided).toMatchObject({ status, requestGeneration: generation(1) });
       expect(await ask(3)).toEqual({ kind: 'started', previous: decided });
       expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration: generation(3) });
+      // The other way round the decision names a request that is gone. The one that replaced it waits for its own.
+      const [replaced, late] = await Promise.all([
+        ask(4, { automatic: true }), agent.decideRequesterJoinRequest(graph, address, generation(3), status, 'curator'),
+      ]);
+      expect(replaced).toMatchObject({ kind: 'started', previous: { requestGeneration: generation(3) } });
+      expect(late).toEqual({ kind: 'stale' });
+      expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration: generation(4) });
     }, 60_000);
 
   it('keeps an on-demand subscription on demand, and fetches the graph again when it is subscribed after a restart', async () => {
