@@ -621,7 +621,9 @@ async function executeCuratorMetaRefresh(
     if (options.beforeShare !== undefined) {
       // The limit of a refresh before a share ends here: what follows is local.
       const unproven = await unprovenDelegations(contextGraphId, agent.chain?.deploymentId, snapshot.quads);
-      const isTaken = await isAnswerTakenBeforeShare(agent, contextGraphId, snapshot.quads.filter((quad) => !unproven.has(quad)), ctx);
+      const former = await judgeFormerMembers(agent.store, contextGraphId, snapshot.quads, 'curator-list');
+      const answer = [...snapshot.quads.filter((quad) => !unproven.has(quad) && !former.outdated.has(quad)), ...former.added];
+      const isTaken = await isAnswerTakenBeforeShare(agent, contextGraphId, answer, new Set(former.pending?.readmitted.keys()), ctx);
       options.beforeShare.onAnswer(isTaken);
       if (!isTaken) {
         agent.syncCheckpoints.delete(snapshot.checkpointKey);

@@ -693,6 +693,67 @@ describe('the member list before a share', () => {
       .toEqual([`"${LATE.address}"`]);
   });
 
+  /** When the owner's node removed the late member and took it back, as that node states it. */
+  const atTime = (name: 'revokedAgentAt' | 'readmittedAgentAt', atMs: number): Quad =>
+    rootRow(`https://dkg.network/ontology#${name}`, `"${LATE.address.toLowerCase()} ${atMs}"`);
+
+  it.each([['here', [OWNER, FIRST, LATE]], ['missing', [OWNER, FIRST]]] as const)(
+    'shares with a member who is invited again, once its key is here, when the key is %s', async (_where, keys) => {
+      const { host, owner, share, store } = await memberNode(keys);
+      const at = Date.now();
+      owner.rows = versioned([...ownerRows([OWNER, FIRST], [LATE]), atTime('revokedAgentAt', at)], 10);
+      expect(await ordinaryRefresh(host)).toBe(true);
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+
+      owner.rows = versioned([...ownerRows([OWNER, FIRST, LATE]), atTime('readmittedAgentAt', at + 1)], 11);
+      vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+      if (keys.length === 2) {
+        expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+        expect(host.ensureAgentsInOnDemandPhonebook.mock.calls).toEqual([[[LATE.address.toLowerCase()]]]);
+        await store.insert(keyOf(LATE));
+        vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+      }
+      expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+    },
+  );
+
+  it('takes in an invitation that is all that is new in the answer, once', async () => {
+    const { host, owner, share, store } = await memberNode();
+    const at = Date.now();
+    owner.rows = versioned(ownerRows([OWNER, FIRST, LATE]), 10);
+    expect(await ordinaryRefresh(host)).toBe(true);
+    owner.rows = [...owner.rows, atTime('readmittedAgentAt', at)];
+    const writes = writesOf(store);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+    expect(writes.flatMap(({ mock }) => mock.calls)).not.toEqual([]);
+
+    writes.forEach((write) => write.mockClear());
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+    expect(writes.flatMap(({ mock }) => mock.calls)).toEqual([]);
+  });
+
+  it('writes nothing for an answer that lacks a removal with its time, or that names an older one', async () => {
+    const { host, owner, share, store } = await memberNode();
+    const at = Date.now();
+    const [removal, removedAt] = [rootRow(DKG_ONTOLOGY.DKG_REVOKED_AGENT, `"${LATE.address}"`), atTime('revokedAgentAt', at)];
+    owner.rows = versioned(ownerRows([OWNER, FIRST]), 10);
+    expect(await ordinaryRefresh(host)).toBe(true);
+    await store.insert([removal, removedAt]);
+    const writes = writesOf(store);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST));
+    expect(writes.flatMap(({ mock }) => mock.calls), 'the owner has not heard of the removal').toEqual([]);
+
+    owner.rows = versioned([...ownerRows([OWNER, FIRST, LATE]), atTime('readmittedAgentAt', at + 1)], 11);
+    expect(await ordinaryRefresh(host)).toBe(true);
+    // Another node of the owner that has not heard of the invitation.
+    owner.rows = [...owner.rows, removal, removedAt];
+    writes.forEach((write) => write.mockClear());
+    vi.advanceTimersByTime(SHARE_MEMBER_LIST_UNCHANGED_PAUSE_MS);
+    expect(await share()).toEqual(addressesOf(OWNER, FIRST, LATE));
+    expect(writes.flatMap(({ mock }) => mock.calls), 'the removal is older').toEqual([]);
+  });
+
   it('keeps a removal that the answer does not name, as long as the agent is not listed', async () => {
     const { owner, share, store } = await memberNode();
     await store.insert([

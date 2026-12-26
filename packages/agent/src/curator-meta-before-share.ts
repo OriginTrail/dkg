@@ -50,6 +50,7 @@ import { throwIfOperationAborted } from './bounded-operation.js';
 import { hasActiveApprovedMemberDelegation } from './context-graph-member-proof.js';
 import { DELEGATION_SUBJECT_PREDICATES, memberDelegationPrefix } from './curator-meta-member-list.js';
 import { stripLiteral } from './dkg-agent-utils.js';
+import { FORMER_MEMBER_PREDICATES } from './member-readmission.js';
 import { forgetLogMessages, isNewLogMessage } from './internal/repeated-log-messages.js';
 import { showsOwnerPeer, type OwnerPeerHost } from './private-graph-owner-peer.js';
 import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
@@ -203,9 +204,11 @@ function askForKeys(agent: BeforeShareAgent, contextGraphId: string, members: re
 /**
  * Whether the owner's answer is to be stored: it changes something, and no
  * share fails because of it. Throws when the held rows can't be read.
+ * `answer` has the rows that this node would store, and `takenBack` the members
+ * whose removal, if this node holds one, ends with an invitation in the answer.
  */
 export async function isAnswerTakenBeforeShare(
-  host: object, contextGraphId: string, answer: readonly Quad[], ctx: OperationContext,
+  host: object, contextGraphId: string, answer: readonly Quad[], takenBack: ReadonlySet<string>, ctx: OperationContext,
 ): Promise<boolean> {
   const agent = host as BeforeShareAgent;
   const root = contextGraphDataGraphUri(contextGraphId);
@@ -225,10 +228,11 @@ export async function isAnswerTakenBeforeShare(
     .reduce((newest, version) => (version > newest ? version : newest), 0n);
 
   const held = await readHeldRows(agent.store, contextGraphId);
-  // Every refresh keeps the removals this node holds, also those the answer doesn't name.
-  const after = [...answer, ...rootRows(held, DKG_ONTOLOGY.DKG_REVOKED_AGENT)];
+  // Every refresh keeps what this node holds about removed members, also what the answer doesn't name.
+  const after = [...answer, ...rootRows(held, ...FORMER_MEMBER_PREDICATES)
+    .filter((quad) => !takenBack.has(agentOf(quad).slice(0, 42)))];
   const subject = `list before a share ${contextGraphId}`;
-  if (isSameSet(new Set(after.map(rowKey)), new Set(held.map(rowKey)))) {
+  if (takenBack.size === 0 && isSameSet(new Set(after.map(rowKey)), new Set(held.map(rowKey)))) {
     forgetLogMessages(agent, subject);
     return false;
   }
