@@ -581,13 +581,15 @@ describe('the member list of a private graph on a replica', () => {
     const { node } = await replica(id, curator.address);
     expect(await node.resolveCuratorPeerId(id)).toBe(OTHER_PEER);
     node.localApprovedAgentByCG.set(id, node.defaultAgentAddress.toLowerCase());
-    let status = 'pending';
-    node.readRequesterJoinRequestState = async () => ({ status, requestGeneration: 'g', curatorPeerId: REMOTE_PEER });
+    let status: string | undefined;
+    node.readRequesterJoinRequestState = async () => (status === undefined ? null : { status, requestGeneration: 'g', curatorPeerId: REMOTE_PEER });
     const page = () => node.insertSyncedQuadsAndInvalidateListCache(
       [rootRow(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, added.address)], { fromPeerId: REMOTE_PEER });
-    await page();
-    expect(await authorized(node, added, id)).toBe(false);
-    expect(await node.resolveCuratorPeerId(id)).toBe(OTHER_PEER);
+    for (status of [undefined, 'pending']) {
+      await page();
+      expect(await authorized(node, added, id)).toBe(false);
+      expect(await node.resolveCuratorPeerId(id)).toBe(OTHER_PEER);
+    }
 
     status = 'approved';
     await page();
