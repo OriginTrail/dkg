@@ -41,7 +41,7 @@ export async function readContextGraphSubscriptionAdmission(
     callerAgentAddress,
     allowSubscriptionFallback: false,
     ...(signal === undefined ? {} : { signal }),
-    ...options,
+    ...(options.connectToOwner === true ? { connectToOwner: true } : {}),
     // This explicit admission boundary may spend a bounded cold lookup to
     // populate the chain adapter's reverse name-hash index. Ordinary
     // queries and restart rehydration retain the short fail-closed timeout.

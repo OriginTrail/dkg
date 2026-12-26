@@ -1,6 +1,8 @@
 import { createServer } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Logger, type CanonicalLogRecord } from '@origintrail-official/dkg-core';
+import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { readContextGraphSubscriptionAdmission } from '../src/daemon/context-graph-subscription-admission.js';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
@@ -81,6 +83,16 @@ describe('subscription authority refusal attribution (#2843)', () => {
     const other = await invoke('unsubscribe', decision);
     expect(other.agent.resolveContextGraphSubscriptionBootstrapAuthority.mock.calls).toEqual([
       ['resolved-private-graph', { callerAgentAddress: CALLER, allowSubscriptionFallback: false }],
+    ]);
+  });
+
+  it('passes only the option it knows on to the read', async () => {
+    const resolveContextGraphSubscriptionBootstrapAuthority = vi.fn(async () => decision);
+    const agent = { getDefaultAgentAddress: () => CALLER, resolveContextGraphSubscriptionBootstrapAuthority } as unknown as DKGAgent;
+    const options = { connectToOwner: true as const, allowSubscriptionFallback: true, callerAgentAddress: 'somebody-else' };
+    await readContextGraphSubscriptionAdmission(agent, GRAPH, undefined, undefined, options);
+    expect(resolveContextGraphSubscriptionBootstrapAuthority.mock.calls).toEqual([
+      [GRAPH, { callerAgentAddress: CALLER, allowSubscriptionFallback: false, connectToOwner: true }],
     ]);
   });
 
