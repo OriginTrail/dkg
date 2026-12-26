@@ -773,7 +773,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       const asRegistration = <T>(step: () => Promise<T>): Promise<T> => whileRegistering(this.contextGraphRegistrationsInFlight, id, endRegistration, step);
       let reconciledOnChainId: string | null = null, reconciledNameHash: string | null = null;
       const sent = await admitStoreStep(() => registrationStatuses.readSent(id));
-      const stillPending = async (): Promise<boolean> => sent === undefined || isStillPending(id, sent, registrationStatuses, admitStoreStep);
+      const stillPending = (): Promise<boolean> => isStillPending(id, sent, registrationStatuses, admitStoreStep);
       let open: OpenContextGraphRegistration | undefined;
       try {
         const claimNow = async () => nameClaimFor(await this.isPrivateContextGraph(id) ? LOCAL_ACCESS_CURATED : LOCAL_ACCESS_OPEN);

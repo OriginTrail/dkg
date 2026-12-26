@@ -823,6 +823,43 @@ describe('a registration that is left pending', () => {
     expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('pending');
   });
 
+  it.each([
+    ['is mined', 'mined', /is already registered on-chain/, [1, 0]],
+    ['is refused for good', 'refused for good', undefined, [1, 0]],
+    ['gets no answer', 'no answer', undefined, [1, 1]],
+  ] as const)('is looked at anew when the second call came before the record of the first one, which then %s', async (_case, end, refusal, sends) => {
+    const { chain, state, wallet } = scriptedChain();
+    const agent = await node(chain, new OxigraphStore());
+    await agent.createContextGraph({ id: ID, name: ID, private: true, callerAgentAddress: wallet });
+    const register = () => agent.registerContextGraph(ID, { callerAgentAddress: wallet });
+    const send = chain.createOnChainContextGraph;
+    const reached = Promise.withResolvers<void>();
+    const goOn = Promise.withResolvers<void>();
+    chain.createOnChainContextGraph = async (params) => {
+      chain.createOnChainContextGraph = send;
+      reached.resolve();
+      await goOn.promise;
+      if (end !== 'refused for good') return send(params);
+      await params.beforeBroadcast?.({ txHash: '0x1', from: wallet, nonce: 5, signedTx: 'signed 0x1' });
+      throw Object.assign(new Error('insufficient funds for gas * price + value'), { code: 'INSUFFICIENT_FUNDS', transactionSubmitted: false });
+    };
+    if (end !== 'refused for good') state.end = end;
+    const first = register();
+    await reached.promise;
+    // The graph is pending already, and there is no record yet.
+    const { held, letGo } = await heldAfterLookup(chain, register);
+    goOn.resolve();
+    await first.catch(() => undefined);
+    Object.assign(state, { end: 'mined', again: 'mined' });
+    letGo();
+
+    if (refusal === undefined) await expect(held).resolves.toMatchObject({ onChainId: '1' });
+    else await expect(held).rejects.toThrow(refusal);
+    expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('registered');
+    expect([state.sent.length, state.sentAgain.length]).toEqual(sends);
+    expect(state.graphs).toBe(1);
+  });
+
   it('keeps the nonce of the second one when that is left open as well', async () => {
     const { settle, otherTransaction, register, staysPending, state } = await leftOpen('refused for its nonce');
     settle();

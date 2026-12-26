@@ -109,17 +109,19 @@ export async function whileRegistering<T>(running: Set<string>, contextGraphId: 
 }
 
 /**
- * Whether the graph is still pending with the nonce of `sent`. During a lookup another call can have
- * ended that or sent a new registration, and metadata of another node can say that it is registered.
+ * Whether the graph is still pending with the nonce of `sent`, or still without a record. During a
+ * lookup another call can have ended that or sent a new registration, and metadata of another node
+ * can say that it is registered.
  */
 export async function isStillPending(
   contextGraphId: string,
-  sent: SentRegistrationRecord,
+  sent: SentRegistrationRecord | undefined,
   statuses: Pick<LocalContextGraphRegistrationStatusStore, 'read' | 'readSent'>,
   storeStep: <T>(step: () => Promise<T>) => Promise<T>,
 ): Promise<boolean> {
   const pending = await storeStep(() => statuses.readSent(contextGraphId));
-  return pending?.nonce === sent.nonce && sameWallet(pending, sent) && await storeStep(() => statuses.read(contextGraphId)) === 'pending';
+  const same = sent === undefined || pending === undefined ? pending === sent : pending.nonce === sent.nonce && sameWallet(pending, sent);
+  return same && await storeStep(() => statuses.read(contextGraphId)) === 'pending';
 }
 
 /** Take the pending mark away, because nothing can be mined with the nonce of `sent` any more, unless it is another one by now. */
