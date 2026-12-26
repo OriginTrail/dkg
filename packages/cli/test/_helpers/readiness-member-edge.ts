@@ -171,13 +171,14 @@ export function memberEdge() {
     contextGraphSubscriptionDormancyById: new Map(),
     isContextGraphSubscriptionCommitted: DKGAgent.prototype.isContextGraphSubscriptionCommitted,
     getSubscribedContextGraphs: () => subscriptions,
-    subscribeToContextGraph: (id: string, options?: { syncMode?: string }) => {
+    subscribeToContextGraph: (id: string, options?: { syncMode?: string; onChainId?: string }) => {
       const previous = subscriptions.get(id);
       const applied = {
         ...previous,
         subscribed: true,
         synced: previous?.synced ?? false,
         syncMode: options?.syncMode ?? 'always-on',
+        ...(options?.onChainId === undefined ? {} : { onChainId: options.onChainId }),
       };
       subscriptions.set(id, applied);
       return applied;

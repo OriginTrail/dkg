@@ -25,7 +25,8 @@ import {
 import { readinessRepeatHarness } from './_helpers/readiness-repeat-harness.js';
 import { startReadinessRoutes } from './_helpers/readiness-subscribe-routes.js';
 import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
-import { sharedMemoryPeerDeliveriesFor } from '@origintrail-official/dkg-agent';
+import { DKGAgent, sharedMemoryPeerDeliveriesFor } from '@origintrail-official/dkg-agent';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 
 await import('../src/catchup-runner-worker-impl.js');
 const { createCatchupRunner } = await import('../src/catchup-runner.js');
@@ -270,6 +271,42 @@ describe('a public graph that its subscribe job left unproven is caught up again
     await api.finished(await api.subscribe());
     await waitUntil(() => (asked.length > 0 ? true : undefined), 'the pass to be asked for');
     expect(asked).toEqual([named]);
+  });
+
+  it('runs one live pass of a registered graph, from the subscribe route through the real request and its queue', async () => {
+    jobsSettled.splice(0);
+    const member = memberEdge();
+    member.node.authority = {
+      ...PUBLIC_UNREGISTERED,
+      source: 'registered-chain', reason: 'chain-public', registration: 'registered', onChainId: 7n,
+    };
+    const runner = createCatchupRunner(member.agent);
+    runners.push(runner);
+    daemonState.catchupRunner = runner;
+    // A real agent, never started, so no periodic round runs. Its request, its
+    // choice of graphs and its queue work on the rows the route and the job write.
+    const real = await DKGAgent.create({ name: 'PassFromRoute', chainAdapter: new MockChainAdapter() });
+    try {
+      const internals = real as any;
+      internals.node = { peerId: '12D3KooWPassFromRoute', libp2p: { getPeers: () => [] } };
+      internals.workLifetime.open();
+      internals.openVmReconcileRotationState();
+      internals.subscribedContextGraphs = member.agent.getSubscribedContextGraphs();
+      const scheduling = real.ensureVmReconcileScheduling();
+      const run = vi.spyOn(real, 'executeVmReconcileForCg').mockResolvedValue({} as never);
+      member.agent.requestVmReconcilePassAfterSubscribe = (id) => real.requestVmReconcilePassAfterSubscribe(id);
+      const api = await startRoutes(member);
+
+      await api.subscribe();
+      await waitUntil(() => (jobsSettled.length > 0 ? true : undefined), 'the job to start');
+      await jobsSettled[0];
+      await scheduling.waitForIdle();
+
+      expect(member.subscription()).toMatchObject({ subscribed: true, onChainId: '7' });
+      expect(run.mock.calls).toEqual([[CG, 'live']]);
+    } finally {
+      await real.stop();
+    }
   });
 
   it('stops when the graph is unsubscribed, the daemon stops taking jobs or ends every repeat, or its runner was replaced', async () => {
