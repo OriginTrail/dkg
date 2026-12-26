@@ -523,6 +523,7 @@ import {
   createLocalContextGraphOriginMembershipRecord,
 } from
   './local-context-graph-provenance.js';
+import { JoinRequestDecidedError } from './context-graph-join-admission.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
   contextGraphReadAuthorityDependencyOf,
@@ -3085,7 +3086,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         // retry it; returning `{ok:false}` bytes would be cached as a terminal
         // handled response and silently lose the decision.
         if (trustedDecisionInProgress) throw err;
-        return new TextEncoder().encode(JSON.stringify({ ok: false, error: msg }));
+        return new TextEncoder().encode(JSON.stringify({
+          ok: false, error: msg, ...(err instanceof JoinRequestDecidedError ? { rejectedGeneration: err.rejectedGeneration } : {}),
+        }));
       }
     }, {
       // ReliableEnvelope overhead sits outside the 64 KiB application body.

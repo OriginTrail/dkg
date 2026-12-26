@@ -120,8 +120,6 @@ export interface ContextGraphJoinAdmissionHost {
   }): Promise<void>;
   /** Whether the curator rejected this very request, by its generation. */
   hasRejectedJoinRequest(contextGraphId: string, agentAddress: string, requestGeneration: string): Promise<boolean>;
-  /** Tell the requester again; does not wait for it. */
-  notifyJoinRejection(contextGraphId: string, agentAddress: string, requestGeneration: string): void;
   getJoinRequestStatus(contextGraphId: string, agentAddress: string): Promise<string | null>;
   hasJoinRequestRecord(contextGraphId: string, agentAddress: string): Promise<boolean>;
   markJoinRequestApproved(contextGraphId: string, agentAddress: string): Promise<void>;
@@ -187,8 +185,13 @@ function retryableJoinAdmissionError(error: unknown): Error {
   return wrapped;
 }
 
-function alreadyDecidedError(status: string): Error {
-  return new Error(`Join request generation is already ${status}; submit a newly signed request to retry.`);
+/** This very request was decided before. An answer that names a rejected one gives its sender the decision with it. */
+export class JoinRequestDecidedError extends Error {
+  readonly rejectedGeneration?: string;
+  constructor(status: string, requestGeneration: string) {
+    super(`Join request generation is already ${status}; submit a newly signed request to retry.`);
+    if (status === 'rejected') this.rejectedGeneration = requestGeneration;
+  }
 }
 
 function evaluateDelegationSnapshot(input: {
@@ -389,8 +392,7 @@ export class ContextGraphJoinAdmission {
     // the answer. Only a newly signed one asks again.
     const { contextGraphId, delegation: { agentAddress }, requestGeneration } = request;
     if (await this.host.hasRejectedJoinRequest(contextGraphId, agentAddress, requestGeneration)) {
-      this.host.notifyJoinRejection(contextGraphId, agentAddress, requestGeneration);
-      throw alreadyDecidedError('rejected');
+      throw new JoinRequestDecidedError('rejected', requestGeneration);
     }
     const repaired = await this.repairExistingMemberUnderLock(request);
     if (repaired) return repaired;
@@ -521,7 +523,7 @@ export class ContextGraphJoinAdmission {
       () => this.host.cacheVerifiedEncryptionKeys(delegation, request.carrierPeerId),
     );
     if (!persisted && existingRequestStatus && existingRequestStatus !== 'pending') {
-      throw alreadyDecidedError(existingRequestStatus);
+      throw new JoinRequestDecidedError(existingRequestStatus, request.requestGeneration);
     }
   }
 

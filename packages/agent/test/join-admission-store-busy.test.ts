@@ -102,7 +102,6 @@ function harness(keyReads: Array<() => void>, overrides: Partial<ContextGraphJoi
     prepareMemberRefresh: async () => ({}) as PreparedContextGraphAgentInviteMutation,
     commitPreparedMemberRefresh: async () => {},
     hasRejectedJoinRequest: async () => false,
-    notifyJoinRejection: () => {},
     getJoinRequestStatus: async () => null,
     hasJoinRequestRecord: async () => true,
     markJoinRequestApproved: async () => {},

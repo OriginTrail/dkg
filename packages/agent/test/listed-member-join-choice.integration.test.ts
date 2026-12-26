@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
+import { DKGEvent, PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import type { ContextGraphSubscriptionRecord, DKGAgent } from '../src/index.js';
 import {
   always, aMinuteLater, answerOf, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState,
@@ -161,21 +161,24 @@ describe('what the user chose, across a join the node does by itself', () => {
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
     expect(await answerOf(forwarded)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
     const first = (await state())!;
-    // The member's node does not learn of the rejection.
-    vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementationOnce(async () => {});
+    // The member's node never gets the notice of the rejection.
+    const notice = vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementation(async () => {});
     await curator.agent.rejectJoinRequest(contextGraphId, member.address, curator.address);
     authority.mockRestore();
     expect(await state()).toEqual(first);
 
     aMinuteLater();
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
-    // It is told again, instead of being approved for a request that the curator rejected.
+    // The answer tells it, instead of an approval of a request that the curator rejected.
     expect(await eventually(state, (current) => current?.status !== 'pending'))
       .toMatchObject({ status: 'rejected', requestGeneration: first.requestGeneration });
     expect(await eventually(requests, ([, second]) => second?.answer !== undefined)).toMatchObject([
       { answer: { response: { ok: true, status: 'pending' } } },
-      { answer: { response: { ok: false, error: expect.stringContaining('already rejected') } } },
+      { answer: { response: {
+        ok: false, error: expect.stringContaining('already rejected'), rejectedGeneration: first.requestGeneration,
+      } } },
     ]);
+    expect(notice).toHaveBeenCalledTimes(1);
     expect(await curator.agent.getStoredJoinRequestGeneration(contextGraphId, member.address, 'rejected'))
       .toBe(first.requestGeneration);
     expect(member.agent.subscribedContextGraphs.get(contextGraphId)?.pendingMeta).not.toBe(true);
@@ -186,6 +189,69 @@ describe('what the user chose, across a join the node does by itself', () => {
     )).toMatchObject({ delivered: 1, alreadyMember: true });
     expect(await eventually(state, isApproved)).toMatchObject({ status: 'approved', origin: 'manual' });
   }, 90_000);
+
+  it('ends a request that one of the curator\'s nodes has rejected when its answer comes before its notice', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const other = await startNode('Other', chain);
+    const { agent, address } = await startNode('Member', chain);
+    for (const node of [curator, other]) await connect(agent, node.agent);
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, { allowedAgents: [address] });
+    withoutChain(curator.agent);
+    agent.setContextGraphSubscription(contextGraphId, { subscribed: true, synced: false });
+    const state = () => joinState(agent, contextGraphId, address);
+    const send = (to: string) => agent.forwardAutomaticJoinRequest(contextGraphId, address, to, unconditionally);
+    const took = { delivered: true, response: new TextEncoder().encode(JSON.stringify({ ok: true, status: 'pending' })) };
+    const sendReliable = vi.spyOn(messengerOf(agent), 'sendReliable');
+    expect(await send(curator.agent.peerId)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
+    const notify = curator.agent.notifyJoinRejection.bind(curator.agent);
+    vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementation(async () => {});
+    await curator.agent.rejectJoinRequest(contextGraphId, address, curator.address);
+    sendReliable.mockResolvedValueOnce(took);
+    expect(await send(other.agent.peerId)).toMatchObject({ kind: 'delivery', delivery: { delivered: 1 } });
+    const asked = (await state())!;
+    expect(asked).toMatchObject({ status: 'pending', curatorPeerId: other.agent.peerId });
+
+    const told = vi.spyOn(agent.eventBus, 'emit');
+    const rejections = () => told.mock.calls.filter(([event]) => event === DKGEvent.JOIN_REJECTED).map(([, data]) => data);
+    expect(await send(curator.agent.peerId)).toEqual({ kind: 'decided', status: 'rejected' });
+    const rejected = await state();
+    expect(rejected).toEqual({ ...asked, status: 'rejected', curatorPeerId: curator.agent.peerId, sentAt: expect.any(Number) });
+    expect(intentsOf(agent).has(contextGraphId)).toBe(false);
+    expect(rejections()).toEqual([{ contextGraphId, agentAddress: address, source: 'join-rejected' }]);
+    await notify(contextGraphId, address, asked.requestGeneration);
+    expect(await state()).toEqual(rejected);
+
+    const requests = joinMessagesOf(agent);
+    const before = requests().length;
+    aMinuteLater();
+    await subscribeAndLook(agent, contextGraphId, onChainId, { kind: 'listed', agents: [address] }, 'rejected the join request');
+    expect(requests()).toHaveLength(before);
+  }, 90_000);
+
+  it.each([
+    ['names no request', undefined, false],
+    ['names another request', `0x${'9'.repeat(64)}`, false],
+    ['names it, but the store is busy', 'its own', true],
+  ])('leaves a request open when the refusal of it %s', async (_what, named, busy) => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const [one, two] = await Promise.all(['One', 'Two'].map((name) => startNode(name, sharedChain())));
+    for (const node of [one!, two!]) await connect(agent, node.agent);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const answer = (body: object) => ({ delivered: true, response: new TextEncoder().encode(JSON.stringify(body)) });
+    const send = (to: string) => agent.forwardAutomaticJoinRequest(graph, address, to, unconditionally);
+    const sent = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValueOnce(answer({ ok: true, status: 'pending' }));
+    await send(one!.agent.peerId);
+    const asked = (await joinState(agent, graph, address))!;
+    sent.mockResolvedValueOnce(answer({
+      ok: false, error: 'refused', rejectedGeneration: busy ? asked.requestGeneration : named,
+    }));
+    if (busy) vi.spyOn(agent, 'decideRequesterJoinRequest').mockRejectedValueOnce(new Error('store busy'));
+    // A rejection it could not store is no failure of the curator's node, and the next request is told the same.
+    expect(await send(two!.agent.peerId)).toEqual(busy ? { kind: 'decided', status: 'rejected' }
+      : { kind: 'delivery', delivery: { delivered: 0, refusal: 'refused', errors: [expect.stringContaining('refused')] } });
+    expect(await joinState(agent, graph, address)).toEqual(asked);
+  }, 60_000);
 
   it('leaves it to the user to ask anew when the key changed after a rejection that the node did not learn of', async () => {
     const chain = sharedChain();

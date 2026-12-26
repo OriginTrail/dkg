@@ -498,6 +498,8 @@ interface JoinRequestDelivery {
   queued?: boolean;
   errors: string[];
   refusal?: string;
+  /** The refusal is the curator's rejection of this very request. */
+  rejected?: boolean;
   alreadyMember?: boolean;
   autoApproved?: boolean;
   /** Not sent: the node holds the curator's approval, and fetches the graph's metadata. */
@@ -1060,9 +1062,6 @@ export class JoinRequestMethods extends DKGAgentBase {
         ),
       hasRejectedJoinRequest: async (contextGraphId, agentAddress, requestGeneration) =>
         await this.getStoredJoinRequestGeneration(contextGraphId, agentAddress, 'rejected') === requestGeneration,
-      notifyJoinRejection: (contextGraphId, agentAddress, requestGeneration) => {
-        this.notifyJoinRejection(contextGraphId, agentAddress, requestGeneration).catch(() => {});
-      },
       getJoinRequestStatus: (contextGraphId, agentAddress) =>
         this.getJoinRequestStatus(contextGraphId, agentAddress),
       hasJoinRequestRecord: (contextGraphId, agentAddress) =>
@@ -3170,7 +3169,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       const delivery = await this.deliverJoinRequest(
         contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, start, by,
       );
-      return { kind: 'delivery', delivery };
+      return delivery.rejected === true ? { kind: 'decided', status: 'rejected' } : { kind: 'delivery', delivery };
     });
   }
 
@@ -3235,7 +3234,7 @@ export class JoinRequestMethods extends DKGAgentBase {
 
   /**
    * Send a request that is on record. One that is not accepted leaves the state
-   * from before it was. `automatic` is given for one the node sends by itself.
+   * from before it was, unless the curator's answer is that it has rejected it.
    */
   private async deliverJoinRequest(this: DKGAgent,
     contextGraphId: string,
@@ -3357,7 +3356,16 @@ export class JoinRequestMethods extends DKGAgentBase {
         // `not curator` and does not relay; broadcasting just leaks the
         // delegation payload to unrelated peers without any chance of
         // delivery). Return the rejection now.
-        return { delivered: 0, errors, refusal };
+        // One that names this very request is the curator's decision on it, from before it was sent again.
+        if (response.rejectedGeneration !== requestGeneration) return { delivered: 0, errors, refusal };
+        await this.finalizeRequesterJoinRejection({
+          contextGraphId, agentAddress, requestGeneration, expectedCuratorPeerId: curatorPeerId, source: 'join-rejected',
+        }).catch((error: unknown) => {
+          // It stays open then, and is told the same when it is sent again.
+          this.log.warn(ctx, `Could not store that the join request for "${contextGraphId}" was rejected: ${
+            error instanceof Error ? error.message : String(error)}`);
+        });
+        return { delivered: 0, errors, refusal, rejected: true };
       } catch (dialErr) {
         forgetAcceptedBy(curatorPeerId);
         const msg = dialErr instanceof Error ? dialErr.message : String(dialErr);

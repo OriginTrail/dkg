@@ -138,7 +138,7 @@ export type RequesterJoinDecision =
 
 /** Why a request that the node wanted to send by itself was not sent. */
 export type AutomaticJoinRequestDropped =
-  /** The curator decided on the one before it meanwhile. */
+  /** The curator has decided on it already, which the node learned meanwhile or from the answer to it. */
   | { readonly kind: 'decided'; readonly status: 'approved' | 'rejected' }
   /** The user sent a request of their own meanwhile, so this one is no longer the next. */
   | { readonly kind: 'superseded' }
