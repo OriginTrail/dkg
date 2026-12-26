@@ -352,7 +352,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
   }, 60_000);
 
   it.each([
-    ['sends an open request again as it was, also after a restart', 'kept'],
+    ['sends an open request again as it was, by what the store holds of it', 'kept'],
     ['sends no other one in place of an open request that an earlier version stored', 'without its time'],
     ['sends no other one in place of an open request that has expired', 'expired'],
     ['sends no other one in place of an open request that names another operational key', 'another key'],

@@ -451,6 +451,57 @@ describe('what the user chose, across a join the node does by itself', () => {
     expect(requests()).toEqual([]);
   }, 120_000);
 
+  it.each([['the node', 'automatic'], ['the user', 'manual-retry']] as const)(
+    'sends the open request of before a restart again once its time is over, as %s sent it', async (by, origin) => {
+      const chain = sharedChain();
+      const curator = await startNode('Curator', chain);
+      const saved = savedRows();
+      const before = await startNode('Member', chain, saved);
+      await connect(before.agent, curator.agent);
+      const { contextGraphId, onChainId } = await privateGraph(
+        curator.agent, curator.address, { allowedAgents: [before.address] },
+      );
+      // The curator's node only stores it, both times.
+      const authority = withoutChain(curator.agent);
+      const firstOf = (read: ReturnType<typeof joinMessagesOf>) => (
+        eventually(read, ([message]) => message?.answer !== undefined, 40_000)
+      );
+      const requests = joinMessagesOf(before.agent);
+      if (by === 'the user') {
+        await before.agent.forwardJoinRequest(
+          contextGraphId, await before.agent.signJoinRequest(contextGraphId), before.agent.nodeName, curator.agent.peerId,
+        );
+      }
+      before.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+      const [asked, ...more] = await firstOf(requests);
+      expect(asked).toMatchObject({ to: curator.agent.peerId, answer: { delivered: true, response: { ok: true, status: 'pending' } } });
+      expect(more).toEqual([]);
+      const open = (await joinState(before.agent, contextGraphId, before.address))!;
+      expect(open).toMatchObject({ status: 'pending', requestGeneration: asked!.message.requestGeneration });
+      await before.agent.stop();
+
+      aMinuteLater();
+      const after = await startNode('Member', chain, { wallet: before.wallet, dataDir: before.dataDir, ...saved });
+      const requestsAfter = joinMessagesOf(after.agent);
+      // Only now is a node of the curator in reach.
+      await connect(after.agent, curator.agent);
+      const [again, ...others] = await firstOf(requestsAfter);
+      expect(others).toEqual([]);
+      // The delegation with its signature, and the generation that the curator's node knows it by.
+      expect(again!.message).toEqual(asked!.message);
+      expect(again).toMatchObject({ to: curator.agent.peerId, answer: { response: { ok: true, status: 'pending' } } });
+      const state = () => joinState(after.agent, contextGraphId, after.address);
+      const kept = await state();
+      expect(kept).toEqual({ ...open, origin, sentAt: expect.any(Number) });
+      expect(kept!.sentAt).toBeGreaterThan(open.sentAt!);
+      expect(await curator.agent.listPendingJoinRequests(contextGraphId)).toHaveLength(1);
+      authority.mockRestore();
+      await curator.agent.approveJoinRequest(contextGraphId, after.address, curator.address);
+      expect(await eventually(state, isApproved)).toMatchObject({ status: 'approved', requestGeneration: open.requestGeneration });
+      expect(await eventually(() => after.agent.hasConfirmedMetaState(contextGraphId), Boolean)).toBe(true);
+    }, 120_000,
+  );
+
   it.each(['approved', 'rejected'] as const)(
     'judges a repeated request under the lock that records a decision: %s stands, except when the user asks', async (status) => {
       const { agent, address } = await startNode('Member', sharedChain());
