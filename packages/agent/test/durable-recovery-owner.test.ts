@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import * as recoveryGraph from '../src/durable-recovery-graph.js';
 import type { runDurableSync } from '../src/sync/requester/durable-sync.js';
 
@@ -39,7 +40,7 @@ it.each(['ordinary', 'owned'])('serializes %s operations across separately bound
   const run = () => kind === 'owned'
     ? LifecycleSyncMethods.prototype.runGraphOwnedDurableRecoveryRound.call(agentLike, {
       ctx, remotePeerId: 'serialized-peer', contextGraphId, recovery: { meta: {}, holdings: {} },
-      options: { signal: new AbortController().signal },
+      admission: new DurableSyncAdmissionBoundary(), options: { signal: new AbortController().signal },
     }) : LifecycleSyncMethods.prototype.runLegacyDurableSyncDetailed.call(
     agentLike, ctx, 'serialized-peer', [contextGraphId], undefined, undefined, undefined,
     { signal: new AbortController().signal },

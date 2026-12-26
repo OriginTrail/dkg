@@ -12,7 +12,8 @@ import type { DurableRecoveryRoundOutcome } from './sync/durable-recovery-round.
 import { normalizeExactAssetFetchPolicy } from './sync/requester/durable-sync-compat.js';
 import { exactAssetFetchSessionPolicy, requireUalOnlyExactAssetSelection } from './sync/requester/exact-durable-fetch.js';
 import { runDurableRecovery } from './durable-recovery-execution.js';
-import { runExactRecovery } from './exact-recovery-execution.js';
+import { runExactRecovery, type AgentExactRecoveryRequest } from './exact-recovery-execution.js';
+import { callerAdmissionBoundary } from './sync/requester/admission-boundary.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
 import { DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
@@ -5087,6 +5088,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       authority: host.resolveOrdinaryAuthority(request.ctx, {}) });
   }
 
+  /** The exact request of a graph's owner. Callers of the SDK use `syncExactKnowledgeAssetsFromPeerDetailed`. */
+  async runGraphOwnedExactRecovery(this: DKGAgent, request: AgentExactRecoveryRequest): Promise<ExactKnowledgeAssetSyncResult> {
+    const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
+    return runExactRecovery({ ...request, host,
+      authority: host.resolveOrdinaryAuthority(request.ctx, {}) });
+  }
+
   async runLegacyDurableSyncDetailed(this: DKGAgent,
     ctx: OperationContext,
     remotePeerId: string,
@@ -5096,14 +5104,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     sinceBatchIdFor?: (contextGraphId: string) => string | undefined,
     options?: DurableSyncOptions,
   ): Promise<AdmittedDurableSyncResult> {
-    const { registeredPublicEvidence, exactAssetFetchPolicy, exactAssetSelection, forceFreshExactSession, ...rest } = options ?? {};
+    const { registeredPublicEvidence, exactAssetFetchPolicy, exactAssetSelection, forceFreshExactSession, onWorkStarted, ...rest } = options ?? {};
     const executionOptions = { ...rest, exactAssetFetchPolicy: normalizeExactAssetFetchPolicy(
       exactAssetFetchPolicy, () => exactAssetSelection, forceFreshExactSession,
     ) };
     const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
     const authority = host.resolveOrdinaryAuthority(ctx, { registeredPublicEvidence });
     return runDurableRecovery({ host, authority, ctx, remotePeerId, contextGraphIds,
-      onPhase, onAccessDenied, sinceBatchIdFor, options: executionOptions });
+      onPhase, onAccessDenied, sinceBatchIdFor, admission: callerAdmissionBoundary(onWorkStarted), options: executionOptions });
   }
 
   /**
@@ -5177,7 +5185,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     options: ExactKnowledgeAssetRefreshSyncOptions = {},
   ): Promise<ExactKnowledgeAssetSyncResult> {
     const ctx = createOperationContext('sync');
-    const { registeredPublicEvidence, exactFetchPurpose, forceFreshExactSession, ...executionOptions } = options;
+    const { registeredPublicEvidence, exactFetchPurpose, forceFreshExactSession, onWorkStarted, ...executionOptions } = options;
     const selection = Array.isArray(selectionInput)
       ? createUalOnlyExactAssetSelection(selectionInput) : requireExactAssetSelection(selectionInput);
     const policy = exactFetchPurpose === 'vm-update-refresh'
@@ -5185,7 +5193,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       : normalizeExactAssetFetchPolicy(undefined, () => selection, forceFreshExactSession)!;
     const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
     const authority = host.resolveOrdinaryAuthority(ctx, { registeredPublicEvidence });
-    return runExactRecovery({ host, authority, ctx, remotePeerId, contextGraphId, policy, options: executionOptions });
+    return runExactRecovery({ host, authority, ctx, remotePeerId, contextGraphId, policy,
+      admission: callerAdmissionBoundary(onWorkStarted), options: executionOptions });
   }
 
   /** Execute one legacy durable Context Graph after its caller owns admission. */
@@ -6590,16 +6599,16 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } };
           }
           return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,
-            recovery,
+            recovery, admission,
             options: { stopOnBackoffWorthyFailure: true, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
               settlementSliceTimeoutMs: DURABLE_RECOVERY_SETTLEMENT_SLICE_TIMEOUT_MS,
-              signal: this.node.stopSignal ?? undefined, admission, priority: FOREGROUND_CATCHUP_SYNC_PRIORITY, source: 'vm-recovery' },
+              signal: this.node.stopSignal ?? undefined, priority: FOREGROUND_CATCHUP_SYNC_PRIORITY, source: 'vm-recovery' },
           });
         },
         executeExactSlice: async (peerId, assetUals, admission) => {
-          const exact = await this.syncExactKnowledgeAssetsFromPeerDetailed(peerId, contextGraphId, assetUals, {
-            signal: this.node.stopSignal, admission, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
-          });
+          const exact = await this.runGraphOwnedExactRecovery({ ctx, remotePeerId: peerId, contextGraphId, admission,
+            policy: exactAssetFetchSessionPolicy(createUalOnlyExactAssetSelection(assetUals)),
+            options: { signal: this.node.stopSignal, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS } });
           return exactRecoveryActionOutcome(exact.result, exact.disposition === 'found');
         },
         logDebug: (message) => this.log.debug(ctx, message),

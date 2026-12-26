@@ -12,7 +12,7 @@ import type { DurableRecoveryProgress } from '../src/sync/durable-recovery-progr
 import type { DurableRecoveryRoundDecision } from '../src/sync/durable-recovery-round.js';
 import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
 import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
-import type { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
+import { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
 import { CG, PEER, createHeldProductionHarness, stopHeldProductionAgents } from './_helpers/durable-held-production.js';
@@ -77,7 +77,7 @@ it('preserves a held META write during cancellation without publishing terminal 
   });
   const recovered = await h.internal.runGraphOwnedDurableRecoveryRound({
     ctx: createOperationContext('sync'), remotePeerId: PEER, contextGraphId: CG,
-    recovery: { meta: { requesterScope: 'durable-recovery-meta:cancel-held' }, holdings: {} },
+    recovery: { meta: { requesterScope: 'durable-recovery-meta:cancel-held' }, holdings: {} }, admission: new DurableSyncAdmissionBoundary(),
     options: { signal: controller.signal },
   });
   expect(controller.signal.aborted).toBe(true);
@@ -158,7 +158,7 @@ it('counts an asset that an exact request stored once, and its graph as reached 
   const h = await createHeldProductionHarness({ missingAsset: true });
   const { ual, graph } = h.missing!;
   h.agent.trackSyncContextGraph(CG);
-  const exact = vi.spyOn(h.internal, 'syncExactKnowledgeAssetsFromPeerDetailed');
+  const exact = vi.spyOn(h.internal, 'runGraphOwnedExactRecovery');
   const look = async () => {
     const { graphsReached, assetsStored } = syncProgressUsage.take();
     const { bindings } = await h.internal.store.query(`SELECT ?object WHERE { GRAPH <${graph}> { ?subject ?predicate ?object } }`);
@@ -181,7 +181,7 @@ it('counts an asset that an exact request stored once, and its graph as reached 
     { stored: ['"missing"'], assetsStored: 1, graphsReached: 0, recovering: 1, exactRequests: 1 },
     { stored: ['"missing"'], assetsStored: 0, graphsReached: 1, recovering: 0, exactRequests: 1 },
   ]);
-  expect(exact.mock.calls[0]!.slice(0, 3)).toEqual([PEER, CG, [ual]]);
+  expect(exact.mock.calls[0]![0]).toMatchObject({ remotePeerId: PEER, contextGraphId: CG, policy: { selection: { assetUals: [ual] } } });
 }, 15_000);
 
 it('counts an exact request that finds no sync slot once, after the round before it had one, and asks again later', async () => {
@@ -195,8 +195,8 @@ it('counts an exact request that finds no sync slot once, after the round before
   const rounds = vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound');
   // Between the round and the exact request that it asks for, another graph's transfer takes the only slot.
   const transfer = { end: () => {}, done: Promise.resolve() };
-  const request = h.internal.syncExactKnowledgeAssetsFromPeerDetailed.bind(h.internal);
-  const exact = vi.spyOn(h.internal, 'syncExactKnowledgeAssetsFromPeerDetailed').mockImplementationOnce(async (...args: unknown[]) => {
+  const request = h.internal.runGraphOwnedExactRecovery.bind(h.internal);
+  const exact = vi.spyOn(h.internal, 'runGraphOwnedExactRecovery').mockImplementationOnce(async (...args: unknown[]) => {
     await new Promise<void>((started) => {
       transfer.done = h.internal.runContextGraphSyncWithBackpressure(createOperationContext('sync'), 'other', 'durable', 'durable:other',
         () => new Promise<void>((end) => { transfer.end = end; started(); }), { source: 'on-connect' });
@@ -271,7 +271,7 @@ it.each([
     // A peer that served the graph, then no free slot: only the exact request between them can make the graph count.
     const round = (decision: DurableRecoveryRoundDecision, report: (admission: DurableSyncAdmissionBoundary) => void) => (
       async (...args: unknown[]) => {
-        report((args[0] as AgentGraphOwnedRecoveryRequest).options!.admission!);
+        report((args[0] as AgentGraphOwnedRecoveryRequest).admission);
         return { result: createIncompleteDurableSyncResult(), decision };
       });
     vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound')

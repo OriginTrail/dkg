@@ -5,6 +5,7 @@ import type { DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import type { DurableRecoverySchedulingOptions } from './durable-recovery-types.js';
 import type { GraphOwnedRecoveryInput } from './sync/requester/graph-owned-recovery.js';
 import type { DurableRecoveryRoundOutcome } from './sync/durable-recovery-round.js';
+import type { DurableSyncAdmissionBoundary } from './sync/requester/admission-boundary.js';
 import { createIncompleteDurableSyncResult } from './sync/durable-progress.js';
 import { getSyncBackpressureBusyError } from './sync/backpressure.js';
 import { runAdmittedGraphOwnedDurableGraph } from './durable-recovery-graph.js';
@@ -18,17 +19,18 @@ export interface GraphOwnedDurableRecoveryRequest {
   readonly remotePeerId: string;
   readonly contextGraphId: string;
   readonly recovery: GraphOwnedRecoveryInput;
+  /** The owner's boundary for this one round: it says how far admission let it go, also when it throws. */
+  readonly admission: DurableSyncAdmissionBoundary;
   readonly options?: DurableRecoverySchedulingOptions;
 }
 export type AgentGraphOwnedRecoveryRequest = Omit<GraphOwnedDurableRecoveryRequest, 'host' | 'authority'>;
 
-/** How far local admission let the round go is for the boundary in its options to say. */
 export async function runGraphOwnedDurableRecovery(request: GraphOwnedDurableRecoveryRequest): Promise<DurableRecoveryRoundOutcome> {
-  const { host, authority, ctx, remotePeerId, contextGraphId, recovery, options } = request;
-  const scheduler = createDurableGraphScheduler({ host, ctx, remotePeerId, options,
+  const { host, authority, ctx, remotePeerId, contextGraphId, recovery, admission, options } = request;
+  const scheduler = createDurableGraphScheduler({ host, ctx, remotePeerId, admission, options,
     exactRecovery: false, extendedRecovery: options?.settlementSliceTimeoutMs !== undefined,
     maximumTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS });
-  const { operation, admission } = scheduler;
+  const { operation } = scheduler;
   const notStarted = (deferredBackpressure = 0): DurableRecoveryRoundOutcome => ({
     result: { ...createIncompleteDurableSyncResult(), deferredBackpressure }, decision: { strategy: 'not-started' },
   });

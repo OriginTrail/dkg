@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type DurableRecoveryInput } from './durable-recovery-authority.js';
 import type { ExactBatchStreamOutcome, ExactRecoveryTransportMode } from './sync/requester/exact-recovery-transport.js';
-import { type DurableSyncAdmissionBoundary, type DurableSyncAdmissionOutcome } from './sync/requester/admission-boundary.js';
+import { type DurableSyncAdmissionOutcome } from './sync/requester/admission-boundary.js';
 import { type ChallengePinnedGraphScopedAsset } from './sync/requester/graph-scoped-materialization.js';
 import { type PhaseCallback } from '@origintrail-official/dkg-publisher';
 import { type ExactAssetSelection } from './sync/exact-assets.js';
@@ -12,14 +12,16 @@ import {
 import { type SyncAdmissionSource } from './sync/policy.js';
 import { type DurableSyncResult } from './dkg-agent-types.js';
 
-/** Who hears how far local admission lets an operation go. */
-export type DurableAdmissionReport =
+/**
+ * For callers of the agent's sync methods, which turn it into the admission boundary of the internal
+ * request (`callerAdmissionBoundary`).
+ */
+type WorkStartedOptions = {
   /** Called synchronously when local capacity admits physical work. */
-  | { onWorkStarted?: () => void; admission?: undefined }
-  /** The caller's boundary for this one operation: it knows the same when the operation throws. */
-  | { admission: DurableSyncAdmissionBoundary; onWorkStarted?: undefined };
+  onWorkStarted?: () => void;
+};
 
-export type ExactRecoveryOptions = DurableAdmissionReport & {
+export type ExactRecoveryOptions = {
   signal?: AbortSignal;
   isCurrent?: () => boolean;
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
@@ -28,7 +30,7 @@ export type ExactRecoveryOptions = DurableAdmissionReport & {
   totalTimeoutMs?: number;
 };
 
-export type ExactKnowledgeAssetSyncOptions = DurableRecoveryInput & ExactRecoveryOptions & {
+export type ExactKnowledgeAssetSyncOptions = DurableRecoveryInput & ExactRecoveryOptions & WorkStartedOptions & {
   forceFreshExactSession?: boolean;
 };
 
@@ -36,7 +38,7 @@ export type ExactKnowledgeAssetRefreshSyncOptions = ExactKnowledgeAssetSyncOptio
   exactFetchPurpose?: 'vm-update-refresh';
 };
 
-export type DurableRecoverySchedulingOptions = DurableAdmissionReport & {
+export type DurableRecoverySchedulingOptions = {
   stopOnBackoffWorthyFailure?: boolean;
   /**
    * Outer wall-clock budget for the complete legacy durable operation.
@@ -98,7 +100,7 @@ type LegacyExactAssetFetchOptions = {
   forceFreshExactSession?: boolean;
 };
 
-export type DurableSyncOptions = DurableRecoveryInput & DurableRecoveryOptions & LegacyExactAssetFetchOptions;
+export type DurableSyncOptions = DurableRecoveryInput & DurableRecoveryOptions & WorkStartedOptions & LegacyExactAssetFetchOptions;
 
 export interface ExactKnowledgeAssetSyncResult {
   readonly admission: DurableSyncAdmissionOutcome;

@@ -13,12 +13,21 @@ void invalidPlan;
 // @ts-expect-error A round must state its decision, including when execution never started.
 const missingDecision: DurableRecoveryRoundOutcome = { result: createIncompleteDurableSyncResult() };
 void missingDecision;
-import type { DurableAdmissionReport } from '../src/durable-recovery-types.js';
+import type { DurableSyncOptions } from '../src/durable-recovery-types.js';
+import type { DurableRecoveryRequest } from '../src/durable-recovery-execution.js';
 import type { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 declare const admission: DurableSyncAdmissionBoundary;
-void ({ admission } satisfies DurableAdmissionReport);
-// @ts-expect-error An operation with its caller's boundary reports there, never also to a callback.
-void ({ admission, onWorkStarted: () => {} } satisfies DurableAdmissionReport);
+declare const internal: DurableRecoveryRequest;
+void ({ onWorkStarted: () => {} } satisfies DurableSyncOptions);
+void ({ ...internal, admission } satisfies DurableRecoveryRequest);
+// @ts-expect-error Callers of the agent's sync methods give a callback. The boundary is made of it there.
+void ({ admission } satisfies DurableSyncOptions);
+// @ts-expect-error Behind that entry only the boundary reports how far admission let an operation go.
+void ({ ...internal, options: { onWorkStarted: () => {} } } satisfies DurableRecoveryRequest);
+const { admission: _owners, ...withoutBoundary } = owned;
+// @ts-expect-error The owner of a graph always has a boundary for its round.
+const unreported: GraphOwnedDurableRecoveryRequest = withoutBoundary;
+void unreported;
 
 import type { DetailedDurableSyncResult } from '../src/sync/requester/durable-sync-result.js';
 declare const physical: DetailedDurableSyncResult;

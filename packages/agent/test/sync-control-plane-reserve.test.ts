@@ -736,12 +736,13 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
       // Once the slot is free, the retry starts a round and counts nothing.
       transfer.release();
       await transfer.done;
-      rounds.mockImplementation(async ({ options }) => {
-        options!.admission!.startWork();
+      rounds.mockImplementation(async ({ admission }) => {
+        admission.startWork();
         return { result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } };
       });
       advance(2_000);
       await vi.waitFor(() => expect(rounds).toHaveBeenCalledTimes(2));
+      await expect(rounds.mock.results[1]!.value).resolves.toMatchObject({ decision: { strategy: 'legacy' } });
       expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
     } finally {
       await store.close();

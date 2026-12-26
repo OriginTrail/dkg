@@ -14,7 +14,7 @@ function request() {
     log: { info: vi.fn() } } as unknown as GraphOwnedDurableRecoveryRequest['host'],
     authority: {} as GraphOwnedDurableRecoveryRequest['authority'], ctx: createOperationContext('sync'),
     remotePeerId: 'peer', contextGraphId: 'owned-cg', recovery: { meta: { requesterScope: 'durable-recovery-meta:owned' }, holdings: {} },
-    options: { admission } } satisfies GraphOwnedDurableRecoveryRequest;
+    admission } satisfies GraphOwnedDurableRecoveryRequest;
 }
 it.each<DurableRecoveryRoundDecision>([
   { strategy: 'held' }, { strategy: 'exact-missing', batches: [[{ ual: 'asset', assertionVersion: '1' }]] },
@@ -24,7 +24,7 @@ it.each<DurableRecoveryRoundDecision>([
   const physical = vi.spyOn(graph, 'runAdmittedGraphOwnedDurableGraph').mockResolvedValue({ result, decision });
   const input = request();
   expect(await runGraphOwnedDurableRecovery(input)).toEqual({ result, decision });
-  expect(input.options.admission.snapshot()).toBe('work-started');
+  expect(input.admission.snapshot()).toBe('work-started');
   expect(physical).toHaveBeenCalledOnce();
   expect(physical.mock.calls[0]![0]).toMatchObject({ contextGraphId: input.contextGraphId, recovery: input.recovery });
 });
@@ -42,7 +42,7 @@ it.each([
   syncProgressUsage.reset();
   const outcome = await runGraphOwnedDurableRecovery(input);
   expect(outcome).toMatchObject({ decision: { strategy: 'not-started' }, result: { deferredBackpressure: 1 } });
-  expect(input.options.admission.snapshot()).toBe('local-admission-deferred');
+  expect(input.admission.snapshot()).toBe('local-admission-deferred');
   expect(input.host.log.info).toHaveBeenCalledTimes(lines);
   expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
 });
@@ -52,9 +52,9 @@ it.each(['cancelled', 'deferred'] as const)('reports not-started explicitly for 
   const controller = new AbortController();
   if (state === 'cancelled') controller.abort();
   else vi.mocked(input.host.admission.run).mockRejectedValue(new SyncBackpressureBusyError('busy'));
-  const outcome = await runGraphOwnedDurableRecovery({ ...input, options: { ...input.options, signal: controller.signal } });
+  const outcome = await runGraphOwnedDurableRecovery({ ...input, options: { signal: controller.signal } });
   expect(outcome.decision).toEqual({ strategy: 'not-started' });
-  expect(input.options.admission.snapshot()).toBe(state === 'deferred' ? 'local-admission-deferred' : 'not-started');
+  expect(input.admission.snapshot()).toBe(state === 'deferred' ? 'local-admission-deferred' : 'not-started');
   expect(outcome.result.complete).toBe(false);
   expect(outcome.result.deferredBackpressure).toBe(state === 'deferred' ? 1 : 0);
   expect(physical).not.toHaveBeenCalled();

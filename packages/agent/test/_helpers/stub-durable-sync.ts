@@ -10,7 +10,7 @@ export function stubDurableSync(
     syncFromPeerDetailed: sync,
     canUseLegacyDurableSyncForContextGraphV1: async () => true,
     runGraphOwnedDurableRecoveryRound: async (request: AgentGraphOwnedRecoveryRequest) => {
-      request.options?.admission?.startWork();
+      request.admission.startWork();
       return {
         result: await sync(request.remotePeerId, [request.contextGraphId], undefined, undefined, undefined, request.options),
         decision: { strategy: 'legacy' },

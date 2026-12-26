@@ -11,6 +11,7 @@ import {
   mergeExactAssetResponderCapability, mergeExactDurableFetchDisposition, mergeExactExchangeInterruption,
   type ExactDurableFetchDisposition, type ExactExchangeInterruption,
 } from './sync/requester/exact-durable-fetch.js';
+import { DurableSyncAdmissionBoundary } from './sync/requester/admission-boundary.js';
 import { resolveSyncAgentsMeta } from './sync/agents-meta-policy.js';
 import { runOrderedContextGraphSyncs } from './sync/requester/ordered-sync.js';
 
@@ -32,12 +33,17 @@ export interface DurableRecoveryRequest {
   readonly onAccessDenied?: (contextGraphId: string) => void;
   readonly sinceBatchIdFor?: (contextGraphId: string) => string | undefined;
   readonly options?: DurableRecoveryOptions;
+  /** The caller's own boundary for this one operation: it says how far admission let it go, also when it throws. */
+  readonly admission?: DurableSyncAdmissionBoundary;
 }
 
 /** Named internal request keeps operation-owned authority outside SDK options. */
 export async function runDurableRecovery(request: DurableRecoveryRequest): Promise<AdmittedDurableSyncResult> {
   const { host, authority, ctx, remotePeerId, contextGraphIds, onPhase, onAccessDenied, sinceBatchIdFor, options } = request;
 
+  // With its caller's boundary an operation is that caller's alone. Without one, equal operations may share one run.
+  const callerOwnsAdmission = request.admission !== undefined;
+  const admission = request.admission ?? new DurableSyncAdmissionBoundary();
   const syncAgentsMeta = resolveSyncAgentsMeta(host.policy().syncAgentsMeta, process.env.DKG_SYNC_AGENTS_META);
   const stopOnBackoffWorthyFailure = options?.stopOnBackoffWorthyFailure;
   const exactAssetFetchPolicy = options?.exactAssetFetchPolicy;
@@ -47,10 +53,10 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
     : exactAssetUalsForSelection(exactAssetSelection);
   const extendedRecovery = exactAssetUals !== undefined
     || options?.settlementSliceTimeoutMs !== undefined;
-  const scheduler = createDurableGraphScheduler({ host, ctx, remotePeerId, options,
+  const scheduler = createDurableGraphScheduler({ host, ctx, remotePeerId, admission, options,
     exactRecovery: exactAssetUals !== undefined, extendedRecovery,
     maximumTimeoutMs: extendedRecovery ? DURABLE_RECOVERY_HARD_TIMEOUT_MS : undefined });
-  const { operation: operationBoundary, admission: admissionBoundary, graphOptions } = scheduler;
+  const { operation: operationBoundary, graphOptions } = scheduler;
   const { fetchTimeoutMs, authenticationTimeoutMs } = graphOptions;
   const orderedContextGraphIds = orderContextGraphIdsByPriority(
     contextGraphIds,
@@ -122,7 +128,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
       },
       merge: mergeDurableSyncAccumulatorInto,
       markDeferred: (summary) => {
-        admissionBoundary.defer();
+        admission.defer();
         markExactFetchIncomplete();
         recordDurableSyncDiagnostics(summary, { deferredBackpressure: 1 });
         return markDurableTerminalBoundary(summary, false);
@@ -147,7 +153,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
       onDeferred: (item, error) => reportDurableDeferral(host, ctx, item.contextGraphId, error),
     });
     return {
-      admission: admissionBoundary.snapshot(),
+      admission: admission.snapshot(),
       result: finalizeDurableSyncCompletion(accumulator),
       ...(exactFetchDisposition ? { exactFetchDisposition } : {}),
       ...(exactResponderCapability ? { exactResponderCapability } : {}),
@@ -171,7 +177,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
     syncAgentsMeta,
     hasPhaseCallback: Boolean(onPhase),
     hasAtomicCommitCallback: Boolean(options?.onAtomicCommitStarted),
-    hasAdmissionReport: Boolean(options?.onWorkStarted ?? options?.admission),
+    callerOwnsAdmission,
     hasAccessDeniedCallback: Boolean(onAccessDenied),
     hasSinceBatchIdResolver: Boolean(sinceBatchIdFor),
     hasSignal: Boolean(operationBoundary.signal),

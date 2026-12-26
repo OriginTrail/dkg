@@ -4,6 +4,7 @@ import { createOperationContext, createGraphKnowledgeAssetScope, knowledgeAssetL
 import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
 import { createGraphScopedDurableManifestPlan, graphScopedDurableManifestPrefixAtOffset } from '../src/sync/durable-integrity.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
+import { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { stubLifecycleFetch } from './_helpers/sync-fetch-coalescing.js';
 import { CG, PEER, createHeldProductionHarness, stopHeldProductionAgents, storeConfirmedPrefix } from './_helpers/durable-held-production.js';
@@ -42,7 +43,7 @@ it.each([false, true])('keeps a proven VM prefix while materializing a suffix an
   const { result } = owned
     ? await h.internal.runGraphOwnedDurableRecoveryRound({ ctx: createOperationContext('sync'), remotePeerId: PEER,
         contextGraphId: CG, recovery: { meta: { requesterScope: 'durable-recovery-meta:production-prefix' },
-          holdings: { ownerFetchesMissingAssets: false } }, options: {} })
+          holdings: { ownerFetchesMissingAssets: false } }, admission: new DurableSyncAdmissionBoundary() })
     : await LifecycleSyncMethods.prototype.runLegacyDurableSyncDetailed.call(h.agent, createOperationContext('sync'), PEER, [CG]);
   expect(verify.mock.calls.filter(([, request]) => request.graphUri === graph
     && request.source === 'agent.durableSync.heldAssetContent')).toHaveLength(1);
