@@ -37,6 +37,7 @@ import {
   untilOpened, untilReads, untilRequested, update, watchApprovals,
   type Answer, type Asset, type Graph, type Person,
 } from './away-devnet';
+import { catchUpProblem, nodeKnowsItIsOut } from './catch-up-answer';
 
 const MINUTE = 60_000;
 /** So many missed messages of one key a node could skip before #4388. */
@@ -200,14 +201,19 @@ describe('a member who joins late and one who is removed', () => {
 
     // The writes are out. For half a minute more, while the removed member's node also asks for what it missed, its
     // store keeps what it had and gets nothing new.
-    const asked = api(other, 'POST', '/api/shared-memory/catchup', { contextGraphId: graph.id }, 2 * MINUTE);
     const look = async (): Promise<string> => {
       const names = await namesInStore(other, [before, shared, published]);
       return names.length === 1 && names[0] === before.name ? '' : `its store has [${names.join(', ')}] instead of [${before.name}]`;
     };
-    await stays('the removed member', 30_000, look);
-    const caughtUp = await asked;
-    expect(caughtUp.status, `the catch-up of the removed member was answered: ${says(caughtUp)}`).toBeGreaterThan(0);
+    // Until its node knows of the removal, it asks the curator and gets nothing. From then on it asks no member.
+    let caughtUp: Answer | undefined;
+    const catchUp = until('the removed member\'s node asks no member any more', MINUTE, async () => {
+      caughtUp = await api(other, 'POST', '/api/shared-memory/catchup', { contextGraphId: graph.id }, 2 * MINUTE);
+      const problem = catchUpProblem(caughtUp, graph.id);
+      if (problem) throw new Error(`the catch-up of the removed member: ${problem}: ${says(caughtUp)}`);
+      return nodeKnowsItIsOut(caughtUp);
+    }, () => says(caughtUp), 5_000);
+    await Promise.all([stays('the removed member', 30_000, look), catchUp]);
     await stays('the removed member after its catch-up', 0, look);
   });
 });

@@ -26,6 +26,7 @@ const suiteHelperTests = [
   'mixed-version/release-layout',
   'v10-rs-wallet-rotation/turns',
   'core-peers-features/share-arrivals',
+  'absent-member/catch-up-answer',
   'answers-on-every-store/{questions,older-catch-up}',
 ].map(helper => resolve(import.meta.dirname, `../${helper}.test.ts`).replace(/\\/g, '/'));
 
