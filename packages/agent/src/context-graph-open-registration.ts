@@ -11,7 +11,7 @@
  */
 import { shortRpcText, type BeforeRegistrationBroadcast, type ChainAdapter, type ContextGraphStorageEntry, type SentContextGraphRegistrationCall } from '@origintrail-official/dkg-chain';
 import { runBoundedOperation } from './bounded-operation.js';
-import { LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
+import { EVM_PUBLISH_CURATED, EVM_PUBLISH_OPEN, LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
 import { agentsMissingFrom, ContextGraphNameTakenError, findOwnContextGraphRegistration, listAgents, type ContextGraphNameClaim, type NameLookupChain } from './context-graph-registered-name.js';
 import { ContextGraphRegistrationPendingError, type SentRegistrationRecord } from './local-context-graph-registration-status.js';
 
@@ -116,13 +116,19 @@ async function outdatedIn(call: SentContextGraphRegistrationCall | undefined, cl
     differs += listAgents('Only in that transaction', agentsMissingFrom(members, call.participantAgents))
       + listAgents('Only on this node', agentsMissingFrom(call.participantAgents, members));
   }
-  // As in a first registration, a call that leaves the account out asks for none.
-  if (named.publishAuthorityAccountId == null && call.publishAuthorityAccountId !== 0n) {
-    differs += ` It has publishAuthorityAccountId ${call.publishAuthorityAccountId}, and this call names none.`;
-  }
-  for (const option of ['accessPolicy', 'publishPolicy', 'publishAuthorityAccountId'] as const) {
+  for (const option of ['accessPolicy', 'publishPolicy'] as const) {
     const wanted = named[option];
     if (wanted != null && String(wanted) !== String(call[option])) differs += ` It has ${option} ${call[option]}, and this call asks for ${wanted}.`;
+  }
+  // As in a first registration, a publish policy that is left out goes with the access policy, and an account that is left out is none.
+  const usual = claim.accessPolicy === LOCAL_ACCESS_CURATED ? EVM_PUBLISH_CURATED : EVM_PUBLISH_OPEN;
+  if (named.publishPolicy == null && call.publishPolicy !== usual) {
+    differs += ` It has publishPolicy ${call.publishPolicy}, and this call names none, which means ${usual}.`;
+  }
+  const [has, wants] = [call.publishAuthorityAccountId, named.publishAuthorityAccountId ?? 0n];
+  if (String(has) !== String(wants)) {
+    differs += ` It has ${has === 0n ? 'no pcaAccountId' : `pcaAccountId ${has}`} (--pca-account-id on the command line), and this call ` +
+      `${named.publishAuthorityAccountId == null ? 'names none' : `asks for ${wants}`}.`;
   }
   return differs;
 }
