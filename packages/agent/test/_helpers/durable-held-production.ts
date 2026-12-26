@@ -16,7 +16,24 @@ const agents: DKGAgent[] = [];
 export async function stopHeldProductionAgents() { for (const agent of agents.splice(0)) await agent.stop(); }
 export function deferred() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
 
-export async function createHeldProductionHarness(options: { finalizedCleanup?: boolean; unbound?: boolean; failBindingSave?: boolean; localAccessPolicy?: 'public' | 'ownerOnly' } = {}) {
+/** An asset of one row as its publisher's node serves it. Its number is the last part of its UAL. */
+function publishedAsset(number: number, value: string) {
+  const ual = `did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ef/${number}`;
+  const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, '1'), 'reports');
+  const data: Quad[] = [{ subject: `urn:${value}:subject`, predicate: `urn:${value}:value`, object: `"${value}"`, graph }];
+  const root = computeFlatKCRootV10(data, []);
+  const meta = generateGraphKnowledgeAssetMetadata({ ual, contextGraphId: CG, merkleRoot: root,
+    publisherPeerId: 'publisher-peer', accessPolicy: 'public', timestamp: new Date(0), assertionVersion: '1',
+    publicTripleCount: 1, privateTripleCount: 0, assertionGraph: graph, subGraphName: 'reports',
+  }, { status: 'confirmed', confirmation: { kind: 'finalized-materialization', provenance: {
+    batchId: 0n, materializedVersion: { blockNumber: 1, txIndex: 0 },
+  } } });
+  return { ual, graph, data, root, meta };
+}
+
+export async function createHeldProductionHarness(options: { finalizedCleanup?: boolean; unbound?: boolean; failBindingSave?: boolean; localAccessPolicy?: 'public' | 'ownerOnly';
+  /** The peer also lists an asset that this node lacks, and serves it to an exact request. */
+  missingAsset?: boolean } = {}) {
   const chain = new MockChainAdapter('hardhat:31337');
   const savedBindings: string[] = [];
   const save = vi.fn(async (record: { onChainId?: string }) => {
@@ -44,16 +61,10 @@ export async function createHeldProductionHarness(options: { finalizedCleanup?: 
   const subscription = { syncMode: 'always-on' as const, subscribed: true, synced: false, ...(unbound ? {} : { onChainId: CG }) };
   const persist = vi.spyOn(internal, 'persistContextGraphSyncStateStrict');
   internal.subscribedContextGraphs.set(CG, subscription);
-  const ual = 'did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ef/7';
-  const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, '1'), 'reports');
-  const data: Quad[] = [{ subject: 'urn:held:subject', predicate: 'urn:held:value', object: '"held"', graph }];
-  const root = computeFlatKCRootV10(data, []);
-  const meta = generateGraphKnowledgeAssetMetadata({ ual, contextGraphId: CG, merkleRoot: root,
-    publisherPeerId: 'publisher-peer', accessPolicy: 'public', timestamp: new Date(0), assertionVersion: '1',
-    publicTripleCount: 1, privateTripleCount: 0, assertionGraph: graph, subGraphName: 'reports',
-  }, { status: 'confirmed', confirmation: { kind: 'finalized-materialization', provenance: {
-    batchId: 0n, materializedVersion: { blockNumber: 1, txIndex: 0 },
-  } } });
+  const held = publishedAsset(7, 'held');
+  const { ual, graph, data, root, meta } = held;
+  const missing = options.missingAsset ? publishedAsset(8, 'missing') : undefined;
+  const served = missing ? [held, missing] : [held];
   // Seed the local owner's controls separately, as real publication does.
   await replaceLocallyTrustedKnowledgeAssetControlEnvelope(internal.store, ual,
     { assertionVersion: '1', merkleRoot: root },
@@ -87,9 +98,9 @@ export async function createHeldProductionHarness(options: { finalizedCleanup?: 
   const entered = deferred(), release = deferred();
   let phase: 'chain' | 'worker' | 'reconcile' | undefined;
   let fetchData = false;
-  vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementation(async () => {
+  vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementation(async kaId => {
     if (phase === 'chain') { entered.resolve(); await release.promise; }
-    return root;
+    return served.find(asset => BigInt(asset.ual.split('/').at(-1)!) === BigInt.asUintN(96, kaId))!.root;
   });
   retire.mockImplementation(async (...args: unknown[]) => {
     if (phase === 'reconcile') { entered.resolve(); await release.promise; }
@@ -106,7 +117,10 @@ export async function createHeldProductionHarness(options: { finalizedCleanup?: 
   let dataRequests = 0;
   stubLifecycleFetch(agent, async call => {
     if (call.phase === 'data') dataRequests++;
-    const quads = call.phase === 'meta' ? meta : fetchData && call.phase === 'data' ? data : [];
+    const { assetUals } = call;
+    const assets = assetUals ? served.filter(asset => assetUals.includes(asset.ual)) : served;
+    const quads = call.phase === 'meta' ? assets.flatMap(asset => asset.meta)
+      : call.phase === 'data' && (fetchData || assetUals) ? assets.flatMap(asset => asset.data) : [];
     return { quads, bytesReceived: quads.length * 100, resumedFromOffset: 0, nextOffset: quads.length,
       checkpointKey: getSyncCheckpointKey(PEER, CG, false, call.phase), completed: true, timedOut: false };
   });
@@ -114,7 +128,7 @@ export async function createHeldProductionHarness(options: { finalizedCleanup?: 
   const run = () => agent.syncDurableRecoveryContextGraph(CG, {
     candidatePeerIds: [PEER], restrictToCandidatePeerIds: true, candidatesAreSyncCapable: true,
   });
-  return { agent, internal, chain, markPublished, savedBindings, persist, subscription, ual, graph, data, meta, root, swmGraph, retire,
+  return { agent, internal, chain, markPublished, savedBindings, persist, subscription, ual, graph, data, meta, root, missing, swmGraph, retire,
     seedSwmTwin, entered, release, run, dataRequests: () => dataRequests,
     pause: (at: 'chain' | 'worker' | 'reconcile') => { phase = at; }, fetchMissingData: () => { fetchData = true; } };
 }

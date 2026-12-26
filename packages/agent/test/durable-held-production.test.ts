@@ -149,6 +149,36 @@ it('counts a graph while its transfer has stored something and still runs, as lo
   expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 1, assetsStored: 0 });
 }, 15_000);
 
+it('counts an asset that an exact request stored once, and its graph as reached only when a round confirms it', async () => {
+  const h = await createHeldProductionHarness({ missingAsset: true });
+  const { ual, graph } = h.missing!;
+  h.agent.trackSyncContextGraph(CG);
+  const exact = vi.spyOn(h.internal, 'syncExactKnowledgeAssetsFromPeerDetailed');
+  const look = async () => {
+    const { graphsReached, assetsStored } = syncProgressUsage.take();
+    const { bindings } = await h.internal.store.query(`SELECT ?object WHERE { GRAPH <${graph}> { ?subject ?predicate ?object } }`);
+    return { stored: bindings.map((row: { object: string }) => row.object), assetsStored, graphsReached,
+      recovering: h.agent.countRecoveringContextGraphs(), exactRequests: exact.mock.calls.length };
+  };
+  // What the daemon's line would say before each round of the graph, and at the end.
+  const lines: Array<Awaited<ReturnType<typeof look>>> = [];
+  const round = h.internal.runGraphOwnedDurableRecoveryRound.bind(h.internal);
+  vi.spyOn(h.internal, 'runGraphOwnedDurableRecoveryRound').mockImplementation(async (...args: unknown[]) => {
+    lines.push(await look());
+    return round(...args);
+  });
+  syncProgressUsage.reset();
+
+  expect((await h.run()).outcome).toBe('terminal');
+
+  expect([...lines, await look()]).toEqual([
+    { stored: [], assetsStored: 0, graphsReached: 0, recovering: 0, exactRequests: 0 },
+    { stored: ['"missing"'], assetsStored: 1, graphsReached: 0, recovering: 1, exactRequests: 1 },
+    { stored: ['"missing"'], assetsStored: 0, graphsReached: 1, recovering: 0, exactRequests: 1 },
+  ]);
+  expect(exact.mock.calls[0]!.slice(0, 3)).toEqual([PEER, CG, [ual]]);
+}, 15_000);
+
 it('tells durable recovery what the agent syncs from the start, and of every change after it', async () => {
   const told = vi.spyOn(DurableRecoveryProgress.prototype, 'syncScopeChanged');
   const lastTold = () => [...told.mock.lastCall![0]];
