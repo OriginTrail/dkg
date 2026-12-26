@@ -18,14 +18,16 @@ import {
  *     probe_failures=14 probe_failed_peers=12 store_busy_scans=collectionUpdates:2
  *
  * `graphs_recovering` is read when the line is written; every other figure covers the time since
- * the previous tick, and in the first interval since the start of the daemon. `graphs_recovering` is exact; in another number of graphs or peers `1024+`
- * means 1,024 or more. The node is stuck when graphs recover and two lines in a row have
+ * the previous tick, and in the first interval since the start of the daemon. `graphs_recovering` is
+ * exact; in another number of graphs or peers `1024+` means 1,024 or more. The node is stuck when graphs recover and two lines in a row have
  * `assets_stored=0` and `graphs_reached=0`; the limits of that rule and the fields are described in
  * docs/use-dkg/backpressure-observability.md.
  *
  * Unlike `resource_usage` the line is not written while there is nothing to say: no graph
  * recovers and nothing was counted. After a line with recovering graphs one more always follows,
- * so the log shows `graphs_recovering=0` when they are done.
+ * so the log shows `graphs_recovering=0` when they are done. A line that could not be written is
+ * tried again at the next tick, as it is; until it is written, what sync does goes on counting for
+ * the line after it.
  */
 export const SYNC_PROGRESS_LOG_INTERVAL_MS = 5 * 60_000;
 
@@ -80,18 +82,28 @@ export function startSyncProgressLog(options: {
   const now = options.now ?? (() => Date.now());
   let lastTickAt = options.since ?? now();
   let recoveringLogged = false;
+  /** The line that is still to be written. Its figures are counted nowhere else any more. */
+  let unwritten: { readonly line: string; readonly recovering: boolean } | undefined;
+  const writeOut = (): void => {
+    if (unwritten === undefined) return;
+    emit(unwritten.line);
+    recoveringLogged = unwritten.recovering;
+    unwritten = undefined;
+  };
   const write = (): void => {
     try {
+      // First the line that failed before. While it fails, no other sample is taken, so there is only ever one.
+      writeOut();
       const at = now();
       // The agent first: a read that fails leaves the interval, its figures and its time, for the next line.
       const sample = { graphsRecovering: options.graphsRecovering(), ...capture() };
       const intervalSeconds = (at - lastTickAt) / 1000;
       lastTickAt = at;
       if (!recoveringLogged && nothingToSay(sample)) return;
-      emit(formatSyncProgressLine(intervalSeconds, sample));
-      recoveringLogged = sample.graphsRecovering > 0;
+      unwritten = { line: formatSyncProgressLine(intervalSeconds, sample), recovering: sample.graphsRecovering > 0 };
+      writeOut();
     } catch {
-      // A failed sample is skipped; the next one is taken on time.
+      // A sample that could not be taken or a line that could not be written: the next tick is on time.
     }
   };
   const timer = setInterval(write, options.intervalMs ?? SYNC_PROGRESS_LOG_INTERVAL_MS);

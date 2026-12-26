@@ -177,6 +177,64 @@ describe('startSyncProgressLog', () => {
     expect(lines[1]).toContain(' interval_s=300 graphs_recovering=1 graphs_reached=0 assets_stored=0 ');
   });
 
+  /** The log over what sync records, with `fails` first writes of a line that the logger refuses. */
+  function logThatFails(fails: number, recovering: () => number = () => 0) {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    syncProgressUsage.reset();
+    const lines: string[] = [];
+    const tried: string[] = [];
+    const log = startSyncProgressLog({ graphsRecovering: recovering, emit: (line) => {
+      tried.push(line);
+      if (tried.length <= fails) throw new Error('log failed');
+      lines.push(line);
+    } });
+    return { lines, tried, log, tick: () => vi.advanceTimersByTime(SYNC_PROGRESS_LOG_INTERVAL_MS) };
+  }
+  const storeAndFinish = (graph: string, assets: number) => {
+    for (let asset = 0; asset < assets; asset += 1) syncProgressUsage.recordAssetStored(graph);
+    syncProgressUsage.recordGraphReached(graph);
+  };
+  const stored = (seconds: number, assets: number) => formatSyncProgressLine(
+    seconds, { ...quiet, graphsReached: 1, assetsStored: assets, storedGraphs: 1 });
+
+  it('writes a line that failed once at the next interval, as it was, though nothing happened since', () => {
+    const { lines, tried, log, tick } = logThatFails(1);
+    storeAndFinish('graph-1', 50);
+    tick();
+    expect(lines).toEqual([]);
+    for (let interval = 0; interval < 3; interval += 1) tick();
+    log.stop();
+    expect(lines).toEqual([stored(300, 50)]);
+    expect(tried).toHaveLength(2);
+  });
+
+  it('counts what sync does while a line waits for the line after it, however often the first one fails', () => {
+    const { lines, log, tick } = logThatFails(3);
+    storeAndFinish('graph-1', 50);
+    tick();
+    storeAndFinish('graph-2', 7);
+    tick();
+    tick();
+    expect(lines).toEqual([]);
+    storeAndFinish('graph-2', 1);
+    tick();
+    log.stop();
+    // The first line keeps its own five minutes. The other three intervals are one line, with the graph once.
+    expect(lines).toEqual([stored(300, 50),
+      formatSyncProgressLine(900, { ...quiet, graphsReached: 1, assetsStored: 8, storedGraphs: 1 })]);
+  });
+
+  it('follows a line with recovering graphs that was written late by the closing one', () => {
+    const recovering = [4, 0, 0];
+    const { lines, tried, log, tick } = logThatFails(1, () => recovering.shift()!);
+    tick();
+    tick();
+    expect(lines).toEqual([formatSyncProgressLine(300, { ...quiet, graphsRecovering: 4 }), formatSyncProgressLine(300, quiet)]);
+    tick();
+    log.stop();
+    expect(tried).toHaveLength(3);
+  });
+
   it('writes the closing line at the next interval when writing it failed', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
     const recovering = [9, 0, 0, 0];
