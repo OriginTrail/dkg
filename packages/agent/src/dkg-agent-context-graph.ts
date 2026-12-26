@@ -21,7 +21,7 @@ import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { ContextGraphNameTakenError, findOwnContextGraphRegistration, looksUpContextGraphNames, readOwnContextGraphRegistration, tookOverRegistration, type ContextGraphNameClaim } from './context-graph-registered-name.js';
 import { RFC64_UNREGISTERED_REPLICA_AUTHORITY_PREDICATE_V1, mintRfc64UnregisteredReplicaAuthoritySeedV1, type Rfc64MintedUnregisteredReplicaAuthoritySeedV1 } from './rfc64/unregistered-replica-authority-v1.js';
 import { type SignedAgentDelegation } from './auth/agent-delegation.js';
-import { applyReadmissions, readmissionRow, readmissionTime, removalRows } from './member-readmission.js';
+import { applyReadmissions, readmissionRow, readmissionTimes, removalRows } from './member-readmission.js';
 import { encodeSignedDelegation, SIGNED_DELEGATION_PREDICATE } from './private-graph-member-proof.js';
 import { BEACON_ACCESS_POLICY_CURATED } from './swm/cg-discovery-beacon.js';
 import { toLibp2pPeerId } from './p2p/peer-id.js';
@@ -48,8 +48,8 @@ interface ContextGraphAgentInviteMutationPlan {
   quadsToInsert: Quad[];
   curatorAgentAddress?: string;
   registeredParticipantMutation: PreparedRegisteredParticipantMutation;
-  /** Set when the invitation takes a removed member back. */
-  readmittedAtMs?: number;
+  /** The invitation's times if it takes a removed member back, the latest last. */
+  readmittedAtMs: readonly number[];
 }
 
 export type PreparedContextGraphAgentInviteMutation =
@@ -1595,7 +1595,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     const membershipMeta = await this.getCgMeta(contextGraphId);
     const alreadyListedLocally = (await this.getOwnCgMetaFacts(contextGraphId)).allowedAgents
       .some((address) => address.toLowerCase() === normalizedAgentAddress.toLowerCase());
-    const readmittedAtMs = await readmissionTime(this.store, contextGraphId, normalizedAgentAddress);
+    const readmittedAtMs = await readmissionTimes(this.store, contextGraphId, normalizedAgentAddress);
 
     const cgMetaGraph = contextGraphMetaGraphUri(contextGraphId);
     const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
@@ -1623,7 +1623,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         graph: cgMetaGraph,
       });
     }
-    if (readmittedAtMs !== undefined) quadsToInsert.push(readmissionRow(contextGraphId, normalizedAgentAddress, readmittedAtMs));
+    quadsToInsert.push(...readmittedAtMs.map((atMs) => readmissionRow(contextGraphId, normalizedAgentAddress, atMs)));
 
     let delegationUri: string | undefined;
     if (delegation) {
@@ -1769,9 +1769,8 @@ export class ContextGraphMethods extends DKGAgentBase {
     // after both the authoritative chain addition and the replacement local
     // allowlist have succeeded. If either earlier step fails, the tombstone
     // continues to deny access until a retry completes the mutation.
-    if (readmittedAtMs !== undefined) {
-      await applyReadmissions(this.store, contextGraphId, new Map([[agentAddress.toLowerCase(), readmittedAtMs]]));
-    }
+    // This node keeps the latest of the invitation's times.
+    await applyReadmissions(this.store, contextGraphId, new Map(readmittedAtMs.slice(-1).map((atMs) => [agentAddress.toLowerCase(), atMs])));
     this.invalidateListContextGraphsCache();
 
 

@@ -5,7 +5,7 @@ import { ethers } from 'ethers';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { contextGraphDataGraphUri, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { BlazegraphStore, BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
-import { applyReadmissions, readmissionTime, removalRows } from '../src/member-readmission.js';
+import { applyReadmissions, judgeFormerMembers, readmissionTimes, removalRows } from '../src/member-readmission.js';
 
 const contextGraphId = `member-readmission-${randomUUID()}`;
 
@@ -35,18 +35,26 @@ describe('taking a removed member back (live Blazegraph)', () => {
   it('takes out the older removal of that member and nothing else', async () => {
     const [member, other] = [ethers.Wallet.createRandom().address, ethers.Wallet.createRandom().address];
     const othersRemoval = await removalRows(store, contextGraphId, other);
-    await store.insert([...await removalRows(store, contextGraphId, member), ...othersRemoval]);
-    // A time far ahead of the clock does not count.
-    const [, time] = await removalRows(store, contextGraphId, member);
-    await store.insert([{ ...time!, object: `"${member.toLowerCase()} ${Date.now() + 86_400_000}"` }]);
+    const [removal, time] = await removalRows(store, contextGraphId, member);
+    // A time far ahead of the clock does not count yet, and gets an answer of its own.
+    const farAhead = Date.now() + 86_400_000;
+    const ahead = { ...time!, object: `"${member.toLowerCase()} ${farAhead}"` };
+    await store.insert([removal!, time!, ahead, ...othersRemoval]);
 
-    const atMs = await readmissionTime(store, contextGraphId, member);
-    const readmitted = new Map([[member.toLowerCase(), atMs!]]);
+    const times = await readmissionTimes(store, contextGraphId, member);
+    expect(times.at(-1)).toBe(farAhead + 1);
+    const readmitted = new Map([[member.toLowerCase(), farAhead + 1]]);
     await applyReadmissions(store, contextGraphId, readmitted);
     expect(await stored()).toEqual(othersRemoval.map(({ object }) => object).sort());
-    expect(await readmissionTime(store, contextGraphId, member)).toBeUndefined();
+    expect(await readmissionTimes(store, contextGraphId, member)).toEqual([]);
+    // The older removal is left out when it comes again.
+    const again = [removal!, time!, ahead];
+    expect((await judgeFormerMembers(store, contextGraphId, again, 'other-node')).outdated).toEqual(new Set(again));
 
     const laterRemoval = await removalRows(store, contextGraphId, member);
+    expect(laterRemoval.map(({ object }) => object)).toEqual([
+      `"${member}"`, expect.stringContaining(member.toLowerCase()), `"${member.toLowerCase()} ${farAhead + 2}"`,
+    ]);
     await store.insert(laterRemoval);
     await applyReadmissions(store, contextGraphId, readmitted);
     expect(await stored()).toEqual([...othersRemoval, ...laterRemoval].map(({ object }) => object).sort());
