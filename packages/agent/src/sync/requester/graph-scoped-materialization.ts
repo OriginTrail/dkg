@@ -1,6 +1,6 @@
 import { prepareGraphScopedChainViewRead, validateGraphScopedChainEvidence, type GraphScopedChainEvidence, type VerifyContextGraphBinding } from './graph-scoped-chain-views.js';
 import { packKnowledgeAssetIdFromIdentity } from '../../ka-identity.js';
-import { executeGraphScopedPublication } from './graph-scoped-publication.js';
+import { executeGraphScopedPublication, type HeldCopyPolicy } from './graph-scoped-publication.js';
 import {
   parseDeterministicKnowledgeAssetUal,
 } from '@origintrail-official/dkg-core';
@@ -293,24 +293,6 @@ export async function authenticateVerifiedGraphScopedAsset(
 }
 
 /**
- * How a write compares the stored copy of its version first. Under either policy, a copy that already
- * is exactly the replacement (metadata rows and assertion graph rows) is not written again: the outcome
- * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
- */
-export type HeldAssetPolicy =
-  /** Reads only what tells whether the copy is exact. */
-  | { readonly compare: 'exact' }
-  /** Can read more of the copy, to tell whether the write adds or repairs content. */
-  | {
-    readonly compare: 'content';
-    /**
-     * Called once an applied write is committed, if it added or repaired content: not when
-     * the stored copy of this version had the same values, could not be read, or has too many rows to tell.
-     */
-    onContentAdded(): void;
-  };
-
-/**
  * Materialize one already-verified V2 KA as the current version-independent
  * assertion graph and metadata subject. The per-KA lock and version gate make
  * retrying or racing durable pages idempotent, while exact graph replacement
@@ -324,7 +306,7 @@ export async function materializeVerifiedGraphScopedAsset(params: {
   /** Internal composition seam for callers that already hold this asset's shared lock. */
   lockAlreadyHeldByCaller?: boolean;
   /** Without it, the asset is written and no stored copy is compared. */
-  heldCopy?: HeldAssetPolicy;
+  heldCopy?: HeldCopyPolicy;
   options?: QueryOptions;
   oversizeHooks?: OversizeGuardHooks;
 }): Promise<GraphScopedMaterializationOutcome> {
@@ -365,12 +347,8 @@ export async function materializeVerifiedGraphScopedAsset(params: {
   return executeGraphScopedPublication<GraphScopedMaterializationOutcome>({ store, assets: [asset], options, assertCurrent,
     shouldQuarantineCommitted, lockAlreadyHeldByCaller, requireCurrentMetadata: false,
     stale: () => 'stale',
-    complete: (contentAdded) => {
-      if (isCurrent?.() === false) return 'quarantined';
-      if (contentAdded && heldCopy?.compare === 'content') heldCopy.onContentAdded();
-      return 'applied';
-    },
-    heldCopy: heldCopy && { compare: heldCopy.compare, unchanged: () => 'unchanged' },
+    complete: () => isCurrent?.() === false ? 'quarantined' : 'applied',
+    heldCopy: heldCopy && { ...heldCopy, unchanged: () => 'unchanged' },
     publish: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic data/metadata replacement'),
     quarantine: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic stale-binding quarantine'),
   });

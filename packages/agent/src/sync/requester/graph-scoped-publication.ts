@@ -2,19 +2,25 @@
 import { removeCopyOfReplacedVersion, withMaterializationLocks } from '@origintrail-official/dkg-publisher';
 import { storeLaneInflightLimit, type AtomicAssetReplacement, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset, GraphScopedMaterializationOutcome } from './graph-scoped-materialization.js';
-import { prepareGraphScopedReplacementUnderLock, type HeldCopy, type HeldCopyComparison } from './graph-scoped-replacement.js';
+import { prepareGraphScopedReplacementUnderLock } from './graph-scoped-replacement.js';
 
-/** What a publication does with the copies that the store already holds of the same versions. */
-export interface HeldCopyPolicy<T> {
-  /** How closely they are compared. Telling whether the write adds content can read more of them. */
-  readonly compare: HeldCopyComparison;
-  /**
-   * The outcome when every asset is a same-version replay the store already
-   * holds exactly: nothing is written. A binding that changed meanwhile still
-   * writes and quarantines, as for any other copy.
-   */
-  unchanged(): T;
-}
+/**
+ * How a publication compares the copies that the store already holds of the same versions. Under either
+ * policy, nothing is written when every copy already is exactly the replacement (metadata rows and assertion
+ * graph rows), unless the binding changed meanwhile. Any other copy, a poisoned one included, is still replaced.
+ */
+export type HeldCopyPolicy =
+  /** Reads only what tells whether a copy is exact. */
+  | { readonly compare: 'exact' }
+  /** Can read more of a copy, to tell whether the write adds or repairs content. */
+  | {
+    readonly compare: 'content';
+    /**
+     * Called for each asset of an applied write, once it is committed, whose content was added or repaired: not
+     * when the stored copy of its version had the same values, could not be read, or has too many rows to tell.
+     */
+    onContentAdded(asset: VerifiedGraphScopedAsset): void;
+  };
 
 /** One physical publication lifetime for singleton and grouped recovery. */
 export async function executeGraphScopedPublication<T extends GraphScopedMaterializationOutcome>(params: {
@@ -22,38 +28,38 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
   assertCurrent(): void; shouldQuarantineCommitted?(): boolean;
   lockAlreadyHeldByCaller?: boolean; requireCurrentMetadata: boolean;
   stale(): T;
-  /** `contentAdded`: an asset's stored copy is known to have lacked content that was written now. Of a replay, only a comparison of the content tells. */
-  complete(contentAdded: boolean): T;
-  /** Without it, every asset is written and no stored copy is compared. */
-  heldCopy?: HeldCopyPolicy<T>;
+  complete(): T;
+  /** With the outcome when nothing is written. Without it, every asset is written and no stored copy is compared. */
+  heldCopy?: HeldCopyPolicy & { unchanged(): T };
   publish(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
   quarantine(replacements: AtomicAssetReplacement[], options: QueryOptions): Promise<void>;
 }): Promise<T | 'quarantined'> {
-  const { assets, options, assertCurrent } = params;
+  const { assets, options, assertCurrent, heldCopy: policy } = params;
   const apply = async (): Promise<T | 'quarantined'> => {
     assertCurrent();
     // Keep the complete lock set, but never queue this group's reads behind its
     // own preparations. Unknown lane capacity conservatively permits one member.
     const width = storeLaneInflightLimit(params.store, options.priority) ?? 1;
     const replacements: AtomicAssetReplacement[] = [];
-    const heldCopies: HeldCopy[] = [];
+    const lackedContent: VerifiedGraphScopedAsset[] = [];
+    let everyCopyExact = true;
     for (let offset = 0; offset < assets.length; offset += width) {
       // Drain every started preparation before inspecting failures or releasing locks.
-      const prepared = await Promise.allSettled(assets.slice(offset, offset + width).map(asset =>
+      const batch = assets.slice(offset, offset + width);
+      const prepared = await Promise.allSettled(batch.map(asset =>
         prepareGraphScopedReplacementUnderLock({ store: params.store, asset, options,
           assertCurrent, requireCurrentMetadata: params.requireCurrentMetadata,
-          compareHeldCopy: params.heldCopy?.compare })));
-      for (const result of prepared) {
+          compareHeldCopy: policy?.compare })));
+      for (const [index, result] of prepared.entries()) {
         if (result.status === 'rejected') throw result.reason;
         if (!result.value) return params.stale();
         replacements.push(result.value.replacement);
-        heldCopies.push(result.value.heldCopy);
+        everyCopyExact &&= result.value.heldCopy === 'exact';
+        if (result.value.heldCopy === 'other') lackedContent.push(batch[index]!);
       }
     }
     assertCurrent();
-    if (params.heldCopy && heldCopies.every(copy => copy === 'exact') && !params.shouldQuarantineCommitted?.()) {
-      return params.heldCopy.unchanged();
-    }
+    if (policy && everyCopyExact && !params.shouldQuarantineCommitted?.()) return policy.unchanged();
     for (const asset of assets) {
       await removeCopyOfReplacedVersion(params.store, asset);
       // A run cancelled meanwhile stops here, with the version the node holds still in place.
@@ -66,7 +72,9 @@ export async function executeGraphScopedPublication<T extends GraphScopedMateria
       await params.quarantine(replacements.map(a => ({ ...a, graphQuads: [], metadataQuads: [] })), commitOptions);
       return 'quarantined';
     }
-    return params.complete(heldCopies.includes('other'));
+    const outcome = params.complete();
+    if (outcome === 'applied' && policy?.compare === 'content') for (const asset of lackedContent) policy.onContentAdded(asset);
+    return outcome;
   };
   return params.lockAlreadyHeldByCaller ? apply()
     : withMaterializationLocks(assets, apply, { signal: options.signal });

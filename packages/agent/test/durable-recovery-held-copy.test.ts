@@ -6,7 +6,8 @@ import { RecoveryMaterializationOwner, type RecoveryMaterializationPorts } from 
 import type { DurableRecoveryAuthority } from '../src/durable-recovery-authority.js';
 import { verifyExactGraphContent } from '../src/exact-graph-content-verifier.js';
 import * as materialization from '../src/sync/requester/graph-scoped-materialization.js';
-import { materializeVerifiedGraphScopedAsset, type HeldAssetPolicy, type VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
+import { materializeVerifiedGraphScopedAsset, type VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
+import type { HeldCopyPolicy } from '../src/sync/requester/graph-scoped-publication.js';
 import { materializedAssetConsumer } from '../src/sync/requester/durable-asset-consumer.js';
 import { createDurableSyncAccumulator } from '../src/sync/durable-progress.js';
 import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
@@ -67,7 +68,7 @@ async function heldCopy(store = new OxigraphStore()) {
 }
 
 /** Compares the content and reports what a write added, or only looks whether the copy is exact. */
-const policy = (counts: boolean, onContentAdded: () => void): HeldAssetPolicy => (
+const policy = (counts: boolean, onContentAdded: () => void): HeldCopyPolicy => (
   counts ? { compare: 'content', onContentAdded } : { compare: 'exact' });
 
 describe('recovering a graph-scoped copy this node already holds', () => {

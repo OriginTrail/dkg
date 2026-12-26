@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AtomicAssetReplacement, TripleStore } from '@origintrail-official/dkg-storage';
 import type { VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
-import { executeGraphScopedPublication } from '../src/sync/requester/graph-scoped-publication.js';
+import { executeGraphScopedPublication, type HeldCopyPolicy } from '../src/sync/requester/graph-scoped-publication.js';
 import { prepareGraphScopedReplacementUnderLock, type HeldCopy, type HeldCopyComparison } from '../src/sync/requester/graph-scoped-replacement.js';
 vi.mock('../src/sync/requester/graph-scoped-replacement.js', () => ({ prepareGraphScopedReplacementUnderLock: vi.fn() }));
 afterEach(() => vi.resetAllMocks());
@@ -55,16 +55,18 @@ it('skips the write only when the caller allows it, every member is held, and th
     assertCurrent: () => {}, requireCurrentMetadata: true, stale: () => 'stale' as const, complete: () => 'applied' as const };
   const publish = vi.fn(async () => {});
   const quarantine = vi.fn(async () => {});
-  const heldCopy = { compare: 'exact', unchanged: () => 'unchanged' } as const;
+  const heldCopy = { compare: 'exact', unchanged: () => 'unchanged' as const } as const;
+  const onContentAdded = vi.fn();
 
   const compared = () => vi.mocked(prepareGraphScopedReplacementUnderLock).mock.calls.splice(0).map(([{ compareHeldCopy }]) => compareHeldCopy);
   await expect(executeGraphScopedPublication({ ...base, publish, quarantine, heldCopy })).resolves.toBe('unchanged');
   expect(publish).not.toHaveBeenCalled();
   expect(compared()).toEqual(['exact', 'exact']);
   // Only a caller that counts what it writes has the content compared.
-  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, heldCopy: { ...heldCopy, compare: 'content' } })).resolves.toBe('unchanged');
+  await expect(executeGraphScopedPublication({ ...base, publish, quarantine, heldCopy: { ...heldCopy, compare: 'content', onContentAdded } })).resolves.toBe('unchanged');
   expect(publish).not.toHaveBeenCalled();
   expect(compared()).toEqual(['content', 'content']);
+  expect(onContentAdded).not.toHaveBeenCalled();
   // Without the caller's leave the stored copies are not even compared.
   await expect(executeGraphScopedPublication({ ...base, publish, quarantine })).resolves.toBe('applied');
   expect(publish).toHaveBeenCalledTimes(1);
@@ -80,26 +82,60 @@ it('skips the write only when the caller allows it, every member is held, and th
   expect(publish).toHaveBeenCalledTimes(3);
   expect(quarantine).toHaveBeenCalledOnce();
 });
-it.each<{ copy: HeldCopy; compare?: HeldCopyComparison; contentAdded: boolean }>([
-  { copy: 'other', compare: 'content', contentAdded: true },
-  { copy: 'same-values', compare: 'content', contentAdded: false },
-  { copy: 'unknown', compare: 'content', contentAdded: false },
-  { copy: 'other', compare: 'exact', contentAdded: false },
-  { copy: 'other', contentAdded: false },
-])('writes every member when one stored copy is $copy, and with comparison $compare says that this added content: $contentAdded', async ({ copy, compare, contentAdded }) => {
-  // As the preparation does: only a comparison of the content tells more of a copy than whether it is exact.
+/** As the preparation does: only a comparison of the content tells more of a copy than whether it is exact. */
+function holds(copies: readonly HeldCopy[]) {
   vi.mocked(prepareGraphScopedReplacementUnderLock).mockImplementation(async ({ asset, compareHeldCopy }) => {
     const index = assets.findIndex(a => a.ual === asset.ual);
-    const compared = index === 0 && compareHeldCopy ? 'exact' : compareHeldCopy === 'content' ? copy : 'unknown';
-    return { replacement: replacements[index]!, heldCopy: compared };
+    const copy = copies[index]!;
+    return { replacement: replacements[index]!, heldCopy: compareHeldCopy === 'content' || (compareHeldCopy && copy === 'exact') ? copy : 'unknown' };
   });
-  const publish = vi.fn(async () => {});
-  const complete = vi.fn((_contentAdded: boolean) => 'applied' as const);
-  await expect(executeGraphScopedPublication({
-    store: { getPressureSnapshot: () => ({ normalInflightLimit: 2 }) } as TripleStore, assets, options: {}, assertCurrent: () => {},
-    requireCurrentMetadata: true, stale: () => 'stale' as const, complete, publish, quarantine: async () => {},
-    heldCopy: compare && { compare, unchanged: () => 'unchanged' as const },
-  })).resolves.toBe('applied');
-  expect(publish).toHaveBeenCalledExactlyOnceWith(replacements, {});
-  expect(complete).toHaveBeenCalledExactlyOnceWith(contentAdded);
+}
+/** Publishes both assets under this policy. `width` of them are prepared at a time. */
+function publication(compare: HeldCopyComparison | undefined, options: {
+  width?: number; complete?: () => 'applied' | 'quarantined'; shouldQuarantineCommitted?: () => boolean; publish?: () => Promise<void>;
+} = {}) {
+  const added: string[] = [], steps: string[] = [];
+  const policy: HeldCopyPolicy | undefined = compare === 'content'
+    ? { compare, onContentAdded: ({ ual }) => { added.push(ual); steps.push('told'); } } : compare && { compare };
+  const publish = vi.fn(async () => { await options.publish?.(); steps.push('committed'); });
+  const outcome = executeGraphScopedPublication<'applied' | 'stale' | 'unchanged' | 'quarantined'>({
+    store: { getPressureSnapshot: () => ({ normalInflightLimit: options.width ?? 2 }) } as TripleStore, assets, options: {}, assertCurrent: () => {},
+    requireCurrentMetadata: true, stale: () => 'stale', publish, quarantine: async () => {},
+    complete: () => { steps.push('completed'); return options.complete?.() ?? 'applied'; },
+    shouldQuarantineCommitted: options.shouldQuarantineCommitted, heldCopy: policy && { ...policy, unchanged: () => 'unchanged' },
+  });
+  return { outcome, publish, added, steps };
+}
+it.each<{ copy: HeldCopy; compare?: HeldCopyComparison; told: boolean }>([
+  { copy: 'other', compare: 'content', told: true },
+  { copy: 'same-values', compare: 'content', told: false },
+  { copy: 'unknown', compare: 'content', told: false },
+  { copy: 'other', compare: 'exact', told: false },
+  { copy: 'other', told: false },
+])('writes both assets when one stored copy is $copy, and with comparison $compare tells of that asset: $told', async ({ copy, compare, told }) => {
+  // Whichever of the two it is, and whether they are prepared together or one after the other.
+  for (const [index, width] of [[0, 2], [1, 2], [0, 1], [1, 1]] as const) {
+    holds(index === 0 ? [copy, 'exact'] : ['exact', copy]);
+    const { outcome, publish, added, steps } = publication(compare, { width });
+    await expect(outcome).resolves.toBe('applied');
+    expect(publish).toHaveBeenCalledExactlyOnceWith(replacements, {});
+    expect(added).toEqual(told ? [assets[index]!.ual] : []);
+    expect(steps).toEqual(['committed', 'completed', ...(told ? ['told'] : [])]);
+  }
+});
+it('tells of every asset whose content was added', async () => {
+  holds(['other', 'other']);
+  const { outcome, added } = publication('content');
+  await expect(outcome).resolves.toBe('applied');
+  expect(added).toEqual(assets.map(({ ual }) => ual));
+});
+it.each([
+  { name: 'is quarantined', options: { shouldQuarantineCommitted: () => true }, ends: 'quarantined' },
+  { name: 'is no longer current once committed', options: { complete: () => 'quarantined' as const }, ends: 'quarantined' },
+  { name: 'fails', options: { publish: async () => { throw new Error('store failed'); } }, ends: 'store failed' },
+])('tells of no asset when the write $name', async ({ options, ends }) => {
+  holds(['other', 'other']);
+  const { outcome, added } = publication('content', options);
+  await expect(outcome.catch((error: Error) => error.message)).resolves.toBe(ends);
+  expect(added).toEqual([]);
 });
