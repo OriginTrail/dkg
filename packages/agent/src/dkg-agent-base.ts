@@ -1488,6 +1488,8 @@ export class DKGAgentBase {
    * discovery while the owning request is already resolving the chain state.
    */
   protected readonly contextGraphRegistrationsInFlight = new Set<string>();
+  /** Pending graphs that are on chain with other members or another policy than here. */
+  protected readonly contextGraphRegistrationsUnused: import('./context-graph-open-registration.js').UnusedRegistrations = new Map();
   /** Canonical owner of the process-local projection of durable create facts. */
   protected readonly localContextGraphProvenance = new LocalContextGraphProvenance();
   /** Process-local reverse candidates plus the monotonic binding fence. */

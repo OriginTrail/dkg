@@ -43,11 +43,20 @@ export async function requireMembersChangeable(
   contextGraphId: string,
   knownNumber: string | undefined,
   readStatus: () => Promise<LocalContextGraphRegistrationStatus | null>,
+  /** The number under which registering again has found the graph on chain. */
+  foundAs?: string,
 ): Promise<void> {
   if (running?.has(contextGraphId)) {
     throw new ContextGraphRegistrationPendingError(`Context graph "${contextGraphId}" is being registered on chain now. Change its members when that has ended.`, true);
   }
   if (knownNumber === undefined && await readStatus() === 'pending') {
+    if (foundAs !== undefined) {
+      throw new ContextGraphRegistrationPendingError(
+        `Context graph "${contextGraphId}" is on chain as number ${foundAs}, so its registration does not have to be paid again. Its members ` +
+        'can be changed here once this node has learned that number from the chain, which it does by itself, usually within a minute. ' +
+        'Try again then.', true,
+      );
+    }
     throw new ContextGraphRegistrationPendingError(
       `The registration of context graph "${contextGraphId}" is still open, so its members can't be changed yet. ` +
       'Register the graph again first, then change the members.', false,
