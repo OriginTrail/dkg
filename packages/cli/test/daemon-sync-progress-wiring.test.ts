@@ -34,6 +34,8 @@ it('logs how many graphs the agent recovers at each tick, until the daemon shuts
     const shutdown = process.listeners('SIGTERM').filter((fn) => !signals.includes(fn)).at(-1) as (() => Promise<void>) | undefined;
     await shutdown?.();
   };
+  // The daemon has been starting for an hour, as far as it knows.
+  const startedAt = Date.now() - 3_600_000;
   // Only the timers that repeat: start and shutdown wait on the others.
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   try {
@@ -46,7 +48,7 @@ it('logs how many graphs the agent recovers at each tick, until the daemon shuts
         type: 'evm', rpcUrl: 'http://127.0.0.1:1', chainId: 'evm:100',
         hubAddress: '0x1111111111111111111111111111111111111111',
       },
-    } as DkgConfig, Date.now(), resolveShutdownPolicy(undefined));
+    } as DkgConfig, startedAt, resolveShutdownPolicy(undefined));
     syncProgressUsage.reset();
 
     /** The number in each line so far. */
@@ -59,6 +61,10 @@ it('logs how many graphs the agent recovers at each tick, until the daemon shuts
     countRecoveringContextGraphs.mockReturnValue(0);
     tick();
     expect(logged()).toEqual(['1', '0']);
+    // The clock is real here: only the first line covers the start.
+    const seconds = [...fixture.stdoutLines.join('').matchAll(/sync_progress interval_s=(\d+) /g)].map(([, count]) => Number(count));
+    expect(seconds[0]).toBeGreaterThanOrEqual(3_600);
+    expect(seconds[1]).toBeLessThan(3_600);
 
     countRecoveringContextGraphs.mockReturnValue(1).mockClear();
     await stop();

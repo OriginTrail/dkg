@@ -161,6 +161,22 @@ describe('startSyncProgressLog', () => {
     expect(lines[1]).toContain(' durable_deferrals=0 ');
   });
 
+  it('counts the first interval from the start of the daemon, whose sync is in the figures, and the next from the line before', () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const lines: string[] = [];
+    syncProgressUsage.reset();
+    const since = Date.now();
+    for (let asset = 0; asset < 500; asset += 1) syncProgressUsage.recordAssetStored('graph-1');
+    vi.advanceTimersByTime(4 * 60_000);
+    expect(lines).toEqual([]);
+    const log = startSyncProgressLog({ since, graphsRecovering: () => 1, emit: (line) => lines.push(line) });
+    vi.advanceTimersByTime(2 * SYNC_PROGRESS_LOG_INTERVAL_MS);
+    log.stop();
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain(' interval_s=540 graphs_recovering=1 graphs_reached=0 assets_stored=500 ');
+    expect(lines[1]).toContain(' interval_s=300 graphs_recovering=1 graphs_reached=0 assets_stored=0 ');
+  });
+
   it('writes the closing line at the next interval when writing it failed', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
     const recovering = [9, 0, 0, 0];

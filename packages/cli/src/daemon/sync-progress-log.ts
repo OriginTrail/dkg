@@ -18,7 +18,7 @@ import {
  *     probe_failures=14 probe_failed_peers=12 store_busy_scans=collectionUpdates:2
  *
  * `graphs_recovering` is read when the line is written; every other figure covers the time since
- * the previous tick. `graphs_recovering` is exact; in another number of graphs or peers `1024+`
+ * the previous tick, and in the first interval since the start of the daemon. `graphs_recovering` is exact; in another number of graphs or peers `1024+`
  * means 1,024 or more. The node is stuck when graphs recover and two lines in a row have
  * `assets_stored=0` and `graphs_reached=0`; the limits of that rule and the fields are described in
  * docs/use-dkg/backpressure-observability.md.
@@ -65,6 +65,8 @@ function nothingToSay({ storeBusyScans, ...figures }: SyncProgressSample): boole
 
 /** Log a line every `intervalMs` in which there is something to say, until stopped. */
 export function startSyncProgressLog(options: {
+  /** When the counted time began, for the first line: the start of the daemon, whose sync is counted too. Default: now. */
+  since?: number;
   /** How many graphs recover now, from the agent that recovers them. */
   graphsRecovering: () => number;
   emit?: (line: string) => void;
@@ -76,7 +78,7 @@ export function startSyncProgressLog(options: {
   const emit = options.emit ?? ((line: string) => logger.info(createOperationContext('system'), line));
   const capture = options.capture ?? (() => syncProgressUsage.take());
   const now = options.now ?? (() => Date.now());
-  let lastTickAt = now();
+  let lastTickAt = options.since ?? now();
   let recoveringLogged = false;
   const write = (): void => {
     try {
