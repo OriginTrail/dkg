@@ -95,7 +95,9 @@ running.syncContextGraphs = [];
 running.syncContextGraphs?.push('joined');
 declare const agent: DKGAgent;
 // @ts-expect-error The agent changes it when it subscribes to a graph or leaves one, not for its callers.
-agent.replaceSyncContextGraphs(new Set());
+agent.replaceSyncContextGraphs([]);
+// @ts-expect-error The copy of the config that can be written is the agent base's alone.
+void agent.ownConfig;
 
 import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 declare const write: Pick<Parameters<typeof materializeVerifiedGraphScopedAsset>[0], 'store' | 'asset'>;

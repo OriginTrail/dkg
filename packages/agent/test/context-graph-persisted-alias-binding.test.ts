@@ -49,10 +49,12 @@ type AliasMethods = Pick<DKGAgent,
 
 /** Real composed alias methods, before dormant rows enter the live map. */
 function aliasHarness() {
+  const config = { syncContextGraphs: [NAME_HASH] };
   return Object.assign(Object.create(DKGAgent.prototype) as AliasMethods, {
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     wireIdToLocalCgId: new Map<string, string>(),
-    config: { syncContextGraphs: [NAME_HASH] },
+    // As the agent base sets it up: one object, which the scope is written to and read from.
+    config, ownConfig: config,
     durableRecovery: new DurableRecoveryRunner(),
     log: { info: vi.fn() },
   });

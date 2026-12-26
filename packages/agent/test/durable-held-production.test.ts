@@ -123,7 +123,7 @@ it('fetches and repairs corrupt preexisting content before readiness', async () 
 }, 15_000);
 
 /** The agent as its own methods see it: they change the sync scope there. */
-const scopeOwner = (agent: unknown) => agent as { replaceSyncContextGraphs(contextGraphIds: ReadonlySet<string>): void };
+const scopeOwner = (agent: unknown) => agent as { replaceSyncContextGraphs(contextGraphIds: Iterable<string>): void };
 
 it('counts a graph while its transfer has stored something and still runs, as long as the node syncs it', async () => {
   const h = await createHeldProductionHarness();
@@ -140,7 +140,7 @@ it('counts a graph while its transfer has stored something and still runs, as lo
   await h.entered.promise;
   expect(syncProgressUsage.take()).toMatchObject({ graphsReached: 0, assetsStored: 1 });
   expect(recovering()).toBe(1);
-  scopeOwner(h.agent).replaceSyncContextGraphs(new Set());
+  scopeOwner(h.agent).replaceSyncContextGraphs([]);
   expect(recovering()).toBe(0);
   h.release.resolve();
   expect((await run).outcome).toBe('terminal');
@@ -150,8 +150,11 @@ it('counts a graph while its transfer has stored something and still runs, as lo
 it('tells durable recovery what the agent syncs from the start, and of every change after it', async () => {
   const told = vi.spyOn(DurableRecoveryProgress.prototype, 'syncScopeChanged');
   const lastTold = () => [...told.mock.lastCall![0]];
-  await DKGAgent.create({ name: 'SyncScope', chainAdapter: new MockChainAdapter(), syncContextGraphs: ['configured'] });
+  const configured = ['configured'];
+  const created = await DKGAgent.create({ name: 'SyncScope', chainAdapter: new MockChainAdapter(), syncContextGraphs: configured });
+  configured.push('added by the caller');
   expect(lastTold()).toEqual(['configured']);
+  expect(created.getSyncContextGraphIds()).toEqual(['configured']);
 
   const { agent } = await createHeldProductionHarness();
   expect(lastTold()).toEqual([]);
@@ -169,6 +172,14 @@ it('tells durable recovery what the agent syncs from the start, and of every cha
   given.delete('stays');
   expect(lastTold()).toEqual(['stays', 'more']);
   expect(agent.getSyncContextGraphIds()).toEqual(['stays', 'more']);
+
+  // Any iterable will do, and is read once: a list that names a graph twice, or an iterator.
+  for (const graphs of [['one', 'two', 'one'], new Set(['one', 'two']).values()]) {
+    scopeOwner(agent).replaceSyncContextGraphs([]);
+    scopeOwner(agent).replaceSyncContextGraphs(graphs);
+    expect(lastTold()).toEqual(['one', 'two']);
+    expect(agent.getSyncContextGraphIds()).toEqual(['one', 'two']);
+  }
 }, 15_000);
 
 it('retries failed SWM twin cleanup on the next held recovery', async () => {

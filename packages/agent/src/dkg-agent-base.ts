@@ -458,8 +458,7 @@ import {
   type CclPublishedEvaluationRecord,
   type PublishOpts, type PublishAsyncOpts, type PublishAsyncQuadEnvelope, type PublishAsyncContent,
   type PeerHealth,
-  type PeerConnectionSnapshot,
-  type PeerDiagnostics,
+  type PeerConnectionSnapshot, type PeerDiagnostics,
   type ChatSendResult,
   type ContextGraphSubscriptionRecord,
   type ContextGraphSubscriptionRehydrationInternalStatus,
@@ -1412,7 +1411,9 @@ export class DKGAgentBase {
   // re-submitting `ensureProfile()` while a prior one may still be settling on
   // chain — which would risk a duplicate profile / double-stake.
   protected profileProvisioningInFlight = false;
-  protected readonly config: ResolvedDKGAgentConfig;
+  /** The agent's own copy of its config, for `replaceSyncContextGraphs`, which keeps the sync scope in it. */
+  private readonly ownConfig: Omit<ResolvedDKGAgentConfig, 'syncContextGraphs'> & { syncContextGraphs?: readonly string[] };
+  protected readonly config: ResolvedDKGAgentConfig; // The same object, as all others see it: they only read the sync scope.
   protected readonly durableRecovery = new DurableRecoveryRunner();
   protected started = false;
   /**
@@ -2081,8 +2082,8 @@ export class DKGAgentBase {
     readonly storageAckCopyCleanup: StorageAckCopyCleanupWriter = input => clearDischargedStorageAckCopies(store, input),
     private readonly heldStoreContentFence?: StoreContentFence,
   ) {
-    this.config = config;
-    this.replaceSyncContextGraphs(new Set(config.syncContextGraphs));
+    this.config = this.ownConfig = { ...config };
+    this.replaceSyncContextGraphs(config.syncContextGraphs ?? []);
     this.wallet = wallet;
     this.node = node;
     this.store = store;
@@ -2119,11 +2120,10 @@ export class DKGAgentBase {
     this.changelogCursors = config.changelogCursorStore ?? this.changelogCursors;
   }
 
-  /** The only way to change what the node syncs. Its own copy of the ids goes to the config, where all others only read it, and to durable recovery. */
-  protected replaceSyncContextGraphs(contextGraphIds: ReadonlySet<string>): void {
-    const owned: { syncContextGraphs?: readonly string[] } = this.config;
+  /** The only way to change what the node syncs: its own copy of the ids goes to its config and to durable recovery. */
+  protected replaceSyncContextGraphs(contextGraphIds: Iterable<string>): void {
     const scope: ReadonlySet<string> = new Set(contextGraphIds);
-    owned.syncContextGraphs = [...scope];
+    this.ownConfig.syncContextGraphs = [...scope];
     this.durableRecovery.progress.syncScopeChanged(scope);
   }
 
