@@ -106,44 +106,14 @@ test('read retries are bounded and cannot hide a terminal failure or a bad recei
   }
 });
 
-test('the advisory devnet is isolated from standard runs and every required job', () => {
-  const job = ci.jobs['nightly-devnet'];
-  assert.equal(job.if, "needs.changes.outputs.run_node == 'true' && github.event_name == 'workflow_dispatch' && needs.changes.outputs.profile == 'nightly-equivalent'");
-  assert.deepEqual(job.needs, ['changes', 'build', 'evm-devnet-test-artifacts']);
-  assert.equal(job['runs-on'], 'ubuntu-24.04');
-  assert.equal(job['continue-on-error'], true);
-  assert.equal(job['timeout-minutes'], 45);
+test('the devnet suites run on the nightly profile only, and no other job waits for them', () => {
+  assert.deepEqual(ci.jobs['nightly-devnet'], {
+    name: 'Devnet suites',
+    needs: 'changes',
+    if: "needs.changes.outputs.run_node == 'true' && github.event_name == 'workflow_dispatch' && needs.changes.outputs.profile == 'nightly-equivalent'",
+    // Which suites turn the run red, and that the others only warn, is tested in network-tests.test.mjs.
+    uses: './.github/workflows/network-tests.yml',
+    with: { suites: 'night' },
+  });
   for (const other of Object.values(ci.jobs)) assert.ok(![other.needs].flat().includes('nightly-devnet'));
-  assert.equal(job.env.NUM_CORE_NODES, '4');
-  const steps = Object.fromEntries(job.steps.filter(s => s.id).map(s => [s.id, s]));
-  assert.match(steps.start.run, /\.\/scripts\/devnet\.sh start 6\b/);
-  assert.equal(steps.start.shell, 'bash'); // pipefail protects the filtered bootstrap output
-  assert.deepEqual([steps.greenfield.run, steps.persistence.run, steps.gossip.run], [
-    'pnpm test:devnet:greenfield-10min', 'pnpm test:devnet:node-store-persistence', 'pnpm test:devnet:agent-restart-gossip',
-  ]);
-  for (const step of [steps.persistence, steps.gossip]) assert.equal(step.if, "!cancelled() && steps.start.outcome == 'success'");
-  assert.match(steps.stop.if, /^always\(\)/);
-  assert.equal(steps.stop.run, './scripts/devnet.sh stop');
-});
-
-test('the summary exposes suite failures even when the workflow is green', t => {
-  const report = ci.jobs['nightly-devnet'].steps.at(-1);
-  assert.equal(report.if, 'always()');
-  for (const id of ['start', 'greenfield', 'persistence', 'gossip', 'stop']) {
-    assert.equal(report.env[id.toUpperCase()], '${{ steps.' + id + '.outcome }}');
-  }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-summary-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const outcome of ['success', 'failure', 'skipped']) {
-    const summary = path.join(dir, outcome);
-    const result = spawnSync('bash', ['-e', '-c', report.run], { encoding: 'utf8', env: {
-      GITHUB_STEP_SUMMARY: summary, GITHUB_SHA: 'abc123', GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '2',
-      START: 'success', GREENFIELD: outcome, PERSISTENCE: 'success', GOSSIP: 'success', STOP: 'success',
-    } });
-    assert.equal(result.status, 0);
-    assert.equal(result.stdout.includes('::warning::'), outcome !== 'success');
-    const text = fs.readFileSync(summary, 'utf8');
-    assert.match(text, /abc123.*42.*attempt 2/);
-    assert.ok(text.includes('| Greenfield | ' + outcome + ' |'));
-  }
 });

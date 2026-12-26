@@ -48,6 +48,8 @@ export interface PrecomputedAttestation {
   authorAddress: string;
   signature: { r: Uint8Array; vs: Uint8Array };
   schemeVersion: number;
+  /** The id the author signed; the publisher mints exactly this one. */
+  reservedKaId: bigint;
 }
 
 export interface PrecomputedUpdateAttestation {

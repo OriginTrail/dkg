@@ -14,27 +14,21 @@
  *      depend on. (Caught a real bug during devnet validation: standalone
  *      `/finalize` was missing the emit. See FINDINGS.md.)
  *
- *   2. Publish/VM honesty (RC11 / PR2) — runs create+write+finalize
- *      +promote+publish from an edge daemon (no on-chain identity). Post-RFC-38
- *      that edge publish has TWO legitimate outcomes: it may CONFIRM when peer
- *      cores supply storage ACKs (attributionId=0 is valid on chain), or it may
- *      NOT confirm. The honesty rule this test pins: a publish's triples appear
- *      in `/api/query?view=verifiable-memory` IFF it confirmed on-chain — a
- *      confirmed publish carries a positive kaId (asserted) and may legitimately
- *      show in VM, while a non-confirmed publish MUST NOT leak any rows into VM,
- *      and the caller must never see the silent `tentative` downgrade. Pre-RC11 a
- *      non-confirmed publish silently wrote its quads into the root data graph
- *      and the VM view aliased that graph into VM, so an external app would
- *      observe "verified" data that the chain had never anchored. PR2 deletes
- *      `generateTentativeMetadata` from the on-chain catch and limits VM to
- *      `_verifiable_memory/*` graphs; this test pins all three halves.
+ *   2. Publish/VM honesty (RC11 / PR2) — a publish's triples are readable as
+ *      published IFF it confirmed on chain.
+ *      (a) A publish from an edge daemon (no on-chain identity; attributionId=0
+ *      is valid on chain, and peer cores supply the storage ACKs) confirms and
+ *      is then readable with its exact text, on the edge and on a core.
+ *      (b) With two cores stopped there is no quorum: the publish fails, no
+ *      node answers with its text and nothing is on chain. Once the cores are
+ *      back, the same publish confirms and the same queries find the text.
  *
  *   3. NFT staking withdraw — `DKGStakingConvictionNFT.withdraw(tokenId)`
  *      on an unlocked tier-0 position. Verifies: TRAC delta to staker EOA
  *      == raw stake at the time of withdraw, NFT burned (`ownerOf`
  *      reverts), position cleared (raw=0, identityId=0),
- *      `PositionWithdrawn` event amount matches. Also asserts a still-
- *      locked tier-3 position correctly reverts.
+ *      `PositionWithdrawn` event amount matches. Also asserts that a locked
+ *      tier-3 position reverts. Both create the position they need.
  *
  *   4. Operator-fee accrual + withdrawal — sets a 10% operator fee on
  *      identityId=1, generates 5 fresh publishes to seed the epoch pool,
@@ -47,13 +41,12 @@
  * Preconditions:
  *   ./scripts/devnet.sh clean
  *   ./scripts/devnet.sh start 6
- *   node devnet/_bootstrap/bootstrap.cjs   # 10 delegators + initial publishes
  *
  * Run:
  *   pnpm test:devnet:v10-core-flows
  *
- * Runtime: ~5-8 minutes (the operator-fee test does an epoch warp + RS
- * scoring wait). Findings are appended to `FINDINGS.local.md` (gitignored)
+ * Runtime: ~6-10 minutes (section 2 stops and restarts two cores, the
+ * operator-fee test does an epoch warp + RS scoring wait). Findings are appended to `FINDINGS.local.md` (gitignored)
  * as they surface.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -61,6 +54,10 @@ import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as http from 'node:http';
 import { ethers } from 'ethers';
+import { devnetProvider } from '../_bootstrap/gas-margin-provider';
+import { fundTrac, readNodeConfig, setEth } from '../_bootstrap/harness';
+import * as lifecycle from '../_bootstrap/node-lifecycle';
+import { expectPublishedValues, readPublishedValues } from '../_bootstrap/published-values';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -93,6 +90,8 @@ const NFT_ABI = [
   'function withdraw(uint256 tokenId) returns (uint96 amount)',
   'function claim(uint256 tokenId)',
   'function ownerOf(uint256 tokenId) view returns (address)',
+  'error LockStillActive()',
+  'event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)',
   'event PositionWithdrawn(uint256 indexed tokenId, uint96 amount)',
   'event RewardsClaimed(uint256 indexed tokenId, uint96 amount)',
 ];
@@ -128,14 +127,10 @@ const ERC20_ABI = [
 ];
 
 // ───────────────────────────── fixtures ──────────────────────────────────
-interface Delegator {
-  index: number;
-  privateKey: string;
-  address: string;
-  identityId: number;
-  tier: number;
-  stakeAmountTRAC: number;
-  tokenId: number;
+/** A staking position of the suite's own, held by a fresh wallet. */
+interface Position {
+  wallet: ethers.Wallet;
+  tokenId: bigint;
 }
 
 interface SuiteState {
@@ -151,7 +146,6 @@ interface SuiteState {
   rs: ethers.Contract;
   es: ethers.Contract;
   token: ethers.Contract;
-  delegators: Delegator[];
   node1Token: string;
   node5Token: string;
   adminWallet: ethers.Wallet;
@@ -186,15 +180,24 @@ function readDevnetToken(node: number): string {
   return line.trim();
 }
 
-function loadDelegators(): Delegator[] {
-  const path = join(REPO_ROOT, 'devnet/_bootstrap/delegators.json');
-  if (!existsSync(path)) {
-    throw new Error(
-      `delegators.json missing at ${path}. Run \`node devnet/_bootstrap/bootstrap.cjs\` first.`,
-    );
-  }
-  const j = JSON.parse(readFileSync(path, 'utf8')) as { delegators: Delegator[] };
-  return j.delegators;
+/** Stake `trac` on `identityId` for `lockTier` from a wallet that nothing else on this chain uses. */
+async function createPosition(identityId: bigint, lockTier: bigint, trac: string): Promise<Position> {
+  const amount = ethers.parseEther(trac);
+  const wallet = new ethers.Wallet(ethers.Wallet.createRandom().privateKey, state.provider);
+  await setEth(state, wallet.address);
+  await fundTrac(state, wallet.address, amount);
+  // The same wallet sends twice in a row: NonceManager counts by itself, so the second
+  // transaction doesn't depend on a count that the chain may not have updated yet.
+  const signer = new ethers.NonceManager(wallet);
+  await (await (state.token.connect(signer) as ethers.Contract).approve(state.staking.target, amount)).wait();
+  const nft = state.nft.connect(signer) as ethers.Contract;
+  const receipt = await (await nft.createConviction(identityId, amount, lockTier)).wait();
+  const minted = receipt.logs
+    .filter((log: ethers.Log) => log.address === state.nft.target)
+    .map((log: ethers.Log) => nft.interface.parseLog(log))
+    .find((event: ethers.LogDescription | null) => event?.name === 'Transfer' && event.args.to === wallet.address);
+  expect(minted, 'createConviction did not mint an NFT').toBeTruthy();
+  return { wallet, tokenId: minted.args.tokenId };
 }
 
 function loadAdmin(): ethers.Wallet {
@@ -315,16 +318,12 @@ async function fullPublish(api: string, token: string, name: string): Promise<{ 
   r = await postJson(api, `/api/knowledge-assets/${name}/vm/publish`, { contextGraphId: cgId }, token);
   expect(r.status, `publish failed: ${JSON.stringify(r.body)}`).toBe(200);
   // Greedy publish-outcome gate: HTTP 200 is NOT proof the publish landed.
-  // Pin the status to a known success value and require a positive on-chain
+  // Pin the status to `confirmed` and require a positive on-chain
   // kaId, so a tentative/failed status or a missing/zero id ("0"/undefined)
   // fails right here instead of silently fuelling the downstream epoch-pool /
   // operator-fee assertions with a publish that never actually happened.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
   const pub = r.body as { kaId?: string; status?: string };
-  expect(
-    publishOk,
-    `publish status="${pub.status}": ${JSON.stringify(r.body)}`,
-  ).toContain(String(pub.status).toLowerCase());
+  expect(pub.status, `publish: ${JSON.stringify(r.body)}`).toBe('confirmed');
   expect(
     BigInt(pub.kaId ?? '0'),
     `publish kaId="${pub.kaId}": ${JSON.stringify(r.body)}`,
@@ -336,7 +335,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ───────────────────────────── beforeAll ─────────────────────────────────
 beforeAll(async () => {
-  const provider = new ethers.JsonRpcProvider(RPC);
+  const provider = devnetProvider(RPC);
   const hub = new ethers.Contract(HUB, HUB_ABI, provider);
 
   const [nftAddr, cssAddr, stakingAddr, profileWriteAddr, profileStorageAddr, paramsAddr, chronosAddr, rsAddr, esAddr, tokenAddr] =
@@ -366,7 +365,6 @@ beforeAll(async () => {
     rs: new ethers.Contract(rsAddr, RS_ABI, provider),
     es: new ethers.Contract(esAddr, ES_ABI, provider),
     token: new ethers.Contract(tokenAddr, ERC20_ABI, provider),
-    delegators: loadDelegators(),
     node1Token: readDevnetToken(1),
     node5Token: readDevnetToken(5),
     adminWallet: loadAdmin().connect(provider),
@@ -395,7 +393,7 @@ describe('1. chained sign-at-creation assertion lifecycle', () => {
     // Only the four standalone-route lifecycle operations are under test.
     // A core also emits `verifiable_memory_finalized` whenever it promotes a
     // peer-published KA to VM — including via the periodic chain-reconcile
-    // sweep, which can fire mid-test for unrelated bootstrap KAs in this same
+    // sweep, which can fire mid-test for unrelated KAs in this same
     // CG. Those are correct background events but pollute a CG-only filter, so
     // scope capture to the lifecycle ops this test actually asserts.
     const LIFECYCLE_OPS = new Set([
@@ -452,190 +450,114 @@ describe('1. chained sign-at-creation assertion lifecycle', () => {
 });
 
 // ──────────────── 2. Publish/VM honesty (RC11 / PR2) ────────────────
-describe('2. edge publish appears in verifiable-memory iff it confirmed on-chain (RC11 / PR2)', () => {
-  it('a non-confirmed edge publish leaks zero VM rows; a confirmed one carries a positive on-chain kaId', async () => {
-    const assertionName = `core-flows-edge-${Date.now().toString(36)}`;
-    const subject = `urn:test:edge:rc11:${Date.now().toString(36)}`;
-    const witnessLiteral = `"PR2 failed-publish witness ${Date.now().toString(36)}"`;
+describe('2. a publish is readable as published iff it confirmed on-chain (RC11 / PR2)', () => {
+  const PATHS: lifecycle.DevnetPaths = { repoRoot: REPO_ROOT, devnetDir: DEVNET_DIR };
+  const nodes = (...nums: number[]) => nums.map((num) => readNodeConfig(num));
 
-    let r = await postJson(NODE5_API, '/api/knowledge-assets', { contextGraphId: CONTEXT_GRAPH, name: assertionName }, state.node5Token);
-    // KA create returns 201 (resource created) vs the legacy route's 200.
-    expect(r.status, `edge create: ${JSON.stringify(r.body)}`).toBe(201);
-
-    // The witness literal is unique per run so the verifiable-memory query
-    // below can isolate THIS publish's quads from any bootstrap data
-    // sitting in the same context graph.
+  /** Create, seal and share an asset from the edge. Its text is unique, so a query can only find this one. */
+  async function shareFromEdge(name: string, text: string) {
+    const subject = `urn:test:edge:rc11:${name}`;
+    const predicate = 'http://schema.org/name';
     const quads = [
-      { subject, predicate: 'http://schema.org/name', object: witnessLiteral, graph: '' },
+      { subject, predicate, object: JSON.stringify(text), graph: '' },
       { subject, predicate: 'http://schema.org/author', object: '"edge-node-5"', graph: '' },
     ];
-    r = await postJson(NODE5_API, `/api/knowledge-assets/${assertionName}/wm/write`, { contextGraphId: CONTEXT_GRAPH, quads }, state.node5Token);
-    expect(r.status).toBe(200);
-    r = await postJson(NODE5_API, `/api/knowledge-assets/${assertionName}/wm/finalize`, { contextGraphId: CONTEXT_GRAPH }, state.node5Token);
-    expect(r.status).toBe(200);
-    r = await postJson(NODE5_API, `/api/knowledge-assets/${assertionName}/swm/share`, { contextGraphId: CONTEXT_GRAPH }, state.node5Token);
-    expect(r.status).toBe(200);
+    const r = await postJson(NODE5_API, '/api/knowledge-assets',
+      { contextGraphId: CONTEXT_GRAPH, name, quads, alsoShareSwm: true }, state.node5Token);
+    expect(r.status, `edge create and share: ${JSON.stringify(r.body)}`).toBe(201);
+    return { contextGraphId: CONTEXT_GRAPH, subject, predicate };
+  }
 
-    // Post-RFC-38 an edge node (identityId=0) may still reach `confirmed`
-    // when peer cores supply storage ACKs — attributionId=0 is valid on
-    // chain. Pre-RC11 / PR2 the regression we guard is VM leakage, not
-    // whether the HTTP status is `failed`. Reject only the silent
-    // `tentative` downgrade that used to write into graphs the VM aliases.
-    r = await postJson(NODE5_API, `/api/knowledge-assets/${assertionName}/vm/publish`, { contextGraphId: CONTEXT_GRAPH }, state.node5Token);
-    expect(r.status, `edge publish HTTP: ${JSON.stringify(r.body)}`).toBe(200);
-    expect(
-      r.body?.status,
-      `edge publish returned status='tentative' — pre-PR2 silent downgrade ` +
-      `(would re-enable verifiable-memory leak via tentative graph aliasing)`,
-    ).not.toBe('tentative');
-    const edgePublishStatus = r.body?.status;
-    const edgePublishKaId = r.body?.kaId;
+  const publishFromEdge = (name: string) =>
+    postJson(NODE5_API, `/api/knowledge-assets/${name}/vm/publish`, { contextGraphId: CONTEXT_GRAPH }, state.node5Token);
 
-    // CORE ASSERTION (RC11 / PR2): a NON-confirmed edge publish's triples MUST
-    // NOT appear in the verifiable-memory view on ANY node (the confirmed case
-    // is asserted separately below — those rows are the correct on-chain result).
-    // Poll node1 (a core) over a few seconds so any in-flight gossip from the
-    // edge has time to land in the wrong graph — a leak that materialises 1-2s
-    // after the publish call returns would be missed by a single immediate
-    // query. The retry exits early once rows are seen (a leak in the
-    // non-confirmed case; the expected result in the confirmed case).
-    const VM_POLL_ATTEMPTS = 6;
-    const VM_POLL_INTERVAL_MS = 500;
-    let lastVmStatus = 0;
-    let lastVmBody: any = undefined;
-    let lastVmBindings: unknown[] = [];
-    let leakSeen = false;
-    for (let attempt = 0; attempt < VM_POLL_ATTEMPTS; attempt++) {
-      const vmQuery = await postJson(
-        NODE1_API,
-        '/api/query',
-        {
-          sparql:
-            `SELECT ?o WHERE { <${subject}> <http://schema.org/name> ?o . FILTER(?o = ${witnessLiteral}) }`,
-          contextGraphId: CONTEXT_GRAPH,
-          view: 'verifiable-memory',
-        },
-        state.node1Token,
-      );
-      lastVmStatus = vmQuery.status;
-      lastVmBody = vmQuery.body;
-      // Parse via the shared helper, which THROWS on an unrecognised 200 shape
-      // rather than coercing to [] — otherwise a wrapper regression silently
-      // re-becomes "zero rows" and this leak guard passes open. A non-200 (still
-      // warming up) legitimately has no bindings to read. (otReviewAgent #1258.)
-      lastVmBindings = vmQuery.status === 200 ? queryBindings(vmQuery.body) : [];
-      if (lastVmBindings.length > 0) {
-        leakSeen = true;
-        break;
+  it('a confirmed edge publish carries a positive on-chain kaId and is readable with its exact text', async () => {
+    const name = `core-flows-edge-${Date.now().toString(36)}`;
+    const text = `Edge publish ${name}`;
+    const statement = await shareFromEdge(name, text);
+
+    const r = await publishFromEdge(name);
+    expect(r.status, `edge publish: ${JSON.stringify(r.body)}`).toBe(200);
+    expect(r.body.status, `edge publish: ${JSON.stringify(r.body)}`).toBe('confirmed');
+    expect(BigInt(r.body.kaId ?? '0'), `edge publish: ${JSON.stringify(r.body)}`).toBeGreaterThan(0n);
+    await expectPublishedValues(nodes(5, 1), statement, [text]);
+  }, 600_000);
+
+  it('a publish without a quorum leaves nothing readable, and the same publish works once the cores are back', async () => {
+    const name = `core-flows-no-quorum-${Date.now().toString(36)}`;
+    const text = `Publish without a quorum ${name}`;
+    const statement = await shareFromEdge(name, text);
+    const isQuorumError = (body: unknown) => /storage_ack|quorum/i.test(JSON.stringify(body));
+
+    // Three cores have to sign. With nodes 3 and 4 stopped only two can.
+    const stopped = nodes(3, 4);
+    let blockWhileDown = 0;
+    const notBack: string[] = [];
+    try {
+      for (const node of stopped) {
+        await lifecycle.stopNodeProcesses(PATHS, node.num);
+        expect(await lifecycle.nodeReachable(node.apiPort, { timeoutMs: 5_000 }), `node${node.num} still answers`).toBe(false);
       }
-      if (attempt < VM_POLL_ATTEMPTS - 1) await sleep(VM_POLL_INTERVAL_MS);
+      const failed = await publishFromEdge(name);
+      expect(failed.status, `publish without a quorum: ${JSON.stringify(failed.body)}`).toBeGreaterThanOrEqual(500);
+      expect(isQuorumError(failed.body), `should name the missing quorum: ${JSON.stringify(failed.body)}`).toBe(true);
+
+      // Look for 10 s, so that a copy that arrives late is seen too. That these queries find the
+      // text where it exists is shown below, on the same nodes.
+      for (const until = Date.now() + 10_000; Date.now() < until; await sleep(1_000)) {
+        for (const node of nodes(1, 2, 5)) {
+          for (const { reading, values } of await readPublishedValues(node, statement)) {
+            expect(values, `node${node.num}, ${reading}: a publish that failed is readable as published`).toEqual([]);
+          }
+        }
+      }
+      blockWhileDown = await state.provider.getBlockNumber();
+    } finally {
+      // Every later test and suite needs all the cores: start both, also when the first one fails.
+      for (const node of stopped) {
+        await lifecycle.restartNodeAndWait(PATHS, {
+          num: node.num, apiPort: node.apiPort, rpcUrl: RPC, label: `node${node.num} back online`,
+          timeoutMs: 120_000, pollIntervalMs: 2_000, probe: { authToken: node.authToken },
+        }).catch((err: Error) => notBack.push(`node${node.num}: ${err.message}`));
+      }
     }
-    expect(lastVmStatus, `vm query: ${JSON.stringify(lastVmBody)}`).toBe(200);
-    // RFC-38: an edge publish (identityId=0) MAY legitimately reach `confirmed`
-    // when peer cores supply storage ACKs — and a CONFIRMED publish's triples
-    // appearing in verifiable-memory is CORRECT, not a leak. The PR2 regression
-    // this guards is the silent `tentative` downgrade (asserted above) writing
-    // into a VM-aliased graph on a publish that did NOT confirm. So only enforce
-    // the zero-rows invariant when the publish did not confirm; otherwise the
-    // rows are the expected, on-chain-attributed result.
-    if (edgePublishStatus !== 'confirmed') {
-      expect(
-        leakSeen,
-        `PR2 invariant violated: a NON-confirmed edge publish (status=${edgePublishStatus}) leaked ` +
-        `${lastVmBindings.length} row(s) into view=verifiable-memory for ${subject} after up to ` +
-        `${VM_POLL_ATTEMPTS * VM_POLL_INTERVAL_MS}ms of polling — the on-chain catch is still ` +
-        `writing tentative quads to a graph that the VM view aliases. ` +
-        `Re-check dkg-publisher.ts catch block and dkg-query-engine.ts ` +
-        `verifiable-memory branch.`,
-      ).toBe(false);
-    } else {
-      // CONFIRMED branch: rather than leave this case a no-op (which would only
-      // prove the response was not `tentative` + the query returned 200), assert
-      // POSITIVE on-chain evidence — a real confirmation carries a positive kaId
-      // anchoring it on chain. This is synchronous (read from the publish
-      // response), so it adds no devnet-timing flakiness. A "confirmed" status
-      // with a zero/absent kaId (a fake confirm) fails here.
-      expect(
-        BigInt(edgePublishKaId ?? '0'),
-        `edge publish reported status='confirmed' but kaId='${edgePublishKaId}' is not a positive ` +
-        `on-chain id: ${JSON.stringify(r.body)}`,
-      ).toBeGreaterThan(0n);
+    expect(notBack, 'cores that did not come back').toEqual([]);
+
+    // An edge does not dial a restarted core again by itself for minutes; connect them as an operator would.
+    for (const node of stopped) {
+      const multiaddr = readFileSync(join(DEVNET_DIR, `node${node.num}`, 'multiaddr'), 'utf8').trim();
+      const connected = await postJson(NODE5_API, '/api/connect', { multiaddr }, state.node5Token);
+      expect(connected.status, `node5 connects to node${node.num}: ${JSON.stringify(connected.body)}`).toBe(200);
     }
-  }, 90_000);
+    // The nodes may still be exchanging what they support, so a missing quorum is tried again for a while.
+    let again = await publishFromEdge(name);
+    for (const until = Date.now() + 180_000; again.status !== 200 && isQuorumError(again.body) && Date.now() < until;) {
+      await sleep(5_000);
+      again = await publishFromEdge(name);
+    }
+    expect(again.status, `the same publish with all cores back: ${JSON.stringify(again.body)}`).toBe(200);
+    expect(again.body.status, JSON.stringify(again.body)).toBe('confirmed');
+    await expectPublishedValues(nodes(1, 2, 5), statement, [text]);
+
+    // And the first attempt had put nothing on chain.
+    const assets = new ethers.Contract(
+      await state.hub.getAssetStorageAddress('DKGKnowledgeAssets'),
+      ['function ownerOf(uint256) view returns (address)'],
+      state.provider,
+    );
+    expect(await assets.ownerOf(BigInt(again.body.kaId))).toMatch(/^0x/);
+    await expect(assets.ownerOf(BigInt(again.body.kaId), { blockTag: blockWhileDown })).rejects.toThrow(/revert/);
+  }, 1_080_000);
 });
 
 // ───────────────────────── 3. NFT staking withdraw ───────────────────────
 describe('3. NFT staking withdraw', () => {
   it('tier-0 (no-lock) position withdraws cleanly: TRAC moves, NFT burns, position clears', async () => {
-    // Bootstrap creates two tier-0 positions. Prefer one that still has raw
-    // stake; if a prior suite (e.g. v10-e2e phase 3) already withdrew it,
-    // mint a fresh tier-0 position so this test stays idempotent.
-    let target: Delegator | undefined;
-    let positionSnap: any;
-    for (const candidate of state.delegators.filter((d) => d.tier === 0)) {
-      const position = await state.css.getPosition(BigInt(candidate.tokenId));
-      if (position.raw !== 0n) {
-        target = candidate;
-        positionSnap = position;
-        break;
-      }
-    }
-    if (!target) {
-      const seed = state.delegators.find((d) => d.tier === 0)
-        ?? state.delegators.find((d) => BigInt(d.identityId) === 1n);
-      expect(seed, 'no tier-0 delegator seed for createConviction').toBeDefined();
-      const seedWallet = new ethers.Wallet(seed!.privateKey, state.provider);
-      // Drive the seed wallet's sequential txs through a NonceManager: this
-      // wallet was already used by the devnet bootstrap, and under automining a
-      // same-wallet approve→createConviction pair races the provider nonce query
-      // (each re-reads getTransactionCount and can see a stale value → "Nonce
-      // too low"). NonceManager assigns nonces locally + monotonically, so the
-      // two txs are strictly ordered regardless of when the chain reflects them.
-      const seedSigner = new ethers.NonceManager(seedWallet);
-      const seedNft = new ethers.Contract(state.nft.target, NFT_ABI, seedSigner);
-      const stakeAmount = ethers.parseEther('10000');
-      const stakingV10Address = await state.staking.getAddress();
-      const tokenAsSeed = state.token.connect(seedSigner) as ethers.Contract;
-      await (await tokenAsSeed.approve(stakingV10Address, stakeAmount, { gasLimit: 500_000 })).wait();
-      const createTx = await seedNft.createConviction(
-        BigInt(seed!.identityId),
-        stakeAmount,
-        0n,
-      );
-      const createReceipt = await createTx.wait();
-      expect(createReceipt.status).toBe(1);
-      const transferIface = new ethers.Interface([
-        'event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)',
-      ]);
-      let newTokenId = 0n;
-      for (const log of createReceipt.logs) {
-        try {
-          const parsed = transferIface.parseLog(log);
-          if (
-            parsed?.name === 'Transfer' &&
-            (parsed.args.from as string).toLowerCase() === ethers.ZeroAddress &&
-            (parsed.args.to as string).toLowerCase() === seedWallet.address.toLowerCase()
-          ) {
-            newTokenId = parsed.args.tokenId as bigint;
-            break;
-          }
-        } catch { /* not our event */ }
-      }
-      expect(newTokenId, 'createConviction did not mint an NFT').toBeGreaterThan(0n);
-      target = {
-        ...seed!,
-        tokenId: Number(newTokenId),
-        stakeAmountTRAC: 10_000,
-      };
-      positionSnap = await state.css.getPosition(newTokenId);
-    }
-    expect(target, 'no tier-0 delegator available for withdraw').toBeDefined();
-
-    const wallet = new ethers.Wallet(target!.privateKey, state.provider);
-    const nft = new ethers.Contract(state.nft.target, NFT_ABI, wallet);
-    const tokenIdRaw = BigInt(target!.tokenId);
-    const expectedAmount = BigInt(positionSnap.raw);
-    const tracBefore = await state.token.balanceOf(target!.address);
+    const { wallet, tokenId: tokenIdRaw } = await createPosition(1n, 0n, '10000');
+    const nft = state.nft.connect(wallet) as ethers.Contract;
+    const expectedAmount = BigInt((await state.css.getPosition(tokenIdRaw)).raw);
+    expect(expectedAmount, 'raw stake of the new position').toBe(ethers.parseEther('10000'));
+    const tracBefore = await state.token.balanceOf(wallet.address);
 
     const tx = await nft.withdraw(tokenIdRaw);
     const receipt = await tx.wait();
@@ -651,7 +573,7 @@ describe('3. NFT staking withdraw', () => {
     }
     expect(eventAmount).toBe(expectedAmount);
 
-    const tracAfter = await state.token.balanceOf(target!.address);
+    const tracAfter = await state.token.balanceOf(wallet.address);
     expect(tracAfter - tracBefore, 'TRAC delta must match raw stake').toBe(expectedAmount);
 
     // NFT burned
@@ -663,21 +585,15 @@ describe('3. NFT staking withdraw', () => {
   }, 60_000);
 
   it('still-locked tier-3 position reverts withdraw (lock window enforced)', async () => {
-    const target = state.delegators.find((d) => d.tier === 3);
-    expect(target, 'no tier-3 delegator found').toBeDefined();
-    const wallet = new ethers.Wallet(target!.privateKey, state.provider);
-    const nft = new ethers.Contract(state.nft.target, NFT_ABI, wallet);
-    const tokenId = BigInt(target!.tokenId);
-
-    const positionBefore = await state.css.getPosition(tokenId);
-    if (positionBefore.raw === 0n) return; // already withdrawn in a prior run; nothing to assert
+    const { wallet, tokenId } = await createPosition(1n, 3n, '1000');
+    const nft = state.nft.connect(wallet) as ethers.Contract;
+    const position = await state.css.getPosition(tokenId);
     const block = await state.provider.getBlock('latest');
-    if (positionBefore.expiryTimestamp <= BigInt(block!.timestamp)) {
-      // lock has expired (e.g. after a long time-warp); skip the negative assertion
-      return;
-    }
+    expect(position.raw).toBe(ethers.parseEther('1000'));
+    expect(position.expiryTimestamp, 'a new tier-3 position must be locked').toBeGreaterThan(BigInt(block!.timestamp));
 
-    await expect(nft.withdraw(tokenId), 'tier-3 lock must block withdraw').rejects.toThrow();
+    await expect(nft.withdraw.staticCall(tokenId), 'tier-3 lock must block withdraw')
+      .rejects.toMatchObject({ revert: { name: 'LockStillActive' } });
   }, 30_000);
 });
 
@@ -685,6 +601,9 @@ describe('3. NFT staking withdraw', () => {
 describe('4. operator-fee accrual + withdrawal', () => {
   it('updateFee → publish → score → warp → claim accrues 10% per RFC-26 → request/cooldown/finalize delivers TRAC', async () => {
     const identityId = 1n;
+
+    // The delegator that claims below: it has to be staked before the epoch that is scored.
+    const delegator = await createPosition(identityId, 0n, '5000');
 
     // (a) Set fee to 1000 bps (10%). The new fee is staged as PENDING and
     // becomes "latest" at the next epoch boundary (or the one after, if
@@ -734,7 +653,8 @@ describe('4. operator-fee accrual + withdrawal', () => {
     }
 
     let scoreNow = await state.rs.getNodeEpochScore(scoreEpoch, identityId);
-    for (let waited = 0; waited < 80 && scoreNow === 0n; waited += 5) {
+    // A proof period is 100 blocks of 1 s: a node that has used the current one scores in the next.
+    for (let waited = 0; waited < 160 && scoreNow === 0n; waited += 5) {
       await sleep(5_000);
       scoreNow = await state.rs.getNodeEpochScore(scoreEpoch, identityId);
     }
@@ -766,18 +686,10 @@ describe('4. operator-fee accrual + withdrawal', () => {
     expect(feeBpsLatest).toBe(1000n);
 
     // (e) Have a delegator on node1 claim → triggers operator-fee accrual.
-    // Pick the highest-stake position on identityId=1 to maximise reward
-    // and minimise rounding noise.
-    const candidate = state.delegators
-      .filter((d) => BigInt(d.identityId) === identityId)
-      .sort((a, b) => b.stakeAmountTRAC - a.stakeAmountTRAC)[0];
-    expect(candidate, `no delegator on identityId=${identityId}`).toBeDefined();
-
-    const delegatorWallet = new ethers.Wallet(candidate!.privateKey, state.provider);
-    const nft = new ethers.Contract(state.nft.target, NFT_ABI, delegatorWallet);
+    const nft = state.nft.connect(delegator.wallet) as ethers.Contract;
     const balBefore: bigint = BigInt(await state.css.getOperatorFeeBalance(identityId));
 
-    const claimTx = await nft.claim(BigInt(candidate!.tokenId));
+    const claimTx = await nft.claim(delegator.tokenId);
     const claimReceipt = await claimTx.wait();
     expect(claimReceipt.status).toBe(1);
 
