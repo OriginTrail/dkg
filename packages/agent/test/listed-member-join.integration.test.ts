@@ -671,9 +671,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     );
     vi.spyOn(member.agent.discovery, 'findCurrentAgentPeerIds').mockResolvedValue([curator.agent.peerId]);
     const resolver = Reflect.get(member.agent, 'peerResolver') as { connect(...args: unknown[]): Promise<unknown> };
-    const dial = vi.spyOn(resolver, 'connect').mockImplementationOnce(async (_peerId, options) => {
-      // Finding the address alone takes longer than a proof question may.
-      expect((options as { recovery: { resolverTimeoutMs: number } }).recovery.resolverTimeoutMs).toBe(15_000);
+    const dial = vi.spyOn(resolver, 'connect').mockImplementationOnce(async () => {
       await connect(member.agent, curator.agent);
       return { status: 'connected' };
     });
@@ -681,6 +679,8 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await eventually(() => joinState(member.agent, contextGraphId, member.address), isApproved))
       .toMatchObject({ status: 'approved', curatorPeerId: curator.agent.peerId });
     expect(dial.mock.calls[0]?.[0]).toBe(curator.agent.peerId);
+    // Finding the address alone takes longer than a proof question may.
+    expect(dial.mock.calls[0]?.[1]).toMatchObject({ recovery: { resolverTimeoutMs: 15_000 } });
 
     // A failed dial only means that this peer is not asked; the end of the node ends the search.
     const stop = new AbortController();
