@@ -5,6 +5,7 @@
 // First: the harness mocks `node:worker_threads`, so the catch-up runner loaded
 // below runs its real worker in this thread.
 import './helpers/catchup-runner-worker-test-harness.js';
+import { jobsSettled } from './_helpers/catchup-job-settled.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { CatchupJobResult, CatchupRunner } from '../src/catchup-runner.js';
 import {
@@ -226,6 +227,7 @@ describe('a public graph that its subscribe job left unproven is caught up again
     { name: 'failed', status: 'failed', round: (): CatchupJobResult => { throw new Error('no peer answered'); } },
     { name: 'ran in the worker', status: 'done', round: undefined },
   ])('asks once for the published assets, after the job of a subscribe call that $name', async ({ status, round }) => {
+    jobsSettled.splice(0);
     const member = memberEdge();
     if (round) stubRunner([round, cleanEmptyRound]);
     else {
@@ -241,19 +243,16 @@ describe('a public graph that its subscribe job left unproven is caught up again
     };
 
     const firstJobId = await api.subscribe();
-    await api.finished(firstJobId);
-    await waitUntil(() => (asked.length > 0 ? true : undefined), 'the pass to be asked for');
+    await waitUntil(() => (jobsSettled.length > 0 ? true : undefined), 'the job to start');
+    await jobsSettled[0];
 
     // The job was over by then. A repeat of it asks for nothing more.
     expect(asked).toEqual([{ contextGraphId: CG, jobStatus: status }]);
     if (armed().length > 0) {
       fire(armed()[0]);
-      const repeatJobId = await waitUntil(() => {
-        const latest = api.latestJobId();
-        return latest !== firstJobId ? latest : undefined;
-      }, 'the repeated job');
-      await api.finished(repeatJobId);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await waitUntil(() => (jobsSettled.length > 1 ? true : undefined), 'the repeated job to start');
+      await jobsSettled[1];
+      expect(api.latestJobId()).not.toBe(firstJobId);
     }
     expect(asked).toHaveLength(1);
   });
