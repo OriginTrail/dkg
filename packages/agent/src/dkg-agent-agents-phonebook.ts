@@ -35,6 +35,7 @@ import {
   type AgentsPhonebookWalletNeed,
   type OnDemandAgentsPhonebookDeps,
 } from './sync/on-demand-agents-phonebook.js';
+import { listedNodesOfWallet } from './sub-graph-lookup-peers.js';
 import { PeerProfileFollowUp, peerProfileFollowUpFor } from './sync/peer-profile-follow-up.js';
 import { connectToGraphOwner, graphOwnerPeersOf, type GraphOwnerPeers, type GraphOwnerRoutePorts } from './swm/relay-only-share-routes.js';
 import { isKnownOwnerPeer, listedOwnerPeersOf, ownerOf, showsOwnerPeer } from './private-graph-owner-peer.js';
@@ -449,6 +450,7 @@ export class AgentsPhonebookMethods extends DKGAgentBase {
         // This node's own entry is no peer: another node of one of its wallets may still be unknown.
         return peerIds.some((peerId) => peerId !== this.peerId && (route.isConnected(peerId) || !route.failedRecently(peerId)));
       },
+      listedPeers: (wallet, signal) => listedNodesOfWallet(this, wallet, signal),
       // The same resolution a private share runs: a verified, unrevoked key.
       recipientKeyKnown: async (wallet) => {
         try {

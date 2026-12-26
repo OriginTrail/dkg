@@ -182,6 +182,8 @@ export interface OnDemandAgentsPhonebookDeps {
    * is not resolved.
    */
   phonebookHasWallet(wallet: string, signal: AbortSignal, need?: AgentsPhonebookWalletNeed): Promise<boolean>;
+  /** The peers, connected or not, that the local phonebook lists for the wallet now. */
+  listedPeers(wallet: string, signal: AbortSignal): Promise<readonly string[]>;
   /**
    * The local store holds a usable authenticated encryption key for the
    * agent. A profile alone is not enough: it can predate the agent's key.
@@ -281,6 +283,8 @@ export class OnDemandAgentsPhonebookFetcher {
   #lifetime = new AbortController();
   #inFlight: Promise<void> | undefined;
   #findsOwner = false;
+  /** Lower-cased wallets that the running fetch wants another peer of, with those listed before. */
+  readonly #knownPeers = new Map<string, ReadonlySet<string>>();
   #nextEligibleAt = 0;
   /** Partial fetches in a row; any other outcome resets it. */
   #partialsInRow = 0;
@@ -369,7 +373,10 @@ export class OnDemandAgentsPhonebookFetcher {
     wallets: readonly string[],
     signal?: AbortSignal,
     need: AgentsPhonebookWalletNeed = 'key',
-    /** Fetch, within the same cooldowns, although the local phonebook resolves the wallets: what it has did not help. */
+    /**
+     * Fetch, within the same cooldowns, although the local phonebook resolves the wallets: what it
+     * has did not help. The fetch goes on, within its bounds, until another peer is listed.
+     */
     evenIfKnown = false,
   ): Promise<ReadonlySet<string>> {
     const wanted = [...new Set(wallets.map((wallet) => wallet.toLowerCase()))];
@@ -382,6 +389,8 @@ export class OnDemandAgentsPhonebookFetcher {
     };
     try {
       if (!evenIfKnown) await refresh();
+      const listed = new Map<string, ReadonlySet<string>>();
+      for (const wallet of evenIfKnown ? wanted : []) listed.set(wallet, new Set(await this.#deps.listedPeers(wallet, signal ?? this.#lifetime.signal)));
       if (known.size === wanted.length || this.#closed || !this.#deps.isEnabled()) return known;
       const now = this.#now();
       for (const wallet of wanted) {
@@ -393,7 +402,10 @@ export class OnDemandAgentsPhonebookFetcher {
       this.#maybeStart();
       const inFlight = this.#inFlight;
       if (inFlight !== undefined && need === 'owner') this.#findsOwner = true;
-      if (inFlight !== undefined) await waitUnlessAborted(inFlight, signal);
+      if (inFlight !== undefined) {
+        for (const [wallet, peers] of listed) if (this.#wantedWallets.has(wallet)) this.#knownPeers.set(wallet, peers);
+        await waitUnlessAborted(inFlight, signal);
+      }
       await refresh();
     } catch {
       // Advisory: the caller resolves keys and fails closed on its own.
@@ -484,6 +496,7 @@ export class OnDemandAgentsPhonebookFetcher {
       .finally(() => {
         if (this.#inFlight === fetch) this.#inFlight = undefined;
         this.#findsOwner = false;
+        this.#knownPeers.clear();
         // A share that asked late already has its answer and retries itself.
         this.#wantedWallets.clear();
         if (this.#closed || this.#wants.size === 0) return;
@@ -568,6 +581,7 @@ export class OnDemandAgentsPhonebookFetcher {
         if (
           (await this.#unresolvedWants(budget.signal)).length === 0
           && (await this.#unresolvedWallets(budget.signal)).size === 0
+          && await this.#otherPeersListed(budget.signal)
         ) break;
       }
     } finally {
@@ -678,6 +692,14 @@ export class OnDemandAgentsPhonebookFetcher {
       if (missing.size > 0) unresolved.set(wallet, missing);
     }
     return unresolved;
+  }
+
+  /** Whether each wallet that wants another peer than those it had has one now. */
+  async #otherPeersListed(signal: AbortSignal): Promise<boolean> {
+    for (const [wallet, known] of this.#knownPeers) {
+      if ((await this.#deps.listedPeers(wallet, signal).catch(() => [])).every((peerId) => known.has(peerId))) return false;
+    }
+    return true;
   }
 
   #walletResolved(wallet: string, need: AgentsPhonebookWalletNeed, signal: AbortSignal): Promise<boolean> {

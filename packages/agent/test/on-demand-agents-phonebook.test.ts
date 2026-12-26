@@ -57,6 +57,8 @@ function createHarness(
   const phonebook = new Set<string>();
   /** Wallets whose usable encryption key the store holds. */
   const recipientKeys = new Set<string>();
+  /** The owner's peers that the phonebook lists. */
+  const listed = new Set<string>();
   const subscriptions = new Set(options.subscribed ?? [CG]);
   const policies = new Map(Object.entries(options.policies ?? {}));
   const peers: AgentsPhonebookCandidatePeer[] = [...(options.peers ?? [{ peerId: CORE_A, core: true }])];
@@ -77,6 +79,7 @@ function createHarness(
     remoteCuratorWallet: (contextGraphId) => /^(0x[0-9a-fA-F]{40})\/.+$/.exec(contextGraphId)?.[1] ?? null,
     isActiveSubscription: (contextGraphId) => subscriptions.has(contextGraphId),
     phonebookHasWallet: vi.fn(async (wallet: string) => phonebook.has(wallet.toLowerCase())),
+    listedPeers: vi.fn(async () => [...listed]),
     recipientKeyKnown: vi.fn(async (wallet: string) => recipientKeys.has(wallet.toLowerCase())),
     readAccessPolicy: vi.fn(async (contextGraphId: string) => policies.get(contextGraphId) ?? 'public'),
     listConnectedPeers: () => peers,
@@ -100,6 +103,7 @@ function createHarness(
     deps,
     phonebook,
     recipientKeys,
+    listed,
     subscriptions,
     policies,
     peers,
@@ -923,6 +927,64 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets for a peer to route to', 
     h.phonebook.add(OWNER.toLowerCase());
     expect([...(await h.fetcher.ensureWallets([OWNER], undefined, 'peer'))]).toEqual([OWNER.toLowerCase()]);
     expect(h.syncCalls).toHaveLength(0);
+  });
+
+  describe('although it has one', () => {
+    const FIRST = '12D3KooWOwnerNodeOne';
+    const SECOND = '12D3KooWOwnerNodeTwo';
+    const cores = [CORE_A, CORE_B, CORE_C].map((peerId) => ({ peerId, core: true }));
+    const partial = { fetchedTriples: 40, insertedTriples: 40, complete: false };
+    /** The owner's first node is known, and each Core gives its answer. */
+    const known = (sync: (peerId: string, listed: Set<string>) => AgentsPhonebookPeerSyncResult, peers = cores) => {
+      const h: ReturnType<typeof createHarness> = createHarness({ peers, sync: async (peerId) => sync(peerId, h.listed) });
+      h.phonebook.add(OWNER.toLowerCase());
+      h.listed.add(FIRST);
+      return { ...h, ask: (evenIfKnown = true) => h.fetcher.ensureWallets([OWNER], undefined, 'peer', evenIfKnown) };
+    };
+    const asked = (h: Pick<ReturnType<typeof createHarness>, 'syncCalls'>) => h.syncCalls.map(({ peerId }) => peerId);
+
+    it.each([['an empty', complete(0)], ['a partial', partial]])('goes on after %s answer until another peer is listed', async (_case, first) => {
+      const h = known((peerId, listed) => {
+        if (peerId === CORE_A) return first;
+        listed.add(SECOND);
+        return partial;
+      });
+      expect([...(await h.ask())]).toEqual([OWNER.toLowerCase()]);
+      expect(asked(h)).toEqual([CORE_A, CORE_B]);
+      // Neither the next one nor a usual lookup asks anybody.
+      await h.ask();
+      await h.ask(false);
+      expect(h.syncCalls).toHaveLength(2);
+    });
+
+    it('stops at the usual number of peers, and after a complete phonebook', async () => {
+      const none = known(() => partial, [...cores, { peerId: EDGE, core: false }]);
+      await none.ask();
+      expect(asked(none)).toEqual([CORE_A, CORE_B, CORE_C]);
+      const whole = known(() => complete(75_141));
+      await whole.ask();
+      expect(asked(whole)).toEqual([CORE_A]);
+      // The peer it has still counts: a usual lookup is not kept from asking later.
+      whole.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS + 1);
+      whole.phonebook.clear();
+      await whole.ask(false);
+      expect(whole.syncCalls).toHaveLength(2);
+    });
+
+    it('does not make the next fetch go on', async () => {
+      const h = known(() => partial);
+      await h.ask();
+      h.syncCalls.length = 0;
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS + 1);
+      h.phonebook.clear();
+      vi.mocked(h.deps.syncAgentsFromPeer).mockImplementation(async (peerId, options) => {
+        h.syncCalls.push({ peerId, ...options });
+        h.phonebook.add(OWNER.toLowerCase());
+        return partial;
+      });
+      await h.ask(false);
+      expect(asked(h)).toEqual([CORE_A]);
+    });
   });
 
   it('resolves the wallet when the fetch brings a current peer', async () => {

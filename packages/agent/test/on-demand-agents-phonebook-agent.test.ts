@@ -609,6 +609,7 @@ describe('on-demand agents phonebook across stop()', () => {
       remoteCuratorWallet: () => OWNER,
       isActiveSubscription: () => true,
       phonebookHasWallet: async () => false,
+      listedPeers: async () => [],
       recipientKeyKnown: async () => false,
       readAccessPolicy: async () => 'public',
       listConnectedPeers: () => [{ peerId: CORE, core: true }],
