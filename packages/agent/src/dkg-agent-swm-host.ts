@@ -4368,6 +4368,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         watermark: target.cursor.watermark,
         ahead: new Map(target.cursor.ahead),
         scanOrdinal: target.cursor.scanOrdinal,
+        passedOver: target.cursor.passedOver,
       };
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
@@ -4406,6 +4407,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             }
           }
           target.cursor.scanOrdinal = Math.max(target.cursor.watermark, workingCursor.scanOrdinal);
+          target.cursor.passedOver = workingCursor.passedOver;
         }
         throw err;
       }
@@ -4434,6 +4436,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       target.cursor.watermark = workingCursor.watermark;
       target.cursor.ahead = new Map(workingCursor.ahead);
       target.cursor.scanOrdinal = workingCursor.scanOrdinal;
+      target.cursor.passedOver = workingCursor.passedOver;
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {

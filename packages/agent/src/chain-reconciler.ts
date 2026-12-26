@@ -28,8 +28,11 @@ import {
   recordCompletion,
   absorbConfirmed,
   absorbReread,
+  finishScan,
+  notePassedOver,
   ordinalsToReconcile,
   ordinalsToReread,
+  restartScan,
 } from './reconcile-cursor.js';
 export {
   VmReconcileDispatcher,
@@ -261,7 +264,10 @@ interface OrdinalPassPlan {
   historicalContinuationOrdinal: number;
   /** Priority comparator for the bounded exact-recovery queue. */
   compareRecoveryTargets: (left: OrdinalRecoveryTarget, right: OrdinalRecoveryTarget) => number;
-  /** Derive the next durable scan cursor without conflating recovery order. */
+  /**
+   * Derive the next durable scan cursor without conflating recovery order.
+   * Undefined when the scan has reached the head and starts again.
+   */
   nextScanOrdinal: (input: {
     watermark: number;
     recovery: PendingOrdinalRecoveryDisposition;
@@ -327,9 +333,8 @@ function planOrdinalPass(
         return Math.max(currentWatermark, historicalOrdinals[0] ?? currentWatermark);
       }
       if (usesRecentLane) {
-        return hasUnvisitedCandidates
-          ? Math.max(currentWatermark, historicalContinuationOrdinal)
-          : currentWatermark;
+        // Both lanes are full, so some candidates are always left for later passes.
+        return Math.max(currentWatermark, historicalContinuationOrdinal);
       }
       if (recovery.kind === 'ordinal-continuation') {
         return Math.max(currentWatermark, recovery.continuationOrdinal);
@@ -340,11 +345,9 @@ function planOrdinalPass(
       ) {
         return Math.max(currentWatermark, recovery.continuationOrdinal);
       }
-      if (!hasUnvisitedCandidates) return currentWatermark;
-      if (ordinals.length > 0) {
-        return Math.max(currentWatermark, historicalContinuationOrdinal);
-      }
-      return undefined;
+      return hasUnvisitedCandidates
+        ? Math.max(currentWatermark, historicalContinuationOrdinal)
+        : undefined;
     },
   };
 }
@@ -455,6 +458,8 @@ export async function reconcileContextGraph(
   let reconciled = 0;
   let processed = 0;
   let recovery: PendingOrdinalRecoveryDisposition = { kind: 'not-attempted' };
+  /** Missing ordinals of this pass that the executor had no request left for. */
+  let leftOver: number[] = [];
   const rests = deps.restingOrdinals?.(localCgId, onChainCgId);
   const missingBefore = ordinalsToReconcile(state, head);
   const outstandingBefore = rests ? missingBefore.filter((ordinal) => !rests(ordinal)) : missingBefore;
@@ -470,7 +475,7 @@ export async function reconcileContextGraph(
   if (candidates.length === 0 && outstandingBefore.length > 0) {
     // A prior slice reached the observed head. A later periodic pass starts a
     // fresh cycle from the first still-missing contiguous gap.
-    state.scanOrdinal = state.watermark;
+    restartScan(state);
     candidates = outstandingBefore;
   }
   const requestedRecent = Number.isFinite(deps.recentOrdinalsPerPass)
@@ -487,7 +492,7 @@ export async function reconcileContextGraph(
     hasUnvisitedCandidates,
   } = passPlan;
   if (headUnavailable) {
-    state.scanOrdinal = state.watermark;
+    restartScan(state);
   } else {
     const configuredConcurrency = deps.maxOrdinalConcurrency;
     const ordinalConcurrency = configuredConcurrency === undefined
@@ -510,6 +515,8 @@ export async function reconcileContextGraph(
         state.watermark,
         Math.min(highestDispatched + 1, passPlan.historicalContinuationOrdinal),
       );
+      const unfinished = ordinals.filter((ordinal) => (outcomes.get(ordinal)?.status ?? 'pending') === 'pending');
+      notePassedOver(state, unfinished, unfinished.length < ordinals.length);
     };
 
     const runOrdinalWorker = async (): Promise<void> => {
@@ -602,6 +609,13 @@ export async function reconcileContextGraph(
           outcomes.set(ordinal, outcome);
         }
         recovery = recoveryDisposition(recoveryResult);
+        // The executor names where to go on when it left work it could have done.
+        // An asset that waits out its own backoff is not such work.
+        const { attemptedOrdinals, continuationOrdinal } = recoveryResult;
+        if (continuationOrdinal !== undefined) {
+          leftOver = recoveryTargets.map(({ ordinal }) => ordinal)
+            .filter((ordinal) => ordinal === continuationOrdinal || !attemptedOrdinals.includes(ordinal));
+        }
       }
     }
 
@@ -633,8 +647,11 @@ export async function reconcileContextGraph(
     }
   }
 
+  const missing = ordinalsToReconcile(state, head);
+  const pending = missing.length;
+  let startsOver = false;
   if (staleTarget || headUnavailable) {
-    state.scanOrdinal = state.watermark;
+    restartScan(state);
   } else {
     // The recovery executor consumes recent targets first and therefore its
     // continuation is ordered by recovery priority, not by chain ordinal. It
@@ -643,14 +660,20 @@ export async function reconcileContextGraph(
     // Advance only from the oldest-side slice. The recovery continuation still
     // contributes to the continuation decision below, while pending outcomes
     // remain in the inventory and are revisited on a later historical cycle.
+    // Those that the executor had no request left for are remembered, so that
+    // the next cycle does not wait for a sweep to get to them.
     const nextScanOrdinal = passPlan.nextScanOrdinal({
       watermark: state.watermark,
       recovery,
     });
-    if (nextScanOrdinal !== undefined) state.scanOrdinal = nextScanOrdinal;
+    if (nextScanOrdinal === undefined) {
+      startsOver = finishScan(state, rests ? missing.filter((ordinal) => !rests(ordinal)) : missing, reconciled > 0);
+    } else {
+      state.scanOrdinal = nextScanOrdinal;
+      notePassedOver(state, leftOver, reconciled > 0);
+    }
   }
 
-  const pending = ordinalsToReconcile(state, head).length;
   const recoveryAttempted = recovery.kind === 'ordinal-continuation'
     || recovery.kind === 'provider-continuation'
     || recovery.kind === 'exhausted';
@@ -660,14 +683,9 @@ export async function reconcileContextGraph(
     && !staleTarget
     && recovery.kind !== 'cooldown'
     && recovery.kind !== 'local-admission'
-    && (
-      recoveryAttempted
-        ? hasImmediateRecoveryContinuation
-          || hasUnvisitedCandidates
-        : hasUnvisitedCandidates
-    );
+    && (hasImmediateRecoveryContinuation || hasUnvisitedCandidates || startsOver);
   const shouldContinueImmediately = staleTarget
-    || (hasMore && (reconciled > 0 || hasImmediateRecoveryContinuation));
+    || (hasMore && (reconciled > 0 || hasImmediateRecoveryContinuation || startsOver));
 
   if (state.watermark !== before) {
     deps.persistWatermark(localCgId, state.watermark);

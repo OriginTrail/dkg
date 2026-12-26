@@ -43,7 +43,7 @@ afterEach(() => { vi.useRealTimers(); });
  * A host whose reconcile pass is production code down to the exact-fetch wire,
  * and whose wire asks the real one-slot, queue-zero sync admission.
  */
-async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPass: number }) {
+async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPass: number; recentOrdinalsPerPass?: number }) {
   const h = await harness(options.targetCount);
   // The one cast exposes only private host seams. Planning, rotation,
   // reconciliation, the dispatcher, and global admission remain production.
@@ -70,6 +70,7 @@ async function reconcilingHost(options: { targetCount: number; maxOrdinalsPerPas
     persistWatermark: deps.persistWatermark,
     confirmationDepth: 0,
     maxOrdinalsPerPass: options.maxOrdinalsPerPass,
+    recentOrdinalsPerPass: options.recentOrdinalsPerPass,
     log: () => undefined,
   });
 
@@ -196,6 +197,42 @@ describe('VM recovery under node-local admission pressure', () => {
       expect(continued.mock.calls).toEqual([[localCgId]]);
       expect(watermarks.at(-1)).toBe(6);
       expect(getSyncBackpressureSnapshot().inflight).toBe(0);
+    } finally {
+      await runtime.close();
+      vi.useRealTimers();
+      await h.agent.stop();
+    }
+  });
+
+  it('fetches a whole graph without waiting for the periodic sweep', async () => {
+    // A first download takes the newest assets first, and with large assets a
+    // pass ends before the older ones it chose. The cursor remembers those.
+    const { h, internals, cursor } = await reconcilingHost({
+      targetCount: 24, maxOrdinalsPerPass: 10, recentOrdinalsPerPass: 7,
+    });
+    const recover = internals.recoverVmReconcileBatch;
+    internals.recoverVmReconcileBatch = async (
+      cg: string, onChainCgId: bigint, targets: typeof h.targets, ...rest: unknown[]
+    ) => {
+      const result = await recover.call(h.agent, cg, onChainCgId, targets.slice(0, 8), ...rest);
+      return { ...result, continuationOrdinal: result.continuationOrdinal ?? targets[8]?.ordinal };
+    };
+    const gotten: number[] = [];
+    const runtime = new VmReconcileSchedulingRuntime(
+      async (key, source) => {
+        const result = await internals.executeVmReconcileForCg(key, source);
+        gotten.push(h.recovered.size);
+        return result;
+      },
+      vi.fn(),
+    );
+    internals.vmReconcileScheduling = runtime;
+    vi.useFakeTimers();
+    try {
+      await runtime.dispatch(localCgId, 'live');
+      await runtime.waitForIdle();
+      expect(gotten).toEqual([8, 16, 20, 24]);
+      expect(cursor.watermark).toBe(24);
     } finally {
       await runtime.close();
       vi.useRealTimers();
