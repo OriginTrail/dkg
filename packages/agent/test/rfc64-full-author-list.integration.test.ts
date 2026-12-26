@@ -33,6 +33,7 @@ import {
   projectionRepair,
   share,
   sharedCopy,
+  sharedText,
   startAgent,
   stopAgentsAfterEach,
   whenDelivered,
@@ -171,6 +172,7 @@ describe('an author with more shares than the list has room for', () => {
     expect(memberCatalog(receiver)).toMatchObject({ inventoryRowCount: '4' });
     expect(await Promise.all([listed[0]!, listed[1]!, revised, listed[3]!, older[0]!].map((asset) => sharedCopy(receiver, asset))))
       .toEqual([true, true, true, true, false]);
+    expect(await sharedText(receiver, revised)).toEqual(['"Member asset 13-revised"']);
   }, 120_000);
 
   it('keeps the row of a listed share that is being revised when the node restarts', async () => {
@@ -202,6 +204,7 @@ describe('an author with more shares than the list has room for', () => {
     expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '4' });
     expect(await Promise.all([listed[0]!, listed[1]!, revised, listed[3]!, older!, newest!].map((asset) => sharedCopy(receiver, asset))))
       .toEqual([true, true, true, true, false, false]);
+    expect(await sharedText(receiver, revised)).toEqual(['"Member asset 13-revised"']);
   }, 120_000);
 
   it.each([
@@ -387,7 +390,12 @@ describe('an author with more shares than the list has room for', () => {
   it('keeps every listed share of a private graph registered on chain', async () => {
     const author = await startAgent('full-list-registered');
     const lane = asFinalizedPrivateLane(author);
-    await shareMany(author, 1, 5, '1', true, 'ownerOnly');
+    await shareMany(author, 1, 4, '1', true, 'ownerOnly');
+    // The list as it was signed with the first four.
+    const full = memberCatalog(author)!;
+    expect(full).toMatchObject({ inventoryRowCount: '4', catalogVersion: '4' });
+    await shareMany(author, 5, 5, '1', true, 'ownerOnly');
+    expect(memberCatalog(author)).toEqual(full);
     await expect(expireShares(author)).resolves.toBe(5);
     anHourLater();
     const later = await shareMany(author, 6, 6, '1', true, 'ownerOnly');
@@ -395,7 +403,7 @@ describe('an author with more shares than the list has room for', () => {
     lane.mockRestore();
     // The expired shares no longer count as the author's, but their rows stay on the list, which is still full.
     expect(inventoryRows(author)).toEqual(uals(later));
-    expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '4' });
+    expect(memberCatalog(author)).toEqual(full);
     expect(projectionRepair(author)).toMatchObject({ outcome: 'failed', diagnostic: { kind: 'catalog_full' } });
   }, 120_000);
 });
