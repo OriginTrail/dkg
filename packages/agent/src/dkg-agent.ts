@@ -2800,6 +2800,7 @@ export class DKGAgent extends DKGAgentBase {
       this.vmPromotionAuditInFlight,
       this.vmPromotionUpdateInFlight,
       ...(this.storageAckPriorVersionFlights?.values() ?? []),
+      ...(this.storageAckPriorVersionFetches?.values() ?? []),
     ].filter((work): work is Promise<unknown> => work != null);
     if (vmPromotionWork.length > 0) {
       let auditDrainTimer: ReturnType<typeof setTimeout> | undefined;

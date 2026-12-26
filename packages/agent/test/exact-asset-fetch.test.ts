@@ -367,6 +367,24 @@ describe('exact Context Graph asset fetch', () => {
     )).rejects.toBeInstanceOf(VmReconcileQueueClosedError);
   });
 
+  it('asks the peer while other work of the shared index goes on, and keeps that work in the lifecycle', async () => {
+    const { host, exactFetch } = createFetchHost();
+    let releaseIdle!: () => void;
+    const idle = new Promise<void>((resolve) => { releaseIdle = resolve; });
+    Object.assign(host.chain, { contextGraphAuthorityIndexRevisionReader: { whenIdle: () => idle } });
+
+    await expect(SwmHostModeMethods.prototype.fetchContextGraphAssets.call(
+      host as never,
+      CONTEXT_GRAPH,
+      [UALS[0]],
+      { peerIds: [PEER] },
+    )).resolves.toMatchObject({ status: 'complete' });
+    expect(exactFetch).toHaveBeenCalledOnce();
+    expect(host.workLifetime.physicalRuns.size).toBe(1);
+    releaseIdle();
+    await vi.waitFor(() => expect(host.workLifetime.physicalRuns.size).toBe(0));
+  });
+
   it('drains a cancelled preauthorization read before releasing lifecycle ownership', async () => {
     const { host, exactFetch } = createFetchHost();
     let releaseIdle!: () => void;

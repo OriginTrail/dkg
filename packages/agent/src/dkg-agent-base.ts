@@ -1295,10 +1295,10 @@ export class DKGAgentBase {
   /** Per-asset promotions requested by declined update ACKs, one per asset. */
   protected readonly storageAckPriorVersionFlights = new Map<string, Promise<unknown>>();
   /** Such promotions waiting for a slot. */
-  protected readonly storageAckPriorVersionQueue = new Map<string, {
-    candidate: import('./vm-promotion-audit.js').StorageAckLedgerCandidate;
-    onChainId: string;
-  }>();
+  protected readonly storageAckPriorVersionQueue = new Map<string,
+    { candidate: import('./vm-promotion-audit.js').StorageAckLedgerCandidate; onChainId: string; requestingPeerId?: string }>();
+  /** Fetches of such versions from the peers that ask, one per peer and asset. */
+  protected readonly storageAckPriorVersionFetches = new Map<string, Promise<unknown>>();
   protected readonly hostingNamespace = new HostingNamespaceResolver();
   /** When the gate first declined a namespace for a dormant subscription row. */
   protected readonly storageAckDormantSince = new Map<string, number>();
