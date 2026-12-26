@@ -126,6 +126,11 @@ const STOPPED_LOG = [
 ].join('\n');
 
 const at = time => new Date(`2026-12-26T${time}`).getTime();
+// The longest pause of the transfer in a log by a moment, without the last count beside it.
+const still = (log, until, readings) => {
+  const summary = transferStandstill(historyOf(log, readings), at(until));
+  return summary && { ms: summary.ms, missing: summary.missing, of: summary.of };
+};
 
 test('the log says at the end of each pass how many assets of a graph the node still misses', () => {
   assert.equal(assetsMissing(historyOf(STOPPED_LOG), at('15:01:41')), null);
@@ -142,7 +147,6 @@ test('the log says at the end of each pass how many assets of a graph the node s
 });
 
 test('a transfer that pauses with assets missing stands still; one that is complete, or at work quietly, does not', () => {
-  const still = (log, until, readings) => transferStandstill(historyOf(log, readings), at(until));
   const lines = STOPPED_LOG.split('\n');
   assert.deepEqual(still(STOPPED_LOG, '15:02:51'), { ms: 55_000, missing: 17, of: 24 });
   assert.deepEqual(still(STOPPED_LOG, '15:03:40'), { ms: 82_000, missing: 17, of: 24 });
@@ -159,7 +163,6 @@ test('a transfer that pauses with assets missing stands still; one that is compl
 });
 
 test('a pause of the transfer counts with its whole length, whenever the log counts the assets and whatever comes after', () => {
-  const still = (log, until, readings) => transferStandstill(historyOf(log, readings), at(until));
   const lines = STOPPED_LOG.split('\n');
   const pass = (time, missing) => `2026-12-26 ${time} system p9 [DKGAgent] reconcile 0xabc/one-graph-large-1: watermark held at 0 (head=24, processed=10, reconciled=0, pending=${missing})`;
   const work = lines.slice(1, 5);
@@ -171,26 +174,40 @@ test('a pause of the transfer counts with its whole length, whenever the log cou
   }
   // The pause ends when the graph turns out complete, not at the end of the watch, and it counts up to there.
   assert.deepEqual(still([...work, pass('15:01:57', 17), pass('15:02:41', 0)].join('\n'), '15:02:46'), { ms: 45_000, missing: 17, of: 24 });
-  // An operation that logs again after the next admission took the slot, or one that runs both, leaves the pause as it is.
-  assert.deepEqual(still(`${STOPPED_LOG}\n2026-12-26 15:03:19 sync bbbb [DKGAgent] Exact batch committed asset=6 committedAssets=7`, '15:03:40'), { ms: 82_000, missing: 17, of: 24 });
-  assert.deepEqual(still(STOPPED_LOG.replace('sync cccc', 'sync bbbb'), '15:03:40'), { ms: 82_000, missing: 17, of: 24 });
+  // An operation that logs again once it has left the slot leaves the pause as it is: once another graph has taken the slot...
+  const stopped = { ms: 82_000, missing: 17, of: 24 };
+  const tidy = log => [...log.slice(0, -1), '2026-12-26 15:02:55 sync bbbb [DKGAgent] Exact batch requester closed', log.at(-1)].join('\n');
+  assert.deepEqual(still(tidy(lines), '15:03:40'), stopped);
+  // ...once the transfer itself goes on, also in the same operation...
+  const free = lines.filter(line => !line.includes('sync eeee'));
+  assert.deepEqual(still([...free, '2026-12-26 15:03:19 sync bbbb [DKGAgent] Exact batch requester closed'].join('\n'), '15:03:40'), stopped);
+  assert.deepEqual(still(free.join('\n').replace('sync cccc', 'sync bbbb'), '15:03:40'), stopped);
+  // ...or once a reading shows the slot free. One from the second in which the admission started tells nothing: it may be older.
+  assert.deepEqual(still(tidy(free), '15:03:40', [reading(at('15:02:20'), 20, [])]), stopped);
+  assert.deepEqual(still(STOPPED_LOG, '15:03:40', [reading(at('15:01:49') + 999, 20, [])]), stopped);
+  // Work in a reserved slot beside it does not end an admission.
+  const beside = '2026-12-26 15:01:51 sync ffff [DKGAgent] Sync backpressure running durable:control-plane:QP4sWZbL in a reserved control-plane slot (global inflight=1/1, queued=0/0)';
+  assert.deepEqual(still([...lines.slice(0, 4), beside, ...lines.slice(4)].join('\n'), '15:03:40'), stopped);
   // What the log or a reading shows after the watch had ended does not shorten a pause before that.
   const later = `${STOPPED_LOG}\n2026-12-26 15:03:19 sync bbbb [DKGAgent] Exact batch committed asset=6 committedAssets=7`;
   assert.deepEqual(still(later, '15:03:10'), { ms: 74_000, missing: 17, of: 24 });
   const reread = [reading(at('15:03:12'), 20, [durable(82_700)])];
-  assert.deepEqual(still(STOPPED_LOG, '15:03:10', reread), { ms: 74_000, missing: 17, of: 24 });
-  assert.deepEqual(still(STOPPED_LOG, '15:03:13', reread), { ms: 4000, missing: 24, of: 24 });
+  assert.deepEqual(still(free.join('\n'), '15:03:10', reread), { ms: 74_000, missing: 17, of: 24 });
+  assert.deepEqual(still(free.join('\n'), '15:03:13', reread), { ms: 4000, missing: 24, of: 24 });
 });
 
 test('the transfer passes only once the whole graph is there, without a pause above the limit', () => {
-  const judged = (still, left) => transferOutcome({ still, left, allowedMs: 30_000, watchedMs: 187_000 });
-  const longest = { ms: 12_400, missing: 17, of: 24 };
-  assert.deepEqual(judged(longest, { missing: 0, of: 24 }), { outcome: 'pass', text: 'brought all 24 assets and never stood still for more than 30 s (longest: 12 s)' });
-  assert.deepEqual(judged({ ...longest, ms: 30_000 }, { missing: 0, of: 24 }).outcome, 'pass');
-  assert.deepEqual(judged({ ...longest, ms: 45_000 }, { missing: 0, of: 24 }), { outcome: 'fail', text: 'stood still for 45 s with 17 of its 24 assets missing' });
-  assert.deepEqual(judged({ ...longest, ms: 82_000, missing: null }, { missing: 0, of: 24 }), { outcome: 'fail', text: 'stood still for 82 s with some of its 24 assets missing' });
-  assert.deepEqual(judged(longest, { missing: 3, of: 24 }), { outcome: 'fail', text: 'not exercised: 3 of its 24 assets are still missing after 187 s, without a pause of more than 30 s' });
-  assert.deepEqual(judged(null, null), { outcome: 'fail', text: 'not exercised: the log does not say how many of its assets are missing' });
+  const judged = still => transferOutcome({ still, allowedMs: 30_000, watchedMs: 187_000 });
+  const longest = { ms: 12_400, missing: 17, of: 24, left: 0 };
+  assert.deepEqual(judged(longest), { outcome: 'pass', text: 'brought all 24 assets and never stood still for more than 30 s (longest: 12 s)' });
+  assert.equal(judged({ ...longest, ms: 30_000 }).outcome, 'pass');
+  assert.deepEqual(judged({ ...longest, ms: 45_000 }), { outcome: 'fail', text: 'stood still for 45 s with 17 of its 24 assets missing' });
+  assert.deepEqual(judged({ ...longest, ms: 82_000, missing: null }), { outcome: 'fail', text: 'stood still for 82 s with some of its 24 assets missing' });
+  assert.deepEqual(judged({ ...longest, left: 3 }), { outcome: 'fail', text: 'not exercised: 3 of its 24 assets are still missing after 187 s, without a pause of more than 30 s' });
+  assert.deepEqual(judged(null), { outcome: 'fail', text: 'not exercised: the log does not say how many of its assets are missing' });
+  // What is left is the last count by the end of the watch, also when it differs from the one of the longest pause.
+  const left = until => transferStandstill(historyOf(`${STOPPED_LOG}\n2026-12-26 15:03:25 system p9 [DKGAgent] reconcile 0xabc/one-graph-large-1: watermark held at 0 (head=24, processed=10, reconciled=7, pending=10)`), at(until)).left;
+  assert.deepEqual([left('15:01:50'), left('15:03:20'), left('15:03:30')], [24, 17, 10]);
 });
 
 test('a receipt counts as made while the transfer held the slot only with a reading right after it that shows an older admission of it', () => {

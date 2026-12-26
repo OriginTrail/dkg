@@ -453,7 +453,9 @@ export function assetCounts(logText, { graph, assets }) {
  * of a large graph, read once for all the questions about it:
  * - `admissions`: the transfer's own to the general slot, in order. A transfer
  *   of many assets is many short admissions, one or a few assets each, so the
- *   slot is free for moments in between;
+ *   slot is free for moments in between. Each has the moment by which it had
+ *   left the slot (`leftBy`): the next admission to it, of any graph, or a
+ *   reading after its own log second that shows the slot without the transfer;
  * - `work`: for each operation that ran one of them, the evidence that it was at
  *   work ({ from, to }): each of its log lines, with its whole second, and each
  *   reading that shows it in the slot, at the moment the reading was sent (an
@@ -463,31 +465,33 @@ export function assetCounts(logText, { graph, assets }) {
  * graph's id.
  */
 export function transferHistory(logText, admissions, { isTransfer, graph, assets, readings = [] }) {
-  const own = admissions.filter(admission => !admission.reserved && isTransfer(admission));
-  const work = new Map(own.map(admission => [admission.ctx, []]));
+  const general = admissions.filter(admission => !admission.reserved);
+  const work = new Map(general.filter(isTransfer).map(admission => [admission.ctx, []]));
+  const without = [];
   for (const line of String(logText ?? '').split('\n')) {
     const time = lineTime(line);
     if (time) work.get(time.ctx)?.push({ from: time.at, to: time.at + 999 });
   }
   for (const reading of readings) {
     const holder = slotHolder(reading, admissions, isTransfer);
-    if (holder.state !== 'transfer') continue;
     const at = Number.isFinite(reading.sentAt) ? reading.sentAt : reading.at;
-    for (const { ctx } of holder.candidates) work.get(ctx)?.push({ from: at, to: at });
+    if (holder.state === 'other') without.push(at);
+    if (holder.state === 'transfer') for (const { ctx } of holder.candidates) work.get(ctx)?.push({ from: at, to: at });
   }
+  const leftBy = ({ at }, next) => Math.min(next?.at ?? Infinity, ...without.filter(moment => moment > at + 999));
+  const own = general.map((admission, i) => ({ ...admission, leftBy: leftBy(admission, general[i + 1]) })).filter(isTransfer);
   return { admissions: own, work, counts: assetCounts(logText, { graph, assets }) };
 }
 
 /**
  * The transfer's admissions by the moment `until`, each with the start and the
  * end of the last evidence that it was at work ({ at, from, to }; its own log
- * second without any). There is one general slot, so an admission has left it when
- * the next one takes it: what its operation logs after that does not count.
+ * second without any). What its operation logs once it has left the slot does
+ * not count.
  */
 function lastSeenAtWork({ admissions, work }, until) {
-  const own = admissions.filter(admission => admission.at <= until);
-  return own.map(({ at, ctx }, i) => work.get(ctx)
-    .filter(seen => (own[i + 1] ? seen.from < own[i + 1].at : seen.from <= until))
+  return admissions.filter(({ at }) => at <= until).map(({ at, ctx, leftBy }) => work.get(ctx)
+    .filter(seen => seen.from < leftBy && seen.from <= until)
     .reduce((last, seen) => ({ at, from: Math.max(last.from, seen.from), to: Math.max(last.to, seen.to) }), { at, from: at, to: at + 999 }));
 }
 
@@ -512,36 +516,38 @@ export function assetsMissing({ counts }, by = Infinity) {
  * admission's work to the next admission, or to `until` after the last one, and
  * no further than the first pass that found the graph complete. All assets are
  * published before the node subscribes, so until that pass some were missing.
- * Returns { ms, missing, of }, with the last count of the missing ones by the
- * pause's end (null without one) and ms 0 when it never stood still, or null
- * when the log gives no count by `until`.
+ * Returns { ms, missing, of, left }: `ms` is 0 when it never stood still,
+ * `missing` the last count of the missing ones by the pause's end (null without
+ * one) and `left` the last count by `until`. Null when the log gives no count
+ * by then.
  */
 export function transferStandstill(history, until) {
   const known = history.counts.filter(count => count.at <= until);
   if (known.length === 0) return null;
   const complete = known.find(count => count.missing === 0)?.at ?? until;
-  let longest = { ms: 0, missing: 0, of: known[0].of };
+  let longest = { ms: 0, missing: 0 };
   lastSeenAtWork(history, until).forEach(({ from }, i, seen) => {
     const to = Math.min(seen[i + 1]?.at ?? until, complete);
     const counted = known.findLast(count => count.missing > 0 && count.at <= to);
-    if (to - from > longest.ms) longest = { ms: to - from, missing: counted?.missing ?? null, of: known[0].of };
+    if (to - from > longest.ms) longest = { ms: to - from, missing: counted?.missing ?? null };
   });
-  return longest;
+  const { of, missing: left } = known.at(-1);
+  return { ...longest, of, left };
 }
 
 /**
  * The check of the large transfer itself: the node fetches the whole graph and
  * never stands still for longer than `allowedMs` meanwhile. `still` is its
- * transferStandstill, `left` its last count (assetsMissing) and `watchedMs` how
- * long it was watched. A transfer that is incomplete by then without such a
- * pause leaves the check open, which fails as not exercised.
+ * transferStandstill by the end of the watch and `watchedMs` how long that was.
+ * A transfer that is incomplete by then without such a pause leaves the check
+ * open, which fails as not exercised.
  */
-export function transferOutcome({ still, left, allowedMs, watchedMs }) {
+export function transferOutcome({ still, allowedMs, watchedMs }) {
   const secs = ms => Math.round(ms / 1000);
   if (!still) return { outcome: 'fail', text: 'not exercised: the log does not say how many of its assets are missing' };
   if (still.ms > allowedMs) return { outcome: 'fail', text: `stood still for ${secs(still.ms)} s with ${still.missing ?? 'some'} of its ${still.of} assets missing` };
-  if (left.missing > 0) return { outcome: 'fail', text: `not exercised: ${left.missing} of its ${left.of} assets are still missing after ${secs(watchedMs)} s, without a pause of more than ${secs(allowedMs)} s` };
-  return { outcome: 'pass', text: `brought all ${left.of} assets and never stood still for more than ${secs(allowedMs)} s (longest: ${secs(still.ms)} s)` };
+  if (still.left > 0) return { outcome: 'fail', text: `not exercised: ${still.left} of its ${still.of} assets are still missing after ${secs(watchedMs)} s, without a pause of more than ${secs(allowedMs)} s` };
+  return { outcome: 'pass', text: `brought all ${still.of} assets and never stood still for more than ${secs(allowedMs)} s (longest: ${secs(still.ms)} s)` };
 }
 
 /**

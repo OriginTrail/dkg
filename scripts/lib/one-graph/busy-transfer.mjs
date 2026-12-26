@@ -270,8 +270,7 @@ export async function busyEdge(ctx, main, large, promotions) {
       else (verdict.outcome === 'pass' ? report.pass : report.fail)(caseId, verdict.text);
     }
     const whole = transferOutcome({
-      still: transferStandstill(transfer, watchedUntil), left: assetsMissing(transfer, watchedUntil),
-      allowedMs: ctx.standstillMs ?? STANDSTILL_MS, watchedMs: watchedUntil - subscribedAt,
+      still: transferStandstill(transfer, watchedUntil), allowedMs: ctx.standstillMs ?? STANDSTILL_MS, watchedMs: watchedUntil - subscribedAt,
     });
     (whole.outcome === 'pass' ? report.pass : report.fail)(caseId, `${edgeB.label}'s transfer of the large graph ${whole.text}`);
     const occupancy = transferOccupancy({ readings: slots.readings, admissions: all, isTransfer, from, until });
