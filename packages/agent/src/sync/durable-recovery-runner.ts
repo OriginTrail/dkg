@@ -451,8 +451,9 @@ export class DurableRecoveryRunner {
           confirmation,
         };
         return deps.executeSlice(action.peerId, recovery);
-        // A round that threw may still have moved the checkpoint, so it is judged like any other.
-      }, (error): DurableRecoverySlice => ({ ...failedRequest(action.peerId, error), decision: { strategy: 'not-started' } }));
+      },
+      // A round that threw may still have moved the checkpoint, so it is judged like any other.
+      (error): DurableRecoverySlice => ({ ...failedRequest(action.peerId, error), decision: { strategy: 'not-started' } }));
       const { result, admission } = round;
       const ended = { admission, diagnostics: recoveryActionDiagnostics(result) };
       if (admission === 'local-admission-deferred') return { ...ended, ...deferred };
