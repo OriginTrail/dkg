@@ -613,7 +613,7 @@ async function fundTokenBalance(
 }
 
 async function nextNonceFor(
-  provider: ethers.JsonRpcProvider,
+  provider: Pick<ethers.JsonRpcProvider, 'send'>,
   address: string,
 ): Promise<number> {
   const raw = await provider.send('eth_getTransactionCount', [
@@ -621,6 +621,27 @@ async function nextNonceFor(
     'pending',
   ]);
   return parseInt(raw, 16);
+}
+
+/**
+ * Sends a transaction from a wallet that a running node uses, too. When the
+ * node took the nonce first, this one was refused and never went out, so it is
+ * sent again with the next nonce.
+ */
+async function sendBesideNode(
+  provider: Pick<ethers.JsonRpcProvider, 'send'>,
+  address: string,
+  send: (nonce: number) => Promise<Pick<ethers.TransactionResponse, 'wait'>>,
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await (await send(await nextNonceFor(provider, address))).wait();
+      return;
+    } catch (error) {
+      const nonceTaken = ethers.isError(error, 'NONCE_EXPIRED') || ethers.isError(error, 'REPLACEMENT_UNDERPRICED');
+      if (!nonceTaken || attempt === 5) throw error;
+    }
+  }
 }
 
 async function timeWarpSeconds(
@@ -1433,7 +1454,7 @@ describe('V10 chain — stress + scenario validation', () => {
     console.log(`phase 3: staked ${ethers.formatEther(stakeAmount)} TRAC to node 7 (id=${node7.identityId})`);
 
     // updateAsk — node 7's op-wallet sets a 1 TRAC ask via the Profile
-    // contract.
+    // contract. The node proves with the same wallet once it has stake.
     const profileAddress = await (s.hub as ethers.Contract).getContractAddress('Profile');
     const opWallet = new ethers.Wallet(node7.opWallets[0]!.privateKey, s.provider);
     const profile = new ethers.Contract(
@@ -1441,11 +1462,9 @@ describe('V10 chain — stress + scenario validation', () => {
       ['function updateAsk(uint72,uint96)'],
       opWallet,
     ) as ethers.Contract;
-    await (
-      await profile.updateAsk(node7.identityId, ethers.parseEther('1'), {
-        nonce: await nextNonceFor(s.provider, opWallet.address),
-      })
-    ).wait();
+    await sendBesideNode(s.provider, opWallet.address, (nonce) => (
+      profile.updateAsk(node7.identityId, ethers.parseEther('1'), { nonce })
+    ));
     console.log(`phase 3: node 7 ask updated to 1 TRAC`);
 
     // RS verification — wait for node 7 to submit a proof within 120s.
@@ -1903,6 +1922,30 @@ async function ensurePcaAccountForOpWallets(
 // devnet state): the tests are pure functions of their inputs and must pass
 // regardless of devnet availability.
 // ═══════════════════════════════════════════════════════════════════════════
+describe('a wallet that a running node uses, too (deterministic)', () => {
+  const nonceTaken = () => ethers.makeError('nonce has already been used', 'NONCE_EXPIRED', { transaction: {} as never });
+  /** Sends with nonces from 4 on; the first `refusals` are answered with `refusal`. */
+  const sendWith = async (refusals: number, refusal: () => Error) => {
+    const nonces: number[] = [];
+    let count = 4;
+    const sent = sendBesideNode({ send: async () => ethers.toQuantity(count++) }, ethers.ZeroAddress, async (nonce) => {
+      nonces.push(nonce);
+      if (nonces.length <= refusals) throw refusal();
+      return { wait: async () => null };
+    });
+    return { nonces, error: await sent.then(() => undefined, (error: unknown) => (error as Error).message) };
+  };
+
+  it('sends again with the next nonce when the node took it first', async () => {
+    expect(await sendWith(2, nonceTaken)).toEqual({ nonces: [4, 5, 6], error: undefined });
+  });
+
+  it('gives up after five nonces that were taken, and at once on any other refusal', async () => {
+    expect(await sendWith(9, nonceTaken)).toEqual({ nonces: [4, 5, 6, 7, 8], error: expect.stringContaining('nonce has already been used') });
+    expect(await sendWith(9, () => new Error('execution reverted'))).toEqual({ nonces: [4], error: 'execution reverted' });
+  });
+});
+
 describe('storm retry policy (deterministic)', () => {
   /** Representative /vm/publish quorum-failure body carrying per-peer outcomes. */
   const quorumBody = (peerOutcomes: string[]) =>
