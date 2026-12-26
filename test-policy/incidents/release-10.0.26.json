@@ -45,7 +45,7 @@
     "status": "detector-proven",
     "proof": {
       "file": "test-policy/incidents/evidence/GH-3475/receipt.json",
-      "sha256": "04e2eb4cb7c1feaf1fe66b36b57400ddd2ee957f392f01c1c0e7d84e70ab3df6"
+      "sha256": "caae49d0380875b4b649c3a8fa541763471f99a304e7c76cd69658f5de5bc5a3"
     },
     "owner": "packages/agent maintainers",
     "links": [
@@ -71,7 +71,7 @@
     "status": "detector-proven",
     "proof": {
       "file": "test-policy/incidents/evidence/GH-3467/receipt.json",
-      "sha256": "44963aed0230464f005d55a70f5fb50576664fffe6a47d3e3f3ff323e4553403"
+      "sha256": "7921930faa34dfbe557b78b7b847831611649b658c64fd801d3269cc643de67d"
     },
     "owner": "packages/agent maintainers",
     "links": [

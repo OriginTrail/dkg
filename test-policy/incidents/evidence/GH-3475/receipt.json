@@ -2,14 +2,14 @@
   "schemaVersion": 1,
   "id": "GH-3475",
   "method": "guard-mutation",
-  "sourceCommit": "3b0d3086c67a67798e79a1c86cdc353249ecafd7",
+  "sourceCommit": "cb6b15373658a970fdc7b392f7186c7422dafdd5",
   "production": {
     "file": "packages/agent/src/dkg-agent-lifecycle.ts",
-    "sha256": "512b570e4017acd5e4dff46a9bf3b4c80e64891be4752c577ce5911860a03883"
+    "sha256": "c1283e9044b061435c9dbde88adfb7bf09dd4454073b5fcd23b9c8ea7820bc4f"
   },
   "test": {
     "file": "packages/agent/test/peer-profile-follow-up-agent.test.ts",
-    "sha256": "22af10cc7a347d95d1ad710976a538139aa35ad5c8a82466dff80a00be04bc4e",
+    "sha256": "50852afbf07e3d403f8e6523e381655b446869874975657e87e02c96d8edab1a",
     "fullName": "follow-up pull of a peer's own agent profile a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile"
   },
   "mutation": {
@@ -18,10 +18,10 @@
   },
   "red": {
     "file": "test-policy/incidents/evidence/GH-3475/red.json",
-    "sha256": "a0dea399a4194f0996aeae6a95ff22f49e1ca3c5b149524f693797f51b54dc57"
+    "sha256": "af629e2a0a2433c654b0bff7525f85e2dbed0b5a46d21752be981a3e7cca8692"
   },
   "green": {
     "file": "test-policy/incidents/evidence/GH-3475/green.json",
-    "sha256": "0938efc1cf9590bf8ed2e51d8991f49eff9b8967dc67a6fa6c8adb659df174a1"
+    "sha256": "d2174ac08c87444e706b822eadb5abf668acc886fbf93da4fda886280e435b2e"
   }
 }
