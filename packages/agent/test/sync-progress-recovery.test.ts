@@ -340,6 +340,24 @@ describe('graphs recovering', () => {
     expect(recovering()).toBe(0);
   });
 
+  it.each<{ next: string; earlier: Slice; steps: Step[]; slot: boolean; counts: number }>([
+    { next: 'had an answer from its last peer', earlier: 'fails', steps: ['reads'], slot: true, counts: 0 },
+    { next: 'had an answer after a failure', earlier: 'fails', steps: ['fails', 'reads'], slot: true, counts: 0 },
+    { next: 'had an answer, but the graph has stored assets', earlier: { stores: 1, outcome: 'short' }, steps: ['reads'], slot: true, counts: 1 },
+    { next: 'had a failure last', earlier: 'fails', steps: ['reads', 'fails'], slot: true, counts: 1 },
+    { next: 'asked nobody', earlier: 'fails', steps: ['excluded'], slot: true, counts: 1 },
+    { next: 'got no slot at all', earlier: 'fails', steps: [], slot: false, counts: 1 },
+  ])('after a failed attempt, still counts a graph whose next one $next before it found no slot: $counts', async ({ earlier, steps, slot, counts }) => {
+    const { recover, slots } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
+    expect((await recover('g', earlier, 'fails')).outcome).not.toBe('deferred');
+    expect(recovering()).toBe(1);
+    slots.free = slot;
+    const last = steps.length - 1;
+    const closing = steps.flatMap<Step>((step, index) => (index === last ? [() => { slots.free = false; }, step] : [step]));
+    expect((await recover('g', ...closing)).outcome).toBe('deferred');
+    expect(recovering()).toBe(counts);
+  });
+
   it('does not count a complete graph while a check of it reads held content or changes peers', async () => {
     const { recover } = node({ peers: ['peer-aaaaaaaa', 'peer-bbbbbbbb'] });
     const during: number[] = [];

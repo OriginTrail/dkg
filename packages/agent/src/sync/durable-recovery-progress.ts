@@ -141,9 +141,13 @@ export class RecoveryAttemptProgress {
 
   /** `undefined`: the attempt threw. */
   attemptEnded(outcome: DurableRecoveryExecutionOutcome | undefined): void {
-    // A wait for a sync slot says nothing about the graph; a peer that failed right before it does.
-    const short = outcome === 'deferred' ? this.lastPeer === 'failed' : this.lastPeer !== undefined;
-    if (outcome !== 'terminal' && short) this.record.recovers();
+    if (outcome === 'deferred' && this.lastPeer === 'answered') {
+      // A wait for a sync slot says nothing about the graph, and the peer asked right before it served
+      // the graph. So an earlier failure counts no longer, and only assets stored since the boundary do.
+      this.graph.recovering &&= this.graph.stored;
+    } else if (outcome !== 'terminal' && this.lastPeer !== undefined) {
+      this.record.recovers();
+    }
     this.graph.attempts -= 1;
     this.record.ended();
   }
