@@ -150,7 +150,7 @@ async function node(chain: MockChainAdapter, store: TripleStore): Promise<any> {
 const ID = 'left-pending';
 
 /** A graph whose first registration ended like `end`. */
-async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore, members = [] as string[], isPrivate = true } = {}) {
+async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord = true, store = new OxigraphStore() as TripleStore, members = [] as string[], isPrivate = true, withAccount = false } = {}) {
   const script = scriptedChain(endpoints);
   const { chain, state, wallet } = script;
   Object.assign(state, { end, keepsRecord });
@@ -160,24 +160,29 @@ async function leftOpen(end: Exclude<End, 'mined'>, { endpoints = 1, keepsRecord
   });
   const register = (named: object = {}): Promise<any> => agent.registerContextGraph(ID, { callerAgentAddress: wallet, ...named });
   const status = (): Promise<string> => agent.readLocalContextGraphRegistrationStatus(ID);
-  await expect(register()).rejects.toThrow(end === 'no answer' ? 'timed out' : 'nonce too low');
+  // The publishing account that the first registration names.
+  const account = withAccount ? (await chain.createPublishingConvictionAccount(ethers.parseEther('100000'))).accountId : undefined;
+  await expect(register({ publishAuthorityAccountId: account })).rejects.toThrow(end === 'no answer' ? 'timed out' : 'nonce too low');
   expect(await status()).toBe('pending');
   Object.assign(state, { end: 'mined', keepsRecord: true });
+  /** Registering again leaves the graph pending and sends nothing. */
+  const leavesPending = async (retryable: boolean, reason: RegExp, named: object): Promise<string> => {
+    const before = state.sent.length;
+    const error = await register(named).catch((cause: Error) => cause);
+    expect(error).toMatchObject({ code: 'CONTEXT_GRAPH_REGISTRATION_PENDING', retryable });
+    expect(error.message).toContain('has a pending registration outcome');
+    expect(error.message).toMatch(reason);
+    expect(state.sent).toHaveLength(before);
+    expect(await status()).toBe('pending');
+    return error.message;
+  };
   return {
-    ...script, register, status, agent: () => agent,
+    ...script, register, status, account, agent: () => agent,
     restart: async (reopened: TripleStore = store) => { agent = await node(chain, reopened); },
-    /** Registering again leaves the graph pending and sends nothing. The same call can succeed later, or needs a step before. */
-    staysPending: async (reason: RegExp = /may still be|check of it/, named: object = {}) => {
-      const before = state.sent.length;
-      const error = await register(named).catch((cause: Error) => cause);
-      const needsAStep = /is not sent again|no record of its transaction/.test(error.message);
-      expect(error).toMatchObject({ code: 'CONTEXT_GRAPH_REGISTRATION_PENDING', retryable: !needsAStep });
-      expect(error.message).toContain('has a pending registration outcome');
-      expect(error.message).toMatch(reason);
-      expect(state.sent).toHaveLength(before);
-      expect(await status()).toBe('pending');
-      return error.message;
-    },
+    /** The same call can succeed later. */
+    staysPending: (reason = /may still be|check of it/, named: object = {}) => leavesPending(true, reason, named),
+    /** The same call needs a step before. */
+    needsAStep: (reason = /is not sent again/, named: object = {}) => leavesPending(false, reason, named),
   };
 }
 
@@ -258,13 +263,13 @@ describe('a registration that is left pending', () => {
       ['a member was added', async (agent: any) => note(agent, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, CEM),
         `Only on this node: ${CEM}. To settle this now`, [ANA, BEN, CEM]],
     ] as const)('is not sent again after %s, and the new one has the present members', async (_case, change, differs, present) => {
-      const { agent, wallet, staysPending, state, otherTransaction, settle, register, status } = await leftOpen('no answer', { members: [ANA, BEN] });
+      const { agent, wallet, needsAStep, state, otherTransaction, settle, register, status } = await leftOpen('no answer', { members: [ANA, BEN] });
       const first = lower(state.sent[0]!.params.participantAgents);
       expect(first).toEqual(expect.arrayContaining(lower([ANA, BEN])));
       state.again = 'mined';
       await change(agent());
 
-      const answer = await staysPending(/is not sent again, but it may still be mined/);
+      const answer = await needsAStep(/is not sent again, but it may still be mined/);
       expect(answer).toContain(differs);
       expect(answer).toContain(`make any other transaction with wallet ${wallet}, for example send 0 to itself (with nonce 5, if you can choose it)`);
       expect(answer).toContain('registered with the members and policies it has at that time');
@@ -274,7 +279,7 @@ describe('a registration that is left pending', () => {
       expect(state.graphs).toBe(0);
 
       otherTransaction();
-      await staysPending();
+      await needsAStep();
       settle();
       await expect(register()).resolves.toMatchObject({ onChainId: '1' });
       expect(state.sent.map(({ nonce }) => nonce)).toEqual([5, 6]);
@@ -292,7 +297,7 @@ describe('a registration that is left pending', () => {
     });
 
     it('sees a change that arrives while the wallet is busy, and lets no removal begin until it is done', async () => {
-      const { chain, agent, wallet, staysPending, state } = await leftOpen('no answer', { members: [ANA, BEN] });
+      const { chain, agent, wallet, needsAStep, state } = await leftOpen('no answer', { members: [ANA, BEN] });
       state.again = 'mined';
       const resend = (chain as any).resendContextGraphRegistration;
       Object.assign(chain, {
@@ -305,7 +310,7 @@ describe('a registration that is left pending', () => {
           return resend(...args);
         },
       });
-      expect(await staysPending()).toContain(`Only in that transaction: ${ANA}.`);
+      expect(await needsAStep()).toContain(`Only in that transaction: ${ANA}.`);
       expect(state.sentAgain).toHaveLength(0);
     });
 
@@ -321,7 +326,7 @@ describe('a registration that is left pending', () => {
       ['private', false, 'It registers a public graph, and the graph on this node is private now.'],
       ['public', true, 'It registers a private graph, and the graph on this node is public now.'],
     ] as const)('is not sent again when the access policy becomes %s after the lookup, while the wallet is busy', async (access, isPrivate, differs) => {
-      const { chain, agent, staysPending, state } = await leftOpen('no answer', { isPrivate });
+      const { chain, agent, needsAStep, state } = await leftOpen('no answer', { isPrivate });
       state.again = 'mined';
       const resend = (chain as any).resendContextGraphRegistration;
       Object.assign(chain, {
@@ -330,16 +335,16 @@ describe('a registration that is left pending', () => {
           return resend(...args);
         },
       });
-      expect(await staysPending(/is not sent again/)).toContain(differs);
+      expect(await needsAStep()).toContain(differs);
       expect([state.sentAgain.length, state.graphs]).toEqual([0, 0]);
     });
 
     it('is not sent with higher fees when the access policy changes during the wait', async () => {
-      const { agent, staysPending, state } = await leftOpen('no answer', { isPrivate: false });
+      const { agent, needsAStep, state } = await leftOpen('no answer', { isPrivate: false });
       const record = () => new LocalContextGraphRegistrationStatusStore({ store: agent().store, markProjectionDirty: () => undefined }).readSent(ID);
       const sent = await record();
       state.beforeRaise = () => setAccess(agent(), 'private');
-      expect(await staysPending(/is not sent again/)).toContain('It registers a public graph, and the graph on this node is private now.');
+      expect(await needsAStep()).toContain('It registers a public graph, and the graph on this node is private now.');
       expect(state.sentAgain).toHaveLength(1);
       expect(await record()).toEqual(sent);
     });
@@ -444,21 +449,21 @@ describe('a registration that is left pending', () => {
     });
 
     it('names at most three agents', async () => {
-      const { state, staysPending } = await leftOpen('no answer', { members: [ANA] });
+      const { state, needsAStep } = await leftOpen('no answer', { members: [ANA] });
       const { params } = state.sent[0]!;
       state.sent[0]!.params = { ...params, participantAgents: [...params.participantAgents!, BEN, CEM, DEA, `0x${'e5'.repeat(20)}`] };
-      expect(await staysPending()).toContain(`Only in that transaction: ${BEN}, ${CEM}, ${DEA} and 1 more.`);
+      expect(await needsAStep()).toContain(`Only in that transaction: ${BEN}, ${CEM}, ${DEA} and 1 more.`);
     });
 
     it.each([
       ['private', false, 1, 'It registers a private graph, and the graph on this node is public now.'],
       ['public', true, 0, 'It registers a public graph, and the graph on this node is private now.'],
     ])('is not sent again when it registers a %s graph and the graph is not', async (_case, isPrivate, accessPolicy, differs) => {
-      const { state, staysPending } = await leftOpen('no answer', { isPrivate });
+      const { state, needsAStep } = await leftOpen('no answer', { isPrivate });
       state.again = 'mined';
       expect(state.sent[0]!.params.accessPolicy).toBe(1 - accessPolicy);
       state.sent[0]!.params = { ...state.sent[0]!.params, accessPolicy };
-      expect(await staysPending()).toContain(differs);
+      expect(await needsAStep()).toContain(differs);
       expect(state.sentAgain).toHaveLength(0);
     });
 
@@ -467,22 +472,36 @@ describe('a registration that is left pending', () => {
       [{ publishPolicy: 1 }, 'It has publishPolicy 0, and this call asks for 1.'],
       [{ publishAuthorityAccountId: 5n }, 'It has publishAuthorityAccountId 0, and this call asks for 5.'],
     ])('is not sent again for a call that names %o, and is for one that names the same as before', async (named, differs) => {
-      const { state, staysPending, register } = await leftOpen('no answer');
+      const { state, needsAStep, register } = await leftOpen('no answer');
       state.again = 'mined';
-      expect(await staysPending(undefined, named)).toContain(differs);
+      expect(await needsAStep(undefined, named)).toContain(differs);
       expect(state.sentAgain).toHaveLength(0);
       await expect(register({ accessPolicy: 1, publishPolicy: 0 })).resolves.toMatchObject({ onChainId: '1' });
       expect(state.sentAgain).toHaveLength(1);
     });
 
+    it('is not sent again for a call that leaves out the publishing account it names, and is for one that names it, too', async () => {
+      const { account, state, needsAStep, register } = await leftOpen('no answer', { withAccount: true });
+      state.again = 'mined';
+      expect(state.sent[0]!.params.publishAuthorityAccountId).toBe(account);
+      for (const named of [{}, { publishPolicy: 0 }, { publishPolicy: 0, publishAuthorityAccountId: undefined }]) {
+        const answer = await needsAStep(undefined, named);
+        expect(answer).toContain(`It has publishAuthorityAccountId ${account}, and this call names none.`);
+        expect(answer).toMatch(/you can also register again with those of that transaction\.$/);
+      }
+      expect([state.sentAgain.length, state.graphs]).toEqual([0, 0]);
+      await expect(register({ publishPolicy: 0, publishAuthorityAccountId: account })).resolves.toMatchObject({ onChainId: '1' });
+      expect(state.sentAgain).toHaveLength(1);
+    });
+
     it('is not sent again when it has another name or cannot be read', async () => {
-      const { state, staysPending } = await leftOpen('no answer');
+      const { state, needsAStep } = await leftOpen('no answer');
       state.again = 'mined';
       state.readable = false;
-      expect(await staysPending()).toContain("What it registers can't be read.");
+      expect(await needsAStep()).toContain("What it registers can't be read.");
       state.readable = true;
       state.sent[0]!.params = { ...state.sent[0]!.params, nameHash: `0x${'0'.repeat(64)}` };
-      expect(await staysPending()).toContain('It registers another name.');
+      expect(await needsAStep()).toContain('It registers another name.');
       expect(state.sentAgain).toHaveLength(0);
     });
   });
@@ -720,10 +739,10 @@ describe('a registration that is left pending', () => {
   });
 
   it('stays pending without a record of its transaction, as after an earlier version', async () => {
-    const { settle, otherTransaction, staysPending, proof, mineFirst, register, state } = await leftOpen('no answer', { keepsRecord: false });
+    const { settle, otherTransaction, needsAStep, proof, mineFirst, register, state } = await leftOpen('no answer', { keepsRecord: false });
     otherTransaction();
     settle();
-    expect(await staysPending(/no record of its transaction/)).toContain('create the graph under another id');
+    expect(await needsAStep(/no record of its transaction/)).toContain('create the graph under another id');
     expect(proof).not.toHaveBeenCalled();
     await mineFirst();
     await expect(register()).resolves.toMatchObject({ onChainId: '1' });
@@ -733,9 +752,11 @@ describe('a registration that is left pending', () => {
   it('stays pending on another chain, whose nonces say nothing about it', async () => {
     const { settle, staysPending, chain, proof } = await leftOpen('refused for its nonce');
     settle();
+    const resend = vi.spyOn(chain as any, 'resendContextGraphRegistration');
     Object.assign(chain, { chainId: 'base:8453' });
     await staysPending();
     expect(proof).not.toHaveBeenCalled();
+    expect(resend).not.toHaveBeenCalled();
   });
 
   it('is sent again from a store without updates, too', async () => {
@@ -764,6 +785,68 @@ describe('a registration that is left pending', () => {
     expect(await agent.readLocalContextGraphRegistrationStatus(ID)).toBe('unregistered');
     agent.store.insert = insert;
     await expect(agent.registerContextGraph(ID, { callerAgentAddress: wallet })).resolves.toMatchObject({ onChainId: '1' });
+  });
+});
+
+describe('a first registration while the member list changes', () => {
+  const [ANA, BEN] = ['a1', 'b2'].map((byte) => ethers.getAddress(`0x${byte.repeat(20)}`)) as [string, string];
+  /** `change` happens once, after the registration has read the member list and before it is marked as running. */
+  const registerWhile = async (change: (agent: any, wallet: string) => Promise<void>) => {
+    const { chain, state, wallet } = scriptedChain();
+    state.end = 'mined';
+    const agent = await node(chain, new OxigraphStore());
+    await agent.createContextGraph({ id: ID, name: ID, private: true, callerAgentAddress: wallet, allowedAgents: [ANA, BEN] });
+    const readList = vi.spyOn(agent, 'getContextGraphParticipantAgentAddresses');
+    const authority = agent.getChainPublishAuthorityAddress.bind(agent);
+    vi.spyOn(agent, 'getChainPublishAuthorityAddress').mockImplementationOnce(async (...args: unknown[]) => {
+      expect(await readList.mock.results.at(-1)!.value).toEqual(expect.arrayContaining([ANA, BEN]));
+      expect(agent.contextGraphRegistrationsInFlight.has(ID)).toBe(false);
+      await change(agent, wallet);
+      return authority(...args);
+    });
+    await expect(agent.registerContextGraph(ID, { callerAgentAddress: wallet })).resolves.toMatchObject({ onChainId: '1' });
+    expect(state.sent).toHaveLength(1);
+    const listed = (agents: readonly string[]) => agents.map((address) => address.toLowerCase()).sort();
+    const registered = listed(state.sent[0]!.params.participantAgents!);
+    expect(registered).toEqual(listed(await agent.getContextGraphParticipantAgentAddresses(ID)));
+    expect(agent.contextGraphRegistrationsInFlight.has(ID)).toBe(false);
+    return registered;
+  };
+
+  it('registers without a member that was removed meanwhile', async () => {
+    const registered = await registerWhile((agent, wallet) => agent.removeAgentFromContextGraph(ID, BEN, wallet));
+    expect(registered).toContain(ANA.toLowerCase());
+    expect(registered).not.toContain(BEN.toLowerCase());
+  });
+
+  it('registers with a member that was added meanwhile', async () => {
+    let joiner = '';
+    const registered = await registerWhile(async (agent, wallet) => {
+      joiner = (await agent.registerAgent('joiner', { framework: 'test' })).agentAddress;
+      await agent.inviteAgentToContextGraph(ID, joiner, wallet);
+    });
+    expect(registered).toEqual(expect.arrayContaining([ANA, BEN, joiner].map((address) => address.toLowerCase())));
+  });
+
+  it('waits for a removal that had begun before, and registers without that member', async () => {
+    let removal: Promise<void> | undefined;
+    const registered = await registerWhile(async (agent, wallet) => {
+      const insert = agent.store.insert.bind(agent.store);
+      const writes = Promise.withResolvers<void>();
+      agent.store.insert = async (quads: Array<{ predicate: string }>, options: unknown) => {
+        if (quads.some(({ predicate }) => predicate === DKG_ONTOLOGY.DKG_REVOKED_AGENT)) {
+          writes.resolve();
+          // Held until the registration is marked as running, and has had the time to go on.
+          await vi.waitFor(() => expect(agent.contextGraphRegistrationsInFlight.has(ID)).toBe(true));
+          await new Promise((resolve) => { setTimeout(resolve, 100); });
+        }
+        return insert(quads, options);
+      };
+      removal = agent.removeAgentFromContextGraph(ID, BEN, wallet);
+      await writes.promise;
+    });
+    await removal;
+    expect(registered).not.toContain(BEN.toLowerCase());
   });
 });
 
