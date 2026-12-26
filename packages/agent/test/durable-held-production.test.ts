@@ -184,6 +184,16 @@ it('tells durable recovery what the agent syncs from the start, and of every cha
   }
 }, 15_000);
 
+it('no longer syncs a graph this way once its catalog does', async () => {
+  const { agent, internal } = await createHeldProductionHarness();
+  for (const graph of ['catalog', 'stays']) agent.subscribeToContextGraph(graph);
+  const told = vi.spyOn(DurableRecoveryProgress.prototype, 'syncScopeChanged');
+  vi.spyOn(internal, 'rfc64LegacySwmGossipAllowedForContextGraph').mockImplementation((graph) => graph !== 'catalog');
+  for (const graph of ['catalog', 'stays']) agent.subscribeToContextGraph(graph);
+  expect(agent.getSyncContextGraphIds()).toEqual(['stays']);
+  expect(told.mock.calls).toEqual([[new Set(['stays'])]]);
+}, 15_000);
+
 it('changes the sync scope in its own copy of the config, not in the config that it was given', () => {
   const given = { name: 'node', syncContextGraphs: ['configured'] } as unknown as ResolvedDKGAgentConfig;
   const syncScopeChanged = vi.fn();
