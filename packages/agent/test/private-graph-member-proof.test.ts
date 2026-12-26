@@ -674,7 +674,7 @@ describe('the member list of a private graph on a replica', () => {
 
   it('keeps every writer of a public graph when a peer reports its metadata as changed', async () => {
     const id = 'public-change';
-    const [curator, second, added] = [1, 2, 3].map(() => ethers.Wallet.createRandom().address);
+    const [curator, second, added, inChangelogOnly] = [1, 2, 3, 4].map(() => ethers.Wallet.createRandom().address);
     const { agent, node, store } = await startNode();
     // The definition is in the graph's own metadata only.
     const metadata = (...writers: string[]): Quad[] => [
@@ -685,26 +685,28 @@ describe('the member list of a private graph on a replica', () => {
       ...writers.map((writer) => rootRow(id, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, writer)),
     ];
     await store.insert(metadata(curator!, second!));
-    const reported = metadata(curator!, second!, added!);
-    // The peer answers the changelog with the whole metadata graph, and an ordinary sync with the same rows. Nobody else answers.
+    // The peer answers the changelog with the whole metadata graph, and an ordinary sync with another list, so that the
+    // writers show which of the two counts. Nobody else answers.
+    const [inChangelog, current] = [metadata(curator!, second!, inChangelogOnly!), metadata(curator!, second!, added!)];
     const send = vi.spyOn((agent as unknown as { messenger: { sendToPeer(...args: unknown[]): Promise<Uint8Array> } }).messenger, 'sendToPeer')
       .mockImplementation(async (_peer, protocol) => {
         if (protocol !== PROTOCOL_SYNC_CHANGELOG) throw new Error('offline');
         return encodeChangelogResponse({ kind: 'delta', era: 'era', headSeq: 1, nextSeq: 1, records: [{
           seq: 1, graph: contextGraphMetaGraphUri(id), op: 'upsert',
-          quads: reported.map(({ subject, predicate, object, graph }) => (
+          quads: inChangelog.map(({ subject, predicate, object, graph }) => (
             `<${subject}> <${predicate}> ${object.startsWith('"') ? object : `<${object}>`} <${graph}> .`)).join('\n'),
         }] });
       });
     const ordinarySync = vi.spyOn(agent, 'fetchSyncPages').mockImplementation(async (_ctx, _peer, _id, _shared, phase) => ({
-      quads: phase === 'meta' ? reported : [], bytesReceived: 0, resumedFromOffset: 0, nextOffset: 0,
+      quads: phase === 'meta' ? current : [], bytesReceived: 0, resumedFromOffset: 0, nextOffset: 0,
       checkpointKey: phase, completed: true, timedOut: false,
     }));
     const dropped = vi.spyOn(store, 'dropGraph');
 
     await node.runChangelogSyncForCg(createOperationContext('sync'), REMOTE_PEER, id);
     expect(send.mock.calls.some(([peer, protocol]) => peer === REMOTE_PEER && protocol === PROTOCOL_SYNC_CHANGELOG)).toBe(true);
-    expect(ordinarySync).toHaveBeenCalled();
+    expect(ordinarySync.mock.calls.map(([, ...asked]) => asked.slice(0, 5)))
+      .toContainEqual([REMOTE_PEER, id, false, 'meta', contextGraphMetaGraphUri(id)]);
     expect(dropped).not.toHaveBeenCalled();
     expect((await node.getCgMeta(id)).allowedAgents.sort()).toEqual([curator, second, added].sort());
   }, 60_000);
