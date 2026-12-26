@@ -250,10 +250,11 @@ import {
 import {
   isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
   requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
-  type JoinRequestOrigin, type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
+  type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 import {
-  mayDecideJoinRequest, type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type RequesterJoinDecision,
+  mayDecideJoinRequest, nextUserChoice,
+  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type RequesterJoinDecision,
 } from './requester-join-policy.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import {
@@ -1305,7 +1306,10 @@ export class JoinRequestMethods extends DKGAgentBase {
     return withRequesterJoinStateLock(this, requesterJoinStateKey(contextGraphId, agentAddress), async () => {
       const previous = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
       return this.recordPendingJoinRequest(
-        contextGraphId, agentAddress, { requestGeneration, curatorPeerId, issuedAtMs, origin: 'manual' }, previous,
+        contextGraphId, agentAddress, {
+          requestGeneration, curatorPeerId, issuedAtMs, origin: 'manual',
+          choice: nextUserChoice(await this.readRequesterJoinRequestSummaries(contextGraphId)),
+        }, previous,
       );
     });
   }
@@ -1334,7 +1338,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       const sentBefore = previous?.requestGeneration !== requestGeneration ? []
         : previous.sentToPeerIds ?? (previous.curatorPeerId === undefined ? [] : [previous.curatorPeerId]);
       return this.recordPendingJoinRequest(
-        contextGraphId, agentAddress, { requestGeneration, curatorPeerId, issuedAtMs, origin }, previous, sentBefore,
+        contextGraphId, agentAddress, { requestGeneration, curatorPeerId, issuedAtMs, origin, choice: previous?.choice }, previous, sentBefore,
       );
     });
   }
@@ -1344,12 +1348,8 @@ export class JoinRequestMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
     agentAddress: string,
-    { requestGeneration, curatorPeerId, issuedAtMs, origin }: {
-      readonly requestGeneration: string;
-      readonly curatorPeerId: string;
-      readonly issuedAtMs: number | undefined;
-      readonly origin: JoinRequestOrigin;
-    },
+    { requestGeneration, curatorPeerId, issuedAtMs, origin, choice }:
+      Pick<RequesterJoinRequestState, 'requestGeneration' | 'issuedAtMs' | 'origin' | 'choice'> & { readonly curatorPeerId: string },
     previous: RequesterJoinRequestState | null,
     sentBefore: readonly string[] = [],
   ): Promise<RecordedJoinRequest> {
@@ -1369,6 +1369,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       origin,
       sentAt: Date.now(),
       ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
+      ...(choice === undefined ? {} : { choice }),
     });
     return { kind: 'started', requestGeneration, previous };
   }

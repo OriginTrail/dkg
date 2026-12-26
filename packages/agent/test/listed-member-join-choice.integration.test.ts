@@ -760,7 +760,7 @@ describe('what the user chose, across a join the node does by itself', () => {
       contextGraphId, await member.agent.signJoinRequest(contextGraphId, second), 'second', curator.agent.peerId,
     );
     expect((await member.agent.readRequesterJoinRequestSummaries(contextGraphId, [member.address, second])).at(-1))
-      .toEqual({ agentAddress: second, status: 'pending', agentChosenByUser: true, sentAt: expect.any(Number) });
+      .toEqual({ agentAddress: second, status: 'pending', agentChosenByUser: true, sentAt: expect.any(Number), choice: 1 });
     if (!holdsKey) member.agent.localAgents.get(second)!.privateKey = undefined;
     const asked = proofQuestionsOf(member.agent);
     const recovered = vi.spyOn(member.agent, 'recoverPendingJoinApprovalMetadata');

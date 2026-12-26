@@ -63,8 +63,9 @@ describe('ListedMemberJoiner', () => {
   /** Let the attempts that are due run to their end. */
   const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
   const firstAttempt = () => advance(LISTED_MEMBER_JOIN_START_DELAY_MS);
-  const byHand = (agentAddress: string, status: RequesterJoinRequestSummary['status'], sentAt?: number) => (
-    { agentAddress, status, agentChosenByUser: true, ...(sentAt === undefined ? {} : { sentAt }) }
+  /** `choice`: its place among the user's choices. Its time is the opposite, and must not count. */
+  const byHand = (agentAddress: string, status: RequesterJoinRequestSummary['status'], choice?: number) => (
+    { agentAddress, status, agentChosenByUser: true, ...(choice === undefined ? {} : { choice, sentAt: -choice }) }
   );
   const bySelf = (agentAddress: string, status: RequesterJoinRequestSummary['status'], sentAt = 0) => (
     { agentAddress, status, agentChosenByUser: false, sentAt }

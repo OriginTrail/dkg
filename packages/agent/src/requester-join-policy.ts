@@ -13,8 +13,7 @@ import type { RequesterJoinRequestState, RequesterJoinRequestStatus, RequesterJo
  * The request the user stands by: the last one they made by hand that no
  * curator rejected. Its agent is the graph's, also after an approval of a
  * request that the node sent by itself. A request of an earlier version has no
- * time and counts as the oldest; of two with the same time the first in
- * `requests` counts.
+ * `choice` and counts as the oldest; of two such the first in `requests` counts.
  */
 export function joinRequestOfUser(
   requests: readonly RequesterJoinRequestSummary[],
@@ -22,9 +21,14 @@ export function joinRequestOfUser(
   let last: RequesterJoinRequestSummary | undefined;
   for (const request of requests) {
     if (!request.agentChosenByUser || request.status === 'rejected') continue;
-    if (last === undefined || (request.sentAt ?? 0) > (last.sentAt ?? 0)) last = request;
+    if (last === undefined || (request.choice ?? 0) > (last.choice ?? 0)) last = request;
   }
   return last;
+}
+
+/** The `choice` of a request that the user makes now, given all of the node's requests for the graph. */
+export function nextUserChoice(requests: readonly RequesterJoinRequestSummary[]): number {
+  return 1 + Math.max(0, ...requests.map(({ choice }) => choice ?? 0));
 }
 
 /**

@@ -1113,6 +1113,7 @@ describe('private CG membership bootstrap recovery', () => {
       curatorPeerId: nextCuratorPeerId,
       origin: 'manual',
       sentAt: expect.any(Number),
+      choice: 2,
     });
 
     // A replay after the replacement is durable is a normal drop and cannot

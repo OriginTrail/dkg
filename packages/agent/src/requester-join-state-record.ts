@@ -47,6 +47,13 @@ export interface RequesterJoinRequestState {
    * same request again, of the same generation. Absent like `sentAt`.
    */
   issuedAtMs?: number;
+  /**
+   * Its place among the user's choices of an agent for the graph: 1 is the
+   * first, and the highest is their last. The node keeps it when it sends the
+   * request again. Not a time, because a clock can be set back. Absent on an
+   * `automatic` request, and like `sentAt`.
+   */
+  choice?: number;
 }
 
 /** What tells one of this node's own requests for a graph from another. */
@@ -55,14 +62,18 @@ export interface RequesterJoinRequestSummary {
   readonly status: RequesterJoinRequestStatus;
   /** Whether the user chose the agent, also when the node sent the request again. */
   readonly agentChosenByUser: boolean;
-  /** As in {@link RequesterJoinRequestState}. */
+  /** These two as in {@link RequesterJoinRequestState}. */
   readonly sentAt?: number;
+  readonly choice?: number;
 }
 
 export function requesterJoinRequestSummary(
-  agentAddress: string, { status, origin, sentAt }: RequesterJoinRequestState,
+  agentAddress: string, { status, origin, sentAt, choice }: RequesterJoinRequestState,
 ): RequesterJoinRequestSummary {
-  return { agentAddress, status, agentChosenByUser: origin !== 'automatic', ...(sentAt === undefined ? {} : { sentAt }) };
+  return {
+    agentAddress, status, agentChosenByUser: origin !== 'automatic',
+    ...(sentAt === undefined ? {} : { sentAt }), ...(choice === undefined ? {} : { choice }),
+  };
 }
 
 const JOIN_REQUEST_GENERATION_RE = /^0x[0-9a-f]{64}$/i;
@@ -89,6 +100,7 @@ export const REQUESTER_JOIN_STATE_CURATOR_ERA =
 export const REQUESTER_JOIN_STATE_ORIGIN = 'urn:dkg:local:requester-join-state:origin';
 export const REQUESTER_JOIN_STATE_SENT_AT = 'urn:dkg:local:requester-join-state:sent-at-ms';
 export const REQUESTER_JOIN_STATE_ISSUED_AT = 'urn:dkg:local:requester-join-state:issued-at-ms';
+export const REQUESTER_JOIN_STATE_CHOICE = 'urn:dkg:local:requester-join-state:choice';
 
 export function requesterJoinStateKey(contextGraphId: string, agentAddress: string): string {
   return `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
@@ -103,7 +115,7 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
 
 /** The stored states of `subjects`, each with its subject as `?request`. */
 export function requesterJoinStateQuery(subjects: readonly string[]): string {
-  return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?request WHERE {
+  return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?choice ?request WHERE {
     VALUES ?request { ${subjects.map((subject) => `<${subject}>`).join(' ')} }
     GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
       ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
@@ -115,6 +127,7 @@ export function requesterJoinStateQuery(subjects: readonly string[]): string {
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_ORIGIN}> ?origin . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_SENT_AT}> ?sentAt . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_ISSUED_AT}> ?issuedAt . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CHOICE}> ?choice . }
     }
   }`;
 }
@@ -135,9 +148,10 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
   const hasValidCuratorBinding = /^0x[0-9a-f]{40}$/u.test(curatorAgentAddress)
     && /^(0|[1-9][0-9]*)$/u.test(curatorAuthorityEra);
   const origin = value('origin');
-  const time = (name: string) => (/^[0-9]{1,15}$/u.test(value(name)) ? Number(value(name)) : undefined);
-  const sentAt = time('sentAt');
-  const issuedAtMs = time('issuedAt');
+  const count = (name: string) => (/^[0-9]{1,15}$/u.test(value(name)) ? Number(value(name)) : undefined);
+  const sentAt = count('sentAt');
+  const issuedAtMs = count('issuedAt');
+  const choice = count('choice');
   return {
     status,
     requestGeneration,
@@ -147,12 +161,13 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     ...(hasValidCuratorBinding ? { curatorAgentAddress, curatorAuthorityEra } : {}),
     ...(sentAt === undefined ? {} : { sentAt }),
     ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
+    ...(choice === undefined ? {} : { choice }),
   };
 }
 
 /** The stored rows of a state: predicate and literal, for its subject. */
 export function requesterJoinStateRows(state: RequesterJoinRequestState): Array<readonly [predicate: string, object: string]> {
-  const { curatorPeerId, sentToPeerIds, curatorAgentAddress, curatorAuthorityEra, sentAt, issuedAtMs } = state;
+  const { curatorPeerId, sentToPeerIds, curatorAgentAddress, curatorAuthorityEra, sentAt, issuedAtMs, choice } = state;
   return [
     [REQUESTER_JOIN_STATE_STATUS, `"${state.status}"`],
     [REQUESTER_JOIN_STATE_GENERATION, `"${state.requestGeneration}"`],
@@ -167,5 +182,6 @@ export function requesterJoinStateRows(state: RequesterJoinRequestState): Array<
     ...(state.origin === 'manual' ? [] : [[REQUESTER_JOIN_STATE_ORIGIN, `"${state.origin}"`] as const]),
     ...(sentAt === undefined ? [] : [[REQUESTER_JOIN_STATE_SENT_AT, `"${sentAt}"`] as const]),
     ...(issuedAtMs === undefined ? [] : [[REQUESTER_JOIN_STATE_ISSUED_AT, `"${issuedAtMs}"`] as const]),
+    ...(choice === undefined ? [] : [[REQUESTER_JOIN_STATE_CHOICE, `"${choice}"`] as const]),
   ];
 }

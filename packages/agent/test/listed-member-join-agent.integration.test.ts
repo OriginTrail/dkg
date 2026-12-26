@@ -149,8 +149,8 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const read = () => agent.readRequesterJoinRequestSummaries(graph, addresses);
     const summaries = [
       { agentAddress: asked, status: 'pending', agentChosenByUser: false, sentAt: askedAt },
-      { agentAddress: approved, status: 'approved', agentChosenByUser: true, sentAt: approvedAt },
-      { agentAddress: rejected, status: 'rejected', agentChosenByUser: true, sentAt: rejectedAt },
+      { agentAddress: approved, status: 'approved', agentChosenByUser: true, sentAt: approvedAt, choice: 1 },
+      { agentAddress: rejected, status: 'rejected', agentChosenByUser: true, sentAt: rejectedAt, choice: 1 },
     ];
     expect(await read()).toEqual(summaries);
     expect(reads()).toBe(1);
@@ -167,7 +167,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     await agent.setRequesterJoinRequestPending(graph, none, generation(5), 'curator');
     const { sentAt } = (await joinState(agent, graph, none))!;
     expect(sentAt).toBeGreaterThan(rejectedAt!);
-    expect(await read()).toEqual([{ agentAddress: none, status: 'pending', agentChosenByUser: true, sentAt }, ...summaries]);
+    expect(await read()).toEqual([{ agentAddress: none, status: 'pending', agentChosenByUser: true, sentAt, choice: 1 }, ...summaries]);
   }, 60_000);
 
   // The names and values that 10.2.5 stores, spelled out: these rows outlive an update of the node.
@@ -210,6 +210,45 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(stored).toEqual([
       ['automatic', false], ['automatic', false], ['manual', true], ['manual-retry', true], ['manual-retry', true], ['manual', true],
     ]);
+  }, 60_000);
+
+  it('goes by the order in which the user chose their agents, whatever the clock says and whichever request is sent again', async () => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    const { agentAddress: second } = await agent.registerAgent('second', { framework: 'test' });
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
+    /** The agent of the user's choice, by what the store holds alone. */
+    const chosen = async () => {
+      agent.requesterJoinStateCache().clear();
+      return joinRequestOfUser(await agent.readRequesterJoinRequestSummaries(graph))?.agentAddress;
+    };
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, 'now');
+    /** Each request is made an hour before the one before it. */
+    const setBack = (hours: number) => { clock.mockImplementation(() => now() - hours * 3_600_000); };
+    await startAutomatic(agent, graph, second, generation(1), 'curator');
+    setBack(1);
+    await agent.setRequesterJoinRequestPending(graph, address, generation(2), 'curator');
+    expect(await chosen()).toBe(address);
+    setBack(2);
+    await agent.setRequesterJoinRequestPending(graph, second, generation(3), 'curator');
+    expect(await chosen()).toBe(second);
+    // The node sends one of them again: neither its later time nor its earlier one makes it another choice.
+    for (const hours of [0, 3]) {
+      setBack(hours);
+      await startAutomatic(agent, graph, address, generation(2), 'curator');
+      expect(await chosen()).toBe(second);
+      await startAutomatic(agent, graph, second, generation(3), 'curator');
+      expect(await chosen()).toBe(second);
+    }
+    setBack(4);
+    await agent.setRequesterJoinRequestPending(graph, address, generation(4), 'curator');
+    expect(await chosen()).toBe(address);
+    // One that the curator rejected no longer counts, but the next choice still comes after it.
+    await agent.decideRequesterJoinRequest(graph, address, generation(4), 'rejected', 'curator');
+    expect(await chosen()).toBe(second);
+    await agent.setRequesterJoinRequestPending(graph, second, generation(5), 'curator');
+    expect((await agent.readRequesterJoinRequestSummaries(graph, [address, second])).map(({ choice }) => choice)).toEqual([3, 4]);
   }, 60_000);
 
   it('lets each peer decide that it sent the request to, but none that the user replaced, nor one of an earlier request', async () => {
@@ -371,7 +410,6 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(intents.get(graph)).toBe(second.toLowerCase());
     summaries.mockRestore();
     // Both by hand: each approval counts when it arrives.
-    await sleep(5);
     await agent.setRequesterJoinRequestPending(graph, address, generation(3), 'curator');
     expect(await remembered(address)).toBe(address.toLowerCase());
     expect(await remembered(second)).toBe(second.toLowerCase());
@@ -379,7 +417,6 @@ describe('the agent\'s side of a listed member\'s join', () => {
     await startAutomatic(agent, graph, address, generation(3), 'curator');
     expect(await joinState(agent, graph, address)).toMatchObject({ origin: 'manual-retry' });
     expect(await remembered(address)).toBe(address.toLowerCase());
-    await sleep(5);
     await agent.setRequesterJoinRequestPending(graph, second, generation(4), 'curator');
     expect(await remembered(address)).toBeUndefined();
     expect(await remembered(second)).toBe(second.toLowerCase());
