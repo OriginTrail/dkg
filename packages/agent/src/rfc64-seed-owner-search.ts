@@ -37,9 +37,9 @@ export const OWNER_SEARCH_CONNECT_TIMEOUT_MS = 10_000;
 export const OWNER_SEARCH_CONNECT_MIN_MS = 8_000;
 /**
  * How long a search waits for the agent phonebook when this node knows no node
- * of the owner, or only ones that it lately failed to connect to (an Edge keeps
- * no phonebook of its own and fetches it on demand). The fetch has
- * its own bounds and goes on afterwards, for the next try.
+ * of the owner that is left to ask: it was asked already, or a connection to it
+ * failed lately (an Edge keeps no phonebook and fetches it on demand). The fetch
+ * has its own bounds and goes on afterwards, for the next try.
  */
 export const OWNER_SEARCH_PHONEBOOK_WAIT_MS = 5_000;
 
@@ -71,8 +71,8 @@ export async function askOwnerNodesForSeed(agent: DKGAgent, input: OwnerSearchIn
   const signal = input.signal ?? new AbortController().signal;
   const ports = agent.graphOwnerConnectionPortsV1();
   let listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
-  if (listed.every((peerId) => !ports.isConnected(peerId) && ports.failedRecently(peerId))) {
-    // The owner may have a newer node than the listed ones. Also for a wallet of this node: another node may have it, too.
+  if (listed.every((peerId) => input.asked.has(peerId) || (!ports.isConnected(peerId) && ports.failedRecently(peerId)))) {
+    // The owner may have another node than the listed ones. Also for a wallet of this node: another node may have it, too.
     await waitForPhonebook(agent, input.ownerAddress, signal);
     listed = await listedNodesOfWallet(agent, input.ownerAddress, signal);
   }
@@ -98,8 +98,8 @@ export async function askOwnerNodesForSeed(agent: DKGAgent, input: OwnerSearchIn
 }
 
 async function waitForPhonebook(agent: DKGAgent, ownerAddress: string, signal: AbortSignal): Promise<void> {
-  // The fetch gets no signal: it is for the next try as well.
-  const fetch = () => agent.ensureAgentsInOnDemandPhonebook([ownerAddress], undefined, 'peer');
+  // The fetch gets no signal: it is for the next try as well. The search has decided that the listed nodes do not do.
+  const fetch = () => agent.ensureAgentsInOnDemandPhonebook([ownerAddress], undefined, 'peer', true);
   try {
     await runBoundedOperation(fetch, { timeoutMs: OWNER_SEARCH_PHONEBOOK_WAIT_MS, label: 'Agent phonebook', signal });
   } catch (error) {
