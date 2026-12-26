@@ -18,11 +18,15 @@ import {
   type ContextGraphFollowCaller,
 } from './context-graph-subscription-admission.js';
 
+export function onChainFollowTarget(row: { readonly contextGraphId: string; readonly nameHash: string }) {
+  return row.contextGraphId === row.nameHash ? null : row.contextGraphId;
+}
+
 export async function mayFollowOnChainIdToRow(
   agent: DKGAgent,
   row: { readonly contextGraphId: string; readonly nameHash: string },
   caller: ContextGraphFollowCaller,
 ): Promise<boolean> {
-  if (row.contextGraphId === row.nameHash) return true;
-  return await admitContextGraphFollow(agent, row.contextGraphId, caller) === 'allowed';
+  const graph = onChainFollowTarget(row);
+  return graph === null || await admitContextGraphFollow(agent, graph, caller) === 'allowed';
 }

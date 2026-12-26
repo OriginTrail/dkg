@@ -46,6 +46,7 @@
  */
 import { selectBindings, type SparqlBindingCell } from '../_bootstrap/select-response.js';
 import type { ApiClient } from '../../packages/cli/src/api-client.js';
+import { graphJobMissing, graphJobMissingCode } from '../../packages/cli/scripts/catchup-status-wire.mjs';
 import {
   CATCHUP_JOB_STATES,
   type CatchupContextGraphIdentity,
@@ -154,15 +155,18 @@ export const NO_CATCHUP_JOB_ERROR = 'No catch-up job found';
  * this id" answer. Only that is an absence: the status AND the body are matched,
  * because a bare 404 is also what an unmatched route answers (`{ error: 'Not found' }`,
  * packages/cli/src/daemon/handle-request.ts, e.g. a daemon without the endpoint) and what
- * the same route answers for a job id it does not hold (`Catch-up job "<id>" not found`,
- * which a lookup by graph id reaches only when a job was evicted behind an alias).
+ * the same route answers for an evicted job (CATCHUP_GRAPH_JOB_EVICTED) or a
+ * missing job id (CATCHUP_JOB_NOT_FOUND).
  * Neither says that no job names the id, so neither may satisfy an absence assertion.
  * If the route rewords its message, the lookup fails loudly (the failure names the status
  * and the body) instead of passing silently.
  */
 export function isNoCatchupJobReply(status: number, body: unknown): boolean {
   if (status !== 404 || body === null || typeof body !== 'object' || Array.isArray(body)) return false;
-  return Object.entries(body).some(([key, value]) => key === 'error' && value === NO_CATCHUP_JOB_ERROR);
+  const coded = 'code' in body;
+  if (coded && body.code !== graphJobMissingCode) return false;
+  const expected = coded ? graphJobMissing.error : NO_CATCHUP_JOB_ERROR;
+  return Object.entries(body).some(([key, value]) => key === 'error' && value === expected);
 }
 
 // The identity-note states: a copy, tied to its declaration at the type level (see the header).
