@@ -124,12 +124,17 @@ it('tells of every asset whose content was added', async () => {
   expect(added).toEqual(assets.map(({ ual }) => ual));
 });
 it.each([
-  { name: 'is quarantined', options: { shouldQuarantineCommitted: () => true }, ends: 'quarantined' },
-  { name: 'is no longer current once committed', options: { complete: () => 'quarantined' as const }, ends: 'quarantined' },
-  { name: 'fails', options: { publish: async () => { throw new Error('store failed'); } }, ends: 'store failed' },
-])('tells of no asset when the write $name', async ({ options, ends }) => {
+  { name: 'is quarantined', options: { shouldQuarantineCommitted: () => true } },
+  { name: 'is no longer current once committed', options: { complete: () => 'quarantined' as const } },
+])('tells of no asset when the write $name', async ({ options }) => {
   holds(['other', 'other']);
   const { outcome, added } = publication(options);
-  await expect(outcome.catch((error: Error) => error.message)).resolves.toBe(ends);
+  await expect(outcome).resolves.toBe('quarantined');
+  expect(added).toEqual([]);
+});
+it('tells of no asset when the write fails, and fails with it', async () => {
+  holds(['other', 'other']);
+  const { outcome, added } = publication({ publish: async () => { throw new Error('store failed'); } });
+  await expect(outcome).rejects.toThrow('store failed');
   expect(added).toEqual([]);
 });
