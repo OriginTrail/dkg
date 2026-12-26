@@ -50,6 +50,7 @@ import { POOLED_MESSAGE_PROTOCOL } from './message-stream-pool.js';
 import { RelayMetricsAdapter, RELAY_V2_STOP_CODEC } from './libp2p-metrics-adapter.js';
 import { readRelayReservations, readConnectionStreams } from './relay-internal-shapes.js';
 import { buildRelayServer } from './relay-reservation-timers.js';
+import { connectionsOutsideCallers } from './outside-callers.js';
 import { connectionMonitorOptions, connectionMonitorPingService } from './connection-monitor-policy.js';
 import { RelayFlapGuard, buildRelayFlapConnectionGater } from './relay-flap-guard.js';
 import { buildActiveRelayNetworkPolicy } from './relay-network-policy.js';
@@ -813,6 +814,7 @@ export class DKGNode {
     const services: Record<string, any> = {
       identify: identify(), identifyPush: identifyPush(),
       ping: ping(),
+      connectionsOutsideCallers: connectionsOutsideCallers(),
       dht: kadDHT(buildKadDHTOptions(
         this.config,
         dhtProtocolForNetwork(

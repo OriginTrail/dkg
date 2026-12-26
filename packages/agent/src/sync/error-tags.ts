@@ -4,6 +4,18 @@ import {
 } from '@origintrail-official/dkg-core';
 import { isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 
+import { SyncRefusalResponse, readSyncNotServable, type SyncNotServable } from './not-servable.js';
+
+/**
+ * A not-servable reply that came back from the peer: the failure of a request
+ * that was sent. The same words in a failure of this node's own making (building
+ * a request can read the local store) say nothing about the peer.
+ */
+export function readSyncNotServableReply(error: unknown): SyncNotServable | null {
+  if (error instanceof SyncRefusalResponse) return error.details;
+  return isSyncTransportFailure(error) ? readSyncNotServable(error) : null;
+}
+
 type SyncErrorTag =
   | 'syncPeerResponded'
   | 'syncFailedAfterAnswer'
@@ -157,7 +169,8 @@ function syncErrorMessage(error: unknown): string {
  */
 export function isKnownRetryableSyncTransportInterruption(error: unknown): boolean {
   if (
-    isSyncValidationRejection(error)
+    readSyncNotServableReply(error) !== null
+    || isSyncValidationRejection(error)
     || didSyncPeerRespond(error)
     || error instanceof SyncNotSentError
     || isChainRpcTransportError(error)
@@ -217,6 +230,8 @@ export function isSyncBackoffWorthyError(error: unknown): boolean {
   // request we held back, names the graph, and a graph can be called
   // "closed-beta" or "presets".
   if (isSyncDenied(error) || error instanceof SyncNotSentError) return false;
+  // The peer answered: it cannot serve this one request now. That holds the graph, not the peer.
+  if (readSyncNotServableReply(error) !== null) return false;
 
   if (
     isSyncTransportFailure(error)

@@ -30,7 +30,7 @@ import { createRemoteQueryHandler } from "./remote-query-handler.js";
 import { observedReadAuthorityDecision } from './internal/context-graph-authority/unanswered-authority-read.js';
 import { resolveSharedMemoryAdmission, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed, type SwmReadAdmission } from './swm-read-admission.js';
 import { syncReconcilerEnabled, syncOnConnectEnabled, durableSyncEnabled } from './internal/lifecycle-sync-policy.js';
-import { startRecentSharedMemoryPullsIfEnabled } from './recent-shared-memory-pull-runtime.js';
+import { startRecentSharedMemoryPullsIfEnabled, type RecentSharedMemoryPullAgent } from './recent-shared-memory-pull-runtime.js';
 import { emptySwmRecoveryResult } from './sync/shared-memory-completion.js';
 
 import { createRandomSamplingEligibilityResolver } from './random-sampling-eligibility.js';
@@ -176,7 +176,7 @@ import {
   type SyncPageResult,
 } from './sync/requester/page-fetch.js';
 import {
-  describeSyncPeerGraphHold, observeSyncPageFetch, syncPeerGraphHoldScope, syncPeerGraphHoldsFor, SyncPeerGraphHeldError,
+  describeSyncPeerGraphHold, trackSyncWalk, syncPeerGraphHoldsFor,
 } from './sync/requester/peer-graph-holds.js';
 import { sharedMemoryPeerDeliveriesFor } from './sync/shared-memory-peer-deliveries.js';
 import {
@@ -3152,9 +3152,15 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       queueSync: (remotePeer, onError) => this.queueSyncFromPeerOnConnect(remotePeer, onError),
     };
     this.node.libp2p.addEventListener('connection:open', (evt) => {
-      void peerEvents.run(() => syncOpenedPeerConnection({
-        ports: connectionSyncPorts, session: peerEvents, ctx, log: this.log,
-      }, evt.detail), (error) => handleSyncError(evt.detail.remotePeer.toString(), error));
+      void peerEvents.run(() => {
+        // Before the sync it queues: the peer may answer now what it refused before.
+        if (!connectionSyncPorts.isRedundantConnection(evt.detail)) {
+          syncPeerGraphHoldsFor(this).peerConnected(evt.detail.remotePeer.toString());
+        }
+        return syncOpenedPeerConnection({
+          ports: connectionSyncPorts, session: peerEvents, ctx, log: this.log,
+        }, evt.detail);
+      }, (error) => handleSyncError(evt.detail.remotePeer.toString(), error));
     }, { signal });
 
     this.node.libp2p.addEventListener('connection:close', (evt) => {
@@ -3278,7 +3284,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     } else {
       this.log.warn(ctx, `Skipping periodic sync reconciler startup (DKG_SYNC_RECONCILER_ENABLED=0)`);
     }
-    this.recentSharedMemoryPulls = startRecentSharedMemoryPullsIfEnabled(this); // #3251
+    this.recentSharedMemoryPulls = startRecentSharedMemoryPullsIfEnabled(this.config, this.recentSharedMemoryPullPortsV1(), this.node.stopSignal ?? undefined); // #3251
 
     // A.4-lite+: keep a small set of Core nodes warm (connection pinned +
     // auto-redialed by libp2p) so catch-up / chain reconciliation never pays
@@ -5584,12 +5590,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       maxAcceptedQuads,
       maxAcceptedHeapBytesEstimate,
     } = options;
-    // A whole-graph fetch this peer could not serve is not sent again until its
-    // hold ends. Every caller comes through here, so every caller is covered.
     const holds = syncPeerGraphHoldsFor(this);
-    const holdScope = syncPeerGraphHoldScope({ includeSharedMemory, phase, assetUals, recovery, sinceBatchId });
-    const held = holdScope === undefined ? undefined : holds.current(remotePeerId, contextGraphId, holdScope);
-    if (held) return Promise.reject(new SyncPeerGraphHeldError(held));
+    const report = (hold: Parameters<typeof describeSyncPeerGraphHold>[0]) => this.log.warn(ctx, describeSyncPeerGraphHold(hold));
+    const walk = trackSyncWalk(holds, remotePeerId, contextGraphId, {
+      includeSharedMemory, phase, assetUals, recovery, sinceBatchId,
+      userStarted: activeSyncAdmissionSource() === 'catchup-foreground',
+    }, report);
+    if (walk.heldAtStart) return Promise.reject(walk.heldAtStart);
     const effectiveWorkAdmission = workAdmission ?? composeSyncWorkAdmission({
       deadline,
       fetchSharingIdentity: defaultPageFetchSharingIdentity,
@@ -5683,6 +5690,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     let entry!: InFlightSyncPageFetch;
     let coalescingLane: Map<string, InFlightSyncPageFetch> | undefined;
     const sharedFetch = fetchSyncPages({
+      pageHold: walk.page,
       ctx,
       remotePeerId,
       contextGraphId,
@@ -5776,10 +5784,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // Observing it keeps that from becoming unhandled while failures still
     // reach active waiters through the original promise; a peer that could not
     // serve a whole-graph durable fetch is held for it.
-    void observeSyncPageFetch(
-      holds, { peerId: remotePeerId, contextGraphId, scope: holdScope }, sharedFetch,
-      (hold) => this.log.warn(ctx, describeSyncPeerGraphHold(hold)),
-    );
+    void walk.observe(sharedFetch);
     entry = { promise: sharedFetch, controller, waiters: 0, ownerSource: pageFetchSource };
     if (coalescingKey && fetchSharingIdentity) {
       coalescingLane = inFlight.get(fetchSharingIdentity);
@@ -6506,6 +6511,27 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }),
       { source: 'swm-recovery' },
     );
+  }
+
+  /** Compiler-checked boundary for the safety-net scheduler's protected dependencies. */
+  recentSharedMemoryPullPortsV1(this: DKGAgent): RecentSharedMemoryPullAgent {
+    return {
+      node: this.node, subscribedContextGraphs: this.subscribedContextGraphs,
+      networkAdmissionCoordinator: this.networkAdmissionCoordinator,
+      eventBus: this.eventBus, log: this.log, localAgents: this.localAgents,
+      resolveOwnerPeer: async (id, signal) => (await resolveBoundedCuratorSyncPeer(
+        this, this.preferredSyncPeers, id, { signal },
+      )).peerId,
+      isPrivateContextGraph: id => this.isPrivateContextGraph(id),
+      isCuratorOf: id => this.isCuratorOf(id),
+      getCgMeta: id => this.getCgMeta(id),
+      graphOwnerConnectionPortsV1: () => this.graphOwnerConnectionPortsV1(),
+      canUseSharedMemoryForContextGraph: id => this.canUseSharedMemoryForContextGraph(id),
+      selectCatchupPeers: peers => this.selectCatchupPeers(peers),
+      rfc64LegacySwmGossipAllowedForContextGraph: id => this.rfc64LegacySwmGossipAllowedForContextGraph(id),
+      syncSharedMemoryFromPeerDetailed: (peer, ids, options) => this.syncSharedMemoryFromPeerDetailed(peer, ids, options),
+      requestRfc64CatalogHeadReplaysFromConnectedPeersV1: (id, signal) => this.requestRfc64CatalogHeadReplaysFromConnectedPeersV1(id, signal),
+    };
   }
 
   /**
@@ -7410,7 +7436,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const current = this.subscribedContextGraphs.get(contextGraphId);
     if (!current?.subscribed || stopping()) return 'stop';
     this.subscribeToContextGraph(contextGraphId, {
-      persist: false,
+      activity: false, persist: false,
       syncMode: current.syncMode,
     });
     this.persistLocalNodeMembership(contextGraphId, 'rehydrated-subscription');

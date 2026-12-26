@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { DKGAgent } from '../src/index.js';
+import { syncPeerGraphHoldsFor } from '../src/sync/requester/peer-graph-holds.js';
 import { DKGEvent } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { peerIdFromString } from '@libp2p/peer-id';
@@ -245,6 +246,9 @@ describe('p2p resilience hooks', () => {
         };
 
         const remotePeer = freshPeerIdString();
+        const holds = syncPeerGraphHoldsFor(agent);
+        holds.refused({ peerId: remotePeer, contextGraphId: 'big', phase: 'data', selection: 'full', stage: 'start' },
+          { reason: 'store-deadline' });
         agent.node.libp2p.dispatchEvent(new CustomEvent('connection:open', {
           detail: {
             remotePeer: { toString: () => remotePeer },
@@ -260,6 +264,8 @@ describe('p2p resilience hooks', () => {
           await new Promise(r => setTimeout(r, 25));
         }
         expect(calls).toContain(remotePeer);
+        // The peer may have been restarted: what it refused before is asked again.
+        expect(holds.snapshot()).toEqual([]);
       } finally {
         await agent.stop().catch(() => {});
       }

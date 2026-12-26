@@ -260,7 +260,7 @@ describe('E2E: a member\'s write reaches another member of a registered curated 
       log: { debug(...args: unknown[]): void };
     };
     await member2Internals.recentSharedMemoryPulls?.close();
-    const safetyNet = startRecentSharedMemoryPulls(member2, {
+    const safetyNet = startRecentSharedMemoryPulls(member2.recentSharedMemoryPullPortsV1(), {
       intervalMs: SAFETY_NET_INTERVAL_MS,
       tickMs: SAFETY_NET_TICK_MS,
       activityWindowMs: SAFETY_NET_ACTIVITY_WINDOW_MS,
