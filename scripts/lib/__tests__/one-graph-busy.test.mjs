@@ -171,6 +171,9 @@ test('a pause of the transfer counts with its whole length, whenever the log cou
   }
   // The pause ends when the graph turns out complete, not at the end of the watch, and it counts up to there.
   assert.deepEqual(still([...work, pass('15:01:57', 17), pass('15:02:41', 0)].join('\n'), '15:02:46'), { ms: 45_000, missing: 17, of: 24 });
+  // An operation that logs again after the next admission took the slot, or one that runs both, leaves the pause as it is.
+  assert.deepEqual(still(`${STOPPED_LOG}\n2026-12-26 15:03:19 sync bbbb [DKGAgent] Exact batch committed asset=6 committedAssets=7`, '15:03:40'), { ms: 82_000, missing: 17, of: 24 });
+  assert.deepEqual(still(STOPPED_LOG.replace('sync cccc', 'sync bbbb'), '15:03:40'), { ms: 82_000, missing: 17, of: 24 });
   // What the log or a reading shows after the watch had ended does not shorten a pause before that.
   const later = `${STOPPED_LOG}\n2026-12-26 15:03:19 sync bbbb [DKGAgent] Exact batch committed asset=6 committedAssets=7`;
   assert.deepEqual(still(later, '15:03:10'), { ms: 74_000, missing: 17, of: 24 });

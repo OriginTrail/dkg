@@ -479,16 +479,26 @@ export function transferHistory(logText, admissions, { isTransfer, graph, assets
 }
 
 /**
+ * The transfer's admissions by the moment `until`, each with the start and the
+ * end of the last evidence that it was at work ({ at, from, to }; its own log
+ * second without any). There is one general slot, so an admission has left it when
+ * the next one takes it: what its operation logs after that does not count.
+ */
+function lastSeenAtWork({ admissions, work }, until) {
+  const own = admissions.filter(admission => admission.at <= until);
+  return own.map(({ at, ctx }, i) => work.get(ctx)
+    .filter(seen => (own[i + 1] ? seen.from < own[i + 1].at : seen.from <= until))
+    .reduce((last, seen) => ({ at, from: Math.max(last.from, seen.from), to: Math.max(last.to, seen.to) }), { at, from: at, to: at + 999 }));
+}
+
+/**
  * The large transfer's life on the node by the moment `until`: from its first
  * admission to the last evidence that it was still at work. Returns
  * { from, to, admissions } or null.
  */
-export function transferLifetime({ admissions, work }, until = Infinity) {
-  const own = admissions.filter(admission => admission.at <= until);
-  if (own.length === 0) return null;
-  let to = own.at(-1).at + 999;
-  for (const { ctx } of own) for (const seen of work.get(ctx)) if (seen.from <= until) to = Math.max(to, seen.to);
-  return { from: own[0].at, to, admissions: own.length };
+export function transferLifetime(history, until = Infinity) {
+  const seen = lastSeenAtWork(history, until);
+  return seen.length === 0 ? null : { from: seen[0].at, to: seen.at(-1).to, admissions: seen.length };
 }
 
 /** How many assets of the large graph the node still missed at the moment `by`: the last count by then ({ at, missing, of }), or null. */
@@ -506,15 +516,13 @@ export function assetsMissing({ counts }, by = Infinity) {
  * pause's end (null without one) and ms 0 when it never stood still, or null
  * when the log gives no count by `until`.
  */
-export function transferStandstill({ admissions, work, counts }, until) {
-  const known = counts.filter(count => count.at <= until);
+export function transferStandstill(history, until) {
+  const known = history.counts.filter(count => count.at <= until);
   if (known.length === 0) return null;
   const complete = known.find(count => count.missing === 0)?.at ?? until;
-  const own = admissions.filter(admission => admission.at <= until);
   let longest = { ms: 0, missing: 0, of: known[0].of };
-  own.forEach((admission, i) => {
-    const from = work.get(admission.ctx).reduce((last, seen) => (seen.from <= until ? Math.max(last, seen.from) : last), admission.at);
-    const to = Math.min(own[i + 1]?.at ?? until, complete);
+  lastSeenAtWork(history, until).forEach(({ from }, i, seen) => {
+    const to = Math.min(seen[i + 1]?.at ?? until, complete);
     const counted = known.findLast(count => count.missing > 0 && count.at <= to);
     if (to - from > longest.ms) longest = { ms: to - from, missing: counted?.missing ?? null, of: known[0].of };
   });
