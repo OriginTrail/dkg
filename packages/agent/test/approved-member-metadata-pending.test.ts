@@ -293,7 +293,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
     it('is what a request of the node\'s own comes to as well, which then counts as sent', async () => {
       const { member, address } = await approvedMember();
       vi.spyOn(member, 'ensureProfilePublished').mockResolvedValue(undefined);
-      const recorded = vi.spyOn(member, 'setAutomaticJoinRequestPending');
+      const recorded = vi.spyOn(member, 'setRequesterJoinRequestPending');
       const automatic = { isNext: () => true, isWanted: () => true };
 
       await expect(member.forwardAutomaticJoinRequest(CONTEXT_GRAPH, address, CURATOR_PEER, automatic)).resolves.toEqual({

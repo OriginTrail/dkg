@@ -167,3 +167,46 @@ export interface AutomaticJoinRequest {
   /** Asked right before it goes out: whether the graph still waits for it. */
   readonly isWanted: () => boolean;
 }
+
+/** Who sends a request: the user by hand, or the node by itself. */
+export type JoinRequestBy = { readonly kind: 'manual' } | ({ readonly kind: 'automatic' } & AutomaticJoinRequest);
+
+/** What goes on record for a request, or why the node does not send it. */
+export type PendingJoinRequest =
+  | { readonly kind: 'pending'; readonly state: RequesterJoinRequestState }
+  | AutomaticJoinRequestDropped;
+
+/**
+ * The one rule for a request that is about to go out, given the state it
+ * replaces and all of the node's requests for the graph. The user's own replaces
+ * anything. One that the node sends by itself never replaces a decision, which
+ * may have arrived while the request was prepared, nor an open request by
+ * another one, and `isNext` has the last word, on what the user asked for until
+ * now. One of the user's stays their choice of agent (`manual-retry`), and one
+ * that goes to one more node of the curator stays with the others.
+ */
+export function pendingJoinRequest(
+  request: Pick<RequesterJoinRequestState, 'requestGeneration' | 'issuedAtMs'> & { readonly curatorPeerId: string; readonly sentAt: number },
+  by: JoinRequestBy,
+  previous: RequesterJoinRequestState | null,
+  requests: readonly RequesterJoinRequestSummary[],
+): PendingJoinRequest {
+  if (by.kind === 'manual') {
+    return { kind: 'pending', state: { ...request, status: 'pending', origin: 'manual', choice: nextUserChoice(requests) } };
+  }
+  if (previous !== null && previous.status !== 'pending') return { kind: 'decided', status: previous.status };
+  if (!by.isNext(requests)) return { kind: 'superseded' };
+  if (previous !== null && previous.requestGeneration !== request.requestGeneration) return { kind: 'unrepeatable' };
+  const sentBefore = previous?.sentToPeerIds ?? (previous?.curatorPeerId === undefined ? [] : [previous.curatorPeerId]);
+  const sentToPeerIds = [...new Set([...sentBefore, request.curatorPeerId])];
+  return {
+    kind: 'pending',
+    state: {
+      ...request,
+      status: 'pending',
+      origin: previous === null || previous.origin === 'automatic' ? 'automatic' : 'manual-retry',
+      ...(sentToPeerIds.length > 1 ? { sentToPeerIds } : {}),
+      ...(previous?.choice === undefined ? {} : { choice: previous.choice }),
+    },
+  };
+}

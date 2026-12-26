@@ -225,7 +225,9 @@ export const unconditionally: AutomaticJoinRequest = { isNext: always, isWanted:
 /** Puts a request on record as one that the node sends by itself, without sending it. */
 export const startAutomatic = (
   agent: DKGAgent, contextGraphId: string, address: string, generation: string, curatorPeerId: string,
-) => agent.setAutomaticJoinRequestPending(contextGraphId, address, generation, curatorPeerId, unconditionally);
+) => agent.setRequesterJoinRequestPending(
+  contextGraphId, address, generation, curatorPeerId, undefined, { kind: 'automatic', ...unconditionally },
+);
 
 /** The curator's node cannot read its chain until this is restored, so it leaves each decision to its user. */
 export const withoutChain = (curator: DKGAgent) => vi.spyOn(curator, 'resolveSwmRegisteredAuthority')
