@@ -211,6 +211,7 @@ it('runs one live pass of a registered graph after its subscription, and none fo
   internals.subscribedContextGraphs.set('registered', { subscribed: true, onChainId: '7' });
   internals.subscribedContextGraphs.set('not-registered', { subscribed: true });
   internals.subscribedContextGraphs.set('left', { subscribed: false, onChainId: '8' });
+  internals.subscribedContextGraphs.set(SYSTEM_CONTEXT_GRAPHS.AGENTS, { subscribed: true, onChainId: '9' });
   const run = vi.spyOn(agent, 'executeVmReconcileForCg').mockResolvedValue({} as never);
   // Nothing is queued before the node has started its reconciler.
   expect(agent.requestVmReconcilePassAfterSubscribe('registered')).toBe(false);
