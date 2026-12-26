@@ -16,7 +16,7 @@ import { BlazegraphStore, OxigraphStore, type TripleStore } from '@origintrail-o
 import { DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { DKGAgent } from '../src/index.js';
-import { LocalContextGraphRegistrationStatusStore, type SentRegistrationRecord } from '../src/local-context-graph-registration-status.js';
+import { endPendingContextGraphRegistration, LocalContextGraphRegistrationStatusStore, type SentRegistrationRecord } from '../src/local-context-graph-registration-status.js';
 
 type End = 'mined' | 'refused for its nonce' | 'no answer';
 
@@ -984,6 +984,19 @@ describe('the record of a sent registration', () => {
     expect(await statuses.readSent(ID)).toBeUndefined();
     await statuses.keepSent(ID, record);
     expect(await statuses.readSent(ID)).toEqual(record);
+  });
+
+  it.each([
+    ['the same transaction', {}, 'unregistered'],
+    ['one of another wallet with that nonce', { from: '0xBb' }, 'pending'],
+    ['one on another chain with that nonce', { chainId: 'base:8453' }, 'pending'],
+  ])('ends the pending mark only for its own transaction: %s', async (_case, other, left) => {
+    const { statuses } = open();
+    const kept = { ...record, ...other };
+    await statuses.set(ID, 'pending');
+    await statuses.keepSent(ID, kept);
+    await endPendingContextGraphRegistration(ID, record, statuses, (step) => step());
+    expect([await statuses.read(ID), await statuses.readSent(ID)]).toEqual([left, left === 'pending' ? kept : undefined]);
   });
 
   it.each([['with updates', true], ['without updates', false]])('keeps the graph pending until this node changes the status itself, in a store %s', async (_case, updates) => {

@@ -46,12 +46,14 @@ describe('the transaction of a registration, before it is sent', () => {
     fakeClock();
     const { adapter, sent } = simulatedWalletChain();
     const storeIsDown = new Error('the store is down');
+    const beforeBroadcast = vi.fn(async (_registration: SentContextGraphRegistration) => { throw storeIsDown; });
 
-    const { error } = await settled(adapter.createOnChainContextGraph({
-      ...PARAMS, beforeBroadcast: async () => { throw storeIsDown; },
-    }));
+    const { error } = await settled(adapter.createOnChainContextGraph({ ...PARAMS, beforeBroadcast }));
 
     expect(error).toBe(storeIsDown);
+    expect(beforeBroadcast).toHaveBeenCalledTimes(1);
+    const { to, nonce } = ethers.Transaction.from(beforeBroadcast.mock.calls[0]![0].signedTx);
+    expect([to, nonce]).toEqual([ethers.getAddress(`0x${'cc'.repeat(20)}`), 13]);
     expect(classifyContextGraphRegistrationFailure(error)).toBe('definitive-failure');
     expect(sent()).toEqual(['12 approve']);
   });
@@ -403,28 +405,31 @@ interface Endpoint {
   /** The wallet's count and the newest graph at the finalized block. */
   count?: number;
   newest?: bigint;
-  /** The same at the latest block, which can still be replaced. */
-  latestCount?: number;
   chainId?: bigint;
   finalized?: 'missing' | 'refused';
 }
 
-/** An adapter with these endpoints. */
+/** An adapter with these endpoints. Each has a finalized block of its own, and `asked` has the block of every read beside it. */
 function endpoints(...list: Endpoint[]): any {
   const adapter: any = new EVMChainAdapter({ ...minimalConfig(), chainId: 'gnosis:100' });
   adapter.init = async () => {};
-  adapter.providers = list.map(({ count = 0, newest = 0n, latestCount = 99, chainId = 100n, finalized }) => ({
+  const asked: Array<{ own: number; block: number }> = adapter.asked = [];
+  adapter.providers = list.map(({ count = 0, newest = 0n, chainId = 100n, finalized }, index) => ({
     getNetwork: async () => ({ chainId }),
     getBlock: async (tag: string) => {
       if (tag !== 'finalized') return { number: 200 };
       if (finalized === 'refused') throw new Error('unknown block tag');
-      return finalized === 'missing' ? null : { number: 150 };
+      return finalized === 'missing' ? null : { number: 150 + index };
     },
     getTransactionCount: async (address: string, block: number) => {
       expect(address).toBe(WALLET);
-      return block === 150 ? count : latestCount;
+      asked.push({ own: 150 + index, block });
+      return count;
     },
-    newestAt: async (block: number) => (block === 150 ? newest : 999n),
+    newestAt: async (block: number) => {
+      asked.push({ own: 150 + index, block });
+      return newest;
+    },
   }));
   adapter.validatedRpcEndpoint = (provider: unknown) => ({ providerForRequest: async () => provider });
   adapter.contracts = { contextGraphStorage: {} };
@@ -435,7 +440,14 @@ function endpoints(...list: Endpoint[]): any {
 }
 
 describe('whether a sent registration can still be mined', () => {
-  const read = (...list: Endpoint[]) => endpoints(...list).readFinalizedRegistryPastNonce({ from: WALLET, nonce: NONCE });
+  const read = async (...list: Endpoint[]) => {
+    const adapter = endpoints(...list);
+    const answer = await adapter.readFinalizedRegistryPastNonce({ from: WALLET, nonce: NONCE });
+    for (const { own, block } of adapter.asked) expect(block).toBe(own);
+    // Both reads of every endpoint that has used the nonce.
+    if (answer !== null) expect(adapter.asked.length).toBeGreaterThan(list.length);
+    return answer;
+  };
 
   it.each<[string, Endpoint[], bigint | null]>([
     ['its nonce is used in a finalized block', [{ count: 13, newest: 40n }], 40n],
