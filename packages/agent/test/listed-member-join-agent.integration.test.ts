@@ -249,6 +249,15 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await chosen()).toBe(second);
     await agent.setRequesterJoinRequestPending(graph, second, generation(5), 'curator');
     expect((await agent.readRequesterJoinRequestSummaries(graph, [address, second])).map(({ choice }) => choice)).toEqual([3, 4]);
+    // An approval keeps the place of its request: the later choice stays, whichever of the two is approved first.
+    setBack(5);
+    await agent.setRequesterJoinRequestPending(graph, address, generation(6), 'curator');
+    setBack(6);
+    await agent.setRequesterJoinRequestPending(graph, second, generation(7), 'curator');
+    for (const [approved, digit] of [[second, 7], [address, 6]] as const) {
+      expect(await agent.decideRequesterJoinRequest(graph, approved, generation(digit), 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+      expect(await chosen()).toBe(second);
+    }
   }, 60_000);
 
   it('lets each peer decide that it sent the request to, but none that the user replaced', async () => {
