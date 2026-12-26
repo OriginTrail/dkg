@@ -346,6 +346,14 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await decide(other)).toMatchObject({ kind: 'approved' });
   }, 60_000);
 
+  it('tells why a request did not go out when sending it throws', async () => {
+    const { agent, address } = await startNode('Member', sharedChain());
+    vi.spyOn(agent, 'ensureProfilePublished').mockResolvedValue(undefined);
+    vi.spyOn(agent, 'forwardAutomaticJoinRequest').mockRejectedValue(new Error('the store is closed'));
+    expect(await agent.sendListedMemberJoin(`${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`, address, 'curator', unconditionally))
+      .toEqual({ kind: 'failed', reason: 'the store is closed' });
+  }, 60_000);
+
   it('lets each peer decide that it sent the request to, but none that the user replaced', async () => {
     const { agent, address } = await startNode('Member', sharedChain());
     const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
