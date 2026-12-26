@@ -303,6 +303,11 @@ describe('an extension whose answer was lost', () => {
 
   /** What the listing says of the running epoch. */
   const listing = async (s: Seller) => s.offers!.listingOf(A, (await chain.getEpochTimes()).epoch);
+  /** The chain, or an endpoint of it that is behind, shows the end epoch from before the first extension. */
+  const showsOldEnd = () => {
+    const context = chain.getKnowledgeAssetUpdateContext.bind(chain);
+    return vi.spyOn(chain, 'getKnowledgeAssetUpdateContext').mockImplementation(async (kaId) => ({ ...await context(kaId), endEpoch: BigInt(sent[0]!.endEpoch) }));
+  };
   /** Somebody else extends the asset, for the same term. */
   const extendedByAnother = () => MockChainAdapter.prototype.extendKnowledgeAssetLifetime.call(mock, BigInt(sent[0]!.kaId), TERM_EPOCHS);
 
@@ -395,27 +400,72 @@ describe('an extension whose answer was lost', () => {
     await nextRun(s);
     expect(await recordOnDisk()).not.toHaveProperty('extending');
     const count = published.length;
-    const context = chain.getKnowledgeAssetUpdateContext.bind(chain);
-    vi.spyOn(chain, 'getKnowledgeAssetUpdateContext').mockImplementation(async (kaId) => ({ ...await context(kaId), endEpoch: BigInt(sent[0]!.endEpoch) }));
+    const behind = showsOldEnd();
     await nextRun(s);
     const again = await restarted();
     expect(sent).toHaveLength(1);
     expect(published).toHaveLength(count);
     expect(await listing(again)).toMatchObject({ listed: true, validUntilEpoch: sent[0]!.endEpoch + TERM_EPOCHS });
     // The next one goes out in its time.
+    behind.mockRestore();
     for (let i = 0; i < TERM_EPOCHS; i++) mock.__advanceEpoch();
     await nextRun(again);
     expect(sent).toHaveLength(2);
   });
 
+  it('is followed by another one before the offer ends when the chain goes on showing the old end epoch', async () => {
+    const s = await extended();
+    await mine();
+    await nextRun(s);
+    expect(await listing(s)).toMatchObject({ listed: true, validUntilEpoch: sent[0]!.endEpoch + TERM_EPOCHS });
+    // Its block was replaced by one without it.
+    showsOldEnd();
+    mock.__advanceEpoch();
+    await nextRun(s);
+    expect(sent).toHaveLength(1);
+    mock.__advanceEpoch();
+    expect((await chain.getEpochTimes()).epoch).toBe(sent[0]!.endEpoch);
+    const again = await restarted();
+    expect(sent).toHaveLength(2);
+    expect(await listing(again)).toHaveProperty('problem');
+  });
+
+  it('is not added a second time to an end epoch that has it already, when the node was off until the next one is due', async () => {
+    await extended();
+    const { epoch } = await chain.getEpochTimes();
+    await mine();
+    for (let i = 0; i < TERM_EPOCHS; i++) mock.__advanceEpoch();
+    const answer = chain.getKnowledgeAssetExtensionOutcome;
+    Object.assign(chain, { getKnowledgeAssetExtensionOutcome: async () => { throw new Error('no endpoint answers'); } });
+    const s = await restarted();
+    expect(sent).toHaveLength(1);
+    Object.assign(chain, { getKnowledgeAssetExtensionOutcome: answer });
+    await nextRun(s);
+    expect(await listing(s)).toMatchObject({ validUntilEpoch: sent[0]!.endEpoch + TERM_EPOCHS });
+    expect(await s.offers!.extensionsIn(epoch)).toEqual({ extended: 1, trac: 12n });
+    // So the next one goes out, once, for the epochs after it.
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.endEpoch).toBe(sent[0]!.endEpoch + TERM_EPOCHS);
+    await extendedByAnother();
+    outcome = { mined: { hash: sent[1]!.txHashes[0]!, epoch: epoch + TERM_EPOCHS } };
+    await nextRun(s);
+    expect(await listing(s)).toMatchObject({ validUntilEpoch: sent[0]!.endEpoch + 2 * TERM_EPOCHS });
+    expect(sent).toHaveLength(2);
+  });
+
   it('is not counted when no receipt is left and the asset moved by less than it adds: somebody else extended it', async () => {
     const s = await extended();
+    mock.__advanceEpoch();
+    mock.__advanceEpoch();
     await MockChainAdapter.prototype.extendKnowledgeAssetLifetime.call(mock, BigInt(sent[0]!.kaId), 5);
     outcome = { mined: { hash: sent[0]!.txHashes[0]!, endEpoch: sent[0]!.endEpoch + 5 } };
     await nextRun(s);
     expect(await s.offers!.extensionsIn((await chain.getEpochTimes()).epoch)).toEqual({ extended: 0, trac: 0n });
     expect(await listing(s)).toMatchObject({ listed: true, validUntilEpoch: sent[0]!.endEpoch + 5 });
     expect(await recordOnDisk()).not.toHaveProperty('extending');
+    // An endpoint that is behind has none sent for it, either.
+    showsOldEnd();
+    await nextRun(s);
     expect(sent).toHaveLength(1);
   });
 
@@ -453,7 +503,7 @@ describe('an extension whose answer was lost', () => {
       await s.offers!.run();
       expect(s.offers!.publishedOf(A)!.offer.nextPricePerUnit).toBe(price);
       expect(sent).toHaveLength(1);
-      expect(await listing(s)).toMatchObject({ listed: true, problem: 'error', message: expect.stringContaining('cannot be read, so no other one is sent') });
+      expect(await listing(s)).toMatchObject({ listed: true, problem: 'error', message: expect.stringMatching(/cannot be read, so no other one is sent before .*seller-offers-by-graph\.json in the node's folder/) });
       expect((await recordOnDisk()).extending).toEqual(damaged);
     }
     // It was mined after all: the asset is stored for longer, and the next extension goes out in its time.
@@ -464,5 +514,21 @@ describe('an extension whose answer was lost', () => {
     for (let i = 0; i < TERM_EPOCHS; i++) mock.__advanceEpoch();
     await nextRun(s);
     expect(sent).toHaveLength(2);
+  });
+
+  it("is followed by another one, and the log says so, in the asset's last epoch, when its record is damaged", async () => {
+    await extended();
+    const file = join(dir, 'seller-offers-by-graph.json');
+    const kept = JSON.parse(await readFile(file, 'utf8'));
+    kept['test-marketplace'][A].extending = { signedTx: 5 };
+    await writeFile(file, JSON.stringify(kept));
+    mock.__advanceEpoch();
+    const s = await restarted();
+    expect(sent).toHaveLength(1);
+    expect(logs.join('\n')).not.toContain('another one is sent');
+    mock.__advanceEpoch();
+    await nextRun(s);
+    expect(sent).toHaveLength(2);
+    expect(logs).toContainEqual(expect.stringMatching(/cannot be read, and epoch \d+ is the asset's last: another one is sent, and if the first is mined, too, both are paid/));
   });
 });

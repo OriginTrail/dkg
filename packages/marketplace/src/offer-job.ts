@@ -17,8 +17,9 @@
  *      fewer left, the same signed one goes again, which is paid once at
  *      most. When it can't go out, is not mined by the next epoch, or its
  *      record can't be read, the run goes on, and Operate says why. What an
- *      extension reached is kept, too: an endpoint that is behind has no
- *      second one sent.
+ *      extension reached is kept, too, and counts in the epoch it was paid
+ *      in and the next: an endpoint that is behind has no second one sent.
+ *      After that the chain alone counts, so no offer ends unnoticed.
  *   3. The offer the seller would sign now: its settings, this epoch's price
  *      and the next's, and the asset's end epoch (for a new asset,
  *      `TERM_EPOCHS` from now). The schedule published is kept while it
@@ -41,7 +42,7 @@
  * hour. A seller without a published offer is not listed. Runs take turns,
  * and the seller starts them beside its landing tick, never inside it.
  */
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import {
   SERVICE_CLASS_INFERENCE,
@@ -184,9 +185,17 @@ interface AssetRecord {
    * or it can't be mined. One that cannot be read is kept as it is, and holds back the next. Older releases leave it out.
    */
   extending?: unknown;
-  /** The end epoch the last extension that was mined gave the asset: an endpoint that shows less is behind. */
-  storedThrough?: number;
+  reached?: Reached;
 }
+
+/** The end epoch the asset's last extension gave it, and the epoch that was in (`stillCounts`). */
+interface Reached {
+  endEpoch: number;
+  epoch: number;
+}
+
+/** Whether an endpoint that shows less than `reached` may only be behind: from the second epoch after it, the chain alone counts. */
+const stillCounts = (reached: Reached, epoch: number) => epoch <= reached.epoch + 1;
 
 type SentExtension = SentKnowledgeAssetExtension & { epoch: number };
 
@@ -249,17 +258,17 @@ function recordsOf<O extends SignedOffer>(kind: OfferKind<{ serviceId: string },
   if (!isObject(value)) throw new Error(`${where} holds no offers by service`);
   const records: Record<string, AssetRecord> = {};
   for (const [serviceId, record] of Object.entries(value)) {
-    const { kaId, offer, pending, extending, storedThrough } = isObject(record) ? record : ({} as Record<string, unknown>);
+    const { kaId, offer, pending, extending, reached } = isObject(record) ? record : ({} as Record<string, unknown>);
     const read = kind.readBack(offer);
     if (typeof kaId !== 'string' || !/^[1-9]\d*$/.test(kaId) || !read || read.serviceId !== serviceId) {
       throw new Error(`${where} holds no published offer for ${serviceId}`);
     }
     if (extending !== undefined && extending !== null && !isSentExtension(extending)) {
-      log?.(`[marketplace] ${where} the extension sent for ${serviceId}'s offer cannot be read: no other one is sent while it may still be mined`);
+      log?.(`[marketplace] ${where} the extension sent for ${serviceId}'s offer cannot be read: no other one is sent before the asset's last epoch`);
     }
     records[serviceId] = {
       kaId, offer: kind.toWire(read), ...(pending === undefined ? {} : { pending }), extending: extending ?? undefined,
-      ...(Number.isSafeInteger(storedThrough) ? { storedThrough: storedThrough as number } : {}),
+      ...(isObject(reached) && Number.isSafeInteger(reached.endEpoch) && Number.isSafeInteger(reached.epoch) ? { reached: reached as unknown as Reached } : {}),
     };
   }
   return records;
@@ -447,7 +456,7 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
   ): Promise<Error | undefined> {
     const kind = this.kind;
     const sent = sentOf(this.records[serviceId]);
-    const extended = sent && await this.settleExtension(serviceId, sent);
+    const extended = sent && await this.settleExtension(serviceId, sent, times.epoch);
     let unsent: Error | undefined;
     let record = this.records[serviceId];
     if (record?.pending !== undefined) {
@@ -462,8 +471,9 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
     if (record) {
       const kaId = BigInt(record.kaId);
       const { endEpoch } = await this.deps.chain.getKnowledgeAssetUpdateContext(kaId);
-      // An endpoint behind the one with the receipt still has the old end epoch, in this run and in those after it.
-      validUntilEpoch = Math.max(Number(endEpoch), typeof extended === 'number' ? extended : 0, record.storedThrough ?? 0);
+      // An endpoint behind the one with the receipt still has the old end epoch, in this run and in those soon after it.
+      const { reached } = record;
+      validUntilEpoch = Math.max(Number(endEpoch), typeof extended === 'number' ? extended : 0, reached && stillCounts(reached, times.epoch) ? reached.endEpoch : 0);
       if (validUntilEpoch < times.epoch) {
         // Buyers drop it already; one the settings still name is stuck there.
         if (!service) return undefined;
@@ -475,9 +485,11 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
       // It was sent for the term that was running out: with a longer one, it was mined, or isn't needed.
       if (unreadable && !short) await this.save(serviceId, record, null);
       if (due && extended === 'open') unsent = await this.sendAgain(serviceId, sent!, validUntilEpoch, times.epoch);
-      else if (due && unreadable) {
-        unsent = new Error(`an extension of ${serviceId}'s offer was sent and its record in ${this.kind.file} cannot be read, so no other one is sent: once the wallet has no transaction waiting, stop the node, remove the record's "extending" and start the node again`);
+      else if (due && unreadable && validUntilEpoch > times.epoch) {
+        unsent = new Error(`an extension of ${serviceId}'s offer was sent and its record cannot be read, so no other one is sent before epoch ${validUntilEpoch}, the asset's last: once the node's wallets have no transaction waiting, stop the node, remove the record's "extending" from ${join(basename(this.deps.dir), this.kind.file)} in the node's folder and start the node again`);
       } else if (due) {
+        // One payment too many at worst, for more epochs, against an offer that ends.
+        if (unreadable) this.deps.log?.(`[marketplace] the record of an extension sent for ${serviceId}'s offer cannot be read, and epoch ${times.epoch} is the asset's last: another one is sent, and if the first is mined, too, both are paid and the asset is stored for ${TERM_EPOCHS} epochs more`);
         const extension = await this.deps.chain.extendKnowledgeAssetLifetime(kaId, TERM_EPOCHS, {
           onBroadcast: (signed) => this.save(serviceId, this.records[serviceId]!, { ...signed, epoch: times.epoch }),
           onBeforeReplacementBroadcast: async ({ txHash }) => {
@@ -519,9 +531,10 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
 
   /**
    * What became of an extension sent before: the asset's end epoch once it is mined, what it paid then kept; `open`
-   * while it can still be mined, or the chain can't be asked; `undefined` once it can't be, so a new one may go.
+   * while it can still be mined, or the chain can't be asked; `undefined` once it can't be, so a new one may go. `now`
+   * is the running epoch.
    */
-  private async settleExtension(serviceId: string, sent: SentExtension): Promise<number | 'open' | undefined> {
+  private async settleExtension(serviceId: string, sent: SentExtension, now: number): Promise<number | 'open' | undefined> {
     const outcome = await this.deps.chain.getKnowledgeAssetExtensionOutcome(sent).catch((err: unknown) => {
       this.deps.log?.(`[marketplace] what became of the extension of ${serviceId}'s offer cannot be read: ${messageOf(err)}`);
       return null;
@@ -531,15 +544,17 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
       await this.save(serviceId, this.records[serviceId]!, null);
       return undefined;
     }
-    const { hash, epoch = sent.epoch, endEpoch = sent.endEpoch + TERM_EPOCHS } = outcome.mined;
+    const { hash, epoch = sent.epoch, endEpoch: shownNow } = outcome.mined;
+    // Mined before the epoch in which `sendAgain` took it for a later term: that term's end epoch has it already.
+    const reached = shownNow === undefined ? { endEpoch: sent.endEpoch + (epoch < sent.epoch ? 0 : TERM_EPOCHS), epoch } : { endEpoch: shownNow, epoch: now };
     // The asset moved by less than this one adds: somebody else's extension, and nothing this seller paid.
-    if (endEpoch < sent.endEpoch + TERM_EPOCHS) {
-      await this.save(serviceId, { ...this.records[serviceId]!, storedThrough: endEpoch }, null);
-      return endEpoch;
+    if (shownNow !== undefined && shownNow < sent.endEpoch + TERM_EPOCHS) {
+      await this.save(serviceId, { ...this.records[serviceId]!, reached }, null);
+      return shownNow;
     }
     const shown = Number((await this.deps.chain.getKnowledgeAssetUpdateContext(BigInt(sent.kaId))).endEpoch);
-    await this.keepPaid(serviceId, { epoch, kaId: sent.kaId, tokenAmount: sent.tokenAmount, endEpoch, txHash: hash }, shown);
-    return endEpoch;
+    await this.keepPaid(serviceId, { epoch, kaId: sent.kaId, tokenAmount: sent.tokenAmount, endEpoch: reached.endEpoch, txHash: hash }, reached, shown);
+    return stillCounts(reached, now) ? reached.endEpoch : shown;
   }
 
   /**
@@ -563,12 +578,14 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
    * chain cannot tell). One that cannot be kept is logged, tried again at the next run, and the run goes on. It is
    * settled once the chain shows the new end epoch: an endpoint that is behind would have the next run extend again.
    */
-  private async keepPaid(serviceId: string, extension: Omit<OfferExtension, 'serviceId'>, shown = extension.endEpoch): Promise<void> {
-    this.deps.log?.(`[marketplace] the asset of ${serviceId}'s offer is stored through epoch ${extension.endEpoch}`);
+  private async keepPaid(
+    serviceId: string, extension: Omit<OfferExtension, 'serviceId'>, { endEpoch, epoch }: Reached = extension, shown = endEpoch,
+  ): Promise<void> {
+    this.deps.log?.(`[marketplace] the asset of ${serviceId}'s offer is stored through epoch ${endEpoch}`);
     try {
       const extending = sentOf(this.records[serviceId]);
       await keepOfferExtension(this.deps.dir, { ...extension, serviceId }, extending?.txHashes);
-      if (shown > (extending?.endEpoch ?? 0)) await this.save(serviceId, { ...this.records[serviceId]!, storedThrough: extension.endEpoch }, null);
+      if (shown >= endEpoch) await this.save(serviceId, { ...this.records[serviceId]!, reached: { endEpoch, epoch } }, null);
     } catch (err) {
       this.deps.log?.(`[marketplace] what extending ${serviceId}'s offer paid was not kept: ${messageOf(err)}`);
     }
@@ -586,13 +603,13 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
 
   /**
    * Keep one service's record on disk, under its graph: written beside the file, synced, then renamed over it. An
-   * extension sent stays in it until `extending` is another one, or `null`, and so does the end epoch the last one gave
-   * the asset, until the service has another asset.
+   * extension sent stays in it until `extending` is another one, or `null`, and so does what the last one reached,
+   * until the service has another asset.
    */
   private async save(serviceId: string, record: AssetRecord, extending: unknown = this.records[serviceId]?.extending): Promise<void> {
     const before = this.records[serviceId];
-    const storedThrough = record.storedThrough ?? (before?.kaId === record.kaId ? before.storedThrough : undefined);
-    const records = { ...this.records, [serviceId]: { ...record, extending: extending ?? undefined, storedThrough } };
+    const reached = record.reached ?? (before?.kaId === record.kaId ? before.reached : undefined);
+    const records = { ...this.records, [serviceId]: { ...record, extending: extending ?? undefined, reached } };
     await writeDurably(this.file, `${JSON.stringify({ ...this.others, [this.deps.assets.contextGraphId]: records }, null, 2)}\n`);
     this.records = records;
   }
