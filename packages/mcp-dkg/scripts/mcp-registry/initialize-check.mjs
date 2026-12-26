@@ -24,6 +24,7 @@ const SECOND_PING_MS = 5_000;
  * @property {string} command Executable to start, for example `npx` or `process.execPath`.
  * @property {string[]} [args]
  * @property {Record<string, string>} [env] Added to the current environment.
+ * @property {string} [cwd] Working folder of the server. Default: the current one.
  * @property {number} [timeoutMs] Deadline for each MCP request (initialize, then ping). Default 120000.
  */
 
@@ -31,10 +32,11 @@ const SECOND_PING_MS = 5_000;
  * @param {InitializeCheckOptions} options
  * @returns {Promise<NonNullable<ReturnType<Client['getServerVersion']>>>}
  */
-export async function checkInitialize({ command, args = [], env = {}, timeoutMs = 120_000 }) {
+export async function checkInitialize({ command, args = [], env = {}, cwd, timeoutMs = 120_000 }) {
   // Stops the server by ending stdin, as MCP clients do, then with signals to
   // the whole tree: with `npx`, the server is a child of the started process.
   const owner = spawnOwnedTree(command, args, {
+    cwd,
     env: { ...process.env, ...env },
     stdio: ['pipe', 'pipe', 'inherit'],
   }, { label: 'server', stdinGraceMs: STOP_MS, graceMs: STOP_MS, killTimeoutMs: STOP_MS });
