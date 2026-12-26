@@ -96,9 +96,9 @@ describe('RFC-64 exact-set bounded planner v1', () => {
   it('carries the intended same-version replacement through withdrawal and insertion', async () => {
     const original = await plannerAsset(7n);
     const replacement = { ...original, projectionBytes: new Uint8Array([99]) };
-    const withdrawal = planNextRfc64CatalogExactSetV1([original], [replacement]);
+    const withdrawal = planNextRfc64CatalogExactSetV1([original], [replacement], 1n);
     expect(withdrawal).toEqual({ nextAssets: [], currentAsset: original, targetAsset: replacement });
-    const insertion = planNextRfc64CatalogExactSetV1(withdrawal.nextAssets, [replacement]);
+    const insertion = planNextRfc64CatalogExactSetV1(withdrawal.nextAssets, [replacement], 2n);
     expect(insertion).toEqual({ nextAssets: [replacement], currentAsset: undefined, targetAsset: replacement });
   });
 
@@ -112,7 +112,7 @@ describe('RFC-64 exact-set bounded planner v1', () => {
       (_value, index) => plannerAsset(BigInt(index)),
     ));
 
-    const removal = planNextRfc64CatalogExactSetV1(current, target);
+    const removal = planNextRfc64CatalogExactSetV1(current, target, 1n);
     expect(removal.currentAsset).toBe(current.at(-1));
     expect(removal.targetAsset).toBeUndefined();
     const freed = removal.nextAssets;
@@ -121,7 +121,7 @@ describe('RFC-64 exact-set bounded planner v1', () => {
       (asset) => asset.seal.reservedKaId === current.at(-1)?.seal.reservedKaId,
     )).toBe(false);
 
-    const insertion = planNextRfc64CatalogExactSetV1(freed, target);
+    const insertion = planNextRfc64CatalogExactSetV1(freed, target, 2n);
     expect(insertion.currentAsset).toBeUndefined();
     expect(insertion.targetAsset).toBe(target[0]);
     const inserted = insertion.nextAssets;
@@ -130,16 +130,23 @@ describe('RFC-64 exact-set bounded planner v1', () => {
     expect(Math.max(freed.length, inserted.length)).toBe(MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1);
   });
 
-  /** Every version up to the target: what it adds or changes (+) or takes off (-), by KA number. */
+  /** One version: what it adds or changes (+) or takes off (-), by KA number, and the assets it lists. */
+  const plan = (current: readonly Asset[], target: readonly Asset[], version: number, leftOut?: ReadonlySet<string>) => {
+    const { nextAssets, targetAsset, currentAsset } = planNextRfc64CatalogExactSetV1(current, target, BigInt(version), leftOut);
+    const added = targetAsset !== undefined && nextAssets.includes(targetAsset);
+    expect(Math.abs(nextAssets.length - current.length) + (added && currentAsset ? 1 : 0)).toBe(1);
+    // A signed list has each number and each name once.
+    expect(new Set(nextAssets.map(({ seal }) => seal.reservedKaId)).size).toBe(nextAssets.length);
+    expect(new Set(nextAssets.map(({ assertionCoordinate }) => assertionCoordinate)).size).toBe(nextAssets.length);
+    return { step: `${added ? '+' : '-'}${(added ? targetAsset : currentAsset!).seal.kaUal.split('/').at(-1)}`, nextAssets };
+  };
+  /** Every version up to the target. */
   const versions = (current: readonly Asset[], target: readonly Asset[]) => {
     const steps: string[] = [];
-    const number = (asset: Asset) => asset.seal.kaUal.split('/').at(-1);
     let assets = current;
     while (assets.length !== target.length || assets.some((asset, index) => asset !== target[index])) {
-      const { nextAssets, targetAsset, currentAsset } = planNextRfc64CatalogExactSetV1(assets, target);
-      const added = targetAsset !== undefined && nextAssets.includes(targetAsset);
-      steps.push(added ? `+${number(targetAsset)}` : `-${number(currentAsset!)}`);
-      expect(Math.abs(nextAssets.length - assets.length) + (added && currentAsset ? 1 : 0)).toBe(1);
+      const { step, nextAssets } = plan(assets, target, steps.length + 1);
+      steps.push(step);
       assets = nextAssets;
     }
     return steps;
@@ -167,12 +174,60 @@ describe('RFC-64 exact-set bounded planner v1', () => {
     // Another asset is shared before every version.
     for (let n = 0; n < 90; n++) {
       shared.push(await plannerAsset(BigInt(5_000 + n)));
-      assets = planNextRfc64CatalogExactSetV1(assets, shared).nextAssets;
+      assets = planNextRfc64CatalogExactSetV1(assets, shared, BigInt(n + 1)).nextAssets;
     }
     expect(assets).toHaveLength(MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1);
-    // Ten versions fill it. After that every second one takes a row off for the next asset.
+    // About ten versions fill it. After that every second one takes a row off for the next asset.
     expect(assets.filter((asset) => shared.includes(asset))).toEqual(shared.slice(0, 50));
     expect(assets.filter((asset) => leaving.includes(asset))).toHaveLength(leaving.length - 40);
+  });
+
+  it('lets a newer version and a leaving row through while a new asset comes with every version', async () => {
+    const [one, two, three] = await Promise.all([1n, 2n, 3n].map((n) => plannerAsset(n))) as [Asset, Asset, Asset];
+    // 1 has the next version, 2 leaves, 3 was revised under its number.
+    const target: Asset[] = [await plannerAsset(1n, '2'), { ...three, projectionBytes: new Uint8Array([99]) }];
+    let assets: readonly Asset[] = [one, two, three];
+    const steps: string[] = [];
+    for (let version = 1; version <= 14; version++) {
+      target.push(await plannerAsset(BigInt(10 + version)));
+      const next = plan(assets, target, version);
+      steps.push(next.step);
+      assets = next.nextAssets;
+    }
+    // The revised one is off the list for one version only.
+    expect(steps).toEqual(['+11', '+12', '+13', '+1', '+14', '+15', '+16', '-2', '+17', '+18', '+19', '-3', '+3', '+20']);
+  });
+
+  it('brings a revised asset back in the next version, whatever else waits', async () => {
+    const [one, two, three, four] = await Promise.all([1n, 2n, 3n, 4n].map((n) => plannerAsset(n))) as [Asset, Asset, Asset, Asset];
+    const revise = (asset: Asset) => ({ ...asset, projectionBytes: new Uint8Array([99]) }) as Asset;
+    const target = [one, revise(two), revise(four)];
+    // 1 is new, 2 was revised as well and 3 leaves. In every place of the order 4 is back first.
+    for (const version of [1, 4, 8]) expect(plan([two, three], target, version, new Set([four.seal.kaUal])).step).toBe('+4');
+    // An asset that left for good has no such claim.
+    expect(plan([two], target, 1, new Set([three.seal.kaUal])).step).toBe('+1');
+  });
+
+  it('takes the newer version that has waited longest first, so one asset that keeps changing holds up no other', async () => {
+    const finished = async (n: bigint, version: string, at: string) => {
+      const asset = await plannerAsset(n, version);
+      return { ...asset, seal: { ...asset.seal, assertionFinalizedAt: at } } as Asset;
+    };
+    const current = await Promise.all([1n, 2n].map((n) => plannerAsset(n)));
+    const target = [await finished(1n, '2', '2026-08-28T12:00:00.000Z'), await finished(2n, '2', '2026-08-28T11:00:00.000Z')];
+    expect(versions(current, target)).toEqual(['+2', '+1']);
+  });
+
+  it('takes an asset off before another one gets its name', async () => {
+    const [one, two, three] = await Promise.all([1n, 2n, 3n].map((n) => plannerAsset(n))) as [Asset, Asset, Asset];
+    const renamed = async (n: bigint, of: Asset) => ({ ...await plannerAsset(n), assertionCoordinate: of.assertionCoordinate }) as Asset;
+    // 2 left, and its name stands for 5 now; 1 leaves as well.
+    expect(versions([one, two, three], [three, await renamed(5n, two)])).toEqual(['-2', '+5', '-1']);
+    // Also when the catalog is full, where the last row would make way for any other asset.
+    const full = await Promise.all(Array.from({ length: MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 }, (_value, index) => plannerAsset(BigInt(index + 1))));
+    const next = await renamed(5_000n, two);
+    const taken = plan(full, [next], 1);
+    expect([taken.step, plan(taken.nextAssets, [next], 2).step]).toEqual(['-2', '+5000']);
   });
 
   // GH#3134 — a full catalog and the share-time projection, at the real cap. Only the rows that
@@ -193,7 +248,7 @@ describe('RFC-64 exact-set bounded planner v1', () => {
     expect(union.filter((asset) => asset.seal.reservedKaId === newerVersion.seal.reservedKaId))
       .toEqual([expect.objectContaining({ projectionBytes: newerVersion.projectionBytes })]);
     // One replacement is one successor: the planner swaps the row in place.
-    const next = planNextRfc64CatalogExactSetV1(current, union).nextAssets;
+    const next = planNextRfc64CatalogExactSetV1(current, union, 1n).nextAssets;
     expect(next).toHaveLength(MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1);
     expect(next[6]?.seal.assertionVersion).toBe('2');
   });
@@ -242,7 +297,7 @@ describe('RFC-64 exact-set bounded planner v1', () => {
     }) as unknown as Asset;
     const current = Array.from({ length: MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 }, (_value, index) => row(index + 2));
     // Every current row is in the target, and the target adds one more.
-    expect(() => planNextRfc64CatalogExactSetV1(current, [row(1), ...current]))
+    expect(() => planNextRfc64CatalogExactSetV1(current, [row(1), ...current], 1n))
       .toThrow(AuthorCatalogFullErrorV1);
   });
 });

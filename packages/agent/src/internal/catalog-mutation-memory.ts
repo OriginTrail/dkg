@@ -370,6 +370,8 @@ export class Rfc64CatalogMutationMemoryV1 {
       assets: Object.freeze([...assets].sort(compareRfc64PublicCatalogSuccessorAssetsByKaIdV1)),
       expectedCurrentCatalogHeadDigest: applied.currentCatalogHeadDigest,
     });
+    const listed = new Set<string>(assets.map(({ seal }) => seal.kaUal));
+    LEFT_OUT_V1.set(next, new Set(previous.assets.flatMap(({ seal }) => listed.has(seal.kaUal) ? [] : [seal.kaUal])));
     const origin = this.#origins.get(previous);
     if (origin === undefined) return next;
     if (this.#namesTheSignedSet(applied, successor, next.assets)) {
@@ -620,6 +622,9 @@ export async function readVerifiedRfc64CatalogMutationStateV1(
   });
 }
 
+/** What the version of a state took off, for a state this process signed. */
+const LEFT_OUT_V1 = new WeakMap<Rfc64CatalogMutationStateV1, ReadonlySet<string>>();
+
 /**
  * The assets that the version before the applied head listed and the applied head does not, by their
  * UAL. None when that version cannot be read: they only decide who is first in line for a free row.
@@ -628,6 +633,8 @@ export async function readKaUalsLeftOutByAppliedHeadV1(
   persistence: Rfc64PersistenceV1,
   state: Rfc64CatalogMutationStateV1,
 ): Promise<ReadonlySet<string>> {
+  const known = LEFT_OUT_V1.get(state);
+  if (known !== undefined) return known;
   try {
     const { previousHead: { payload: { previousHeadDigest } } } = await loadBoundedAuthorCatalogHistoryV1(persistence, state.previousHead);
     const before = previousHeadDigest === null ? null : await persistence.controlObjects.getVerifiedObjectByDigest({

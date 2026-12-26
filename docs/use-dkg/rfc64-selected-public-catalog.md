@@ -558,9 +558,11 @@ node reports it as described below.
   of a listed one, also while that one is being revised. When a listed share
   has expired, the next projection takes all expired ones out of the inventory,
   up to 100 under one signature. Each version of a catalog adds, changes or
-  removes one row and signs the whole catalog again: new assets first, then
-  newer versions, then removals. So a burst of hundreds of shares reaches the
-  members over many minutes. In a registered private graph an inventory
+  removes one row and signs the whole catalog again. New assets go first, but
+  every fourth version takes a newer version of a listed asset if one waits,
+  and every eighth a removal. So a burst of hundreds of shares reaches the
+  members over many minutes, and a newer version need not wait for its end.
+  Nothing leaves the catalog of a registered private graph. There an inventory
   with too many shares is refused as a whole, and the catalog keeps its last
   head; there the refused projection takes the expired shares out at most once
   an hour. An inventory in pages, which only such a graph has, does not do

@@ -178,6 +178,58 @@ describe('an author with more shares than the list has room for', () => {
     expect(await Promise.all([later!, ...old].map((asset) => sharedCopy(receiver, asset)))).toEqual([true, false, false, false, false]);
   }, 120_000);
 
+  it('lists a share whose name another one had, while that one still waits to leave the list', async () => {
+    const author = await startAgent('full-list-same-name');
+    await shareMany(author, 1, 3);
+    await expireShares(author);
+    const steps = author as unknown as { applyRfc64CatalogSuccessorV1: (...of: unknown[]) => Promise<unknown> };
+    const step = steps.applyRfc64CatalogSuccessorV1.bind(author);
+    const lists: string[] = [];
+    vi.spyOn(steps, 'applyRfc64CatalogSuccessorV1').mockImplementation(async (...of) => {
+      lists.push((of[3] as SharedAssetV1[]).map((asset) => asset.seal.kaUal.split('/').at(-1)).join(' '));
+      if (lists.length === 1) {
+        // The first name stands for a new asset before its old row is off the list.
+        await share(author, 7n, 'asset-1', '1', false);
+        await vi.waitFor(() => expect(inventoryRows(author)).toHaveLength(2), 10_000);
+      }
+      return step(...of);
+    });
+    const [other] = await shareMany(author, 6, 6);
+    await author.awaitInFlightRfc64SwmInventoryObserversV1();
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(lists).toEqual(['1 2 3 6', '2 3 6', '2 3 6 7', '3 6 7', '6 7']);
+    expect(inventoryRows(author)).toContain(other!.kaUal);
+    expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '2' });
+    expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled' });
+  }, 120_000);
+
+  it.each([
+    'comes in between',
+    'comes after the second step has failed',
+  ])('has a revised share back on the list before a new one that %s', async (event) => {
+    const author = await startAgent('full-list-revised-back');
+    await shareMany(author, 2, 3);
+    const steps = author as unknown as { applyRfc64CatalogSuccessorV1: (...of: unknown[]) => Promise<unknown> };
+    const step = steps.applyRfc64CatalogSuccessorV1.bind(author);
+    const lists: string[] = [];
+    vi.spyOn(steps, 'applyRfc64CatalogSuccessorV1').mockImplementation(async (...of) => {
+      lists.push((of[3] as SharedAssetV1[]).map((asset) => asset.seal.kaUal.split('/').at(-1)).join(' '));
+      if (event === 'comes in between' && lists.length === 1) {
+        await share(author, 1n, 'asset-1', '1', false);
+        await vi.waitFor(() => expect(inventoryRows(author)).toHaveLength(3), 10_000);
+      }
+      // A list that cannot be signed: this failure also forgets what the node knew about the last version.
+      if (event !== 'comes in between' && lists.length === 2) return step(of[0], of[1], of[2], null, ...of.slice(4));
+      return step(...of);
+    });
+    await share(author, 3n, 'asset-3', '1', true, 'public', false, '-revised');
+    if (event !== 'comes in between') await shareMany(author, 1, 1);
+    await author.awaitInFlightRfc64SwmInventoryObserversV1();
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(lists.filter((list, index) => list !== lists[index - 1])).toEqual(['2', '2 3', '1 2 3']);
+    expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled' });
+  }, 120_000);
+
   it('takes the expired shares out together also when some went a short while before', async () => {
     const author = await startAgent('full-list-expired-twice');
     await shareMany(author, 1, 8);

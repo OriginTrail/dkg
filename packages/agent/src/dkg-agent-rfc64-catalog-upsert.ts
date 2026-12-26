@@ -406,7 +406,8 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       if (successorsApplied >= hardLimit) {
         throw new Error('RFC-64 exact-set reconciliation exceeded its bounded successor limit');
       }
-      const transition = planNextRfc64CatalogExactSetV1(state.assets, targetAssets);
+      const transition = planNextRfc64CatalogExactSetV1(state.assets, targetAssets, BigInt(state.current?.catalogVersion ?? 0) + 1n,
+        await readKaUalsLeftOutByAppliedHeadV1(persistence, state));
       const committed = await withCatalogTransitionVmAuthorizationV1(
         this.store, params.scope, transition, options.source,
         () => this.applyRfc64CatalogSuccessorV1(persistence, state, params, transition.nextAssets, peers, options.stageOnly,
