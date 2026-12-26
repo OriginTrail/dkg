@@ -13,6 +13,8 @@ import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, res
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finishConfirmedPublish } from './finish-confirmed-publish.js';
+import { waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
+import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
 type FinalizedVmPublishResult = PublishResult & { assertionUri: string; seal: AssertionSeal; sharedMemoryClearError?: string };
@@ -35,6 +37,14 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
    */
   async settleOpenPublish(this: DKGAgent, kaUal: string): Promise<boolean> {
     return settleBeforeReplacing(this, kaUal);
+  }
+
+  /**
+   * Call this before writing content that is finalized in the same request: waits for the result of an open publish of
+   * the asset, and throws `KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS` when that takes too long.
+   */
+  async waitForOpenPublish(this: DKGAgent, content: NewContent): Promise<void> {
+    return waitForOpenPublish(this, content);
   }
 
   async publishFromFinalizedAssertion(this: DKGAgent,
@@ -363,7 +373,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         (line) => this.log.info(opts?.operationCtx ?? createOperationContext('publishFromSWM'), line));
       try {
         const lifecycleKey = assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName);
-        await withKeyedLocks(this.writeLocks, [lifecycleKey], () => admitStamp(() => this.publishedNamedKaVmLifecycleWriter({
+        await withKeyedLocks(this.writeLocks, [lifecycleKey], () => admitStamp(() => stampPublishedVersion(this.store, this.publishedNamedKaVmLifecycleWriter, {
           contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
           publishedUal: result.ual || undefined, merkleRoot: newMerkleHexBare,
           priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined,

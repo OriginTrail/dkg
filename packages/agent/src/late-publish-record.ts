@@ -30,7 +30,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ConfirmedCatalogObligationErrorV1 } from './confirmed-catalog-obligation-error.js';
 import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resolver.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
+import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 
@@ -47,7 +47,7 @@ const HOLD_BACK_WITHOUT_CONTENT_MS = 7 * 24 * 60 * 60 * 1000;
 /** A transaction that no endpoint knows for this long was dropped. */
 const FORGET_UNKNOWN_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 /** A pending transaction holds back a repeat for this long; after that a second one costs gas at most. */
-const HOLD_BACK_PENDING_MS = 15 * 60 * 1000;
+export const HOLD_BACK_PENDING_MS = 15 * 60 * 1000;
 /** An endpoint can lag: "not found" says nothing about a transaction this young. */
 const HOLD_BACK_NOT_FOUND_MS = 2 * 60 * 1000;
 /** The send waits this long for the record, then goes on. */
@@ -59,7 +59,7 @@ const OLD_AFTER_MS = 60 * 60 * 1000;
 const OLD_EVERY_TURNS = 10;
 const SIGNED_TRANSACTION_PHASE = /^chain:tx(?:signed|replaced):tx-(0x[0-9a-fA-F]+)$/;
 
-interface UnconfirmedPublish {
+export interface UnconfirmedPublish {
   readonly txHash: string;
   readonly signedAtMs: number;
   /** One without a name is a direct update. */
@@ -84,7 +84,12 @@ interface Runtime {
   /** How many of this node's own requests publish the asset right now. */
   readonly publishing: Map<string, number>;
   /** By asset: the publish that runs now, see {@link onePublishAtATime}. */
-  readonly running: Map<string, { readonly content: string; readonly publisher: DKGPublisher; readonly result: Promise<unknown> } | 'queued'>;
+  readonly running: Map<string, {
+    /** The root of what it publishes, where that is known. */
+    readonly root?: string;
+    /** Only a publish without a job has these: a second request for the same can take its result. */
+    readonly shared?: { readonly content: string; readonly publisher: DKGPublisher; readonly result: Promise<unknown> };
+  }>;
   /** By asset: its last confirmed direct update. `late`: it was recorded after its call had ended without a result. */
   readonly lastDirect: Map<string, { readonly request: DirectUpdateRequest; readonly publish: OnChainPublishResult; readonly atMs: number; readonly late: boolean }>;
   storeIsEmpty: boolean;
@@ -116,7 +121,7 @@ async function succeedsInTime(work: Promise<void>): Promise<boolean> {
 }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
-const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
+export const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
 /** What a request publishes, and how: two that differ in this would pay for different publishes. */
@@ -139,13 +144,14 @@ export async function onePublishAtATime<T>(
   const publisher = opts?.publisherOverride ?? agent.publisher;
   let claimed: string | undefined;
   const result: Promise<T> = publish((seal) => {
-    const other = running.get(seal.kaUal!);
-    if (!other) {
+    const present = running.get(seal.kaUal!);
+    if (!present) {
       claimed = seal.kaUal!;
-      running.set(claimed, { content: contentOf(seal, opts), publisher, result });
+      running.set(claimed, { root: bareRoot(ethers.hexlify(seal.merkleRoot)), shared: { content: contentOf(seal, opts), publisher, result } });
       return undefined;
     }
-    if (other === 'queued' || other.content !== contentOf(seal, opts) || other.publisher !== publisher) throw publishInProgress(seal.kaUal!);
+    const other = present.shared;
+    if (other?.content !== contentOf(seal, opts) || other.publisher !== publisher) throw publishInProgress(seal.kaUal!);
     return other.result as Promise<T>;
   });
   try {
@@ -156,11 +162,11 @@ export async function onePublishAtATime<T>(
 }
 
 /** Run a queued publish or a direct update of an asset, unless this node publishes that asset already. */
-export async function runQueuedPublish<T>(agent: DKGAgent, kaUal: string | undefined, publish: () => Promise<T>): Promise<T> {
+export async function runQueuedPublish<T>(agent: DKGAgent, kaUal: string | undefined, publish: () => Promise<T>, merkleRoot?: string): Promise<T> {
   if (kaUal === undefined) return publish();
   const { running } = runtimeOf(agent);
   if (running.has(kaUal)) throw publishInProgress(kaUal);
-  running.set(kaUal, 'queued');
+  running.set(kaUal, { root: bareRoot(merkleRoot) });
   try {
     return await publish();
   } finally {
@@ -187,8 +193,39 @@ export async function settleBesideQueue(agent: DKGAgent, request: KnowledgeAsset
   }
 }
 
+/**
+ * What this node publishes of the asset right now, or has sent without knowing what became of it, unless it has the
+ * content `merkleRoot`. Reads only, also under the asset's lock.
+ */
+export async function readOtherPublishes(
+  agent: DKGAgent, kaUal: string, merkleRoot?: string,
+): Promise<{ readonly isRunning: boolean; readonly sent: readonly UnconfirmedPublish[] }> {
+  const { running, storeIsEmpty, settling } = runtimeOf(agent);
+  const isOther = (root?: string) => merkleRoot === undefined || bareRoot(root) !== bareRoot(merkleRoot);
+  const present = running.get(kaUal);
+  if (present && isOther(present.root)) return { isRunning: true, sent: [] };
+  // During a timer turn the flag says nothing, see settleBeforeReplacing.
+  const records = storeIsEmpty && !settling ? [] : await readRecords(agent, kaUal);
+  return { isRunning: false, sent: records.filter(({ request }) => isOther(request.sealMerkleRoot)) };
+}
+
+/** Ask the chain about such a transaction, and record what is confirmed: does new content still have to wait for it? Never throws. */
+export async function holdsBackNewContent(agent: DKGAgent, record: UnconfirmedPublish, onlyWithoutResult = false): Promise<boolean> {
+  let until = record.signedAtMs + HOLD_BACK_PENDING_MS;
+  try {
+    const settlement = await settle(agent, record);
+    if (settlement.state === 'recorded' || settlement.state === 'gone') return false;
+    if (settlement.state === 'pending') until = settlement.retryAtMs;
+    else if (onlyWithoutResult) return false;
+  } catch (error) {
+    // The asset is recorded; its catalog update stays with the timer.
+    if (error instanceof ConfirmedCatalogObligationErrorV1) return false;
+  }
+  return until > Date.now();
+}
+
 /** Nothing was sent for the request that gets this, and it may be made again. */
-const publishInProgress = (kaUal: string, openTransaction?: string): Error => Object.assign(
+export const publishInProgress = (kaUal: string, openTransaction?: string): Error => Object.assign(
   new Error(openTransaction
     ?? `This node is publishing ${kaUal} right now. No second transaction was sent. Try again once that publish has ended.`),
   { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' as const });
@@ -705,7 +742,7 @@ function recoveryInput(
   // The recovery refuses every value here that does not match the request's seal and reserved asset id.
   const operationKind = request.vmCurrentAssertion === undefined ? 'create' : 'update';
   const evidence = {
-    walletId: 'named-publish',
+    walletId: WALLET_ID_WITHOUT_JOB,
     request,
     job: { jobId: `named-publish-${txHash}`, status: 'broadcast' },
     lookup: { operationKind, txHash },

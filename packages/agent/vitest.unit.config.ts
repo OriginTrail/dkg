@@ -175,6 +175,7 @@ export default defineConfig({
       "test/vm-publish-workflow.test.ts",
       "test/late-publish-record.test.ts",
       "test/late-update-record.test.ts",
+      "test/share-during-publish.test.ts",
       "test/publish-foreign-author-resolution.test.ts",
       "test/catalog-share-author-seal.test.ts",
       "test/async-vm-publish-seal-control.test.ts",

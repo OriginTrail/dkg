@@ -8,7 +8,7 @@ import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publi
 import { finalizeQueuedKnowledgeAssetVmPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
-import { validateSealedKnowledgeAssetPayload, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
+import { assertionLifecycleWriteLockKey, validateSealedKnowledgeAssetPayload, withKeyedLocks, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { normalizeOptionalContextGraphId, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
@@ -23,7 +23,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     opts?: QueuedKnowledgeAssetVmPublishExecutionOptions,
   ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
     return runQueuedPublish(this, request.kaUal, () =>
-      QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts));
+      QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts), request.sealMerkleRoot);
   }
 
   protected async executeQueuedKnowledgeAssetVmPublish(
@@ -294,6 +294,8 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       snapshotPublicQuads: snapshotQuads, snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
     }, {
       agent: this, publisher, log: this.log,
+      underLifecycleLock: run => withKeyedLocks(this.writeLocks,
+        [assertionLifecycleWriteLockKey(request.contextGraphId, request.name, agentAddress, request.subGraphName)], run),
       observeConfirmedCatalog: input => afterConfirmedGraphScopedVmPublishV1(this, input),
       onPostConfirmationStep: opts?.onPostConfirmationStep,
     });

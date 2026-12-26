@@ -32,6 +32,8 @@ export interface PublishedNamedKaVmLifecycleInput {
   readonly priorAssertion?: string;
   /** Incomplete-descriptor repair has already proved these fields; never replace its retry evidence. */
   readonly preserveVerifiedVmProof?: boolean;
+  /** The asset has newer content by now, a draft or a share: note what is published, and leave its state as it is. */
+  readonly besideNewerContent?: boolean;
 }
 
 import type { StoreMutation } from './store-mutation.js';
@@ -71,16 +73,18 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
   const replacements = [
     ...(input.preserveVerifiedVmProof ? [] : [
       replacement(lifecycleUri, VM_CURRENT_ASSERTION_PRED, sparqlString(bareMerkleRoot)),
-      replacement(lifecycleUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
+      ...(input.besideNewerContent ? [] : [replacement(lifecycleUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory))]),
     ]),
-    replacement(assertionUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
-    replacement(lifecycleUri, STATE_PRED, sparqlString('published')),
+    ...(input.besideNewerContent ? [] : [
+      replacement(assertionUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
+      replacement(lifecycleUri, STATE_PRED, sparqlString('published')),
+    ]),
     ...(input.publishedUal !== undefined
       ? [replacement(lifecycleUri, PUBLISHED_UAL_PRED, sparqlString(input.publishedUal))] : []),
   ];
 
   // Without a packed ID, preserve both existing graph pointers exactly as before.
-  if (input.packedKaId !== undefined) {
+  if (input.packedKaId !== undefined && !input.besideNewerContent) {
     const vmAuthor = `0x${(input.packedKaId >> 96n).toString(16).padStart(40, '0')}`;
     const vmNumber = input.packedKaId & ((1n << 96n) - 1n);
     const layerGraph = (layer: MemoryLayer) => contextGraphLayerUri(
@@ -100,7 +104,7 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     const priorUri = `${lifecycleUri}#assertion-${prior}`;
     appendOnly.push(replacement(lifecycleUri, 'http://www.w3.org/ns/prov#wasRevisionOf', priorUri),
       replacement(priorUri, VM_CURRENT_ASSERTION_PRED, sparqlString(prior)));
-    deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: WM_CURRENT_ASSERTION_PRED });
+    if (!input.besideNewerContent) deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: WM_CURRENT_ASSERTION_PRED });
   }
   const renderTriple = ({ subject, predicate, object }: Quad) =>
     `${formatSparqlTerm(subject, { position: 'subject' })} ${formatSparqlTerm(predicate, { position: 'predicate' })} ${formatSparqlTerm(object, { position: 'object' })} .`;
