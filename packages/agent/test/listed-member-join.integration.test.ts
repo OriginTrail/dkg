@@ -11,7 +11,7 @@ import {
   signCuratorNodeProof,
   PROTOCOL_CURATOR_NODE_PROOF,
 } from '../src/curator-node-proof.js';
-import type { ContextGraphSubscriptionRecord } from '../src/index.js';
+import type { ContextGraphSubscriptionRecord, DKGAgent } from '../src/index.js';
 import { LISTED_MEMBER_JOIN_START_DELAY_MS } from '../src/listed-member-join.js';
 import {
   connect, eventually, isApproved, joinMessagesOf, joinState, privateGraph, proofQuestionsOf, received, share, sharedChain, shareKeyWith, sleep,
@@ -19,6 +19,19 @@ import {
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
+
+describe('what a member received', () => {
+  /** A member whose reads give these values in turn, and the last one from then on. */
+  const reading = (...values: string[]) => {
+    const query = vi.fn(async () => ({ bindings: [{ name: values.length > 1 ? values.shift()! : values[0]! }] }));
+    return { query } as unknown as DKGAgent;
+  };
+
+  it('is the shared value itself: the test waits for it, and sees a stale one', async () => {
+    expect(await received(reading('"before"', '"before"', '"after"'), 'graph', 'after')).toEqual(['"after"']);
+    expect(await received(reading('"before"'), 'graph', 'after', 300)).toEqual(['"before"']);
+  });
+});
 
 describe('a member listed by wallet address (#2862)', () => {
   it('receives what was shared before it subscribed, and a later update, by subscribing alone', async () => {

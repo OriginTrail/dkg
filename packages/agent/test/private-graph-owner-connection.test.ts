@@ -14,7 +14,7 @@ import { createOperationContext, Logger, SYSTEM_CONTEXT_GRAPHS } from '@origintr
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { createCuratorNodeProofHandler, PROTOCOL_CURATOR_NODE_PROOF } from '../src/curator-node-proof.js';
 import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
-import { curatorPeerDiscovery, ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
+import { ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
 import { DKGAgent } from '../src/index.js';
 import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
 import { ListedOwnerPeers } from '../src/private-graph-owner-peer.js';
@@ -476,7 +476,7 @@ describe('connecting to the owner of a private graph', () => {
   it('leaves a listed peer out that the fetch of an automatic join brings, until it has shown it', async () => {
     const h = await createMember();
     h.internals.node.libp2p.peerId = { toString: () => MEMBER_PEER };
-    const discovery = { ...curatorPeerDiscovery(ListedMemberJoinMethods.curatorNodeHost(h.agent), GRAPH), dial: async () => true };
+    const discovery = { ...ListedMemberJoinMethods.curatorPeerDiscovery(h.agent, GRAPH), dial: async () => true };
     const candidates: string[] = [];
     const { signal } = new AbortController();
     for await (const peerId of curatorPeerCandidates(discovery, 0, signal)) candidates.push(peerId);

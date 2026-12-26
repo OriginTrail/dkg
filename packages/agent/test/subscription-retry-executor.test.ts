@@ -38,13 +38,18 @@ describe('a subscription retry queue without limits', () => {
     expect([...attempts.values()]).toEqual([1, ...Array.from({ length: 200 }, () => 3)]);
   });
 
-  // `subscription-retry-options.typecheck.ts`: neither does the compiler offer one.
-  it('gives the attempts no check when its owner set no time for one', async () => {
+  it('tells an attempt whether its row still counts', async () => {
     const leases: SubscriptionRetryLease[] = [];
-    const { take } = queueOf(async (_id, lease) => { leases.push(lease); return undefined; });
-    take('graph');
+    const { lifetime, take } = queueOf(async (id, lease) => {
+      leases.push(lease);
+      return id === 'waits' ? Date.now() + DAY : undefined;
+    });
+    take('waits');
+    take('ends');
     await vi.advanceTimersByTimeAsync(0);
-    expect(leases).toEqual([{ isCurrent: expect.any(Function) }]);
+    expect(leases.map((lease) => lease.isCurrent())).toEqual([true, false]);
+    lifetime.abort();
+    expect(leases.map((lease) => lease.isCurrent())).toEqual([false, false]);
   });
 
   it('ends with its signal', async () => {

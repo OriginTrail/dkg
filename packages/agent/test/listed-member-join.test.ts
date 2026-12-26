@@ -2,7 +2,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ListedMemberJoiner,
-  LISTED_MEMBER_JOIN_DECISION_WAIT_MS,
   LISTED_MEMBER_JOIN_MAX_CONCURRENT,
   LISTED_MEMBER_JOIN_RETRY_DELAYS_MS,
   LISTED_MEMBER_JOIN_SLOW_DELAY_MS,
@@ -12,6 +11,7 @@ import {
   type ListedMemberResolution,
 } from '../src/listed-member-join.js';
 import { curatorPeerCandidates, type CuratorPeerDiscovery } from '../src/curator-peer-candidates.js';
+import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../src/requester-join-policy.js';
 import type { RequesterJoinRequestSummary } from '../src/requester-join-state-record.js';
 
 const GRAPH = '0x1111111111111111111111111111111111111111/notes';
@@ -63,8 +63,9 @@ describe('ListedMemberJoiner', () => {
   /** Let the attempts that are due run to their end. */
   const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
   const firstAttempt = () => advance(LISTED_MEMBER_JOIN_START_DELAY_MS);
-  const byHand = (agentAddress: string, status: RequesterJoinRequestSummary['status'], sentAt?: number) => (
-    { agentAddress, status, agentChosenByUser: true, ...(sentAt === undefined ? {} : { sentAt }) }
+  /** `choice`: its place among the user's choices. Its time is the opposite, and must not count. */
+  const byHand = (agentAddress: string, status: RequesterJoinRequestSummary['status'], choice?: number) => (
+    { agentAddress, status, agentChosenByUser: true, ...(choice === undefined ? {} : { choice, sentAt: -choice }) }
   );
   const bySelf = (agentAddress: string, status: RequesterJoinRequestSummary['status'], sentAt = 0) => (
     { agentAddress, status, agentChosenByUser: false, sentAt }
@@ -484,6 +485,19 @@ describe('ListedMemberJoiner', () => {
     expect(sent()).toEqual([]);
     await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[0]!);
     expect(sent()).toEqual([[GRAPH, AGENT, 'peer-8']]);
+  });
+
+  it('tells the user to ask anew, and stops, when their open request cannot be sent again', async () => {
+    const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'pending', 1)] });
+    deps.join.mockResolvedValue({ kind: 'unrepeatable' });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.join).toHaveBeenCalledTimes(1);
+    expect(deps.log.info.mock.calls.map(String)).toEqual([
+      expect.stringMatching(new RegExp(`^Agent ${AGENT} asked to join .*cannot send that request again.*ask anew.*request-join`)),
+    ]);
+    expect(deps.log.debug).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('says nothing of a request that was not sent because the curator decided meanwhile, and goes by the decision', async () => {

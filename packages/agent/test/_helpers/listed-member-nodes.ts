@@ -14,8 +14,7 @@ import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.js';
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
 import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
-import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../../src/listed-member-join.js';
-import type { AutomaticJoinRequest } from '../../src/requester-join-policy.js';
+import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS, type AutomaticJoinRequest } from '../../src/requester-join-policy.js';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 
 const NAME = 'http://schema.org/name';
@@ -141,13 +140,13 @@ export async function share(curator: DKGAgent, contextGraphId: string, name: str
   await curator.assertion.promote(contextGraphId, name);
 }
 
-/** The values the member reads of `name` in the graph's Shared Working Memory, once there are any. */
+/** The values that the member reads of what `share` shared as `name`; it waits until they are exactly that one. */
 export async function received(member: DKGAgent, contextGraphId: string, name: string, timeoutMs?: number): Promise<string[]> {
   return eventually(
     () => member.query(
       `SELECT ?name WHERE { <urn:test:${name}> <${NAME}> ?name }`, { contextGraphId, includeSharedMemory: true },
-    ).then((result) => result.bindings.map((row) => row.name!), () => []),
-    (names) => names.length > 0,
+    ).then(({ bindings }) => bindings.map((row) => row['name'] ?? ''), () => []),
+    (values) => values.length === 1 && values[0] === `"${name}"`,
     timeoutMs,
   );
 }
