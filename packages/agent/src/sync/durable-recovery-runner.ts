@@ -1,8 +1,10 @@
 import type { GraphOwnedRecoveryInput } from './requester/graph-owned-recovery.js';
-import { recoveryActionDiagnostics, exactRecoveryActionOutcome, type DurableRecoveryDiagnostics, type ExactRecoveryActionOutcome } from './durable-recovery-action.js';
-import { accountDurableRecoveryAction, type DurableRecoveryAccounting, type MutableDurableRecoveryPeerHealth } from './durable-recovery-peer-health.js';
+import {
+  exactRecoveryActionOutcome, recoveryActionDiagnostics, recoveryActionOutcome,
+  type DurableRecoveryDiagnostics, type ExactRecoveryActionOutcome, type RecoveryActionDecision, type RecoveryActionOutcome,
+} from './durable-recovery-action.js';
+import { accountDurableRecoveryAction, type MutableDurableRecoveryPeerHealth } from './durable-recovery-peer-health.js';
 import type { DurableRecoverySlice } from './durable-recovery-round.js';
-import type { DurableSyncAdmissionOutcome } from './requester/admission-boundary.js';
 import { HeldAssetsConfirmationRun, type MissingDurableAsset } from './requester/durable-data-holdings.js';
 import type { DurableSyncResult } from '../dkg-agent-types.js';
 import {
@@ -153,31 +155,18 @@ function deferredExecution(options: DurableRecoveryRunOptions | undefined): Dura
   return { outcome: 'deferred', result, peerResults: peerId === undefined ? [] : [{ peerId, result }], slices: 0, safeOffset: 0 };
 }
 
-interface RecoveryActionOutcome {
-  readonly diagnostics: DurableRecoveryDiagnostics;
-  readonly next: 'terminal' | 'continue' | 'next-peer' | 'deferred';
-  readonly accounting: DurableRecoveryAccounting;
-  /** The action worked with its peer or failed at it. False when this node did not start it. */
-  readonly peerAsked: boolean;
-}
-
-const peerWasAsked = (admission: DurableSyncAdmissionOutcome, result: DurableRecoveryDiagnostics): boolean => (
-  admission === 'work-started' || (result.failedPeers ?? 0) > 0
-);
-
 /** What one recovery attempt tells the `sync_progress` line about its graph, from the outcomes of its actions. */
 class RecoveryAttemptProgress {
   /** What came of the last peer asked. Before one is asked, the attempt says nothing about the graph. */
-  private lastPeer: 'none' | 'answered' | 'failed' = 'none';
+  private lastPeer: RecoveryActionOutcome['peerVerdict'];
 
   constructor(private readonly contextGraphId: string, private readonly inScope: (() => boolean) | undefined) {}
 
-  actionEnded({ diagnostics, next, accounting, peerAsked }: RecoveryActionOutcome): void {
-    // Unchanged is no verdict: the same peer is asked again.
-    if (peerAsked && accounting !== 'unchanged') this.lastPeer = accounting === 'failure' ? 'failed' : 'answered';
+  actionEnded({ diagnostics, next, peerVerdict }: RecoveryActionOutcome): void {
+    this.lastPeer = peerVerdict ?? this.lastPeer;
     if (next === 'terminal') {
       syncProgressUsage.recordRecoveryReached(this.contextGraphId, (diagnostics.emptyResponses ?? 0) > 0);
-    } else if (this.lastPeer !== 'none') {
+    } else if (this.lastPeer !== undefined) {
       syncProgressUsage.recordRecoveryShort(this.contextGraphId, false, this.inScope);
     }
   }
@@ -185,7 +174,7 @@ class RecoveryAttemptProgress {
   attemptEnded(outcome: DurableRecoveryExecutionOutcome): void {
     if (outcome === 'terminal') return;
     // A wait for a sync slot says nothing about the graph; a peer that failed right before it does.
-    if (outcome === 'deferred' ? this.lastPeer === 'failed' : this.lastPeer !== 'none') {
+    if (outcome === 'deferred' ? this.lastPeer === 'failed' : this.lastPeer !== undefined) {
       syncProgressUsage.recordRecoveryShort(this.contextGraphId, true, this.inScope);
     }
   }
@@ -423,9 +412,7 @@ export class DurableRecoveryRunner {
       | { readonly kind: 'missing-assets'; readonly batches: readonly (readonly MissingDurableAsset[])[] }
       | { readonly kind: DurableRecoveryContinuationOutcome };
     // No free local sync slot: the slice never started, so it says nothing about the peer.
-    const deferredAction = (diagnostics: DurableRecoveryDiagnostics): RecoveryActionOutcome => (
-      { diagnostics, next: 'deferred', accounting: 'unchanged', peerAsked: false }
-    );
+    const deferred: RecoveryActionDecision = { next: 'deferred', accounting: 'unchanged' };
     const failedSlice = (peerId: string, error: unknown): DurableSyncResult => {
       deps.logWarn(`Durable recovery slice ${slices} for "${contextGraphId}" from ${peerId.slice(-8)} failed: ${error instanceof Error ? error.message : String(error)}`);
       return createFailedPeerDurableSyncResult();
@@ -435,7 +422,7 @@ export class DurableRecoveryRunner {
       let exact: ExactRecoveryActionOutcome;
       try { exact = await deps.executeExactSlice!(action.peerId, action.assets.map(asset => asset.ual)); }
       catch (error) { exact = exactRecoveryActionOutcome(failedSlice(action.peerId, error), true, 'not-started'); }
-      if (exact.admission === 'local-admission-deferred') return deferredAction(exact.diagnostics);
+      if (exact.admission === 'local-admission-deferred') return recoveryActionOutcome(exact.admission, exact.diagnostics, deferred);
       const selectionComplete = exact.selection === 'complete';
       fetchPolicy.recordExact(selectionComplete);
       if (selectionComplete) {
@@ -443,8 +430,8 @@ export class DurableRecoveryRunner {
       } else {
         deps.logWarn(`Durable recovery for "${contextGraphId}" did not store ${action.assets.length} missing asset(s) from ${action.peerId.slice(-8)} with an exact request; continuing with full-graph rounds`);
       }
-      return { diagnostics: exact.diagnostics, next: 'continue', accounting: selectionComplete ? 'success' : 'failure',
-        peerAsked: peerWasAsked(exact.admission, exact.diagnostics) };
+      return recoveryActionOutcome(exact.admission, exact.diagnostics,
+        { next: 'continue', accounting: selectionComplete ? 'success' : 'failure' });
     };
 
     const executeGraphAction = async (action: Extract<DurableRecoveryAction, { kind: 'graph-round' }>): Promise<RecoveryActionOutcome> => {
@@ -477,8 +464,10 @@ export class DurableRecoveryRunner {
         round = { result: failedSlice(action.peerId, error), decision: { strategy: 'not-started' }, admission: 'not-started' };
       }
       const result = round.result;
-      if (round.admission === 'local-admission-deferred') return deferredAction(recoveryActionDiagnostics(result));
-      const peerAsked = peerWasAsked(round.admission, result);
+      const decided = (decision: RecoveryActionDecision): RecoveryActionOutcome => (
+        recoveryActionOutcome(round.admission, recoveryActionDiagnostics(result), decision)
+      );
+      if (round.admission === 'local-admission-deferred') return decided(deferred);
       const after = deps.checkpointStore.get(checkpointKey);
       resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
         rejection: round.decision.resumeRejection, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
@@ -529,13 +518,13 @@ export class DurableRecoveryRunner {
             deps.logInfo(`Durable recovery for "${contextGraphId}" fetches ${step.batches.flat().length} missing asset(s) from ${action.peerId.slice(-8)} in ${step.batches.length} exact request(s)`);
           }
           // The next round confirms the generation is held, or pulls what is still missing.
-          return { diagnostics: recoveryActionDiagnostics(result), next: 'continue', accounting: 'success', peerAsked };
+          return decided({ next: 'continue', accounting: 'success' });
         }
         case 'terminal':
           deps.logInfo(
             `Durable recovery for "${contextGraphId}" reached its terminal verified boundary after ${slices} slice(s) via ${action.peerId.slice(-8)}`,
           );
-          return { diagnostics: recoveryActionDiagnostics(result), next: 'terminal', accounting: 'terminal', peerAsked };
+          return decided({ next: 'terminal', accounting: 'terminal' });
         case 'partial-progress':
           fetchPolicy.recordRound(round.decision, checkpointAdvanced || manifestRebound);
           attemptedWithoutProgress.clear();
@@ -543,15 +532,15 @@ export class DurableRecoveryRunner {
           deps.logInfo(
             `Durable recovery partial-progress for "${contextGraphId}" via ${action.peerId.slice(-8)}: safeOffset=${safeOffset}; scheduling one continuation after releasing admission`,
           );
-          return { diagnostics: recoveryActionDiagnostics(result), next: 'continue', accounting: 'partial-progress', peerAsked };
+          return decided({ next: 'continue', accounting: 'partial-progress' });
         default:
           if (resume.retryRejectedSlice(action.peerId)) {
             // Its round discarded the checkpoint: retry the peer once, from its own state, without the boundary.
-            return { diagnostics: recoveryActionDiagnostics(result), next: 'continue', accounting: 'unchanged', peerAsked };
+            return decided({ next: 'continue', accounting: 'unchanged' });
           }
           attemptedWithoutProgress.add(action.peerId);
           if (step.kind === 'incompatible') incompatiblePeers.add(action.peerId);
-          return { diagnostics: recoveryActionDiagnostics(result), next: 'next-peer', accounting: 'failure', peerAsked };
+          return decided({ next: 'next-peer', accounting: 'failure' });
       }
     };
 

@@ -2,7 +2,7 @@
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import { type DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import type { ExactBatchStreamOutcome } from './sync/requester/exact-recovery-transport.js';
-import { syncProgressUsage, type OperationContext } from '@origintrail-official/dkg-core';
+import { type OperationContext } from '@origintrail-official/dkg-core';
 import { type ChallengePinnedGraphScopedAsset } from './sync/requester/graph-scoped-materialization.js';
 import { type PhaseCallback } from '@origintrail-official/dkg-publisher';
 import { exactAssetUalsForSelection } from './sync/exact-assets.js';
@@ -20,7 +20,7 @@ import { orderContextGraphIdsByPriority } from './sync/policy.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import type { DurableRecoveryOptions, AdmittedDurableSyncResult } from './durable-recovery-types.js';
 import { runSyncSingleFlight } from './sync-single-flight.js';
-import { createDurableGraphScheduler, durableSyncSingleFlightKey, DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
+import { createDurableGraphScheduler, durableSyncSingleFlightKey, reportDurableDeferral, DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
 
 export interface DurableRecoveryRequest {
   readonly host: DurableRecoveryHost;
@@ -144,12 +144,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
         stopOnBackoffWorthyFailure
         && durableSyncAccumulatorHasPeerTransportFailure(part),
       ),
-      onDeferred: (item, error) => {
-        syncProgressUsage.recordDurableDeferral(item.contextGraphId);
-        // Admission owns summary/direct reporting; diagnostics do not imply it was reported.
-        if (error.reported !== 'not-reported') return;
-        host.log.info(ctx, `Deferring durable sync at CG ${item.contextGraphId} due to local backpressure: ${error.message}`);
-      },
+      onDeferred: (item, error) => reportDurableDeferral(host, ctx, item.contextGraphId, error),
     });
     return {
       admission: admissionBoundary.snapshot(),

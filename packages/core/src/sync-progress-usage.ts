@@ -12,15 +12,16 @@ import { observeSafely } from './observe-safely.js';
  *
  * Every figure is recorded where the code already knows it, so none costs a store query, a chain
  * read or a request. Graph and peer ids are only counted, never reported, and each set of them is
- * bounded. Every recorder swallows its own failure: bookkeeping must never reach sync code.
+ * bounded, except the graphs that recover: leaving some out would let the number reach zero while
+ * they still do. Every recorder swallows its own failure: bookkeeping must never reach sync code.
  */
 
-/** Distinct ids kept per set: a set of this size stands for this many or more. */
+/** Distinct ids kept per bounded set: a set of this size stands for this many or more. */
 export const SYNC_PROGRESS_MAX_COUNTED_IDS = 1_024;
 
 /** All figures but `graphsRecovering` cover the time since the previous {@link SyncProgressUsage.take}. */
 export interface SyncProgressSnapshot {
-  /** Now: graphs whose last recovery attempt ended short of their terminal verified boundary, or that stored assets and have not reached it. */
+  /** Now, all of them: graphs whose last recovery attempt ended short of their terminal verified boundary, or that stored assets and have not reached it. */
   readonly graphsRecovering: number;
   /** Graphs that reached that boundary after sync had stored something for them. */
   readonly graphsReached: number;
@@ -68,7 +69,10 @@ interface RecoveringGraph {
 
 export class SyncProgressUsage {
   private interval = emptyInterval();
-  /** One left out at the bound comes back with its next attempt. */
+  /**
+   * Not bounded here. These are graphs that the node's own recovery runner attempted, and the runner
+   * keeps more than this for each of them; the ones the node no longer recovers leave at every sample.
+   */
   private readonly recovering = new Map<string, RecoveringGraph>();
   /** The other graphs that sync stored something for since they last reached their boundary. */
   private readonly unconfirmed = new Set<string>();
@@ -99,7 +103,7 @@ export class SyncProgressUsage {
     observeSafely(() => {
       const graph = this.recovering.get(contextGraphId);
       if (graph) graph.inScope = inScope;
-      else if ((attemptEnded || this.unconfirmed.has(contextGraphId)) && this.recovering.size < SYNC_PROGRESS_MAX_COUNTED_IDS) {
+      else if (attemptEnded || this.unconfirmed.has(contextGraphId)) {
         this.recovering.set(contextGraphId, { inScope, stored: this.unconfirmed.delete(contextGraphId) });
       }
     });

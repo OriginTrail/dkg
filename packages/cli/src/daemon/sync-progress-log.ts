@@ -17,9 +17,10 @@ import {
  *     probe_failures=14 probe_failed_peers=12 store_busy_scans=collectionUpdates:2
  *
  * `graphs_recovering` is read when the line is written; every other figure covers the time since
- * the previous tick. `1024+` means 1,024 or more graphs or peers. The node is stuck when graphs
- * recover and two lines in a row have `assets_stored=0` and `graphs_reached=0`; the limits of that
- * rule and the fields are described in docs/use-dkg/backpressure-observability.md.
+ * the previous tick. `graphs_recovering` is exact; in another number of graphs or peers `1024+`
+ * means 1,024 or more. The node is stuck when graphs recover and two lines in a row have
+ * `assets_stored=0` and `graphs_reached=0`; the limits of that rule and the fields are described in
+ * docs/use-dkg/backpressure-observability.md.
  *
  * Unlike `resource_usage` the line is not written while there is nothing to say: no graph
  * recovers and nothing was counted. After a line with recovering graphs one more always follows,
@@ -27,7 +28,7 @@ import {
  */
 export const SYNC_PROGRESS_LOG_INTERVAL_MS = 5 * 60_000;
 
-/** A number of distinct graphs or peers, which are counted only up to a bound. */
+/** A number of distinct graphs or peers of one interval, which are counted only up to a bound. */
 function ids(count: number): string {
   return count >= SYNC_PROGRESS_MAX_COUNTED_IDS ? `${SYNC_PROGRESS_MAX_COUNTED_IDS}+` : `${count}`;
 }
@@ -37,7 +38,7 @@ export function formatSyncProgressLine(intervalSeconds: number, sample: SyncProg
   return [
     'sync_progress',
     `interval_s=${Math.max(0, Math.round(intervalSeconds))}`,
-    `graphs_recovering=${ids(sample.graphsRecovering)}`,
+    `graphs_recovering=${sample.graphsRecovering}`,
     `graphs_reached=${ids(sample.graphsReached)}`,
     `assets_stored=${sample.assetsStored}`,
     `stored_graphs=${ids(sample.storedGraphs)}`,

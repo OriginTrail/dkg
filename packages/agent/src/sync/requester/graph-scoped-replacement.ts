@@ -48,18 +48,31 @@ async function readCurrentMetadata(store: TripleStore, metaGraph: string, ual: s
   return result.bindings.map(row => ({ graph: metaGraph, subject: ual, predicate: row.predicate!, object: row.object! }));
 }
 
-/**
- * A graph's rows in the canonical term form that the protocol hashes into a Merkle leaf.
- * Every store may return a literal in its own form of the same value, such as an
- * `xsd:dateTime` with or without `.000`.
- */
-const canonicalRows = (rows: ReadonlyArray<Omit<Quad, 'graph'>>): Set<string> => new Set(
-  rows.map(({ subject, predicate, object }) => `${subject}\0${predicate}\0${canonicalizeObjectTermForHash(object)}`),
-);
+type Row = Omit<Quad, 'graph'>;
 
-const sameRows = (one: ReadonlySet<string>, other: ReadonlySet<string>): boolean => (
-  one.size === other.size && [...one].every(row => other.has(row))
-);
+const termRow = ({ subject, predicate, object }: Row): string => `${subject}\0${predicate}\0${object}`;
+
+/** A graph holds a row once, however often it is written. */
+const distinctRows = (rows: readonly Row[]): Row[] => [...new Map(rows.map(row => [termRow(row), row])).values()];
+
+/**
+ * Whether `stored` is `expected`, row for row. Terms are compared in the canonical form that the
+ * protocol hashes into a Merkle leaf, because every store may return a literal in its own form of
+ * the same value, such as an `xsd:dateTime` with or without `.000`. Two expected rows can have one
+ * canonical form, so each stored row stands for one expected row only: the check of held content
+ * counts the rows too, and refuses a copy that lacks one of the two.
+ */
+function sameRows(stored: readonly Row[], expected: readonly Row[]): boolean {
+  if (stored.length !== expected.length) return false;
+  const canonicalRow = (row: Row): string => termRow({ ...row, object: canonicalizeObjectTermForHash(row.object) });
+  const open = new Map<string, number>();
+  for (const row of expected.map(canonicalRow)) open.set(row, (open.get(row) ?? 0) + 1);
+  return stored.map(canonicalRow).every((row) => {
+    const left = open.get(row) ?? 0;
+    open.set(row, left - 1);
+    return left > 0;
+  });
+}
 
 /**
  * Whether committing `replacement` would leave the store as it is: the subject's
@@ -70,13 +83,13 @@ const sameRows = (one: ReadonlySet<string>, other: ReadonlySet<string>): boolean
 async function storeHoldsReplacement(
   store: TripleStore, replacement: AtomicAssetReplacement, currentMetadata: readonly Quad[], options: QueryOptions,
 ): Promise<boolean> {
-  if (!sameRows(canonicalRows(currentMetadata), canonicalRows(replacement.metadataQuads))) return false;
-  const expectedRows = replacement.graphQuads.length;
+  if (!sameRows(currentMetadata, distinctRows(replacement.metadataQuads))) return false;
+  const expected = distinctRows(replacement.graphQuads);
   let stored: Awaited<ReturnType<TripleStore['query']>>;
   try {
     // One row more than expected tells an extra stored row from an exact copy.
     stored = await store.query(
-      `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(replacement.graphUri)}> { ?s ?p ?o } } LIMIT ${expectedRows + 1}`,
+      `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(replacement.graphUri)}> { ?s ?p ?o } } LIMIT ${expected.length + 1}`,
       { ...options, source: `${options.source ?? 'agent.durableSync.graphScopedMaterialization'}.heldCopy` },
     );
   } catch (error) {
@@ -84,7 +97,7 @@ async function storeHoldsReplacement(
     if (error instanceof Error && error.name === 'AbortError') throw error;
     return false;
   }
-  if (stored.type !== 'bindings' || stored.bindings.length > expectedRows) return false;
-  const storedRows = stored.bindings.map(({ s, p, o }) => ({ subject: s ?? '', predicate: p ?? '', object: o ?? '' }));
-  return sameRows(canonicalRows(storedRows), canonicalRows(replacement.graphQuads));
+  return stored.type === 'bindings' && sameRows(
+    stored.bindings.map(({ s, p, o }) => ({ subject: s ?? '', predicate: p ?? '', object: o ?? '' })), expected,
+  );
 }

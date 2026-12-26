@@ -156,7 +156,7 @@ One graph can also be stuck while the node stores assets for others. If `graphs_
 | `probe_failures`, `probe_failed_peers` | Identity probes that failed, for recovery or for other work, and the peers. The `Network identity probe for` warnings name the peers and the reason. |
 | `store_busy_scans` | Chain event scans put off because the store was too busy for background work, by poll lane, or `-`. Look at `store` pressure. |
 
-All fields except `graphs_recovering` cover the time since the previous line was due, and in the first five minutes also the start of the daemon. Graphs and peers are counted up to 1,024; `1024+` means that many or more. The line names no graph and no peer. When no graph is recovering and nothing was counted, no line is logged, except one after the last line with graphs recovering.
+All fields except `graphs_recovering` cover the time since the previous line was due, and in the first five minutes also the start of the daemon. `graphs_recovering` counts every such graph. The other numbers of graphs and peers stop at 1,024; `1024+` means that many or more. The line names no graph and no peer. When no graph is recovering and nothing was counted, no line is logged, except one after the last line with graphs recovering.
 
 `graphs_recovering=0` does not prove that every graph is complete. These are not in the line:
 

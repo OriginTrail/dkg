@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { OperationContext } from '@origintrail-official/dkg-core';
+import { syncProgressUsage, type OperationContext } from '@origintrail-official/dkg-core';
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import type { DurableRecoverySchedulingOptions } from './durable-recovery-types.js';
+import type { SyncBackpressureBusyError } from './sync/backpressure.js';
 import { DurableSyncAdmissionBoundary } from './sync/requester/admission-boundary.js';
 import { createDurableSyncFetchTimeoutMs } from './sync/requester/durable-sync-budget.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
@@ -198,4 +199,17 @@ export function createDurableGraphScheduler(input: {
         source: options?.source, onWorkStarted: admission.startWork,
       }), operation.signal);
   return { operation, admission, graphOptions, runGraph };
+}
+
+/**
+ * The one report of a durable sync that admission refused. Every refusal counts for the
+ * `sync_progress` line. Admission logs a refusal itself, directly or in its summary, unless it
+ * says that it did not: only that one needs a line of its own.
+ */
+export function reportDurableDeferral(
+  host: Pick<DurableRecoveryHost, 'log'>, ctx: OperationContext, contextGraphId: string, refusal: SyncBackpressureBusyError,
+): void {
+  syncProgressUsage.recordDurableDeferral(contextGraphId);
+  if (refusal.reported !== 'not-reported') return;
+  host.log.info(ctx, `Deferring durable sync at CG ${contextGraphId} due to local backpressure: ${refusal.message}`);
 }

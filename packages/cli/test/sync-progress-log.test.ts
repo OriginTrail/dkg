@@ -56,9 +56,10 @@ describe('sync_progress line', () => {
     for (const token of tokens) expect(token).toMatch(/^[a-z_]+=[^\s="]+$/);
   });
 
-  it('marks a number of graphs at the bound as 1024 or more, never a number of events, and prints - for no busy lane', () => {
-    const line = formatSyncProgressLine(300, { ...quiet, graphsRecovering: 1024, deferredGraphs: 1023, durableDeferrals: 1024 });
-    expect(line).toContain(' graphs_recovering=1024+ ');
+  it('marks a number of graphs at the bound as 1024 or more, never those that recover or a number of events, and prints - for no busy lane', () => {
+    const line = formatSyncProgressLine(300, { ...quiet, graphsRecovering: 1029, storedGraphs: 1024, deferredGraphs: 1023, durableDeferrals: 1024 });
+    expect(line).toContain(' graphs_recovering=1029 ');
+    expect(line).toContain(' stored_graphs=1024+ ');
     expect(line).toContain(' deferred_graphs=1023 ');
     expect(line).toContain(' durable_deferrals=1024 ');
     expect(line).toMatch(/ store_busy_scans=-$/);

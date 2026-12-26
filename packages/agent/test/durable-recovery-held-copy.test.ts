@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOperationContext, syncProgressUsage } from '@origintrail-official/dkg-core';
+import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { RecoveryMaterializationOwner, type RecoveryMaterializationPorts } from '../src/durable-recovery-materialization.js';
 import type { DurableRecoveryAuthority } from '../src/durable-recovery-authority.js';
+import { verifyExactGraphContent } from '../src/exact-graph-content-verifier.js';
 import * as materialization from '../src/sync/requester/graph-scoped-materialization.js';
 import { materializeVerifiedGraphScopedAsset, type VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 import { materializedAssetConsumer } from '../src/sync/requester/durable-asset-consumer.js';
@@ -153,6 +155,63 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(writes).toHaveBeenCalledOnce();
   });
 
+  /** One moment in two forms, which Oxigraph keeps as two rows and the Merkle leaf as one. */
+  const moment = (hour: string, zone: '' | 'Z') => `"2026-11-19T${hour}:00:00${zone}"^^<${XSD_DATE_TIME}>`;
+  const valueQuads = (objects: string[]): Quad[] => objects.map(object => (
+    { ...dataQuads(1)[0]!, predicate: 'http://example.com/typed', object }));
+  const withValues = (objects: string[]): VerifiedGraphScopedAsset => (
+    { ...asset(), dataQuads: [...asset().dataQuads, ...valueQuads(objects)] });
+  /** What the check of held content says about the stored copy of the asset. */
+  const checked = async (store: TripleStore, { dataQuads: quads }: VerifiedGraphScopedAsset) => (await verifyExactGraphContent(store, {
+    graphUri: assertionGraph, publicTripleCount: quads.length, expectedMerkleRoot: computeFlatKCRootV10(quads, []), source: 'test',
+  })).status;
+
+  it.each([
+    { name: 'lacks one of two rows that are one value', expected: [moment('08', ''), moment('08', 'Z')],
+      stored: [moment('08', 'Z')], before: 'count-mismatch' },
+    { name: 'has another form of one value in place of a row it lacks', expected: [moment('08', ''), moment('09', '')],
+      stored: [moment('08', ''), moment('08', 'Z')], before: 'merkle-mismatch' },
+    { name: 'has the second form of the wrong value', expected: [moment('08', ''), moment('08', 'Z'), moment('09', '')],
+      stored: [moment('08', ''), moment('09', ''), moment('09', 'Z')], before: 'verified' },
+  ])('repairs a held copy that $name', async ({ expected, stored, before }) => {
+    const store = new OxigraphStore();
+    const recovered = withValues(expected);
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered })).resolves.toBe('applied');
+    const complete = await rows(store, assertionGraph);
+    await store.delete(valueQuads(expected));
+    await store.insert(valueQuads(stored));
+    expect(await rows(store, assertionGraph)).toHaveLength(3 + stored.length);
+    expect(await checked(store, recovered)).toBe(before);
+    const writes = vi.spyOn(store, 'replaceGraphAndSubject');
+
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true })).resolves.toBe('applied');
+
+    expect(writes).toHaveBeenCalledOnce();
+    expect(await rows(store, assertionGraph)).toEqual(complete);
+    expect(await checked(store, recovered)).toBe('verified');
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true })).resolves.toBe('unchanged');
+    expect(writes).toHaveBeenCalledOnce();
+  });
+
+  it('writes a copy again when this store keeps two of its rows as one, because the check of held content refuses it', async () => {
+    const store = new OxigraphStore();
+    const recovered = withValues([`"01"^^<${XSD}integer>`, `"1"^^<${XSD}integer>`]);
+    await materializeVerifiedGraphScopedAsset({ store, asset: recovered });
+    expect(await rows(store, assertionGraph)).toHaveLength(4);
+    expect(await checked(store, recovered)).toBe('count-mismatch');
+
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true })).resolves.toBe('applied');
+  });
+
+  it('does not write a held copy again because a row was sent twice', async () => {
+    const { store, writes } = await heldCopy();
+    const twice = { ...asset(), dataQuads: [...asset().dataQuads, asset().dataQuads[0]!] };
+
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: twice, keepHeldCopy: true })).resolves.toBe('unchanged');
+
+    expect(writes).not.toHaveBeenCalled();
+  });
+
   it('replaces a held copy that has an extra row', async () => {
     const { store, writes } = await heldCopy();
     await store.insert([{ subject: 'http://example.com/injected', predicate: 'http://example.com/value',
@@ -177,15 +236,20 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(await rows(store, assertionGraph)).toHaveLength(3);
   });
 
-  it('replaces a held copy whose metadata differs from the replacement', async () => {
+  it.each([
+    ['has a value that the replacement lacks', 'publicTripleCount', '"99"'],
+    ['has its receive time in two forms', 'publishedAt', moment('08', '')],
+  ])('replaces a held copy whose metadata %s', async (_name, predicate, object) => {
     const { store, writes } = await heldCopy();
-    await store.insert([{ subject: ual, predicate: `${DKG}publicTripleCount`, object: '"99"', graph: metaGraph }]);
+    const before = await rows(store, metaGraph, ual);
+    await store.insert([{ subject: ual, predicate: `${DKG}${predicate}`, object, graph: metaGraph }]);
+    expect(await rows(store, metaGraph, ual)).toHaveLength(before.length + 1);
 
     await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true }))
       .resolves.toBe('applied');
 
     expect(writes).toHaveBeenCalledOnce();
-    expect(await rows(store, metaGraph, ual)).not.toContain(`${DKG}publicTripleCount "99"`);
+    expect(await rows(store, metaGraph, ual)).toEqual(before);
   });
 
   it('still writes and quarantines a held copy whose binding changed during the replay', async () => {

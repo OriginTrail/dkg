@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { syncProgressUsage, type OperationContext } from '@origintrail-official/dkg-core';
+import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import type { DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import type { DurableRecoverySchedulingOptions } from './durable-recovery-types.js';
@@ -8,7 +8,7 @@ import type { DurableRecoverySlice } from './sync/durable-recovery-round.js';
 import { createIncompleteDurableSyncResult } from './sync/durable-progress.js';
 import { getSyncBackpressureBusyError } from './sync/backpressure.js';
 import { runAdmittedGraphOwnedDurableGraph } from './durable-recovery-graph.js';
-import { createDurableGraphScheduler, DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
+import { createDurableGraphScheduler, reportDurableDeferral, DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
 
 /** One owner, one graph and one required round decision. Multi-graph fanout has no owner state. */
 export interface GraphOwnedDurableRecoveryRequest {
@@ -46,9 +46,7 @@ export async function runGraphOwnedDurableRecovery(request: GraphOwnedDurableRec
     if (!busy) throw error;
     // Nothing inside a round asks for admission again: a refusal is the round's own, before any work.
     admission.defer();
-    syncProgressUsage.recordDurableDeferral(contextGraphId);
-    // Admission owns summary/direct reporting; unreported queued failures need their own line.
-    if (busy.reported === 'not-reported') host.log.info(ctx, `Deferring durable sync at CG ${contextGraphId} due to local backpressure: ${busy.message}`);
+    reportDurableDeferral(host, ctx, contextGraphId, busy);
     return notStarted(1);
   } finally { operation.dispose(); }
 }

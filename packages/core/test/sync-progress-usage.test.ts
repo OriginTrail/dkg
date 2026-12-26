@@ -69,7 +69,7 @@ describe('SyncProgressUsage', () => {
     expect(usage.take()).toEqual({ ...EMPTY, graphsReached: 1 });
   });
 
-  it('bounds every set of ids, while events stay exact', () => {
+  it('bounds the sets of an interval, while events and the graphs that recover stay exact', () => {
     const usage = new SyncProgressUsage();
     const graphs = Array.from({ length: SYNC_PROGRESS_MAX_COUNTED_IDS + 5 }, (_, index) => `g${index}`);
     for (const graph of graphs) {
@@ -77,14 +77,14 @@ describe('SyncProgressUsage', () => {
       usage.recordRecoveryShort(graph, true);
     }
     expect(usage.take()).toEqual({
-      ...EMPTY, graphsRecovering: SYNC_PROGRESS_MAX_COUNTED_IDS,
+      ...EMPTY, graphsRecovering: graphs.length,
       assetsStored: graphs.length, storedGraphs: SYNC_PROGRESS_MAX_COUNTED_IDS,
     });
-    // Those counted finish; the five left out are counted from their next attempt.
+    // Zero means that none is left, without another attempt of the last five.
     for (const graph of graphs.slice(0, SYNC_PROGRESS_MAX_COUNTED_IDS)) usage.recordRecoveryReached(graph);
-    expect(usage.take().graphsRecovering).toBe(0);
-    for (const graph of graphs.slice(SYNC_PROGRESS_MAX_COUNTED_IDS)) usage.recordRecoveryShort(graph, true);
     expect(usage.take().graphsRecovering).toBe(5);
+    for (const graph of graphs.slice(SYNC_PROGRESS_MAX_COUNTED_IDS)) usage.recordRecoveryReached(graph);
+    expect(usage.take().graphsRecovering).toBe(0);
   });
 
   it('still counts finishes after many graphs stored something and never finished', () => {
