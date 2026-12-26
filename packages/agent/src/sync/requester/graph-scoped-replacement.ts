@@ -91,20 +91,32 @@ async function compareHeldCopy(
   const metadata = compareRows(currentMetadata, replacement.metadataQuads);
   if (metadata === 'other') return metadata;
   const expected = replacement.graphQuads;
-  let stored: Awaited<ReturnType<TripleStore['query']>>;
+  // One row more than expected tells an extra stored row from an exact copy.
+  const limit = expected.length + 1;
+  let stored = await readStoredRows(store, replacement.graphUri, options, limit);
+  let data = stored && compareRows(stored, expected);
+  if (data === 'same-values' && stored?.length === limit) {
+    // The row too many is a second form of a value. One that was not read may still be another value.
+    stored = await readStoredRows(store, replacement.graphUri, options);
+    data = stored && compareRows(stored, expected);
+  }
+  if (data === undefined) return 'unknown';
+  return data === 'exact' ? metadata : data;
+}
+
+/** The rows of a graph, all of them without a `limit`, or undefined when the store does not let us read them. */
+async function readStoredRows(store: TripleStore, graphUri: string, options: QueryOptions, limit?: number): Promise<Row[] | undefined> {
   try {
-    // One row more than expected tells an extra stored row from an exact copy.
-    stored = await store.query(
-      `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(replacement.graphUri)}> { ?s ?p ?o } } LIMIT ${expected.length + 1}`,
+    const result = await store.query(
+      `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(graphUri)}> { ?s ?p ?o } }${limit === undefined ? '' : ` LIMIT ${limit}`}`,
       { ...options, source: `${options.source ?? 'agent.durableSync.graphScopedMaterialization'}.heldCopy` },
     );
+    if (result.type !== 'bindings') return undefined;
+    return result.bindings.map(({ s, p, o }) => ({ subject: s ?? '', predicate: p ?? '', object: o ?? '' }));
   } catch (error) {
     // A cancelled run stops here, whatever the store made of it. Any other refusal only means that the copy is written again.
     options.signal?.throwIfAborted();
     if (error instanceof Error && error.name === 'AbortError') throw error;
-    return 'unknown';
+    return undefined;
   }
-  if (stored.type !== 'bindings') return 'unknown';
-  const data = compareRows(stored.bindings.map(({ s, p, o }) => ({ subject: s ?? '', predicate: p ?? '', object: o ?? '' })), expected);
-  return data === 'exact' ? metadata : data;
 }

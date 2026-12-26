@@ -145,37 +145,6 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(onContentAdded).toHaveBeenCalledOnce();
   });
 
-  it('replaces a copy with more rows than expected, although two of the rows read are one value', async () => {
-    const { store, writes } = await heldCopy();
-    const query = store.query.bind(store);
-    const reads: Array<{ held: string[]; answered: string[] }> = [];
-    vi.spyOn(store, 'query').mockImplementation(async (sparql: string, options?: QueryOptions) => {
-      if (!options?.source?.endsWith('.heldCopy')) return query(sparql, options);
-      const limit = / LIMIT (\d+)$/.exec(sparql);
-      const result = await query(limit ? sparql.slice(0, limit.index) : sparql, options);
-      if (result.type !== 'bindings') return result;
-      // This store keeps both forms of a value, and a further row that only a longer read reaches.
-      const [first] = result.bindings;
-      const stored = [...result.bindings, { ...first!, o: `${first!.o}^^<${XSD}string>` }, { ...first!, o: '"further"' }];
-      const bindings = stored.slice(0, limit ? Number(limit[1]) : undefined);
-      reads.push({ held: result.bindings.map(row => row.o!), answered: bindings.map(row => row.o!) });
-      return { ...result, bindings };
-    });
-    const onContentAdded = vi.fn();
-
-    await expect(materializeVerifiedGraphScopedAsset({ store, asset: asset(), keepHeldCopy: true, onContentAdded }))
-      .resolves.toBe('applied');
-
-    // One row more than expected was read, and it is one of the values again: only the number of rows
-    // tells this copy apart, and writing it again adds no content.
-    expect(reads).toHaveLength(1);
-    const { held, answered } = reads[0]!;
-    expect([...held].sort()).toEqual(dataQuads(1).map(quad => quad.object));
-    expect(answered).toEqual([...held, `${held[0]}^^<${XSD}string>`]);
-    expect(writes).toHaveBeenCalledOnce();
-    expect(onContentAdded).not.toHaveBeenCalled();
-  });
-
   /** One moment in two forms, which Oxigraph keeps as two rows and the Merkle leaf as one. */
   const moment = (hour: string, zone: '' | 'Z') => `"2026-11-19T${hour}:00:00${zone}"^^<${XSD_DATE_TIME}>`;
   const valueQuads = (objects: string[]): Quad[] => objects.map(object => (
@@ -207,16 +176,81 @@ describe('recovering a graph-scoped copy this node already holds', () => {
     expect(await rows(store, assertionGraph)).toHaveLength(3 + stored.length);
     expect(await checked(store, recovered)).toBe(before);
     const writes = vi.spyOn(store, 'replaceGraphAndSubject');
+    const query = vi.spyOn(store, 'query');
     const onContentAdded = vi.fn();
 
     await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true, onContentAdded })).resolves.toBe('applied');
 
     expect(writes).toHaveBeenCalledOnce();
     expect(onContentAdded).toHaveBeenCalledTimes(adds ? 1 : 0);
+    // The first read reached every row, so there is no other.
+    expect(query.mock.calls.filter(([, options]) => options?.source?.endsWith('.heldCopy'))).toHaveLength(1);
     expect(await rows(store, assertionGraph)).toEqual(complete);
     expect(await checked(store, recovered)).toBe('verified');
     await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true })).resolves.toBe('unchanged');
     expect(writes).toHaveBeenCalledOnce();
+  });
+
+  // Oxigraph holds these rows itself. The order in which it answers is its own, so the extra rows are put last.
+  it.each([
+    { holds: 'a second form of a value', extra: [moment('08', '')], read: [5, 5], adds: 0 },
+    { holds: 'another value', extra: ['"further"'], read: [5], adds: 1 },
+    { holds: 'a second form of a value, and another value after it', extra: [moment('08', ''), '"further"'], read: [5, 6], adds: 1 },
+    { holds: 'both forms of a value it should not hold', extra: [moment('09', ''), moment('09', 'Z')], read: [5], adds: 1 },
+  ])('replaces a held copy that also $holds, which repairs content $adds times', async ({ extra, read, adds }) => {
+    const store = new OxigraphStore();
+    const recovered = withValues([moment('08', 'Z')]);
+    await materializeVerifiedGraphScopedAsset({ store, asset: recovered });
+    const complete = await rows(store, assertionGraph);
+    await store.insert(valueQuads(extra));
+    expect(await rows(store, assertionGraph)).toHaveLength(complete.length + extra.length);
+    const query = store.query.bind(store);
+    const answered: string[][] = [];
+    vi.spyOn(store, 'query').mockImplementation(async (sparql: string, options?: QueryOptions) => {
+      if (!options?.source?.endsWith('.heldCopy')) return query(sparql, options);
+      const limit = / LIMIT (\d+)$/.exec(sparql);
+      const result = await query(limit ? sparql.slice(0, limit.index) : sparql, options);
+      if (result.type !== 'bindings') return result;
+      const place = (row: Record<string, string>) => extra.indexOf(row.o!);
+      const bindings = [...result.bindings].sort((a, b) => place(a) - place(b)).slice(0, limit ? Number(limit[1]) : undefined);
+      answered.push(bindings.map((row) => row.o!));
+      return { ...result, bindings };
+    });
+    const writes = vi.spyOn(store, 'replaceGraphAndSubject');
+    const onContentAdded = vi.fn();
+    const replay = () => materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true, onContentAdded });
+
+    await expect(replay()).resolves.toBe('applied');
+
+    // One row more than expected is read first, and the rest only when that row says nothing of it.
+    expect(answered.map((objects) => objects.length)).toEqual(read);
+    expect(answered[0]!.filter((object) => extra.includes(object))).toEqual([extra[0]]);
+    expect(onContentAdded).toHaveBeenCalledTimes(adds);
+    expect(await rows(store, assertionGraph)).toEqual(complete);
+    await expect(replay()).resolves.toBe('unchanged');
+    expect(writes).toHaveBeenCalledOnce();
+    expect(onContentAdded).toHaveBeenCalledTimes(adds);
+  });
+
+  it('writes a copy again, and counts nothing, when the store refuses to read the rest of its rows', async () => {
+    const store = new OxigraphStore();
+    const recovered = withValues([moment('08', 'Z')]);
+    await materializeVerifiedGraphScopedAsset({ store, asset: recovered });
+    await store.insert(valueQuads([moment('08', '')]));
+    const query = store.query.bind(store);
+    let refused = 0;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql: string, options?: QueryOptions) => {
+      if (!options?.source?.endsWith('.heldCopy') || / LIMIT \d+$/.test(sparql)) return query(sparql, options);
+      refused += 1;
+      throw new Error('response too large');
+    });
+    const onContentAdded = vi.fn();
+
+    await expect(materializeVerifiedGraphScopedAsset({ store, asset: recovered, keepHeldCopy: true, onContentAdded }))
+      .resolves.toBe('applied');
+
+    expect(refused).toBe(1);
+    expect(onContentAdded).not.toHaveBeenCalled();
   });
 
   it('writes a copy again when this store keeps two of its rows as one, because the check of held content refuses it', async () => {
