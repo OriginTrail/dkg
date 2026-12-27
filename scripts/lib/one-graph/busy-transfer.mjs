@@ -45,7 +45,7 @@ import { brief, sleep, waitFor } from '../member-sharing/devnet.mjs';
 import { heldAt } from '../member-sharing/observation.mjs';
 import {
   admissionPolicyProblem, arrivalWindow, assetCounts, assetsMissing, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableSyncAttempts, pairOutcome,
-  parseAdmissions, slotHolder, transferContended, transferHeldThrough, transferHistory, transferLifetime, transferOccupancy, transferOutcome, transferStandstill,
+  parseAdmissions, receivedDuring, slotHolder, transferContended, transferHeldThrough, transferHistory, transferLifetime, transferOccupancy, transferOutcome, transferStandstill,
 } from '../qa/one-graph-promotion.mjs';
 import { settled } from './reports.mjs';
 
@@ -243,30 +243,33 @@ export async function busyEdge(ctx, main, large, promotions) {
     const transferBy = moment => transferHistory(log, all, { isTransfer, graph, assets, readings: slots.readings, until: moment });
     const duringReports = transferBy(judgedUntil);
     const life = transferLifetime(duringReports);
-    // Every edgeB receipt counts only while an admission of the transfer held its
-    // slot (busyReceiptOutcome). Of the shares, the last decides; an earlier one
-    // is noted. The other Edges' pairs are ordinary delivery checks.
-    const lastAttempt = reportPairs.filter(pair => pair.node === edgeB).at(-1);
+    // What edgeB's receipts met. A report must land under a transfer admission,
+    // dated by its quarter-second reads; a promotion's delivery, which needs the
+    // slot itself, must have contended with the transfer for it, dated by its
+    // watch's reads.
+    const left = assetsMissing(duringReports);
     const syncAttempts = durableSyncAttempts(log, main.id);
-    // A report must land under a transfer admission, dated by its quarter-second
-    // reads; a promotion's delivery, which needs the slot itself, must have
-    // contended with the transfer for it, dated by its watch's reads.
-    const onBusyEdge = (pair, deliveredDuring) => {
-      const result = pairOutcome(pair, { boundMs: ctx.boundMs });
-      const { received, window } = receipt(pair);
-      if (received === null) return result;
+    const met = pair => {
       const delivery = pair.kind !== 'swm';
+      const { received, window } = receipt(pair);
+      if (received === null) return { received };
       const through = transferHeldThrough(window, slots.readings, all, isTransfer);
       // A delivery may wait for the slot, and land, before the curator's answer: its window starts at edgeB's first try.
       const since = delivery ? contentionSince({ answeredAt: pair.from, requestedAt: pair.notBefore, attempts: syncAttempts }) : null;
       const held = delivery ? deliveryEvidence(transferContended(since, window?.after, slots.readings, all, isTransfer), through) : through;
-      return busyReceiptOutcome(result, { received, life, held, left: assetsMissing(duringReports, received), delivery, deliveredDuring });
+      return { received, life, held, left, delivery };
     };
+    const pairs = [...reportPairs, ...promotionPairs];
+    const receipts = new Map(pairs.filter(pair => pair.node === edgeB).map(pair => [pair, met(pair)]));
     // One promotion that arrived during the transfer shows that edgeB serves another graph meanwhile.
-    const deliveredDuring = promotionPairs.some(pair => pair.node === edgeB && pair.kind === 'vm' && receipt(pair).received !== null && onBusyEdge(pair, false).outcome === 'pass');
-    for (const pair of [...reportPairs, ...promotionPairs]) {
-      const verdict = pair.node === edgeB ? onBusyEdge(pair, deliveredDuring) : pairOutcome(pair, { boundMs: ctx.boundMs });
-      if (pair.node === edgeB && pair.kind === 'swm' && pair !== lastAttempt) report.note(`case ${caseId}: an earlier share: ${verdict.text}`);
+    const deliveredDuring = [...receipts].some(([pair, evidence]) => pair.kind === 'vm' && receivedDuring(evidence));
+    // Of the shares, the last decides; an earlier one is noted. The other Edges'
+    // pairs are ordinary delivery checks.
+    const lastAttempt = reportPairs.findLast(pair => pair.node === edgeB);
+    for (const pair of pairs) {
+      const result = pairOutcome(pair, { boundMs: ctx.boundMs });
+      const verdict = receipts.has(pair) ? busyReceiptOutcome(result, { ...receipts.get(pair), deliveredDuring }) : result;
+      if (receipts.has(pair) && pair.kind === 'swm' && pair !== lastAttempt) report.note(`case ${caseId}: an earlier share: ${verdict.text}`);
       else (verdict.outcome === 'pass' ? report.pass : report.fail)(caseId, verdict.text);
     }
     const whole = transferOutcome({

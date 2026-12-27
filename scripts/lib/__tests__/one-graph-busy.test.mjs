@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   admissionPolicyProblem, arrivalWindow, assetsMissing, busyReceiptOutcome, contentionSince, countLogLines, deliveryEvidence, durableStart, durableSyncAttempts,
-  pairOutcome, parseAdmissions, slotHolder, transferContended, transferHeldThrough, transferHistory, transferLifetime, transferOccupancy, transferOutcome, transferStandstill,
+  pairOutcome, parseAdmissions, receivedDuring, slotHolder, transferContended, transferHeldThrough, transferHistory, transferLifetime, transferOccupancy, transferOutcome, transferStandstill,
 } from '../qa/one-graph-promotion.mjs';
 import { sharedMemoryScope } from '../qa/member-sharing.mjs';
 import { createReport } from '../member-sharing/report.mjs';
@@ -133,8 +133,8 @@ const still = (log, until, readings) => {
 };
 
 test('the log says at the end of each pass how many assets of a graph the node still misses', () => {
-  assert.equal(assetsMissing(historyOf(STOPPED_LOG), at('15:01:41')), null);
-  assert.deepEqual(assetsMissing(historyOf(STOPPED_LOG), at('15:01:50')), { at: at('15:01:42'), missing: 24, of: 24 });
+  assert.equal(assetsMissing(historyOf(STOPPED_LOG, [], { until: at('15:01:41') })), null);
+  assert.deepEqual(assetsMissing(historyOf(STOPPED_LOG, [], { until: at('15:01:50') })), { at: at('15:01:42'), missing: 24, of: 24 });
   assert.deepEqual(assetsMissing(historyOf(STOPPED_LOG)), { at: at('15:02:02'), missing: 17, of: 24 });
   assert.equal(assetsMissing(historyOf(STOPPED_LOG, [], { graph: '0xabc/one-graph-main-1' })), null);
   assert.equal(assetsMissing(historyOf(undefined)), null);
@@ -312,6 +312,12 @@ test('a promotion\'s delivery to the busy Edge counts once the transfer held the
   assert.match(busyReceiptOutcome(result, { received: promotedAt + 2000, life, held: idle, delivery: true }).text,
     /; not exercised: the transfer never held the general slot between the promotion and the delivery \(none of the 1 reading\(s\) between them shows the transfer in the slot\)$/);
   assert.deepEqual(transferContended(promotedAt, promotedAt + 100, readings, admissions, isTransfer), { held: false, why: 'no reading was taken between them' });
+  // Received during the transfer: within its life, and with that evidence.
+  assert.equal(receivedDuring({ received: receivedAt, life, held: contended }), true);
+  assert.equal(receivedDuring({ received: receivedAt, life, held: idle }), false);
+  assert.equal(receivedDuring({ received: life.to + 5, life, held: contended }), false);
+  assert.equal(receivedDuring({ received: receivedAt, life: null, held: contended }), false);
+  assert.equal(receivedDuring({ received: null }), false);
   // After the transfer's life it says nothing by itself, even with contention before: a node that serves no other
   // graph until the transfer is through would deliver it then as well.
   const late = { received: life.to + 5, life, held: contended, left: { missing: 0, of: 24 }, delivery: true };
@@ -520,12 +526,13 @@ function busyDevnet({ dir, cg, large, edgeB, transfer, reportDelayMs }) {
         : [...rows(swm, `${sharedMemoryScope(cg, 'reports')}/0xaa/1`), ...rows(vm, `did:dkg:context-graph:${cg}/reports/_verifiable_memory/1`)];
     return ok({ result: { type: 'bindings', bindings } });
   };
-  // The log holds the line of each admission that has started by the time it is read. After each one the node
+  // The log holds the line of each admission that has started by the time it is read. After each one (or at `countedAt`) the node
   // logs how many of the large graph's 24 assets it misses: `left` of them, none unless the script says so.
   const pass = (at, left) => `${logStamp(at)} system pass [DKGAgent] reconcile ${large.id}: watermark held at 0 (head=24, processed=10, reconciled=0, pending=${left})`;
+  const counted = admission => admission.countedAt ?? admission.until;
   const log = () => [pass(transfer[0].from - 1000, 24), ...transfer.filter(admission => admission.from <= Date.now()).flatMap((admission, i) => [
     `${logStamp(admission.from)} sync op${i} [DKGAgent] Sync backpressure running durable:${large.id}:Peer${i} (global inflight=1/1, queued=0/0)`,
-    ...(admission.until <= Date.now() ? [pass(admission.until, admission.left ?? 0)] : []),
+    ...(counted(admission) <= Date.now() ? [pass(counted(admission), admission.left ?? 0)] : []),
   ])].join('\n');
   return {
     devnet: { dir, api, logSize: () => 0, logSince: node => (node === edgeB ? log() : '') },
@@ -621,12 +628,12 @@ test('the busy case fails as not exercised when the report reached edgeB only af
 });
 
 test('a promotion that waited for the busy slot may land after the transfer once another one landed during it', { timeout: 40_000 }, async () => {
-  // The second one is confirmed while the transfer runs and lands 2 s after its end, within the bound of 6 s.
-  const run = async deliveredAfterMs => {
+  // The second one is confirmed while the transfer runs and lands about 1 s after its end, within the bound of 6 s.
+  const run = async (deliveredAfterMs, countedAfterMs = 2500) => {
     const now = Date.now();
     const scenario = busyCase({
-      transfer: [{ from: now - 300, until: now + 3000 }], reportDelayMs: 300, boundMs: 6000, transferGapMs: 1000,
-      promotions: [{ n: 1, deliveredAfterMs, answerAfterMs: 400 }, { n: 2, deliveredAfterMs: 4600, answerAfterMs: 400 }],
+      transfer: [{ from: now - 300, until: now + 2500, countedAt: now + countedAfterMs }], reportDelayMs: 300, boundMs: 6000, transferGapMs: 1000,
+      promotions: [{ n: 1, deliveredAfterMs, answerAfterMs: 400 }, { n: 2, deliveredAfterMs: 3000, answerAfterMs: 400 }],
     });
     try {
       await scenario.run();
@@ -639,6 +646,8 @@ test('a promotion that waited for the busy slot may land after the transfer once
   assert.equal(during.length, 4, during.join('\n'));
   assert.deepEqual(during.filter(line => line.startsWith('[FAIL]')), []);
   assert.equal(during.filter(line => /"earlier \(2\)" .*; the transfer had ended by then, and a promotion had arrived during it$/.test(line)).length, 2, during.join('\n'));
+  // The node may log what it has only after that one landed: nothing was brought in between.
+  assert.deepEqual((await run(150, 5200)).filter(line => line.startsWith('[FAIL]')), []);
   // With both after its end nothing shows that the Edge served the other graph meanwhile.
   const after = await run(5000);
   assert.equal(after.filter(line => line.startsWith('[FAIL]') && line.endsWith('not exercised: the transfer of the large graph had ended by then')).length, 4, after.join('\n'));

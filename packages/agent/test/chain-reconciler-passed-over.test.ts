@@ -104,6 +104,18 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
     expect(asked).toHaveLength(5);
   });
 
+  it('are left to the sweep when a whole scan got nothing', async () => {
+    // Nobody has any of the eleven: the first pass goes past two of them, and
+    // to start over for those would find the same peers without them.
+    const { asked, passes } = download(11, () => false);
+
+    expect(await passes()).toMatchObject({ pending: 11, shouldContinueImmediately: false });
+    expect(asked).toEqual([
+      [10, 9, 8, 7, 6, 5, 4, 0],
+      [3, 4, 5, 6, 7, 8, 9, 10],
+    ]);
+  });
+
   it('come next also when the last pass before the head got nothing', async () => {
     const { asked, passes } = download(24, (ordinal) => ordinal < 6 || ordinal > 9);
 
