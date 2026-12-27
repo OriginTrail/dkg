@@ -248,27 +248,25 @@ export async function busyEdge(ctx, main, large, promotions) {
     // is noted. The other Edges' pairs are ordinary delivery checks.
     const lastAttempt = reportPairs.filter(pair => pair.node === edgeB).at(-1);
     const syncAttempts = durableSyncAttempts(log, main.id);
-    for (const pair of [...reportPairs, ...promotionPairs]) {
+    // A report must land under a transfer admission, dated by its quarter-second
+    // reads; a promotion's delivery, which needs the slot itself, must have
+    // contended with the transfer for it, dated by its watch's reads.
+    const onBusyEdge = (pair, deliveredDuring) => {
       const result = pairOutcome(pair, { boundMs: ctx.boundMs });
-      if (pair.node !== edgeB) {
-        (result.outcome === 'pass' ? report.pass : report.fail)(caseId, result.text);
-        continue;
-      }
-      // A report must land under a transfer admission, dated by its quarter-second
-      // reads; a promotion's delivery, which needs the slot itself, must have
-      // contended with the transfer for it, dated by its watch's reads.
-      const delivery = pair.kind !== 'swm';
       const { received, window } = receipt(pair);
-      let held;
-      if (received !== null) {
-        const through = transferHeldThrough(window, slots.readings, all, isTransfer);
-        // A delivery may wait for the slot, and land, before the curator's answer: its window starts at edgeB's first try.
-        const since = delivery ? contentionSince({ answeredAt: pair.from, requestedAt: pair.notBefore, attempts: syncAttempts }) : null;
-        held = delivery ? deliveryEvidence(transferContended(since, window?.after, slots.readings, all, isTransfer), through) : through;
-      }
-      const left = received === null ? null : assetsMissing(duringReports, received);
-      const verdict = busyReceiptOutcome(result, { received, life, held, left, delivery });
-      if (pair.kind === 'swm' && pair !== lastAttempt) report.note(`case ${caseId}: an earlier share: ${verdict.text}`);
+      if (received === null) return result;
+      const delivery = pair.kind !== 'swm';
+      const through = transferHeldThrough(window, slots.readings, all, isTransfer);
+      // A delivery may wait for the slot, and land, before the curator's answer: its window starts at edgeB's first try.
+      const since = delivery ? contentionSince({ answeredAt: pair.from, requestedAt: pair.notBefore, attempts: syncAttempts }) : null;
+      const held = delivery ? deliveryEvidence(transferContended(since, window?.after, slots.readings, all, isTransfer), through) : through;
+      return busyReceiptOutcome(result, { received, life, held, left: assetsMissing(duringReports, received), delivery, deliveredDuring });
+    };
+    // One promotion that arrived during the transfer shows that edgeB serves another graph meanwhile.
+    const deliveredDuring = promotionPairs.some(pair => pair.node === edgeB && pair.kind === 'vm' && receipt(pair).received !== null && onBusyEdge(pair, false).outcome === 'pass');
+    for (const pair of [...reportPairs, ...promotionPairs]) {
+      const verdict = pair.node === edgeB ? onBusyEdge(pair, deliveredDuring) : pairOutcome(pair, { boundMs: ctx.boundMs });
+      if (pair.node === edgeB && pair.kind === 'swm' && pair !== lastAttempt) report.note(`case ${caseId}: an earlier share: ${verdict.text}`);
       else (verdict.outcome === 'pass' ? report.pass : report.fail)(caseId, verdict.text);
     }
     const whole = transferOutcome({

@@ -119,8 +119,9 @@
 //      the curator publishes) while edgeA shares a report and the curator
 //      promotes edgeA's report of case 3 and its own second report. edgeB
 //      must hold the new report, and each promoted one in Verified Memory and
-//      not in shared memory, within the bound and within the transfer's life,
-//      with edgeB's log and diagnostics as the evidence of the busy slot. The
+//      not in shared memory, within the bound and within the transfer's life
+//      (once one promoted report arrived in it, the other may land after its
+//      end), with edgeB's log and diagnostics as the evidence of the busy slot. The
 //      transfer is many short admissions (`durable:<graph>:<peer>`, one or a
 //      few assets each). A report, which arrives through gossip, must land
 //      while one of them holds the slot, so edgeA shares again, up to 6 times

@@ -675,12 +675,18 @@ export function deliveryEvidence(contended, through) {
  * receipt within the transfer's life. A receipt after the transfer ended or
  * while it stood still (`left`, the graph's assetsMissing at the receipt, says
  * which), one without that evidence, or one whose readings cannot be placed
- * leaves the case not exercised and fails. A result that failed, or a pair
- * that was never received, is returned as it is.
+ * leaves the case not exercised and fails. One exception: a delivery that
+ * contended with the transfer may land after the whole graph is there, once a
+ * promotion arrived during the transfer (`deliveredDuring`). By itself such a
+ * late one could also come from an Edge that serves no other graph meanwhile.
+ * A result that failed, or a pair that was never received, is returned as it is.
  */
-export function busyReceiptOutcome(result, { received, life, held, left = null, delivery = false }) {
+export function busyReceiptOutcome(result, { received, life, held, left = null, delivery = false, deliveredDuring = false }) {
   if (result.outcome !== 'pass' || received === null || received === undefined) return result;
   if (!life || received > life.to) {
+    if (delivery && deliveredDuring && held?.held && left?.missing === 0) {
+      return { outcome: 'pass', text: `${result.text}, after contending with the transfer for the general slot; the transfer had ended by then, and a promotion had arrived during it` };
+    }
     const why = life && left?.missing > 0 ? `stood still by then, with ${left.missing} of its ${left.of} assets missing` : 'had ended by then';
     return { outcome: 'fail', text: `${result.text}; not exercised: the transfer of the large graph ${why}` };
   }
