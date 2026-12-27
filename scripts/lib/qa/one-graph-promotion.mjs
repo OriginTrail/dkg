@@ -499,9 +499,9 @@ export function transferLifetime({ admissions }) {
   return admissions.length === 0 ? null : { from: admissions[0].at, to: admissions.at(-1).to, admissions: admissions.length };
 }
 
-/** How many assets of the large graph the node still missed at the moment `by`: the last count by then ({ at, missing, of }), or null. */
-export function assetsMissing({ counts }, by = Infinity) {
-  return counts.findLast(count => count.at <= by) ?? null;
+/** How many assets of the large graph the node still missed at the history's end: its last count ({ at, missing, of }), or null. */
+export function assetsMissing({ counts }) {
+  return counts.at(-1) ?? null;
 }
 
 /**
@@ -665,6 +665,14 @@ export function deliveryEvidence(contended, through) {
 }
 
 /**
+ * Whether a report reached the busy Edge within the transfer's life, with the
+ * evidence of its slot. Takes what busyReceiptOutcome takes of the receipt.
+ */
+export function receivedDuring({ received, life, held }) {
+  return Boolean(life && received && received <= life.to && held?.held);
+}
+
+/**
  * The busy Edge's check of one receipt: its pair result (pairOutcome), the
  * latest moment the report can have reached the Edge (`received`, the `by`
  * of its arrivalWindow), the transfer's life (transferLifetime), and the
@@ -673,12 +681,13 @@ export function deliveryEvidence(contended, through) {
  * (transferHeldThrough); for a promotion (`delivery`), deliveryEvidence,
  * whose `how` says which proof held. It passes only with that evidence and a
  * receipt within the transfer's life. A receipt after the transfer ended or
- * while it stood still (`left`, the graph's assetsMissing at the receipt, says
- * which), one without that evidence, or one whose readings cannot be placed
- * leaves the case not exercised and fails. One exception: a delivery that
- * contended with the transfer may land after the whole graph is there, once a
- * promotion arrived during the transfer (`deliveredDuring`). By itself such a
- * late one could also come from an Edge that serves no other graph meanwhile.
+ * while it stood still (`left`, the graph's assetsMissing once the reports are
+ * judged, says which: the transfer has brought nothing since such a receipt),
+ * one without that evidence, or one whose readings cannot be placed leaves the
+ * case not exercised and fails. One exception: a delivery that contended with
+ * the transfer may land after its end, once a promotion arrived during it
+ * (`deliveredDuring`). By itself such a late one could also come from an Edge
+ * that serves no other graph until the transfer is through.
  * A result that failed, or a pair that was never received, is returned as it is.
  */
 export function busyReceiptOutcome(result, { received, life, held, left = null, delivery = false, deliveredDuring = false }) {
