@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ethers } from 'ethers';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ChainEventDecoderRegistry } from '../src/chain-index/chain-event-decoders.js';
-import type { ChainEventLogQuery } from '../src/chain-index/chain-event-log.js';
 import { createChainIndexAuthorityPageSource } from
   '../src/chain-index/chain-index-authority-page.js';
 import { isContextGraphAuthorityIndexRetryableError } from
@@ -138,15 +137,14 @@ describe('chain index authority page source', () => {
       storageRow(23, 'ContextGraphDeactivated', [7n]),
       storageRow(24, 'ContextGraphDeactivated', [8n]),
     ]);
-    const queries: ChainEventLogQuery[] = [];
-    const read: number[] = [];
-    const readEvents = store.readEvents.bind(store);
-    store.readEvents = async (scope, query) => {
-      const rows = await readEvents(scope, query);
-      queries.push(query);
-      read.push(rows.length);
-      return rows;
-    };
+    const unfiltered = await store.readEvents(SCOPE, {
+      fromBlockNumber: 10,
+      throughBlockNumber: 100,
+      addresses: [STORAGE],
+      topic1: [`0x${'07'.padStart(64, '0')}`],
+    });
+    expect(unfiltered).toHaveLength(4);
+    const readEvents = vi.spyOn(store, 'readEvents');
     // Both families on the one contract, as the runtime registers them.
     const registry = new ChainEventDecoderRegistry()
       .registerContextGraphAuthority(STORAGE, storageInterface)
@@ -157,34 +155,43 @@ describe('chain index authority page source', () => {
 
     // One address, its topic0s and one topic1: the shape the SQLite store pins
     // its topic index for. Without topic0 it walks the whole block range.
-    expect(queries).toEqual([{
+    expect(readEvents.mock.calls).toEqual([[SCOPE, {
       fromBlockNumber: 10,
       throughBlockNumber: 100,
       addresses: [STORAGE],
       topic0: registry.topic0For('context-graph-authority', STORAGE),
       topic1: [`0x${'07'.padStart(64, '0')}`],
-    }]);
-    expect(read).toEqual([2]);
+    }]]);
+    await expect(readEvents.mock.results[0]!.value).resolves.toHaveLength(2);
     expect(events.map((event) => event.name))
       .toEqual(['ContextGraphCreated', 'ContextGraphDeactivated']);
     // Exactly what the decoder claims from the graph's unfiltered rows.
-    expect(events).toEqual(registry.decodeContextGraphAuthority(await readEvents(SCOPE, {
-      fromBlockNumber: 10,
-      throughBlockNumber: 100,
-      addresses: [STORAGE],
-      topic1: [`0x${'07'.padStart(64, '0')}`],
-    })));
+    expect(events).toEqual(registry.decodeContextGraphAuthority(unfiltered));
   });
 
   it('point-reads nothing when no authority topic is registered at the address', async () => {
     const store = seeded({ from: 10, through: 100 });
-    let reads = 0;
-    store.readEvents = async () => { reads += 1; return []; };
+    const readEvents = vi.spyOn(store, 'readEvents');
 
     // `topic0: []` would reach the store as "no topic0 filter at all".
     await expect(source(store, STORAGE, new ChainEventDecoderRegistry())
       .readContextGraphEvents(7n, 10, 100, new AbortController().signal)).resolves.toEqual([]);
-    expect(reads).toBe(0);
+    expect(readEvents).not.toHaveBeenCalled();
+  });
+
+  it('point-read reports a cancellation during the cursor load, not an empty answer', async () => {
+    const store = seeded({ from: 10, through: 100 });
+    const state = await store.load(SCOPE);
+    const controller = new AbortController();
+    vi.spyOn(store, 'load').mockImplementation(async () => {
+      controller.abort(new Error('cancelled'));
+      return state;
+    });
+    const readEvents = vi.spyOn(store, 'readEvents');
+
+    await expect(source(store, STORAGE, new ChainEventDecoderRegistry())
+      .readContextGraphEvents(7n, 10, 100, controller.signal)).rejects.toThrow('cancelled');
+    expect(readEvents).not.toHaveBeenCalled();
   });
 
   it('point-read refuses incomplete coverage rather than caching an empty row', async () => {

@@ -134,6 +134,7 @@ export function createChainIndexAuthorityPageSource(
           'log-uncovered',
         );
       }
+      signal.throwIfAborted();
       // The range is the contract's whole history, so this must be the per-graph
       // shape the store has an index for: address, topic0 and topic1. Without
       // topic0 it walks every row in the range, and also returns each Knowledge
