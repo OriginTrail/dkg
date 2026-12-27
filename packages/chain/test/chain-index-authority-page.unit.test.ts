@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { ethers } from 'ethers';
 import { describe, expect, it } from 'vitest';
 
 import { ChainEventDecoderRegistry } from '../src/chain-index/chain-event-decoders.js';
@@ -8,21 +9,43 @@ import { createChainIndexAuthorityPageSource } from
   '../src/chain-index/chain-index-authority-page.js';
 import { isContextGraphAuthorityIndexRetryableError } from
   '../src/context-graph-authority-index-errors.js';
+import { loadAbi } from '../src/evm-adapter-abi.js';
 import { MemoryChainEventLogStore } from './helpers/chain-event-log.js';
-import {
-  contextGraphCreatedRow,
-  contextGraphStorageInterface,
-  contextGraphStorageRow,
-} from './helpers/context-graph-storage-rows.js';
 
 const SCOPE = 'evm:31337:0xhub:0xstorage';
 const STORAGE = `0x${'cd'.repeat(20)}`.toLowerCase();
 const OTHER_STORAGE = `0x${'ef'.repeat(20)}`.toLowerCase();
 
 const hash = (seed: number): string => `0x${seed.toString(16).padStart(2, '0').repeat(32)}`;
-const creationRow = (blockNumber: number, contextGraphId: bigint) => (
-  contextGraphCreatedRow(STORAGE, blockNumber, contextGraphId)
-);
+const storageInterface = new ethers.Interface(loadAbi('ContextGraphStorage'));
+
+function storageRow(blockNumber: number, name: string, args: readonly unknown[]) {
+  const encoded = storageInterface.encodeEventLog(storageInterface.getEvent(name)!, args);
+  return {
+    blockNumber,
+    blockHash: hash(blockNumber),
+    logIndex: 0,
+    transactionHash: hash(0xaa),
+    address: STORAGE,
+    topics: [...encoded.topics],
+    data: encoded.data,
+    settled: true,
+  };
+}
+
+function creationRow(blockNumber: number, contextGraphId: bigint) {
+  return storageRow(blockNumber, 'ContextGraphCreated', [
+    contextGraphId,
+    `0x${'11'.repeat(20)}`,
+    `0x${'22'.repeat(32)}`,
+    [`0x${'11'.repeat(20)}`],
+    `0x${'33'.repeat(32)}`,
+    1,
+    0,
+    `0x${'44'.repeat(20)}`,
+    7n,
+  ]);
+}
 
 function seeded(coverage: { from: number; through: number }): MemoryChainEventLogStore {
   const store = new MemoryChainEventLogStore();
@@ -56,7 +79,7 @@ function source(
   store: MemoryChainEventLogStore,
   contractAddress = STORAGE,
   registry = new ChainEventDecoderRegistry()
-    .registerContextGraphAuthority(STORAGE, contextGraphStorageInterface),
+    .registerContextGraphAuthority(STORAGE, storageInterface),
 ) {
   return createChainIndexAuthorityPageSource({
     scope: SCOPE,
@@ -110,10 +133,10 @@ describe('chain index authority page source', () => {
     const store = seeded({ from: 10, through: 100 });
     store.seed(SCOPE, (await store.load(SCOPE))!, [
       creationRow(20, 7n),
-      contextGraphStorageRow(STORAGE, 21, 'KnowledgeAssetRegisteredToContextGraph', [7n, 1n]),
-      contextGraphStorageRow(STORAGE, 22, 'KnowledgeAssetRegisteredToContextGraph', [7n, 2n]),
-      contextGraphStorageRow(STORAGE, 23, 'ContextGraphDeactivated', [7n]),
-      contextGraphStorageRow(STORAGE, 24, 'ContextGraphDeactivated', [8n]),
+      storageRow(21, 'KnowledgeAssetRegisteredToContextGraph', [7n, 1n]),
+      storageRow(22, 'KnowledgeAssetRegisteredToContextGraph', [7n, 2n]),
+      storageRow(23, 'ContextGraphDeactivated', [7n]),
+      storageRow(24, 'ContextGraphDeactivated', [8n]),
     ]);
     const queries: ChainEventLogQuery[] = [];
     const read: number[] = [];
@@ -126,8 +149,8 @@ describe('chain index authority page source', () => {
     };
     // Both families on the one contract, as the runtime registers them.
     const registry = new ChainEventDecoderRegistry()
-      .registerContextGraphAuthority(STORAGE, contextGraphStorageInterface)
-      .registerContextGraphKnowledgeAssets(STORAGE, contextGraphStorageInterface);
+      .registerContextGraphAuthority(STORAGE, storageInterface)
+      .registerContextGraphKnowledgeAssets(STORAGE, storageInterface);
 
     const events = await source(store, STORAGE, registry)
       .readContextGraphEvents(7n, 10, 100, new AbortController().signal);
@@ -230,7 +253,7 @@ describe('chain index authority page source', () => {
       scope: SCOPE,
       store,
       registry: new ChainEventDecoderRegistry()
-        .registerContextGraphAuthority(STORAGE, contextGraphStorageInterface),
+        .registerContextGraphAuthority(STORAGE, storageInterface),
       contractAddress: STORAGE,
       readBlockHash: async () => { fallbacks += 1; return hash(0xee); },
     });
