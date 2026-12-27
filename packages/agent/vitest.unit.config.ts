@@ -518,6 +518,8 @@ export default defineConfig({
       "test/verify-batch.test.ts",
       "test/chain-cursor-wiring.test.ts",
       "test/chain-reconciler.test.ts",
+      "test/chain-reconciler-passed-over.test.ts",
+      "test/reconcile-cursor.test.ts",
       "test/vm-reconcile-self-prime.test.ts",
       "test/vm-reconcile-self-prime-budget.test.ts",
       "test/vm-reconcile-deferred-sweeps.test.ts",
