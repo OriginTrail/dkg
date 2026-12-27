@@ -121,6 +121,7 @@ export default defineConfig({
       "test/private-swm-recovery-budget.test.ts",
       "test/member-list-takes-effect.test.ts",
       "test/rfc64-refused-replay-peers.test.ts",
+      "test/ask-back-for-lists.test.ts",
       "test/swm-expiry.test.ts",
       "test/expired-share-name.test.ts",
       "test/rfc64-full-inventory-sweep.test.ts",

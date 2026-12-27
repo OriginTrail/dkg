@@ -3,10 +3,10 @@
   "numPassedTestSuites": 4,
   "numFailedTestSuites": 0,
   "numPendingTestSuites": 0,
-  "numTotalTests": 11,
+  "numTotalTests": 12,
   "numPassedTests": 1,
   "numFailedTests": 0,
-  "numPendingTests": 10,
+  "numPendingTests": 11,
   "numTodoTests": 0,
   "snapshot": {
     "added": 0,
@@ -24,7 +24,7 @@
     "updated": 0,
     "didUpdate": false
   },
-  "startTime": 1797936896392,
+  "startTime": 1798330208130,
   "success": true,
   "testResults": [
     {
@@ -143,17 +143,28 @@
           "ancestorTitles": [
             "an agent answering a peer's replay request it cannot serve now"
           ],
+          "fullName": "an agent answering a peer's replay request it cannot serve now asks a peer back over the same connection when that peer had not answered, and only then",
+          "status": "skipped",
+          "title": "asks a peer back over the same connection when that peer had not answered, and only then",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "an agent answering a peer's replay request it cannot serve now"
+          ],
           "fullName": "an agent answering a peer's replay request it cannot serve now GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
           "status": "passed",
           "title": "GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver",
-          "duration": 1268.2292079999988,
+          "duration": 1299.354374999999,
           "failureMessages": [],
           "meta": {},
           "tags": []
         }
       ],
-      "startTime": 1797936904025,
-      "endTime": 1797936905293.2292,
+      "startTime": 1798330216521,
+      "endTime": 1798330217820.3545,
       "status": "passed",
       "message": "",
       "name": "<checkout>/packages/agent/test/rfc64-catalog-head-replay-peers.test.ts"

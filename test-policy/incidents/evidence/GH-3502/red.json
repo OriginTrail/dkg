@@ -15,10 +15,10 @@
     "--outputFile=<report>"
   ],
   "exitCode": 1,
-  "rawReportSha256": "01e724eb0ba180e45395293f793a059449258b78a9e1703c7802ea08ac34460b",
+  "rawReportSha256": "8f7f5d8fca0784dc8cba07e9bf0bd83d9024475f18c6b4c071eebb0474b80788",
   "retainedReport": {
     "file": "test-policy/incidents/evidence/GH-3502/red-report.json",
-    "sha256": "260f46ec7ccdca1b2711618643214762115c91808be9359c519f9413bf9890b1",
+    "sha256": "631ce4e548f6b0cad9b473adf6fe115bd665532e4240f6016fa97b10b96ee69b",
     "normalization": "checkout paths replaced with <checkout>; JSON formatted"
   }
 }
