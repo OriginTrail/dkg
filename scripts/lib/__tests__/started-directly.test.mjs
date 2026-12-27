@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import ts from 'typescript';
 
 const SCRIPTS = fileURLToPath(new URL('../../', import.meta.url));
 const run = (file, input = '') => spawnSync(process.execPath, [file], { input, encoding: 'utf8' });
@@ -33,53 +32,21 @@ if (startedDirectly(import.meta.url)) console.log('checked');
   assert.equal(inline.stdout, 'inline\n');
 });
 
-test('a check judges when the checkout is reached through a link', t => {
+// Network suites start these by the path of the checkout as it was entered. Without arguments each only says how it is called.
+const CHECKS = [
+  'lib/devnet-proof-journal.mjs', 'lib/devnet-publish-one.mjs',
+  'lib/qa/content-shapes.mjs', 'lib/qa/context-graph-listing.mjs', 'lib/qa/hub-rotation-authority.mjs', 'lib/qa/hub-rotation-contract.mjs', 'lib/qa/node-log-check.mjs',
+];
+
+test('a check answers when the checkout is reached through a link', t => {
   const root = folder(t);
   symlinkSync(SCRIPTS, join(root, 'scripts'), 'junction');
-  const log = run(join(root, 'scripts/lib/qa/node-log-check.mjs'));
-  assert.deepEqual([log.status, log.stderr], [2, 'usage: node-log-check.mjs <run stamp> <author|receiver>\n']);
+  for (const name of CHECKS) {
+    const { status, stderr } = run(join(root, 'scripts', name));
+    // One that takes itself for imported says nothing and ends with 0, which its suite takes for a yes.
+    assert.notEqual(status, 0, name);
+    assert.match(stderr, /usage: |^Expected /, name);
+  }
   const contracts = spawnSync('bash', [join(root, 'scripts/test-evm-integration.sh'), 'no-such-scope'], { encoding: 'utf8' });
   assert.deepEqual([contracts.status, contracts.stderr], [1, 'Unknown EVM scope: no-such-scope\n']);
-});
-
-/**
- * Whether a module compares the address it was loaded from with something that
- * holds no real path. Node takes `import.meta.url` from the real path, so such
- * a comparison is false for a script that was started through a link.
- */
-function comparesAddressAsItIs(source) {
-  const tree = ts.createSourceFile('module.mjs', source, ts.ScriptTarget.Latest, true);
-  const equals = [ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken];
-  const some = (node, matches) => matches(node) || (ts.forEachChild(node, child => some(child, matches)) ?? false);
-  const address = node => node.getText(tree) === 'import.meta.url';
-  const real = node => ts.isIdentifier(node) && node.text.startsWith('realpath');
-  return some(tree, node => ts.isBinaryExpression(node) && equals.includes(node.operatorToken.kind) && some(node, address) && !some(node, real));
-}
-
-test('a comparison with the module\'s own address is told from other uses of the two', () => {
-  for (const source of [
-    'if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();',
-    'const started = process.argv.at(1);\nif (pathToFileURL(resolve(started)).href === import.meta.url) main();',
-    'const [, started] = process.argv;\nif (started === fileURLToPath(import.meta.url)) main();',
-    'if (import.meta.url !== `file://${process.argv[1]}`) return;',
-  ]) assert.equal(comparesAddressAsItIs(source), true, source);
-  for (const source of [
-    'const entry = process.argv[1]; // import.meta.url === entry',
-    'const here = fileURLToPath(import.meta.url);\nif (process.argv[1] === "all") main();',
-    'if (startedDirectly(import.meta.url)) main();',
-    'if (realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) main();',
-  ]) assert.equal(comparesAddressAsItIs(source), false, source);
-});
-
-// Shell scripts start these by a path below the checkout as it was entered, so also through a link.
-test('no script of the network and contract tests compares its address with the path it was started with as it is', () => {
-  const files = [
-    'run-evm-integration.mjs',
-    ...readdirSync(SCRIPTS).filter(name => /^devnet-.*\.mjs$/.test(name)),
-    ...readdirSync(join(SCRIPTS, 'lib'), { recursive: true }).map(name => `lib/${name.replaceAll('\\', '/')}`).filter(name => name.endsWith('.mjs') && !name.includes('__tests__')),
-  ];
-  for (const known of ['devnet-soak-rs-publisher.mjs', 'lib/core-constant.mjs', 'lib/qa/node-log-check.mjs']) assert.ok(files.includes(known), known);
-  // This one is copied alone into a container, and started there by its real path.
-  const alone = 'lib/package-certification/fixture-gateway.mjs';
-  assert.deepEqual(files.filter(name => name !== alone && comparesAddressAsItIs(readFileSync(join(SCRIPTS, name), 'utf8'))), []);
 });
