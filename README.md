@@ -125,7 +125,7 @@ Now open a new conversation and ask:
 
 > Check our DKG project `atlas-demo`: which database does Atlas use, and how do we know?
 
-Your agent looks it up in the graph and names the source. The [quickstart](docs/getting-started/quickstart.md) goes through the same example step by step and shows how to share it with a second agent.
+Your agent looks it up in the graph and names the source. You can see that the answer comes from the DKG when the agent calls a tool whose name starts with `dkg_`. If it doesn't, [check the connection](docs/integrations/mcp.md#verify). The [quickstart](docs/getting-started/quickstart.md) goes through the same example step by step and shows how to share it with a second agent.
 
 ### 4. Look around
 
@@ -135,7 +135,7 @@ Open the dashboard at `http://127.0.0.1:9200/ui` to explore your graph, manage y
 
 With the commands above, a new node joins the test network, where setup asks a faucet for free test tokens. Drafting, sharing and searching need no tokens on any network.
 
-Publishing takes TRAC and gas, and on mainnet these are real. If you had a node before, look at `Config` in `dkg status` before you publish: it names the network your node is on. The first publish into a new Context Graph can also register that graph on-chain, which takes a [deposit of 100 TRAC](docs/use-dkg/funding.md#context-graph-registration-deposit). What you then publish there from the same wallet is paid from that deposit first.
+Publishing takes TRAC and gas, and on mainnet these are real. If you had a node before, look at `Config` in `dkg status` before you publish: it names the network your node is on. The first publish into a new Context Graph can also register that graph on-chain, which takes a [deposit](docs/use-dkg/funding.md#context-graph-registration-deposit), currently 100 TRAC. What you then publish there from the same wallet is paid from that deposit first.
 
 When you're ready for the real thing, choose `--network mainnet-gnosis` or `--network mainnet-base` and [fund your node's wallets](docs/use-dkg/funding.md). If you leave `--network` out, setup picks `mainnet-gnosis`.
 
@@ -161,7 +161,7 @@ Run `dkg doctor`. It checks your installation and says what's wrong. [Troublesho
 # Your node
 dkg start                                                   # start it (dkg stop stops it)
 dkg status                                                  # health, network and connected peers
-dkg logs                                                    # follow the log
+dkg logs                                                    # show the last lines of the log
 
 # Context Graphs, your projects
 dkg context-graph create atlas-demo                         # create an open one, which anyone can follow
