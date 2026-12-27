@@ -180,7 +180,7 @@ sequenceDiagram
     participant RIdem as Receiver Idem
     participant RApp as Receiver App
 
-    Note over Relay: Sees Noise/TLS-encrypted frames only;<br/>ReliableEnvelope opaque to relay
+    Note over Relay: Sees Noise/TLS-encrypted frames only#59;<br/>ReliableEnvelope opaque to relay
 
     SApp->>SMS: sendReliable(receiverPid, "/dkg/10.0.1/X", payload)
     SMS->>SMS: messageId = uuid()
@@ -311,7 +311,7 @@ sequenceDiagram
     RApp-->>RMS: responseBytes
     RMS->>RIdem: record(... 'in', responseBytes)
 
-    Note over R3,RLib: If a slower path arrived later (parallelPaths > 2):<br/>idempotency returns cached; RApp NOT called again
+    Note over R3,RLib: If a slower path arrived later (parallelPaths > 2):<br/>idempotency returns cached#59; RApp NOT called again
 
     R2-->>SLib: response (winner)
     SLib->>SLib: abort loser streams as redundant

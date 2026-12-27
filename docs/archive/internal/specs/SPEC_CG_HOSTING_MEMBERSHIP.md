@@ -1070,7 +1070,7 @@ sequenceDiagram
     participant CN as Hosting cores<br/>(sharding-table)
     participant CH as Chain (ContextGraphs.sol)
 
-    Note over U,E: Pre-conditions:<br/>• Chain key CK_e for current epoch is provisioned to all members via setup packages.<br/>• Cores hold no keys, only ciphertext.<br/>• Sharding-table cores are subscribed to the CG's substrate topic — this happens<br/>  whether or not the CG is on-chain-registered (§5.1.1 pre-registration staging).<br/>• Staged chunks live under TTL regardless of registration. Only this VM publish<br/>  step pays for retention; the chunks it names get promoted from staged-under-TTL<br/>  to retained-for-epochs.
+    Note over U,E: Pre-conditions:<br/>• Chain key CK_e for current epoch is provisioned to all members via setup packages.<br/>• Cores hold no keys, only ciphertext.<br/>• Sharding-table cores are subscribed to the CG's substrate topic — this happens<br/>  whether or not the CG is on-chain-registered (§5.1.1 pre-registration staging).<br/>• Staged chunks live under TTL regardless of registration. Only this VM publish<br/>  step pays for retention#59; the chunks it names get promoted from staged-under-TTL<br/>  to retained-for-epochs.
     Note over CN: At t = 0 (CG creation), cores already accept SWM for this CG ID<br/>(deterministic sharding function says they're in the assignment).<br/>Registration on chain enables this publish step but does NOT by itself<br/>promote staged chunks — only the publish below does.
 
     Note over U,CN: 1) Drafting and SWM staging
@@ -1092,7 +1092,7 @@ sequenceDiagram
     else Core is missing a chunk
         CN->>E: ChunkPullRequest(missingIndices[])
         E->>CN: ciphertext bytes
-        CN->>CN: Verify H(ct) matches digest; durably persist.
+        CN->>CN: Verify H(ct) matches digest#59; durably persist.
     end
     CN-->>E: ACKResponse{ackRequestDigest, ackerIdentityId, ackerSignature}
     Note over E: Collect until quorum reached<br/>(= parametersStorage.minimumRequiredSignatures())
@@ -1131,10 +1131,10 @@ sequenceDiagram
     Note over O,M: Pre-condition: O somehow obtained assertion A<br/>(leak, public quote, paid purchase per §5.7).<br/>O needs a verifiable trust path to the on-chain anchor.
 
     O->>M: Request attestation for (assertion A, claimed cg, batchId, leafIndex i)
-    Note over M: M decrypts ct_i locally (using their chain key).<br/>Computes plaintextLeafHash = H(decrypted assertion).<br/>If matches H(A), proceeds; else rejects.
+    Note over M: M decrypts ct_i locally (using their chain key).<br/>Computes plaintextLeafHash = H(decrypted assertion).<br/>If matches H(A), proceeds#59; else rejects.
     M-->>O: attestationToken{<br/>plaintextLeafHash = H(A),<br/>ciphertextChunkDigest = H(ct_i),<br/>attesterAgentAddress,<br/>attesterMembershipEpoch,<br/>attesterSignature (secp256k1) }
 
-    O->>O: Compute H(A); verify equals attestationToken.plaintextLeafHash
+    O->>O: Compute H(A)#59; verify equals attestationToken.plaintextLeafHash
     O->>CN: SWMCatchupRequest{cg, sinceEpochId, sinceMessageIndex} — fetch ct_i
     CN-->>O: ciphertext_chunk_i
     O->>O: Verify H(received) equals attestationToken.ciphertextChunkDigest
@@ -1170,7 +1170,7 @@ sequenceDiagram
         CN-->>E: next page
     end
 
-    E->>E: Decrypt each ciphertext with payload key<br/>derived from chain key + index.<br/>Re-derive plaintext root for each completed batch;<br/>compare to on-chain anchor (§5.3.1).
+    E->>E: Decrypt each ciphertext with payload key<br/>derived from chain key + index.<br/>Re-derive plaintext root for each completed batch#59;<br/>compare to on-chain anchor (§5.3.1).
     Note over E: Catch-up complete.<br/>No member peer needed to be online —<br/>cores are the always-on availability substrate.
 ```
 
@@ -1200,7 +1200,7 @@ sequenceDiagram
         LJN->>CN: SWMCatchupRequest(cg, sinceEpochId, sinceMessageIndex,<br/>requesterSignature OR bearerToken)
         CN-->>LJN: SWMCatchupResponse(pageMessages[], serverSignature)
         LJN->>LJN: Decrypt each ciphertext with payload key derived from chain key.<br/>Recompute plaintext merkle root for the batch.<br/>Compare to on-chain merkleRoot.
-        Note over LJN: Verify pass → import assertions into local store.<br/>Verify fail → reject batch; flag serving core via §6.5 abuse signals.<br/>Joiner can retry from a different hosting core.
+        Note over LJN: Verify pass → import assertions into local store.<br/>Verify fail → reject batch#59; flag serving core via §6.5 abuse signals.<br/>Joiner can retry from a different hosting core.
     end
 
     Note over LJ,G: 3) Catch up live SWM since the latest VM batch

@@ -75,7 +75,7 @@ sequenceDiagram
   A->>C: Operator-signed POST /api/agent/encryption-enrollments
   C-->>A: Public encryption key + node-bound challenge
   A->>C: Agent-signed POST .../activate + key/custody proofs
-  C->>C: Persist encryption key only; no graph grant
+  C->>C: Persist encryption key only#59; no graph grant
   A->>C: Signed POST /api/context-graph/{source}/request-join + signed key bundle
   C->>R: Agent delegation and verified encryption keys
   O->>R: Signed POST /api/context-graph/{source}/approve-join (if pending)
