@@ -168,7 +168,7 @@ dkg context-graph create atlas-demo                         # create an open one
 dkg context-graph create atlas-team --agent <address>       # create a private one with another agent
 dkg context-graph add-agent <id> --agent <address>          # let one more agent into a private one
 dkg context-graph list                                      # see the ones your node knows
-dkg subscribe <id>                                          # follow one from another node
+dkg subscribe <id> --save                                   # follow one from another node, also after a restart
 
 # Knowledge Assets: create, write, finalize, share, publish
 dkg ka import-file report -c <id> --input-file report.md    # turn a document into a draft
