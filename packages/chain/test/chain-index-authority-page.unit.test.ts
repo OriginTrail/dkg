@@ -1,47 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { ethers } from 'ethers';
 import { describe, expect, it } from 'vitest';
 
 import { ChainEventDecoderRegistry } from '../src/chain-index/chain-event-decoders.js';
+import type { ChainEventLogQuery } from '../src/chain-index/chain-event-log.js';
 import { createChainIndexAuthorityPageSource } from
   '../src/chain-index/chain-index-authority-page.js';
 import { isContextGraphAuthorityIndexRetryableError } from
   '../src/context-graph-authority-index-errors.js';
-import { loadAbi } from '../src/evm-adapter-abi.js';
 import { MemoryChainEventLogStore } from './helpers/chain-event-log.js';
+import {
+  contextGraphCreatedRow,
+  contextGraphStorageInterface,
+  contextGraphStorageRow,
+} from './helpers/context-graph-storage-rows.js';
 
 const SCOPE = 'evm:31337:0xhub:0xstorage';
 const STORAGE = `0x${'cd'.repeat(20)}`.toLowerCase();
 const OTHER_STORAGE = `0x${'ef'.repeat(20)}`.toLowerCase();
 
 const hash = (seed: number): string => `0x${seed.toString(16).padStart(2, '0').repeat(32)}`;
-const storageInterface = new ethers.Interface(loadAbi('ContextGraphStorage'));
-
-function creationRow(blockNumber: number, contextGraphId: bigint) {
-  const fragment = storageInterface.getEvent('ContextGraphCreated')!;
-  const encoded = storageInterface.encodeEventLog(fragment, [
-    contextGraphId,
-    `0x${'11'.repeat(20)}`,
-    `0x${'22'.repeat(32)}`,
-    [`0x${'11'.repeat(20)}`],
-    `0x${'33'.repeat(32)}`,
-    1,
-    0,
-    `0x${'44'.repeat(20)}`,
-    7n,
-  ]);
-  return {
-    blockNumber,
-    blockHash: hash(blockNumber),
-    logIndex: 0,
-    transactionHash: hash(0xaa),
-    address: STORAGE,
-    topics: [...encoded.topics],
-    data: encoded.data,
-    settled: true,
-  };
-}
+const creationRow = (blockNumber: number, contextGraphId: bigint) => (
+  contextGraphCreatedRow(STORAGE, blockNumber, contextGraphId)
+);
 
 function seeded(coverage: { from: number; through: number }): MemoryChainEventLogStore {
   const store = new MemoryChainEventLogStore();
@@ -71,12 +52,16 @@ function seeded(coverage: { from: number; through: number }): MemoryChainEventLo
   return store;
 }
 
-function source(store: MemoryChainEventLogStore, contractAddress = STORAGE) {
+function source(
+  store: MemoryChainEventLogStore,
+  contractAddress = STORAGE,
+  registry = new ChainEventDecoderRegistry()
+    .registerContextGraphAuthority(STORAGE, contextGraphStorageInterface),
+) {
   return createChainIndexAuthorityPageSource({
     scope: SCOPE,
     store,
-    registry: new ChainEventDecoderRegistry()
-      .registerContextGraphAuthority(STORAGE, storageInterface),
+    registry,
     contractAddress,
     readBlockHash: async () => null,
   });
@@ -119,6 +104,64 @@ describe('chain index authority page source', () => {
       100,
       new AbortController().signal,
     )).resolves.toEqual([]);
+  });
+
+  it('point-reads by the decoder\'s own topics, so no registration of the graph is read', async () => {
+    const store = seeded({ from: 10, through: 100 });
+    store.seed(SCOPE, (await store.load(SCOPE))!, [
+      creationRow(20, 7n),
+      contextGraphStorageRow(STORAGE, 21, 'KnowledgeAssetRegisteredToContextGraph', [7n, 1n]),
+      contextGraphStorageRow(STORAGE, 22, 'KnowledgeAssetRegisteredToContextGraph', [7n, 2n]),
+      contextGraphStorageRow(STORAGE, 23, 'ContextGraphDeactivated', [7n]),
+      contextGraphStorageRow(STORAGE, 24, 'ContextGraphDeactivated', [8n]),
+    ]);
+    const queries: ChainEventLogQuery[] = [];
+    const read: number[] = [];
+    const readEvents = store.readEvents.bind(store);
+    store.readEvents = async (scope, query) => {
+      const rows = await readEvents(scope, query);
+      queries.push(query);
+      read.push(rows.length);
+      return rows;
+    };
+    // Both families on the one contract, as the runtime registers them.
+    const registry = new ChainEventDecoderRegistry()
+      .registerContextGraphAuthority(STORAGE, contextGraphStorageInterface)
+      .registerContextGraphKnowledgeAssets(STORAGE, contextGraphStorageInterface);
+
+    const events = await source(store, STORAGE, registry)
+      .readContextGraphEvents(7n, 10, 100, new AbortController().signal);
+
+    // One address, its topic0s and one topic1: the shape the SQLite store pins
+    // its topic index for. Without topic0 it walks the whole block range.
+    expect(queries).toEqual([{
+      fromBlockNumber: 10,
+      throughBlockNumber: 100,
+      addresses: [STORAGE],
+      topic0: registry.topic0For('context-graph-authority', STORAGE),
+      topic1: [`0x${'07'.padStart(64, '0')}`],
+    }]);
+    expect(read).toEqual([2]);
+    expect(events.map((event) => event.name))
+      .toEqual(['ContextGraphCreated', 'ContextGraphDeactivated']);
+    // Exactly what the decoder claims from the graph's unfiltered rows.
+    expect(events).toEqual(registry.decodeContextGraphAuthority(await readEvents(SCOPE, {
+      fromBlockNumber: 10,
+      throughBlockNumber: 100,
+      addresses: [STORAGE],
+      topic1: [`0x${'07'.padStart(64, '0')}`],
+    })));
+  });
+
+  it('point-reads nothing when no authority topic is registered at the address', async () => {
+    const store = seeded({ from: 10, through: 100 });
+    let reads = 0;
+    store.readEvents = async () => { reads += 1; return []; };
+
+    // `topic0: []` would reach the store as "no topic0 filter at all".
+    await expect(source(store, STORAGE, new ChainEventDecoderRegistry())
+      .readContextGraphEvents(7n, 10, 100, new AbortController().signal)).resolves.toEqual([]);
+    expect(reads).toBe(0);
   });
 
   it('point-read refuses incomplete coverage rather than caching an empty row', async () => {
@@ -187,7 +230,7 @@ describe('chain index authority page source', () => {
       scope: SCOPE,
       store,
       registry: new ChainEventDecoderRegistry()
-        .registerContextGraphAuthority(STORAGE, storageInterface),
+        .registerContextGraphAuthority(STORAGE, contextGraphStorageInterface),
       contractAddress: STORAGE,
       readBlockHash: async () => { fallbacks += 1; return hash(0xee); },
     });
