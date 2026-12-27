@@ -4,13 +4,6 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
-### Fixed
-
-- The first download of a graph with more than a few large assets goes on
-  without breaks. Before, it could stand still for up to a minute at a time:
-  when the graph's subscription changed while the node worked out its next
-  request or waited for its turn, and before the last assets. (#4549)
-
 ## [10.2.7] - 2026-12-28
 
 Fixes and improvements after 10.2.6. Nothing changes on chain, so a node updates
@@ -179,6 +172,10 @@ from 10.2.6 by restarting. If you use OpenClaw, restart it after the update.
   same before it approves a join request that came without the agent's key. The
   join requests of other agents don't wait for the look-up, and the OpenClaw and
   Hermes adapters wait long enough for it. (#4525)
+- The first download of a graph with more than a few large assets goes on
+  without breaks. Before, it could stand still for up to a minute at a time:
+  when the graph's subscription changed while the node worked out its next
+  request or waited for its turn, and before the last assets. (#4549)
 - When the owner of a private context graph comes back online after a member,
   the member gets what was shared and published in the meantime sooner. A
   failed attempt to reach the owner no longer holds back the connection that
