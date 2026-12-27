@@ -172,6 +172,12 @@ from 10.2.6 by restarting. If you use OpenClaw, restart it after the update.
   same before it approves a join request that came without the agent's key. The
   join requests of other agents don't wait for the look-up, and the OpenClaw and
   Hermes adapters wait long enough for it. (#4525)
+- When the owner of a private context graph comes back online after a member,
+  the member gets what was shared and published in the meantime sooner. A
+  failed attempt to reach the owner no longer holds back the connection that
+  the owner opens a few seconds later, and an owner whose node was still
+  starting when the member asked is asked again as soon as it can answer.
+  (#4545)
 - An Edge that joins a private graph now reads what the graph's owner shared
   before it joined. Such a share comes only with a pull from the owner, and an
   Edge often skipped that pull. A node now pulls from the peer that approved
