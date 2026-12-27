@@ -84,6 +84,28 @@ function isPcaFundingReadUnavailable(error: unknown): boolean {
   }
 }
 
+const NUMBER_TAKEN = 'Another transaction of the same wallet took the number (nonce) that a transaction for this job was about to use. '
+  + 'Nothing was published for this job. The node tries it again by itself until its tries are spent.';
+
+/**
+ * #4552 — was a transaction refused because another one of the same wallet has its nonce, mined
+ * (`NONCE_EXPIRED`) or still waiting (`REPLACEMENT_UNDERPRICED`)? The queue and the rest of the node can
+ * send from one wallet, so the TRAC approval before a publish can meet this. Only ethers' code counts,
+ * never the text. It is a cause, never proof that no publication was sent: the publish transaction itself
+ * can be refused with the same codes.
+ */
+function isRefusedForTakenNonce(error: unknown): boolean {
+  try {
+    const candidate = error as {
+      code?: unknown; txHash?: unknown; transactionHash?: unknown; receipt?: unknown;
+    } | null | undefined;
+    return (candidate?.code === 'NONCE_EXPIRED' || candidate?.code === 'REPLACEMENT_UNDERPRICED')
+      && candidate.txHash == null && candidate.transactionHash == null && candidate.receipt == null;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The ONE registration point for STRUCTURED (typed) KA VM-publish
  * precondition failures: a non-null result simultaneously (a) forces the
@@ -211,7 +233,9 @@ function classifyValidationFailure(error: unknown): {
         : isPcaFundingReadUnavailable(error)
           ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const
           : isCatalogFloorAuthorityUnavailable(error)
-            ? { code: 'authority_unavailable', cause: 'precondition', gate: 'validated_only' } as const : undefined;
+            ? { code: 'authority_unavailable', cause: 'precondition', gate: 'validated_only' } as const
+            : isRefusedForTakenNonce(error)
+              ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const : undefined;
   const structured = classifyKnowledgeAssetVmPublishPreconditionCode(error);
   if (structured) return { code: structured, cause: 'precondition', gate: dependency?.gate };
   if (dependency) return { ...dependency, requiresProof: true };
@@ -261,6 +285,9 @@ export interface ExecutionFailureInput {
  * the publish transaction is still being prepared, strictly before the write-ahead hook, so they
  * follow the same rule. An approval or a context-graph registration may already have been sent by
  * this attempt; neither is the publication, and nothing here says otherwise.
+ * #4552 — and for a transaction refused because another one of the wallet has its nonce
+ * (`isRefusedForTakenNonce`): with the proof below it was the approval or the registration, never the
+ * publication.
  * All three conjuncts are required, and each is an independent barrier (the first two overlap in
  * practice — a recorded write-ahead leaves the record at 'broadcast' — which is exactly why neither
  * may stand in for the other):
@@ -271,8 +298,9 @@ export interface ExecutionFailureInput {
  *     (the state model throws), so it falls back to the held failure it has always been;
  *   - the cause is typed: the storage layer's `not_started` contract, on the thrown error or on the
  *     hook error that the chain adapter's write-ahead wrapper carries as `cause`
- *     (`isProvenStoreRejection`), or the chain's transient transport failure. Prose never
- *     qualifies, and an absent `txHash` is never a proof — it is only one more exclusion.
+ *     (`isProvenStoreRejection`), the chain's transient transport failure, or ethers' code for a
+ *     taken nonce. Prose never qualifies, and an absent `txHash` is never a proof — it is only one
+ *     more exclusion.
  */
 export function mapExecutionFailure(input: ExecutionFailureInput): LiftJobFailureMetadata {
   return decideExecutionFailure(input).metadata;
@@ -308,6 +336,7 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
       : errorCode === 'PUBLISH_SHARE_EXPIRED' ? 'The share of this asset has expired while the job waited, so nothing was published. '
         + 'Share the asset again, then queue the publish again.'
       : staged ? `Publication validation failed (${code})`
+      : code === 'workspace_unavailable' && isRefusedForTakenNonce(error) ? NUMBER_TAKEN
       : nameTaken ? `${message} This job has ended. When the reason is gone, queue the publish again.` : message;
     return prepareLiftJobFailure({
       failedFromState: origin, code, message: diagnosticMessage, errorPayloadRef,
