@@ -71,17 +71,21 @@ function isRegistrationOutcomeOpen(error: unknown): boolean {
   }
 }
 
-/** A typed funding-read outage is a cause, never proof that no publication was sent. */
-function isPcaFundingReadUnavailable(error: unknown): boolean {
+/** The error's code, if the error names no transaction. A cause, never proof that no publication was sent. */
+function codeWithoutTransaction(error: unknown): unknown {
   try {
     const candidate = error as {
       code?: unknown; txHash?: unknown; transactionHash?: unknown; receipt?: unknown;
     } | null | undefined;
-    return candidate?.code === PCA_FUNDING_UNKNOWN_CODE
-      && candidate.txHash == null && candidate.transactionHash == null && candidate.receipt == null;
+    return candidate?.txHash == null && candidate?.transactionHash == null && candidate?.receipt == null
+      ? candidate?.code : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function isPcaFundingReadUnavailable(error: unknown): boolean {
+  return codeWithoutTransaction(error) === PCA_FUNDING_UNKNOWN_CODE;
 }
 
 const NUMBER_TAKEN = 'Another transaction of the same wallet took the number (nonce) that a transaction for this job was about to use. '
@@ -95,15 +99,8 @@ const NUMBER_TAKEN = 'Another transaction of the same wallet took the number (no
  * can be refused with the same codes.
  */
 function isRefusedForTakenNonce(error: unknown): boolean {
-  try {
-    const candidate = error as {
-      code?: unknown; txHash?: unknown; transactionHash?: unknown; receipt?: unknown;
-    } | null | undefined;
-    return (candidate?.code === 'NONCE_EXPIRED' || candidate?.code === 'REPLACEMENT_UNDERPRICED')
-      && candidate.txHash == null && candidate.transactionHash == null && candidate.receipt == null;
-  } catch {
-    return false;
-  }
+  const code = codeWithoutTransaction(error);
+  return code === 'NONCE_EXPIRED' || code === 'REPLACEMENT_UNDERPRICED';
 }
 
 /**
