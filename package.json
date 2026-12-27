@@ -35,6 +35,7 @@
     "bench:compare": "pnpm --filter @origintrail-official/dkg-storage build && ESBENCH_DIFF=bench/results/baseline.json ESBENCH_RESULT=bench/results/compare.json ESBENCH_HTML=1 ESBENCH_HTML_FILE=bench/results/compare.html esbench --config bench/esbench.config.mjs",
     "check:rdf-normalization": "node scripts/generate-rdf-normalization.mjs --check",
     "lint": "pnpm run check:rdf-normalization && node scripts/ci/check-tracked-text-nul.mjs && node scripts/ci/check-oxlint-baseline.mjs && node scripts/ci/check-incoming-copy-boundary.mjs && node scripts/check-libp2p-pins.mjs && pnpm run lint:tests",
+    "lint:mermaid": "mermaid-lint",
     "check:file-size": "node scripts/audit-file-size.mjs",
     "lint:nul": "node scripts/ci/check-tracked-text-nul.mjs",
     "lint:baseline:update": "node scripts/ci/check-oxlint-baseline.mjs --write",
@@ -156,6 +157,7 @@
     "release:publish-prepared": "node scripts/release-packages.mjs publish-prepared"
   },
   "devDependencies": {
+    "@mermaid-lint/cli": "0.86.2",
     "@noble/hashes": "2.2.0",
     "@origintrail-official/dkg": "workspace:*",
     "@origintrail-official/dkg-core": "workspace:*",

@@ -293,6 +293,9 @@ jobs:
           DKG_TEST_EXCEPTION_EXPIRY: warn
         run: pnpm lint
 
+      - name: Lint Mermaid diagrams
+        run: pnpm lint:mermaid
+
       - name: Validate npm metadata points to v10
         run: pnpm check:npm-metadata
 
