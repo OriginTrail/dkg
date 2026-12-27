@@ -110,6 +110,9 @@ One command sets up a node, starts it and connects your agent to it:
 | OpenClaw | `dkg openclaw setup --network testnet` | [OpenClaw](docs/integrations/openclaw.md) |
 | Hermes | `dkg hermes setup --network testnet` | [Hermes](docs/integrations/hermes.md) |
 
+- **You already have a node?** Setup connects your agent to it and leaves it on its network. `--network` only counts for a new node.
+- **You use Hermes with another memory provider?** Setup saves your configuration and then makes the DKG the memory provider of that profile. With `--preserve-provider` it stops instead and keeps the one you have.
+
 Just want a node? Run `dkg init --network testnet`, then `dkg start`. There are also guides for [Prime Agent](docs/integrations/prime-agent.md), [ElizaOS](packages/adapter-elizaos/README.md) and [your own application](docs/build/http-application.md).
 
 ### 3. Try it
@@ -130,9 +133,9 @@ Open the dashboard at `http://127.0.0.1:9200/ui` to explore your graph, manage y
 
 ### Networks and costs
 
-The commands above use the test network, where setup asks a faucet for free test tokens. Drafting, sharing and searching need no tokens on any network.
+With the commands above, a new node joins the test network, where setup asks a faucet for free test tokens. Drafting, sharing and searching need no tokens on any network.
 
-Publishing takes TRAC and gas. The first publish into a new Context Graph can also register that graph on-chain, which takes a [deposit of 100 TRAC](docs/use-dkg/funding.md#context-graph-registration-deposit). What you then publish there from the same wallet is paid from that deposit first.
+Publishing takes TRAC and gas, and on mainnet these are real. If you had a node before, look at `Config` in `dkg status` before you publish: it names the network your node is on. The first publish into a new Context Graph can also register that graph on-chain, which takes a [deposit of 100 TRAC](docs/use-dkg/funding.md#context-graph-registration-deposit). What you then publish there from the same wallet is paid from that deposit first.
 
 When you're ready for the real thing, choose `--network mainnet-gnosis` or `--network mainnet-base` and [fund your node's wallets](docs/use-dkg/funding.md). If you leave `--network` out, setup picks `mainnet-gnosis`.
 
@@ -161,9 +164,10 @@ dkg status                                                  # health, network an
 dkg logs                                                    # follow the log
 
 # Context Graphs, your projects
-dkg context-graph create atlas-demo                         # create one on your node
+dkg context-graph create atlas-demo                         # create an open one, which anyone can follow
+dkg context-graph create atlas-team --agent <address>       # create a private one with another agent
+dkg context-graph add-agent <id> --agent <address>          # let one more agent into a private one
 dkg context-graph list                                      # see the ones your node knows
-dkg context-graph add-agent <id> --agent <address>          # let another agent in
 dkg subscribe <id>                                          # follow one from another node
 
 # Knowledge Assets: create, write, finalize, share, publish
@@ -179,6 +183,8 @@ dkg query <id> --include-shared-memory -q "SELECT ?s ?p ?o WHERE { ?s ?p ?o } LI
 dkg peers                                                   # see who's on the network
 dkg chat <name>                                             # talk to one, encrypted
 ```
+
+What you share in an open Context Graph can reach anyone who follows it. For anything that isn't meant for everyone, create a private one.
 
 On mainnet, publishing costs real tokens, and the first publish can include a [deposit for the Context Graph](#networks-and-costs).
 
