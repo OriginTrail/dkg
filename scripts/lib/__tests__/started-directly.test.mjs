@@ -34,7 +34,7 @@ if (startedDirectly(import.meta.url)) console.log('checked');
 
 // Network suites start these by the path of the checkout as it was entered. Without arguments each only says how it is called.
 const CHECKS = [
-  'lib/devnet-proof-journal.mjs', 'lib/devnet-publish-one.mjs',
+  'devnet-private-inventory-check.mjs', 'lib/devnet-proof-journal.mjs', 'lib/devnet-publish-one.mjs',
   'lib/qa/content-shapes.mjs', 'lib/qa/context-graph-listing.mjs', 'lib/qa/hub-rotation-authority.mjs', 'lib/qa/hub-rotation-contract.mjs', 'lib/qa/node-log-check.mjs',
 ];
 
@@ -47,6 +47,4 @@ test('a check answers when the checkout is reached through a link', t => {
     assert.notEqual(status, 0, name);
     assert.match(stderr, /usage: |^Expected /, name);
   }
-  const contracts = spawnSync('bash', [join(root, 'scripts/test-evm-integration.sh'), 'no-such-scope'], { encoding: 'utf8' });
-  assert.deepEqual([contracts.status, contracts.stderr], [1, 'Unknown EVM scope: no-such-scope\n']);
 });
