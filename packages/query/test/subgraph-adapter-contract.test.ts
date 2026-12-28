@@ -202,13 +202,8 @@ describe('adapter subgraph view and exact-selector contract', () => {
     )).resolves.toMatchObject({ bindings: [] });
   });
 
-  it.each([
-    ['the data', {}],
-    ['shared memory', { graphSuffix: '_shared_memory' as const }],
-    ['both', { includeSharedMemory: true }],
-    ['the private partition', { includePrivate: true }],
-    ['every partition', { includeContextGraphPartitions: true }],
-  ])('excludes a known child context graph from a sub-graph query without a view, for %s', async (_label, options) => {
+  it('excludes a known child context graph from a sub-graph query of every partition without a view', async () => {
+    const options = { includeContextGraphPartitions: true };
     const query = `SELECT ?name WHERE { GRAPH ?g { ?s <${VIEW_NAME}> ?name } }`;
     const scoped = (subGraphName: string) => engine.query(query, { ...options, contextGraphId: CG_ID, subGraphName });
     const before = await scoped('decisions');
@@ -220,8 +215,6 @@ describe('adapter subgraph view and exact-selector contract', () => {
       q(contextGraphDataUri(childContextGraphId), 'https://dkg.network/ontology#registrationStatus', '"unregistered"', contextGraphMetaUri(childContextGraphId)),
     ]);
     await expect(scoped('code')).resolves.toMatchObject({ bindings: [] });
-    await expect(engine.query(`ASK { GRAPH <${CODE_GRAPH}> { ?s ?p ?o } }`, { ...options, contextGraphId: CG_ID, subGraphName: 'code' })
-      .catch(() => ({ bindings: [{ result: 'false' }] }))).resolves.toMatchObject({ bindings: [{ result: 'false' }] });
     // Its own sub-graphs, and the child read under its own id, stay as they are.
     await expect(scoped('decisions')).resolves.toEqual(before);
     expect((await engine.query(`SELECT ?name WHERE { ?s <${VIEW_NAME}> ?name }`, { contextGraphId: childContextGraphId })).bindings).toEqual([{ name: '"VMCode"' }]);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  contextGraphDataGraphUri, foreignSubGraphOwner, isWalletNamespaceId, overlappingContextGraph,
-  owningContextGraphId, type ContextGraphNameOverlap,
+  BoundedLruCache, contextGraphDataGraphUri, foreignSubGraphOwner, isWalletNamespaceId, overlappingContextGraph,
+  owningContextGraphId, validateContextGraphId, validateSubGraphName, type ContextGraphNameOverlap,
 } from '@origintrail-official/dkg-core';
 import { hasSubGraphRegistration } from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
@@ -10,6 +10,8 @@ import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
+import { localAgentRecord } from './node-held-author.js';
+import { resolveRfc64WalletNamespaceOwnerV1 } from './rfc64/unregistered-authority-seed-store-v1.js';
 
 /**
  * Which context graph owns a stored graph name on this node. The rule is
@@ -28,6 +30,13 @@ interface ContextGraphNameState {
     hasLocalCreate(contextGraphId: string): boolean;
     localCreates?(): Iterable<string>;
   };
+}
+
+/** The agents of this node, for the rule on ids that start with a wallet address. */
+interface WalletNamespaceAgents {
+  readonly localAgents: Parameters<typeof localAgentRecord>[0];
+  readonly defaultAgentAddress?: string;
+  readonly peerId: string;
 }
 
 const stateOf = (agent: object): ContextGraphNameState => agent as ContextGraphNameState;
@@ -80,6 +89,29 @@ export async function resolveForeignSubGraphOwner(
   if (!subGraphName) return undefined;
   const name = `${contextGraphId}/${subGraphName}`;
   return foreignSubGraphOwner(contextGraphId, subGraphName, await keepsWithStored(agent, [name]));
+}
+
+const MAX_UNDECLARED_NAMES = 4_096;
+const undeclaredNames = new WeakMap<object, BoundedLruCache<string, true>>();
+
+/**
+ * Whether `<contextGraphId>/<subGraphName>` is read through its own id only, because it is another
+ * context graph here. Memory has a row for a graph that this node creates, follows or leaves. One
+ * that only the store declares is looked up once for a name, and after that memory decides.
+ */
+export async function readsForeignSubGraph(
+  agent: object, contextGraphId: string, subGraphName: string | null | undefined,
+): Promise<boolean> {
+  // Names that can't be a sub-graph's are refused where the query is checked.
+  if (!subGraphName || !validateSubGraphName(subGraphName).valid || !validateContextGraphId(contextGraphId).valid) return false;
+  if (await resolveForeignSubGraphOwner(agent, contextGraphId, subGraphName) !== undefined) return true;
+  const name = `${contextGraphId}/${subGraphName}`;
+  let undeclared = undeclaredNames.get(agent);
+  if (undeclared === undefined) undeclaredNames.set(agent, undeclared = new BoundedLruCache(MAX_UNDECLARED_NAMES));
+  if (undeclared.get(name)) return false;
+  if (await isKnownContextGraphUri(stateOf(agent).store, contextGraphDataGraphUri(name))) return true;
+  undeclared.set(name, true);
+  return false;
 }
 
 /** What an id that lies under a kept context graph names: that graph, and whether a sub-graph of it. */
@@ -179,4 +211,27 @@ export async function assertContextGraphNameFree(agent: object, contextGraphId: 
   if (await overlapsContextGraph(agent, contextGraphId)) {
     throw new Error(`Context graph "${contextGraphId}" already exists`);
   }
+}
+
+/**
+ * Whether `caller` may start a context graph with this id. An id that starts with a wallet address
+ * is for that wallet's agent, and for the node's operator while that agent is registered here. The
+ * operator's calls name the default agent, the node itself, or nobody. Any other id is for everyone.
+ */
+export function mayStartContextGraph(agent: object, contextGraphId: string, caller: string | undefined): boolean {
+  const node = agent as WalletNamespaceAgents;
+  const owner = resolveRfc64WalletNamespaceOwnerV1(contextGraphId);
+  if (owner === null || (caller ?? node.defaultAgentAddress)?.toLowerCase() === owner) return true;
+  const isOperator = caller === undefined || caller === node.peerId
+    || caller.toLowerCase() === node.defaultAgentAddress?.toLowerCase();
+  return isOperator && localAgentRecord(node.localAgents, owner) !== undefined;
+}
+
+/** Refuse to create a context graph under the wallet address of somebody else. */
+export function assertMayStartContextGraph(agent: object, contextGraphId: string, caller: string | undefined): void {
+  if (mayStartContextGraph(agent, contextGraphId, caller)) return;
+  const effective = (caller ?? (agent as WalletNamespaceAgents).defaultAgentAddress)?.toLowerCase();
+  throw new Error(`Context graph "${contextGraphId}" uses wallet namespace ${resolveRfc64WalletNamespaceOwnerV1(contextGraphId)}, but ${
+    effective === undefined ? 'no authenticated EVM caller is available' : `the authenticated caller is ${effective}`
+  }. Use the matching agent-scoped token.`);
 }

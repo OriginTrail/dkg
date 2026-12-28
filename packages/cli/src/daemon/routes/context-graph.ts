@@ -845,6 +845,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       ) {
         return jsonResponse(res, 409, { error: msg });
       }
+      if (msg.includes("uses wallet namespace")) return jsonResponse(res, 403, { error: msg });
       throw err;
     }
     // Registration is opt-in: callers that want on-chain registration

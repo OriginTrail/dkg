@@ -71,15 +71,6 @@ export async function readChildContextGraphAuthority(contextGraphId: string,
   return new Set(result.type === 'bindings' ? result.bindings.flatMap(row => row.ctxGraph ? [row.ctxGraph] : []) : []);
 }
 
-/** Whether a sub-graph name is declared here as a context graph of its own; its graphs then belong to that id. */
-export async function isDeclaredChildContextGraph(contextGraphId: string, subGraphName: string,
-  query: (sparql: string) => Promise<QueryResult>): Promise<boolean> {
-  const child = assertSafeIri(contextGraphDataUri(`${contextGraphId}/${subGraphName}`));
-  const result = await query(`ASK { GRAPH <${child}/_meta> { ${
-    CHILD_CONTEXT_GRAPH_PREDICATES.map(pattern => `{ <${child}> ${pattern} . }`).join(' UNION ')} } }`);
-  return result.type === 'boolean' && result.value;
-}
-
 function childContextGraphBranches(root: string): string[] {
   const prefix = escapeSparqlLiteral(`${root}/`);
   return CHILD_CONTEXT_GRAPH_PREDICATES.map(pattern => `

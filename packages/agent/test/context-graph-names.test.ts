@@ -6,6 +6,7 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
 
 const OWNER = '0x00000000000000000000000000000000000000ab';
+const OPERATOR = '0x00000000000000000000000000000000000000cd';
 const OTHER = '0x00000000000000000000000000000000000000ff';
 const PARENT = `${OWNER}/library`;
 const CHILD = `${PARENT}/drafts`;
@@ -17,6 +18,8 @@ const SELECT_NAMED = `SELECT ?s WHERE { GRAPH ?g { ?s a <${MARKER_CLASS}> } }`;
 
 type Internals = {
   contextGraphSubscriptionDormancyById: Map<string, string>;
+  localAgents: Map<string, { agentAddress: string; name: string }>;
+  defaultAgentAddress?: string;
 };
 
 describe('the context graph that owns a stored name', () => {
@@ -46,9 +49,10 @@ describe('the context graph that owns a stored name', () => {
   const marker = (subject: string, graph: string) =>
     ({ subject, predicate: DKG_ONTOLOGY.RDF_TYPE, object: MARKER_CLASS, graph });
 
-  const createPrivate = (node: DKGAgent, id: string) => node.createContextGraph({
-    id, name: 'Private graph', accessPolicy: 1, allowedAgents: [OWNER], callerAgentAddress: OWNER,
+  const createPrivateAs = (node: DKGAgent, id: string, caller: string) => node.createContextGraph({
+    id, name: 'Private graph', accessPolicy: 1, allowedAgents: [caller], callerAgentAddress: caller,
   });
+  const createPrivate = (node: DKGAgent, id: string) => createPrivateAs(node, id, OWNER);
 
   /** A public context graph that an earlier version already kept, beside whatever is kept now. */
   async function keepPublic(node: DKGAgent, id: string): Promise<void> {
@@ -135,6 +139,31 @@ describe('the context graph that owns a stored name', () => {
       await expect(read(node, SELECT, { contextGraphId: PARENT, subGraphName: 'joined', callerAgentAddress: OTHER })).resolves.toEqual(['urn:names:joined']);
     });
 
+    it.each(shapes)('answers nothing of a graph that only the store declares, %s', async (_label, sparql, options) => {
+      const node = await start();
+      await keepPublic(node, PARENT);
+      const uri = contextGraphDataGraphUri(CHILD);
+      await node.store.insert([
+        ...childGraphs.map((graph, index) => marker(`urn:names:child:${index}`, graph)),
+        { subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph: `${uri}/_meta` },
+      ]);
+      await expect(read(node, sparql, { ...options, contextGraphId: PARENT, subGraphName: 'drafts', callerAgentAddress: OTHER })).resolves.toEqual([]);
+    });
+
+    it('looks the declaration of a sub-graph name up once, and sees a graph that is kept later', async () => {
+      const node = await start();
+      await keepPublic(node, PARENT);
+      await node.store.insert([marker('urn:names:notes', `${contextGraphDataGraphUri(PARENT)}/notes`)]);
+      const query = vi.spyOn(node.store, 'query');
+      const lookUps = () => query.mock.calls.filter(([, options]) => options?.source === 'agent.subGraphClassification.knownContextGraph').length;
+      const readNotes = () => read(node, SELECT, { contextGraphId: PARENT, subGraphName: 'notes', callerAgentAddress: OTHER });
+      for (let i = 0; i < 3; i += 1) await expect(readNotes()).resolves.toEqual(['urn:names:notes']);
+      expect(lookUps()).toBe(1);
+      node.setContextGraphSubscription(`${PARENT}/notes`, { name: 'Notes', subscribed: true, synced: true, metaSynced: true });
+      await expect(readNotes()).resolves.toEqual([]);
+      expect(lookUps()).toBe(1);
+    });
+
     it('takes the address in other letters for another id, as the store does', async () => {
       const node = await pair();
       const capitals = inCapitals(PARENT);
@@ -164,7 +193,8 @@ describe('the context graph that owns a stored name', () => {
   });
 
   describe('created', () => {
-    const createPublic = (node: DKGAgent, id: string) => node.createContextGraph({ id, name: 'New graph', callerAgentAddress: OTHER });
+    const createPublic = (node: DKGAgent, id: string, callerAgentAddress: string | undefined = OWNER) =>
+      node.createContextGraph({ id, name: 'New graph', callerAgentAddress });
 
     it.each([
       ['around', PARENT], ['inside', `${CHILD}/deeper`],
@@ -206,6 +236,51 @@ describe('the context graph that owns a stored name', () => {
       await expect(node.createSubGraph(PARENT, 'drafts')).rejects.toThrow('Invalid sub-graph name "drafts"');
       await expect(node.removeSubGraph(PARENT, 'drafts')).rejects.toThrow('Invalid sub-graph name "drafts"');
       await expect(node.store.hasGraph(contextGraphDataGraphUri(CHILD))).resolves.toBe(true);
+    });
+
+    describe('under a wallet address', () => {
+      /** A node with two agents, of which the first is the default one that the operator's calls name. */
+      async function withAgents(): Promise<DKGAgent> {
+        const node = await start();
+        const state = node as unknown as Internals;
+        for (const agentAddress of [OPERATOR, OWNER, OTHER]) state.localAgents.set(agentAddress, { agentAddress, name: agentAddress });
+        state.defaultAgentAddress = OPERATOR;
+        return node;
+      }
+      const UNKNOWN = '0x00000000000000000000000000000000000000ee';
+
+      it.each([
+        ['its agent', PARENT, OWNER], ['its agent, for a longer id', `${CHILD}/deeper`, OWNER],
+        ['its agent, with the address in other letters', inCapitals(PARENT), OWNER],
+        ['the operator, for an agent of this node', PARENT, OPERATOR], ['a call that names nobody, for an agent of this node', PARENT, undefined],
+        ['anyone, without an address in the id', 'library', OTHER], ['anyone, with a sub-path and no address', 'shared/library', OTHER],
+      ])('is for %s', async (_who, id, caller) => {
+        const node = await withAgents();
+        await node.createContextGraph({ id, name: 'New graph', callerAgentAddress: caller });
+        await expect(node.contextGraphExists(id)).resolves.toBe(true);
+      });
+
+      it.each([
+        ['another agent', PARENT, OTHER, OTHER], ['another agent, for a longer id', `${CHILD}/deeper`, OTHER, OTHER],
+        ['another agent, for the bare address', OWNER, OTHER, OTHER],
+        ['the operator, for an address that no agent here has', `${UNKNOWN}/library`, OPERATOR, OPERATOR],
+      ])('is not for %s', async (_who, id, caller, named) => {
+        const node = await withAgents();
+        for (const accessPolicy of [0, 1]) {
+          await expect(node.createContextGraph({ id, name: 'New graph', accessPolicy, callerAgentAddress: caller }))
+            .rejects.toThrow(`uses wallet namespace ${id.split('/')[0]}, but the authenticated caller is ${named}. Use the matching agent-scoped token.`);
+        }
+        await expect(node.contextGraphExists(id)).resolves.toBe(false);
+      });
+
+      it('stays free for its owner after another agent asked for a longer id', async () => {
+        const node = await withAgents();
+        await expect(createPrivateAs(node, `${PARENT}/x`, OTHER)).rejects.toThrow('uses wallet namespace');
+        await expect(node.ensureImplicitSharedMemoryContextGraph(`${PARENT}/x`, { callerAgentAddress: OTHER })).rejects.toThrow('does not exist');
+        await createPublic(node, PARENT);
+        await node.ensureImplicitSharedMemoryContextGraph(`${OWNER}/notes/x`, { callerAgentAddress: OWNER });
+        await expect(node.contextGraphExists(`${OWNER}/notes/x`)).resolves.toBe(true);
+      });
     });
 
     it('is not created by a first share either', async () => {

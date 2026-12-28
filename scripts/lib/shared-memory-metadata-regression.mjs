@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 export async function runSharedMemoryMetadataRegression({ base, token }) {
   const url = new URL(base);
   assert(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname), 'This fixture requires a local devnet');
-  const contextGraphId = `attribution-${randomUUID()}`;
+  const runId = `attribution-${randomUUID()}`;
   async function post(path, body, auth = token, retryShare = false) {
     for (let attempt = 0; ; attempt++) {
       const response = await fetch(new URL(path, url), { method: 'POST',
@@ -27,9 +27,11 @@ export async function runSharedMemoryMetadataRegression({ base, token }) {
   }
   const contributors = [];
   for (let index = 0; index < 5; index++) {
-    contributors.push(await post('/api/agent/register', { name: `${contextGraphId}-agent-${index}`, framework: 'devnet-regression' }));
+    contributors.push(await post('/api/agent/register', { name: `${runId}-agent-${index}`, framework: 'devnet-regression' }));
   }
   const owner = contributors[0].authToken;
+  // Only a graph whose id is the owner's address can have a context graph of its own under it.
+  const contextGraphId = contributors[0].agentAddress;
   for (const id of [contextGraphId, `${contextGraphId}/child`]) {
     await post('/api/context-graph/create', { id, name: id, accessPolicy: 0 }, owner);
     await post('/api/context-graph/register', { id, accessPolicy: 0 }, owner);
