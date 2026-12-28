@@ -2932,6 +2932,7 @@ export class DKGAgent extends DKGAgentBase {
       // the agent recorded about the session's gossip wiring is now stale
       // (restart contract on DKGAgentBase). Subscription intent is untouched.
       this.retireGossipSession();
+      this.updateHandler?.endWaits();
       this.finalizationRuntime.markStopped();
       // Node stop aborts active transport first; now drain the peer-serial
       // owners and release every retained selected-SWM prefix/checkpoint before

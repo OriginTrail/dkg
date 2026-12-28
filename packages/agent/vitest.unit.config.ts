@@ -570,6 +570,7 @@ export default defineConfig({
       "test/finalization-context-graph-id-resolution.test.ts",
       "test/finalization-recovery.test.ts",
       "test/finalization-recovery-worker.test.ts",
+      "test/finalization-look-again.test.ts",
       "test/finalization-recovery-sqlite-deferred.test.ts",
       "test/finalization-recovery-sqlite-migration.test.ts",
       "test/finalization-recovery-sqlite-store.test.ts",

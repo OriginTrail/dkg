@@ -380,7 +380,8 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (!source.available) return { verified: false };
     try {
       const receipt = await this.getTransactionReceiptWithFailover(txHash, { signal: options.signal });
-      if (!receipt || receipt.status !== 1) return { verified: false };
+      if (!receipt) return { verified: false, receiptPending: true };
+      if (receipt.status !== 1) return { verified: false };
       const binding = await source.resolve(receipt);
       const facts = await this.firstMatchingUpdateReceiptFacts(receipt, batchId, binding);
       return facts ? await this.authenticateUpdateReceipt(receipt, facts, publisherAddress, options, binding) : { verified: false };
