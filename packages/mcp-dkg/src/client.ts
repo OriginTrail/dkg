@@ -1099,7 +1099,8 @@ export class DkgClient {
    */
   async getWalletBalances(): Promise<{
     wallets: string[];
-    balances: Array<{ address: string; eth: string; trac: string; symbol: string }>;
+    /** `address` is null for a token other than the node operator's. */
+    balances: Array<{ address: string | null; eth: string; trac: string; symbol: string }>;
     chainId: string | null;
     rpcUrl: string | null;
     error?: string;

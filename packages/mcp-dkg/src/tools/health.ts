@@ -26,10 +26,8 @@ const errResult = (text: string): ToolResult => ({
   isError: true,
 });
 
-/** An error's text without addresses and RPC endpoints, as in the balances themselves. */
-const withoutEndpointsAndAddresses = (text: string): string => text
-  .replace(/https?:\/\/[^\s,)'"]+/gi, '[rpc]')
-  .replace(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g, '[address]');
+/** RPC endpoints stay out of the conversation, in an error's text as well. */
+const withoutEndpoints = (text: string): string => text.replace(/https?:\/\/[^\s,)'"]+/gi, '[rpc]');
 
 const formatError = (e: unknown): string =>
   e instanceof Error ? e.message : String(e);
@@ -116,18 +114,19 @@ export function registerHealthTools(
       description:
         'Check TRAC and ETH token balances for the node\'s operational ' +
         'wallets. Use before publishing to verify sufficient funds. ' +
-        'Returns the balances of each wallet, by number, and the chain id.',
+        'Returns the balances of each wallet and the chain id. With the node operator\'s ' +
+        'token each wallet is named by its address, otherwise by a number.',
       inputSchema: {},
     },
     async (): Promise<ToolResult> => {
       try {
         const result = await client.getWalletBalances();
         if (result.error) {
-          return errResult(`Wallet balance probe failed: ${withoutEndpointsAndAddresses(result.error)}`);
+          return errResult(`Wallet balance probe failed: ${withoutEndpoints(result.error)}`);
         }
-        // Wallets are numbered: addresses and RPC endpoints stay out of the conversation.
+        // The node names the address to top up to its operator; for an agent's token it is null.
         const lines = result.balances.map(
-          (b, index) => `- **Wallet ${index + 1}** — ${b.eth} ETH · ${b.trac} ${b.symbol || 'TRAC'}`,
+          (b, index) => `- **${b.address ?? `Wallet ${index + 1}`}** — ${b.eth} ETH · ${b.trac} ${b.symbol || 'TRAC'}`,
         );
         const chain = result.chainId !== null ? `\n\nChain: ${result.chainId}` : '';
         const body = lines.length
