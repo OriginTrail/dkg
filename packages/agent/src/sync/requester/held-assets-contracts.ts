@@ -9,6 +9,11 @@ export type HeldAssetMembership = Pick<ReadonlySet<string>, 'has'>;
 /** Acquired content ownership remains live until the requester settles or abandons its graph. */
 export interface HeldAssetsProof {
   readonly held: HeldAssetMembership;
+  /**
+   * Assets the proof ran out of time for, with the number of assets it read itself.
+   * They are neither held nor missing: the next proof goes on with them.
+   */
+  readonly unfinished?: Readonly<{ assets: ReadonlySet<string>; contentReads: number }>;
   /** Retain a subset of already-proven assets without repeating their content reads. */
   retain(uals: ReadonlySet<string>): void;
   /** Reconcile eligible confirmed copies while this content proof remains live. */
@@ -19,6 +24,8 @@ export interface HeldAssetsProof {
 
 export type ProveHeldAssets = (
   request: HeldGraphScopedAssetsRequest,
+  /** Stop in time and name what is left. Without it, the proof covers every asset or fails. */
+  options?: { readonly limited?: boolean },
 ) => Promise<HeldAssetsProof | undefined>;
 
 /** Physical content and operation ownership are supplied once to a graph scope. */

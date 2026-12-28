@@ -49,11 +49,11 @@ export function createRequesterHarness(serving: RecoveryPeers, options: Requeste
     const context = {
       ...fixture.pagingPorts(checkpointStore, remotePeerId), ...ordinaryOptions,
       contentProofs: fixture.heldStore() ? { assertOwnership: fence.assertCurrent,
-        prove: async request => {
+        prove: async (request, proofOptions) => {
           if (recovery && options.holdings?.enabled !== false && !options.noChain) {
             if (holdingsUnreadable) throw new Error('store queue wait timeout');
           }
-          return fixture.heldStore()!.prove(request);
+          return fixture.heldStore()!.prove(request, proofOptions);
         } } : undefined,
     } satisfies DurableSyncContext;
     if (!recovery) return runDurableSyncDetailed(context);
