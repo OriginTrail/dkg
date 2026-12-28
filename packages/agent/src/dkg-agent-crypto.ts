@@ -1260,6 +1260,8 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     // mappings). It returns the policy ONLY once the slot is proven live, else
     // null (UNKNOWN). A genuine RPC rejection propagates to the caller.
     const policy = await this.readLiveOnChainAccessPolicy(onChainId, opCtx);
+    // A public registration has no authority over a graph that its own metadata calls private.
+    if (policy === 0 && await this.isDeclaredPrivateContextGraph(contextGraphId)) return 'unknown';
     return policy === 0 || policy === 1 ? policy : 'unknown';
   }
 

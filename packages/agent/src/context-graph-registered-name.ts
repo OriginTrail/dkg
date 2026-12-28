@@ -187,6 +187,11 @@ export async function findOwnContextGraphRegistration(
   return onChainId === null ? null : readOwnContextGraphRegistration(chain, claim, onChainId);
 }
 
+/** Whether a registration belongs to one of these wallets: the graph's curator, or the wallet that registers for it. */
+export function registeredByOneOf(owner: string, wallets: readonly (string | undefined)[]): boolean {
+  return wallets.some((wallet) => wallet?.toLowerCase() === owner.toLowerCase());
+}
+
 /** One registration at the settled block and at the latest one, which say the same. */
 interface ContextGraphRegistration {
   readonly entry: ContextGraphStorageEntry;
@@ -268,9 +273,8 @@ async function requireOwnRegistration(
       ' Restart the node, which drops a number that belongs to another name, and register again.',
     );
   }
-  const owner = entry.owner.toLowerCase();
-  if (owner !== claim.curator.toLowerCase()) {
-    if (owner !== claim.wallet?.toLowerCase()) {
+  if (!registeredByOneOf(entry.owner, [claim.curator])) {
+    if (!registeredByOneOf(entry.owner, [claim.wallet])) {
       throw new ContextGraphNameTakenError(
         contextGraphId,
         `its name is on chain as ${onChainId}, registered by ${entry.owner}. That is neither the graph's local ` +

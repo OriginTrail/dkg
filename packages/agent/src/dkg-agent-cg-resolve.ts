@@ -51,6 +51,7 @@ import { runBoundedOperation } from './bounded-operation.js';
 import type { ContextGraphAuthorityReadMode, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import type { LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
 import { resolveFinalizedOnChainAccessPolicyState } from './internal/context-graph-authority/finalized-context-graph-access-policy.js';
+import { PRIVATE_GRAPH_PUBLIC_REGISTRATION } from './context-graph-own-registration.js';
 import { resolveFinalizedContextGraphNameBindingV1 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
 /** Outcome of one bounded finalized authority snapshot read for a numeric id. */
 export type FinalizedContextGraphAuthoritySnapshotReadV1 =
@@ -1204,7 +1205,16 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       return { ...accessPolicyState, onChainId };
     }
     const accessPolicy = accessPolicyState.accessPolicy;
-    if (accessPolicy === 0) return { kind: 'public', onChainId };
+    if (accessPolicy === 0) {
+      return await this.isDeclaredPrivateContextGraph(contextGraphId, { signal: options.signal })
+        ? {
+            kind: 'unavailable',
+            onChainId,
+            reason: 'chain-access-policy-unavailable',
+            detail: PRIVATE_GRAPH_PUBLIC_REGISTRATION,
+          }
+        : { kind: 'public', onChainId };
+    }
 
     const cacheKey = onChainId.toString();
     // A roster observed in the SAME storage read as liveness and policy is
@@ -1213,7 +1223,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     if (snapshotRoster === undefined && options.allowCachedRoster) {
       const cached = this.onChainParticipantAgentsCache.get(cacheKey);
       if (cached !== undefined) {
-        return { kind: 'private', onChainId, participantAgents: [...cached] };
+        return this.confirmPrivateRegistrationRoster(contextGraphId, onChainId, [...cached], { signal: options.signal });
       }
     }
     let rawAgents: string[];
@@ -1279,7 +1289,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       participantAgents.push(checksum);
     }
     this.onChainParticipantAgentsCache.set(cacheKey, participantAgents);
-    return { kind: 'private', onChainId, participantAgents };
+    return this.confirmPrivateRegistrationRoster(contextGraphId, onChainId, participantAgents, { signal: options.signal });
   }
 
   /**
@@ -1622,7 +1632,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     | { onChainId: string; provenance: 'reverse-name-hash'; nameHash: string }
   ) | undefined> {
     const target = this.resolveContextGraphNameHashBindingTarget(requestedId);
-    if (target === null) return undefined;
+    if (target === null || this.contextGraphBindingState.isWithheld(target.localId)) return undefined;
     if (this.contextGraphRegistrationsInFlight?.has(target.localId)) {
       throw new ContextGraphRegistrationInFlightError(target.localId);
     }
@@ -1709,7 +1719,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     const localId = this.wireIdToLocalCgId.get(wireId);
     if (localId === undefined) return null;
     const current = this.subscribedContextGraphs.get(localId);
-    if (current === undefined) return null;
+    if (current === undefined || this.contextGraphBindingState.isWithheld(localId)) return null;
     // Discovery proves a name commitment, which need not identify a unique
     // registry slot. It may enrich this binding, but only an explicit verified
     // transition may replace a previously recorded numeric id.

@@ -450,6 +450,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // From this boundary onward the graph exists durably. Origin is an
     // immutable fact, so publish its runtime projection before any best-effort
     // subscription, membership, gossip, or RFC-64 follow-up can run.
+    if (opts.private || isCurated) await this.withholdUntilRegistered(opts.id, [curatorDid]);
     await this.persistLocalContextGraphOrigin(opts.id, 'local-create');
 
     // Keyed seed store row for the owner-signed replica authority. The graph is
@@ -827,6 +828,7 @@ export class ContextGraphMethods extends DKGAgentBase {
 
       this.invalidateListContextGraphsCache();
       this.contextGraphMetaProjection.markDirty(id);
+      this.contextGraphBindingState.release(id);
       const sub = this.subscribedContextGraphs.get(id);
       if (sub) {
         const next = { ...sub, onChainHash: reconciledNameHash };
@@ -1025,6 +1027,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         this.log.info(ctx, `Context graph "${id}" already has on-chain ID ${existingOnChainId} — skipping chain call`);
         await storeOwner(isCuratedRegistration);
         await persistRegistrationStatus('registered');
+        this.contextGraphBindingState.release(id);
         return { onChainId: existingOnChainId, txHash: undefined, alreadyOnChain: true };
       }
       this.log.warn(
@@ -1355,6 +1358,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       // wouldn't be useful.
 
       // Update in-memory subscription record and ensure we're subscribed
+      this.contextGraphBindingState.release(id);
       const sub = this.subscribedContextGraphs.get(id);
       if (sub) {
         const next = { ...sub, onChainHash: nameHash };

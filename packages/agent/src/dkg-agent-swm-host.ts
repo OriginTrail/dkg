@@ -2696,6 +2696,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     sub: ContextGraphSub,
     newOnChainId: string,
   ): void {
+    if (this.contextGraphBindingState.isWithheld(localCgId)) return;
     const transition = this.contextGraphBindingState.prepareAuthoritative(localCgId, sub, newOnChainId, 'confirmation');
     applyAuthoritativeFields(sub, transition);
     this.commitAuthoritativeBinding(localCgId, transition);

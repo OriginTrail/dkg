@@ -30,11 +30,20 @@ import {
   type ResolveContextGraphOnChainIdOptions,
   type RetiredNumericContextGraphSubscription,
 } from './context-graph-on-chain-reference.js';
-import { contextGraphStorageObservation } from './context-graph-storage-discovery.js';
+import {
+  agentsConfirmedByMetadata, isOwnersPrivateRegistration, ownersOfOpenRegistration, readOpenPrivateRegistrations,
+  type OpenRegistration,
+} from './context-graph-own-registration.js';
+import { registeredByOneOf } from './context-graph-registered-name.js';
+import { contextGraphStorageObservation, type OnChainContextGraphFacts } from './context-graph-storage-discovery.js';
 import { resolveRetainedContextGraphNumericBinding } from './context-graph-name-binding-target.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS } from './dkg-agent-constants.js';
 import type { DKGAgent } from './dkg-agent.js';
+import type { ContextGraphRegistrationBinding } from './dkg-agent-cg-registry.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
+import type { RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
+import { retryStoreAdmission } from './store-admission-retry.js';
 
 const AS_GIVEN: ContextGraphIdAsGiven = Object.freeze({ kind: 'as-given' });
 
@@ -337,5 +346,210 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     } catch (error) {
       return { kind: 'unavailable', detail: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  /** Let a private graph that was created here take no number until its own registration is known. */
+  async withholdUntilRegistered(this: DKGAgent, contextGraphId: string, curators: readonly string[]): Promise<void> {
+    // Before the wallet is read, too, so that no number binds meanwhile.
+    this.contextGraphBindingState.withhold(contextGraphId, []);
+    const owners = ownersOfOpenRegistration(curators, await this.getRegistrationTxSignerAddress());
+    this.contextGraphBindingState.withhold(contextGraphId, owners);
+    this.useOwnRegistrationInFacts(contextGraphId);
+  }
+
+  /**
+   * After a restart: withhold bindings from the private graphs that this node
+   * created and has not registered. If that can't be read, every graph created
+   * here is withheld until the first use of it reads its own state again.
+   */
+  async withholdOpenPrivateRegistrations(this: DKGAgent, contextGraphIds: readonly string[]): Promise<void> {
+    if (contextGraphIds.length === 0) return;
+    let open: Iterable<readonly [string, Pick<OpenRegistration, 'curators'>]>;
+    try {
+      open = await retryStoreAdmission(() => readOpenPrivateRegistrations(this.store, contextGraphIds));
+    } catch (error) {
+      open = contextGraphIds.map((id) => [id, { curators: [] }]);
+      this.log.warn(
+        createOperationContext('init'),
+        'Could not read which private context graphs are not registered yet; their chain ids are checked at first use: '
+        + (error instanceof Error ? error.message : String(error)),
+      );
+    }
+    for (const [id, { curators }] of open) await this.withholdUntilRegistered(id, curators);
+  }
+
+  /** Release a withheld graph when these chain facts are its owner's private registration of its name. */
+  releaseForOwnRegistration(
+    this: DKGAgent,
+    contextGraphId: string,
+    facts: Pick<OnChainContextGraphFacts, 'owner' | 'accessPolicy' | 'active'> | undefined,
+  ): boolean {
+    if (!this.contextGraphBindingState.isWithheld(contextGraphId)
+      || !isOwnersPrivateRegistration(facts, this.contextGraphBindingState.withheldOwners(contextGraphId))) return false;
+    this.contextGraphBindingState.release(contextGraphId);
+    return true;
+  }
+
+  /** Bind a withheld graph to the owner's registration that this node has read already. In memory only. */
+  private useOwnRegistrationInFacts(this: DKGAgent, contextGraphId: string): boolean {
+    const nameHash = contextGraphNameCommitmentOf(contextGraphId).toLowerCase();
+    const owners = this.contextGraphBindingState.withheldOwners(contextGraphId);
+    const own = this.onChainContextGraphFacts.onChainIdsCommitting(nameHash)
+      .filter((onChainId) => isOwnersPrivateRegistration(this.onChainContextGraphFacts.get(onChainId), owners));
+    if (own.length === 0) return false;
+    this.contextGraphBindingState.release(contextGraphId);
+    // Of several, none is chosen here: the lookup by name reports them, as for every other graph.
+    if (own.length === 1) this.stageOnChainContextGraphBindingFromNameHash(nameHash, own[0]!);
+    return true;
+  }
+
+  /**
+   * How far the registration of a withheld graph is. `undefined` for a graph
+   * that is not withheld, or not any more: its own metadata says registered, or
+   * the chain has a registration of its owner. Its number is resolved as usual.
+   */
+  async readWithheldRegistration(
+    this: DKGAgent,
+    contextGraphId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<OpenRegistration['status'] | undefined> {
+    const bindings = this.contextGraphBindingState;
+    if (!bindings.isWithheld(contextGraphId) || this.useOwnRegistrationInFacts(contextGraphId)) return undefined;
+    const open = (await readOpenPrivateRegistrations(this.store, [contextGraphId], options)).get(contextGraphId);
+    if (open === undefined) {
+      bindings.release(contextGraphId);
+      return undefined;
+    }
+    if (bindings.withheldOwners(contextGraphId).length === 0 && open.curators.length === 1) {
+      await this.withholdUntilRegistered(contextGraphId, open.curators);
+    }
+    if (open.status === 'pending' && bindings.isWithheld(contextGraphId)) await this.lookForSentRegistration(contextGraphId, options);
+    return bindings.isWithheld(contextGraphId) ? open.status : undefined;
+  }
+
+  /** Read the registration that has the graph's name now, which the observation path uses if it is the owner's. */
+  private async lookForSentRegistration(this: DKGAgent, contextGraphId: string, options: { signal?: AbortSignal }): Promise<void> {
+    const resolveByNameHash = this.chain.resolveContextGraphIdByNameHash;
+    if (typeof resolveByNameHash !== 'function') return;
+    const onChainId = await runBoundedOperation(
+      (signal) => resolveByNameHash.call(this.chain, contextGraphNameCommitmentOf(contextGraphId), { signal }),
+      {
+        label: `the number of context graph "${contextGraphId}"`,
+        timeoutMs: CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS,
+        signal: options.signal,
+      },
+    );
+    if (onChainId === null || onChainId <= 0n || this.onChainContextGraphFacts.has(onChainId.toString())) return;
+    await this.readContextGraphStorageIdOnDemand(onChainId.toString(), options);
+  }
+
+  /** {@link readWithheldRegistration} as the typed result that authority readers use. */
+  async resolveWithheldRegistrationBinding(
+    this: DKGAgent,
+    contextGraphId: string,
+    signal?: AbortSignal,
+  ): Promise<ContextGraphRegistrationBinding | undefined> {
+    try {
+      const status = await this.readWithheldRegistration(contextGraphId, { signal });
+      if (status === undefined) return undefined;
+      if (status === 'unregistered') return { kind: 'unregistered', unregisteredEvidence: 'local-create' };
+      return {
+        kind: 'unavailable',
+        reason: 'chain-name-binding-unavailable',
+        detail: 'its registration was sent and is not on chain yet',
+      };
+    } catch (error) {
+      return {
+        kind: 'unavailable',
+        reason: 'chain-name-binding-unavailable',
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  /**
+   * Of two registrations of a private graph's name, the one that its owner's
+   * metadata names counts. Unbind the number that this node holds when the
+   * graph's own metadata does not name it and the chain confirms that `named`
+   * has the graph's name, so that `named` can bind.
+   */
+  async makeWayForNamedRegistration(this: DKGAgent, contextGraphId: string, named: string | undefined): Promise<void> {
+    const held = this.subscribedContextGraphs.get(contextGraphId)?.onChainId;
+    if (named === undefined || held === undefined || held === named
+      || this.provenOnChainContextGraphClaim(contextGraphId, named) === null) return;
+    const { accessPolicy, onChainId } = (await this.getCgMeta(contextGraphId)).ownRegistration;
+    if (accessPolicy !== 'private' || onChainId === held
+      || this.subscribedContextGraphs.get(contextGraphId)?.onChainId !== held) return;
+    this.unbindSubscriptionOnChainId(contextGraphId);
+    this.log.info(
+      createOperationContext('sync'),
+      `Context graph "${contextGraphId}": its owner's metadata names registration ${named}, so ${held} is not used any more`,
+    );
+  }
+
+  /**
+   * Whether the graph's own metadata calls it private, which gives a public
+   * registration of its name no authority over it. A failed read counts as
+   * private: the callers then refuse instead of sending plaintext.
+   */
+  async isDeclaredPrivateContextGraph(
+    this: DKGAgent,
+    contextGraphId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<boolean> {
+    try {
+      return (await this.getCgMeta(contextGraphId, options)).ownRegistration.accessPolicy === 'private';
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * The authority of a private registration, with only the agents that may be
+   * in the graph by its own metadata ({@link agentsConfirmedByMetadata}). When
+   * the two differ, a node that did not create the graph asks the owner for the
+   * current metadata, which names the registration once there is one.
+   */
+  async confirmPrivateRegistrationRoster(
+    this: DKGAgent,
+    contextGraphId: string,
+    onChainId: bigint,
+    participantAgents: string[],
+    options: { signal?: AbortSignal } = {},
+  ): Promise<RegisteredContextGraphAuthority> {
+    const unconfirmed = (detail: string) => ({
+      kind: 'unavailable', onChainId, reason: 'local-chain-binding-unavailable', detail,
+    } as const);
+    let confirmed: readonly string[] | null;
+    const createdHere = this.localContextGraphProvenance.hasLocalCreate(contextGraphId);
+    try {
+      const meta = await this.getCgMeta(contextGraphId, options);
+      const { accessPolicy, curators } = meta.ownRegistration;
+      if (accessPolicy !== 'private' && !(createdHere && accessPolicy === undefined && meta.hasAgentGate)) {
+        return { kind: 'private', onChainId, participantAgents };
+      }
+      confirmed = agentsConfirmedByMetadata(
+        meta, onChainId, participantAgents, createdHere && await this.isRegisteredByAnotherWallet(onChainId, curators),
+      );
+    } catch (error) {
+      return unconfirmed(error instanceof Error ? error.message : String(error));
+    }
+    if (confirmed?.length === participantAgents.length) return { kind: 'private', onChainId, participantAgents };
+    if (!createdHere) void this.refreshMetaFromCurator(contextGraphId).catch(() => undefined);
+    return confirmed === null
+      ? unconfirmed(`the graph's metadata doesn't confirm registration ${onChainId}`)
+      : { kind: 'private', onChainId, participantAgents: [...confirmed] };
+  }
+
+  /** Whether the chain facts here name an owner that is neither a curator of the graph nor a wallet of this node. */
+  private async isRegisteredByAnotherWallet(this: DKGAgent, onChainId: bigint, curators: readonly string[]): Promise<boolean> {
+    const owner = this.onChainContextGraphFacts.get(onChainId.toString())?.owner;
+    if (owner === undefined || owner === null) return false;
+    const { getSignerAddresses } = this.chain as { getSignerAddresses?: () => string[] };
+    return !registeredByOneOf(owner, [
+      ...curators.map((curator) => curator.replace(/^did:dkg:agent:/u, '')),
+      await this.getRegistrationTxSignerAddress(),
+      ...(getSignerAddresses?.call(this.chain) ?? []),
+    ]);
   }
 }

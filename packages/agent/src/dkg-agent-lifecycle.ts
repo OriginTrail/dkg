@@ -7646,6 +7646,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           confirmedOnChainHash = undefined;
         }
 
+        await this.makeWayForNamedRegistration(contextGraphId, confirmedOnChainId);
+        if (!this.subscribedContextGraphs.has(contextGraphId)) continue;
         let current = this.subscribedContextGraphs.get(contextGraphId) ?? sub;
         if (confirmedOnChainId && isCanonicalAuthoritativeContextGraphId(current.onChainId) && current.onChainId !== confirmedOnChainId) {
           this.log.warn(createOperationContext('sync'), `Ignored conflicting confirmed-meta binding for ${contextGraphId}: retained ${current.onChainId}, observed ${confirmedOnChainId}`);
@@ -7712,6 +7714,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   protected commitContextGraphSubscription(this: DKGAgent, id: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined;
   protected commitContextGraphSubscription(this: DKGAgent, contextGraphId: string, write: SubscriptionCommit): SubscriptionWriteResult | undefined {
     const previous = this.subscribedContextGraphs.get(contextGraphId);
+    const withheld = this.contextGraphBindingState.isWithheld(contextGraphId);
+    if (withheld && write.action === 'host') return undefined;
+    const withoutNumber = <T extends { onChainId?: string }>(row: T): T => withheld && row.onChainId !== undefined ? { ...row, onChainId: undefined } : row;
+    const wireOnly = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
     const options = write.action === 'ordinary' ? write.options : { preserveAdmittedWireBinding: true };
     const replacement = write.action === 'host'
       ? this.contextGraphBindingState.prepareAuthoritative(contextGraphId, previous, write.hosted.onChainId, 'replacement') : undefined;
@@ -7719,8 +7725,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       routeOwner: wireId => {
         const owner = this.wireIdToLocalCgId.get(wireId);
         return owner === undefined || owner === contextGraphId ? undefined : this.subscribedContextGraphs.get(owner);
-      }, wireOnlySubscription: this.resolveWireOnlyContextGraphSubscription(contextGraphId),
-      next: write.action === 'ordinary' ? write.next : write.hosted,
+      }, wireOnlySubscription: wireOnly && { ...wireOnly, subscription: withoutNumber(wireOnly.subscription) },
+      next: write.action === 'ordinary' ? withoutNumber(write.next) : write.hosted,
       hostingBlockedBy: write.action === 'ordinary' ? undefined : id => this.contextGraphSubscriptionActivations.isInstalling(id),
       localWireId: this.contextGraphNameCommitment(contextGraphId),
       normalizeWireId: hash => this.contextGraphWireId(hash), isDormantMember: id => this.contextGraphSubscriptionActivations.isDormantMember(id),
@@ -8706,6 +8712,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         );
       }
     }
+    await this.withholdOpenPrivateRegistrations(this.localContextGraphProvenance.localCreates());
     await this.rehydrateContextGraphSubscriptions(membershipRows);
   }
 

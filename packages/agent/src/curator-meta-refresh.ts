@@ -44,6 +44,7 @@ import { curatorMetaRefreshSourceKey, sameCuratorMetaRefreshSource, type Curator
 import { stripLiteral } from './dkg-agent-utils.js';
 import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
+import { namedRegistration } from './context-graph-own-registration.js';
 import { ensureCuratorConnected } from './curator-peer-connection.js';
 import {
   memberListOf,
@@ -203,6 +204,7 @@ export interface CuratorMetaRefreshAgent {
     sub: CuratorBoundSubscription,
     newOnChainId: string,
   ): void;
+  makeWayForNamedRegistration?(contextGraphId: string, named: string | undefined): Promise<void>;
   recordCgWireId?(localCgId: string, wireId: string | null): void;
   persistContextGraphSubscription?(contextGraphId: string): void;
 }
@@ -630,6 +632,7 @@ async function executeCuratorMetaRefresh(
         return true;
       }
     }
+    if (!options.ignoreRegistrationBinding) await agent.makeWayForNamedRegistration?.(contextGraphId, namedRegistration(contextGraphId, snapshot.quads));
     if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
       // Counted, so a caller that retries failed refreshes does not fetch it again.
       noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);

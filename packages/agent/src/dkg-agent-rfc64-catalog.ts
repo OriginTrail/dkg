@@ -3006,7 +3006,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       // membership facts changed in the meantime.
       let metadataAuthorityRevision: string | null = null;
       if (registeredAuthorityRead !== null) {
-        const { expectedNameHash, snapshot } = registeredAuthorityRead;
+        const { expectedNameHash, expectedOnChainId, snapshot } = registeredAuthorityRead;
         if (signal?.aborted) throw signal.reason;
         if (!snapshot.active || snapshot.nameHash !== expectedNameHash) {
           throw new Rfc64CatalogAuthorityResolutionErrorV1(
@@ -3019,7 +3019,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           metadataAuthorityRevision = this.contextGraphMetaProjection
             .readContextGraphAuthorityFactsRevision(contextGraphId);
           const localRoster = await this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId);
-          if (localRoster === null) {
+          const chainRoster = await this.confirmPrivateRegistrationRoster(contextGraphId, expectedOnChainId, [...snapshot.participantAgents]);
+          if (localRoster === null || chainRoster.kind !== 'private') {
             // TRANSIENT, and typed so it is classified as such. `null` here
             // means the authenticated roster is not resolvable *yet* — not
             // that membership was revoked to empty, which arrives as a
@@ -3047,7 +3048,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             ...snapshot,
             participantAgents: Object.freeze([
               ...new Set([
-                ...snapshot.participantAgents,
+                ...snapshot.participantAgents.filter((agent) => chainRoster.participantAgents.includes(agent)),
                 ...localRoster,
               ].filter((address) => !revokedAgents.has(address))),
             ].sort()),
