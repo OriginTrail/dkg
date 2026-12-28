@@ -237,7 +237,7 @@ describe('health tools — status + wallet balances', () => {
     expect(result.content[0].text).toMatch(/Chain: base-sepolia/);
   });
 
-  it('dkg_wallet_balances names the wallets by address where the node gives it, by number otherwise, and no RPC endpoint', async () => {
+  it('dkg_wallet_balances names the wallets by address where the node gives it, by number otherwise, and the RPC endpoint by its host', async () => {
     const localClient = new FakeClient();
     const addresses = [`0x${'11'.repeat(20)}`, `0x${'22'.repeat(20)}`];
     const balancesFor = (named: boolean) => ({
@@ -250,11 +250,11 @@ describe('health tools — status + wallet balances', () => {
     registerHealthTools(localServer.asMcpServer(), localClient.asDkgClient(), makeConfig());
     localClient.walletBalances = balancesFor(true);
     expect((await localServer.call('dkg_wallet_balances', {})).content[0].text).toBe(
-      `Wallet balances:\n\n- **${addresses[0]}** — 0.1 ETH · 3 TRAC\n- **${addresses[1]}** — 0.2 ETH · 3 TRAC\n\nChain: evm:1`,
+      `Wallet balances:\n\n- **${addresses[0]}** — 0.1 ETH · 3 TRAC\n- **${addresses[1]}** — 0.2 ETH · 3 TRAC\n\nChain: evm:1 · RPC: https://rpc.example`,
     );
     localClient.walletBalances = balancesFor(false);
     expect((await localServer.call('dkg_wallet_balances', {})).content[0].text).toBe(
-      'Wallet balances:\n\n- **Wallet 1** — 0.1 ETH · 3 TRAC\n- **Wallet 2** — 0.2 ETH · 3 TRAC\n\nChain: evm:1',
+      'Wallet balances:\n\n- **Wallet 1** — 0.1 ETH · 3 TRAC\n- **Wallet 2** — 0.2 ETH · 3 TRAC\n\nChain: evm:1 · RPC: https://rpc.example',
     );
 
     localClient.walletBalances = {

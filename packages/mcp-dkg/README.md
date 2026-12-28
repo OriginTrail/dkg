@@ -158,7 +158,7 @@ All tools are available the moment `dkg mcp setup` registers the MCP with your c
 |---|---|
 | `dkg_status` | Show DKG node status: peer ID, connected peers and multiaddrs. First call most agents make to verify the daemon is running. |
 | `dkg_peer_info` | Look up a peer by peer ID: connection state, transports, and diagnostic blocks (connections, peer store, outbox). |
-| `dkg_wallet_balances` | TRAC and ETH balances per operational wallet, plus the chain id. Wallets are named by address with the node operator's token, by number otherwise. Use before publishing to verify funds. |
+| `dkg_wallet_balances` | TRAC and ETH balances per operational wallet, plus the chain id and, where the node names it, the host of the RPC endpoint. Wallets are named by address with the node operator's token, by number otherwise. Use before publishing to verify funds. |
 
 ### Discovery (graph navigation)
 

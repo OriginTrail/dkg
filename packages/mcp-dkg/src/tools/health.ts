@@ -26,7 +26,14 @@ const errResult = (text: string): ToolResult => ({
   isError: true,
 });
 
-/** RPC endpoints stay out of the conversation, in an error's text as well. */
+/** The scheme and host of an RPC endpoint; its path and query stay out of the conversation. */
+function endpointHost(rpcUrl: string | null | undefined): string | null {
+  if (!rpcUrl || !URL.canParse(rpcUrl)) return null;
+  const { protocol, host } = new URL(rpcUrl);
+  return `${protocol}//${host}`;
+}
+
+/** An error's text without the RPC endpoints in it. */
 const withoutEndpoints = (text: string): string => text.replace(/https?:\/\/[^\s,)'"]+/gi, '[rpc]');
 
 const formatError = (e: unknown): string =>
@@ -114,7 +121,8 @@ export function registerHealthTools(
       description:
         'Check TRAC and ETH token balances for the node\'s operational ' +
         'wallets. Use before publishing to verify sufficient funds. ' +
-        'Returns the balances of each wallet and the chain id. With the node operator\'s ' +
+        'Returns the balances of each wallet, the chain id and the host of the RPC endpoint ' +
+        'if the node names it. With the node operator\'s ' +
         'token each wallet is named by its address, otherwise by a number.',
       inputSchema: {},
     },
@@ -128,7 +136,10 @@ export function registerHealthTools(
         const lines = result.balances.map(
           (b, index) => `- **${b.address ?? `Wallet ${index + 1}`}** — ${b.eth} ETH · ${b.trac} ${b.symbol || 'TRAC'}`,
         );
-        const chain = result.chainId !== null ? `\n\nChain: ${result.chainId}` : '';
+        const endpoint = endpointHost(result.rpcUrl);
+        const chain = result.chainId !== null
+          ? `\n\nChain: ${result.chainId}${endpoint ? ` · RPC: ${endpoint}` : ''}`
+          : '';
         const body = lines.length
           ? lines.join('\n')
           : '_(no operational wallets found)_';
