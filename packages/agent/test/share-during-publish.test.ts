@@ -1,10 +1,11 @@
 import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationReceipt, type CanonicalFinalizationReceiptReadOptions, type CanonicalFinalizationReceiptResolution, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { MemoryLayer, TypedEventBus, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, decodeAccessResponse, ed25519Sign, encodeAccessRequest, generateEd25519Keypair, knowledgeAssetLayerGraphUri, startWriteAnswerDeadline, withWriteAnswerClock } from '@origintrail-official/dkg-core';
-import { AccessHandler, TripleStoreAsyncLiftPublisher, generateGraphKnowledgeAssetMetadata, resolveKnowledgeAssetWorkspaceHead, type UpdateOptions } from '@origintrail-official/dkg-publisher';
+import { AccessHandler, TripleStoreAsyncLiftPublisher, generateGraphKnowledgeAssetMetadata, generateSubGraphRegistration, resolveKnowledgeAssetWorkspaceHead, type UpdateOptions } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '../src/dkg-agent.js';
+import { keepPrivatePartOfDraft } from '../src/internal/draft-beside-update.js';
 import { openPublishWait, waitForOpenPublish } from '../src/internal/open-publish-wait.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
@@ -407,6 +408,22 @@ describe('content that is shared while a publish of the same asset is open', () 
       await expect(directUpdate(agent, kaId, 'sent')).rejects.toThrow('the disk is full');
       expect(chain.sent).toHaveLength(1);
       expect(await secretsOf(ual, '2')).toEqual(['"secret new"']);
+    });
+
+    it('of the same sub-graph finds the draft there, and one of another place leaves it', async () => {
+      const agent = await startNode();
+      const subGraphName = 'notes';
+      await store.insert(generateSubGraphRegistration({ contextGraphId, subGraphName, createdBy: wallet.address, timestamp: new Date(0) }));
+      await agent.assertion.create(contextGraphId, name, { subGraphName });
+      await agent.assertion.write(contextGraphId, name, { private: { '@id': 'urn:asset', 'urn:secret': 'secret new' } } as never, { subGraphName });
+      const { kaUal, assertionVersion } = await agent.assertion.finalize(contextGraphId, name, { subGraphName, authorAgentAddress: wallet.address });
+      const keep = (place?: string) => keepPrivatePartOfDraft(agent, new PrivateContentStore(store, new GraphManager(store)), contextGraphId,
+        createGraphKnowledgeAssetScope(kaUal!, assertionVersion!), place);
+      await keep();
+      await keep('others');
+      expect(await placesOfDraft(kaUal!)).toEqual(['asset/assertions/1']);
+      await keep(subGraphName);
+      expect(await placesOfDraft(kaUal!)).toEqual(['asset/assertions/1', ofDraft]);
     });
 
     describe('with access settings of its own', () => {
