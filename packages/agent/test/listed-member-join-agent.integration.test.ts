@@ -306,7 +306,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(after.agent.subscribedContextGraphs.get(graph)?.subscribed === true).toBe(isRestored);
     const kept = await joinState(after.agent, graph, after.address);
     expect(kept).toMatchObject({ status: 'pending', origin: 'manual-retry' });
-    expect(kept!.leaveTracked).toBe(sentBy === 'this version' ? true : undefined);
+    expect(kept!.leaveTracked).toBe(sentBy === 'this version' && kind === 'approved' ? true : undefined);
     const approve = () => after.agent.decideRequesterJoinRequest(graph, after.address, generation, 'approved', 'curator');
     expect(await approve()).toMatchObject({ kind });
     if (kind === 'approved') return;
@@ -478,10 +478,11 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await left()).toEqual([true, true, true, true]);
     // The user comes back to one, right after the clear, and the node doesn't send its request again.
     member.agent.subscribeToContextGraph(back, { syncMode: 'on-demand' });
-    // The one that the node was sending does not go out, and what was stored of it comes back, after all that the clear stored.
+    // The one that the node was sending does not go out, and what was stored of it comes back, without what the clear took away.
     await member.agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
+    expect(sending.previous).toMatchObject({ leaveTracked: true });
     expect(await member.agent.restoreRequesterJoinStateAfterFailedForward(active, address, generation, sending.previous)).toBe(true);
-    expect(await joinState(member.agent, active, address)).toMatchObject({ leaveTracked: true });
+    expect((await joinState(member.agent, active, address))!.leaveTracked).toBeUndefined();
     // The state of a request is written again, from what the node remembers of it.
     expect(await member.agent.decideRequesterJoinRequest(ended, address, generation, 'rejected', 'curator')).toMatchObject({ kind: 'rejected' });
     expect(await member.agent.restoreRequesterJoinDecisionAfterFailedApply(ended, address, generation, 'rejected')).toBe(true);
@@ -501,7 +502,52 @@ describe('the agent\'s side of a listed member\'s join', () => {
   }, 90_000);
 
   it.each([
-    ['what a graph that was subscribed stores', 'insert', REQUESTER_JOIN_STATE_GRAPH_LEFT],
+    ['has not reached the store', 'and stands', false, false], ['has not reached the store', 'and is taken back', false, true],
+    ['is in the store', 'and stands', true, false], ['is in the store', 'and is taken back', true, true],
+  ] as const)('counts a graph as left when the user clears all subscriptions beside an approval that %s yet, %s', async (_where, _then, isStored, isTakenBack) => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const { address } = member;
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = `0x${'1'.repeat(64)}`;
+    const restart = async () => {
+      await member.agent.stop();
+      member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
+    };
+    const approve = () => member.agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator');
+    await member.agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
+    member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    await startAutomatic(member.agent, graph, address, generation, 'curator');
+    await restart(); // Its subscription has ended, so the clear doesn't find the graph.
+    const store = Reflect.get(member.agent, 'store') as TripleStore & Required<Pick<TripleStore, 'update'>>;
+    const update = store.update.bind(store);
+    let release!: () => void;
+    const cleared = new Promise<void>((resolve) => { release = resolve; });
+    const held = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      if (isStored) await update(...args);
+      await cleared;
+      if (!isStored) await update(...args);
+    });
+
+    const deciding = approve();
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
+    expect(held.mock.calls[0]![0]).toContain(`<${REQUESTER_JOIN_STATE_LEAVE_TRACKED}> "true"`);
+    await member.agent.clearContextGraphSubscriptions();
+    release();
+
+    expect(await deciding).toMatchObject({ kind: 'approved' });
+    expect((await joinState(member.agent, graph, address))!.leaveTracked).toBeUndefined();
+    if (isTakenBack) {
+      expect(await member.agent.restoreRequesterJoinDecisionAfterFailedApply(graph, address, generation, 'approved')).toBe(true);
+    }
+    await restart();
+    expect(await joinState(member.agent, graph, address)).toMatchObject({ status: isTakenBack ? 'pending' : 'approved' });
+    expect(await approve()).toEqual({ kind: 'withdrawn' });
+  }, 60_000);
+
+  it.each([
+    ['what tells that the user subscribed them', 'deleteByPatternWithoutCount', REQUESTER_JOIN_STATE_GRAPH_LEFT],
     ['what all requests lose', 'deleteByPatternWithoutCount', REQUESTER_JOIN_STATE_LEAVE_TRACKED],
   ] as const)('counts every graph as left also when the store fails, and tells, until another clear stores it: %s', async (_what, write, failing) => {
     const chain = sharedChain();
@@ -545,7 +591,6 @@ describe('the agent\'s side of a listed member\'s join', () => {
     await member.agent.clearContextGraphSubscriptions();
     // The one that the node was sending does not go out, and what was stored of it comes back.
     expect(await member.agent.restoreRequesterJoinStateAfterFailedForward(active, address, generation, sending.previous)).toBe(true);
-    expect(await joinState(member.agent, active, address)).toMatchObject({ leaveTracked: true });
     await member.agent.stop();
     member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
     for (const graph of [active, ended]) expect(await approve(graph)).toEqual({ kind: 'withdrawn' });

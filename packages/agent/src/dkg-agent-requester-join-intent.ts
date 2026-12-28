@@ -26,10 +26,9 @@ import {
 /**
  * Whether the user left a graph or subscribed it, as this process saw it last, by
  * the hash of its name (`contextGraphWireId`). It goes before what is stored.
- * `others`: they left every graph that is not in here. `unstored`: the graphs
- * whose rows are still to be stored after that.
+ * `others`: they left every graph that is not in here.
  */
-interface GraphsLeft { readonly byWireId: Map<string, boolean>; readonly others?: true; unstored?: ReadonlySet<string> }
+interface GraphsLeft { readonly byWireId: Map<string, boolean>; readonly others?: true }
 const graphsLeft = new WeakMap<DKGAgent, GraphsLeft>();
 
 /** What is stored of that: nothing or one value, or both after a write that stopped halfway, and then they left it. */
@@ -82,18 +81,14 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * The user clears all subscriptions, and leaves every graph with that, also one
    * that they asked to join and whose on-demand subscription ended with a restart.
    * A stored request doesn't tell its graph, so all of them lose `leaveTracked`,
-   * without which one counts as left until the user subscribes the graph. For the
-   * `subscribed` graphs that is not enough: the node may be sending the request
-   * again right now, and if that fails, what was stored of it comes back.
+   * without which one counts as left until the user subscribes the graph. One
+   * that is written meanwhile, or later from what was read before, loses it too,
+   * see `withoutEndedLeaveTracking`.
    * All of it counts at once. Rejects when it could not be stored for the time
-   * after a restart: another clear then stores all of it, also for the graphs
-   * that are no longer subscribed.
+   * after a restart: another clear then stores all of it.
    */
-  async noteUserLeftAllGraphs(this: DKGAgent, subscribed: readonly string[]): Promise<void> {
-    const unstored = new Set([...graphsLeft.get(this)?.unstored ?? [], ...subscribed]);
-    const known: GraphsLeft = { byWireId: new Map(), others: true, unstored };
-    graphsLeft.set(this, known);
-    // A decision writes a state again from the cache.
+  async noteUserLeftAllGraphs(this: DKGAgent): Promise<void> {
+    graphsLeft.set(this, { byWireId: new Map(), others: true });
     const states = this.requesterJoinStateCache();
     for (const [key, state] of states) if (state.leaveTracked) states.set(key, { ...state, leaveTracked: undefined });
     try {
@@ -101,13 +96,8 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
         const graph = REQUESTER_JOIN_STATE_GRAPH;
         await deleteByPatternWithoutCount(this.store, { graph, predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT, object: '"false"' });
         await deleteByPatternWithoutCount(this.store, { graph, predicate: REQUESTER_JOIN_STATE_LEAVE_TRACKED });
-        for (const contextGraphId of unstored) {
-          const wireId = this.wireIdOfGraph(contextGraphId);
-          if (wireId !== undefined && this.canHaveJoinRequest(contextGraphId, wireId)) await this.storeGraphLeft(contextGraphId, wireId, true);
-        }
         await this.store.flush?.();
       });
-      known.unstored = undefined;
     } catch (error) {
       throw new Error('clearContextGraphSubscriptions: could not store that the user left every context graph '
         + `(${error instanceof Error ? error.message : String(error)}); after a restart, a late approval of a join request `
@@ -127,6 +117,22 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   /** Whether this node can have asked to join the graph. An id that is only a hash doesn't tell. */
   canHaveJoinRequest(this: DKGAgent, contextGraphId: string, wireId: string): boolean {
     return contextGraphId.toLowerCase() === wireId || this.isOfAnotherCurator(contextGraphId);
+  }
+
+  /** Whether the user left the graph or subscribed it while this process ran, and undefined when they did neither. */
+  knownGraphLeft(this: DKGAgent, contextGraphId: string): boolean | undefined {
+    const known = graphsLeft.get(this);
+    const wireId = known && this.wireIdOfGraph(contextGraphId);
+    return (wireId === undefined ? undefined : known?.byWireId.get(wireId)) ?? known?.others;
+  }
+
+  /**
+   * The state of a request as it may be stored now: without `leaveTracked` once
+   * the user has left the graph. A decision, or a send that failed, can write one
+   * that was read before that, and would bring back what a clear took away.
+   */
+  withoutEndedLeaveTracking(this: DKGAgent, contextGraphId: string, state: RequesterJoinRequestState): RequesterJoinRequestState {
+    return state.leaveTracked && this.knownGraphLeft(contextGraphId) ? { ...state, leaveTracked: undefined } : state;
   }
 
   /** Whether there was something to store, and it is. Only for a write in the lane of `REQUESTER_JOIN_STATE_GRAPH`. */
@@ -153,7 +159,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     this: DKGAgent, contextGraphId: string, { leaveTracked }: Pick<RequesterJoinRequestState, 'leaveTracked'>,
   ): Promise<() => boolean> {
     const wireId = this.contextGraphWireId(contextGraphId);
-    const known = () => graphsLeft.get(this)?.byWireId.get(wireId) ?? graphsLeft.get(this)?.others;
+    const known = () => this.knownGraphLeft(contextGraphId);
     const read = async () => {
       const stored = await readStoredLeft(this.store, wireId);
       return stored.length > 0 ? stored.includes(true) : leaveTracked !== true;

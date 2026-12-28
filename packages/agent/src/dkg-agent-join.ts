@@ -250,7 +250,7 @@ import {
 } from './curator-dial-address.js';
 import {
   isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
-  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, curatorBindingOfRequest,
+  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LEAVE_TRACKED, curatorBindingOfRequest,
   type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 import {
@@ -1211,7 +1211,8 @@ export class JoinRequestMethods extends DKGAgentBase {
     ) {
       throw new Error('Invalid requester join-state curator authority binding');
     }
-    const rowsOf = (stored: RequesterJoinRequestState): Quad[] => requesterJoinStateRows(stored)
+    const kept = (written: RequesterJoinRequestState) => this.withoutEndedLeaveTracking(contextGraphId, written);
+    const rowsOf = (stored: RequesterJoinRequestState): Quad[] => requesterJoinStateRows(kept(stored))
       .map(([predicate, object]) => ({ graph: REQUESTER_JOIN_STATE_GRAPH, subject, predicate, object }));
     const quads = rowsOf({ ...state, curatorPeerId, curatorAgentAddress, curatorAuthorityEra });
     try {
@@ -1248,8 +1249,11 @@ export class JoinRequestMethods extends DKGAgentBase {
           throw error;
         }
       }
+      // The user left the graph while this was written.
+      const ended = quads.find(({ predicate }) => predicate === REQUESTER_JOIN_STATE_LEAVE_TRACKED && kept(state) !== state);
+      if (ended) await deleteByPatternWithoutCount(this.store, ended);
       await this.store.flush?.();
-      cache.set(key, state);
+      cache.set(key, kept(state));
     } catch (error) {
       cache.delete(key);
       throw error;
