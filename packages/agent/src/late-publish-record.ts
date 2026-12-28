@@ -32,6 +32,7 @@ import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resol
 import type { DKGAgent } from './dkg-agent.js';
 import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
+import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 
@@ -111,7 +112,7 @@ function runtimeOf(agent: DKGAgent): Runtime {
 }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
-export const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
+export { bareRoot };
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
 /** What a request publishes, and how: two that differ in this would pay for different publishes. */

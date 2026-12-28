@@ -10,6 +10,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLifecycleLiteral } from './assertion-finalize-lifecycle.js';
+import { bareRoot } from './internal/bare-root.js';
 import { assertionRevisionUri } from './internal/named-ka-vm-lifecycle-mutation.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import type { PublishedNamedKaVmLifecycleInput, PublishedNamedKaVmLifecycleWriter } from './named-ka-vm-lifecycle.js';
@@ -121,15 +122,16 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   const root = ethers.hexlify(confirmed.envelope.merkleRoot);
   const scope = createGraphKnowledgeAssetScope(reservedUal, confirmed.envelope.assertionVersion);
 
-  const before = record.only('vmCurrentAssertion')?.toLowerCase().replace(/^0x/, '');
+  const bare = bareRoot(root)!;
+  const before = bareRoot(record.only('vmCurrentAssertion'));
   return {
     version: {
       ...asset, scope, publishedUal: scope.ual, merkleRoot: root, packedKaId: packKnowledgeAssetIdFromIdentity(scope),
-      priorAssertion: before && /^[0-9a-f]{64}$/.test(before) && before !== root.slice(2) ? before : undefined,
+      priorAssertion: before && /^[0-9a-f]{64}$/.test(before) && before !== bare ? before : undefined,
     },
     isShare: record.only('state') === 'promoted' && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
-    isNamed: before === root.slice(2)
-      || (record.hasEarlierVersion(root.slice(2)) && Number(record.only('assertionVersion')) > Number(scope.assertionVersion)),
+    isNamed: before === bare
+      || (record.hasEarlierVersion(bare) && Number(record.only('assertionVersion')) > Number(scope.assertionVersion)),
   };
 }
 

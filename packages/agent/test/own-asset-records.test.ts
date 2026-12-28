@@ -136,7 +136,11 @@ describe('withoutOwnAssetRecords', () => {
     // Whatever its author has done with the asset since.
     expect(await elsewhere(draft(OWN, subGraphName, name), published)).toEqual([asset]);
     expect(await elsewhere([...record, version('cd')], published)).toEqual([asset]);
-    expect(await elsewhere([...record, version('0xAB')], published)).toEqual([]);
+    // Named already, but still shared: the state is written last, so that write was cut short.
+    expect(await elsewhere([...record, version('0xAB')], published)).toEqual([asset]);
+    const recorded = record.map(quad => quad.predicate.endsWith('/state') ? { ...quad, object: '"published"' } : quad);
+    expect(await elsewhere([...recorded, version('0xAB')], published)).toEqual([]);
+    expect(await elsewhere([...recorded, version('cd')], published)).toEqual([asset]);
     expect(await elsewhere([], published)).toEqual([]);
   });
 

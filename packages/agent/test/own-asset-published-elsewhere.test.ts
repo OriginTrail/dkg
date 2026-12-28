@@ -99,10 +99,10 @@ describe('an own asset that another node publishes', () => {
       return result.type === 'quads' ? result.quads.map(quad => ({ ...quad, graph })) : [];
     };
     const recovery = () => (DKGAgent as any).createDurableRecoveryCapabilities(agent) as DurableRecoveryHost;
-    /** A sync that brings `version`, with the content `text`, from a member. */
-    const syncNew = async (version: Seal, text: string) => {
+    /** A sync that brings `version`, with the content `texts`, from a member. */
+    const syncNew = async (version: Seal, ...texts: string[]) => {
       const scope = createGraphKnowledgeAssetScope(version.kaUal, version.assertionVersion);
-      expect(await storeKnowledgeAssetThroughSync({ store, contextGraphId: CG, scope, triples: [REPORT(text)] })).toEqual(version.merkleRoot);
+      expect(await storeKnowledgeAssetThroughSync({ store, contextGraphId: CG, scope, triples: texts.map(REPORT) })).toEqual(version.merkleRoot);
       await recovery().reconcile({
         contextGraphId: CG, ual: version.kaUal, metadataQuads: await quads(META, `<${version.kaUal}>`),
         dataQuads: await quads(graphOf(version, MemoryLayer.VerifiableMemory)),
@@ -296,6 +296,10 @@ describe('an own asset that another node publishes', () => {
 
   it('does not hold up a sync while a publish of this node has the asset', async () => {
     const { node, first } = await shared();
+    // The version is here already, and only the record of it is missing.
+    vi.spyOn(node.agent, 'onVersionConfirmed').mockImplementation(() => {});
+    await node.look(first);
+    const before = await node.record();
     const key = assertionLifecycleWriteLockKey(CG, NAME, AUTHOR);
     let release!: () => void;
     const publish = whileVmPublishRuns(node.publisher, key, () =>
@@ -306,6 +310,9 @@ describe('an own asset that another node publishes', () => {
 
     release();
     await publish;
+    expect(await node.record()).toEqual(before);
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
   });
 
   it('is left to a publish of this node that begins while this waits for its turn', async () => {
@@ -314,8 +321,10 @@ describe('an own asset that another node publishes', () => {
     const key = assertionLifecycleWriteLockKey(CG, NAME, AUTHOR);
     let release!: () => void;
     const held = withKeyedLocks(node.agent.writeLocks, [key], () => new Promise<void>(resolve => { release = resolve; }));
-    // The look itself does not wait for the lock.
+    const gate = node.agent.writeLocks.get(key);
+    // The look itself does not wait for the lock. What it has started found no publish, and is next in line for it.
     await node.look(first, 'started');
+    await vi.waitFor(() => expect(node.agent.writeLocks.get(key)).not.toBe(gate));
 
     await whileVmPublishRuns(node.publisher, key, async () => {
       release();
@@ -383,6 +392,57 @@ describe('an own asset that another node publishes', () => {
       expect(await node.history()).toMatchObject({ state: own === 'is a draft' ? 'created' : 'published', vmCurrentAssertion: root(first) });
       expect(writer).toHaveBeenCalledOnce();
     });
+
+  it.each([
+    ['a share', 'finds the version here'], ['a share', 'brings the record of a member'],
+    ['a draft', 'finds the version here'], ['a draft', 'brings the record of a member'],
+  ])('is recorded in full for %s by a sync that %s, whichever row a store without updates failed at', async (own, how) => {
+    /** The second version is published, and its record written by a store that fails at the write numbered `failAt`. */
+    const recordWith = async (failAt: number) => {
+      const { node, first } = await shared();
+      await node.look(first);
+      await node.reopen('vm');
+      const second = await node.share('second');
+      if (own === 'a draft') await node.reopen('swm');
+      const write = node.agent.publishedNamedKaVmLifecycleWriter;
+      let writes = 0;
+      const failing = new Proxy(node.store, { get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (typeof value !== 'function') return value;
+        if (key !== 'insert' && !String(key).startsWith('deleteByPattern')) return value.bind(target);
+        return async (...args: unknown[]) => {
+          if (++writes === failAt) throw new Error('store is busy');
+          return value.apply(target, args);
+        };
+      } });
+      node.agent.publishedNamedKaVmLifecycleWriter = (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) =>
+        applyPublishedNamedKaVmLifecycle(failing, input);
+      await node.syncNew(second, 'first', 'second');
+      node.agent.publishedNamedKaVmLifecycleWriter = write;
+      const isWhole = writes < failAt;
+      if (!isWhole) {
+        expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: store is busy`]);
+        // Only a member gives a record back that has lost its state.
+        const isWithoutState = !(await node.record()).some(row => row.startsWith('state '));
+        if (how === 'finds the version here' && !isWithoutState) await node.syncHeld(second);
+        else await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(second));
+      }
+      const fields = /^(state|memoryLayer|vmCurrentAssertion|wmCurrentAssertion|publishedUal|assertionGraph|http:\/\/www\.w3\.org\/ns\/prov#wasRevisionOf) /;
+      return { isWhole, writes, state: (await node.history()).state, first, second, record: (await node.record()).filter(row => fields.test(row)) };
+    };
+
+    const whole = await recordWith(Infinity);
+    expect(whole).toMatchObject({ isWhole: true, state: own === 'a draft' ? 'created' : 'published' });
+    expect(whole.record).toEqual(expect.arrayContaining([
+      `vmCurrentAssertion "${root(whole.second)}"`, `publishedUal "${whole.second.kaUal}"`,
+      expect.stringMatching(new RegExp(`wasRevisionOf .*#assertion-${root(whole.first)}$`)),
+    ]));
+    expect(whole.writes).toBeGreaterThan(4);
+    for (let failAt = 1; failAt <= whole.writes; failAt += 1) {
+      const { isWhole, record } = await recordWith(failAt);
+      expect({ failAt, isWhole, record }).toEqual({ failAt, isWhole: false, record: whole.record });
+    }
+  });
 
   it('costs a sync that finds the version here one query once it is recorded', async () => {
     const { node, first } = await shared();

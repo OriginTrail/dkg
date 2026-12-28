@@ -15,7 +15,7 @@ import {
 import { PROV_WAS_REVISION_OF, VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 
 const MEMORY_LAYER_PRED = 'http://dkg.io/ontology/memoryLayer';
-const STATE_PRED = 'http://dkg.io/ontology/state';
+export const STATE_PRED = 'http://dkg.io/ontology/state';
 const PUBLISHED_UAL_PRED = 'http://dkg.io/ontology/publishedUal';
 const ASSERTION_GRAPH_PRED = 'http://dkg.io/ontology/assertionGraph';
 

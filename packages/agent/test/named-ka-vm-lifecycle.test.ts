@@ -138,7 +138,9 @@ describe('named KA VM lifecycle batching', () => {
     vi.spyOn(raw, 'deleteByPatternWithoutCount').mockImplementation(async q => { calls.push(`delete:${q.subject}:${q.predicate}`); await remove(q); });
     vi.spyOn(raw, 'insert').mockImplementation(async qs => { calls.push(`insert:${qs[0]!.subject}:${qs[0]!.predicate}`); await insert(qs); });
     await fast(store)(input);
-    expect(calls).toEqual(rows().flatMap(q => [`delete:${q.subject}:${q.predicate}`, `insert:${q.subject}:${q.predicate}`]));
+    // What a retry goes by comes last: the version, then the state.
+    const isMark = (q: Quad) => [VM_CURRENT_ASSERTION_PRED, `${DKG}state`].includes(q.predicate);
+    expect(calls).toEqual([...rows().filter(q => !isMark(q)), ...rows().filter(isMark)].flatMap(q => [`delete:${q.subject}:${q.predicate}`, `insert:${q.subject}:${q.predicate}`]));
     expect(await all(raw)).toEqual(rows().map(quadToNQuad).sort());
     expect(unsupported).toHaveBeenCalledTimes(mode === 'absent' ? 0 : 1);
   });
