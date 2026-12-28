@@ -26,6 +26,11 @@ const errResult = (text: string): ToolResult => ({
   isError: true,
 });
 
+/** An error's text without addresses and RPC endpoints, as in the balances themselves. */
+const withoutEndpointsAndAddresses = (text: string): string => text
+  .replace(/https?:\/\/[^\s,)'"]+/gi, '[rpc]')
+  .replace(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g, '[address]');
+
 const formatError = (e: unknown): string =>
   e instanceof Error ? e.message : String(e);
 
@@ -111,22 +116,20 @@ export function registerHealthTools(
       description:
         'Check TRAC and ETH token balances for the node\'s operational ' +
         'wallets. Use before publishing to verify sufficient funds. ' +
-        'Returns per-wallet balances, chain id, and RPC URL.',
+        'Returns the balances of each wallet, by number, and the chain id.',
       inputSchema: {},
     },
     async (): Promise<ToolResult> => {
       try {
         const result = await client.getWalletBalances();
         if (result.error) {
-          return errResult(`Wallet balance probe failed: ${result.error}`);
+          return errResult(`Wallet balance probe failed: ${withoutEndpointsAndAddresses(result.error)}`);
         }
+        // Wallets are numbered: addresses and RPC endpoints stay out of the conversation.
         const lines = result.balances.map(
-          (b) => `- **${b.address}** — ${b.eth} ETH · ${b.trac} ${b.symbol || 'TRAC'}`,
+          (b, index) => `- **Wallet ${index + 1}** — ${b.eth} ETH · ${b.trac} ${b.symbol || 'TRAC'}`,
         );
-        const chain =
-          result.chainId !== null
-            ? `\n\nChain: ${result.chainId}` + (result.rpcUrl ? ` · RPC: ${result.rpcUrl}` : '')
-            : '';
+        const chain = result.chainId !== null ? `\n\nChain: ${result.chainId}` : '';
         const body = lines.length
           ? lines.join('\n')
           : '_(no operational wallets found)_';

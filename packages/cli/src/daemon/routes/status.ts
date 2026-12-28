@@ -244,6 +244,7 @@ import {
   respondIfChainRpcTransportError,
 } from '../http-utils.js';
 import { requireNodeAdmin } from '../node-admin-guard.js';
+import { walletBalancesView, walletListView } from './wallet-addresses-view.js';
 import {
   normalizeRepo,
   isValidRepoSpec,
@@ -1053,15 +1054,15 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
     }
   }
 
-  // GET /api/wallets (list addresses only)
+  // GET /api/wallets (addresses only, for the node operator)
   if (
     req.method === "GET" &&
     (path === "/api/wallet" || path === "/api/wallets")
   ) {
-    return jsonResponse(res, 200, {
+    return jsonResponse(res, 200, walletListView(nodeAuth(), {
       wallets: opWallets.wallets.map((w) => w.address),
       chainId: resolveChainConfig(config, network)?.chainId,
-    });
+    }));
   }
 
   // GET /api/wallets/balances — ETH + TRAC per wallet, RPC health
@@ -1071,14 +1072,13 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
     const hubAddress = chain?.hubAddress;
     const chainId = chain?.chainId ?? null;
     if (!rpcUrl || !hubAddress || !opWallets.wallets.length) {
-      return jsonResponse(res, 200, {
-        wallets: [],
-        balances: [],
+      return jsonResponse(res, 200, walletBalancesView(nodeAuth(), {
+        wallets: [], balances: [],
         chainId,
         rpcUrl: rpcUrl ?? null,
         rpcUrls: chain?.rpcUrls ?? [],
         error: !rpcUrl || !hubAddress ? "Chain not configured" : "No wallets",
-      });
+      }));
     }
     try {
       const { balances, tokenSymbol } = await withRouteEvmProvider(
@@ -1122,23 +1122,23 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
           return { balances, tokenSymbol };
         },
       );
-      return jsonResponse(res, 200, {
+      return jsonResponse(res, 200, walletBalancesView(nodeAuth(), {
         wallets: opWallets.wallets.map((w) => w.address),
         balances,
         chainId,
         rpcUrl,
         rpcUrls: chain?.rpcUrls ?? [],
         symbol: tokenSymbol,
-      });
+      }));
     } catch (err: any) {
-      return jsonResponse(res, 200, {
+      return jsonResponse(res, 200, walletBalancesView(nodeAuth(), {
         wallets: opWallets.wallets.map((w) => w.address),
         balances: [],
         chainId,
         rpcUrl,
         rpcUrls: chain?.rpcUrls ?? [],
         error: err.message,
-      });
+      }));
     }
   }
 

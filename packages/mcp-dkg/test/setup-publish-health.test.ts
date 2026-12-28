@@ -231,10 +231,34 @@ describe('health tools — status + wallet balances', () => {
   it('dkg_wallet_balances renders per-wallet rows + chain context', async () => {
     const result = await server.call('dkg_wallet_balances', {});
     expect(result.isError).toBeFalsy();
-    expect(result.content[0].text).toMatch(/0xabc/);
+    expect(result.content[0].text).toMatch(/Wallet 1/);
     expect(result.content[0].text).toMatch(/0\.05 ETH/);
     expect(result.content[0].text).toMatch(/12\.5 TRAC/);
     expect(result.content[0].text).toMatch(/Chain: base-sepolia/);
+  });
+
+  it('dkg_wallet_balances numbers the wallets, without an address or an RPC endpoint', async () => {
+    const localClient = new FakeClient();
+    const addresses = [`0x${'11'.repeat(20)}`, `0x${'22'.repeat(20)}`];
+    localClient.walletBalances = {
+      wallets: addresses,
+      balances: addresses.map((address, i) => ({ address, eth: `0.${i + 1}`, trac: '3', symbol: 'TRAC' })),
+      chainId: 'evm:1',
+      rpcUrl: 'https://rpc.example/v2/example',
+    };
+    const localServer = new FakeServer();
+    registerHealthTools(localServer.asMcpServer(), localClient.asDkgClient(), makeConfig());
+    expect((await localServer.call('dkg_wallet_balances', {})).content[0].text).toBe(
+      'Wallet balances:\n\n- **Wallet 1** — 0.1 ETH · 3 TRAC\n- **Wallet 2** — 0.2 ETH · 3 TRAC\n\nChain: evm:1',
+    );
+
+    localClient.walletBalances = {
+      ...localClient.walletBalances, balances: [],
+      error: `call to ${addresses[0]} failed (https://rpc.example/v2/example)`,
+    };
+    const failed = await localServer.call('dkg_wallet_balances', {});
+    expect(failed.isError).toBe(true);
+    expect(failed.content[0].text).toBe('Wallet balance probe failed: call to [address] failed ([rpc])');
   });
 
   it('dkg_wallet_balances surfaces a tool error when the daemon reports a probe error', async () => {
