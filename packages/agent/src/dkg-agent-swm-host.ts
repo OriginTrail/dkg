@@ -341,6 +341,7 @@ import type {
 } from './vm-refresh.js';
 import { readVmRefreshVersionView } from './vm-refresh-version-view.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
+import { copyStrandedMetadata, noteRsHealTry, rsHealWaitKey, rsHealWaits } from './internal/rs-heal-metadata-copy.js';
 
 /** Graph-scoped KA metadata marker; its presence names the metadata graph. */
 const GRAPH_KA_CONTENT_SCOPE_VERSION_PREDICATE = 'http://dkg.io/ontology/contentScopeVersion';
@@ -5337,6 +5338,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // exactly as the extractor does for its `ual`.
         const ual = stripBindingQuotes(row['ual'] ?? '');
         if (!ual || !isSafeIri(ual)) continue;
+        const waitKey = rsHealWaitKey(localCgId, capturedOnChainId, ual);
+        if (rsHealWaits(this, waitKey)) continue;
         // Derive the stranded KC's EXACT per-KA VM graph from its batchId. The
         // chain adapter sets batchId === kaId for the createKnowledgeAssets
         // publish path (evm-adapter-publish.ts / evm-adapter-base.ts), so ?b is
@@ -5461,42 +5464,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
               if (!canApply()) return;
             }
 
-            // `update()` is not an atomic transaction on every supported HTTP
-            // store. Remove the completion marker first, copy metadata without
-            // that marker, and stamp completion only after the copy succeeds.
-            // Any partial copy therefore remains visible to the next heal.
             if (!canApply()) return;
-            await update(
-              `DELETE WHERE {
-                 GRAPH <${scopedMeta}> {
-                   <${ual}> <${DKG}materializedVersion> ?oldVersion
-                 }
-               }`,
-              [scopedMeta],
-            );
-            if (!canApply()) return;
-            await update(
-              `INSERT {
-                 GRAPH <${scopedMeta}> { ?s ?p ?o }
-               }
-               WHERE {
-                 GRAPH <${legacyMeta}> {
-                   ?s ?p ?o .
-                   FILTER(?s = <${ual}> || STRSTARTS(STR(?s), "${ual}/"))
-                   FILTER(?p != <${DKG}materializedVersion>)
-                 }
-               }`,
-              [scopedMeta],
-            );
-            if (!canApply()) return;
-            await update(
-              `INSERT DATA {
-                 GRAPH <${scopedMeta}> {
-                   <${ual}> <${DKG}materializedVersion> "${version.blockNumber}:${version.txIndex}"
-                 }
-               }`,
-              [scopedMeta],
-            );
+            await copyStrandedMetadata({
+              store: this.store, update: sparql => update(sparql, [scopedMeta]),
+              queryOptions: rsHealStoreOptions('parts', signal),
+              legacyMeta, scopedMeta, ual, rootCount: roots.length, version, canApply,
+            });
 
             if (canApply()) {
               this.log.info(
@@ -5505,14 +5478,16 @@ export class SwmHostModeMethods extends DKGAgentBase {
               );
             }
           }, { signal });
+          noteRsHealTry(this, waitKey);
         } catch (err) {
           if (isStoreSchedulerBusyError(err)) throw err;
           if (signal?.aborted || !canApply()) {
             return { status: 'skipped', reason: 'not-current' };
           }
+          const waitMs = noteRsHealTry(this, waitKey, err);
           this.log.warn(
             createOperationContext('system'),
-            `RS heal: relocate failed for ${ual} (cg=${capturedOnChainId}): ${err instanceof Error ? err.message : String(err)}`,
+            `RS heal: relocate failed for ${ual} (cg=${capturedOnChainId}${waitMs ? `, next try in ${waitMs / 60_000} min` : ''}): ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }
