@@ -40,7 +40,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
    */
   async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>): Promise<void> {
     const host = {
-      ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain,
+      ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain, ownAuthors: () => this.ownAuthors(),
       isPublishOpen: (kaUal: string, whenRunning: () => void) => isPublishOpen(this, kaUal, whenRunning),
     };
     for (const asset of assets) {

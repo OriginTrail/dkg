@@ -137,6 +137,22 @@ export async function findOwnAsset(
   const authors = addressesOf(ownAuthors());
   // Most of what is confirmed here belongs to others, and that needs no look at the store.
   if (!authors.has(parseDeterministicKnowledgeAssetUal(ual).agentAddress.toLowerCase())) return undefined;
+  const { assets, states, published } = await readClaims(store, contextGraphId, ual, authors);
+  return assets.length === 1 && !isRecorded({ states, published }, bareRoot(merkleRoot)) ? assets[0] : undefined;
+}
+
+/**
+ * Whether another own asset reserves the same UAL as this one. A store that an older version wrote can have that, and
+ * then nothing says whose a published version is.
+ */
+export async function isClaimedTwice(
+  store: TripleStore, contextGraphId: string, ual: string, ownAuthors: () => Iterable<string | undefined>,
+): Promise<boolean> {
+  return (await readClaims(store, contextGraphId, ual, addressesOf(ownAuthors()))).assets.length > 1;
+}
+
+/** The own assets that reserve a UAL, with what their records say together. */
+async function readClaims(store: TripleStore, contextGraphId: string, ual: string, authors: ReadonlySet<string>) {
   const graph = contextGraphMetaUri(contextGraphId);
   const result = await store.query(
     `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)} .
@@ -144,12 +160,12 @@ export async function findOwnAsset(
     { source: 'agent.ownAssetRecords.byUal' },
   );
   if (result.type !== 'bindings') throw new Error('Cannot read the record of the own asset');
-  const states = new Set(result.bindings.map(({ state }) => stripLifecycleLiteral(state)));
-  const published = new Set(result.bindings.map(row => rootOf(row.published)));
-  if (isRecorded({ states, published }, bareRoot(merkleRoot))) return undefined;
   const records = new Set(result.bindings.map(({ record }) => record ?? ''));
-  const assets = [...records].flatMap(subject => ownRows({ graph, subject }, authors)?.asset ?? []);
-  return assets.length === 1 ? assets[0] : undefined;
+  return {
+    assets: [...records].flatMap(subject => ownRows({ graph, subject }, authors)?.asset ?? []),
+    states: new Set(result.bindings.map(({ state }) => stripLifecycleLiteral(state))),
+    published: new Set(result.bindings.map(row => rootOf(row.published))),
+  };
 }
 
 const addressesOf = (authors: Iterable<string | undefined>) => new Set([...authors].flatMap(author => author ? [author.toLowerCase()] : []));

@@ -104,6 +104,8 @@ describe('an own asset that another node publishes', () => {
       const result = await store.query(`CONSTRUCT { ${subject} ?p ?o } WHERE { GRAPH <${graph}> { ${subject} ?p ?o } }`);
       return result.type === 'quads' ? result.quads.map(quad => ({ ...quad, graph })) : [];
     };
+    const rows = async (subject: string): Promise<string[]> =>
+      (await quads(META, `<${subject}>`)).map(({ predicate, object }) => `${predicate.replace(DKG, '')} ${object}`).sort();
     const recovery = () => (DKGAgent as any).createDurableRecoveryCapabilities(agent) as DurableRecoveryHost;
     /** A sync that brings `version`, with the content `texts`, from a member. */
     const syncNew = async (version: Seal, ...texts: string[]) => {
@@ -143,20 +145,16 @@ describe('an own asset that another node publishes', () => {
       chainReads: () => vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot'),
       create: (name = NAME) => agent.assertion.create(CG, name), reopen: (layer: 'swm' | 'vm') => agent.assertion.pullFrom(CG, NAME, layer),
       history: (name = NAME) => agent.assertion.history(CG, name, { agentAddress: AUTHOR }),
-      record: async (name = NAME): Promise<string[]> => {
-        const result = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${assertionLifecycleUri(CG, AUTHOR, name)}> ?p ?o } }`);
-        return result.type === 'bindings' ? result.bindings.map(row => `${row['p']!.replace(DKG, '')} ${row['o']}`).sort() : [];
-      },
+      rows, record: (name = NAME): Promise<string[]> => rows(assertionLifecycleUri(CG, AUTHOR, name)),
       content: async (graph: string): Promise<string[]> => {
         const result = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { ?s <urn:text> ?o } }`);
         return result.type === 'bindings' ? result.bindings.map(row => row['o']!) : [];
       },
       /** The record of `version` as the node that published it serves it. */
-      servedBy: (version: Seal): Quad[] => [
-        { graph: META, subject: lifecycle, predicate: `${DKG}state`, object: '"published"' },
-        { graph: META, subject: lifecycle, predicate: `${DKG}memoryLayer`, object: '"VM"' },
-        { graph: META, subject: lifecycle, predicate: `${DKG}vmCurrentAssertion`, object: `"${root(version)}"` },
-      ],
+      servedBy: (version: Seal, name = NAME): Quad[] => ([
+        ['state', 'published'], ['memoryLayer', 'VM'], ['vmCurrentAssertion', root(version)],
+      ] as const).map(([field, value]) => (
+        { graph: META, subject: assertionLifecycleUri(CG, AUTHOR, name), predicate: `${DKG}${field}`, object: `"${value}"` })),
     };
   }
 
@@ -316,25 +314,38 @@ describe('an own asset that another node publishes', () => {
     expect(node.warnings).toEqual([]);
   });
 
-  it('is left alone while two assets of this node claim its id, and recorded once only one does', async () => {
+  it.each([
+    'the version is confirmed here', 'a member serves the records',
+  ])('is left alone while two assets of this node claim its id, and recorded once only one does, when %s', async (how) => {
     const { node, first } = await shared();
     await node.reopen('swm');
     await node.create('monthly-report');
-    const claim: Quad = {
-      graph: META, subject: assertionLifecycleUri(CG, AUTHOR, 'monthly-report'), predicate: `${DKG}reservedUal`, object: `"${first.kaUal}"`,
-    };
-    await node.store.insert([claim]);
+    const claimAs = (author: string): Quad => ({
+      graph: META, subject: assertionLifecycleUri(CG, author, 'monthly-report'), predicate: `${DKG}reservedUal`, object: `"${first.kaUal}"`,
+    });
+    // A record of another author has no say in it.
+    await node.store.insert([claimAs(AUTHOR), claimAs(CURATOR)]);
     const version = await node.publishElsewhere(first, 1, 'elsewhere');
-    const records = () => Promise.all([NAME, 'monthly-report'].map(node.record));
+    const names = [NAME, 'monthly-report'];
+    const records = () => Promise.all(names.map(node.record));
     const before = await records();
     expect(before.flat().filter(row => row === `reservedUal "${first.kaUal}"`)).toHaveLength(2);
 
-    await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal, merkleRoot: ethers.hexlify(version.merkleRoot) });
+    const learn = async () => {
+      if (how === 'the version is confirmed here') {
+        await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal, merkleRoot: ethers.hexlify(version.merkleRoot) });
+      } else {
+        for (const name of names) await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(version, name));
+      }
+    };
+    const looked = vi.spyOn(node.agent, 'recordPublishesElsewhere');
+    await learn();
+    expect(looked).toHaveBeenCalledTimes(how === 'the version is confirmed here' ? 0 : 2);
     expect(await records()).toEqual(before);
 
-    await node.store.delete([claim]);
+    await node.store.delete([claimAs(AUTHOR)]);
     const [, other] = await records();
-    await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal, merkleRoot: ethers.hexlify(version.merkleRoot) });
+    await learn();
     expect(await node.history()).toMatchObject({ state: 'created', vmCurrentAssertion: root(version) });
     expect(await node.record('monthly-report')).toEqual(other);
     expect(node.warnings).toEqual([]);
@@ -770,7 +781,11 @@ describe('an own asset that another node publishes', () => {
         else await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(second));
       }
       const fields = /^(state|memoryLayer|vmCurrentAssertion|wmCurrentAssertion|publishedUal|assertionGraph|http:\/\/www\.w3\.org\/ns\/prov#wasRevisionOf) /;
-      return { isWhole, writes, state: (await node.history()).state, first, second, record: (await node.record()).filter(row => fields.test(row)) };
+      return {
+        isWhole, writes, state: (await node.history()).state, first, second, record: (await node.record()).filter(row => fields.test(row)),
+        // What the record names as the version before is a subject of its own, with its root.
+        before: await node.rows(`${node.lifecycle}#assertion-${root(first)}`),
+      };
     };
 
     const whole = await recordWith(Infinity);
@@ -779,10 +794,11 @@ describe('an own asset that another node publishes', () => {
       `vmCurrentAssertion "${root(whole.second)}"`, `publishedUal "${whole.second.kaUal}"`,
       expect.stringMatching(new RegExp(`wasRevisionOf .*#assertion-${root(whole.first)}$`)),
     ]));
+    expect(whole.before).toEqual([`vmCurrentAssertion "${root(whole.first)}"`]);
     expect(whole.writes).toBeGreaterThan(4);
     for (let failAt = 1; failAt <= whole.writes; failAt += 1) {
-      const { isWhole, record } = await recordWith(failAt);
-      expect({ failAt, isWhole, record }).toEqual({ failAt, isWhole: false, record: whole.record });
+      const { isWhole, record, before } = await recordWith(failAt);
+      expect({ failAt, isWhole, record, before }).toEqual({ failAt, isWhole: false, record: whole.record, before: whole.before });
     }
   });
 

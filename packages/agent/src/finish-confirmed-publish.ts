@@ -14,6 +14,7 @@ import { stripLifecycleLiteral } from './assertion-finalize-lifecycle.js';
 import { bareRoot } from './internal/bare-root.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import type { PublishedNamedKaVmLifecycleInput, PublishedNamedKaVmLifecycleWriter } from './named-ka-vm-lifecycle.js';
+import { isClaimedTwice } from './sync/own-asset-records.js';
 
 interface NamedAsset { contextGraphId: string; name: string; agentAddress: string; subGraphName?: string }
 
@@ -47,7 +48,7 @@ export async function finishConfirmedPublish(
  * Bring the author's record up to date with a publish that another node sent, once its version is confirmed here. An
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
- * All that happens only if the chain has this version as the current one.
+ * All that happens only if the chain has this version as the current one, and no other own asset claims it as well.
  * A publish that runs on this node records its own result, and must not find the lock taken for this: the asset is left
  * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also
  * records its result, as long as its transaction can still be mined: it has more to do than this. When it was not that
@@ -56,7 +57,7 @@ export async function finishConfirmedPublish(
 export async function recordPublishElsewhere(
   host: PublishHost & {
     readonly publisher: object; readonly chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>;
-    leaveToPublish(runsUnder: string): void; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
+    leaveToPublish(runsUnder: string): void; ownAuthors(): Iterable<string | undefined>; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
   }, asset: NamedAsset,
 ): Promise<void> {
   const key = lifecycleKey(asset);
@@ -73,7 +74,8 @@ export async function recordPublishElsewhere(
     if (!confirmed) return;
     const { version, action } = confirmed;
     if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal))) return;
-    if (action === 'none' || !await isNewest(host.chain, version)) return;
+    if (action === 'none' || await isClaimedTwice(host.store, asset.contextGraphId, record.reservedUal!, host.ownAuthors)) return;
+    if (!await isNewest(host.chain, version)) return;
     if (action === 'finishShare') await markAsPublished(host, asset, version);
     else await host.stampPublishedLifecycle({ ...version, besideNewerContent: true });
   });
