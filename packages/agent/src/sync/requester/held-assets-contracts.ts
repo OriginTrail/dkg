@@ -4,7 +4,10 @@ import type { GraphScopedDescriptor } from '../durable-integrity.js';
 import type { GraphScopedChainEvidence } from './graph-scoped-chain-views.js';
 import type { HeldGraphScopedAssetsRequest } from './stored-graph-assets.js';
 
-export type HeldAssetMembership = Pick<ReadonlySet<string>, 'has'>;
+export type HeldAssetMembership = Pick<ReadonlySet<string>, 'has'> & {
+  /** How many of the settled assets another context graph syncs. They are no copies held here. */
+  readonly elsewhere?: number;
+};
 
 /** Acquired content ownership remains live until the requester settles or abandons its graph. */
 export interface HeldAssetsProof {

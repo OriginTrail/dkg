@@ -1,6 +1,7 @@
 import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
 import { followDiscoveredContextGraph, isHeldBack, needsFollowCheck, recordRegistrationOnceFree } from './context-graph-auto-follow.js';
 import { givesWayToOuter, resolveForeignSubGraphOwner } from './context-graph-names.js';
+import { keptContextGraphIdsInside } from './sync/owned-graphs.js';
 import { releaseSyncScheduler } from './sync/backpressure.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import { announceOnChainChange, sendHeldAnnouncements } from './announce-on-chain-change.js';
@@ -872,6 +873,7 @@ export class DKGAgent extends DKGAgentBase {
       store: this.store,
       writeLocks: this.writeLocks,
       listSubGraphs: (contextGraphId) => this.listSubGraphs(contextGraphId),
+      keptIdsInside: (contextGraphId) => keptContextGraphIdsInside(this, contextGraphId),
       createContextGraphSyncDeadline: remainingContextGraphs => createContextGraphSyncDeadline({ remainingContextGraphs }),
       fetchSyncPages: (
         ctx,

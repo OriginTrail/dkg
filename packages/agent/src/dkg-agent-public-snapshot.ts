@@ -120,9 +120,9 @@ export class PublicSnapshotMethods extends PublicSnapshotSessionMethods {
             observation.snapshot.chainId, observation.snapshot.assetStorage, BigInt(a.id)));
           const recovery = { contextGraphId, peerBatches: sourcePlan.contentPeerBatches, uals, evidence, signal, assertCurrent };
           if (transport === 'bulk') {
-            const { verification, reconcile } = DKGAgentBase.createDurableRecoveryCapabilities(this);
+            const { verification, reconcile, keepsContextGraphId } = DKGAgentBase.createDurableRecoveryCapabilities(this);
             return recoverPublicSnapshotBulk({
-              store: this.store, router: this.router, verification, reconcile,
+              store: this.store, router: this.router, verification, reconcile, keepsContextGraphId,
               ensurePeerConnected: (peer, options) => this.ensurePeerConnected(peer, options),
             }, { ...recovery, deadline, dataDir: this.config.dataDir,
               shouldQuarantineCommitted: () => {

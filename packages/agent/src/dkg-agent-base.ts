@@ -42,9 +42,8 @@ import {
   openRfc64PersistenceV1,
   type Rfc64PersistenceV1,
 } from './rfc64/persistence-v1.js';
-import {
-  openSqliteFinalizationRecoveryStore,
-} from './finalization-recovery-sqlite-store.js';
+import { openSqliteFinalizationRecoveryStore } from './finalization-recovery-sqlite-store.js';
+import { keepsContextGraphId } from './context-graph-names.js';
 import type { FinalizationRecoveryHealth } from './finalization-recovery-store.js';
 import { FinalizationRuntime } from './finalization-runtime.js';
 import type { Rfc64PublicCatalogServiceV1 } from './rfc64/public-catalog-service-v1.js';
@@ -581,7 +580,7 @@ export class DKGAgentBase {
     const reconcile: DurableRecoveryHost['reconcile'] = (asset, ctx) => reconcileAfterMaterialization(cleanup, asset, ctx);
     const heldStore = createDurableHeldStore(agent.store, agent.heldStoreContentFence, (commitment, ctx) => reconcileAfterHeldAsset(cleanup, commitment, ctx), () => agent.chain.chainId === 'none' ? 'integrity-only' : 'confirmed');
     const materialization = new RecoveryMaterializationOwner({
-      chain: () => agent.chain, store: () => agent.store,
+      chain: () => agent.chain, store: () => agent.store, keepsContextGraphId: id => keepsContextGraphId(agent, id),
       isClosed: () => agent.graphScopedStoreClosed,
       subscription: id => agent.subscribedContextGraphs.get(id),
       bindingGeneration: id => agent.contextGraphBindingState.capture(id),
@@ -649,7 +648,7 @@ export class DKGAgentBase {
       },
       storeInsert: ({ quads, signal, fromPeerId }) => agent.insertSyncedQuadsAndInvalidateListCache(quads,
         { priority: 'background', source: 'agent.durableSync.storeInsert', signal, fromPeerId }),
-      heldStore,
+      heldStore, keepsContextGraphId: id => keepsContextGraphId(agent, id),
       materialization: scope => materialization.forOperation(scope),
       checkpoints: {
         deleteCheckpoint: key => deleteSyncPageCheckpoint(agent.syncCheckpoints, key),

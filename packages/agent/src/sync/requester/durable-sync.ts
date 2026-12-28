@@ -239,6 +239,8 @@ export interface DurableSyncCommonPorts {
   /** Whole-operation cancellation propagated by bounded foreground callers. */
   signal?: AbortSignal;
   contentProofs?: HeldAssetContentSource;
+  /** Verified rows without those that another kept context graph owns; `records` is the page's metadata. */
+  ownRows?: (contextGraphId: string, rows: Quad[], records: readonly Quad[]) => Quad[];
   stopOnBackoffWorthyFailure?: boolean;
   processDurableBatchInWorker: (
     dataQuads: Quad[],

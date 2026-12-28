@@ -11,6 +11,7 @@ import {
   validateSubGraphName,
   verifyDkgContentHash,
 } from '@origintrail-official/dkg-core';
+import { keptForeignSubGraphOwner } from './context-graph-names.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { buildSyncRequestEnvelope, type SyncRequestEnvelope } from './sync/auth/request-build.js';
@@ -433,6 +434,8 @@ async function resolveImportedArtifactReadSubject(
   );
   if (!parsedAssertion) return null;
   if (req.subGraphName && req.subGraphName !== parsedAssertion.subGraphName) return null;
+  // A sub-graph name that another kept context graph owns is read under that graph's id only.
+  if (keptForeignSubGraphOwner(agent, req.contextGraphId, parsedAssertion.subGraphName) !== undefined) return null;
 
   if (!parsedAssertion.legacy && await isPublicOpenContextGraph(agent, req.contextGraphId)) {
     return {

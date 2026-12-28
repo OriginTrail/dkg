@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
+import { createGraphScopedDurableManifestPlan } from '../src/sync/durable-integrity.js';
+import { DurableGraphSettlementGuard } from '../src/sync/requester/durable-prefix-proof.js';
+import { proveOwnHeldAssets } from '../src/sync/requester/own-held-assets.js';
 import type { DurableRecoveryRunOptions } from '../src/sync/durable-recovery-runner.js';
 import { asset, CG, createRequesterHarness, PEER, rowsOf, servingPeer, type AssetFixture } from './_helpers/durable-recovery-store.js';
 
@@ -191,4 +194,29 @@ describe('recovery of a held graph on a slow store', () => {
     // The next recovery that nobody waits for leaves the graph as it is again.
     expect(await recover()).toMatchObject({ outcome: 'no-progress', rows: 0 });
   });
+
+  it.each([['only own assets', false], ['one that another kept context graph owns', true]])(
+    'ends a brief check in time, names what is left and reads that next (%s)', async (_case, keepsNotes) => {
+      const assets = graph(13), notes = `${CG}/notes`;
+      const { core } = await heldOnSlowStore(assets, () => 1_000);
+      const plan = createGraphScopedDurableManifestPlan(assets.flatMap(({ meta }) => meta), CG)!;
+      const last = plan.descriptors.at(-1)!;
+      const manifest = keepsNotes ? { ...plan, descriptors: [...plan.descriptors.slice(0, -1),
+        { ...last, assertionGraph: last.assertionGraph.replace(CG, notes) }] } : plan;
+      const own = manifest.descriptors.slice(0, keepsNotes ? -1 : undefined).map(({ ual }) => ual);
+      const settlement = new DurableGraphSettlementGuard(() => {}, { assertOwnership: () => {},
+        prove: proveOwnHeldAssets(core.heldStore()!.prove, id => id === CG || (keepsNotes && id === notes)) });
+      const check = async () => {
+        const proof = (await finished(settlement.proveHoldings(manifest, undefined, true)))!;
+        settlement.close();
+        return { held: manifest.descriptors.filter(({ ual }) => proof.held.has(ual)).length, unfinished: proof.unfinished };
+      };
+      const from = Date.now(), first = await check();
+      expect(Date.now() - from).toBeLessThan(35_000);
+      const read = first.unfinished!.contentReads;
+      expect(read).toBeGreaterThan(own.length / 2);
+      expect(first).toEqual({ held: read + (keepsNotes ? 1 : 0), unfinished: { assets: new Set(own.slice(read)), contentReads: read, lostContent: false } });
+      expect(read).toBeLessThan(own.length);
+      expect(await check()).toEqual({ held: 13, unfinished: undefined });
+    });
 });
