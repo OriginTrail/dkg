@@ -514,6 +514,43 @@ describe('ListedMemberJoiner', () => {
     expect(deps.join).toHaveBeenCalledTimes(2);
   });
 
+  it.each([['the request is still held up', false], ['the attempt is just over', true]])(
+    'looks again when the user subscribes the graph again while the attempt that found it left still runs: %s', async (_when, late) => {
+      const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'pending', 1)] });
+      let answer!: (result: AutomaticJoinRequestResult) => void;
+      deps.join.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+      deps.join.mockResolvedValue({ kind: 'sent' });
+      if (late) deps.log.debug.mockImplementationOnce(() => { queueMicrotask(() => joiner.request(GRAPH)); });
+      joiner.request(GRAPH);
+      await firstAttempt();
+      if (!late) joiner.request(GRAPH);
+      answer({ kind: 'left' });
+      await advance(LISTED_MEMBER_JOIN_START_DELAY_MS - 1);
+      expect(deps.join).toHaveBeenCalledTimes(1);
+      await advance(1);
+      expect(deps.join, 'without another subscription').toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('does not look again for a subscription from before the attempt that found the graph left', async () => {
+    const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'pending', 1)] });
+    deps.join.mockResolvedValue({ kind: 'left' });
+    joiner.request(GRAPH);
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.join).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('goes on with an approval once, although that subscribes the graph again', async () => {
+    const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'approved', 1)] });
+    deps.resumeApproval.mockImplementation(async () => { joiner.request(GRAPH); return true; });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.resumeApproval).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('says nothing of a request that was not sent because the curator decided meanwhile, and goes by the decision', async () => {
     let requests: RequesterJoinRequestSummary[] = [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: false }];
     const { deps, joiner } = setup({

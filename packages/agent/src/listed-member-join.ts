@@ -103,6 +103,10 @@ interface WaitingGraph {
   told: boolean;
   /** The agent that the user asked for and was told is not on the list. */
   toldUnlisted?: string;
+  /** Whether it was subscribed again since the last attempt began. */
+  subscribedAgain?: boolean;
+  /** Whether it ended because its user had left the graph. */
+  userLeft?: boolean;
 }
 
 /** What an attempt leaves to do. Each kind has its own time until the next one, see {@link nextAttempt}. */
@@ -186,6 +190,9 @@ export class ListedMemberJoiner {
       maxConcurrent: LISTED_MEMBER_JOIN_MAX_CONCURRENT,
       attempt: ({ id, value }) => this.#attemptAndPlan(id, value),
       failed: ({ id }, error) => deps.log.info(`Context graph "${id}": gave up joining its listed member: ${reasonOf(error)}`),
+      // The user may have come back to it while the attempt that found it left still ran. Only then: going on with an
+      // approval subscribes the graph too, and must not start itself again.
+      retired: ({ id, value }) => { if (value.userLeft && value.subscribedAgain) this.request(id); },
       // No other limit: each attempt sees for itself whether its graph still waits, and the node's own subscriptions
       // are the bound.
     });
@@ -196,6 +203,7 @@ export class ListedMemberJoiner {
     const dueAt = now() + LISTED_MEMBER_JOIN_START_DELAY_MS;
     if (this.#graphs.take(contextGraphId, { attempt: 0, told: false }, Infinity, dueAt)) return;
     this.#graphs.rescheduleRow(contextGraphId, ({ value, checking }) => {
+      value.subscribedAgain = true;
       if (checking || value.attempt === 0) return undefined;
       value.attempt = 0;
       return dueAt;
@@ -204,6 +212,7 @@ export class ListedMemberJoiner {
 
   /** One attempt, and when the next one is due; undefined when there is none. An error only delays the graph. */
   async #attemptAndPlan(contextGraphId: string, graph: WaitingGraph): Promise<number | undefined> {
+    graph.subscribedAgain = false;
     const outcome = await this.#attempt(contextGraphId, graph)
       .catch((error: unknown): Outcome => ({ kind: 'retry', tell: false, reason: reasonOf(error) }));
     if (outcome.kind === 'done' || this.#signal.aborted) return undefined;
@@ -296,7 +305,8 @@ export class ListedMemberJoiner {
           case 'superseded':
             return changed;
           case 'left':
-            // Until the user subscribes the graph again, which starts anew.
+            // Until the user subscribes the graph again, which starts anew, also when they just did.
+            graph.userLeft = true;
             deps.log.debug(`Context graph "${contextGraphId}": its user has left it since they asked to join with agent ${agentAddress}`);
             return DONE;
         }

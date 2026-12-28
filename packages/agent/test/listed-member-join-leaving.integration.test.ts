@@ -13,7 +13,7 @@ import {
   requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LAST_CLEAR, REQUESTER_JOIN_STATE_WANTED_SINCE,
 } from '../src/requester-join-state-record.js';
 import {
-  joinState, messengerOf, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
+  joinState, messengerOf, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -426,18 +426,18 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     });
     const clearing = agent.clearContextGraphSubscriptions();
     await vi.waitFor(() => expect(held).toHaveBeenCalled());
-    // A request that did not wait for the clear would be written only once that, and that the user asked, are through.
-    const update = store.update.bind(store);
-    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
-      release();
-      await clearing;
-      await agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
-      return update(...args);
-    });
     vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValueOnce({ delivered: false, error: 'out of reach' });
+    const wish = vi.spyOn(agent, 'readGraphWish');
+    const query = vi.spyOn(store, 'query');
+    const readsOfClear = () => query.mock.calls.filter(([sparql]) => sparql.includes(REQUESTER_JOIN_STATE_LAST_CLEAR));
     const asking = agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, 'curator');
-    await Promise.race([asking, sleep(500)]);
-    release();
+    try {
+      await vi.waitFor(() => expect(wish, 'the request has come to what the user wants').toHaveBeenCalled(), { timeout: 20_000 });
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(readsOfClear(), 'and waits for the clear before it reads that').toEqual([]);
+    } finally {
+      release();
+    }
     await clearing;
     expect(await asking).toMatchObject({ queued: true });
     const { requestGeneration } = (await joinState(agent, graph, address))!;
@@ -483,17 +483,56 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(read[0]).toEqual(place === 'first' ? ['"left"', '"never"'] : ['"never"', '"left"']);
   }, 60_000);
 
-  it.each([
-    ['leaves it', 'withdrawn'], ['clears all subscriptions', 'withdrawn'], ['leaves it, and subscribes it again', 'approved'],
-    ['leaves it, and asks for it by hand again', 'approved'], ['clears all subscriptions, and asks for it by hand again', 'approved'],
-    ['leaves it, asks for it by hand again, and restarts the node at once', 'approved'],
-    ['clears all subscriptions, asks for it by hand again, and restarts the node at once', 'approved'],
-    ['leaves it, and tries an invite that does not name the curator', 'withdrawn'],
-    ['clears all subscriptions, and tries an invite that does not name the curator', 'withdrawn'],
-    ['clears all subscriptions, and comes back to it by the hash of its name', 'approved'],
-    ['clears all subscriptions, with a request of an earlier version', 'withdrawn'],
-    ['leaves it, right before a request by hand goes on record', 'not asked'],
-  ] as const)('does not take a subscription that the node starts for the choice of a user who %s', async (does, kind) => {
+  /** What the user does, once the request that they made by hand is on record and the node has sent it again. */
+  type Step = 'leave' | 'clear all' | 'subscribe' | 'subscribe by hash' | 'ask by hand' | 'invite without curator';
+  interface Scenario {
+    readonly does: string;
+    readonly steps: readonly Step[];
+    /** Whether the approval counts, or `not asked` when the node has not sent the request again. */
+    readonly ends: 'approved' | 'withdrawn' | 'not asked';
+    /** The node restarts before it has subscribed the graph by itself, so only what was stored by then counts. */
+    readonly restartsAtOnce?: true;
+    /** The request is one of an earlier version, which stored nothing of what the user wants. */
+    readonly isOfEarlierVersion?: true;
+    /** The user leaves while the first request by hand is being recorded, and the graph was never subscribed. */
+    readonly leavesBeforeRecord?: true;
+  }
+  const scenarios: readonly Scenario[] = [
+    { does: 'leaves it', steps: ['leave'], ends: 'withdrawn' },
+    { does: 'clears all subscriptions', steps: ['clear all'], ends: 'withdrawn' },
+    { does: 'leaves it, and subscribes it again', steps: ['leave', 'subscribe'], ends: 'approved' },
+    { does: 'leaves it, and asks for it by hand again', steps: ['leave', 'ask by hand'], ends: 'approved' },
+    { does: 'clears all subscriptions, and asks for it by hand again', steps: ['clear all', 'ask by hand'], ends: 'approved' },
+    {
+      does: 'leaves it, asks for it by hand again, and restarts the node at once',
+      steps: ['leave', 'ask by hand'], restartsAtOnce: true, ends: 'approved',
+    },
+    {
+      does: 'clears all subscriptions, asks for it by hand again, and restarts the node at once',
+      steps: ['clear all', 'ask by hand'], restartsAtOnce: true, ends: 'approved',
+    },
+    {
+      does: 'leaves it, and tries an invite that does not name the curator',
+      steps: ['leave', 'invite without curator'], ends: 'withdrawn',
+    },
+    {
+      does: 'clears all subscriptions, and tries an invite that does not name the curator',
+      steps: ['clear all', 'invite without curator'], ends: 'withdrawn',
+    },
+    {
+      does: 'clears all subscriptions, and comes back to it by the hash of its name',
+      steps: ['clear all', 'subscribe by hash'], ends: 'approved',
+    },
+    {
+      does: 'clears all subscriptions, with a request of an earlier version',
+      steps: ['clear all'], isOfEarlierVersion: true, ends: 'withdrawn',
+    },
+    { does: 'leaves it, right before a request by hand goes on record', steps: [], leavesBeforeRecord: true, ends: 'not asked' },
+  ];
+
+  it.each(scenarios)('does not take a subscription that the node starts for the choice of a user who $does', async ({
+    steps, ends, restartsAtOnce = false, isOfEarlierVersion = false, leavesBeforeRecord = false,
+  }) => {
     const chain = sharedChain();
     const saved = savedRows();
     let member = await startNode('Member', chain, saved);
@@ -504,7 +543,7 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
       return agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, 'curator', { reRequest: true });
     };
     const isStoring = () => member.agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
-    if (does.endsWith('goes on record')) {
+    if (leavesBeforeRecord) {
       const record = member.agent.setRequesterJoinRequestPending.bind(member.agent);
       vi.spyOn(member.agent, 'setRequesterJoinRequestPending').mockImplementationOnce(async (...args) => {
         member.agent.unsubscribeFromContextGraph(graph);
@@ -516,45 +555,46 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     const send = async () => startAutomatic(
       member.agent, graph, address, (await joinState(member.agent, graph, address))!.requestGeneration, 'curator',
     );
-    if (!does.endsWith('goes on record')) {
-      member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    const step: Record<Step, () => unknown> = {
+      'leave': () => member.agent.unsubscribeFromContextGraph(graph),
+      'clear all': () => member.agent.clearContextGraphSubscriptions(),
+      'subscribe': () => member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' }),
+      'subscribe by hash': () => member.agent.subscribeToContextGraph(member.agent.contextGraphWireId(graph), { syncMode: 'on-demand' }),
+      'ask by hand': async () => expect(await askByHand(member.agent)).toMatchObject({ queued: true }),
+      'invite without curator': async () => {
+        await expect(member.agent.forwardJoinRequest(graph, await member.agent.signJoinRequest(graph, address), undefined, ''))
+          .rejects.toThrow('requires curatorPeerId');
+      },
+    };
+    if (!leavesBeforeRecord) {
+      await step.subscribe();
       expect(await send()).toMatchObject({ kind: 'started' });
-      if (does.endsWith('an earlier version')) {
-        await isStoring();
-        await (Reflect.get(member.agent, 'store') as TripleStore).deleteByPattern({
-          graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(member.agent.contextGraphWireId(graph)),
-        });
-        const state = (await joinState(member.agent, graph, address))!;
-        await member.agent.writeRequesterJoinRequestState(graph, address, { ...state, wantedSince: undefined });
-      }
-      if (does.startsWith('leaves it')) member.agent.unsubscribeFromContextGraph(graph);
-      else await member.agent.clearContextGraphSubscriptions();
     }
-    if (/asks for it by hand again/.test(does)) expect(await askByHand(member.agent)).toMatchObject({ queued: true });
-    if (does.endsWith('not name the curator')) {
-      await expect(member.agent.forwardJoinRequest(graph, await member.agent.signJoinRequest(graph, address), undefined, ''))
-        .rejects.toThrow('requires curatorPeerId');
+    if (isOfEarlierVersion) {
+      await isStoring();
+      await (Reflect.get(member.agent, 'store') as TripleStore).deleteByPattern({
+        graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(member.agent.contextGraphWireId(graph)),
+      });
+      const state = (await joinState(member.agent, graph, address))!;
+      await member.agent.writeRequesterJoinRequestState(graph, address, { ...state, wantedSince: undefined });
     }
-    if (does.endsWith('subscribes it again')) member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
-    if (does.endsWith('hash of its name')) {
-      member.agent.subscribeToContextGraph(member.agent.contextGraphWireId(graph), { syncMode: 'on-demand' });
-    }
+    for (const name of steps) await step[name]();
     // At once: only the request by hand has been stored by then.
-    for (const isRestarted of does.endsWith('at once') ? [true] : [false, true]) {
+    for (const isRestarted of restartsAtOnce ? [true] : [false, true]) {
       if (isRestarted) {
         await member.agent.stop();
         member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
       }
       // As a Core does for a graph that it finds on chain.
       expect(member.agent.startContextGraphSubscription(graph, { syncMode: 'always-on' })).toMatchObject({ subscribed: true });
-      expect(await send()).toMatchObject({ kind: kind === 'approved' ? 'started' : 'left' });
+      expect(await send()).toMatchObject({ kind: ends === 'approved' ? 'started' : 'left' });
       const { requestGeneration } = (await joinState(member.agent, graph, address))!;
-      if (kind === 'not asked') { // Only the user has sent it, and the approval of their own request always counts.
+      if (ends === 'not asked') { // Only the user has sent it, and the approval of their own request always counts.
         expect(await joinState(member.agent, graph, address)).toMatchObject({ status: 'pending', origin: 'manual', wantedSince: 'left' });
         continue;
       }
-      expect(await member.agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind });
-      if (kind === 'approved') {
+      expect(await member.agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind: ends });
+      if (ends === 'approved') {
         expect(await member.agent.restoreRequesterJoinDecisionAfterFailedApply(graph, address, requestGeneration, 'approved')).toBe(true);
       }
     }
