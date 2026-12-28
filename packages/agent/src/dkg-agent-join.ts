@@ -513,6 +513,8 @@ interface RecordedJoinRequest {
 interface StartedJoinRequest extends RecordedJoinRequest {
   /** Takes back that its agent is the one remembered for the graph (`rememberJoinIntent`). */
   readonly forgetIntent: (unlessApproved?: boolean) => Promise<void>;
+  /** Takes back that the user wants the graph, for a request by hand (`noteUserAsksForGraph`). */
+  readonly forgetWish?: () => void;
 }
 
 export class JoinRequestMethods extends DKGAgentBase {
@@ -1512,6 +1514,8 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentAddress: string,
     failedGeneration: string,
     previous: RequesterJoinRequestState | null,
+    /** Called under the lock, before anybody can decide on the previous request. */
+    onRestored?: () => void,
   ): Promise<boolean> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     return withRequesterJoinStateLock(this, key, async () => {
@@ -1530,6 +1534,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       } else {
         await this.clearRequesterJoinRequestState(contextGraphId, agentAddress);
       }
+      onRestored?.();
       return true;
     });
   }
@@ -3160,12 +3165,19 @@ export class JoinRequestMethods extends DKGAgentBase {
         `Ask the curator to share an updated invite code.`,
       );
     }
-    this.noteUserGraphChange(contextGraphId, 'asked for'); // Whatever they left before.
+    const wish = this.noteUserAsksForGraph(contextGraphId);
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
-    return withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
-      : await withJoinApprovalLock(this, key, () => (
-        answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))))
-      ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId));
+    try {
+      const delivery = await withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
+        : await withJoinApprovalLock(this, key, () => (
+          answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))))
+        ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId, wish.takeBack));
+      wish.keep(); // Unless it was taken back.
+      return delivery;
+    } catch (error) {
+      wish.takeBack();
+      throw error;
+    }
   }
 
   /**
@@ -3216,9 +3228,12 @@ export class JoinRequestMethods extends DKGAgentBase {
     delegation: SignedAgentDelegation,
     agentName: string | undefined,
     curatorPeerId: string,
+    forgetWish?: () => void,
   ): Promise<JoinRequestDelivery> {
     const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, manualJoinRequest);
-    return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, start));
+    return manualJoinRequestResult(await this.deliverJoinRequest(
+      contextGraphId, delegation, agentName, curatorPeerId, { ...start, forgetWish },
+    ));
   }
 
   /**
@@ -3275,7 +3290,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     delegation: SignedAgentDelegation,
     agentName: string | undefined,
     curatorPeerId: string,
-    { requestGeneration, previous: previousRequesterState, forgetIntent }: StartedJoinRequest,
+    { requestGeneration, previous: previousRequesterState, forgetIntent, forgetWish }: StartedJoinRequest,
     isWanted: () => boolean = () => true,
   ): Promise<JoinRequestDelivery> {
     if (
@@ -3411,7 +3426,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     } finally {
       if (!acceptedForDelivery) {
         await this.restoreRequesterJoinStateAfterFailedForward(
-          contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
+          contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState, forgetWish,
         ).then((restored) => (restored ? forgetIntent() : undefined)).catch(async (error: unknown) => {
           await forgetIntent(true);
           throw error;

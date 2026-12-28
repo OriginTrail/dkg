@@ -9,11 +9,13 @@ import { ethers } from 'ethers';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { ContextGraphSubscribeOptions } from '../src/context-graph-subscription-writer.js';
 import type { DKGAgent } from '../src/index.js';
+import { withRequesterJoinStateLock } from '../src/requester-join-locks.js';
 import {
-  requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LAST_CLEAR, REQUESTER_JOIN_STATE_WANTED_SINCE,
+  requesterJoinGraphSubject, requesterJoinStateKey, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LAST_CLEAR,
+  REQUESTER_JOIN_STATE_WANTED_SINCE,
 } from '../src/requester-join-state-record.js';
 import {
-  joinState, messengerOf, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach,
+  encoded, joinState, messengerOf, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -446,6 +448,108 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     ({ agent } = await startNode('Member', chain, { wallet, dataDir, ...saved }));
     expect(await startAutomatic(agent, graph, address, requestGeneration, 'curator')).toMatchObject({ kind: 'started' });
     expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+  }, 60_000);
+
+  it.each([
+    ['is refused', 'unsubscribes'], ['is refused', 'clears all'], ['is refused', 'unsubscribes, and restarts the node'],
+    ['is refused', 'stays'], ['is refused', 'stays, and restarts the node'],
+    ['can\'t be sent', 'unsubscribes'], ['can\'t be put on record', 'unsubscribes'],
+  ] as const)('takes back that the user wants the graph when their new request %s: a user who %s', async (outcome, does) => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const { address } = member;
+    const restart = async () => {
+      await member.agent.stop();
+      member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
+    };
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = `0x${'1'.repeat(64)}`;
+    await member.agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
+    member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    await startAutomatic(member.agent, graph, address, generation, 'curator');
+    if (does.startsWith('unsubscribes')) member.agent.unsubscribeFromContextGraph(graph);
+    if (does === 'clears all') await member.agent.clearContextGraphSubscriptions();
+    if (does.endsWith('restarts the node')) await restart();
+    const before = (await joinState(member.agent, graph, address))!;
+    expect(before).toMatchObject({ status: 'pending', origin: 'manual-retry' });
+    const left = !does.startsWith('stays');
+    expect(await hasLeftSince(member.agent, graph, address)).toBe(left);
+
+    const asked = vi.fn();
+    const outOfOrder = new Error('out of order');
+    vi.spyOn(messengerOf(member.agent), 'sendReliable').mockImplementationOnce(async () => {
+      asked(await hasLeftSince(member.agent, graph, address)); // An approval can come before the answer.
+      if (outcome === 'can\'t be sent') throw outOfOrder;
+      return { delivered: true, response: encoded({ ok: false, error: 'unknown graph' }) };
+    });
+    if (outcome === 'can\'t be put on record') vi.spyOn(member.agent, 'setRequesterJoinRequestPending').mockRejectedValueOnce(outOfOrder);
+    // Whoever decides on the request from before comes after both, that it is back and that the user has left.
+    const known = vi.fn();
+    const restore = member.agent.writeRequesterJoinRequestState.bind(member.agent);
+    vi.spyOn(member.agent, 'writeRequesterJoinRequestState').mockImplementation(async (...args) => {
+      if (args[2].requestGeneration === generation) {
+        void withRequesterJoinStateLock(member.agent, requesterJoinStateKey(graph, address), async () => known(member.agent.knownGraphLeft(graph)));
+      }
+      return restore(...args);
+    });
+    const asking = member.agent.forwardJoinRequest(graph, await member.agent.signJoinRequest(graph, address), undefined, 'curator');
+    if (outcome === 'can\'t be put on record') await expect(asking).rejects.toBe(outOfOrder);
+    else expect(await asking).toMatchObject({ delivered: 0, errors: [expect.any(String)] });
+    vi.mocked(member.agent.writeRequesterJoinRequestState).mockRestore();
+    expect(asked.mock.calls).toEqual(outcome === 'can\'t be put on record' ? [] : [[false]]);
+    const isKnown = !does.endsWith('restarts the node');
+    expect(known.mock.calls).toEqual(outcome === 'can\'t be put on record' ? [] : [[isKnown ? left : undefined]]);
+
+    const approve = () => member.agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator');
+    for (const again of [false, true]) {
+      if (again) await restart();
+      expect(await joinState(member.agent, graph, address)).toEqual(before);
+      expect(await hasLeftSince(member.agent, graph, address)).toBe(left);
+      if (left) expect(await approve()).toEqual({ kind: 'withdrawn' });
+    }
+    if (left) member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    expect(await approve()).toMatchObject({ kind: 'approved' });
+  }, 90_000);
+
+  it('wants a graph while one of the user\'s requests by hand is on its way, and goes by what they did since', async () => {
+    const { agent } = await startNode('Member', sharedChain());
+    const graph = 'a-public-graph';
+    const left = () => agent.knownGraphLeft(graph);
+    const ask = (id = graph) => agent.noteUserAsksForGraph(id);
+    const leave = () => agent.unsubscribeFromContextGraph(graph);
+    ask().takeBack();
+    expect(left()).toBeUndefined();
+    leave();
+    // Two at once, also by the hash of its name: one that didn't go out leaves it to the other.
+    const [refused, sent, late] = [ask(), ask(agent.contextGraphWireId(graph)), ask()];
+    refused!.takeBack();
+    refused!.takeBack();
+    refused!.keep();
+    expect(left()).toBe(false);
+    sent!.keep();
+    late!.takeBack();
+    expect(left()).toBe(false);
+    leave();
+    [ask(), ask()].forEach((request) => request.takeBack());
+    expect(left()).toBe(true);
+    // What the user did after they asked stays, whatever becomes of the request, and doesn't count for a later one.
+    for (const [change, isLeft] of [
+      [leave, true], [() => agent.subscribeToContextGraph(graph), false], [() => agent.clearContextGraphSubscriptions(), true],
+    ] as const) {
+      for (const end of ['keep', 'takeBack'] as const) {
+        const request = ask();
+        await change();
+        request[end]();
+        expect(left()).toBe(isLeft);
+        const next = ask();
+        request.takeBack();
+        expect(left()).toBe(false);
+        next.takeBack();
+        expect(left()).toBe(isLeft);
+      }
+    }
+    expect(() => { ask('\ud800').keep(); ask('\ud800').takeBack(); }).not.toThrow();
   }, 60_000);
 
   it.each(['first', 'last'] as const)('counts a graph as left when the write of that stopped halfway, whichever value the store returns %s', async (place) => {
