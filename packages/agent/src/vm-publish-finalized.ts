@@ -14,6 +14,7 @@ import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finishConfirmedPublish, recordPublishElsewhere } from './finish-confirmed-publish.js';
 import { findOwnAsset, type ConfirmedVersionRef, type OwnAsset } from './sync/own-asset-records.js';
+import { leaveToOwnPublish, lookAgainAfter } from './internal/left-to-own-publish.js';
 import { waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
 import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
@@ -34,15 +35,16 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
   }
 
   /**
-   * Bring this node's records of own assets up to date with what another node has published. What fails now is done with
-   * the next sync.
+   * Bring this node's records of own assets up to date with what another node has published. What this node publishes
+   * right now is looked at again after that, and what fails now is done with the next sync.
    */
   async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>): Promise<void> {
     const host = {
-      ...this.confirmedPublishHost(), publisher: this.publisher, isPublishOpen: (kaUal: string) => isPublishOpen(this, kaUal),
+      ...this.confirmedPublishHost(), publisher: this.publisher,
+      isPublishOpen: (kaUal: string, whenRunning: () => void) => isPublishOpen(this, kaUal, whenRunning),
     };
     for (const asset of assets) {
-      await recordPublishElsewhere(host, asset)
+      await recordPublishElsewhere({ ...host, leaveToPublish: () => leaveToOwnPublish(this, asset) }, asset)
         .catch((error: unknown) => this.warnNotRecorded(asset.name, error));
     }
   }
@@ -95,9 +97,10 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // A catalog share leaves its author's seal in the graph's catalog metadata: from here on it is in `_meta`.
     const agentAddress = await keepCatalogShareAuthorSeal(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts?.subGraphName },
       await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts));
-    return whileVmPublishRuns(this.publisher, assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName),
+    const lifecycleKey = assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, opts?.subGraphName);
+    return lookAgainAfter(this, () => whileVmPublishRuns(this.publisher, lifecycleKey,
       () => onePublishAtATime<FinalizedVmPublishResult>(this, opts, (claim) =>
-        FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, claim, agentAddress, catalogObligationRequired, contextGraphId, name, opts)));
+        FinalizedVmPublishMethods.prototype.publishFinalizedAssertionAs.call(this, claim, agentAddress, catalogObligationRequired, contextGraphId, name, opts))));
   }
 
   protected async publishFinalizedAssertionAs(this: DKGAgent,

@@ -17,7 +17,7 @@ export interface UnconfirmedPublish {
   readonly txHash: string;
   readonly signedAtMs: number;
   /** One without a name is a direct update. */
-  readonly request: KnowledgeAssetVmPublishRequest | DirectUpdateRequest;
+  readonly request: (KnowledgeAssetVmPublishRequest | DirectUpdateRequest) & { readonly kaUal: string };
 }
 
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;

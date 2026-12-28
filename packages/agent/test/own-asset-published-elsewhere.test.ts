@@ -18,6 +18,7 @@ import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import type { DurableRecoveryHost } from '../src/durable-recovery-host.js';
 import { createAgentStoreComposition } from '../src/internal/agent-store-composition.js';
+import { lookAgainAfter } from '../src/internal/left-to-own-publish.js';
 import { runQueuedPublish } from '../src/late-publish-record.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { createGraphScopedDurableManifestPlan } from '../src/sync/durable-integrity.js';
@@ -271,27 +272,60 @@ describe('an own asset that another node publishes', () => {
     expect((await node.share('fourth')).assertionVersion).toBe('4');
   });
 
-  it('is left to a publish of this node that runs, which records its own result', async () => {
+  /** Both ways in which a publish of this node counts as running, with the look back once it has ended. */
+  const running: [string, (node: Node, version: Seal, publish: () => Promise<unknown>) => Promise<unknown>][] = [
+    ['a publish', (node, _version, publish) => lookAgainAfter(node.agent, () =>
+      whileVmPublishRuns(node.publisher, assertionLifecycleWriteLockKey(CG, NAME, AUTHOR), publish))],
+    ['a queued publish or a direct update', (node, version, publish) => runQueuedPublish(node.agent, version.kaUal, publish)],
+  ];
+
+  it.each(running.flatMap(([kind, run]) => [[kind, 'succeeds', run], [kind, 'fails', run]] as const))(
+    'is left to %s of this node that runs, and recorded once that has ended, also when it %s', async (_kind, result, run) => {
     const { node, first } = await shared();
     const before = await node.record();
+    let during: string[] | undefined;
 
-    await whileVmPublishRuns(node.publisher, assertionLifecycleWriteLockKey(CG, NAME, AUTHOR), () => node.look(first));
+    const ended = run(node, first, async () => {
+      await node.look(first);
+      during = await node.record();
+      if (result === 'fails') throw new Error('no node takes the transaction');
+      return 'done';
+    });
 
-    expect(await node.record()).toEqual(before);
-    // If that publish fails, a member still tells.
-    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    if (result === 'fails') await expect(ended).rejects.toThrow('no node takes the transaction');
+    else expect(await ended).toBe('done');
+    expect(during).toEqual(before);
+    // Nobody else says it again.
+    await node.agent.workLifetime.drain();
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
+    expect(node.warnings).toEqual([]);
+  });
+
+  it('is recorded only after the last of two publishes of this node that run together', async () => {
+    const { node, first } = await shared();
+    const before = await node.record();
+    const [, run] = running[0]!;
+
+    await run(node, first, async () => {
+      await run(node, first, () => node.look(first));
+      await node.agent.workLifetime.drain();
+      expect(await node.record()).toEqual(before);
+    });
+
+    await node.agent.workLifetime.drain();
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
-  it('is left to a queued publish or a direct update of this node as well', async () => {
+  it('is looked at once after a publish of this node, and not after the next one', async () => {
     const { node, first } = await shared();
-    const before = await node.record();
-
+    const looked = vi.spyOn(node.agent, 'recordPublishesElsewhere');
     await runQueuedPublish(node.agent, first.kaUal, () => node.look(first));
+    await node.agent.workLifetime.drain();
+    expect(looked).toHaveBeenCalledTimes(2); // During the publish and after it.
 
-    expect(await node.record()).toEqual(before);
-    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
-    expect(await node.history()).toMatchObject({ state: 'published' });
+    await runQueuedPublish(node.agent, first.kaUal, async () => {});
+    await node.agent.workLifetime.drain();
+    expect(looked).toHaveBeenCalledTimes(2);
   });
 
   it('does not hold up a sync while a publish of this node has the asset', async () => {
@@ -302,16 +336,16 @@ describe('an own asset that another node publishes', () => {
     const before = await node.record();
     const key = assertionLifecycleWriteLockKey(CG, NAME, AUTHOR);
     let release!: () => void;
-    const publish = whileVmPublishRuns(node.publisher, key, () =>
-      withKeyedLocks(node.agent.writeLocks, [key], () => new Promise<void>(resolve => { release = resolve; })));
+    const publish = lookAgainAfter(node.agent, () => whileVmPublishRuns(node.publisher, key, () =>
+      withKeyedLocks(node.agent.writeLocks, [key], () => new Promise<void>(resolve => { release = resolve; }))));
 
     // Would time out if it waited.
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
 
+    expect(await node.record()).toEqual(before);
     release();
     await publish;
-    expect(await node.record()).toEqual(before);
-    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    await node.agent.workLifetime.drain();
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
   });
 
@@ -326,13 +360,15 @@ describe('an own asset that another node publishes', () => {
     await node.look(first, 'started');
     await vi.waitFor(() => expect(node.agent.writeLocks.get(key)).not.toBe(gate));
 
-    await whileVmPublishRuns(node.publisher, key, async () => {
+    await lookAgainAfter(node.agent, () => whileVmPublishRuns(node.publisher, key, async () => {
       release();
       await held;
       await node.agent.workLifetime.drain();
-    });
+      expect(await node.record()).toEqual(before);
+    }));
 
-    expect(await node.record()).toEqual(before);
+    await node.agent.workLifetime.drain();
+    expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
   it.each([['names its author', AUTHOR], ['is of the default agent', undefined]])(
@@ -352,7 +388,7 @@ describe('an own asset that another node publishes', () => {
     await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({ request: { contextGraphId: CG, name: NAME, agentAddress }, job: { jobId: 'job' } });
 
     expect(recorded).toEqual(before);
-    await node.agent.recordPublishesElsewhere([{ contextGraphId: CG, agentAddress: AUTHOR, name: NAME }]);
+    await node.agent.workLifetime.drain();
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
@@ -492,6 +528,28 @@ describe('an own asset that another node publishes', () => {
 
     expect(query.mock.calls.map(([, options]) => options?.source)).not.toContain('agent.ownAssetRecords.byUal');
     expect(await node.record()).toEqual(before);
+  });
+
+  it('is not recorded from what a member says while its shared copy is still here', async () => {
+    const { node, first } = await shared();
+    const sharedCopy = node.graphOf(first, MemoryLayer.SharedWorkingMemory);
+    // The version is confirmed here, and the step after it, which clears the shared copy away, did not run.
+    const scope = createGraphKnowledgeAssetScope(first.kaUal, first.assertionVersion);
+    expect(await storeKnowledgeAssetThroughSync({ store: node.store, contextGraphId: CG, scope, triples: [REPORT('first')] })).toEqual(first.merkleRoot);
+    const before = await node.record();
+    const looked = vi.spyOn(node.agent, 'recordPublishesElsewhere');
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+
+    expect(looked).toHaveBeenCalledOnce();
+    expect(await node.content(sharedCopy)).toEqual(['"first"']);
+    expect(await node.record()).toEqual(before);
+    expect(await node.publisher.hasSwmShareComplete(CG, NAME, AUTHOR)).toBe(true);
+
+    await node.store.dropGraph(sharedCopy);
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
+    expect(await node.publisher.hasSwmShareComplete(CG, NAME, AUTHOR)).toBe(false);
   });
 
   it('is recorded as well when a sync brings the published version', async () => {

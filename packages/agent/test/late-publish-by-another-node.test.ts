@@ -54,6 +54,23 @@ describe('a version that another node publishes while this node waits for its ow
       else await expectRecorded(node, sealed);
     });
 
+  it('is recorded when the publish is tried again, finds that its transaction has failed, and then has nothing to send', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    chain.answers.set(txHash, { status: 'reverted' });
+
+    // The shared copy was cleared away with the published version. The transaction is dropped, so no timer comes back.
+    await expect(node.publish()).rejects.toThrow('No quads in shared memory');
+    expect(await records()).toEqual([]);
+    await node.agent['workLifetime'].drain();
+
+    expect(node.send).toHaveBeenCalledOnce();
+    await expectRecorded(node, sealed);
+  });
+
   it('is recorded before edited content gets its number, also while no node knows the transaction', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     await reopen(node);

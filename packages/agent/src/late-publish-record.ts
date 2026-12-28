@@ -34,6 +34,7 @@ import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './qu
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
+import { lookAgainAfter } from './internal/left-to-own-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { forgetTransaction, keepTransaction, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
@@ -148,12 +149,14 @@ export async function runQueuedPublish<T>(agent: DKGAgent, kaUal: string | undef
   if (kaUal === undefined) return publish();
   const { running } = runtimeOf(agent);
   if (running.has(kaUal)) throw publishInProgress(kaUal);
-  running.set(kaUal, { root: bareRoot(merkleRoot) });
-  try {
-    return await publish();
-  } finally {
-    running.delete(kaUal);
-  }
+  return lookAgainAfter(agent, async () => {
+    running.set(kaUal, { root: bareRoot(merkleRoot) });
+    try {
+      return await publish();
+    } finally {
+      running.delete(kaUal);
+    }
+  });
 }
 
 /**
@@ -194,12 +197,16 @@ export async function readOtherPublishes(
 /**
  * Whether this node can still record a publish of the asset by itself: one runs, or a transaction was sent that new
  * content still waits for. One that the chain wasn't asked about yet counts for as long as a pending one can. Reads
- * only, also under the asset's lock.
+ * only, also under the asset's lock. `whenRunning` is called while the publish that runs cannot end yet.
  */
-export async function isPublishOpen(agent: DKGAgent, kaUal: string): Promise<boolean> {
-  const { isRunning, sent } = await readOtherPublishes(agent, kaUal);
-  const { released } = runtimeOf(agent);
-  return isRunning || sent.some((record) => !released.has(openKeyOf(record)) && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS);
+export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void): Promise<boolean> {
+  const { released, running } = runtimeOf(agent);
+  if (running.has(kaUal)) {
+    whenRunning();
+    return true;
+  }
+  const { sent } = await readOtherPublishes(agent, kaUal);
+  return sent.some((record) => !released.has(openKeyOf(record)) && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS);
 }
 
 /** Ask the chain about such a transaction, and record what is confirmed: does new content still have to wait for it? Never throws. */
@@ -240,7 +247,7 @@ export async function publishKeepingTransactions<T>(
     // A read that failed says nothing about the next one.
     const request = await intent ?? await readIntent();
     if (bareRoot(request.sealMerkleRoot) !== bareRoot(ethers.hexlify(merkleRoot))) throw new Error('the asset has other content now');
-    await keepTransaction(agent.store, { txHash, signedAtMs, request });
+    await keepTransaction(agent.store, { txHash, signedAtMs, request: { ...request, kaUal } });
     runtimeOf(agent).storeIsEmpty = false;
   };
   const signed: { readonly txHash: string; written: Promise<void> }[] = [];
@@ -300,7 +307,7 @@ export async function publishKeepingTransactions<T>(
 async function readUpdateRequest(
   agent: DKGAgent,
   { contextGraphId, name, kaUal, direct, opts }: { contextGraphId: string; name: string; kaUal: string; direct?: DirectUpdateRequest; opts?: FinalizedAssertionVmPublishOptions },
-): Promise<UnconfirmedPublish['request']> {
+): Promise<KnowledgeAssetVmPublishRequest | DirectUpdateRequest> {
   const request = direct ?? await agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, { ...opts, directUpdate: true });
   const scope = createGraphKnowledgeAssetScope(kaUal, request.assertionVersion!);
   const { accessPolicy, allowedPeers }: Pick<KnowledgeAssetVmPublishRequest, 'accessPolicy' | 'allowedPeers'> =
@@ -481,7 +488,7 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
     for (const key of runtime.released) if (!kept.has(key)) runtime.released.delete(key);
     const due = records.reverse()
       .filter(({ signedAtMs, request }) => (withOld || Date.now() - signedAtMs < OLD_AFTER_MS)
-        && !runtime.publishing.has(request.kaUal!))
+        && !runtime.publishing.has(request.kaUal))
       .sort((a, b) => withOld ? Number(a.signedAtMs <= runtime.oldSeenUpToMs) - Number(b.signedAtMs <= runtime.oldSeenUpToMs) : 0)
       .slice(0, MAX_SETTLED_PER_TURN);
     if (withOld) runtime.oldSeenUpToMs = due.at(-1)?.signedAtMs ?? 0;
@@ -523,7 +530,8 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: Abor
     released.delete(openKeyOf(record));
   } else {
     released.add(openKeyOf(record));
-    await agent.recordVersionConfirmed({ ...record.request, ual: record.request.kaUal! });
+    // Whichever version is confirmed here, if any: this transaction says nothing about that.
+    await agent.recordVersionConfirmed({ contextGraphId: record.request.contextGraphId, ual: record.request.kaUal });
   }
   return settlement;
 }
@@ -606,7 +614,7 @@ async function settleTransaction(agent: DKGAgent, record: UnconfirmedPublish, si
     ), { confirmedOnly: true as const }) };
   }
   if (openObligation) throw openObligation;
-  await forgetUnconfirmedPublishes(agent, request.kaUal!, request.sealMerkleRoot);
+  await forgetUnconfirmedPublishes(agent, request.kaUal, request.sealMerkleRoot);
   // The receipt of an update names no block time, and nobody reads it from this result.
   return { state: 'recorded', publish: resolution.status === 'confirmed' ? resolution.publish : { ...receipt, blockTimestamp: 0 } };
 }
@@ -622,7 +630,7 @@ async function isReplacedByNewerVersion(
     published = bareRoot(history?.vmCurrentAssertion);
     if (published === undefined || published === bareRoot(request.sealMerkleRoot)) return false;
   }
-  const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: request.kaUal! });
+  const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: request.kaUal });
   if (local.state !== 'confirmed') return false;
   if (published !== undefined && bareRoot(ethers.hexlify(local.envelope.merkleRoot)) !== published) return false;
   if (BigInt(local.envelope.assertionVersion) <= BigInt(request.assertionVersion!)) return false;
@@ -634,7 +642,7 @@ async function isReplacedByNewerVersion(
 async function holdsVersion(
   agent: DKGAgent, { contextGraphId, kaUal }: UnconfirmedPublish['request'], version: { rootCount: bigint; latestRoot: string },
 ): Promise<boolean> {
-  const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: kaUal! });
+  const local = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(agent.store, { contextGraphId, ual: kaUal });
   return local.state === 'confirmed' && BigInt(local.envelope.assertionVersion) === version.rootCount
     && bareRoot(ethers.hexlify(local.envelope.merkleRoot)) === bareRoot(version.latestRoot);
 }
@@ -674,7 +682,7 @@ async function keepAccessSettings(agent: DKGAgent, request: UnconfirmedPublish['
   const isFirst = request.name !== undefined && request.vmCurrentAssertion === undefined;
   const isPublic = accessPolicy === 'public' && !(isFirst && (request.privateTripleCount ?? 0) > 0);
   await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
-    agent.store, kaUal!, { assertionVersion: assertionVersion!, merkleRoot: ethers.getBytes(sealMerkleRoot) },
+    agent.store, kaUal, { assertionVersion: assertionVersion!, merkleRoot: ethers.getBytes(sealMerkleRoot) },
     { accessPolicy: isList || isPublic ? accessPolicy : 'ownerOnly',
       allowedPeers: isList ? [...allowedPeers] : [], publisherPeerId: agent.peerId });
 }
@@ -692,7 +700,7 @@ async function assertPrivatePartIsHere(agent: DKGAgent, request: UnconfirmedPubl
     if (bareRoot(history?.vmCurrentAssertion) === root && bareRoot(request.vmCurrentAssertion) !== root) return;
   }
   const privateQuads = await new PrivateContentStore(agent.store, new GraphManager(agent.store))
-    .getKnowledgeAssetPrivateTriples(contextGraphId, createGraphKnowledgeAssetScope(request.kaUal!, request.assertionVersion!), subGraphName);
+    .getKnowledgeAssetPrivateTriples(contextGraphId, createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion!), subGraphName);
   const privateRoot = computePrivateRootV10(privateQuads);
   if (privateQuads.length !== (request.privateTripleCount ?? 0)
     || bareRoot(privateRoot && ethers.hexlify(privateRoot)) !== bareRoot(request.privateMerkleRoot)) {
@@ -707,7 +715,9 @@ async function assertPrivatePartIsHere(agent: DKGAgent, request: UnconfirmedPubl
  * which is how an edited published asset looks, so its next publish is an update.
  * An update takes the place of the version it was made for, and names it as its origin.
  */
-async function recordAsPublished(agent: DKGAgent, request: KnowledgeAssetVmPublishRequest, kaId: bigint): Promise<void> {
+async function recordAsPublished(
+  agent: DKGAgent, request: KnowledgeAssetVmPublishRequest & Pick<UnconfirmedPublish['request'], 'kaUal'>, kaId: bigint,
+): Promise<void> {
   const { contextGraphId, name, subGraphName, sealMerkleRoot } = request;
   const owner = request.agentAddress!;
   const root = bareRoot(sealMerkleRoot)!;
@@ -723,7 +733,7 @@ async function recordAsPublished(agent: DKGAgent, request: KnowledgeAssetVmPubli
       ...identity, publishedUal: request.kaUal, merkleRoot: root, packedKaId: kaId, priorAssertion: prior });
     if (published === prior) {
       const copy = await resolveConfirmedGraphScopedVm(agent.store, {
-        contextGraphId, ual: request.kaUal!, assertionVersion: BigInt(request.assertionVersion!),
+        contextGraphId, ual: request.kaUal, assertionVersion: BigInt(request.assertionVersion!),
         merkleRoot: ethers.getBytes(sealMerkleRoot), kaId, batchId: kaId, subGraphName,
       });
       if (copy.status !== 'verified') throw new Error('this node does not hold a verified copy of the published version');

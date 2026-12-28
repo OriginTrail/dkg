@@ -47,20 +47,28 @@ export async function finishConfirmedPublish(
  * Bring the author's record up to date with a publish that another node sent, once its version is confirmed here. An
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
- * A publish that runs on this node records its own result, and must not find the lock taken for this. So does one whose
- * wait has ended, as long as its transaction can still be mined: it has more to do than this. When it was not that
- * transaction, whoever finds out comes back here. What is kept of it stays.
+ * A publish that runs on this node records its own result, and must not find the lock taken for this: the asset is left
+ * to it with `leaveToPublish`, for when it ends without one. A publish whose wait has ended also records its result, as
+ * long as its transaction can still be mined: it has more to do than this. When it was not that transaction, whoever
+ * finds out comes back here. What is kept of it stays.
  */
 export async function recordPublishElsewhere(
-  host: PublishHost & { readonly publisher: object; isPublishOpen(kaUal: string): Promise<boolean> }, asset: NamedAsset,
+  host: PublishHost & {
+    readonly publisher: object; leaveToPublish(): void; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
+  }, asset: NamedAsset,
 ): Promise<void> {
   const key = lifecycleKey(asset);
-  if (isVmPublishRunning(host.publisher, key)) return;
+  const isLeftToPublish = (): boolean => {
+    const isRunning = isVmPublishRunning(host.publisher, key);
+    if (isRunning) host.leaveToPublish();
+    return isRunning;
+  };
+  if (isLeftToPublish()) return;
   await withKeyedLocks(host.writeLocks, [key], async () => {
-    if (isVmPublishRunning(host.publisher, key)) return;
+    if (isLeftToPublish()) return;
     const record = await readRecord(host.store, asset);
     const confirmed = await readConfirmed(host.store, asset, record);
-    if (!confirmed || await host.isPublishOpen(confirmed.version.publishedUal)) return;
+    if (!confirmed || await host.isPublishOpen(confirmed.version.publishedUal, () => host.leaveToPublish())) return;
     if (confirmed.isShare) await markAsPublished(host, asset, confirmed.version);
     else if (!confirmed.isNamed) await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
   });
