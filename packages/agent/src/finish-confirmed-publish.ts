@@ -47,7 +47,7 @@ export async function finishConfirmedPublish(
  * Bring the author's record up to date with a publish that another node sent, once its version is confirmed here. An
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
- * When the record names another version already, or did, that happens only if the chain has this one as the current one.
+ * When the record names a version already, or did, that happens only if the chain has this one as the current one.
  * A publish that runs on this node records its own result, and must not find the lock taken for this: the asset is left
  * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also
  * records its result, as long as its transaction can still be mined: it has more to do than this. When it was not that
@@ -149,7 +149,7 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   readonly isShare: boolean;
   /** The record names this version as published, or a later one that was sealed here. */
   readonly isNamed: boolean;
-  /** The record names another version as published, or did, and does not tell which of the two is the later one. */
+  /** The record names a version as published, or did, and does not tell whether a later one than this. */
   readonly mayBePast: boolean;
 } | undefined> {
   const { contextGraphId, name, agentAddress, subGraphName } = asset;
@@ -174,9 +174,10 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
     },
     isShare: record.isShared && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
     isNamed: before === bare || isPast,
-    // A write that replaces the old root by the new one can stop between the two, and leaves none. So only for the first
-    // version that means that there was none before.
-    mayBePast: publishedRoots.length > 0 ? publishedRoots.some(named => named !== bare) : BigInt(scope.assertionVersion) > 1n,
+    // The very root of this version can be that of a later one with the same content. And a write that replaces the old
+    // root by the new one can stop between the two, and leaves none. So only for the first version that means that there
+    // was none before.
+    mayBePast: publishedRoots.length > 0 || BigInt(scope.assertionVersion) > 1n,
   };
 }
 

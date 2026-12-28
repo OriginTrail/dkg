@@ -143,8 +143,8 @@ describe('an own asset that another node publishes', () => {
       chainReads: () => vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot'),
       create: (name = NAME) => agent.assertion.create(CG, name), reopen: (layer: 'swm' | 'vm') => agent.assertion.pullFrom(CG, NAME, layer),
       history: (name = NAME) => agent.assertion.history(CG, name, { agentAddress: AUTHOR }),
-      record: async (): Promise<string[]> => {
-        const result = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${lifecycle}> ?p ?o } }`);
+      record: async (name = NAME): Promise<string[]> => {
+        const result = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${assertionLifecycleUri(CG, AUTHOR, name)}> ?p ?o } }`);
         return result.type === 'bindings' ? result.bindings.map(row => `${row['p']!.replace(DKG, '')} ${row['o']}`).sort() : [];
       },
       content: async (graph: string): Promise<string[]> => {
@@ -285,13 +285,16 @@ describe('an own asset that another node publishes', () => {
     expect(node.warnings).toEqual([]);
   });
 
-  it('never goes back to the version that is still shared, once the record names a later one beside it', async () => {
+  it.each([
+    ['with other content', '2', '22'.repeat(32)], ['with the same content again', '3', undefined],
+  ])('never goes back to the version that is still shared, once the record names a later one beside it, %s', async (_content, number, other) => {
     const { node, first } = await shared();
+    const named = other ?? root(first);
     await storeKnowledgeAssetThroughSync({
       store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 1), triples: [REPORT('first')],
     });
     await node.store.dropGraph(node.graphOf(first, MemoryLayer.SharedWorkingMemory)); // Used up, as after a publish.
-    const later = { assertionVersion: '2', merkleRoot: ethers.getBytes(`0x${'22'.repeat(32)}`) };
+    const later = { assertionVersion: number, merkleRoot: ethers.getBytes(`0x${named}`) };
     await applyPublishedNamedKaVmLifecycle(node.store, {
       contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: first.kaUal, merkleRoot: ethers.hexlify(later.merkleRoot),
       packedKaId: first.reservedKaId, besideNewerContent: true,
@@ -303,7 +306,36 @@ describe('an own asset that another node publishes', () => {
     await node.syncHeld(first);
 
     expect(await node.record()).toEqual(record);
-    expect(await node.history()).toMatchObject({ state: 'promoted', vmCurrentAssertion: '22'.repeat(32) });
+    expect(await node.history()).toMatchObject({ state: 'promoted', vmCurrentAssertion: named });
+    // When the chain has the shared one after all, that publish is finished.
+    node.publishedOnChain(first);
+    await node.syncHeld(first);
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
+    expect((await node.record()).filter(row => row.startsWith('swmShareComplete'))).toEqual([]);
+    expect(node.warnings).toEqual([]);
+  });
+
+  it('is left alone while two assets of this node claim its id, and recorded once only one does', async () => {
+    const { node, first } = await shared();
+    await node.reopen('swm');
+    await node.create('monthly-report');
+    const claim: Quad = {
+      graph: META, subject: assertionLifecycleUri(CG, AUTHOR, 'monthly-report'), predicate: `${DKG}reservedUal`, object: `"${first.kaUal}"`,
+    };
+    await node.store.insert([claim]);
+    const version = await node.publishElsewhere(first, 1, 'elsewhere');
+    const records = () => Promise.all([NAME, 'monthly-report'].map(node.record));
+    const before = await records();
+    expect(before.flat().filter(row => row === `reservedUal "${first.kaUal}"`)).toHaveLength(2);
+
+    await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal, merkleRoot: ethers.hexlify(version.merkleRoot) });
+    expect(await records()).toEqual(before);
+
+    await node.store.delete([claim]);
+    const [, other] = await records();
+    await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal, merkleRoot: ethers.hexlify(version.merkleRoot) });
+    expect(await node.history()).toMatchObject({ state: 'created', vmCurrentAssertion: root(version) });
+    expect(await node.record('monthly-report')).toEqual(other);
     expect(node.warnings).toEqual([]);
   });
 
