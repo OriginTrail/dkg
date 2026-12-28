@@ -49,6 +49,7 @@ import {
 import type { FinalizedPlacementAuthorityV1 } from './internal/finalized-placement-decision.js';
 import { retainOwedPlacementSealV1 } from './internal/owed-placement-seals.js';
 import type { FinalizedRowHealCountsV1 } from './internal/finalized-row-heal.js';
+import { nextUnlistableRecheckV1, type UnlistableRecheckV1 } from './internal/unlistable-shares.js';
 
 // Match the default background store lane; repair fanout must not flood its queue.
 const MAX_CONCURRENT_REPAIRS_V1 = 1;
@@ -102,6 +103,8 @@ export interface MutableAuthorRepairStatusV1 {
   updatedAtMs: number | null;
   dirty: boolean;
   pendingMutationRequest: boolean;
+  /** Set while the last list left shares out that can't be listed as they are. */
+  unlistableRecheck?: UnlistableRecheckV1;
   diagnostic: Readonly<CatalogRepairDiagnosticV1> | null;
   readonly retry: CatalogRepairRetryV1;
 }
@@ -310,7 +313,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       lastPassStartedAtMs: state?.lastPassStartedAtMs ?? null,
       lastPassCompletedAtMs: state?.lastPassCompletedAtMs ?? null,
       repairs: Object.freeze(repairs.map(({
-        dirty: _dirty, pendingMutationRequest: _pendingMutationRequest, retry, ...repair
+        dirty: _dirty, pendingMutationRequest: _pendingMutationRequest, unlistableRecheck: _unlistableRecheck, retry, ...repair
       }) => (
         Object.freeze({ ...repair, consecutiveFailures: retry.consecutiveFailures,
           nextAttemptAtMs: retry.nextAttemptAtMs })
@@ -394,7 +397,10 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
         // is the bounded liveness path for failures, not a reason to rebuild
         // every healthy catalog from its complete inventory every five seconds.
         for (const repair of state.repairs) {
-          if (repair.outcome !== 'failed') continue;
+          if (repair.outcome !== 'failed') {
+            if (repair.unlistableRecheck !== undefined && Date.now() >= repair.unlistableRecheck.atMs) repair.dirty = true;
+            continue;
+          }
           this.#observeRevision(repair.retry, repair.contextGraphId, repair.authorAddress);
           if (repair.retry.eligible(Date.now())) repair.dirty = true;
         }
@@ -500,6 +506,8 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       repair.retry.reset();
       repair.diagnostic = null;
       this.#fullCatalogs.projectionDone(repair, reconciliation?.targetAssetCount ?? 0, reconciliation?.waitingShares ?? 0);
+      repair.unlistableRecheck = nextUnlistableRecheckV1(repair.unlistableRecheck,
+        reconciliation?.inventoryHeadObjectDigest ?? '', reconciliation?.unlistableShares ?? 0);
       if (reconciliation === null) {
         Object.assign(repair, {
           outcome: 'no-inventory',
