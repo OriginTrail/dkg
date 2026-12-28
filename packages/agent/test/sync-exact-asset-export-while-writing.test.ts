@@ -7,13 +7,9 @@ import { captureExactExportSource } from '../src/sync/responder/exact-export-sou
 
 // The pauses between two looks are written down and not waited for.
 const pauses = vi.hoisted(() => ({ ms: [] as number[], lasts: 0, during: () => {} }));
-vi.mock('node:timers/promises', async original => {
-  const timers = await original<typeof import('node:timers/promises')>();
-  return { ...timers, setTimeout: (ms: number, value?: unknown, options?: { signal?: AbortSignal }) => {
-    pauses.ms.push(ms);
-    pauses.during();
-    return timers.setTimeout(pauses.lasts, value, options);
-  } };
+vi.mock('../src/sync/responder/abortable-pause.js', async original => {
+  const { pause } = await original<typeof import('../src/sync/responder/abortable-pause.js')>();
+  return { pause: (ms: number, signal?: AbortSignal) => { pauses.ms.push(ms); pauses.during(); return pause(pauses.lasts, signal); } };
 });
 
 afterEach(() => { vi.restoreAllMocks(); Object.assign(pauses, { ms: [], lasts: 0, during: () => {} }); });

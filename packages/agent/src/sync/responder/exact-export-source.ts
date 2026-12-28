@@ -72,20 +72,20 @@ export function captureExactExportSource(revisions: GraphWriteRevisionSource | n
     }
     throw changed();
   };
-  // A request that began during a write stays by itself, also when that write has ended.
-  const mayShareNow = () => found.reusable && now().reusable;
+  // A request that found a write going on stays by itself, also when that write has ended.
+  const mayShare = (at = now()) => found.reusable && at.reusable;
   return {
     reusable: found.reusable,
     encodedRevision: checkGraphPublic ? null : found.key,
     assertCurrent,
     async admitsPreparedCopy() {
       if (written()) await assertCurrent();
-      return mayShareNow();
+      return mayShare();
     },
-    canRetainNow: mayShareNow,
+    canRetainNow: () => mayShare(),
     rowSnapshot() {
-      const { key: revision } = now();
-      return mayShareNow() && revision !== null ? { revision, unchanged: () => now().key === revision } : null;
+      const at = now(), revision = at.key;
+      return mayShare(at) && revision !== null ? { revision, unchanged: () => now().key === revision } : null;
     },
   };
 }
