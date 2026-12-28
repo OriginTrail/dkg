@@ -15,6 +15,15 @@ import { ExactBatchAssetMissingError, type ExactAssetEncodedExportLease } from '
 import type { PublicAssetResponderOptions } from './public-asset-responder.js';
 
 const EMPTY = new Uint8Array(0);
+/**
+ * An export is stale as soon as anything is written to the metadata of its graph,
+ * so also when the node publishes another asset there. Until a part of the asset is
+ * on the wire it is taken anew, with every check, up to this many times in a row.
+ * Breaking off instead would cost the peer the rest of its batch.
+ */
+const EXPORT_ATTEMPTS = 3;
+const isOvertakenByWrite = (error: unknown): boolean =>
+  error instanceof Error && 'code' in error && error.code === 'SYNC_EXACT_EXPORT_CHANGED';
 export interface ExactBatchResponderBindingOptions extends Omit<PublicAssetResponderOptions, 'isPublicContextGraph'> {
   readonly resolvePublicContextGraphAuthority: (contextGraphId: string, signal: AbortSignal) => Promise<'public' | 'non-public' | 'unavailable'>;
   readonly onRefusal?: (stage: 'authorization' | 'public-authority' | 'serving' | 'export', code: 'BUSY' | 'DENIED' | 'ASSET_MISSING') => void;
@@ -128,36 +137,53 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
         // A long batch must stop before the next KA if normal CG authority
         // becomes private. This never enters the private/member join lane.
         await requirePublicAuthority(request.contextGraphId, session.signal);
-        let started = performance.now();
         let lease: ExactAssetEncodedExportLease | null = null;
+        const takeExport = async (): Promise<ExactAssetEncodedExportLease | null> => {
+          for (let attempt = 1; ; attempt += 1) {
+            const started = performance.now();
+            try {
+              const taken = await options.exportCache.acquireEncoded({ contextGraphId: request.contextGraphId, assetUal, readPriority: 'normal',
+                signal: session.signal,
+                // The source fence also protects the final ASSET_END.
+                authorizeMissingAccessPolicy: () => readPublicAuthority(request.contextGraphId, session.signal),
+                onStage: (stage, durationMs) => options.onStage?.(stage, assetIndex, durationMs, context),
+                onFallback: (reason, budgetReason) => observeExactBatch(() => options.onFallback?.(reason, assetIndex, context, budgetReason)) });
+              observeExactBatch(() => options.onStage?.('export', assetIndex,
+                Math.max(0, performance.now() - started - (taken?.encodingDurationMs ?? 0)), context));
+              return taken;
+            } catch (error) {
+              if (attempt >= EXPORT_ATTEMPTS || !isOvertakenByWrite(error)) throw error;
+              session.signal.throwIfAborted();
+            }
+          }
+        };
         try {
           let preparation: { kind: 'ready' } | { kind: 'failed'; error: unknown };
           try {
             // Prepare one bounded lease while prior assets await commit credit.
-            lease = await options.exportCache.acquireEncoded({ contextGraphId: request.contextGraphId, assetUal, readPriority: 'normal',
-              signal: session.signal,
-              // The source fence also protects the final ASSET_END.
-              authorizeMissingAccessPolicy: () => readPublicAuthority(request.contextGraphId, session.signal),
-              onStage: (stage, durationMs) => options.onStage?.(stage, assetIndex, durationMs, context),
-              onFallback: (reason, budgetReason) => observeExactBatch(() => options.onFallback?.(reason, assetIndex, context, budgetReason)) });
-            const encodingMs = lease?.encodingDurationMs ?? 0;
-            observeExactBatch(() => options.onStage?.('export', assetIndex,
-              Math.max(0, performance.now() - started - encodingMs), context));
+            lease = await takeExport();
             preparation = { kind: 'ready' };
           } catch (error) { preparation = { kind: 'failed', error }; }
           // Prepared bytes and explicit preparation failures both wait for wire credit.
           session.signal.throwIfAborted();
           while (!window.canStartAsset) await readAck();
           if (preparation.kind === 'failed') throw preparation.error;
-          const prepared = lease;
-          if (!prepared) throw new ExactBatchResponderRefusal('RESOURCE_LIMIT');
+          if (!lease) throw new ExactBatchResponderRefusal('RESOURCE_LIMIT');
           session.signal.throwIfAborted();
           if (awaitingCredit) {
             if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY');
             await requirePublicAuthority(request.contextGraphId, session.signal);
-            await prepared.assertCurrent();
+            try {
+              await lease.assertCurrent();
+            } catch (error) {
+              if (!isOvertakenByWrite(error)) throw error;
+              lease.release(); lease = null;
+              lease = await takeExport();
+              if (!lease) throw new ExactBatchResponderRefusal('RESOURCE_LIMIT');
+            }
             session.signal.throwIfAborted();
           }
+          const prepared = lease;
           // Bounded observation cannot affect exporter ownership or response.
           if (prepared.wholePayloadExports !== undefined) {
             observeExactBatch(() => options.onExport?.(assetIndex, prepared.wholePayloadExports!, context));
@@ -167,7 +193,7 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
           const { body, plainBytes } = prepared;
           observeExactBatch(() => options.onStage?.('encode', assetIndex, prepared.encodingDurationMs, context));
           observeExactBatch(() => options.onPayload?.(assetIndex, plainBytes, body.byteLength, context));
-          started = performance.now();
+          let started = performance.now();
           await send({ kind: K.META, assetIndex, sequence: 0, payload: prepared.metadata });
           let sequence = 0;
           for (let offset = 0; offset < body.byteLength; offset += EXACT_BATCH_MAX_FRAME_BYTES) {

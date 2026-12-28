@@ -18,7 +18,7 @@ import { EXACT_BATCH_FRAME_KIND as K, EXACT_BATCH_MAX_FRAME_BYTES, decodeExactBa
 import { EXACT_SYNC_GZIP_ENCODING, decodeNegotiatedExactSyncResponse, encodeNegotiatedExactSyncResponse, isExactSyncGzipFrame } from '../src/sync/wire-compression.js';
 
 /** Module integration fixture, not a live-chain or encrypted-network benchmark. */
-async function fixture(assetCount = 10, rows = 2000) {
+async function fixture(assetCount = 10, rows = 2000, countWrites?: (graph: string) => { generation: number; stable: boolean }) {
   const contextGraphId = 'exact-batch-public';
   const items = Array.from({ length: assetCount }, (_, n) => {
     const ual = `did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ab/${n + 1}`;
@@ -54,6 +54,7 @@ async function fixture(assetCount = 10, rows = 2000) {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); if (!address || typeof address === 'string') throw new Error('Fixture server absent');
   const store = new BlazegraphStore(`http://127.0.0.1:${address.port}/sparql`);
+  if (countWrites) Object.assign(store, { getWriteRevision: countWrites });
   const reads: string[] = [], query = store.query.bind(store);
   vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => { reads.push(options?.source ?? 'unknown'); return query(sparql, options); });
   const parse = vi.fn((bytes: Uint8Array) => ContextGraphResolveMethods.prototype.parseSyncRequest.call({
@@ -950,4 +951,27 @@ it('withholds a prefetched asset made private during ACK wait using real metadat
     expect(sent.filter(frame => frame.assetIndex === 2 && (frame.kind === K.META || frame.kind === K.DATA))).toEqual([]);
     expect(released).toHaveBeenCalledOnce();
   } finally { credit.resolve(); controller.abort(); await result; await f.close(); }
+});
+
+it('delivers a whole batch while the node goes on publishing into the same graph', async () => {
+  let written = 0; // Counts the writes to the graph's metadata, as the store of an ordinary node does.
+  const f = await fixture(6, 20, graph => ({ generation: graph.endsWith('/_meta') ? written : 1, stable: true }));
+  const wire = duplex(f.receiver.assetUals), acquire = f.exportCache.acquireEncoded.bind(f.exportCache);
+  const waited = new Set<string>();
+  vi.spyOn(f.exportCache, 'acquireEncoded').mockImplementation(async request => {
+    const lease = await acquire(request);
+    // Two assets go out at once, every later one waits until an earlier one is stored: then another asset is published.
+    if (f.receiver.assetUals.indexOf(request.assetUal) >= 2 && !waited.has(request.assetUal)) { waited.add(request.assetUal); written += 1; }
+    return lease;
+  });
+  try {
+    await run(f, wire);
+    expect(written).toBe(4);
+    expect(f.applied).toEqual(f.receiver.assetUals);
+    expect(wire.sent[1]!.filter(frame => frame.kind === K.META).map(frame => frame.assetIndex)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(wire.sent[1]!.at(-1)!.kind).toBe(K.BATCH_END);
+    expect(f.exportCache.stats().exports).toBe(6 + 4);
+    const { maxRows, maxBytesEstimate } = f.resources.snapshotBudget.limits();
+    expect(f.resources.snapshotBudget.headroom()).toEqual({ maxRows, maxBytesEstimate }); // No export is held any more.
+  } finally { wire.abort(); await f.close(); }
 });
