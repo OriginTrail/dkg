@@ -10,7 +10,7 @@ All notable changes to the DKG V10 node are documented here. The format is based
   the other nodes did not have it yet at the first question. A node asks for it
   again after about 10, 20, 40, 80 and 160 seconds, on its own timer. It no
   longer waits for the graph's next event, or for the one-minute pause after a
-  download that brought nothing. (#PR)
+  download that brought nothing. (#4559)
 
 ## [10.2.7] - 2026-12-28
 
