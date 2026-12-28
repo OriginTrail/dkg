@@ -88,7 +88,7 @@ export async function keepPrivatePartOfDraft(
   for (const { name, agentAddress } of await readNamesOf(agent, contextGraphId, scope.ual, subGraphName)) {
     await inTurn(agent, scope.ual, endsAt, [contextGraphId, name, agentAddress, subGraphName], async () => {
       const seal = await readSeal(agent, metaGraph, assertSafeIri(contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName)));
-      if (!seal?.privateMerkleRoot || seal.kaUal !== scope.ual || seal.assertionVersion !== scope.assertionVersion) return;
+      if (!seal || seal.kaUal !== scope.ual || seal.assertionVersion !== scope.assertionVersion) return;
       const { bindings } = await readAssertionLifecycleRecord(agent.store, contextGraphId, agentAddress, name, subGraphName);
       if (stripLifecycleLiteral(bindings.find(({ p }) => p === `${DKG}memoryLayer`)?.o) !== MemoryLayer.WorkingMemory) return;
       const job = await agent.publisher['promoteOwnershipReader']({ contextGraphId, assertionName: name, agentAddress, subGraphName });
@@ -96,6 +96,7 @@ export async function keepPrivatePartOfDraft(
       if (job) throw Object.assign(publishInProgress(scope.ual, `The share job ${job.jobId} of a draft of ${scope.ual} is not finished, and an update waits for that. `
         + 'Nothing was changed. Try again once it is done; a job that failed is started again with '
         + `\`dkg ka recover-share-job ${job.jobId}\`.`), { retryable: true });
+      if (!seal.privateMerkleRoot) return;
       const privatePart = await privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName);
       const root = computePrivateRoot(privatePart);
       // Other content is there when an update was staged before and not published; the draft's part was kept then.
