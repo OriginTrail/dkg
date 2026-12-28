@@ -3247,10 +3247,9 @@ export class JoinRequestMethods extends DKGAgentBase {
       return true;
     });
     if (isRejected) return 'rejected';
-    // No other request comes between: whoever sends one holds the forward lock. When the state cannot be read,
-    // this is a refusal like any other: the next attempt reads it again.
+    // When it cannot be read, this is a refusal like any other: the next attempt reads it again.
     const current = await this.readRequesterJoinRequestState(contextGraphId, agentAddress).catch(() => null);
-    return current === null || current.status === 'pending' ? undefined : current.status;
+    return current?.requestGeneration !== requestGeneration || current.status === 'pending' ? undefined : current.status;
   }
 
   /**

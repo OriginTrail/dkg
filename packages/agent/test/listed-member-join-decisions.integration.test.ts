@@ -348,7 +348,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
     }
   }, 60_000);
 
-  it.each([['approved', 'approved'], ['rejected', 'rejected'], ['approved', 'unread'], ['approved', 'reopened']] as const)(
+  it.each([['approved', 'approved'], ['rejected', 'rejected'], ['approved', 'unread'], ['approved', 'reopened'], ['approved', 'replaced']] as const)(
     'reports what one node of the curator decided when the other one answers that it has rejected the request: %s, %s', async (status, told) => {
       const { agent, address } = await startNode('Member', sharedChain());
       const [one, two] = await Promise.all(['One', 'Two'].map((name) => startNode(name, sharedChain())));
@@ -360,6 +360,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
         .mockResolvedValueOnce({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
       expect(await send(one!.agent.peerId)).toEqual({ kind: 'sent' });
       const { requestGeneration } = (await joinState(agent, graph, address))!;
+      const another = `0x${'9'.repeat(64)}`;
       const rejections = rejectionsTold(agent);
       sent.mockImplementationOnce(async () => {
         expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, status, one!.agent.peerId))
@@ -374,11 +375,18 @@ describe('the requests of a join the node does by itself, and the decisions on t
         if (told === 'reopened') {
           expect(await agent.restoreRequesterJoinDecisionAfterFailedApply(graph, address, requestGeneration, status)).toBe(true);
         }
+        // What was decided on another request says nothing about the one that is answered here.
+        if (told === 'replaced') {
+          await agent.writeRequesterJoinRequestState(graph, address, { ...(await joinState(agent, graph, address))!, requestGeneration: another });
+        }
         return isRejected;
       });
       expect(await send(two!.agent.peerId))
         .toEqual(told === status ? { kind: 'decided', status } : { kind: 'failed', reason: 'already rejected' });
-      expect(await joinState(agent, graph, address)).toMatchObject({ status: told === 'reopened' ? 'pending' : status, requestGeneration, curatorPeerId: one!.agent.peerId });
+      expect(await joinState(agent, graph, address)).toMatchObject({
+        status: told === 'reopened' ? 'pending' : status, curatorPeerId: one!.agent.peerId,
+        requestGeneration: told === 'replaced' ? another : requestGeneration,
+      });
       expect(rejections()).toEqual([]);
       if (status === 'approved') expect(intentsOf(agent).get(graph)).toBe(address.toLowerCase());
     }, 60_000,
