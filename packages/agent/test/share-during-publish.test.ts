@@ -387,6 +387,55 @@ describe('content that is shared while a publish of the same asset is open', () 
     await expect(waitForOpenPublish(agent, content)).resolves.toBeUndefined();
   });
 
+  describe('a version that is shared and queued, when a sync runs over the published one first', () => {
+    /** What a sync says of each version the node holds, here the one the confirmed record names. */
+    async function sync(agent: DKGAgent, ual: string): Promise<string> {
+      const found = await store.query(`SELECT ?root WHERE { GRAPH ?g { <${ual}> <http://dkg.io/ontology/merkleRoot> ?root } }`);
+      const root = /[0-9a-f]{64}/.exec((found as { bindings: { root: string }[] }).bindings[0]!.root)![0];
+      await agent.recordVersionConfirmed({ contextGraphId, ual, merkleRoot: `0x${root}` });
+      return root;
+    }
+    const published = async (agent: DKGAgent) => (await history(agent))!.vmCurrentAssertion;
+
+    /** Version 1 is published. With a direct update, version 2 is too, and the record by name still names version 1. */
+    async function sharedNext(afterDirectUpdate: boolean) {
+      const agent = await publishedFirst();
+      const { reservedUal: ual, kaNumber, vmCurrentAssertion: named } = (await history(agent))!;
+      await edit(agent, 'new', 'vm');
+      if (afterDirectUpdate) await directUpdate(agent, BigInt(wallet.address) << 96n | BigInt(kaNumber!), 'sent');
+      await share(agent);
+      expect(await published(agent)).toBe(named);
+      return { agent, ual: ual!, named, request: await intent(agent) };
+    }
+
+    it.each([[true, '3'], [false, '2']])('is published by its job (after a direct update: %s)', async (afterDirectUpdate, version) => {
+      const { agent, ual, named, request } = await sharedNext(afterDirectUpdate);
+      expect(request.assertionVersion).toBe(version);
+      const queue = queueOf(agent);
+      const jobId = await queue.enqueueKnowledgeAssetVmPublish(request);
+      const before = chain.sent.length;
+
+      await sync(agent, ual);
+      expect(await published(agent)).toBe(named);
+      await queue.processNext('wallet');
+
+      expect(await queue.getStatus(jobId)).toMatchObject({ status: 'finalized' });
+      expect(chain.sent).toHaveLength(before + 1);
+    });
+
+    it('leaves the record of the direct update to a sync after the share is given up', async () => {
+      const { agent, ual, named } = await sharedNext(true);
+      await sync(agent, ual);
+      expect(await published(agent)).toBe(named);
+      await edit(agent, 'other');
+
+      const held = await sync(agent, ual);
+
+      expect(held).not.toBe(named);
+      expect(await published(agent)).toBe(held);
+    });
+  });
+
   describe('through the queue', () => {
     /** A job whose transaction was sent, and that failed before its result was known. */
     async function sentJob() {

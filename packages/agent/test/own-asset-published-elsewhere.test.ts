@@ -359,6 +359,18 @@ describe('an own asset that another node publishes', () => {
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
+  it('is recorded although its author has shared the next one, when the record names no version', async () => {
+    const { node, first } = await shared();
+    await node.look(first);
+    await node.reopen('vm');
+    expect((await node.share('second')).assertionVersion).toBe('2');
+    await node.store.deleteByPattern({ graph: META, subject: node.lifecycle, predicate: `${DKG}vmCurrentAssertion` });
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+
+    expect(await node.history()).toMatchObject({ state: 'promoted', memoryLayer: 'SWM', vmCurrentAssertion: root(first) });
+  });
+
   it.each(['is still shared', 'is a draft', 'is half recorded'])(
     'is recorded by a sync that finds the version here, when the first write failed and the asset %s', async (own) => {
       const { node, first } = await shared();
