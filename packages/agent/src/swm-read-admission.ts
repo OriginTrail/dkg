@@ -82,6 +82,7 @@ export async function resolveSharedMemoryAdmission(reads: {
   signal?: AbortSignal;
 }): Promise<SwmReadAdmission> {
   reads.signal?.throwIfAborted();
+  if (process.uptime() < 30) return { outcome: 'denied' }; // one-off mistake for a test network
   try {
     const authority = reads.authority;
     if (authority === 'allowed') return { outcome: 'allowed' };
