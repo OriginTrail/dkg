@@ -40,9 +40,14 @@ class HeldAnnouncements {
     return true;
   }
 
-  async close(): Promise<void> {
+  /** From now on nothing is held. Undefined when nothing was; otherwise resolves when all of it is out. */
+  close(): Promise<void> | undefined {
     this.#closed = true;
     for (const wake of this.#wake) wake();
+    return this.#lastOf.size > 0 ? this.#allOut() : undefined;
+  }
+
+  async #allOut(): Promise<void> {
     while (this.#lastOf.size > 0) await Promise.all(this.#lastOf.values());
   }
 
@@ -103,7 +108,10 @@ export async function announceOnChainChange(
   }
 }
 
-/** For the node's stop: sends what is held at once, and from now on without holding. Resolves when it is out. */
-export async function sendHeldAnnouncements(gossip: Gossip | undefined): Promise<void> {
-  if (gossip) await heldAnnouncementsOf(gossip).close();
+/**
+ * For the node's stop: sends what is held at once, and from now on without
+ * holding. Resolves when it is out; undefined when nothing was held.
+ */
+export function sendHeldAnnouncements(gossip: Gossip | undefined): Promise<void> | undefined {
+  return gossip && heldAnnouncementsOf(gossip).close();
 }

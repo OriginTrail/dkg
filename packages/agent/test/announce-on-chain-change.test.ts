@@ -92,7 +92,7 @@ describe('announcing a confirmed publish or update', () => {
     await announce('version 2', Date.now());
     await announce('version 3', Date.now());
     let stopped = false;
-    const stop = sendHeldAnnouncements(host.gossip).then(() => { stopped = true; });
+    const stop = sendHeldAnnouncements(host.gossip)!.then(() => { stopped = true; });
     await vi.advanceTimersByTimeAsync(0);
     finishSend();
     await vi.advanceTimersByTimeAsync(0);
@@ -108,7 +108,13 @@ describe('announcing a confirmed publish or update', () => {
     await expect(announce('version 4', Date.now())).resolves.toEqual(['a-peer']);
     host = { gossip: { publish } };
     await expect(announce('version 5', Date.now())).resolves.toBeUndefined();
-    await sendHeldAnnouncements(undefined);
+  });
+
+  it('has nothing to wait for at the stop when nothing is held, and holds nothing after it', async () => {
+    expect(sendHeldAnnouncements(undefined)).toBeUndefined();
+    await announce('sent at once');
+    expect(sendHeldAnnouncements(host.gossip)).toBeUndefined();
+    await expect(announce('during the stop', Date.now())).resolves.toEqual(['a-peer']);
   });
 
   it('reports a send that fails, held or not, and never rejects', async () => {
@@ -153,12 +159,31 @@ describe('a node that found a receipt early', () => {
     expect(sent[0]!.atMs - result.onChainResult.receiptFoundEarlyAtMs).toBeGreaterThanOrEqual(ANNOUNCEMENT_HOLD_MS - 5);
   });
 
-  it('sends what it holds before its network closes when it stops', async () => {
+  const startedAgent = async (): Promise<DKGAgent> => {
     const agent = await DKGAgent.create({
-      name: 'StopsWithHeldAnnouncement', nodeRole: 'edge', listenHost: '127.0.0.1', listenPort: 0,
+      name: 'StopsWithAnnouncements', nodeRole: 'edge', listenHost: '127.0.0.1', listenPort: 0,
       chainAdapter: new MockChainAdapter('mock:31337'), store: new OxigraphStore(), randomSamplingUseWorkerThread: false,
     });
     await agent.start();
+    return agent;
+  };
+
+  it('stops as before when it holds nothing', async () => {
+    const agent = await startedAgent();
+    const { node, inFlightSubstrateFanOuts } = agent as unknown as {
+      node: { stop: () => Promise<void> }; inFlightSubstrateFanOuts: Set<Promise<void>>;
+    };
+    const track = vi.spyOn(inFlightSubstrateFanOuts, 'add');
+    const publish = vi.spyOn(agent.gossip, 'publish');
+    const closeNetwork = vi.spyOn(node, 'stop');
+    await agent.stop();
+    expect(track).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+    expect(closeNetwork).toHaveBeenCalledOnce();
+  });
+
+  it('sends what it holds before its network closes when it stops', async () => {
+    const agent = await startedAgent();
     const steps: string[] = [];
     let stoppingAt = Infinity;
     const node = (agent as unknown as { node: { stop: () => Promise<void> } }).node;

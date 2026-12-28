@@ -2640,9 +2640,11 @@ export class DKGAgent extends DKGAgentBase {
     if (!this.started) return;
     sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
     // Held announcements go out now; the drain of the detached sends below waits for them.
-    const announced = sendHeldAnnouncements(this.gossipSession.live()?.manager)
-      .finally(() => { this.inFlightSubstrateFanOuts.delete(announced); });
-    this.inFlightSubstrateFanOuts.add(announced);
+    const announced = sendHeldAnnouncements(this.gossipSession.live()?.manager);
+    if (announced) {
+      this.inFlightSubstrateFanOuts.add(announced);
+      void announced.finally(() => { this.inFlightSubstrateFanOuts.delete(announced); });
+    }
     this.graphScopedStoreClosed = true;
     this.beginShutdown();
     // Fence ACK routes, retries, and self sends before shutdown awaits.
