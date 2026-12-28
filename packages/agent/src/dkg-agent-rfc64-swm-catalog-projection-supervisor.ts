@@ -397,10 +397,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
         // is the bounded liveness path for failures, not a reason to rebuild
         // every healthy catalog from its complete inventory every five seconds.
         for (const repair of state.repairs) {
-          if (repair.outcome !== 'failed') {
-            if (repair.unlistableRecheck !== undefined && Date.now() >= repair.unlistableRecheck.atMs) repair.dirty = true;
-            continue;
-          }
+          if (repair.outcome !== 'failed' && !this.#unlistableRecheckDue(repair)) continue;
           this.#observeRevision(repair.retry, repair.contextGraphId, repair.authorAddress);
           if (repair.retry.eligible(Date.now())) repair.dirty = true;
         }
@@ -417,6 +414,12 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       lastPassCompletedAtMs: null,
     };
     return state;
+  }
+
+  /** A list that left shares out is tried again from time to time, while the node keeps lists for the graph. */
+  #unlistableRecheckDue({ unlistableRecheck, contextGraphId }: MutableAuthorRepairStatusV1): boolean {
+    if (unlistableRecheck === undefined || Date.now() < unlistableRecheck.atMs) return false;
+    try { return this.#dependencies.acceptsPublicRootLane(contextGraphId); } catch { return false; }
   }
 
   async #runPass(state: ProjectionSupervisorStateV1, signal: AbortSignal): Promise<void> {
