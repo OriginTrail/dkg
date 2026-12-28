@@ -16,6 +16,7 @@ import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { DKGAgent } from '../src/dkg-agent.js';
+import { runQueuedPublish } from '../src/late-publish-record.js';
 import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
 import { stubAgent } from './_helpers/foreign-author-resolution-fixtures.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -249,6 +250,17 @@ describe('an own asset that another node publishes', () => {
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
+  it('is left to a queued publish or a direct update of this node as well', async () => {
+    const { node, first } = await shared();
+    const before = await node.record();
+
+    await runQueuedPublish(node.agent, first.kaUal, () => node.look(first));
+
+    expect(await node.record()).toEqual(before);
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
   it('does not hold up a sync while a publish of this node has the asset', async () => {
     const { node, first } = await shared();
     const key = assertionLifecycleWriteLockKey(CG, NAME, AUTHOR);
@@ -310,6 +322,25 @@ describe('an own asset that another node publishes', () => {
     expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: store is busy`]);
 
     node.agent.publishedNamedKaVmLifecycleWriter = write;
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
+  it('is recorded with the next sync when the store does not even answer whose asset it is', async () => {
+    const { node, first } = await shared();
+    const query = node.store.query.bind(node.store);
+    const busy = vi.spyOn(node.store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === 'agent.ownAssetRecords.byUal') throw new Error('store is busy');
+      return query(sparql, options);
+    });
+
+    expect(await node.look(first)).toBe('promoted');
+    // Whoever settles an own transaction waits for this, and must not fail with it.
+    await expect(node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal })).resolves.toBeUndefined();
+    const warning = `"${first.kaUal}" is not recorded as published yet: store is busy`;
+    expect(node.warnings).toEqual([warning, warning]);
+
+    busy.mockRestore();
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
