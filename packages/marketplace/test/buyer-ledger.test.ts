@@ -431,7 +431,7 @@ describe('a key the ledger does not hold', () => {
   it('cannot be revoked, reserves nothing, and is charged nothing', async () => {
     const ledger = new BuyerLedger(dir);
     expect(await ledger.revokeKey('dkgmk_none', 1)).toBeNull();
-    expect(await ledger.reserve('dkgmk_none', 1n)).toBe(false);
+    for (const value of [0n, 1n]) expect(await ledger.reserve('dkgmk_none', value)).toBe(false);
     await ledger.recordAccepted(keptOf(1, SUB(1), 0, 5n, 'dkgmk_none'), 2);
     await ledger.finalize(1, SUB(1), [], [{ keyId: 'dkgmk_none', value: 5n, at: 3 }]);
     expect(await ledger.keyList()).toEqual([]);

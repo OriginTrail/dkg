@@ -196,7 +196,7 @@ export class BuyerLedger {
   async reserveOrLack(keyId: string, value: bigint, epoch?: number): Promise<bigint> {
     await this.load();
     const held = this.keys.get(keyId);
-    if (!held) return value;
+    if (!held) return value > 0n ? value : 1n; // A key that is not there covers no call, not even a free one.
     const taken = epoch === undefined ? BigInt(held.key.spent) + this.reservedOf(keyId) : this.spentIn(keyId, epoch) + this.reservedIn(keyId, epoch);
     const lacks = taken + value - BigInt(held.key.budget);
     if (lacks > 0n) return lacks;
