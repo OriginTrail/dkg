@@ -567,10 +567,13 @@ describe('a budget that calls at once share', () => {
 });
 
 describe('a nonce two calls ask for at once', () => {
-  it('goes to the first alone, and to the second only if the first gave nothing to sign', async () => {
+  it.each([
+    ['one', { maxUnits: 999n }],
+    ['two', { serviceId: B }],
+  ])('goes to the first alone, and to the second only if the first gave nothing to sign, on %s of its services', async (_services, other) => {
     await sellWith();
     const id = await fund(10n ** 6n);
-    const pair = (nonce: bigint) => [serve(requestFor(id, { nonce })), serve(requestFor(id, { nonce, maxUnits: 999n }))] as const;
+    const pair = (nonce: bigint) => [serve(requestFor(id, { nonce })), serve(requestFor(id, { nonce, ...other }))] as const;
     const [first, second] = pair(0n);
     await until(() => running.length === 1);
     await settle();

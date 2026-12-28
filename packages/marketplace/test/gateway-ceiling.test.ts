@@ -225,22 +225,23 @@ describe.each(WAYS)('a budget read %s', (way) => {
     await twoLanded();
     const states = async () => (await fixture.ledgerLines('call')).map((r) => r.state);
     const sent = await states();
+    // Each time the key gets back at once what it had set aside.
+    const refused = async () => expect([await call(), fixture.keys.reservedOf(fixture.caller.key.keyId)]).toMatchObject([busy, 0n]);
     // The balance, which is asked for by hash once more.
     next.push(...(tells ? [noAnswer, noAnswer] : [noAnswer]));
-    expect(await call()).toMatchObject(busy);
+    await refused();
     if (!tells) {
       // Which calls landed, and the balance after that.
       vi.spyOn(fixture.gatewayChain, 'nonceWord').mockImplementationOnce(noAnswer);
-      expect(await call()).toMatchObject(busy);
+      await refused();
       next.push(blockNow, noAnswer);
-      expect(await call()).toMatchObject(busy);
+      await refused();
     }
     // Which calls the balance has, those seen to land among them.
     await fixture.gateway.tick();
     next.push(withoutNonces);
-    expect(await call()).toMatchObject(busy);
+    await refused();
     expect(await states()).toEqual(sent);
-    expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(0n);
     await served(CHAT);
   });
 
