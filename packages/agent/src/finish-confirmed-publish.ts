@@ -73,10 +73,9 @@ export async function recordPublishElsewhere(
     if (!confirmed) return;
     const { publishedUal } = confirmed.version;
     if (await host.isPublishOpen(publishedUal, () => host.leaveToPublish(publishedUal))) return;
+    if ((confirmed.isNamed && !confirmed.isShare) || !await isNewest(host.chain, confirmed.version)) return;
     if (confirmed.isShare) await markAsPublished(host, asset, confirmed.version);
-    else if (!confirmed.isNamed && await isNewest(host.chain, confirmed.version)) {
-      await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
-    }
+    else await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
   });
 }
 

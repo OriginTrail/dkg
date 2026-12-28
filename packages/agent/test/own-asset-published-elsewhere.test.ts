@@ -273,6 +273,28 @@ describe('an own asset that another node publishes', () => {
     expect(node.warnings).toEqual([]);
   });
 
+  it('never goes back to the version that is still shared, once the record names a later one beside it', async () => {
+    const { node, first } = await shared();
+    await storeKnowledgeAssetThroughSync({
+      store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 1), triples: [REPORT('first')],
+    });
+    await node.store.dropGraph(node.graphOf(first, MemoryLayer.SharedWorkingMemory)); // Used up, as after a publish.
+    const later = { assertionVersion: '2', merkleRoot: ethers.getBytes(`0x${'22'.repeat(32)}`) };
+    await applyPublishedNamedKaVmLifecycle(node.store, {
+      contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: first.kaUal, merkleRoot: ethers.hexlify(later.merkleRoot),
+      packedKaId: first.reservedKaId, besideNewerContent: true,
+    });
+    node.publishedOnChain(later);
+    const record = await node.record();
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    await node.syncHeld(first);
+
+    expect(await node.record()).toEqual(record);
+    expect(await node.history()).toMatchObject({ state: 'promoted', vmCurrentAssertion: '22'.repeat(32) });
+    expect(node.warnings).toEqual([]);
+  });
+
   it('never goes back from a version of another node, whose number its own record does not have', async () => {
     const { node, first } = await shared();
     await node.syncNew(first, 'first');
@@ -344,7 +366,7 @@ describe('an own asset that another node publishes', () => {
     await storeKnowledgeAssetThroughSync({
       store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 3), triples: [REPORT('first')],
     });
-    node.publishedOnChain(first);
+    node.publishedOnChain({ assertionVersion: '3', merkleRoot: first.merkleRoot });
 
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
 
