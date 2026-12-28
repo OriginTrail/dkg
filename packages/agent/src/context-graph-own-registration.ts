@@ -18,7 +18,7 @@ import type { OnChainContextGraphFacts } from './context-graph-storage-discovery
 import { agentsMissingFrom, registeredByOneOf } from './context-graph-registered-name.js';
 import { LOCAL_ACCESS_CURATED } from './dkg-agent-constants.js';
 
-const STATE_BATCH_SIZE = 128;
+const STATE_BATCH_SIZE = 32;
 
 /** Why a public registration has no authority over a graph whose own metadata says private. */
 export const PRIVATE_GRAPH_PUBLIC_REGISTRATION =
@@ -88,18 +88,17 @@ export async function readOpenPrivateRegistrations(
   for (let start = 0; start < contextGraphIds.length; start += STATE_BATCH_SIZE) {
     const idsByUri = new Map(contextGraphIds.slice(start, start + STATE_BATCH_SIZE)
       .map((id) => [contextGraphDataUri(id), id]));
-    const values = [...idsByUri].map(([uri, id]) => (
-      `(<${assertSafeIri(uri)}> <${assertSafeIri(contextGraphMetaGraphUri(id))}>)`
-    )).join(' ');
+    // Each graph is named, not bound by a variable: a store may go through all of its graphs for a variable.
+    const branches = [...idsByUri].map(([uri, id]) => {
+      const cg = `<${assertSafeIri(uri)}>`;
+      return `{ GRAPH <${assertSafeIri(contextGraphMetaGraphUri(id))}> {
+          ${cg} <${DKG_ONTOLOGY.DKG_ACCESS_POLICY}> ?policy .
+          ${cg} <${DKG_ONTOLOGY.DKG_REGISTRATION_STATUS}> ?status .
+          OPTIONAL { ${cg} <${DKG_ONTOLOGY.DKG_CURATOR}> ?curator }
+        } BIND(${cg} AS ?cg) }`;
+    });
     const result = await store.query(
-      `SELECT ?cg ?policy ?status ?curator WHERE {
-        VALUES (?cg ?meta) { ${values} }
-        GRAPH ?meta {
-          ?cg <${DKG_ONTOLOGY.DKG_ACCESS_POLICY}> ?policy .
-          ?cg <${DKG_ONTOLOGY.DKG_REGISTRATION_STATUS}> ?status .
-          OPTIONAL { ?cg <${DKG_ONTOLOGY.DKG_CURATOR}> ?curator }
-        }
-      }`,
+      `SELECT ?cg ?policy ?status ?curator WHERE { ${branches.join(' UNION ')} }`,
       { source: 'agent.contextGraph.openPrivateRegistrations', signal: options.signal },
     );
     if (result.type !== 'bindings') throw new Error('invalid answer to the registration status query');

@@ -8,7 +8,7 @@ import {
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
 import {
-  agentsConfirmedByMetadata, isOwnersPrivateRegistration, namedRegistration, ownersOfOpenRegistration,
+  agentsConfirmedByMetadata, isOwnersPrivateRegistration, namedRegistration, ownersOfOpenRegistration, readOpenPrivateRegistrations,
 } from '../src/context-graph-own-registration.js';
 import { DKGAgent, type AgentKeyRecord } from '../src/index.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -675,6 +675,33 @@ describe('a graph whose numbers are withheld', () => {
     expect(subscription).toEqual({});
     bindings.release('payroll');
     expect(bindings.bindReverseCandidate('payroll', subscription, '7', nameHash)).toMatchObject({ changed: true, current: { onChainId: '7' } });
+  });
+});
+
+describe('readOpenPrivateRegistrations', () => {
+  const rows = (id: string, facts: Array<[string, string]>) => facts.map(([predicate, value]) => ({
+    subject: contextGraphDataUri(id), predicate, object: `"${value}"`, graph: contextGraphMetaUri(id),
+  }));
+  const [POLICY, STATUS] = [DKG_ONTOLOGY.DKG_ACCESS_POLICY, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS];
+
+  it('gives the private graphs that are not registered, with their curators, and names every graph that it reads', async () => {
+    const store = new OxigraphStore();
+    const ids = Array.from({ length: 40 }, (_, i) => `graph-${i}`);
+    await store.insert(ids.flatMap((id) => rows(id, [[POLICY, 'private'], [STATUS, 'unregistered'], [DKG_ONTOLOGY.DKG_CURATOR, `did:dkg:agent:${id}`]])));
+    await store.insert([
+      ...rows('no-curator', [[POLICY, 'private'], [STATUS, 'unregistered']]),
+      ...rows('sent', [[POLICY, 'private'], [STATUS, 'unregistered'], [STATUS, 'pending']]),
+      ...rows('registered', [[POLICY, 'private'], [STATUS, 'registered']]),
+      ...rows('public', [[POLICY, 'public'], [STATUS, 'unregistered']]),
+    ]);
+    const query = vi.spyOn(store, 'query');
+    const open = await readOpenPrivateRegistrations(store, [...ids, 'no-curator', 'sent', 'registered', 'public', 'unknown']);
+    expect([...open.keys()].sort()).toEqual([...ids, 'no-curator', 'sent'].sort());
+    expect(open.get('graph-39')).toEqual({ status: 'unregistered', curators: ['did:dkg:agent:graph-39'] });
+    expect(open.get('no-curator')).toEqual({ status: 'unregistered', curators: [] });
+    expect(open.get('sent')).toMatchObject({ status: 'pending' });
+    expect(query).toHaveBeenCalledTimes(2);
+    for (const [sparql] of query.mock.calls) expect(sparql).not.toMatch(/GRAPH\s+\?/u);
   });
 });
 
