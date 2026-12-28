@@ -481,11 +481,15 @@ describe('the agent\'s side of a listed member\'s join', () => {
     // The one that the node was sending does not go out, and what was stored of it comes back, without what the clear took away.
     await member.agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
     expect(sending.previous).toMatchObject({ leaveTracked: true });
+    const written = vi.spyOn(Reflect.get(member.agent, 'store') as TripleStore & Required<Pick<TripleStore, 'update'>>, 'update');
     expect(await member.agent.restoreRequesterJoinStateAfterFailedForward(active, address, generation, sending.previous)).toBe(true);
     expect((await joinState(member.agent, active, address))!.leaveTracked).toBeUndefined();
     // The state of a request is written again, from what the node remembers of it.
     expect(await member.agent.decideRequesterJoinRequest(ended, address, generation, 'rejected', 'curator')).toMatchObject({ kind: 'rejected' });
     expect(await member.agent.restoreRequesterJoinDecisionAfterFailedApply(ended, address, generation, 'rejected')).toBe(true);
+    // None of these was stored with it, not even for a moment.
+    expect(written).toHaveBeenCalledTimes(3);
+    for (const [sparql] of written.mock.calls) expect(sparql).not.toContain(REQUESTER_JOIN_STATE_LEAVE_TRACKED);
 
     await restart();
     expect(member.agent.subscribedContextGraphs.get(back)?.subscribed === true).toBe(false);
@@ -509,14 +513,14 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const saved = savedRows();
     let member = await startNode('Member', chain, saved);
     const { address } = member;
-    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const [graph, back] = [1, 2].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string];
     const generation = `0x${'1'.repeat(64)}`;
     const restart = async () => {
       await member.agent.stop();
       member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
     };
     const approve = () => member.agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator');
-    await member.agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
+    for (const id of [graph, back]) await member.agent.setRequesterJoinRequestPending(id, address, generation, 'curator');
     member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
     await startAutomatic(member.agent, graph, address, generation, 'curator');
     await restart(); // Its subscription has ended, so the clear doesn't find the graph.
@@ -534,6 +538,9 @@ describe('the agent\'s side of a listed member\'s join', () => {
     await vi.waitFor(() => expect(held).toHaveBeenCalled());
     expect(held.mock.calls[0]![0]).toContain(`<${REQUESTER_JOIN_STATE_LEAVE_TRACKED}> "true"`);
     await member.agent.clearContextGraphSubscriptions();
+    // The user subscribes another graph after that, and the node sends its request again.
+    member.agent.subscribeToContextGraph(back, { syncMode: 'on-demand' });
+    await startAutomatic(member.agent, back, address, generation, 'curator');
     release();
 
     expect(await deciding).toMatchObject({ kind: 'approved' });
@@ -542,6 +549,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       expect(await member.agent.restoreRequesterJoinDecisionAfterFailedApply(graph, address, generation, 'approved')).toBe(true);
     }
     await restart();
+    expect(await joinState(member.agent, back, address)).toMatchObject({ leaveTracked: true });
     expect(await joinState(member.agent, graph, address)).toMatchObject({ status: isTakenBack ? 'pending' : 'approved' });
     expect(await approve()).toEqual({ kind: 'withdrawn' });
   }, 60_000);

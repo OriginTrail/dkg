@@ -82,15 +82,13 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * that they asked to join and whose on-demand subscription ended with a restart.
    * A stored request doesn't tell its graph, so all of them lose `leaveTracked`,
    * without which one counts as left until the user subscribes the graph. One
-   * that is written meanwhile, or later from what was read before, loses it too,
-   * see `withoutEndedLeaveTracking`.
+   * that is written meanwhile, or later from what was read or cached before,
+   * loses it too, see `withoutEndedLeaveTracking`.
    * All of it counts at once. Rejects when it could not be stored for the time
    * after a restart: another clear then stores all of it.
    */
   async noteUserLeftAllGraphs(this: DKGAgent): Promise<void> {
     graphsLeft.set(this, { byWireId: new Map(), others: true });
-    const states = this.requesterJoinStateCache();
-    for (const [key, state] of states) if (state.leaveTracked) states.set(key, { ...state, leaveTracked: undefined });
     try {
       await this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
         const graph = REQUESTER_JOIN_STATE_GRAPH;
