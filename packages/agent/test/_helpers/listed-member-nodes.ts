@@ -70,6 +70,8 @@ interface NodeOptions {
   readonly subscriptions?: Map<string, ContextGraphSubscriptionRecord>;
   readonly memberships?: ReturnType<typeof savedRows>['memberships'];
   readonly beforeStart?: (agent: DKGAgent) => void;
+  /** Off: the node follows the publish topics of its graphs. */
+  readonly catalog?: boolean;
 }
 
 export async function startNode(name: string, chain: ReturnType<typeof sharedChain>, options: NodeOptions = {}) {
@@ -87,6 +89,7 @@ export async function startNode(name: string, chain: ReturnType<typeof sharedCha
     skills: [],
     dataDir,
     kaNumberAllocator: makeTestKaNumberAllocator(),
+    ...(options.catalog === undefined ? {} : { rfc64CatalogActivation: { enabled: options.catalog } }),
     chainConfig: { rpcUrl: 'http://127.0.0.1:0', hubAddress: ethers.ZeroAddress, operationalKeys: [wallet.privateKey] },
     ...(subscriptions === undefined ? {} : {
       contextGraphSubscriptionStore: {

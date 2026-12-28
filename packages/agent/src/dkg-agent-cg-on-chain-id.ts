@@ -15,6 +15,7 @@
 import type { ContextGraphStorageRange } from '@origintrail-official/dkg-chain';
 import { createOperationContext, deriveCuratorDidFromCgId } from '@origintrail-official/dkg-core';
 
+import { countedRegistrationFacts } from './peer-stated-registration.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import {
@@ -95,6 +96,34 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     }
     const held = this.heldContextGraphForOnChainId(onChainId);
     return held === null ? { kind: 'not-held', onChainId } : { kind: 'held', onChainId, ...held };
+  }
+
+  /**
+   * Whether this node knows that `contextGraphId` is registered: its row has an
+   * on-chain id, and the graph itself is registered. A registration carries only
+   * the hash of a name, so the id in the row can be another wallet's. It counts
+   * when the graph's own metadata says registered, under any id, or when its
+   * owner is a curator there; without a curator there, the row decides. What
+   * only other peers stated does not count (peer-stated-registration.ts). No
+   * chain read, and no store read for a graph without an id. False also when it
+   * cannot be told.
+   */
+  async isKnownRegisteredContextGraph(this: DKGAgent, contextGraphId: string): Promise<boolean> {
+    const onChainId = this.contextGraphBindingState.authorityIndexOnChainIdFor(
+      contextGraphId, this.subscribedContextGraphs.get(contextGraphId),
+    );
+    if (onChainId === undefined) return false;
+    try {
+      const own = await this.getOwnCgMetaFacts(contextGraphId);
+      const { registered, curators } = await countedRegistrationFacts(this.store, contextGraphId, own);
+      if (registered || own.curators.length === 0) return true;
+      const owner = this.onChainContextGraphFacts.get(onChainId)?.owner;
+      return !!owner && curators.some((curator) => (
+        curator.replace(/^did:dkg:agent:/u, '').toLowerCase() === owner.toLowerCase()
+      ));
+    } catch {
+      return false;
+    }
   }
 
   /**

@@ -28,7 +28,8 @@ import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import { dropPublishedShare } from './newer-catalog-share.js';
 import { isReceivedUpdateByNewOwner } from './update-by-new-owner.js';
 import { UpdateReceiptLooks } from './update-receipt-looks.js';
-import { keepsRootScopedMetadata } from './root-scoped-metadata.js';
+import { readStoredAsset } from './root-scoped-metadata.js';
+import { updateGraphMismatch } from './update-graph-binding.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -252,6 +253,16 @@ export class UpdateHandler {
         }
       }
 
+      // The transaction gives the asset's content, and the chain the graph the
+      // asset is in: an update is applied in that graph only, in either format.
+      if (this.chain.chainId !== 'none') {
+        const mismatch = await updateGraphMismatch(this.chain, this.resolveOnChainCgId, contextGraphId, BigInt(batchId));
+        if (mismatch !== undefined) {
+          this.log.warn(ctx, `KA update rejected: ${mismatch}`);
+          return;
+        }
+      }
+
       const wireQuads = assertNoReceivedProtocolMetadata(parseSimpleNQuads(new TextDecoder().decode(nquads)));
       if (graphUpdate) {
         await this.applyGraphScopedUpdate({
@@ -345,9 +356,16 @@ export class UpdateHandler {
       if (!ual) {
         ual = await this.deterministicUal(BigInt(batchId));
       }
-      if (ual && await keepsRootScopedMetadata(this.store, contextGraphId, ual)) {
-        this.log.info(ctx, `KA update skipped: this node keeps the metadata it has for ${ual}`);
-        return;
+      if (ual) {
+        const stored = await readStoredAsset(this.store, { contextGraphId, metaGraph: labelMeta, ual });
+        if (stored.version !== undefined) {
+          this.log.info(ctx, `KA update skipped: ${ual} takes graph-scoped updates`);
+          return;
+        }
+        if (stored.keepsMetadata) {
+          this.log.info(ctx, `KA update skipped: this node keeps the metadata it has for ${ual}`);
+          return;
+        }
       }
 
       const updateVersion: MaterializedVersion = {
@@ -373,7 +391,7 @@ export class UpdateHandler {
       // and refresh `merkleRoot`. The version guard makes a late stale
       // re-materialisation a no-op.
       if (ual) {
-        await restateLabelGraphForUpdate({
+        const restated = await restateLabelGraphForUpdate({
           store: this.store,
           dataGraph,
           metaGraph: labelMeta,
@@ -383,6 +401,10 @@ export class UpdateHandler {
           privateRootByRoot,
           version: updateVersion,
         });
+        if (!restated) {
+          this.log.info(ctx, `KA update skipped: this node has a newer version of ${ual}`);
+          return;
+        }
       } else {
         // No chain address to mint a UAL: fall back to legacy apply (no
         // prior-root purge). Should not happen on a configured chain.
@@ -402,24 +424,24 @@ export class UpdateHandler {
         const swmMeta = this.graphManager.sharedMemoryMetaUri(contextGraphId);
         const allGraphs = await this.store.listGraphs();
         const swmGraphs = allGraphs.filter((g) => g === swmBucket || g.startsWith(`${swmBucket}/`));
-        for (const m of manifest) {
+        for (const rootEntity of partitioned.keys()) {
           for (const g of swmGraphs) {
-            await this.deleteEntityTriples(g, m.rootEntity);
+            await this.deleteEntityTriples(g, rootEntity);
           }
-          await deleteByPatternWithoutCount(this.store, { graph: swmMeta, subject: m.rootEntity });
+          await deleteByPatternWithoutCount(this.store, { graph: swmMeta, subject: rootEntity });
           // Detach the root from its WorkspaceOperation rows (and drop ops
           // that reference nothing else) so the PROTOCOL_SYNC TTL branch
           // stops serving the drained content to late subscribers.
           const ops = await this.store.query(
-            `SELECT DISTINCT ?op WHERE { GRAPH <${swmMeta}> { ?op (<http://dkg.io/ontology/rootEntity>|<http://dkg.io/ontology/entity>) <${m.rootEntity}> } }`,
+            `SELECT DISTINCT ?op WHERE { GRAPH <${swmMeta}> { ?op (<http://dkg.io/ontology/rootEntity>|<http://dkg.io/ontology/entity>) <${rootEntity}> } }`,
           );
           if (ops.type === 'bindings') {
             for (const row of ops.bindings) {
               const op = row['op'];
               if (!op) continue;
               await this.store.delete([
-                { subject: op, predicate: 'http://dkg.io/ontology/rootEntity', object: m.rootEntity, graph: swmMeta },
-                { subject: op, predicate: 'http://dkg.io/ontology/entity', object: m.rootEntity, graph: swmMeta },
+                { subject: op, predicate: 'http://dkg.io/ontology/rootEntity', object: rootEntity, graph: swmMeta },
+                { subject: op, predicate: 'http://dkg.io/ontology/entity', object: rootEntity, graph: swmMeta },
               ]);
               const remaining = await this.store.query(
                 `ASK { GRAPH <${swmMeta}> { <${op}> (<http://dkg.io/ontology/rootEntity>|<http://dkg.io/ontology/entity>) ?r } }`,
@@ -527,40 +549,6 @@ export class UpdateHandler {
           `match local chain ${this.chain.chainId}`,
       );
       return;
-    }
-    if (this.chain.chainId !== 'none') {
-      if (!this.chain.getKAContextGraphId || !this.resolveOnChainCgId) {
-        this.log.warn(
-          ctx,
-          'KA update rejected: graph-scoped chain/context-graph binding views are unavailable',
-        );
-        return;
-      }
-      try {
-        const [chainContextGraphId, requestedContextGraphId] = await Promise.all([
-          this.chain.getKAContextGraphId(kaId),
-          this.resolveOnChainCgId(request.contextGraphId),
-        ]);
-        if (
-          requestedContextGraphId === null
-          || BigInt(requestedContextGraphId) !== chainContextGraphId
-        ) {
-          this.log.warn(
-            ctx,
-            `KA update rejected: context graph ${request.contextGraphId} resolves to ` +
-              `${requestedContextGraphId ?? '(unknown)'}, but chain binds kaId=${kaId} to ` +
-              `${chainContextGraphId}`,
-          );
-          return;
-        }
-      } catch (err) {
-        this.log.warn(
-          ctx,
-          `KA update rejected: unable to verify chain/context-graph binding for kaId=${kaId}: ` +
-            `${err instanceof Error ? err.message : String(err)}`,
-        );
-        return;
-      }
     }
     if (
       verifiedMerkleRootCount !== undefined

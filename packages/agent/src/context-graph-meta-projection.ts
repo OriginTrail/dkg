@@ -13,7 +13,7 @@ import {
 import { resolveWorkspaceAgentRecipientKeys, WORKSPACE_RECIPIENT_AUTHORITY_PREDICATES as RECIPIENT_AUTHORITY_PREDICATES } from '@origintrail-official/dkg-publisher';
 import { storeLaneInflightLimit, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { LEGACY_SCHEMA_NS, agentsGraphMayState, ontologyGraphMayState } from './context-graph-meta-sources.js';
-import { strip, stripLiteral } from './dkg-agent-utils.js';
+import { strip, stripTerm } from './dkg-agent-utils.js';
 import { loadApprovedRequestSignatures, SIGNED_DELEGATION_PREDICATE } from './private-graph-member-proof.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
 import { cloneMetaRecord } from './internal/context-graph-meta-record-copy.js';
@@ -718,6 +718,10 @@ export class ContextGraphMetaProjection {
       case `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`:
         record.onChainId ??= object;
         break;
+      case DKG_ONTOLOGY.DKG_REGISTRATION_STATUS:
+        // A synced copy can keep the earlier value beside it.
+        if (record.registrationStatus !== 'registered') record.registrationStatus = object;
+        break;
       default:
         break;
     }
@@ -825,10 +829,6 @@ function pushUniqueCaseInsensitive(target: string[], value: string): void {
   const key = value.toLowerCase();
   if (target.some((existing) => existing.toLowerCase() === key)) return;
   target.push(value);
-}
-
-function stripTerm(value: string): string {
-  return stripLiteral(strip(value));
 }
 
 function applyAccessPolicy(record: ContextGraphMetaRecord, value: string): void {

@@ -53,7 +53,7 @@ import { DKGPublisher, computeFlatKCRootV10 as computeFlatKCRoot, computePrivate
 import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { join } from 'node:path';
-
+import { publishReachMessage } from './unscoped-publish-gossip.js';
 
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
 
@@ -1898,7 +1898,7 @@ export class PublishMethods extends DKGAgentBase {
     }
 
     onPhase?.('broadcast', 'start');
-    this.log.info(ctx, `Local publish complete, broadcasting to peers`);
+    this.log.info(ctx, publishReachMessage(contextGraphId, onChainId, result));
     await this.broadcastPublish(contextGraphId, result, ctx, {
       accessPolicy: opts?.accessPolicy,
       allowedPeers: opts?.allowedPeers,
