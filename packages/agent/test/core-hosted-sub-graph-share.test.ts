@@ -120,6 +120,17 @@ describe('a Core that hosts a catalog-owned public graph', () => {
     expect(await holds(bytes)).toBe(true);
   });
 
+  it('declines a share into a named sub-graph that nothing proves to be its author\'s', async () => {
+    const bytes = share({ subGraphName: SUB });
+
+    await expect(internals.getOrCreateSharedMemoryHandler().handle(bytes, MEMBER)).resolves.toMatchObject({
+      applied: false,
+      retryable: false,
+      reason: 'agent envelope verification failed',
+    });
+    expect(await holds(bytes)).toBe(false);
+  });
+
   it('declines a share into the root, which the catalog owns', async () => {
     const bytes = share();
 
