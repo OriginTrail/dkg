@@ -2529,7 +2529,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       preparedContentCache: this.config.preparedContentCache, dataDir: this.config.dataDir,
       peerId: this.peerId,
       parseSyncRequest: this.parseSyncRequest.bind(this),
-      authorizeSyncRequest: this.authorizeSyncRequest.bind(this),
+      authorizeSyncRequest: this.authorizeSyncRequest.bind(this), keepsContextGraphId: (id) => this.keepsContextGraphLocally(id),
       // The peer follows the graph: a share into it goes to this peer too (read at the share, no cache).
       onSharedMemoryRequestAuthorized: (contextGraphId, remotePeerId) => {
         sharedMemoryFollowersOf(this).note(contextGraphId, remotePeerId);
@@ -3548,7 +3548,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!authorized) return encodeChangelogResponse({ kind: 'denied' });
     const resp = await readChangelogDeltaPage({
       reader,
-      store: this.store,
+      store: this.store, keepsContextGraphId: (id) => this.keepsContextGraphLocally(id),
       contextGraphId: request.contextGraphId,
       sinceSeq: request.sinceSeq,
       requesterEra: request.era,
