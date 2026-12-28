@@ -107,16 +107,10 @@ async function inSharedMemory(name: string): Promise<boolean> {
   return answer.text.includes(valueOf(name));
 }
 /** After a start the node loads its shared memory first. Until then it says so and may be asked again: 503, `retryable`. */
-async function expectSharedMemoryLoads(): Promise<void> {
-  const end = Date.now() + 20_000;
-  let answer = await askSharedMemory('any');
-  while (answer.status !== 200 && Date.now() < end) {
-    expect([answer.status, answer.body.retryable], answer.text).toEqual([503, true]);
-    await sleep(250);
-    answer = await askSharedMemory('any');
-  }
-  expect(answer.status, answer.text).toBe(200);
-}
+const expectSharedMemoryLoads = () => until('the node has loaded its shared memory', 20_000, () => askSharedMemory('any'), (answer) => {
+  if (answer.status !== 200) expect([answer.status, answer.body.retryable], answer.text).toEqual([503, true]);
+  return answer.status === 200;
+});
 async function inDraft(name: string): Promise<boolean> {
   const answer = await call('GET', `/api/knowledge-assets/${name}/wm/quads?contextGraphId=${CG}`);
   return answer.status === 200 && answer.text.includes(valueOf(name));
