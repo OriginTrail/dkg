@@ -16,7 +16,7 @@ import {
 import type { DKGAgent } from '../../src/index.js';
 import type { SyncRequestEnvelope } from '../../src/sync/auth/request-build.js';
 import { generateSubGraphRegistration } from '@origintrail-official/dkg-publisher';
-import { eventually, startNode, type sharedChain } from './listed-member-nodes.js';
+import { eventually, messengerOf, startNode, type sharedChain } from './listed-member-nodes.js';
 
 export type RuleNode = Awaited<ReturnType<typeof startNode>>;
 export const NAME = 'http://schema.org/name';
@@ -86,7 +86,9 @@ export function keyOf(node: RuleNode): ethers.Wallet {
 
 /** Send a share as bytes on the direct way; the reply is empty when the receiver stored it. */
 export async function sendShare(from: DKGAgent, to: DKGAgent, bytes: Uint8Array): Promise<Uint8Array> {
-  return from.router.send(to.peerId, PROTOCOL_SWM_UPDATE, bytes);
+  const sent = await messengerOf(from).sendReliable(to.peerId, PROTOCOL_SWM_UPDATE, bytes) as { delivered: boolean; response: Uint8Array };
+  expect(sent).toMatchObject({ delivered: true });
+  return sent.response;
 }
 
 /** A public graph on chain, made by `owner` on its own node, with these sub-graphs. */

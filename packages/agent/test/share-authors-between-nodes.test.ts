@@ -5,14 +5,15 @@
  * and a third node that sends shares as bytes.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { contextGraphSharedMemoryMetaUri, contextGraphSharedMemoryTopic, toAgentDid } from '@origintrail-official/dkg-core';
+import {
+  contextGraphSharedMemoryMetaUri, contextGraphSharedMemoryTopic, decodeGossipEnvelope, encodeGossipEnvelope, toAgentDid,
+} from '@origintrail-official/dkg-core';
 import { FANOUT_RESPONSE_REJECTED } from '../src/swm/substrate-fanout.js';
 import { followPublicGraph, graphsHolding, publicGraph, sendShare, shareText, type RuleNode } from './_helpers/graph-rule-nodes.js';
 import { connect, eventually, sharedChain, startNode, stopNodes } from './_helpers/listed-member-nodes.js';
 import {
   AUTHOR, SECOND_AUTHOR, relayedShareRequest, signedEnvelope, subjectOf, unsignedEnvelope, type RelayedShareOptions,
 } from './_helpers/relayed-share-fixtures.js';
-import { encodeGossipEnvelope, decodeGossipEnvelope } from '@origintrail-official/dkg-core';
 
 const REPORTS = 'reports';
 const ATTRIBUTED = 'http://www.w3.org/ns/prov#wasAttributedTo';
@@ -143,6 +144,7 @@ describe('a share into a sub-graph of a public graph that a node follows', () =>
     await follower.agent.assertion.write(id, 'from-the-second', [
       { subject: 'urn:test:rule:second', predicate: 'http://schema.org/name', object: '"a report of the second agent"' },
     ], scope);
+    await follower.agent.assertion.finalize(id, 'from-the-second', { ...scope, authorAgentAddress: second });
     await follower.agent.assertion.promote(id, 'from-the-second', scope);
     for (const node of [owner, sender]) expect(await holds(node, id, 'a report of the second agent')).toHaveLength(1);
   });
