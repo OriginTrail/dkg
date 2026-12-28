@@ -233,6 +233,37 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   }
 
   /**
+   * The walk settles an asset that has a confirmed copy, and does not come back to it. `latestRoot` is the last root
+   * that the chain named for the asset while it was open. When the copy has another one, it goes to the refresh that
+   * the update's event would start, at once: the walk has just looked at the copy, so a staged version gets no
+   * further time to be promoted.
+   *
+   * The refresh reads the chain's latest version itself, so an older root costs that read and never replaces a
+   * newer copy. Whatever fails here is left to the event.
+   */
+  async refreshVmCopyBehindChain(
+    this: DKGAgent,
+    localCgId: string,
+    onChainCgId: bigint,
+    asset: { readonly ual: string; readonly kaId: bigint; readonly latestRoot: string },
+    isTargetCurrent: () => boolean = () => this.isVmReconcileTargetSelected(localCgId),
+  ): Promise<void> {
+    const { ual, kaId, latestRoot } = asset;
+    const ctx = createOperationContext('system');
+    try {
+      const local = await this.readVmRefreshLocalState(localCgId, ual);
+      if (local.kind !== 'confirmed' || local.merkleRoot === latestRoot || !isTargetCurrent()) return;
+      const offered = this.vmRefreshQueue.offerLearned({ localCgId, ual, kaId, merkleRoot: latestRoot });
+      this.log.info(ctx, `VM refresh: ${ual} in "${localCgId}" does not hold the chain's latest root; `
+        + { recorded: 'refresh queued', held: 'its refresh is queued already', full: 'it waits for the event of its update' }[offered]);
+      this.startVmRefreshWorker(localCgId, onChainCgId.toString(), isTargetCurrent, this.workLifetime?.signal);
+    } catch (err) {
+      this.log.info(ctx, `VM refresh: ${ual} in "${localCgId}" waits for the event of its update: `
+        + `${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
    * The phonebook now resolves these graphs' curators. Re-rank their exact
    * recovery now: pre-network suppression sees only connected peers and cached
    * curators, so a resolvable but unconnected curator would otherwise wait out
