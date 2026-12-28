@@ -45,6 +45,10 @@ interface Internals {
   canReadContextGraph(id: string, options: object): Promise<boolean>;
   authorizeSyncRequest(request: object, peerId: string): Promise<boolean>;
   computeSyncDigest(...fields: unknown[]): Uint8Array;
+  isPrivateContextGraph(id: string): Promise<boolean>;
+  _resolveCuratedChainKeyContext(
+    id: string, subGraphName: undefined, author: string, target: undefined, logPrefix: string,
+  ): Promise<object | undefined>;
   resolveWorkspaceAgentRecipientsForCurrentAuthority(input: object): Promise<{
     requiresEncryption: boolean; recipients: { agentAddress: string }[];
   }>;
@@ -587,6 +591,37 @@ describe('a member of a private graph whose name another wallet registered', () 
     expect(refresh).toHaveBeenCalledWith(id);
     await copyMetadata();
     await expect(recipientsOf(member, id)).resolves.toEqual([...participants].sort());
+  });
+});
+
+describe('the payload of a permanent publish', () => {
+  /** `undefined` stands for plaintext. */
+  const publishKey = (node: TestNode, id: string) => (
+    node.agent._resolveCuratedChainKeyContext(id, undefined, node.address, undefined, 'publish')
+  );
+
+  it('is encrypted for a private graph with its own registration, and refused with only a public one', async () => {
+    const chain = new MockChainAdapter();
+    const owner = await startNode(chain);
+    const [own, other] = ['own', 'other'].map((name) => `${owner.address}/${name}`) as [string, string];
+    await createPrivate(owner, own);
+    await owner.agent.registerContextGraph(own, { callerAgentAddress: owner.address });
+    await expect(publishKey(owner, own)).resolves.toMatchObject({ senderAddress: owner.address });
+    await createPrivate(owner, other);
+    const onChainId = await registerAs(chain, OTHER_WALLET, other, PUBLIC, []);
+    await setOwnFact(owner, other, ON_CHAIN_ID, onChainId);
+    await setOwnFact(owner, other, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered');
+    seeRegistration(owner, other, onChainId, PUBLIC, OTHER_WALLET);
+    await expect(publishKey(owner, other)).rejects.toMatchObject(UNAVAILABLE);
+  });
+
+  it('is plaintext for a public graph that is not registered, only when its policy can be read', async () => {
+    const owner = await startNode(new MockChainAdapter());
+    const id = `${owner.address}/handbook`;
+    await owner.agent.createContextGraph({ id, name: id, callerAgentAddress: owner.address });
+    await expect(publishKey(owner, id)).resolves.toBeUndefined();
+    vi.spyOn(owner.agent, 'isPrivateContextGraph').mockRejectedValue(new Error('store unavailable'));
+    await expect(publishKey(owner, id)).rejects.toThrow(/access-policy is unknown/);
   });
 });
 
