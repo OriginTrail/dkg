@@ -304,7 +304,7 @@ import {
   askVmReconcileAgainAfterOvertakenPass,
   VmReconcileOvertakenError,
 } from './internal/vm-reconcile-overtaken-pass.js';
-import { adoptScan, CONFIRMATION_AGE_MS, copyCursor, createCursorState, type CursorState } from './reconcile-cursor.js';
+import { adoptScan, CONFIRMATION_AGE_MS, copyCursor, createCursorState, restartScan, type CursorState } from './reconcile-cursor.js';
 import { resolveVmRecoveryExperimentPolicy } from './vm-recovery-experiment-policy.js';
 import { VmRecoveryTimingObserver } from './vm-recovery-timing-observer.js';
 import {
@@ -655,6 +655,8 @@ type VmReconcileExecution = {
   liveCounts?: VmReconcileLiveCounts;
   /** An operator asks: assets that wait for their next round are tried too. */
   everyAsset?: boolean;
+  /** A new asset is due: nothing older is fetched along with it. */
+  newAssetsOnly?: boolean;
 };
 
 type VmReconcileOrdinalOptions = {
@@ -3312,6 +3314,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this.log.info(ctx, `Phase B: KACG nudge cg=${onChainId} ka=${kaId} -> reconcile "${localCgId}"`);
     if (this.vmReconcileScheduling && isLifecycleCurrent()) {
       signal?.throwIfAborted();
+      this.vmReconcileRotationPolicy.noteEvent(kaId.toString());
       void this.vmReconcileScheduling.triggerLive(localCgId);
       // Core-hosted rows are keyed by the SWM namespace of their ACK copies,
       // so one on-chain graph can have several; each promotes its own copies.
@@ -3397,6 +3400,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
 
     const eventRoot = ethers.hexlify(merkleRoot).toLowerCase();
+    this.vmReconcileRotationPolicy.noteEvent(kaId.toString(), eventRoot);
     const queued: VmRefreshTarget[] = [];
     if (holders.length === 0) {
       this.log.debug(ctx, `VM refresh: no local graph holds ${ual}; nothing to refresh`);
@@ -4271,6 +4275,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         },
       );
       this.vmReconcileScheduling = scheduling;
+      this.vmReconcileRotationPolicy.newAssets.onDue = (localCgId) => { this.requestVmReconcilePassForNewAsset(localCgId); };
     }
     return scheduling;
   }
@@ -4365,6 +4370,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // finish before an adapter physically settles; a stale continuation must
       // never mutate the live cursor or persist a watermark into a new binding.
       const workingCursor = copyCursor(target.cursor);
+      // A pass for new assets looks for them in the whole graph. The scan over the others stays where it is.
+      if (source === 'new-asset') restartScan(workingCursor);
+      const keepScan = () => { if (source !== 'new-asset') adoptScan(target.cursor, workingCursor); };
       let pendingWatermark: number | undefined;
       let result: VmReconcileEngineResult;
       let engineTimings: ReconcilePassTimings | undefined;
@@ -4382,7 +4390,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
               identityCursor: target.cursor,
               persistWatermark: (_lcg, watermark) => { pendingWatermark = watermark; },
               observePassTimings: (timings) => { engineTimings = timings; },
-              refusedReads, everyAsset: source === 'manual',
+              refusedReads, everyAsset: source === 'manual', newAssetsOnly: source === 'new-asset',
               liveCounts: this.vmReconcileScheduling?.liveCounts,
             },
           ),
@@ -4401,7 +4409,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
               target.cursor.ahead.set(heldOrdinal, observedBlock);
             }
           }
-          adoptScan(target.cursor, workingCursor);
+          keepScan();
         }
         throw err;
       }
@@ -4429,7 +4437,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       target.cursor.watermark = workingCursor.watermark;
       target.cursor.ahead = new Map(workingCursor.ahead);
-      adoptScan(target.cursor, workingCursor);
+      keepScan();
       const response = this.toContextGraphReconcileResult(localCgId, source, target, result);
       this.emitVmReconcileTelemetry(localCgId, target, result, response.status);
       observeVmRecoveryTiming(() => {
@@ -4460,9 +4468,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
         isCurrent: () => isTargetCurrent() || stillReconciled(),
         canAdmit: () => this.vmRecoverySyncAdmissionAvailable(localCgId),
       };
+      // The scan can go past new assets that a pass had no request left for. They are asked for at once, too.
+      const newAssetIsDue = result.recoveryAttempted === true && this.vmReconcileRotationPolicy.newAssets.isDue(localCgId);
       if (isTargetCurrent() && result.localAdmissionDeferred) {
         this.vmReconcileScheduling?.retryLocalAdmission(localCgId, localAdmissionWait);
-      } else if (isLifecycleCurrent() && result.shouldContinueImmediately) {
+      } else if (isLifecycleCurrent() && (result.shouldContinueImmediately || newAssetIsDue)) {
         // A graph that just fetched from peers takes its next turn behind the
         // graphs the node's sync admission refused while it did. Without that
         // the freed capacity goes back to whichever pass asks first, which is
@@ -4471,7 +4481,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
           && !result.staleTarget
           && isTargetCurrent()
           && this.vmReconcileScheduling?.yieldLocalAdmissionTurn(localCgId, localAdmissionWait) === true;
-        if (!yielded) this.vmReconcileScheduling?.continueLive(localCgId);
+        const goesOnWithAll = result.shouldContinueImmediately && source !== 'new-asset';
+        if (!yielded) this.vmReconcileScheduling?.continueLive(localCgId, goesOnWithAll ? 'live' : 'new-asset');
       } else if (
         isTargetCurrent()
         && !askAgainAfterLocalRpcRefusal(
@@ -4484,8 +4495,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // continuation. Store pressure must defer maintenance, never erase the
         // main reconcile result or prevent foreground ordinal progress. A slice
         // that is asked again for the reads it went without has its
-        // continuation in that pass.
-        if (target.kind === 'subscription') {
+        // continuation in that pass. A pass for a new asset leaves them to the
+        // graph's other passes, and says nothing about the graph's next turn.
+        if (target.kind === 'subscription' && source !== 'new-asset') {
           try {
             await this.healStrandedScopedKCs(localCgId, target, isTargetCurrent, lifecycleSignal);
             if (isTargetCurrent()) {
@@ -4503,7 +4515,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         }
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
       }
-      if (isTargetCurrent() && target.kind === 'subscription') {
+      if (isTargetCurrent() && target.kind === 'subscription' && source !== 'new-asset') {
         // A mixed slice can lack a short retry while still missing a read.
         this.vmReconcileScheduling?.recordSweepOutcome(response, result, refusedReads.met);
       }
@@ -5000,6 +5012,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       getKCCount: passHead.getKCCount,
       getHeadBlock: passHead.getHeadBlock,
       restingOrdinals: (lcg, ocg) => execution?.everyAsset ? this.vmReconcileRotationPolicy.startAgain(lcg)
+        : execution?.newAssetsOnly ? this.vmReconcileRotationPolicy.restingForNewAssets(lcg, ocg)
         : this.vmReconcileRotationPolicy.resting(lcg, ocg, connectedPeerIds(this.node), this.vmReconcileObservedCandidatePeerIds(lcg)),
       reconcileOrdinal: async (lcg, ocg, ordinal, headBlock, context) => {
         return this.reconcileChainOrdinal(lcg, ocg, ordinal, passHead.forOrdinals(headBlock), {
@@ -6359,7 +6372,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (currentTargets.length === 0) return noRecovery();
     const observedCandidatePeerIds = this.vmReconcileObservedCandidatePeerIds(localCgId);
     const now = this.vmReconcileRotationNow();
-    const admission = this.vmReconcileRotationPolicy.beginBatch(currentTargets, observedCandidatePeerIds);
+    const newOrdinals = new Set(currentTargets
+      .filter((target) => this.vmReconcileRotationPolicy.newAssets.noteMissing(target)).map(({ ordinal }) => ordinal));
+    let admission = this.vmReconcileRotationPolicy.beginBatch(currentTargets, observedCandidatePeerIds);
     const { firstEligibleOrdinal, suppressedRecords } = admission;
     if (firstEligibleOrdinal === undefined) {
       const nextRetryInMs = suppressedRecords.length === 0
@@ -6381,11 +6396,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // short-term damper between fresh rotation attempts. Completed clean-
     // absence rotations use the slot-specific exponential backoff above;
     // transient/incomplete attempts retain this sweep-interval cooldown.
-    if (!this.shouldRunVmReconcileActiveFetch(localCgId)) {
-      this.log.info(ctx, `VM exact fetch for "${localCgId}" skipped by per-CG cooldown`);
-      return noRecovery(firstEligibleOrdinal, true);
+    // New assets neither wait for this cooldown nor change it (#4550): it is about those
+    // that the graph has been missing for longer, and goes on for them meanwhile.
+    let heldBackOrdinal: number | undefined;
+    if (this.shouldRunVmReconcileActiveFetch(localCgId)) {
+      activeFetchCooldownOwner = this.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+    } else {
+      admission = this.vmReconcileRotationPolicy.beginBatch(
+        currentTargets.filter(({ ordinal }) => newOrdinals.has(ordinal)), observedCandidatePeerIds);
+      if (admission.firstEligibleOrdinal === undefined) {
+        this.log.info(ctx, `VM exact fetch for "${localCgId}" skipped by per-CG cooldown`);
+        return noRecovery(firstEligibleOrdinal, true);
+      }
+      const suppressedOrdinals = new Set(suppressedRecords.map(({ ordinal }) => ordinal));
+      heldBackOrdinal = currentTargets.find(({ ordinal }) => !newOrdinals.has(ordinal) && !suppressedOrdinals.has(ordinal))?.ordinal;
     }
-    activeFetchCooldownOwner = this.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
 
     // Capture the authenticated join-approval hint before consulting metadata:
     // older member snapshots can contain a legacy creator self-stamp that is
@@ -6613,6 +6638,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const providerPolicy = new VmRecoveryProviderPolicy(privateGraph);
     const handledBatchOrdinals = new Set<number>();
     let recoveryWorkRan = false;
+    let holderProofRanOut = false;
     let localAdmissionDeferred = false;
     // Set when the pass yields after a private graph's curator cut a transfer short.
     let curatorRetryOrdinal: number | undefined;
@@ -6846,13 +6872,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         preferenceAttempt, peerId, admittedConnectionKey,
       )) {
         // Sizing outlived the captured holder proof; the next slice must probe.
-        if (activeFetchCooldownOwner !== undefined) {
-          this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
-        }
-        return {
-          outcomes, attemptedOrdinals: [...attemptedOrdinals],
-          continuationOrdinal: target.ordinal, hasImmediateRecoveryWork: true, cooldownOnly: false,
-        };
+        holderProofRanOut = true;
+        break;
       }
       // Only while preparation is on: the exchange may rely on this pass's own fresh positive
       // answer instead of reading it again. The handle dies with the exchange.
@@ -6940,7 +6961,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const eligibleOrdinals = new Set(eligible.map(({ target }) => target.ordinal));
     const unattemptedContinuationOrdinal = currentTargets.find((target) =>
       eligibleOrdinals.has(target.ordinal) && !attemptedOrdinals.has(target.ordinal))?.ordinal;
-    const hasImmediateRecoveryWork = eligible.some(({ target }) => {
+    const hasPeerLeftToAsk = ({ target }: (typeof eligible)[number]): boolean => {
       const outcome = outcomes.get(target.ordinal);
       const record = this.vmReconcileRotationPolicy.current(target);
       if (
@@ -6956,8 +6977,17 @@ export class SwmHostModeMethods extends DKGAgentBase {
         : outcome.status === 'pending'
           && outcome.recovery !== undefined
           && this.vmReconcileRecoveryTargetMatches(target, outcome.recovery);
-    });
+    };
     const continuationOrdinal = curatorRetryOrdinal ?? unattemptedContinuationOrdinal;
+    // The chain moved on during the fetch, and nobody was asked for its newer version yet.
+    const newerVersionToAsk = new Set(eligible.filter(({ target }) => {
+      const outcome = outcomes.get(target.ordinal);
+      return outcome?.status === 'pending' && outcome.recovery !== undefined
+        && !this.vmReconcileRecoveryTargetMatches(target, outcome.recovery)
+        && this.vmReconcileRotationPolicy.meetsOtherVersion(target, outcome.recovery);
+    }));
+    const goesOnAtOnce = (entry: (typeof eligible)[number]) => newerVersionToAsk.has(entry) || hasPeerLeftToAsk(entry);
+    const hasImmediateRecoveryWork = holderProofRanOut || eligible.some(goesOnAtOnce);
 
     // Mirror the inline path's cooldown policy, but do not turn a bounded peer
     // slice into a one-minute stall while the retained rotation record proves
@@ -6980,13 +7010,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
         localAdmissionDeferred: true,
       };
     }
-    const recoveredAny = [...outcomes.values()]
-      .some((outcome) => outcome.status === 'reconciled' || outcome.status === 'already');
+    const arrived = (ordinal: number) => ['reconciled', 'already'].includes(outcomes.get(ordinal)?.status ?? 'pending');
+    for (const entry of eligible) {
+      const { target, target: { ordinal } } = entry;
+      // One that this pass did not get to is asked for by the next pass, which follows at once.
+      const comesNext = attemptedOrdinals.size > 0 && !attemptedOrdinals.has(ordinal);
+      if (newOrdinals.has(ordinal) && !arrived(ordinal) && !comesNext && !goesOnAtOnce(entry)) {
+        this.vmReconcileRotationPolicy.newAssets.endRound(target);
+      }
+    }
+    const older = eligible.filter(({ target }) => !newOrdinals.has(target.ordinal));
     if (
       !recoveryWorkRan
-      || recoveredAny
-      || continuationOrdinal !== undefined || hasImmediateRecoveryWork
-      || eligible.every(({ record }) => record?.inTurns) // The turns are spaced already, and a fresh asset does not wait for them.
+      || curatorRetryOrdinal !== undefined
+      || older.some((entry) => !attemptedOrdinals.has(entry.target.ordinal) || hasPeerLeftToAsk(entry) || arrived(entry.target.ordinal))
+      || older.every(({ record }) => record?.inTurns) // The turns are spaced already, and a fresh asset does not wait for them.
     ) {
       if (activeFetchCooldownOwner !== undefined) {
         this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
@@ -7013,6 +7051,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       continuationOrdinal,
       hasImmediateRecoveryWork,
       cooldownOnly: false,
+      heldBackOrdinal,
     };
   }
 

@@ -588,6 +588,8 @@ export default defineConfig({
       "test/confirmed-vm-below-workspace-head.test.ts",
       "test/exact-chain-reconcile-namespace.test.ts",
       "test/vm-recovery-missing-assets.test.ts",
+      "test/vm-recovery-new-assets.test.ts",
+      "test/vm-reconcile-new-asset-passes.test.ts",
       "test/vm-recovery-missing-asset-answer.test.ts",
       "test/confirmed-vm-settlement-writers.test.ts",
       "test/own-publish-single-record.test.ts",

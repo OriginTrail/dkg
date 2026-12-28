@@ -4,6 +4,14 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- A new asset reaches the nodes that follow its graph within seconds, also when
+  the other nodes did not have it yet at the first question. A node asks for it
+  again after about 10, 20, 40, 80 and 160 seconds, on its own timer. It no
+  longer waits for the graph's next event, or for the one-minute pause after a
+  download that brought nothing. (#PR)
+
 ## [10.2.7] - 2026-12-28
 
 Fixes and improvements after 10.2.6. Nothing changes on chain, so a node updates
