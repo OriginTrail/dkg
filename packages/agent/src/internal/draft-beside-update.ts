@@ -15,7 +15,7 @@ import {
   MemoryLayer, assertSafeIri, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, parseAssertionSealQuads, sparqlString,
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import { RESERVED_UAL_PRED, computePrivateRootV10 as computePrivateRoot, readAssertionLifecycleRecord } from '@origintrail-official/dkg-publisher';
+import { RESERVED_UAL_PRED, computePrivateRootV10 as computePrivateRoot, readAssertionLifecycleRecord, type PromoteJob } from '@origintrail-official/dkg-publisher';
 import type { PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -76,6 +76,15 @@ async function inTurn(agent: DKGAgent, ual: string, endsAt: number, lockOf: read
 }
 
 /**
+ * Whether a share job can stay unfinished for good. A job that is bound to its draft is tried on without a limit, for
+ * example while no curator answers, and a share that is too large is refused again each time. An update waits for neither.
+ */
+function canStayUnfinished({ state, attempt }: PromoteJob): boolean {
+  return state === 'failed_retrying' ? attempt.count >= attempt.maxRetries
+    : state === 'failed' && attempt.lastError?.classification === 'cap_exceeded';
+}
+
+/**
  * Call it before the content of version `scope` is written, and once the asset counts as being published: a finalize
  * that comes later waits for the update then. One that is running ends first; the wait for it counts from `arrivedAtMs`.
  */
@@ -93,9 +102,11 @@ export async function keepPrivatePartOfDraft(
       if (stripLifecycleLiteral(bindings.find(({ p }) => p === `${DKG}memoryLayer`)?.o) !== MemoryLayer.WorkingMemory) return;
       const job = await agent.publisher['promoteOwnershipReader']({ contextGraphId, assertionName: name, agentAddress, subGraphName });
       // The job shares the draft under the number that it has now.
-      if (job) throw Object.assign(publishInProgress(scope.ual, `The share job ${job.jobId} of a draft of ${scope.ual} is not finished, and an update waits for that. `
-        + 'Nothing was changed. Try again once it is done; a job that failed is started again with '
-        + `\`dkg ka recover-share-job ${job.jobId}\`.`), { retryable: true });
+      if (job && !canStayUnfinished(job)) {
+        throw Object.assign(publishInProgress(scope.ual, `The share job ${job.jobId} of a draft of ${scope.ual} is not finished, and an update waits for that. `
+          + 'Nothing was changed. Try again once it is done; a job that failed is started again with '
+          + `\`dkg ka recover-share-job ${job.jobId}\`.`), { retryable: true });
+      }
       if (!seal.privateMerkleRoot) return;
       const privatePart = await privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName);
       const root = computePrivateRoot(privatePart);
