@@ -388,6 +388,7 @@ describe('curator-meta-refresh: relayed (unauthenticated-source) snapshot guard'
       setContextGraphSubscription,
       reconcileRfc64CatalogResponsibilityV1: vi.fn(async () => undefined),
       queueSharedMemoryGossipSubscription: vi.fn(),
+      makeWayForNamedRegistration: vi.fn(async () => undefined),
     };
     return { agent, subscription, bindSubscriptionOnChainId, setContextGraphSubscription };
   }
