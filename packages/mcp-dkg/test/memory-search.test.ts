@@ -282,3 +282,55 @@ describe('dkg_memory_search — the words it looks for', () => {
     expect(first).toContain('score=1.00');
   });
 });
+
+describe('dkg_memory_search — the order, and words no row had', () => {
+  const QUESTION = 'What do you know about harbourlantern?';
+  const FACT = 'The harbourlantern is kept where the north quay ends.';
+  const earlier = (count: number) => Array.from({ length: count }, (_, i) => [
+    `What do you know about topic${i}?`,
+    `Nothing is stored on topic${i} yet.`,
+  ]).flat();
+
+  /** Drafts answer like a store: the rows with any of the words, up to the limit, in the order given. */
+  const searchIn = (texts: string[], fails: (sparql: string) => boolean = () => false) => {
+    const server = new FakeServer();
+    const client = new FakeClient({
+      query: async ({ sparql, view }) => {
+        if (fails(sparql)) throw new Error('no answer');
+        const words = [...sparql.matchAll(/CONTAINS\(LCASE\(STR\(\?text\)\), "([^"]*)"\)/g)].map((match) => match[1]);
+        const rows = view !== 'working-memory' ? [] : texts.filter((text) => words.some((word) => text.toLowerCase().includes(word)));
+        return { bindings: rows.slice(0, Number(/LIMIT (\d+)/.exec(sparql)![1])).map((text) => ({ uri: `urn:${text}`, text })) };
+      },
+    });
+    registerMemorySearchTool(server.asMcpServer(), client.asDkgClient(), makeConfig());
+    const search = async () => (await server.call('dkg_memory_search', { query: QUESTION, limit: 10 })).content[0].text;
+    return { search, client };
+  };
+  const first = (text: string) => text.split('### 1.')[1].split('### 2.')[0];
+
+  it('puts a stored fact before thirty earlier questions that share five of its words', async () => {
+    const { search, client } = searchIn([...earlier(30), FACT]);
+    expect(first(await search())).toContain('north quay');
+    expect(client.queryCalls).toHaveLength(3);
+  });
+
+  it('finds the fact by its name among 20,000 rows of everyday words', async () => {
+    const { search, client } = searchIn([...earlier(10_000), FACT]);
+    expect(first(await search())).toContain('north quay');
+    expect(client.queryCalls).toHaveLength(4);
+    expect(client.queryCalls[3].sparql).toContain('LIMIT 50');
+    expect(client.queryCalls[3].sparql.match(/CONTAINS\(/g)).toHaveLength(1);
+  });
+
+  it('asks nothing a second time when no layer was full', async () => {
+    const { search, client } = searchIn(earlier(30));
+    await search();
+    expect(client.queryCalls).toHaveLength(3);
+  });
+
+  it('keeps the rows of the first round when the second one fails', async () => {
+    const { search, client } = searchIn([...earlier(250), FACT], (sparql) => sparql.includes('LIMIT 50'));
+    expect(await search()).toContain('10 hit(s)');
+    expect(client.queryCalls).toHaveLength(4);
+  });
+});
