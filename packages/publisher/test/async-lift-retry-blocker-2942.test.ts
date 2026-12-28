@@ -61,7 +61,7 @@ describe('GH#2942 derived retry blocker', () => {
     } as unknown as PersistedFailedJob;
   }
 
-  const OPTIONS_CAPABLE = { autoRetryEnabled: true, canSettleHeldJob: () => true } as const;
+  const OPTIONS_CAPABLE = { autoRetryEnabled: true, canSettleHeldJob: () => ({ available: true }) } as const;
 
   // ---------------------------------------------------------------------------------------------
   // A. The predicate and the dispatcher read the same carriers.
@@ -184,7 +184,7 @@ describe('GH#2942 derived retry blocker', () => {
     it('says recovery is not configured for a complete record this node cannot settle', async () => {
       const job = await completeCreate();
 
-      const projection = describeRetryProjection(job, { autoRetryEnabled: true, canSettleHeldJob: () => false });
+      const projection = describeRetryProjection(job, { autoRetryEnabled: true, canSettleHeldJob: () => ({ available: false }) });
 
       expect(projection.waitingReason).toBe('pending_chain_proof');
       expect(projection.blocker).toEqual({
@@ -261,7 +261,7 @@ describe('GH#2942 derived retry blocker', () => {
 
     it.each(GAPS)('names the gap for a record with %s, without asking whether the node could settle it', async (_label, make, code, missing) => {
       const job = await make();
-      const canSettle = vi.fn(() => true);
+      const canSettle = vi.fn(() => ({ available: true }));
 
       const projection = describeRetryProjection(job, { autoRetryEnabled: true, canSettleHeldJob: canSettle });
 
@@ -451,8 +451,8 @@ describe('GH#2942 derived retry blocker', () => {
         ['skip_terminal', { ...base, failure: { ...base.failure, retryable: false } } as unknown as PersistedFailedJob, { autoRetryEnabled: true }, '{"autoRetryEligible":false}'],
         ['blocked_recovery', { ...base, failure: { ...base.failure, resolution: 'retry_recovery' } } as unknown as PersistedFailedJob, { autoRetryEnabled: true }, '{"autoRetryEligible":false,"waitingReason":"recovery"}'],
         ['held, capability absent', held, { autoRetryEnabled: true }, '{"autoRetryEligible":false,"waitingReason":"pending_chain_proof"}'],
-        ['held, capable', held, { autoRetryEnabled: true, canSettleHeldJob: () => true }, 'autoRetryEligible,waitingReason,blocker'],
-        ['held, not capable', held, { autoRetryEnabled: true, canSettleHeldJob: () => false }, 'autoRetryEligible,waitingReason,blocker'],
+        ['held, capable', held, { autoRetryEnabled: true, canSettleHeldJob: () => ({ available: true }) }, 'autoRetryEligible,waitingReason,blocker'],
+        ['held, not capable', held, { autoRetryEnabled: true, canSettleHeldJob: () => ({ available: false }) }, 'autoRetryEligible,waitingReason,blocker'],
       ];
 
       for (const [label, job, options, expected] of cases) {
@@ -470,7 +470,7 @@ describe('GH#2942 derived retry blocker', () => {
       const complete = await completeCreate();
       const incomplete = { ...complete, validation: undefined } as unknown as PersistedFailedJob;
       const calls = (job: PersistedFailedJob): number => {
-        const canSettleHeldJob = vi.fn(() => true);
+        const canSettleHeldJob = vi.fn(() => ({ available: true }));
         describeRetryProjection(job, { autoRetryEnabled: true, canSettleHeldJob });
         return canSettleHeldJob.mock.calls.length;
       };

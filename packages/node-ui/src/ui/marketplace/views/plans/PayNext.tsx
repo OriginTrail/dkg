@@ -80,8 +80,9 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
       </div>
       {schedule && schedule.steps.length > 0 ? (
         <div className="mkt-paylist" data-testid="mkt-pay-steps">
-          {schedule.steps.map((s) => (
-            <div key={`${s.fromEpoch}-${s.state}`} className="mkt-payrow" data-state={s.state}>
+          {schedule.steps.map((s, i) => (
+            // One epoch can have two refused steps, what is added to it and the renewal: the place tells them apart.
+            <div key={`${s.fromEpoch}-${s.state}-${i}`} className="mkt-payrow" data-state={s.state}>
               <span className="mkt-figure mkt-muted" data-copy="_data">{when(s, catalog.epoch)}</span>
               <span className="mkt-payrow-main">
                 {s.state === 'paid' && <><strong data-copy="next.paid">{copy('next.paid', { n: s.fromEpoch })}</strong><span className="mkt-muted mkt-xs" data-copy="next.paid.body">{copy('next.paid.body', { trac: fmtTrac(s.each ?? '0'), n: s.budgets ?? 0, source: sourceName(s.source) })}</span></>}

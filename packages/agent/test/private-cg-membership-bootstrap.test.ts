@@ -826,12 +826,12 @@ describe('private CG membership bootstrap recovery', () => {
       previousGeneration,
       curatorPeerId,
     );
-    expect(await agent.applyRequesterJoinDecision(
+    expect(await agent.decideRequesterJoinRequest(
       contextGraphId,
       agentAddress,
       previousGeneration,
       'rejected',
-    )).toBe(true);
+    )).toEqual({ kind: 'rejected' });
 
     const delegation = await agent.signJoinRequest(contextGraphId, agentAddress);
     const currentGeneration = agent.getJoinRequestGeneration(delegation);
@@ -1022,6 +1022,47 @@ describe('private CG membership bootstrap recovery', () => {
     warn.mockRestore();
   });
 
+  it('leaves a request to its next attempt that the node sends by itself, when a queued copy is refused', async () => {
+    ({ agent } = await createAgent('PrivateBootstrapRepeatedQueuedNack'));
+    const contextGraphId = 'private-bootstrap-repeated-queued-nack';
+    const agentAddress = agent.getDefaultAgentAddress()!;
+    const curatorPeerId = '12D3KooWPrivateBootstrapRepeatedCurator';
+    const delegation = await agent.signJoinRequest(contextGraphId, agentAddress);
+    const requestGeneration = agent.getJoinRequestGeneration(delegation);
+    const state = () => agent!.readRequesterJoinRequestState(contextGraphId, agentAddress);
+    const request = [contextGraphId, agentAddress, requestGeneration, curatorPeerId] as const;
+    const send = () => agent!.setRequesterJoinRequestPending(...request);
+    const sendByNode = () => agent!.setAutomaticJoinRequestPending(...request, { isNext: () => true });
+    const refuseQueuedCopy = () => agent!.handleJoinRequestOutboxResponse({
+      peerId: curatorPeerId,
+      requestPayload: encoder.encode(JSON.stringify({ contextGraphId, delegation, requestGeneration })),
+      response: encoder.encode(JSON.stringify({ ok: false, error: 'Join-request agent rate limit exceeded; retry later.' })),
+    });
+    const announced = vi.spyOn((agent as any).eventBus, 'emit');
+    const rejections = () => announced.mock.calls.filter(([event]) => event === DKGEvent.JOIN_REJECTED).length;
+
+    // The node's own, and the user's that the node has sent again.
+    for (const origin of ['automatic', 'manual-retry'] as const) {
+      if (origin === 'manual-retry') await send();
+      await sendByNode();
+      await refuseQueuedCopy();
+      expect(await state()).toMatchObject({ status: 'pending', origin, requestGeneration });
+    }
+    // Refused while the node is about to send the user's request again.
+    await send();
+    const sentAgain = sendByNode();
+    await refuseQueuedCopy();
+    expect(await sentAgain).toMatchObject({ kind: 'started' });
+    expect(await state()).toMatchObject({ status: 'pending', origin: 'manual-retry', requestGeneration });
+    expect(rejections()).toBe(0);
+
+    // The user's own waits for nothing else, so its refusal is told.
+    await send();
+    await refuseQueuedCopy();
+    expect(await state()).toMatchObject({ status: 'rejected', origin: 'manual' });
+    expect(rejections()).toBe(1);
+  });
+
   it('ignores queued NACKs from unrelated peers and stale generations', async () => {
     ({ agent } = await createAgent('PrivateBootstrapGuardQueuedNack'));
     const contextGraphId = 'private-bootstrap-guard-queued-nack';
@@ -1077,7 +1118,7 @@ describe('private CG membership bootstrap recovery', () => {
     );
 
     const originalRead = agent.readRequesterJoinRequestState.bind(agent);
-    let nextCuratorWrite: Promise<void> | undefined;
+    let nextCuratorWrite: Promise<unknown> | undefined;
     vi.spyOn(agent, 'readRequesterJoinRequestState').mockImplementation(async (...args) => {
       const current = await originalRead(...args);
       if (!nextCuratorWrite && current?.curatorPeerId === oldCuratorPeerId) {
@@ -1111,19 +1152,53 @@ describe('private CG membership bootstrap recovery', () => {
       requestGeneration,
       status: 'pending',
       curatorPeerId: nextCuratorPeerId,
+      origin: 'manual',
+      sentAt: expect.any(Number),
+      choice: 2,
     });
 
     // A replay after the replacement is durable is a normal drop and cannot
-    // reject the same generation now owned by the new curator.
+    // reject the same generation now owned by the new curator, nor announce it.
+    const announced = vi.spyOn((agent as any).eventBus, 'emit');
     await agent.handleJoinRequestOutboxResponse({
       peerId: oldCuratorPeerId,
       requestPayload,
       response: nack,
     });
+    expect(announced.mock.calls.filter(([event]) => event === DKGEvent.JOIN_REJECTED)).toEqual([]);
     expect(await originalRead(contextGraphId, agentAddress)).toMatchObject({
       status: 'pending',
       curatorPeerId: nextCuratorPeerId,
     });
+  });
+
+  it('goes back to a rejection that arrives while the request after it is prepared', async () => {
+    ({ agent } = await createAgent('PrivateBootstrapRejectionBeforeRequest'));
+    const contextGraphId = 'private-bootstrap-rejection-before-request';
+    const agentAddress = agent.getDefaultAgentAddress()!;
+    const curatorPeerId = '12D3KooWRejectingCurator';
+    const generation = `0x${'c'.repeat(64)}`;
+    await agent.setRequesterJoinRequestPending(contextGraphId, agentAddress, generation, curatorPeerId);
+    (agent.node.libp2p as any).getPeers = () => [];
+    (agent as any).messenger.sendReliable = vi.fn(async () => ({
+      delivered: true, response: encoder.encode(JSON.stringify({ ok: false, error: 'unknown CG' })),
+    }));
+    const start = agent.setRequesterJoinRequestPending.bind(agent);
+    vi.spyOn(agent, 'setRequesterJoinRequestPending').mockImplementation(async (...args) => {
+      // The request waits for the lock that the rejection holds.
+      const rejected = agent!.decideRequesterJoinRequest(contextGraphId, agentAddress, generation, 'rejected', curatorPeerId);
+      const recorded = start(...args);
+      expect(await rejected).toEqual({ kind: 'rejected' });
+      return recorded;
+    });
+
+    const refused = await agent.forwardJoinRequest(
+      contextGraphId, await agent.signJoinRequest(contextGraphId, agentAddress), 'requester', curatorPeerId,
+    );
+
+    expect(refused).toMatchObject({ delivered: 0, refusal: 'unknown CG' });
+    expect(await agent.readRequesterJoinRequestState(contextGraphId, agentAddress))
+      .toMatchObject({ status: 'rejected', requestGeneration: generation });
   });
 
   it('accepts an immediate curator decision that arrives before the request ACK', async () => {
@@ -1572,7 +1647,7 @@ describe('private CG membership bootstrap recovery', () => {
         previousGeneration,
         '12D3KooWPreviousUnavailableCurator',
       );
-      await agent.applyRequesterJoinDecision(
+      await agent.decideRequesterJoinRequest(
         contextGraphId,
         agentAddress,
         previousGeneration,

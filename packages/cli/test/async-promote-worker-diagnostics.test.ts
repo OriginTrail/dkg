@@ -10,6 +10,7 @@ import {
   createPromotePostCommitFailure,
   createPromoteRetryableFailure,
   runPromoteCommittedFinalization,
+  SnapshotStorageCapacityError,
   tagPromoteError,
   type AsyncPromoteQueue,
   type PromoteTerminalJobClearer,
@@ -24,6 +25,7 @@ import {
   runPromoteJob,
   type PromoteWorkerLogger,
 } from '../src/daemon/worker/async-promote-worker.js';
+import { promoteJobToView } from '../src/daemon/routes/promote-job-view.js';
 import {
   createAsyncPromoteWorkerFixture,
   deferred,
@@ -387,6 +389,32 @@ describe('runPromoteJob diagnostics of a failure at or after the Shared Memory c
       authorityReason: 'chain-access-policy-timeout', authoritySite: 'revision-moved' });
     expect(fixture.logs.join('\n')).not.toContain('secret-sentinel');
     expect(lastError).not.toHaveProperty('authorityReason');
+  });
+
+  it.each([
+    ['below the reserve', () => new SnapshotStorageCapacityError(12, 34, 56), 'SNAPSHOT_STORAGE_CAPACITY',
+      'the node has less free disk space than it keeps in reserve'],
+    ['on a full disk', () => Object.assign(new Error(`ENOSPC: no space left on device, open '${SECRET}'`), { code: 'ENOSPC' }), 'DISK_FULL',
+      "the node's disk is full"],
+  ])('names the lack of room %s in the log line, the queue row and the job view', async (_state, cause, causeCode, words) => {
+    // The commit tail of the agent can wrap the one of the publisher, so the cause may lie two levels down.
+    const { line, job, lastError } = await logged(await afterCommit(await afterCommit(cause())));
+    expect(line).toMatchObject({ swmCommitObserved: true, errorCode: 'PROMOTE_POST_COMMIT_FAILURE', causeCode });
+    // Rows are recognized by the fixed text, so the reason stands beside it.
+    expect(lastError).toMatchObject({ causeCode, diagnosticCode: 'PROMOTE_POST_COMMIT_FAILURE',
+      message: 'A promote post-commit step failed after Shared Memory was committed' });
+    expect(promoteJobToView((await fixture.queue.getStatus(job.jobId))!).lastError).toMatchObject({ causeCode,
+      diagnosticCode: 'PROMOTE_POST_COMMIT_FAILURE',
+      message: `A promote post-commit step failed after Shared Memory was committed: ${words}` });
+    expect(fixture.logs.join('\n')).not.toContain('secret-sentinel');
+  });
+
+  it('shows no cause code from a stored job that it does not know', async () => {
+    const { job, lastError } = await logged(new Error('promote refused'));
+    const stored = (await fixture.queue.getStatus(job.jobId))!;
+    const view = promoteJobToView({ ...stored, attempt: { ...stored.attempt, lastError: { ...lastError!, causeCode: 'toString' as never } } });
+    expect(view.lastError).toMatchObject({ message: 'promote refused' });
+    expect(view.lastError).not.toHaveProperty('causeCode');
   });
 
   it('names no cause it does not know', async () => {

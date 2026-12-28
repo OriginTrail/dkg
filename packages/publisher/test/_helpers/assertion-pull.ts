@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, generateEd25519Keypair, contextGraphMetaUri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
-import { BlazegraphNamespaceManager, BlazegraphStore, OxigraphStore, PrivateContentStore, GraphManager, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint, BlazegraphStore, OxigraphStore, PrivateContentStore, GraphManager, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher, assertionScopedGraphUri, computePrivateRootV10, computeFlatKCRootV10 } from '../../src/index.js';
 import { finalizeRootlessAssertionForTest } from './rootless-lifecycle.js';
 
@@ -20,9 +20,10 @@ export async function cleanupPullFixtures(): Promise<void> {
 
 export async function makePublisher() {
   let store: OxigraphStore | BlazegraphStore = new OxigraphStore();
-  const blazegraph = process.env.DKG_PULL_RECOVERY_BLAZEGRAPH_URL;
+  const blazegraph = process.env.BLAZEGRAPH_TEST_URL;
+  if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !blazegraph) throw new Error('Blazegraph endpoint required');
   if (blazegraph) {
-    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: `${blazegraph}/namespace`, requestTimeoutMs: 10_000 });
+    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(blazegraph), requestTimeoutMs: 10_000 });
     const handles = await manager.acquireMany([`pull-recovery-${randomUUID()}`]);
     namespaceCleanups.push(() => manager.disposeAll(handles));
     store = new BlazegraphStore(handles[0]!.sparqlUrl);

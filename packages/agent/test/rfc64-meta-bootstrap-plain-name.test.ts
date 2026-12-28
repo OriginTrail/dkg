@@ -313,9 +313,9 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
   /** The curator's approval, as its handler records it. */
   async function approved(node: Node): Promise<void> {
     await requestSent(node);
-    await expect(node.applyRequesterJoinDecision(
+    await expect(node.decideRequesterJoinRequest(
       NAME, localAgentAddress(node), GENERATION, 'approved', CURATOR_PEER_ID,
-    )).resolves.toBe(true);
+    )).resolves.toMatchObject({ kind: 'approved' });
     node.localApprovedAgentByCG.set(NAME, localAgentAddress(node).toLowerCase());
   }
 
@@ -544,7 +544,7 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
     await expect(askToJoin(node, async () => {
       if (approvedMeanwhile) {
         const { requestGeneration } = await node.readRequesterJoinRequestState(NAME, member);
-        await node.applyRequesterJoinDecision(NAME, member, requestGeneration, 'approved', CURATOR_PEER_ID);
+        await node.decideRequesterJoinRequest(NAME, member, requestGeneration, 'approved', CURATOR_PEER_ID);
       }
       return refused();
     })).rejects.toThrow('store closed');
@@ -560,8 +560,8 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
       // The curator approves while its answer is still on the way, and the answer gets lost.
       const { requestGeneration } = await node.readRequesterJoinRequestState(NAME, member);
       expect(node.localApprovedAgentByCG.get(NAME)).toBe(member.toLowerCase());
-      await expect(node.applyRequesterJoinDecision(NAME, member, requestGeneration, 'approved', CURATOR_PEER_ID))
-        .resolves.toBe(true);
+      await expect(node.decideRequesterJoinRequest(NAME, member, requestGeneration, 'approved', CURATOR_PEER_ID))
+        .resolves.toMatchObject({ kind: 'approved' });
       throw new Error('connection reset');
     });
 

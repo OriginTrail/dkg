@@ -105,10 +105,14 @@ export function classifyPromoteError(err: unknown, options: { boundRecovery?: bo
 const fatal = (): ClassifiedPromoteError => ({ classification: 'fatal', retryable: false });
 const transient = (): ClassifiedPromoteError => ({ classification: 'transient', retryable: true });
 
+/** New content waits while an earlier version of the asset is published. Nothing was changed, and the wait ends by itself. */
+const waitsForPublish = (err: unknown): boolean =>
+  (err as { code?: unknown } | null | undefined)?.code === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS';
+
 /** Unlimited ownership accepts typed replay safety; arbitrary prose never grants retries. */
 function classifyBoundRecovery(err: unknown): ClassifiedPromoteError {
   if (err instanceof CuratorRejectedError) return fatal();
-  if (err instanceof CuratorUnconfirmedError) return transient();
+  if (err instanceof CuratorUnconfirmedError || waitsForPublish(err)) return transient();
   const publisher = getPromoteFailureDisposition(err);
   if (publisher) return publisher;
   if (isStoreReadTransportFailure(err)) return transient();
@@ -129,7 +133,7 @@ function classifyLegacyPromote(err: unknown): ClassifiedPromoteError {
   const { code, message } = text;
   // Raised before the share changes anything, while the graph's owner has not answered yet. A later attempt asks
   // again; only for jobs with a limit on their attempts, as the owner may never answer.
-  if (code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE.toLowerCase()) return transient();
+  if (code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE.toLowerCase() || waitsForPublish(err)) return transient();
   if (code === 'store_operation_timeout' || code === 'store_scheduler_busy'
     || message.includes('managed oxigraph') || message.includes('store scheduler')) return fatal();
   return ['fetch failed', 'econnreset', 'econnrefused', 'etimedout', 'socket hang up',

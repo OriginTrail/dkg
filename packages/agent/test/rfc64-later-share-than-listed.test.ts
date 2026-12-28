@@ -8,14 +8,18 @@
  */
 import {
   assertSignedAuthorCatalogHeadEnvelopeV1, computeSwmAuthorInventoryScopeDigestV1, contextGraphAssertionUri, contextGraphMetaUri,
-  contextGraphSharedMemoryMetaUri, deriveCanonicalGraphScopedAuthorSealPlacementV1, parseAssertionSealQuads,
+  contextGraphSharedMemoryMetaUri, deriveCanonicalGraphScopedAuthorSealPlacementV1, encodeCanonicalCgSharedPublicRootProjectionV1, parseAssertionSealQuads,
+  projectCanonicalGraphScopedAuthorSealRowsV1,
   type AssertionCoordinateV1, type AuthorCatalogScopeV1, type CanonicalGraphScopedAuthorSealV1, type SwmAuthorInventoryScopeV1, type TimestampMsV1,
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
-import type { Quad } from '@origintrail-official/dkg-storage';
+import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
+import { SparqlHttpStore, type Quad } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
 
+import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import type { DKGAgent } from '../src/index.js';
+import { unchangedListedAssetV1 } from '../src/internal/unchanged-listed-asset.js';
 import type { Rfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
 import {
   Rfc64PublicCatalogNativeReceiverV1, type Rfc64PublicCatalogNativeReceiverOptionsV1,
@@ -104,6 +108,7 @@ async function lists() {
   };
   return {
     agent,
+    record,
     share: async (share: Share) => record(await hold(agent, share)),
     /** Another asset of the author joins the list. */
     shareOther: async () => record(await seedDurableWorkspaceAssetV1(agent, 'other', 2n)),
@@ -119,7 +124,7 @@ async function lists() {
 
 type Barrier = Rfc64PublicCatalogNativeReceiverOptionsV1['beforeAppliedHeadCommit'];
 /** With `store`, the node has what is in there, but has not applied any list. */
-async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store']) {
+async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store'], writeLocks?: Map<string, Promise<void>>) {
   const agent = await startRepairAgentV1({ name });
   const source = persistenceOf(author);
   const target = persistenceOf(agent);
@@ -137,10 +142,10 @@ async function receiving(author: DKGAgent, name: string, store?: DKGAgent['store
       fetchKaBundle: async (_peer, request) => source.kaBundles.readKaBundleByDigest(request.blobDigest),
     },
     controlObjects: target.controlObjects, inventory: target.inventory, kaBundles: target.kaBundles,
-    store: store ?? agent.store, beforeAppliedHeadCommit,
+    store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks,
     ...(store && { resolveColdBootstrapLegacySwmGraphAllowlist: async () => new Set([GRAPH]) }),
   }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
-  return { agent, receive };
+  return { agent, receive, store: store ?? agent.store };
 }
 
 describe('a list from before the share that a node holds', () => {
@@ -175,6 +180,35 @@ describe('a list from before the share that a node holds', () => {
       expect(await holding(node.agent)).toEqual(has(NEW));
     }
     expect(await node.agent.store.countQuads(OTHER_GRAPH)).toBe(PROJECTION_QUADS.length);
+  }, 60_000);
+
+  it.each([
+    ['names the share before it', true, true], ['no longer names the asset', false, true],
+    ['names the share before it, and is taken back', true, false], ['no longer names the asset, and is taken back', false, false],
+  ])('leaves a share alone that arrives while a list waits for the asset, when the list %s', async (_what, isNamed, isApplied) => {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const { rows } = persistenceOf(author.agent).swmAuthorInventory.readSwmAuthorInventorySnapshotV1(INVENTORY, AUTHOR)!;
+    const lock = swmKaWriteLockKey(CONTEXT_GRAPH_ID, undefined, rows[0]!.kaUal);
+    const writeLocks = new Map<string, Promise<void>>();
+    const node = await receiving(author.agent, `share-in-between-${isNamed}-${isApplied}`, undefined, writeLocks);
+    await node.receive(oldList);
+    const list = isNamed ? await author.shareOther() : await author.withoutName();
+
+    let applying: Promise<unknown> | undefined;
+    await withKeyedLocks(writeLocks, [lock], async () => {
+      const mine = writeLocks.get(lock);
+      let ended = false;
+      applying = node.receive(list, isApplied ? undefined : async () => { throw new Error('not now'); })
+        .then(() => 'applied', () => 'taken back').finally(() => { ended = true; });
+      await vi.waitFor(() => expect(ended || writeLocks.get(lock) !== mine).toBe(true), { timeout: 20_000 });
+      expect(ended, 'the list waits for the share').toBe(false);
+      await hold(node.agent, NEW);
+    });
+
+    expect(await applying).toBe(isApplied ? 'applied' : 'taken back');
+    // The row still has its seal, unless the row has ended.
+    expect(await holding(node.agent)).toEqual(isNamed || !isApplied ? has(NEW, OLD) : has(NEW));
   }, 60_000);
 
   it('leaves a newer version alone', async () => {
@@ -268,4 +302,200 @@ describe('a list from before the share that a node holds', () => {
     expect(inBetween).toEqual(has(NEW));
     expect(await holding(node.agent)).toEqual(has(NEW, OLD));
   }, 60_000);
+
+  it('leaves the seal alone that a new share brings while the list without the row is taken back', async () => {
+    const author = await lists();
+    const oldList = await author.share(OLD);
+    const node = await receiving(author.agent, 'row-is-back-with-another-seal');
+    await node.receive(oldList);
+    await hold(node.agent, NEW);
+    const seal = { ...await authorSealV1(1n, '1', [...PROJECTION_QUADS, textRow(NEW.text)]), assertionFinalizedAt: at(NEW.hour) };
+    await expect(node.receive(await author.withoutName(), async () => {
+      await node.agent.store.insert(projectCanonicalGraphScopedAuthorSealRowsV1(seal as CanonicalGraphScopedAuthorSealV1, {
+        contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR, assertionCoordinate: 'repair-name' as AssertionCoordinateV1,
+      }).map(row => ({ ...row })));
+      throw new Error('not now');
+    })).rejects.toThrow();
+    expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+  }, 60_000);
+});
+
+describe('a list that a node already holds', () => {
+  const PLACES = [GRAPH, OTHER_GRAPH];
+  const WRITES = ['insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'createGraph',
+    'dropGraph', 'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'replaceSubjectProjection', 'update'] as const;
+  /** Every write of the store from now on, and how often it hands out the content of each place. */
+  function watch(store: DKGAgent['store']) {
+    const written: unknown[] = [];
+    for (const name of WRITES) {
+      const write = (store[name] as ((...args: unknown[]) => Promise<unknown>) | undefined)?.bind(store);
+      if (write) vi.spyOn(store, name).mockImplementation(((...args: unknown[]) => { written.push(args[0]); return write(...args); }) as never);
+    }
+    const query = vi.spyOn(store, 'query');
+    return {
+      written,
+      reset: () => { written.length = 0; query.mockClear(); },
+      reads: () => PLACES.map(graph => query.mock.calls.filter(([text]) => /^\s*SELECT \?s \?p \?o\s/.test(text) && text.includes(`<${graph}>`)).length),
+    };
+  }
+  const listedRow = (predicate: string, object: string): Quad => ({ subject: LISTED.subject, predicate, object, graph: LISTED.metaGraph });
+  /** A node that has applied a list with both assets, which nobody shares there. */
+  async function applied(name: string) {
+    const author = await lists();
+    await author.share(OLD);
+    const list = await author.shareOther();
+    const node = await receiving(author.agent, name);
+    await node.receive(list);
+    return { author, list, node, store: node.agent.store };
+  }
+
+  it('writes nothing and reads each asset once when the same list comes again', async () => {
+    const { list, node, store } = await applied('unchanged');
+    let rows: unknown;
+    // What the same list answers when it has to write both assets.
+    for (const place of PLACES) await store.dropGraph(place);
+    const first = await node.receive(list, async (plan) => { rows = plan.rows.map(row => row.publicQuadsDigest); });
+    const seen = watch(store);
+    const barrier = vi.fn(async (plan: Parameters<NonNullable<Barrier>>[0]) => {
+      expect(plan.rows.map(row => row.publicQuadsDigest)).toEqual(rows);
+    });
+
+    expect(await node.receive(list, barrier as Barrier)).toEqual(first);
+
+    expect(first).toMatchObject({ appliedHeadStatus: 'existing', inventoryRowCount: 2 });
+    expect(barrier).toHaveBeenCalledOnce();
+    expect(seen.written).toEqual([]);
+    expect(seen.reads()).toEqual([1, 1]);
+  }, 60_000);
+
+  it('writes only the asset that has changed since the list before', async () => {
+    const { author, node, store } = await applied('one-changed');
+    await author.share(NEW);
+    const next = await author.shareOther();
+    const seen = watch(store);
+    await expect(node.receive(next)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 2 });
+    expect(seen.written.filter(place => PLACES.includes(place as string))).toEqual([GRAPH]);
+    expect(seen.reads()[1]).toBe(1);
+    expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+  }, 60_000);
+
+  it('repairs whatever differs from the list', async () => {
+    const { list, node, store } = await applied('repaired');
+    const rowsOf = async () => {
+      const [content, seal] = await Promise.all([`GRAPH <${GRAPH}> { ?s ?p ?o }`, `GRAPH <${LISTED.metaGraph}> { ?s ?p ?o . FILTER(?s = <${LISTED.subject}>) }`]
+        .map(where => store.query(`SELECT ?s ?p ?o WHERE { ${where} } ORDER BY ?p ?o`)));
+      return [content, seal].map(result => (result!.type === 'bindings' ? result!.bindings.map(({ s, p, o }) => [s, p, o]) : []));
+    };
+    const listed = await rowsOf();
+    const [, predicate, object] = listed[1]![5]! as [string, string, string];
+    const changes: Record<string, () => Promise<unknown>> = {
+      'no content': () => store.dropGraph(GRAPH),
+      'one changed triple': async () => {
+        await store.delete([{ ...textRow(OLD.text), graph: GRAPH }]);
+        await store.insert([{ ...textRow('odd'), graph: GRAPH }]);
+      },
+      'one more triple': () => store.insert([{ ...textRow('odd'), graph: GRAPH }]),
+      'a seal without one of its rows': () => store.delete([listedRow(predicate, object)]),
+      'a second row in the seal': () => store.insert([listedRow(predicate, '"another"')]),
+    };
+    for (const [what, change] of Object.entries(changes)) {
+      await change();
+      expect(await rowsOf(), what).not.toEqual(listed);
+      await expect(node.receive(list), what).resolves.toMatchObject({ appliedHeadStatus: 'existing', inventoryRowCount: 2 });
+      expect(await rowsOf(), what).toEqual(listed);
+    }
+  }, 60_000);
+
+  it.each([
+    ['the first asset fails, and a share of the next one arrives', GRAPH, OTHER_GRAPH],
+    ['an asset fails after one that was there as listed', OTHER_GRAPH, GRAPH],
+  ])('takes back only what it has written when %s', async (_what, failing, other) => {
+    const { list, node, store } = await applied(`taken-back-${PLACES.indexOf(failing)}`);
+    await store.dropGraph(failing);
+    const replace = store.replaceGraphAndSubject!.bind(store);
+    let hasFailed = false;
+    vi.spyOn(store, 'replaceGraphAndSubject').mockImplementation(async (...args) => {
+      if (args[0] !== failing || hasFailed) return replace(...args);
+      hasFailed = true;
+      await store.insert([{ ...textRow('arrived'), graph: other }]);
+      throw new Error('not now');
+    });
+
+    await expect(node.receive(list)).rejects.toThrow();
+
+    expect(hasFailed).toBe(true);
+    expect(await store.hasGraph(failing)).toBe(false);
+    const arrived = await store.query(`ASK { GRAPH <${other}> { ?s ?p "arrived" } }`);
+    expect(arrived).toMatchObject({ value: true });
+  }, 60_000);
+
+  it('brings an unwritten asset back when its release is taken back', async () => {
+    const { list, node, store } = await applied('released');
+    const kaId = ((BigInt(AUTHOR) << 96n) | 1n).toString();
+    let inBetween: unknown;
+    await expect(node.receive(list, async () => {
+      // The last step before the list is stored; it comes after the release.
+      Object.assign(store, { flush: async () => { inBetween = await holding(node.agent); throw new Error('not now'); } });
+      return {
+        kind: 'rfc64-public-catalog-native-applied-head-lifecycle-v1', transaction: null, afterAppliedHead: null, supersededKaIds: [kaId],
+      } as never;
+    })).rejects.toThrow();
+    delete store.flush;
+    expect(inBetween).toEqual({ text: [], listed: undefined });
+    expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+  }, 60_000);
+
+  describe.each([
+    ['a store that can limit its answers', 'http'],
+    ['one that cannot, but knows how large they are', 'embedded'],
+  ])('with more than one page of triples', (what, kind) => {
+    it(`reads it in one query from ${what}`, async () => {
+      const author = await lists();
+      const quads = [...PROJECTION_QUADS, ...Array.from({ length: 300 }, (_, n) => textRow(`line ${n}`))];
+      const list = await author.record(await seedDurableWorkspaceAssetV1(author.agent, 'name', 1n, 'public', {
+        quads, seal: await authorSealV1(1n, '1', quads),
+      }));
+      const endpoint = kind === 'http' ? await startOxigraphSparqlEndpoint() : undefined;
+      try {
+        const node = await receiving(author.agent, `large-${kind}`, endpoint && new SparqlHttpStore({ ...endpoint, consistencyProfile: 'atomic-readback' }));
+        const rows = async () => (await node.store.query(`SELECT ?o WHERE { GRAPH <${GRAPH}> { ?s ?p ?o } } ORDER BY ?o`) as { bindings: unknown[] }).bindings;
+        const seen = watch(node.store);
+        await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'applied', inventoryRowCount: 1 });
+        // One look at the empty place, and what was written is read back.
+        expect(seen.reads()[0]).toBe(2);
+        const listed = await rows();
+        expect(listed).toHaveLength(quads.length);
+
+        // The same list again: read, and left alone.
+        seen.reset();
+        await expect(node.receive(list)).resolves.toMatchObject({ appliedHeadStatus: 'existing' });
+        expect([seen.written, seen.reads()[0]]).toEqual([[], 1]);
+
+        // A list that is taken back leaves what was there before it.
+        await node.store.insert([{ ...textRow('odd'), graph: GRAPH }]);
+        const odd = await rows();
+        seen.reset();
+        await expect(node.receive(list, async () => { throw new Error('not now'); })).rejects.toThrow();
+        expect(seen.reads()[0]).toBe(3);
+        expect(await rows()).toEqual(odd);
+      } finally {
+        await endpoint?.close();
+      }
+    }, 60_000);
+  });
+
+  it('knows its content in the spelling of the store', () => {
+    const row = (time: string): Quad => ({ subject: 'urn:a', predicate: 'urn:at', object: `"${time}"^^<http://www.w3.org/2001/XMLSchema#dateTime>`, graph: '' });
+    const listed = {
+      projectionBytes: encodeCanonicalCgSharedPublicRootProjectionV1([row('2026-01-01T00:00:00Z')]),
+      projectionMetadata: { publicTripleCount: '1' }, sealBinding: { sealRows: [] }, expectedEvidence: 'the evidence',
+    };
+    const held = (time: string) => ({ swmGraph: GRAPH, sealMetaGraph: META, sealSubject: NAME, graphQuads: [{ ...row(time), graph: GRAPH }], sealQuads: [] });
+    const stored = held('2026-01-01T00:00:00.000Z');
+    expect(unchangedListedAssetV1(stored, listed)).toEqual({
+      swmGraph: GRAPH, publicQuadsDigest: workspacePublicQuadsDigest(stored.graphQuads), evidence: 'the evidence',
+    });
+    expect(unchangedListedAssetV1(held('2026-01-01T00:00:01.000Z'), listed)).toBeUndefined();
+    expect(unchangedListedAssetV1({ ...stored, graphQuads: [{ ...stored.graphQuads[0]!, object: 'no term' }] }, listed)).toBeUndefined();
+  });
 });

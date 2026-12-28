@@ -8,6 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const DEVNET = fileURLToPath(new URL('../../devnet.sh', import.meta.url));
+const ARTIFACTS = fileURLToPath(new URL('../devnet-hardhat-artifacts.mjs', import.meta.url));
 
 /**
  * Stands in for `hardhat node`: it answers JSON-RPC on --port, records its PID,
@@ -31,6 +32,7 @@ if [ "$attempt" -le "$STUB_FAILURES" ]; then
   echo "Error: read ECONNRESET (attempt $attempt)"
   exit 1
 fi
+printf '{"contracts":{"Hub":{"evmAddress":"0x5FbDB2315678afecb367f032d93F642f64180aa3"}}}' > deployments/localhost_contracts.json
 echo 'deploying "Hub" (tx: 0x1)...: deployed at 0x5FbDB2315678afecb367f032d93F642f64180aa3 with 1 gas'
 `;
 
@@ -64,6 +66,12 @@ async function devnet(t) {
   mkdirSync(join(root, 'scripts'));
   mkdirSync(join(root, 'packages', 'evm-module', 'deployments'), { recursive: true });
   copyFileSync(DEVNET, join(root, 'scripts', 'devnet.sh'));
+  mkdirSync(join(root, 'scripts', 'lib'));
+  copyFileSync(ARTIFACTS, join(root, 'scripts', 'lib', 'devnet-hardhat-artifacts.mjs'));
+  const contract = code => write('packages/evm-module/artifacts-devnet/contracts/Hub.sol/Hub.json',
+    JSON.stringify({ abi: [], bytecode: code, deployedBytecode: code }));
+  contract('0x01');
+  for (const config of ['hardhat.devnet.config.ts', 'hardhat.node.config.ts']) write(`packages/evm-module/${config}`, '');
   write('node_modules/hardhat/internal/cli/bootstrap.js', CHAIN_STUB);
   write('bin/npx', NPX_STUB);
   chmodSync(join(root, 'bin', 'npx'), 0o755);
@@ -83,16 +91,16 @@ async function devnet(t) {
     STUB_DEPLOYS: join(root, 'deploys'),
   };
   /** The two steps `devnet.sh start` takes before it starts anything else. */
-  const run = ({ failures = 0, script = 'start_hardhat; deploy_contracts' } = {}) => {
+  const run = ({ failures = 0, script = 'claim_hardhat_start; start_hardhat; deploy_contracts; release_hardhat_start', dir = env.DEVNET_DIR } = {}) => {
     const result = spawnSync('bash', ['-c', `exec 2>&1; source "$1"; ${script}`, 'bash', join(root, 'scripts', 'devnet.sh')], {
       encoding: 'utf8',
       timeout: 90_000,
-      env: { ...env, STUB_FAILURES: String(failures) },
+      env: { ...env, DEVNET_DIR: dir, STUB_FAILURES: String(failures) },
     });
     return { status: result.status, output: result.stdout };
   };
   const hardhat = file => join(root, 'devnet', 'hardhat', file);
-  return { run, chains, hardhat, deploys: () => lines(join(root, 'deploys')).length };
+  return { root, run, contract, chains, hardhat, deploys: () => lines(join(root, 'deploys')).length };
 }
 
 test('a start whose first deployment fails deploys once more on a new chain', async t => {
@@ -119,19 +127,63 @@ test('a second failed deployment ends the start and shows the end of its log', a
   assert.ok(!existsSync(hardhat('deployed')));
 });
 
-test('a failed deployment leaves a chain that was already running as it is', async t => {
-  const { run, chains, hardhat, deploys } = await devnet(t);
+test('a chain that was left without a finished deployment is replaced', async t => {
+  const { run, chains, deploys } = await devnet(t);
   const first = run({ script: 'start_hardhat' });
   assert.equal(first.status, 0, first.output);
-  const running = chains();
 
-  const { status, output } = run({ failures: 1 });
-  assert.equal(status, 1, output);
-  assert.match(output, /already running[\s\S]*Last lines of .*deploy\.log:[\s\S]*ECONNRESET/);
+  const { status, output } = run();
+  assert.equal(status, 0, output);
+  assert.match(output, /stale or unverified/);
   assert.equal(deploys(), 1);
-  assert.deepEqual(chains(), running);
-  assert.deepEqual(running.map(alive), [true]);
-  assert.ok(!existsSync(hardhat('deploy-1.log')));
+  assert.deepEqual(chains().map(alive), [false, true]);
+});
+
+test('a second start keeps the chain while the contracts are the same, and replaces it once they changed', async t => {
+  const { run, contract, chains, deploys } = await devnet(t);
+  assert.equal(run().status, 0);
+  const again = run();
+  assert.equal(again.status, 0, again.output);
+  assert.match(again.output, /already running .*unchanged[\s\S]*already deployed/);
+  assert.equal(chains().length, 1);
+  assert.equal(deploys(), 1);
+
+  contract('0x02');
+  const changed = run();
+  assert.equal(changed.status, 0, changed.output);
+  assert.equal(deploys(), 2);
+  assert.deepEqual(chains().map(alive), [false, true]);
+  assert.equal(run().status, 0);
+  assert.equal(chains().length, 2);
+});
+
+test('a start with another devnet directory leaves the running chain alone', async t => {
+  const { root, run, chains, hardhat, deploys } = await devnet(t);
+  assert.equal(run().status, 0);
+  const other = run({ dir: join(root, 'other-devnet') });
+  assert.equal(other.status, 1, other.output);
+  assert.match(other.output, /in use by a process that is not the chain of/);
+  assert.deepEqual(chains().map(alive), [true]);
+  assert.equal(deploys(), 1);
+  assert.ok(existsSync(hardhat('deployed')));
+});
+
+test('a start does not touch the chain another start is deploying to', async t => {
+  const { run, chains, hardhat } = await devnet(t);
+  const first = run({ script: 'start_hardhat' });
+  assert.equal(first.status, 0, first.output);
+  // This test's own process stands for the other start, which is still running.
+  writeFileSync(hardhat('starting.pid'), `${process.pid}\n`);
+  const { status, output } = run();
+  assert.equal(status, 1, output);
+  assert.match(output, /another start \(PID \d+\) is deploying/);
+  assert.deepEqual(chains().map(alive), [true]);
+
+  // One that ended without cleaning up doesn't keep the next one out.
+  writeFileSync(hardhat('starting.pid'), '999999\n');
+  const next = run();
+  assert.equal(next.status, 0, next.output);
+  assert.ok(!existsSync(hardhat('starting.pid')));
 });
 
 test('a deployment that works starts one chain and deploys once', async t => {

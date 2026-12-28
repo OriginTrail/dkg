@@ -145,7 +145,7 @@ describe('host-mode bookkeeping key canonicalisation', () => {
 
   afterEach(async () => {
     await Promise.all(agents.splice(0).map((a) => a.stop().catch(() => {}).then(() => a.store.close().catch(() => {}))));
-    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true, maxRetries: 5 })));
   });
 
   async function makeCore(): Promise<{ core: DKGAgent; bus: InMemoryGossipBus }> {

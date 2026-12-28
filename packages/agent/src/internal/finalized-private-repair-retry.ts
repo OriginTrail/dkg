@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type CatalogRepairFailureKindV1, PRIVATE_REPAIR_MAX_BACKOFF_MS, isDeterministicPrivateRepairFailureV1, parsePrivatePlacementFailureStateV1, type PrivatePlacementFailureStateV1 } from '../rfc64/private-placement-failure-state-v1.js';
 
+type RetryDisposition =
+  | { kind: 'attempt' }
+  | { kind: 'defer' }
+  | { kind: 'cooldown'; unattendedWakeAtMs: number | null };
+
 /** Exact durable identity owns one failure record and its attempt-generation fence. */
 export class FinalizedPrivateRepairRetryV1 {
   #generation = 0;
   #failure: PrivatePlacementFailureStateV1 | null = null;
   #restoredDeadline: number | null = null;
+
+  /** Only a restored cooldown needs a one-shot wake without a live waiter.
+   * A loading authority leaves every eligible marker due for the acceptance wake. */
+  schedule(nowMs: number, loading: boolean): RetryDisposition {
+    if (this.parked) return { kind: 'defer' };
+    if (!this.eligible(nowMs)) return { kind: 'cooldown', unattendedWakeAtMs: this.#restoredDeadline };
+    return loading ? { kind: 'defer' } : { kind: 'attempt' };
+  }
 
   get generation(): number { return this.#generation; }
   get consecutiveFailures(): number { return this.#failure?.consecutiveFailures ?? 0; }

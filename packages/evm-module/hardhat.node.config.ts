@@ -2,9 +2,10 @@ import 'hardhat-deploy';
 import 'hardhat-deploy-ethers';
 import '@nomicfoundation/hardhat-chai-matchers';
 import { extendEnvironment, subtask } from 'hardhat/config';
-import { TASK_TEST_GET_TEST_FILES } from 'hardhat/builtin-tasks/task-names';
+import { TASK_NODE_SERVER_CREATED, TASK_TEST_GET_TEST_FILES } from 'hardhat/builtin-tasks/task-names';
 import { lazyObject } from 'hardhat/plugins';
 import { HardhatRuntimeEnvironment, HardhatUserConfig } from 'hardhat/types';
+import type { Server } from 'http';
 import * as path from 'path';
 
 // Skip pure V8/V9 tests parked under test/archive/.
@@ -15,6 +16,15 @@ subtask(TASK_TEST_GET_TEST_FILES, async (_, { config }, runSuper) => {
   const files: string[] = await runSuper();
   const archiveRoot = path.join(config.paths.tests, 'archive') + path.sep;
   return files.filter((f) => !f.startsWith(archiveRoot));
+});
+
+// `hardhat node` closes a connection after 5 idle seconds. A deploy that was
+// busy for that long then sends its next request on the closed connection and
+// fails ("other side closed"), because a POST is not sent twice. Keep idle
+// connections open: the node runs only as long as its test or devnet does.
+subtask(TASK_NODE_SERVER_CREATED, async ({ server }, _, runSuper) => {
+  (server as unknown as { _httpServer: Server })._httpServer.keepAliveTimeout = 0;
+  await runSuper();
 });
 
 import { Helpers } from './utils/helpers';

@@ -260,13 +260,22 @@ export function contextGraphRegistryAdvancedError(from: bigint, to: bigint): Err
   );
 }
 
+/** With fewer graphs than the caller knows of, the endpoints are behind, and a name can be missing. */
+export function requireRegistryReaches(latestId: bigint, newestId: bigint): void {
+  if (latestId >= newestId) return;
+  throw contextGraphNameHashOvertakenError(
+    `resolveContextGraphIdsByNameHashes: the registry has ${newestId} Context Graphs, but the RPC endpoints know only ${latestId}`,
+  );
+}
+
 /**
  * The registry gives its numbers without a gap, with one creation event each. An
  * endpoint can leave events out without an error, for example while a server
  * behind it lags. A name could then seem free, or to have only retired
  * registrations, and registering it again costs the deposit.
  */
-export function requireAllCreationEvents(found: number, highWater: bigint): void {
+export function requireAllCreationEvents(found: number, highWater: bigint, newestId = 0n): void {
+  requireRegistryReaches(highWater, newestId);
   if (BigInt(found) === highWater) return;
   throw new Error(
     `resolveContextGraphIdsByNameHashes: the registry has ${highWater} Context Graphs, but the creation events of only ${found} came back`,

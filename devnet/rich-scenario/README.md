@@ -4,12 +4,13 @@ Composed gate for **4 core + 2 edge** devnet (`./scripts/devnet.sh start 6`).
 
 | Phase | What it proves |
 |-------|----------------|
-| 1 | Edge agents on nodes 5 & 6 create **four CG policy combos** (public/private × curated/open) and register on-chain |
+| 1 | Edge agents on nodes 5 & 6 create two public CGs, one with **open** and one with **curated** publishing, and register them on-chain |
 | 1b | Smoke VM publish on edge **pub-open** + **pub-cur** CGs |
 | 2 | **20 lifecycle ops** on `devnet-isolation` from core1: WM-only, WM→SWM, WM→SWM→VM (cores already sync this CG) |
 | 3 | **Greenfield updates** with `precomputedUpdateAttestation` on VM KAs from phase 2 |
 | 4 | Conviction staking create → withdraw |
 | 5 | Random sampling: mine blocks, poll core provers, `solved=true` on-chain |
+| private-graph | A **private CG** through a publish and an update: the member on node5 reads the current value, node6 is refused, and the stores of the nodes outside the graph hold nothing (nodes 3 and 4 are asked only when Docker gives them Blazegraph) |
 
 ## Run
 
@@ -22,6 +23,8 @@ pnpm test:devnet:rich-scenario
 Shorter smoke (fewer publishes): `RICH_VM_COUNT=4 RICH_WM_COUNT=3 RICH_SWM_COUNT=3 pnpm test:devnet:rich-scenario`
 
 Skip staking: `SKIP_STAKE=1`
+
+Only the private CG: `pnpm test:devnet:rich-scenario private-graph`
 
 ## Env knobs
 

@@ -360,6 +360,7 @@ export async function callTrySyncFromPeer(
     rfc64LegacySwmGossipAllowedForContextGraph: () => boolean;
     recordSyncReconcilerFailure: (peerId: string) => void;
   };
+  Reflect.set(agent, 'prepareSelectedSwmRetry', Reflect.get(LifecycleSyncMethods.prototype, 'prepareSelectedSwmRetry'));
   agent.trySelectedSwmRetryFromPeer = LifecycleSyncMethods.prototype.trySelectedSwmRetryFromPeer;
   agent.trySyncFromPeer = LifecycleSyncMethods.prototype.trySyncFromPeer;
   agent.subscribedContextGraphs ??= new Map();

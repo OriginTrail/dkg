@@ -29,6 +29,14 @@ In OpenClaw, call the discovered DKG status tool and list the authorized Context
 
 If the adapter is missing, inspect the plugin registration and gateway logs. If another memory provider owns the slot, inspect that setting rather than assuming setup changed it as intended. Port overrides and channel configuration are covered in the [adapter reference](https://github.com/OriginTrail/dkg/blob/main/packages/adapter-openclaw/README.md).
 
+## Leave a tool out
+
+Your agent gets every tool of the adapter. `dkg_knowledge_asset_publish` spends TRAC and gas without asking you. To leave a tool out, name it in `tools.deny` in OpenClaw's configuration, then restart the gateway:
+
+```json
+{ "tools": { "deny": ["dkg_knowledge_asset_publish"] } }
+```
+
 ## Disconnect
 
 Use the connected-agent panel's Disconnect action and verify the resulting integration state. The daemon's disconnect path restores adapter-owned settings. Reconnect through the panel or rerun setup with your original workspace and port options. Disconnecting an integration does not delete DKG knowledge.

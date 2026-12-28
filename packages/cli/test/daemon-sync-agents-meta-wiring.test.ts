@@ -219,6 +219,26 @@ describe('runDaemonInner wires sync and authority index options into DKGAgent.cr
     expect(logs).not.toContain(skippedDefaultPrefix);
   });
 
+  it('does not ask the network file relays for an index of another chain, such as a local one', async () => {
+    mocks.loadNetworkConfig.mockResolvedValue({
+      networkName: 'DKG V10 Base Testnet',
+      genesisId: 'base-testnet',
+      genesisVersion: 1,
+      relays: [networkFileRelay],
+      chain: { type: 'evm', rpcUrl: 'https://sepolia.base.org', hubAddress: '0xC056e67Da4F51377Ad1B01f50F655fFdcCD809F6', chainId: 'base:84532' },
+    });
+    mocks.loadOpWallets.mockResolvedValue({ adminWallet: undefined, wallets: [operationalWallet] });
+    const createArg = await captureCreateArg({
+      nodeRole: 'edge',
+      chain: { type: 'evm', rpcUrl: 'http://127.0.0.1:8545', hubAddress: '0x5FbDB2315678afecb367f032d93F642f64180aa3', chainId: 'evm:31337' },
+    });
+    expect(createArg.networkRelays).toEqual([]);
+    const logs = await readFile(join(tempHome!, 'daemon.log'), 'utf8');
+    expect(logs).toContain('the relays of the network file are not asked for an index: this node is on chain evm:31337, they are on base:84532');
+    expect(logs).toContain(`${skippedDefaultPrefix}no network relay is available to seed from; using local history`);
+    expect(logs).not.toContain('source=network-relays');
+  });
+
   describe('public and relay addresses only', () => {
     const originalLanEnv = process.env.DKG_LAN_ADDRESSES_ENABLED;
     afterEach(() => {

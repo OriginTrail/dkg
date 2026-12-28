@@ -9,9 +9,7 @@ import {
   statSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-
-const REPO_ROOT = resolve(import.meta.dirname, '../..');
-const DEVNET_DIR = join(REPO_ROOT, '.devnet');
+import { DEVNET_DIR, REPO_ROOT, contractAt, detectDevnet, sleep, type DevnetState } from '../_bootstrap/harness.js';
 
 const OBSERVATION_MS = Number(process.env.RPC_QUIET_WINDOW_MS ?? 185_000);
 const MIN_EVALUATED_WINDOWS = Number(process.env.RPC_QUIET_MIN_WINDOWS ?? 1);
@@ -31,8 +29,26 @@ type UsageWindow = {
   byMethod: Record<string, number>;
 };
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+/**
+ * Knowledge assets and context graphs that appeared or changed on chain in these blocks.
+ * Our own RPC calls don't count: the budget reads the daemons' usage lines.
+ */
+async function chainActivity(devnet: DevnetState, fromBlock: number, toBlock: number): Promise<string[]> {
+  const watched = {
+    DKGKnowledgeAssets: ['KnowledgeAssetCreated', 'KnowledgeAssetUpdated'],
+    ContextGraphStorage: ['ContextGraphCreated', 'KnowledgeAssetRegisteredToContextGraph'],
+  };
+  const seen: string[] = [];
+  for (const [name, events] of Object.entries(watched)) {
+    const abi = JSON.parse(readFileSync(join(REPO_ROOT, `packages/evm-module/abi/${name}.json`), 'utf8'));
+    const addrs = { ...devnet.addrs, [name]: await devnet.hub.getAssetStorageAddress(name) };
+    const contract = contractAt({ ...devnet, addrs }, name, abi);
+    for (const event of events) {
+      const found = await contract.queryFilter(event, fromBlock, toBlock);
+      seen.push(...found.map((log) => `${event} in block ${log.blockNumber}`));
+    }
+  }
+  return seen;
 }
 
 function discoverDaemonLogs(): Array<{ node: string; path: string }> {
@@ -168,22 +184,23 @@ describe('devnet RPC quiet-window budget', () => {
     const missingLogs = missingExpectedDaemonLogs(logs);
     expect(missingLogs, `missing expected devnet daemon logs: ${missingLogs.join(', ')}`).toEqual([]);
 
+    const devnet = await detectDevnet(EXPECTED_DEVNET_NODES);
+    if (!devnet) throw new Error('No chain answers. Start a publisher-enabled devnet before running this suite.');
+    const startBlock = await devnet.provider.getBlockNumber();
+    // devnet.sh registers its two context graphs, so this look has to find something.
+    expect(await chainActivity(devnet, 0, startBlock), 'chain events before the observation').not.toEqual([]);
+
     const offsets = new Map(logs.map((log) => [log.path, statSync(log.path).size]));
     await sleep(OBSERVATION_MS);
 
     const evaluated: UsageWindow[] = [];
     const missingTelemetry: string[] = [];
-    const activityHints: string[] = [];
     const windowsByNode = new Map<string, UsageWindow[]>();
     const duplicateLineReports: string[] = [];
     const duplicateNodes = new Set<string>();
 
     for (const log of logs) {
       const chunk = readNewText(log.path, offsets.get(log.path) ?? 0);
-      if (/\bChain event: (KCCreated|KnowledgeAssetCreated|ContextGraphCreated|KnowledgeAssetRegisteredToContextGraph)\b/.test(chunk)) {
-        activityHints.push(log.node);
-      }
-
       const { windows, duplicateLines } = parseRpcUsageWindows(log.node, chunk);
       if (duplicateLines.length > 0) {
         duplicateNodes.add(log.node);
@@ -198,9 +215,10 @@ describe('devnet RPC quiet-window budget', () => {
       evaluated.push(...windows.slice(1));
     }
 
+    const activity = await chainActivity(devnet, startBlock + 1, await devnet.provider.getBlockNumber());
     expect(
-      activityHints,
-      `quiet-window suite saw chain events in daemon logs: ${activityHints.join(', ')}; rerun without concurrent publishes or graph registrations`,
+      activity,
+      'the devnet was not idle during the observation; rerun without concurrent publishes or graph registrations',
     ).toEqual([]);
     expect(missingTelemetry, `nodes without rpc_usage lines during observation: ${missingTelemetry.join(', ')}`).toEqual([]);
     const unevaluatedNodes = nodesWithoutPostWarmupWindows(windowsByNode);

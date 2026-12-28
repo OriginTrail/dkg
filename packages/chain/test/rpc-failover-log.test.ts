@@ -6,11 +6,14 @@ import {
   noteRpcServed,
   classifyRpcFailoverError,
   hostOnlyRpcText,
+  shortRpcText,
   rpcHost,
   getRpcFailoverStats,
   _resetRpcFailoverStatsForTest,
   _setRpcFailoverClockForTest,
 } from '../src/rpc-failover-log.js';
+import { isKnownTransactionError } from '../src/evm-adapter-rpc.js';
+import { rpcRefusal } from './helpers/rpc-refusal.js';
 
 describe('rpc-failover-log', () => {
   let warnSpy: ReturnType<typeof vi.spyOn>;
@@ -53,6 +56,36 @@ describe('rpc-failover-log', () => {
     it('reduces a URL to host-only and never throws on garbage', () => {
       expect(rpcHost('https://base-rpc.publicnode.com/v1/key')).toBe('base-rpc.publicnode.com');
       expect(rpcHost('not a url')).toBe('unparseable-rpc');
+    });
+  });
+
+  describe('the refusal of a signed transaction', () => {
+    const signedTx = `0x02${'ab'.repeat(300)}`;
+    const HASH = `0x${'cd'.repeat(32)}`;
+
+    it.each([
+      ['AlreadyKnown', true, 'AlreadyKnown'],
+      ['already known', true, 'already known'],
+      ['ReplacementNotAllowed', false, 'ReplacementNotAllowed'],
+      ['replacement transaction underpriced', false, 'replacement fee too low'],
+      ['nonce too low', false, 'nonce has already been used'],
+    ])('"%s" is recognised as known or not, and is told without the transaction', (answer, known, told) => {
+      const error = rpcRefusal(answer, signedTx);
+      expect(error.message).toContain(signedTx);
+      expect(isKnownTransactionError(error)).toBe(known);
+
+      const short = shortRpcText(`tx ${HASH} at https://rpc.example.org/KEY: ${error.message}`);
+      expect(short).toContain(told);
+      expect(short).toContain(answer);
+      expect(short).toContain(`tx ${HASH} at rpc.example.org`);
+      expect(short).not.toMatch(/payload|transaction="|abab|KEY/);
+      expect(short.length).toBeLessThan(300);
+    });
+
+    it('cuts other long hex, also twice', () => {
+      const text = `reverted (data="0x${'ef'.repeat(200)}", hash ${HASH})`;
+      expect(shortRpcText(text)).toBe(`reverted (data="0x…", hash ${HASH})`);
+      expect(shortRpcText(shortRpcText(text))).toBe(shortRpcText(text));
     });
   });
 

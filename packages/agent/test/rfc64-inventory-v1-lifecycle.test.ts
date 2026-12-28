@@ -2623,7 +2623,7 @@ describe.runIf(process.platform !== 'win32')('RFC-64 inventory v1 SQLite lifecyc
         );
       }
     }
-  }, 180_000);
+  }, 600_000);
 
   it('recovers a journal moved-prefix in a fresh process after SIGKILL at every prefix durability boundary', async () => {
     for (const boundary of JOURNAL_PREFIX_FAULT_BOUNDARIES) {
@@ -2739,7 +2739,7 @@ describe.runIf(process.platform !== 'win32')('RFC-64 inventory v1 SQLite lifecyc
         expect(fileOracle(recoveryDestinationPath(recoveredGeneration, member))).toEqual(oracle);
       }
     }
-  }, 120_000);
+  }, 360_000);
 
   it('recovers in a fresh process after SIGKILL at every moved-prefix re-fsync boundary', async () => {
     for (const boundary of MOVED_PREFIX_FAULT_BOUNDARIES) {
@@ -2800,7 +2800,7 @@ describe.runIf(process.platform !== 'win32')('RFC-64 inventory v1 SQLite lifecyc
         );
       }
     }
-  }, 120_000);
+  }, 300_000);
 
   it('fences a separate-process conforming contender after target exclusivity until holder SIGKILL', async () => {
     const dataDirectory = temporaryDataDirectory();

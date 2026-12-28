@@ -128,6 +128,8 @@ describe('confirmed queued publication with an escaped operation snapshot', () =
         writeLocks, _writeQueuedKnowledgeAssetVmPublishReceipt: writeReceipt,
         _resolveRecoveredKnowledgeAssetVmLifecycleAuthor: async () => undefined,
         observeRfc64ConfirmedVmV1: catalog,
+        // This node has no draft of the asset, so there is no newer content to keep.
+        assertion: { history: async () => null },
       };
       const evidence = positionedEvidence();
       const input = {

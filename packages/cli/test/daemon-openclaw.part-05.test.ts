@@ -369,7 +369,7 @@ describe('OpenClaw channel routing helpers', () => {
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const requestUrl = String(url);
       if (requestUrl.endsWith('/health')) {
-        return new Response(JSON.stringify({ ok: true, channel: 'dkg-ui' }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, channel: 'dkg-ui', agentScopedChat: true }), { status: 200 });
       }
       forwardedBodies.push(JSON.parse(String(init?.body)));
       return new Response(JSON.stringify({ text: 'stream context reply', correlationId: 'corr-stream-context' }), {
@@ -379,11 +379,13 @@ describe('OpenClaw channel routing helpers', () => {
     }) as typeof fetch;
     try {
       const { ctx, res } = makeOpenClawRouteContext({
+        agentAddress: '0x0000000000000000000000000000000000009999',
         correlationId: 'corr-stream-context',
         contextEntries,
         contextGraphId: 'cg1',
       }, '/api/openclaw-channel/stream');
 
+      ctx.authentication = requestAuthentication({ kind: 'operatorAgent', agentAddress: ctx.requestAgentAddress });
       await handleOpenclawRoutes(ctx);
 
       expect(res.statusCode).toBe(200);
@@ -395,6 +397,7 @@ describe('OpenClaw channel routing helpers', () => {
         correlationId: 'corr-stream-context',
         identity: 'owner',
         contextEntries,
+        agentAddress: '0x0000000000000000000000000000000000000001',
         uiContextGraphId: 'cg1',
       });
     } finally {

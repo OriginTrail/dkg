@@ -530,7 +530,7 @@ describe('unsubscribing a Context Graph by its on-chain numeric id', () => {
     outsider.catchupTracker.latestByContextGraph.set(CLEARTEXT, job.jobId);
 
     const hidden = await outsider.catchupStatus('#32');
-    expect(hidden).toEqual({ status: 404, body: { error: 'No catch-up job found' } });
+    expect(hidden).toEqual({ status: 404, body: { code: 'CATCHUP_GRAPH_JOB_NOT_FOUND', error: 'No catch-up job found' } });
 
     const operator = await startRoute(member);
     operator.catchupTracker.jobs.set(job.jobId, job);

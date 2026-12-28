@@ -238,6 +238,8 @@ async function httpExportFixture() {
       bindings: rows.map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, sparqlCell(value)]))),
     } }));
   });
+  // Server and client share this loop: when it is busy for five seconds, the server closes a connection the client is about to use.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing test HTTP address');

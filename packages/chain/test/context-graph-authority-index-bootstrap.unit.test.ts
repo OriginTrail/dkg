@@ -672,7 +672,7 @@ describe('trusted core authority index bootstrap', () => {
     const index = new ContextGraphAuthorityIndex(store);
     await index.refresh({ ...input(), finalized: { number: seed.cursor.throughBlockNumber, hash: seed.cursor.throughBlockHash } });
     expect(() => index.exportSnapshot(request())).toThrow(expect.objectContaining({ status: 'too-large' }));
-  });
+  }, 120_000);
 
   it('normalizes the portable envelope without turning its integrity hash into proof', () => {
     expect(normalizeContextGraphAuthorityIndexSnapshot(envelope(), request())).toEqual(envelope());

@@ -93,6 +93,52 @@ describe('RFC-64 durable SWM inventory catalog asset resolver', () => {
     });
   });
 
+  // A publish stores the copy it confirms under an operation of its own. When the chain refuses the
+  // publish, nothing finalizes the asset, and the row goes on naming the operation of the share.
+  it.each(['public', 'private'] as const)('keeps a %s row resolvable after a refused publish of its version', async (laneKind) => {
+    const accessPolicy = laneKind === 'public' ? 'public' : 'ownerOnly';
+    await shareUnder(row.shareOperationId, { accessPolicy });
+    await shareUnder('copy-of-the-refused-publish', { accessPolicy });
+
+    await expect(resolve(laneKind)).resolves.toMatchObject({
+      assertionCoordinate: ASSERTION_COORDINATE,
+      projectionBytes: PROJECTION_BYTES,
+      seal,
+    });
+  });
+
+  it('refuses a copy of the version under another operation when it is not the content the row signs', async () => {
+    await shareUnder(row.shareOperationId);
+    await shareUnder('other-content', {
+      quads: PROJECTION_QUADS.map((quad) => ({ ...quad, object: '"something else"' })),
+    });
+    const error = await resolve('public').catch((failure: unknown) => failure);
+    expect(catalogRepairDiagnosticV1(error)).toMatchObject({ kind: 'integrity', stage: 'projection_validation' });
+  });
+
+  it.each([
+    ['has more triples', { quads: [...PROJECTION_QUADS, { ...PROJECTION_QUADS[0]!, object: '"one more"' }] }],
+    ['has private triples the row does not', {
+      privateTripleCount: 1, privateMerkleRoot: ethers.getBytes(`0x${'5e'.repeat(32)}`),
+    }],
+    ['is not public', { accessPolicy: 'ownerOnly' }],
+  ] as const)('refuses a copy of the version under another operation that %s', async (_case, copy) => {
+    await shareUnder(row.shareOperationId);
+    await shareUnder('another-operation', copy);
+    await expect(resolve('public')).rejects.toThrow('durable RFC-64 workspace head differs');
+  });
+
+  // Before 10.2.7 a direct update took the head over with the default settings, and only a new share gives it others.
+  it('leaves a copy without settings of its own out of the private lane until the asset is shared again', async () => {
+    await shareUnder(row.shareOperationId, { accessPolicy: 'ownerOnly' });
+    await shareUnder('refused-update', { accessPolicy: undefined });
+    // The private lane looks for the published asset instead, and there is none.
+    await expect(resolve('private')).rejects.toThrow('durable finalized VM projection differs');
+
+    await shareUnder('shared-again', { accessPolicy: 'ownerOnly' });
+    await expect(resolve('private')).resolves.toMatchObject({ projectionBytes: PROJECTION_BYTES });
+  });
+
   it('uses an exact finalized VM projection for a retained private row without an SWM head', async () => {
     await seedVmProjection(store, seal, PROJECTION_QUADS);
 
@@ -568,6 +614,35 @@ async function reopenForEditing(target: OxigraphStore): Promise<void> {
     graph: contextGraphPrivateUri(CONTEXT_GRAPH_ID),
   })));
   await target.deleteByPattern({ graph: metaGraph, subject: assertionUri });
+}
+
+/** The asset's shared copy under `shareOperationId`, which the head names from now on. */
+async function shareUnder(
+  shareOperationId: string,
+  copy: Partial<Pick<
+    Parameters<typeof storeKnowledgeAssetOperationPublicQuads>[0],
+    'quads' | 'accessPolicy' | 'privateTripleCount' | 'privateMerkleRoot'
+  >> = {},
+): Promise<void> {
+  const asset = {
+    store,
+    graphManager: new GraphManager(store),
+    contextGraphId: CONTEXT_GRAPH_ID,
+    shareOperationId,
+    kaUal: seal.kaUal,
+    assertionVersion: seal.assertionVersion,
+  };
+  await storeKnowledgeAssetOperationPublicQuads({
+    ...asset,
+    quads: PROJECTION_QUADS,
+    privateTripleCount: 0,
+    publisherPeerId: 'rfc64-finalized-catalog-test',
+    accessPolicy: 'public',
+    agentAddress: AUTHOR,
+    timestamp: new Date('2026-09-01T00:00:00.000Z'),
+    ...copy,
+  });
+  await storeKnowledgeAssetWorkspaceHead(asset);
 }
 
 function resolve(laneKind: 'public' | 'private') {

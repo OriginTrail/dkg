@@ -15,12 +15,14 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, contextGraphDataGraphUri, type KaNumberStore } from '@origintrail-official/dkg-core';
+import { V10MerkleTree, hashTripleV10, structuredKARootV10 } from '@origintrail-official/dkg-core/verification';
 import { DKGAgent, KaNumberAllocator } from '@origintrail-official/dkg-agent';
 import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import {
   CONTEXT_GRAPH,
   DEVNET_DIR,
   RPC,
+  contractAt,
   detectDevnet,
   ensureAllIdentities,
   getJson,
@@ -30,6 +32,7 @@ import {
 } from '../_bootstrap/harness.js';
 
 const CORE_COUNT = 4;
+const hex = (bytes: Uint8Array | undefined) => `0x${Buffer.from(bytes ?? []).toString('hex')}`;
 
 class InMemoryKaNumberStore implements KaNumberStore {
   private readonly next = new Map<string, bigint>();
@@ -184,14 +187,13 @@ describe('GH #1369 folded private ACK devnet coverage', () => {
     expect(agent).toBeDefined();
     const nonce = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const subject = `urn:devnet:pr1369:${nonce}`;
-    const graph = `did:dkg:context-graph:${CONTEXT_GRAPH}`;
 
     const publicQuads: Quad[] = [
       {
         subject,
         predicate: 'https://schema.org/name',
         object: `"PR1369 folded private ${nonce}"`,
-        graph,
+        graph: '',
       },
     ];
     const privateQuads: Quad[] = [
@@ -199,13 +201,13 @@ describe('GH #1369 folded private ACK devnet coverage', () => {
         subject,
         predicate: 'https://example.org/private/apiKey',
         object: `"secret-${nonce}"`,
-        graph,
+        graph: '',
       },
       {
         subject,
         predicate: 'https://example.org/private/modelPath',
         object: `"s3://private/pr1369/${nonce}"`,
-        graph,
+        graph: '',
       },
     ];
 
@@ -216,6 +218,21 @@ describe('GH #1369 folded private ACK devnet coverage', () => {
     expect(result.status).toBe('confirmed');
     expect(result.onChainResult).toBeDefined();
     expect(result.kaId).toBeGreaterThan(0n);
-    expect(result.kaManifest[0]?.privateTripleCount).toBe(privateQuads.length);
+
+    // The private part is committed: the root on chain is the one of our public triple
+    // folded with the root of our private ones, and the Cores signed for that root.
+    const leaf = (q: Quad) => hashTripleV10(q.subject, q.predicate, q.object);
+    const privateRoot = new V10MerkleTree(privateQuads.map(leaf)).root;
+    expect(result.privateTripleCount).toBe(privateQuads.length);
+    expect(hex(result.privateMerkleRoot)).toBe(hex(privateRoot));
+    const assets = contractAt(state, 'DKGKnowledgeAssets', ['function getLatestMerkleRoot(uint256) view returns (bytes32)']);
+    expect(await assets.getLatestMerkleRoot(result.kaId))
+      .toBe(hex(structuredKARootV10(publicQuads.map(leaf), [privateRoot]).root));
+    const coreIds = new Set(Array.from({ length: CORE_COUNT }, (_, i) => i + 1).map((num) => state.nodes[num]!.identityId));
+    const signers = new Set((result.v10ACKs ?? []).map((ack) => ack.nodeIdentityId));
+    const required = await contractAt(state, 'ParametersStorage', ['function minimumRequiredSignatures() view returns (uint256)'])
+      .minimumRequiredSignatures();
+    expect([...signers].filter((id) => coreIds.has(id)).length, `Cores that signed: ${[...signers].join(', ')}`)
+      .toBeGreaterThanOrEqual(Number(required));
   }, 180_000);
 });

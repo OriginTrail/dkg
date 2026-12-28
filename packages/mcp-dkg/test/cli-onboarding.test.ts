@@ -152,7 +152,7 @@ describe('join through the real client and filesystem installer', () => {
     expect(await join(['--daemon=http://daemon.test:1234', `--token-file=${path.join(home, '.dkg/auth.token')}`])).toBe(0);
     expect(installedConfig()).toMatchObject({
       contextGraph: 'team',
-      node: { api: 'http://daemon.test:1234', tokenFile: path.join(home, '.dkg/auth.token') },
+      node: { api: 'http://daemon.test:1234', tokenFile: 'http-daemon.test-1234.token' },
       agent: { uri: `urn:dkg:agent:${wallet.toLowerCase()}`, nickname: 'alice' },
     });
     expect(output()).toContain('Installed 1 file');

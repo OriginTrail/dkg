@@ -16,7 +16,8 @@ import {
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, StorageACKHandler, computeFlatKCRootV10, computeFlatKCMerkleLeafCountV10, resolveKnowledgeAssetWorkspaceHead, type LocalStorageAckHeadExpectation } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, StorageACKHandler, computeFlatKCRootV10, computeFlatKCMerkleLeafCountV10, resolveKnowledgeAssetWorkspaceHead,
+  storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead, type LocalStorageAckHeadExpectation } from '@origintrail-official/dkg-publisher';
 import { registerStorageACKEndpoint } from '../src/p2p/storage-ack-endpoint.js';
 
 const PROTOCOLS = [
@@ -155,12 +156,15 @@ describe('StorageACK endpoint persistence decisions', () => {
       agentAddress: author,
       timestamp: new Date('2026-09-24T12:00:00.000Z'),
     });
-    const head = () => resolveKnowledgeAssetWorkspaceHead({
-      store,
-      graphManager: new GraphManager(store),
-      contextGraphId: swmId,
-      kaUal: ual,
-    });
+    const asset = { store, graphManager: new GraphManager(store), contextGraphId: swmId, kaUal: ual };
+    /** The author shares the same content once more: a new operation, and the head names it. */
+    const shareAgain = async (shareOperationId: string) => {
+      const operation = { ...asset, assertionVersion: '1', shareOperationId };
+      await storeKnowledgeAssetOperationPublicQuads({ ...operation, quads, privateTripleCount: 0, publisherPeerId,
+        accessPolicy: 'allowList', allowedPeers: ['reader'], agentAddress: author, timestamp: new Date('2026-09-24T12:01:00.000Z') });
+      await storeKnowledgeAssetWorkspaceHead(operation);
+    };
+    const head = () => resolveKnowledgeAssetWorkspaceHead(asset);
     const expectedHead = {
       shareOperationId: 'queued-share',
       publisherPeerId,
@@ -169,7 +173,7 @@ describe('StorageACK endpoint persistence decisions', () => {
       accessPolicy: 'allowList' as const,
       allowedPeers: ['reader'],
     };
-    return { endpoint, routes, stage, head, expectedHead };
+    return { endpoint, routes, stage, shareAgain, head, expectedHead };
   }
 
   it('preserves the exact queued head on local dispatch', async () => {
@@ -183,22 +187,32 @@ describe('StorageACK endpoint persistence decisions', () => {
     h.endpoint.dispose();
   });
 
-  it.each(['remote', 'direct-local'] as const)('replaces the head on %s dispatch', async (source) => {
+  it('replaces the head on remote dispatch', async () => {
     const h = await setup();
     await h.stage('queued-share');
-    const response = source === 'remote'
-      ? await h.routes.get(PROTOCOL_STORAGE_ACK)!(intent, 'remote-core')
-      : await h.endpoint.dispatch({ protocol: PROTOCOL_STORAGE_ACK, data: intent, peerId: publisherPeerId }).response;
+    const response = await h.routes.get(PROTOCOL_STORAGE_ACK)!(intent, 'remote-core');
     expect(isStorageACKDecline(decodeStorageACK(response))).toBe(false);
     expect((await h.head())?.shareOperationId).toMatch(/^storage-ack-/);
+    h.endpoint.dispose();
+  });
+
+  it('leaves the head with this node\'s own share when a direct publish asks its own node', async () => {
+    const h = await setup();
+    await h.stage('queued-share');
+    const before = await h.head();
+    const response = await h.endpoint.dispatch({ protocol: PROTOCOL_STORAGE_ACK, data: intent, peerId: publisherPeerId }).response;
+    expect(isStorageACKDecline(decodeStorageACK(response))).toBe(false);
+    expect(before?.shareOperationId).toBe('queued-share');
+    expect(await h.head()).toEqual(before);
     h.endpoint.dispose();
   });
 
   it('declines a stale queued head after a same-content operation change', async () => {
     const h = await setup();
     await h.stage('queued-share');
-    await h.stage('replacement-share');
+    await h.shareAgain('replacement-share');
     const before = await h.head();
+    expect(before?.shareOperationId).toBe('replacement-share');
     const ack = decodeStorageACK(await h.endpoint.dispatch({ protocol: PROTOCOL_STORAGE_ACK, data: intent,
       peerId: publisherPeerId, context: h.expectedHead }).response);
     expect(isStorageACKDecline(ack)).toBe(true);

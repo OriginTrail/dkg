@@ -1,3 +1,5 @@
+import { bindRfc64SwmCatalogProjectionOwnerV1, Rfc64SwmCatalogProjectionSupervisorMethods } from '../src/dkg-agent-rfc64-swm-catalog-projection-supervisor.js';
+import { backlogV1, ctx as projectionCtx, parkedBacklogNodeV1 } from './support/parked-private-backlog-fixture.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -217,7 +219,7 @@ describe('RFC-64 recovery-plan queue authorization', () => {
       .toMatchObject({ active: true, lane: 'selected-public' });
   });
 
-  it('projects every subscription lifecycle effect from one transition snapshot', () => {
+  it('projects every subscription lifecycle effect from one transition snapshot', async () => {
     const project = vi.fn()
       .mockReturnValueOnce({
         previousReceiverActive: true,
@@ -238,7 +240,10 @@ describe('RFC-64 recovery-plan queue authorization', () => {
     const replay = vi.fn(async () => ({ requested: 0, failed: 0 }));
     const pushReplay = vi.fn(async () => ({ attempted: 0, admitted: 0 }));
     const bootstrapMetadata = vi.fn(async () => 'local-author' as const);
-    const startSupervisor = vi.fn();
+    const n = parkedBacklogNodeV1(backlogV1(1));
+    n.full.clear();
+    const methods = Rfc64SwmCatalogProjectionSupervisorMethods.prototype;
+    const startSupervisor = vi.fn(methods.refreshRfc64SwmCatalogProjectionSupervisorV1);
     const observeLane = vi.fn();
     const agent = {
       observeRfc64SwmCatalogProjectionLaneAvailabilityV1: observeLane,
@@ -254,12 +259,14 @@ describe('RFC-64 recovery-plan queue authorization', () => {
       bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: bootstrapMetadata,
       // Author of record for this graph: the activation push is allowed.
       localContextGraphProvenance: { hasLocalCreate: () => true },
-      startRfc64SwmCatalogProjectionSupervisorV1: startSupervisor,
+      refreshRfc64SwmCatalogProjectionSupervisorV1: startSupervisor,
     };
+    bindRfc64SwmCatalogProjectionOwnerV1(agent as never, n.owner);
+    await methods.closeRfc64SwmCatalogProjectionSupervisorV1.call(agent as never);
     const handle = LifecycleSyncMethods.prototype
       .handleRfc64CatalogReceiverSelectionTransitionV1;
     const unsubscribe = {
-      kind: 'subscription' as const,
+      kind: 'subscription' as const, wasAuthoring: true,
       previousSubscribed: true,
       nextSubscribed: false,
     };
@@ -300,10 +307,21 @@ describe('RFC-64 recovery-plan queue authorization', () => {
     expect(bootstrapMetadata).toHaveBeenCalledWith(RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
     expect(startSupervisor).toHaveBeenCalledOnce();
     expect(observeLane).toHaveBeenCalledTimes(2);
-    expect(observeLane).toHaveBeenNthCalledWith(1, RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
-    expect(observeLane).toHaveBeenNthCalledWith(2, RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
+    expect(observeLane).toHaveBeenNthCalledWith(1, RFC64_ROLLOUT_CONTEXT_GRAPH_ID, true);
+    expect(observeLane).toHaveBeenNthCalledWith(2, RFC64_ROLLOUT_CONTEXT_GRAPH_ID, false);
     expect(observeLane.mock.invocationCallOrder[0]).toBeLessThan(deactivate.mock.invocationCallOrder[0]!);
     expect(observeLane.mock.invocationCallOrder[1]).toBeLessThan(startSupervisor.mock.invocationCallOrder[0]!);
+    try {
+      const request = methods.requestRfc64FinalizedPrivateCatalogPlacementRepairV1.call(agent as never, { repair: n.state.markers[0]! });
+      expect(request.accepted).toBe(false);
+      await request.whenAttempted;
+      await n.owner.whenIdle();
+      expect(n.state.listings).toBe(0);
+      expect(n.calls.place).not.toHaveBeenCalled();
+      n.owner.start(projectionCtx);
+      await n.owner.whenIdle();
+      expect(n.calls.place).toHaveBeenCalledOnce();
+    } finally { await n.owner.close(); }
   });
 
   it('does not push catalog replay to connected peers on activation for a graph this node did not author', () => {
@@ -332,7 +350,7 @@ describe('RFC-64 recovery-plan queue authorization', () => {
       replayRfc64CatalogToConnectedPeersV1: pushReplay,
       bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: bootstrapMetadata,
       localContextGraphProvenance: { hasLocalCreate: () => false },
-      startRfc64SwmCatalogProjectionSupervisorV1: startSupervisor,
+      refreshRfc64SwmCatalogProjectionSupervisorV1: startSupervisor,
     };
     LifecycleSyncMethods.prototype.handleRfc64CatalogReceiverSelectionTransitionV1
       .call(agent as never, RFC64_ROLLOUT_CONTEXT_GRAPH_ID, {
@@ -348,7 +366,7 @@ describe('RFC-64 recovery-plan queue authorization', () => {
     expect(bootstrapMetadata).toHaveBeenCalledWith(RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
     expect(startSupervisor).toHaveBeenCalledOnce();
     expect(observeLane).toHaveBeenCalledOnce();
-    expect(observeLane).toHaveBeenCalledWith(RFC64_ROLLOUT_CONTEXT_GRAPH_ID);
+    expect(observeLane).toHaveBeenCalledWith(RFC64_ROLLOUT_CONTEXT_GRAPH_ID, false);
   });
 
   it('wires runtime authority into one-way coordinator admission and revalidation', async () => {

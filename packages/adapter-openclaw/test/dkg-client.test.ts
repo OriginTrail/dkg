@@ -253,6 +253,20 @@ describe('DkgDaemonClient', () => {
     });
   });
 
+  it('forwards only the selected WM namespace without changing the bearer or shared reads', async () => {
+    const scoped = new DkgDaemonClient({ apiToken: 'test-client' });
+    for (const addr of [undefined, 'second-agent']) {
+      fetchResponses.push(new Response('{}'));
+      await scoped.query('ASK {}', { contextGraphId: 'agent-context', view: 'working-memory', agentAddress: addr });
+      const init = fetchCalls.at(-1)![1]!;
+      expect(init.headers).toMatchObject({ Authorization: 'Bearer test-client' });
+      expect(JSON.parse(String(init.body)).agentAddress).toBe(addr);
+    }
+    fetchResponses.push(new Response('{}'));
+    await scoped.query('ASK {}');
+    expect(JSON.parse(String(fetchCalls.at(-1)![1]!.body))).not.toHaveProperty('agentAddress');
+  });
+
   it('query should forward view + agentAddress + assertionName for WM reads', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({}), { status: 200 }),
@@ -722,7 +736,7 @@ describe('DkgDaemonClient', () => {
       new Response(JSON.stringify({}), { status: 200 }),
     );
 
-    await client.storeChatTurn('session-1', 'Hello', 'Hi there', { turnId: 'turn-1' });
+    await client.storeChatTurn('session-1', 'Hello', 'Hi there', { turnId: 'turn-1', agentAddress: '0x0000000000000000000000000000000000000002' });
 
     const [url, opts] = fetchCalls[0];
     expect(url).toBe('http://localhost:9200/api/openclaw-channel/persist-turn');
@@ -732,6 +746,7 @@ describe('DkgDaemonClient', () => {
     expect(body.userMessage).toBe('Hello');
     expect(body.assistantReply).toBe('Hi there');
     expect(body.turnId).toBe('turn-1');
+    expect(body.agentAddress).toBe('0x0000000000000000000000000000000000000002');
   });
 
   // ---------------------------------------------------------------------------
@@ -1434,6 +1449,36 @@ describe('DkgDaemonClient', () => {
     it('registering a context graph takes the long class: it looks the name up and waits for a transaction', async () => {
       slowDaemon(80, 200, { registered: 'cg-1', onChainId: '7' });
       await expect(timed().registerContextGraph('cg-1')).resolves.toEqual({ registered: 'cg-1', onChainId: '7' });
+    });
+
+    it('adding a participant takes the long class: it can look the profile up and waits for a transaction', async () => {
+      const added = { ok: true, contextGraphId: 'cg-1', agentAddress: '0xabc' };
+      slowDaemon(80, 200, added);
+      await expect(timed().addParticipant('cg-1', '0xabc')).resolves.toEqual(added);
+      slowDaemon(400, 200, added);
+      await expect(timed(100).addParticipant('cg-1', '0xabc')).rejects.toThrow(/outcome unknown.*dkg_participant_list/);
+    });
+
+    it('approving a join request takes the long class for the same reasons', async () => {
+      const approved = { ok: true, status: 'approved', agentAddress: '0xabc' };
+      slowDaemon(80, 200, approved);
+      await expect(timed().approveJoinRequest('cg-1', '0xabc')).resolves.toEqual(approved);
+      slowDaemon(400, 200, approved);
+      await expect(timed(100).approveJoinRequest('cg-1', '0xabc')).rejects.toThrow(/outcome unknown.*dkg_participant_list/);
+    });
+
+    it('subscribing takes the long class: the daemon may have to find and connect to the graph owner first', async () => {
+      const answer = { subscribed: 'cg-1', catchup: { jobId: 'j', status: 'queued', includeSharedMemory: true } };
+      slowDaemon(80, 200, answer);
+      await expect(timed().subscribe('cg-1')).resolves.toEqual(answer);
+    });
+
+    it('a subscribe past its deadline says to subscribe again, not to look at an asset', async () => {
+      slowDaemon(400);
+      const err = await timed(100).subscribe('cg-1').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DkgDaemonOutcomeUnknownError);
+      expect((err as Error).message).toMatch(/You can subscribe again\.$/);
+      expect((err as Error).message).not.toContain('dkg_knowledge_asset_history');
     });
 
     it('a create that neither shares nor publishes keeps the default class', async () => {

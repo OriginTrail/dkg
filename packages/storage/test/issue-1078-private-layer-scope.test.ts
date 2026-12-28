@@ -63,6 +63,20 @@ describe('GH #1078 — private payload storage must be scoped to the committing 
     },
   );
 
+  it('keeps every part of a new version that is stored in parts, and nothing of the version before', async () => {
+    const store = new OxigraphStore();
+    const pcs = new PrivateContentStore(store, new GraphManager(store));
+
+    // Back to the first at the end: the stamp of the version held now is the only one, whichever a store would return first.
+    for (const version of ['v1', 'v2', 'v1']) {
+      for (const part of ['a', 'b']) {
+        await pcs.storePrivateTriples(CG, ROOT, [priv(`urn:part:${part}`, `"${version}-${part}"`)], undefined, version);
+      }
+      const held = (await pcs.getPrivateTriples(CG, ROOT)).map((q) => q.object).sort();
+      expect(held).toEqual([`"${version}-a"`, `"${version}-b"`]);
+    }
+  });
+
   it(
     'superseding one root does NOT delete a sibling root whose IRI shares its prefix',
     async () => {

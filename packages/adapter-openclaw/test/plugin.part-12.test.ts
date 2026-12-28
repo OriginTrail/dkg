@@ -284,7 +284,7 @@ describe("DkgNodePlugin", () => {
       writer.onAgentEnd = vi.fn().mockResolvedValue(undefined);
 
       await api2.handlers.get('before_prompt_build')![0](
-        { messages: [{ role: 'user', content: 'hello dkg' }] },
+        { prompt: 'hello dkg', messages: [] },
         { sessionKey: 's1' },
       );
       await api2.handlers.get('agent_end')![0](

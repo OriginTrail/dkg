@@ -266,7 +266,7 @@ interface PlacementAgentInternalsV1 {
   repairObservedRfc64FinalizedPrivateCatalogPlacementV1(
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,
-  ): Promise<'repaired' | 'already-complete'>;
+  ): import('../../src/internal/confirmed-placement-repair.js').PlacementAdmission;
   publishRfc64FinalizedPrivateCatalogPlacementV1(
     repair: Readonly<Rfc64FinalizedPrivatePlacementRepairV1>,
     placement: CatalogPlacementAttemptV1,

@@ -1,5 +1,6 @@
 import { fullHistoryCursorPolicy, liveTailCursorPolicy } from '../src/chain-event-cursor-policy.js';
 import type { ChainEventCursorPolicy } from '../src/chain-event-cursor-state.js';
+import { chainEventReplayIdentity } from '../src/chain-event-boundary.js';
 import { describe, expect, it } from 'vitest';
 import type { EventScanHorizonLease } from '@origintrail-official/dkg-chain';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
@@ -41,7 +42,7 @@ function lane(
   name: ChainEventPollerLane,
   cursorPolicy: ChainEventCursorPolicy,
   eventTypes: readonly string[] = ['ContextGraphCreated'],
-): ChainEventPollerLaneSpec {
+): Extract<ChainEventPollerLaneSpec, { dispatch: unknown }> {
   return {
     name,
     enabled: () => true,
@@ -311,7 +312,8 @@ describe('chain event lane head bound', () => {
     const spec = lane('contextGraphDiscovery', liveTailCursorPolicy({ legacyAggregateCursor: true }));
     const runner = new ChainEventLaneRunner({
       chain: adapter,
-      lanes: [{ ...spec, replayLookbackBlocks }],
+      lanes: [replayLookbackBlocks === undefined ? spec
+        : { ...spec, replay: { lookbackBlocks: replayLookbackBlocks, identity: chainEventReplayIdentity } }],
       maxRange: 9_000,
       clock: () => 0,
       log: recordingLog().log,

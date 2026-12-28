@@ -75,3 +75,9 @@ export type ConnectionContinuationStaysInternal = AssertFalse<
 export type PeerUpdateContinuationStaysInternal = AssertFalse<
   'retrySyncAfterPeerUpdate' extends keyof DKGAgent ? true : false
 >;
+
+export async function selectedOutcome(agent: DKGAgent) {
+  const result: import('../src/sync/on-connect/sync-on-connect.js').SyncOnConnectOutcome | 'not-started' =
+    await agent.trySelectedSwmRetryFromPeer('peer');
+  return result;
+}

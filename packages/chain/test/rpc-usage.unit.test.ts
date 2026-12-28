@@ -404,7 +404,7 @@ describe('RPC usage accounting — raw request counts EQUAL the server-received 
     expect(cumulative.snapshot(clock)).toEqual(beforeDrain);
     expect(beforeDrain).toEqual({
       schemaVersion: 1,
-      consumerVocabularyVersion: 7,
+      consumerVocabularyVersion: 8,
       processEpoch: 'epoch-fixed',
       capturedAtUtc: '2026-09-20T12:00:00.000Z',
       capturedAtMonotonicMs: 123,
@@ -515,9 +515,9 @@ describe('RPC usage accounting — raw request counts EQUAL the server-received 
   });
 
   it('retains only the frozen code-owned snapshot consumer vocabulary', () => {
-    expect(RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION).toBe(7);
+    expect(RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION).toBe(8);
     expect(Object.isFrozen(RPC_USAGE_SNAPSHOT_CONSUMERS)).toBe(true);
-    expect(RPC_USAGE_SNAPSHOT_CONSUMERS).toHaveLength(228);
+    expect(RPC_USAGE_SNAPSHOT_CONSUMERS).toHaveLength(234);
     expect(RPC_USAGE_SNAPSHOT_CONSUMERS).toEqual(
       [...new Set(RPC_USAGE_SNAPSHOT_CONSUMERS)].sort(),
     );
@@ -541,15 +541,23 @@ describe('RPC usage accounting — raw request counts EQUAL the server-received 
     const source = readFileSync(fileURLToPath(
       new URL('../src/evm-adapter-storage-reads.ts', import.meta.url),
     ), 'utf8');
-    const start = source.indexOf('async readKnowledgeAssetVersionSnapshot(');
-    const end = source.indexOf('async getMerkleLeafCount(', start);
+    const start = source.indexOf('async snapshotBlock(');
+    const read = source.indexOf('async readKnowledgeAssetVersionSnapshot(');
+    const verify = source.indexOf('async knowledgeAssetVersionSnapshotIsCurrent(');
+    const end = source.indexOf('async getMerkleLeafCount(', verify);
     expect(start).toBeGreaterThanOrEqual(0);
-    expect(end).toBeGreaterThan(start);
+    expect(read).toBeGreaterThan(start);
+    expect(verify).toBeGreaterThan(read);
+    expect(end).toBeGreaterThan(verify);
+    for (const caller of [source.slice(read, verify), source.slice(verify, end)]) {
+      expect(caller).toContain('this.snapshotBlock(');
+      expect(caller).not.toContain('.getBlock(');
+    }
 
-    const consumers = [...source.slice(start, end).matchAll(
+    const consumers = [...source.slice(start, read).matchAll(
       /withRpcUsageConsumer\(\s*['"]([^'"]+)['"]/g,
     )].map((match) => match[1]!);
-    expect(consumers).toEqual(['getBlock', 'getBlock', 'getBlock', 'getBlock']);
+    expect(consumers).toEqual(['getBlock', 'getBlock']);
     for (const consumer of consumers) {
       expect(boundedRpcUsageSnapshotConsumerLabel(consumer)).toBe(consumer);
       expect(consumer).not.toBe('other');

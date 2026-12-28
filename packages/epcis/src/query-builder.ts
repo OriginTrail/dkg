@@ -144,9 +144,12 @@ export function buildEpcisPageQuery(params: EpcisQueryParams, contextGraphId: st
   return buildEventQuery(params, contextGraphId, { select: 'page' });
 }
 
-/** The row limit and offset of a request. */
+/** The most events that one page holds. */
+export const MAX_EVENTS_PER_PAGE = 1000;
+
+/** The row limit and offset of a request. The largest page can ask for one row more, which tells that another page follows. */
 export function epcisPageBounds(params: EpcisQueryParams): { limit: number; offset: number } {
-  const limit = Math.min(Math.max(params.limit ?? 100, 1), 1000);
+  const limit = Math.min(Math.max(params.limit ?? 100, 1), MAX_EVENTS_PER_PAGE + 1);
   const offset = Math.max(params.offset ?? 0, 0);
   if (!Number.isSafeInteger(offset) || offset > 10_000) {
     throw new EpcisQueryInputError('offset must be a safe integer no greater than 10000');
@@ -392,7 +395,7 @@ LIMIT ${offset + limit}`;
   // The fields that tell the rows of one event apart. They also end the order:
   // without them those rows could change places between two pages.
   const rowFields = '?eventType ?eventTime ?eventTimeZoneOffset ?bizStep ?bizLocation ?disposition ?readPoint ?action ?parentID ?configurationId ?shipmentId ?ual';
-  // sparql-scan-allow: R3 -- The engine admits only this CG's graphs, LIMIT <=1000 and checked OFFSET <=10000 bound each request.
+  // sparql-scan-allow: R3 -- The engine admits only this CG's graphs, LIMIT <=1001 and checked OFFSET <=10000 bound each request.
   return `${PREFIXES}
 SELECT ?event ${rowFields}
   (GROUP_CONCAT(DISTINCT STR(?epc); SEPARATOR=", ") AS ?epcList)

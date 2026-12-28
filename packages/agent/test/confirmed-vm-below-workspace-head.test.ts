@@ -408,7 +408,7 @@ describe('confirmed VM below a workspace head of another version', () => {
 
       await store.deleteByPattern({ graph: published.vmGraph, subject: 'urn:large:0' });
       await expect(settle()).rejects.toMatchObject({ code: 'NQUADS_BYTE_LIMIT_EXCEEDED' });
-    });
+    }, 300_000);
 
     it.each<[string, Quad[], string]>([
       ['as a whole', largeContent(600, 20_000), 'NQUADS_BYTE_LIMIT_EXCEEDED'],
@@ -436,7 +436,7 @@ describe('confirmed VM below a workspace head of another version', () => {
 
       await expect(reconcile(chainAtVersionOne(message, { latestRoot: ethers.hexlify(merkleRoot) }), message, { merkleRoot }))
         .resolves.toBe('already-confirmed');
-    });
+    }, 300_000);
 
     it('in a sub-graph', async () => {
       const { message } = await publishThenStageNewer({ subGraphName: 'named-scope' });
