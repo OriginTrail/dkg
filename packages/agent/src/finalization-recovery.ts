@@ -1,6 +1,6 @@
 import { transitionFinalizationRecoveryEntry } from './finalization-recovery-transition.js';
 import type { CanonicalFinalizationReceipt, CanonicalFinalizationReceiptResolution, ChainAdapter, EventFilter } from '@origintrail-official/dkg-chain';
-import { decodeFinalizationMessage, getMetrics, GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
+import { decodeFinalizationMessage, getMetrics, GRAPH_KA_CONTENT_SCOPE_VERSION, LookAgain } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import {
   VerifiedGraphScopedFinalizationEvidenceCodec,
@@ -19,6 +19,9 @@ import {
   type FinalizationRecoverySettledPublisherUpgradeResult,
   type FinalizationRecoveryStore,
 } from './finalization-recovery-store.js';
+import {
+  equalBytes, receiptNotVisibleYet, sameBigIntValue, sameCanonicalFinalizationPlacement, sameGraphScopedAccessSemantics, sameImmutableFinalizationCandidate,
+} from './finalization-recovery-comparison.js';
 import { FinalizationPublisherAuthorityObserver, type FinalizationPublisherAuthorityLiveEntry } from './finalization-publisher-authority-observer.js';
 import { replayVerifiedMemoryReader, supersedeEntryHeldInVerifiedMemory, type ResolvedVerifiedMemoryCopy, type VerifiedMemoryCopyReader, type ExactVerifiedMemoryCopyQuery } from './finalization-recovery-verified-memory.js';
 
@@ -33,6 +36,7 @@ type FinalizationRecoveryMaterializationResult =
       outcome: 'deferred';
       failureCode: FinalizationRecoveryFailureCode;
       detail: string;
+      notVisibleYet?: boolean;
     };
 
 export interface FinalizationRecoveryLiveInput {
@@ -111,6 +115,8 @@ export type FinalizationMaterializationVerification =
       | 'canonical-receipt-unsupported'
       | 'context-graph-binding-pending'
       | 'verified-evidence-commit-failed';
+    /** Our endpoints answered, but show no receipt or no binding yet. */
+    notVisibleYet?: boolean;
   };
 
 function verificationFailureCode(
@@ -212,11 +218,11 @@ export interface FinalizationRecoveryStoreSource {
 
 type FinalizationVerificationContext =
   | { kind: 'live' }
-  | { kind: 'recovery'; entry: FinalizationRecoveryEntry };
+  | { kind: 'recovery'; entry: FinalizationRecoveryEntry; canonical?: FinalizationCanonicalReceiptOutcome };
 
 export type FinalizationCanonicalReceiptOutcome =
   | { status: 'confirmed'; receipt: CanonicalFinalizationReceipt }
-  | { status: 'pending' | 'reorged' | 'rejected' | 'not-found' | 'unsupported' };
+  | { status: 'pending' | 'reorged' | 'rejected' | 'not-found' | 'unsupported'; unanswered?: boolean };
 
 const SETTLED_RECEIPT_RETRY_BASE_MS = 1_000;
 const SETTLED_RECEIPT_RETRY_MAX_MS = 60_000;
@@ -271,6 +277,8 @@ export class FinalizationRecovery<
     Promise<FinalizationRecoveryReplayOutcome>
   >();
   private readonly entryLockTails = new Map<string, Promise<void>>();
+  /** Present while the recovery worker runs. */
+  private looks: LookAgain | undefined;
   private readonly publisherAuthorityObserver: FinalizationPublisherAuthorityObserver<
     FinalizationRecoveryLiveInput,
     Prepared
@@ -311,6 +319,16 @@ export class FinalizationRecovery<
       prepare: (input) => this.materializer.prepare(input),
       log: this.log,
     });
+  }
+
+  startLookingAgain(): void {
+    this.looks ??= new LookAgain();
+  }
+
+  async stopLookingAgain(): Promise<void> {
+    const ended = this.looks;
+    this.looks = undefined;
+    await ended?.close();
   }
 
   private getStore(): FinalizationRecoveryStore | undefined {
@@ -395,7 +413,9 @@ export class FinalizationRecovery<
       ual: input.candidate.scope.ual,
       txHash: input.candidate.msg.txHash,
     });
-    return this.withEntryLock(key, async () => {
+    const looks = this.looks;
+    let notVisibleYet = false;
+    const processed = await this.withEntryLock(key, async (): Promise<FinalizationRecoveryLiveProcessResult> => {
       const received = await this.receiveOutcome(input);
       if (received.status === 'pending') {
         if (input.sourcePeerId) {
@@ -448,45 +468,90 @@ export class FinalizationRecovery<
       // A newly inserted row has no deadline and runs immediately; once a
       // deferred attempt records backoff, one due delivery or the autonomous
       // worker may retry it.
-      if (!store.isAttemptDue(entry)) return { status: 'handled' };
+      // While this delivery waits for its next look, a duplicate has no other to add.
+      if (!store.isAttemptDue(entry) || looks?.has(key)) return { status: 'handled' };
 
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          const result = await this.materialize(
-            input,
-            { kind: 'recovery', entry },
-            authority.prepared,
-          );
-          if (result.outcome === 'deferred') {
-            await this.recordDeferred(
-              entry,
-              result.failureCode,
-              result.detail,
-            );
-          } else {
-            await this.settleEntry(entry, result.outcome);
-          }
-          return { status: 'handled' };
-        } catch (error) {
-          if (!this.materializer.isRetryableError(error)) throw error;
-          if (attempt === 0) {
-            await new Promise((resolve) => setTimeout(resolve, 50));
-            continue;
-          }
-          this.log.warn(
-            `Finalization recovery materialization remained busy for ${entry.ual}; `
-              + 'keeping inbox entry',
-          );
-          await this.recordDeferred(
-            entry,
-            'store-scheduler-busy',
-            'store scheduler remained busy',
-          );
-          return { status: 'handled' };
-        }
-      }
+      notVisibleYet = await this.attemptEntry(input, entry, { prepared: authority.prepared });
       return { status: 'handled' };
     });
+    // Not awaited, and outside the entry lock: neither gossip nor another delivery waits for it.
+    if (notVisibleYet) void this.lookAgain(looks, key, input);
+    return processed;
+  }
+
+  /** One attempt for a live entry. True: our endpoints only do not show the transaction yet. */
+  private async attemptEntry(
+    input: FinalizationRecoveryLiveInput,
+    entry: FinalizationRecoveryEntry,
+    known: { prepared?: Prepared; canonical?: FinalizationCanonicalReceiptOutcome },
+  ): Promise<boolean> {
+    const again = known.canonical !== undefined;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const result = await this.materialize(
+          input,
+          { kind: 'recovery', entry, canonical: known.canonical },
+          known.prepared,
+        );
+        if (result.outcome !== 'deferred') {
+          await this.settleEntry(entry, result.outcome);
+          return false;
+        }
+        const notVisibleYet = result.notVisibleYet === true;
+        // The first look has recorded this. Three such records would put the entry off for hours.
+        if (!again || !notVisibleYet) await this.recordDeferred(entry, result.failureCode, result.detail);
+        return notVisibleYet;
+      } catch (error) {
+        if (!this.materializer.isRetryableError(error)) throw error;
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          continue;
+        }
+        this.log.warn(
+          `Finalization recovery materialization remained busy for ${entry.ual}; `
+            + 'keeping inbox entry',
+        );
+        await this.recordDeferred(
+          entry,
+          'store-scheduler-busy',
+          'store scheduler remained busy',
+        );
+        return false;
+      }
+    }
+  }
+
+  /**
+   * Looks again soon at an entry whose transaction our endpoints do not show
+   * yet. The durable entry stays as the first look left it, so that the worker
+   * goes on from there, also after a restart.
+   */
+  private async lookAgain(
+    looks: LookAgain | undefined,
+    key: string,
+    input: FinalizationRecoveryLiveInput,
+  ): Promise<void> {
+    try {
+      await looks?.until({
+        key,
+        bytes: input.rawMessage.byteLength,
+        answer: true,
+        notYet: (notVisibleYet) => notVisibleYet,
+        look: () => this.withEntryLock(key, async () => {
+          const entry = await this.getStore()?.get(key);
+          if (entry?.state !== 'RECEIVED') return false;
+          // The chain first: until it shows the transaction, the graph store has nothing to do.
+          const canonical = await this.resolveCanonicalReceipt(input.candidate);
+          if (receiptNotVisibleYet(canonical)) return true;
+          return this.attemptEntry(input, entry, { canonical });
+        }),
+      });
+    } catch (error) {
+      this.log.warn(
+        `Finalization recovery could not look again at ${input.candidate.scope.ual}: `
+          + `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   /**
@@ -833,7 +898,7 @@ export class FinalizationRecovery<
         `Finalization recovery canonical receipt is pending for ${candidate.scope.ual}: `
           + `${error instanceof Error ? error.message : String(error)}`,
       );
-      return { status: 'pending' };
+      return { status: 'pending', unanswered: true };
     }
     if (resolution.status !== 'confirmed') return resolution;
     const { receipt } = resolution;
@@ -884,7 +949,7 @@ export class FinalizationRecovery<
     }
 
     const { entry } = context;
-    const canonical = await this.resolveCanonicalReceipt(
+    const canonical = context.canonical ?? await this.resolveCanonicalReceipt(
       candidate,
       entry.verifiedEvidence
         ? {
@@ -924,13 +989,14 @@ export class FinalizationRecovery<
       this.log.info(
         `Finalization recovery canonical receipt is ${canonical.status} for ${entry.ual}`,
       );
-      return { status: 'deferred', reason: 'canonical-receipt-pending' };
+      return { status: 'deferred', reason: 'canonical-receipt-pending', notVisibleYet: receiptNotVisibleYet(canonical) };
     }
-    if (!await this.verifyContextGraphBinding(candidate, prepared)) {
+    const binding = await this.verifyContextGraphBinding(candidate, prepared);
+    if (binding !== 'verified') {
       this.log.info(
         `Finalization recovery context-graph binding is pending for ${entry.ual}`,
       );
-      return { status: 'deferred', reason: 'context-graph-binding-pending' };
+      return { status: 'deferred', reason: 'context-graph-binding-pending', notVisibleYet: binding === 'unset' };
     }
 
     const evidence = VerifiedGraphScopedFinalizationEvidenceCodec.build({
@@ -1009,6 +1075,7 @@ export class FinalizationRecovery<
         outcome: 'deferred',
         failureCode: verificationFailureCode(verification.reason),
         detail: verification.reason,
+        notVisibleYet: verification.notVisibleYet,
       };
     }
     const outcome = await this.materializer.apply({
@@ -2172,33 +2239,33 @@ export class FinalizationRecovery<
   private async verifyContextGraphBinding(
     candidate: ParsedGraphScopedFinalization,
     prepared: Prepared,
-  ): Promise<boolean> {
+  ): Promise<'verified' | 'unset' | 'unverified'> {
     const localTopicBinding = prepared.localTopicOnChainContextGraphId;
-    if (!localTopicBinding) return false;
+    if (!localTopicBinding) return 'unverified';
     const wireTarget = candidate.msg.targetContextGraphId;
     if (wireTarget && !sameBigIntValue(wireTarget, localTopicBinding)) {
       this.log.warn(
         `Finalization recovery wire context graph ${wireTarget} disagrees with `
           + `local topic mapping ${localTopicBinding} for ${candidate.scope.ual}`,
       );
-      return false;
+      return 'unverified';
     }
     if (
       !this.chain
       || this.chain.chainId === 'none'
       || !this.chain.getKAContextGraphId
-    ) return false;
+    ) return 'unverified';
     try {
       const bound = await this.chain.getKAContextGraphId(candidate.kaId);
-      return bound !== null
-        && bound !== undefined
-        && sameBigIntValue(bound, localTopicBinding);
+      if (bound === null || bound === undefined) return 'unverified';
+      if (sameBigIntValue(bound, localTopicBinding)) return 'verified';
+      return sameBigIntValue(bound, 0n) ? 'unset' : 'unverified';
     } catch (error) {
       this.log.info(
         `Finalization recovery context-graph binding is pending for KA ${candidate.kaId}: `
           + `${error instanceof Error ? error.message : String(error)}`,
       );
-      return false;
+      return 'unverified';
     }
   }
 
@@ -2321,73 +2388,5 @@ export class FinalizationRecovery<
       && sameCanonicalFinalizationPlacement(receipt, evidence)
       ? 'confirmed'
       : 'rejected';
-  }
-}
-
-function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
-  return left.length === right.length
-    && left.every((byte, index) => byte === right[index]);
-}
-
-function sameCanonicalFinalizationPlacement(
-  receipt: CanonicalFinalizationReceipt,
-  evidence: VerifiedGraphScopedFinalizationEvidence,
-): boolean {
-  return receipt.txHash.toLowerCase() === evidence.transactionHash.toLowerCase()
-    && receipt.blockNumber === evidence.blockNumber
-    && receipt.blockHash.toLowerCase() === evidence.blockHash.toLowerCase()
-    && receipt.txIndex === evidence.txIndex;
-}
-
-function sameGraphScopedAccessSemantics(
-  prepared: FinalizationRecoveryPreparedMaterialization,
-  evidence: VerifiedGraphScopedFinalizationEvidence,
-): boolean {
-  return prepared.access.accessPolicy === evidence.accessPolicy
-    && [...prepared.access.allowedPeers].sort().join('\0')
-      === [...evidence.allowedPeers].sort().join('\0');
-}
-
-function sameImmutableFinalizationCandidate(
-  left: ParsedGraphScopedFinalization,
-  right: ParsedGraphScopedFinalization,
-): boolean {
-  // Block placement comes from the canonical receipt; timestamps and operation ids
-  // are transport correlation rather than finalization-event identity.
-  const leftPrivateRoot = left.privateMerkleRoot
-    ? ethers.hexlify(left.privateMerkleRoot).toLowerCase()
-    : undefined;
-  const rightPrivateRoot = right.privateMerkleRoot
-    ? ethers.hexlify(right.privateMerkleRoot).toLowerCase()
-    : undefined;
-  return left.scope.ual === right.scope.ual
-    && left.kaId === right.kaId
-    && left.startKAId === right.startKAId
-    && left.endKAId === right.endKAId
-    && left.batchId === right.batchId
-    && left.assertionVersion === right.assertionVersion
-    && equalBytes(left.msg.kcMerkleRoot, right.msg.kcMerkleRoot)
-    && left.msg.txHash.toLowerCase() === right.msg.txHash.toLowerCase()
-    && left.msg.publisherAddress.toLowerCase() === right.msg.publisherAddress.toLowerCase()
-    && left.publicTripleCount === right.publicTripleCount
-    && left.privateTripleCount === right.privateTripleCount
-    && leftPrivateRoot === rightPrivateRoot
-    && (left.msg.contextGraphId || undefined) === (right.msg.contextGraphId || undefined)
-    && (left.msg.targetContextGraphId || undefined)
-      === (right.msg.targetContextGraphId || undefined)
-    && (left.msg.subGraphName || undefined) === (right.msg.subGraphName || undefined)
-    && left.msg.keepRootCopyOnLabel === right.msg.keepRootCopyOnLabel
-    && left.wireAccessPolicy === right.wireAccessPolicy
-    && [...left.allowedPeers].sort().join('\0') === [...right.allowedPeers].sort().join('\0');
-}
-
-function sameBigIntValue(
-  left: string | number | bigint,
-  right: string | number | bigint,
-): boolean {
-  try {
-    return BigInt(left) === BigInt(right);
-  } catch {
-    return false;
   }
 }

@@ -2075,7 +2075,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     return this.swmAckQuorum.stats();
   }
 
-  private updateHandler?: UpdateHandler;
+  /** @internal */ updateHandler?: UpdateHandler;
 
   getOrCreateUpdateHandler(this: DKGAgent): UpdateHandler {
     if (!this.updateHandler) {

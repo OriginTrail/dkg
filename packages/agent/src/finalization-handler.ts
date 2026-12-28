@@ -442,11 +442,12 @@ export class FinalizationHandler {
   }
 
   startRecoveryWorker(): void {
+    this.recovery.startLookingAgain();
     this.recoveryWorker.start();
   }
 
-  stopRecoveryWorker(): Promise<void> {
-    return this.recoveryWorker.stop();
+  async stopRecoveryWorker(): Promise<void> {
+    await Promise.all([this.recovery.stopLookingAgain(), this.recoveryWorker.stop()]);
   }
 
   async handleFinalizationMessage(
