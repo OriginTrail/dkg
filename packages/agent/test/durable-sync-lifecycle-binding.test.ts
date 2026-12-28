@@ -320,9 +320,12 @@ describe('durable sync lifecycle chain binding', () => {
   };
 
   it.each([
-    ['nobody', 'a callback'], ['a callback', 'nobody'], ['a callback', 'a callback'], ['nobody', 'a boundary'], ['a boundary', 'nobody'],
+    ['nobody', 'nobody', 1],
+    ['nobody', 'a callback', 2], ['a callback', 'nobody', 2], ['a callback', 'a callback', 2], ['nobody', 'a boundary', 2], ['a boundary', 'nobody', 2],
   ] as const)(
-    'admits concurrent same-selection owners independently: one that reports to %s, then one that reports to %s', async (...kinds) => {
+    'runs concurrent requests of the same selection, one that reports to %s, then one that reports to %s, as %i transfers', async (...row) => {
+      const kinds = [row[0], row[1]] as const;
+      const transfers = row[2];
       const agentLike: any = {
         store: {  },
         config: {}, node: {},
@@ -344,11 +347,13 @@ describe('durable sync lifecycle chain binding', () => {
       try {
         await firstStarted;
         const second = other.run(agentLike, 'peer-admission-owner');
+        await new Promise(resolve => setImmediate(resolve)); // The second has joined the first by now, if it does.
         expect(other.heard).not.toHaveBeenCalled();
+        expect(mockedRunDurableSyncDetailed).toHaveBeenCalledOnce();
         release();
         const results = await Promise.all([first, second]);
         expect(results.map(result => result.admission)).toEqual(['work-started', 'work-started']);
-        expect(mockedRunDurableSyncDetailed).toHaveBeenCalledTimes(2);
+        expect(mockedRunDurableSyncDetailed).toHaveBeenCalledTimes(transfers);
         expect([one, other].map(({ heard }) => heard.mock.calls.length)).toEqual(kinds.map((kind) => (kind === 'nobody' ? 0 : 1)));
       } finally { release(); await first; }
     },
@@ -2541,7 +2546,9 @@ describe('agent composition of the owner requests', () => {
       return { outcome: 'terminal', result: createIncompleteDurableSyncResult(), peerResults: [], slices: 0, safeOffset: 0 };
     });
     await LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(
-      Object.assign(agentLike, { durableRecovery: new DurableRecoveryRunner() }), contextGraphId);
+      Object.assign(agentLike, {
+        durableRecovery: new DurableRecoveryRunner(), runGraphOwnedRound: LifecycleSyncMethods.prototype.runGraphOwnedRound,
+      }), contextGraphId);
     return given;
   }
   /** Both requests as the runner makes them. What the recovery layer gets for each is seen by `round` and `exact`. */

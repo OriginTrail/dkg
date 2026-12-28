@@ -5,14 +5,13 @@ import { createOperationContext, syncProgressUsage } from '@origintrail-official
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
 import type { AgentConfigOwner, SyncScopeChange } from '../src/agent-config-owner.js';
-import * as ownedRound from '../src/durable-recovery-owned-round.js';
+import { runGraphOwnedDurableRecovery, type GraphOwnedRoundRequest } from '../src/durable-recovery-owned-round.js';
 import * as exactRecovery from '../src/exact-recovery-execution.js';
 import * as contentVerifier from '../src/exact-graph-content-verifier.js';
 import { classifyDurableProgress, createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import type { DurableRecoveryRoundDecision } from '../src/sync/durable-recovery-round.js';
 import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
-import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
 import { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
@@ -78,7 +77,7 @@ it('preserves a held META write during cancellation without publishing terminal 
     controller.abort(new Error('operation deadline expired during the dispatched write'));
   });
   const ctx = createOperationContext('sync');
-  const recovered = await ownedRound.runGraphOwnedDurableRecovery({
+  const recovered = await runGraphOwnedDurableRecovery({
     ...ownedRecoveryBinding(h.agent, ctx), ctx, remotePeerId: PEER, contextGraphId: CG,
     recovery: { meta: { requesterScope: 'durable-recovery-meta:cancel-held' }, holdings: {} }, admission: new DurableSyncAdmissionBoundary(),
     options: { signal: controller.signal },
@@ -170,8 +169,8 @@ it('counts an asset that an exact request stored once, and its graph as reached 
   };
   // What the daemon's line would say before each round of the graph, and at the end.
   const lines: Array<Awaited<ReturnType<typeof look>>> = [];
-  const round = ownedRound.runGraphOwnedDurableRecovery;
-  vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery').mockImplementation(async (request) => {
+  const round = h.agent.runGraphOwnedRound.bind(h.agent);
+  vi.spyOn(h.agent, 'runGraphOwnedRound').mockImplementation(async (request) => {
     lines.push(await look());
     return round(request);
   });
@@ -193,10 +192,10 @@ it('counts an exact request that finds no sync slot once, after the round before
   const { clock, advance } = manualClock();
   h.internal.durableRecovery = new DurableRecoveryRunner({
     observer: h.internal.durableRecoveryProgress,
-    createTurns: (onPutOffAgain) => new DurableRecoveryTurns(clock, onPutOffAgain),
+    clock,
   });
   const runs = vi.spyOn(h.internal.durableRecovery, 'run');
-  const rounds = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery');
+  const rounds = vi.spyOn(h.agent, 'runGraphOwnedRound');
   // Between the round and the exact request that it asks for, another graph's transfer takes the only slot.
   const transfer = { end: () => {}, done: Promise.resolve() };
   const fetch = exactRecovery.runExactRecovery;
@@ -274,11 +273,11 @@ it.each([
   if (request === 'exact request') {
     // A peer that served the graph, then no free slot: only the exact request between them can make the graph count.
     const round = (decision: DurableRecoveryRoundDecision, report: (admission: DurableSyncAdmissionBoundary) => void) => (
-      async (owned: ownedRound.GraphOwnedDurableRecoveryRequest) => {
+      async (owned: GraphOwnedRoundRequest) => {
         report(owned.admission);
         return { result: createIncompleteDurableSyncResult(), decision };
       });
-    vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery')
+    vi.spyOn(h.agent, 'runGraphOwnedRound')
       .mockImplementationOnce(round({ strategy: 'exact-missing', batches: [[{ ual: h.ual, assertionVersion: '1' }]] }, (admission) => admission.startWork()))
       .mockImplementation(round({ strategy: 'not-started' }, (admission) => admission.defer()));
   }

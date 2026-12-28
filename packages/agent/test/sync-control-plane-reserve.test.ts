@@ -22,9 +22,7 @@ import { runCuratorMetaRefreshFromPeer } from '../src/curator-meta-refresh.js';
 import { holdsAuthoritativePublicDefinitionV1 } from '../src/context-graph-meta-confirmation.js';
 import { buildAuthoritativePublicMetaQuads } from '../src/context-graph-public-meta-proof.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
-import * as ownedRound from '../src/durable-recovery-owned-round.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
-import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
 import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import * as recoveryGraph from '../src/durable-recovery-graph.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
@@ -717,8 +715,9 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
         syncCheckpoints: new MemorySyncCheckpointStore(),
         durableRecovery: new DurableRecoveryRunner({
           observer: member.agent.durableRecoveryProgress,
-          createTurns: (onPutOffAgain) => new DurableRecoveryTurns(clock, onPutOffAgain),
+          clock,
         }),
+        runGraphOwnedRound: LifecycleSyncMethods.prototype.runGraphOwnedRound,
         networkAdmissionCoordinator: { isProbeBackedOff: () => false },
         resolvePreferredSyncPeerId: async () => undefined,
         ensurePeerAdmittedForRecovery: async () => true,
@@ -726,7 +725,7 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
         canUseLegacyDurableSyncForContextGraphV1: async () => true,
       });
       agent.configOwner.addSyncContextGraph(contextGraphId);
-      const rounds = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery');
+      const rounds = vi.spyOn(agent, 'runGraphOwnedRound');
       // What a round does once the admission let it in: here it completes the graph, while it holds the only slot.
       const othersMeanwhile: string[] = [];
       const transferred = vi.spyOn(recoveryGraph, 'runAdmittedGraphOwnedDurableGraph').mockImplementation(async () => {

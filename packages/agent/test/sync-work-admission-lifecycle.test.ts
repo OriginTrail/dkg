@@ -3,7 +3,6 @@ import { createOperationContext } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
-import * as ownedRound from '../src/durable-recovery-owned-round.js';
 import * as recoveryGraph from '../src/durable-recovery-graph.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import { createSyncWorkAdmission, type SyncWorkAdmission } from '../src/sync/work-admission.js';
@@ -98,7 +97,7 @@ it('skips graph-owned recovery before candidate setup when the catalog refuses l
     await agent.start();
     const catalog = vi.spyOn(agent, 'canUseLegacyDurableSyncForContextGraphV1').mockResolvedValue(false);
     const admit = vi.spyOn(agent, 'ensurePeerAdmittedForRecovery').mockResolvedValue(true);
-    const round = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery');
+    const round = vi.spyOn(agent, 'runGraphOwnedRound');
     const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
     const recovery = await agent.syncDurableRecoveryContextGraph('catalog-cg', {
       candidatePeerIds: [candidate], candidatesAreSyncCapable: true, restrictToCandidatePeerIds: true,
@@ -133,7 +132,7 @@ it('lets an approved private member through both durable paths and turns an outs
     vi.spyOn(agent, 'ensurePeerAdmittedForRecovery').mockResolvedValue(true);
     vi.spyOn(agent, 'ensurePeerConnected').mockResolvedValue(undefined as never);
     const complete = { ...createIncompleteDurableSyncResult(), complete: true };
-    const round = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery').mockResolvedValue({
+    const round = vi.spyOn(agent, 'runGraphOwnedRound').mockResolvedValue({
       result: complete, decision: { strategy: 'legacy' },
     });
     const transfer = vi.spyOn(agent, 'runLegacyDurableSync').mockResolvedValue(complete);
@@ -201,6 +200,9 @@ it('still runs one graph-owned round for a caller of the agent, and says how far
     transfer.mockRejectedValueOnce(new Error('the transfer broke off'));
     await expect(round()).rejects.toThrow('the transfer broke off');
     expect(onWorkStarted).toHaveBeenCalledTimes(2);
+    const [first, last] = transfer.mock.calls.map(([request]) => request);
+    expect(last!.host).not.toBe(first!.host);
+    expect(last!.authority).not.toBe(first!.authority);
   } finally {
     release?.();
     await Promise.allSettled([occupied]);

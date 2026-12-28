@@ -5,8 +5,8 @@ import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { createGraphOwnedRecoveryRequests } from './durable-recovery-owner-requests.js';
-import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
-import type { DurableRecoverySlice } from './sync/durable-recovery-round.js';
+import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest, type GraphOwnedRoundRequest } from './durable-recovery-owned-round.js';
+import type { DurableRecoveryRoundOutcome, DurableRecoverySlice } from './sync/durable-recovery-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
 // SPDX-License-Identifier: Apache-2.0
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
@@ -5056,17 +5056,22 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     )).result;
   }
 
-  /**
-   * One round of a graph's durable recovery with a peer, for callers of the agent. The node's own recovery
-   * makes its requests itself (`createGraphOwnedRecoveryRequests`), each with the boundary of its action.
-   */
+  /** One round of a graph's durable recovery with a peer, for callers of the agent. */
   async runGraphOwnedDurableRecoveryRound(this: DKGAgent, request: AgentGraphOwnedRecoveryRequest): Promise<DurableRecoverySlice> {
     const { onWorkStarted, ...options } = request.options ?? {};
     const admission = new DurableSyncAdmissionBoundary(onWorkStarted);
-    const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
-    const outcome = await runGraphOwnedDurableRecovery({ ...request, host,
-      authority: host.resolveOrdinaryAuthority(request.ctx, {}), admission, options });
+    const outcome = await this.runGraphOwnedRound({ ...request, admission, options });
     return { ...outcome, admission: admission.snapshot() };
+  }
+
+  /**
+   * @internal Every graph-owned round of this agent: those of its own recovery (`createGraphOwnedRecoveryRequests`) and
+   * those of its callers. Each reads the capabilities and the ordinary authority anew, and reports to the
+   * boundary that the request brings.
+   */
+  async runGraphOwnedRound(this: DKGAgent, request: GraphOwnedRoundRequest): Promise<DurableRecoveryRoundOutcome> {
+    const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
+    return runGraphOwnedDurableRecovery({ ...request, host, authority: host.resolveOrdinaryAuthority(request.ctx, {}) });
   }
 
   async runLegacyDurableSyncDetailed(this: DKGAgent,
@@ -6598,6 +6603,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }),
         graphRoundRefusal: () => LifecycleSyncMethods.prototype.durableSyncRefusalV1.call(this, contextGraphId),
         ...createGraphOwnedRecoveryRequests({ ctx, contextGraphId, stopSignal,
+          runRound: (request) => this.runGraphOwnedRound(request),
           capabilities: () => DKGAgentBase.createDurableRecoveryCapabilities(this) }),
         logDebug: (message) => this.log.debug(ctx, message),
         logInfo: (message) => this.log.info(ctx, message),

@@ -422,9 +422,8 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
   const { clock, advance } = manualClock();
   const store = new MemorySyncCheckpointStore();
   const putOff: string[] = [];
-  let turns!: DurableRecoveryTurns;
   const runner = new DurableRecoveryRunner({
-    createTurns: (onPutOffAgain) => turns = new DurableRecoveryTurns(clock, onPutOffAgain),
+    clock,
     observer: {
       startAttempt: () => ({ actionEnded: () => {}, attemptEnded: () => {} }),
       putOffAgain: (graph) => { putOff.push(graph); },
@@ -517,7 +516,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
   };
   const health = (graph: string, peerId: string) => peerHealth(runner, graph, peerId);
   return {
-    run, release, health, advance, turns, attempts, asked, refused, ran, pending, warnings, putOff,
+    run, release, health, advance, turns: runner.turns, attempts, asked, refused, ran, pending, warnings, putOff,
     takeSlot: () => { holder = 'other'; },
     freeSlot: () => { holder = undefined; },
     unsubscribe: (graph: string) => { outOfScope.add(graph); },
@@ -526,7 +525,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
 
 /** One owner: its first slice leaves a missing asset to it, its exact request ends as `exact`, and any later slice completes the graph. */
 async function ownerWithExactRequest(exact: Request<ExactRecoveryActionOutcome>, disableAfterSlice = false) {
-  const runner = new DurableRecoveryRunner({ createTurns: () => new DurableRecoveryTurns(manualClock().clock) });
+  const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
   const slices: Array<{ peerId: string; ownerFetchesMissingAssets?: boolean }> = [];
   const warnings: string[] = [];
   let exactRequests = 0;
@@ -773,7 +772,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it.each(['changed', 'error', 'unavailable'] as const)('settles on eligibility change or lookup failure (%s)', async mode => {
-    const runner = new DurableRecoveryRunner({ createTurns: () => new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const checkpointStore = new MemorySyncCheckpointStore();
     const remove = vi.spyOn(checkpointStore, 'delete');
     const logWarn = vi.fn();
@@ -818,7 +817,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it.each([false, true])('distinguishes a skipped graph from prior real slices (prior=%s)', async prior => {
-    const runner = new DurableRecoveryRunner({ createTurns: () => new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const peers: string[] = [];
     const slices: Array<Request<DurableRecoveryRoundOutcome>> = [];
     if (prior) slices.push(inSlot({ result: { ...createIncompleteDurableSyncResult(), bytesReceived: 29 },
@@ -845,7 +844,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it.each([1, 2])('stops while graph eligibility lookup %i is pending', async lookup => {
-    const runner = new DurableRecoveryRunner({ createTurns: () => new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const entered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     const discover = vi.fn(async () => undefined);
@@ -872,7 +871,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it('reads a deferral from the slice\'s admission, not from its diagnostics', async () => {
-    const runner = new DurableRecoveryRunner({ createTurns: () => new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const slices: Array<Request<DurableRecoveryRoundOutcome>> = [
       // Admitted work whose diagnostics carry a deferral of something else: an ordinary slice without progress.
       inSlot({ result: { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 }, decision: { strategy: 'full', continuation: 'full-graph' } }),
@@ -896,7 +895,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it('treats a slice that leaves missing assets as an ordinary one when the owner has no exact request', async () => {
-    const runner = new DurableRecoveryRunner({ createTurns: () => new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const peers: string[] = [];
     const execution = await runner.run({ contextGraphId: 'g', dependencies: {
       checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,

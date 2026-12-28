@@ -23,8 +23,10 @@ export interface GraphOwnedDurableRecoveryRequest {
   readonly admission: DurableSyncAdmissionBoundary;
   readonly options?: DurableRecoverySchedulingOptions;
 }
+/** A round before the agent has bound it to its capabilities and its ordinary authority (`runGraphOwnedRound`). */
+export type GraphOwnedRoundRequest = Omit<GraphOwnedDurableRecoveryRequest, 'host' | 'authority'>;
 /** What a caller of the agent's `runGraphOwnedDurableRecoveryRound` gives. The agent adds the rest, for this one round. */
-export type AgentGraphOwnedRecoveryRequest = Omit<GraphOwnedDurableRecoveryRequest, 'host' | 'authority' | 'admission' | 'options'> & {
+export type AgentGraphOwnedRecoveryRequest = Omit<GraphOwnedRoundRequest, 'admission' | 'options'> & {
   readonly options?: DurableRecoverySchedulingOptions & WorkStartedOptions;
 };
 

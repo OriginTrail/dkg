@@ -35,7 +35,7 @@ import { deleteSyncPageCheckpoint } from './requester/page-fetch.js';
 import type { DurableMetaContinuation } from './requester/durable-sync.js';
 import { DurableGraphResumePolicy } from './durable-recovery-boundary-seed.js';
 import { DurableRecoveryFetchPolicy, type DurableRecoveryAction } from './durable-recovery-fetch-policy.js';
-import { DurableRecoveryTurns, type DurableRecoveryRetry } from './durable-recovery-turns.js';
+import { DurableRecoveryTurns, type DurableRecoveryRetry, type DurableRecoveryTurnsClock } from './durable-recovery-turns.js';
 
 /**
  * `deferred`: a slice found no free local sync slot. The round ended there, tried
@@ -189,7 +189,8 @@ export class DurableRecoveryRunner {
 
   private metaScopeSequence = 0;
 
-  private readonly turns: DurableRecoveryTurns;
+  /** @internal The scheduler, which the runner alone drives. Readable for the tests that watch the graphs in line. */
+  readonly turns: DurableRecoveryTurns;
 
   /** Calls are numbered, so a slow eligibility read cannot put an older caller's inputs over a newer one's. */
   private lastCall = 0;
@@ -198,17 +199,13 @@ export class DurableRecoveryRunner {
 
   private readonly observer: RecoveryAttemptObserver | undefined;
 
-  /**
-   * `observer` hears of what the runner does, if someone wants to. `createTurns` makes the scheduler,
-   * for a caller with a clock of its own; it passes `onPutOffAgain` on for the observer to hear of that.
-   */
+  /** `observer` hears of what the runner and its scheduler do, if someone wants to. `clock` replaces the scheduler's own. */
   constructor(options: {
     readonly observer?: RecoveryAttemptObserver;
-    readonly createTurns?: (onPutOffAgain: (contextGraphId: string) => void) => DurableRecoveryTurns;
+    readonly clock?: Partial<DurableRecoveryTurnsClock>;
   } = {}) {
     this.observer = options.observer;
-    const createTurns = options.createTurns ?? ((onPutOffAgain) => new DurableRecoveryTurns({}, onPutOffAgain));
-    this.turns = createTurns((contextGraphId) => this.observer?.putOffAgain(contextGraphId));
+    this.turns = new DurableRecoveryTurns(options.clock, (contextGraphId) => this.observer?.putOffAgain(contextGraphId));
   }
 
   run(input: {
