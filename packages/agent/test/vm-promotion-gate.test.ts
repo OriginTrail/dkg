@@ -1098,12 +1098,12 @@ describe('core VM-promotion guarantees', () => {
         `<${quad.subject}> <${quad.predicate}> ${quad.object} <${quad.graph}> .`).join('\n'));
     }
 
-    function content(value: string, layer: MemoryLayer, version: number): Quad[] {
+    function content(value: string, layer: MemoryLayer, version: number, subGraphName?: string): Quad[] {
       return [{
         subject: 'urn:entity:e2e',
         predicate: 'http://schema.org/name',
         object: `"${value}"`,
-        graph: knowledgeAssetLayerGraphUri(NAMESPACE, layer, createGraphKnowledgeAssetScope(ual(N), version)),
+        graph: knowledgeAssetLayerGraphUri(NAMESPACE, layer, createGraphKnowledgeAssetScope(ual(N), version), subGraphName),
       }];
     }
 
@@ -1123,13 +1123,14 @@ describe('core VM-promotion guarantees', () => {
       }, new TypedEventBus());
     }
 
-    async function ack(handler: StorageACKHandler, value: string, version: number) {
+    async function ack(handler: StorageACKHandler, value: string, version: number, subGraphName?: string) {
       if (version === 1) {
-        const quads = content(value, MemoryLayer.SharedWorkingMemory, 1);
+        const quads = content(value, MemoryLayer.SharedWorkingMemory, 1, subGraphName);
         return decodeStorageACK(await handler.handler(encodePublishIntent({
           merkleRoot: computeFlatKCRootV10(quads, []),
           contextGraphId: TARGET,
           swmGraphId: NAMESPACE,
+          ...(subGraphName ? { subGraphName } : {}),
           publisherPeerId: 'publisher-peer',
           publicByteSize: wire(quads).length,
           isPrivate: false,
@@ -1147,11 +1148,12 @@ describe('core VM-promotion guarantees', () => {
         }), PEER));
       }
       // The default public update ships its payload inline from the publisher's VM graph.
-      const quads = content(value, MemoryLayer.VerifiableMemory, version);
+      const quads = content(value, MemoryLayer.VerifiableMemory, version, subGraphName);
       return decodeStorageACK(await handler.updateHandler(encodeUpdateIntent({
         kaId: kaId(N).toString(),
         contextGraphId: TARGET,
         swmGraphId: NAMESPACE,
+        ...(subGraphName ? { subGraphName } : {}),
         preUpdateMerkleRootCount: version - 1,
         newMerkleRoot: computeFlatKCRootV10(quads, []),
         newByteSize: wire(quads).length,
@@ -1235,6 +1237,24 @@ describe('core VM-promotion guarantees', () => {
       expect(vm.version).toBe('"2"^^<http://www.w3.org/2001/XMLSchema#integer>');
       expect(vm.values).toContain('"second"');
       expect(vm.values).not.toContain('"first"');
+    });
+
+    it.each([['a publish', 1], ['an update', 2]] as const)('signs %s for a sub-graph, unless its name is another context graph here', async (_label, version) => {
+      const internals = await boot({ sharedMemoryTtlMs: 60_000 });
+      await internals.ensureStorageAckLedgerReady();
+      const handler = realHandler(internals);
+      const child = `${NAMESPACE}/drafts`;
+      agent!.setContextGraphSubscription(child, { subscribed: true, synced: true, metaSynced: true });
+
+      const refused = await ack(handler, 'text', version, 'drafts');
+      expect(refused).toMatchObject({
+        declineCode: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
+        declineMessage: expect.stringContaining('bound to another context graph on this core'),
+      });
+      expect(await internals.store.listGraphsByPrefix!(contextGraphDataGraphUri(child))).toEqual([]);
+
+      expect(isStorageACKDecline(await ack(handler, 'text', version, 'notes'))).toBe(false);
+      expect((await internals.store.listGraphsByPrefix!(`${contextGraphDataGraphUri(NAMESPACE)}/notes`)).length).toBeGreaterThan(0);
     });
 
     it('reads the latest root and its publisher together for a per-asset promotion', async () => {

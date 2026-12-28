@@ -429,6 +429,8 @@ export interface StorageAckVmPromotionRequest {
   readonly contextGraphId: string;
   /** Cleartext SWM graph id when the publisher supplied one. */
   readonly swmGraphId?: string;
+  /** The sub-graph that the copy is stored under. */
+  readonly subGraphName?: string;
   /** Informational only: publish and update requests are gated alike. */
   readonly operation?: 'publish' | 'update';
   readonly signal?: AbortSignal;
@@ -1938,7 +1940,7 @@ export class StorageACKHandler {
     // into its Verifiable Memory after the publish finalizes.
     const promotionGate = await this.checkVmPromotionOrDecline({
       contextGraphId: cgId, ...(swmGraphId !== cgId ? { swmGraphId } : {}),
-      operation: 'publish', ...(signal ? { signal } : {}),
+      operation: 'publish', ...(signal ? { signal } : {}), ...(subGraphName ? { subGraphName } : {}),
       ...(context.kind === 'remote' ? { publisherPeerId: peerId.toString() } : {}),
     });
     if (!promotionGate.ok) return promotionGate.decline;
@@ -2484,7 +2486,7 @@ export class StorageACKHandler {
     if (intent.isEncryptedPayload !== true) {
       const updatePromotionGate = await this.checkVmPromotionOrDecline({
         contextGraphId: cgId, ...(swmGraphId !== cgId ? { swmGraphId } : {}),
-        operation: 'update', ...(signal ? { signal } : {}),
+        operation: 'update', ...(signal ? { signal } : {}), ...(subGraphName ? { subGraphName } : {}),
         ...(context.kind === 'remote' ? { publisherPeerId: peerId.toString() } : {}),
       });
       if (!updatePromotionGate.ok) return updatePromotionGate.decline;

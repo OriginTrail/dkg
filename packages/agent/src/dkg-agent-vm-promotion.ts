@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { namesForeignStorage } from './context-graph-names.js';
 import { requireStorageAckLedgerTimestamp, markStorageAckLedgerTimestamp } from './internal/storage-ack-ledger-timestamp-writer.js';
 
 /**
@@ -163,6 +164,10 @@ export class VmPromotionMethods extends DKGAgentBase {
     }
     const binding = await this.resolveStorageAckRecording(request);
     if ('ok' in binding) return binding;
+    // A copy is stored only under a name that belongs to the graph it is for.
+    if (await namesForeignStorage(this, binding.localCgId, request.subGraphName)) {
+      return disabled('the SWM namespace is bound to another context graph on this core');
+    }
     let outcome: CoreHostedPublicCgRecordOutcome;
     try {
       const flightKey = ackFlightKey(binding);
