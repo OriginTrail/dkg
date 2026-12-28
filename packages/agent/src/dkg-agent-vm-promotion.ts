@@ -26,12 +26,11 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 import { withOwnedRpcRequestContext, withRpcRequestContext } from '@origintrail-official/dkg-chain';
-import { ethers } from 'ethers';
+import { runBoundedOperation } from './bounded-operation.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
-  resolveCoreHostedPublicCgLocalId,
-  type CoreHostedPublicCgRecordOutcome,
+  type CoreHostedPublicCgRecordOutcome, type CoreHostingRequest, type NamespaceInput, ackFlightKey, hostingRequest,
 } from './core-hosted-public-cg-record-decision.js';
 import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
 import { noteCoreHostedStorageAck } from './core-hosted-definition.js';
@@ -83,6 +82,11 @@ const STORAGE_ACK_LEDGER_TOUCHED_GRAPHS: readonly string[] =
   Object.freeze([STORAGE_ACK_LEDGER_GRAPH]);
 /** Per-asset promotions requested by declined update ACKs that run at once. */
 const PRIOR_VERSION_PROMOTION_CONCURRENCY = 8;
+/** Fetches of such versions from the peers that ask have places of their own, so that a promotion never waits for a peer. */
+const PRIOR_VERSION_FETCH_CONCURRENCY = 8;
+const PRIOR_VERSION_FETCHES_PER_PEER = 4;
+/** The longest one fetch keeps its place; a publisher asks again for about 25 s. */
+const PRIOR_VERSION_FETCH_TIMEOUT_MS = 15_000;
 /** Further requests queue (single-flight per asset); beyond this they are left to the lanes. */
 const PRIOR_VERSION_PROMOTION_QUEUE_MAX = 512;
 /**
@@ -157,23 +161,15 @@ export class VmPromotionMethods extends DKGAgentBase {
     if (this.coreHostRecordingsClosed || (this.started && !this.vmReconcileRuntimeReady)) {
       return unavailable('VM reconciliation is not running on this core yet');
     }
-    const binding = await this.checkStorageAckNamespaceBinding(request);
-    if (binding !== undefined) return binding;
+    const binding = await this.resolveStorageAckRecording(request);
+    if ('ok' in binding) return binding;
     let outcome: CoreHostedPublicCgRecordOutcome;
     try {
-      // A burst of first ACKs for one graph shares a single liveness/policy
-      // read and store write instead of one per ACK.
-      const flightKey = `${request.contextGraphId}\0${request.swmGraphId ?? ''}`;
-      let flight = this.storageAckVmPromotionFlights.get(flightKey) as
-        Promise<CoreHostedPublicCgRecordOutcome> | undefined;
+      const flightKey = ackFlightKey(binding);
+      let flight = this.storageAckVmPromotionFlights.get(flightKey);
       if (flight === undefined) {
         const started: Promise<CoreHostedPublicCgRecordOutcome> = this.awaitTrackedCoreHostRecording(
-          this.recordCoreHostedPublicCg(
-            request.contextGraphId,
-            request.swmGraphId,
-            // The namespace binding was just verified on chain above.
-            { durable: true, namespaceVerified: true },
-          ),
+          this.recordResolvedCoreHosting(binding),
         ).finally(() => {
           if (this.storageAckVmPromotionFlights.get(flightKey) === started) {
             this.storageAckVmPromotionFlights.delete(flightKey);
@@ -192,10 +188,8 @@ export class VmPromotionMethods extends DKGAgentBase {
       return unavailable('core-hosted record unavailable');
     }
     // The namespace the recorder keyed the row (and its dormancy) under.
-    const localCgId = resolveCoreHostedPublicCgLocalId({
-      onChainId: request.contextGraphId,
-      swmGraphId: request.swmGraphId,
-    });
+    const { localCgId } = binding;
+    if (outcome === 'activating') return unavailable('the graph subscription is being installed');
     if (outcome !== 'dormant') this.storageAckDormantSince.delete(localCgId);
     switch (outcome) {
       case 'recorded':
@@ -657,9 +651,9 @@ export class VmPromotionMethods extends DKGAgentBase {
       if (this.vmPromotionBackfillSettled.has(namespace)) continue;
       const sub = this.subscribedContextGraphs.get(namespace);
       if (
-        (sub?.coreHosted === true && sub.onChainId !== undefined)
-        || (sub?.subscribed === true
-          && this.contextGraphBindingState.hasBindingCandidate(namespace, sub))
+        !this.contextGraphSubscriptionActivations.isInstalling(namespace)
+        && ((sub?.coreHosted === true && sub.onChainId !== undefined)
+          || (sub?.subscribed === true && this.contextGraphBindingState.hasBindingCandidate(namespace, sub)))
       ) {
         this.vmPromotionBackfillSettled.add(namespace);
         continue;
@@ -689,9 +683,9 @@ export class VmPromotionMethods extends DKGAgentBase {
         backOff(namespace);
         continue;
       }
-      const outcome = await this.awaitTrackedCoreHostRecording(
-        this.recordCoreHostedPublicCg(onChainId, namespace, { durable: true, nudge: false }),
-      );
+      const outcome = await this.awaitTrackedCoreHostRecording(this.recordResolvedCoreHosting(
+        hostingRequest(onChainId, namespace, { durable: true, nudge: false }, { source: 'ledger' }),
+      ));
       switch (outcome) {
         case 'recorded':
           recorded += 1;
@@ -718,6 +712,7 @@ export class VmPromotionMethods extends DKGAgentBase {
           // binding settles, so retry; it counts as unresolved meanwhile.
         case 'policy-unknown':
         case 'persist-failed':
+        case 'activating':
         case 'dormant':
         case 'binding-pending':
           backOff(namespace);
@@ -1171,7 +1166,8 @@ export class VmPromotionMethods extends DKGAgentBase {
   /**
    * An update ACK was declined because the version it would replace is not in
    * this core's VM yet. That version is registered on chain (an update needs
-   * it), so promote it now with a per-asset reconcile. A publisher is waiting
+   * it), so promote it now with a per-asset reconcile. When this core's copy
+   * is gone, a fetch from the asking peer follows. A publisher is waiting
    * on this (about 31 s of retries on 10.0.18), so it runs in the foreground
    * RPC class at authority admission priority and the normal store lane,
    * ahead of the background catch-up walk. Single-flight per asset, a few at
@@ -1203,6 +1199,7 @@ export class VmPromotionMethods extends DKGAgentBase {
         ...(request.subGraphName ? { subGraphName: request.subGraphName } : {}),
       },
       onChainId: request.contextGraphId,
+      ...(request.requestingPeerId ? { requestingPeerId: request.requestingPeerId } : {}),
     });
     this.drainStorageAckPriorVersionQueue();
   }
@@ -1218,12 +1215,13 @@ export class VmPromotionMethods extends DKGAgentBase {
     ) {
       const [key, next] = this.storageAckPriorVersionQueue.entries().next().value as [
         string,
-        { candidate: StorageAckLedgerCandidate; onChainId: string },
+        { candidate: StorageAckLedgerCandidate; onChainId: string; requestingPeerId?: string },
       ];
       this.storageAckPriorVersionQueue.delete(key);
       const flight: Promise<unknown> = this.runStorageAckPriorVersionPromotion(
         () => this.reconcileStorageAckCopy(next.candidate, next.onChainId),
       )
+        .then((isHeld) => { if (!isHeld) this.startStorageAckPriorVersionFetch(key, next.candidate, next.requestingPeerId); })
         .catch(() => false)
         .finally(() => {
           if (this.storageAckPriorVersionFlights.get(key) === flight) {
@@ -1233,6 +1231,46 @@ export class VmPromotionMethods extends DKGAgentBase {
         });
       this.storageAckPriorVersionFlights.set(key, flight);
     }
+  }
+
+  /** Without a free place the fetch is left out: the next request for the signature tries again. */
+  startStorageAckPriorVersionFetch(
+    this: DKGAgent, assetKey: string, candidate: StorageAckLedgerCandidate, peerId: string | undefined,
+  ): void {
+    if (!peerId || peerId === this.peerId || !this.vmPromotionAuditActive()) return;
+    const fetches = this.storageAckPriorVersionFetches;
+    const ofPeer = `${peerId}\0`, key = `${ofPeer}${assetKey}`;
+    if (fetches.has(key) || fetches.size >= PRIOR_VERSION_FETCH_CONCURRENCY) return;
+    if ([...fetches.keys()].filter((other) => other.startsWith(ofPeer)).length >= PRIOR_VERSION_FETCHES_PER_PEER) return;
+    fetches.set(key, this.runStorageAckPriorVersionPromotion(() => this.fetchStorageAckPriorVersion(candidate, peerId))
+      .catch(() => false)
+      .finally(() => { fetches.delete(key); }));
+  }
+
+  /**
+   * The held copy is not the version on chain any more: newer shared content
+   * replaced it before this core had confirmed it. The publisher asks for the
+   * next signature and has that version, so fetch it from the asking peer. The
+   * exact fetch checks the content against the chain's root and version before
+   * it stores anything. Returns whether this core now holds the version.
+   */
+  async fetchStorageAckPriorVersion(
+    this: DKGAgent, { namespace, kaUal, assertionVersion }: StorageAckLedgerCandidate, peerId: string,
+  ): Promise<boolean> {
+    const label = `Fetch of version ${assertionVersion} of ${kaUal} from ${peerId.slice(-8)}, which asks for a signature for the next one,`;
+    let outcome = 'did not bring it';
+    try {
+      await runBoundedOperation((signal) => this.fetchContextGraphAssets(namespace, [kaUal],
+        { peerIds: [peerId], signal, exactFetchPurpose: 'vm-update-refresh' }), { timeoutMs: PRIOR_VERSION_FETCH_TIMEOUT_MS, label });
+    } catch (error) {
+      outcome = `failed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    // The fetch reports a copy beside newer shared content as missing, so the confirmed copy is the answer.
+    const local = await this.readVmRefreshLocalState(namespace, kaUal);
+    const isHeld = local.kind === 'confirmed' && local.assertionVersion >= assertionVersion;
+    if (isHeld) await this.store.flush?.({ priority: 'normal', source: 'agent.priorVersionFetch.flush' });
+    this.log.info(createOperationContext('system'), `${label} ${isHeld ? 'brought it' : outcome}`);
+    return isHeld;
   }
 
   /** The lane a declined update's prior-version promotion runs in (see {@link promoteStorageAckPriorVersion}). */
@@ -1274,72 +1312,25 @@ export class VmPromotionMethods extends DKGAgentBase {
    * graph's committed on-chain name, or, for a graph without one, a local
    * binding to it.
    */
-  async checkStorageAckNamespaceBinding(
-    this: DKGAgent,
-    request: StorageAckVmPromotionRequest,
-  ): Promise<StorageAckVmPromotionVerdict | undefined> {
-    const namespace = request.swmGraphId;
-    const cgId = request.contextGraphId;
-    if (namespace === undefined || namespace === '' || namespace === cgId) return undefined;
-    if (!isCanonicalOnChainContextGraphId(cgId)) return undefined;
-    const disabled = (message: string): StorageAckVmPromotionVerdict => ({
-      ok: false,
-      code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
-      message,
-    });
-    if (/^[0-9]+$/.test(namespace)) {
-      return disabled(`SWM graph id "${namespace}" names a different context graph than ${cgId}`);
-    }
-    const bindingKey = `${namespace}\0${cgId}`;
-    if (this.storageAckNamespaceBindings.has(bindingKey)) return undefined;
-    const row = this.subscribedContextGraphs.get(namespace);
-    if (row?.onChainId === cgId && (row.coreHosted === true || row.subscribed === true)) {
-      this.storageAckNamespaceBindings.add(bindingKey);
-      return undefined;
-    }
-    let committed: string | null = null;
-    const readNameHash = this.chain.getContextGraphNameHash;
-    if (typeof readNameHash === 'function') {
-      try {
-        committed = await withRpcRequestContext(
-          { admissionPriority: 'authority' },
-          () => readNameHash.call(this.chain, BigInt(cgId)),
-        );
-      } catch {
-        return {
-          ok: false,
-          code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
-          message: 'the on-chain name of the context graph could not be read',
-        };
-      }
-    }
-    if (typeof committed === 'string') {
-      if (committed.toLowerCase() === ethers.keccak256(ethers.toUtf8Bytes(namespace)).toLowerCase()) {
-        this.storageAckNamespaceBindings.add(bindingKey);
-        return undefined;
-      }
-      return disabled(`SWM graph id "${namespace}" is not the on-chain name of context graph ${cgId}`);
-    }
-    let local: string | null = row?.onChainId ?? null;
-    if (local === null) {
-      local = await this.getContextGraphOnChainId(namespace, {
-        source: 'agent.storageAckGate.namespaceBinding',
-      }).catch(() => null);
-    }
-    if (local === cgId) {
-      this.storageAckNamespaceBindings.add(bindingKey);
-      return undefined;
-    }
-    if (local !== null) {
-      return disabled(`SWM graph id "${namespace}" is bound to context graph ${local} on this core, not ${cgId}`);
-    }
-    // Nothing contradicts the name yet: a brand-new graph's registration may
-    // not be visible here. Retryable, not final.
-    return {
-      ok: false,
-      code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
-      message: `the on-chain name of context graph ${cgId} cannot be confirmed yet`,
+  async checkStorageAckNamespaceBinding(this: DKGAgent, request: StorageAckVmPromotionRequest) {
+    const result = await this.resolveStorageAckRecording(request);
+    return 'ok' in result ? result : undefined;
+  }
+
+  protected async resolveStorageAckRecording(this: DKGAgent, request: StorageAckVmPromotionRequest):
+    Promise<Extract<StorageAckVmPromotionVerdict, { ok: false }> | CoreHostingRequest> {
+    const { swmGraphId: namespace, contextGraphId: cgId } = request;
+    const record = (evidence: NamespaceInput) => hostingRequest(cgId, namespace, { durable: true }, evidence);
+    if (!isCanonicalOnChainContextGraphId(cgId)) return record({ source: 'legacy' });
+    if (!namespace || namespace === cgId) return record({ source: 'numeric' });
+    if (/^[0-9]+$/.test(namespace)) return {
+      ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
+      message: `SWM graph id "${namespace}" names a different context graph than ${cgId}`,
     };
+    const binding = await this.resolveHostingNamespace(cgId, namespace);
+    if ('source' in binding) return record(binding);
+    return { ok: false, message: binding.message, code: binding.kind !== 'unavailable'
+      ? STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED : STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE };
   }
 
   /**

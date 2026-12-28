@@ -12,6 +12,7 @@
  * was built in one place, so a refactor that changed one byte of any of them
  * fails here.
  */
+import { requestAuthentication } from './_helpers/request-authentication.js';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 
@@ -110,6 +111,7 @@ async function persist(
     agent: { store: { query: async () => ({ bindings: [] }) } },
     config: { name: 'test-node', apiPort: 9200, listenPort: 0, nodeRole: 'edge' },
     memoryManager: store,
+    authentication: requestAuthentication({ kind: 'nodeOperator' }),
     bridgeAuthToken: 'bridge-token',
     extractionStatus: new Map(),
     path: channel.path,

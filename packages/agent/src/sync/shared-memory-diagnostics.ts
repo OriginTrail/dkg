@@ -91,8 +91,11 @@ interface SharedMemorySyncDiagnosticsShape {
 type Mutable<T> = { -readonly [Key in keyof T]: T[Key] };
 export type SharedMemorySyncDiagnostics = Mutable<SharedMemorySyncDiagnosticsShape>;
 export type SharedMemorySyncResult = SharedMemorySyncDiagnostics & {
+  notAttempted?: 'durable-disabled';
   insertedTriples: number;
   deniedPhases: number;
+  /** Why the peer was not asked at all, for a private graph that only its owner serves. */
+  notAsked?: string;
 };
 
 /** Aggregate contract retaining its existing required counters for compatibility. */

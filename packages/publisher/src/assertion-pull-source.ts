@@ -92,7 +92,8 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
       const sourcePublicQuads = (await input.readPublicQuads(sourceGraph)).filter(
         (quad) => !isSwmMerkleExcludedQuad(quad),
       );
-      const sourcePrivateQuads = await input.readPrivateQuads(scope);
+      // The private part belongs to a version number, and a share made during a publish has the number of the published version.
+      const sourcePrivateQuads = seal.privateTripleCount === 0 ? [] : await input.readPrivateQuads(scope);
       if (sourcePublicQuads.length === 0 && sourcePrivateQuads.length === 0) {
         throw Object.assign(
           new Error(

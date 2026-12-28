@@ -107,7 +107,7 @@ describe('a node home selected with DKG_HOME', () => {
     vi.stubEnv('DKG_API', REMOTE);
     const config = loadConfig(workspace);
     // Address and default graph stay as before; only the token is held back.
-    expect(config).toMatchObject({ api: REMOTE, token: '', defaultProject: 'local-graph', heldBackTokenFile: tokenPath });
+    expect(config).toMatchObject({ api: REMOTE, token: '', defaultProject: 'local-graph', heldBackToken: { file: tokenPath } });
     expect(resolveCredential(workspace).tokenFile).toBeNull();
 
     const startup = describeConfig(config);
@@ -135,7 +135,7 @@ describe('a node home selected with DKG_HOME', () => {
     vi.stubEnv(name, 'chosen-token');
     const config = loadConfig(workspace);
     expect(config).toMatchObject({ api: REMOTE, token: 'chosen-token' });
-    expect(config.heldBackTokenFile).toBeUndefined();
+    expect(config.heldBackToken).toBeUndefined();
     expect(describeConfig(config)).not.toContain('is not sent');
   });
 
@@ -147,7 +147,7 @@ describe('a node home selected with DKG_HOME', () => {
     vi.stubEnv('DKG_API', api);
     const config = loadConfig(workspace);
     expect(config).toMatchObject({ api, token: SECRET });
-    expect(config.heldBackTokenFile).toBeUndefined();
+    expect(config.heldBackToken).toBeUndefined();
   });
 
   it.each([
@@ -177,7 +177,7 @@ describe('a node home selected with DKG_HOME', () => {
     write(path.join(home, 'auth.token'), SECRET);
     vi.stubEnv('DKG_HOME', home);
     vi.stubEnv('DKG_API', REMOTE);
-    expect(loadConfig(workspace)).toMatchObject({ token: '', heldBackTokenFile: path.join(home, 'auth.token') });
+    expect(loadConfig(workspace)).toMatchObject({ token: '', heldBackToken: { file: path.join(home, 'auth.token') } });
   });
 });
 
@@ -186,7 +186,7 @@ describe('a workspace config.yaml', () => {
     const tokenFile = workspaceYaml();
     vi.stubEnv(name, REMOTE);
     const config = loadConfig(workspace);
-    expect(config).toMatchObject({ api: REMOTE, token: '', heldBackTokenFile: tokenFile });
+    expect(config).toMatchObject({ api: REMOTE, token: '', heldBackToken: { file: tokenFile } });
     // join records the file it authenticated with, so a held-back one is not reported as used.
     expect(resolveCredential(workspace).tokenFile).toBeNull();
     expect(describeConfig(config)).toContain(tokenFile);
@@ -197,7 +197,7 @@ describe('a workspace config.yaml', () => {
     workspaceYaml(`  token: ${SECRET}\n`);
     vi.stubEnv('DKG_API', REMOTE);
     const config = loadConfig(workspace);
-    expect(config).toMatchObject({ token: '', heldBackTokenFile: path.join(workspace, '.dkg/config.yaml') });
+    expect(config).toMatchObject({ token: '', heldBackToken: { file: path.join(workspace, '.dkg/config.yaml') } });
     expect(describeConfig(config)).not.toContain(SECRET);
   });
 
@@ -239,7 +239,7 @@ describe('a workspace config.yaml', () => {
     for (const [choice, token] of [[{ token: 'chosen-token' }, 'chosen-token'], [{ tokenFile: chosen }, 'chosen-from-file']] as const) {
       const { config } = resolveCredential(workspace, { api: REMOTE, ...choice });
       expect(config.token).toBe(token);
-      expect(config.heldBackTokenFile).toBeUndefined();
+      expect(config.heldBackToken).toBeUndefined();
     }
   });
 });

@@ -1043,9 +1043,7 @@ export class DKGAgent extends DKGAgentBase {
           // policy snapshots on its first asynchronous pass. Re-enter the
           // idempotent projection boundary after acceptance so restart repair
           // sees the now-authorized lanes and durable author inventories.
-          this.startRfc64SwmCatalogProjectionSupervisorV1(
-            createOperationContext('system'),
-          );
+          projectionOwner.refresh(createOperationContext('system'));
         },
         connectToPeerId: (peerId, options) => this.connectToPeerId(peerId, options),
         queueRecoveryPlan: (plan, onError, delayMs) => this.queueRfc64CatalogRecoveryPlanV1(plan, onError, delayMs),
@@ -1085,8 +1083,8 @@ export class DKGAgent extends DKGAgentBase {
           if (this.rfc64PersistenceV1 === undefined) throw new CatalogRepairConditionErrorV1('persistence_unavailable', 'Private placement failure persistence is unavailable');
           this.rfc64PersistenceV1.finalizedPrivatePlacementRepairs.writeFailures(entries);
         },
-        repairFinalizedPrivatePlacement: async (repair, placement) => {
-          await this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement); },
+        repairFinalizedPrivatePlacement: (repair, placement) =>
+          this.repairObservedRfc64FinalizedPrivateCatalogPlacementV1(repair, placement),
         reconcile: (params) => this.reconcileRfc64PublicCatalogFromSwmInventoryV1(params),
         readAppliedCatalogHead: (scope, author) => this.rfc64PersistenceV1?.inventory.readAppliedCatalogHeadV1(scope, author),
         warn: (ctx, message) => this.log.warn(ctx, message),
@@ -1174,7 +1172,8 @@ export class DKGAgent extends DKGAgentBase {
         close: () => this.closeRfc64PublicCatalogMutationPersistenceV1(),
       },
       publicCatalog: this.rfc64PublicCatalogOwnerV1,
-      workloads: [bootstrapOwner, projectionOwner, this.createRfc64OwedShareInventoryOwnerV1(resolveCatalogPartition), this.createReadGraphWorkloadV1()],
+      workloads: [bootstrapOwner, projectionOwner,
+        this.createRfc64OwedShareInventoryOwnerV1(resolveCatalogPartition), this.createReadGraphWorkloadV1()],
     });
   }
 
@@ -1973,6 +1972,7 @@ export class DKGAgent extends DKGAgentBase {
       && options.allowCoreCompatibilityActivation !== false
     ) {
       this.subscribeToContextGraph(contextGraphId, {
+        activity: false,
         trackSyncScope: options.trackSyncScope,
         persist: options.persist,
         syncMode: 'always-on',
@@ -2801,6 +2801,7 @@ export class DKGAgent extends DKGAgentBase {
       this.vmPromotionAuditInFlight,
       this.vmPromotionUpdateInFlight,
       ...(this.storageAckPriorVersionFlights?.values() ?? []),
+      ...(this.storageAckPriorVersionFetches?.values() ?? []),
     ].filter((work): work is Promise<unknown> => work != null);
     if (vmPromotionWork.length > 0) {
       let auditDrainTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3695,6 +3696,7 @@ export class DKGAgent extends DKGAgentBase {
     };
     const namedShare = (contextGraphId: string, name: string, author: string, subGraphName?: string): NamedShare => ({
       publisher: agent.publisher, store: agent.store, config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
+      finishConfirmedPublish: () => agent.finishConfirmedPublish(contextGraphId, name, { agentAddress: author, subGraphName }),
     });
     function finalize(contextGraphId: string, name: string, opts: PublicFinalizeOptions & WithFinalizeGuard):
       Promise<PublicFinalizeResult & WithFinalizeOutcome>;
@@ -3737,10 +3739,12 @@ export class DKGAgent extends DKGAgentBase {
 
       /**
        * Free the name of a share that is no longer in shared memory because its
-       * time was up. `create`, `discard` and `pullFrom` the published version do this themselves; a
-       * caller that decides by the state of `history` calls it for a name that
-       * is `promoted`. Returns whether the name was freed, or with `onlyTell`
-       * whether it could be.
+       * time was up, or because its version was published without the name.
+       * `create`, `discard` and `pullFrom` the published version do this
+       * themselves; a caller that decides by the state of `history` calls it for
+       * a name that is `promoted`. Returns whether the record has changed: the
+       * name is free, or the share turned out to be published. With `onlyTell`:
+       * whether the name could be freed.
        */
       async releaseExpiredShare(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string; onlyTell?: boolean }): Promise<boolean> {
         return releaseExpiredShare({ ...namedShare(contextGraphId, name, opts?.agentAddress ?? agentAddress, opts?.subGraphName), onlyTell: opts?.onlyTell });
@@ -3833,7 +3837,7 @@ export class DKGAgent extends DKGAgentBase {
         return withExpiredShareReleased({ ...share, keepPrivateOnly: true, onlyTell: true },
           sourceLayer === 'swm' ? pull : () => withExpiredShareReleased({ ...share, onlyIfPublished: true }, pull), async () => {
             throw Object.assign(
-              new Error(`The share of "${name}" in context graph "${contextGraphId}" has expired and is no longer in shared memory. Its name can be used again.`),
+              new Error(`The share of "${name}" in context graph "${contextGraphId}" is no longer in shared memory: it has expired, or the asset was published since. Its name can be used again.`),
               { code: 'PULL_FROM_EMPTY_SOURCE' },
             );
           });
@@ -3921,7 +3925,7 @@ export class DKGAgent extends DKGAgentBase {
                 OPTIONAL { <${candidateLifecycleUri}> <${DKG_NS}publishedUal> ?publishedUal }
                 OPTIONAL { <${candidateLifecycleUri}> <${DKG_NS}contentScopeVersion> ?contentScopeVersion }
               }
-            } LIMIT 1`,
+            } ORDER BY ?state ?memoryLayer ?assertionGraph LIMIT 1`, // While a name is freed, "promoted" stands before "published".
             { source: 'agent.history.lifecycleState', ...(opts?.signal ? { signal: opts.signal } : {}) },
           );
           if (entityResult.type === 'bindings' && entityResult.bindings.length > 0) {

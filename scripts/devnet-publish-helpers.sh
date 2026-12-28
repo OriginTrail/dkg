@@ -122,10 +122,10 @@ devnet_create_shared_ka() {
   return "$status"
 }
 
-# Publish statuses the devnet harness treats as success (matches devnet-test.sh).
+# A publish counts when the chain has it. A `tentative` one did not reach it.
 _devnet_publish_status_ok() {
   case "$1" in
-    confirmed|finalized|tentative) return 0 ;;
+    confirmed|finalized) return 0 ;;
     *) return 1 ;;
   esac
 }

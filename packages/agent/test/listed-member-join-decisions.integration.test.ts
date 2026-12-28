@@ -52,6 +52,67 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(member.agent.subscribedContextGraphs.get(contextGraphId)).toMatchObject({ subscribed: true, syncMode: 'on-demand' });
   }, 90_000);
 
+  it('asks again when a copy of its request that was queued is refused for a passing reason', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const member = await startNode('Member', chain);
+    await connect(member.agent, curator.agent);
+    const { contextGraphId, onChainId } = await privateGraph(
+      curator.agent, curator.address, { allowedAgents: [member.address] },
+    );
+    const state = () => joinState(member.agent, contextGraphId, member.address);
+    // The curator's node gives no answer, so the request is queued.
+    const unanswered = vi.spyOn(curator.agent, 'processIncomingJoinRequest')
+      .mockRejectedValue(Object.assign(new Error('busy'), { name: 'RetryableJoinAdmissionError' }));
+    const forwarded = vi.spyOn(member.agent, 'forwardAutomaticJoinRequest');
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    expect(await answerOf(forwarded)).toEqual({ kind: 'sent' });
+    const first = await state();
+    expect(first).toMatchObject({ status: 'pending', origin: 'automatic' });
+    unanswered.mockRestore();
+    // Its chain does not answer when the queued copy arrives, which says nothing about the member.
+    const refused = vi.spyOn(curator.agent, 'prepareInviteAgentToContextGraph')
+      .mockRejectedValueOnce(new Error('authority is unavailable'));
+    await messengerOf(member.agent).processOutboxTick(Date.now() + 10_000);
+    expect(refused).toHaveBeenCalledTimes(1);
+    expect(await state()).toEqual(first);
+    aMinuteLater();
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    expect(await eventually(state, isApproved)).toMatchObject({ status: 'approved', requestGeneration: first!.requestGeneration });
+  }, 90_000);
+
+  it('ends a request whose queued copy is answered with the rejection of it', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const member = await startNode('Member', chain);
+    await connect(member.agent, curator.agent);
+    const { contextGraphId, onChainId } = await privateGraph(
+      curator.agent, curator.address, { allowedAgents: [member.address] },
+    );
+    withoutChain(curator.agent);
+    const state = () => joinState(member.agent, contextGraphId, member.address);
+    const forwarded = vi.spyOn(member.agent, 'forwardAutomaticJoinRequest');
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    expect(await answerOf(forwarded)).toEqual({ kind: 'sent' });
+    const first = (await state())!;
+    expect(first).toMatchObject({ status: 'pending', origin: 'automatic' });
+    // The notice of the rejection is lost, and the request that is sent again gets no answer, so it is queued.
+    vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementation(async () => {});
+    await curator.agent.rejectJoinRequest(contextGraphId, member.address, curator.address);
+    const unanswered = vi.spyOn(curator.agent, 'processIncomingJoinRequest')
+      .mockRejectedValue(Object.assign(new Error('busy'), { name: 'RetryableJoinAdmissionError' }));
+    forwarded.mockClear();
+    aMinuteLater();
+    member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    expect(await answerOf(forwarded)).toEqual({ kind: 'sent' });
+    unanswered.mockRestore();
+    const told = vi.spyOn(member.agent.eventBus, 'emit');
+    await messengerOf(member.agent).processOutboxTick(Date.now() + 10_000);
+    expect(await state()).toMatchObject({ status: 'rejected', origin: 'automatic', requestGeneration: first.requestGeneration });
+    expect(told.mock.calls.filter(([event]) => event === DKGEvent.JOIN_REJECTED).map(([, data]) => data))
+      .toEqual([expect.objectContaining({ contextGraphId, agentAddress: member.address, source: 'join-request-outbox-response' })]);
+  }, 90_000);
+
   it('lets a rejection stand that arrives while the node prepares to ask again', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
@@ -432,18 +493,27 @@ describe('the requests of a join the node does by itself, and the decisions on t
       const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
       const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
       const ask = (digit: number) => startAutomatic(agent, graph, address, generation(digit), 'curator');
+      const byHand = (digit: number) => agent.setRequesterJoinRequestPending(graph, address, generation(digit), 'curator');
+      const decide = (digit: number) => agent.decideRequesterJoinRequest(graph, address, generation(digit), status, 'curator');
       agent.setContextGraphSubscription(graph, { subscribed: true, synced: false });
       expect(await ask(1)).toEqual({ kind: 'started', requestGeneration: generation(1), previous: null });
-      const [decision, repeated] = await Promise.all([
-        agent.decideRequesterJoinRequest(graph, address, generation(1), status, 'curator'), ask(2),
-      ]);
+      const [decision, repeated] = await Promise.all([decide(1), ask(2)]);
       expect(decision).toMatchObject({ kind: status });
       expect(repeated).toEqual({ kind: 'decided', status });
       const decided = await joinState(agent, graph, address);
       expect(decided).toMatchObject({ status, requestGeneration: generation(1) });
-      expect(await agent.setRequesterJoinRequestPending(graph, address, generation(3), 'curator'))
-        .toEqual({ kind: 'started', requestGeneration: generation(3), previous: decided });
+      expect(await byHand(3)).toEqual({ kind: 'started', requestGeneration: generation(3), previous: decided });
       expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration: generation(3) });
+      // The other way round. The node replaces no open request by itself, so a decision on it still counts.
+      const [again, counted] = await Promise.all([ask(4), decide(3)]);
+      expect(again).toEqual({ kind: 'unrepeatable' });
+      expect(counted).toMatchObject({ kind: status });
+      // The user does replace it. A decision on the former one then comes too late, and theirs waits for its own.
+      await byHand(5);
+      const [replaced, late] = await Promise.all([byHand(6), decide(5)]);
+      expect(replaced).toMatchObject({ kind: 'started', previous: { requestGeneration: generation(5) } });
+      expect(late).toEqual({ kind: 'stale' });
+      expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration: generation(6) });
     }, 60_000);
 
   it.each([

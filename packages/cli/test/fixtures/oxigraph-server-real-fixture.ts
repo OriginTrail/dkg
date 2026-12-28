@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { OXIGRAPH_ASSETS, resolveOxigraphAsset } from '../../src/daemon/oxigraph-binary.js';
 
 export interface OxigraphStandinFixture {
   directory: string;
@@ -66,6 +68,32 @@ process.on('SIGTERM', () => {
     binaryPath,
     cleanup: async () => {
       await rm(directory, { recursive: true, force: true }).catch(() => {});
+    },
+  };
+}
+
+/**
+ * Pin a copy of `standin` as this host's Oxigraph release, in a cache of its
+ * own. Resolution then selects it as the bundled binary, checksum included,
+ * and downloads nothing. `release` puts the real pin back.
+ */
+export async function pinStandinRelease(
+  standin: string,
+): Promise<{ cacheDir: string; binaryPath: string; release(): Promise<void> }> {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'oxi-pinned-standin-'));
+  const binaryPath = join(cacheDir, resolveOxigraphAsset().fileName);
+  await copyFile(standin, binaryPath);
+  await chmod(binaryPath, 0o755);
+  const assets = OXIGRAPH_ASSETS as Record<string, { asset: string; sha256: string }>;
+  const host = `${process.platform}-${process.arch}`;
+  const pinned = assets[host]!;
+  assets[host] = { ...pinned, sha256: createHash('sha256').update(await readFile(standin)).digest('hex') };
+  return {
+    cacheDir,
+    binaryPath,
+    release: async () => {
+      assets[host] = pinned;
+      await rm(cacheDir, { recursive: true, force: true });
     },
   };
 }

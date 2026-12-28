@@ -37,7 +37,7 @@ import { isUnrecordedNameHashRow } from './context-graph-claim-proof.js';
 import {
   captureInactiveContextGraphNamePredecessor,
   retireCommittedContextGraphNamePredecessors,
-  persistedContextGraphIdAliases,
+  persistedContextGraphIdAliases, type PersistedNameBinding,
 } from './context-graph-persisted-name-aliases.js';
 export { partitionSupersededContextGraphNamePlaceholders } from './context-graph-persisted-name-aliases.js';
 import {
@@ -69,7 +69,7 @@ import {
   type ContextGraphSubscriptionPersistenceProjection,
 } from './context-graph-subscription-policy.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import type { ContextGraphSub, ContextGraphSubscriptionRecord } from './dkg-agent-types.js';
+import type { ContextGraphSub } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { MemorySyncCheckpointStore } from './sync/checkpoint/state.js';
@@ -469,7 +469,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
   /** Replace snapshot-owned aliases from the complete durable row snapshot. */
   recordPersistedContextGraphIdAliases(
     this: DKGAgent,
-    rows: readonly Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainHash' | 'onChainId'>[],
+    rows: readonly PersistedNameBinding[],
   ): void {
     const aliases = stateOf(this).persistedAliases;
     aliases.clear();
@@ -695,7 +695,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     generation: number,
     revision: number | undefined,
     persistence: ContextGraphSubscriptionPersistenceProjection,
-    retired?: Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>,
+    retired?: PersistedNameBinding,
   ): Promise<void> {
     try {
       const store = this.config.contextGraphSubscriptionStore;

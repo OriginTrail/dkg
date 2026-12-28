@@ -458,7 +458,7 @@ export const PATH_TRIGGERS = Object.freeze([
   // Files other packages load by relative path, outside their declared
   // dependencies.
   {
-    patterns: [/^packages\/publisher\/src\/(?:metadata|metadata-iri|graph-metadata-reader|graph-metadata-envelope|graph-knowledge-asset-controls|materialization-assertion-version|assertion-lifecycle-events|entity-share-metadata|graph-knowledge-asset-metadata|workspace-metadata-subjects|subject-atomic-write)\.ts$/],
+    patterns: [/^packages\/publisher\/src\/(?:metadata|metadata-iri|graph-metadata-reader|graph-metadata-envelope|graph-knowledge-asset-controls|materialization-assertion-version|root-scoped-metadata|assertion-lifecycle-events|entity-share-metadata|graph-knowledge-asset-metadata|workspace-metadata-subjects|subject-atomic-write)\.ts$/],
     lanes: ['kosava_node_ui'],
     evmScopes: [],
     reason: 'the UI reserved-UAL regression loads the publisher metadata writer and its helpers',
@@ -482,7 +482,7 @@ export const PATH_TRIGGERS = Object.freeze([
     reason: 'the agent memory-layer tests import the CLI markdown extractor',
   },
   {
-    patterns: [/^packages\/cli\/src\/publisher-chain-proof\.ts$/],
+    patterns: [/^packages\/cli\/src\/publisher-(?:chain-proof|wallet-resources|wallet-index)\.ts$/],
     lanes: ['tornado_agent'],
     evmScopes: [],
     reason: 'the agent memory-layer tests load the CLI confirmed-publication proof helper',
@@ -560,9 +560,7 @@ export const BUILD_ONLY_SCRIPTS = Object.freeze([
     files: [
       '_devnet-full-sweep.sh',
       'dkg-claude.sh',
-      'epcis-smoke-test.sh',
       'libp2p-soak-test.sh',
-      'publisher-smoke-test.sh',
       'seed-demo.sh',
       'swm-soak-orchestrate.sh',
       'swm-soak-test.sh',

@@ -191,7 +191,10 @@ export async function subscribeAndLook(
   expect(said).toContainEqual(expect.stringContaining(outcome));
 }
 
-type Messenger = { sendReliable(peerId: string, protocol: string, payload: Uint8Array, options?: object): Promise<unknown> };
+type Messenger = {
+  sendReliable(peerId: string, protocol: string, payload: Uint8Array, options?: object): Promise<unknown>;
+  processOutboxTick(now: number): Promise<void>;
+};
 export const messengerOf = (agent: DKGAgent) => Reflect.get(agent, 'messenger') as Messenger;
 export const decoded = (bytes: unknown) => JSON.parse(new TextDecoder().decode(bytes as Uint8Array));
 
@@ -247,9 +250,12 @@ export function nextRequestOf(agent: DKGAgent) {
   return { isWaiting, isOnRecord: () => recorded.mock.calls.length > 0 };
 }
 
-/** The curator's node cannot read its chain until this is restored, so it leaves each decision to its user. */
+/**
+ * The curator's node cannot tell who is on the list until this is restored, so it leaves each decision to its user.
+ * A list that it only cannot read at the moment would have the member's outbox repeat the request by itself.
+ */
 export const withoutChain = (curator: DKGAgent) => vi.spyOn(curator, 'resolveSwmRegisteredAuthority')
-  .mockResolvedValue({ kind: 'unavailable', reason: 'chain-access-policy-unavailable', detail: 'busy' } as never);
+  .mockResolvedValue({ kind: 'unavailable', reason: 'chain-participant-authority-unsupported', detail: 'no list' } as never);
 
 export const joinState = (member: DKGAgent, contextGraphId: string, address: string) => (
   member.readRequesterJoinRequestState(contextGraphId, address)

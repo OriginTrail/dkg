@@ -547,6 +547,8 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
     });
 
     expect(result.responseStatus).toBe(expectedStatus);
+    expect(result.response.code).toBe(outcome === 'denied'
+      ? 'CONTEXT_GRAPH_READ_DENIED' : 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE');
     expect(result.subscribeCalls).toEqual([]);
     expect(result.responsibilityCalls).toEqual([]);
     expect(result.runCalls).toBe(0);

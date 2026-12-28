@@ -24,12 +24,8 @@
  * Usage:
  *   node devnet/public-cg-sync-proof/proof.mjs
  *
- * DESTRUCTIVE PHASE: with RESILIENCE=1 the author-outage case STOPS node 1 and
- * does not restart it — `scripts/devnet.sh` exposes `stop-node` but no
- * `start-node`. The devnet is left degraded, and the next run fails its health
- * check with a confusing `fetch failed`. Restart the devnet between RESILIENCE
- * runs, or pass SKIP_OUTAGE=1. The outage case is deliberately last so
- * everything before it still runs.
+ * With RESILIENCE=1 it also STOPS node 1 (the author) and the last node, and restarts both.
+ * If a restart fails, that check fails and the devnet is left without the node.
  * Env:
  *   DEVNET_DIR      devnet data dir (default .devnet-1009)
  *   API_PORT_BASE   node 1 API port (default 9400)

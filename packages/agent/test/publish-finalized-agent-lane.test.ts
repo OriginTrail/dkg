@@ -116,6 +116,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = DEFAULT_AGENT;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', {
       value: '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6',
       configurable: true,
@@ -221,6 +222,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = AGENT_B;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', { value: 'peer-source-empty', configurable: true });
     agent.log = makeLog();
     agent.publisher = {
@@ -273,6 +275,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = AGENT_B;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', { value: 'peer-legacy-finalized', configurable: true });
     agent.log = makeLog();
     agent.publisher = {
@@ -319,6 +322,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = AGENT_B;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', { value: 'peer-update', configurable: true });
     agent.log = makeLog();
     agent.publisher = {
@@ -389,6 +393,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     agent.config = confirmedPublicationCatalogConfigV1();
     agent.chain = {};
     agent.defaultAgentAddress = AGENT_B;
+    agent.localAgents = new Map();
     Object.defineProperty(agent, 'peerId', { value: 'peer-namespace', configurable: true });
     agent.log = makeLog();
     agent.publisher = {

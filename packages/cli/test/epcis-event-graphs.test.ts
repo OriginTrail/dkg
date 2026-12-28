@@ -14,6 +14,7 @@ const AUTHOR = '0x2222222222222222222222222222222222222222';
 const EPC = 'urn:epc:item:1';
 
 const blazegraphUrl = process.env.BLAZEGRAPH_TEST_URL;
+if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !blazegraphUrl) throw new Error('Blazegraph CI endpoint is required');
 const backends: Array<{ name: string; create: () => OxigraphStore | BlazegraphStore }> = [
   { name: 'Oxigraph', create: () => new OxigraphStore() },
   ...(blazegraphUrl ? [{ name: 'Blazegraph', create: () => new BlazegraphStore(blazegraphUrl) }] : []),

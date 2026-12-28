@@ -124,6 +124,16 @@ export function requesterJoinGraphSubject(contextGraphId: string): string {
   return `urn:dkg:local:requester-join-state:graph:${createHash('sha256').update(contextGraphId).digest('hex')}`;
 }
 
+/** The curator that signed an approval, as a state keeps it, or null when it names none. */
+export function curatorBindingOfRequest(
+  { agentAddress, authorityEra }: { readonly agentAddress: string; readonly authorityEra: string },
+): Required<Pick<RequesterJoinRequestState, 'curatorAgentAddress' | 'curatorAuthorityEra'>> | null {
+  const curatorAgentAddress = agentAddress.trim().toLowerCase();
+  const curatorAuthorityEra = authorityEra.trim();
+  return /^0x[0-9a-f]{40}$/u.test(curatorAgentAddress) && /^(0|[1-9][0-9]*)$/u.test(curatorAuthorityEra)
+    ? { curatorAgentAddress, curatorAuthorityEra } : null;
+}
+
 /** The stored states of `subjects`, each with its subject as `?request`. */
 export function requesterJoinStateQuery(subjects: readonly string[]): string {
   return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?choice ?request WHERE {
@@ -154,10 +164,9 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
   ) return null;
   const curatorPeerId = value('curatorPeerId');
   const sentToPeerIds = value('sentTo').split(' ').filter(Boolean);
-  const curatorAgentAddress = value('curatorAgentAddress').toLowerCase();
-  const curatorAuthorityEra = value('curatorAuthorityEra');
-  const hasValidCuratorBinding = /^0x[0-9a-f]{40}$/u.test(curatorAgentAddress)
-    && /^(0|[1-9][0-9]*)$/u.test(curatorAuthorityEra);
+  const curatorBinding = curatorBindingOfRequest({
+    agentAddress: value('curatorAgentAddress'), authorityEra: value('curatorAuthorityEra'),
+  });
   const origin = value('origin');
   const count = (name: string) => (/^[0-9]{1,15}$/u.test(value(name)) ? Number(value(name)) : undefined);
   const sentAt = count('sentAt');
@@ -169,7 +178,7 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     origin: origin === 'automatic' || origin === 'manual-retry' ? origin : 'manual',
     ...(curatorPeerId ? { curatorPeerId } : {}),
     ...(sentToPeerIds.length === 0 ? {} : { sentToPeerIds }),
-    ...(hasValidCuratorBinding ? { curatorAgentAddress, curatorAuthorityEra } : {}),
+    ...curatorBinding,
     ...(sentAt === undefined ? {} : { sentAt }),
     ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
     ...(choice === undefined ? {} : { choice }),

@@ -36,7 +36,7 @@ describe('historical Context Graph name-hash reverse resolution', () => {
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBe(77n);
     expect(callsForMethod(readContractWithOptions, 'getLatestContextGraphId')).toHaveLength(1);
     expect(callsForMethod(readContractWithOptions, 'getNameHash')).toHaveLength(0);
-    expect(historical).toHaveBeenCalledWith([NAME_HASH], NAME_HASH, undefined, expect.objectContaining({ requests: 65 }));
+    expect(historical).toHaveBeenCalledWith([NAME_HASH], NAME_HASH, undefined, expect.objectContaining({ requests: 65 }), 0n);
   });
 
   it('falls back to exact-topic deploy-anchored pages and verifies the live slot', async () => {

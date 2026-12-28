@@ -59,8 +59,9 @@ for (const packageName of ['cli', 'chain']) {
     if (unknownCount === 0) {
       // Every file carries the snapshot's per-file overhead, so the last file
       // placed can leave one overhead of imbalance on its own; beyond that the
-      // estimates should agree within a second.
-      const loads = first.map((shard) => shard.estimatedMs);
+      // estimates should agree within a second. A file that takes longer than
+      // an even share fills a shard of its own and can't be split.
+      const loads = first.filter((shard) => shard.files.length > 1).map((shard) => shard.estimatedMs);
       assert.ok(
         Math.max(...loads) - Math.min(...loads) < PACKAGE_SPECS[packageName].perFileOverheadMs + 1_000,
         'latest-run weights should keep shard estimates within one per-file overhead and one second',

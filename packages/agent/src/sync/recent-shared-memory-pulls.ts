@@ -35,6 +35,11 @@
  * the owner to the pull that fetches it is `intervalMs` plus one tick period
  * plus the pulls, as long as no more than `pullsPerTick` graphs fall due
  * together.
+ *
+ * The due graphs take turns on purpose (#3259). Every pull runs in the node's
+ * one reserved shared-memory slot, so pulls started together would not finish
+ * sooner: they would fill the queue of that slot, and a pull that a new
+ * connection or a user's catch-up asks for would be refused there.
  */
 
 export const RECENT_SHARED_MEMORY_PULL_TICK_MS = 30_000;
@@ -219,13 +224,16 @@ export class RecentSharedMemoryPulls {
       if (this.#closed) break;
       if (this.#graphs.get(contextGraphId) !== state) continue;
       state.pulledAt = this.#now();
+      // Mark the complete operation, including routing, as owned before any
+      // await. Activity/eviction cannot install a second state during discovery.
+      state.inFlight = true;
       if (await this.#pull(contextGraphId, state)) pulls += 1;
     }
     return pulls;
   }
 
   async #pull(contextGraphId: string, state: GraphState): Promise<boolean> {
-    let target: PullTarget;
+    let deliveryStarted = false;
     try {
       if (!(await this.#ports.eligible(contextGraphId))) {
         if (this.#graphs.get(contextGraphId) === state) this.#graphs.delete(contextGraphId);
@@ -236,22 +244,25 @@ export class RecentSharedMemoryPulls {
       if (this.#closed || sources === null) return false;
       const { owners, others } = sources;
       const candidates = owners.length > 0 ? owners : others;
-      target = candidates.length === 0
-        ? null
+      const target: PullTarget = candidates.length === 0 ? null
         : { peerId: candidates[state.turn % candidates.length]!, owner: owners.length > 0 };
+      if (target === null && this.#ports.connectOwner === undefined) return false;
+      if (target !== null) state.turn += 1;
+      deliveryStarted = true;
+      const work = this.#pullFrom(contextGraphId, state, target).finally(() => {
+        state.inFlight = false;
+      });
+      // A slow pull keeps its own graph busy but does not hold up the others. Shutdown
+      // drains routing reads; transport work has the node's own stop signal and may
+      // outlast this bounded wait while retaining graph ownership.
+      await waitAtMost(work, this.#pullWaitMs, this.#closedSignal);
+      return true;
     } catch (error) {
       this.#ports.onError?.(contextGraphId, error);
       return false;
+    } finally {
+      if (!deliveryStarted) state.inFlight = false;
     }
-    if (target === null && this.#ports.connectOwner === undefined) return false;
-    if (target !== null) state.turn += 1;
-    state.inFlight = true;
-    const pull = this.#pullFrom(contextGraphId, state, target).finally(() => {
-      state.inFlight = false;
-    });
-    // A slow pull keeps its own graph busy but does not hold up the others.
-    await waitAtMost(pull, this.#pullWaitMs, this.#closedSignal);
-    return true;
   }
 
   /**

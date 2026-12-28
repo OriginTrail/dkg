@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { numericChainIdOf } from './configured-chain-id.js';
 import type { JsonRpcProvider } from 'ethers';
 import { AbortableKeyedSingleFlight } from './keyed-ttl-single-flight-cache.js';
 import { CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS } from './evm-adapter-constants.js';
@@ -7,9 +8,17 @@ import {
   withRpcRequestTimeout, type RpcRequestClass,
 } from './rpc-request-transport.js';
 
+import { SealedEndpointMismatch, validateSealedEndpoint } from './sealed-endpoint-validation.js';
+export { SealedEndpointMismatch } from './sealed-endpoint-validation.js';
+
+export interface SnapshotIdentity {
+  readonly chainId: string;
+  readonly sealed: boolean;
+}
+
 export interface RpcEndpoint {
   readonly rpcUrl: string;
-  providerForRequest(): Promise<JsonRpcProvider>;
+  providerForRequest(snapshot?: SnapshotIdentity): Promise<JsonRpcProvider>;
 }
 
 /** Owns endpoint identity and its static-network validation, independently of domain operations. */
@@ -27,8 +36,18 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
   ) {}
 
   /** Obtain a provider only after this endpoint's configured identity is proven. */
-  async providerForRequest(): Promise<JsonRpcProvider> {
-    await this.validate();
+  async providerForRequest(snapshot?: SnapshotIdentity): Promise<JsonRpcProvider> {
+    const { expectedChainId } = activeRpcRequestContext();
+    if (expectedChainId !== undefined) {
+      await validateSealedEndpoint(this.provider, this.expectedChainId, expectedChainId);
+    } else {
+      await this.validate();
+      const expected = snapshot && numericChainIdOf(snapshot.chainId);
+      if (expected !== undefined) {
+        const actual = snapshot?.sealed ? await this.provider.send('eth_chainId', []) : (await this.provider.getNetwork()).chainId;
+        if (BigInt(actual) !== expected) throw new SealedEndpointMismatch('Snapshot network mismatch');
+      }
+    }
     activeRpcRequestAbortSignal()?.throwIfAborted();
     return this.provider;
   }

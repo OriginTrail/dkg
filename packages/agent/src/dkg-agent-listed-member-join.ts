@@ -28,6 +28,7 @@ import {
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { ListedMemberJoiner, type ListedMemberResolution } from './listed-member-join.js';
+import { listedOwnerPeersOf, ownerOf } from './private-graph-owner-peer.js';
 import type { AutomaticJoinRequest, AutomaticJoinRequestResult } from './requester-join-policy.js';
 
 /**
@@ -160,7 +161,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       refreshDirectory: async (signal) => {
         if (wallet === undefined) return;
         await agent.ensureAgentsInOnDemandPhonebook(
-          [wallet], AbortSignal.any([signal, AbortSignal.timeout(DIRECTORY_WAIT_MS)]), 'peer',
+          [wallet], AbortSignal.any([signal, AbortSignal.timeout(DIRECTORY_WAIT_MS)]), 'owner',
         );
       },
       speaksProofProtocol: (peerId) => agent.peerAdvertisesProtocol(peerId, PROTOCOL_CURATOR_NODE_PROOF),
@@ -180,6 +181,16 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
         }
       },
     };
+  }
+
+  /** The proof question with this node's members at hand, also for `private-graph-owner-peer.ts`. */
+  async askForCuratorNodeProof(this: DKGAgent, peerId: string, contextGraphId: string, signal: AbortSignal): Promise<boolean> {
+    const isOwners = await askForCuratorNodeProof(
+      { router: this.router, peerId: this.peerId, deploymentId: this.chain.deploymentId, log: this.log },
+      peerId, contextGraphId, signal,
+    );
+    if (isOwners) await listedOwnerPeersOf(this).forget(ownerOf(contextGraphId), peerId);
+    return isOwners;
   }
 
   /** Answer proof questions and start joining, for this node's lifetime. Idempotent. */
@@ -208,12 +219,7 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
       curatorPeerCandidates: (contextGraphId, attempt, signal) => (
         curatorPeerCandidates(ListedMemberJoinMethods.curatorPeerDiscovery(this, contextGraphId), attempt, signal)
       ),
-      provesCuratorNode: (peerId, contextGraphId, signal) => (
-        askForCuratorNodeProof(
-          { router: this.router, peerId: this.peerId, deploymentId: this.chain.deploymentId, log: this.log },
-          peerId, contextGraphId, signal,
-        )
-      ),
+      provesCuratorNode: (peerId, contextGraphId, signal) => this.askForCuratorNodeProof(peerId, contextGraphId, signal),
       join: (contextGraphId, agentAddress, curatorPeerId, automatic) => (
         this.sendListedMemberJoin(contextGraphId, agentAddress, curatorPeerId, automatic)
       ),

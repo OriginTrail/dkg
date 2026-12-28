@@ -294,6 +294,22 @@ describe('handleEventsQuery', () => {
     expect(headers!.link).toContain('rel="next"');
   });
 
+  it('links to the next page after a full page of the largest size', async () => {
+    const stored = Array.from({ length: 1_500 }, (_, i) => makeBindings({ event: `urn:uuid:event-${i}` }));
+    // Answers with no more rows than the query asks for, like a store.
+    const engine: QueryEngine = {
+      query: async (sparql: string) => ({ bindings: stored.slice(0, Number(/^LIMIT (\d+)$/m.exec(sparql)![1])) }),
+    };
+
+    const { body, headers } = await handleEventsQuery(
+      new URLSearchParams('perPage=1000'),
+      { contextGraphId: CONTEXT_GRAPH_ID, queryEngine: engine, basePath: BASE_PATH },
+    );
+
+    expect(body.epcisBody.queryResults.resultsBody.eventList).toHaveLength(1_000);
+    expect(headers?.link).toContain('nextPageToken=');
+  });
+
   it('Link header URL preserves original query params and adds nextPageToken', async () => {
     const bindings = Array.from({ length: 6 }, (_, i) =>
       makeBindings({ event: `urn:uuid:event-${i}` }),

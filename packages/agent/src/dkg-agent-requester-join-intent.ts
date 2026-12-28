@@ -9,6 +9,7 @@
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
+import type { ContextGraphSubscribeOptions } from './context-graph-subscription-writer.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
@@ -29,6 +30,15 @@ async function isStoredAsLeft(store: Pick<TripleStore, 'query'>, contextGraphId:
 }
 
 export class RequesterJoinIntentMethods extends DKGAgentBase {
+  /**
+   * The graph was subscribed, not only restored or discovered: it is in use here, and its user has not left it. An
+   * approval that is applied subscribes it with `persist: false`, and says nothing about what the user wants.
+   */
+  noteGraphInUse(this: DKGAgent, contextGraphId: string, options?: Pick<ContextGraphSubscribeOptions, 'persist'>): void {
+    this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
+    if (options?.persist !== false) this.noteGraphLeft(contextGraphId, false);
+  }
+
   /**
    * The user has left the graph (`left`), or subscribed it. It counts at once
    * for an approval that is being applied, and is stored for one that arrives

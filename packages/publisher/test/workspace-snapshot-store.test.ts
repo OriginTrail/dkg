@@ -953,6 +953,34 @@ describe('FileWorkspacePublicSnapshotStore GC v1', () => {
     }
   });
 
+  it('frees space for a large write that arrives while a clean-up without one is running', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dkg-snapshot-gc-'));
+    const now = Date.now();
+    let goOn!: () => void;
+    const held = new Promise<void>((resolve) => { goOn = resolve; });
+    const store = new FileWorkspacePublicSnapshotStore(directory, undefined, {
+      gc: { enabled: true, intervalMs: 60_000, triggerFreeBytes: 20, targetFreeBytes: 30, hardReserveBytes: 10, minAgeMs: 10_000 },
+      getAvailableBytes: async () => { await held; return 100; },
+      now: () => now,
+    });
+    try {
+      await new FileWorkspacePublicSnapshotStore(directory).putSnapshot({ digest: DIGEST, quads: makeQuads(3, 'old') });
+      await utimes(snapshotPath(directory), new Date(now - 20_000), new Date(now - 20_000));
+
+      const running = store.collectGarbage();
+      const forTheWrite = store.collectGarbage({ requiredWriteBytes: 95 });
+      goOn();
+
+      expect((await running).deletedSnapshots).toBe(0);
+      expect((await forTheWrite).deletedSnapshots).toBe(1);
+      await expect(stat(snapshotPath(directory))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      goOn();
+      store.stopGarbageCollection();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('uses real filesystem availability for collection and capacity admission', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dkg-snapshot-gc-statfs-'));
     const oldDigest = digestFor(201);

@@ -9,7 +9,7 @@ import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js
 import type { PromoteJob, PromoteListFilter } from '../src/async-promote-queue-types.js';
 import { PROMOTE_STATE, comparePromoteJobs, jobSubject, uniquenessLookupKeys } from '../src/async-promote-queue-utils.js';
 import {
-  LANES, SPELLINGS, STATES, expectedSweep, failedPopulation, population, respell, selectorPopulation, tiedContenders, walkPages,
+  LANES, SPELLINGS, STATES, POST_COMMIT_ERRORS, expectedSweep, failedPopulation, population, respell, selectorPopulation, tiedContenders, walkPages,
 } from '../test/_helpers/share-listing-models.js';
 import { tapStore } from '../test/_helpers/store-tap.js';
 import {
@@ -191,6 +191,61 @@ describe('share queue paging (live Blazegraph)', () => {
       expect(ids(got)).toEqual(ids([...got].sort(comparePromoteJobs)));
     }
   }, 300_000);
+
+  it('keeps a disputed replay record intact and requeues only the independent sibling', async () => {
+    const graph = graphOf('disputed-replay');
+    await seedShareRows(store, ['ambiguous', 'free'].map((id, index) => ({
+      id, state: 'failed' as const, name: id, lastError: POST_COMMIT_ERRORS.code,
+      enqueuedAt: NOW + index, attemptCount: 1, maxRetries: 3,
+    })), graph);
+    const subject = jobSubject('ambiguous');
+    await store.insert([{ subject, predicate: PROMOTE_STATE, object: JSON.stringify('running'), graph }]);
+    const read = () => store.query(`SELECT ?p ?o WHERE { GRAPH <${graph}> { <${subject}> ?p ?o } } ORDER BY ?p ?o`);
+    const before = await read();
+    const queue = queueFor(graph);
+    const reports: unknown[] = [];
+    const recovered = await queue.recoverPostCommitFailures(record => { reports.push(record); });
+    expect(recovered).toMatchObject([{ jobId: 'free', action: 'requeued' }]);
+    expect(reports).toEqual([{ subject, reason: 'conflicting-states' }]);
+    expect((await queue.getStatus('free'))?.state).toBe('failed_retrying');
+    expect(await read()).toEqual(before);
+  });
+
+  it('leaves a disputed holder untouched while its lease runs, then ends it and frees its asset', async () => {
+    const graph = graphOf('disputed-holder');
+    await seedShareRows(store, [
+      { id: 'ambiguous', state: 'running', name: 'same', leaseExpiresAt: NOW + 5_000 },
+      { id: 'blocked', state: 'queued', name: 'same' },
+      { id: 'free', state: 'queued' },
+    ], graph);
+    const subject = jobSubject('ambiguous');
+    await store.insert([{ subject, predicate: PROMOTE_STATE, object: JSON.stringify('queued'), graph }]);
+    const read = () => store.query(`SELECT ?p ?o WHERE { GRAPH <${graph}> { <${subject}> ?p ?o } } ORDER BY ?p ?o`);
+    const before = await read();
+    const queue = queueFor(graph);
+    const reports: unknown[] = [];
+    try {
+      clock = NOW;
+      expect((await queue.claimNext('worker', record => { reports.push(record); }))?.jobId).toBe('free');
+      expect(reports).toEqual([{ subject, reason: 'conflicting-states' }]);
+      expect(await queue.claimNext('worker')).toBeNull();
+      expect((await queue.getStatus('blocked'))?.state).toBe('queued');
+      expect(await read()).toEqual(before);
+      clock = NOW + 5_000;
+      expect((await queue.claimNext('worker'))?.jobId).toBe('blocked');
+      expect(await queue.getStatus('ambiguous')).toMatchObject({ state: 'failed', reason: expect.stringContaining('blocked already owns') });
+    } finally { clock = NOW; }
+  });
+
+  it('ends a queued share with a leftover running state, which can then be cleared and shared again', async () => {
+    const graph = graphOf('leftover-running');
+    await seedShareRows(store, [{ id: 'leftover', state: 'queued' }, { id: 'free', state: 'queued' }], graph);
+    await store.insert([{ subject: jobSubject('leftover'), predicate: PROMOTE_STATE, object: JSON.stringify('running'), graph }]);
+    const queue = queueFor(graph);
+    expect((await queue.claimNext('worker'))?.jobId).toBe('free');
+    expect(await queue.getStatus('leftover')).toMatchObject({ state: 'failed', reason: expect.stringContaining('needs operator inspection') });
+    expect(await queue.clearTerminalJob('leftover')).toMatchObject({ outcome: 'cleared' });
+  });
 
   it('lists a record with a second state triple once: SELECT DISTINCT with ORDER BY and LIMIT on a real engine', async () => {
     const graph = graphOf('duplicate-state');

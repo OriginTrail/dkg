@@ -1,22 +1,10 @@
 /**
- * packages/epcis — extra QA coverage.
+ * Capture and query through the package's own handlers: `createValidator()` and
+ * `handleCaptureAsync()` for a capture, `buildEpcisQuery()`, `handleEventsQuery()`
+ * and `toEpcisEvent()` for a query, against a small in-memory publisher and query
+ * engine that implement the two interfaces of `src/types.ts`.
  *
- * Findings covered (see .test-audit/BUGS_FOUND.md):
- *
- *   K-6  TEST-DEBT  `epcis-api.e2e.test.ts` wraps every `it` in a
- *                   `beforeEach(({skip}) => { if (!nodeReachable) skip(); })`
- *                   hook, so on any machine without a live devnet the entire
- *                   suite silently skips. This file replaces that gap with
- *                   a stub-based **contract test that ALWAYS runs**,
- *                   exercising the REAL production code paths:
- *                     - createValidator() + handleCaptureAsync() for capture
- *                     - buildEpcisQuery() + handleEventsQuery() for query
- *                     - toEpcisEvent() shape of the EPCISQueryDocument envelope
- *                   …against a small in-memory AsyncPublisher + QueryEngine that
- *                   implement the two DI boundaries defined in `src/types.ts`.
- *                   No mocks on the code under test.
- *
- * Per QA policy: no production-code edits.
+ * The same routes on a running node are in `packages/cli/test/epcis-api-live.test.ts`.
  */
 import { createRequire } from 'node:module';
 import { describe, it, expect, beforeEach } from 'vitest';
@@ -129,9 +117,9 @@ function inMemoryQueryEngine(store: Captured[]): QueryEngine & { lastSparql?: st
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// K-6  Contract test — always runs; exercises the full capture → query flow
+// The full capture → query flow
 // ─────────────────────────────────────────────────────────────────────────────
-describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () => {
+describe('EPCIS capture → query contract', () => {
   const store: Captured[] = [];
   let publisher: AsyncPublisher;
   let engine: QueryEngine & { lastSparql?: string };
@@ -142,7 +130,7 @@ describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () =
     engine = inMemoryQueryEngine(store);
   });
 
-  describe('Category A: capture happy path (mirrors e2e Category 3)', () => {
+  describe('Category A: capture happy path', () => {
     it('ObjectEvent: validates, publishes, returns receipt', async () => {
       const result = await handleCaptureAsync(
         { epcisDocument: VALID_OBJECT_EVENT_DOC },
@@ -179,7 +167,7 @@ describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () =
     });
   });
 
-  describe('Category B: capture validation boundaries (mirrors e2e Category 5)', () => {
+  describe('Category B: capture validation boundaries', () => {
     it('INVALID_DOC is rejected with EpcisValidationError', async () => {
       await expect(
         handleCaptureAsync(
@@ -216,7 +204,7 @@ describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () =
     });
   });
 
-  describe('Category C: capture with publishOptions (mirrors e2e Category 11)', () => {
+  describe('Category C: capture with publishOptions', () => {
     it('forwards accessPolicy + allowedPeers to AsyncPublisher', async () => {
       const scratch: Captured[] = [];
       const p = inMemoryPublisher(scratch);
@@ -235,7 +223,7 @@ describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () =
     });
   });
 
-  describe('Category D: query round-trip (mirrors e2e Category 4)', () => {
+  describe('Category D: query round-trip', () => {
     beforeEach(async () => {
       for (const epcisDocument of [VALID_OBJECT_EVENT_DOC, VALID_TRANSFORMATION_EVENT_DOC]) {
         await handleCaptureAsync({ epcisDocument }, { contextGraphId: CONTEXT_GRAPH_ID, publisher });
@@ -276,7 +264,7 @@ describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () =
     });
   });
 
-  describe('Category E: query parameter edge cases (mirrors e2e Category 7)', () => {
+  describe('Category E: query parameter edge cases', () => {
     it('invalid from/to range → EpcisQueryError(400)', async () => {
       await expect(
         handleEventsQuery(
@@ -296,7 +284,7 @@ describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () =
     });
   });
 
-  describe('Category F: pagination (mirrors e2e Link-header expectations)', () => {
+  describe('Category F: pagination', () => {
     it('produces Link header when capture volume exceeds perPage', async () => {
       const many: Captured[] = [];
       const p = inMemoryPublisher(many);
@@ -338,7 +326,7 @@ describe('[K-6] EPCIS capture → query contract (always runs, no devnet)', () =
     });
   });
 
-  describe('Category G: concurrent captures (mirrors e2e Category 14)', () => {
+  describe('Category G: concurrent captures', () => {
     it('handles 8 parallel captures without data corruption', async () => {
       const ccStore: Captured[] = [];
       const p = inMemoryPublisher(ccStore);

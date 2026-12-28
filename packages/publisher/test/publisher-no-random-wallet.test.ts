@@ -1987,17 +1987,6 @@ describe('DKGPublisher: no random publisher wallet without explicit key', () => 
     expect(chain.capturedPublisherAddress?.toLowerCase()).toBe(wallet.address.toLowerCase());
   });
 
-  // RC11 / PR1 deleted the self-signed ACK fallback; "self-ACK" no
-  // longer exists as a publisher codepath, and the
-  // `RejectingAdapterSignerChain` regression it pinned (an adapter
-  // that fails to sign during self-ACK) is therefore unreachable.
-  // The honest replacement is the throw-on-no-ACKs assertion in
-  // `signature-collection.test.ts` ("publish() throws when no
-  // v10ACKProvider is wired"), so deleting this test does not lose
-  // coverage. Skipped (not removed) to preserve the historical
-  // context for anyone bisecting this file.
-  it.skip('continues tentatively when adapter signer fails during self-ACK', async () => {});
-
   it('binds context-graph-aware adapter signer resolution to the V10 tx publisher address', async () => {
     const keypair = await generateEd25519Keypair();
     const primaryWallet = new ethers.Wallet(TEST_KEY);

@@ -778,19 +778,20 @@ describe('a Core keeps the owner\'s definition of a hosted registered public gra
     await expect(ensureCoreHostedDefinition(core.agent, contextGraphId, 'recorded')).resolves.toBe('fetched');
     await owner.store.insert(subGraphRegistration(REPORTS));
     const serve = core.fetchSyncPages.getMockImplementation()!;
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
     core.fetchSyncPages.mockImplementation(async (...args) => {
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      await answered;
       return serve(...args);
     });
     const now = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(now + CORE_HOSTED_DEFINITION_SERVE_COOLDOWN_MS + 1);
 
-    // The request stops waiting at its budget; the fetch, started, goes on.
-    const startedAt = performance.now();
+    // The request stops waiting at its budget, long before the owner answers; the fetch, started, goes on.
     await refreshCoreHostedDefinitionBeforeServing(core.agent, contextGraphId, undefined, 30);
-    expect(performance.now() - startedAt).toBeLessThan(110);
-    expect(core.fetchSyncPages).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(core.fetchSyncPages).toHaveBeenCalledTimes(2));
     await expect(hasSubGraphRegistration(core.store, contextGraphId, REPORTS)).resolves.toBe(false);
+    answer();
     await pendingCoreHostedDefinitionRefresh(core.agent, contextGraphId);
     await expect(hasSubGraphRegistration(core.store, contextGraphId, REPORTS)).resolves.toBe(true);
   });

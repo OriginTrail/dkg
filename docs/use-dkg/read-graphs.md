@@ -102,7 +102,7 @@ dkg store read-graphs check
 - **What the full check finds:** a triple an asset graph holds that the read graph lacks, and a triple the read graph holds that no asset graph holds.
 - **The answer:** each read graph is `consistent`, `mismatch`, `skipped` (not `ready`) or `interrupted` (writes kept overlapping it). Run it again until every one is `consistent`.
 - **A mismatch:** the read graph is marked dirty and rebuilt before it serves, and the command exits 1. It also exits 1 when the check itself fails.
-- **The sampled check:** `--sampled` runs a quicker one. The node also runs it in the background for as long as the read graph exists.
+- **The sampled check:** `--sampled` runs a quicker one on a few asset graphs and subjects of each read graph. On Blazegraph it reads at most 50,000 triples of a subject, so it can miss a leftover triple beyond them. Use the full check when you need to know that everything matches. The node also runs the sampled check in the background for as long as the read graph exists.
 
 ### 3. Run your workload, then check again
 
@@ -147,7 +147,7 @@ Change the mode to `serve`, and restart:
 "my-project": { "layers": { "verifiable-memory": "serve" } }
 ```
 
-The read graph stays `ready` across the restart. Callers can now ask for merged answers, per request:
+The read graph normally stays `ready` across the restart. With the Oxigraph server that the node manages, the store can end before the node has stopped; the node then builds the read graph again at its next start. Callers can now ask for merged answers, per request:
 
 ```json
 {

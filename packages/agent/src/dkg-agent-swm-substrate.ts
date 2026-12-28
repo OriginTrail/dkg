@@ -418,8 +418,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (options?.deferWireAdoption !== true) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
     const subscription = this.installContextGraphSubscription(contextGraphId, options);
     this.contextGraphSubscriptionActivations.replaceLiveIntent(contextGraphId, subscription);
-    // An explicit subscribe, not a start-up restore: the graph is in use here (#3251), so its user has not left it.
-    if (options?.persist !== false) { this.recentSharedMemoryPulls?.noteActivity(contextGraphId); this.noteGraphLeft(contextGraphId, false); }
+    if (options?.activity !== false) this.noteGraphInUse(contextGraphId, options); // Not a start-up restore (#3251).
     return subscription;
   }
 
@@ -1269,7 +1268,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           classifyOnChainSlot: (onChainId) => this.classifyOntologyBindingSlot(onChainId),
           persistContextGraphSubscription: (id) => this.persistContextGraphSubscriptionState(id),
         },
-        { requireContextGraphSubscriptionSetter: true },
+        { requireContextGraphSubscriptionSetter: true, writeLocks: this.writeLocks },
       );
     }
     return this.gossipPublishHandler;
@@ -2082,6 +2081,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (!this.updateHandler) {
       this.updateHandler = new UpdateHandler(this.store, this.chain, this.eventBus, {
         knownBatchContextGraphs: this.publisher.knownBatchContextGraphs,
+        writeLocks: this.writeLocks,
         // GH #842: let the receiver promote applied updates into the per-cgId
         // partition the RS prover reads, so updated KAs are provable on all
         // nodes, not just the publisher.

@@ -46,6 +46,25 @@ describe('marketplace Plans › This epoch', () => {
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
+  it('lists two refused payments of one epoch, each in a row of its own', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      editedNode('active', (method, url, body) => {
+        if (method !== 'GET' || url !== '/api/marketplace/plan/schedule') return;
+        const step = { fromEpoch: 665, toEpoch: 665, at: 0, state: 'refused' };
+        body.steps = [{ ...step, refusal: 'TopUpOutcomeUnknown' }, { ...step, refusal: 'InsufficientAllowance' }];
+      });
+      const c = await render(plans());
+      await waitForText(c, 'What this node will pay next');
+      await waitUntil(() => byTestId(c, 'mkt-pay-steps') !== null, 'the schedule');
+      const rows = [...byTestId(c, 'mkt-pay-steps')!.querySelectorAll('.mkt-payrow')].map((r) => r.getAttribute('data-state'));
+      expect(rows).toEqual(['refused', 'refused']);
+      expect(errors.mock.calls.filter((call) => /same key/.test(String(call[0])))).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it('says why the next renewal would be refused in the words of its reason, and by its code from a node that sends no arguments', async () => {
     const short = ['7', '665', '5000000000000000000', '2000000000000000000'];
     for (const [args, says] of [

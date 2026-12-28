@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
-import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { computeFlatKCRootV10, generateKCMetadata } from '@origintrail-official/dkg-publisher';
+import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { materializeVerifiedGraphScopedGroup } from '../src/sync/requester/graph-scoped-group.js';
 import { materializeVerifiedGraphScopedAsset, type VerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 
@@ -38,6 +38,32 @@ it('removes the copy an earlier release made of a version when sync brings the n
   expect(held.type === 'bindings' && held.bindings.map(row => [row['g'], row['value']]))
     .toEqual([[copyGraph, '"kept"'], [second.assertionGraph, '"v2"']]);
   expect(await store.countQuads(`${copyGraph}/_meta`)).toBe(0);
+});
+
+it.each([true, false])('replaces a root-scoped asset only when its private part is not here (here: %s)', async privatePart => {
+  const store = new OxigraphStore();
+  const asset = version(1);
+  const member = asset.dataQuads[0]!.subject;
+  const metadata = generateKCMetadata(
+    { ual: asset.ual, contextGraphId: asset.contextGraphId, merkleRoot: new Uint8Array(32), publisherPeerId: 'owner-peer',
+      accessPolicy: 'ownerOnly', timestamp: new Date(0) },
+    [{ rootEntity: member, kcUal: asset.ual, tokenId: 1n, publicTripleCount: 1, privateTripleCount: 1 }],
+  );
+  await store.insert(metadata);
+  if (privatePart) {
+    await new PrivateContentStore(store, new GraphManager(store)).storePrivateTriples(
+      asset.contextGraphId, member, [{ subject: member, predicate: 'urn:value', object: '"private"', graph: '' }]);
+  }
+  const members = async () => {
+    const held = await store.query(`SELECT ?member WHERE { GRAPH <${metaGraph}> { <${asset.ual}> <http://dkg.io/ontology/rootEntity> ?member } }`);
+    return held.type === 'bindings' && held.bindings.map(row => row['member']);
+  };
+  expect(await members()).toEqual([member]);
+
+  await expect(materializeVerifiedGraphScopedAsset({ store, asset })).resolves.toBe(privatePart ? 'stale' : 'applied');
+
+  expect(await store.countQuads(asset.assertionGraph)).toBe(privatePart ? 0 : 1);
+  expect(await members()).toEqual(privatePart ? [member] : []);
 });
 
 it.each([1, 2])('writes no new version when the run is cancelled while the copy of asset %i of 2 is removed', async cancelledAt => {

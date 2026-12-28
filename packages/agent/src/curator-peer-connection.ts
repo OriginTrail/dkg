@@ -5,6 +5,7 @@ import {
   type PeerResolver,
 } from '@origintrail-official/dkg-core';
 import { verifiedCuratorDialAddress } from './curator-dial-address.js';
+import { forgetLogMessages, isNewLogMessage } from './internal/repeated-log-messages.js';
 import { vmRecoveryRetryDelay } from './vm-recovery-pass-authority.js';
 
 interface CuratorPeerConnectionAgent {
@@ -25,9 +26,14 @@ export function ensureCuratorConnected(
   addressHint?: string,
 ): boolean | Promise<boolean> {
   throwIfAborted(signal);
-  if (isCuratorConnected(agent, curatorPeerId)) return true;
+  if (isCuratorConnected(agent, curatorPeerId)) {
+    forgetLogMessages(agent, dialSubject(curatorPeerId));
+    return true;
+  }
   return connectCurator(agent, curatorPeerId, signal, ctx, throwIfAborted, addressHint);
 }
+
+const dialSubject = (curatorPeerId: string): string => `dial ${curatorPeerId}`;
 
 function isCuratorConnected(agent: CuratorPeerConnectionAgent, curatorPeerId: string): boolean {
   return agent.node.libp2p.getConnections().some((connection) => (
@@ -46,10 +52,13 @@ async function connectCurator(
   try {
     const connected = await dialCurator(agent, curatorPeerId, signal, ctx, addressHint);
     throwIfAborted(signal);
+    if (connected) forgetLogMessages(agent, dialSubject(curatorPeerId));
     return connected;
   } catch (error) {
     throwIfAborted(signal);
-    agent.log.warn(ctx, dialFailure(curatorPeerId, error));
+    const message = dialFailure(curatorPeerId, error);
+    // Shares of a graph whose curator is offline come here again and again.
+    agent.log[isNewLogMessage(agent, dialSubject(curatorPeerId), message) ? 'warn' : 'debug'](ctx, message);
     return false;
   }
 }

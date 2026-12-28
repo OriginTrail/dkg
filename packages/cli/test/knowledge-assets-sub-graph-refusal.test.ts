@@ -226,6 +226,12 @@ describe('write into a sub-graph nobody holds (#3293)', () => {
     expect(enqueueAndClaim).not.toHaveBeenCalled();
   });
 
+  it('vm/publish answers the same 400, not 500', async () => {
+    await startWith({ publishFromFinalizedAssertion: async () => { throw refusal(); } });
+
+    expectRefusal(await post(`/${ASSERTION_NAME}/vm/publish`, { contextGraphId: CG_ID, subGraphName: SUB_GRAPH }));
+  });
+
   it('wm/import-file asks the agent to resolve the sub-graph and answers its refusal with 400 SUB_GRAPH_NOT_FOUND', async () => {
     const resolveSubGraphRegistration = vi.fn(async () => ({ registered: false, detail: DETAIL }));
     const put = vi.fn();

@@ -595,6 +595,7 @@ describe('KnowledgeAssetUpdated over the one log', () => {
     store: MemoryChainEventLogStore | undefined,
     liveLogs: readonly unknown[] = [],
     currentKaStorageAddress = KA_STORAGE,
+    liveEvent = 'KnowledgeAssetUpdated',
   ) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const adapter: any = new EVMChainAdapter(minimalConfig());
@@ -603,7 +604,7 @@ describe('KnowledgeAssetUpdated over the one log', () => {
     const liveScans: string[] = [];
     adapter.readContractWith = async (_c: unknown, label: string) => {
       liveScans.push(label);
-      return label === 'kas.queryFilter(KnowledgeAssetUpdated)' ? [...liveLogs] : [];
+      return label === `kas.queryFilter(${liveEvent})` ? [...liveLogs] : [];
     };
     adapter.contracts = {
       contextGraphStorage: {
@@ -614,7 +615,12 @@ describe('KnowledgeAssetUpdated over the one log', () => {
       knowledgeAssetStorage: {
         interface: kaInterface,
         getAddress: async () => currentKaStorageAddress,
-        filters: { KnowledgeAssetUpdated: () => ({}) },
+        filters: {
+          KnowledgeAssetUpdated: () => ({}),
+          KnowledgeAssetCreated: () => ({}),
+          KnowledgeAssetsMinted: () => ({}),
+          Transfer: () => ({}),
+        },
       },
     };
     if (store !== undefined) {
@@ -696,6 +702,31 @@ describe('KnowledgeAssetUpdated over the one log', () => {
         logIndex: 8,
         blockHash: hash(130),
       }),
+    })]);
+    adapter.destroy();
+  });
+
+  it('gives a created asset the place of its transaction in the block, not the place of its log', async () => {
+    const encoded = kaInterface.encodeEventLog(
+      kaInterface.getEvent('KnowledgeAssetCreated')!,
+      [902n, AUTHOR, 'publish-op', ROOT_V1, 10n, 1n, 2n, 1n, false],
+    );
+    const { adapter } = makeKaAdapter(undefined, [{
+      blockNumber: 130,
+      blockHash: hash(130),
+      transactionHash: hash(0xee),
+      transactionIndex: 3,
+      index: 8,
+      topics: encoded.topics,
+      data: encoded.data,
+    }], KA_STORAGE, 'KnowledgeAssetCreated');
+
+    const events = await collect(adapter, ['KCCreated'], 10, 140);
+
+    expect(events).toEqual([expect.objectContaining({
+      type: 'KCCreated',
+      blockNumber: 130,
+      data: expect.objectContaining({ kaId: '902', merkleRoot: ROOT_V1, txHash: hash(0xee), txIndex: 3 }),
     })]);
     adapter.destroy();
   });
@@ -792,5 +823,20 @@ describe('KnowledgeAssetUpdated over the one log', () => {
     adapter.contracts.knowledgeAssetStorage = { ...adapter.contracts.knowledgeAssetStorage };
     await expect(lease!.holds()).resolves.toBe(false);
     adapter.destroy();
+  });
+});
+
+
+describe('live event scan source identity', () => {
+  it('changes with Hub bindings and refuses initialization and indexed reads', () => {
+    const { adapter } = makeAdapter(undefined);
+    const original = adapter.getEventScanSourceId();
+    expect(typeof original).toBe('string');
+    adapter.hubBindingGeneration += 1;
+    expect(adapter.getEventScanSourceId()).not.toBe(original);
+    adapter.initialized = false;
+    expect(adapter.getEventScanSourceId()).toBeUndefined();
+    const indexed = makeAdapter(seededStore(20, [])).adapter;
+    expect(indexed.getEventScanSourceId()).toBeUndefined();
   });
 });

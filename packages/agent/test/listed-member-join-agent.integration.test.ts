@@ -87,7 +87,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     for await (const peerId of curatorPeerCandidates(peers, 0, signal)) found.push(peerId);
     expect(found).toEqual([near, far]);
     expect(dialed.mock.calls).toEqual([[far, signal]]);
-    expect(fetched.mock.calls).toEqual([[[wallet], expect.any(AbortSignal), 'peer']]);
+    expect(fetched.mock.calls).toEqual([[[wallet], expect.any(AbortSignal), 'owner']]);
     // A directory that cannot be read names nobody.
     directory.mockRejectedValue(new Error('store busy'));
     expect(await peers.directoryPeers(signal)).toEqual([]);

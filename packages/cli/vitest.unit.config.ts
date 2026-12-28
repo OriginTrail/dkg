@@ -125,6 +125,7 @@ export default defineConfig({
           'test/daemon-log-rotation.test.ts',
           'test/daemon-log-rotation-io.test.ts',
           'test/status-route-rpc.test.ts',
+          'test/status-small-routes.test.ts',
           // Pure: in-process status route and a chain adapter over scripted endpoints.
           'test/status-chain-rpc.test.ts',
           // Pure: in-process balances route over a scripted endpoint and a refused port.
@@ -188,6 +189,12 @@ export default defineConfig({
           'test/cpu-profile-command.test.ts',
           'test/cpu-profile-real.test.ts',
           'test/cpu-profile-live.test.ts',
+          // A node whose home lies on a small file system that fills up: one live
+          // daemon on the mock chain. Linux only, mounts a tmpfs with sudo.
+          'test/full-disk-live.test.ts',
+          // The HTTP API's limit settings (corsOrigins, rateLimit, maxInFlightRequests,
+          // maxConnections) on live daemons on the mock chain. Waits out one rate window.
+          'test/api-limits-live.test.ts',
           // Node-admin read-graph commands: routes on a real read-graph layer, command and client.
           'test/read-graphs-route.test.ts',
           'test/daemon-read-graph-rollback-wiring.test.ts',
@@ -289,10 +296,13 @@ export default defineConfig({
           'test/catchup-runner.test.ts',
           'test/catchup-runner-worker-impl.test.ts',
           'test/catchup-runner-worker-lifecycle.test.ts',
+          'test/catchup-runner-agent-bridge.test.ts',
+          'test/catchup-selected-bridge.test.ts',
           // The bounded wait of a catch-up job for its graph's selected SWM
           // lane, on its own with fake timers; the job-level cases stay in the
           // bridge suite above.
           'test/catchup-selected-lane.test.ts',
+          'test/shared-memory-catchup-admission.test.ts',
           // A job whose graph one peer gave whole ends with the first pass of a
           // relay that keeps resetting its streams. Bridge, worker and the
           // agent's continuation policy, on fake time.
@@ -365,6 +375,7 @@ export default defineConfig({
           'test/knowledge-asset-pull-recovery.test.ts',
           'test/knowledge-assets-sub-graph-refusal.test.ts',
           'test/expired-share-write-route.test.ts',
+          'test/share-during-publish-route.test.ts',
           'test/import-file-over-finished-asset.test.ts',
           'test/import-artifact-routes.test.ts',
           'test/shared-memory-catchup-durable.test.ts',
@@ -491,10 +502,6 @@ export default defineConfig({
           // a node starts its managed store: page cost of a large metadata
           // graph under the store's own client deadline.
           'test/sync-large-graph-store-deadline-native.test.ts',
-          // Opt-in via BLAZEGRAPH_INTEGRATION_TEST=1. Skips silently
-          // (no fetch / no docker spawn) when the env-var is unset, so
-          // keeping it in the fast unit lane costs nothing.
-          'test/blazegraph-integration.test.ts',
           // #761 — context graph write-target validation (from main).
           'test/context-graph-write-path-validation.test.ts',
           // Track B — write-preflight resilience when the local store is
@@ -562,11 +569,14 @@ export default defineConfig({
           'test/daemon-sse-final-frame.test.ts',
           // Proxy keepalives on the Hermes and OpenClaw chat streams (#3886).
           'test/local-agent-sse-keepalive.test.ts',
+          // Who may message the operator's OpenClaw, Hermes and Prime Agent; a stand-in bridge.
+          'test/local-agent-chat-scope-routes.test.ts',
           'test/chain-discovery-scan-mode.test.ts',
           'test/chain-discovery-scan-storage.test.ts',
           'test/context-graph-list-cli.test.ts',
           'test/peer-text-output.test.ts',
           'test/daemon-chat-log-wiring.test.ts',
+          'test/daemon-join-notifications.test.ts',
           'test/daemon-published-operation-wiring.test.ts',
           'test/context-graph-list-filter-route.test.ts',
           'test/historical-context-graph-discovery.test.ts',
@@ -587,7 +597,9 @@ export default defineConfig({
           'test/daemon-api-bind-guard.test.ts',
           'test/request-origin-guard.test.ts',
         ],
-    testTimeout: runsDaemonHttpBehavior ? 120_000 : 60_000,
+    testTimeout: 120_000,
+    // The usual 10 s are short for a hook that starts a node, on a busy CI machine.
+    hookTimeout: 60_000,
     globalSetup: runsDaemonHttpBehavior ? ['../chain/test/hardhat-global-setup.ts'] : [],
     env: hardhatEnv,
     maxWorkers: 1,

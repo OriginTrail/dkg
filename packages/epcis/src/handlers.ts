@@ -1,7 +1,7 @@
 import { compactEpcisEventType } from './epcis-vocabulary.js';
 import { createValidator } from './validation.js';
 import { prepareCaptureContentRdf } from './capture-rdf.js';
-import { EpcisQueryInputError } from './query-builder.js';
+import { EpcisQueryInputError, MAX_EVENTS_PER_PAGE } from './query-builder.js';
 import { canNameEvent, readEpcisEventPage } from './event-page.js';
 import { parseQueryParams, hasValidDateRange, encodePageToken } from './utils.js';
 import type { AsyncPublisher, CaptureAcceptedResult, CaptureOptions, PublisherCaptureOpts, QueryEngine, EPCISQueryDocumentResponse } from './types.js';
@@ -64,8 +64,6 @@ export interface EventsQueryResult {
 }
 
 const DEFAULT_PER_PAGE = 30;
-const MAX_PER_PAGE = 1000;
-
 
 /**
  * Strip N-Quads literal wrapping from a SPARQL binding value.
@@ -185,7 +183,7 @@ export async function handleEventsQuery(
     throw new EpcisQueryError('Invalid date range: "from" must be before or equal to "to"', 400);
   }
 
-  const perPage = Math.min(Math.max(params.perPage ?? DEFAULT_PER_PAGE, 1), MAX_PER_PAGE);
+  const perPage = Math.min(Math.max(params.perPage ?? DEFAULT_PER_PAGE, 1), MAX_EVENTS_PER_PAGE);
   const offset = Math.max(params.offset ?? 0, 0);
 
   // The engine's scope guard rejects any explicit GRAPH IRI outside the

@@ -308,34 +308,34 @@ describe('admission-to-runtime recovery capability bridge', () => {
     const { createAdmissionRecoveryCapabilityProbe } = await import('../src/publisher-runner.js');
     const calls: Array<[string, string | undefined]> = [];
     // The daemon builds the admission instance BEFORE the runtime, so the probe is captured here.
-    const state: { runtime: { canSettleHeldJob: (w: string, k: 'create' | 'update' | undefined) => boolean } | null } = { runtime: null };
+    const state: { runtime: { assessHeldJob: import('@origintrail-official/dkg-publisher').RecoveryProbe } | null } = { runtime: null };
     const probe = createAdmissionRecoveryCapabilityProbe(() => state);
 
     // 'update', deliberately: a bridge that hardcoded 'create' would forward the right SHAPE with
     // the wrong value, and a row using 'create' on both sides could never see it.
-    expect(probe(WALLET, 'update')).toBe(false);
+    expect(probe(WALLET, 'update')).toEqual({ available: false });
 
     // ...and the runtime starts afterwards.
     state.runtime = {
-      canSettleHeldJob: (w, k) => { calls.push([w, k]); return true; },
+      assessHeldJob: (w, k) => { calls.push([w, k]); return { available: true }; },
     };
 
-    expect(probe(WALLET, 'update')).toBe(true);
+    expect(probe(WALLET, 'update')).toEqual({ available: true });
     // Both arguments reach the runtime: its answer is per wallet AND per operation, so dropping
     // either would silently widen the promise.
     expect(calls).toEqual([[WALLET, 'update']]);
   });
 
   it('the PRODUCTION runtime capability answers per adapter and per operation [followup]', async () => {
-    // 🔴 3824531105 — the rows above hand the probe a fake `canSettleHeldJob`, so a real runtime
+    // 🔴 3824531105 — the rows above hand the probe a fake `assessHeldJob`, so a real runtime
     // returning `() => false` would restore the production bug with every test green. This one
     // builds the capability the runtime actually exposes, from a real adapter map.
-    const { createRuntimeRecoveryCapability } = await import('../src/publisher-runner.js');
+    const { walletRecoveryProbe } = await import('../src/publisher-chain-proof.js');
     const CAPABLE = '0x1111111111111111111111111111111111111111';
     const LOOKUP_ONLY = '0x2222222222222222222222222222222222222222';
     const asAdapter = (c: Record<string, unknown>) => c as never;
 
-    const capability = createRuntimeRecoveryCapability(new Map([
+    const capability = walletRecoveryProbe(new Map([
       // A create needs the lookup, the finalized snapshot, the canonical receipt AND finality.
       [CAPABLE, asAdapter({
         resolvePublishTransaction: () => null,
@@ -347,20 +347,20 @@ describe('admission-to-runtime recovery capability bridge', () => {
       [LOOKUP_ONLY, asAdapter({ resolvePublishTransaction: () => null })],
     ]) as never);
 
-    expect(capability(CAPABLE, 'create')).toBe(true);
-    expect(capability(LOOKUP_ONLY, 'create')).toBe(false);
+    expect(capability(CAPABLE, 'create').available).toBe(true);
+    expect(capability(LOOKUP_ONLY, 'create').available).toBe(false);
     // Per OPERATION too: that same adapter cannot settle an update (no verification/finality/
     // contract-address path), so a blanket `true` would be caught here.
-    expect(capability(CAPABLE, 'update')).toBe(false);
+    expect(capability(CAPABLE, 'update').available).toBe(false);
     // And an unknown wallet is not this runtime's to settle.
-    expect(capability('0x9999999999999999999999999999999999999999', 'create')).toBe(false);
+    expect(capability('0x9999999999999999999999999999999999999999', 'create').available).toBe(false);
   });
 
   it('reports what the runtime says, not merely that one exists', async () => {
     const { createAdmissionRecoveryCapabilityProbe } = await import('../src/publisher-runner.js');
-    const state = { runtime: { canSettleHeldJob: () => false } };
+    const state = { runtime: { assessHeldJob: () => ({ available: false as const }) } };
     const probe = createAdmissionRecoveryCapabilityProbe(() => state);
 
-    expect(probe(WALLET, 'update')).toBe(false);
+    expect(probe(WALLET, 'update')).toEqual({ available: false });
   });
 });

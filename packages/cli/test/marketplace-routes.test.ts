@@ -539,14 +539,17 @@ describe("the daemon's buyer at boot", () => {
 });
 
 describe('the Marketplace Context Graph at boot', () => {
+  type SavedRow = { subscribed: boolean; onChainId?: string };
   /** A node whose admission reads answer `answers` in turn, as the subscribe route reads them. */
   const nodeAnswering = (...answers: Array<{ outcome: string; onChainId?: bigint }>) => ({
     findLocalAgentForContextGraph: async () => undefined,
     listLocalAgents: () => [],
     getDefaultAgentAddress: () => OTHER,
     resolveContextGraphSubscriptionBootstrapAuthority: vi.fn(async () => answers.shift() ?? { outcome: 'unavailable' }),
-    subscribeToContextGraph: vi.fn(),
+    getSubscribedContextGraphs: vi.fn(() => new Map<string, SavedRow>()),
+    subscribeToContextGraph: vi.fn((_graph: string, _options: { onChainId?: string }): void => undefined),
     reconcileRfc64CatalogResponsibilityV1: vi.fn(async () => undefined),
+    requestVmReconcilePassAfterSubscribe: vi.fn((_graph: string) => true),
   });
   afterEach(() => { vi.useRealTimers(); });
 
@@ -568,6 +571,51 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(onAdmitted).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(3_600_000);
     expect(node.resolveContextGraphSubscriptionBootstrapAuthority).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    { name: 'a new subscription', saved: [] },
+    { name: 'a saved one that was not active', saved: [['graph', { subscribed: false }]] as const },
+  ])('asks once for the offers already published, after $name, and not for one the node held before', async ({ saved }) => {
+    vi.useFakeTimers();
+    const admitted = { outcome: 'allowed', onChainId: 7n };
+    const held = new Map<string, SavedRow>(saved);
+    const node = nodeAnswering(admitted, admitted, admitted);
+    node.getSubscribedContextGraphs.mockReturnValue(held);
+    node.subscribeToContextGraph.mockImplementation((graph, { onChainId }) => { held.set(graph, { subscribed: true, onChainId }); });
+    const asked: Array<[string, SavedRow | undefined]> = [];
+    node.requestVmReconcilePassAfterSubscribe.mockImplementation((graph) => { asked.push([graph, held.get(graph)]); return true; });
+    // The first attempt ends after it subscribed; the next one completes it, once its catalog refresh ends.
+    let endRefresh!: () => void;
+    node.reconcileRfc64CatalogResponsibilityV1
+      .mockRejectedValueOnce(new Error('the store is busy'))
+      .mockImplementationOnce(() => new Promise<undefined>((resolve) => { endRefresh = () => resolve(undefined); }));
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(node.subscribeToContextGraph).toHaveBeenCalledTimes(1);
+    expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(node.reconcileRfc64CatalogResponsibilityV1).toHaveBeenCalledTimes(2);
+    expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
+    endRefresh();
+    await vi.advanceTimersByTimeAsync(0);
+    // The pass reads the graph's assets by its number on the chain, so the retry must have kept it.
+    expect(asked).toEqual([['graph', { subscribed: true, onChainId: '7' }]]);
+
+    // The node's next start: the subscription is restored before the marketplace runs.
+    const onAdmitted = vi.fn();
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph', { onAdmitted });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onAdmitted).toHaveBeenCalledTimes(1);
+    expect(node.requestVmReconcilePassAfterSubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for them at once when its first attempt succeeds', async () => {
+    vi.useFakeTimers();
+    const node = nodeAnswering({ outcome: 'allowed', onChainId: 7n });
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(node.requestVmReconcilePassAfterSubscribe.mock.calls).toEqual([['graph']]);
   });
 
   it('subscribes to no graph that refuses the node, and asks no more once stopped', async () => {

@@ -34,8 +34,8 @@
  *
  *   - the shared-memory TTL sweep (`cleanupExpiredSharedMemory`), on a timer;
  *   - the chain-reset wipe, whose scoped delete filters on the context-graph,
- *     publisher and changelog prefixes only — so a `urn:dkg:local:*` witness
- *     SURVIVES a wipe that deletes every context-graph triple.
+ *     publisher and changelog prefixes and the two graphs of sent transactions
+ *     only — so the witness SURVIVES a wipe that deletes every context-graph triple.
  *
  * **REPLACES — NOT covered by the count gate. Every one MUST invalidate.**
  * A replace can leave the quad count unchanged while the content differs, which
@@ -89,7 +89,7 @@
  *
  *   - **No GC.** Rows are orphaned whenever content is destroyed by a path that
  *     cannot invalidate — the TTL sweep, VM publish, and the chain-reset wipe
- *     (whose scoped delete spares `urn:dkg:local:*`). Bounded at two quads per
+ *     (whose scoped delete spares this graph). Bounded at two quads per
  *     KA ever materialized, harmless because every read binds the digest, and
  *     reclaimed on the next replace of that graph. A sweep keyed on
  *     "assertion graph no longer exists" would close it.

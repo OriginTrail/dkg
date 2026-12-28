@@ -22,6 +22,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   contextGraphDataUri,
+  DKG_ONTOLOGY,
   hashTripleV10,
   structuredKARootV10,
   tripleContentV10,
@@ -388,6 +389,29 @@ describe('RandomSamplingProver — data-corruption retry cooldown', () => {
     expect(querySpy.mock.calls.length).toBeGreaterThan(firstExtractQueries);
     await prover.close();
   });
+
+  it('does not read an asset without root entities again on the next tick', async () => {
+    const fixture: KCFixture = {
+      cgId: 11n, kaId: 7n, ual: 'did:dkg:hardhat:31337/0xpub/7', rootEntities: [], publicTriples: [],
+    };
+    await seedKCMetadata(store, fixture);
+    const chain = makeChain({
+      status: { activeProofPeriodStartBlock: 1000n, isValid: true },
+      challengeForNode: makeChallenge({ knowledgeAssetId: fixture.kaId }),
+      createChallenge: vi.fn() as never,
+      expectedRoot: new Uint8Array(32), expectedLeafCount: 1, cgIdForKc: fixture.cgId,
+      submitProof: vi.fn() as never,
+    });
+    const querySpy = vi.spyOn(store, 'query');
+    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
+
+    expect(await prover.tick()).toMatchObject({ kind: 'data-corrupted', kaId: fixture.kaId, reason: 'meta-graph-bug' });
+    const reads = querySpy.mock.calls.length;
+    expect(reads).toBeGreaterThan(0);
+    expect(await prover.tick()).toMatchObject({ kind: 'kc-not-synced', kaId: fixture.kaId });
+    expect(querySpy.mock.calls.length).toBe(reads);
+    await prover.close();
+  });
 });
 
 describe('RandomSamplingProver — curated catalog (OT-RFC-49 WS-C)', () => {
@@ -508,6 +532,45 @@ describe('RandomSamplingProver — curated catalog (OT-RFC-49 WS-C)', () => {
     expect(outcome).toEqual({ kind: 'kc-not-synced', kaId, cgId, period: DEFAULT_PERIOD });
     expect(submitProof).not.toHaveBeenCalled();
     await prover.close();
+  });
+
+  it('tick: proves a catalog that got its committed root as a statement after publishing', async () => {
+    const subject = 'did:dkg:context-graph:11';
+    const { root, leafCount } = await seedCatalog(store, 11n, ['a', 'b'].map((value) => (
+      { subject, predicate: 'urn:p:floor', object: `"${value}"` })));
+    await seedCatalog(store, 11n, [{ subject, predicate: DKG_ONTOLOGY.DKG_COMMITTED_ROOT, object: '"0xabc"' }]);
+    const submitProof = vi.fn(async () => ({ hash: '0xcat', blockNumber: 1001, success: true }));
+    const chain = makeChain({
+      status: { activeProofPeriodStartBlock: 1000n, isValid: true },
+      challengeForNode: makeChallenge({ isCurated: true }),
+      createChallenge: vi.fn() as never,
+      expectedRoot: root, expectedLeafCount: leafCount, cgIdForKc: 11n, submitProof,
+    });
+    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
+    expect(await prover.tick()).toMatchObject({ kind: 'submitted', cgId: 11n });
+    expect(submitProof).toHaveBeenCalledOnce();
+    await prover.close();
+  });
+
+  it('tick: proves by the catalog with the committed root when the graph was published under two names', async () => {
+    const floor = (subject: string) => ['a', 'b', 'c'].map((value) => ({ subject, predicate: 'urn:p:floor', object: `"${value}"` }));
+    const names = [floor('did:dkg:context-graph:11'), floor('did:dkg:context-graph:0xowner/graph')];
+    const commitments = [];
+    for (const triples of names) commitments.push(await seedCatalog(store, 11n, triples));
+    for (const { root, leafCount } of commitments) {
+      const submitProof = vi.fn(async () => ({ hash: '0xcat', blockNumber: 1001, success: true }));
+      const challenge = makeChallenge({ isCurated: true, challengeRoot: root, challengeLeafCount: BigInt(leafCount) });
+      const chain = makeChain({
+        status: { activeProofPeriodStartBlock: 1000n, isValid: true },
+        challengeForNode: null,
+        createChallenge: async () => ({ challenge, contextGraphId: 11n, hash: '0xc', blockNumber: 1000, success: true }),
+        expectedRoot: root, expectedLeafCount: leafCount, cgIdForKc: 11n, submitProof,
+      });
+      const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
+      expect(await prover.tick()).toMatchObject({ kind: 'submitted', cgId: 11n });
+      expect(submitProof).toHaveBeenCalledOnce();
+      await prover.close();
+    }
   });
 });
 
@@ -2049,6 +2112,31 @@ describe('RandomSamplingProver — solved-period read skip', () => {
 
     expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
+    await prover.close();
+  });
+
+  it('reads the chain again at the end of the period that the new challenge names, not of the longer one before', async () => {
+    const store = new OxigraphStore();
+    const { root, leafCount } = await seedKC(store, {
+      cgId: 11n, kaId: 7n, ual: 'did:dkg:hardhat:31337/0xpub/7', rootEntities: ['urn:e:1'],
+      publicTriples: [{ subject: 'urn:e:1', predicate: 'urn:p:k', object: '"a"' }],
+    });
+    const challenge = makeChallenge({ epoch: 3n, activeProofPeriodStartBlock: PERIOD_START, proofingPeriodDurationInBlocks: LIVE_DURATION });
+    const state = makeSolvedState({
+      status: { activeProofPeriodStartBlock: PERIOD_START, isValid: true, proofingPeriodDurationInBlocks: 4n * LIVE_DURATION },
+      challengeForNode: null,
+      createChallenge: vi.fn(async () => ({ challenge, contextGraphId: 11n, hash: '0xc', blockNumber: 1001, success: true })),
+      expectedRoot: root, expectedLeafCount: leafCount, cgIdForKc: 11n,
+      submitProof: vi.fn(async () => ({ hash: '0xs', blockNumber: 1002, success: true })) as never,
+    });
+    const chain = makeChain(state);
+    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
+    expect(await prover.tick()).toMatchObject({ kind: 'submitted', period: CHALLENGE_PERIOD });
+
+    state.challengeForNode = { ...challenge, solved: true };
+    state.blockNumber = Number(PERIOD_START + LIVE_DURATION) - 1;
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
+    expect(chainReads(chain)).toMatchObject({ status: 2, challenge: 2 });
     await prover.close();
   });
 

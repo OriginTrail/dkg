@@ -215,6 +215,27 @@ describe('restate writers — conditional collapse', () => {
     expect(rows).toContainEqual({ subject: `${UAL}/2`, predicate: `${DKG_NS}partOf`, object: UAL, graph: CTX_META });
   });
 
+  it.each([['restateKaPartition', restateKaPartition], ['restateLabelGraphForUpdate', restateLabelGraphForUpdate]] as const)(
+    '%s: leaves another asset that names this one as its whole', async (_name, restate) => {
+      const store = new OxigraphStore();
+      const other = `${UAL}9`;
+      const rowsOfOther = [
+        { subject: other, predicate: `${DKG_NS}partOf`, object: UAL, graph: CTX_META },
+        { subject: other, predicate: `${DKG_NS}rootEntity`, object: ROOT_B, graph: CTX_META },
+      ];
+      const dataOfOther = { subject: ROOT_B, predicate: 'http://ex.org/p', object: '"w"', graph: DATA };
+      await store.insert([...rowsOfOther, dataOfOther]);
+
+      await restate({
+        store, dataGraph: DATA, metaGraph: CTX_META, ual: UAL, kaId: 7n, merkleRoot: new Uint8Array(32).fill(2),
+        payloadByRoot: new Map([[ROOT_A, [{ subject: ROOT_A, predicate: 'http://ex.org/p', object: '"v"', graph: '' }]]]),
+      });
+
+      expect(await metaQuadsOf(store, CTX_META)).toEqual(expect.arrayContaining(rowsOfOther));
+      expect(await metaQuadsOf(store, DATA)).toEqual(expect.arrayContaining([dataOfOther]));
+    },
+  );
+
   it('restateLabelGraphForUpdate: multi-root update re-emits token rows; a later single-root update collapses them again', async () => {
     const store = new OxigraphStore();
     const LABEL_DATA = `did:dkg:context-graph:${CG}`;
