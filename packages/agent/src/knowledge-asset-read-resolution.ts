@@ -128,7 +128,10 @@ export async function resolveKnowledgeAssetRead(
   }
   const target = await resolveTarget();
   const { descriptor } = target;
-  if (!descriptor || isSameLocalAgent(agent, descriptor.agentAddress, caller)
+  if (!descriptor) return { ...admission, target };
+  // A name is looked up among the assets of one agent; a number names its own.
+  const author = (target.kind === 'name' ? agentAddress : undefined) ?? descriptor.agentAddress;
+  if (isSameLocalAgent(agent, author, caller)
     || (!readsDraft && isSharedOrPublished(descriptor))) return { ...admission, target };
   // For everybody else a draft has the answer of a name that is not there.
   return { ...admission, target: { ...target, name, descriptor: null } };

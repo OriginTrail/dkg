@@ -261,7 +261,7 @@ writable only by your peer ID, never gossiped. Use them to stage knowledge befor
   Body: `{ "contextGraphId": "...", "quads": [{ "subject": "...", "predicate": "...", "object": "..." }], "subGraphName"?: "..." }`. Do **not** send a per-quad `graph` field — the daemon pins the data to the per-KA WM graph itself.
 - `POST /api/knowledge-assets/{name}/wm/finalize` — **seal** the WM draft (the "git commit"). Computes the canonical `merkleRoot` over the whole assertion, builds + signs an EIP-712 AuthorAttestation, and stamps the seal into `_meta`. The seal is **context-graph-independent**: finalize does **not** require the CG to be registered on-chain — it is an off-chain operation (registration happens at publish). After finalize, the content is committed: a later `vm/publish` consumes the seal verbatim (it never re-hashes or re-signs).
   Body: `{ "contextGraphId": "...", "subGraphName"?: "...", "authorAgentAddress"?: "0x...", "preSignedAuthorAttestation"?: {...}, "schemeVersion"?: 1 }` (`authorAgentAddress` and `preSignedAuthorAttestation` are mutually exclusive). Finalize seals the **WM** draft only: `"layer": "wm"` is accepted, while `"layer": "swm"` returns `409 { code: "LEGACY_KA_READ_ONLY" }` — content already in Shared Working Memory cannot be resealed in place. Returns `{ assertionUri, merkleRoot, authorAddress, schemeVersion, chainId, kav10Address, eip712Digest, kaUal, assertionVersion }`. `assertionVersion` is the number this draft will be published as: `1` for a new KA, and for a draft of an already-published KA **one above the latest confirmed version** — a finalized draft that is abandoned (superseded by a newer edit, discarded, replaced by `wm/pull-from`) does not use up its number, the next draft takes the same one. **Finalize always seals the entire draft — there is no subset/`entities` parameter.** For conditional same-asset sealing, use [`wm/finalize-guarded`](https://github.com/OriginTrail/dkg/blob/testnet-canary/docs/use-dkg/wm-draft-recovery.md#seal-an-exact-draft).
-- `GET /api/knowledge-assets/{name}/wm/quads?contextGraphId=...&subGraphName=...` — read assertion contents as quads
+- `GET /api/knowledge-assets/{name}/wm/quads?contextGraphId=...&subGraphName=...` — read the contents of your own draft as quads. `agentAddress` may name another agent only with the node operator's token
 - `POST /api/knowledge-assets/{name}/wm/pull-from` — seed a fresh WM draft from the current SWM or VM state (the "git checkout" — start an edit loop on already-shared/published content).
   Body: `{ "contextGraphId": "...", "layer": "swm" | "vm", "onConflict"?: "reject" | "replace", "subGraphName"?: "..." }`. Returns `{ wmDraft: "open", seededFrom: { layer }, ... }`; an existing dirty draft → `409 WM_DRAFT_CONFLICT` unless `onConflict: "replace"`. For exact lost-response recovery, add `recoverExact: { kaUal, assertionVersion, merkleRoot }` retained before the original pull (reject mode only). This verifies both existing draft partitions under the lifecycle lock without returning private payload or changing the draft; success adds `recovered:true` and scope-bound `draftEvidence`. It is a snapshot, not authorization for later replacement. See the [recovery contract and CLI flags](https://github.com/OriginTrail/dkg/blob/testnet-canary/docs/use-dkg/wm-draft-recovery.md).
 - `POST /api/knowledge-assets/{name}/swm/share` — share assertion triples to SWM (synchronous; returns once SWM insert + gossip complete). Formerly "promote". A **full** share (`entities` omitted or `"all"`) **seals by default** and is then publish-ready; `"skipSeal": true` is refused with `400 { code: "UNSEALED_SHARE_UNSUPPORTED" }`. Shares are **atomic**: any `entities` array (a subset of root entities) is refused with `400 { code: "KA_ATOMIC_SHARE_REQUIRED" }` — to share some entities on their own, put them in a separate Knowledge Asset. If a default (sealing) full share cannot seal — a rare residual capability gap (no local key / non-V10 adapter; an unregistered CG is no longer a gap) — it **fails closed**: `409 { code: "UNSEALED_SHARE_BLOCKED", error, recovery }` with **Working Memory preserved** (no silent unsealed share); resolve the signing capability (a local agent key + a V10 chain adapter), then retry.
@@ -271,7 +271,7 @@ writable only by your peer ID, never gossiped. Use them to stage knowledge befor
   Body: `{ "contextGraphId": "...", "subGraphName"?: "..." }`
 - `POST /api/knowledge-assets/{name}/wm/import-file` — import a document (multipart/form-data) — see §7
 - `GET /api/knowledge-assets/{name}/wm/extraction-status?contextGraphId=...` — poll the status of an import-file extraction job
-- `GET /api/knowledge-assets/{name}?contextGraphId=...&agentAddress=...&subGraphName=...` — read the assertion's lifecycle descriptor (created → promoted → published → finalized | discarded) from the CG's `_meta` graph. Returns `{ state, timestamps, operationIds, rootEntities, kcUalRefs }` or 404 if no lifecycle record exists.
+- `GET /api/knowledge-assets/{name}?contextGraphId=...&agentAddress=...&subGraphName=...` — read the assertion's lifecycle descriptor (created → promoted → published → finalized | discarded) from the CG's `_meta` graph. Returns `{ state, timestamps, operationIds, rootEntities, kcUalRefs }` or 404 if no lifecycle record exists. The draft of another agent has the same 404 until it is shared.
 
 > **Lifecycle provenance.** Every assertion carries a durable `dkg:Assertion` lifecycle record in the CG's `_meta` graph, updated as a side effect of create, `/wm/write`, `/wm/finalize`, `/swm/share`, `/wm/discard`, and `/vm/publish`. The assertion data moves WM→SWM→VM as it is shared and published — the lifecycle record is an independent audit trail you can read without touching the data itself. (The internal `dkg:state` values are `created` / `promoted` / `published` / `finalized` / `discarded`; these are data-model literals, distinct from the tool/verb names.)
 
@@ -750,7 +750,8 @@ hash/form as the starting point. Do not read local filesystem paths.
 Canonical flow:
 
 1. Call `dkg_knowledge_asset_import_artifact_read_markdown` when you need the Markdown text. The
-   daemon validates the import and reads only the content-addressed Markdown blob.
+   daemon validates the import and reads only the content-addressed Markdown blob. The import of
+   another agent can be read once that agent has shared or published it.
 2. Optionally call `dkg_knowledge_asset_query` to inspect existing triples, or
    `dkg_knowledge_asset_import_artifact_resolve` when you need to re-check artifact metadata.
 3. Call `dkg_knowledge_asset_semantic_enrichment_write` with `contextGraphId`, `assertionUri`,
@@ -764,7 +765,8 @@ and does not promote, finalize, or publish.
 - `GET /api/file/{fileHash}` — fetch a stored file. Accepts `sha256:<hex>`,
   `keccak256:<hex>`, or bare `<hex>` (treated as sha256). The daemon does not
   persist the original content type; pass `?contentType=...` when inline preview
-  matters.
+  matters. An agent token reads the files of its own imports, and those of imports
+  that were shared or published in a context graph it may read; any other file is a 404.
 
 ## 8. Node Administration
 
