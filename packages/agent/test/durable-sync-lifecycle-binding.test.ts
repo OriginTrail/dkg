@@ -2557,7 +2557,7 @@ describe('agent composition of the owner requests', () => {
   /** What every request is bound to: the graph, the agent's capabilities and an authority of its own. */
   const bound = { host: expect.objectContaining({ owner: expect.anything() }), authority: expect.anything(),
     ctx: expect.objectContaining({ operationName: 'sync' }), remotePeerId: 'peer', contextGraphId };
-  it('makes each round with its own input and admission boundary, a new authority and the current shutdown signal', async () => {
+  it('makes each round with its own input, admission boundary, capabilities and authority, and the current shutdown signal', async () => {
     const h = await requests();
     for (const requesterScope of ['durable-recovery-meta:first', 'durable-recovery-meta:second']) {
       const recovery = { meta: { requesterScope }, holdings: {} };
@@ -2573,9 +2573,11 @@ describe('agent composition of the owner requests', () => {
       expect(given.admission).toBe(admission);
       expect(given.options!.signal).toBe(h.node.stopSignal);
     }
-    expect(h.round.mock.calls[1]![0].authority).not.toBe(h.round.mock.calls[0]![0].authority);
+    const [[first], [second]] = h.round.mock.calls as [[{ host: object; authority: object }], [{ host: object; authority: object }]];
+    expect(second.host).not.toBe(first.host);
+    expect(second.authority).not.toBe(first.authority);
   });
-  it('makes each exact request with its own assets and admission boundary, a new authority and the current shutdown signal', async () => {
+  it('makes each exact request with its own assets, admission boundary, capabilities and authority, and the current shutdown signal', async () => {
     const h = await requests();
     for (const assetUals of [[ual], [ual.replace('/1', '/2')]]) {
       const admission = new DurableSyncAdmissionBoundary();
@@ -2590,7 +2592,9 @@ describe('agent composition of the owner requests', () => {
       expect(given.admission).toBe(admission);
       expect(given.options.signal).toBe(h.node.stopSignal);
     }
-    expect(h.exact.mock.calls[1]![0].authority).not.toBe(h.exact.mock.calls[0]![0].authority);
+    const [[first], [second]] = h.exact.mock.calls as [[{ host: object; authority: object }], [{ host: object; authority: object }]];
+    expect(second.host).not.toBe(first.host);
+    expect(second.authority).not.toBe(first.authority);
   });
   it.each([['incomplete', true], ['found', false]] as const)('does not complete %s / stored=%s', async (disposition, complete) => {
     const h = await requests({ disposition, complete });
