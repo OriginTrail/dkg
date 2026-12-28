@@ -108,7 +108,7 @@ describe('settlement availability', () => {
       { index: 9, value: 99n }, { index: 4, value: 44n },
     ]);
     expect(budgetLeft).toHaveBeenCalledTimes(2);
-    expect(result).toMatchObject([{ index: 9, covered: 90n, funded: 99n }, { index: 4, covered: 40n, funded: 44n }]);
+    expect(result).toEqual([{ index: 9, covered: 90n }, { index: 4, covered: 40n }]);
   });
 
   it('reads the balances again when one is from before a top-up it was listed with, and counts what each has used either way', async () => {

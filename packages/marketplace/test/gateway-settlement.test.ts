@@ -2,6 +2,7 @@ import { ChainRpcTransportError, SettlementChanged, SettlementForked, Settlement
 import { describe, expect, it, vi } from 'vitest';
 import { availableAtSettlement, type BalanceSource } from '../src/gateway-settlement.js';
 import { CallBook, type HeldReceipt } from '../src/gateway-book.js';
+import { WAYS, readOnly } from './block.js';
 
 const receipts = [0, 1, 256, 512, 768, 1024].map(nonce => ({
   subscriptionId: 'sub', seller: '1', callId: String(nonce), request: { nonce: String(nonce) },
@@ -376,5 +377,61 @@ describe('calls found landed before', () => {
     // A read that began before the epoch was made final.
     keepLanded({ anchor: { number: 3, hash: '3', storage: 'storage' }, calls: new Set(), before });
     expect(keptAt()).toEqual([]);
+  });
+});
+
+describe('budgets read together', () => {
+  /** By their index: what each is funded with, what was used of it, and the most that this node's call on it may cost. */
+  const BUDGETS: Readonly<Record<number, { funded: bigint; used: bigint; call: bigint }>> = {
+    4: { funded: 600n, used: 40n, call: 7n }, 9: { funded: 1_000n, used: 300n, call: 50n },
+  };
+  const view = (over: Partial<SettlementView> = {}): SettlementView => ({
+    budgetLeft: async (_id, index) => BUDGETS[index]!.funded - BUDGETS[index]!.used,
+    budgetUsed: async (_id, index) => BUDGETS[index]!.used,
+    nonceWord: async () => 0n,
+    verifyCanonical: async () => {},
+    ...over,
+  });
+  const chainOf = (settlementSnapshot: BalanceSource['settlementSnapshot']): BalanceSource => ({
+    settlementSnapshot,
+    getBudgets: async () => Array.from({ length: 10 }, (_, index) => ({
+      serviceId: 'service', serviceClass: 1, value: BUDGETS[index]?.funded ?? 1n, maxPricePerUnit: 100n,
+    })),
+  });
+  /** What they have left, asked for the later one first, and each topped up since its value was read. */
+  const read = (chain: BalanceSource) => {
+    const book = new CallBook();
+    for (const [index, { call }] of Object.entries(BUDGETS)) {
+      book.record({
+        callId: index, epoch: 1, subscriptionId: 'sub', budgetIndex: Number(index), seller: '1', state: 'open',
+        request: { nonce: index, maxValueWei: `${call}` },
+      } as HeldReceipt);
+    }
+    return availableAtSettlement(chain, { budgetSnapshot: book.snapshot.bind(book) }, 1, 'sub', [{ index: 9, value: 900n }, { index: 4, value: 400n }]);
+  };
+
+  it.each(WAYS)('each have their own funding, use and calls, read %s', async (way) => {
+    const chain = chainOf(async () => view());
+    readOnly(chain, way, async () => view());
+    expect(await read(chain)).toMatchObject([
+      { index: 9, funded: 1_000n, available: 650n, covered: 650n, problem: undefined },
+      // No more is covered than what it was listed with has room for.
+      { index: 4, funded: 600n, available: 553n, covered: 393n, problem: undefined },
+    ]);
+  });
+
+  it('each keep what a look was told that was used, though it failed at another one before that came', async () => {
+    const failing = view({
+      budgetUsed: async (_id, index) => {
+        if (index === 9) throw new ChainRpcTransportError('RPC_TIMEOUT', 'no answer');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return 140n;
+      },
+    });
+    // The look after it is of an earlier block.
+    expect(await read(chainOf(async (look) => (look === 'newest' ? failing : view())))).toMatchObject([
+      { index: 9, funded: 1_000n, available: 650n, problem: undefined },
+      { index: 4, funded: 600n, available: 453n, problem: expect.stringContaining('older') },
+    ]);
   });
 });

@@ -294,9 +294,10 @@ export class Gateway {
     return this.ledger.heldValue(budgetOf({ subscriptionId, budgetIndex }));
   }
 
-  /** Budget views are read-only. Only look/tick release holds in the ledger. */
-  async availableBudgets(epoch: number, id: string, budgets: readonly { index: number; value: bigint }[]) {
-    return availableAtSettlement(this.chain, this.ledger, epoch, id, budgets);
+  /** What each of these budgets covers now. It only reads: only look/tick release holds in the ledger. */
+  async availableBudgets(epoch: number, id: string, budgets: readonly { index: number; value: bigint }[]): Promise<{ index: number; covered: bigint }[]> {
+    const read = await availableAtSettlement(this.chain, this.ledger, epoch, id, budgets);
+    return read.map(({ index, covered }) => ({ index, covered }));
   }
 
   /** Split the unlanded budget exposure into checked receipts and reserved request ceilings. */
