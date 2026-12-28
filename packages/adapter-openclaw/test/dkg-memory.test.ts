@@ -886,7 +886,7 @@ describe('DkgMemoryPlugin.register', () => {
     },
   });
 
-  it('DkgMemorySearchManager.search floors fractional maxResults to a whole number of hits (Codex B37)', async () => {
+  it('DkgMemorySearchManager.search floors fractional maxResults to a whole number of hits (B37)', async () => {
     const querySpy = manyRows();
     const manager = new DkgMemorySearchManager({ client, resolver: makeResolver() });
 
