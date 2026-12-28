@@ -555,6 +555,8 @@ export default defineConfig({
       "test/vm-reconcile-pass-head-host.test.ts",
       // #2858 — refresh of confirmed VM copies after an on-chain KA update.
       "test/vm-refresh-after-update.test.ts",
+      // A confirmed copy goes to that refresh when the chain named another root while the asset was open.
+      "test/vm-refresh-learned-root.test.ts",
       "test/vm-promotion-gate.test.ts",
       "test/next-version-after-update.test.ts",
       // A KA's latest root and publisher in one batched request; stub and real adapter, no hardhat.

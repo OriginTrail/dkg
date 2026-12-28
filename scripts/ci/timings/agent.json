@@ -1171,6 +1171,7 @@
     "test/vm-recovery-transport-plan.test.ts": 35,
     "test/vm-recovery-transport-preference-composition.test.ts": 92,
     "test/vm-refresh-after-update.test.ts": 2549,
+    "test/vm-refresh-learned-root.test.ts": 2500,
     "test/vm-refresh-version-cause.test.ts": 291,
     "test/w2-ual-parity.test.ts": 5,
     "test/waiting-saved-graph-read.test.ts": 606,
