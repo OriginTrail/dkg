@@ -15,7 +15,7 @@ import { deniedResult } from './query-denied-result.js';
 import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import { CONTEXT_GRAPH_NOT_HELD, denyUnheldContextGraphRead, resolveOwnerReadAuthority } from './unheld-context-graph-read.js';
 import { resolveCallerDraftAccess, resolveWorkingMemoryIdentityAliases } from './working-memory-identity.js';
-import { keepsContextGraphId, overlapsContextGraph, readsForeignSubGraph } from './context-graph-names.js';
+import { keepsContextGraphId, namesSubGraphHere, readsForeignSubGraph } from './context-graph-names.js';
 import { resolveRfc64PrivateReadRoster } from './rfc64/private-read-roster-v1.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { canReadUnscopedQuery, withUnscopedDenial } from './unscoped-query-admission.js';
@@ -812,7 +812,7 @@ export class QueryMethods extends DKGAgentBase {
     try {
       return await runBoundedOperation(
         async (signal) => {
-          if (await overlapsContextGraph(this, contextGraphId)) return CONTEXT_GRAPH_NOT_HELD;
+          if (await namesSubGraphHere(this, contextGraphId)) return CONTEXT_GRAPH_NOT_HELD;
           const boundedOpts = { ...opts, signal };
           const resolve = async () => {
             const input = QueryMethods.prototype.createContextGraphReadAuthorityInput.call(

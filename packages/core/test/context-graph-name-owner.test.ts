@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import {
   foreignSubGraphOwner,
   isWalletNamespaceId,
-  overlappingContextGraph,
   owningContextGraphId,
 } from '../src/context-graph-name-owner.js';
 
@@ -54,27 +53,6 @@ describe('foreignSubGraphOwner', () => {
     expect(foreignSubGraphOwner('a', 'b', keeps('a', 'a/b'))).toBe('a/b');
     expect(foreignSubGraphOwner('a', 'b', keeps('a/b'))).toBe('a/b');
     expect(foreignSubGraphOwner(WALLET, 'notes', keeps(`${WALLET}/notes`))).toBe(`${WALLET}/notes`);
-  });
-});
-
-describe('overlappingContextGraph', () => {
-  const overlap = (id: string, ...kept: string[]) => overlappingContextGraph(id, kept, keeps(...kept));
-
-  it('leaves ids alone that share only the wallet address or some letters', () => {
-    expect(overlap(`${WALLET}/notes`, `${WALLET}/other`, 'agents')).toBeUndefined();
-    expect(overlap('notes', 'notes2', 'notes-old/x')).toBeUndefined();
-  });
-
-  it('leaves an id alone that is kept already, also beside an overlapping one', () => {
-    expect(overlap('a', 'a', 'a/b')).toBeUndefined();
-    expect(overlap('a/b', 'a', 'a/b')).toBeUndefined();
-  });
-
-  it('finds the kept context graph in both directions', () => {
-    expect(overlap('a/b', 'a')).toEqual({ keptId: 'a', relation: 'inside' });
-    expect(overlap('a/b/c', 'a', 'a/b')).toEqual({ keptId: 'a/b', relation: 'inside' });
-    expect(overlap('a', 'a/b')).toEqual({ keptId: 'a/b', relation: 'around' });
-    expect(overlap(WALLET, `${WALLET}/notes`)).toEqual({ keptId: `${WALLET}/notes`, relation: 'around' });
   });
 });
 

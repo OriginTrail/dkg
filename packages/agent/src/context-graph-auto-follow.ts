@@ -1,24 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createOperationContext, isWalletNamespaceId, type ContextGraphIdV1, type Logger, type NetworkIdV1 } from '@origintrail-official/dkg-core';
+import {
+  BoundedLruCache, contextGraphDataGraphUri, createOperationContext, isWalletNamespaceId,
+  type ContextGraphIdV1, type Logger, type NetworkIdV1,
+} from '@origintrail-official/dkg-core';
+import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { runBoundedOperation } from './bounded-operation.js';
+import { isKnownContextGraphUri } from './context-graph-classification.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
-import { keepsContextGraphId, keptContextGraphOverlap, relatedContextGraphIds, resolveContextGraphOverlaps, usesStoredName } from './context-graph-names.js';
+import { keepsContextGraphId, liesUnderKnownContextGraph, resolveOuterContextGraph, usesStoredName } from './context-graph-names.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type { ContextGraphDiscoveryMetadata, ContextGraphSub, DKGAgentConfig } from './dkg-agent-types.js';
+import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { resolveRfc64WalletNamespaceOwnerV1 } from './rfc64/unregistered-authority-seed-store-v1.js';
 import { loadRfc64UnregisteredReplicaAuthorityV1 } from './rfc64/unregistered-replica-authority-v1.js';
 
 /**
- * Which discovered context graphs a node may take up by itself. The order in which announcements
- * arrive never decides who owns a stored name:
+ * Which context graphs a node may take up by itself, to follow or to host. An id inside the id of a
+ * graph that is here (`<outer>/<name>`) shares a stored name with that graph's sub-graph `<name>`:
  *
- * - An id that is only a wallet address is not taken up.
- * - An id under a wallet address that is deeper than `<address>/<name>`, or shares stored names with
- *   a graph kept here, is taken up when that wallet registered it or signed its announcement.
- * - Any other id that shares stored names is taken up when it was registered on chain before every
- *   graph it shares them with, and none of those was created here.
- * - No id is taken up under a name that a kept graph already uses for a sub-graph.
+ * - It is not taken up while the outer graph uses the name for a sub-graph.
+ * - It is taken up at once when it was registered on chain before the outer graph, or the outer graph
+ *   is not registered, and when the outer id is only a wallet address, whose names are that wallet's.
+ * - Otherwise it waits until this node holds the outer graph's declaration, which tells its
+ *   sub-graphs, and an id that is not registered does not go beside a registered graph.
+ *
+ * Two more rules are only for ids that a node would follow:
+ *
+ * - An id under a wallet address that is deeper than `<address>/<name>`, or is only the address, is
+ *   followed when that wallet registered it or signed its announcement.
+ * - Beside a graph created here, only an id that the wallet in it announced is followed.
  *
  * What is not taken up stays in the catalogue, and is looked at again when it is discovered again.
+ * A person may follow any id that names no sub-graph here (`context-graph-names.ts`).
  */
 const heldBack = new WeakMap<object, Map<string, ContextGraphSub | undefined>>();
 
@@ -31,10 +44,10 @@ function heldBackOf(agent: object): Map<string, ContextGraphSub | undefined> {
 const isDeeperWalletId = (id: string): boolean =>
   resolveRfc64WalletNamespaceOwnerV1(id) !== null && id.split('/').length > 2;
 
-/** Whether a discovered id needs the rule above before it may be followed. Memory only. */
+/** Whether a discovered id needs the rules above before it may be followed. Memory only. */
 export function needsFollowCheck(agent: object, contextGraphId: string): boolean {
   return isWalletNamespaceId(contextGraphId) || isDeeperWalletId(contextGraphId)
-    || relatedContextGraphIds(agent, contextGraphId).size > 0;
+    || liesUnderKnownContextGraph(agent, contextGraphId);
 }
 
 /** Whether this row is as it was when the id was held back: nobody has followed or left it since. */
@@ -51,11 +64,40 @@ interface FollowState {
   readonly log: Pick<Logger, 'warn'>;
   readonly subscribedContextGraphs: ReadonlyMap<string, Pick<ContextGraphSub, 'onChainId'>>;
   readonly localContextGraphProvenance: { hasLocalCreate(contextGraphId: string): boolean };
+  readonly chain: Pick<ChainAdapter, 'getContextGraphLiveAuthority'>;
 }
 const stateOf = (agent: object): FollowState => agent as FollowState;
 
-async function announcedByItsWallet(agent: DKGAgent, contextGraphId: string, wallet: string, creator: string | undefined): Promise<boolean> {
-  if (creator?.toLowerCase() === wallet) return true;
+const MAX_REMEMBERED_ANSWERS = 4_096;
+const registeredByWallet = new WeakMap<object, BoundedLruCache<string, boolean>>();
+
+function rememberedBy<T>(answers: WeakMap<object, BoundedLruCache<string, T>>, agent: object): BoundedLruCache<string, T> {
+  let remembered = answers.get(agent);
+  if (remembered === undefined) answers.set(agent, remembered = new BoundedLruCache(MAX_REMEMBERED_ANSWERS));
+  return remembered;
+}
+
+/** Whether the chain names this wallet as the owner of the registration; asked once per registration. */
+async function isRegisteredByWallet(agent: DKGAgent, onChainId: string | undefined, wallet: string): Promise<boolean> {
+  const { chain } = stateOf(agent);
+  if (!isCanonicalAuthoritativeContextGraphId(onChainId) || typeof chain.getContextGraphLiveAuthority !== 'function') return false;
+  const remembered = rememberedBy(registeredByWallet, agent);
+  const key = `${onChainId} ${wallet}`;
+  const known = remembered.get(key);
+  if (known !== undefined) return known;
+  const authority = await runBoundedOperation(signal => chain.getContextGraphLiveAuthority!(BigInt(onChainId), { signal }), {
+    timeoutMs: chainAuthorityReadBudgetsOf(agent).requestTimeoutMs, label: `the owner of registration ${onChainId}`,
+  });
+  const owner = authority?.owner?.toLowerCase();
+  if (owner !== undefined) remembered.set(key, owner === wallet);
+  return owner === wallet;
+}
+
+/** Whether the wallet in this id registered the graph on chain or signed its announcement. */
+async function isAnnouncedByItsWallet(
+  agent: DKGAgent, contextGraphId: string, wallet: string, { creator, onChainId }: Pick<ContextGraphDiscoveryMetadata, 'onChainId' | 'creator'>,
+): Promise<boolean> {
+  if (creator?.toLowerCase() === wallet || await isRegisteredByWallet(agent, onChainId, wallet)) return true;
   const { config } = stateOf(agent);
   const networkId = config.rfc64CatalogDeploymentProfile?.networkId ?? config.networkIdentity?.chainId;
   if (networkId === undefined) return false;
@@ -71,28 +113,33 @@ const registeredBefore = (onChainId: string | undefined, other: string | undefin
   isCanonicalAuthoritativeContextGraphId(onChainId)
   && (!isCanonicalAuthoritativeContextGraphId(other) || BigInt(onChainId) < BigInt(other));
 
+/** `taken`: the outer graph uses the name. `unknown`: its sub-graphs, or its place on chain, do not allow it yet. */
+type NameStanding = 'free' | 'taken' | 'unknown';
+
+async function standingInside(agent: DKGAgent, outerId: string, contextGraphId: string, onChainId: string | undefined): Promise<NameStanding> {
+  if (await usesStoredName(agent, outerId, contextGraphId)) return 'taken';
+  const { subscribedContextGraphs, localContextGraphProvenance } = stateOf(agent);
+  const outerOnChainId = subscribedContextGraphs.get(outerId)?.onChainId;
+  if (isWalletNamespaceId(outerId) || registeredBefore(onChainId, outerOnChainId)) return 'free';
+  if (isCanonicalAuthoritativeContextGraphId(outerOnChainId) && !isCanonicalAuthoritativeContextGraphId(onChainId)) return 'unknown';
+  return localContextGraphProvenance.hasLocalCreate(outerId)
+    || await isKnownContextGraphUri(agent.store, contextGraphDataGraphUri(outerId)) ? 'free' : 'unknown';
+}
+
 export async function mayFollowDiscovered(
   agent: DKGAgent, contextGraphId: string, metadata: Pick<ContextGraphDiscoveryMetadata, 'onChainId' | 'creator'>,
 ): Promise<boolean> {
-  if (isWalletNamespaceId(contextGraphId)) return false;
-  const overlaps = await resolveContextGraphOverlaps(agent, contextGraphId);
-  const wallet = resolveRfc64WalletNamespaceOwnerV1(contextGraphId);
-  if (wallet !== null) {
-    if ((overlaps.length > 0 || isDeeperWalletId(contextGraphId))
-      && !await announcedByItsWallet(agent, contextGraphId, wallet, metadata.creator)) return false;
-  } else if (!overlaps.every(({ keptId }) => winsByRegistration(agent, keptId, metadata.onChainId))) {
-    return false;
-  }
-  for (const { keptId, relation } of overlaps) {
-    if (relation === 'inside' && await usesStoredName(agent, keptId, contextGraphId)) return false;
-  }
-  return true;
-}
-
-function winsByRegistration(agent: object, keptId: string, onChainId: string | undefined): boolean {
   const { subscribedContextGraphs, localContextGraphProvenance } = stateOf(agent);
-  return !localContextGraphProvenance.hasLocalCreate(keptId)
-    && registeredBefore(onChainId, subscribedContextGraphs.get(keptId)?.onChainId);
+  const found = { creator: metadata.creator, onChainId: metadata.onChainId ?? subscribedContextGraphs.get(contextGraphId)?.onChainId };
+  const wallet = isWalletNamespaceId(contextGraphId) ? contextGraphId.toLowerCase() : resolveRfc64WalletNamespaceOwnerV1(contextGraphId);
+  const needsWallet = isWalletNamespaceId(contextGraphId) || isDeeperWalletId(contextGraphId);
+  if (needsWallet && !await isAnnouncedByItsWallet(agent, contextGraphId, wallet!, found)) return false;
+  const outerId = await resolveOuterContextGraph(agent, contextGraphId);
+  if (outerId === undefined) return true;
+  // The wallet that announced this id also owns the graph around it.
+  if (needsWallet) return !await usesStoredName(agent, outerId, contextGraphId);
+  return (wallet !== null || !localContextGraphProvenance.hasLocalCreate(outerId))
+    && await standingInside(agent, outerId, contextGraphId, found.onChainId) === 'free';
 }
 
 /** Follow a discovered context graph now, or once the rule above has allowed it. */
@@ -117,16 +164,41 @@ export function followDiscoveredContextGraph(
   });
 }
 
+const NAME_RECHECK_MS = 10 * 60_000;
+const standings = new WeakMap<object, BoundedLruCache<string, { readonly standing: NameStanding; readonly at: number }>>();
+
 /**
- * Whether a graph known by its on-chain name hash may not become `contextGraphId` here, because it
- * would share stored names with a kept graph. Memory only; the discovered name is checked in full
- * when the graph is found by its id.
+ * Check in the store whether this node may host `contextGraphId`, or take it for a graph known by
+ * its on-chain name hash. An id that lies under no graph here needs no check.
  */
-export function refusesResolvedName(agent: object, contextGraphId: string, onChainId: string | undefined, hostedOnly: boolean): boolean {
-  if (keepsContextGraphId(agent, contextGraphId)) return false;
-  if (hostedOnly && isWalletNamespaceId(contextGraphId)) return true;
-  const overlap = keptContextGraphOverlap(agent, contextGraphId);
-  if (overlap === undefined) return false;
-  return overlap.relation === 'inside' || resolveRfc64WalletNamespaceOwnerV1(contextGraphId) !== null
-    || !winsByRegistration(agent, overlap.keptId, onChainId);
+export async function checkResolvedName(agent: DKGAgent, contextGraphId: string, onChainId: string | undefined): Promise<NameStanding> {
+  const outerId = await resolveOuterContextGraph(agent, contextGraphId);
+  const standing = outerId === undefined ? 'free' : await standingInside(agent, outerId, contextGraphId, onChainId);
+  rememberedBy(standings, agent).set(contextGraphId, { standing, at: Date.now() });
+  return standing;
+}
+
+/** The answer of the last check, for the steps that must not wait. An id that needs a check is refused before it. */
+export function refusesResolvedName(agent: object, contextGraphId: string): boolean {
+  return liesUnderKnownContextGraph(agent, contextGraphId) && standings.get(agent)?.get(contextGraphId)?.standing !== 'free';
+}
+
+/** Whether an id that is refused for its name is to be checked again: the outer graph's records may be here by now. */
+export function isNameCheckDue(agent: object, contextGraphId: string): boolean {
+  if (!refusesResolvedName(agent, contextGraphId)) return false;
+  const last = standings.get(agent)?.get(contextGraphId);
+  return last === undefined || Date.now() - last.at >= NAME_RECHECK_MS;
+}
+
+/**
+ * Whether a Core may keep a copy for the sub-graph of a hosted graph whose id is only a wallet
+ * address. `<address>/<name>` is also how that wallet names its graphs, so the wallet must have
+ * announced the graph, unless it was created or is followed here.
+ */
+export async function ownsWalletNames(agent: DKGAgent, contextGraphId: string, onChainId: string): Promise<boolean> {
+  const { subscribedContextGraphs, localContextGraphProvenance } = stateOf(agent);
+  return !isWalletNamespaceId(contextGraphId) || localContextGraphProvenance.hasLocalCreate(contextGraphId)
+    || agent.getSubscribedContextGraphs().get(contextGraphId)?.subscribed === true
+    || await isAnnouncedByItsWallet(agent, contextGraphId, contextGraphId.toLowerCase(),
+      { onChainId: subscribedContextGraphs.get(contextGraphId)?.onChainId ?? onChainId });
 }

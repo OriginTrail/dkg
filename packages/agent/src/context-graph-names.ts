@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  BoundedLruCache, contextGraphDataGraphUri, foreignSubGraphOwner, isWalletNamespaceId, overlappingContextGraph,
-  owningContextGraphId, validateContextGraphId, validateSubGraphName, type ContextGraphNameOverlap,
+  BoundedLruCache, contextGraphDataGraphUri, foreignSubGraphOwner, isWalletNamespaceId, owningContextGraphId,
+  validateContextGraphId, validateSubGraphName,
 } from '@origintrail-official/dkg-core';
 import { hasSubGraphRegistration } from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
@@ -32,8 +32,9 @@ interface ContextGraphNameState {
   };
 }
 
-/** The agents of this node, for the rule on ids that start with a wallet address. */
+/** The agents and wallets of this node, for the rule on ids that start with a wallet address. */
 interface WalletNamespaceAgents {
+  readonly chain?: object;
   readonly localAgents: Parameters<typeof localAgentRecord>[0];
   readonly defaultAgentAddress?: string;
   readonly peerId: string;
@@ -161,44 +162,43 @@ export function relatedContextGraphIds(agent: object, contextGraphId: string): R
   return related;
 }
 
-/** The kept context graph whose stored names a new id would share, from memory. */
-export function keptContextGraphOverlap(agent: object, contextGraphId: string): ContextGraphNameOverlap | undefined {
-  return overlappingContextGraph(contextGraphId, relatedContextGraphIds(agent, contextGraphId), keepsOf(agent));
+/** Whether an id that is not kept here lies under one that memory has a row for. Never reads the store. */
+export function liesUnderKnownContextGraph(agent: object, contextGraphId: string): boolean {
+  if (!contextGraphId.includes('/') || keepsContextGraphId(agent, contextGraphId)) return false;
+  for (const id of prefixesOf(contextGraphId)) {
+    if (id !== contextGraphId && (keepsContextGraphId(agent, id) || isRemembered(agent, id))) return true;
+  }
+  return false;
 }
 
-/** Whether `<contextGraphId>/<name…>` is in use here as a sub-graph: registered, or with stored graphs. */
-export async function usesStoredName(agent: object, contextGraphId: string, storedName: string): Promise<boolean> {
+/** The context graph here that a new id lies under. One that was left counts while its data are stored. */
+export async function resolveOuterContextGraph(agent: object, contextGraphId: string): Promise<string | undefined> {
+  if (!liesUnderKnownContextGraph(agent, contextGraphId)) return undefined;
+  const owner = owningContextGraphId(contextGraphId, await keepsWithStored(agent, prefixesOf(contextGraphId)));
+  return owner === contextGraphId ? undefined : owner;
+}
+
+const firstSubGraphName = (outerId: string, storedName: string): string => storedName.slice(outerId.length + 1).split('/')[0];
+
+/**
+ * Whether `<outerId>/<name…>` is in use here as a sub-graph: registered, or with stored graphs.
+ * `<outerId>/<name>/_meta` alone says nothing: only a context graph with that id writes it.
+ */
+export async function usesStoredName(agent: object, outerId: string, storedName: string): Promise<boolean> {
   const { store } = stateOf(agent);
-  const subGraphName = storedName.slice(contextGraphId.length + 1).split('/')[0];
-  return await hasSubGraphRegistration(store, contextGraphId, subGraphName)
-    || await holdsContextGraphGraphs(store, `${contextGraphId}/${subGraphName}`);
+  const subGraphName = firstSubGraphName(outerId, storedName);
+  return await hasSubGraphRegistration(store, outerId, subGraphName)
+    || await holdsContextGraphGraphs(store, `${outerId}/${subGraphName}`, undefined, { exceptMeta: true });
 }
 
 /**
- * The context graphs that stand in the way of a new id, in either direction. A graph that was left
- * counts while its data are stored. A graph whose id is only a wallet address does not stand in the
- * way of that wallet's `<address>/<name>` ids, except for names it already uses for sub-graphs.
+ * Whether a new id names a sub-graph that a context graph here already has. Only that stands in its
+ * way: beside a graph that uses no such name, or around one, it may be created and followed, and from
+ * then on the stored name belongs to the longer id.
  */
-export async function resolveContextGraphOverlaps(
-  agent: object, contextGraphId: string,
-): Promise<ContextGraphNameOverlap[]> {
-  const related = relatedContextGraphIds(agent, contextGraphId);
-  if (related.size === 0) return [];
-  const keeps = await keepsWithStored(agent, [contextGraphId, ...related]);
-  const overlaps: ContextGraphNameOverlap[] = [];
-  const passed = new Set<string>();
-  for (;;) {
-    const overlap = overlappingContextGraph(contextGraphId, related, id => !passed.has(id) && keeps(id));
-    if (overlap === undefined) return overlaps;
-    passed.add(overlap.keptId);
-    if (overlap.relation === 'around' || !isWalletNamespaceId(overlap.keptId)
-      || await usesStoredName(agent, overlap.keptId, contextGraphId)) overlaps.push(overlap);
-  }
-}
-
-/** Whether a new id shares stored names with a context graph that is here already. */
-export async function overlapsContextGraph(agent: object, contextGraphId: string): Promise<boolean> {
-  return (await resolveContextGraphOverlaps(agent, contextGraphId)).length > 0;
+export async function namesSubGraphHere(agent: object, contextGraphId: string): Promise<boolean> {
+  const outerId = await resolveOuterContextGraph(agent, contextGraphId);
+  return outerId !== undefined && await usesStoredName(agent, outerId, contextGraphId);
 }
 
 /**
@@ -212,25 +212,44 @@ export async function namesForeignStorage(
     || await resolveForeignSubGraphOwner(agent, contextGraphId, subGraphName) !== undefined;
 }
 
-/** Refuse to create a context graph whose stored names another one here already has. */
+/** Refuse an id that names a sub-graph of a context graph that is here already. */
 export async function assertContextGraphNameFree(agent: object, contextGraphId: string): Promise<void> {
-  if (await overlapsContextGraph(agent, contextGraphId)) {
-    throw new Error(`Context graph "${contextGraphId}" already exists`);
-  }
+  if (await namesSubGraphHere(agent, contextGraphId)) throw new Error(`Context graph "${contextGraphId}" already exists`);
+}
+
+/** As {@link assertContextGraphNameFree}, and says what to do to a creator who may know the outer graph. */
+export async function assertNewContextGraphNameFree(agent: object, contextGraphId: string, caller: string | undefined): Promise<void> {
+  const outerId = await resolveOuterContextGraph(agent, contextGraphId);
+  if (outerId === undefined || !await usesStoredName(agent, outerId, contextGraphId)) return;
+  const refusal = `Context graph "${contextGraphId}" already exists`;
+  if (!isOperatorCall(agent, caller) && resolveRfc64WalletNamespaceOwnerV1(outerId) !== caller?.toLowerCase()) throw new Error(refusal);
+  const beside = isWalletNamespaceId(outerId) ? `${contextGraphId}-2` : `${outerId}-${contextGraphId.slice(outerId.length + 1).replaceAll('/', '-')}`;
+  throw new Error(`${refusal} as the sub-graph "${firstSubGraphName(outerId, contextGraphId)}" of "${outerId}", which this node has. `
+    + `Use that sub-graph, or choose an id beside it, for example "${beside}"`);
+}
+
+/** The operator's calls name the default agent, the node itself, or nobody. */
+function isOperatorCall(agent: object, caller: string | undefined): boolean {
+  const node = agent as WalletNamespaceAgents;
+  return caller === undefined || caller === node.peerId || caller.toLowerCase() === node.defaultAgentAddress?.toLowerCase();
+}
+
+/** Whether an address is one of the wallets this node pays and administers with. */
+function isNodeWallet(agent: object, address: string): boolean {
+  const chain = (agent as WalletNamespaceAgents).chain as { getSignerAddresses?(): string[]; getAdminAddress?(): string | undefined } | undefined;
+  return [...chain?.getSignerAddresses?.() ?? [], chain?.getAdminAddress?.()].some(own => own?.toLowerCase() === address);
 }
 
 /**
  * Whether `caller` may start a context graph with this id. An id that starts with a wallet address
- * is for that wallet's agent, and for the node's operator while that agent is registered here. The
- * operator's calls name the default agent, the node itself, or nobody. Any other id is for everyone.
+ * is for that wallet's agent, and for the node's operator when that agent is registered here or the
+ * address is a wallet of the node. Any other id is for everyone.
  */
 export function mayStartContextGraph(agent: object, contextGraphId: string, caller: string | undefined): boolean {
   const node = agent as WalletNamespaceAgents;
   const owner = resolveRfc64WalletNamespaceOwnerV1(contextGraphId);
   if (owner === null || (caller ?? node.defaultAgentAddress)?.toLowerCase() === owner) return true;
-  const isOperator = caller === undefined || caller === node.peerId
-    || caller.toLowerCase() === node.defaultAgentAddress?.toLowerCase();
-  return isOperator && localAgentRecord(node.localAgents, owner) !== undefined;
+  return isOperatorCall(agent, caller) && (localAgentRecord(node.localAgents, owner) !== undefined || isNodeWallet(agent, owner));
 }
 
 /** Refuse to create a context graph under the wallet address of somebody else. */

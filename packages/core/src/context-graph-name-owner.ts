@@ -53,32 +53,6 @@ export function foreignSubGraphOwner(
   return owner !== undefined && owner.length > contextGraphId.length ? owner : undefined;
 }
 
-export interface ContextGraphNameOverlap {
-  /** The kept context graph whose stored names the new id would share. */
-  readonly keptId: string;
-  /** `inside`: the new id lies under the kept one. `around`: the kept id lies under the new one. */
-  readonly relation: 'inside' | 'around';
-}
-
-/**
- * The kept context graph whose stored names a new id would share, in either direction. An id that is
- * kept already overlaps nothing: it stays what it is.
- */
-export function overlappingContextGraph(
-  newContextGraphId: string,
-  keptIds: Iterable<string>,
-  keeps: KeepsContextGraphId,
-): ContextGraphNameOverlap | undefined {
-  if (keeps(newContextGraphId)) return undefined;
-  const owner = owningContextGraphId(newContextGraphId, keeps);
-  if (owner !== undefined) return { keptId: owner, relation: 'inside' };
-  const prefix = `${newContextGraphId}/`;
-  for (const keptId of keptIds) {
-    if (keptId.startsWith(prefix) && keeps(keptId)) return { keptId, relation: 'around' };
-  }
-  return undefined;
-}
-
 /** Whether an id is just a wallet address: the namespace that wallet's ids `<address>/<name>` start with. */
 export function isWalletNamespaceId(contextGraphId: string): boolean {
   return WALLET_ADDRESS.test(contextGraphId);

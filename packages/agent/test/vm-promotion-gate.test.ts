@@ -1257,6 +1257,51 @@ describe('core VM-promotion guarantees', () => {
       expect((await internals.store.listGraphsByPrefix!(`${contextGraphDataGraphUri(NAMESPACE)}/notes`)).length).toBeGreaterThan(0);
     });
 
+    it('signs for a graph inside the id of another one, unless its name is or may be a sub-graph there', async () => {
+      const internals = await boot();
+      const node = agent!;
+      const outer = 'gate-outer';
+      const ask = (id: string, contextGraphId: string) => internals.ensureStorageAckVmPromotion({ contextGraphId, swmGraphId: id, operation: 'publish' });
+      internals.chain.getContextGraphNameHash = async (id) => nameHash({ 60: outer, 70: `${outer}/late`, 71: `${outer}/used`, 72: `${outer}/late` }[Number(id)] ?? 'gate-early/inner');
+      node.setContextGraphSubscription(outer, { subscribed: true, synced: true, metaSynced: true, onChainId: '60' });
+      // Registered after the outer graph, whose records are not here: asked again later, nothing kept.
+      await expect(ask(`${outer}/late`, '70')).resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
+      expect(node.getSubscribedContextGraphs().get(`${outer}/late`)?.coreHosted).not.toBe(true);
+      const uri = contextGraphDataGraphUri(outer);
+      await internals.store.insert([{ subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph: `${uri}/_meta` }]);
+      await node.createSubGraph(outer, 'used');
+      await expect(ask(`${outer}/used`, '71')).resolves.toMatchObject({
+        ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED, message: expect.stringContaining('bound to another context graph on this core'),
+      });
+      await expect(ask(`${outer}/late`, '70')).resolves.toEqual({ ok: true });
+      // The outer graph is not registered: the registration of the inner one decides at once.
+      node.setContextGraphSubscription('gate-early', { subscribed: true, synced: false });
+      await expect(ask('gate-early/inner', '73')).resolves.toEqual({ ok: true });
+    });
+
+    it('signs for an id that is only a wallet address, and for its sub-graphs when that wallet registered it', async () => {
+      const internals = await boot();
+      const [own, other, unread] = ['a1', 'a2', 'a3'].map((end) => `0x${'0'.repeat(38)}${end}`);
+      internals.chain.getContextGraphNameHash = async (id) => nameHash({ 80: own, 81: other, 82: unread }[Number(id)]!);
+      const owners = vi.fn(async (id: bigint) => {
+        if (id === 82n) throw new Error('no answer');
+        return { owner: own, active: true, accessPolicy: 0, participantAgents: [] };
+      });
+      (internals.chain as unknown as { getContextGraphLiveAuthority: unknown }).getContextGraphLiveAuthority = owners;
+      const ask = (id: string, contextGraphId: string, subGraphName?: string) =>
+        internals.ensureStorageAckVmPromotion({ contextGraphId, swmGraphId: id, operation: 'publish', ...(subGraphName ? { subGraphName } : {}) } as never);
+      for (const [id, contextGraphId] of [[own, '80'], [other, '81'], [unread, '82']]) {
+        await expect(ask(id, contextGraphId), id).resolves.toEqual({ ok: true });
+      }
+      const reads = owners.mock.calls.length;
+      for (let i = 0; i < 2; i += 1) {
+        await expect(ask(own, '80', 'notes')).resolves.toEqual({ ok: true });
+        await expect(ask(other, '81', 'notes')).resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED });
+      }
+      expect(owners.mock.calls.length - reads).toBeLessThanOrEqual(2);
+      await expect(ask(unread, '82', 'notes')).resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
+    });
+
     it('reads the latest root and its publisher together for a per-asset promotion', async () => {
       // Views issued in one turn share one batched request, so the pair costs one.
       const internals = await boot();

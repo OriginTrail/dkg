@@ -233,19 +233,42 @@ describe('the context graph that owns a stored name', () => {
     const createPublic = (node: DKGAgent, id: string, callerAgentAddress: string | undefined = OWNER) =>
       node.createContextGraph({ id, name: 'New graph', callerAgentAddress });
 
-    it.each([
-      ['around', PARENT], ['inside', `${CHILD}/deeper`],
-    ])('is refused %s a kept one', async (_relation, id) => {
+    it('is refused with the id of a sub-graph that a kept one has, and under it', async () => {
       const node = await start();
       await createPrivate(node, CHILD);
-      await expect(createPublic(node, id)).rejects.toThrow(`Context graph "${id}" already exists`);
-      await expect(node.contextGraphExists(id)).resolves.toBe(false);
+      await node.createSubGraph(CHILD, 'used');
+      await node.store.insert([marker('urn:names:stored', `${contextGraphDataGraphUri(CHILD)}/stored/_shared_memory/x`)]);
+      for (const id of [`${CHILD}/used`, `${CHILD}/used/deeper`, `${CHILD}/stored`]) {
+        await expect(createPublic(node, id)).rejects.toThrow(`Context graph "${id}" already exists`);
+        await expect(node.contextGraphExists(id)).resolves.toBe(false);
+      }
     });
 
-    it('is allowed beside a kept one, and with the address in other letters', async () => {
+    it('is allowed beside, around and inside a kept one, and with the address in other letters', async () => {
       const node = await start();
       await createPrivate(node, CHILD);
-      for (const id of [`${OWNER}/library-2`, `${OWNER}/drafts`, `${PARENT}/draft`, inCapitals(PARENT)]) await createPublic(node, id);
+      for (const id of [`${OWNER}/library-2`, `${OWNER}/drafts`, `${PARENT}/draft`, inCapitals(PARENT), PARENT, `${CHILD}/deeper`]) await createPublic(node, id);
+      await node.store.insert(childGraphs.map((graph, index) => marker(`urn:names:child:${index}`, graph)));
+      // The graph around it reads nothing of it, and can't have a sub-graph of that name.
+      await expect(read(node, SELECT, { contextGraphId: PARENT, subGraphName: 'drafts', callerAgentAddress: OTHER })).resolves.toEqual([]);
+      await expect(node.createSubGraph(PARENT, 'drafts')).rejects.toThrow('Invalid sub-graph name "drafts"');
+    });
+
+    it('says what to do to a caller who may know the graph around it, and to nobody else', async () => {
+      const node = await start();
+      const state = node as unknown as Internals;
+      for (const agentAddress of [OPERATOR, OWNER, OTHER]) state.localAgents.set(agentAddress, { agentAddress, name: agentAddress });
+      state.defaultAgentAddress = OPERATOR;
+      await createPrivate(node, PARENT);
+      await createPrivateAs(node, 'library', OPERATOR);
+      await createPrivate(node, OWNER);
+      for (const id of [PARENT, 'library', OWNER]) await node.createSubGraph(id, 'used');
+      const advice = (outer: string, beside: string) => ` already exists as the sub-graph "used" of "${outer}", which this node has. `
+        + `Use that sub-graph, or choose an id beside it, for example "${beside}"`;
+      await expect(createPublic(node, `${PARENT}/used`, OWNER)).rejects.toThrow(advice(PARENT, `${PARENT}-used`));
+      await expect(createPublic(node, 'library/used/more', OPERATOR)).rejects.toThrow(advice('library', 'library-used-more'));
+      await expect(createPublic(node, `${OWNER}/used`, OWNER)).rejects.toThrow(advice(OWNER, `${OWNER}/used-2`));
+      await expect(createPublic(node, 'library/used', OTHER)).rejects.toThrow(/already exists$/);
     });
 
     it('is allowed under a kept wallet address, except for a name it already uses', async () => {
@@ -256,15 +279,18 @@ describe('the context graph that owns a stored name', () => {
       await expect(createPublic(node, `${OWNER}/used`)).rejects.toThrow('already exists');
     });
 
-    it('is refused around a graph that was left while its data are stored', async () => {
+    it('is refused under a name of a graph that was left while its data are stored', async () => {
       const node = await start();
-      const uri = contextGraphDataGraphUri(CHILD);
+      const uri = contextGraphDataGraphUri(PARENT);
       const dormancy = (node as unknown as Internals).contextGraphSubscriptionDormancyById;
-      dormancy.set(CHILD, 'deactivated');
-      await node.store.insert([{ subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph: `${uri}/_meta` }]);
-      await expect(createPublic(node, PARENT)).rejects.toThrow('already exists');
+      dormancy.set(PARENT, 'deactivated');
+      await node.store.insert([
+        { subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph: `${uri}/_meta` },
+        marker('urn:names:stored', `${uri}/drafts`),
+      ]);
+      await expect(createPublic(node, CHILD)).rejects.toThrow('already exists');
       await node.store.dropGraph(`${uri}/_meta`);
-      await createPublic(node, PARENT);
+      await createPublic(node, CHILD);
     });
 
     it('is refused as a sub-graph, and so are writes into it and its removal', async () => {
@@ -282,14 +308,18 @@ describe('the context graph that owns a stored name', () => {
         const state = node as unknown as Internals;
         for (const agentAddress of [OPERATOR, OWNER, OTHER]) state.localAgents.set(agentAddress, { agentAddress, name: agentAddress });
         state.defaultAgentAddress = OPERATOR;
+        Object.assign((node as unknown as { chain: object }).chain, { getSignerAddresses: () => [inCapitals(PAYING), PAYING], getAdminAddress: () => ADMIN });
         return node;
       }
+      const PAYING = '0x00000000000000000000000000000000000000aa';
+      const ADMIN = '0x00000000000000000000000000000000000000bb';
       const UNKNOWN = '0x00000000000000000000000000000000000000ee';
 
       it.each([
         ['its agent', PARENT, OWNER], ['its agent, for a longer id', `${CHILD}/deeper`, OWNER],
         ['its agent, with the address in other letters', inCapitals(PARENT), OWNER],
         ['the operator, for an agent of this node', PARENT, OPERATOR], ['a call that names nobody, for an agent of this node', PARENT, undefined],
+        ['the operator, for a paying wallet of this node', `${PAYING}/library`, OPERATOR], ['the operator, for its admin wallet', `${ADMIN}/library`, undefined],
         ['anyone, without an address in the id', 'library', OTHER], ['anyone, with a sub-path and no address', 'shared/library', OTHER],
       ])('is for %s', async (_who, id, caller) => {
         const node = await withAgents();
@@ -301,6 +331,7 @@ describe('the context graph that owns a stored name', () => {
         ['another agent', PARENT, OTHER, OTHER], ['another agent, for a longer id', `${CHILD}/deeper`, OTHER, OTHER],
         ['another agent, for the bare address', OWNER, OTHER, OTHER],
         ['the operator, for an address that no agent here has', `${UNKNOWN}/library`, OPERATOR, OPERATOR],
+        ['another agent, for a paying wallet of this node', `${PAYING}/library`, OTHER, OTHER],
       ])('is not for %s', async (_who, id, caller, named) => {
         const node = await withAgents();
         for (const accessPolicy of [0, 1]) {
@@ -322,7 +353,8 @@ describe('the context graph that owns a stored name', () => {
 
     it('is not created by a first share either', async () => {
       const node = await start();
-      await createPrivate(node, CHILD);
+      await createPrivate(node, OWNER);
+      await node.createSubGraph(OWNER, 'library');
       await expect(node.ensureImplicitSharedMemoryContextGraph(PARENT)).rejects.toThrow('does not exist');
       await node.ensureImplicitSharedMemoryContextGraph(`${OWNER}/library-2`);
       await expect(node.contextGraphExists(PARENT)).resolves.toBe(false);

@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, NoChainAdapter } from '@origintrail-official/dkg-chain';
 import {
-  SYSTEM_CONTEXT_GRAPHS, contextGraphDataGraphUri, encodeFinalizationMessage, encodePublishRequest,
+  DKG_ONTOLOGY, GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH, SYSTEM_CONTEXT_GRAPHS, computeGossipSigningPayload,
+  contextGraphDataGraphUri, encodeFinalizationMessage, encodeGossipEnvelope, encodePublishRequest,
   type ContextGraphIdV1, type EvmAddressV1, type NetworkIdV1,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
-import { refusesResolvedName } from '../src/context-graph-auto-follow.js';
+import { checkResolvedName, isNameCheckDue, refusesResolvedName } from '../src/context-graph-auto-follow.js';
+import { namesSubGraphHere } from '../src/context-graph-names.js';
 import type { ContextGraphDiscoveryMetadata, ContextGraphSub } from '../src/dkg-agent-types.js';
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import {
@@ -58,6 +60,17 @@ async function start(nodeRole: 'core' | 'edge'): Promise<DKGAgent> {
 const keep = (node: DKGAgent, id: string, row: Partial<ContextGraphSub> = {}) =>
   node.setContextGraphSubscription(id, { subscribed: true, synced: true, metaSynced: true, ...row });
 const follows = (node: DKGAgent, id: string) => node.getSubscribedContextGraphs().get(id)?.subscribed === true;
+/** Stores what a context graph's records say about itself. */
+const declare = (node: DKGAgent, id: string) => node.store.insert([{
+  subject: contextGraphDataGraphUri(id), predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph: `${contextGraphDataGraphUri(id)}/_meta`,
+}]);
+/** Registers an id on a chain of its own, whose next number is `onChainId`, under the wallet that sends the call. */
+async function register(node: DKGAgent, id: string, onChainId: bigint, sender?: string): Promise<void> {
+  const chain = new MockChainAdapter('mock:31337', sender, { initialContextGraphId: onChainId });
+  await chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash: ethers.id(id).toLowerCase() } as never);
+  (node as unknown as Internals).chain = chain;
+}
+const host = (node: DKGAgent, id: string, onChainId: string) => node.recordCoreHostedPublicCg(onChainId, id, { namespaceVerified: true, nudge: false });
 /** Lets the check of a discovered id finish; it reads only the in-memory store. */
 const settle = () => new Promise<void>((resolve) => { setTimeout(resolve, 50); });
 
@@ -89,10 +102,14 @@ describe('a Core that discovers a context graph', () => {
     }
   });
 
-  it('does not take up an id that is only a wallet address, whoever registered it', async () => {
+  it('takes up an id that is only a wallet address when that wallet registered it', async () => {
     const node = await start('core');
-    expect(await discover(node, OWNER, { creator: OWNER, onChainId: '1' })).toBe(false);
-    expect(node.getSubscribedContextGraphs().get(OWNER)?.subscribed).toBe(false);
+    await register(node, OWNER, 1n, OTHER);
+    expect(await discover(node, OWNER, { onChainId: '1' })).toBe(false);
+    expect(await discover(node, OWNER, { creator: OTHER, onChainId: '1' })).toBe(false);
+    await register(node, OWNER, 2n, WALLET.address);
+    node.subscribedContextGraphs.delete(OWNER);
+    expect(await discover(node, OWNER, { onChainId: '2' })).toBe(true);
     // The wallet's own graphs are free of it.
     expect(await discover(node, `${OWNER}/library`)).toBe(true);
   });
@@ -105,49 +122,72 @@ describe('a Core that discovers a context graph', () => {
     expect(await discover(node, deeper, { creator: WALLET.address, onChainId: '3' })).toBe(true);
   });
 
-  it('takes a wallet id into its names once the wallet has signed the announcement', async () => {
+  it('takes a deeper wallet id once the wallet has signed the announcement', async () => {
     const node = await start('core');
-    const kept = `${OWNER}/library/drafts`;
-    const announced = `${OWNER}/library`;
-    keep(node, kept);
+    const announced = `${OWNER}/library/drafts`;
+    keep(node, `${OWNER}/library`);
     expect(await discover(node, announced)).toBe(false);
     await announceSigned(node, announced, OTHER_WALLET);
     expect(await discover(node, announced)).toBe(false);
     await node.store.dropGraph(contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY));
     await announceSigned(node, announced, WALLET);
     expect(await discover(node, announced)).toBe(true);
-    expect(follows(node, kept)).toBe(true);
   });
 
   it.each([
-    ['the earlier one first', ['4', '9']],
-    ['the later one first', ['9', '4']],
-  ])('lets the earlier registration count for other ids, with %s', async (_label, order) => {
+    ['the outer one first', ['library', 'library/drafts']], ['the inner one first', ['library/drafts', 'library']],
+  ])('follows a registered id inside an unregistered one, with %s', async (_label, order) => {
     const node = await start('core');
-    const idOf = (onChainId: string) => (onChainId === '4' ? 'library' : 'library/drafts');
-    for (const onChainId of order) await discover(node, idOf(onChainId), { onChainId });
-    expect(follows(node, 'library')).toBe(true);
-    expect(follows(node, 'library/drafts')).toBe(order[0] === '9');
+    for (const id of order) expect(await discover(node, id, id === 'library' ? {} : { onChainId: '9' }), id).toBe(true);
   });
 
-  it('does not follow an unregistered id around or inside a kept one', async () => {
+  it.each([
+    ['both registered', '4', '9'], ['neither registered', undefined, undefined],
+  ])('follows an id inside another once it holds the records of the outer one, with %s', async (_label, outer, inner) => {
+    const node = await start('core');
+    expect(await discover(node, 'library', { onChainId: outer })).toBe(true);
+    expect(await discover(node, 'library/drafts', { onChainId: inner })).toBe(false);
+    await declare(node, 'library');
+    expect(await discover(node, 'library/drafts', { onChainId: inner })).toBe(true);
+  });
+
+  it('does not follow one whose name the records of the outer graph turn out to use', async () => {
+    const node = await start('core');
+    await discover(node, 'library', { onChainId: '4' });
+    expect(await discover(node, 'library/drafts', { onChainId: '9' })).toBe(false);
+    await declare(node, 'library');
+    await node.createSubGraph('library', 'drafts');
+    expect(await discover(node, 'library/drafts', { onChainId: '9' })).toBe(false);
+    expect(await discover(node, 'library/other', { onChainId: '10' })).toBe(true);
+  });
+
+  it('does not follow an unregistered id inside a registered one', async () => {
+    const node = await start('core');
+    keep(node, 'library', { onChainId: '4' });
+    await declare(node, 'library');
+    expect(await discover(node, 'library/drafts')).toBe(false);
+  });
+
+  it('follows an id around a kept one, and leaves the kept one its names', async () => {
     const node = await start('core');
     keep(node, 'library/drafts');
-    expect(await discover(node, 'library')).toBe(false);
-    expect(await discover(node, 'library/drafts/deeper')).toBe(false);
-    expect(await discover(node, 'library/other')).toBe(true);
+    expect(await discover(node, 'library')).toBe(true);
+    await declare(node, 'library');
+    await expect(node.createSubGraph('library', 'drafts')).rejects.toThrow('Invalid sub-graph name "drafts"');
+    expect(follows(node, 'library/drafts')).toBe(true);
   });
 
-  it('never follows one around or inside a graph created here', async () => {
+  it('follows none inside a graph created here by itself, but a person may', async () => {
     const node = await start('core');
     await node.createContextGraph({ id: 'library', name: 'Library' });
     expect(await discover(node, 'library/drafts', { onChainId: '1' })).toBe(false);
+    await expect(node.resolveContextGraphSubscriptionBootstrapAuthority('library/drafts')).resolves.not.toMatchObject({ outcome: 'denied' });
   });
 
   it('does not follow an id under a name the kept graph uses for a sub-graph, even from its wallet', async () => {
     const node = await start('core');
     const library = `${OWNER}/library`;
-    await node.createContextGraph({ id: library, name: 'Library' });
+    await node.createContextGraph({ id: library, name: 'Library', callerAgentAddress: OWNER });
     await node.createSubGraph(library, 'used');
     await node.store.insert([{ subject: 'urn:a', predicate: 'urn:b', object: '"c"', graph: `${contextGraphDataGraphUri(library)}/stored` }]);
     expect(await discover(node, `${library}/used`, { creator: OWNER, onChainId: '7' })).toBe(false);
@@ -178,53 +218,86 @@ describe('a Core that discovers a context graph', () => {
   });
 
   it.each([
-    ['inside a kept graph', 'library/drafts', 'binding-conflict', 'namespace-conflict'],
+    ['inside a kept graph that uses the name', 'library/used', 'binding-conflict', 'namespace-conflict'],
+    ['inside a kept graph that does not', 'library/drafts', null, 'recorded'],
     ['beside it', 'other/drafts', null, 'recorded'],
   ])('hosts, and gives a graph known by its name hash, an id %s only when the name is free', async (_label, id, refusal, hosted) => {
     const node = await start('core');
     keep(node, 'library', { onChainId: '4' });
+    await declare(node, 'library');
+    await node.createSubGraph('library', 'used');
     const internals = node as unknown as Internals;
     const nameHash = ethers.id(id).toLowerCase();
     node.setContextGraphSubscription(nameHash, { subscribed: true, synced: false, onChainHash: nameHash, onChainId: '9' });
     const target = { nameHash, onChainId: '9' };
+    await checkResolvedName(node, id, '9');
     expect(internals.contextGraphNameAdoptionRefusal(target, id)).toBe(refusal);
-    const chain = new MockChainAdapter('mock:31337', undefined, { initialContextGraphId: 12n });
-    await chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash } as never);
-    internals.chain = chain;
-    await expect(node.recordCoreHostedPublicCg('12', id, { namespaceVerified: true, nudge: false })).resolves.toBe(hosted);
-    expect(node.getSubscribedContextGraphs().get(id)?.coreHosted === true).toBe(hosted === 'recorded');
     if (refusal !== null) {
       const warn = vi.spyOn(internals.log, 'warn');
       await expect(internals.adoptVerifiedContextGraphCleartext(target, id, 'local-store')).resolves.toBe(false);
       expect(warn.mock.calls.map(([, message]) => String(message))).toEqual([expect.stringContaining('its names belong to a context graph kept here')]);
       expect(node.getSubscribedContextGraphs().has(id)).toBe(false);
     }
+    await register(node, id, 12n);
+    await expect(host(node, id, '12')).resolves.toBe(hosted);
+    expect(node.getSubscribedContextGraphs().get(id)?.coreHosted === true).toBe(hosted === 'recorded');
   });
 
-  it('does not let a name-hash row become an id in the names of a kept graph', () => {
-    const node = { subscribedContextGraphs: new Map([
-      ['library', { subscribed: true, onChainId: '4' }], [`${OWNER}/library`, { subscribed: true }], ['around/inner', { coreHosted: true, onChainId: '8' }],
-    ]), localContextGraphProvenance: { hasLocalCreate: () => false } };
-    const refused = (id: string, onChainId: string, hostedOnly = true) => refusesResolvedName(node, id, onChainId, hostedOnly);
-    expect(refused('library/drafts', '9')).toBe(true);
-    expect(refused(`${OWNER}/library/drafts`, '9')).toBe(true);
-    expect(refused('around', '9')).toBe(true);
-    expect(refused(OWNER, '9')).toBe(true);
-    expect(refused('around', '3')).toBe(false);
-    expect(refused('library', '9')).toBe(false);
-    expect(refused('other', '9')).toBe(false);
-    expect(refused(OTHER, '9', false)).toBe(false);
+  it('checks an id that it did not take again after a while', async () => {
+    const node = await start('core');
+    keep(node, 'library', { onChainId: '4' });
+    const refused = () => refusesResolvedName(node, 'library/drafts');
+    // Nothing is known of the sub-graphs yet, so nothing is decided against the outer graph.
+    expect(refused()).toBe(true);
+    expect(isNameCheckDue(node, 'library/drafts')).toBe(true);
+    await expect(checkResolvedName(node, 'library/drafts', '9')).resolves.toBe('unknown');
+    expect([refused(), isNameCheckDue(node, 'library/drafts')]).toEqual([true, false]);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60_000);
+    expect(isNameCheckDue(node, 'library/drafts')).toBe(true);
+    await declare(node, 'library');
+    await expect(checkResolvedName(node, 'library/drafts', '9')).resolves.toBe('free');
+    expect(refused()).toBe(false);
+    // An earlier registration needs no records, and ids around or beside a kept one need no check.
+    await expect(checkResolvedName(node, 'library/early', '3')).resolves.toBe('free');
+    keep(node, 'around/inner');
+    expect([refusesResolvedName(node, 'around'), refusesResolvedName(node, 'other'), refusesResolvedName(node, 'library')]).toEqual([false, false, false]);
   });
 });
 
 describe('a follow that a person asks for', () => {
   const outcome = async (node: DKGAgent, id: string) => (await node.resolveContextGraphSubscriptionBootstrapAuthority(id)).outcome;
 
-  it.each([['around', 'library'], ['inside', 'library/drafts/deeper']])('is denied for an id %s a kept one', async (_relation, id) => {
+  it('is denied for the id of a sub-graph that a graph here has', async () => {
     const node = await start('edge');
     await node.createContextGraph({ id: 'library/drafts', name: 'Drafts' });
-    await expect(outcome(node, id)).resolves.toBe('denied');
-    await expect(node.signJoinRequest(id, OWNER)).rejects.toThrow('already exists');
+    await node.createSubGraph('library/drafts', 'used');
+    for (const id of ['library/drafts/used', 'library/drafts/used/deeper']) {
+      await expect(outcome(node, id)).resolves.toBe('denied');
+      await expect(node.signJoinRequest(id, OWNER)).rejects.toThrow('already exists');
+    }
+  });
+
+  it.each([
+    ['the outer one first', ['library', 'library/drafts']], ['the inner one first', ['library/drafts', 'library']],
+  ])('is possible for both graphs of a pair before any records are here, with %s', async (_label, order) => {
+    const node = await start('edge');
+    for (const id of order) {
+      await expect(outcome(node, id), id).resolves.not.toBe('denied');
+      await expect(node.signJoinRequest(id, OWNER)).rejects.toThrow('No private key');
+      node.subscribeToContextGraph(id);
+      expect(follows(node, id)).toBe(true);
+    }
+  });
+
+  it('is possible for an id inside a kept one that only its approval has written about', async () => {
+    const node = await start('edge');
+    keep(node, 'library');
+    await node.store.insert([{
+      subject: contextGraphDataGraphUri('library/drafts'), predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: `"${OWNER}"`,
+      graph: `${contextGraphDataGraphUri('library/drafts')}/_meta`,
+    }]);
+    await expect(node.signJoinRequest('library/drafts', OWNER)).rejects.toThrow('No private key');
+    await expect(namesSubGraphHere(node, 'library/drafts')).resolves.toBe(false);
   });
 
   it('is answered as before for a kept id and for one beside it', async () => {
@@ -255,9 +328,16 @@ describe('content that arrives from a peer', () => {
     shares += 1;
     const bytes = encodeRootlessWorkspaceRequest({
       contextGraphId, ...(subGraphName === undefined ? {} : { subGraphName }), nquads: quad(contextGraphId),
-      publisherPeerId: PEER, shareOperationId: `names-from-peers-${shares}`, timestampMs: Date.now(),
+      agentAddress: OWNER, publisherPeerId: PEER, shareOperationId: `names-from-peers-${shares}`, timestampMs: Date.now(),
     });
-    const { applied } = await (node as unknown as Internals).getOrCreateSharedMemoryHandler().handle(bytes, PEER);
+    // Signed by its author, so that only the name decides.
+    const timestamp = new Date().toISOString();
+    const signature = await WALLET.signMessage(computeGossipSigningPayload(GOSSIP_TYPE_WORKSPACE_PUBLISH, contextGraphId, timestamp, bytes));
+    const envelope = encodeGossipEnvelope({
+      version: GOSSIP_ENVELOPE_VERSION, type: GOSSIP_TYPE_WORKSPACE_PUBLISH, contextGraphId, agentAddress: WALLET.address,
+      timestamp, signature: ethers.getBytes(signature), payload: bytes,
+    });
+    const { applied } = await (node as unknown as Internals).getOrCreateSharedMemoryHandler().handle(envelope, PEER);
     expect(await node.store.hasGraph(rootlessSharedMemoryGraphFromWire(bytes))).toBe(applied);
     return applied;
   }
@@ -272,8 +352,26 @@ describe('content that arrives from a peer', () => {
     await expect(share(node, 'LIBRARY', 'drafts')).resolves.toBe(true);
   });
 
+  it('stays out of the inner graph when the outer one declares the sub-graph later', async () => {
+    const node = await start('core');
+    keep(node, 'library');
+    keep(node, 'library/drafts');
+    await declare(node, 'library');
+    const drafts = contextGraphDataGraphUri('library/drafts');
+    await node.store.insert([
+      { subject: drafts, predicate: DKG_ONTOLOGY.RDF_TYPE, object: 'http://dkg.io/ontology/SubGraph', graph: `${contextGraphDataGraphUri('library')}/_meta` },
+      { subject: drafts, predicate: DKG_ONTOLOGY.SCHEMA_NAME, object: '"drafts"', graph: `${contextGraphDataGraphUri('library')}/_meta` },
+      { subject: drafts, predicate: 'http://dkg.io/ontology/createdBy', object: '"someone"', graph: `${contextGraphDataGraphUri('library')}/_meta` },
+    ]);
+    await expect(share(node, 'library', 'drafts')).resolves.toBe(false);
+    await expect(share(node, 'library/drafts')).resolves.toBe(true);
+    await expect(node.createSubGraph('library', 'drafts')).rejects.toThrow('Invalid sub-graph name "drafts"');
+  });
+
   it('is not published into a name of another graph', async () => {
     const node = await pair();
+    // Without a chain, every node takes publishes in the format that this message has.
+    (node as unknown as { chain: unknown }).chain = new NoChainAdapter();
     const publish = (subGraphName: string) => (node as unknown as Internals).getOrCreateGossipPublishHandler().handlePublishMessage(encodePublishRequest({
       ual: '', nquads: quad('library'), contextGraphId: 'library', kas: [], subGraphName,
       publisherIdentity: new Uint8Array(32), publisherAddress: OWNER, startKAId: 0, endKAId: 0, chainId: 'mock:31337',

@@ -28,7 +28,7 @@ import {
   isProtocolUnsupportedError,
 } from '@origintrail-official/dkg-core';
 
-import { refusesResolvedName } from './context-graph-auto-follow.js';
+import { checkResolvedName, isNameCheckDue, refusesResolvedName } from './context-graph-auto-follow.js';
 import { rememberBounded } from './bounded-map.js';
 import { connectedPeersCoresFirst } from './connected-peers.js';
 import { conflictsWithOwnedContextGraphBinding } from './context-graph-chain-discovery-binding.js';
@@ -285,7 +285,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     // Two different on-chain slots share this name commitment. Merging them
     // would splice two graphs together. Nor may a name become one that belongs to a graph kept here.
     return isBoundElsewhere(this.subscribedContextGraphs.get(contextGraphId), target.onChainId)
-      || refusesResolvedName(this, contextGraphId, target.onChainId, this.contextGraphNamePlaceholder(target.nameHash)?.subscription.subscribed !== true)
+      || refusesResolvedName(this, contextGraphId)
       ? 'binding-conflict'
       : null;
   }
@@ -293,7 +293,8 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
   /** Would adoption still refuse this id for this row (same placeholder, same refusal)? */
   isContextGraphNameRefusalCurrent(this: DKGAgent, target: ContextGraphNameTarget, contextGraphId: string): boolean {
     return this.isContextGraphNameTargetCurrent(target)
-      && this.contextGraphNameAdoptionRefusal(target, contextGraphId) !== null;
+      && this.contextGraphNameAdoptionRefusal(target, contextGraphId) !== null
+      && !isNameCheckDue(this, contextGraphId);
   }
 
   /**
@@ -607,6 +608,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
   ): Promise<boolean> {
     const ctx = createOperationContext('system');
     if (verifyContextGraphNameCandidate(contextGraphId, target.nameHash) !== contextGraphId) return false;
+    if (refusesResolvedName(this, contextGraphId)) await checkResolvedName(this, contextGraphId, target.onChainId);
     const placeholder = this.contextGraphNamePlaceholder(target.nameHash);
     if (placeholder === null) {
       // Already promoted by an earlier answer or an explicit subscribe.

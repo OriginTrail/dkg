@@ -429,7 +429,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     }]);
     const execute = DKGQueryEngine.prototype.query;
     queryExecution.mockImplementationOnce(async (sparql, options) => {
-      // Creating the alias beside its parent is refused, so its stored state is written here.
+      // The parent stores data under this name, so creating the alias is refused; its stored state is written here.
       await agent.store.insert([
         [DKG_ONTOLOGY.RDF_TYPE, DKG_ONTOLOGY.DKG_CONTEXT_GRAPH],
         [DKG_ONTOLOGY.DKG_ACCESS_POLICY, '"private"'],

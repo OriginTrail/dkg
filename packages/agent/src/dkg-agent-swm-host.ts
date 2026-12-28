@@ -1,4 +1,4 @@
-import { refusesResolvedName } from './context-graph-auto-follow.js';
+import { checkResolvedName, refusesResolvedName } from './context-graph-auto-follow.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -2925,12 +2925,16 @@ export class SwmHostModeMethods extends DKGAgentBase {
         wireId: name => this.contextGraphWireId(name),
         nameConflict: () => {
           if (localCgId === numericStr) return false;
-          if (refusesResolvedName(this, localCgId, numericStr, true)) return true;
+          if (refusesResolvedName(this, localCgId)) return true;
           const mapped = this.resolveLocalCgIdByOnChainId(numeric);
           const committed = mapped === null ? undefined : this.subscribedContextGraphs.get(mapped)?.onChainHash;
           return committed !== undefined && this.contextGraphWireId(committed) !== this.contextGraphNameCommitment(localCgId);
         },
       }, retirement);
+    if (localCgId !== numericStr && refusesResolvedName(this, localCgId)) {
+      await checkResolvedName(this, localCgId, numericStr);
+      if (stale() || this.coreHostRecordingsClosed) return 'closed';
+    }
     let write = inspect();
     if (write === 'needs-namespace') {
       const result = await runBoundedOperation(signal => this.resolveHostingNamespace(numericStr, localCgId, signal), {

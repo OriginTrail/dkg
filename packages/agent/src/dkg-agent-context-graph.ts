@@ -9,7 +9,7 @@ import { contextGraphPublishTopic, contextGraphDataGraphUri, contextGraphMetaGra
 import { GraphManager, deleteByPatternWithoutCount, type Quad } from '@origintrail-official/dkg-storage';
 import { classifyContextGraphRegistrationFailure, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, shortRpcText, withRpcUsageSite, type BeforeRegistrationBroadcast, type ContextGraphStorageEntry, type CreateOnChainContextGraphResult } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
-import { assertContextGraphNameFree, assertMayStartContextGraph } from './context-graph-names.js';
+import { assertMayStartContextGraph, assertNewContextGraphNameFree } from './context-graph-names.js';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
 import { replaceContextGraphMetadataFact } from './context-graph-metadata-fact.js';
 import { addExternalAuthorCuratorAsParticipant, isExternalAuthorCurator, isNodeHeldCurator } from './external-author-curator.js';
@@ -116,7 +116,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     if (exists) {
       throw new Error(`Context graph "${opts.id}" already exists`);
     }
-    await admitStoreStep(() => assertContextGraphNameFree(this, opts.id));
+    await admitStoreStep(() => assertNewContextGraphNameFree(this, opts.id, opts.callerAgentAddress));
 
     const hasLocalAccessControl = opts.accessPolicy === LOCAL_ACCESS_CURATED
       || opts.private === true
