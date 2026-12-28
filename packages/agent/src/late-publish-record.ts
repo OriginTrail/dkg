@@ -151,6 +151,7 @@ export async function onePublishAtATime<T>(
   }
 }
 
+export const isPublishRunning = (agent: DKGAgent, kaUal: string): boolean => runtimeOf(agent).running.has(kaUal);
 /** Run a queued publish or a direct update of an asset, unless this node publishes that asset already. */
 export async function runQueuedPublish<T>(agent: DKGAgent, kaUal: string | undefined, publish: () => Promise<T>, merkleRoot?: string): Promise<T> {
   if (kaUal === undefined) return publish();

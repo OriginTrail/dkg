@@ -410,7 +410,7 @@ export {
   type PendingTransactionClearOverride,
   type TargetedLiftJobClearOptions,
 } from './terminal-job-clear.js';
-export { readOpenQueuedTransactions, refuseBesideQueuedTransaction } from './queued-publish-jobs.js';
+export { hasOpenQueuedTransaction, readOpenQueuedTransactions, refuseBesideQueuedTransaction } from './queued-publish-jobs.js';
 export {
   AsyncLiftJobConflictError,
   LiftJobPendingChainProofError,

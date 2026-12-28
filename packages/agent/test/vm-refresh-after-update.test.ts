@@ -1124,7 +1124,7 @@ describe('KnowledgeAssetUpdated nudge (#2858)', () => {
 
     expect(logLines(info)).toEqual([
       `VM refresh: ${kas[0]!.ual} in "${CG}" does not hold its update's root and stages a newer `
-        + 'version; refresh queued in 30s unless that version is promoted first',
+        + 'version; refresh queued in 10s unless that version is promoted first',
     ]);
     expect(internals.vmRefreshQueue.snapshot()).toEqual([expect.objectContaining({
       merkleRoot: ethers.hexlify(rootB),

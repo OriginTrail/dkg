@@ -1199,12 +1199,12 @@ export class DKGAgentBase {
   static readonly VM_REFRESH_ATTEMPT_TIMEOUT_MS = 10 * 60_000;
   /**
    * Delay before refreshing a copy whose workspace already stages a newer
-   * version. The lane that staged it (the publisher's own update, a core's
-   * StorageACK pending-update lane) promotes it within seconds of the
-   * confirmation. On a member nothing does (a curator's shared memory it
-   * recovered after a restart, for example), so then the refresh takes over.
+   * version: mostly another lane promotes it within seconds, and nothing is left
+   * to do. It protects nothing: this node's own update is left alone while it is
+   * open (`isOwnUpdateOpen`), and a core's StorageACK pending-update lane writes
+   * the same chain-verified version under the same lock, whichever comes first.
    */
-  static readonly VM_REFRESH_STAGED_GRACE_MS = 30_000;
+  static readonly VM_REFRESH_STAGED_GRACE_MS = 10_000;
 
   static readonly LIST_CONTEXT_GRAPHS_CACHE_TTL_MS =
     // A full catalogue scan enriches every globally known graph and is

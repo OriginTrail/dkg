@@ -1,6 +1,6 @@
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { TripleStoreAsyncLiftPublisher, readOpenQueuedTransactions, refuseBesideQueuedTransaction, type AsyncLiftPublisherConfig } from '../src/index.js';
+import { TripleStoreAsyncLiftPublisher, hasOpenQueuedTransaction, readOpenQueuedTransactions, refuseBesideQueuedTransaction, type AsyncLiftPublisherConfig } from '../src/index.js';
 import { KA_VM_AUTHOR_ADDRESS, kaVmPublishRequest, stageKnowledgeAssetShareSnapshot } from '../../../scripts/testing/ka-vm-publish.js';
 
 const txHash = `0x${'ab'.repeat(32)}` as const;
@@ -174,4 +174,20 @@ it('names the open transactions of the asset, with their content and the time th
   now += 3_600_000;
   await queue.recordPublishFailure(jobId, { error: new Error('no answer'), failedFromState: 'broadcast', errorPayloadRef: 'urn:error' });
   await expect(read()).resolves.toEqual(sent);
+});
+
+it('finds the open transaction of a version by the UAL of its asset', async () => {
+  const { kaUal, sealMerkleRoot } = kaVmPublishRequest({} as never) as { kaUal: string; sealMerkleRoot: string };
+  const isOpen = (change = {}) => hasOpenQueuedTransaction(store, { contextGraphId: asset.contextGraphId, kaUal, merkleRoot: sealMerkleRoot, ...change });
+  const { queue, jobId } = await queueWith({ execute: async ({ publishOptions }) => {
+    await publishOptions.onBeforeBroadcast!({ txHash, operationKind: 'create' } as never);
+    throw new Error('timed out');
+  } });
+  expect(await isOpen()).toBe(false);
+  await queue.processNext('wallet');
+  expect(await isOpen()).toBe(true);
+  expect([await isOpen({ kaUal: `${kaUal}0` }), await isOpen({ merkleRoot: `0x${'99'.repeat(32)}` }), await isOpen({ contextGraphId: 'other' })])
+    .toEqual([false, false, false]);
+  await queue.recordPublishFailure(jobId, { error: new Error('no answer'), failedFromState: 'broadcast', errorPayloadRef: 'urn:error' });
+  expect(await isOpen()).toBe(true);
 });

@@ -33,6 +33,21 @@ export async function readOpenQueuedTransactions(
   }));
 }
 
+/** Has a queued publish of this version of the asset such a transaction? The asset is known by its UAL alone. */
+export async function hasOpenQueuedTransaction(
+  store: TripleStore, asset: Pick<KnowledgeAssetVmPublishRequest, 'contextGraphId'> & { readonly kaUal: string; readonly merkleRoot: string },
+): Promise<boolean> {
+  const jobs = new LiftJobStoreSelectors(store, DEFAULT_CONTROL_GRAPH_URI, job => job);
+  const bare = (root?: string) => root?.toLowerCase().replace(/^0x/, '');
+  for (const status of ['broadcast', 'included', 'failed'] as const) {
+    const ofGraph = await jobs.list({ status, contextGraphId: asset.contextGraphId }, { source: 'publisher.vmRefresh.queuedJobs' });
+    if (ofGraph.filter(hasOpenTransaction).some(({ request }) => isKnowledgeAssetVmPublishJobRequest(request)
+      && request.knowledgeAssetVmPublish.kaUal === asset.kaUal
+      && bare(request.knowledgeAssetVmPublish.sealMerkleRoot) === bare(asset.merkleRoot))) return true;
+  }
+  return false;
+}
+
 /**
  * For a publish that has no job itself: throws while a queued publish of the
  * same version has a transaction out whose fate is open, because a second one

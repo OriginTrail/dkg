@@ -11,8 +11,8 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { MockChainAdapter, buildKnowledgeAssetUal, normalizeKnowledgeAssetUpdateIdentity } from '@origintrail-official/dkg-chain';
-import { MemoryLayer, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { MockChainAdapter, buildKnowledgeAssetUal, createRpcTimeoutError, normalizeKnowledgeAssetUpdateIdentity } from '@origintrail-official/dkg-chain';
+import { MemoryLayer, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import {
   computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata, readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead,
@@ -21,12 +21,14 @@ import { GraphManager, type Quad } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
 import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
+import { runQueuedPublish } from '../src/late-publish-record.js';
 import { materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
 import { VmLearnedRoots, vmLearnedRootsOf } from '../src/vm-learned-roots.js';
 import { VmRefreshQueue } from '../src/vm-refresh.js';
 
 const CG = '501';
-const AUTHOR = '0x00000000000000000000000000000000000a0701';
+const wallet = new ethers.Wallet(`0x${'42'.repeat(32)}`);
+const AUTHOR = wallet.address.toLowerCase();
 const PUBLISHER = '0x2222222222222222222222222222222222222222';
 const PEER = '12D3KooWLearnedRootPeer';
 const kaId = packKnowledgeAssetIdFromIdentity({ agentAddress: AUTHOR, kaNumber: 7n });
@@ -253,6 +255,113 @@ describe('a confirmed copy whose asset the chain has named another root for', ()
     expect(lines('waits for the event of its update: the store is busy')).toHaveLength(1);
     await event(2);
     expect([await held(), fetches.mock.calls.length]).toEqual([2, 2]);
+  });
+});
+
+describe('a refresh beside an update that this node publishes itself', () => {
+  const TX = `0x${'e1'.repeat(32)}`;
+  /** The holder of version 1 sends version 2 with `agent.update`. `whileOpen` runs once the chain has it, and before the node knows. */
+  async function ownUpdate(whileOpen: () => Promise<void>, timesOut = false) {
+    const member = await startMember();
+    const { node, state } = member;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await member.store(1);
+    Object.assign(node, { _resolveInlineEncryption: async () => ({}), createV10UpdateACKProvider: () => undefined, getContextGraphOnChainId: async () => CG });
+    const { chain } = node;
+    chain.getEvmChainId = async () => 31337n;
+    chain.getKnowledgeAssetsLifecycleAddress = async () => `0x${'11'.repeat(20)}`;
+    chain.getKnowledgeAssetOwner = async () => wallet.address;
+    chain.updateKnowledgeCollectionV10 = async (params: { onBroadcast?: (tx: unknown) => Promise<void> }) => {
+      await params.onBroadcast?.({ txHash: TX });
+      Object.assign(state, { onChain: 2, head: 101, viewBlock: 101 });
+      if (timesOut) throw createRpcTimeoutError('no receipt in time', { txHash: TX });
+      await whileOpen.call(undefined);
+      return { success: true, hash: TX, blockNumber: 101, txIndex: 0, publisherAddress: wallet.address };
+    };
+    const typed = buildUpdateAuthorAttestationTypedData({ chainId: 31337n, kav10Address: `0x${'11'.repeat(20)}`, kaId,
+      newMerkleRoot: rootOf(2), authorAddress: wallet.address, schemeVersion: 1 });
+    const signature = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
+    const send = () => node.update(kaId, CG, contentOf(2).map((quad) => ({ ...quad, graph: '' })), [], { accessPolicy: 'ownerOnly', precomputedUpdateAttestation: {
+      expectedNewMerkleRoot: rootOf(2), authorAddress: wallet.address, schemeVersion: 1,
+      signature: { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) } } });
+    const copy = async () => {
+      const read = await readConfirmedGraphKnowledgeAssetMetadataEnvelope(node.store, { contextGraphId: CG, ual });
+      return read.state === 'confirmed' ? [Number(read.envelope.assertionVersion), read.envelope.transactionHash] : undefined;
+    };
+    /** The refresh gets a turn after `seconds`. */
+    const after = async (seconds: number) => {
+      vi.setSystemTime(Date.now() + seconds * 1_000);
+      node.startVmRefreshWorker(CG, CG, () => true);
+      await node.vmRefreshWorkers.get(CG);
+    };
+    return { ...member, send, copy, after };
+  }
+
+  it('leaves the asset alone for as long as the update takes, and finds its copy afterwards', async () => {
+    const seen: unknown[] = [];
+    const own: Awaited<ReturnType<typeof ownUpdate>> = await ownUpdate(async () => {
+      expect(await own.event(2, 101)).toHaveLength(1);
+      const reads = own.rootReads.mock.calls.length + own.viewReads.mock.calls.length;
+      // Past the wait for a staged version, and far past it.
+      for (const seconds of [11, 61, 121, 241, 481, 961, 1_921]) {
+        await own.after(seconds);
+        seen.push([...(await own.copy())!, own.rootReads.mock.calls.length + own.viewReads.mock.calls.length - reads]);
+      }
+    });
+    await expect(own.send()).resolves.toMatchObject({ status: 'confirmed' });
+    expect(seen).toEqual(Array.from({ length: 7 }, () => [1, undefined, 0]));
+    // The copy is the one that the update wrote, with its transaction.
+    expect(await own.copy()).toEqual([2, TX]);
+    expect(own.lines('this node publishes the update itself')).toHaveLength(7);
+    await own.after(3_600);
+    expect([await own.copy(), own.node.vmRefreshQueue.size, own.fetches.mock.calls.length]).toEqual([[2, TX], 0, 0]);
+  });
+
+  it('leaves a sent transaction to the lane that records it for a quarter of an hour, then brings the version itself', async () => {
+    const own = await ownUpdate(async () => {}, true);
+    await expect(own.send()).rejects.toMatchObject({ txHash: TX });
+    await own.event(2, 101);
+    for (const seconds of [11, 61, 121, 241, 481]) {
+      await own.after(seconds);
+      expect(await own.copy()).toEqual([1, undefined]);
+    }
+    await own.after(961);
+    expect((await own.copy())![0]).toBe(2);
+  });
+
+  it('gives way when the update starts while the refresh is under way', async () => {
+    const { node, state, store, answers, event, pass, held, lines } = await startMember();
+    await store(1);
+    state.onChain = 2;
+    let end = () => {};
+    const update = new Promise<void>((resolve) => { end = resolve; });
+    let running: Promise<void> | undefined;
+    answers.splice(0, 1, async () => { running = runQueuedPublish(node as DKGAgent, ual, () => update); });
+    await event(2);
+    await pass();
+    expect(lines('this node has begun to publish the asset itself')).toHaveLength(1);
+    expect(node.vmRefreshQueue.snapshot()).toMatchObject([{ failures: 1 }]);
+    end();
+    await running;
+    expect(await held()).toBe(1);
+  });
+
+  it('and a core that holds the confirmation copy end with the same version, whichever comes first', async () => {
+    const candidate = { operationSubject: 'urn:op', namespace: CG, kaUal: ual, assertionVersion: 2n, signedAtMs: 0, contextGraphId: CG, registered: true };
+    for (const refreshFirst of [true, false]) {
+      const { node, state, store, stage, event, held, fetches } = await startMember();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      await store(1);
+      await stage(2);
+      Object.assign(state, { onChain: 2, head: 101, viewBlock: 101 });
+      await event(2, 101);
+      const refresh = async () => { vi.setSystemTime(Date.now() + 11_000); node.startVmRefreshWorker(CG, CG, () => true); await node.vmRefreshWorkers.get(CG); };
+      const promote = async () => expect(await node.reconcileStorageAckCopy(candidate, CG)).toBe(true);
+      for (const step of refreshFirst ? [refresh, promote] : [promote, refresh]) { await step(); expect(await held()).toBe(2); }
+      expect([node.vmRefreshQueue.size, fetches.mock.calls.length]).toEqual([0, 0]);
+      vi.useRealTimers();
+      await node.stop();
+    }
   });
 });
 

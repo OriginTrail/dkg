@@ -318,6 +318,8 @@ import {
 import { saveVmReconcileProgress, vmExchangePremises, vmReconcileSubscriptionTargetHolds } from './internal/vm-reconcile-held-target.js';
 import { forgetVmRecoverySize, forgetVmRecoverySizes, vmRecoverySizingReader } from './vm-recovery-size-memory.js';
 import { forgetVmLearnedRoots, vmLearnedRootsOf } from './vm-learned-roots.js';
+import { isOwnUpdateOpen } from './own-update-open.js';
+import { isPublishRunning } from './late-publish-record.js';
 import { planVmRecoveryTransport, VmRecoveryTransportPreparation, VM_EXACT_MICROBATCH_LIMITS } from './vm-recovery-transport-plan.js';
 import { EXACT_BATCH_STREAM_PROTOCOL } from './sync/exact-batch-stream-contract.js';
 import { exactBatchStreamUnsupported } from './sync/exact-batch-stream-capability.js';
@@ -3817,6 +3819,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (!target.checkVersion && local.merkleRoot === target.merkleRoot) {
       return { outcome: 'current', detail: 'the copy holds the update root' };
     }
+    if (await isOwnUpdateOpen(this, target, local.staged)) {
+      return { outcome: 'retry', retryReason: 'own-update', detail: 'this node publishes the update itself and has not recorded it yet' };
+    }
     if (typeof this.chain.getLatestMerkleRoot !== 'function') {
       return { outcome: 'not-applicable', detail: 'the chain adapter reads no latest root' };
     }
@@ -3846,7 +3851,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     let result: ContextGraphAssetFetchResult;
     try {
       result = await this.runExactAssetFetchForContextGraph(target.localCgId, [target.ual], {
-        isCurrent: () => isTargetCurrent() && !signal?.aborted,
+        isCurrent: () => isTargetCurrent() && !signal?.aborted && !isPublishRunning(this, target.ual),
         ...(signal ? { signal } : {}),
         expectedOnChainId: onChainId,
         maxPeers: DKGAgentBase.VM_RECONCILE_EXACT_PEER_MAX,
@@ -3873,6 +3878,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (err instanceof ExactAssetVersionBehindError) {
         return { outcome: 'retry', retryReason: 'chain-behind', detail: err.message };
       }
+      if (isPublishRunning(this, target.ual)) return { outcome: 'retry', retryReason: 'own-update', detail: 'this node has begun to publish the asset itself' };
       throw err;
     }
     const status = result.items[0]?.status;

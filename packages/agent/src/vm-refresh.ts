@@ -66,7 +66,7 @@ export type VmRefreshDue = VmRefreshTarget & { readonly failures: number };
  */
 export type VmRefreshOutcome = 'current' | 'refreshed' | 'not-applicable' | 'retry';
 
-type RetryReason = 'timeout' | 'failed' | 'chain-behind' | 'version-unavailable' | 'no-current-copy';
+type RetryReason = 'timeout' | 'failed' | 'chain-behind' | 'version-unavailable' | 'no-current-copy' | 'own-update';
 
 interface GraphPressure {
   graphHash: string;
