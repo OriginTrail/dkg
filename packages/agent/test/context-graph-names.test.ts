@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, contextGraphDataGraphUri } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -64,6 +65,15 @@ describe('the context graph that owns a stored name', () => {
       { subject: uri, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: '"public"', graph: ontology },
     ]);
     node.setContextGraphSubscription(id, { name: 'Public graph', subscribed: true, synced: true, metaSynced: true });
+  }
+
+  /** A private context graph with its own records, which an earlier version created or joined here. */
+  async function storePrivate(node: DKGAgent, id: string, member: string, kept = true): Promise<void> {
+    const uri = contextGraphDataGraphUri(id);
+    await node.store.insert([
+      [DKG_ONTOLOGY.RDF_TYPE, DKG_ONTOLOGY.DKG_CONTEXT_GRAPH], [DKG_ONTOLOGY.DKG_ACCESS_POLICY, '"private"'], [DKG_ONTOLOGY.DKG_ALLOWED_AGENT, `"${member}"`],
+    ].map(([predicate, object]) => ({ subject: uri, predicate: predicate!, object: object!, graph: `${uri}/_meta` })));
+    node.setContextGraphSubscription(id, { name: id, subscribed: kept, synced: true, metaSynced: true });
   }
 
   const childGraphs = [
@@ -212,6 +222,63 @@ describe('the context graph that owns a stored name', () => {
     expect(remove).not.toHaveBeenCalled();
   });
 
+  describe('announced or left inside a registered graph on a Core', () => {
+    const DATA = 'org/data';
+    /** A Core with the registered public `org`, and marked content under the name of its sub-graph `data`. */
+    async function startCore(): Promise<DKGAgent> {
+      const node = await start();
+      const chain = new MockChainAdapter('mock:31337', undefined, { initialContextGraphId: 60n });
+      await chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash: ethers.id('org').toLowerCase() } as never);
+      Object.assign(node as unknown as { chain: unknown; config: { nodeRole: string } }, { chain }).config.nodeRole = 'core';
+      await keepPublic(node, 'org');
+      node.setContextGraphSubscription('org', { ...node.getSubscribedContextGraphs().get('org')!, onChainId: '60' });
+      await node.store.insert(['', '/_shared_memory'].map((part) => marker(`urn:names:data${part}`, `${contextGraphDataGraphUri(DATA)}${part}`)));
+      return node;
+    }
+    const byId = { contextGraphId: DATA };
+    const asSubGraph = { contextGraphId: 'org', subGraphName: 'data' };
+
+    it.each([['left or only listed', false], ['followed as a member', true]])('is read under its own policy when it is private and %s', async (_label, kept) => {
+      const node = await startCore();
+      await storePrivate(node, DATA, OWNER, kept);
+      for (const scope of [byId, asSubGraph]) for (const extra of [{}, { includeSharedMemory: true }]) {
+        await expect(read(node, SELECT, { ...scope, ...extra, callerAgentAddress: OTHER })).resolves.toEqual([]);
+      }
+      await expect(read(node, SELECT, { ...byId, callerAgentAddress: OWNER })).resolves.toEqual(['urn:names:data']);
+    });
+
+    it('is read under its own policy as soon as its records arrive', async () => {
+      const node = await startCore();
+      node.setContextGraphSubscription(DATA, { name: DATA, subscribed: true, synced: false });
+      await expect(read(node, SELECT, { ...asSubGraph, callerAgentAddress: OTHER })).resolves.toEqual(['urn:names:data']);
+      await storePrivate(node, DATA, OWNER);
+      for (const scope of [byId, asSubGraph]) await expect(read(node, SELECT, { ...scope, callerAgentAddress: OTHER })).resolves.toEqual([]);
+    });
+
+    it('is private with a list of members and no policy, and not with a public one', async () => {
+      const node = await startCore();
+      const uri = contextGraphDataGraphUri(DATA);
+      const fact = (predicate: string, object: string) => ({ subject: uri, predicate, object, graph: `${uri}/_meta` });
+      node.setContextGraphSubscription(DATA, { name: DATA, subscribed: false, synced: false });
+      await node.store.insert([fact(DKG_ONTOLOGY.RDF_TYPE, DKG_ONTOLOGY.DKG_CONTEXT_GRAPH), fact(DKG_ONTOLOGY.DKG_ALLOWED_AGENT, `"${OWNER}"`)]);
+      await expect(read(node, SELECT, { ...asSubGraph, callerAgentAddress: OTHER })).resolves.toEqual([]);
+      await node.store.insert([fact(DKG_ONTOLOGY.DKG_ACCESS_POLICY, '"public"')]);
+      await expect(read(node, SELECT, { ...asSubGraph, callerAgentAddress: OTHER })).resolves.toEqual(['urn:names:data']);
+    });
+
+    it('changes nothing for the readers of the registered graph when only the public catalogue calls it private', async () => {
+      const node = await startCore();
+      const uri = contextGraphDataGraphUri(DATA);
+      const catalogue = [contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY), contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.AGENTS), `${uri}/_catalog`];
+      await node.store.insert(catalogue.flatMap((graph) => [
+        { subject: uri, predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph },
+        { subject: uri, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: '"private"', graph },
+      ]));
+      node.setContextGraphSubscription(DATA, { name: DATA, subscribed: true, synced: false });
+      for (const scope of [byId, asSubGraph]) await expect(read(node, SELECT, { ...scope, callerAgentAddress: OTHER })).resolves.toEqual(['urn:names:data']);
+    });
+  });
+
   describe('named as an id', () => {
     it('is read under the policy of the kept graph it lies in', async () => {
       const node = await start();
@@ -260,7 +327,8 @@ describe('the context graph that owns a stored name', () => {
       const draft = `${PARENT}/assertion/${OWNER}/plan`;
       await node.store.insert([marker('urn:names:draft', contextGraphDataGraphUri(draft))]);
       for (const id of [draft, `${PARENT}/assertion`, `${PARENT}/context`, `${PARENT}/context/7`, `${PARENT}/draft`, `${PARENT}/notes/assertion`]) {
-        await expect(createPrivateAs(node, id, OWNER), id).rejects.toThrow(`Context graph "${id}" already exists`);
+        const isPart = id === draft || id.endsWith('/7');
+        await expect(createPrivateAs(node, id, OWNER), id).rejects.toThrow(isPart ? `"${id}" has the form of a draft` : `Context graph "${id}" already exists`);
         await expect(node.resolveContextGraphSubscriptionBootstrapAuthority(id), id).resolves.toMatchObject({ outcome: 'denied' });
       }
       // The words are whole segments.
@@ -271,7 +339,7 @@ describe('the context graph that owns a stored name', () => {
     it.each([['the draft itself', `assertion/${OWNER}/plan`], ['the word before it', 'assertion'], ['a numbered part', 'context/7']])(
       'gives no way into a graph that is created later, with the id of %s', async (_label, path) => {
         const node = await start();
-        await createPrivateAs(node, `library/${path}`, OTHER);
+        await storePrivate(node, `library/${path}`, OTHER);
         await createPrivate(node, 'library');
         const part = path === 'assertion' ? `assertion/${OWNER}/plan` : path;
         await node.store.insert([marker('urn:names:part', contextGraphDataGraphUri(`library/${part}`))]);
@@ -279,6 +347,15 @@ describe('the context graph that owns a stored name', () => {
         if (path === 'assertion') reads.push({ contextGraphId: 'library/assertion', subGraphName: OWNER } as never);
         for (const scope of reads) await expect(read(node, SELECT, { ...scope, callerAgentAddress: OTHER })).resolves.toEqual([]);
       });
+
+    it('is refused with an id that has the form of a draft or a numbered part, also when nothing is around it', async () => {
+      const node = await start();
+      for (const id of [`acme/assertion/${OWNER}/plan`, 'acme/context/2024', 'acme/context/2024/notes']) {
+        await expect(createPublic(node, id), id).rejects.toThrow('Choose an id without that part, for example with "-" in place of "/"');
+        await expect(node.contextGraphExists(id)).resolves.toBe(false);
+      }
+      for (const id of ['acme/context-2024', 'acme/context/notes', 'acme/assertion/plan']) await createPublic(node, id);
+    });
 
     it('says what to do to a caller who may know the graph around it, and to nobody else', async () => {
       const node = await start();

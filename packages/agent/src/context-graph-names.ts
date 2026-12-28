@@ -6,7 +6,7 @@ import {
 import { hasSubGraphRegistration } from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
-import { isKnownContextGraphUri } from './context-graph-classification.js';
+import { isKnownContextGraphUri, isPrivateInOwnMeta } from './context-graph-classification.js';
 import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
@@ -26,6 +26,7 @@ import { resolveRfc64WalletNamespaceOwnerV1 } from './rfc64/unregistered-authori
  *   graph's drafts or numbered parts; on a Core also when it is not registered on chain and that
  *   graph is. A Core follows announcements by itself, so an announcement alone never takes a name
  *   from a registration. A graph created here, or that an agent here was approved to join, stays.
+ *   What the store holds of a private graph is still read under that graph's own policy only.
  */
 interface ContextGraphNameState {
   readonly store: TripleStore;
@@ -120,6 +121,18 @@ async function isDeclaredInStore(agent: object, contextGraphId: string): Promise
   return false;
 }
 
+/**
+ * Whether the store declares a graph whose own policy governs what is stored under its id. An id that
+ * gives way has one only as a private graph, by the records of its own that a member receives.
+ */
+async function keepsOwnPolicy(agent: object, contextGraphId: string): Promise<boolean> {
+  if (!givesWayToOuter(agent, contextGraphId)) return isDeclaredInStore(agent, contextGraphId);
+  // Asked each time: the records of an id that memory has a row for can still arrive.
+  const { store } = stateOf(agent);
+  const uri = contextGraphDataGraphUri(contextGraphId);
+  return await isKnownContextGraphUri(store, uri) && await isPrivateInOwnMeta(store, uri);
+}
+
 function* prefixesOf(name: string): Iterable<string> {
   for (let end = name.indexOf('/'); end >= 0; end = name.indexOf('/', end + 1)) yield name.slice(0, end);
   yield name;
@@ -151,7 +164,7 @@ export async function readsForeignSubGraph(
   // Names that can't be a sub-graph's are refused where the query is checked.
   if (!subGraphName || !validateSubGraphName(subGraphName).valid || !validateContextGraphId(contextGraphId).valid) return false;
   return await resolveForeignSubGraphOwner(agent, contextGraphId, subGraphName) !== undefined
-    || (!givesWayToOuter(agent, `${contextGraphId}/${subGraphName}`) && await isDeclaredInStore(agent, `${contextGraphId}/${subGraphName}`));
+    || await keepsOwnPolicy(agent, `${contextGraphId}/${subGraphName}`);
 }
 
 /** What an id that lies under a kept context graph names: that graph, and whether a sub-graph of it. */
@@ -174,7 +187,7 @@ export async function resolveGoverningContextGraph(
   const segments = contextGraphId.slice(owner.length + 1).split('/');
   const namesSubGraph = !segments.some(isStoredNameWord);
   // A graph that only the store still declares keeps its own policy.
-  if (namesSubGraph && !givesWayToOuter(agent, contextGraphId) && await isDeclaredInStore(agent, contextGraphId)) return undefined;
+  if (namesSubGraph && await keepsOwnPolicy(agent, contextGraphId)) return undefined;
   return { contextGraphId: owner, namesSubGraph };
 }
 
@@ -263,8 +276,15 @@ export async function assertContextGraphNameFree(agent: object, contextGraphId: 
   if (await namesSubGraphHere(agent, contextGraphId)) throw new Error(`Context graph "${contextGraphId}" already exists`);
 }
 
-/** As {@link assertContextGraphNameFree}, and says what to do to a creator who may know the outer graph. */
+/**
+ * As {@link assertContextGraphNameFree}, and says what to do to a creator who may know the outer graph.
+ * No new id may have the form of a draft or a numbered part, whether or not a graph around it is here.
+ */
 export async function assertNewContextGraphNameFree(agent: object, contextGraphId: string, caller: string | undefined): Promise<void> {
+  if (storedPartStart(contextGraphId) >= 0) {
+    throw new Error(`Invalid context graph ID: "${contextGraphId}" has the form of a draft ("assertion/<agent>/<name>") or a numbered part `
+      + '("context/<number>") of another context graph. Choose an id without that part, for example with "-" in place of "/"');
+  }
   const outerId = await resolveOuterContextGraph(agent, contextGraphId);
   if (outerId === undefined || !await usesStoredName(agent, outerId, contextGraphId)) return;
   const refusal = `Context graph "${contextGraphId}" already exists`;
