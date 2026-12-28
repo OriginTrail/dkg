@@ -16,7 +16,9 @@
  * added later.
  */
 
-import type { ContextGraphBindingState, ContextGraphBindingTarget } from '../context-graph-binding-state.js';
+import {
+  localContextGraphIdMatchesCommittedNameHash, type ContextGraphBindingState, type ContextGraphBindingTarget,
+} from '../context-graph-binding-state.js';
 import {
   contextGraphSubscriptionRowsEqual, contextGraphSubscriptionSyncPremisesEqual, isContextGraphSubscriptionStoredAgain,
 } from '../context-graph-subscription-policy.js';
@@ -51,6 +53,13 @@ export function vmReconcileSubscriptionTargetHolds(
       ...captured, onChainId: target.onChainId,
       onChainHash: captured.onChainHash ?? (current.onChainHash === undefined ? undefined : target.nameHash),
     };
+  } else if (
+    captured.onChainHash === undefined && current.onChainHash !== undefined
+    && localContextGraphIdMatchesCommittedNameHash(localCgId, current.onChainHash, () => false)
+  ) {
+    // A subscribe that knew the id stored it without the name hash, and the scan of
+    // the chain adds it. It is the hash of the name the pass works under all along.
+    captured = { ...captured, onChainHash: current.onChainHash };
   }
   return contextGraphSubscriptionRowsEqual(withoutBookkeeping(captured), withoutBookkeeping(current));
 }
