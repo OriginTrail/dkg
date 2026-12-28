@@ -6,6 +6,7 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { settleUnconfirmedPublishes } from './late-publish-record.js';
 import { repairSampledCatalog } from './sampled-catalog-repair.js';
+import { vmReconcileAwaitedGraphsFor } from './internal/vm-reconcile-awaited-graphs.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import { SYSTEM_CONTEXT_GRAPHS, createOperationContext } from '@origintrail-official/dkg-core';
 
@@ -124,11 +125,20 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   }
 
   /**
+   * The same at the subscribe itself. The catch-up can take half a minute, as it
+   * reads the chain too, and most of it doesn't matter to the assets. A pass goes
+   * on when the catch-up confirms the graph's row, so it need not wait for that.
+   */
+  requestVmReconcilePassAtSubscribe(this: DKGAgent, contextGraphId: string): boolean {
+    return this.requestVmReconcilePassAfterSubscribe(contextGraphId);
+  }
+
+  /**
    * Ask once for a pass of a graph the user has just subscribed this node to.
    * The assets already published in it set off no chain event any more, so
    * without this they arrive only when the periodic sweep reaches the graph.
-   * Call it after the subscription's catch-up: a pass works on the graph's row
-   * as it found it, and a catch-up that stores the row again stops the pass.
+   * Call it after the subscription's catch-up: a pass that began before it can
+   * have found the graph not ready, or been stopped by what the catch-up stored.
    * Not for subscriptions restored at a node's start (see
    * VM_RECONCILE_STARTUP_MAX_DELAY_MS).
    *
@@ -136,8 +146,12 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
    * looking a name up on chain stays with the sweep. The pass goes through the
    * bounded queue and makes the same checks as any other. Never throws. False
    * when no pass was queued: the graph then waits for the sweep.
+   *
+   * Until its assets are here, for two minutes from this call at most, the graph's
+   * passes may read the chain with requests nothing else needs (see the awaited graphs).
    */
   requestVmReconcilePassAfterSubscribe(this: DKGAgent, contextGraphId: string): boolean {
+    vmReconcileAwaitedGraphsFor(this).subscribed(contextGraphId);
     return this.requestVmReconcilePass(contextGraphId, (scheduling) => scheduling.triggerLive(contextGraphId));
   }
 
