@@ -619,8 +619,8 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
       // Leave both rows alone (see contextGraphNameAdoptionRefusal).
       this.log.warn(
         ctx,
-        `Not adopting "${contextGraphId}" for ${target.nameHash.slice(0, 18)}…: the cleartext row is bound to `
-        + `on-chain ${cleartextRow?.onChainId}, the name-hash row to ${target.onChainId}`,
+        `Not adopting "${contextGraphId}" for ${target.nameHash.slice(0, 18)}…: ${isBoundElsewhere(cleartextRow, target.onChainId)
+          ? `the cleartext row is bound to on-chain ${cleartextRow?.onChainId}` : 'its names belong to a context graph kept here'}, the name-hash row is bound to ${target.onChainId}`,
       );
       return false;
     }

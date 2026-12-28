@@ -28,6 +28,10 @@ interface Internals {
   getOrCreateSharedMemoryHandler(): { handle(data: Uint8Array, from: string): Promise<{ applied: boolean; reason?: string }> };
   getOrCreateGossipPublishHandler(): { handlePublishMessage(data: Uint8Array, contextGraphId: string): Promise<void> };
   config: { networkIdentity?: { chainId: string } };
+  chain: MockChainAdapter;
+  log: { warn(ctx: unknown, message: string): void };
+  contextGraphNameAdoptionRefusal(target: { nameHash: string; onChainId: string }, id: string): string | null;
+  adoptVerifiedContextGraphCleartext(target: { nameHash: string; onChainId: string }, id: string, source: string): Promise<boolean>;
 }
 
 let agent: DKGAgent | undefined;
@@ -171,6 +175,30 @@ describe('a Core that discovers a context graph', () => {
   it('keeps an Edge from following anything, as before', async () => {
     const node = await start('edge');
     for (const id of ['plain', `${OWNER}/library/drafts`]) expect(await discover(node, id, { creator: OWNER, onChainId: '5' })).toBe(false);
+  });
+
+  it.each([
+    ['inside a kept graph', 'library/drafts', 'binding-conflict', 'namespace-conflict'],
+    ['beside it', 'other/drafts', null, 'recorded'],
+  ])('hosts, and gives a graph known by its name hash, an id %s only when the name is free', async (_label, id, refusal, hosted) => {
+    const node = await start('core');
+    keep(node, 'library', { onChainId: '4' });
+    const internals = node as unknown as Internals;
+    const nameHash = ethers.id(id).toLowerCase();
+    node.setContextGraphSubscription(nameHash, { subscribed: true, synced: false, onChainHash: nameHash, onChainId: '9' });
+    const target = { nameHash, onChainId: '9' };
+    expect(internals.contextGraphNameAdoptionRefusal(target, id)).toBe(refusal);
+    const chain = new MockChainAdapter('mock:31337', undefined, { initialContextGraphId: 12n });
+    await chain.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash } as never);
+    internals.chain = chain;
+    await expect(node.recordCoreHostedPublicCg('12', id, { namespaceVerified: true, nudge: false })).resolves.toBe(hosted);
+    expect(node.getSubscribedContextGraphs().get(id)?.coreHosted === true).toBe(hosted === 'recorded');
+    if (refusal !== null) {
+      const warn = vi.spyOn(internals.log, 'warn');
+      await expect(internals.adoptVerifiedContextGraphCleartext(target, id, 'local-store')).resolves.toBe(false);
+      expect(warn.mock.calls.map(([, message]) => String(message))).toEqual([expect.stringContaining('its names belong to a context graph kept here')]);
+      expect(node.getSubscribedContextGraphs().has(id)).toBe(false);
+    }
   });
 
   it('does not let a name-hash row become an id in the names of a kept graph', () => {
