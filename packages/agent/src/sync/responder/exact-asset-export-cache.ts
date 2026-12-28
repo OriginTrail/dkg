@@ -654,12 +654,12 @@ export function createBoundedExactAssetExportCache(params: {
         const encoded = createEncodedResponseLease({ metadata: metaBytes, body, plainBytes, identity: rows.identity,
           wholePayloadExports: rows.wholePayloadExports ?? 1, encodingDurationMs }, {
           assertCurrent: () => rows.assertCurrent(), release: () => rows.release(),
-          tryPublish: () => {
-            if (!source.canRetainNow()) return 'later';
+          mayPublish: () => source.canRetainNow(),
+          publish: source.reusable ? () => {
             retainEncoded(key, body, plainBytes, rows.identity);
             // Disk publication must not alias the caller's mutable response buffer.
-            return params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes }) ?? 'done';
-          },
+            return params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes });
+          } : undefined,
         }, { changed, invalid });
         transferred = true;
         return encoded;
