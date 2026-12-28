@@ -96,6 +96,8 @@ export interface ExactAssetExportRequest {
    * Trusted local authority read for legacy metadata with no KA accessPolicy.
    * Absence stays strict by default. Every metadata fence reads authority again;
    * explicit policy or private commitments can never use this exception.
+   * A fence also asks when other metadata of the graph was written meanwhile.
+   * Without it, any such write ends the lease.
    */
   readonly authorizeMissingAccessPolicy?: () => Promise<boolean>;
 }
@@ -139,6 +141,15 @@ interface VerifiedMetadata {
   readonly envelope: ConfirmedGraphKnowledgeAssetMetadataEnvelope;
   readonly metaGraph: string;
   readonly bindings: readonly ResponderAssetMetadataBinding[];
+}
+
+/** Null: the store does not count its writes. */
+interface SourceRevision {
+  /** Writes to the asset's own graph. Cached copies are bound to it. */
+  readonly key: string | null;
+  /** Writes to the metadata of the whole graph, so of all its assets. */
+  readonly metadata: number | null;
+  readonly reusable: boolean;
 }
 
 interface EncodedEntry {
@@ -344,22 +355,34 @@ export function createBoundedExactAssetExportCache(params: {
     return { identity, envelope: parsed.envelope, metaGraph, bindings: metadata.bindings };
   };
 
-  const sourceRevision = (graph: string, metaGraph: string): { key: string | null; reusable: boolean } => {
-    if (!revisions) return { key: null, reusable: true };
+  const sourceRevision = (graph: string, metaGraph: string): SourceRevision => {
+    if (!revisions) return { key: null, metadata: null, reusable: true };
     const meta = revisions.getWriteRevision(metaGraph);
     const body = revisions.getWriteRevision(graph);
     // An indeterminate remote write never proves quiescence. Keep its token
     // as a local-write fence, but only fresh count/root-verified assertion
     // bytes may be served: neither row nor encoded caches may replay it.
-    return { key: JSON.stringify([meta.generation, body.generation, meta.stable, body.stable]),
+    return { key: JSON.stringify([body.generation, body.stable]), metadata: meta.generation,
       reusable: meta.stable && body.stable };
+  };
+  /**
+   * The metadata graph holds the rows of every asset, so its counter moves whenever
+   * the node publishes another one. The rows of this asset are read afresh here. What
+   * else a write there can have changed is whether the graph is public: ask that again.
+   */
+  const assertSourceCurrent = async (request: ExactAssetExportRequest, identity: string, source: SourceRevision): Promise<void> => {
+    const after = await readMetadata(request, { ...request, expectedIdentity: identity });
+    const now = after && sourceRevision(request.graph, after.metaGraph);
+    if (!now || now.key !== source.key) throw changed();
+    if (now.metadata !== source.metadata && (await request.authorizeMissingAccessPolicy?.()) !== true) throw changed();
+    throwIfAborted(request.signal);
   };
 
   const lease = (
     entry: ExportEntry,
     keep: boolean,
     request: ExactAssetExportRequest,
-    revision: string | null,
+    source: SourceRevision,
     wholePayloadExports: 0 | 1,
   ): ExactAssetExportLease | null => {
     const response = reserveResponseLease(entry, Symbol('exact-export-response'));
@@ -373,9 +396,7 @@ export function createBoundedExactAssetExportCache(params: {
       wholePayloadExports,
       async assertCurrent() {
         if (response.released) throw changed();
-        const metadata = await readMetadata(request, { ...request, expectedIdentity: entry.identity });
-        if (!metadata || sourceRevision(request.graph, metadata.metaGraph).key !== revision) throw changed();
-        throwIfAborted(request.signal);
+        await assertSourceCurrent(request, entry.identity, source);
       },
       release() {
         response.release(() => {
@@ -402,7 +423,8 @@ export function createBoundedExactAssetExportCache(params: {
       const metadata = knownMetadata ?? await readMetadata(request, request);
       if (!knownMetadata) observeStage('export-metadata-before', stageStarted);
       if (!metadata) return null;
-      const { key: revision, reusable } = sourceRevision(request.graph, metadata.metaGraph);
+      const source = sourceRevision(request.graph, metadata.metaGraph);
+      const { key: revision, reusable } = source;
       const key = JSON.stringify([request.graph, metadata.identity, revision]);
       prune();
       if (reusable && revision !== null) {
@@ -411,7 +433,7 @@ export function createBoundedExactAssetExportCache(params: {
           throwIfAborted(request.signal);
           if (sourceRevision(request.graph, metadata.metaGraph).key !== revision) throw changed();
           cacheHits += 1;
-          return lease(hit, true, request, revision, 0);
+          return lease(hit, true, request, source, 0);
         }
       }
       const id = Symbol('exact-asset-export');
@@ -449,10 +471,8 @@ export function createBoundedExactAssetExportCache(params: {
         if (!sameRoot(root, metadata.envelope)) throw invalid();
         observeStage('export-canonical-preparation-root', stageStarted);
         stageStarted = performance.now();
-        const after = await readMetadata(request, { ...request, expectedIdentity: metadata.identity });
-        if (!after || sourceRevision(request.graph, metadata.metaGraph).key !== revision) throw changed();
+        await assertSourceCurrent(request, metadata.identity, source);
         observeStage('export-metadata-after', stageStarted);
-        throwIfAborted(request.signal);
         exports += 1;
         const entry: ExportEntry = {
           id, key, rows: Object.freeze(rows), identity: metadata.identity,
@@ -467,7 +487,7 @@ export function createBoundedExactAssetExportCache(params: {
           }
           if (cache.size < maxEntries) cache.set(key, entry);
         }
-        const acquired = lease(entry, cache.get(key) === entry, request, revision, 1);
+        const acquired = lease(entry, cache.get(key) === entry, request, source, 1);
         if (!acquired) discard(entry);
         retained = acquired !== null;
         return acquired;
@@ -500,13 +520,6 @@ export function createBoundedExactAssetExportCache(params: {
       metadata.identity, metadata.envelope.assertionVersion, bytesToHex(metadata.envelope.merkleRoot),
       metadata.envelope.publicTripleCount, metadata.envelope.privateTripleCount, EXACT_SYNC_GZIP_ENCODING, revision])
   );
-  const assertEncodedCurrent = async (
-    request: ExactAssetExportRequest, identity: string, revision: string | null,
-  ) => {
-    const after = await readMetadata(request, { ...request, expectedIdentity: identity });
-    if (!after || sourceRevision(request.graph, after.metaGraph).key !== revision) throw changed();
-    throwIfAborted(request.signal);
-  };
   const retainEncoded = (key: string, body: Uint8Array, plainBytes: number, identity: string): void => {
     // This is opportunistic retention after a completed source fence. A cache
     // admission failure must not turn a valid current response into refusal.
@@ -565,7 +578,8 @@ export function createBoundedExactAssetExportCache(params: {
         s: request.assetUal, p: row.predicate, o: row.object, g: metadata.metaGraph,
       }))));
       if (metaBytes.byteLength > EXACT_BATCH_MAX_FRAME_BYTES) return refuse('metadata-profile', request);
-      const { key: revision, reusable } = sourceRevision(request.graph, metadata.metaGraph);
+      const source = sourceRevision(request.graph, metadata.metaGraph);
+      const { key: revision, reusable } = source;
       const key = encodedKey(request, metadata, revision);
       pruneEncoded();
       // Disk keys exclude process-local write generations. The full confirmed
@@ -588,7 +602,7 @@ export function createBoundedExactAssetExportCache(params: {
             retainEncoded(key, body, prepared.plainBytes, metadata.identity);
             const response = createEncodedResponseLease({ metadata: metaBytes, body, plainBytes: prepared.plainBytes,
               identity: metadata.identity, wholePayloadExports: 0, encodingDurationMs: 0 }, {
-              assertCurrent: () => assertEncodedCurrent(request, metadata.identity, revision),
+              assertCurrent: () => assertSourceCurrent(request, metadata.identity, source),
               release: () => { budget.remove(readId); },
             }, { changed, invalid });
             preparedCacheHits++;
@@ -618,7 +632,7 @@ export function createBoundedExactAssetExportCache(params: {
           encodedCacheHits += 1;
           return createEncodedResponseLease({ metadata: metaBytes, body, plainBytes: hit.plainBytes, identity: hit.identity,
             wholePayloadExports: 0, encodingDurationMs: 0 }, {
-            assertCurrent: () => assertEncodedCurrent(request, hit.identity, revision),
+            assertCurrent: () => assertSourceCurrent(request, hit.identity, source),
             release: () => response.release(() => {
               if (Date.now() - hit.lastUsedAt >= encodedTtlMs) { discardEncoded(hit); return false; }
               return true;

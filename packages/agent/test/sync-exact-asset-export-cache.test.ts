@@ -953,3 +953,99 @@ describe('bounded verified encoded asset retention', () => {
     expect(f.budget.stats()).toEqual({ snapshots: 1, rows: 0, bytesEstimate: f.cache.stats().encodedCacheBytes });
   });
 });
+
+describe('exact export while the node publishes other assets of the graph', () => {
+  const CHANGED = { code: 'SYNC_EXACT_EXPORT_CHANGED' };
+  /** Every graph has a write counter of its own, as in the store of an ordinary node. */
+  function publishing(rows: number, isPublic: (() => Promise<boolean>) | null = async () => true) {
+    const f = fixture(rows), writes = new Map<string, number>(), unfinished = new Set<string>();
+    const written = (graph: string) => { writes.set(graph, (writes.get(graph) ?? 0) + 1); };
+    Object.assign(f.store, { getWriteRevision: (graph: string) => ({ generation: writes.get(graph) ?? 0, stable: !unfinished.has(graph) }) });
+    const asked = isPublic ? vi.fn(isPublic) : undefined;
+    const request = { ...f, ...(asked ? { authorizeMissingAccessPolicy: asked } : {}) };
+    return { ...f, request, asked, cache: createBoundedExactAssetExportCache({ store: f.store, budget: f.budget }),
+      otherAsset: () => written(`did:dkg:context-graph:${f.contextGraphId}/_meta`), ownContent: () => written(f.graph),
+      ownContentUnfinished: () => { unfinished.add(f.graph); },
+      payloads: () => f.reads.filter(read => read.options?.source?.endsWith('.payload')).length };
+  }
+
+  it.each(['rows', 'encoded'] as const)('keeps prepared %s and serves the next peer from the same copy', async kind => {
+    const f = publishing(30), take = () => (kind === 'rows' ? f.cache.acquire(f.request) : f.cache.acquireEncoded(f.request));
+    const first = (await take())!;
+    await first.assertCurrent();
+    expect(f.asked).not.toHaveBeenCalled(); // Nothing was written.
+    for (let published = 1; published <= 3; published++) {
+      f.otherAsset();
+      await first.assertCurrent();
+      expect(f.asked).toHaveBeenCalledTimes(published);
+    }
+    const second = (await take())!;
+    await second.assertCurrent();
+    expect(second.wholePayloadExports).toBe(0);
+    expect(f.payloads()).toBe(1);
+    first.release(); second.release();
+  });
+
+  it.each(['rows', 'encoded'] as const)('finishes %s that a write overtakes during each of its reads', async kind => {
+    const f = publishing(30), query = f.query.getMockImplementation()!;
+    let reads = 0;
+    f.query.mockImplementation(async (sparql, options) => { const result = await query(sparql, options); reads++; f.otherAsset(); return result; });
+    const copy = (await (kind === 'rows' ? f.cache.acquire(f.request) : f.cache.acquireEncoded(f.request)))!;
+    await copy.assertCurrent();
+    expect(reads).toBeGreaterThan(3);
+    expect(f.payloads()).toBe(1);
+    copy.release();
+  });
+
+  it.each([['is not public any more', async () => false], ['cannot be asked for', null]] as const)(
+    'ends a copy when the graph was written to and its state %s', async (_name, isPublic) => {
+      const f = publishing(30, isPublic);
+      const copy = (await f.cache.acquireEncoded(f.request))!;
+      await copy.assertCurrent();
+      f.otherAsset();
+      await expect(copy.assertCurrent()).rejects.toMatchObject(CHANGED);
+      copy.release();
+    });
+
+  it('passes on why the state of the graph could not be read', async () => {
+    const f = publishing(30, async () => { throw new Error('authority unavailable'); });
+    const copy = (await f.cache.acquireEncoded(f.request))!;
+    f.otherAsset();
+    await expect(copy.assertCurrent()).rejects.toThrow('authority unavailable');
+    copy.release();
+  });
+
+  it('does not pass when it is cancelled while the graph is asked about', async () => {
+    const controller = new AbortController();
+    const f = publishing(30, async () => { controller.abort(); return true; });
+    const copy = (await f.cache.acquireEncoded({ ...f.request, signal: controller.signal }))!;
+    f.otherAsset();
+    await expect(copy.assertCurrent()).rejects.toMatchObject({ name: 'AbortError' });
+    copy.release();
+  });
+
+  it.each(['content', 'unfinished content', 'metadata', 'access'] as const)('ends a copy when the %s of the asset itself changed', async kind => {
+    const f = publishing(30);
+    const copy = (await f.cache.acquireEncoded(f.request))!;
+    await copy.assertCurrent();
+    if (kind === 'content') f.ownContent();
+    if (kind === 'unfinished content') f.ownContentUnfinished();
+    if (kind === 'metadata') f.meta.push({ graph: '', subject: f.assetUal, predicate: 'urn:changed', object: '"changed"' });
+    if (kind === 'access') f.meta.find(quad => quad.predicate === 'http://dkg.io/ontology/accessPolicy')!.object = '"private"';
+    if (kind === 'metadata' || kind === 'access') f.otherAsset();
+    await expect(copy.assertCurrent()).rejects.toMatchObject(CHANGED);
+    expect(f.asked).not.toHaveBeenCalled();
+    copy.release();
+  });
+
+  it('does not keep an export whose own content was written to meanwhile', async () => {
+    const f = publishing(30), query = f.query.getMockImplementation()!;
+    f.query.mockImplementation(async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (options?.source?.endsWith('.payload')) f.ownContent();
+      return result;
+    });
+    await expect(f.cache.acquireEncoded(f.request)).rejects.toMatchObject(CHANGED);
+    expect(f.budget.stats().snapshots).toBe(0);
+  });
+});
