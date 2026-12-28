@@ -179,6 +179,7 @@ describe('the content of a saved embedded store', () => {
     const lastGood = readFileSync(path, 'utf8');
     const full = storeWithEveryKindOfTerm();
     const writer = new OxigraphSnapshotWriter(path, (fd) => captureOxigraphSnapshot(full, fd, 0));
+    writer.changing();
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     Object.assign(disk, { failAfter: 200_000, taken: 0 });
     await expect(writer.flush()).rejects.toMatchObject({ code: 'ENOSPC' });
@@ -194,9 +195,11 @@ describe('the content of a saved embedded store', () => {
     const store = storeWithEveryKindOfTerm();
     const before = rowByRow(store);
     const late = quad(namedNode('urn:late'), namedNode('urn:p'), literal('late'), namedNode('urn:graph'));
-    const path = save(new oxigraph.Store());
+    directory = mkdtempSync(join(tmpdir(), 'dkg-snapshot-content-'));
+    const path = join(directory, 'store.nq');
     const writer = new OxigraphSnapshotWriter(path, (fd) => {
       const text = captureOxigraphSnapshot(store, fd, maxRowsInMemory);
+      writer.changing();
       store.add(late);
       return text;
     });

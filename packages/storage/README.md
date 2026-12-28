@@ -69,7 +69,7 @@ are in-memory stores and provide no restart durability.
   read into JavaScript at once, and their text is written while the store
   answers other calls. In a larger store the engine writes the text of one
   graph after the other, straight to the temporary file, and the store answers
-  nothing else meanwhile: about three seconds for a million rows. The number of
+  nothing else meanwhile: several seconds for a million rows. The number of
   rows written must match the store, otherwise the file is written again from a
   list of all rows. Both ways write the same rows, byte for byte.
 - No text holds the whole store, so a snapshot can exceed V8's approximately
