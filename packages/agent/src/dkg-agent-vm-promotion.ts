@@ -171,10 +171,10 @@ export class VmPromotionMethods extends DKGAgentBase {
       const standing = localCgId !== request.contextGraphId && liesUnderKnownContextGraph(this, localCgId)
         ? await checkResolvedName(this, localCgId, request.contextGraphId) : 'free';
       if (standing === 'taken' || await resolveForeignSubGraphOwner(this, localCgId, request.subGraphName) !== undefined
-        || (request.subGraphName && !await ownsWalletNames(this, localCgId, request.contextGraphId))) {
+        || (request.subGraphName && !await ownsWalletNames(this, localCgId))) {
         return disabled('the SWM namespace is bound to another context graph on this core');
       }
-      if (standing === 'unknown') return unavailable('the SWM namespace cannot be checked on this core yet');
+      if (standing !== 'free') return unavailable('the SWM namespace cannot be checked on this core yet');
     } catch (err) {
       this.log.warn(createOperationContext('system'),
         `StorageACK finality gate: the name of cg=${request.contextGraphId} could not be checked: ${err instanceof Error ? err.message : String(err)}`);

@@ -2,9 +2,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   foreignSubGraphOwner,
+  isStoredNameWord,
   isWalletNamespaceId,
   owningContextGraphId,
+  storedPartStart,
 } from '../src/context-graph-name-owner.js';
+import { validateSubGraphName } from '../src/constants.js';
 
 const WALLET = `0x${'ab'.repeat(20)}`;
 const keeps = (...ids: string[]) => (id: string) => ids.includes(id);
@@ -29,6 +32,21 @@ describe('owningContextGraphId', () => {
     expect(owningContextGraphId('a/_private', keeps('a', 'a/_private'))).toBe('a');
     expect(owningContextGraphId('a/_private/b', keeps('a', 'a/_private/b'))).toBe('a');
     expect(owningContextGraphId('a/_v1/b', keeps('a/_v1'))).toBe('a/_v1');
+  });
+
+  it.each([`assertion/${WALLET}/plan`, 'context/7', 'context/7/_meta'])('leaves the part %s to the shorter id, whatever longer id is kept', (part) => {
+    const name = `a/${part}`;
+    expect(owningContextGraphId(name, keeps('a', name))).toBe('a');
+    expect(owningContextGraphId(name, keeps('a', `a/${part.split('/')[0]}`))).toBe('a');
+    expect(owningContextGraphId(`a/b/${part}`, keeps('a', 'a/b', `a/b/${part}`))).toBe('a/b');
+    // Without a shorter kept id it stands for itself.
+    expect(owningContextGraphId(name, keeps(name))).toBe(name);
+  });
+
+  it('gives an id that only has such a word its own names', () => {
+    for (const id of ['a/assertion', 'a/context', 'a/draft', 'a/context/notes', 'a/assertion/notes']) {
+      expect(owningContextGraphId(`${id}/_meta`, keeps('a', id)), id).toBe(id);
+    }
   });
 
   it('asks once for each prefix of the name and reads nothing else', () => {
@@ -62,5 +80,23 @@ describe('isWalletNamespaceId', () => {
     expect(isWalletNamespaceId(`${WALLET}/notes`)).toBe(false);
     expect(isWalletNamespaceId(`0x${'ab'.repeat(32)}`)).toBe(false);
     expect(isWalletNamespaceId('notes')).toBe(false);
+  });
+});
+
+describe('the words of stored names', () => {
+  it('are the partitions, drafts and numbered parts', () => {
+    for (const word of ['_meta', '_x', 'assertion', 'context', 'draft']) expect(isStoredNameWord(word), word).toBe(true);
+    for (const word of ['notes', 'drafts', 'contexts', 'Assertion', 'a_b', '']) expect(isStoredNameWord(word), word).toBe(false);
+  });
+
+  it('are refused as the name of a sub-graph', () => {
+    for (const word of ['_meta', 'assertion', 'context', 'draft']) expect(validateSubGraphName(word).valid, word).toBe(false);
+    expect(validateSubGraphName('drafts').valid).toBe(true);
+  });
+
+  it('begin a part where the id before them ends', () => {
+    expect(storedPartStart(`a/b/assertion/${WALLET}/plan`)).toBe(3);
+    expect(storedPartStart('a/context/12')).toBe(1);
+    for (const name of ['a', 'a/assertion', `a/assertion/${WALLET}`, 'a/assertion/notes/x', 'a/context/x7']) expect(storedPartStart(name), name).toBe(-1);
   });
 });

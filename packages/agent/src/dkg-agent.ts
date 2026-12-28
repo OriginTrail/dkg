@@ -1,6 +1,6 @@
 import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
-import { followDiscoveredContextGraph, isHeldBack, needsFollowCheck } from './context-graph-auto-follow.js';
-import { resolveForeignSubGraphOwner } from './context-graph-names.js';
+import { followDiscoveredContextGraph, isHeldBack, needsFollowCheck, recordRegistrationOnceFree } from './context-graph-auto-follow.js';
+import { givesWayToOuter, resolveForeignSubGraphOwner } from './context-graph-names.js';
 import { releaseSyncScheduler } from './sync/backpressure.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
@@ -1927,6 +1927,8 @@ export class DKGAgent extends DKGAgentBase {
        * until host-mode custody is independent (#1611).
        */
       allowCoreCompatibilityActivation?: boolean;
+      /** The id gave way to the graph around it, and its name was found free for this registration. */
+      nameChecked?: boolean;
     } = {},
   ): ContextGraphSub {
     const existing = this.subscribedContextGraphs.get(contextGraphId);
@@ -1944,6 +1946,13 @@ export class DKGAgent extends DKGAgentBase {
         `Ignoring discovered Context Graph "${contextGraphId}" slot ${authoritativeOnChainId}: `
         + `the local identity already owns slot ${existing.onChainId}`,
       );
+      return existing;
+    }
+    if (authoritativeOnChainId !== undefined && options.nameChecked !== true
+      && (existing?.subscribed || existing?.coreHosted) && givesWayToOuter(this, contextGraphId)) {
+      recordRegistrationOnceFree(this, contextGraphId, authoritativeOnChainId, () => {
+        this.recordDiscoveredContextGraph(contextGraphId, metadata, { trackSyncScope: options.trackSyncScope, nameChecked: true });
+      });
       return existing;
     }
     const next = projectDiscoveredContextGraphSubscription(

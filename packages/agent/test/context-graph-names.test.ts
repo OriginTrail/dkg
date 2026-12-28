@@ -254,6 +254,32 @@ describe('the context graph that owns a stored name', () => {
       await expect(node.createSubGraph(PARENT, 'drafts')).rejects.toThrow('Invalid sub-graph name "drafts"');
     });
 
+    it('is refused with the words that the names of a kept graph use, and its drafts stay its own', async () => {
+      const node = await start();
+      await createPrivate(node, PARENT);
+      const draft = `${PARENT}/assertion/${OWNER}/plan`;
+      await node.store.insert([marker('urn:names:draft', contextGraphDataGraphUri(draft))]);
+      for (const id of [draft, `${PARENT}/assertion`, `${PARENT}/context`, `${PARENT}/context/7`, `${PARENT}/draft`, `${PARENT}/notes/assertion`]) {
+        await expect(createPrivateAs(node, id, OWNER), id).rejects.toThrow(`Context graph "${id}" already exists`);
+        await expect(node.resolveContextGraphSubscriptionBootstrapAuthority(id), id).resolves.toMatchObject({ outcome: 'denied' });
+      }
+      // The words are whole segments.
+      for (const id of [`${PARENT}/drafts`, `${PARENT}/contexts`]) await createPrivateAs(node, id, OWNER);
+      await expect(read(node, SELECT, { contextGraphId: draft, callerAgentAddress: OTHER })).resolves.toEqual([]);
+    });
+
+    it.each([['the draft itself', `assertion/${OWNER}/plan`], ['the word before it', 'assertion'], ['a numbered part', 'context/7']])(
+      'gives no way into a graph that is created later, with the id of %s', async (_label, path) => {
+        const node = await start();
+        await createPrivateAs(node, `library/${path}`, OTHER);
+        await createPrivate(node, 'library');
+        const part = path === 'assertion' ? `assertion/${OWNER}/plan` : path;
+        await node.store.insert([marker('urn:names:part', contextGraphDataGraphUri(`library/${part}`))]);
+        const reads = [{ contextGraphId: `library/${part}` }, { contextGraphId: `library/${path}` }];
+        if (path === 'assertion') reads.push({ contextGraphId: 'library/assertion', subGraphName: OWNER } as never);
+        for (const scope of reads) await expect(read(node, SELECT, { ...scope, callerAgentAddress: OTHER })).resolves.toEqual([]);
+      });
+
     it('says what to do to a caller who may know the graph around it, and to nobody else', async () => {
       const node = await start();
       const state = node as unknown as Internals;

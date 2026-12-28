@@ -10,13 +10,32 @@
  *
  * An id with a segment that starts with "_" names a partition of the shorter id (`<id>/_private`), so
  * it owns nothing while a shorter id is kept too. No new id may have such a segment
- * (`validateNewContextGraphId`).
+ * (`validateNewContextGraphId`). The same holds for an id that reaches into a draft or a numbered part
+ * of the shorter id ({@link storedPartStart}).
  *
  * Nothing here reads the store: callers pass what the node knows in memory.
  */
 
 const CONTEXT_GRAPH_IRI_PREFIX = 'did:dkg:context-graph:';
 const WALLET_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+
+/** The words, beside those that start with "_", that a context graph's own stored names use after its id. */
+const STORED_NAME_WORDS: ReadonlySet<string> = new Set(['assertion', 'context', 'draft']);
+
+/** Whether a path segment is one that stored names use for a part of a context graph, never for a sub-graph. */
+export function isStoredNameWord(segment: string): boolean {
+  return segment.startsWith('_') || STORED_NAME_WORDS.has(segment);
+}
+
+const STORED_PART = /\/(?:assertion\/(?:0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{46,})\/.|context\/[0-9]+(?:\/|$))/;
+
+/**
+ * Where the draft (`/assertion/<agent>/<name>`) or numbered part (`/context/<n>`) of a context graph
+ * begins in a stored name, or -1. The id or sub-graph that it is a part of ends there.
+ */
+export function storedPartStart(name: string): number {
+  return name.search(STORED_PART);
+}
 
 /** Whether this node keeps a context graph with exactly this id. Must answer from memory. */
 export type KeepsContextGraphId = (contextGraphId: string) => boolean;
@@ -28,11 +47,12 @@ export type KeepsContextGraphId = (contextGraphId: string) => boolean;
 export function owningContextGraphId(storedName: string, keeps: KeepsContextGraphId): string | undefined {
   const name = storedName.startsWith(CONTEXT_GRAPH_IRI_PREFIX) && !keeps(storedName)
     ? storedName.slice(CONTEXT_GRAPH_IRI_PREFIX.length) : storedName;
+  const part = storedPartStart(name);
   let owner: string | undefined;
   for (let end = name.indexOf('/'); ; end = name.indexOf('/', end + 1)) {
     const id = end < 0 ? name : name.slice(0, end);
     // Past the first partition segment, a longer id only names a part of the owner found so far.
-    if (owner !== undefined && id.startsWith('_', id.lastIndexOf('/') + 1)) return owner;
+    if (owner !== undefined && ((part >= 0 && id.length > part) || id.startsWith('_', id.lastIndexOf('/') + 1))) return owner;
     if (id.length > 0 && keeps(id)) owner = id;
     if (end < 0) return owner;
   }

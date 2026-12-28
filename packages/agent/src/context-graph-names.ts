@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  BoundedLruCache, contextGraphDataGraphUri, foreignSubGraphOwner, isWalletNamespaceId, owningContextGraphId,
-  validateContextGraphId, validateSubGraphName,
+  BoundedLruCache, assertSafeIri, contextGraphDataGraphUri, contextGraphSharedMemoryMetaUri, foreignSubGraphOwner, isStoredNameWord, isWalletNamespaceId,
+  owningContextGraphId, storedPartStart, validateContextGraphId, validateSubGraphName,
 } from '@origintrail-official/dkg-core';
 import { hasSubGraphRegistration } from '@origintrail-official/dkg-publisher';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 import { isKnownContextGraphUri } from './context-graph-classification.js';
 import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
@@ -21,15 +22,21 @@ import { resolveRfc64WalletNamespaceOwnerV1 } from './rfc64/unregistered-authori
  *   waits to start again. These answers come from memory.
  * - An id that was left, or only seen in a catalogue, owns its names for as long as the store still
  *   holds its declaration. The store is asked only when memory has a row for exactly such an id.
+ * - An id gives way to a kept graph around it, and owns nothing here, when it has the form of that
+ *   graph's drafts or numbered parts; on a Core also when it is not registered on chain and that
+ *   graph is. A Core follows announcements by itself, so an announcement alone never takes a name
+ *   from a registration. A graph created here, or that an agent here was approved to join, stays.
  */
 interface ContextGraphNameState {
   readonly store: TripleStore;
-  readonly subscribedContextGraphs?: ReadonlyMap<string, Pick<ContextGraphSub, 'subscribed' | 'coreHosted'>>;
+  readonly subscribedContextGraphs?: ReadonlyMap<string, Pick<ContextGraphSub, 'subscribed' | 'coreHosted' | 'onChainId'>>;
   readonly contextGraphSubscriptionDormancyById?: ReadonlyMap<string, ContextGraphDormancyReason>;
   readonly localContextGraphProvenance?: {
     hasLocalCreate(contextGraphId: string): boolean;
     localCreates?(): Iterable<string>;
   };
+  readonly localApprovedAgentByCG?: ReadonlyMap<string, string>;
+  readonly config?: { readonly nodeRole?: string };
 }
 
 /** The agents and wallets of this node, for the rule on ids that start with a wallet address. */
@@ -44,6 +51,32 @@ const stateOf = (agent: object): ContextGraphNameState => agent as ContextGraphN
 
 /** Whether this node keeps a context graph with exactly this id. Never reads the store. */
 export function keepsContextGraphId(agent: object, contextGraphId: string): boolean {
+  return hasContextGraphId(agent, contextGraphId) && !givesWayToOuter(agent, contextGraphId);
+}
+
+/** Whether a known id gives way to a kept graph around it (see above). Never reads the store. */
+export function givesWayToOuter(agent: object, contextGraphId: string): boolean {
+  if (!contextGraphId.includes('/')) return false;
+  const state = stateOf(agent);
+  const known = hasContextGraphId(agent, contextGraphId) || isRemembered(agent, contextGraphId);
+  const givesWayToRegistered = known && state.config?.nodeRole === 'core' && !isRegistered(agent, contextGraphId)
+    && !state.localContextGraphProvenance?.hasLocalCreate(contextGraphId) && !state.localApprovedAgentByCG?.has(contextGraphId);
+  const part = storedPartStart(contextGraphId);
+  if (part < 0 && !givesWayToRegistered) return false;
+  for (const outerId of prefixesOf(contextGraphId)) {
+    if (outerId === contextGraphId) return false;
+    if ((outerId.length <= part
+      // The names under a wallet address are that wallet's, whoever registered the address as an id.
+      || (givesWayToRegistered && !isWalletNamespaceId(outerId) && isRegistered(agent, outerId)))
+      && keepsContextGraphId(agent, outerId)) return true;
+  }
+  return false;
+}
+
+const isRegistered = (agent: object, contextGraphId: string): boolean =>
+  isCanonicalAuthoritativeContextGraphId(stateOf(agent).subscribedContextGraphs?.get(contextGraphId)?.onChainId);
+
+function hasContextGraphId(agent: object, contextGraphId: string): boolean {
   const state = stateOf(agent);
   if (isAdmittedContextGraphSubscription(state.subscribedContextGraphs?.get(contextGraphId))) return true;
   if (state.localContextGraphProvenance?.hasLocalCreate(contextGraphId)) return true;
@@ -65,7 +98,7 @@ async function keepsWithStored(agent: object, ids: Iterable<string>): Promise<(i
   const keeps = keepsOf(agent);
   let stored: Set<string> | undefined;
   for (const id of ids) {
-    if (keeps(id) || !isRemembered(agent, id)) continue;
+    if (keeps(id) || !isRemembered(agent, id) || givesWayToOuter(agent, id)) continue;
     if (await isKnownContextGraphUri(stateOf(agent).store, contextGraphDataGraphUri(id))) (stored ??= new Set()).add(id);
   }
   return stored === undefined ? keeps : id => keeps(id) || stored.has(id);
@@ -118,7 +151,7 @@ export async function readsForeignSubGraph(
   // Names that can't be a sub-graph's are refused where the query is checked.
   if (!subGraphName || !validateSubGraphName(subGraphName).valid || !validateContextGraphId(contextGraphId).valid) return false;
   return await resolveForeignSubGraphOwner(agent, contextGraphId, subGraphName) !== undefined
-    || await isDeclaredInStore(agent, `${contextGraphId}/${subGraphName}`);
+    || (!givesWayToOuter(agent, `${contextGraphId}/${subGraphName}`) && await isDeclaredInStore(agent, `${contextGraphId}/${subGraphName}`));
 }
 
 /** What an id that lies under a kept context graph names: that graph, and whether a sub-graph of it. */
@@ -139,9 +172,9 @@ export async function resolveGoverningContextGraph(
   const owner = owningContextGraphId(contextGraphId, await keepsWithStored(agent, prefixesOf(contextGraphId)));
   if (owner === undefined || owner === contextGraphId) return undefined;
   const segments = contextGraphId.slice(owner.length + 1).split('/');
-  const namesSubGraph = segments.every(segment => !segment.startsWith('_') && segment !== 'assertion' && segment !== 'draft');
+  const namesSubGraph = !segments.some(isStoredNameWord);
   // A graph that only the store still declares keeps its own policy.
-  if (namesSubGraph && await isDeclaredInStore(agent, contextGraphId)) return undefined;
+  if (namesSubGraph && !givesWayToOuter(agent, contextGraphId) && await isDeclaredInStore(agent, contextGraphId)) return undefined;
   return { contextGraphId: owner, namesSubGraph };
 }
 
@@ -181,14 +214,27 @@ export async function resolveOuterContextGraph(agent: object, contextGraphId: st
 const firstSubGraphName = (outerId: string, storedName: string): string => storedName.slice(outerId.length + 1).split('/')[0];
 
 /**
- * Whether `<outerId>/<name…>` is in use here as a sub-graph: registered, or with stored graphs.
- * `<outerId>/<name>/_meta` alone says nothing: only a context graph with that id writes it.
+ * Whether `<outerId>/<name…>` is in use here: as a sub-graph that is registered or has stored graphs,
+ * or by the words that the outer graph's own stored names use. `<outerId>/<name>/_meta` alone says
+ * nothing: only a context graph with that id writes it. Of an id that was taken up here before, the
+ * stored graphs can be its own, so there the records of the shares tell whose they are.
  */
 export async function usesStoredName(agent: object, outerId: string, storedName: string): Promise<boolean> {
   const { store } = stateOf(agent);
+  if (storedName.slice(outerId.length + 1).split('/').some(isStoredNameWord)) return true;
   const subGraphName = firstSubGraphName(outerId, storedName);
-  return await hasSubGraphRegistration(store, outerId, subGraphName)
-    || await holdsContextGraphGraphs(store, `${outerId}/${subGraphName}`, undefined, { exceptMeta: true });
+  if (await hasSubGraphRegistration(store, outerId, subGraphName)) return true;
+  if (`${outerId}/${subGraphName}` === storedName && hasContextGraphId(agent, storedName)) return holdsSharesOf(store, outerId, subGraphName);
+  return await holdsContextGraphGraphs(store, `${outerId}/${subGraphName}`, undefined, { exceptMeta: true });
+}
+
+/** Whether shared memory holds a share that names this graph and its sub-graph. */
+async function holdsSharesOf(store: TripleStore, contextGraphId: string, subGraphName: string): Promise<boolean> {
+  const result = await store.query(`ASK { GRAPH <${assertSafeIri(contextGraphSharedMemoryMetaUri(contextGraphId, subGraphName))}> {
+    ?share <http://dkg.io/ontology/contextGraphId> ${JSON.stringify(contextGraphId)} ;
+      <http://dkg.io/ontology/subGraphName> ${JSON.stringify(subGraphName)} .
+  } }`, { source: 'agent.contextGraphNames.subGraphShares' });
+  return result.type === 'boolean' && result.value;
 }
 
 /**
