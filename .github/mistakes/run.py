@@ -1,0 +1,118 @@
+# Deliberate mistakes in the check of a prepared copy (#4562), one at a time, each against the tests written for it.
+# run.py PART PARTS, from the root of the repository.
+import subprocess,os,re,sys
+R='packages/agent/src/sync/responder/'
+FILES=[R+f for f in ('exact-asset-export-cache.ts','exact-export-source.ts','encoded-response-lease.ts','bulk-graph-stream.ts','abortable-pause.ts')]
+SEP='\n/* next file */\n'
+src=SEP.join(open(f,encoding='utf8').read() for f in FILES)
+def put(text):
+    for f,part in zip(FILES,text.split(SEP)): open(f,'w',encoding='utf8').write(part)
+CONFIG=os.path.abspath('.github/mistakes/src.config.mjs')
+T=['sync-exact-asset-export-while-writing','encoded-response-lease','sync-exact-asset-export-cache','sync-prepared-content-export','exact-batch-stream-while-writing','exact-batch-stream-binding','sync-exact-export-admission','sync-indeterminate-exact-recovery','bulk-graph-boundaries']
+KEY="JSON.stringify([meta.generation, body.generation, meta.stable, body.stable])"
+LOOP="look <= CURRENT_CHECK_PAUSES_MS.length;"
+WAIT="      if (look > 0) await pause(CURRENT_CHECK_PAUSES_MS[look - 1]!, asset.signal);\n"
+PAUSES="[10, 20, 40, 80, 160, 320, 640]"
+ASK="if ((asset.onlyGraphSaysPublic || start !== found.key) && (await checkGraphPublic()) !== true) throw changed();"
+END="      if (now().key === start) return;\n    }\n    throw changed();\n"
+STRICT="      await checkMetadata();\n      if (written()) throw changed();\n      return;\n"
+READ="      await checkMetadata();\n"
+LOOK=READ+"      "+ASK+"\n      asset.signal?.throwIfAborted();\n      if (now().key === start) return;\n"
+DISK="      if (written()) await assertCurrent();\n      return mayShare();\n"
+M=[
+ ('one look only',LOOP,"look <= 0;"),
+ ('one look less',LOOP,LOOP.replace('<=','<')),
+ ('one pause more',PAUSES,"[10, 20, 40, 80, 160, 320, 640, 1280]"),
+ ('five looks without a pause',PAUSES,"[0, 0, 0, 0]"),
+ ('no pauses',WAIT,""),
+ ('all pauses are short',PAUSES,"[10, 10, 10, 10, 10, 10, 10]"),
+ ('a pause does not hear that the request was cancelled','await delay(ms, undefined, { signal });','await delay(ms);'),
+ ('a cancelled pause ends with another reason','catch (error) { signal?.throwIfAborted(); throw error; }\n}\n','catch (error) { throw error; }\n}\n'),
+ ('the pause does not end when the request does',WAIT,WAIT.replace(', asset.signal','')),
+ ('is content with the first look',END,"      return;\n    }\n    throw changed();\n"),
+ ('passes after the last look',END,"      if (now().key === start) return;\n    }\n"),
+ ('strict rule does not compare the counters',STRICT,"      await checkMetadata();\n      return;\n"),
+ ('strict rule does not read the metadata',STRICT,"      if (written()) throw changed();\n      return;\n"),
+ ('the check does not compare the metadata','checkMetadata: async () => { await readSameProfile(request, metadata.identity); }','checkMetadata: async () => { await readProfile(request); }'),
+ ('asks about the graph first',LOOK,LOOK.replace(READ,'',1).replace(ASK+'\n',ASK+'\n'+READ)),
+ ('does not see that the request was cancelled',LOOK,LOOK.replace('      asset.signal?.throwIfAborted();\n','')),
+ ('compares with the preparation',"const start = now().key;","const start = found.key;"),
+ ('does not ask about the graph',ASK,"void checkGraphPublic;"),
+ ('asks at the first look only',ASK,ASK.replace('if (','if (look === 0 && ',1)),
+ ('always asks',ASK,"if ((await checkGraphPublic()) !== true) throw changed();"),
+ ('no question for an asset without settings',ASK,"if (start !== found.key && (await checkGraphPublic()) !== true) throw changed();"),
+ ('no question after a write',ASK,"if (asset.onlyGraphSaysPublic && (await checkGraphPublic()) !== true) throw changed();"),
+ ('an unclear answer is a yes',ASK,ASK.replace('!== true','=== false')),
+ ('does not read the metadata',LOOK,LOOK.replace(READ,'')),
+ ('a changed identity passes',"if (typeof profile === 'string' || profile.identity !== identity) throw changed();","if (typeof profile === 'string') throw changed();"),
+ ('metadata that cannot be used passes',"if (typeof profile === 'string' || profile.identity !== identity) throw changed();","if (typeof profile !== 'string' && profile.identity !== identity) throw changed();"),
+ ('a version of its own is not compared',"expected?.expectedIdentity === undefined\n      ? await readProfile(request) : await readSameProfile(request, expected.expectedIdentity);","await readProfile(request);"),
+ ('kept copies hang on the counters','encodedRevision: checkGraphPublic ? null : found.key','encodedRevision: found.key'),
+ ('kept copies never hang on the counters','encodedRevision: checkGraphPublic ? null : found.key','encodedRevision: null'),
+ ('forgets whom to ask','const { checkGraphPublic, checkMetadata, changed } = asset;','const { checkMetadata, changed } = asset; const checkGraphPublic = undefined as undefined | (() => Promise<boolean>);'),
+ ('the cache does not say whom to ask','checkGraphPublic: request.checkGraphPublic, signal','signal'),
+ ('forgets that the asset has no own settings',"onlyGraphSaysPublic: metadata.accessPolicy === 'absent'","onlyGraphSaysPublic: false"),
+ ('takes settings of its own for missing',"onlyGraphSaysPublic: metadata.accessPolicy === 'absent'","onlyGraphSaysPublic: true"),
+ ('keeps a copy although a write went on at the beginning','const mayShare = (at = now()) => found.reusable && at.reusable;','const mayShare = (at = now()) => at.reusable;'),
+ ('keeps a copy although a write goes on now','const mayShare = (at = now()) => found.reusable && at.reusable;','const mayShare = (_at = now()) => found.reusable;'),
+ ('never keeps a copy',"if (!source.canRetainNow()) return 'later';","return 'later';"),
+ ('a copy that has to wait is not kept later',"if (attempt === 'later') return;\n          publication = attempt;","publication = attempt === 'later' ? 'done' : attempt;"),
+ ('asks to keep the copy at every check','        if (!publication) {\n','        {\n'),
+ ('no check after a copy is saved','await publication; await validate(); }','await publication; }'),
+ ('does not wait for the saved copy',"if (publication !== 'done') { await publication; await validate(); }",''),
+ ('nobody hears of a save that goes on',"return params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes }) ?? 'done';","void params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes }); return 'done';"),
+ ('a failed save is no failure','catch (error) { attempt = Promise.reject(error); }',"catch { attempt = 'done'; }"),
+ ('a copy from disk goes out during a write',DISK,DISK.replace('mayShare()','true')),
+ ('a copy from disk never goes out',DISK,DISK.replace('mayShare()','false')),
+ ('no look after the disk',DISK,"      return mayShare();\n"),
+ ('ends after the disk',DISK,DISK.replace('await assertCurrent()','throw changed()')),
+ ('a copy from disk is not kept in memory','            retainEncoded(key, body, prepared.plainBytes, metadata.identity);\n',''),
+ ('a kept copy is given out during a write','const hit = source.reusable ? encodedCache.get(key) : undefined;','const hit = encodedCache.get(key);'),
+ ('the disk is asked during a write','if (!hit && source.reusable && params.preparedContentCache) {','if (!hit && params.preparedContentCache) {'),
+ ('no check after the export','        await source.assertCurrent();\n        observeStage','        observeStage'),
+ ('the export begins to count after the disk','const rows = await acquireRows(request, metadata, source);','const rows = await acquireRows(request, metadata, captureSource(request, metadata));'),
+ ('kept rows are found whatever was written','? { revision, unchanged','? { revision: "any", unchanged'),
+ ('kept rows go by the counters of the beginning','const at = now(), revision = at.key;','const at = now(), revision = found.key;'),
+ ('rows are kept and used during a write','return mayShare(at) && revision !== null ? {','return revision !== null ? {'),
+ ('rows are used by a request that began during a write','return mayShare(at) && revision !== null ? {','return at.reusable && revision !== null ? {'),
+ ('a copy from disk is used by a request that began during a write',DISK,DISK.replace('mayShare()','now().reusable')),
+ ('a request that began during a write saves on disk',"if (!source.canRetainNow()) return 'later';\n            retainEncoded(key, body, plainBytes, rows.identity);","if (source.canRetainNow()) retainEncoded(key, body, plainBytes, rows.identity);"),
+ ('useless rows are kept','if (snapshot?.unchanged()) {','if (snapshot) {'),
+ ('rows are never kept','if (snapshot?.unchanged()) {','if (snapshot === undefined) {'),
+ ('counter of the metadata not in the key',KEY,'JSON.stringify([body.generation, meta.stable, body.stable])'),
+ ('counter of the content not in the key',KEY,'JSON.stringify([meta.generation, meta.stable, body.stable])'),
+ ('unfinished writes not in the key',KEY,'JSON.stringify([meta.generation, body.generation])'),
+ ('unfinished metadata writes are reused','reusable: meta.stable && body.stable };','reusable: body.stable };'),
+ ('unfinished content writes are reused','reusable: meta.stable && body.stable };','reusable: meta.stable };'),
+ ('row lease without check','        await source.assertCurrent();\n      },','        void source;\n      },'),
+ ('kept copy without check','            assertCurrent: source.assertCurrent,\n            release: () => response','            assertCurrent: async () => {},\n            release: () => response'),
+ ('copy from disk without check','              assertCurrent: source.assertCurrent,\n              release: () => { budget','              assertCurrent: async () => {},\n              release: () => { budget'),
+ ('the bulk sender has nobody to ask','signal, checkGraphPublic: () => options.isPublicContextGraph(request.contextGraphId, signal),','signal,'),
+ ('the bulk sender takes every graph for public','checkGraphPublic: () => options.isPublicContextGraph(request.contextGraphId, signal),','checkGraphPublic: async () => true,'),
+ ('metadata too large fails as it is',"      if (error instanceof StoreResponseTooLargeError) return 'metadata-profile';\n",""),
+ ('too many rows pass',"if (result.type !== 'bindings' || result.bindings.length > METADATA_MAX_ROWS) return","if (result.type !== 'bindings') return"),
+ ('broken rows are too large',"ual: request.assetUal }) ?? 'invalid';","ual: request.assetUal }) ?? 'metadata-profile';"),
+]
+
+def run(stop=True):
+    bad=[]
+    for t in T:
+        try:
+            r=subprocess.run(['npx','--no-install','vitest','run','--config',CONFIG,f'test/{t}.test.ts'],cwd='packages/agent',capture_output=True,text=True,stdin=subprocess.DEVNULL,timeout=400,env=dict(os.environ,NO_COLOR='1'))
+            o=r.stdout+r.stderr
+        except subprocess.TimeoutExpired: o='took more than 400 seconds'
+        names=re.findall(r'× (.{0,80})',o)
+        if names or not re.search(r'Tests .*passed',o): bad.append((t,names[:2] or 'NO RESULT '+o[-200:].replace('\n',' ')))
+        if bad and stop: break
+    return bad
+for n,a,b in M: assert src.count(a)==1 and a!=b,(src.count(a),n)
+part,parts=int(sys.argv[1]),int(sys.argv[2]); missed=[]
+control=run(False); print('control',control,flush=True)
+for k,(n,a,b) in enumerate(M):
+    if k%parts!=part: continue
+    put(src.replace(a,b)); f=run()
+    print(('noticed ' if f else 'MISSED  ')+n,f,flush=True)
+    if not f: missed.append(n)
+put(src)
+print('RESULT part',part,'missed',missed)
+sys.exit(1 if control else 0)
