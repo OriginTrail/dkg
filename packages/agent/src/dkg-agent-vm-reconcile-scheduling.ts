@@ -138,11 +138,28 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
    * when no pass was queued: the graph then waits for the sweep.
    */
   requestVmReconcilePassAfterSubscribe(this: DKGAgent, contextGraphId: string): boolean {
+    return this.requestVmReconcilePass(contextGraphId, (scheduling) => scheduling.triggerLive(contextGraphId));
+  }
+
+  /**
+   * #4550 — a new asset of the graph is due. That is no news of the graph: the
+   * pass may take the asset count that the node knows, and fetches nothing older.
+   * Never throws, as a timer asks. When no pass is queued, the asset waits for the
+   * next chain event of its graph or for the sweep.
+   */
+  requestVmReconcilePassForNewAsset(this: DKGAgent, contextGraphId: string): boolean {
+    return this.requestVmReconcilePass(contextGraphId, (scheduling) => scheduling.continueLive(contextGraphId, 'new-asset'));
+  }
+
+  /** Only for a graph with a known on-chain id that the sweep would take too. */
+  protected requestVmReconcilePass(
+    this: DKGAgent,
+    contextGraphId: string,
+    ask: (scheduling: NonNullable<DKGAgent['vmReconcileScheduling']>) => boolean,
+  ): boolean {
     try {
       const sweep = this.prepareVmReconcileSweep();
-      return sweep !== undefined
-        && sweep.bound.includes(contextGraphId)
-        && sweep.scheduling.triggerLive(contextGraphId);
+      return sweep !== undefined && sweep.bound.includes(contextGraphId) && ask(sweep.scheduling);
     } catch (err) {
       this.log.warn(
         createOperationContext('system'),
