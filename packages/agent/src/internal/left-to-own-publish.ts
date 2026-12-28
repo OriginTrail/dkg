@@ -1,29 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
-import { assertionLifecycleWriteLockKey } from '@origintrail-official/dkg-publisher';
+import { whileVmPublishRuns } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '../dkg-agent.js';
 import type { OwnAsset } from '../sync/own-asset-records.js';
 
-/** Own assets with a version of another node, left as they were because this node was publishing them itself. */
+/**
+ * Own assets with a version of another node, left as they were because this node was publishing them itself: by what that
+ * publish counts as running under, the key of the asset's lifecycle lock or the asset's UAL.
+ */
 const leftByAgent = new WeakMap<DKGAgent, Map<string, OwnAsset>>();
 
 /** Call this without a wait after seeing that the publish runs, or it can end in between and nobody comes back. */
-export function leaveToOwnPublish(agent: DKGAgent, asset: OwnAsset): void {
+export function leaveToOwnPublish(agent: DKGAgent, runsUnder: string, asset: OwnAsset): void {
   const left = leftByAgent.get(agent) ?? new Map<string, OwnAsset>();
-  leftByAgent.set(agent, left.set(
-    assertionLifecycleWriteLockKey(asset.contextGraphId, asset.name, asset.agentAddress, asset.subGraphName), asset));
+  leftByAgent.set(agent, left.set(runsUnder, asset));
 }
 
 /**
- * Run a publish of this node, and look again at what was left to it once it has ended: it can fail before it sends
- * anything, and then nothing else comes back to the asset. Does not keep the caller waiting. `publish` includes
- * whatever marks it as running. What is left to another publish by then is looked at when that one ends.
+ * For a publish that no longer counts as running: look again at the asset that was left to it. It can fail before it
+ * sends anything, and then nothing else comes back to the asset. Does not keep the caller waiting. When another publish
+ * of the asset still runs, the asset is left to that one.
  */
-export async function lookAgainAfter<T>(agent: DKGAgent, publish: () => Promise<T>): Promise<T> {
+export function lookAgainAfter(agent: DKGAgent, ranUnder: string): void {
+  const left = leftByAgent.get(agent);
+  const asset = left?.get(ranUnder);
+  if (!asset) return;
+  left!.delete(ranUnder);
+  agent['workLifetime'].track(agent.recordPublishesElsewhere([asset]));
+}
+
+/** Run a publish of this node that others see by the asset's lifecycle key, with the look back once it has ended. */
+export async function whileOwnPublishRuns<T>(agent: DKGAgent, lifecycleKey: string, publish: () => Promise<T>): Promise<T> {
   try {
-    return await publish();
+    return await whileVmPublishRuns(agent.publisher, lifecycleKey, publish);
   } finally {
-    const left = leftByAgent.get(agent);
-    leftByAgent.delete(agent);
-    if (left) agent['workLifetime'].track(agent.recordPublishesElsewhere(left.values()));
+    lookAgainAfter(agent, lifecycleKey);
   }
 }

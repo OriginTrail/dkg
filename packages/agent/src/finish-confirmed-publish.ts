@@ -48,19 +48,19 @@ export async function finishConfirmedPublish(
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
  * A publish that runs on this node records its own result, and must not find the lock taken for this: the asset is left
- * to it with `leaveToPublish`, for when it ends without one. A publish whose wait has ended also records its result, as
+ * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also records its result, as
  * long as its transaction can still be mined: it has more to do than this. When it was not that transaction, whoever
  * finds out comes back here. What is kept of it stays.
  */
 export async function recordPublishElsewhere(
   host: PublishHost & {
-    readonly publisher: object; leaveToPublish(): void; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
+    readonly publisher: object; leaveToPublish(runsUnder: string): void; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
   }, asset: NamedAsset,
 ): Promise<void> {
   const key = lifecycleKey(asset);
   const isLeftToPublish = (): boolean => {
     const isRunning = isVmPublishRunning(host.publisher, key);
-    if (isRunning) host.leaveToPublish();
+    if (isRunning) host.leaveToPublish(key);
     return isRunning;
   };
   if (isLeftToPublish()) return;
@@ -68,7 +68,9 @@ export async function recordPublishElsewhere(
     if (isLeftToPublish()) return;
     const record = await readRecord(host.store, asset);
     const confirmed = await readConfirmed(host.store, asset, record);
-    if (!confirmed || await host.isPublishOpen(confirmed.version.publishedUal, () => host.leaveToPublish())) return;
+    if (!confirmed) return;
+    const { publishedUal } = confirmed.version;
+    if (await host.isPublishOpen(publishedUal, () => host.leaveToPublish(publishedUal))) return;
     if (confirmed.isShare) await markAsPublished(host, asset, confirmed.version);
     else if (!confirmed.isNamed) await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
   });
@@ -102,6 +104,7 @@ async function readRecord(store: TripleStore, { contextGraphId, name, agentAddre
     reservedUal,
     /** The asset counts as shared, also when a store that takes the rows one by one stopped before it removed that state. */
     isShared: states.has('promoted') && [...states].every(state => state === 'promoted' || state === 'published'),
+    isPublished: states.size === 1 && states.has('published'),
     /** The value of a field that has just one. */
     only: (field: string): string | undefined => {
       const rows = bindings.filter(row => row.p === `http://dkg.io/ontology/${field}`);
@@ -135,14 +138,17 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
 
   const bare = bareRoot(root)!;
   const before = bareRoot(record.only('vmCurrentAssertion'));
+  // The number is that of the version that was sealed last. For an asset that counts as published this is the published
+  // one. Otherwise it can be a newer one, and only the link to this version tells that the asset has gone past it.
+  const isPast = Number(record.only('assertionVersion')) > Number(scope.assertionVersion)
+    && (record.isPublished || record.hasEarlierVersion(bare));
   return {
     version: {
       ...asset, scope, publishedUal: scope.ual, merkleRoot: root, packedKaId: packKnowledgeAssetIdFromIdentity(scope),
       priorAssertion: before && /^[0-9a-f]{64}$/.test(before) && before !== bare ? before : undefined,
     },
     isShare: record.isShared && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
-    isNamed: before === bare
-      || (record.hasEarlierVersion(bare) && Number(record.only('assertionVersion')) > Number(scope.assertionVersion)),
+    isNamed: before === bare || isPast,
   };
 }
 

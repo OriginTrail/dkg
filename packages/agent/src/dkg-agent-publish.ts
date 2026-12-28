@@ -11,7 +11,7 @@ import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publi
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, whileVmPublishRuns, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
@@ -19,7 +19,7 @@ import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertio
 import { clearSharedCopyAfterConfirmedUpdate, noteVersionBesideNewerContent, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
 import { NoDraftLeft, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
-import { lookAgainAfter } from './internal/left-to-own-publish.js';
+import { whileOwnPublishRuns } from './internal/left-to-own-publish.js';
 import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
 /**
@@ -4365,8 +4365,8 @@ export class PublishMethods extends DKGAgentBase {
     const ctx = createOperationContext('publishFromSWM', input.job.jobId);
     try {
       // It tries only once for the lifecycle lock, so nothing may take that to record the version it confirms.
-      await lookAgainAfter(this, () => whileVmPublishRuns(this.publisher, PublishMethods.recoveryLifecycleKey(this, input.request),
-        () => this._finalizeRecoveredQueuedKnowledgeAssetVmPublish(input, ctx)));
+      await whileOwnPublishRuns(this, PublishMethods.recoveryLifecycleKey(this, input.request),
+        () => this._finalizeRecoveredQueuedKnowledgeAssetVmPublish(input, ctx));
     } catch (error) {
       // One line when the reason appears or changes, then summaries: see the module.
       this.namedKaRecoveryPendingLog.deferred(input.request, error, (line) => this.log.warn(ctx, line));

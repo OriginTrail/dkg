@@ -140,7 +140,10 @@ export async function onePublishAtATime<T>(
   try {
     return await result;
   } finally {
-    if (claimed) running.delete(claimed);
+    if (claimed) {
+      running.delete(claimed);
+      lookAgainAfter(agent, claimed);
+    }
   }
 }
 
@@ -149,14 +152,13 @@ export async function runQueuedPublish<T>(agent: DKGAgent, kaUal: string | undef
   if (kaUal === undefined) return publish();
   const { running } = runtimeOf(agent);
   if (running.has(kaUal)) throw publishInProgress(kaUal);
-  return lookAgainAfter(agent, async () => {
-    running.set(kaUal, { root: bareRoot(merkleRoot) });
-    try {
-      return await publish();
-    } finally {
-      running.delete(kaUal);
-    }
-  });
+  running.set(kaUal, { root: bareRoot(merkleRoot) });
+  try {
+    return await publish();
+  } finally {
+    running.delete(kaUal);
+    lookAgainAfter(agent, kaUal);
+  }
 }
 
 /**
