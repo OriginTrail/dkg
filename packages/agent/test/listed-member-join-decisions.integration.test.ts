@@ -73,8 +73,15 @@ describe('the requests of a join the node does by itself, and the decisions on t
     // Its chain does not answer when the queued copy arrives, which says nothing about the member.
     const refused = vi.spyOn(curator.agent, 'prepareInviteAgentToContextGraph')
       .mockRejectedValueOnce(new Error('authority is unavailable'));
+    const answered = vi.spyOn(member.agent, 'handleJoinRequestOutboxResponse');
     await messengerOf(member.agent).processOutboxTick(Date.now() + 10_000);
     expect(refused).toHaveBeenCalledTimes(1);
+    // The member got the refusal of this very request, which doesn't name it as rejected, and is through with it.
+    expect(await answerOf(answered)).toBeUndefined();
+    expect(answered.mock.calls.map(([{ requestPayload, response }]) => [decoded(requestPayload), decoded(response)])).toEqual([[
+      expect.objectContaining({ contextGraphId, requestGeneration: first!.requestGeneration }), expect.objectContaining({ ok: false }),
+    ]]);
+    expect(decoded(answered.mock.lastCall![0].response)).not.toHaveProperty('rejectedGeneration');
     expect(await state()).toEqual(first);
     aMinuteLater();
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });

@@ -314,7 +314,7 @@ describe('POST /api/context-graph/{id}/request-join', () => {
     ['answers a held approval whose member list is pending instead of a transport failure (#3421)',
       { errors: [], alreadyMember: true, approvedMetadataPending: true }],
     ['answers an approval that came before an older refusal of the same request',
-      { errors: ['nCurator: already rejected'], refusal: 'already rejected', decided: 'approved' }],
+      { errors: ['nCurator: already rejected'], refusal: 'already rejected', outcome: { kind: 'decided', status: 'approved' } }],
   ])('%s', async (_what, delivery) => {
     const contextGraphId = 'public-approved-pending-metadata';
     const curatorPeerId = '12D3KooWPendingMetadataCurator';

@@ -137,10 +137,19 @@ export type RequesterJoinDecision =
   /** Of another generation or curator, or decided otherwise before. */
   | { readonly kind: 'stale' };
 
+/** The curator has decided on the request already, which the node learned meanwhile or from the answer to it. */
+export interface JoinRequestDecided { readonly kind: 'decided'; readonly status: 'approved' | 'rejected' }
+
+/** What the answer to a request says of an earlier decision on this very request. */
+export type JoinRequestReplyOutcome =
+  /** `status`: what is on record for it now. */
+  | JoinRequestDecided
+  /** The curator rejected it, and this node could not store that: it stays open here, is sent again, and told the same. */
+  | { readonly kind: 'rejection-not-stored' };
+
 /** Why a request that the node wanted to send by itself was not sent. */
 export type AutomaticJoinRequestDropped =
-  /** The curator has decided on it already, which the node learned meanwhile or from the answer to it. */
-  | { readonly kind: 'decided'; readonly status: 'approved' | 'rejected' }
+  | JoinRequestDecided
   /** The user sent a request of their own meanwhile, so this one is no longer the next. */
   | { readonly kind: 'superseded' }
   /**
@@ -157,10 +166,8 @@ export interface JoinRequestDelivery {
   queued?: boolean;
   errors: string[];
   refusal?: string;
-  /** The refusal says that the curator decided on this very request before: what is on record for it now. */
-  decided?: 'approved' | 'rejected';
-  /** It says that the curator rejected this very request, which could not be stored: the request stays open here. */
-  rejectionNotStored?: true;
+  /** Beside a refusal, when that tells of an earlier decision. */
+  outcome?: JoinRequestReplyOutcome;
   alreadyMember?: boolean;
   autoApproved?: boolean;
   /** Not sent: the node holds the curator's approval, and fetches the graph's metadata. */
@@ -172,15 +179,13 @@ export type AutomaticJoinRequestResult =
   /** Nothing is left to send: the curator's node has it, or gets it as soon as it can be reached, or approved it before. */
   | { readonly kind: 'sent' }
   | AutomaticJoinRequestDropped
-  /** The curator rejected it, and this node could not store that: it is sent again, and told the same. */
-  | { readonly kind: 'rejection-not-stored' }
+  | JoinRequestReplyOutcome
   | { readonly kind: 'failed'; readonly reason: string };
 
 /** The one reading of a delivery for a request that the node sends by itself. */
 export function automaticJoinRequestResult(delivery: JoinRequestDelivery): AutomaticJoinRequestResult {
-  const { delivered, queued, alreadyMember, decided, rejectionNotStored, refusal, errors } = delivery;
-  if (decided !== undefined) return { kind: 'decided', status: decided };
-  if (rejectionNotStored === true) return { kind: 'rejection-not-stored' };
+  const { delivered, queued, alreadyMember, outcome, refusal, errors } = delivery;
+  if (outcome !== undefined) return outcome;
   if (delivered > 0 || queued === true || alreadyMember === true) return { kind: 'sent' };
   return { kind: 'failed', reason: refusal ?? errors[0] ?? 'no reason given' };
 }

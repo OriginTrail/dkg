@@ -1305,7 +1305,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         });
       }
       const result = await agent.forwardJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, { reRequest });
-      if (result.approvedMetadataPending === true || result.decided === 'approved') {
+      const isApproved = result.outcome?.kind === 'decided' && result.outcome.status === 'approved';
+      if (result.approvedMetadataPending === true || isApproved) {
         // The curator approved this agent already and its member list is on its
         // way: nothing was sent, and the curator is not asked to approve again.
         // Or the approval came first, before an older refusal of the same request.

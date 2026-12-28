@@ -57,8 +57,9 @@ export interface RequesterJoinRequestState {
   /**
    * On a `manual-retry`: from when it was last sent, for a subscription, the node
    * stores that the user leaves the graph. Absent on one that an earlier version
-   * sent, which kept no record of that: for this one, that nothing is stored
-   * doesn't say that the user stayed.
+   * sent, which kept no record of that, and taken away when the user clears all
+   * subscriptions: for such a one, that nothing is stored doesn't say that the
+   * user stayed.
    */
   leaveTracked?: true;
 }

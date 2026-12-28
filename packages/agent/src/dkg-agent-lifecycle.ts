@@ -9222,8 +9222,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const clearedIds: string[] = [];
     const deactivatedIds: string[] = [];
     const activeUserIdSet = new Set(activeUserIds);
-    // The user leaves all of them, the dormant ones too: a later approval must not subscribe them again.
-    for (const id of new Set([...activeUserIds, ...persistedUserIds])) this.noteUserSubscriptionChange(id, 'left');
+    // The user leaves every graph, the dormant ones too: a later approval must not subscribe them again.
+    this.noteUserLeftAllGraphs(activeUserIds);
     let failed = 0;
     if (store) {
       cleared = 0;

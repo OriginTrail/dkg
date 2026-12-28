@@ -18,14 +18,17 @@ import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refe
 import { withRequesterJoinGraphLock } from './requester-join-locks.js';
 import { joinRequestOfUser, type IsNextJoinRequest } from './requester-join-policy.js';
 import {
-  requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_GRAPH_LEFT, type RequesterJoinRequestState,
+  requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_GRAPH_LEFT, REQUESTER_JOIN_STATE_LEAVE_TRACKED,
+  type RequesterJoinRequestState,
 } from './requester-join-state-record.js';
 
 /**
  * Whether the user left a graph or subscribed it, as this process saw it last, by
  * the hash of its name (`contextGraphWireId`). It goes before what is stored.
+ * `others`: they left every graph that is not in here.
  */
-const graphsLeft = new WeakMap<DKGAgent, Map<string, boolean>>();
+interface GraphsLeft { readonly byWireId: Map<string, boolean>; readonly others?: true }
+const graphsLeft = new WeakMap<DKGAgent, GraphsLeft>();
 
 async function isStoredAsLeft(store: Pick<TripleStore, 'query'>, wireId: string): Promise<boolean> {
   const result = await store.query(`SELECT ?left WHERE {
@@ -63,8 +66,9 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     } catch {
       return; // Not valid UTF-16, so it names no graph.
     }
-    const known = graphsLeft.get(this) ?? new Map<string, boolean>();
-    graphsLeft.set(this, known.set(wireId, left));
+    const known = graphsLeft.get(this) ?? { byWireId: new Map<string, boolean>() };
+    known.byWireId.set(wireId, left);
+    graphsLeft.set(this, known);
     const isNamed = contextGraphId.toLowerCase() !== wireId;
     if (isNamed && !this.isOfAnotherCurator(contextGraphId)) return;
     void this.enqueueContextGraphSubscriptionPersistWrite(wireId, async () => {
@@ -87,6 +91,29 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   }
 
   /**
+   * The user clears all subscriptions, and leaves every graph with that, also one
+   * that they asked to join and whose on-demand subscription ended with a restart.
+   * A stored request doesn't tell its graph, so all of them lose `leaveTracked`,
+   * without which one counts as left. For the `subscribed` graphs that is not
+   * enough: the node may be sending the request again right now, and if that
+   * fails, what was stored of it comes back.
+   */
+  noteUserLeftAllGraphs(this: DKGAgent, subscribed: Iterable<string>): void {
+    graphsLeft.set(this, { byWireId: new Map(), others: true });
+    for (const contextGraphId of subscribed) this.noteUserSubscriptionChange(contextGraphId, 'left');
+    // A decision writes a state again from the cache.
+    const states = this.requesterJoinStateCache();
+    for (const [key, state] of states) if (state.leaveTracked) states.set(key, { ...state, leaveTracked: undefined });
+    void this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
+      await deleteByPatternWithoutCount(this.store, { graph: REQUESTER_JOIN_STATE_GRAPH, predicate: REQUESTER_JOIN_STATE_LEAVE_TRACKED });
+      await this.store.flush?.();
+    }).catch((error: unknown) => this.log.warn(
+      createOperationContext('system'),
+      `Could not store that the user left every context graph: ${error instanceof Error ? error.message : String(error)}`,
+    ));
+  }
+
+  /**
    * Whether the user has left the graph since their request for it, to be asked
    * again at any later moment. For a request without `leaveTracked` nobody knows,
    * so it counts as left until they subscribe the graph.
@@ -95,7 +122,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     this: DKGAgent, contextGraphId: string, { leaveTracked }: Pick<RequesterJoinRequestState, 'leaveTracked'>,
   ): Promise<() => boolean> {
     const wireId = this.contextGraphWireId(contextGraphId);
-    const known = () => graphsLeft.get(this)?.get(wireId);
+    const known = () => graphsLeft.get(this)?.byWireId.get(wireId) ?? graphsLeft.get(this)?.others;
     const stored = known() ?? (leaveTracked !== true || await isStoredAsLeft(this.store, wireId));
     return () => known() ?? stored;
   }
