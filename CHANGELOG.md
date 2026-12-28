@@ -4,6 +4,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- A node that keeps publishing into a graph hands over all the assets that
+  another node asks it for in one request. Before, any other write could end
+  such a transfer after two or three assets, and the rest came with the next
+  round. (#4562)
+
 ## [10.2.7] - 2026-12-28
 
 Fixes and improvements after 10.2.6. Nothing changes on chain, so a node updates

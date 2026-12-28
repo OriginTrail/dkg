@@ -71,7 +71,7 @@ export interface ExactAssetEncodedExportLease {
   readonly wholePayloadExports: 0 | 1;
   /** Local observation only; a warm copy performs no serialization/codec. */
   readonly encodingDurationMs: number;
-  /** Fresh full metadata and available source revision fence before ASSET_END. */
+  /** Fresh full metadata before ASSET_END. A write to the store meanwhile also asks about the graph again. */
   assertCurrent(): Promise<void>;
   release(): void;
 }
@@ -198,7 +198,7 @@ function compareRows(a: SyncRow, b: SyncRow): number {
  * The legacy row path recomputes every page on stores lacking stable revisions.
  * The experimental encoded path may retain an earlier root-verified immutable
  * assertion copy, always fenced by fresh full public metadata. Neither copy
- * establishes chain authority or proves present revisionless physical DATA.
+ * establishes chain authority or proves present physical DATA.
  */
 export function createBoundedExactAssetExportCache(params: {
   readonly store: TripleStore;
@@ -596,7 +596,7 @@ export function createBoundedExactAssetExportCache(params: {
       pruneEncoded();
       // Disk keys exclude process-local write generations. The full confirmed
       // metadata identity selects an immutable assertion across restarts; fresh
-      // authority and the current process's revision fence still apply.
+      // authority and the source fence still apply.
       const diskKey = encodedKey(request, metadata, null);
       const hit = reusable ? encodedCache.get(key) : undefined;
       if (!hit && reusable && params.preparedContentCache) {
@@ -625,9 +625,9 @@ export function createBoundedExactAssetExportCache(params: {
       }
       if (hit && Date.now() - hit.lastUsedAt < encodedTtlMs) {
         // Only the independently verified immutable assertion copy is reused.
-        // On revisionless stores this is not evidence that present physical
-        // DATA remains unchanged. Fresh metadata/public profile and the final
-        // fence still apply, and the receiver still authenticates chain truth.
+        // This is not evidence that present physical DATA remains unchanged.
+        // Fresh metadata/public profile and the final fence still apply, and
+        // the receiver still authenticates chain truth.
         if (writtenSince(request, source)) throw changed();
         if (bytesToHex(sha256(hit.body)) !== hit.digest) {
           discardEncoded(hit);
