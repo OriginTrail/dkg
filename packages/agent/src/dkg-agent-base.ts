@@ -370,7 +370,7 @@ import {
 } from './chain-reconciler.js';
 import type { ContextGraphReconcileResult } from './vm-reconcile-service.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
-import { VmRefreshQueue } from './vm-refresh.js'; import { vmLearnedRootsOf } from './vm-learned-roots.js';
+import { VM_REFRESH_TIMES, VmRefreshQueue } from './vm-refresh.js'; import { vmLearnedRootsOf } from './vm-learned-roots.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
 // (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
 // the approvals that still wait there, for listPendingJoinApprovalRetries(),
@@ -1347,7 +1347,7 @@ export class DKGAgentBase {
     maxEntries: DKGAgentBase.VM_REFRESH_MAX_ENTRIES,
     baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
-    maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS,
+    maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS, ...VM_REFRESH_TIMES,
     onDue: () => (this as unknown as DKGAgent).triggerDueVmRefreshPasses(),
   });
   /** #2858 — the running refresh worker of each graph, at most one per graph. */

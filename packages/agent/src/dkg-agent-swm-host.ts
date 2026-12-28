@@ -3480,6 +3480,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         );
       }
       queued.push(target);
+      const waitMs = this.vmRefreshQueue.waitMs(localCgId, ual);
       if (sameRoot) {
         this.log.debug(
           ctx,
@@ -3489,8 +3490,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
         this.log.info(
           ctx,
           `VM refresh: ${ual} in "${localCgId}" does not hold its update's root and stages a newer `
-            + `version; refresh queued in ${Math.round(delayMs / 1000)}s unless that version is promoted first`,
+            + `version; refresh queued in ${Math.round(waitMs / 1000)}s unless that version is promoted first`,
         );
+      } else if (waitMs > 0) {
+        this.log.info(ctx, `VM refresh: ${ual} in "${localCgId}" does not hold its update's root and was refreshed or asked for within the last minute; refresh queued in ${Math.round(waitMs / 1000)}s`);
       } else {
         this.log.info(
           ctx,
@@ -3499,7 +3502,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       // A delayed target is not due yet: the queue asks for its graph's pass
       // when it is.
-      if (delayMs === 0 && this.vmReconcileScheduling && isLifecycleCurrent()) {
+      if (waitMs === 0 && this.vmReconcileScheduling && isLifecycleCurrent()) {
         this.vmReconcileScheduling.triggerLive(localCgId);
       }
     }

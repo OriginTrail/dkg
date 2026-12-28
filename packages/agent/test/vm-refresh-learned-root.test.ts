@@ -221,7 +221,7 @@ describe('a confirmed copy whose asset the chain has named another root for', ()
     expect(fetches).toHaveBeenCalledTimes(2);
     const [waiting] = node.vmRefreshQueue.snapshot();
     expect(waiting).toMatchObject({ failures: 1, merkleRoot: rootHexOf(2) });
-    expect(waiting.nextAttemptAt - Date.now()).toBeGreaterThan(50_000);
+    expect(waiting.nextAttemptAt - Date.now()).toBeGreaterThan(10_000);
     // The event is news: it asks at once.
     answers.splice(0, answers.length, sends(2));
     await event(2);
@@ -268,6 +268,87 @@ describe('a confirmed copy whose asset the chain has named another root for', ()
     expect(lines('waits for the event of its update: the store is busy')).toHaveLength(1);
     await event(2);
     expect([await held(), fetches.mock.calls.length]).toEqual([2, 2]);
+  });
+});
+
+describe('the times of a refresh', () => {
+  /** One second after another, from `t0` on: the worker gets a turn in each, as the queue asks for it. */
+  const turn = async (node: Record<string, any>) => { node.startVmRefreshWorker(CG, CG, () => true); await node.vmRefreshWorkers.get(CG); };
+
+  // The event is seen after 12 s. The only peer gets version 2 when `has` seconds have passed.
+  it.each([[3, 12, 1], [20, 32, 2], [30, 32, 2], [60, 62, 3], [80, 112, 4], [90, 112, 4], [200, 232, 5]])(
+    'a peer that has the version after %i s brings it after %i s', async (has, readable, asked) => {
+      const { node, state, store, answers, sends, event, held, fetches } = await startMember();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const t0 = Date.now();
+      await store(1);
+      Object.assign(state, { onChain: 2, head: 101, viewBlock: 101 });
+      answers.splice(0, 1, async () => { await sends(Date.now() - t0 >= has * 1_000 ? 2 : 1)(); });
+      let at = 12;
+      for (; at < 400; at += 1) {
+        vi.setSystemTime(t0 + at * 1_000);
+        if (at === 12) await event(2, 101);
+        await turn(node);
+        if (await held() === 2) break;
+      }
+      expect([at, fetches.mock.calls.length]).toEqual([readable, asked]);
+    });
+
+  /** The asset is updated every `gap` s for ten minutes, and each event is seen at once. How often is a peer asked? */
+  async function steadyUpdates(gap: number, serves: (version: number, sends: (version: number) => () => Promise<void>) => Promise<void>) {
+    const { node, state, store, answers, sends, held, fetches } = await startMember();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    await store(1);
+    answers.splice(0, 1, () => serves(state.onChain, sends));
+    const heldAt: number[] = [];
+    for (let t = 0; t < 600; t += 1) {
+      vi.setSystemTime(t0 + t * 1_000);
+      if (t % gap === 0) {
+        const version = state.onChain + 1;
+        Object.assign(state, { onChain: version, head: 100 + version, viewBlock: 100 + version });
+        await node.handleKAUpdatedNudge(kaId, rootOf(version), ctx, { eventIdentity: normalizeKnowledgeAssetUpdateIdentity({
+          blockNumber: 100 + version, blockHash: `0x${'ab'.repeat(32)}`, txHash: `0x${version.toString(16).padStart(64, '0')}`, logIndex: 3 }) });
+      }
+      await turn(node);
+      heldAt.push((await held())!);
+    }
+    return { fetched: fetches.mock.calls.length, heldAt, node, turn: async (t: number) => { vi.setSystemTime(t0 + t * 1_000); await turn(node); return held(); }, latest: state.onChain };
+  }
+
+  it.each([[12, 12], [30, 12], [120, 5]])('an asset updated every %i s is fetched %i times in ten minutes', async (gap, count) => {
+    const run = await steadyUpdates(gap, (version, sends) => sends(version)());
+    expect(run.fetched).toBe(count);
+    // Neither the first update is held up nor two that follow it closely, and the last one is not lost.
+    expect([run.heldAt[0], run.heldAt[gap], run.heldAt[2 * gap]]).toEqual([2, 3, 4]);
+    expect(await run.turn(661)).toBe(run.latest);
+    expect(run.node.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('an update that is seen during the third refresh within a minute waits like one that is seen after it', async () => {
+    const { node, state, store, answers, sends, event, held, fetches } = await startMember();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await store(1);
+    Object.assign(state, { onChain: 2, head: 101, viewBlock: 101 });
+    /** While the peer sends a version, the chain gets the next one, and its event comes. */
+    const andThen = (version: number) => async () => {
+      await sends(version)();
+      Object.assign(state, { onChain: version + 1, head: 100 + version, viewBlock: 100 + version });
+      await node.handleKAUpdatedNudge(kaId, rootOf(version + 1), ctx);
+    };
+    answers.splice(0, 1, andThen(2), andThen(3), andThen(4), sends(5));
+    await event(2, 101);
+    await turn(node);
+    for (const [seconds, version, asked] of [[0, 3, 2], [0, 4, 3], [59, 4, 3], [1, 5, 4]] as const) {
+      vi.setSystemTime(Date.now() + seconds * 1_000);
+      await turn(node);
+      expect([await held(), fetches.mock.calls.length]).toEqual([version, asked]);
+    }
+  });
+
+  it('an asset updated every 12 s is asked for at most 13 times in ten minutes when the peer is always one version behind', async () => {
+    const run = await steadyUpdates(12, (version, sends) => sends(version - 1)());
+    expect(run.fetched).toBeLessThanOrEqual(13);
   });
 });
 

@@ -35,6 +35,7 @@
 
 import { createHash } from 'node:crypto';
 import type { KnowledgeAssetUpdateIdentity, KnowledgeAssetVersionSnapshotUnavailable } from '@origintrail-official/dkg-chain';
+import { rememberBounded } from './bounded-map.js';
 
 export type VmRefreshTarget = KnowledgeAssetUpdateIdentity & {
   readonly localCgId: string;
@@ -99,6 +100,11 @@ export type VmRefreshOfferResult = 'recorded' | 'held' | 'full';
 /** A target given up at its maximum age, with the failed attempts behind it. */
 export type VmRefreshGivenUp = VmRefreshTarget & { readonly failures: number; readonly heldMs: number };
 
+const isOnItsWay = (reason: RetryReason | undefined): boolean => reason === 'no-current-copy' || reason === 'chain-behind';
+
+/** The times of a node's queue, see {@link VmRefreshQueueOptions}. */
+export const VM_REFRESH_TIMES = { onItsWayDelaysMs: [20_000, 30_000, 50_000], updateSpacingMs: 60_000 } as const;
+
 /** The longest delay a timer can hold. */
 const MAX_WAKE_DELAY_MS = 2_147_483_647;
 
@@ -111,6 +117,17 @@ export interface VmRefreshQueueOptions {
   readonly maxBackoffMs: number;
   /** Age, from its first offer, at which a target that never settled is given up. */
   readonly maxAgeMs: number;
+  /**
+   * The first retry delays while the new version is still on its way: no peer serves it yet, or the chain view is
+   * behind. The event of an update is often seen before its holders have the version, so the usual first delay would
+   * come too late. The delays after these double from twice the base. None by default.
+   */
+  readonly onItsWayDelaysMs?: readonly number[];
+  /**
+   * An asset that is updated all the time is refreshed once in this time. Up to three updates in a row are still due
+   * at once; only the ones after them wait. None by default.
+   */
+  readonly updateSpacingMs?: number;
   /**
    * Called from a timer when a target that was failed or offered with a delay
    * falls due. Must not throw. A target due as soon as it is offered makes no
@@ -126,6 +143,7 @@ interface VmRefreshRecord {
   /** Event identities superseded while this target is held. */
   readonly seenUpdateKeys: Set<string>;
   retryReason?: RetryReason;
+  lastAttemptAt?: number;
   failures: number;
   nextAttemptAt: number;
 }
@@ -153,6 +171,10 @@ export class VmRefreshQueue {
   readonly #baseBackoffMs: number;
   readonly #maxBackoffMs: number;
   readonly #maxAgeMs: number;
+  readonly #onItsWayDelaysMs: readonly number[];
+  readonly #updateSpacingMs: number;
+  /** By asset: the end of the spacings that its refreshes have used up, one each. */
+  readonly #spacedUntil = new Map<string, number>();
   readonly #onDue: (() => void) | undefined;
   readonly #now: () => number;
   /** The one armed wake-up, at the earliest attempt not reported yet. */
@@ -167,6 +189,8 @@ export class VmRefreshQueue {
     this.#baseBackoffMs = Math.max(0, options.baseBackoffMs);
     this.#maxBackoffMs = Math.max(this.#baseBackoffMs, options.maxBackoffMs);
     this.#maxAgeMs = Math.max(0, options.maxAgeMs);
+    this.#onItsWayDelaysMs = options.onItsWayDelaysMs ?? [];
+    this.#updateSpacingMs = Math.max(0, options.updateSpacingMs ?? 0);
     this.#onDue = options.onDue;
     this.#now = options.now ?? (() => Date.now());
   }
@@ -190,6 +214,7 @@ export class VmRefreshQueue {
    * update keeps the current retry schedule. An unseen update replaces it,
    * even at a lower position: that event could be from a replacement fork.
    * A same-root or lower-position replacement must check the chain version.
+   * Soon after three refreshes of the asset it is due later, see `updateSpacingMs`.
    */
   offer(target: VmRefreshTarget, delayMs = 0): VmRefreshOfferResult {
     const key = recordKey(target.localCgId, target.ual);
@@ -225,6 +250,14 @@ export class VmRefreshQueue {
     if (held?.target.eventKind === 'legacy-unpositioned' && held.target.merkleRoot === target.merkleRoot) {
       nextAttemptAt = Math.min(nextAttemptAt, held.nextAttemptAt);
     }
+    nextAttemptAt = this.#spaced(key, nextAttemptAt);
+    let failures = 0;
+    // Nobody had the version before this one a moment ago. The next update goes on with those retries, or each one
+    // of an asset that is updated all the time would ask the peers again.
+    if (this.#updateSpacingMs > 0 && held?.retryReason === 'no-current-copy' && held.target.merkleRoot !== target.merkleRoot) {
+      nextAttemptAt = Math.max(nextAttemptAt, Math.min(held.nextAttemptAt, held.lastAttemptAt! + this.#updateSpacingMs));
+      failures = Math.min(held.failures, this.#onItsWayDelaysMs.length);
+    }
     this.#records.set(key, {
       target: Object.freeze({
         ...target,
@@ -234,7 +267,8 @@ export class VmRefreshQueue {
       }),
       firstOfferedAt: now,
       seenUpdateKeys,
-      failures: 0,
+      ...(failures > 0 ? { retryReason: held!.retryReason, lastAttemptAt: held!.lastAttemptAt } : {}),
+      failures,
       nextAttemptAt,
     });
     this.#attemptMoved(held?.nextAttemptAt, nextAttemptAt);
@@ -248,14 +282,27 @@ export class VmRefreshQueue {
    * failed keeps its retry schedule.
    */
   offerLearned(target: Pick<VmRefreshTarget, 'localCgId' | 'ual' | 'kaId' | 'merkleRoot'>): VmRefreshOfferResult {
-    const held = this.#records.get(recordKey(target.localCgId, target.ual));
+    const key = recordKey(target.localCgId, target.ual);
+    const held = this.#records.get(key);
     if (held === undefined) return this.offer({ ...target, eventKind: 'legacy-unpositioned' });
     if (held.failures === 0 && held.nextAttemptAt > 0) {
       const before = held.nextAttemptAt;
-      held.nextAttemptAt = 0;
-      this.#attemptMoved(before, 0);
+      held.nextAttemptAt = this.#spaced(key, 0);
+      this.#attemptMoved(before, held.nextAttemptAt);
     }
     return 'held';
+  }
+
+  /** How long the held target of an asset still waits for its attempt; 0 when it is due, or none is held. */
+  waitMs(localCgId: string, ual: string): number {
+    const held = this.#records.get(recordKey(localCgId, ual));
+    return held === undefined ? 0 : Math.max(0, held.nextAttemptAt - this.#now());
+  }
+
+  /** `attemptAt`, or later when the asset has just been refreshed three times in a row. */
+  #spaced(key: string, attemptAt: number): number {
+    const until = (this.#spacedUntil.get(key) ?? 0) - 2 * this.#updateSpacingMs;
+    return until > this.#now() ? Math.max(attemptAt, until) : attemptAt;
   }
 
   /** Due targets of one graph, oldest first, at most `limit`. */
@@ -306,7 +353,18 @@ export class VmRefreshQueue {
   settle(target: VmRefreshTarget, decision: VmRefreshDecision): number | undefined {
     const key = recordKey(target.localCgId, target.ual);
     const held = this.#records.get(key);
-    if (held === undefined || updateKey(held.target) !== updateKey(target)) return undefined;
+    if (decision.outcome === 'refreshed') {
+      const from = Math.max(this.#now(), this.#spacedUntil.get(key) ?? 0);
+      rememberBounded(this.#spacedUntil, key, from + this.#updateSpacingMs, this.#maxEntries);
+    }
+    if (held === undefined) return undefined;
+    if (updateKey(held.target) !== updateKey(target)) {
+      // An update that was seen during the refresh waits like one that is seen after it.
+      const before = held.nextAttemptAt;
+      held.nextAttemptAt = this.#spaced(key, before);
+      this.#attemptMoved(before, held.nextAttemptAt);
+      return undefined;
+    }
     if (decision.outcome !== 'retry') {
       this.#records.delete(key);
       this.#attemptMoved(held.nextAttemptAt, undefined);
@@ -314,12 +372,19 @@ export class VmRefreshQueue {
     }
     const settledAttemptAt = held.nextAttemptAt;
     held.retryReason = decision.retryReason;
+    held.lastAttemptAt = this.#now();
     held.failures += 1;
-    const exponent = Math.min(held.failures - 1, 16);
-    held.nextAttemptAt = this.#now()
-      + Math.min(this.#maxBackoffMs, this.#baseBackoffMs * 2 ** exponent);
+    held.nextAttemptAt = held.lastAttemptAt + this.#retryDelayMs(held.failures, decision.retryReason);
     this.#attemptMoved(settledAttemptAt, held.nextAttemptAt);
     return held.nextAttemptAt;
+  }
+
+  #retryDelayMs(failures: number, reason: RetryReason): number {
+    const doubled = (exponent: number) => Math.min(this.#maxBackoffMs, this.#baseBackoffMs * 2 ** Math.min(exponent, 16));
+    const usual = doubled(failures - 1);
+    const early = this.#onItsWayDelaysMs;
+    if (early.length === 0 || !isOnItsWay(reason)) return usual;
+    return Math.min(usual, early[failures - 1] ?? doubled(failures - early.length));
   }
 
   /**
@@ -350,6 +415,7 @@ export class VmRefreshQueue {
 
   clear(): void {
     this.#records.clear();
+    this.#spacedUntil.clear();
     this.#scheduleWake();
   }
 
