@@ -127,7 +127,7 @@ describe('the rows of a sync round that are stored', () => {
 });
 
 describe('a list of changes', () => {
-  async function apply(records: ChangelogDeltaRecord[], keepsContextGraphLocally: (id: string) => boolean) {
+  async function apply(records: ChangelogDeltaRecord[], kept: string[]) {
     let cursor: { era: string; seq: number } | undefined;
     const written: string[] = [];
     const lines = (quads: string | undefined, graph: string) => (quads ? [row(graph, quads)] : []);
@@ -146,7 +146,7 @@ describe('a list of changes', () => {
         await options.onVerifiedFullSnapshot?.({ metaFetched: true, verifiedMetaGraphs: new Set(), verifiedDataGraphs: new Set() });
         return { complete: true, insertedTriples: 0 };
       },
-      keepsContextGraphLocally,
+      subscribedContextGraphs: new Map(kept.map(id => [id, { subscribed: true }])),
     };
     await (DKGAgent.prototype as any).runChangelogSyncForCg.call(agent, createOperationContext('sync'), PEER, PARENT);
     return { written, cursor };
@@ -155,17 +155,17 @@ describe('a list of changes', () => {
   const upserts: ChangelogDeltaRecord[] = [{ seq: 1, graph: own, op: 'upsert', quads: 'own' }, { seq: 2, graph: child, op: 'upsert', quads: 'child' }];
 
   it('changes the graphs of its context graph, sub-graphs included', async () => {
-    const { written, cursor } = await apply(upserts, id => id === PARENT);
+    const { written, cursor } = await apply(upserts, [PARENT]);
     expect(written).toEqual([own, child].flatMap(graph => [`drop ${graph}`, `insert ${graph}`]));
     expect(cursor).toEqual({ era: 'e1', seq: 2 });
-    expect((await apply([{ seq: 2, graph: child, op: 'drop' }], id => id === PARENT)).written).toEqual([`drop ${child}`]);
+    expect((await apply([{ seq: 2, graph: child, op: 'drop' }], [PARENT])).written).toEqual([`drop ${child}`]);
   });
 
   it('neither writes nor removes a graph that another kept context graph owns, and is done with it', async () => {
-    const { written, cursor } = await apply(upserts, keeps);
+    const { written, cursor } = await apply(upserts, [PARENT, CHILD]);
     expect(written).toEqual([`drop ${own}`, `insert ${own}`]);
     expect(cursor).toEqual({ era: 'e1', seq: 2 });
-    const removal = await apply([{ seq: 1, graph: own, op: 'drop' }, { seq: 2, graph: child, op: 'drop' }], keeps);
+    const removal = await apply([{ seq: 1, graph: own, op: 'drop' }, { seq: 2, graph: child, op: 'drop' }], [PARENT, CHILD]);
     expect(removal).toEqual({ written: [`drop ${own}`], cursor: { era: 'e1', seq: 2 } });
   });
 });

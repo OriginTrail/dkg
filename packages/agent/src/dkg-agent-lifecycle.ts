@@ -23,6 +23,7 @@ import type { ExactKnowledgeAssetSyncOptions, ExactKnowledgeAssetRefreshSyncOpti
 export type { DurableSyncOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
 import { registerPublicBulkGraph } from './sync/responder/bulk-graph-stream.js';
 import { keptContextGraphIdsInside, ownsStoredGraph } from './sync/owned-graphs.js';
+import { keepsContextGraphId } from './context-graph-names.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
 
 export { authenticateChallengePinnedGraphScopedAssetWithinDeadline } from './durable-recovery-authentication.js';
@@ -5321,7 +5322,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       isLegacySyncGraphCandidateV1(graph, contextGraphId, 'changelog');
     // A graph that another kept context graph owns is verified with the page and neither stored nor dropped.
     const isGraphStored = (graph: string): boolean =>
-      isGraphAdmitted(graph) && ownsStoredGraph(contextGraphId, graph, id => this.keepsContextGraphLocally(id));
+      isGraphAdmitted(graph) && ownsStoredGraph(contextGraphId, graph, id => keepsContextGraphId(this, id));
     const worker = this.getOrCreateSyncVerifyWorker();
 
     const outcome = await runChangelogSync({
