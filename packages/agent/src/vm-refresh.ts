@@ -7,7 +7,9 @@
  * sweep never revisits a settled ordinal, so a node whose only copy is a
  * confirmed VM copy (a member of a catalog graph, a core outside the update's
  * ACK set) has no other lane that brings the new version. The live
- * `KnowledgeAssetUpdated` nudge records one target per holding graph; a
+ * `KnowledgeAssetUpdated` nudge records one target per holding graph, and so
+ * does the walk when it settles a copy after the chain has named another root
+ * ({@link VmRefreshQueue.offerLearned}); a
  * refresh worker the graph's reconcile pass starts works the targets off,
  * reading the chain before it fetches anything.
  *
@@ -218,7 +220,11 @@ export class VmRefreshQueue {
         : Math.max(previousProof, incomingProof);
     this.#records.delete(key);
     const now = this.#now();
-    const nextAttemptAt = delayMs > 0 ? now + delayMs : 0;
+    let nextAttemptAt = delayMs > 0 ? now + delayMs : 0;
+    // The event of an update whose root this node had read from the chain before never puts the refresh off.
+    if (held?.target.eventKind === 'legacy-unpositioned' && held.target.merkleRoot === target.merkleRoot) {
+      nextAttemptAt = Math.min(nextAttemptAt, held.nextAttemptAt);
+    }
     this.#records.set(key, {
       target: Object.freeze({
         ...target,
@@ -233,6 +239,23 @@ export class VmRefreshQueue {
     });
     this.#attemptMoved(held?.nextAttemptAt, nextAttemptAt);
     return 'recorded';
+  }
+
+  /**
+   * Record the latest root of an asset that this node read from the chain itself, due at once. The event of the
+   * same update names its block, so a target that is held already stays as it is, whichever update it names: each
+   * attempt reads the chain's latest version. One that still waits for its first attempt is due now. One that
+   * failed keeps its retry schedule.
+   */
+  offerLearned(target: Pick<VmRefreshTarget, 'localCgId' | 'ual' | 'kaId' | 'merkleRoot'>): VmRefreshOfferResult {
+    const held = this.#records.get(recordKey(target.localCgId, target.ual));
+    if (held === undefined) return this.offer({ ...target, eventKind: 'legacy-unpositioned' });
+    if (held.failures === 0 && held.nextAttemptAt > 0) {
+      const before = held.nextAttemptAt;
+      held.nextAttemptAt = 0;
+      this.#attemptMoved(before, 0);
+    }
+    return 'held';
   }
 
   /** Due targets of one graph, oldest first, at most `limit`. */
