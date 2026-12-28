@@ -554,6 +554,7 @@ export default defineConfig({
       "test/vm-recovery-stream-evidence-retry-host.test.ts",
       "test/vm-recovery-footprint-prepared.test.ts",
       "test/vm-recovery-size-memory.test.ts",
+      "test/exchange-chain-views.test.ts",
       "test/vm-recovery-provider-policy.test.ts",
       "test/vm-recovery-core-transport-preference.test.ts",
       "test/vm-recovery-stream-setback-policy.test.ts",

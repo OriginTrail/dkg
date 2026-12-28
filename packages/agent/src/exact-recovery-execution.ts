@@ -6,6 +6,7 @@ import type { ExactAssetFetchSessionPolicy } from './sync/requester/exact-durabl
 import { VM_RECOVERY_SYNC_PRIORITY } from './sync/catchup-policy.js';
 import type { ExactRecoveryOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
 import { runDurableRecovery } from './durable-recovery-execution.js';
+import { exactAssetUalsForSelection } from './sync/exact-assets.js';
 
 export interface ExactRecoveryRequest {
   readonly host: DurableRecoveryHost;
@@ -20,7 +21,7 @@ export interface ExactRecoveryRequest {
 export async function runExactRecovery(request: ExactRecoveryRequest): Promise<ExactKnowledgeAssetSyncResult> {
   const { host, authority, ctx, remotePeerId, contextGraphId, policy, options } = request;
 
-  const detailed = await runDurableRecovery({
+  const run = () => runDurableRecovery({
     host, authority, ctx, remotePeerId, contextGraphIds: [contextGraphId],
     options: {
       ...options,
@@ -35,6 +36,10 @@ export async function runExactRecovery(request: ExactRecoveryRequest): Promise<E
       isCurrent: options.isCurrent,
     },
   });
+  // A refresh follows an update of its asset, and a proof has its own pin: both read the chain for themselves.
+  const detailed = policy.kind === 'durable-materialization' && authority.sharingChainViews
+    ? await authority.sharingChainViews(host.owner, exactAssetUalsForSelection(policy.selection), run)
+    : await run();
   return {
     admission: detailed.admission,
     result: detailed.result,

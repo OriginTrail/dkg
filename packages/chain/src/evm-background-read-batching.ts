@@ -294,10 +294,11 @@ export class BackgroundContractReadBatching {
   }
 
   /**
-   * One aggregate request that a single background caller sends for itself:
-   * its calls evaluated together at `blockTag`. `send` issues it, so it runs
-   * under that caller's own read policy, cancellation and usage attribution,
-   * and unlike a shared batch it carries nobody else's reads.
+   * One aggregate request that a single background caller sends for itself: its
+   * calls evaluated together at `blockTag`, or at the latest block without one.
+   * `send` issues it, so it runs under that caller's own read policy,
+   * cancellation and usage attribution, and unlike a shared batch it carries
+   * nobody else's reads.
    *
    * Resolves `undefined` when the caller has to issue its reads one by one:
    * outside the background request class, with batching switched off, or
@@ -308,7 +309,7 @@ export class BackgroundContractReadBatching {
    */
   async aggregateAtBlock(
     buildCalls: () => readonly BatchedContractCall[],
-    blockTag: number,
+    blockTag: number | undefined,
     send: AggregateRequestSender,
   ): Promise<readonly BatchedContractCallResult[] | undefined> {
     if (activeRpcRequestContext().requestClass !== 'background' || !this.#deps.isEnabled()) {
