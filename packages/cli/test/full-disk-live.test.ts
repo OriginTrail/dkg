@@ -98,12 +98,24 @@ async function share(name: string): Promise<Answer> {
   if (answer.status < 300) shared.add(name);
   return answer;
 }
+const askSharedMemory = (name: string): Promise<Answer> => call('POST', '/api/query', {
+  contextGraphId: CG, view: 'shared-working-memory', sparql: `SELECT ?o WHERE { <${subjectOf(name)}> ?p ?o }`,
+});
 async function inSharedMemory(name: string): Promise<boolean> {
-  const answer = await call('POST', '/api/query', {
-    contextGraphId: CG, view: 'shared-working-memory', sparql: `SELECT ?o WHERE { <${subjectOf(name)}> ?p ?o }`,
-  });
+  const answer = await askSharedMemory(name);
   expect(answer.status, answer.text).toBe(200);
   return answer.text.includes(valueOf(name));
+}
+/** After a start the node loads its shared memory first. Until then it says so and may be asked again: 503, `retryable`. */
+async function expectSharedMemoryLoads(): Promise<void> {
+  const end = Date.now() + 20_000;
+  let answer = await askSharedMemory('any');
+  while (answer.status !== 200 && Date.now() < end) {
+    expect([answer.status, answer.body.retryable], answer.text).toEqual([503, true]);
+    await sleep(250);
+    answer = await askSharedMemory('any');
+  }
+  expect(answer.status, answer.text).toBe(200);
 }
 async function inDraft(name: string): Promise<boolean> {
   const answer = await call('GET', `/api/knowledge-assets/${name}/wm/quads?contextGraphId=${CG}`);
@@ -351,6 +363,7 @@ describe.runIf(process.platform === 'linux')('a node whose disk fills up', () =>
       await expectNoNewEmptyLock();
       daemon = await startLiveDaemon({ home });
       await expectNodeAnswers();
+      await expectSharedMemoryLoads();
     }, 100_000);
 
     it('still has everything it confirmed, and the saved setting', async () => {
