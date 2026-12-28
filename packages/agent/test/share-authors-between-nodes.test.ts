@@ -30,6 +30,11 @@ async function recordedAuthors(node: RuleNode, id: string, text: string): Promis
     .map((row) => String(row['author']).toLowerCase());
 }
 
+/** The same for a share that comes over the topic: its content is stored a moment before its record. */
+const recordedInTheEnd = (node: RuleNode, id: string, text: string) => eventually(
+  () => recordedAuthors(node, id, text), (authors) => authors.length > 0, 30_000,
+);
+
 const didOf = (address: string) => toAgentDid(address).toLowerCase();
 const holds = (node: RuleNode, id: string, text: string, count = 1) => eventually(
   () => graphsHolding(node.agent, id, text), (graphs) => graphs.length >= count, 30_000,
@@ -102,7 +107,7 @@ describe('a share into a sub-graph of a public graph that a node follows', () =>
     const last = 'topic, signed by its author';
     await sender.agent.gossip.publish(topic, await signedEnvelope(await request(last), AUTHOR, { contextGraphId: id }));
     expect(await holds(follower, id, last)).toHaveLength(1);
-    expect(await recordedAuthors(follower, id, last)).toEqual([didOf(AUTHOR.address)]);
+    expect(await recordedInTheEnd(follower, id, last)).toEqual([didOf(AUTHOR.address)]);
     for (const text of texts) {
       expect(await graphsHolding(follower.agent, id, text)).toEqual([]);
       expect(await graphsHolding(follower.agent, id, `${text}, changed`)).toEqual([]);
@@ -152,7 +157,7 @@ describe('a share into a sub-graph of a public graph that a node follows', () =>
     await shareText(follower.agent, id, 'from-the-follower', 'a report of the follower', REPORTS);
     for (const node of [owner, sender]) {
       expect(await holds(node, id, 'a report of the follower')).toHaveLength(1);
-      expect(await recordedAuthors(node, id, 'a report of the follower')).toEqual([didOf(follower.address)]);
+      expect(await recordedInTheEnd(node, id, 'a report of the follower')).toEqual([didOf(follower.address)]);
     }
     const second = (await follower.agent.registerAgent('second')).agentAddress;
     const scope = { subGraphName: REPORTS, agentAddress: second };
