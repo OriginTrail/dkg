@@ -772,7 +772,7 @@ and does not promote, finalize, or publish.
 - `GET /api/info` — lightweight health check
 - `GET /api/agents` — list known agents. Filters: `?framework=`, `?skill_type=`, `?connectionStatus=self|connected|disconnected`, `?local=true` (only this node's own agents — the cheap way to learn your own agent address). Pagination: `?limit=N`, then follow `nextCursor` via `?cursor=` repeating the same filters.
 - `GET /api/connections` — transport details
-- `GET /api/wallets/balances` — TRAC and ETH balances of each wallet. With an agent token `address` is `null`, and `wallets` and `rpcUrls` are empty.
+- `GET /api/wallets/balances` — TRAC and ETH balances of each wallet. With an agent token `address` is `null`, and `wallets` is empty and `rpcUrl` is `null`; with the node's token `rpcUrl` is the scheme and host alone.
 - `GET /api/chain/rpc-health` (PUBLIC) — RPC health
 - `GET /api/identity` — node identity (DID, identity ID)
 - `GET /api/host/info` — OS-level host details for UI flows that need real absolute paths (no `~`). Returns `{ homedir, hostname, username, platform, defaultWorkspaceParent }`. `defaultWorkspaceParent` probes `~/code`, `~/dev`, `~/projects` in order and falls back to `homedir`. Auth-required because `hostname` and `username` can be identifying; does not expose anything sensitive beyond that.

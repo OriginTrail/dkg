@@ -564,7 +564,7 @@ When the daemon is running, it exposes a local HTTP API (default: `http://localh
 - `POST /api/query`, `POST /api/query-remote` — SPARQL querying
 - `POST /api/endorse`, `POST /api/verify`, `POST /api/update` — Verifiable Memory trust operations
 - `GET /api/peers`, `GET /api/connections`, `GET /api/agents` — network introspection
-- `GET /api/wallets/balances`, `GET /api/chain/rpc-health` — wallet and chain health (wallet addresses and RPC endpoints with the node-admin token)
+- `GET /api/wallets/balances`, `GET /api/chain/rpc-health` — wallet and chain health (with the node-admin token also the wallet addresses, and the scheme and host of the RPC endpoint)
 - `GET /api/operations`, `GET /api/failed-operations`, `GET /api/error-hotspots`, `GET /api/query-history`, `/api/saved-queries` — operation and query records (node-admin token)
 - `GET /api/diagnostics/backpressure` — node-admin scheduler pressure snapshot
 - `POST /api/diagnostics/cpu-profile` — node-admin CPU profile of the daemon's main thread, written to `<DKG home>/diagnostics` ([Troubleshooting](../../docs/use-dkg/troubleshooting.md#slow-or-stalled-node-record-a-cpu-profile))
