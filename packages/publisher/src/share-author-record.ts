@@ -14,13 +14,17 @@
  * On the wire both forms keep the one name every version reads
  * ({@link servedShareAuthorPredicate}); each receiver judges for itself.
  *
- * Rows stored before this distinction carry no mark. No decision rests on
- * either form: who may replace a share, and who may read its private part, goes
- * by the publisher peer id and the asset's UAL.
+ * Rows stored before this distinction carry no mark. Who may read the private
+ * part of a share, and who may send its next version, goes by the publisher
+ * peer id and the asset's UAL, never by a name here. The one decision that looks
+ * at the form: a share its author signed replaces a record of the same version
+ * whose author is only claimed ({@link shareAuthorIsOnlyClaimed}).
  */
 
 import { toAgentDid } from '@origintrail-official/dkg-core';
-import type { Quad } from '@origintrail-official/dkg-storage';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
+import { workspaceOperationSubject } from './workspace-metadata-subjects.js';
 
 export const SHARE_AUTHOR_PREDICATE = 'http://www.w3.org/ns/prov#wasAttributedTo';
 export const SHARE_CLAIMED_AUTHOR_PREDICATE = 'http://dkg.io/ontology/claimedAuthor';
@@ -64,4 +68,23 @@ export function servedShareAuthorPredicate(predicate: string): string {
 /** Whether a row names a share's author, known or claimed. */
 export function isShareAuthorPredicate(predicate: string): boolean {
   return predicate === SHARE_AUTHOR_PREDICATE || predicate === SHARE_CLAIMED_AUTHOR_PREDICATE;
+}
+
+/** Whether the records of these operations of one share name its author, and all of them only as a claim. */
+export async function shareAuthorIsOnlyClaimed(
+  store: Pick<TripleStore, 'query'>, metaGraph: string, contextGraphId: string, shareOperationIds: readonly string[],
+): Promise<boolean> {
+  const operations = shareOperationIds.map((id) => `<${workspaceOperationSubject(contextGraphId, id)}>`);
+  const names = await store.query(
+    `SELECT DISTINCT ?name WHERE { GRAPH <${metaGraph}> { VALUES ?operation { ${operations.join(' ')} } `
+      + `?operation ?name ?author . FILTER(?name IN (<${SHARE_AUTHOR_PREDICATE}>, <${SHARE_CLAIMED_AUTHOR_PREDICATE}>)) } }`,
+    { source: 'publisher.swm.shareAuthorNames' },
+  );
+  return names.type === 'bindings' && names.bindings.length === 1
+    && names.bindings[0]!['name'] === SHARE_CLAIMED_AUTHOR_PREDICATE;
+}
+
+/** The libp2p peer id of a node with this Ed25519 public key. */
+export function peerIdOfPublicKey(publicKey: Uint8Array): string {
+  return ethers.encodeBase58(ethers.concat(['0x002408011220', publicKey]));
 }

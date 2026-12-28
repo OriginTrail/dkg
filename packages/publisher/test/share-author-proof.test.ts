@@ -12,6 +12,7 @@ import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
   TypedEventBus,
   buildAuthorAttestationTypedData,
+  contextGraphMetaUri,
   encodeWorkspacePublishRequest,
   type AssertionSeal,
 } from '@origintrail-official/dkg-core';
@@ -19,11 +20,14 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { computeFlatKCRootV10 } from '../src/index.js';
 import {
   CONTRACT_AUTHOR_SEALS_PER_MINUTE,
+  CONTRACT_AUTHOR_SEALS_PER_SENDER,
   contractAuthorSealOracle,
   type ContractAuthorSealAnswer,
 } from '../src/share-author-proof.js';
 import { sharedMemoryAuthorSealFields } from '../src/shared-memory-author-seal.js';
+import { storageAckLedgerEntryQuads } from '../src/storage-ack-ledger.js';
 import { SharedMemoryHandler } from '../src/workspace-handler.js';
+import { workspaceOperationSubject } from '../src/workspace-metadata-subjects.js';
 import { rootlessSharedMemoryGraphFromWire, signedWorkspaceShare } from './_helpers/rootless-workspace.js';
 
 const CG = 'open-graph';
@@ -38,7 +42,7 @@ const PROV_AUTHOR = 'http://www.w3.org/ns/prov#wasAttributedTo';
 const CLAIMED_AUTHOR = 'http://dkg.io/ontology/claimedAuthor';
 const did = (address: string) => `did:dkg:agent:${address.toLowerCase()}`;
 
-interface ShareOptions { subGraphName?: string; sealedBy?: ethers.Wallet; sealedValue?: string; version?: number; number?: number }
+interface ShareOptions { subGraphName?: string; sealedBy?: ethers.Wallet; sealedValue?: string; version?: number; number?: number; peer?: string }
 
 async function sealBy(signer: ethers.Wallet, value: string, version: number, number: number): Promise<AssertionSeal> {
   const merkleRoot = computeFlatKCRootV10([{ subject: 'urn:report:1', predicate: 'http://schema.org/name', object: `"${value}"`, graph: '' }], []);
@@ -60,12 +64,12 @@ async function sealBy(signer: ethers.Wallet, value: string, version: number, num
 const ualOf = (number: number) => `did:dkg:evm:31337/${AUTHOR.address.toLowerCase()}/${number}`;
 
 /** A share of the author's asset with one triple, whose text is `value`. */
-async function shareOf(value: string, { subGraphName = SUB, sealedBy, sealedValue = value, version = 1, number = 7 }: ShareOptions = {}) {
+async function shareOf(value: string, { subGraphName = SUB, sealedBy, sealedValue = value, version = 1, number = 7, peer = PEER }: ShareOptions = {}) {
   return encodeWorkspacePublishRequest({
     contextGraphId: CG,
     nquads: new TextEncoder().encode(`<urn:report:1> <http://schema.org/name> "${value}" <did:dkg:context-graph:${CG}> .`),
     manifest: [],
-    publisherPeerId: PEER,
+    publisherPeerId: peer,
     shareOperationId: `op-${number}-${value}`,
     timestampMs: Date.now(),
     ...(subGraphName ? { subGraphName } : {}),
@@ -144,8 +148,8 @@ describe('a share into a named sub-graph of a graph without a roster', () => {
       signedWorkspaceShare(await shareOf('one', { sealedBy: AUTHOR, sealedValue: 'two' }), OTHER)
     )],
   ])('is refused %s, and nothing is stored', async (_how, build) => {
-    const { store, handler } = receiver(async () => 'no-contract');
-    expect(await handler.handle(await build(), PEER)).toMatchObject(REFUSED);
+    const { store, handler } = receiver(async () => 'unconfirmed');
+    expect(await handler.handle(await build(), PEER)).toMatchObject({ ...REFUSED, retryable: false });
     expect(await storedRows(store)).toBe(0);
   });
 
@@ -183,7 +187,7 @@ describe('a share of a contract-wallet author', () => {
     const { store, handler } = receiver(ask);
     expect(await handler.handle(await fromWallet(), PEER)).toMatchObject({ applied: true });
     expect(ask).toHaveBeenCalledTimes(1);
-    expect(ask).toHaveBeenCalledWith(AUTHOR.address, expect.stringMatching(/^0x[0-9a-f]{64}$/), expect.stringMatching(/^0x[0-9a-f]{130}$/));
+    expect(ask).toHaveBeenCalledWith(AUTHOR.address, expect.stringMatching(/^0x[0-9a-f]{64}$/), expect.stringMatching(/^0x[0-9a-f]{130}$/), PEER);
     expect(await authorsOf(store)).toEqual({ author: [did(OTHER.address)], claimed: [] });
   });
 
@@ -197,15 +201,15 @@ describe('a share of a contract-wallet author', () => {
     expect(ask).toHaveBeenCalledTimes(1);
   });
 
-  it('is taken as a share of the agent that signed it when the contract does not confirm the seal', async () => {
-    const { store, handler } = receiver(async () => 'unconfirmed');
+  it.each<[string, ContractAuthorSealAnswer, boolean]>([
+    ['for good when the contract does not confirm the seal', 'unconfirmed', false],
+    ['for now when the chain gives no answer', 'no-answer', true],
+  ])('is refused %s, and does not hold back the confirmed one', async (_when, answer, retryable) => {
+    const ask = vi.fn(async (): Promise<ContractAuthorSealAnswer> => 'confirmed').mockResolvedValueOnce(answer);
+    const { store, handler } = receiver(ask);
+    expect(await handler.handle(await fromWallet(), PEER)).toMatchObject({ ...REFUSED, retryable });
+    expect(await storedRows(store)).toBe(0);
     expect(await handler.handle(await fromWallet(), PEER)).toMatchObject({ applied: true });
-    expect(await authorsOf(store)).toEqual({ author: [did(OTHER.address)], claimed: [] });
-  });
-
-  it('can be offered again when the chain shows no contract', async () => {
-    const { handler } = receiver(async () => 'no-contract');
-    expect(await handler.handle(await fromWallet(), PEER)).toMatchObject({ ...REFUSED, retryable: true });
   });
 
   it('asks nothing for a share without a valid envelope, or with a proven author', async () => {
@@ -217,24 +221,33 @@ describe('a share of a contract-wallet author', () => {
   });
 
   it('reads the chain\'s answers, and counts a failure or too many questions as none', async () => {
+    const [digest, signature] = ['0x01', '0x02'];
     let minute = 0;
     const chain = { hasContractCode: vi.fn(async () => true), verifyContractSignature: vi.fn(async () => true) };
-    const ask = contractAuthorSealOracle(chain, () => minute * 60_000);
-    expect(await ask(AUTHOR.address, '0x01', '0x02')).toBe('confirmed');
+    const oracle = contractAuthorSealOracle(chain, () => minute * 60_000);
+    const ask = (sender: string) => oracle(AUTHOR.address, digest, signature, sender);
+    expect(await ask('peer-0')).toBe('confirmed');
+    expect(chain.verifyContractSignature).toHaveBeenCalledWith(AUTHOR.address, digest, signature, { strict: true });
     chain.verifyContractSignature.mockResolvedValueOnce(false);
-    expect(await ask(AUTHOR.address, '0x01', '0x02')).toBe('unconfirmed');
+    expect(await ask('peer-0')).toBe('unconfirmed');
     chain.hasContractCode.mockResolvedValueOnce(false);
-    expect(await ask(AUTHOR.address, '0x01', '0x02')).toBe('no-contract');
+    expect(await ask('peer-0')).toBe('unconfirmed');
     chain.hasContractCode.mockRejectedValueOnce(new Error('no answer'));
-    expect(await ask(AUTHOR.address, '0x01', '0x02')).toBe('no-contract');
+    expect(await ask('peer-0')).toBe('no-answer');
+    chain.verifyContractSignature.mockRejectedValueOnce(new Error('no answer'));
+    expect(await ask('peer-0')).toBe('no-answer');
 
-    for (let i = 4; i < CONTRACT_AUTHOR_SEALS_PER_MINUTE; i += 1) await ask(AUTHOR.address, '0x01', '0x02');
+    for (let i = 5; i < CONTRACT_AUTHOR_SEALS_PER_SENDER; i += 1) expect(await ask('peer-0')).toBe('confirmed');
+    expect(await ask('peer-0')).toBe('no-answer');
+    for (let i = CONTRACT_AUTHOR_SEALS_PER_SENDER; i < CONTRACT_AUTHOR_SEALS_PER_MINUTE; i += 1) {
+      expect(await ask(`peer-${Math.floor(i / CONTRACT_AUTHOR_SEALS_PER_SENDER)}`)).toBe('confirmed');
+    }
     chain.hasContractCode.mockClear();
-    expect(await ask(AUTHOR.address, '0x01', '0x02')).toBe('no-contract');
+    expect(await ask('peer-new')).toBe('no-answer');
     expect(chain.hasContractCode).not.toHaveBeenCalled();
     minute += 1;
-    expect(await ask(AUTHOR.address, '0x01', '0x02')).toBe('confirmed');
-    expect(await contractAuthorSealOracle({})(AUTHOR.address, '0x01', '0x02')).toBe('no-contract');
+    expect(await ask('peer-0')).toBe('confirmed');
+    expect(await contractAuthorSealOracle({})(AUTHOR.address, digest, signature, 'peer-0')).toBe('no-answer');
   });
 });
 
@@ -255,6 +268,76 @@ describe('a share into the root scope of a graph without a roster', () => {
     const { store, handler } = receiver();
     expect(await handler.handle(await signedWorkspaceShare(await shareOf('one', { subGraphName: '' }), OTHER), PEER)).toMatchObject({ applied: true });
     expect(await authorsOf(store, '')).toEqual({ author: [did(OTHER.address)], claimed: [] });
+  });
+});
+
+describe('the next share of an asset that another peer shared before', () => {
+  const root = { subGraphName: '' };
+  const ROOT_META = `did:dkg:context-graph:${CG}/_shared_memory_meta`;
+  const MISMATCH = { applied: false, reason: expect.stringContaining('KA_PUBLISHER_MISMATCH') };
+  const CONFLICT = { applied: false, retryable: false, reason: expect.stringContaining('CONFLICTING_KA_ASSERTION_VERSION') };
+  const signed = async (value: string, options: ShareOptions, signer = AUTHOR) => signedWorkspaceShare(await shareOf(value, { ...root, ...options }), signer);
+
+  it.each<[string, () => Promise<Uint8Array>]>([
+    ['unsigned', () => shareOf('one', { ...root, peer: OTHER_PEER })],
+    ['signed by another agent', () => signed('one', { peer: OTHER_PEER }, OTHER)],
+    ['signed by the author on another node', () => signed('one', { peer: OTHER_PEER })],
+    ['with a copy of the author\'s seal', () => signed('one', { sealedBy: AUTHOR, subGraphName: SUB, peer: OTHER_PEER }, OTHER)],
+  ])('is taken from its author when the earlier one came %s', async (_how, earlier) => {
+    const { handler } = receiver();
+    const first = await earlier();
+    expect(await handler.handle(first, OTHER_PEER)).toMatchObject({ applied: true });
+    const subGraphName = _how.startsWith('with') ? SUB : '';
+    expect(await handler.handle(await signed('two', { version: 2, subGraphName }), PEER)).toMatchObject({ applied: true });
+  });
+
+  it.each<[string, () => Promise<Uint8Array>]>([
+    ['unsigned', () => shareOf('two', { ...root, version: 2 })],
+    ['signed by another agent', () => signed('two', { version: 2 }, OTHER)],
+    ['with the author\'s seal and no signature', () => shareOf('two', { ...root, version: 2, sealedBy: AUTHOR })],
+  ])('is refused from a third peer %s', async (_how, build) => {
+    const { handler } = receiver();
+    expect(await handler.handle(await signed('one', { peer: OTHER_PEER }), OTHER_PEER)).toMatchObject({ applied: true });
+    expect(await handler.handle(await build(), PEER)).toMatchObject(MISMATCH);
+  });
+
+  it('takes the place of one with a claimed author in the same version, when its author signed it', async () => {
+    const { store, handler } = receiver();
+    await handler.handle(await shareOf('one', { ...root, peer: OTHER_PEER }), OTHER_PEER);
+    const share = await shareOf('mine', root);
+    expect(await handler.handle(await signedWorkspaceShare(share, AUTHOR), PEER)).toMatchObject({ applied: true });
+    const text = await store.query(`SELECT ?o WHERE { GRAPH <${rootlessSharedMemoryGraphFromWire(share)}> { ?s ?p ?o } }`);
+    expect(text.type === 'bindings' && text.bindings.map((row) => row['o'])).toEqual(['"mine"']);
+    expect((await authorsOf(store, '')).author).toEqual([did(AUTHOR.address)]);
+    expect(await handler.handle(await signed('two', { version: 2 }), PEER)).toMatchObject({ applied: true });
+  });
+
+  it('leaves one of the same version in place when that one is signed, or when nobody proves the new one', async () => {
+    const { handler } = receiver();
+    await handler.handle(await signed('one', { peer: OTHER_PEER }), OTHER_PEER);
+    expect(await handler.handle(await shareOf('two', root), PEER)).toMatchObject(CONFLICT);
+    expect(await handler.handle(await signed('two', {}), PEER)).toMatchObject(CONFLICT);
+    const claimed = receiver();
+    await claimed.handler.handle(await shareOf('one', { ...root, peer: OTHER_PEER }), OTHER_PEER);
+    expect(await claimed.handler.handle(await signed('two', {}, OTHER), PEER)).toMatchObject(CONFLICT);
+  });
+
+  it('leaves a copy of the same version in place that is owed for a StorageACK, or published', async () => {
+    const owed = receiver();
+    await owed.handler.handle(await shareOf('one', { ...root, peer: OTHER_PEER }), OTHER_PEER);
+    await owed.store.insert(storageAckLedgerEntryQuads({
+      operationSubject: workspaceOperationSubject(CG, 'op-7-one'), namespace: CG, metaGraph: ROOT_META, contextGraphId: '1',
+      kaUal: ualOf(7), assertionVersion: 1, operation: 'publish', signedAt: new Date(),
+    }));
+    expect(await owed.handler.handle(await signed('mine', {}), PEER)).toMatchObject(CONFLICT);
+
+    const published = receiver();
+    await published.handler.handle(await shareOf('one', { ...root, peer: OTHER_PEER }), OTHER_PEER);
+    await published.store.insert([
+      { subject: ualOf(7), predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: contextGraphMetaUri(CG) },
+      { subject: ualOf(7), predicate: 'http://dkg.io/ontology/assertionVersion', object: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: contextGraphMetaUri(CG) },
+    ]);
+    expect(await published.handler.handle(await signed('mine', {}), PEER)).toMatchObject(CONFLICT);
   });
 });
 

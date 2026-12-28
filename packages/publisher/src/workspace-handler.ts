@@ -59,6 +59,7 @@ import { computeFlatKCRootV10 } from './merkle.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
 import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
+import { shareAuthorIsOnlyClaimed } from './share-author-record.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
 import {
@@ -1436,8 +1437,7 @@ export class SharedMemoryHandler {
       onPhase?.('decode', 'end');
 
       const author = await proveShareAuthor({ share: request, scope: contentScope, quads, delivery: { envelope, signedPayload },
-        rostered, envelopeVerified: rostered || trustedReplay, contractAuthorSeal: this.contractAuthorSeal,
-        logInfo: (message) => this.log.info(ctx, message) });
+        rostered, envelopeVerified: rostered || trustedReplay, sender: publisherPeerId, contractAuthorSeal: this.contractAuthorSeal });
       if (!author.accepted) {
         this.log.warn(ctx, `SWM write rejected: neither the envelope nor the seal of ${contentScope.ual} proves its author`);
         return rejectOutcome('agent envelope verification failed', author.retryable);
@@ -1579,8 +1579,7 @@ export class SharedMemoryHandler {
           const incomingVersion = BigInt(contentScope.assertionVersion);
           const currentVersion = BigInt(currentHead.assertionVersion);
           if (incomingVersion < currentVersion) {
-            const reason =
-              `STALE_KA_ASSERTION_VERSION: incoming=${incomingVersion}, current=${currentVersion}`;
+            const reason = `STALE_KA_ASSERTION_VERSION: incoming=${incomingVersion}, current=${currentVersion}`;
             this.log.warn(ctx, `SWM validation rejected: ${reason}`);
             return rejectWithinLocks('validation', reason);
           }
@@ -1631,16 +1630,19 @@ export class SharedMemoryHandler {
               await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload, signer: author.signer });
               return swmWriteApplied;
             }
-            const reason =
-              `CONFLICTING_KA_ASSERTION_VERSION: ${contentScope.ual} version ${incomingVersion} ` +
-              'is already bound to a different operation or content digest';
-            this.log.warn(ctx, `SWM validation rejected: ${reason}`);
-            return rejectWithinLocks('validation', reason);
+            // A share its author signed replaces one whose author is only claimed, unless that copy is owed or published.
+            const givesWay = author.signedByAuthor
+              && await shareAuthorIsOnlyClaimed(this.store, this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName), contextGraphId, currentHead.shareOperationIds)
+              && !await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName)
+              && !await this.holdsPublishedVersion(contextGraphId, contentScope.ual, currentVersion, 'publisher.swm.graphScoped.publishedSameVersion');
+            if (!givesWay) {
+              const reason = `CONFLICTING_KA_ASSERTION_VERSION: ${contentScope.ual} version ${incomingVersion} is already bound to a different operation or content digest`;
+              this.log.warn(ctx, `SWM validation rejected: ${reason}`);
+              return rejectWithinLocks('validation', reason);
+            }
           }
-          if (currentHead.publisherPeerId !== publisherPeerId) {
-            const reason =
-              `KA_PUBLISHER_MISMATCH: ${contentScope.ual} is owned in SWM by ` +
-              `${currentHead.publisherPeerId}, not ${publisherPeerId}`;
+          if (!author.signedByAuthor && currentHead.publisherPeerId !== publisherPeerId) {
+            const reason = `KA_PUBLISHER_MISMATCH: ${contentScope.ual} is owned in SWM by ${currentHead.publisherPeerId}, not ${publisherPeerId}`;
             this.log.warn(ctx, `SWM validation rejected: ${reason}`);
             return rejectWithinLocks('validation', reason);
           }
@@ -1650,9 +1652,8 @@ export class SharedMemoryHandler {
           // the sender keeps it queued and it applies once the copy is
           // promoted.
           if (await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName)) {
-            const reason =
-              `OWED_STORAGE_ACK_COPY: ${contentScope.ual} version ${currentVersion} is a StorageACK ` +
-              'copy this node signed and has not promoted yet';
+            const reason = `OWED_STORAGE_ACK_COPY: ${contentScope.ual} version ${currentVersion} is a StorageACK `
+              + 'copy this node signed and has not promoted yet';
             this.log.info(ctx, `SWM share deferred: ${reason}`);
             return rejectWithinLocks('corrupt-head', reason);
           }

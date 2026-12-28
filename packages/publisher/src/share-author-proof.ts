@@ -15,22 +15,26 @@
  *  - In a graph without one, a share into a named sub-graph is taken only when
  *    its author is proven. Into the root scope it is taken without a proof.
  *  - The seal of a contract-wallet author can be checked only on the chain,
- *    which is asked once, and only where the envelope is validly signed. Where
- *    the contract does not confirm the seal, the share is taken all the same,
- *    as one of the agent that signed it.
+ *    which is asked once, and only where the envelope is validly signed. The
+ *    share is taken only when the contract confirms the seal. When the chain
+ *    gives no answer, the sender may offer the share again.
  *
  * The recorded author is the agent that signed the envelope, or without one the
  * author the seal proves. Where neither signature holds, the name is kept as a
  * claim (`share-author-record.ts`).
+ *
+ * An author who signed the envelope goes on with the asset from any node: the
+ * record of a share that another peer sent does not hold the next version back,
+ * and one that only claims its author gives way in the same version too.
  */
 
 import {
   knowledgeAssetAgentAddressesEqual,
   type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
+import { canonicalizeRdfObjectTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
-import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { computeFlatKCRootV10 } from './merkle.js';
 import {
   sharedMemoryShareSigner,
@@ -42,12 +46,12 @@ import {
 
 /**
  * What the chain says about a seal of an author whose key does not recover from
- * it: the author's contract confirms it, the contract does not, or there is no
- * contract at the address as far as the chain can tell now.
+ * it: the author's contract confirms it; it does not, or there is no contract
+ * at the address; or the chain gave no answer.
  */
-export type ContractAuthorSealAnswer = 'confirmed' | 'unconfirmed' | 'no-contract';
+export type ContractAuthorSealAnswer = 'confirmed' | 'unconfirmed' | 'no-answer';
 export type ContractAuthorSealOracle = (
-  author: string, digest: string, signature: string,
+  author: string, digest: string, signature: string, sender: string,
 ) => Promise<ContractAuthorSealAnswer>;
 
 export interface ShareAuthorInput {
@@ -60,8 +64,9 @@ export interface ShareAuthorInput {
   readonly rostered: boolean;
   /** Whether the envelope's signature was verified already. */
   readonly envelopeVerified: boolean;
+  /** The peer that published the share. */
+  readonly sender: string;
   readonly contractAuthorSeal?: ContractAuthorSealOracle;
-  readonly logInfo?: (message: string) => void;
 }
 
 export type ShareAuthorVerdict =
@@ -69,6 +74,8 @@ export type ShareAuthorVerdict =
       readonly accepted: true;
       /** The agent that signed the envelope, when it did. */
       readonly signer?: string;
+      /** The asset's author signed the envelope. */
+      readonly signedByAuthor?: boolean;
       readonly agentAddress?: string;
       readonly claimedAgentAddress?: string;
     }
@@ -90,8 +97,9 @@ function judgeSeal({ share, scope, quads }: ShareAuthorInput): SharedMemoryAutho
       publicTripleCount: share.publicTripleCount ?? 0,
       privateTripleCount: share.privateTripleCount ?? 0,
       ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
+      // The root is over the terms as a store returns them.
       merkleRoot: computeFlatKCRootV10(
-        acceptIncomingPublicQuads([...quads]).map((quad) => ({ ...quad, graph: '' })),
+        quads.map((quad) => ({ ...quad, object: canonicalizeRdfObjectTerm(quad.object), graph: '' })),
         privateMerkleRoot ? [privateMerkleRoot] : [],
       ),
     });
@@ -105,14 +113,13 @@ function judgeSeal({ share, scope, quads }: ShareAuthorInput): SharedMemoryAutho
  * is looked at only where the envelope does not settle it.
  */
 export async function proveShareAuthor(input: ShareAuthorInput): Promise<ShareAuthorVerdict> {
-  const { share, scope, delivery, rostered, envelopeVerified } = input;
+  const { share, scope, delivery, rostered, envelopeVerified, sender } = input;
   const signer = checksummed(envelopeVerified
     ? delivery.envelope?.agentAddress
     : sharedMemoryShareSigner(delivery, share.contextGraphId));
-  if (signer !== undefined && (
-    rostered || !share.subGraphName || knowledgeAssetAgentAddressesEqual(signer, scope.agentAddress)
-  )) {
-    return { accepted: true, signer, agentAddress: signer };
+  const signedByAuthor = signer !== undefined && knowledgeAssetAgentAddressesEqual(signer, scope.agentAddress);
+  if (signer !== undefined && (rostered || !share.subGraphName || signedByAuthor)) {
+    return { accepted: true, signer, signedByAuthor, agentAddress: signer };
   }
   const author = ethers.getAddress(scope.agentAddress);
   const seal = judgeSeal(input);
@@ -125,25 +132,21 @@ export async function proveShareAuthor(input: ShareAuthorInput): Promise<ShareAu
   if (signer === undefined || toAsk === undefined || input.contractAuthorSeal === undefined) {
     return { accepted: false, retryable: false };
   }
-  const answer = await input.contractAuthorSeal(author, toAsk.digest, toAsk.signature);
-  if (answer !== 'no-contract') {
-    if (answer === 'unconfirmed') {
-      input.logInfo?.(`the contract ${author} does not confirm the seal of ${scope.ual}; recorded as a share of ${signer}`);
-    }
-    return { accepted: true, signer, agentAddress: signer };
-  }
-  // A chain that cannot be reached looks the same as an address without a contract, so the sender may offer it again.
-  return { accepted: false, retryable: true };
+  const answer = await input.contractAuthorSeal(author, toAsk.digest, toAsk.signature, sender);
+  return answer === 'confirmed'
+    ? { accepted: true, signer, agentAddress: signer }
+    : { accepted: false, retryable: answer === 'no-answer' };
 }
 
-/** The parts of a chain adapter the oracle asks. */
+/** The parts of a chain adapter the oracle asks. With `strict`, a chain that does not answer throws. */
 export interface ContractAuthorSealChain {
-  hasContractCode?(address: string): Promise<boolean>;
-  verifyContractSignature?(address: string, digest: string, signature: string): Promise<boolean>;
+  hasContractCode?(address: string, options: { strict: true }): Promise<boolean>;
+  verifyContractSignature?(address: string, digest: string, signature: string, options: { strict: true }): Promise<boolean>;
 }
 
-/** Shares per minute for which the chain is asked; the others count as not answered. */
+/** Shares per minute for which the chain is asked, in all and for one sender; the others count as not answered. */
 export const CONTRACT_AUTHOR_SEALS_PER_MINUTE = 30;
+export const CONTRACT_AUTHOR_SEALS_PER_SENDER = 10;
 
 /** Ask `chain` about contract-wallet seals, at most {@link CONTRACT_AUTHOR_SEALS_PER_MINUTE} times a minute. */
 export function contractAuthorSealOracle(
@@ -151,16 +154,24 @@ export function contractAuthorSealOracle(
 ): ContractAuthorSealOracle {
   let minute = -1;
   let asked = 0;
-  return async (author, digest, signature) => {
+  const askedBy = new Map<string, number>();
+  return async (author, digest, signature, sender) => {
     const current = Math.floor(now() / 60_000);
-    if (current !== minute) [minute, asked] = [current, 0];
-    if (asked >= CONTRACT_AUTHOR_SEALS_PER_MINUTE) return 'no-contract';
+    if (current !== minute) {
+      [minute, asked] = [current, 0];
+      askedBy.clear();
+    }
+    const bySender = askedBy.get(sender) ?? 0;
+    if (asked >= CONTRACT_AUTHOR_SEALS_PER_MINUTE || bySender >= CONTRACT_AUTHOR_SEALS_PER_SENDER) return 'no-answer';
     asked += 1;
+    askedBy.set(sender, bySender + 1);
+    if (!chain.hasContractCode || !chain.verifyContractSignature) return 'no-answer';
     try {
-      if (!await chain.hasContractCode?.(author)) return 'no-contract';
-      return await chain.verifyContractSignature?.(author, digest, signature) ? 'confirmed' : 'unconfirmed';
+      const confirmed = await chain.hasContractCode(author, { strict: true })
+        && await chain.verifyContractSignature(author, digest, signature, { strict: true });
+      return confirmed ? 'confirmed' : 'unconfirmed';
     } catch {
-      return 'no-contract';
+      return 'no-answer';
     }
   };
 }

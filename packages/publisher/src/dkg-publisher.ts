@@ -119,6 +119,7 @@ import {
   type OnChainProvenance,
 } from './metadata.js';
 import { isPartOfRootScopedAsset } from './root-scoped-metadata.js';
+import { peerIdOfPublicKey, shareAuthorRow } from './share-author-record.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import { hasSubGraphRegistration, requireSubGraphRegistration, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
 import {
@@ -5791,7 +5792,8 @@ export class DKGPublisher implements Publisher {
   /**
    * One-shot startup migration for GH #748: rewrite SWM
    * `prov:wasAttributedTo` from peer-ID string literals to agent DID
-   * URIs (`<did:dkg:agent:0x…>`). Idempotent — each CG carries a
+   * URIs (`<did:dkg:agent:0x…>`), as `dkg:claimedAuthor` for a share
+   * another node sent. Idempotent — each CG carries a
    * `<urn:dkg:migration:swm-attr-agent-did> dkg:appliedAt "<ts>"`
    * marker in `_meta` after a successful pass; subsequent boots skip
    * marked CGs. Best-effort: rows whose peer ID can't be resolved
@@ -5820,6 +5822,7 @@ export class DKGPublisher implements Publisher {
     // (no `/_data` suffix), which is where `registerAgent()` actually writes.
     const AGENTS_GRAPH = contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.AGENTS);
     const ctx = createOperationContext('migrate-swm-attr');
+    const ownPeerId = peerIdOfPublicKey(this.keypair.publicKey);
 
     let totalRewritten = 0;
     let totalSkipped = 0;
@@ -5968,12 +5971,9 @@ export class DKGPublisher implements Publisher {
               subject,
               predicate: `${PROV}wasAttributedTo`,
             });
-            await this.store.insert([{
-              subject,
-              predicate: `${PROV}wasAttributedTo`,
-              object: `did:dkg:agent:${address}`,
-              graph: swmMetaGraph,
-            }]);
+            // The profile that names this agent for a peer proves nothing about a share another node sent.
+            const names = peerId === ownPeerId ? { agentAddress: address } : { claimedAgentAddress: address };
+            await this.store.insert([shareAuthorRow(subject, { ...names, publisherLiteral: objectLit }, swmMetaGraph)]);
             swmRewritten++;
           }
         }
