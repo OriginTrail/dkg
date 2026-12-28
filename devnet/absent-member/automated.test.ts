@@ -34,7 +34,7 @@ import {
   EVERY_WAY, PUBLISHED, SHARED,
   addTemporaryEdge, api, askToJoin, createPrivateGraph, decide, directShares, identify, joinGraph, left, logSize,
   namesInStore, participants, publish, removeTemporaryEdges, restartTogether, says, share, start, stays, staysRead, stop, until,
-  untilOpened, untilReads, untilRequested, update, watchApprovals,
+  say, untilOpened, untilReads, untilRequested, update, watchApprovals,
   type Answer, type Asset, type Graph, type Person,
 } from './away-devnet';
 import { catchUpProblem, nodeKnowsItIsOut } from './catch-up-answer';
@@ -186,6 +186,9 @@ describe('a member who joins late and one who is removed', () => {
     expect(await namesInStore(other, [before]), 'what lies in the store before the removal').toEqual([before.name]);
     const keysBefore = await keysOf(curator, graph, 0);
 
+    // Only for this branch: the graph has settled on both nodes by then.
+    await new Promise((resolve) => setTimeout(resolve, 100_000));
+    const removal = Date.now();
     const answer = await decide(graph, 'remove-participant', other);
     expect(answer.json.ok, `remove the member: ${says(answer)}`).toBe(true);
     const members = await participants(curator, graph);
@@ -214,7 +217,7 @@ describe('a member who joins late and one who is removed', () => {
       if (problem) throw new Error(`the catch-up of the removed member: ${problem}: ${says(caughtUp)}`);
       return nodeKnowsItIsOut(caughtUp);
     }, () => says(caughtUp), 5_000);
-    await Promise.all([stays('the removed member', 30_000, look), catchUp]);
+    await Promise.all([stays('the removed member', 30_000, look), catchUp.then(() => say(`the removed member's node noticed after ${Math.round((Date.now() - removal) / 1000)} s`))]);
     await stays('the removed member after its catch-up', 0, look);
   });
 });
