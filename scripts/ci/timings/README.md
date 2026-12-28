@@ -62,9 +62,9 @@ whose subprocess suites vary by up to two times between runners: the
 knowledge-asset smoke suite took 103 to 200 seconds in the November 2026 source
 runs.
 
-Unlike the agent baseline, skipped-only files are recorded at 0 ms. CI always
-skips them (`blazegraph-integration` and `publisher-findings.local` in the CLI),
-and the 60-second fallback would put two minutes of phantom load on CLI shards.
+Unlike the agent baseline, files whose tests CI always skips are recorded at
+0 ms: the 60-second fallback would put a minute of phantom load per file on the
+shards.
 New files still get the 60-second fallback until a refresh measures them.
 `estimatedBodyWeightsMs` holds reviewed weights for files that no source run has
 measured yet, passed as `--estimate test/NAME.test.ts=MS`. The planner treats

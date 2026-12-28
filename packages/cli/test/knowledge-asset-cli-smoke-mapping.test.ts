@@ -7,6 +7,7 @@ import {
   PENDING_OBLIGATION,
   openSmokeEnvironment,
   runCli,
+  runCliInProcess,
   testInvocation,
   type SmokeCall,
   type SmokeEnvironment,
@@ -195,7 +196,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       .toMatchObject({ contextGraphId: 'already-shared' });
   }, 30000);
 
-  it('exits non-zero for partial create/share and sync share lifecycle responses', async () => {
+  it('exits non-zero for a create whose share failed and for a share that is not done yet', async () => {
     calls = [];
     const invocation = testInvocation(dkgHome, smokeApiPort);
 
@@ -214,17 +215,30 @@ describe.sequential('knowledge-asset CLI smoke', () => {
         stderr: expect.stringMatching(/create\/share completed partially.*curator acknowledgement timed out/),
       });
 
-    await expect(runCli(['ka', 'share', 'paper', '-c', 'partial-share'], invocation))
+    await expect(runCli(['ka', 'share', 'paper', '-c', 'share-pending'], invocation))
       .rejects.toMatchObject({
         stdout: expect.not.stringContaining('Knowledge asset shared to SWM:'),
-        stderr: expect.stringMatching(/share completed partially.*curator acknowledgement timed out/),
+        stderr: expect.stringContaining('curator acknowledgement timed out'),
       });
 
     expect(calls.find((call) => call.url === '/api/knowledge-assets' && call.body?.name === 'partial-create')?.body)
       .toMatchObject({ alsoShareSwm: true });
     expect(calls.find((call) => call.url === '/api/knowledge-assets/paper/swm/share')?.body)
-      .toMatchObject({ contextGraphId: 'partial-share' });
+      .toMatchObject({ contextGraphId: 'share-pending' });
   }, 60000);
+
+  it('shows the publisher claim and warns without failing a confirmed sponsored publish', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { stdout } = await runCliInProcess(['ka', 'publish', 'paper', '-c', 'sponsored'], testInvocation(dkgHome, smokeApiPort));
+      expect(stdout).toContain('Signer 0x1111 (node 11)');
+      expect(stdout).toContain('Publisher claim 11 · PCA 77 · primary node 22');
+      expect(stdout).toContain('Allocation node 22');
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('publisher claim differs'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
   it('reports VM publish partial context-graph binding and keeps named publish cleanup out of KA commands', async () => {
     calls = [];

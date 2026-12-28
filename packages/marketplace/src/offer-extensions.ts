@@ -4,7 +4,7 @@
  * What the seller paid to keep its offers stored (OT-RFC-27): each extension
  * of an offer's Knowledge Asset the offer job sends, with the TRAC it paid,
  * kept in `offer-extensions.jsonl` beside the seller's files, one record per
- * extension, so the earnings can say what selling cost. Extensions paid
+ * transaction, so the earnings can say what selling cost. Extensions paid
  * before this record was kept are not in it. Older releases do not read the
  * file.
  */
@@ -26,9 +26,11 @@ export interface OfferExtension {
 
 const journalIn = (dir: string) => new Journal<OfferExtension>(join(dir, OFFER_EXTENSIONS_FILE));
 
-/** Keep an extension the offer job paid for. */
-export async function keepOfferExtension(dir: string, extension: OfferExtension): Promise<void> {
-  await journalIn(dir).append(extension);
+/** Keep an extension the offer job paid for, once: one kept before, under any of its `hashes`, is left as it is. */
+export async function keepOfferExtension(dir: string, extension: OfferExtension, hashes: readonly string[] = []): Promise<void> {
+  const journal = journalIn(dir);
+  if ((await journal.read()).some((kept: OfferExtension | null) => !!kept && [extension.txHash, ...hashes].includes(kept.txHash))) return;
+  await journal.append(extension);
 }
 
 /** The extensions paid in `epoch`: how many, and the TRAC they paid together. A line without a whole TRAC amount is left out. */

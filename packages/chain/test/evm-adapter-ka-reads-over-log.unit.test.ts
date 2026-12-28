@@ -161,6 +161,9 @@ function makeAdapter(options: {
   };
 }
 
+/** The end of the `populated` list, as a caller that found it on chain passes it on. */
+const LISTED = { count: 2n, lastKaId: 4343n, blockNumber: COVERED_THROUGH };
+
 describe('knowledge-asset views over the one log', () => {
   const populated = () => seeded([
     creation(40, 7n),
@@ -175,14 +178,95 @@ describe('knowledge-asset views over the one log', () => {
     expect(calls).toEqual([]);
   });
 
-  it('keeps the mutable count live but answers every known ordinal locally', async () => {
+  it('keeps the mutable count live but answers every ordinal of a list the caller compared locally', async () => {
     const { adapter, calls, live } = makeAdapter({ store: populated() });
     live.set('cgStorage.getContextGraphKaCount', 2n);
+    const listed = (await adapter.getIndexedContextGraphKCCount(7n))!;
+    expect(listed).toEqual({ count: 2n, lastKaId: 4343n, blockNumber: COVERED_THROUGH });
 
     expect(await adapter.getContextGraphKCCount(7n)).toBe(2n);
-    expect(await adapter.getContextGraphKCAt(7n, 0n)).toBe(4242n);
-    expect(await adapter.getContextGraphKCAt(7n, 1n)).toBe(4343n);
+    expect(await adapter.getContextGraphKCAt(7n, 0n, listed)).toBe(4242n);
+    expect(await adapter.getContextGraphKCAt(7n, 1n, listed)).toBe(4343n);
     expect(calls).toEqual(['cgStorage.getContextGraphKaCount']);
+  });
+
+  it('asks the chain for an ordinal when nobody compared the list, for the log can have missed one', async () => {
+    const { adapter, calls, live } = makeAdapter({ store: populated() });
+    live.set('cgStorage.getContextGraphKaAt', 4300n);
+    expect(await adapter.getContextGraphKCAt(7n, 1n)).toBe(4300n);
+    expect(calls).toEqual(['cgStorage.getContextGraphKaAt']);
+  });
+
+  it.each([
+    ['ends with another asset', { count: 2n, lastKaId: 4300n }],
+    ['is shorter', { count: 3n, lastKaId: 4343n }],
+    ['had no asset', { count: 0n }],
+  ])('asks the chain for an ordinal when the compared list %s', async (_name, listed) => {
+    const { adapter, calls, live } = makeAdapter({ store: populated() });
+    live.set('cgStorage.getContextGraphKaAt', 9001n);
+    expect(await adapter.getContextGraphKCAt(7n, 0n, { ...listed, blockNumber: COVERED_THROUGH })).toBe(9001n);
+    expect(calls).toEqual(['cgStorage.getContextGraphKaAt']);
+  });
+
+  it('goes on from the compared list when the log has walked further, and no further than that list', async () => {
+    const { adapter, calls, live } = makeAdapter({ store: populated() });
+    live.set('cgStorage.getContextGraphKaAt', 9001n);
+    const listed = { count: 1n, lastKaId: 4242n, blockNumber: 55 };
+    expect(await adapter.getContextGraphKCAt(7n, 0n, listed)).toBe(4242n);
+    expect(calls).toEqual([]);
+    expect(await adapter.getContextGraphKCAt(7n, 1n, listed)).toBe(9001n);
+    expect(calls).toEqual(['cgStorage.getContextGraphKaAt']);
+  });
+
+  it('answers the count as of the last pass, and that pass\'s block, with NO eth_call', async () => {
+    const { adapter, calls } = makeAdapter({
+      // One settled registration and one in the unsettled tail; graph 8 has none.
+      store: seeded([creation(40, 7n), creation(41, 8n),
+        registration(50, 7n, 4242n), registration(SETTLED + 3, 7n, 4343n)]),
+    });
+
+    expect(await adapter.getIndexedContextGraphKCCount(7n))
+      .toEqual({ count: 2n, lastKaId: 4343n, blockNumber: COVERED_THROUGH });
+    expect(await adapter.getIndexedContextGraphKCCount(8n))
+      .toEqual({ count: 0n, blockNumber: COVERED_THROUGH });
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    ['the backfill has not reached the graph creation',
+      () => makeAdapter({ store: seeded([registration(50, 7n, 4242n)], 45) })],
+    ['the tick is catching up', () => makeAdapter({
+      store: seeded([creation(40, 7n), registration(50, 7n, 4242n)], FLOOR, COVERED_THROUGH + 2_000),
+    })],
+    ['the tick has gone quiet', () => makeAdapter({ store: populated(), now: () => FETCHED_AT_MS + 18_001 })],
+    ['the Hub rotated the storage',
+      () => makeAdapter({ store: populated(), currentContextGraphStorageAddress: ROTATED_CG_STORAGE })],
+    ['there is no log at all', () => makeAdapter({ attach: false })],
+  ])('has no indexed count, and asks nothing, while %s', async (_name, make) => {
+    const { adapter, calls } = make();
+    expect(await adapter.getIndexedContextGraphKCCount(7n)).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  it('has no indexed count when the storage is replaced while the list is read', async () => {
+    const end = { count: 1n, lastKaId: 4242n, blockNumber: COVERED_THROUGH };
+    const unused = {
+      async readContextGraphForKa() { return undefined; },
+      async readContextGraphKaList() { return undefined; },
+      async readContextGraphKaAt() { return undefined; },
+    };
+    const { adapter, calls, replaceKnowledgeAssets } = makeAdapter({
+      store: populated(),
+      knowledgeAssets: {
+        ...unused,
+        async readContextGraphKaListEnd() {
+          replaceKnowledgeAssets({ ...unused, async readContextGraphKaListEnd() { return undefined; } });
+          return end;
+        },
+      },
+    });
+    expect(await adapter.getIndexedContextGraphKCCount(7n)).toBeUndefined();
+    expect(calls).toEqual([]);
   });
 
   it('leaves an ordinal PAST the list to the chain, which is what reverts on one', async () => {
@@ -190,7 +274,7 @@ describe('knowledge-asset views over the one log', () => {
     // read with a silent zero.
     const { adapter, calls } = makeAdapter({ store: populated() });
 
-    await adapter.getContextGraphKCAt(7n, 2n);
+    await adapter.getContextGraphKCAt(7n, 2n, LISTED);
     expect(calls).toEqual(['cgStorage.getContextGraphKaAt']);
   });
 
@@ -203,7 +287,7 @@ describe('knowledge-asset views over the one log', () => {
     });
     live.set('cgStorage.getContextGraphKaAt', 9001n);
 
-    expect(await adapter.getContextGraphKCAt(7n, 0n)).toBe(9001n);
+    expect(await adapter.getContextGraphKCAt(7n, 0n, { ...LISTED, count: 1n, lastKaId: 4242n })).toBe(9001n);
     expect(calls).toEqual(['cgStorage.getContextGraphKaAt']);
   });
 
@@ -260,7 +344,7 @@ describe('knowledge-asset views over the one log', () => {
 
     const list = makeAdapter({ store: catchingUp });
     list.live.set('cgStorage.getContextGraphKaAt', 9002n);
-    expect(await list.adapter.getContextGraphKCAt(7n, 0n)).toBe(9002n);
+    expect(await list.adapter.getContextGraphKCAt(7n, 0n, { ...LISTED, count: 1n, lastKaId: 4242n })).toBe(9002n);
     expect(list.calls).toEqual(['cgStorage.getContextGraphKaAt']);
   });
 
@@ -273,7 +357,7 @@ describe('knowledge-asset views over the one log', () => {
     live.set('cgStorage.getContextGraphKaAt', 9003n);
 
     expect(await adapter.getKAContextGraphId(4242n)).toBe(11n);
-    expect(await adapter.getContextGraphKCAt(7n, 0n)).toBe(9003n);
+    expect(await adapter.getContextGraphKCAt(7n, 0n, LISTED)).toBe(9003n);
     expect(calls).toEqual([
       'cgStorage.kaToContextGraph',
       'cgStorage.getContextGraphKaAt',
@@ -292,11 +376,13 @@ describe('knowledge-asset views over the one log', () => {
         return { kind: 'bound', contextGraphId: 7n, asOfBlockNumber: SETTLED };
       },
       async readContextGraphKaList() { return undefined; },
+      async readContextGraphKaListEnd() { return undefined; },
       async readContextGraphKaAt() { return undefined; },
     };
     const currentReadModel: KnowledgeAssetReadModel = {
       async readContextGraphForKa() { return undefined; },
       async readContextGraphKaList() { return undefined; },
+      async readContextGraphKaListEnd() { return undefined; },
       async readContextGraphKaAt() { return undefined; },
     };
     const { adapter, calls, live, replaceKnowledgeAssets } = makeAdapter({
@@ -322,6 +408,7 @@ describe('knowledge-asset views over the one log', () => {
     const oldReadModel: KnowledgeAssetReadModel = {
       async readContextGraphForKa() { return undefined; },
       async readContextGraphKaList() { return undefined; },
+      async readContextGraphKaListEnd() { return undefined; },
       async readContextGraphKaAt() {
         started();
         await mayFinish;
@@ -331,6 +418,7 @@ describe('knowledge-asset views over the one log', () => {
     const currentReadModel: KnowledgeAssetReadModel = {
       async readContextGraphForKa() { return undefined; },
       async readContextGraphKaList() { return undefined; },
+      async readContextGraphKaListEnd() { return undefined; },
       async readContextGraphKaAt() { return undefined; },
     };
     const { adapter, calls, live, replaceKnowledgeAssets } = makeAdapter({
@@ -339,7 +427,7 @@ describe('knowledge-asset views over the one log', () => {
     });
     live.set('cgStorage.getContextGraphKaAt', 9003n);
 
-    const pending = adapter.getContextGraphKCAt(7n, 0n);
+    const pending = adapter.getContextGraphKCAt(7n, 0n, LISTED);
     await didStart;
     replaceKnowledgeAssets(currentReadModel);
     release();
@@ -353,6 +441,7 @@ describe('knowledge-asset views over the one log', () => {
     const readModel: KnowledgeAssetReadModel = {
       async readContextGraphForKa() { return undefined; },
       async readContextGraphKaList() { throw new Error('the list must not be read'); },
+      async readContextGraphKaListEnd() { return undefined; },
       async readContextGraphKaAt(...args) {
         asked.push(args);
         return { kaId: 4343n, asOfBlockNumber: COVERED_THROUGH };
@@ -360,8 +449,8 @@ describe('knowledge-asset views over the one log', () => {
     };
     const { adapter, calls } = makeAdapter({ store: populated(), knowledgeAssets: readModel });
 
-    expect(await adapter.getContextGraphKCAt(7n, 1n)).toBe(4343n);
-    expect(asked).toEqual([[7n, 1n, { view: 'latest' }]]);
+    expect(await adapter.getContextGraphKCAt(7n, 1n, LISTED)).toBe(4343n);
+    expect(asked).toEqual([[7n, 1n, { view: 'latest', listed: LISTED }]]);
     expect(calls).toEqual([]);
   });
 
@@ -380,8 +469,9 @@ describe('knowledge-asset views over the one log', () => {
     };
     const { adapter, calls } = makeAdapter({ store });
 
+    const listed = await adapter.getIndexedContextGraphKCCount(7n);
     for (let index = 0; index < 1_500; index += 1) {
-      expect(await adapter.getContextGraphKCAt(7n, BigInt(index))).toBe(10_000n + BigInt(index));
+      expect(await adapter.getContextGraphKCAt(7n, BigInt(index), listed)).toBe(10_000n + BigInt(index));
     }
     expect(registrationReads).toBe(1);
     expect(calls).toEqual([]);
@@ -397,7 +487,7 @@ describe('knowledge-asset views over the one log', () => {
 
     live.set('cgStorage.getContextGraphKaCount', 1n);
     expect(await adapter.getContextGraphKCCount(7n)).toBe(1n);
-    expect(await adapter.getContextGraphKCAt(7n, 0n)).toBe(4444n);
+    expect(await adapter.getContextGraphKCAt(7n, 0n, await adapter.getIndexedContextGraphKCCount(7n))).toBe(4444n);
     expect(calls).toEqual(['cgStorage.getContextGraphKaCount']);
   });
 });

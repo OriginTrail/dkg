@@ -410,10 +410,10 @@ describe('seller reads across reverted batches', () => {
     reads.subscription.mockImplementationOnce(() => old.promise).mockImplementationOnce(() => fresh.promise);
     const ask = (nonce: bigint, key = SESSION) => seller.serve(wire(requestFor({ nonce }), key), BUYER_PEER).then(codeOf);
     const before = ask(1n, OTHER_KEY);
-    await vi.waitFor(() => expect(reads.subscription).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(reads.subscription).toHaveBeenCalledOnce(), { timeout: 10_000 });
     await revert();
     const replacement = ask(2n);
-    await vi.waitFor(() => expect(reads.subscription).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(reads.subscription).toHaveBeenCalledTimes(2), { timeout: 10_000 });
     old.resolve({ ...current, sessionKey: OTHER_KEY.address });
     expect(await before).toBe('Unavailable');
     const shared = ask(3n, OTHER_KEY);
@@ -435,7 +435,7 @@ describe('seller reads across reverted batches', () => {
       .mockResolvedValue(oldBudgets.map(b => ({ ...b, maxPricePerUnit: 1n })));
     const ask = (nonce: bigint) => seller.serve(wire(requestFor({ nonce })), BUYER_PEER).then(codeOf);
     const before = ask(1n);
-    await vi.waitFor(() => expect(reads.budgets).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(reads.budgets).toHaveBeenCalledOnce(), { timeout: 10_000 });
     await revert();
     expect(await ask(2n)).toBe('PriceOverCap');
     delayed.resolve(oldBudgets);

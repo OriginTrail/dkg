@@ -7,12 +7,15 @@ import type {
   BackpressureSource, BackpressureRegistrySnapshot, SchedulerIntervalStats,
   SchedulerIntervalStatsSource, SchedulerIntervalStatsReport,
 } from './backpressure-contracts.js';
+import { GENERAL_PRESSURE_POOL, lanePoolPressure, poolSnapshots } from './backpressure-pools.js';
 export * from './backpressure-contracts.js';
 
 interface PressureWorkRecord {
   id: number;
   lane: string;
   operation: string;
+  /** The pool it waits in, then the pool whose slot it holds. */
+  pool: string;
   queuedAt: number;
   startedAt?: number;
 }
@@ -140,6 +143,7 @@ export class SchedulerPressureTracker {
       id: this.nextTicketId++,
       lane: normalizeBackpressureLabel(work.lane, 'default'),
       operation: normalizeBackpressureLabel(work.operation),
+      pool: normalizeBackpressureLabel(work.pool ?? '', GENERAL_PRESSURE_POOL),
       queuedAt: this.now(),
     };
     this.queued.set(record.id, record);
@@ -147,10 +151,12 @@ export class SchedulerPressureTracker {
     return { id: record.id };
   }
 
-  start(ticket: SchedulerPressureTicket): void {
+  /** `slotPool`: the pool whose slot the work holds, which need not be the one it waited in. */
+  start(ticket: SchedulerPressureTicket, slotPool = GENERAL_PRESSURE_POOL): void {
     const record = this.queued.get(ticket.id);
     if (!record) return;
     this.queued.delete(ticket.id);
+    record.pool = normalizeBackpressureLabel(slotPool, GENERAL_PRESSURE_POOL);
     record.startedAt = this.now();
     this.active.set(ticket.id, record);
     this.recordEvent(record.lane, 'started');
@@ -223,22 +229,19 @@ export class SchedulerPressureTracker {
       oldestActiveAgeMs: Math.max(0, ...snapshots.map((lane) => lane.oldestActiveAgeMs)),
       rejectedTotal: snapshots.reduce((sum, lane) => sum + lane.rejectedTotal, 0),
     };
+    const pools = this.capacity.pools
+      && poolSnapshots(this.capacity.pools, [...this.queued.values()], [...this.active.values()]);
     let state = snapshots.reduce<BackpressureState>(
       (current, lane) => maxState(current, lane.state),
       'healthy',
     );
-    if (
-      totals.queueLimit !== null
-      && totals.queueLimit > 0
-      && totals.queued >= totals.queueLimit
-    ) {
-      state = maxState(state, 'saturated');
-    } else if (
-      totals.queueLimit !== null
-      && totals.queueLimit > 0
-      && totals.queued / totals.queueLimit >= this.thresholds.degradedQueueUtilization
-    ) {
-      state = maxState(state, 'degraded');
+    for (const { queued, queueLimit } of pools ?? [totals]) {
+      if (queueLimit === null || queueLimit <= 0) continue;
+      if (queued >= queueLimit) {
+        state = maxState(state, 'saturated');
+      } else if (queued / queueLimit >= this.thresholds.degradedQueueUtilization) {
+        state = maxState(state, 'degraded');
+      }
     }
     if (totals.oldestQueuedAgeMs >= this.thresholds.degradedQueueAgeMs) {
       state = maxState(state, 'degraded');
@@ -251,6 +254,7 @@ export class SchedulerPressureTracker {
       state,
       capacityModel: this.capacity.capacityModel === 'shared' ? 'shared' : 'partitioned',
       totals,
+      ...(pools ? { pools } : {}),
       lanes: snapshots,
     };
   }
@@ -292,10 +296,12 @@ export class SchedulerPressureTracker {
 
   /**
    * Everything the capacity model decides, in one place: which ceilings apply
-   * to a lane, what depth its state is measured against, and whether depth
-   * pressure applies at all. `laneSnapshot` stays a model-agnostic classifier,
-   * so adding a model means extending this descriptor rather than editing the
-   * classifier's branches.
+   * to a lane, what depth is reported against them, and whether depth pressure
+   * applies at all. `laneSnapshot` stays a model-agnostic classifier, so adding
+   * a model means extending this descriptor rather than editing the
+   * classifier's branches. Pools are not a model: where a scheduler declares
+   * them, these figures add them up and `lanePoolPressure` gives the depth that
+   * the lane's state is judged on.
    */
   private laneCapacityFor(lane: string, laneQueued: number): {
     /** Reported ceilings, whether or not depth classification applies. */
@@ -303,12 +309,12 @@ export class SchedulerPressureTracker {
     queueLimit: number | null;
     inflightLimit: number | null;
     /**
-     * The depth and the ceiling the lane's state is classified against, or
-     * `null` when no depth applies to it at all — an unbounded queue, or a lane
-     * with an empty backlog. Carrying the pair together is what keeps "does
-     * depth apply" from being inferred from a nullable ceiling.
+     * The depth and the ceiling the lane's state is classified against (without
+     * pools), or `null` when no depth applies to it at all — an unbounded
+     * queue, or a lane with an empty backlog. Carrying the pair together is what
+     * keeps "does depth apply" from being inferred from a nullable ceiling.
      */
-    depthPressure: { queued: number; limit: number } | null;
+    depthPressure: { queued: number; queueLimit: number } | null;
   } {
     const shared = this.capacity.capacityModel === 'shared';
     const queueLimit = shared
@@ -332,7 +338,7 @@ export class SchedulerPressureTracker {
       // backlog when the allocation is private, the whole pool when the ceiling
       // is shared.
       depthPressure: depthApplies && queueLimit !== null
-        ? { queued: shared ? this.queued.size : laneQueued, limit: queueLimit }
+        ? { queued: shared ? this.queued.size : laneQueued, queueLimit }
         : null,
     };
   }
@@ -347,7 +353,12 @@ export class SchedulerPressureTracker {
       inflightLimit,
       depthPressure,
     } = this.laneCapacityFor(lane, queued.length);
-    // Exactly the depth the classifier used, so `pressureQueued / queueLimit`
+    // With pools, the limits above are their sum and this lane may use only
+    // some of them, so it is judged on the queue its own work waits in.
+    const poolPressure = this.capacity.pools
+      && lanePoolPressure(this.capacity.pools, lane, [...this.queued.values()]);
+    const judged = poolPressure === undefined ? depthPressure : poolPressure;
+    // Exactly the depth the classifier used (without pools), so `pressureQueued / queueLimit`
     // is always the utilization behind this lane's own state. A lane no depth
     // applies to reports its own backlog rather than a pool it is not being
     // held back by — publishing the pool there would read as full utilization
@@ -372,9 +383,9 @@ export class SchedulerPressureTracker {
     const recentlyRejected = runtime.lastRejectedAt !== null
       && now - runtime.lastRejectedAt <= this.thresholds.rejectionStateWindowMs;
     const queueAgeDegraded = oldestQueuedAgeMs >= this.thresholds.degradedQueueAgeMs;
-    const depthSaturated = depthPressure !== null && depthPressure.queued >= depthPressure.limit;
-    const depthDegraded = depthPressure !== null
-      && depthPressure.queued / depthPressure.limit >= this.thresholds.degradedQueueUtilization;
+    const depthSaturated = judged !== null && judged.queued >= judged.queueLimit;
+    const depthDegraded = judged !== null
+      && judged.queued / judged.queueLimit >= this.thresholds.degradedQueueUtilization;
     const stateReasons: NonNullable<BackpressureLaneSnapshot['stateReasons']> = [];
     if (activeAgeStalled) stateReasons.push('active_age');
     if (recentlyRejected) stateReasons.push('rejection');
@@ -396,6 +407,7 @@ export class SchedulerPressureTracker {
       queued: queued.length,
       pressureQueued,
       queueLimit,
+      ...(poolPressure ? { poolPressure } : {}),
       inflight: active.length,
       pressureInflight,
       inflightLimit,
@@ -468,8 +480,8 @@ export abstract class ObservableScheduler implements BackpressureSource {
     return this.pressure.enqueue(work);
   }
 
-  protected pressureStart(ticket: SchedulerPressureTicket): void {
-    this.pressure.start(ticket);
+  protected pressureStart(ticket: SchedulerPressureTicket, slotPool?: string): void {
+    this.pressure.start(ticket, slotPool);
   }
 
   protected pressureReject(work: SchedulerPressureWork, reason: string): void {
@@ -590,6 +602,13 @@ export function recordBackpressureSnapshotMetrics(snapshot: BackpressureSnapshot
     oldestActiveAgeMs: snapshot.totals.oldestActiveAgeMs,
   });
   for (const lane of snapshot.lanes) record(lane.lane, lane);
+  for (const { pool, ...values } of snapshot.pools ?? []) {
+    const attributes = { scheduler: snapshot.scheduler, pool };
+    metrics.backpressurePoolQueueDepth.record(values.queued, attributes);
+    metrics.backpressurePoolQueueLimit.record(values.queueLimit, attributes);
+    metrics.backpressurePoolInflight.record(values.inflight, attributes);
+    metrics.backpressurePoolInflightLimit.record(values.inflightLimit, attributes);
+  }
 }
 
 export interface BackpressureMonitorOptions {
@@ -753,9 +772,11 @@ export class BackpressureMonitor {
       // allocation emits nothing extra, so those records are unchanged.
       ...(pressureQueued === values.queued ? {} : { pressureQueued }),
       queueLimit: values.queueLimit,
+      ...(lane?.poolPressure ? { poolPressure: lane.poolPressure } : {}),
       inflight: values.inflight,
       ...(pressureInflight === values.inflight ? {} : { pressureInflight }),
       inflightLimit: values.inflightLimit,
+      ...(scheduler.pools ? { pools: scheduler.pools } : {}),
       oldestQueuedAgeMs: values.oldestQueuedAgeMs,
       oldestActiveAgeMs: values.oldestActiveAgeMs,
       rejectedTotal: values.rejectedTotal,

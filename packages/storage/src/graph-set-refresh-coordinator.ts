@@ -80,6 +80,15 @@ export class RefreshCoordinator<T> {
     return true;
   }
 
+  /** The latest scan begun. A caller that keeps it can tell later which scans began after it came. */
+  get lastScan(): number {
+    return this.nextScanSequence;
+  }
+
+  publishedSince(scan: number): boolean {
+    return this.latestPublishedScanSequence > scan;
+  }
+
   shouldApplyFailureBackoff(flight: RefreshFlight<T>): boolean {
     return flight.lastScanSequence >= this.latestPublishedScanSequence;
   }

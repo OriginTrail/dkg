@@ -17,7 +17,7 @@
  *      share, and reflects the right counters after.
  */
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import type { EncodedWorkspaceGossipPayload } from '@origintrail-official/dkg-publisher';
 import {
@@ -1298,5 +1298,94 @@ describe('DKGAgent SwmAckQuorum integration (rc.9 PR-D)', () => {
     expect(finalStats.deadlineExpired).toBe(1);
     // Never falsely counted as completed.
     expect(finalStats.completed).toBe(0);
+  });
+
+  /**
+   * The root of a graph the author catalog carries: peers take it from the
+   * catalog and refuse the direct send for good. That is no missed delivery.
+   */
+  async function carriedShareHost(
+    name: string,
+    peers: string[],
+    answer: (peerId: string, isTopUp: boolean) => ReliableSendResult,
+  ) {
+    const agent = register(await createAgent(name));
+    const gossip = new CapturingGossip();
+    gossip.subscribers = peers;
+    (agent as unknown as { gossip: CapturingGossip }).gossip = gossip;
+    (agent as unknown as { rfc64LegacySwmGossipAllowedForContextGraph: () => boolean })
+      .rfc64LegacySwmGossipAllowedForContextGraph = () => false;
+    const { calls, install } = stubMessengerSendReliable((peerId, _proto, msgId) => (
+      answer(peerId, msgId?.startsWith('swm-topup-') === true)
+    ));
+    install(agent);
+    const warn = vi.spyOn((agent as unknown as { log: { warn: (ctx: unknown, line: string) => void } }).log, 'warn');
+    const quorum = (agent as unknown as {
+      getOrCreateSwmAckQuorum: () => { tick: (now?: number) => void };
+    }).getOrCreateSwmAckQuorum();
+    let shares = 0;
+    return {
+      agent,
+      calls,
+      quorum,
+      missLines: () => warn.mock.calls.map(([, line]) => line).filter((line) => /watchdog fired|deadline expired/.test(line)),
+      share: async () => (await agent.share(`cg-carried-${name}`, [{
+        subject: `urn:test:carried:${shares += 1}`, predicate: 'http://schema.org/name', object: '"c"', graph: '',
+      }])).shareOperationId,
+    };
+  }
+
+  const answered = (response: number[]): ReliableSendResult => (
+    { delivered: true, response: new Uint8Array(response), attempts: 1, messageId: 'answered' }
+  );
+  const unreached: ReliableSendResult = {
+    delivered: false, queued: true, attempts: 1, messageId: 'queued', error: 'transient', nextAttemptAtMs: 0,
+  };
+
+  it('a share the catalog carries does not report the peers that refused it, and still reports the unreached one', async () => {
+    const host = await carriedShareHost('CarriedRealMiss', ['12D3KooWRefuses1', '12D3KooWRefuses2', '12D3KooWAway'],
+      (peerId) => (peerId === '12D3KooWAway' ? unreached : answered([0x01])));
+
+    const shareOperationId = await host.share();
+    await vi.waitFor(() => expect(host.agent.getSwmAckQuorumRecordSnapshotForTests(shareOperationId)?.expectedMembers)
+      .toEqual(['12D3KooWAway']));
+    host.quorum.tick(Date.now() + 30_001);
+
+    expect(host.missLines()).toEqual([expect.stringContaining('watchdog fired cg=cg-carried-CarriedRealMiss missing=1/1')]);
+  });
+
+  it('a share the catalog carries that every peer refused warns of nothing, nor does the next one', async () => {
+    const host = await carriedShareHost('CarriedAllRefuse', ['12D3KooWRefuses1', '12D3KooWRefuses2'],
+      () => answered([0x01]));
+
+    const first = await host.share();
+    await vi.waitFor(() => expect(host.agent.getSwmAckQuorumRecordSnapshotForTests(first)).toBeUndefined());
+    // The fan-out now leaves the two out for having refused; they are not expected either.
+    const second = await host.share();
+    expect(host.agent.getSwmAckQuorumRecordSnapshotForTests(second)).toBeUndefined();
+    host.quorum.tick(Date.now() + 30_001);
+    host.quorum.tick(Date.now() + 301_000);
+
+    expect(host.missLines()).toEqual([]);
+    expect(host.agent.getSwmAckQuorumStats()).toMatchObject({ pending: 0, watchdogFired: 0, deadlineExpired: 0 });
+    expect(host.calls.filter((call) => call.protocolId === PROTOCOL_SWM_UPDATE)).toHaveLength(2);
+  });
+
+  it('a refusal of the watchdog top-up of a share the catalog carries is no miss either', async () => {
+    const host = await carriedShareHost('CarriedTopUp', ['12D3KooWLate1', '12D3KooWLate2'],
+      (_peerId, isTopUp) => (isTopUp ? answered([0x01]) : unreached));
+    const shareOperationId = await host.share();
+    await vi.waitFor(() => expect(host.calls).toHaveLength(2));
+
+    await host.agent.invokeSwmSubstrateTopUpForTests({
+      shareOperationId,
+      cgId: 'cg-carried-CarriedTopUp',
+      payload: new Uint8Array([0xde, 0xad]),
+      missingPeers: ['12D3KooWLate1', '12D3KooWLate2'],
+    });
+
+    expect(host.agent.getSwmAckQuorumRecordSnapshotForTests(shareOperationId)).toBeUndefined();
+    expect(host.agent.getSwmAckQuorumStats()).toMatchObject({ pending: 0, deadlineExpired: 0 });
+    expect(host.missLines()).toEqual([]);
   });
 });

@@ -15,21 +15,30 @@
  * minutes, and goes on from the progress the failed one recorded; one that a
  * newer change of its row overtook is tried again at the next pass. `close()`
  * aborts the job in progress and waits for it.
+ *
+ * A read graph that waits only for its registry to be read again
+ * (`./registry-fences.ts`) has nothing to build. Beside the passes, and beside
+ * a job that takes hours, the builder looks every few seconds for such a
+ * registry and reads it, which puts that read graph back in service. After a
+ * write that got no answer it goes on reading the registry at every look for a
+ * minute: the write may reach the store later than all that was sent after it.
  */
 
 import { AsyncResource } from 'node:async_hooks';
 import { CoalescingRecurringTask, compareCodePoint, parseReadGraphIri, readGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
 import { withDefaultStoreWorkPriority } from '../store-priority-scheduler.js';
 import type { TripleStore } from '../triple-store.js';
-import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
 import { describeReadGraphBuildFailure, readGraphBuildFailureOf } from './build-trace.js';
 import { readGraphRuntimeOf } from './read-graph-store.js';
-import { buildReadGraph, refreshReadGraphRegistry, type ReadGraphBatching, type ReadGraphJobResult } from './rebuild.js';
+import { buildReadGraph, refreshReadGraphRegistry, type ReadGraphBatching, type ReadGraphJobContext, type ReadGraphJobResult } from './rebuild.js';
+import { isReadGraphBuildDeferred, isRegistryUnread } from './registry-fences.js';
 import { CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration, type ReadGraphVersions } from './state.js';
 import { readGraphSizeQuery } from './statements.js';
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 
 export const DEFAULT_READ_GRAPH_BUILD_INTERVAL_MS = 30_000;
+/** The time between two looks for a registry to read again. A look asks the store only where it finds one. */
+const UNREAD_REGISTRY_INTERVAL_MS = 5_000;
 const FIRST_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 10 * 60_000;
 
@@ -41,6 +50,8 @@ export interface ReadGraphBuilderOptions {
   readonly wanted: (signal: AbortSignal) => readonly ReadGraphKey[] | Promise<readonly ReadGraphKey[]>;
   /** The time between passes. */
   readonly intervalMs?: number;
+  /** The time between two looks for a registry that a write left unread, or that is watched. */
+  readonly registryIntervalMs?: number;
   readonly batching?: Partial<ReadGraphBatching>;
   readonly versions?: ReadGraphVersions;
   readonly log?: (message: string) => void;
@@ -69,6 +80,7 @@ interface Retry {
 export class ReadGraphBuilder {
   readonly #options: ReadGraphBuilderOptions;
   readonly #task: CoalescingRecurringTask;
+  readonly #registries: CoalescingRecurringTask;
   readonly #retries = new Map<string, Retry>();
   #building: string | undefined;
   #pending = 0;
@@ -84,11 +96,18 @@ export class ReadGraphBuilder {
       onError: (error) => options.warn?.(`Read-graph build pass failed: ${messageOf(error)}`),
       closingMessage: 'The read-graph builder is closing',
     });
+    this.#registries = new CoalescingRecurringTask({
+      retryIntervalMs: options.registryIntervalMs ?? UNREAD_REGISTRY_INTERVAL_MS,
+      runPass: AsyncResource.bind((signal: AbortSignal) => this.#readUnreadRegistries(signal)),
+      onError: (error) => options.warn?.(`Read-graph registries could not be looked through: ${messageOf(error)}`),
+      closingMessage: 'The read-graph builder is closing',
+    });
   }
 
   /** Run a pass now, and then at the interval. */
   start(): void {
     this.#task.request();
+    this.#registries.schedule(this.#options.registryIntervalMs ?? UNREAD_REGISTRY_INTERVAL_MS);
   }
 
   /** Run a pass as soon as the one in progress ends. */
@@ -96,13 +115,13 @@ export class ReadGraphBuilder {
     this.#task.request();
   }
 
-  whenIdle(): Promise<void> {
-    return this.#task.whenIdle();
+  async whenIdle(): Promise<void> {
+    await Promise.all([this.#task.whenIdle(), this.#registries.whenIdle()]);
   }
 
   /** Stop: no new pass, and the job in progress is aborted and waited for. */
-  close(): Promise<void> {
-    return this.#task.close();
+  async close(): Promise<void> {
+    await Promise.all([this.#task.close(), this.#registries.close()]);
   }
 
   status(): ReadGraphBuilderStatus {
@@ -115,11 +134,26 @@ export class ReadGraphBuilder {
     };
   }
 
+  #context(signal: AbortSignal): ReadGraphJobContext & { readonly versions: ReadGraphVersions } {
+    const { store, dataDir, batching, versions = CURRENT_READ_GRAPH_VERSIONS } = this.#options;
+    return { store, dataDir, signal, versions, batching };
+  }
+
+  /** Read each registry that a write left unread or that is watched. One that cannot be read now waits for the next look, or for a pass, which warns of it. */
+  async #readUnreadRegistries(signal: AbortSignal): Promise<'rearm'> {
+    const runtime = readGraphRuntimeOf(this.#options.store);
+    for (const contextGraphId of runtime?.mirror.contextGraphIds() ?? []) {
+      if (!isRegistryUnread(runtime!, contextGraphId) && !runtime!.registries.isWatched(contextGraphId)) continue;
+      await refreshReadGraphRegistry(this.#context(signal), contextGraphId).catch(() => signal.throwIfAborted());
+    }
+    return 'rearm';
+  }
+
   async #pass(signal: AbortSignal): Promise<'rearm'> {
     const runtime = readGraphRuntimeOf(this.#options.store);
     if (!runtime) return 'rearm';
-    const versions = this.#options.versions ?? CURRENT_READ_GRAPH_VERSIONS;
-    const context = { store: this.#options.store, dataDir: this.#options.dataDir, signal, versions, batching: this.#options.batching };
+    const context = this.#context(signal);
+    const { versions } = context;
     // A registry that changed marks the read graphs built under the old one dirty, ready ones included.
     for (const contextGraphId of runtime.mirror.contextGraphIds()) {
       try {
@@ -139,7 +173,7 @@ export class ReadGraphBuilder {
       if (key && servingReadGraphGeneration(row, versions) === undefined) jobs.set(row.readGraph, key);
     }
     const now = this.#options.now ?? Date.now;
-    const due = [...jobs].filter(([readGraph]) => !isReadGraphSnapshotImportHeld(runtime, readGraph) && (this.#retries.get(readGraph)?.retryAt ?? 0) <= now())
+    const due = [...jobs].filter(([readGraph]) => !isReadGraphBuildDeferred(runtime, readGraph) && (this.#retries.get(readGraph)?.retryAt ?? 0) <= now())
       .sort(([left], [right]) => compareCodePoint(left, right));
     this.#pending = due.length;
     for (const [readGraph, key] of due) {
@@ -148,9 +182,12 @@ export class ReadGraphBuilder {
       try {
         const result = await withDefaultStoreWorkPriority('background', () => buildReadGraph(context, key));
         this.#lastJob = result;
+        const failed = this.#retries.get(readGraph)?.error !== undefined;
         if (result.outcome === 'lost') this.#retry(readGraph);
         else this.#retries.delete(readGraph);
         if (result.outcome === 'done') await this.#report(result, signal);
+        // The build this process warned of had published the read graph, and failed as it read that back.
+        if (result.outcome === 'current' && failed) this.#options.log?.(`Read graph ${readGraph} is ready: the build that failed had finished it`);
       } catch (error) {
         if (signal.aborted) throw error;
         this.#retry(readGraph, error);

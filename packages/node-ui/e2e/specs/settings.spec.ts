@@ -92,13 +92,29 @@ test.describe('Settings page (rc.12 rewrite)', () => {
     expect(chain).not.toBe('Unknown');
   });
 
-  test('RPC URL reveal/redact toggle flips its label', async ({ settingsPage, page }) => {
-    const reveal = page.locator(sel.settings.rpcRevealBtn);
-    // The devnet wallet endpoint reports an rpcUrl, so the field+toggle render.
-    await expect(reveal).toBeVisible();
-    await reveal.click();
-    await expect(page.locator(sel.settings.rpcRedactBtn)).toBeVisible();
+  test('the key in the RPC URL is hidden until Reveal and again after Redact', async ({ shell, leftPanel, settingsPage, page }) => {
+    // The devnet's own RPC URL carries no key, so the node's real answer gets a made-up one.
+    const key = 'made-up-key-0123456789';
+    const real = await fetchApiInPage<Record<string, unknown>>(page, '/api/wallets/balances');
+    expect(real.ok, '/api/wallets/balances must return JSON').toBe(true);
+    await page.route('**/api/wallets/balances', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ...real.json, rpcUrl: `https://rpc.example.com/v3/${key}` }),
+    }));
+    await shell.goto();
+    await leftPanel.openSettings();
+    await settingsPage.waitForLoaded();
+
+    const url = page.locator('.settings-field')
+      .filter({ has: page.locator(`${sel.settings.rpcRevealBtn}, ${sel.settings.rpcRedactBtn}`) })
+      .locator('.settings-field-value');
+    await expect(url).toContainText('https://rpc.example.com/v3/', { timeout: 15_000 });
+    await expect(url).not.toContainText(key);
+    await page.locator(sel.settings.rpcRevealBtn).click();
+    await expect(url).toHaveText(`https://rpc.example.com/v3/${key}`);
     await page.locator(sel.settings.rpcRedactBtn).click();
+    await expect(url).not.toContainText(key);
     await expect(page.locator(sel.settings.rpcRevealBtn)).toBeVisible();
   });
 

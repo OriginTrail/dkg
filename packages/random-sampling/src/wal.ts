@@ -17,6 +17,10 @@
  * work. It records what HAS happened so diagnostics and future crash
  * recovery code can deduce what to do next.
  *
+ * The prover goes on when a write fails, for example on a full disk, and
+ * that entry is then missing here: recovery code must not assume that the
+ * log is complete.
+ *
  * Format: JSONL, one transition per line, append-only, fsync after
  * each write. Backends: in-memory (tests) and file (prod).
  */
@@ -169,14 +173,17 @@ export class FileProverWal implements ProverWal {
       const e = err as { code?: string };
       if (e.code !== 'ENOENT') throw err;
     }
-    wal.handle = await fs.open(path, 'a');
+    wal.handle = await fs.open(path, 'a+');
     return wal;
   }
 
   async append(entry: ProverWalEntry): Promise<void> {
     if (!this.handle) throw new Error('WAL closed');
     const line = JSON.stringify(entry) + '\n';
-    await this.handle.write(line);
+    // After a torn last line the entry starts a line of its own, or the next
+    // open would lose it with the torn one. `appendFile` writes the whole line
+    // or rejects; a single `write` can stop short without an error.
+    await this.handle.appendFile((await endsTorn(this.handle)) ? `\n${line}` : line);
     await this.handle.sync();
     this.cache.push(entry);
   }
@@ -198,6 +205,14 @@ export class FileProverWal implements ProverWal {
       this.handle = null;
     }
   }
+}
+
+/** Whether the file ends inside a line: a crash or a full disk cut the last write short. */
+async function endsTorn(handle: fs.FileHandle): Promise<boolean> {
+  const { size } = await handle.stat();
+  if (size === 0) return false;
+  const { buffer } = await handle.read(Buffer.alloc(1), 0, 1, size - 1);
+  return buffer[0] !== 0x0a;
 }
 
 async function mkdirP(filePath: string): Promise<void> {

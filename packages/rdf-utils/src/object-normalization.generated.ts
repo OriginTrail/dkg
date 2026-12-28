@@ -37,22 +37,24 @@ const LITERAL_ESCAPES: Readonly<Record<string, string>> = Object.freeze({
   "\"": "\\\"",
   "\\": "\\\\"
 });
+// eslint-disable-next-line no-control-regex -- Control characters are among those a literal has to escape.
+const ESCAPED_CHARACTER = new RegExp("[\\u0000-\\u001F\\u0022\\u005C\\u007F]", 'g');
+const escapeCharacter = (character: string): string => LITERAL_ESCAPES[character];
 
 export function isRdfTerm(value: string): boolean {
   return URI_SCHEME.test(value) || value.startsWith("_:") || value.startsWith("\"");
 }
 
-/** Escaped body only; retain the allocation-free path for ordinary strings. */
+/**
+ * Escaped body only; retain the allocation-free path for ordinary strings.
+ * `replace` returns one flat string. Built with `+=`, the result would stay a
+ * chain of several small strings per escape for as long as a caller holds it.
+ */
 export function escapeRdfLiteral(value: string): string {
-  let escaped = '';
-  let copyStart = 0;
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
     if (code > 31 && code !== 34 && code !== 92 && code !== 127) continue;
-    const replacement = LITERAL_ESCAPES[value[index]];
-    if (replacement === undefined) continue;
-    escaped += value.slice(copyStart, index) + replacement;
-    copyStart = index + 1;
+    return value.replace(ESCAPED_CHARACTER, escapeCharacter);
   }
-  return copyStart === 0 ? value : escaped + value.slice(copyStart);
+  return value;
 }

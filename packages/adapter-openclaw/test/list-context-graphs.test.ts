@@ -651,7 +651,8 @@ describe('dkg_subscribe tool', () => {
     ft.addResponses(
       new Response(JSON.stringify({
         subscribed: 'my-contextGraph',
-        catchup: { jobId: 'job-1', status: 'queued', includeSharedMemory: true },
+        syncMode: 'always-on',
+        catchup: { jobId: 'job-1', status: 'queued', includeWorkspace: true, includeSharedMemory: true },
       }), { status: 200 }),
     );
 
@@ -673,7 +674,7 @@ describe('dkg_subscribe tool', () => {
 
   it('passes includeSharedMemory false when specified', async () => {
     ft.addResponses(
-      new Response(JSON.stringify({ subscribed: 'p1', catchup: { jobId: 'j', status: 'queued', includeSharedMemory: false } }), { status: 200 }),
+      new Response(JSON.stringify({ subscribed: 'p1', syncMode: 'always-on', catchup: { jobId: 'j', status: 'queued', includeWorkspace: false, includeSharedMemory: false } }), { status: 200 }),
     );
 
     const tool = findTool('dkg_subscribe');

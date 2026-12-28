@@ -1,4 +1,4 @@
-import { cpSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync, mkdirSync, statSync, rmdirSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, statSync, rmdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -7,7 +7,9 @@ import {
   fundWalletsBestEffort,
   resolveDkgConfigHome,
   resolveDkgHome,
+  restoreBackupSync,
   startDaemon,
+  writeCopyLikeSync,
   type FundWalletsNetworkConfig,
 } from '@origintrail-official/dkg-core';
 import {
@@ -28,6 +30,7 @@ import {
   maybeProvisionHermesApiServerEnv,
   shouldProvisionApiServerEnv,
 } from './api-server-env.js';
+import { mayUseHomeToken, noTokenNote } from './token-address.js';
 
 const MANAGED_BY = '@origintrail-official/dkg-adapter-hermes' as const;
 const STATE_VERSION = 1;
@@ -235,7 +238,7 @@ export function setupHermesProfile(options: HermesSetupOptions = {}): HermesSetu
   writeOwnedJson(dkgConfigPath, {
     managedBy: MANAGED_BY,
     daemon_url: plan.state.daemonUrl,
-    dkg_home: plan.state.dkgHome,
+    ...(mayUseHomeToken(plan.state.daemonUrl, plan.state.dkgHome) ? { dkg_home: plan.state.dkgHome } : {}),
     ...(plan.state.bridge ? { bridge: plan.state.bridge } : {}),
     context_graph: plan.state.contextGraph,
     memory_assertion: plan.state.memoryAssertion,
@@ -465,9 +468,9 @@ export function uninstallHermesProfile(options: HermesSetupOptions = {}): Hermes
  *      edits made to `config.yaml` after setup. Verify post-restore
  *      via `findConfiguredMemoryProvider(post) === captured.provider`
  *      before reporting success — mismatch falls through to backup-file.
- *   3. Backup-file fallback: atomic rename of `state.priorMemoryProvider.configBackupPath`
- *      over `config.yaml`. Loses any post-setup user edits but is the
- *      whole-file safety net. Same post-restore verification.
+ *   3. Backup-file fallback: `state.priorMemoryProvider.configBackupPath` is written
+ *      into `config.yaml` and removed (renamed if that can't be written). Loses
+ *      post-setup user edits; whole-file safety net. Same verification.
  *   4. If both surgical AND backup-file fail (or both produce a
  *      verification mismatch), `path: 'failed'`, `ok: false`,
  *      populated `restoreError`.
@@ -528,16 +531,14 @@ export function restoreHermesProfile(req: HermesRestoreRequest = {}): HermesRest
     surgicalError = 'config.yaml does not exist; cannot rewrite in place';
   }
 
-  // Path 2: backup-file fallback. Atomic rename of the captured
-  // backup over config.yaml. Fails when the backup file is missing
-  // (deleted by user) or unreadable.
+  // Path 2: backup-file fallback. Write the captured backup into
+  // config.yaml, which keeps its owner, group and mode, or rename it there.
+  // Fails when the backup is missing (deleted by user) or unreadable.
   let backupError: string | undefined;
   if (existsSync(captured.configBackupPath)) {
     try {
-      renameSync(captured.configBackupPath, profile.configPath);
-      const post = findConfiguredMemoryProvider(
-        readFileSync(profile.configPath, 'utf-8'),
-      );
+      restoreBackupSync(captured.configBackupPath, profile.configPath);
+      const post = findConfiguredMemoryProvider(readFileSync(profile.configPath, 'utf-8'));
       if (post === captured.provider) {
         return {
           ok: true,
@@ -1101,7 +1102,7 @@ async function connectDaemonBestEffort(plan: HermesSetupPlan, daemonUrl: string 
       },
     });
   } catch (err: any) {
-    console.warn(`Hermes local-agent registration skipped: ${redact(err?.message ?? String(err), apiToken)}`);
+    console.warn(`Hermes local-agent registration skipped: ${redact(err?.message ?? String(err), apiToken)}${noTokenNote(daemonUrl, apiToken)}`);
   }
 }
 
@@ -1123,7 +1124,7 @@ async function disconnectDaemonBestEffort(
     }
     await client.disconnectHermesIntegration();
   } catch (err: any) {
-    console.warn(`Hermes local-agent registry disconnect skipped: ${redact(err?.message ?? String(err), apiToken)}`);
+    console.warn(`Hermes local-agent registry disconnect skipped: ${redact(err?.message ?? String(err), apiToken)}${noTokenNote(daemonUrl, apiToken)}`);
   }
 }
 
@@ -1193,7 +1194,8 @@ function loadDkgAuthToken(daemonUrl?: string): string | undefined {
   const envToken = trimmed(process.env.DKG_API_TOKEN) ?? trimmed(process.env.DKG_AUTH_TOKEN);
   if (envToken) return envToken;
 
-  const dkgHome = resolve(expandHome(trimmed(process.env.DKG_HOME) ?? dkgDir(daemonUrl)));
+  const dkgHome = resolve(expandHome(trimmed(process.env.DKG_HOME) ?? resolveDkgHome({ daemonUrl }) ?? resolveDkgConfigHome({ startDir: __dirname })));
+  if (daemonUrl && !mayUseHomeToken(daemonUrl, dkgHome)) return undefined;
   try {
     const rawTokenFile = readFileSync(join(dkgHome, 'auth.token'), 'utf-8');
     for (const line of rawTokenFile.split('\n')) {
@@ -1204,10 +1206,6 @@ function loadDkgAuthToken(daemonUrl?: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function dkgDir(daemonUrl?: string): string {
-  return resolveDkgHome({ daemonUrl }) ?? resolveDkgConfigHome({ startDir: __dirname });
 }
 
 function printPlan(label: string, plan: HermesSetupPlan): void {
@@ -1406,7 +1404,7 @@ function ensureManagedProviderBlock(
       configBackupPath: `${configPath}.bak.${Date.now()}`,
       capturedAt: new Date().toISOString(),
     };
-    writeFileSync(swap.configBackupPath, existing);
+    writeCopyLikeSync(swap.configBackupPath, existing, configPath);
     const unmanaged = removeManagedBlock(existing);
     const next = hasTopLevelMemoryBlock(unmanaged)
       ? insertManagedProviderIntoMemoryBlock(unmanaged)

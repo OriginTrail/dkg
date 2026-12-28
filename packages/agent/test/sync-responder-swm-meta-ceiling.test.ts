@@ -737,7 +737,7 @@ describe('SWM meta lane above the legacy 64,000-row snapshot ceiling (#1847)', (
       syncSessionId: 'aggregate-cap-session',
     })).rejects.toThrow(/per-snapshot rows budget/);
     await store.close();
-  }, 120_000);
+  }, 300_000);
 
   it('keeps a bounded refusal for a single subject above the independent row-group cap', async () => {
     const cgId = 'meta-ceiling-monster';

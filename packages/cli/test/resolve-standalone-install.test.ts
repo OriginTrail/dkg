@@ -5,6 +5,7 @@ import {
   resolveAutoUpdateEnabled,
   resolveAutoUpdatePollingMode,
 } from '../src/daemon/state.js';
+import { startDaemonAutoUpdate } from '../src/daemon/auto-update-polling.js';
 
 // `resolveStandaloneInstall` mutates `daemonState.standaloneCache` as a side
 // effect. Reset to `null` between tests so each case starts from a known
@@ -87,11 +88,10 @@ describe('resolveStandaloneInstall', () => {
     });
   });
 
-  describe('cross-call semantics — what the supervisor + status route see', () => {
+  describe('cross-call semantics — what later callers in the same process see', () => {
     it("seeded cache value is read back by callers that pass no override", () => {
       // The invariant from lifecycle.ts:1062: first caller seeds, every later
-      // caller (status route, `dkg update` CLI, MCP `dkg_status`) reads back
-      // the same answer.
+      // caller (the `dkg update` CLI) reads back the same answer.
       resolveStandaloneInstall('npm');
       expect(resolveStandaloneInstall()).toBe(true);
       expect(resolveStandaloneInstall('auto')).toBe(true);
@@ -112,36 +112,50 @@ describe('resolveStandaloneInstall', () => {
 describe('resolveAutoUpdateEnabled — integrated with the new override', () => {
   beforeEach(() => {
     daemonState.standaloneCache = null;
+    daemonState.autoUpdateEnabled = false;
   });
 
-  it("treats node as standalone when config sets autoUpdate.source = 'npm', applying the npm default (enabled => true)", () => {
+  /** Start the updater for this config, with polling that does nothing, and read what it reports. */
+  function reported(autoUpdate: unknown, networkAutoUpdate?: unknown): boolean {
+    startDaemonAutoUpdate({
+      config: { autoUpdate } as any,
+      network: networkAutoUpdate ? { autoUpdate: networkAutoUpdate } as any : null,
+      isShuttingDown: () => false,
+      setUpdating: () => {},
+      log: () => {},
+      lastUpdateCheck: daemonState.lastUpdateCheck,
+      shutdown: async () => {},
+    }, () => ({ stop() {} }));
+    return resolveAutoUpdateEnabled();
+  }
+
+  it("treats node as standalone when config sets autoUpdate.source = 'npm', applying the network's `enabled` default", () => {
     // This is the beacon-01 unblock path: even though the filesystem says
     // "monorepo" (forcing cache=false on the standard probe), the source
-    // override pins it as standalone, and the standalone branch defaults
-    // `enabled` to true unless explicitly disabled.
-    const config: any = { autoUpdate: { source: 'npm' } };
-    expect(resolveAutoUpdateEnabled(config)).toBe(true);
+    // override pins it as standalone, and the network default decides.
+    expect(reported({ source: 'npm' }, { enabled: true })).toBe(true);
+    expect(daemonState.standaloneCache).toBe(true);
+    // With no default to turn it on, npm mode only checks versions.
+    expect(reported({ source: 'npm' })).toBe(false);
     expect(daemonState.standaloneCache).toBe(true);
   });
 
-  it("keeps source='git' disabled by default unless enabled is explicit", () => {
-    const config: any = { autoUpdate: { source: 'git' } };
-    expect(resolveAutoUpdateEnabled(config)).toBe(false);
+  it("keeps source='git' disabled unless the node or its network enables it", () => {
+    expect(reported({ source: 'git' })).toBe(false);
     expect(daemonState.standaloneCache).toBe(false);
+    expect(reported({ source: 'git' }, { enabled: true })).toBe(true);
   });
 
-  it("explicit `enabled: false` overrules the npm default even when source is 'npm'", () => {
+  it("explicit `enabled: false` overrules the network default even when source is 'npm'", () => {
     // Operator can still opt out via `enabled: false`; the source override
     // pins the install-path classification but doesn't force-enable updates.
-    const config: any = { autoUpdate: { source: 'npm', enabled: false } };
-    expect(resolveAutoUpdateEnabled(config)).toBe(false);
+    expect(reported({ source: 'npm', enabled: false }, { enabled: true })).toBe(false);
   });
 
   it("explicit `enabled: true` works with source='git' even though the default is disabled", () => {
     // Git mode is an explicit opt-in: source selects the updater family, while
     // enabled still controls whether daemon polling applies updates.
-    const config: any = { autoUpdate: { source: 'git', enabled: true } };
-    expect(resolveAutoUpdateEnabled(config)).toBe(true);
+    expect(reported({ source: 'git', enabled: true })).toBe(true);
   });
 });
 

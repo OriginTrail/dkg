@@ -65,6 +65,14 @@ git pull --ff-only origin main
 git rev-parse --short HEAD
 ```
 
+The devnet of this gate must have a node on Blazegraph. `devnet.sh start` puts nodes 3 and 4 on it when Docker can run the pinned image and otherwise falls back to Oxigraph with a note; the suite's `issue-3198-content-shapes` entry fails on such a devnet, because a store that returns a literal in another form than it was given is exactly what an all-Oxigraph devnet cannot show. Where the image cannot run (Apple silicon), start the native server before the devnet, add `DEVNET_BLAZEGRAPH_CTX=blazegraph` to the `devnet.sh start` line below, and stop it after `devnet.sh stop`:
+
+```bash
+BLAZEGRAPH_JAR=/path/to/blazegraph.jar ./scripts/devnet-blazegraph-native.sh start
+# ... the gate, with DEVNET_BLAZEGRAPH_CTX=blazegraph on the start line ...
+./scripts/devnet-blazegraph-native.sh stop
+```
+
 Run the comprehensive devnet suite on that checkout:
 
 ```bash
@@ -75,6 +83,12 @@ DEVNET_ENABLE_PUBLISHER=1 ./scripts/devnet.sh start 6
 ```
 
 Keep the generated devnet report with the release notes. If this gate fails, fix `main` through PR review and rerun the gate before tagging.
+
+The run ends with the regression scripts and the upgrade suite (`scripts/devnet-test-upgrade.sh`). The upgrade suite replaces the devnet with one on the previous release (`DEVNET_UPGRADE_FROM`, by default the newest release tag that is not above the workspace version), writes through it on every store, restarts every node on this checkout's build with the same data, and requires that the network still serves what it held and can publish and receive again. It needs Docker, and the first run on a tag builds that tag once under `.devnet-versions/`.
+
+A suite that could not test anything is reported as `SKIPPED` and the run as `INCONCLUSIVE`. That is not a pass: remove the cause (for example a devnet started without `DEVNET_ENABLE_PUBLISHER=1`) and run the gate again.
+
+The workflow "Network tests" runs the same suites side by side on GitHub's machines, for an earlier answer or to repeat a single suite (see [`scripts/lib/qa/README.md`](./scripts/lib/qa/README.md#side-by-side-on-githubs-machines)). It does not replace this gate.
 
 ## 5) Canary tagging workflow
 
@@ -469,6 +483,25 @@ gh release view vX.Y.Z --repo OriginTrail/dkg
 ```
 
 After the `mainnet` dist-tag moves, update at least one mainnet node, execute the mainnet smoke test, and validate `/api/status` reports the expected version, commit, dist-tag, and package build metadata.
+
+### 6e) Update the MCP Registry listing
+
+`@origintrail-official/dkg-mcp` is listed in the official MCP Registry as `io.github.OriginTrail/dkg` from the root `server.json`. Glama and PulseMCP read the listing from there. After a release is on npm and promoted to the `latest` dist-tag, run the **Publish to MCP Registry** workflow from `main` and enter the released `@origintrail-official/dkg-mcp` version, for example `10.2.3`:
+
+```bash
+gh workflow run publish-mcp-registry.yml --repo OriginTrail/dkg --ref main -f version=X.Y.Z
+# The run takes a few seconds to appear. Check that this is the one you started.
+gh run list --repo OriginTrail/dkg --workflow publish-mcp-registry.yml --event workflow_dispatch --limit 3
+```
+
+With that run's ID, wait for it and then look up the exact version. The lookup runs only if the run succeeded, and fails if that version isn't listed, even when an older one is:
+
+```bash
+gh run watch RUN_ID --repo OriginTrail/dkg --exit-status \
+  && curl -fsS "https://registry.modelcontextprotocol.io/v0/servers/io.github.OriginTrail%2Fdkg/versions/X.Y.Z"
+```
+
+The run writes that version into every version field of the listing (`packages/mcp-dkg/scripts/mcp-registry/render.mjs`), so `server.json` in the repository needs no edit per release. Only exact versions are accepted, not dist-tags. A run started from any other branch than `main` fails without publishing. The `validate` job renders the listing once, validates it and saves it as an artifact. The `smoke` job checks that the version is on npm `latest` (a canary-only version stops here), waits for it on npm and checks that `npx` starts the package the listing names, with no DKG node, using the MCP SDK client. It has no OIDC permission. The `publish` job then signs in with GitHub Actions OIDC, checks npm `latest` again and makes one attempt to publish that exact file. If the registry can't see the npm version yet, rerun the job. It installs nothing and runs no npm code. A rerun for a version that is already listed with the same content succeeds. The listing artifact is kept 30 days, so a failed `publish` job can be rerun on its own within that time. After that, run the workflow again. The first listing needs a release that includes the `dkg-mcp` entrypoint fix: 10.2.2 and earlier exit without starting when launched through `npx` on Linux and macOS.
 
 ## 7) Node update policy
 

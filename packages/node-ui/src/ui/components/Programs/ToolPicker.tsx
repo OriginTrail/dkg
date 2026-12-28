@@ -76,7 +76,7 @@ export default function ToolPicker({ graphId, toolsText, permissionsText, onChan
   const hasQuery = !!permissions.query && !parseError;
   useEffect(() => {
     let active = true;
-    fetchProgramTools().then(value => { if (active) { setCatalog(value.tools); setCatalogStatus(value.enabled ? '' : 'The Graph Computer is disabled on this node.'); } })
+    fetchProgramTools().then(value => { if (active) { setCatalog(value.tools); setCatalogStatus(value.enabled ? '' : 'The Graph Computer is off on this node. To use tools, set semanticRuntime.enabled to true in the node config and restart.'); } })
       .catch(() => { if (active) setCatalogStatus('Tool discovery is unavailable. Existing declarations are preserved; retry by reopening the editor.'); });
     return () => { active = false; };
   }, []);

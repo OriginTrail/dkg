@@ -1,6 +1,8 @@
-import { PUBLISH_NOT_FULL_SHARE_CODE, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '@origintrail-official/dkg-core';
+import { PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '@origintrail-official/dkg-core';
 import type { FinalizedAssertionVmPublishIntentOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
+import { DEFAULT_SWM_TTL_MS } from './dkg-agent-constants.js';
+import { settleBesideQueue } from './late-publish-record.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
@@ -10,8 +12,9 @@ import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludes
 import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
-import { versionGapError, latestShareOperationId } from './vm-publish-workflow-helpers.js';
+import { latestShareOperationId, notFullShareError, versionGapError } from './vm-publish-workflow-helpers.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import { readCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
 export class VmPublishIntentMethods extends DKGAgentBase {
   async resolveFinalizedAssertionVmPublishIntent(this: DKGAgent,
@@ -45,7 +48,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
         assertionCoordinate: name,
         subGraphName: opts?.subGraphName,
         source: 'agent.asyncVmPublish.foreignSeal',
-      });
+      }) ?? await readCatalogShareAuthorSeal(this.store, { contextGraphId, name, subGraphName: opts?.subGraphName }, agentAddress);
       if (foreignSeal !== undefined) {
         throw Object.assign(
           new Error(
@@ -86,13 +89,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       }
     }
     if (!(await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
-            `resident in Shared Memory. Seal and share the full asset before publishing.`,
-        ),
-        { code: PUBLISH_NOT_FULL_SHARE_CODE },
-      );
+      throw notFullShareError(contextGraphId, name);
     }
 
     const metaGraph = contextGraphMetaUri(contextGraphId);
@@ -146,11 +143,13 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       kaUal: seal.kaUal,
       subGraphName: opts?.subGraphName,
     });
+    // An update of the publish route stages the sealed share again, under its own operation and without access rows.
+    const mayBeStagedAgain = operationPlan.kind === 'update' && opts?.directUpdate === true;
     if (
       !head
-      || !workspaceHeadIncludesShareOperationId(head, shareOperationId)
       || head.assertionVersion !== seal.assertionVersion
-      || head.access.kind !== 'persisted'
+      || (!mayBeStagedAgain
+        && (!workspaceHeadIncludesShareOperationId(head, shareOperationId) || head.access.kind !== 'persisted'))
     ) {
       throw Object.assign(
         new Error(
@@ -288,6 +287,8 @@ export class VmPublishIntentMethods extends DKGAgentBase {
 
     const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
     const publisher = opts?.publisherOverride ?? this.publisher;
+    // Before the record is read, because a transaction that is mined by now changes it.
+    await settleBesideQueue(this, request);
     const history = await this.assertion.history(request.contextGraphId, request.name, {
       agentAddress,
       ...(request.subGraphName ? { subGraphName: request.subGraphName } : {}),
@@ -370,6 +371,10 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       kaUal: request.kaUal,
       subGraphName: request.subGraphName,
     });
+    const ttl = this.config.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS;
+    if (!liveHead && ttl > 0 && Date.now() - Date.parse(request.sealFinalizedAtIso) > ttl) {
+      throw Object.assign(new Error(`The share of "${request.name}" has expired`), { code: 'PUBLISH_SHARE_EXPIRED' as const });
+    }
     const queuedAllowedPeers = [...new Set(
       (request.allowedPeers ?? []).map((peerId) => peerId.trim()).filter(Boolean),
     )].sort();

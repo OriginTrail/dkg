@@ -108,7 +108,7 @@ test('a report that was never written fails each pair of it', () => {
 });
 
 test('a create refused because the graph is not ready for writes yet is retried; any other refusal is not', () => {
-  for (const code of ['CONTEXT_GRAPH_NOT_WRITABLE', 'CONTEXT_GRAPH_VALIDATION_UNAVAILABLE', 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE']) {
+  for (const code of ['CONTEXT_GRAPH_NOT_WRITABLE', 'CONTEXT_GRAPH_VALIDATION_UNAVAILABLE', 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', 'SUB_GRAPH_LOOKUP_UNAVAILABLE']) {
     assert.equal(writeRetryable({ error: 'refused', code }), true, code);
   }
   for (const outcome of [{ error: 'refused', code: 'CONTEXT_GRAPH_NOT_FOUND' }, { error: 'refused' }, { error: 'job failed', code: undefined }, { doneAt: 1 }, null]) {

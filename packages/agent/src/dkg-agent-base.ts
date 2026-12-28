@@ -2,6 +2,7 @@ import type { StoreContentFence } from './internal/store-content-fence.js';
 import { ContextGraphSubscriptionActivations } from './context-graph-subscription-activation-state.js';
 import { mergeRpcUsageWindows } from '@origintrail-official/dkg-chain';
 import { reconcileAfterMaterialization, reconcileAfterHeldAsset } from './sync/requester/post-materialization.js';
+import { hasRfc64LegacySwmBoundaryMarkerV1 } from './rfc64/legacy-swm-boundary-v1.js';
 import type { DurableRecoveryHost, RecoveryAdmissionRequest } from './durable-recovery-host.js';
 import { createRecoveryAuthority } from './durable-recovery-authority.js';
 import { RecoveryMaterializationOwner } from './durable-recovery-materialization.js';
@@ -63,6 +64,7 @@ import { resolveVmReconcileStartupMaxDelayMs } from './startup-jitter.js';
 import { ContextGraphMembershipPersistScheduler } from './context-graph-membership-persist-scheduler.js';
 import { ContextGraphSubscriptionPersistScheduler } from './context-graph-subscription-persist-scheduler.js';
 import { GossipSession } from './gossip-session.js';
+import { HostingNamespaceResolver } from './hosting-namespace-resolver.js';
 import { ContextGraphBindingState } from './context-graph-binding-state.js';
 import { SlotFactsIndex } from './context-graph-claim-proof.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
@@ -221,7 +223,7 @@ import { clearDischargedStorageAckCopies, type StorageAckCopyCleanupWriter,
   VerifyCollector, VerifyProposalHandler, buildVerificationMetadata,
   resolveWorkspaceAgentRecipients,
   computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot, skolemizeByEntity, isReservedSubject, computePrivateRootV10 as computePrivateRoot,
-  canonicalPublishPayload,
+  canonicalPublishPayload, admitRootScopedMetadata,
   resolveLiftWorkspaceSlice,
   validateLiftPublishPayload,
   subtractFinalizedExactQuads,
@@ -333,6 +335,8 @@ import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-cor
 import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
 import { insertWithOversizeGuard } from './sync/oversize-filter.js';
 import { storeAgentProfileQuads } from './agent-profile-updates.js';
+import { admitPeerMetadata, askCuratorsForMembers, settlePeerMetadata, type PeerMetadataHost } from './private-graph-member-proof.js';
+import { withoutOwnAssetRecords } from './sync/own-asset-records.js';
 import { compactSyncedPrivateRosterGenerations } from './private-roster-version.js';
 import { OversizeTombstoneLog } from './sync/oversize-tombstones.js';
 import { getSyncCheckpointKey, MemorySyncCheckpointStore, MemoryChangelogCursorStore } from './sync/checkpoint/state.js';
@@ -370,11 +374,10 @@ import type { ContextGraphReconcileResult } from './vm-reconcile-service.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 import { VmRefreshQueue } from './vm-refresh.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -573,6 +576,7 @@ export class DKGAgentBase {
       invalidateListContextGraphsCache: () => agent.invalidateListContextGraphsCache(),
       retireFinalizedSwmTwinCandidate: (candidate, ctx) => agent.retireFinalizedSwmTwinCandidate(candidate, ctx),
       retireLegacySwmAfterVerifiedVmTwin: params => agent.retireLegacySwmAfterVerifiedVmTwin(params),
+      hasLegacySwmMarker: (contextGraphId, kaUal) => hasRfc64LegacySwmBoundaryMarkerV1(agent, contextGraphId, kaUal),
     };
     const reconcile: DurableRecoveryHost['reconcile'] = (asset, ctx) => reconcileAfterMaterialization(cleanup, asset, ctx);
     const heldStore = createDurableHeldStore(agent.store, agent.heldStoreContentFence, (commitment, ctx) => reconcileAfterHeldAsset(cleanup, commitment, ctx), () => agent.chain.chainId === 'none' ? 'integrity-only' : 'confirmed');
@@ -606,7 +610,7 @@ export class DKGAgentBase {
           const { ctx, remotePeerId, contextGraphId, phase, graphUri, fetchContext } = request;
           return agent.fetchSyncPages(ctx, remotePeerId, contextGraphId, false, phase, graphUri, fetchContext.deadline, {
             snapshotRef: request.snapshotRef, sinceBatchId: request.sinceBatchId,
-            signal: fetchContext.signal,
+            signal: fetchContext.signal, lifetime: options.lifetime,
             manifestDigest: request.manifestDigest,
             manifestPrefixDigestAtOffset: request.manifestPrefixDigestAtOffset,
             durableResumeBoundary: request.durableResumeBoundary,
@@ -643,9 +647,8 @@ export class DKGAgentBase {
         processBatch: (...args) => agent.processDurableBatchInWorker(...args),
         parseAndFilter: (...args) => agent.getOrCreateSyncVerifyWorker().parseAndFilter(...args),
       },
-      storeInsert: ({ quads, signal }) => agent.insertSyncedQuadsAndInvalidateListCache(quads, {
-        priority: 'background', source: 'agent.durableSync.storeInsert', signal,
-      }),
+      storeInsert: ({ quads, signal, fromPeerId }) => agent.insertSyncedQuadsAndInvalidateListCache(quads,
+        { priority: 'background', source: 'agent.durableSync.storeInsert', signal, fromPeerId }),
       heldStore,
       materialization: scope => materialization.forOperation(scope),
       checkpoints: {
@@ -1199,8 +1202,7 @@ export class DKGAgentBase {
    * version. The lane that staged it (the publisher's own update, a core's
    * StorageACK pending-update lane) promotes it within seconds of the
    * confirmation. On a member nothing does (a curator's shared memory it
-   * recovered after a restart, for example), so the refresh takes over once
-   * this has passed; the graph's next reconcile pass starts it.
+   * recovered after a restart, for example), so then the refresh takes over.
    */
   static readonly VM_REFRESH_STAGED_GRACE_MS = 30_000;
 
@@ -1288,17 +1290,16 @@ export class DKGAgentBase {
    * finality gate pays that write once per graph, not once per ACK.
    */
   protected readonly coreHostedDurableRecords = new Set<string>();
-  /** One in-flight finality-gate recording per graph, shared by concurrent ACKs. */
-  protected readonly storageAckVmPromotionFlights = new Map<string, Promise<unknown>>();
+  /** One in-flight finality-gate recording shared by ACKs with equivalent namespace evidence. */
+  protected readonly storageAckVmPromotionFlights = new Map<string, Promise<import('./core-hosted-public-cg-record-decision.js').CoreHostedPublicCgRecordOutcome>>();
   /** Per-asset promotions requested by declined update ACKs, one per asset. */
   protected readonly storageAckPriorVersionFlights = new Map<string, Promise<unknown>>();
   /** Such promotions waiting for a slot. */
-  protected readonly storageAckPriorVersionQueue = new Map<string, {
-    candidate: import('./vm-promotion-audit.js').StorageAckLedgerCandidate;
-    onChainId: string;
-  }>();
-  /** `<namespace>\0<onChainId>` pairs whose ACK namespace binding this process verified. */
-  protected readonly storageAckNamespaceBindings = new Set<string>();
+  protected readonly storageAckPriorVersionQueue = new Map<string,
+    { candidate: import('./vm-promotion-audit.js').StorageAckLedgerCandidate; onChainId: string; requestingPeerId?: string }>();
+  /** Fetches of such versions from the peers that ask, one per peer and asset. */
+  protected readonly storageAckPriorVersionFetches = new Map<string, Promise<unknown>>();
+  protected readonly hostingNamespace = new HostingNamespaceResolver();
   /** When the gate first declined a namespace for a dormant subscription row. */
   protected readonly storageAckDormantSince = new Map<string, number>();
   /** Core ACK promotion audit (core-hosted backfill + promotion watchdog). */
@@ -1333,8 +1334,8 @@ export class DKGAgentBase {
   protected readonly storageAckDeclineBuckets = new Map<number, Map<string, number>>();
   vmReconcileRotationNow(): number { return performance.now(); }
   protected readonly vmReconcileRotationPolicy = new VmRecoveryRotationPolicy({
-    closed: () => this.vmReconcileRotationClosed,
-    now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
+    closed: () => this.vmReconcileRotationClosed, now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
+    missingInTurns: { agentsOnPeer: (peerId, signal) => this.discovery.findAgentAddressesByPeerId(peerId, { signal }) },
     maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES, maxAdmissionCursors: DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
   });
@@ -1347,6 +1348,7 @@ export class DKGAgentBase {
     baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
     maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS,
+    onDue: () => (this as unknown as DKGAgent).triggerDueVmRefreshPasses(),
   });
   /** #2858 — the running refresh worker of each graph, at most one per graph. */
   protected readonly vmRefreshWorkers = new Map<string, Promise<void>>();
@@ -1402,9 +1404,8 @@ export class DKGAgentBase {
   // deleted. The substrate's SQLite-backed ProtocolOutbox + its
   // scheduled tick (`Messenger.processOutboxTick`) replace the in-memory
   // queue: persistence across restart, generic per-protocol coverage,
-  // identical backoff-ladder semantics. Operator-facing diagnostics
-  // (`listPendingJoinApprovalRetries`) are stubbed to [] until PR-12
-  // adds a per-protocol substrate-outbox view.
+  // identical backoff-ladder semantics. `listPendingJoinApprovalRetries`
+  // reads the approvals that still wait there.
   /**
    * Periodic tick driving `Messenger.processOutboxTick` for the
    * Universal Messenger substrate outbox (rc.9 PR-3+). The
@@ -1483,20 +1484,20 @@ export class DKGAgentBase {
    */
   protected readonly subscribedContextGraphs = new VersionedSubscriptionRegistry();
   /**
-   * Process-local fence for a registration operation whose durable marker has
-   * moved (or is about to move) to `pending`. Authority and policy readers use
-   * this to fail closed without launching reverse-name or finalized-index RPC
-   * discovery while the owning request is already resolving the chain state.
+   * Process-local fence for a registration operation whose durable marker has moved (or is about to move)
+   * to `pending`. Authority and policy readers use this to fail closed without launching reverse-name or
+   * finalized-index RPC discovery while the owning request is already resolving the chain state.
    */
   protected readonly contextGraphRegistrationsInFlight = new Set<string>();
+  /** Pending graphs that are on chain with other members or another policy than here. */
+  protected readonly contextGraphRegistrationsUnused: import('./context-graph-open-registration.js').UnusedRegistrations = new Map();
   /** Canonical owner of the process-local projection of durable create facts. */
   protected readonly localContextGraphProvenance = new LocalContextGraphProvenance();
   /** Process-local reverse candidates plus the monotonic binding fence. */
   protected readonly contextGraphBindingState = new ContextGraphBindingState();
   protected contextGraphSubscriptionRehydrationStatus: ContextGraphSubscriptionRehydrationInternalStatus | null = null;
   /** Canonical dormant classification; public status arrays are projections. */
-  protected readonly contextGraphSubscriptionDormancyById =
-    new Map<string, ContextGraphDormancyReason>();
+  protected readonly contextGraphSubscriptionDormancyById = new Map<string, ContextGraphDormancyReason>();
   /** Detached owner for post-readiness persisted-subscription authority recovery. */
   protected contextGraphSubscriptionAuthorityRecoveryRuntime?:
     CoalescingRecurringTask;
@@ -1591,23 +1592,22 @@ export class DKGAgentBase {
     return this.oversizeTombstoneLogInstance;
   }
 
-  /**
-   * Sync-ingest store insert (durable sync + registry meta pulls). Guarded by
-   * the oversize filter (OT-RFC-56): quads whose literal exceeds the protocol
-   * size invariant are dropped + tombstoned BEFORE the insert, so the sync
-   * offset cursor can pass poison-literal pages without an endless retry.
-   */
-  protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options?: QueryOptions): Promise<void> {
-    const inserted = await storeAgentProfileQuads(this.store, quads, (writes) => insertWithOversizeGuard(
+  /** Sync-ingest store insert (durable sync + registry meta pulls). Guarded by the oversize filter (OT-RFC-56): quads with
+   * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them. */
+  protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], { fromPeerId, ...options }: QueryOptions & { fromPeerId?: string } = {}): Promise<void> {
+    const admitted = await admitPeerMetadata(this as unknown as PeerMetadataHost, quads, fromPeerId);
+    const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, await admitRootScopedMetadata(this.store, admitted.quads, options), () => [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId], options);
+    const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),
-      writes,
-      { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) },
-      'durable-sync',
+      writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
     ), { ...options, syncPage: true });
     if (inserted.length > 0) {
-      try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); }
+      try { await compactSyncedPrivateRosterGenerations(this.store, inserted, options); await settlePeerMetadata(this.store, admitted); }
       finally { this.invalidateListContextGraphsCache(); }
     }
+    for (const asset of publishedElsewhere) await (this as unknown as DKGAgent).finishConfirmedPublish(asset.contextGraphId, asset.name, asset)
+      .catch((error: unknown) => this.log.warn(createOperationContext('sync'), `"${asset.name}" is not marked as published yet: ${error instanceof Error ? error.message : String(error)}`));
+    askCuratorsForMembers(this as unknown as PeerMetadataHost, admitted.askCurator);
   }
   protected get gossipRegistered() { return this.gossipSession.gossipRegistered; }
   protected get sharedMemoryGossipRegistered() { return this.gossipSession.sharedMemoryGossipRegistered; }
@@ -1894,8 +1894,8 @@ export class DKGAgentBase {
    */
   protected readonly joinRequestOriginPeers = new Map<string, string>();
   /**
-   * Requester-side hint: which local agent did WE pick when signing the
-   * join-delegation for a given context graph?
+   * Requester-side hint: which local agent did WE ask to join a given
+   * context graph as?
    *
    * Used by `findLocalAgentForContextGraph` to bind sync envelopes to
    * the actually-approved agent in the brief window between
@@ -1907,9 +1907,9 @@ export class DKGAgentBase {
    * next `_meta` round-trip propagated the allowlist.
    *
    * Populated in two places:
-   *  1. `signJoinRequest` — the moment we sign for a CG, we know our
-   *     intent. Single-agent nodes are a no-op here (the default IS the
-   *     agent), but it's free to maintain.
+   *  1. `forwardJoinRequest` — when the request goes to the curator, and
+   *     taken back if it is refused or can't be sent. A no-op on a
+   *     single-agent node (the default IS the agent), but free to keep.
    *  2. The `join-approved` handler — definitive: the curator just
    *     told us this exact agent was promoted. Survives sign-then-restart
    *     because the curator's notification re-establishes the hint.

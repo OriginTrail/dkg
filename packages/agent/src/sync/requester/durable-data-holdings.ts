@@ -53,7 +53,13 @@ export class HeldGenerationNotCurrentError extends Error {
   readonly code = 'SYNC_HELD_GENERATION_NOT_CURRENT';
 }
 
-/** Held assets checked against the chain at once; the first mismatch stops the rest. */
+/**
+ * Held assets checked against the chain at once; the first mismatch stops the rest.
+ * Where the chain package can group their views (three for each asset at most),
+ * they leave in one request. Where it cannot, without Multicall3 or after a
+ * failed request, each view is a request of its own in the budget a publish uses
+ * too, so this stays at the number that was safe without grouping.
+ */
 const HELD_CHAIN_CHECK_CONCURRENCY = 8;
 
 /**

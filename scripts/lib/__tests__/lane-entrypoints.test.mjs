@@ -68,7 +68,7 @@ test('workspace scripts count where CI runs them, not because their workspace ow
     'install packages/cli postinstall',
     'install . preinstall',
     'kosava_node_ui packages/node-ui build:ui',
-    'kosava_supporting demo test',
+    'kosava_supporting examples/demo test',
     'kosava_supporting packages/adapter-hermes test:py',
   ]) {
     assert.ok(real.has(run), run);

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import {
   CG_SHARED_PRIVATE_ANCHOR_PREDICATE_V1,
@@ -205,9 +205,11 @@ describe('SyncSharedProjectionStoreV1', () => {
   });
 
   it('aborts a pending adapter open at the caller-supplied deadline', async () => {
+    const deadline = heldDeadline();
     let observedSignal: AbortSignal | undefined;
     const gateway = new SyncSharedProjectionStoreV1(fakeStore((_operation, options) => {
       observedSignal = options?.signal;
+      deadline.asked();
       return new Promise<never>((_resolve, reject) => {
         options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), {
           once: true,
@@ -216,25 +218,32 @@ describe('SyncSharedProjectionStoreV1', () => {
     }));
     const result = await gateway.open(REQUEST, {
       operatorByteCeiling: 4096,
-      timeoutMs: 100,
+      timeoutMs: 5,
     });
-    await expect(collect(result.bytes)).rejects.toMatchObject({ name: 'TimeoutError' });
+    const completed = expect(collect(result.bytes)).rejects.toMatchObject({ name: 'TimeoutError' });
+    await deadline.runOutOnceAsked();
+    await completed;
     expect(observedSignal?.aborted).toBe(true);
   });
 
   it('enforces the deadline when adapter acquisition ignores cancellation', async () => {
-    const gateway = new SyncSharedProjectionStoreV1(fakeStore(
-      () => new Promise<AsyncIterable<Uint8Array>>(() => undefined),
-    ));
+    const deadline = heldDeadline();
+    const gateway = new SyncSharedProjectionStoreV1(fakeStore(() => {
+      deadline.asked();
+      return new Promise<AsyncIterable<Uint8Array>>(() => undefined);
+    }));
     const result = await gateway.open(REQUEST, {
       operatorByteCeiling: 4096,
       timeoutMs: 5,
     });
 
-    await expect(collect(result.bytes)).rejects.toMatchObject({ name: 'TimeoutError' });
+    const completed = expect(collect(result.bytes)).rejects.toMatchObject({ name: 'TimeoutError' });
+    await deadline.runOutOnceAsked();
+    await completed;
   });
 
   it('closes an adapter stream that arrives after its acquisition deadline', async () => {
+    const deadline = heldDeadline();
     const pending = Promise.withResolvers<AsyncIterable<Uint8Array>>();
     let closed = false;
     const lateSource: AsyncIterable<Uint8Array> = {
@@ -251,13 +260,18 @@ describe('SyncSharedProjectionStoreV1', () => {
       },
     };
     const result = await new SyncSharedProjectionStoreV1(
-      fakeStore(() => pending.promise),
+      fakeStore(() => {
+        deadline.asked();
+        return pending.promise;
+      }),
     ).open(REQUEST, {
       operatorByteCeiling: 4096,
       timeoutMs: 5,
     });
 
-    await expect(collect(result.bytes)).rejects.toMatchObject({ name: 'TimeoutError' });
+    const completed = expect(collect(result.bytes)).rejects.toMatchObject({ name: 'TimeoutError' });
+    await deadline.runOutOnceAsked();
+    await completed;
     pending.resolve(lateSource);
     await vi.waitFor(() => expect(closed).toBe(true));
   });
@@ -487,6 +501,27 @@ function requestFor(
   publicTripleCount: string,
 ): typeof REQUEST {
   return createRfc64SharedProjectionTestFixture({ triples, publicTripleCount }).request;
+}
+
+/** A deadline of 5 ms that runs out when the test says so: on a slow machine a real one can pass before the adapter is asked. */
+function heldDeadline() {
+  const adapter = Promise.withResolvers<void>();
+  const deadline = new AbortController();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+  onTestFinished(() => {
+    timeout.mockRestore();
+    clock.mockRestore();
+  });
+  return {
+    asked: () => adapter.resolve(),
+    async runOutOnceAsked(): Promise<void> {
+      await adapter.promise;
+      expect(timeout).toHaveBeenCalledExactlyOnceWith(5);
+      clock.mockReturnValue(105);
+      deadline.abort(new DOMException('read deadline exceeded', 'TimeoutError'));
+    },
+  };
 }
 
 function fakeStore(

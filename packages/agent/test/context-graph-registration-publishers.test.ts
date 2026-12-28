@@ -219,7 +219,7 @@ describe('registering a curated graph with a publisher list', () => {
     try {
       const id = 'unsponsored-curator';
       await agent.createContextGraph({ id, name: id, accessPolicy: 1, callerAgentAddress: OWNER });
-      const signer = vi.spyOn(agent, 'getRegistrationTxSignerAddress').mockResolvedValueOnce(undefined);
+      const signer = vi.spyOn(agent, 'getRegistrationTxSignerAddress').mockResolvedValue(undefined);
       await expect(agent.registerContextGraph(id, { callerAgentAddress: OWNER, strictEoaCuratorMatch: true }))
         .rejects.toThrow('without the registration transaction signer');
       signer.mockRestore();

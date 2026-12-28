@@ -779,6 +779,23 @@ describe('SQLite finalization recovery store', () => {
     }
   });
 
+  it('expires an entry whose receipt left the chain and never came back', async () => {
+    const directory = await temporaryDirectory();
+    let now = 1_000;
+    try {
+      const store = await openSqliteFinalizationRecoveryStore(directory, { rawTtlMs: 100, now: () => now });
+      await store.receive(received());
+      await commitOriginalEvidence(store, 'entry-1', 0, evidence());
+      await store.markReorged('entry-1', 0, 'the receipt is gone');
+      now += 101;
+      await store.receive(received({ key: 'trigger', txHash: `0x${'12'.repeat(32)}` }));
+      expect(await store.list()).toMatchObject([{ key: 'trigger', state: 'RECEIVED' }]);
+      await store.close();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('bounds terminal diagnostic rows by count', async () => {
     const directory = await temporaryDirectory();
     try {

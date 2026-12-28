@@ -119,14 +119,16 @@ async function runBatches(
 
 export async function deletePublishedRootData(
   store: TripleStore, graphs: readonly string[], roots: readonly string[],
+  source = 'publisher.clearPublishedSwmRoots.data',
 ): Promise<void> {
   for (const graph of graphs) {
     await runBatches(store, graph, roots, {
-      source: 'publisher.clearPublishedSwmRoots.data',
+      source,
       build: dataUpdate,
       async fallback(subject) {
-        await deleteByPatternWithoutCount(store, { graph, subject });
+        // The root last: a caller that looks for the root finds a delete that was cut short again.
         await store.deleteBySubjectPrefix(graph, subject + GENID);
+        await deleteByPatternWithoutCount(store, { graph, subject });
       },
     });
   }

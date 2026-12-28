@@ -136,3 +136,21 @@ describe('runRpcProviderPass', () => {
     expect(events).toEqual(['failed:primary', 'read:fallback']);
   });
 });
+
+it.each([false, true])('excludes mismatches without losing eligible results (first=%s)', async first => {
+  const mismatch = new Error('wrong endpoint');
+  const failure = transient();
+  const onFailure = vi.fn();
+  const read = prepareRead(async (outcome: Error | null) => {
+    if (outcome) throw outcome;
+    return null;
+  });
+  const options = { ...retryAll, isExcluded: (error: unknown) => error === mismatch, isEmptyResult: () => true, onFailure };
+  for (const value of [null, failure]) {
+    const result = await runRpcProviderPass(first ? [mismatch, value] : [value, mismatch], read, options);
+    expect(result).toEqual({ status: 'exhausted', stopped: false, excluded: { error: mismatch }, empty: value ? null : { value: null },
+      ...(value ? { lastError: failure } : {}) });
+  }
+  expect(await runRpcProviderPass([mismatch], read, options)).toEqual({ status: 'exhausted', stopped: false, excluded: { error: mismatch }, empty: null });
+  expect(onFailure).toHaveBeenCalledTimes(1);
+});

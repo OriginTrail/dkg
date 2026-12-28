@@ -19,7 +19,7 @@ import { _autoUpdateIo } from '../src/daemon/manifest.js';
 import { UPDATE_JITTER_ENV } from '../src/daemon/auto-update-jitter.js';
 import type { UpdateHoldoffRecord } from '../src/daemon/auto-update-holdoff-deadline.js';
 import { DAEMON_EXIT_CODE_RESTART } from '../src/daemon/manifest.js';
-import { daemonState } from '../src/daemon/state.js';
+import { daemonState, resolveAutoUpdateEnabled } from '../src/daemon/state.js';
 import { parseUpdateHoldoffRecord, UPDATE_HOLDOFF_FILE } from '../src/daemon/auto-update-holdoff-store.js';
 import {
   createDaemonUpdateHoldoffGate,
@@ -62,6 +62,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   daemonState.standaloneCache = null;
+  daemonState.autoUpdateEnabled = false;
   await rm(home, { recursive: true, force: true });
 });
 
@@ -427,5 +428,45 @@ describe('startDaemonAutoUpdate', () => {
       shutdown: async () => {},
     }, () => null);
     expect(() => autoUpdate.stop()).not.toThrow();
+  });
+
+  // `/api/status`, `/api/info` and the log exporter report this value. The mode
+  // log line next to it is what the updater itself says it does.
+  const ON = { enabled: true, repo: GIT_AU.repo, branch: 'main', checkIntervalMinutes: 5 };
+  it.each([
+    { name: 'npm, on by the network default', local: { source: 'npm' }, network: ON,
+      enabled: true, log: 'Auto-update (npm): enabled' },
+    { name: 'npm, on by the local config', local: { source: 'npm', enabled: true }, network: undefined,
+      enabled: true, log: 'Auto-update (npm): enabled' },
+    { name: 'npm chosen by the network', local: undefined, network: { ...ON, source: 'npm' },
+      enabled: true, log: 'Auto-update (npm): enabled' },
+    { name: 'npm, off by the local config', local: { source: 'npm', enabled: false }, network: ON,
+      enabled: false, log: 'Auto-update (npm): disabled — version check only' },
+    { name: 'npm, no default anywhere', local: { source: 'npm' }, network: undefined,
+      enabled: false, log: 'Auto-update (npm): disabled — version check only' },
+    { name: 'git, on by the network default', local: { source: 'git' }, network: ON,
+      enabled: true, log: 'Auto-update (git): enabled' },
+    { name: 'git, off by the local config', local: { source: 'git', enabled: false }, network: ON,
+      enabled: false, log: 'Auto-update (git): disabled' },
+    { name: 'git with an invalid repo', local: { source: 'git', enabled: true, repo: 'not a repo spec' }, network: ON,
+      enabled: false, log: 'Auto-update (git): invalid config' },
+    { name: 'git with an invalid ref', local: { source: 'git', enabled: true, ref: 'bad ref' }, network: ON,
+      enabled: false, log: 'Auto-update (git): invalid config' },
+    { name: 'monorepo checkout, on by the local config', local: { source: 'monorepo', enabled: true }, network: ON,
+      enabled: false, log: 'Auto-update: skipped' },
+  ])('records whether it installs updates: $name', ({ local, network, enabled, log }) => {
+    daemonState.autoUpdateEnabled = !enabled;
+    const logs: string[] = [];
+    startDaemonAutoUpdate({
+      config: { autoUpdate: local } as any,
+      network: network ? { autoUpdate: network } as any : null,
+      isShuttingDown: () => false,
+      setUpdating: () => {},
+      log: (m) => logs.push(m),
+      lastUpdateCheck: { upToDate: false, checkedAt: 0, latestCommit: '', latestVersion: '', channelTargetMissing: false },
+      shutdown: async () => {},
+    }).stop();
+    expect(logs[0]).toContain(log);
+    expect(resolveAutoUpdateEnabled()).toBe(enabled);
   });
 });

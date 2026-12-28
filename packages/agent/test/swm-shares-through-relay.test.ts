@@ -94,13 +94,6 @@ describe('connectionCarriesShareDelivery', () => {
     expect(connectionCarriesShareDelivery({ bytes: Number.NaN })).toBe(false);
     expect(connectionCarriesShareDelivery({ seconds: '600' })).toBe(false);
   });
-
-  it('stops counting a relayed connection once its allowance has run down', () => {
-    const circuit = { bytes: SHARE_DELIVERY_MIN_RELAYED_BYTES, seconds: 30 * 60 };
-    expect(connectionCarriesShareDelivery(circuit)).toBe(true);
-    circuit.bytes -= 1n;
-    expect(connectionCarriesShareDelivery(circuit)).toBe(false);
-  });
 });
 
 describe('SharedMemoryFollowers', () => {

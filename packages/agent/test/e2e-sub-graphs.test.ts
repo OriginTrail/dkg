@@ -298,7 +298,7 @@ describe('Sub-graph publish + query (single agent)', () => {
     const result = await agent.publishFromFinalizedAssertion('sg-swm', 'task-1', {
       subGraphName: 'tasks',
     });
-    expect(['confirmed', 'tentative']).toContain(result.status);
+    expect(result.status).toBe('confirmed');
 
     // Verify data is in the sub-graph
     const sgResult = await agent.query(
@@ -566,7 +566,7 @@ describe('Sub-graph across memory layers (single agent)', () => {
     const publishResult = await agent.publishFromFinalizedAssertion('sg-pipeline', 'scan', {
       subGraphName: 'code',
     });
-    expect(['confirmed', 'tentative']).toContain(publishResult.status);
+    expect(publishResult.status).toBe('confirmed');
 
     // Verify in VM/code
     const vmResult = await agent.query(

@@ -134,7 +134,7 @@ export async function readExactDataSessionPage(params: ExactDataPageParams): Pro
   const getSession = createSessionPlanGetter<ExactDataSession>(memo, key,
     params.exactGraphPlanCacheKey ? params.refreshRowList === true : cache?.refresh === true,
     signal => loadExactDataSession(params, cache, limits, Boolean(memo && key), signal),
-    'Sync session exact-graph plan expired before page completion', params.refreshGeneration);
+    'Sync session exact-graph plan expired before page completion', params.refreshGeneration, isCurrentSession);
   if (!cache) {
     return (await getSession(params.offset, params.signal)).read(
       params.offset, params.limit, params.maxPageBytes, params.signal,
@@ -148,6 +148,10 @@ export async function readExactDataSessionPage(params: ExactDataPageParams): Pro
     params.offset, params.limit, params.signal,
     { loadSnapshot: async () => (await getSession(0, undefined)).snapshot(cache) },
   ) };
+}
+
+function isCurrentSession(session: ExactDataSession): boolean {
+  try { session.assertCurrent(); return true; } catch { return false; }
 }
 
 interface ExactDataRevisionFence {
@@ -213,6 +217,10 @@ class ExactDataSessionOwner implements ExactDataSession {
   }
 
   async read(offset: number, limit: number, maxBytes?: number, signal?: AbortSignal): Promise<ExactPageReadResult> {
+    // The request after the last row only asks whether there is more. Every page
+    // up to here was checked before it left, so a write since then (often the
+    // next asset of the same graph) takes nothing away from the finished read.
+    if (offset > 0 && offset >= this.graphPlan.totalRows) return { rows: [] };
     this.assertCurrent();
     const page = this.reader && maxBytes !== undefined
       ? await this.reader.read({ offset, limit, maxBytes, signal })

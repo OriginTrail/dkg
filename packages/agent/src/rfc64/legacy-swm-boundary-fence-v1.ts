@@ -38,16 +38,21 @@ export interface Rfc64LegacySwmFenceLongFenceEventV1 extends Rfc64LegacySwmFence
   readonly kaUal?: string;
 }
 
+/** The root write that waited for a fence: a share's promote, or the staging of a publish. */
+export type Rfc64LegacySwmAdmissionWriteV1 = 'promote' | 'publish';
+
 /**
- * A promote that waited for a fence for longer than {@link RFC64_LEGACY_SWM_FENCE_LONG_MS}, or
+ * A promote or a publish that waited for a fence for longer than {@link RFC64_LEGACY_SWM_FENCE_LONG_MS}, or
  * stopped waiting while a fence was still up. `source` and `scope` name the fence it waited for:
  * the one in front when it began to wait if it was admitted, else the longest-standing one in
  * front when it stopped.
  */
 export interface Rfc64LegacySwmFenceAdmissionWaitEventV1 extends Rfc64LegacySwmFenceEventBaseV1 {
   readonly kind: 'admission-wait';
-  /** The asset of the promote, whatever the scope of the fence. */
+  /** The asset of the write that waited, whatever the scope of the fence. */
   readonly kaUal: string;
+  /** Which write waited; absent for a promote. */
+  readonly write?: Rfc64LegacySwmAdmissionWriteV1;
   /** How the wait ended. */
   readonly waitEnd: Rfc64LegacySwmAdmissionWaitEndV1;
 }
@@ -56,7 +61,7 @@ export interface Rfc64LegacySwmFenceAdmissionWaitEventV1 extends Rfc64LegacySwmF
  * A fence that is worth a log line: one that gave up waiting for its turn
  * (`wait-exceeded`, the retirement did not run), one that ran but was up for
  * longer than {@link RFC64_LEGACY_SWM_FENCE_LONG_MS} (`long-fence`), or a
- * promote that waited for a fence for longer than that, or stopped waiting
+ * promote or publish that waited for a fence for longer than that, or stopped waiting
  * while the fence was still up (`admission-wait`). The kind says which fields
  * an event carries.
  */
@@ -65,7 +70,7 @@ export type Rfc64LegacySwmFenceEventV1 =
   | Rfc64LegacySwmFenceLongFenceEventV1
   | Rfc64LegacySwmFenceAdmissionWaitEventV1;
 
-/** How loud a fence event is: a promote that waited and was then admitted is only information. */
+/** How loud a fence event is: a write that waited and was then admitted is only information. */
 export function rfc64LegacySwmFenceEventLogLevelV1(
   event: Readonly<Rfc64LegacySwmFenceEventV1>,
 ): 'info' | 'warn' {
@@ -89,16 +94,17 @@ export function describeRfc64LegacySwmFenceEventV1(
     : describeRfc64LegacySwmRetirementFenceEventV1(event);
 }
 
-/** The line for a promote that waited for a fence. */
+/** The line for a promote or a publish that waited for a fence. */
 function describeRfc64LegacySwmAdmissionWaitEventV1(
   event: Readonly<Rfc64LegacySwmFenceAdmissionWaitEventV1>,
 ): string {
   const fence = `the RFC-64 legacy SWM fence raised by ${event.source} on the ${event.scope} `
     + `of ${event.contextGraphId}`;
+  const write = event.write ?? 'promote';
   return event.waitEnd === 'unfenced'
-    ? `A promote of ${event.kaUal} waited ${event.elapsedMs} ms for ${fence}`
-    : `A promote of ${event.kaUal} stopped waiting after ${event.elapsedMs} ms for ${fence} `
-      + `(${event.waitEnd}); the promote is refused, and a queued share is retried later`;
+    ? `A ${write} of ${event.kaUal} waited ${event.elapsedMs} ms for ${fence}`
+    : `A ${write} of ${event.kaUal} stopped waiting after ${event.elapsedMs} ms for ${fence} `
+      + `(${event.waitEnd}); the ${write} is refused, and a queued ${write === 'promote' ? 'share' : write} is retried later`;
 }
 
 /** The line for the fence of a retirement or a lease. */
@@ -193,7 +199,7 @@ export interface Rfc64LegacySwmFenceCoordinatorV1 {
   admissionWaitsOpen: boolean;
   /** How to wake each admission wait that is asleep now; a wait removes its own when it wakes. */
   readonly admissionWakers: Set<() => void>;
-  /** Promotes in their full-length admission wait now (see {@link waitForRfc64LegacySwmPromoteAdmissionV1}). */
+  /** Promotes and publishes in their full-length admission wait now (see {@link waitForRfc64LegacySwmPromoteAdmissionV1}). */
   promoteAdmissionWaiters: number;
 }
 
@@ -320,7 +326,7 @@ export function beginRfc64LegacySwmPreparationV1(
  *   caller does not wait past;
  * - `closed`: the admission waits were ended (the node is stopping) while a
  *   fence was still up;
- * - `waiters-limit`: a promote only. As many promotes were waiting already, so
+ * - `waiters-limit`: a promote or a publish. As many were waiting already, so
  *   this one waited the short bound, and a fence was still up at its end.
  */
 export type Rfc64LegacySwmAdmissionWaitEndV1 =
@@ -380,13 +386,13 @@ export async function waitForRfc64LegacySwmPreparationAdmissionV1(
   }
 }
 
-/** The bounds of a promote's admission wait. */
+/** The bounds of the admission wait of a promote or a publish. */
 export interface Rfc64LegacySwmPromoteAdmissionBoundsV1 {
-  /** How long one promote waits at most. */
+  /** How long one of them waits at most. */
   readonly waitLimitMs: number;
   /** Do not wait for a fence that has been up for this long without a break. */
   readonly maxFenceAgeMs: number;
-  /** How many promotes may wait the full time at once on the node; one more gets `overflowWaitLimitMs`. */
+  /** How many of both may wait the full time at once on the node; one more gets `overflowWaitLimitMs`. */
   readonly maxWaiters: number;
   readonly overflowWaitLimitMs: number;
 }
@@ -398,13 +404,16 @@ export interface Rfc64LegacySwmPromoteAdmissionBoundsV1 {
  * stopped waiting while a fence was still up. A wait that met no fence
  * reports nothing. While `maxWaiters` promotes wait the full time, another one
  * waits for `overflowWaitLimitMs` only and, if a fence is still up then, ends
- * with `waiters-limit`, so a burst of requests cannot all be held.
+ * with `waiters-limit`, so a burst of requests cannot all be held. The staging
+ * of a publish waits the same way, with its own bounds and `write` set, and is
+ * counted among the same waiters.
  */
 export async function waitForRfc64LegacySwmPromoteAdmissionV1(
   fence: Rfc64LegacySwmFenceCoordinatorV1,
   contextGraphId: string,
   kaUal: string,
   bounds: Readonly<Rfc64LegacySwmPromoteAdmissionBoundsV1>,
+  write: Rfc64LegacySwmAdmissionWriteV1 = 'promote',
 ): Promise<Rfc64LegacySwmAdmissionWaitEndV1> {
   const keys = [contextGraphId, rfc64LegacySwmAssetScopeKeyV1(contextGraphId, kaUal)] as const;
   const startedAt = fence.now();
@@ -436,6 +445,7 @@ export async function waitForRfc64LegacySwmPromoteAdmissionV1(
       kaUal,
       elapsedMs,
       waitEnd: end,
+      ...(write === 'promote' ? {} : { write }),
     });
   }
   return end;

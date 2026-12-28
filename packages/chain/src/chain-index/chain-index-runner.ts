@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { withRpcRequestContext } from '../rpc-request-transport.js';
 import type { ChainIndexTick, ChainIndexTickResult } from './chain-index-tick.js';
 
 /** Backoff ceiling for a scope whose ticks keep failing (review C8). */
@@ -73,6 +74,12 @@ export interface ChainIndexRunnerOptions {
    * opt into a staler one.
    */
   readonly idleHeadAgeBudgetMs?: number;
+  /**
+   * Blocks the tick holds back below the head. With it the loop can tell a pass
+   * that its catch-up bound cut short from one that reached the head, and a
+   * node that was off reads on instead of one page per period.
+   */
+  readonly reorgHoldbackBlocks?: number;
   readonly onResult?: (result: ChainIndexTickResult) => void;
   readonly onError?: (error: unknown) => void;
   readonly setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -115,6 +122,12 @@ export class ChainIndexRunner {
   #consecutiveFailures = 0;
   #ticksSinceBackfill = 0;
   #consecutiveQuietTicks = 0;
+  /** Blocks the last pass left unread; 0 once a pass has reached the head. */
+  #blocksBehind = 0;
+  /** The coming pass follows the last one at once, within the same period. */
+  #extraPass = false;
+  /** The regular passes keep their period, also between extra ones. */
+  #regularPassStartedAtMs = 0;
   /** Bounded history aligned with the quiet-pass gate, excluding failures. */
   readonly #recentSuccessfulPassElapsedMs: number[] = [];
 
@@ -140,6 +153,8 @@ export class ChainIndexRunner {
     this.#abort = new AbortController();
     this.#consecutiveFailures = 0;
     this.#consecutiveQuietTicks = 0;
+    this.#blocksBehind = 0;
+    this.#extraPass = false;
     this.#recentSuccessfulPassElapsedMs.length = 0;
     this.#schedule(0);
   }
@@ -231,6 +246,20 @@ export class ChainIndexRunner {
     }
   }
 
+  /**
+   * Whether the next pass should follow this one at once: its catch-up bound
+   * cut it short, and it came closer to the head than the pass before. A pass
+   * that could not settle its page waits out the period like any other.
+   */
+  #readsOn({ outcome, head, settledBlockNumber }: ChainIndexTickResult): boolean {
+    const holdback = this.#options.reorgHoldbackBlocks;
+    if (outcome !== 'advanced' || holdback === undefined
+      || head === undefined || settledBlockNumber === undefined) return false;
+    const before = this.#blocksBehind;
+    this.#blocksBehind = Math.max(0, head.number - settledBlockNumber - holdback);
+    return this.#blocksBehind > 0 && this.#blocksBehind < before;
+  }
+
   #schedule(delayMs: number): void {
     if (this.#abort === undefined) return;
     this.#timer = this.#setTimer(() => {
@@ -245,8 +274,14 @@ export class ChainIndexRunner {
     const abort = this.#abort;
     if (abort === undefined) return;
     const passStartedAtMs = this.#now();
+    if (!this.#extraPass) this.#regularPassStartedAtMs = passStartedAtMs;
+    let readsOn = false;
     try {
-      const result = await this.tick.runOnce(abort.signal);
+      // Extra passes take the background share of the RPC budget, so that
+      // catching up never holds up a publish.
+      const result = await (this.#extraPass
+        ? withRpcRequestContext({ requestClass: 'background' }, () => this.tick.runOnce(abort.signal))
+        : this.tick.runOnce(abort.signal));
       this.#options.onResult?.(result);
       this.#consecutiveFailures = 0;
       // Reset on the FIRST row: a scope that just learned something is a scope
@@ -261,7 +296,8 @@ export class ChainIndexRunner {
         && configured >= 1
         ? configured
         : DEFAULT_BACKFILL_EVERY_TICKS;
-      this.#ticksSinceBackfill += 1;
+      // Catching up does not bring history forward: only regular passes count.
+      if (!this.#extraPass) this.#ticksSinceBackfill += 1;
       if (this.#ticksSinceBackfill >= everyTicks) {
         this.#ticksSinceBackfill = 0;
         const backfill = await this.tick.backfillOnce(abort.signal);
@@ -274,6 +310,7 @@ export class ChainIndexRunner {
       // Captured only after every successful head/backfill callback. A failure
       // has its own independent backoff and must not borrow an idle allowance.
       this.#recordSuccessfulPassElapsedMs(passStartedAtMs);
+      readsOn = this.#readsOn(result);
     } catch (error) {
       if (abort.signal.aborted) return;
       this.#consecutiveFailures += 1;
@@ -294,7 +331,13 @@ export class ChainIndexRunner {
       // the wider of the two: idleness never shortens a failure's backoff.
       const failureDelayMs = this.#options.intervalMs * failureMultiplier;
       const idleDelayMs = this.#idleBackoffDelayMs();
-      this.#schedule(Math.max(failureDelayMs, idleDelayMs));
+      // A whole period after the last regular pass the next one is due, also in
+      // the middle of a catch-up. It has the regular share of the RPC budget, so
+      // a crowded background share cannot hold the index up, and it counts
+      // towards the next page of history.
+      this.#extraPass = readsOn
+        && this.#now() - this.#regularPassStartedAtMs < this.#options.intervalMs;
+      this.#schedule(readsOn ? 0 : Math.max(failureDelayMs, idleDelayMs));
     }
   }
 }

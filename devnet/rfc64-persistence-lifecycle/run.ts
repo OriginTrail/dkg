@@ -33,7 +33,8 @@ const DEFAULT_ARTIFACT = join(import.meta.dirname, 'artifacts/gate0-result.json'
 const CONTROL_ROOT_RELATIVE = 'rfc64-sync/control-objects-v1';
 const INVENTORY_RELATIVE = 'rfc64-sync/inventory-v1.sqlite3';
 const LEASE_RELATIVE = 'rfc64-sync/inventory-v1.lease.sqlite3';
-const PROCESS_TIMEOUT_MS = 60_000;
+// On a fresh Windows runner the first start, which checks file permissions through PowerShell, can take over a minute.
+const PROCESS_TIMEOUT_MS = process.platform === 'win32' ? 240_000 : 60_000;
 const POST_SIGKILL_CLOSE_DEADLINE_MS = 15_000;
 const children = new ChildProcessRegistry(POST_SIGKILL_CLOSE_DEADLINE_MS);
 

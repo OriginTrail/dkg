@@ -30,11 +30,10 @@ import { acknowledgeAgentRegistration, assertAgentNameFree, generateCustodialAge
 import { externalSignerAgentPublicKey, signsThroughExternalSigner } from './external-author-signing.js';
 import { externalSignerDefaultAgent } from './default-agent.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -194,6 +193,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
       agentAddress: this.defaultAgentAddress,
       multiaddrs: collectPublishableMultiaddrs(this.node.multiaddrs),
       lastSeen: new Date().toISOString(),
+      registeredAt: defaultAgent?.createdAt,
       encryptionKeys: defaultAgent?.workspaceEncryptionKeys.map((k) => ({
         encryptionKeyAlgorithm: k.encryptionKeyAlgorithm,
         publicEncryptionKey: k.publicEncryptionKey,

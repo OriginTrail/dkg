@@ -11,6 +11,7 @@ export {
 import type {
   AsyncPublisherAvailability,
   PublisherRuntime,
+  PublisherState,
 } from '../publisher-runner.js';
 import { PublicRouteRequestContext, type RequestContext as DaemonRequestContext } from './routes/context.js';
 
@@ -19,7 +20,8 @@ import { PublicRouteRequestContext, type RequestContext as DaemonRequestContext 
  * materialized by the plugin dispatcher, so built-in routes cannot accidentally
  * treat them as independent lifecycle state.
  */
-export type RequestContext = PublicRouteRequestContext & {
+export type RequestContext = Omit<PublicRouteRequestContext, 'publisherState'> & {
+  publisherState: PublisherState<PublisherRuntime>;
   /** Optional compatibility projection. Only accepted credentials are forwarded. */
   readonly requestIdentity?: {
     readonly credentialToken: string | undefined;

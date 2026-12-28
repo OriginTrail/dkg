@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, ImportFileRouteError, makeMockAgent, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
+import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, ImportFileRouteError, makeMockAgent, workingMemoryGraph, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
 import { runImportFileOrchestration } from './import-file-orchestration.shared';
 
-describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
+describe('import-file route — source-file linkage (§10.1 / §6.3 / §10.2)', () => {
 
     let tmpDir: string;
 
@@ -107,34 +107,45 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
 
 
     it('Bug 19: concurrent imports of DIFFERENT assertion URIs run in parallel (lock is per-URI, not global)', async () => {
-      // Scope guard: a global lock would be a regression. Fire two
-      // imports against different assertion names concurrently under
-      // the same locks map and assert both succeed. If the lock were
-      // global this would still work (serialized), so the assertion is
-      // only that both reach `completed` — not timing.
+      // Scope guard: a global lock would be a regression. The first import
+      // waits in its converter until the second one, of another name, is
+      // done. With one lock for all names the second could never finish.
       const locks = new Map<string, Promise<void>>();
+      let releaseFirst: () => void = () => {};
+      const firstReleased = new Promise<void>(resolve => { releaseFirst = resolve; });
+      let firstEntered: () => void = () => {};
+      const firstInConverter = new Promise<void>(resolve => { firstEntered = resolve; });
+      registry.register({
+        contentTypes: ['application/x-waiting'],
+        async extract(): Promise<ConverterOutput> {
+          firstEntered();
+          await firstReleased;
+          return { mdIntermediate: '# A\n' };
+        },
+      });
       const body1 = buildMultipart([
         { kind: 'text', name: 'contextGraphId', value: 'cg' },
-        { kind: 'file', name: 'file', filename: 'a.md', contentType: 'text/markdown', content: Buffer.from('# A\n', 'utf-8') },
+        { kind: 'file', name: 'file', filename: 'a.waiting', contentType: 'application/x-waiting', content: Buffer.from('a', 'utf-8') },
       ]);
       const body2 = buildMultipart([
         { kind: 'text', name: 'contextGraphId', value: 'cg' },
         { kind: 'file', name: 'file', filename: 'b.md', contentType: 'text/markdown', content: Buffer.from('# B\n', 'utf-8') },
       ]);
-      const [r1, r2] = await Promise.all([
-        runImportFileOrchestration({
-          agent, fileStore, extractionRegistry: registry, extractionStatus: status,
-          multipartBody: body1, boundary: BOUNDARY, assertionName: 'parallel-a',
-          assertionImportLocks: locks,
-        }),
-        runImportFileOrchestration({
-          agent, fileStore, extractionRegistry: registry, extractionStatus: status,
-          multipartBody: body2, boundary: BOUNDARY, assertionName: 'parallel-b',
-          assertionImportLocks: locks,
-        }),
-      ]);
-      expect(r1.extraction.status).toBe('completed');
-      expect(r2.extraction.status).toBe('completed');
+      const first = runImportFileOrchestration({
+        agent, fileStore, extractionRegistry: registry, extractionStatus: status,
+        multipartBody: body1, boundary: BOUNDARY, assertionName: 'parallel-a',
+        assertionImportLocks: locks,
+      });
+      await firstInConverter;
+      const second = await runImportFileOrchestration({
+        agent, fileStore, extractionRegistry: registry, extractionStatus: status,
+        multipartBody: body2, boundary: BOUNDARY, assertionName: 'parallel-b',
+        assertionImportLocks: locks,
+      });
+      expect(second.extraction.status).toBe('completed');
+      expect(status.get(contextGraphAssertionUri('cg', agent.peerId, 'parallel-a'))?.status).toBe('in_progress');
+      releaseFirst();
+      expect((await first).extraction.status).toBe('completed');
       // Both imports completed through separate lock entries, both
       // entries cleaned up on release.
       expect(locks.size).toBe(0);
@@ -201,7 +212,7 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       // race window so B's snapshot captured A's state, not an older
       // empty state. Even with B's rollback firing, A's content survives.
       const aDataAfter = failAgent.insertedQuads.filter(q =>
-        q.graph === assertionUri && q.subject === assertionUri && q.predicate === 'http://dkg.io/ontology/sourceContentType',
+        q.graph === workingMemoryGraph(failAgent, 'cg', 'race-target') && q.subject === assertionUri && q.predicate === 'http://dkg.io/ontology/sourceContentType',
       );
       expect(aDataAfter.length).toBeGreaterThanOrEqual(1);
       // Map is drained — both calls released their locks.
@@ -238,9 +249,12 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
       const assertionName = 'bug42-race';
 
       // Slow mock converter for Request A — 200ms extraction delay.
+      let slowEntered: () => void = () => {};
+      const slowStarted = new Promise<void>(resolve => { slowEntered = resolve; });
       const slowConverter: ExtractionPipeline = {
         contentTypes: ['application/x-slow'],
         async extract(_input: ExtractionInput): Promise<ConverterOutput> {
+          slowEntered();
           await new Promise(resolve => setTimeout(resolve, 200));
           return { mdIntermediate: '# A\n\nSlow upload.\n' };
         },
@@ -265,11 +279,8 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
         assertionImportLocks: locks,
       });
 
-      // Give A enough time to reach its lock acquisition (which is
-      // now at the TOP of the handler, before extraction begins).
-      // 20ms is more than enough for A to acquire the lock and
-      // enter the slow converter.
-      await new Promise(resolve => setTimeout(resolve, 20));
+      // A holds the lock once it is in the slow converter.
+      await slowStarted;
 
       // Start Request B. Under Round 14's lock-before-extraction,
       // B will try to acquire the same lock, find it held by A,
@@ -335,20 +346,16 @@ describe('import-file orchestration — source-file linkage (§10.1 / §6.3 / §
         { kind: 'file', name: 'file', filename: 'throws.x-throw', contentType: 'application/x-throw', content: Buffer.from('throws', 'utf-8') },
       ]);
 
-      // The harness's Phase 1 converter block does NOT have a
-      // try/catch wrapper (the daemon has one that calls
-      // `respondWithFailedExtraction(500)` + returns, but the test
-      // harness lets errors propagate directly). So the rejection
-      // manifests as a thrown error, not a resolved failed-status
-      // response. Either way, the point of this test is that the
-      // OUTER `finally` at the bottom of `runImportFileOrchestration`
-      // releases the lock regardless of which code path the error
-      // takes out of the function.
+      // The route answers a converter failure with a 500 that names the
+      // stage, and its outer `finally` releases the lock.
       await expect(runImportFileOrchestration({
         agent, fileStore, extractionRegistry: throwingRegistry, extractionStatus: status,
         multipartBody: bodyA, boundary: BOUNDARY, assertionName,
         assertionImportLocks: locks,
-      })).rejects.toThrow('simulated converter failure');
+      })).rejects.toMatchObject({
+        statusCode: 500,
+        body: { extraction: { status: 'failed', error: 'Phase 1 converter failed: simulated converter failure' } },
+      });
 
       // Lock map must be drained — if the failed path leaked the
       // lock, the map would still have A's entry and the next

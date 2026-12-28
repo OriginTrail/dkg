@@ -218,7 +218,7 @@ describe('durable synchronous share: compatibility', () => {
       expect(await publisher.hasSwmShareComplete(CG, NAME, AUTHOR)).toBe(true);
       await store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: lifecycle, predicate: 'http://dkg.io/ontology/promoteOperationIntent' });
       const repeated = await post(); expect(repeated.status).toBe(409);
-      expect(await repeated.json()).toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
+      expect(await repeated.json()).toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason: 'share-intent-missing' });
       expect(await agent.promoteQueue.getStatus(original.jobId)).toEqual(original);
       expect(await agent.promoteQueue.list()).toHaveLength(1);
       expect(await publisher.hasSwmShareComplete(CG, NAME, AUTHOR)).toBe(false);

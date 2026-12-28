@@ -7,7 +7,14 @@ import { contextGraphDataUri, contextGraphMetaUri, DKG_ONTOLOGY } from '@origint
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import type { DashboardDB } from '@origintrail-official/dkg-node-ui';
 import { registerJoinMetadataEmptyVmSettlement, settlePrivateEmptyVmAtSubscribe } from '../src/context-graph-empty-vm-readiness.js';
-import { privateEmptyVmRepeatTimers } from '../src/context-graph-empty-vm-repeat.js';
+import { PRIVATE_EMPTY_VM_HURRY_GAP_MS, privateEmptyVmRepeatTimers } from '../src/context-graph-empty-vm-repeat.js';
+import { startContextGraphCatchupProgress } from '../src/daemon/context-graph-catchup-progress-sources.js';
+import {
+  endContextGraphWriteReadinessWaits,
+  MAX_WAITING_WRITES,
+  resumeContextGraphWriteReadinessWaits,
+  writeReadinessWait,
+} from '../src/daemon/context-graph-write-readiness.js';
 import { resolveRequiredWriteContextGraphId } from '../src/daemon/http-utils.js';
 
 // A member is approved into a registered private graph that holds nothing yet,
@@ -24,17 +31,28 @@ import { DKGAgent, agentFromPrivateKey } from '@origintrail-official/dkg-agent';
 
 const MEMBER_PEER_ID = '12D3KooWMemberOfEmptyPrivateGraph';
 
-function captureResponse(): { res: ServerResponse; answer: { status?: number; code?: string } } {
-  const answer: { status?: number; code?: string } = {};
+interface Answer { status?: number; code?: string; retryable?: boolean; error?: string }
+const STILL_CATCHING_UP = {
+  status: 503, code: 'CONTEXT_GRAPH_NOT_WRITABLE', retryable: true, error: expect.stringContaining('still catching it up'),
+};
+
+function captureResponse(): { res: ServerResponse; answer: Answer } {
+  const answer: Answer = {};
   const res = {
     writeHead(status: number) { answer.status = status; return res; },
-    end(body?: string) { if (body) answer.code = JSON.parse(body).code; },
+    end(body?: string) { if (body) Object.assign(answer, JSON.parse(body)); },
   } as unknown as ServerResponse;
   return { res, answer };
 }
 
 describe('first write of an approved member into an empty registered private graph', () => {
+  const originalWait = { ...writeReadinessWait };
+  const stops: Array<() => void> = [];
+  beforeEach(() => { writeReadinessWait.pollMs = 5; });
   afterEach(() => {
+    for (const stop of stops.splice(0)) stop();
+    resumeContextGraphWriteReadinessWaits();
+    Object.assign(writeReadinessWait, originalWait);
     proofLeaf.attempt.mockReset();
   });
 
@@ -83,6 +101,7 @@ describe('first write of an approved member into an empty registered private gra
     } as unknown as DashboardDB;
     const log = vi.fn();
     registerJoinMetadataEmptyVmSettlement({ agent: node, dashboard, log });
+    stops.push(startContextGraphCatchupProgress(node));
 
     // The chain read would find the member in the roster and no Knowledge
     // Asset; the agent then fences that answer on the metadata it was read for.
@@ -114,18 +133,22 @@ describe('first write of an approved member into an empty registered private gra
       await internals.refreshMetaSyncedFlags([contextGraphId]);
     };
 
-    /** The preflight of a write route, for the member's own agent token. */
-    const write = async () => {
+    /** The preflight of a write route, for the token of the member's agent or another one. */
+    const answerTo = async (callerAgentAddress = member.agentAddress): Promise<Answer | 'accepted'> => {
       const { res, answer } = captureResponse();
       const accepted = await resolveRequiredWriteContextGraphId(node, contextGraphId, res, {
-        callerAgentAddress: member.agentAddress,
+        callerAgentAddress,
         allowLocalExactFallback: false,
       });
-      return accepted === contextGraphId ? 'accepted' : answer.code;
+      return accepted === contextGraphId ? 'accepted' : answer;
+    };
+    const write = async () => {
+      const answer = await answerTo();
+      return answer === 'accepted' ? answer : answer.code;
     };
 
     return {
-      contextGraphId, member: member.agentAddress.toLowerCase(), log, write, receiveCuratorMetadata, storeCuratorMetadata,
+      contextGraphId, member: member.agentAddress.toLowerCase(), log, write, answerTo, receiveCuratorMetadata, storeCuratorMetadata,
       agent: node, dashboard, onChainId,
       candidateAuthority: {
         outcome: 'allowed', source: 'registered-chain', reason: 'chain-participant', metadataBootstrap: 'eligible',
@@ -163,7 +186,8 @@ describe('first write of an approved member into an empty registered private gra
     await vi.waitFor(() => expect(proofLeaf.attempt).toHaveBeenCalled());
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(node.subscription()).toMatchObject({ subscribed: true, synced: false, metaSynced: true });
-    expect(await node.write()).toBe('CONTEXT_GRAPH_NOT_WRITABLE');
+    writeReadinessWait.timeoutMs = 50;
+    expect(await node.answerTo()).toMatchObject(STILL_CATCHING_UP);
   });
 
   describe('when the metadata comes after every one-shot attempt', () => {
@@ -195,6 +219,135 @@ describe('first write of an approved member into an empty registered private gra
         ? { proven: true as const, metadataRevision: bindings.readMetadataRevision(), onChainId }
         : { proven: false as const, stage: 'metadata-not-yet-confirmed' }));
     }
+
+    describe('and a write comes between two attempts', () => {
+      let ahead: number;
+      beforeEach(() => {
+        ahead = 0;
+        const realNow = Date.now.bind(Date);
+        vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ahead);
+      });
+      const UNPROVEN = { proven: false as const, retry: 'later' as const, stage: 'finalized-zero-proof-false' };
+
+      /** The curator's metadata is here, the attempt it started ended unproven, and the repeat is armed. */
+      async function pausedMemberNode() {
+        const node = await approvedMemberNode();
+        const proven = proofLeaf.attempt.getMockImplementation()!;
+        proofLeaf.attempt.mockImplementation(async () => UNPROVEN);
+        await node.receiveCuratorMetadata();
+        await vi.waitFor(() => expect(armed.map((repeat) => repeat.delayMs)).toEqual([15_000]), { timeout: 5_000 });
+        expect(proofLeaf.attempt).toHaveBeenCalledTimes(1);
+        return { ...node, proveFromNowOn: () => { proofLeaf.attempt.mockImplementation(proven); } };
+      }
+
+      it('waits, and goes through once the attempt it starts has proven the graph', async () => {
+        const node = await pausedMemberNode();
+        node.proveFromNowOn();
+        const written = node.answerTo();
+
+        ahead = PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+
+        expect(await written).toBe('accepted');
+        expect(proofLeaf.attempt).toHaveBeenCalledTimes(2);
+        expect(node.subscription()).toMatchObject({ synced: true });
+        expect(armed).toEqual([]);
+      });
+
+      it('is refused as not writable yet, retryable, when the bound passes first', async () => {
+        const node = await pausedMemberNode();
+        const written = node.answerTo();
+        ahead = PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+        await vi.waitFor(() => expect(proofLeaf.attempt).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+        await vi.waitFor(() => expect(armed).toHaveLength(1), { timeout: 5_000 });
+
+        ahead += writeReadinessWait.timeoutMs;
+
+        expect(await written).toMatchObject(STILL_CATCHING_UP);
+        // The repeat keeps the rest of its time, and the write had its one attempt.
+        expect(armed[0]!.delayMs).toBeLessThanOrEqual(15_000 - PRIVATE_EMPTY_VM_HURRY_GAP_MS);
+        expect(proofLeaf.attempt).toHaveBeenCalledTimes(2);
+      });
+
+      it('waits along while the first attempt still tries again by itself, and starts none of its own', async () => {
+        const node = await approvedMemberNode();
+        const proven = proofLeaf.attempt.getMockImplementation()!;
+        // What the agent answers when the metadata changed during the proof: ask again in moments.
+        proofLeaf.attempt.mockImplementation(async () => ({
+          proven: false as const, retry: 'soon' as const, stage: 'post-proof-metadata-changed',
+        }));
+        await node.receiveCuratorMetadata();
+        await vi.waitFor(() => expect(proofLeaf.attempt).toHaveBeenCalled(), { timeout: 5_000 });
+
+        // The bound passes before that has led anywhere: no repeat is armed yet that the write could bring forward.
+        writeReadinessWait.timeoutMs = 50;
+        expect(await node.answerTo()).toMatchObject(STILL_CATCHING_UP);
+        expect(armed).toEqual([]);
+
+        // A write within whose bound it does lead somewhere goes through.
+        writeReadinessWait.timeoutMs = originalWait.timeoutMs;
+        proofLeaf.attempt.mockImplementation(proven);
+        expect(await node.answerTo()).toBe('accepted');
+        expect(node.subscription()).toMatchObject({ synced: true });
+        expect(armed).toEqual([]);
+      });
+
+      it('starts one attempt for as many writes as may wait, and the rest are refused at once', async () => {
+        const node = await pausedMemberNode();
+        node.proveFromNowOn();
+        const refused: unknown[] = [];
+        const writes = Array.from({ length: MAX_WAITING_WRITES + 4 }, () => node.answerTo().then((answer) => {
+          if (answer !== 'accepted') refused.push(answer);
+          return answer;
+        }));
+        await vi.waitFor(() => expect(refused).toHaveLength(4), { timeout: 10_000 });
+        for (const answer of refused) expect(answer).toMatchObject(STILL_CATCHING_UP);
+        expect(proofLeaf.attempt).toHaveBeenCalledTimes(1);
+
+        ahead = PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+
+        expect((await Promise.all(writes)).filter((answer) => answer === 'accepted')).toHaveLength(MAX_WAITING_WRITES);
+        expect(proofLeaf.attempt).toHaveBeenCalledTimes(2);
+      });
+
+      it('refuses a caller that is no member at once, and starts nothing for it', async () => {
+        const node = await pausedMemberNode();
+        ahead = PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+
+        // One that waited would do so for 20 s, past this test's own limit.
+        expect(await node.answerTo(ethers.Wallet.createRandom().address)).toMatchObject({ code: 'CONTEXT_GRAPH_NOT_FOUND' });
+
+        expect(proofLeaf.attempt).toHaveBeenCalledTimes(1);
+        expect(armed).toHaveLength(1);
+      });
+
+      it('is refused as before once an attempt has ended the repeats for good, and the next write at once', async () => {
+        const node = await pausedMemberNode();
+        proofLeaf.attempt.mockImplementation(async () => ({ proven: false, retry: 'never', stage: 'finalized-not-empty' }));
+        const written = node.answerTo();
+        ahead = PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+
+        const notSynced = { status: 400, code: 'CONTEXT_GRAPH_NOT_WRITABLE', error: expect.stringContaining('not locally synced') };
+        expect(await written).toMatchObject(notSynced);
+        expect(proofLeaf.attempt).toHaveBeenCalledTimes(2);
+        expect(armed).toEqual([]);
+        expect(await node.answerTo()).toMatchObject(notSynced);
+        expect(proofLeaf.attempt).toHaveBeenCalledTimes(2);
+      });
+
+      it('stops waiting when the daemon shuts down', async () => {
+        const node = await pausedMemberNode();
+        const written = node.answerTo();
+        ahead = PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+        // The write waits: it started the attempt.
+        await vi.waitFor(() => expect(proofLeaf.attempt).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+
+        endContextGraphWriteReadinessWaits();
+
+        expect(await written).toMatchObject({
+          status: 503, code: 'CONTEXT_GRAPH_NOT_WRITABLE', retryable: true, error: expect.stringContaining('shutting down'),
+        });
+      });
+    });
 
     it('is synced by the repeat, without a second subscribe, and can then write', async () => {
       const node = await approvedMemberNode();

@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: playbook
+description: "Steps for an AI agent to diagnose a DKG node problem without causing harm: find the layer that fails before changing any configuration."
 ---
 
 # Operate and troubleshoot

@@ -20,7 +20,6 @@ export const KNOWN = {
     'styles/24-memory-stack-identity-primer.css: .v10-memstack-empty { padding: var(--space-32) 0 }',
     'styles/24-memory-stack-identity-primer.css: .v10-vm-identity { padding: var(--space-12) var(--space-16) }',
     'styles/25-graph-provenance-card.css: .v10-graph-prov-card { padding: var(--space-12) var(--space-16) }',
-    'styles/26-pca-followup-overrides.css: .v10-pca-owner-key-card { padding: var(--space-12) }',
     'styles/26-pca-modals-detail.css: .v10-pca-owner-key-card { padding: var(--space-12) }',
     'styles/26-pca-primitives.css: .v10-pca-device-progress { padding: var(--pad-compact) }',
   ],

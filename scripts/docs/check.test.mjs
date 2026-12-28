@@ -30,12 +30,24 @@ function fixture(t) {
   write('packages/cli/skills/dkg-node/SKILL.md', '| Tool | Wraps | Short description |\n|---|---|---|\n| `dkg_status` | `GET /api/status` | Status |\n\n');
   const turtle = '<urn:atlas> <urn:name> "Atlas" .\n';
   write('examples/docs/atlas.ttl', turtle);
+  write('examples/README.md', '[Atlas](docs/atlas.ttl)');
   write('docs/getting-started/quickstart.md', `\x60\x60\x60turtle\n${turtle}\x60\x60\x60\n`);
   const run = (...args) => spawnSync(process.execPath, [join(root, 'scripts/docs/check.mjs'), ...args], {
     cwd: root, encoding: 'utf8', timeout: 10_000,
   });
   return { read, write, run };
 }
+
+test('the repository examples index must link to existing files', t => {
+  const f = fixture(t);
+  f.write('examples/demo/epcis-bike/README.md', '# Bike');
+  f.write('examples/README.md', '[Bike](demo/epcis-bike/README.md)');
+  assert.equal(f.run('--write').status, 0);
+  f.write('examples/README.md', '[Bike](../demo/epcis-bike/README.md)');
+  const result = f.run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /examples\/README\.md: missing.*\.\.\/demo\/epcis-bike\/README\.md/);
+});
 
 function outsideTable(content, id) {
   const begin = `<!-- BEGIN GENERATED: ${id} -->`;

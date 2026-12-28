@@ -36,12 +36,14 @@ import {
   classifyLatestCatchupJob,
   describeLatestJobClass,
   isClassifiable,
+  isDaemonRepeat,
   type GraphNames,
   type LatestJobClass,
 } from './catchup-jobs.js';
 import {
   WireShapeError,
   isNoCatchupJobReply,
+  parseCatchupJobTimes,
   parseCatchupStatusResponse,
   parseConnectedPeerIds,
   parseContextGraphListResponse,
@@ -367,14 +369,25 @@ export function createDaemon(io: DaemonIo = harnessIo, options: DaemonOptions = 
   /**
    * Wait until a lookup by each of `ids` names job `jobId` as the latest job. A timeout
    * says what the last lookups named, since "names job X by A and B" alone does not say
-   * which of the two did not, or what it named instead.
+   * which of the two did not, or what it named instead. With `repeatsOf`, a later job
+   * that all of `ids` name also passes when it is the daemon's repeat of `jobId`.
    */
-  async function waitUntilNamed(node: DevnetNode, label: string, jobId: string, ids: readonly string[]): Promise<void> {
+  async function waitUntilNamed(node: DevnetNode, label: string, jobId: string, ids: readonly string[], repeatsOf?: JobGraph): Promise<void> {
     let lastSeen = 'no lookup made';
     await waitWithNote(`${label}: node${node.num} names job ${jobId} by ${ids.join(' and ')}`, 30_000, 2_000, async () => {
       const found = await Promise.all(ids.map((id) => lookupCatchup(node, id)));
       lastSeen = ids.map((id, i) => `${id} -> ${describeLookup(found[i]!)}`).join('; ');
-      return found.every((lookup) => lookup.kind === 'job' && lookup.job.jobId === jobId) ? true : null;
+      const named = found.map((lookup) => (lookup.kind === 'job' ? lookup.job.jobId : undefined));
+      if (named.every((id) => id === jobId)) return true;
+      const later = named[0];
+      if (repeatsOf === undefined || later === undefined || named.some((id) => id !== later)) return null;
+      const timed = (id: string) => getChecked(
+        node,
+        `/api/sync/catchup-status?jobId=${encodeURIComponent(id)}`,
+        (body) => ({ ...parseCatchupStatusResponse(body), ...parseCatchupJobTimes(body) }),
+      );
+      const [asked, repeat] = await Promise.all([timed(jobId), timed(later)]);
+      return asked.ok && repeat.ok && isDaemonRepeat(repeatsOf, asked.body, repeat.body) ? true : null;
     }, () => `last lookups: ${lastSeen}`);
   }
 
@@ -420,11 +433,11 @@ export function createDaemon(io: DaemonIo = harnessIo, options: DaemonOptions = 
     console.log(`hash-sub: ${label}: node${node.num}: ${describeLatestJobClass(graph, cls)}`);
     switch (cls.kind) {
       case 'continued':
-        await waitUntilNamed(node, label, jobId, [graph.id, graph.onChainId]);
+        await waitUntilNamed(node, label, jobId, [graph.id, graph.onChainId], graph);
         break;
       case 'replaced':
         await waitUntilNamed(node, label, jobId, [graph.nameHash]);
-        await waitUntilNamed(node, label, cls.successorJobId, [graph.id, graph.onChainId]);
+        await waitUntilNamed(node, label, cls.successorJobId, [graph.id, graph.onChainId], graph);
         break;
       case 'hash-keyed-settled':
         await waitUntilNamed(node, label, jobId, [graph.nameHash, graph.onChainId]);

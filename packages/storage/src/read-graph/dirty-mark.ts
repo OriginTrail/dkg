@@ -3,13 +3,15 @@ import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
 import { endReadGraphFences } from './registry-fences.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
+import { logReadGraphsMarkedDirty } from './service-log.js';
 import { nextReadGraphState, readGraphStateCompareAndSet, readGraphStateMarkDirty, type ReadGraphStateRow } from './state.js';
 import { readStoredReadGraphRow } from './stored-state.js';
 
-/** Invalidate local rows under the target locks. Always send the corresponding
+/** Invalidate local rows under the target locks, and log why. Always send the corresponding
  * stored marks, including for rows another process published after startup. */
-export function dirtyMarksUnderLock(runtime: ReadGraphBackendRuntime, graphs: readonly string[]) {
-  if (graphs.length) endReadGraphFences(runtime, graphs);
+export function dirtyMarksUnderLock(runtime: ReadGraphBackendRuntime, graphs: readonly string[], reason: string) {
+  logReadGraphsMarkedDirty(runtime, graphs, reason);
+  endReadGraphFences(runtime, graphs);
   return graphs.map(readGraph => {
     const row = runtime.mirror.get(readGraph);
     if (row && row.state !== 'dirty') runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
@@ -26,6 +28,7 @@ export function noteUnstoredDirtyMark(runtime: ReadGraphBackendRuntime, row: Rea
  * Caller holds the graph lock. Take it out of service before attempting storage,
  * and keep it out if storage fails or the expected row has moved. A retry after
  * an unknown write must mark whatever row is stored, even if the mirror is dirty.
+ * The mark is logged with `reason`; a caller that logs it itself gives none.
  */
 export async function markReadGraphDirtyUnderLock(
   runtime: ReadGraphBackendRuntime,
@@ -33,7 +36,9 @@ export async function markReadGraphDirtyUnderLock(
   expected: ReadGraphStateRow,
   options: QueryOptions,
   from: 'expected' | 'stored' = 'expected',
+  reason?: string,
 ): Promise<{ readonly stored: true } | { readonly stored: false; readonly error: unknown }> {
+  if (reason !== undefined) logReadGraphsMarkedDirty(runtime, [expected.readGraph], reason);
   endReadGraphFences(runtime, [expected.readGraph]);
   const dirty = expected.state === 'dirty' ? expected : nextReadGraphState(expected, { kind: 'mark-dirty' })!;
   runtime.mirror.set(dirty);

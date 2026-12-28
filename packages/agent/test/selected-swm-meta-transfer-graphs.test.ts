@@ -17,6 +17,7 @@ import { getSyncCheckpointKey, type SelectedSwmMetaRetentionScope } from '../src
 import { createSelectedSwmMetaRetentionBudget } from '../src/sync/selected-swm-meta-budget.js';
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
+  SHARED_MEMORY_DELIVERY_MAX_ENTRIES,
   SharedMemoryPeerDeliveries,
   sharedMemoryPeerDeliveriesFor,
 } from '../src/sync/shared-memory-peer-deliveries.js';
@@ -657,6 +658,19 @@ describe('what the transfers of a peer keep, as a catch-up asks about it', () =>
     } finally {
       await coordinator.close();
     }
+  });
+
+  it('still counts a peer as having delivered after newer deliveries pushed its entry out', () => {
+    let nowMs = 1_000;
+    const deliveries = new SharedMemoryPeerDeliveries({ now: () => nowMs });
+    deliveries.record(PEER, 'cg-a', 1);
+    for (let i = 0; i < SHARED_MEMORY_DELIVERY_MAX_ENTRIES; i += 1) {
+      nowMs += 1;
+      deliveries.record(`newer-peer-${i}`, 'cg-a', 1);
+    }
+
+    expect(deliveries.deliveredSince(PEER, 'cg-a', 1_000)).toBe(true);
+    expect(deliveries.deliveredSince(PEER, 'cg-a', 1_001)).toBe(false);
   });
 
   it('does not count a peer for a graph it keeps nothing of, nor for any graph once it closes', async () => {

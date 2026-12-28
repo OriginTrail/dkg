@@ -24,6 +24,11 @@ export type PublisherAssertionPromoteOptions = {
   localOnly?: boolean;
   /** Immutable access envelope persisted with the graph-scoped share. */
   accessPolicy?: PublishOptions['accessPolicy'];
+  /**
+   * False when nobody named `accessPolicy` for this share and it is the policy of the context graph. It then says how
+   * the draft travels, and who may read the private part is worked out separately.
+   */
+  accessPolicyNamed?: boolean;
   allowedPeers?: readonly string[];
   trustedNonManifestCatalogTriples?: PublishOptions['trustedNonManifestCatalogTriples'];
   onChainContextGraphId?: string | bigint;

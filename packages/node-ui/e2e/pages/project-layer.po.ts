@@ -4,9 +4,15 @@ import { sel } from '../helpers/selectors.js';
 
 export class ProjectLayerPage {
   readonly page: Page;
+  /**
+   * The strip above a project view that says its memory couldn't be read completely. It is what
+   * a failed read shows on every memory layer; `.v10-me-error` belongs to the project home view alone.
+   */
+  readonly readProblem: Locator;
 
   constructor(page: Page) {
     this.page = page;
+    this.readProblem = page.locator('.v10-stale-banner');
   }
 
   /** Scope layer controls to the active (or named) project view tab. */
@@ -36,6 +42,20 @@ export class ProjectLayerPage {
       .click();
     const view = await this.projectView(name);
     await view.waitFor({ state: 'visible', timeout: 15_000 });
+  }
+
+  /** The card(s) of the entity titled `title` in the open layer's list. */
+  entityCard(title: string): Locator {
+    return this.page.locator('.v10-entity-card').filter({
+      has: this.page.locator('.v10-entity-card-title', { hasText: title }),
+    });
+  }
+
+  /** Open one of the tabs inside the open layer or sub-graph: its items, Graph, Documents, … */
+  async openLayerTab(name: 'Entities' | 'Graph' | 'Documents') {
+    const tab = this.page.locator('.v10-layer-expand-tab').filter({ hasText: name });
+    await tab.click();
+    await expect(tab).toHaveClass(/active/);
   }
 
   async switchLayer(

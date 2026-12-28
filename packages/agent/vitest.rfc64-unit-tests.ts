@@ -3,6 +3,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-repair-backoff.test.ts",
   "test/finalized-private-repair-retry.test.ts",
   "test/finalized-private-placement-owner-lanes.test.ts",
+  "test/finalized-private-placement-authority.test.ts",
+  "test/finalized-private-placement-lifecycle.test.ts",
   "test/rfc64-catalog-repair-pressure.test.ts",
   "test/rfc64-catalog-repair-diagnostics.test.ts",
   "test/rfc64-catalog-repair-persisted-revision.integration.test.ts",
@@ -17,6 +19,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-full-author-catalog.test.ts",
   // #3134 — an author's row leaves its SWM inventory when the node retires the asset's finalized twin.
   "test/rfc64-finalized-twin-inventory-row.integration.test.ts",
+  // #3134 — an author with more shares than the signed list has rows.
+  "test/rfc64-full-author-list.integration.test.ts",
   "test/rfc64-finalized-row-heal.test.ts",
   "test/rfc64-inventory-v1-scalars.test.ts",
   "test/rfc64-legacy-swm-boundary-v1.test.ts",
@@ -25,6 +29,9 @@ export const RFC64_UNIT_TESTS = [
   // #3052 — a promote waits for the legacy SWM fence in front of it to drop, within two bounds.
   "test/rfc64-legacy-swm-promote-admission.test.ts",
   "test/rfc64-legacy-swm-promote-admission-schedules.test.ts",
+  // The staging of a publish waits for the same fence, for as long as a request can.
+  "test/publish-staging-admission.test.ts",
+  "test/publish-gives-way-to-share.test.ts",
   "test/rfc64-inventory-v1-lifecycle.test.ts",
   // A pre-migration copy and the down-migration let `dkg rollback` return a node to an older release.
   "test/rfc64-inventory-v1-rollback.test.ts",
@@ -54,6 +61,10 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-shadow-observability-v1.test.ts",
   "test/rfc64-catalog-upsert-planner-v1.test.ts",
   "test/rfc64-unpublished-catalog-revision.test.ts",
+  // A list from before the share that a node holds: the receiver keeps the share.
+  "test/rfc64-later-share-than-listed.test.ts",
+  // A list that brings an expired share back: the author's node removes it with the row.
+  "test/rfc64-returned-expired-share.test.ts",
   "test/catalog-asset-vm-boundary.test.ts",
   "test/rfc64-inventory-v1-candidate-plans.test.ts",
   "test/rfc64-inventory-v1-candidate-latency.test.ts",
@@ -65,6 +76,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-finalized-vm-runtime-v1.test.ts",
   "test/rfc64-finalized-policy-agent-precommit-v1.test.ts",
   "test/rfc64-finalized-vm-agent-precommit-v1.test.ts",
+  "test/rfc64-finalized-vm-held-copy-v1.test.ts",
+  "test/rfc64-superseded-catalog-row-v1.integration.test.ts",
   "test/rfc64-finalized-vm-precommit-shipped-pool.test.ts",
   "test/rfc64-catalog-applied-head-coordinator-v1.test.ts",
   "test/rfc64-catalog-synchronization-evidence-v1.test.ts",
@@ -106,6 +119,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-native-scoped-read-provider-v1.test.ts",
   "test/rfc64-public-catalog-native-reconciler-v1.test.ts",
   "test/rfc64-public-catalog-native-gate1.integration.test.ts",
+  // A row that ends because its asset was published leaves the copy this node signed for.
+  "test/rfc64-keep-signed-copy.test.ts",
   "test/rfc64-public-catalog-durability.integration.test.ts",
   // #3198: a store that returns a typed literal in its own lexical form still holds the projection.
   "test/rfc64-projection-store-read-back-v1.test.ts",
@@ -140,6 +155,8 @@ export const RFC64_UNIT_TESTS = [
   "test/recipient-authority-stability.test.ts",
   "test/rfc64-private-sender-key-roster.test.ts",
   "test/rfc64-rollout-authority.integration.test.ts",
+  // What becomes of the shares from before a registration when they cannot simply go on the new list.
+  "test/owner-list-carry-over.test.ts",
   "test/rfc64-unregistered-replica-authority.integration.test.ts",
   "test/rfc64-replay-worklist.integration.test.ts",
   "test/rfc64-catalog-replay-connection-runtime-v1.test.ts",
@@ -148,6 +165,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-replay-run-reporter.test.ts",
   "test/rfc64-catalog-head-replay-peers.test.ts",
   "test/rfc64-unregistered-seed-fetch-agent.test.ts",
+  "test/rfc64-seed-owner-search.test.ts",
   "test/rfc64-catalog-replay-recovery-runtime-v1.test.ts",
   "test/rfc64-catalog-replay-staged-corroboration.test.ts",
   "test/rfc64-catalog-replay-physical-bounds.test.ts",

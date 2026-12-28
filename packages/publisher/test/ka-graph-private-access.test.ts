@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -8,9 +8,12 @@ import {
   decodeAccessResponse,
   generateEd25519Keypair,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import {
+  LOCAL_TRUSTED_KA_CONTROLS_GRAPH, OxigraphStore, type PrivateContentStore, type Quad,
+} from '@origintrail-official/dkg-storage';
 import {
   DKGPublisher,
+  GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES,
   computePrivateRootV10,
   skolemizeKnowledgeAsset,
 } from '../src/index.js';
@@ -60,6 +63,7 @@ async function publishVersion(
   publicQuads: Quad[],
   privateQuads: Quad[],
   priorKaId?: bigint,
+  accessPolicy?: 'public',
 ): Promise<{ kaId: bigint; canonicalPrivate: Quad[]; privateMerkleRoot: Uint8Array }> {
   const canonicalPublic = await skolemizeKnowledgeAsset(publicQuads);
   const canonicalPrivate = await skolemizeKnowledgeAsset(privateQuads);
@@ -74,7 +78,8 @@ async function publishVersion(
     assertionVersion,
     publicTripleCount: canonicalPublic.length,
     privateTripleCount: canonicalPrivate.length,
-    privateMerkleRoot,
+    ...(canonicalPrivate.length > 0 ? { privateMerkleRoot } : {}),
+    ...(accessPolicy ? { accessPolicy } : {}),
   };
   const result = priorKaId === undefined
     ? await publisher.publish(envelope)
@@ -253,6 +258,35 @@ describe('graph-scoped KA private access & metadata convergence', () => {
     expect(served.map((q) => q.object)).toEqual(['"v2-secret"']);
   });
 
+  it.each([
+    ['ownerOnly', 'with private content', [quad('urn:private:one', 'urn:predicate:secret', '"v2-secret"')]],
+    ['public', 'without private content', []],
+  ])('updates a copy that came from a peer, which has no access rows: %s %s', async (policy, _content, privateQuads) => {
+    const { kaId } = await publishVersion(
+      publisher,
+      1,
+      [quad('urn:public:one', 'urn:predicate:value', '"v1"')],
+      [quad('urn:private:one', 'urn:predicate:secret', '"v1-secret"')],
+    );
+    // What sync leaves out of a peer's metadata; this node has no trusted rows of its own to add.
+    for (const name of [...GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES, 'http://www.w3.org/ns/prov#wasAttributedTo']) {
+      await store.deleteByPattern({ graph: META_GRAPH, subject: UAL, predicate: name });
+    }
+    await store.deleteByPattern({ graph: LOCAL_TRUSTED_KA_CONTROLS_GRAPH });
+
+    await publishVersion(publisher, 2, [quad('urn:public:one', 'urn:predicate:value', '"v2"')], privateQuads, kaId);
+
+    const rows = await store.query(`SELECT ?version ?policy ?peer ?author WHERE { GRAPH <${META_GRAPH}> {
+      <${UAL}> <http://dkg.io/ontology/assertionVersion> ?version ;
+        <http://dkg.io/ontology/accessPolicy> ?policy ;
+        <http://dkg.io/ontology/publisherPeerId> ?peer ;
+        <http://www.w3.org/ns/prov#wasAttributedTo> ?author .
+    } }`);
+    if (rows.type !== 'bindings') throw new Error('expected bindings');
+    expect(rows.bindings.map((row) => [/\d+/.exec(row['version']!)![0], row['policy'], row['peer'], row['author']!.toLowerCase()]))
+      .toEqual([['2', `"${policy}"`, '"rootless-publisher"', `did:dkg:agent:${AUTHOR.toLowerCase()}`]]);
+  });
+
   it('lets an explicit accessPolicy option override the stored policy on update', async () => {
     const v1 = await publishVersion(
       publisher,
@@ -285,6 +319,89 @@ describe('graph-scoped KA private access & metadata convergence', () => {
     );
     expect(response.rejectionReason).toBe('');
     expect(response.granted).toBe(true);
+  });
+
+  async function storedAccessPolicies(): Promise<string[]> {
+    const result = await store.query(
+      `SELECT ?policy WHERE { GRAPH <${META_GRAPH}> { <${UAL}> <http://dkg.io/ontology/accessPolicy> ?policy } }`,
+    );
+    if (result.type !== 'bindings') throw new Error('expected bindings');
+    return result.bindings.map((row) => row['policy']!);
+  }
+
+  it('gives an update with the first private triples the default for private content', async () => {
+    const v1 = await publishVersion(publisher, 1, [quad('urn:public:one', 'urn:predicate:value', '"v1"')], []);
+    expect(await storedAccessPolicies()).toEqual(['"public"']);
+
+    await publishVersion(
+      publisher,
+      2,
+      [quad('urn:public:one', 'urn:predicate:value', '"v2"')],
+      [quad('urn:private:one', 'urn:predicate:secret', '"v2-secret"')],
+      v1.kaId,
+    );
+
+    expect(await storedAccessPolicies()).toEqual(['"ownerOnly"']);
+    const other = decodeAccessResponse(
+      await handler.handler(accessRequestBytes(UAL), 'graph-scope-requester' as never),
+    );
+    expect(other.granted).toBe(false);
+    const owner = decodeAccessResponse(
+      await handler.handler(await ownerAccessRequestBytes(UAL), 'rootless-publisher' as never),
+    );
+    expect(owner.rejectionReason).toBe('');
+    expect(parseSimpleNQuads(new TextDecoder().decode(owner.nquads)).map((q) => q.object)).toEqual(['"v2-secret"']);
+  });
+
+  it('keeps a public policy that was chosen for private content', async () => {
+    const v1 = await publishVersion(
+      publisher,
+      1,
+      [quad('urn:public:one', 'urn:predicate:value', '"v1"')],
+      [quad('urn:private:one', 'urn:predicate:secret', '"v1-secret"')],
+      undefined,
+      'public',
+    );
+
+    await publishVersion(
+      publisher,
+      2,
+      [quad('urn:public:one', 'urn:predicate:value', '"v2"')],
+      [quad('urn:private:one', 'urn:predicate:secret', '"v2-secret"')],
+      v1.kaId,
+    );
+
+    expect(await storedAccessPolicies()).toEqual(['"public"']);
+  });
+
+  it('saves the access settings of an update before its content', async () => {
+    const savedPolicies = async () => {
+      const result = await store.query(
+        `SELECT ?policy WHERE { GRAPH <${LOCAL_TRUSTED_KA_CONTROLS_GRAPH}> {
+          ?entry <http://dkg.io/ontology/kaUal> <${UAL}> ;
+            <http://dkg.io/ontology/assertionVersion> ?version ; <http://dkg.io/ontology/accessPolicy> ?policy .
+        } } ORDER BY ?version`,
+      );
+      return result.type === 'bindings' ? result.bindings.map((row) => row['policy']) : [];
+    };
+    const v1 = await publishVersion(publisher, 1, [quad('urn:public:one', 'urn:predicate:value', '"v1"')], []);
+    let savedBeforeContent: unknown;
+    const privateStore = Reflect.get(publisher, 'privateStore') as PrivateContentStore;
+    const replace = privateStore.replaceKnowledgeAssetPrivateTriples.bind(privateStore);
+    vi.spyOn(privateStore, 'replaceKnowledgeAssetPrivateTriples').mockImplementationOnce(async (...args) => {
+      savedBeforeContent = await savedPolicies();
+      return replace(...args);
+    });
+
+    await publishVersion(
+      publisher,
+      2,
+      [quad('urn:public:one', 'urn:predicate:value', '"v2"')],
+      [quad('urn:private:one', 'urn:predicate:secret', '"v2-secret"')],
+      v1.kaId,
+    );
+
+    expect(savedBeforeContent).toEqual(['"public"', '"ownerOnly"']);
   });
 
   it('rejects a graph-scoped update whose UAL names a different chain', async () => {

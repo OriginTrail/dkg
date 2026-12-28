@@ -19,7 +19,8 @@ import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { exactBatchStreamUnsupported } from '../src/sync/exact-batch-stream-capability.js';
 import { EXACT_BATCH_STREAM_PROTOCOL, EXACT_BATCH_FRAME_KIND as K, type ExactBatchFrame } from '../src/sync/exact-batch-stream-contract.js';
 import { runChallengeExactAssetFetch, runDurableSyncDetailed } from '../src/sync/requester/durable-sync.js';
-import { EXACT_BATCH_STREAM_BUSY_RETRY, EXACT_BATCH_STREAM_RETRY } from '../src/sync/requester/exact-batch-stream-driver.js';
+import { EXACT_BATCH_STREAM_RETRY } from '../src/sync/requester/exact-batch-stream-driver.js';
+import { EXACT_BATCH_STREAM_BUSY_RETRY } from '../src/sync/requester/exact-recovery-transport.js';
 
 import { CG, busyRefusal, createExactBatchHostFixture, emptyResult, resourceLimitRefusal, storedRows } from './_helpers/exact-batch-host.js';
 const cleanups: Array<() => Promise<void>> = [];
@@ -44,11 +45,11 @@ type StreamBreak = 'read-rejects' | 'ends-early' | 'ack-rejects';
  * Script the next exchanges, one entry each. An exchange serves the fixture
  * items it names, in window order, and then either completes the batch,
  * breaks once the requester has acknowledged `afterAcks` assets, or (`busy`)
- * answers with a BUSY refusal.
+ * answers with a BUSY refusal, or (`missing`) says that it lacks the asset.
  */
 function scriptExchanges(f: ReturnType<typeof fixture>, scripts: ReadonlyArray<{
   readonly items: readonly number[];
-  readonly ending: 'complete' | 'busy' | StreamBreak;
+  readonly ending: 'complete' | 'busy' | 'missing' | StreamBreak;
   readonly afterAcks?: number;
   /** Runs at the moment of the break, before the stream reports it. */
   readonly atBreak?: () => void;
@@ -85,6 +86,7 @@ function scriptExchanges(f: ReturnType<typeof fixture>, scripts: ReadonlyArray<{
           await acked(breakAfterAcks);
           script.atBreak?.();
           if (script.ending === 'busy') return busyRefusal();
+          if (script.ending === 'missing') return { ...busyRefusal(), payload: new TextEncoder().encode('ASSET_MISSING') };
           if (script.ending === 'read-rejects') throw new Error('Fixture stream reset');
           if (script.ending === 'ends-early') return undefined;
           return new Promise<never>(() => {}); // the ACK is what fails
@@ -409,6 +411,19 @@ describe('experimental exact batch same-peer stream retry', () => {
         f.host.captureExperimentalExactBatchRefusalScope(CG))).toBe(false);
     });
 
+    it('is no longer busy once it says that it does not have the asset', async () => {
+      const f = fixture(1);
+      scriptExchanges(f, [{ items: [], ending: 'busy' }, { items: [], ending: 'missing' }]);
+      await withDriverClock(async () => {
+        const outcome = f.run(f.selection, 'stream-required');
+        await untilBusyAnswers(f, 1);
+        await vi.advanceTimersByTimeAsync(firstBackoffMs);
+        const answer = await outcome;
+        expect(answer.exactFetchDisposition).toBe('clean-absent');
+        expect(answer).not.toHaveProperty('exactStreamOutcome');
+      });
+    });
+
     it('waits longer before each further exchange, then settles incomplete and names the busy peer', async () => {
       const f = fixture(2);
       scriptExchanges(f, [
@@ -433,6 +448,23 @@ describe('experimental exact batch same-peer stream retry', () => {
         `Exact batch requester retry reason=responder-busy committedAssets=0 outstandingAssets=2 backoffMs=${backoffMs}`));
       expect([firstBackoffMs < secondBackoffMs, secondBackoffMs < thirdBackoffMs]).toEqual([true, true]);
       expect(runDurableSyncDetailed).not.toHaveBeenCalled();
+    });
+
+    it.each([0, 2])('is asked again %i times when the caller has another peer to ask meanwhile', async (maxBusyRetries) => {
+      const f = fixture(2);
+      scriptExchanges(f, [
+        ...EXACT_BATCH_STREAM_BUSY_RETRY.backoffMs.map(() => ({ items: [], ending: 'busy' as const })),
+        { items: [0, 1], ending: 'complete' },
+      ]);
+      await withDriverClock(async () => {
+        const outcome = f.run(f.selection, 'stream-required', { maxBusyRetries });
+        for (const [index, backoffMs] of [firstBackoffMs, secondBackoffMs].slice(0, maxBusyRetries).entries()) {
+          await untilBusyAnswers(f, index + 1);
+          await vi.advanceTimersByTimeAsync(backoffMs);
+        }
+        expect(await outcome).toMatchObject({ exactFetchDisposition: 'incomplete', exactStreamOutcome: 'responder-busy' });
+      });
+      expect(exchangeExperimentalExactBatch).toHaveBeenCalledTimes(maxBusyRetries + 1);
     });
 
     it('is not waited for when the pause would leave less fetch time than another exchange needs', async () => {

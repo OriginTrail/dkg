@@ -55,10 +55,11 @@ export function partitionVerifiedGraphScopedAssets(
 } {
   const graphSet = new Set(verifiedGraphs);
   // Apply the peer-control quarantine only to graph-scoped metadata subjects.
-  // Legacy read-only KAs still rely on their already-verified status/access
-  // rows, and stripping those globally would make an otherwise valid legacy
-  // snapshot unreadable. An assertionVersion-only subject is included here as
-  // a fail-closed torn-V2 marker even when its remaining envelope is missing.
+  // Legacy read-only KAs still rely on their already-verified status rows, and
+  // stripping those globally would make an otherwise valid legacy snapshot
+  // unreadable. `admitRootScopedMetadata` leaves out their access rows when the
+  // page is stored. An assertionVersion-only subject is included here as a
+  // fail-closed torn-V2 marker even when its remaining envelope is missing.
   const graphScopedMetadataSubjects = new Set(
     verifiedMeta
       .filter((quad) => (

@@ -20,10 +20,10 @@
 #
 # Requires a running devnet (./scripts/devnet.sh start 6). Self-contained.
 #
-# Standalone MANUAL proof — run directly; intentionally NOT wired into
-# devnet-comprehensive.sh / _devnet-full-sweep.sh. This one arms a GLOBAL chain
-# param (and restores it via trap), so it is deliberately kept out of the shared
-# orchestrated run; see PR #1244.
+# In devnet/suites.json this is the last script of the "regression" group, and
+# has to stay last there. It arms a GLOBAL chain param (and restores it via
+# trap), so nothing that registers a context graph may run after it on the same
+# chain; see PR #1244.
 #   Run:  ./scripts/devnet-test-cg-registration-deposit.sh
 set -uo pipefail
 

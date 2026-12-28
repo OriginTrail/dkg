@@ -61,6 +61,7 @@ import {
   type SharedMemorySnapshotWalkContinuation,
 } from '../src/sync/requester/shared-memory-sync.js';
 import type { SharedMemorySnapshotMaterializer, StoredWorkspaceHeadState } from '../src/sync/requester/swm-snapshot-materializer.js';
+import { storedVersionOutranksDescriptor } from '../src/sync/requester/swm-stored-head-proof.js';
 import type { RecoveryExecutionGuard } from
   '../src/sync/requester/recovery-execution-guard.js';
 
@@ -248,9 +249,9 @@ function harness(overrides: HarnessOverrides = {}) {
           return overrides.storedHead?.() ?? { version: null, needsRepair: false, shareOperationId: null };
         },
         // A newer stored head here is gossip's, written with its content.
-        isNewerStoredHeadMaterialized: async () => {
+        isNewerStoredHeadMaterialized: async (_contextGraphId, descriptor) => {
           events.push('newer-head-content-checked');
-          return true;
+          return storedVersionOutranksDescriptor(overrides.storedHead!().version!, descriptor.assertionVersion);
         },
         replaceGraph: async (graphUri, quads) => {
           events.push('replaced');

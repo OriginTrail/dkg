@@ -1,6 +1,12 @@
-import { describe, it, expect } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
+import { DkgClient } from '../src/client.js';
 import { registerReadTools } from '../src/tools.js';
+import { registerAssertionTools } from '../src/tools/assertions.js';
 import { registerMemorySearchTool } from '../src/tools/memory-search.js';
+import { registerSetupTools } from '../src/tools/setup.js';
 import { FakeServer, FakeClient, makeConfig } from './harness.js';
 
 function setup(client = new FakeClient()) {
@@ -80,5 +86,57 @@ describe('subgraph query and recall boundaries', () => {
     expect(client.queryCalls).toHaveLength(projectId ? 6 : 3);
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('All memory query layers failed');
+  });
+});
+
+describe('a tool names the given subgraph in its request to the node', () => {
+  const quad = { subject: 'urn:s', predicate: 'urn:p', object: '"value"' };
+  const asset = '/api/knowledge-assets/notes';
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'mcp-subgraph-'));
+    writeFileSync(join(dir, 'notes.md'), '# Notes');
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  /** What a request says of its scope: in its address (GET), its form (a file) or its JSON body. */
+  function scopeOf([url, init]: Parameters<typeof fetch>) {
+    const { pathname, searchParams } = new URL(String(url));
+    const body = init?.body;
+    const { contextGraphId, subGraphName } = Object.fromEntries(
+      body instanceof FormData ? body : body ? Object.entries(JSON.parse(String(body))) : searchParams,
+    );
+    return { request: `${init?.method} ${pathname}`, contextGraphId, subGraphName };
+  }
+
+  it.each<[tool: string, input: Record<string, unknown>, request: string]>([
+    ['dkg_sub_graph_create', { contextGraphId: 'team' }, 'POST /api/sub-graph/create'],
+    ['dkg_get_entity_sources', { uri: 'urn:entity' }, 'POST /api/query'],
+    ['dkg_knowledge_asset_create', { name: 'notes' }, 'POST /api/knowledge-assets'],
+    ['dkg_knowledge_asset_create', { name: 'notes', quads: [quad] }, 'POST /api/knowledge-assets'],
+    ['dkg_knowledge_asset_write', { name: 'notes', quads: [quad] }, `POST ${asset}/wm/write`],
+    ['dkg_knowledge_asset_finalize', { name: 'notes' }, `POST ${asset}/wm/finalize`],
+    ['dkg_knowledge_asset_share', { name: 'notes' }, `POST ${asset}/swm/share`],
+    ['dkg_knowledge_asset_publish', { name: 'notes' }, `POST ${asset}/vm/publish`],
+    ['dkg_knowledge_asset_pull_from', { name: 'notes', layer: 'swm' }, `POST ${asset}/wm/pull-from`],
+    ['dkg_knowledge_asset_discard', { name: 'notes' }, `POST ${asset}/wm/discard`],
+    ['dkg_knowledge_asset_query', { name: 'notes' }, `GET ${asset}/wm/quads`],
+    ['dkg_knowledge_asset_history', { name: 'notes' }, `GET ${asset}`],
+    ['dkg_knowledge_asset_import_file', { name: 'notes', filePath: 'notes.md' }, `POST ${asset}/wm/import-file`],
+    ['dkg_knowledge_asset_import_artifact_resolve', { assertionUri: 'urn:a' }, 'POST /api/knowledge-assets/import-artifact/resolve'],
+    ['dkg_knowledge_asset_import_artifact_read_markdown', { assertionUri: 'urn:a' }, 'POST /api/knowledge-assets/import-artifact/read-markdown'],
+    ['dkg_knowledge_asset_semantic_enrichment_write', { assertionUri: 'urn:a', semanticQuads: [quad] },
+      'POST /api/knowledge-assets/semantic-enrichment/write'],
+  ])('%s %j', async (tool, input, request) => {
+    const config = makeConfig();
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({}));
+    const client = new DkgClient({ config, fetcher });
+    const server = new FakeServer();
+    for (const register of [registerReadTools, registerSetupTools, registerAssertionTools]) {
+      register(server.asMcpServer(), client, config);
+    }
+    const file = input.filePath ? { filePath: join(dir, String(input.filePath)) } : {};
+    await server.call(tool, { projectId: 'team', ...input, ...file, subGraphName: 'code' });
+    expect(fetcher.mock.calls.map(scopeOf)).toEqual([{ request, contextGraphId: 'team', subGraphName: 'code' }]);
   });
 });

@@ -1,3 +1,4 @@
+import { skippedDurableSync } from '@origintrail-official/dkg-agent';
 // Who carries a catch-up job's durable (VM) plane: the agent's legacy durable
 // lane, or the graph's RFC-64 catalog receiver (`catchup-durable-lane.ts`).
 // The bridge and worker wiring is covered end to end by the catch-up
@@ -10,9 +11,8 @@ import {
   catalogOwnsDurablePlane,
   legacyDurableSyncAllowed,
 } from '../src/catchup-durable-lane.js';
-import type { CatchupPlaneNotAttempted } from '../src/catchup-runner.js';
 
-const refused = { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' } as const;
+const refused = skippedDurableSync('catalog-authoritative');
 
 describe('catalogOwnsDurablePlane', () => {
   it('says the catalog owns the VM only while its authority governs the graph and the legacy lane is refused', async () => {
@@ -68,7 +68,7 @@ describe('CatchupDurableRequests', () => {
     delete withoutCount.verifiedPrivateOnlyResponses;
     const withCount = { ...createIncompleteDurableSyncResult(), verifiedPrivateOnlyResponses: 3 };
 
-    expect(requests.record(refused)).toBe(refused);
+    expect(requests.record(refused)).toBeNull();
     expect(requests.record(withoutCount as DurableSyncResult))
       .toEqual({ ...withoutCount, verifiedPrivateOnlyResponses: 0 });
     expect(requests.record(withCount)).toEqual(withCount);
@@ -88,8 +88,8 @@ describe('CatchupDurableRequests', () => {
     ['no durable request was made', []],
     ['a peer ran the plane', [refused, createIncompleteDurableSyncResult()]],
     ['a peer failed in transport', [refused, createFailedPeerDurableSyncResult()]],
-    ['the only refusal was for another reason', [{ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' }]],
-  ] as Array<[string, Array<DurableSyncResult | CatchupPlaneNotAttempted>]>)('reports nothing and asks nothing when %s', async (_label, answers) => {
+    ['the only refusal was for another reason', [skippedDurableSync(true)]],
+  ] as Array<[string, Array<DurableSyncResult>]>)('reports nothing and asks nothing when %s', async (_label, answers) => {
     const requests = new CatchupDurableRequests();
     for (const answer of answers) requests.record(answer);
     const catalogOwns = vi.fn(async () => true);
@@ -125,7 +125,7 @@ describe('CatchupDurableRequests', () => {
     expect(requests.holdsNoDurableAnswer('peer-slow')).toBe(false);
 
     // A refusal brings the plane nothing, and is still recorded as one.
-    expect(await requests.ask('peer-refused', async () => refused)).toBe(refused);
+    expect(await requests.ask('peer-refused', async () => refused)).toBeNull();
     expect(requests.holdsNoDurableAnswer('peer-refused')).toBe(true);
     expect(await requests.report(async () => true)).toEqual({});
   });

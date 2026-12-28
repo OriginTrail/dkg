@@ -26,8 +26,12 @@ const REPO_ROOT = path.resolve(__dirname, '../..');
 const EVM_PKG = path.join(REPO_ROOT, 'packages/evm-module');
 const ethers = require(path.join(EVM_PKG, 'node_modules/ethers'));
 
-const RPC = 'http://127.0.0.1:8545';
 const DEVNET_DIR = path.join(REPO_ROOT, '.devnet');
+// The chain of this checkout's devnet (as devnet-rpc.ts finds it): another devnet can hold port 8545.
+const RPC = process.env.DEVNET_RPC || nodeOneRpc() || 'http://127.0.0.1:8545';
+function nodeOneRpc() {
+  try { return JSON.parse(fs.readFileSync(path.join(DEVNET_DIR, 'node1', 'config.json'), 'utf8')).chain?.rpcUrl; } catch { return undefined; }
+}
 const CONTRACTS_PATH = path.join(
   EVM_PKG,
   'deployments/localhost_contracts.json',

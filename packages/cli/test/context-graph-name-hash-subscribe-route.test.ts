@@ -328,6 +328,25 @@ describe('subscribing a Context Graph by its on-chain name hash', () => {
     expect(agent.calls.subscribe).toEqual([CLEARTEXT]);
     expect(body).toMatchObject({ subscribed: CLEARTEXT, identity: { state: 'resolved' } });
   });
+
+  it('answers with the job that is running, and says under both names whether it syncs shared memory', async () => {
+    const agent = nameHashAgent({
+      isResolved: () => true,
+      subscriptions: new Map([[CLEARTEXT, { subscribed: true, synced: false }]]),
+    });
+    const route = await startRoute(agent);
+    route.catchupTracker.jobs.set('job-running', {
+      jobId: 'job-running', contextGraphId: CLEARTEXT, includeWorkspace: false, status: 'running', queuedAt: 1,
+    });
+    route.catchupTracker.latestByContextGraph.set(CLEARTEXT, 'job-running');
+
+    // This request asks for shared memory; the running job, which is what is reported, leaves it out.
+    const { status, body } = await route.subscribe(CLEARTEXT);
+    expect(status).toBe(200);
+    expect(body.catchup).toEqual({
+      status: 'running', includeWorkspace: false, includeSharedMemory: false, jobId: 'job-running',
+    });
+  });
 });
 
 describe('managing a subscription made by name hash', () => {
@@ -443,10 +462,10 @@ describe('managing a subscription made by name hash', () => {
       expect(unsubscribed.status, label).toBe(unsubscribeStatus);
       // Unsubscribe follows the hash exactly when subscribe admitted the caller.
       expect(unsubscribed.body.unsubscribed === CLEARTEXT, label).toBe(subscribed.status === 200);
-      // One admission read each, for the same graph, caller and options.
+      // One admission read each, for the same graph and caller. Only subscribe may connect to the graph's owner.
       expect(agent.calls.authority, label).toEqual([CLEARTEXT, CLEARTEXT]);
       expect(agent.calls.authorityOptions, label).toEqual([
-        { callerAgentAddress: OTHER_AGENT_ADDRESS, allowSubscriptionFallback: false },
+        { callerAgentAddress: OTHER_AGENT_ADDRESS, allowSubscriptionFallback: false, connectToOwner: true },
         { callerAgentAddress: OTHER_AGENT_ADDRESS, allowSubscriptionFallback: false },
       ]);
     }

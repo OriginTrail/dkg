@@ -28,6 +28,8 @@ import {
   type EntityOnChainReceipt,
 } from '../src/ui/hooks/useEntityOnChainReceipt.js';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 const ADDR = '0x00000000000000000000000000000000000000aa';
 const OTHER = '0x00000000000000000000000000000000000000bb';
 const NAME = 'note';

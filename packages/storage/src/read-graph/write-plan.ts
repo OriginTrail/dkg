@@ -20,6 +20,9 @@ import {
 } from '@origintrail-official/dkg-core';
 import { memberRevisionChange } from './member-revision.js';
 import type { SparqlTermRenderer } from '../adapters/sparql-term-policy.js';
+import type { AtomicAssetReplacement } from '../atomic-asset-group.js';
+import type { Rfc64AuthorCommitCasInputV1 } from '../rfc64-author-commit-cas.js';
+import { describeRfc64AuthorCommitCasV1 } from '../rfc64-author-commit-mutation.js';
 import type { Quad } from '../triple-store.js';
 import {
   ReadGraphDeltaFormError,
@@ -98,6 +101,37 @@ export function readGraphWriteGraphs(write: ReadGraphWrite): string[] {
     default:
       return [write.graph];
   }
+}
+
+/** A change to whole graphs: `graphs`, and those of `quads`. */
+export function replaceOf(graphs: readonly string[], quads: readonly Quad[]): ReadGraphWrite {
+  return { kind: 'replace', graphs: [...graphs, ...quads.map((quad) => quad.graph)] };
+}
+
+/** The graphs an asset group writes. */
+export function assetGroupGraphs(assets: readonly AtomicAssetReplacement[]): string[] {
+  return assets.flatMap((asset) => [
+    asset.graphUri, asset.metaGraphUri,
+    ...asset.graphQuads.map((quad) => quad.graph), ...asset.metadataQuads.map((quad) => quad.graph),
+  ]);
+}
+
+/** The graphs an RFC-64 author commit replaces or removes. An input its canonical plan refuses, the adapter refuses too. */
+export function authorCommitGraphs(input: Rfc64AuthorCommitCasInputV1): string[] {
+  try {
+    const described = describeRfc64AuthorCommitCasV1(input);
+    return [...described.removals.map((removal) => removal.graph), ...described.quads.map((quad) => quad.graph)];
+  } catch {
+    return [];
+  }
+}
+
+/** A delete that names a blank node, in a quad or in its pattern. */
+export function namesBlankNode(write: ReadGraphWrite): boolean {
+  const blank = (term: string | undefined) => term?.startsWith('_:') === true;
+  if (write.kind === 'delete') return write.quads.some((quad) => blank(quad.subject) || blank(quad.object));
+  if (write.kind === 'delete-matching') return blank(write.pattern.subject) || blank(write.pattern.object);
+  return false;
 }
 
 /** What one write does to one read graph. */

@@ -6,6 +6,7 @@
 // The package nodes install (the CLI) therefore also pins every family package
 // that other packages depend on; npm processes it before anything below it.
 import { parse } from 'yaml';
+import { posix } from 'node:path';
 
 export const LIBP2P_FAMILY = /^(libp2p|@libp2p\/[^/]+|@chainsafe\/[^/]+|@multiformats\/[^/]+|retimeable-signal)$/;
 export const INSTALL_ROOT_PACKAGE = '@origintrail-official/dkg';
@@ -19,7 +20,8 @@ function nameOf(key) {
 /**
  * From the lockfile: `versions`, family package name -> versions in its
  * `packages` section, and `dependedOn`, the family packages that another
- * package in the lockfile (not a workspace package) depends on.
+ * external package reachable from the CLI runtime/optional graph depends on.
+ * Workspace links are traversed; development-only and unrelated importers are not.
  */
 export function lockfileFamily(lockText) {
   const lock = parse(lockText) ?? {};
@@ -31,11 +33,30 @@ export function lockfileFamily(lockText) {
     versions.get(name).add(key.slice(name.length + 1));
   }
   const dependedOn = new Set();
-  for (const snapshot of Object.values(lock.snapshots ?? {})) {
-    for (const name of Object.keys({ ...snapshot?.dependencies, ...snapshot?.optionalDependencies })) {
-      if (LIBP2P_FAMILY.test(name)) dependedOn.add(name);
+  const importers = new Set();
+  const snapshots = new Set();
+  const walkImporter = (path) => {
+    if (importers.has(path)) return;
+    importers.add(path);
+    const importer = lock.importers?.[path];
+    for (const [name, ref] of Object.entries({ ...importer?.dependencies, ...importer?.optionalDependencies })) {
+      if (ref.version.startsWith('link:')) walkImporter(posix.normalize(posix.join(path, ref.version.slice(5))));
+      else walkSnapshot(name, ref.version);
     }
-  }
+  };
+  const walkSnapshot = (name, version) => {
+    // Aliases carry the real package name in their reference; peer suffixes
+    // are part of the snapshot key and must not be stripped.
+    const key = lock.snapshots?.[`${name}@${version}`] !== undefined ? `${name}@${version}` : version;
+    if (snapshots.has(key)) return;
+    snapshots.add(key);
+    const snapshot = lock.snapshots?.[key];
+    for (const [dependency, ref] of Object.entries({ ...snapshot?.dependencies, ...snapshot?.optionalDependencies })) {
+      if (LIBP2P_FAMILY.test(dependency)) dependedOn.add(dependency);
+      walkSnapshot(dependency, ref);
+    }
+  };
+  walkImporter('packages/cli');
   return { versions, dependedOn };
 }
 

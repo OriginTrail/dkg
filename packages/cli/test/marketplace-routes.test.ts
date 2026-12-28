@@ -489,6 +489,23 @@ describe('the marketplace routes', () => {
       chain.listBuyerAccounts = listBuyerAccounts;
     }
   });
+
+  it.each([
+    ['a plain error', (message: string) => new Error(message)],
+    ['the chain client\'s own error', (message: string) => new ChainRpcTransportError('RPC_ENDPOINTS_EXHAUSTED', message)],
+  ])('answer an account-list read that fails at once in the same way, instead of failing: %s', async (_name, error) => {
+    const listBuyerAccounts = chain.listBuyerAccounts.bind(chain);
+    chain.listBuyerAccounts = () => Promise.reject(error('RPC_ENDPOINTS_EXHAUSTED: every endpoint failed (https://rpc.example/v2/PRIVATE_KEY_123)'));
+    try {
+      for (const path of ['/api/marketplace/funding', '/api/marketplace/accounts']) {
+        const { status, body } = await api('GET', path);
+        expect(status).toBe(200);
+        expect(body).toMatchObject({ accounts: [], accountsPending: true, accountsError: 'RPC_ENDPOINTS_EXHAUSTED: every endpoint failed ([rpc])' });
+      }
+    } finally {
+      chain.listBuyerAccounts = listBuyerAccounts;
+    }
+  });
 });
 
 describe("the daemon's buyer at boot", () => {
@@ -522,14 +539,17 @@ describe("the daemon's buyer at boot", () => {
 });
 
 describe('the Marketplace Context Graph at boot', () => {
+  type SavedRow = { subscribed: boolean; onChainId?: string };
   /** A node whose admission reads answer `answers` in turn, as the subscribe route reads them. */
   const nodeAnswering = (...answers: Array<{ outcome: string; onChainId?: bigint }>) => ({
     findLocalAgentForContextGraph: async () => undefined,
     listLocalAgents: () => [],
     getDefaultAgentAddress: () => OTHER,
     resolveContextGraphSubscriptionBootstrapAuthority: vi.fn(async () => answers.shift() ?? { outcome: 'unavailable' }),
-    subscribeToContextGraph: vi.fn(),
+    getSubscribedContextGraphs: vi.fn(() => new Map<string, SavedRow>()),
+    subscribeToContextGraph: vi.fn((_graph: string, _options: { onChainId?: string }): void => undefined),
     reconcileRfc64CatalogResponsibilityV1: vi.fn(async () => undefined),
+    requestVmReconcilePassAfterSubscribe: vi.fn((_graph: string) => true),
   });
   afterEach(() => { vi.useRealTimers(); });
 
@@ -551,6 +571,51 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(onAdmitted).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(3_600_000);
     expect(node.resolveContextGraphSubscriptionBootstrapAuthority).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    { name: 'a new subscription', saved: [] },
+    { name: 'a saved one that was not active', saved: [['graph', { subscribed: false }]] as const },
+  ])('asks once for the offers already published, after $name, and not for one the node held before', async ({ saved }) => {
+    vi.useFakeTimers();
+    const admitted = { outcome: 'allowed', onChainId: 7n };
+    const held = new Map<string, SavedRow>(saved);
+    const node = nodeAnswering(admitted, admitted, admitted);
+    node.getSubscribedContextGraphs.mockReturnValue(held);
+    node.subscribeToContextGraph.mockImplementation((graph, { onChainId }) => { held.set(graph, { subscribed: true, onChainId }); });
+    const asked: Array<[string, SavedRow | undefined]> = [];
+    node.requestVmReconcilePassAfterSubscribe.mockImplementation((graph) => { asked.push([graph, held.get(graph)]); return true; });
+    // The first attempt ends after it subscribed; the next one completes it, once its catalog refresh ends.
+    let endRefresh!: () => void;
+    node.reconcileRfc64CatalogResponsibilityV1
+      .mockRejectedValueOnce(new Error('the store is busy'))
+      .mockImplementationOnce(() => new Promise<undefined>((resolve) => { endRefresh = () => resolve(undefined); }));
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(node.subscribeToContextGraph).toHaveBeenCalledTimes(1);
+    expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(node.reconcileRfc64CatalogResponsibilityV1).toHaveBeenCalledTimes(2);
+    expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
+    endRefresh();
+    await vi.advanceTimersByTimeAsync(0);
+    // The pass reads the graph's assets by its number on the chain, so the retry must have kept it.
+    expect(asked).toEqual([['graph', { subscribed: true, onChainId: '7' }]]);
+
+    // The node's next start: the subscription is restored before the marketplace runs.
+    const onAdmitted = vi.fn();
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph', { onAdmitted });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onAdmitted).toHaveBeenCalledTimes(1);
+    expect(node.requestVmReconcilePassAfterSubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for them at once when its first attempt succeeds', async () => {
+    vi.useFakeTimers();
+    const node = nodeAnswering({ outcome: 'allowed', onChainId: 7n });
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(node.requestVmReconcilePassAfterSubscribe.mock.calls).toEqual([['graph']]);
   });
 
   it('subscribes to no graph that refuses the node, and asks no more once stopped', async () => {
@@ -575,13 +640,19 @@ describe('the Marketplace Context Graph at boot', () => {
     const quads = [{ subject: 'urn:test:offer', predicate: 'urn:test:p', object: '"1"', graph: '' }];
     const steps: string[] = [];
     let state: string | undefined;
+    let expired = false;
     let status = 'confirmed';
+    let confirmedBefore = false;
+    let vmCurrentAssertion: string | undefined;
     const step = (name: string) => vi.fn(async (...args: unknown[]) => { steps.push(`${name}${args[2] === 'swm' || args[2] === 'vm' ? `:${args[2]}` : ''}`); });
     const node = {
       assertion: {
-        history: vi.fn(async () => (state === undefined ? null : { state })),
-        pullFrom: step('pullFrom'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
+        history: vi.fn(async () => (state === undefined ? null : { state, reservedUal: 'did:dkg:test/offer-a', vmCurrentAssertion })),
+        releaseExpiredShare: vi.fn(async () => { if (expired) state = 'discarded'; return expired; }),
+        pullFrom: step('pullFrom'), reopenEmpty: step('reopenEmpty'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
       },
+      finishConfirmedPublish: vi.fn(async () => confirmedBefore),
+      settleOpenPublish: vi.fn(async () => false),
       publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };
@@ -601,12 +672,38 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(published).toEqual({
       undefined: ['create', 'write', 'promote'],
       promoted: ['pullFrom:swm', 'discard', 'create', 'write', 'promote'],
-      published: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
-      finalized: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
+      published: ['reopenEmpty', 'discard', 'create', 'write', 'promote'],
+      finalized: ['reopenEmpty', 'discard', 'create', 'write', 'promote'],
       created: ['discard', 'create', 'write', 'promote'],
       discarded: ['create', 'write', 'promote'],
     });
+    // Shared, but the chain confirmed that version: reopened like a published one.
+    [state, confirmedBefore, steps.length] = ['promoted', true, 0];
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
+    expect(node.finishConfirmedPublish).toHaveBeenLastCalledWith('graph', 'offer-a');
+    // Shared, and its open transaction is recorded now: the asset is read again, and reopened like a published one.
+    [confirmedBefore, steps.length] = [false, 0];
+    node.settleOpenPublish.mockImplementationOnce(async () => { state = 'published'; return true; });
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
+    expect(node.settleOpenPublish).toHaveBeenLastCalledWith('did:dkg:test/offer-a');
+    // Still open: the offer keeps its content, also when that is a renewal of a published version.
+    steps.length = 0;
+    node.settleOpenPublish.mockRejectedValue(Object.assign(new Error('not confirmed yet'), { code: 'RPC_TIMEOUT' }));
+    for (vmCurrentAssertion of [undefined, 'ab'.repeat(32)]) {
+      state = 'promoted';
+      await expect(assets.publish('offer-a', quads)).rejects.toMatchObject({ code: 'RPC_TIMEOUT' });
+    }
+    expect(steps).toEqual([]);
+    node.settleOpenPublish.mockResolvedValue(false);
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
+    // An offer whose share has expired is written like one that was never shared.
+    [state, expired] = ['promoted', true];
+    steps.length = 0;
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['create', 'write', 'promote']);
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
     await assets.recover({ version: 1 });
@@ -627,7 +724,7 @@ describe('the Marketplace Context Graph at boot', () => {
     });
     const node = {
       assertion: {
-        history: vi.fn(async () => ({ state })),
+        history: vi.fn(async () => ({ state })), releaseExpiredShare: vi.fn(async () => false),
         pullFrom: mutation('pullFrom'), discard: mutation('discard'), create: mutation('create'), write: mutation('write'),
         promote: vi.fn(async () => {
           steps.push(unfinished ? 'promote, finishing the one left' : 'promote');
@@ -635,6 +732,7 @@ describe('the Marketplace Context Graph at boot', () => {
           state = 'promoted';
         }),
       },
+      finishConfirmedPublish: vi.fn(async () => false),
       publishFromFinalizedAssertion: vi.fn(async () => ({ status: 'confirmed', kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };

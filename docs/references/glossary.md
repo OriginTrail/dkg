@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Plain definitions of the terms used in the DKG docs, from Context Graph and Knowledge Asset to UAL, TRAC, staking and conviction."
 ---
 
 # Glossary

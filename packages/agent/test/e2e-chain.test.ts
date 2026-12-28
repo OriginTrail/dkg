@@ -178,6 +178,15 @@ describe('E2E: DKGAgent with real blockchain', () => {
   let CONTEXT_GRAPH_ID: string;
   let firstPublishBatchId: bigint;
 
+  /** All values the agent returns for a subject in the context graph, sorted. */
+  async function objectsOf(agent: DKGAgent, subject: string, view?: 'verifiable-memory'): Promise<string[]> {
+    const result = await agent.query(
+      `SELECT ?o WHERE { <${subject}> ?p ?o }`,
+      { contextGraphId: CONTEXT_GRAPH_ID, ...(view ? { view } : {}) },
+    );
+    return result.bindings.map((row) => String(row['o'])).sort();
+  }
+
   it('publishes knowledge through agent with on-chain finality', async () => {
 
     // Create an on-chain V10 context graph with the agent's identity as a hosting node
@@ -236,26 +245,13 @@ describe('E2E: DKGAgent with real blockchain', () => {
   }, 60_000);
 
   it('queries published knowledge', async () => {
-    const result = await agents[0].query(
-      'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10',
-    );
-
-    expect(result).toBeDefined();
-    expect(result.bindings).toBeDefined();
-    expect(result.bindings.length).toBeGreaterThan(0);
+    expect(await objectsOf(agents[0], 'did:dkg:test:Alice')).toEqual(['"Alice"', 'did:dkg:test:Bob']);
   }, 30_000);
 
   it('second agent receives published knowledge via gossipsub', async () => {
-    await new Promise((r) => setTimeout(r, 3000));
-
-    const result = await agents[1].query(
-      'SELECT ?name WHERE { ?s <http://schema.org/name> ?name }',
-      { contextGraphId: CONTEXT_GRAPH_ID },
-    );
-
-    expect(result).toBeDefined();
-    expect(result.bindings).toBeDefined();
-    expect(result.bindings.length).toBeGreaterThan(0);
+    await expect.poll(() => objectsOf(agents[1], 'did:dkg:test:Alice'), {
+      timeout: 20_000, message: 'what the second agent holds of Alice',
+    }).toEqual(['"Alice"', 'did:dkg:test:Bob']);
   }, 30_000);
 
   // -------------------------------------------------------------------------
@@ -305,15 +301,10 @@ describe('E2E: DKGAgent with real blockchain', () => {
     expect(updateResult.onChainResult).toBeDefined();
     expect(updateResult.onChainResult!.txHash).toMatch(/^0x[0-9a-f]{64}$/);
 
-    const queryResult = await agents[0].query(
-      `SELECT ?name WHERE { <did:dkg:test:Alice> <http://schema.org/name> ?name }`,
-      { contextGraphId: CONTEXT_GRAPH_ID },
-    );
-    expect(queryResult).toBeDefined();
-    expect(queryResult.bindings).toBeDefined();
-    expect(queryResult.bindings.length).toBeGreaterThan(0);
-    const names = queryResult.bindings.map((b: any) => b.name?.value ?? b.name);
-    expect(names.some((n: string) => n.includes('Alice Updated'))).toBe(true);
+    // The update replaces the content: nothing of the first version is left, in
+    // the verifiable-memory view or without one. The two read different graphs.
+    expect(await objectsOf(agents[0], 'did:dkg:test:Alice', 'verifiable-memory')).toEqual(['"Alice Updated"']);
+    expect(await objectsOf(agents[0], 'did:dkg:test:Alice')).toEqual(['"Alice Updated"']);
   }, 60_000);
 
   // -------------------------------------------------------------------------

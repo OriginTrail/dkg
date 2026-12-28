@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Learn how to handle large files and long text on the DKG, which size limits apply to graph data, and how to keep every node able to store it."
 ---
 
 # Large content on the DKG

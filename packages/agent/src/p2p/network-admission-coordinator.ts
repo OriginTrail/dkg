@@ -425,7 +425,11 @@ export class NetworkAdmissionCoordinator {
   /**
    * Where an attempt for the peer starts, in this order: its cached verdict,
    * the probe in flight, the backoff a failed probe opened, or a new probe.
-   * The attempt's policy decides whether the backoff holds.
+   * The attempt's policy decides whether the backoff holds. One that a probe
+   * opened without reaching the peer ends when the peer connects: the work of
+   * that connection (its sync, its catalog lists) is not done again later. The
+   * probe that follows has a connection, so its failure opens a backoff that
+   * holds, however often the connection comes and goes.
    */
   private admissionState(remotePeerId: CanonicalPeerId): AdmissionState {
     const verdict = this.admission.cachedVerdict(remotePeerId);
@@ -433,7 +437,8 @@ export class NetworkAdmissionCoordinator {
     const attempt = this.inFlight.get(remotePeerId);
     if (attempt) return { kind: 'in-flight', attempt };
     const backoff = this.admission.getRetryableProbeBackoff(remotePeerId);
-    return backoff ? { kind: 'backed-off', backoff } : { kind: 'probe' };
+    if (!backoff || (backoff.unreached && this.isConnected(remotePeerId))) return { kind: 'probe' };
+    return { kind: 'backed-off', backoff };
   }
 
   /**
@@ -454,16 +459,22 @@ export class NetworkAdmissionCoordinator {
     this.log?.warn(ctx, `Network identity probe for ${peer.slice(-8)} ${detail}${summary}${this.describeProbeBackoff(peer)}`);
   }
 
+  private isConnected(remotePeer: CanonicalPeerId): boolean {
+    return [...this.getConnections()].some(({ remotePeer: peer }) => peer.toString() === remotePeer);
+  }
+
   private throwTransientProbeFailure(
     remotePeer: CanonicalPeerId,
     ctx: OperationContext,
     message: string,
+    wasConnected: boolean,
     reason: 'transport' | 'empty' = 'transport',
   ): never {
     // Connection liveness permits an earlier re-probe, never admission without
     // a signed identity. Disconnected peers retain exponential suppression.
-    const connected = [...this.getConnections()].some(({ remotePeer: peer }) => peer.toString() === remotePeer);
-    this.admission.rememberRetryableProbeFailure(remotePeer, message, 'transient', connected ? 3_000 : undefined);
+    const connected = this.isConnected(remotePeer);
+    this.admission.rememberRetryableProbeFailure(remotePeer, message, 'transient', connected ? 3_000 : undefined,
+      !wasConnected && !connected);
     this.warnRetryableProbe(remotePeer, ctx, reason, `failed retryably: ${message}`);
     throw new NetworkAdmissionProbeError(remotePeer, message);
   }
@@ -487,6 +498,7 @@ export class NetworkAdmissionCoordinator {
     });
 
     let response: Uint8Array;
+    const wasConnected = this.isConnected(remotePeer);
     if (signal.aborted) throw abortErrorFromSignal(signal.reason);
     try {
       const data = new TextEncoder().encode(JSON.stringify(request));
@@ -511,13 +523,13 @@ export class NetworkAdmissionCoordinator {
       // reject a healthy restarting peer across *every* protocol for minutes
       // (the admission gate is protocol-agnostic). The exponential transient
       // backoff lets a booting peer recover on its next probe instead.
-      this.throwTransientProbeFailure(remotePeer, ctx, message);
+      this.throwTransientProbeFailure(remotePeer, ctx, message, wasConnected);
     }
     if (signal.aborted) throw abortErrorFromSignal(signal.reason);
     // A stream can close before sending an identity document. This is retryable
     // transport interruption; only a nonempty malformed document is unreadable.
     if (response.byteLength === 0) {
-      this.throwTransientProbeFailure(remotePeer, ctx, 'identity probe ended without a response', 'empty');
+      this.throwTransientProbeFailure(remotePeer, ctx, 'identity probe ended without a response', wasConnected, 'empty');
     }
 
     let claimed: unknown;

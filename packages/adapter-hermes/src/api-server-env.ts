@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -189,10 +189,11 @@ function upsertEnvVar(filePath: string, key: string, value: string): void {
   const next = `${key}=${value}`;
   if (lastIdx >= 0) lines[lastIdx] = next;
   else lines.push(next);
-  writeFileSync(filePath, `${lines.join('\n')}\n`, { mode: 0o600 });
   try {
-    chmodSync(filePath, 0o600);
+    // Before the write, so that the key never sits in a file others can read.
+    if (existsSync(filePath)) chmodSync(filePath, statSync(filePath).mode & 0o600);
   } catch {
     // best-effort: Windows / restricted filesystems ignore POSIX modes
   }
+  writeFileSync(filePath, `${lines.join('\n')}\n`, { mode: 0o600 });
 }

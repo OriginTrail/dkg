@@ -16,6 +16,7 @@ import { pendingApi } from '../api/pending-client.js';
 import type { Account, Consent, Funding, Plan, SourceRequest, Tx } from '../api/types.js';
 import { fmtAt, fmtHex, fmtTrac, weiOfTrac } from '../amounts.js';
 import { ErrorCard, refusalKey, relAt } from '../shared.js';
+import { AccountsPending } from '../parts/accounts.js';
 import { DestructiveAction } from '../parts/Confirm.js';
 import { CopyButton } from '../parts/CopyButton.js';
 import { requestOf } from '../views/plans/PayNext.js';
@@ -201,11 +202,8 @@ export function Treasury({ funding, onChanged, choose, children }: {
         </div>
       </div>
       <h3 data-copy="treasury.accounts">{copy('treasury.accounts')}</h3>
-      {funding.accountsPending
-        ? funding.accountsError
-          ? <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.failed">{copy('treasury.accounts.failed', { error: funding.accountsError })}</div>
-          : <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.pending">{copy('treasury.accounts.pending')}</div>
-        : funding.accounts.length === 0 && <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.none">{copy('treasury.accounts.none')}</div>}
+      <AccountsPending answer={funding} />
+      {!funding.accountsPending && funding.accounts.length === 0 && <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.none">{copy('treasury.accounts.none')}</div>}
       {funding.accounts.map((a) => <AccountRow key={a.accountId} a={a} buyerWallet={w.address} onChanged={onChanged} pick={pickFor(`account:${a.accountId}`)} />)}
       {children}
       {choose && plan && (

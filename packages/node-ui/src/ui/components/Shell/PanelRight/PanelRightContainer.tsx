@@ -49,7 +49,8 @@ export function PanelRight() {
   const [connections, setConnections] = useState<{ total: number; direct: number; relayed: number; rows: ConnectionRow[] }>({ total: 0, direct: 0, relayed: 0, rows: [] });
   const [peerLoading, setPeerLoading] = useState(true);
   // Inventory composes the same shared identity used by Header (BUG-007).
-  const { contextGraphs: availableProjects, loading: projectsLoading,
+  // The picker waits for both: which graphs it offers can depend on the identity.
+  const { contextGraphs: availableProjects, inventoryLoading: projectsLoading,
     identity: { data: currentAgent } } = useContextGraphInventory();
 
   const [integrations, setIntegrations] = useState<LocalAgentIntegration[]>([]);

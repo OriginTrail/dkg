@@ -54,19 +54,39 @@ export async function executeSealedKnowledgeAssetVmUpdate(input: {
     });
 }
 
-/** Bind both live and queued seals to the same deployment before any transaction. */
+/** `PUBLISH_INTENT_STALE` lets a queued job keep the message and the publish route answer 409. */
+function foreignSealError(message: string): Error {
+  return Object.assign(new Error(message), { code: 'PUBLISH_INTENT_STALE' as const });
+}
+
+/**
+ * Bind both live and queued seals to the same deployment before any transaction. Call it for an asset with a complete
+ * share only: a new seal starts from the shared copy, and a confirmed publish uses that copy up.
+ */
 export async function validateVmPublishDeployment(chain: DKGAgent['chain'],
   seal: AssertionSeal, source: 'publishQueuedKnowledgeAssetVmPublish' | 'publishFromFinalizedAssertion'): Promise<void> {
   if (!chain.getEvmChainId || !chain.getKnowledgeAssetsLifecycleAddress) return;
   const chainId = await chain.getEvmChainId();
   const address = await chain.getKnowledgeAssetsLifecycleAddress();
   if (chainId !== seal.chainId) {
-    throw new Error(`${source}: seal binds chainId=${seal.chainId} but daemon is configured for chainId=${chainId}. `
+    // Not re-sealed for this chain: the asset would keep a number that its author may have used here already.
+    throw foreignSealError(`${source}: seal binds chainId=${seal.chainId} but daemon is configured for chainId=${chainId}. `
       + (source === 'publishFromFinalizedAssertion' ? 'The author signature is not valid against this chain. ' : '')
-      + 'Re-finalize the assertion against the target chain.');
+      + 'An asset stays with the chain it was sealed for, and finalizing it again keeps this seal. '
+      + 'Check which chain this node is configured for, or create a new asset to publish on this chain.');
   }
   if (address.toLowerCase() !== seal.kav10Address.toLowerCase()) {
-    throw new Error(`${source}: seal binds KAv10=${seal.kav10Address} but daemon is configured for KAv10=${address}.`
-      + (source === 'publishFromFinalizedAssertion' ? ' The signature is not valid against this deployment.' : ''));
+    // A new seal keeps the asset's number. That is right when a deployment replaces this contract, because its assets
+    // stay in their own storage. A separate deployment (another Hub) has its own assets, and one of them may have the
+    // number already. The seal doesn't say which deployment it was made for, so the message leaves that to the operator.
+    // Keep the message short: a job record cuts it at 512 characters.
+    //
+    // Finalize returns an existing seal as it is. Only pull-from opens the content for a new one without losing any of
+    // it, but it replaces the draft, so newer edits have to be shared first.
+    throw foreignSealError(`${source}: seal binds KAv10=${seal.kav10Address} but daemon is configured for KAv10=${address}. `
+      + (source === 'publishFromFinalizedAssertion' ? 'The signature is not valid against this deployment. ' : '')
+      + 'First check which deployment (Hub) this node is configured for. If it moved on purpose, create a new asset. '
+      + 'If only the contract was replaced, the author can replace the seal: share any newer edits, re-open the shared copy '
+      + 'with wm/pull-from (layer "swm"), then finalize, share and publish. Finalizing alone keeps this seal.');
   }
 }

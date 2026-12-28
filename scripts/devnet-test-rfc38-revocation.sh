@@ -22,48 +22,24 @@
 #      tell the batches apart).
 #   5. Assert:
 #        - M1 catches up the new batch and can read all 6 triples.
-#        - M2 either CANNOT catchup (auth denied) OR can pull the
-#          envelopes but the apply path rejects them as un-decryptable
-#          / not for them. The end state on M2 must show ≤ 3 triples
-#          (only the pre-revocation batch).
-#   6. (Sanity) Curator's own store has all 6 triples.
+#        - M2's store still holds the 3 triples of the first batch and
+#          none of the second. One triple written after the removal that
+#          reaches M2, from whichever node, fails the test.
+#   6. The curator gives M1 a fresh sender key and M2 none.
+#   7. M2's node is told to fetch the graph's shared memory from the
+#      curator and from M1. It refuses by itself, as it reads the members
+#      from the chain: no request leaves it, and nothing arrives.
+#   8. (Sanity) Curator's own store has all 6 triples.
 #
 # Re-runnable: timestamp-suffixed CG id.
 #
 # Notes:
-#   - The current sender-key model retains old SK copies on the kicked
-#     member's disk, so M2 *should* still be able to decrypt the FIRST
-#     batch. This test asserts that — confirming we cleanly rotate
-#     forward without revoking the past (consistent with §LU-4).
-#   - Doesn't validate on-chain ACK revocation; ACK quorum re-eligibility
-#     is a separate fix tracked under LU-6 follow-up B (signed catchup).
-#
-# What this validates after the C1 integration-pass fixes:
-#   ✓ `removeAgentFromContextGraph` writes a LOCAL tombstone
-#     (`dkg:revokedAgent`) so the curator's recipient resolver excludes
-#     the kicked member even when peer sync re-replicated the original
-#     `dkg:allowedAgent` triple.
-#   ✓ The curator drops cached SWM sender-key send state for the CG so
-#     the next write mints a NEW epoch with a NEW chain key.
-#   ✓ The new epoch's setup-send wraps ONLY for current members
-#     (curator + M1); direct fan-out need not send M2 a broadcast.
-#   ✓ The curator's sync auth refuses M2's catchup request post-revoke.
-#
-# What this does NOT validate yet (full forward-security gap):
-#   ✗ Other members' nodes (M1 here) DON'T learn about the revoke
-#     because the curator only revokes locally. M1 still has M2 in
-#     M1's local allowlist + the M1-decrypted plaintext of the new
-#     batch, so M1 will happily serve M2 via durable sync. The script
-#     therefore surfaces this as a WARN, not a hard fail.
-#
-#     The proper fix is a curator-signed revoke-gossip message on the
-#     CG publish topic that every member verifies + applies as a local
-#     tombstone (mirroring the `dkg:revokedAgent` write below). Tracked
-#     as OT-RFC-38 follow-up LU-4b. Until then, multi-node curated
-#     CGs leak post-revoke data to kicked members via member-to-member
-#     sync. On-chain CGs SHOULD escape this gap as soon as members'
-#     sync auth consults the on-chain participant list as the source
-#     of truth instead of the local allowlist replica.
+#   - A removed member keeps what it could already read: rotation goes
+#     forward only (§LU-4). Step 5 asserts that too.
+#   - The graph is registered, so every node reads its members from the
+#     chain, where the curator removes M2. M1 therefore stops serving M2
+#     without a message of its own.
+#   - Doesn't validate on-chain ACK revocation.
 
 set -euo pipefail
 
@@ -73,6 +49,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
 # shellcheck source=devnet-curated-join-helpers.sh
 source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
+# shellcheck source=devnet-privacy-helpers.sh
+source "$SCRIPT_DIR/devnet-privacy-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE=9201
 CURATOR_NODE=5
@@ -133,6 +111,8 @@ parse_json() {
 CURATOR_AGENT=$(api_call "$CURATOR_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 M1_AGENT=$(api_call "$M1_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 M2_AGENT=$(api_call "$M2_NODE" GET /api/agent/identity | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
+CURATOR_PEER=$(devnet_json_field "$(api_call "$CURATOR_NODE" GET /api/agent/identity)" '.peerId')
+M1_PEER=$(devnet_json_field "$(api_call "$M1_NODE" GET /api/agent/identity)" '.peerId')
 
 STAMP=$(date +%s)
 CG_ID="${CURATOR_AGENT}/rev-${STAMP}"
@@ -306,7 +286,7 @@ log "✓ post-revocation: 3 NEW triples written by curator"
 sleep 8
 
 # ===========================================================================
-act "5. Assert M1 sees all 6, M2 sees ≤ 3"
+act "5. Assert M1 sees all 6, M2 only the 3 from before its removal"
 # ===========================================================================
 # Codex PR #621 follow-up: replace the single "sleep 3 + one shot
 # read" with a bounded retry. Gossip / catchup latency between the
@@ -339,53 +319,37 @@ M1_FINAL=$(wait_for_count_or_steady "$M1_NODE" "M1" 6)
 M2_API_FINAL=$(wait_for_count_or_steady "$M2_NODE" "M2" 6)
 CURATOR_FINAL=$(count_triples "$CURATOR_NODE")
 
-# A revoked member's scoped API query can now return no bindings even while
-# its earlier decrypted data remains on disk. Inspect node 4's configured
-# backing store directly, below the read gate, to prove the exact pre-revoke
-# subjects remain and count any post-revoke delivery. Do not turn an empty API
-# result into a zero count or a passing revocation result.
-M2_STORE_URL=$(jq -r '.store.options.url // empty' "$(node_dir "$M2_NODE")/config.json")
-if [ -n "$M2_STORE_URL" ]; then
-  M2_STORE_RESPONSE=$(curl -fsS --max-time 20 -G \
-    -H 'Accept: application/sparql-results+json' \
-    --data-urlencode "query=SELECT ?s WHERE { GRAPH ?g { ?s <http://schema.org/name> ?o . FILTER(STRSTARTS(STR(?s), \"urn:rev:${STAMP}/\")) } }" \
-    "$M2_STORE_URL") || fail "M2 backing-store query failed"
-  M2_SUBJECTS=$(printf '%s' "$M2_STORE_RESPONSE" | jq -r '.results.bindings[]?.s.value') \
-    || fail "M2 backing-store response was not SPARQL JSON"
-  M2_FINAL=$(printf '%s\n' "$M2_SUBJECTS" | sed '/^$/d' | wc -l | tr -d '[:space:]')
-  for tag in pre-alpha pre-beta pre-gamma; do
-    grep -Fxq "urn:rev:${STAMP}/${tag}" <<<"$M2_SUBJECTS" \
-      || fail "M2 backing store lost pre-revocation subject $tag"
-  done
-  if [ -n "$M2_API_FINAL" ] && [ "$M2_API_FINAL" -gt "$M2_FINAL" ]; then
-    fail "M2 API count $M2_API_FINAL exceeds backing-store count $M2_FINAL"
-  fi
-  [ -n "$M2_API_FINAL" ] || log "M2 scoped API returned no count after revocation; checked its backing store directly"
-else
-  # A non-HTTP local store has no independent endpoint; retain the original
-  # API check and fail if the API no longer permits a physical count.
-  M2_FINAL=$M2_API_FINAL
+# A removed member's scoped API query may return nothing while its data is on
+# disk. Read node 4's store below the read gate. The three subjects from before
+# the removal prove that this look sees the graph's data on M2.
+m2_store_subjects() {
+  local rows
+  rows=$(devnet_storage_query "$DEVNET_DIR" "$(node_port "$M2_NODE")" \
+    "SELECT DISTINCT ?s WHERE { GRAPH ?g { ?s <http://schema.org/name> ?o } FILTER(STRSTARTS(STR(?s), \"urn:rev:${STAMP}/\")) }" s bindings) \
+    || fail "M2's store gave no valid answer (an embedded store can't be read from outside: start the devnet with Docker)"
+  printf '%s' "$rows" | jq -r '.[].s.value' | sed "s|^urn:rev:${STAMP}/||" | sort | tr '\n' ' '
+}
+assert_m2_store() {
+  local subjects
+  subjects=$(m2_store_subjects)
+  [ "$subjects" = "pre-alpha pre-beta pre-gamma " ] \
+    || fail "$1: M2's store must hold pre-alpha, pre-beta and pre-gamma and nothing written after its removal, but holds: ${subjects:-nothing}"
+  log "✓ $1: M2's store holds the 3 triples from before its removal and no later one"
+}
+assert_m2_store "after the second batch"
+if [ -n "$M2_API_FINAL" ] && [ "$M2_API_FINAL" -gt 3 ]; then
+  fail "M2's API answers $M2_API_FINAL triples after its removal, expected 3 at most"
 fi
 
 [ -n "$M1_FINAL" ]      || fail "M1 final read failed — can't measure post-revocation state"
-[ -n "$M2_FINAL" ]      || fail "M2 final count unavailable from both API and backing store"
 [ -n "$CURATOR_FINAL" ] || fail "Curator final read failed — can't sanity-check the writer's own view"
 
 log "Curator sees:  $CURATOR_FINAL triples"
 log "M1 sees:       $M1_FINAL triples"
-log "M2 sees:       $M2_FINAL triples (pre=$M2_PRE)"
+log "M2's API:      ${M2_API_FINAL:-no count} (pre=$M2_PRE)"
 
 [ "$CURATOR_FINAL" -ge 6 ] || fail "curator final count=$CURATOR_FINAL expected ≥6 (own writes)"
 [ "$M1_FINAL" -ge 6 ] || fail "REGRESSION: M1 sees $M1_FINAL triples post-revocation, expected 6 (M1 was NOT revoked — must continue receiving)"
-
-# Codex PR #621 follow-up: ≤3 alone passes if revocation also wiped
-# M2's previously-decryptable triples. The forward-only rotation
-# contract in the script header requires the kicked member RETAINS
-# what they could already decrypt; they just don't learn anything
-# new. Pin a lower bound (`>= M2_PRE`) so a backwards leak (e.g.
-# M2 lost the pre-revoke batch via some pruning bug) shows up as
-# a hard failure here.
-[ "$M2_FINAL" -ge "$M2_PRE" ] || fail "FORWARD-ONLY ROTATION VIOLATED: M2 had $M2_PRE pre-revoke triples, now has $M2_FINAL post-revoke. Revocation removed history it should have left alone."
 
 # ===========================================================================
 act "6. Encryption-side rotation: M2 must not receive the new sender-key epoch"
@@ -424,54 +388,22 @@ PY
 log "✓ curator gave M1 fresh epoch $POST_EPOCH and sent no post-revoke setup to M2"
 
 # ===========================================================================
-act "7. Authorization-side rotation: curator must deny M2's sync requests post-revoke"
+act "7. The removed member's node refuses to fetch the graph's shared memory"
 # ===========================================================================
-CURATOR_LOG="$DEVNET_DIR/node${CURATOR_NODE}/daemon.log"
-# Belt-and-braces against the bash idiom "cmd | grep -c ... || echo 0" where
-# the `|| echo 0` only fires if the WHOLE pipeline returns non-zero — grep -c
-# returns 0 on no match but with status 1, so the fallback fires AND
-# concatenates with the legit "0" count, yielding "0\n0" which breaks `[ -lt ]`.
-# Force a single integer by collapsing newlines and taking the last numeric
-# token.
-M2_DENIED_BY_CURATOR=$(grep "Private sync auth for \"${CG_ID}\"" "$CURATOR_LOG" 2>/dev/null \
-  | grep "signer=${M2_AGENT}" | grep -c "allowed=false" 2>/dev/null || true)
-M2_DENIED_BY_CURATOR=$(printf '%s' "${M2_DENIED_BY_CURATOR:-0}" | tr -d '[:space:]')
-[ -n "$M2_DENIED_BY_CURATOR" ] || M2_DENIED_BY_CURATOR=0
-if [ "$M2_DENIED_BY_CURATOR" -lt 1 ]; then
-  warn "AUTH-SIDE OBSERVATION: curator didn't log any post-revoke M2 sync-denials yet. " \
-       "M2 may not have re-tried sync against the curator within the test window."
-  AUTH_SIDE_SUMMARY="not observed (M2 made no recorded post-revoke sync request)"
-else
-  log "✓ Curator denied $M2_DENIED_BY_CURATOR of M2's sync requests post-revoke — auth-side rotation works"
-  AUTH_SIDE_SUMMARY="✓ curator denied $M2_DENIED_BY_CURATOR M2 sync request(s)."
-fi
-
-# ===========================================================================
-act "8. Documented gap: M2 may still pull new data via M1 (durable-sync propagation gap)"
-# ===========================================================================
-# M1 was NOT informed of the revoke (no curator-signed revoke gossip
-# exists yet — LU-4b). M1's local allowlist still has M2 and M1
-# decrypted the post-revoke batch with its own copy of the new epoch,
-# so M1 will serve M2 via PROTOCOL_SYNC. If M2 ends up with all 6
-# triples this is the EXPECTED behaviour today; we surface it as a
-# WARN so it's loud in CI logs without failing the test.
-if [ "$M2_FINAL" -gt 3 ]; then
-  warn "Documented LU-4b gap reproduced: M2 sees $M2_FINAL > 3 triples." \
-       "Post-revoke data leaked to M2 via durable sync from M1 (or another non-curator member)." \
-       "Full enforcement requires curator-signed revoke-gossip propagated to all members — tracked separately."
-else
-  log "✓ M2 also fully locked out via durable sync ($M2_FINAL ≤ 3) — full revocation propagation observed"
-fi
+# M2's own node already refuses, as it reads the members from the chain, so no
+# request reaches the other nodes. What counts is that nothing arrives.
+rfc38_outsider_catchup "$M2_NODE" "$CG_ID" "$CURATOR_PEER" "M2, told to ask the curator,"
+rfc38_outsider_catchup "$M2_NODE" "$CG_ID" "$M1_PEER" "M2, told to ask M1,"
+assert_m2_store "after both fetches"
 
 log ""
 log "================================================================"
-log "  RFC-38 LU-6 C1 (member revocation): PASS (curator-side)"
+log "  RFC-38 LU-6 C1 (member revocation): PASS"
 log "================================================================"
 log "  Curated CG:        $CG_ID  (onChainId=$ON_CHAIN_ID)"
 log "  Pre-revoke:        3 triples; all 3 members could read."
 log "  Revoked:           M2 ($M2_AGENT)"
 log "  Post-revoke:       3 NEW triples; M1 reads all 6."
 log "  Encryption-side:   ✓ curator rotated epoch for M1 without setting up M2."
-log "  Auth-side:         $AUTH_SIDE_SUMMARY"
-log "  Durable-sync gap:  M2 final count = $M2_FINAL (≤3 ideal, may leak via peer-to-peer sync — LU-4b)."
+log "  Removed member:    holds the 3 triples from before, none from after; its own node refuses to fetch more."
 log "================================================================"

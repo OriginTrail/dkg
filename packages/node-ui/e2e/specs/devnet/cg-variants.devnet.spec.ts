@@ -1,9 +1,10 @@
 /**
- * Context graph variant matrix on devnet — edge vs core node roles.
+ * Context graphs on the devnet's core nodes: listed on each of them, writable, and shown by the UI.
  */
 import { test, expect } from '../../fixtures/base.js';
-import { isDevnetAvailable, waitForDevnetStatus, devnetApiFetch, requireDevnetPrecondition, requireDevnetNode } from '../../helpers/devnet.js';
-import { listContextGraphs, buildTestQuads, createWmAssertion } from '../../helpers/devnet-publish.js';
+import { waitForDevnetStatus, devnetApiFetch, requireDevnetNode } from '../../helpers/devnet.js';
+import { buildTestQuads, createWmAssertion, waitForContextGraph } from '../../helpers/devnet-publish.js';
+import { PRIMARY_CG } from '../../helpers/real-node.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -19,52 +20,37 @@ async function nodeRole(nodeNum: number): Promise<string> {
 }
 
 test.describe('CG variants — core nodes', () => {
-  test('node1 and node2 both expose Context Graphs', async () => {
-    // The real-node UI suite always boots a 2-node core devnet (node2 is part
-    // of the harness, not optional), so assert directly instead of skipping.
+  test('node1 and node2 both list the devnet graph', async () => {
+    // node2 is part of every multi-node devnet, so a node2 that is down fails here. The system
+    // graphs are always listed, so only a graph of the devnet's own says anything.
+    await requireDevnetNode(test, 2);
     await waitForDevnetStatus(2);
-    const n1 = await listContextGraphs(1);
-    const n2 = await listContextGraphs(2);
-    expect(n1.length).toBeGreaterThan(0);
-    expect(n2.length).toBeGreaterThan(0);
+    await waitForContextGraph(PRIMARY_CG, 1, 30_000);
+    await waitForContextGraph(PRIMARY_CG, 2, 60_000);
   });
-
-  // (Removed) "edge node (node5) can create WM assertion": the UI suite runs a
-  // 2-node CORE devnet — there is no edge node to drive, so this test could
-  // only ever skip here. Edge/core role coverage lives in the dedicated
-  // multi-node devnet suites (run with `devnet.sh start 6`), not in the UI e2e
-  // lane. The WM-assertion create path is still exercised by the core-node
-  // test below.
 
   test('core node (node1) can create WM assertion', async () => {
-    const cgs = await listContextGraphs(1);
-    requireDevnetPrecondition(test, cgs.length === 0, 'No CGs on core');
-    const cgId = cgs[0]!.id;
     const stamp = Date.now();
     const res = await createWmAssertion({
-      contextGraphId: cgId,
+      contextGraphId: PRIMARY_CG,
       name: `e2e-core-wm-${stamp}`,
-      quads: buildTestQuads(cgId, stamp, `Core WM ${stamp}`),
+      quads: buildTestQuads(PRIMARY_CG, stamp, `Core WM ${stamp}`),
       nodeNum: 1,
     });
-    expect(res.ok).toBe(true);
+    expect(res.ok, `WM create failed: ${res.status} ${res.body}`).toBe(true);
   });
 
-  test('reports node roles for edge/core identification', async () => {
-    const role1 = await nodeRole(1);
-    expect(role1.length).toBeGreaterThan(0);
-    if (isDevnetAvailable(5)) {
-      const role5 = await nodeRole(5);
-      expect(role5.length).toBeGreaterThan(0);
-    }
+  test('node1 reports that it is a core node', async () => {
+    // scripts/devnet.sh always starts node1 as a core node.
+    expect(await nodeRole(1)).toBe('core');
   });
 });
 
 test.describe('CG variants — UI visibility across nodes', () => {
-  test('UI pointed at node1 lists devnet Context Graphs', async ({ shell, leftPanel, page }) => {
+  test('UI pointed at node1 lists the devnet graph', async ({ shell, leftPanel }) => {
     await shell.goto();
-    await page.waitForTimeout(2000);
-    const names = await leftPanel.getProjectNames();
-    expect(names.length).toBeGreaterThan(0);
+    await expect.poll(() => leftPanel.getProjectNames(), {
+      message: 'context graphs in the left panel', timeout: 20_000,
+    }).toContainEqual(expect.stringContaining(PRIMARY_CG));
   });
 });

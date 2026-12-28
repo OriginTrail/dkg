@@ -1,23 +1,13 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { MockChainAdapter, buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
-import {
-  createGraphKnowledgeAssetScope,
-  createOperationContext,
-} from '@origintrail-official/dkg-core';
+import { createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
-import { FinalizationHandler } from '../src/finalization-handler.js';
-import {
-  reconcileContextGraph,
-  type ChainReconcilerDeps,
-  type OrdinalOutcome,
-} from '../src/chain-reconciler.js';
+import { DKGAgent } from '../src/index.js';
+import { reconcileContextGraph, type ChainReconcilerDeps } from '../src/chain-reconciler.js';
 import { createCursorState } from '../src/reconcile-cursor.js';
-import {
-  buildReconciledKnowledgeAssetUal,
-  packKnowledgeAssetIdFromIdentity,
-} from '../src/ka-identity.js';
+import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
 import {
   graphHoldsTriple,
   knowledgeAssetVerifiedMemoryGraph,
@@ -25,11 +15,11 @@ import {
 } from './_helpers/staged-knowledge-asset.js';
 
 /**
- * Phase B end-to-end: drive the real sweep orchestrator (`reconcileContextGraph`)
- * with a `reconcileOrdinal` that mirrors the agent's `reconcileChainOrdinal`
- * (chain ordinal read -> merkle/publisher reads -> `handleChainReconciledKC`)
- * against a `MockChainAdapter` + a real `FinalizationHandler` over an Oxigraph
- * store. This pins the contract seams the pure unit tests can't: the per-CG
+ * Phase B: drive the real sweep orchestrator (`reconcileContextGraph`) with the
+ * agent's own `reconcileChainOrdinal` (what the store holds -> chain ordinal and
+ * merkle/publisher reads -> `handleChainReconciledKC`) against a
+ * `MockChainAdapter` and an Oxigraph store. The agent is created but never
+ * started, so there is no network and nothing is fetched from peers. This pins the contract seams the pure unit tests can't: the per-CG
  * registration-ordinal indexing, the chain merkle-root byte format vs the
  * recompute match, the chain CG-binding verification, and the KA's own
  * Verified Memory graph the shared-memory copy is promoted into.
@@ -86,54 +76,28 @@ async function makeChain(): Promise<TestChain> {
   return Object.assign(chain, { onChainCg: contextGraphId });
 }
 
-/** Faithful mirror of DKGAgent.reconcileChainOrdinal (minus the active fetch). */
-function makeReconcileOrdinal(
-  chain: MockChainAdapter,
-  fh: FinalizationHandler,
-): ChainReconcilerDeps['reconcileOrdinal'] {
-  return async (localCgId, onChainCgId, ordinal, headBlock): Promise<OrdinalOutcome> => {
-    const versionBlock = headBlock ?? 0;
-    const kaId = await chain.getContextGraphKCAt(onChainCgId, BigInt(ordinal));
-    const storageAddr = await chain.getDKGKnowledgeAssetsAddress();
-    const ual = buildReconciledKnowledgeAssetUal(chain.chainId, storageAddr, kaId);
-    const merkleRoot = await chain.getLatestMerkleRoot(kaId);
-    const publisherAddress = await chain.getLatestMerkleRootPublisher(kaId);
+const agents: DKGAgent[] = [];
 
-    const outcome = await fh.handleChainReconciledKC(
-      {
-        contextGraphId: localCgId,
-        onChainCgId: onChainCgId.toString(),
-        ual,
-        merkleRoot,
-        publisherAddress,
-        kaId,
-        // One packed KA per batch, as the agent passes it.
-        batchId: kaId,
-        versionBlock,
-      },
-      createOperationContext('system'),
-    );
-    switch (outcome) {
-      case 'promoted':
-        return { status: 'reconciled', blockNumber: versionBlock };
-      case 'already-confirmed':
-      case 'stale-target':
-        return { status: 'already', blockNumber: versionBlock };
-      default:
-        return { status: 'pending' };
-    }
-  };
+afterEach(async () => {
+  for (const agent of agents.splice(0)) await agent.stop();
+});
+
+async function makeAgent(store: OxigraphStore, chain: MockChainAdapter): Promise<DKGAgent> {
+  const agent = await DKGAgent.create({ name: 'ChainReconcile', store, chainAdapter: chain });
+  agents.push(agent);
+  return agent;
 }
 
 function makeDeps(
   chain: MockChainAdapter,
-  fh: FinalizationHandler,
+  agent: DKGAgent,
   persisted: number[],
 ): ChainReconcilerDeps {
   return {
     getKCCount: async (cg) => Number(await chain.getContextGraphKCCount!(cg)),
     getHeadBlock: async () => undefined, // mock has no getBlockNumber -> depth gate off
-    reconcileOrdinal: makeReconcileOrdinal(chain, fh),
+    reconcileOrdinal: (localCgId, onChainCgId, ordinal, headBlock) =>
+      agent.reconcileChainOrdinal(localCgId, onChainCgId, ordinal, headBlock),
     persistWatermark: (_cg, watermark) => persisted.push(watermark),
     confirmationDepth: 5,
     log: () => undefined,
@@ -163,11 +127,11 @@ async function isAnywhereInVm(store: OxigraphStore, entity: string, value: strin
   return res.type === 'boolean' && res.value;
 }
 
-describe('Phase B e2e — chain registration -> VM via the sweep', () => {
+describe('Phase B — chain registration -> VM via the sweep', () => {
   it('promotes every registered KA the node holds in shared memory and advances the watermark', async () => {
     const store = new OxigraphStore();
     const chain = await makeChain();
-    const fh = new FinalizationHandler(store, chain);
+    const agent = await makeAgent(store, chain);
 
     // Two KAs registered to the CG, both with a local shared-memory copy.
     await stageSharedMemory(store, chain, 1n, 'urn:fact:a', 'Honey never spoils');
@@ -176,7 +140,7 @@ describe('Phase B e2e — chain registration -> VM via the sweep', () => {
     registerOnChain(chain, 2n, rootFor('urn:fact:b', 'Octopuses have three hearts'));
 
     const persisted: number[] = [];
-    const deps = makeDeps(chain, fh, persisted);
+    const deps = makeDeps(chain, agent, persisted);
     const cursor = createCursorState(0);
 
     const res = await reconcileContextGraph(deps, cursor, LOCAL_CG, chain.onChainCg);
@@ -195,14 +159,14 @@ describe('Phase B e2e — chain registration -> VM via the sweep', () => {
   it('does not materialize a chain-backed reconcile when the head block read fails', async () => {
     const store = new OxigraphStore();
     const chain = await makeChain();
-    const fh = new FinalizationHandler(store, chain);
+    const agent = await makeAgent(store, chain);
 
     await stageSharedMemory(store, chain, 3n, 'urn:fact:headfail', 'Chain heads matter');
     registerOnChain(chain, 3n, rootFor('urn:fact:headfail', 'Chain heads matter'));
 
     const persisted: number[] = [];
     const deps = {
-      ...makeDeps(chain, fh, persisted),
+      ...makeDeps(chain, agent, persisted),
       getHeadBlock: async () => {
         throw new Error('RPC down');
       },
@@ -219,7 +183,7 @@ describe('Phase B e2e — chain registration -> VM via the sweep', () => {
   it('holds the watermark at a gap and fills it on a later sweep (late shared-memory arrival)', async () => {
     const store = new OxigraphStore();
     const chain = await makeChain();
-    const fh = new FinalizationHandler(store, chain);
+    const agent = await makeAgent(store, chain);
 
     // ordinal 0 (KA 1) is held now; ordinal 1 (KA 2) arrives later.
     await stageSharedMemory(store, chain, 1n, 'urn:fact:0', 'A day on Venus is longer than its year');
@@ -227,7 +191,7 @@ describe('Phase B e2e — chain registration -> VM via the sweep', () => {
     registerOnChain(chain, 2n, rootFor('urn:fact:1', 'Bananas are berries'));
 
     const persisted: number[] = [];
-    const deps = makeDeps(chain, fh, persisted);
+    const deps = makeDeps(chain, agent, persisted);
     const cursor = createCursorState(0);
 
     // Sweep 1: ordinal 0 promotes (watermark -> 1); ordinal 1 is held nowhere (pending).
@@ -251,7 +215,7 @@ describe('Phase B e2e — chain registration -> VM via the sweep', () => {
   it('leaves a KA held nowhere pending even when a historical workspace operation matches its root', async () => {
     const store = new OxigraphStore();
     const chain = await makeChain();
-    const fh = new FinalizationHandler(store, chain);
+    const agent = await makeAgent(store, chain);
 
     // A root-entity share from before per-KA graphs whose content hashes to
     // the registered root. Chain reconcile does not search these: the KA is
@@ -270,7 +234,7 @@ describe('Phase B e2e — chain registration -> VM via the sweep', () => {
     registerOnChain(chain, 4n, rootFor(entity, value));
 
     const persisted: number[] = [];
-    const res = await reconcileContextGraph(makeDeps(chain, fh, persisted), createCursorState(0), LOCAL_CG, chain.onChainCg);
+    const res = await reconcileContextGraph(makeDeps(chain, agent, persisted), createCursorState(0), LOCAL_CG, chain.onChainCg);
 
     expect(res).toMatchObject({ head: 1, watermark: 0, reconciled: 0, pending: 1 });
     expect(persisted).toEqual([]);

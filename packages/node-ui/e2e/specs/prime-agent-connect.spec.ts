@@ -54,6 +54,6 @@ test.describe('Prime Agent connect surface (real node)', () => {
     await expect(sessions).toBeVisible();
     // With no Prime Agent process on the CI host there are no descriptors, so
     // the copy must be the benign idle line — not a failure.
-    await expect(sessions).toContainText(/No live session|live session/i);
+    await expect(sessions).toContainText(/No live session/i);
   });
 });

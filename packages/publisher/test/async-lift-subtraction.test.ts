@@ -174,11 +174,6 @@ describe('subtractFinalizedExactQuads', () => {
     expect(result.resolved.quads).toEqual([genreQuad]);
   });
 
-  // Legacy placeholder from the local-only private publish path. The IRI
-  // round-trip tests below now cover confirmed private subtraction with an
-  // ACK-backed folded public+private publish.
-  it.skip('removes exact finalized public and private quads and returns an empty remainder for full no-op', async () => {});
-
   it('removes finalized private IRI-object quads after store round-trip normalization', async () => {
     const input: LiftValidationInput = {
       ...baseInput(),

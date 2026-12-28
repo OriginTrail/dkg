@@ -54,6 +54,8 @@ export interface StorageAckPriorVersionRequest {
   readonly kaUal: string;
   readonly assertionVersion: string;
   readonly subGraphName?: string;
+  /** The peer that asked for the signature. The one that publishes the asset has the version this core waits for. */
+  readonly requestingPeerId?: string;
 }
 
 export interface GraphScopedACKPersistenceDependencies {
@@ -565,6 +567,7 @@ export class GraphScopedACKPersistence {
       kaUal: input.scope.ual,
       assertionVersion: currentVersion.toString(),
       ...(input.subGraphName ? { subGraphName: input.subGraphName } : {}),
+      ...(input.context.kind === 'remote' ? { requestingPeerId: input.publisherPeerId } : {}),
     });
     return {
       kind: 'decline',

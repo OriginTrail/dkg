@@ -11,6 +11,8 @@ import { useVmReceiptSummary } from '../src/ui/hooks/useVmReceiptSummary.js';
 import { useVerifiableMemoryAnchors } from '../src/ui/hooks/useVerifiableMemoryAnchors.js';
 import { invalidateQueryCache } from '../src/ui/query-api.js';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 // useVmReceipts reloads on node events; happy-dom has no EventSource.

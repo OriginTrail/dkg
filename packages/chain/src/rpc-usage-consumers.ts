@@ -75,6 +75,8 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'authorityIndex.lineage',
   'authorityIndex.stabilize',
   'authorityProjection.validateAnchor',
+  'authorityProjection.absentNameHead',
+  'authorityProjection.absentNameAnchor',
   'receiptFinality.head',
   'receiptFinality.header',
 
@@ -144,6 +146,8 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'token.balanceOf',
   'IERC1271.isValidSignature',
   'chronos.getCurrentEpoch',
+  'chronos.startTime',
+  'chronos.epochLength',
   'cgStorage.isContextGraphActive',
   'cgStorage.getContextGraphOwner',
   'cgStorage.kaToContextGraph',
@@ -172,6 +176,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'kas.getMerkleRoots',
   'kas.getLatestMerkleRootPublisher',
   'kas.getLatestMerkleRootAuthor',
+  'kas.getMerkleRootAuthorByIndex',
   'kas.getMerkleLeafCount',
   'kas.getCatalogRoot',
   'kas.getCatalogLeafCount',
@@ -203,7 +208,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'convictionStakingStorage.isOperatorFeeClaimedForEpoch', 'convictionStakingStorage.getNetNodeEpochRewards',
   'epochStorage.getEpochPool', 'randomSamplingStorage.getAllNodesEpochScore',
 
-  // Background views coalesced into one request, and the bytecode check before it.
+  // Views coalesced into one request, and the bytecode check before it.
   'multicall3.aggregate3',
   'multicall3.getCode',
 ] as const;
@@ -268,14 +273,20 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  *
  * v7 adds `profileStorage.getName` for marketplace display names.
  *
- * v8 adds the OT-RFC-76 reads: `contextGraphs.isAuthorizedAuthor`, the author
+ * v8 adds `cgStorage.getContextGraph:cgAuth.listedJoin`: the member list of a
+ * private graph, read before a listed member joins by itself. It also adds
+ * `kas.getMerkleRootAuthorByIndex`, who signed a version of an asset, and four
+ * reads that v7 counted as `other`: `chronos.startTime`, `chronos.epochLength`,
+ * `authorityProjection.absentNameHead` and `authorityProjection.absentNameAnchor`.
+ *
+ * v9 adds the OT-RFC-76 reads: `contextGraphs.isAuthorizedAuthor`, the author
  * gate the publisher asks before it collects ACKs, and
  * `contextGraphs.getPublishers` and `cgStorage.getContextGraphOwner`, which
  * read a graph's publisher list and the wallet that may change it, and
  * `contextGraphs.getCode`, which checks whether a ContextGraphs facade has a
  * method when a call to it failed without revert data or returned no data.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 8 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 9 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

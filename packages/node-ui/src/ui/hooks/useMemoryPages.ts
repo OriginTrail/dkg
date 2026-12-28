@@ -129,8 +129,9 @@ export function useMemoryPages(contextGraphId: string, includeQueryCatalog: bool
   const status = (layer: TrustLevel): MemoryLayerStatus => {
     const sources = current ? state.sources.filter(source => source.definition.layer === layer) : [];
     if (!sources.length) return contextGraphId ? 'loading' : 'ok';
+    // A later pass keeps what was read, so it doesn't put the layer back to 'loading'.
     return sources.some(source => source.read.kind === 'failed') ? 'error'
-      : state.loading ? 'loading' : 'ok';
+      : state.loading && sources.some(source => !source.pages.length) ? 'loading' : 'ok';
   };
   const layerStatus = { wm: status('working'), swm: status('shared'), vm: status('verified') };
   const sources = current ? state.sources : [];

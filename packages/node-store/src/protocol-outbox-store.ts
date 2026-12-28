@@ -270,10 +270,13 @@ export class SqliteProtocolOutboxStore implements BoundedProtocolOutboxStore, Pr
     peer: string, protocol: string, messageId: string, attempts: number,
     error: string, now: number,
   ): SqliteOutboxRow | undefined {
-    return this.db.prepare(
+    // `all`, not `get`: SQLite commits only after it has returned the row, and
+    // `get` drops an error of that commit, as on a full disk.
+    const [row] = this.db.prepare(
       `UPDATE protocol_outbox SET attempts = ?, last_attempt_at = ?, next_attempt_at = ?, last_error = ?
        WHERE peer_id = ? AND protocol = ? AND message_id = ? RETURNING *`,
-    ).get(attempts, now, now + this.backoffFor(attempts), error, peer, protocol, messageId) as SqliteOutboxRow | undefined;
+    ).all(attempts, now, now + this.backoffFor(attempts), error, peer, protocol, messageId) as SqliteOutboxRow[];
+    return row;
   }
 
   queueStats(now: number, maxPayloadBytes: number): ProtocolOutboxQueueStats {

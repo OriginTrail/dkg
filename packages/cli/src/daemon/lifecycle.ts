@@ -103,7 +103,6 @@ import {
   DashboardDB,
   MetricsCollector,
   OperationTracker,
-  handleNodeUIRequest,
   ChatMemoryManager,
   LogPushWorker,
   OtlpLogWorker,
@@ -201,6 +200,8 @@ export {
   createChainDiscoveryScanRunner,
 } from './chain-discovery-scan.js';
 import { createDaemonLocalLlmService } from './local-llm-service.js';
+import { buyerGrantsFile } from '@origintrail-official/dkg-marketplace';
+import { registerJoinNotifications } from './join-notifications.js';
 import { startMarketplace } from './marketplace-buyer.js';
 import { appendBoundedDaemonLogDiagnostic } from './daemon-log-diagnostics.js';
 import {
@@ -233,7 +234,7 @@ import { daemonCpuProfiles } from './cpu-profile.js';
 import { daemonReadGraphRequests } from './routes/read-graphs.js';
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
-import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
+import { authenticateHttpRequest, loadTokens } from '../auth.js';
 import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
 import { answerRequestOriginRules } from './request-origin-guard.js';
 import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
@@ -251,6 +252,7 @@ import {
 } from '../../scripts/markitdown-bundle-validation.mjs';
 import { type ExtractionStatusRecord, getExtractionStatusRecord, setExtractionStatusRecord } from '../extraction-status.js';
 import { FileStore } from '../file-store.js';
+import { peerTextLine } from '../peer-text.js';
 import { createEntitySearch } from '../entity-search/runtime.js';
 import { VectorStore, OpenAIEmbeddingProvider, type EmbeddingProvider } from '../vector-store.js';
 import { parseBoundary, parseMultipart, MultipartParseError } from '../http/multipart.js';
@@ -341,6 +343,8 @@ import { apiExposureWarnings } from './api-exposure-warning.js';
 import {
   daemonRuntimeState,
 } from './shutdown-wait.js';
+import { createStartupStop } from './startup-stop.js';
+import { watchStopRequest } from './stop-request.js';
 import {
   resolveNameToPeerId,
   safeDecodeURIComponent,
@@ -449,8 +453,10 @@ import {
   extractionRecordMatchesOpenClawAttachmentRef,
   verifyOpenClawAttachmentRefsProvenance,
 } from './openclaw.js';
+import { resumeOpenClawConnect } from './openclaw-resume-connect.js';
 import { buildChatAcl } from './chat-acl.js';
 import { recordAssertionActivity, localNodeInvolvedInContextGraph } from './activity-notification.js';
+import { trackPublishedOperation } from './published-operation.js';
 import {
   type LocalAgentIntegrationDefinition,
   type LocalAgentIntegrationRecord,
@@ -482,10 +488,12 @@ import {
   refreshLocalAgentIntegrationFromUi,
 } from './local-agents.js';
 
-import { handleRequest } from './handle-request.js';
+import { dispatchDaemonRequest } from './dispatch-daemon-request.js';
 import { configureApiQueryPriority } from './api-query-priority.js';
 import { configureWritePreflightCoalescing } from './write-preflight-coalescing.js';
 import { startRetention, type RetentionHandle } from './retention-sweeps.js';
+import { networkRelaysForAuthoritySeed } from './authority-seed-relays.js';
+import { removeConfigLeftovers } from '../config-saves.js';
 import { resolveRetentionConfig } from '../retention-config.js';
 import { readGraphStoreSettings, resolveQueryConfig } from '../read-graphs-config.js';
 import { assertQueryConfigFitsNode } from '../update/read-graph-rollback-target.js';
@@ -896,6 +904,10 @@ export async function validateStartupGenesis(
 export async function runDaemon(foreground: boolean): Promise<void> {
   await ensureDkgDir();
   const shutdownPolicy = resolveShutdownPolicy(process.env.DKG_SHUTDOWN_HARD_TIMEOUT_MS);
+  const startupStop = createStartupStop(shutdownPolicy);
+  process.on('SIGINT', startupStop.run);
+  process.on('SIGTERM', startupStop.run);
+  watchStopRequest();
   try {
     const config = await loadConfig();
     configureKaPublishLifecycleDebugLogging(config);
@@ -904,10 +916,16 @@ export async function runDaemon(foreground: boolean): Promise<void> {
     // Claim PID + shutdown policy together so lifecycle commands never have
     // to coordinate independent ownership files.
     await daemonRuntimeState.claim(process.pid, shutdownPolicy);
-    await runDaemonInner(foreground, config, startedAt, shutdownPolicy);
+    await removeConfigLeftovers(dkgDir());
+    await runDaemonInner(foreground, config, startedAt, shutdownPolicy, startupStop);
   } catch (err) {
+    // A stop makes the start fail too, and that would end the process with 1 before the stop is done.
+    await startupStop.settled();
     await removeOwnedDaemonRuntimeState().catch(() => {});
     throw err;
+  } finally {
+    process.removeListener('SIGINT', startupStop.run);
+    process.removeListener('SIGTERM', startupStop.run);
   }
 }
 
@@ -1144,6 +1162,7 @@ export async function runDaemonInner(
   config: Awaited<ReturnType<typeof loadConfig>>,
   startedAt: number,
   shutdownPolicy: ShutdownPolicy,
+  startupStop = createStartupStop(shutdownPolicy),
 ): Promise<void> {
   let cleanupOwnedStartupResources: ((error: unknown) => Promise<void>) | undefined;
   try {
@@ -1153,6 +1172,7 @@ export async function runDaemonInner(
       startedAt,
       (cleanup) => { cleanupOwnedStartupResources = cleanup; },
       shutdownPolicy,
+      startupStop,
     );
   } catch (error) {
     await cleanupOwnedStartupResources?.(error);
@@ -1166,6 +1186,7 @@ async function runDaemonInnerWithStartupOwnership(
   startedAt: number,
   registerStartupFailureCleanup: (cleanup: (error: unknown) => Promise<void>) => void,
   shutdownPolicy: ShutdownPolicy,
+  startupStop: ReturnType<typeof createStartupStop>,
 ): Promise<void> {
   // Snapshot peers supply authority-bearing state. Validate explicit operator
   // trust before allocating startup resources; it always wins. Without it an
@@ -1259,6 +1280,7 @@ async function runDaemonInnerWithStartupOwnership(
     await daemonLogFileWriter.shutdown();
   })();
   registerStartupFailureCleanup(startupFailureCleanup(log, cleanupStartup));
+  startupStop.cleanup = cleanupStartup;
 
   function log(msg: string) {
     const line = `[${new Date().toISOString()}] ${msg}`;
@@ -1602,7 +1624,7 @@ async function runDaemonInnerWithStartupOwnership(
     managedOxigraph, runtimeStore, runtimeStoreConfig,
     dataDir: dkgDir(), chainResetMarker: network?.chainResetMarker,
     randomSamplingWalPath: config.randomSampling?.walPath,
-    nodeName: config.name, log,
+    nodeName: config.name, log, signal: startupStop.signal,
   });
 
   // Operational keys from ~/.dkg/wallets.json, or an external signer (chain.signer).
@@ -1846,8 +1868,8 @@ async function runDaemonInnerWithStartupOwnership(
     relayPeers,
     // Only the network file's relays seed an edge without `authorityIndex`:
     // `relayPeers` may carry operator transport relays, which never become
-    // snapshot trust, and `relay: "none"` means no relay is contacted at all.
-    networkRelays: config.relay === "none" ? [] : network?.relays ?? [],
+    // snapshot trust, and with `relay: "none"` no relay is contacted at all.
+    networkRelays: networkRelaysForAuthoritySeed({ relay: config.relay, network, chain: chainBase }, log),
     otherNetworkRelays: otherNetworkRelays.relays,
     networkPeerIsolation: networkPeerIsolationEnabled,
     preferredACKPeerIds: preferredACKPeerIds.length > 0 ? preferredACKPeerIds : undefined,
@@ -1937,6 +1959,7 @@ async function runDaemonInnerWithStartupOwnership(
     localContextGraphAuthorityHistoryStore: protocolStores.localContextGraphAuthorityHistoryStore,
     localContextGraphAuthorityIndexStore: protocolStores.localContextGraphAuthorityIndexStore,
     chainEventLogStore: protocolStores.chainEventLogStore,
+    buyerGrantsFile: buyerGrantsFile(join(dkgDir(), 'marketplace')),
     contextGraphSubscriptionStore: {
       loadAll: async () => dashDb.listContextGraphSubscriptions().map((row) => ({
         id: row.context_graph_id,
@@ -2122,14 +2145,32 @@ async function runDaemonInnerWithStartupOwnership(
   for (const warning of apiExposureWarnings(config)) log(`WARNING: ${warning}`);
   let checkpointAgent: DKGAgent | undefined;
   if (checkpointMode) {
-    checkpointStartup = new PublicCheckpointStartup(async () => {
-      try { await cleanupStartup(); } finally { process.exit(1); }
-    });
+    checkpointStartup = new PublicCheckpointStartup(startupStop.run);
     log(`[bootstrap] ${checkpointMode === 'fresh' ? 'Preparing verified public data' : 'Opening retained native journal'}`);
     checkpointAgent = await checkpointStartup.open(agentConfig, config.publicSnapshotBootstrap!, checkpointMode,
       config.apiPort, config.apiHost, writeApiPort);
   }
-  const agent = checkpointAgent ?? await DKGAgent.create(agentConfig);
+  const creating = checkpointAgent ? Promise.resolve(checkpointAgent) : DKGAgent.create(agentConfig);
+  let agentStarting = false;
+  startupStop.cleanup = async () => {
+    // `create`, and `start` until the network is up, can be in the middle of a migration, and `stop` does nothing
+    // for an agent then. So neither is cut off before the shutdown deadline. The rest of `start` is not waited
+    // for: it begins with dialling the relays one by one, which can take longer than that.
+    log('[shutdown] Asked to stop while starting: waiting for the agent and its store');
+    await creating.then(async (created) => {
+      while (agentStarting && !created.node.isStarted) await new Promise((resolve) => { setTimeout(resolve, 50); });
+      if (checkpointStartup) return; // It puts its agent away itself, in `cleanupStartup`.
+      await created.stop();
+      // The store may hold writes that it has not saved, and `stop` closes it only for an agent that has started.
+      // Not reached for an agent that did not come to rest.
+      await created.store.close();
+    }).catch((err: unknown) => {
+      log(`[shutdown] Agent cleanup error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    await cleanupStartup();
+  };
+  const agent = await creating;
+  await startupStop.settled(); // A stop that came meanwhile is putting this agent away.
   agent.configurePromoteQueue(promoteQueuePolicy);
   const publicSnapshotStore = agent.publicSnapshotStore;
 
@@ -2156,6 +2197,7 @@ async function runDaemonInnerWithStartupOwnership(
       publicSnapshotStore,
       log,
       startupSignal,
+      eventBus: agent.eventBus,
     }),
   });
   // Holds the running async-promote worker lifecycle (PR #3 of the
@@ -2183,7 +2225,7 @@ async function runDaemonInnerWithStartupOwnership(
     // deliberately resolver-less wiring. `publisherLifecycle.state` is late-bound (the runtime starts after
     // this instance is built), which is why this is a closure and not a value — the same pattern
     // the RPC-usage drain above already uses.
-    chainProofCapableForWallet: createAdmissionRecoveryCapabilityProbe(() => publisherLifecycle.state),
+    recoveryProbe: createAdmissionRecoveryCapabilityProbe(() => publisherLifecycle.state),
   });
   // #1828 — one-time idempotent backfill of the durable-admission intent index
   // for VM-publish jobs admitted before it existed. Additive-only (RDF set
@@ -2238,59 +2280,61 @@ async function runDaemonInnerWithStartupOwnership(
     });
   }
 
-  let chatDb: DashboardDB | null = null;
+  // A message can arrive as soon as the messenger is live, and its sender then counts it as delivered.
   agent.onChat((text, senderPeerId, _convId, senderContextGraphId, verifiedContextGraphId, messageId) => {
-    if (chatDb) {
-      // `messageId` is forwarded from the encrypted payload (V11+
-      // senders). `insertChatMessage` uses it as the dedup key
-      // against the `idx_chat_msgid` partial unique index — same
-      // logical message arriving twice on parallel transport paths
-      // (the seq=13 class from the May 2026 soak postmortem) gets
-      // silently dropped on the second insert. The outcome now governs
-      // LOGGING only (ADR-001 removed the bell `chat_message` notification
-      // this block used to fire — chat owns its own unread surface):
-      //   - `'stored'`  — fresh row written, log normally.
-      //   - `'deduped'` — `INSERT OR IGNORE` dropped a duplicate row; log a
-      //                   `(deduped)` line and return (operator already saw
-      //                   the first one).
-      //   - `'failed'`  — `insertChatMessage` threw. We log the failure and
-      //                   fall through to the normal CHAT IN log so the
-      //                   inbound message is still visible to the operator
-      //                   even when persistence failed (the spirit of the
-      //                   Codex PR #534 fix, minus the now-removed notify).
-      let writeOutcome: 'stored' | 'deduped' | 'failed' = 'failed';
-      try {
-        const inserted = chatDb.insertChatMessage({
-          ts: Date.now(),
-          direction: "in",
-          peer: senderPeerId,
-          text,
-          messageId,
-        });
-        writeOutcome = inserted ? 'stored' : 'deduped';
-      } catch (err) {
-        log(
-          `CHAT IN  [${shortId(senderPeerId)}] chat_messages persistence failed (message still logged below): ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-      if (writeOutcome === 'deduped') {
-        const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
-        log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${text}`);
-        return;
-      }
-      // ADR-001: inbound peer chat no longer produces a bell notification —
-      // peer-to-peer chat is a separate surface that owns its own unread
-      // state, and these rows aren't CG-scoped. The message itself is still
-      // persisted via `insertChatMessage` above; we only drop the
-      // bell-pane `chat_message` notification.
+    // `messageId` is forwarded from the encrypted payload (V11+
+    // senders). `insertChatMessage` uses it as the dedup key
+    // against the `idx_chat_msgid` partial unique index — same
+    // logical message arriving twice on parallel transport paths
+    // (the seq=13 class from the May 2026 soak postmortem) gets
+    // silently dropped on the second insert. The outcome now governs
+    // LOGGING only (ADR-001 removed the bell `chat_message` notification
+    // this block used to fire — chat owns its own unread surface):
+    //   - `'stored'`  — fresh row written, log normally.
+    //   - `'deduped'` — `INSERT OR IGNORE` dropped a duplicate row; log a
+    //                   `(deduped)` line and return (operator already saw
+    //                   the first one).
+    //   - `'failed'`  — `insertChatMessage` threw. We log the failure and
+    //                   fall through to the normal CHAT IN log so the
+    //                   inbound message is still visible to the operator
+    //                   even when persistence failed (the spirit of the
+    //                   fix in PR #534, minus the now-removed notify).
+    let writeOutcome: 'stored' | 'deduped' | 'failed' = 'failed';
+    try {
+      const inserted = dashDb.insertChatMessage({
+        ts: Date.now(),
+        direction: "in",
+        peer: senderPeerId,
+        text,
+        messageId,
+      });
+      writeOutcome = inserted ? 'stored' : 'deduped';
+    } catch (err) {
+      log(
+        `CHAT IN  [${shortId(senderPeerId)}] chat_messages persistence failed (message still logged below): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     }
+    if (writeOutcome === 'deduped') {
+      const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
+      log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${peerTextLine(text)}`);
+      return;
+    }
+    // ADR-001: inbound peer chat no longer produces a bell notification —
+    // peer-to-peer chat is a separate surface that owns its own unread
+    // state, and these rows aren't CG-scoped. The message itself is still
+    // persisted via `insertChatMessage` above; we only drop the
+    // bell-pane `chat_message` notification.
     const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
-    log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${text}`);
+    log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${peerTextLine(text)}`);
   });
 
+  // Connected node-UI SSE dashboard clients, which the /api/events handler further down adds.
+  const sseClients = createDaemonSseRegistry();
+
   // Register before network startup: approvals can arrive as soon as the messenger is live.
+  registerJoinNotifications({ eventBus: agent.eventBus, dashboard: dashDb, broadcast: sseBroadcast, emitNotification });
   registerProjectSyncedReadinessPersistence({
     agent,
     store: dashDb,
@@ -2299,7 +2343,14 @@ async function runDaemonInnerWithStartupOwnership(
   // Metadata may arrive after subscribe-time readiness attempts finish.
   registerJoinMetadataEmptyVmSettlement({ agent, dashboard: dashDb, log });
 
-  await agent.start();
+  await startupStop.settled(); // Nothing waits for a start that begins after the stop.
+  agentStarting = true;
+  try {
+    await agent.start({ signal: startupStop.signal });
+  } finally {
+    agentStarting = false;
+  }
+  await startupStop.settled();
   void recoverApprovedMemberReadinessAtStartup({ agent, dashboard: dashDb, log })
     .catch((error) => log(`[warn] Startup approved-member readiness recovery failed: ${String(error)}`));
   if (checkpointStartup) {
@@ -2630,7 +2681,6 @@ async function runDaemonInnerWithStartupOwnership(
 
   // --- Dashboard DB + Metrics ---
 
-  chatDb = dashDb;
   log("Dashboard DB initialized at " + join(dkgDir(), "node-ui.db"));
 
   // Redactor for the copy of each record that LEAVES the node. The local path
@@ -2762,10 +2812,6 @@ async function runDaemonInnerWithStartupOwnership(
     },
   };
 
-  // Connected node-UI SSE dashboard clients. Declared here (before the metrics
-  // collector) so the presence gate below can consult it; the /api/events
-  // handler further down populates it.
-  const sseClients = createDaemonSseRegistry();
   const detachedHttpResponses = createDaemonDetachedResponseRegistry();
 
   // Metrics presence gate (#1066 Item 1): the metric COUNT getters are
@@ -2840,7 +2886,7 @@ async function runDaemonInnerWithStartupOwnership(
         error: `Telemetry streaming is not available for ${networkKey} (no syslog endpoint configured)`,
       };
     }
-    const autoUpdateEnabled = config.autoUpdate?.enabled ?? false;
+    const autoUpdateEnabled = daemonState.autoUpdateEnabled;
     const result = daemonLogController.startExporter(mode, () => {
       const worker = new LogPushWorker({
         host: syslogEndpoint.host,
@@ -3003,13 +3049,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   // Track publishes via KC_PUBLISHED event (covers GossipSub-received publishes)
   agent.eventBus.on(DKGEvent.KC_PUBLISHED, (data: any) => {
-    const ctx = createOperationContext("publish");
-    const kaId = data.kaId != null ? String(data.kaId) : undefined;
-    tracker.start(ctx, {
-      contextGraphId: data.contextGraphId,
-      details: { kaId, source: "gossipsub" },
-    });
-    tracker.complete(ctx, { tripleCount: data.tripleCount });
+    trackPublishedOperation(tracker, data);
     try {
       // ADR-001: the raw `kc_published` bell notification is removed — it
       // fired for ANY CG overheard on gossip (not just the user's), the
@@ -3074,8 +3114,6 @@ async function runDaemonInnerWithStartupOwnership(
   });
 
   // SSE (Server-Sent Events) broadcast: real-time push to connected UI clients.
-  // `sseClients` is declared earlier (by the metrics collector) so the metrics
-  // presence gate can consult it.
   function sseBroadcast(event: string, payload: Record<string, unknown>) {
     const data = JSON.stringify(payload);
     const msg = `event: ${event}\ndata: ${data}\n\n`;
@@ -3100,86 +3138,6 @@ async function runDaemonInnerWithStartupOwnership(
       type: event.type,
     });
   }
-
-  agent.eventBus.on(DKGEvent.JOIN_REQUEST_RECEIVED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_request",
-        title: "Join request received",
-        message: `${data.agentName ?? shortId(data.agentAddress)} wants to join project ${shortId(data.contextGraphId)}`,
-        source: "access-control",
-        // R2-1: the scoping key MUST be on the top-level `context_graph_id`
-        // column (not only in `meta`) — the scoped read filters on the column
-        // (getNotificationsForContextGraphs), so without this the row is NULL-
-        // scoped and dropped from the bell entirely.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-          agentName: data.agentName,
-        }),
-      });
-      sseBroadcast("join_request", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-        agentName: data.agentName,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_request" });
-    } catch {
-      /* never crash */
-    }
-  });
-
-  agent.eventBus.on(DKGEvent.JOIN_APPROVED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_approved",
-        title: "Join approved",
-        message: `You have been approved to join project ${shortId(data.contextGraphId)}`,
-        source: "access-control",
-        // R2-1: top-level scoping column so the scoped read returns it.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-        }),
-      });
-      sseBroadcast("join_approved", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_approved" });
-    } catch {
-      /* never crash */
-    }
-  });
-
-  agent.eventBus.on(DKGEvent.JOIN_REJECTED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_rejected",
-        title: "Join request rejected",
-        message: `Your request to join project ${shortId(data.contextGraphId)} was declined by the curator.`,
-        source: "access-control",
-        // R2-1: top-level scoping column so the scoped read returns it.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-        }),
-      });
-      sseBroadcast("join_rejected", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_rejected" });
-    } catch {
-      /* never crash */
-    }
-  });
 
   agent.eventBus.on(DKGEvent.PROJECT_SYNCED, (data: any) => {
     try {
@@ -3573,10 +3531,7 @@ async function runDaemonInnerWithStartupOwnership(
       // handler (below) so it only fires after rate-limit, admission, and auth
       // have accepted the request — a rejected/unauthenticated request cannot
       // open the store-metrics gate.
-      const handled = await handleNodeUIRequest(req, res, reqUrl, dashDb, nodeUiStaticDir, undefined, metricsCollector, uiToken, memoryManager, llmSettings, telemetrySettings, resolveCorsOrigin(req, corsAllowed), relayStatsProvider, () => metricsPresence.mark(), canAdministerNode(authentication));
-      if (handled) return;
-
-      await handleRequest({
+      await dispatchDaemonRequest({
         req,
         res,
         authentication,
@@ -3618,6 +3573,11 @@ async function runDaemonInnerWithStartupOwnership(
         marketplaceSeller: marketplaceSeller?.seller,
         emitMemoryGraphChanged,
         emitNotification,
+        requestShutdown: () => { void shutdown(0); },
+      }, {
+        url: reqUrl, staticDir: nodeUiStaticDir, metricsCollector, uiToken, llmSettings,
+        telemetrySettings, corsOrigin: resolveCorsOrigin(req, corsAllowed), relayStatsProvider,
+        markMetricsConsumer: () => metricsPresence.mark(),
       });
     } catch (err: any) {
       // Single top-level error→HTTP mapping (in http-utils.ts
@@ -3687,6 +3647,7 @@ async function runDaemonInnerWithStartupOwnership(
   log(`Node UI: http://${apiHost}:${boundPort}/ui`);
   log('Node is running. Use "dkg status" or "dkg peers" to interact.');
   startPostApiPublishing();
+  resumeOpenClawConnect(config, bridgeAuthToken, { log });
 
   // Graceful shutdown — wrapped with a hard wall-clock timeout so a deadlock in
   // any of the cleanup awaits below (notably `agent.stop()` when in-flight sync

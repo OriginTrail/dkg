@@ -54,7 +54,7 @@ export function classifyQueryScope(
     // The trust rewrite runs only on verifiable memory, and only above the floor.
     min_trust: view === 'vm' && typeof minTrust === 'number' && minTrust > TrustLevel.SelfAttested ? 'true' : 'false',
     // Only the legacy route reads private partitions.
-    private: route === 'legacy' && options?.includePrivate === true ? 'true' : 'false',
+    private: route === 'legacy' && options?.includePrivate ? 'true' : 'false',
   };
 }
 

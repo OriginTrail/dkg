@@ -1194,6 +1194,35 @@ describe('createSwmAckQuorum: direct members', () => {
   });
 });
 
+// A share's caller learns which Cores applied it, on a later send as on the
+// first (`shareHolderAcceptNoter` in `swm/relay-only-share-routes.ts`).
+describe('createSwmAckQuorum: onAcked reports each member that acknowledges', () => {
+  it('reports an expected member once, not a pre-acknowledged, dropped or unknown one, and survives a callback that throws', () => {
+    const acked: string[] = [];
+    const q = makeQuorum();
+    q.track({
+      shareOperationId: 'op-acked',
+      cgId: 'cg-1',
+      expectedMembers: ['before', 'gone', 'core-1', 'core-2'],
+      preAckedFromSubstrate: ['before'],
+      payload: PAYLOAD,
+      enumerationSource: 'none',
+      quorumThreshold: 1,
+      onAcked: (peerId) => {
+        acked.push(peerId);
+        throw new Error('caller failed');
+      },
+    });
+    q.dropPeer('op-acked', 'gone');
+    for (const peerId of ['before', 'gone', 'stranger', 'core-1', 'core-1']) q.onAck('op-acked', peerId);
+    expect(acked).toEqual(['core-1']);
+    q.onAck('op-acked', 'core-2');
+    expect(q.inspect('op-acked'), 'every member has it').toBeUndefined();
+    q.onAck('op-acked', 'core-2');
+    expect(acked).toEqual(['core-1', 'core-2']);
+  });
+});
+
 // A share's tracking hands the members it still waits for to its caller when it
 // ends: a root write that a member declined for now is then offered to that
 // member again (`swm/pending-root-shares.ts`), past the hard deadline.
@@ -1323,5 +1352,58 @@ describe('createSwmAckQuorum: onEnded hands over the members still waited for', 
     expect(() => q.dropPeer('op-throws', 'only')).not.toThrow();
     expect(ended).toEqual([[]]);
     expect(q.stats()).toMatchObject({ pending: 0, deadlineExpired: 1 });
+  });
+});
+
+describe('createSwmAckQuorum: refusals of a share the author catalog carries', () => {
+  function carried(shareOperationId: string, expectedMembers: string[], carriedByCatalog = true) {
+    return {
+      shareOperationId, cgId: 'cg-1', expectedMembers, payload: PAYLOAD,
+      enumerationSource: 'topic-subscribers' as const, carriedByCatalog,
+    };
+  }
+
+  it('drops a refusing member from the count, and ends quietly when nobody is left', () => {
+    const q = makeQuorum();
+    q.track(carried('op-1', ['a', 'b']));
+    q.noteRefused('op-1', 'a');
+    expect(q.inspect('op-1')?.expectedMembers).toEqual(['b']);
+    q.noteRefused('op-1', 'b');
+    expect(q.stats()).toEqual({ tracked: 1, completed: 0, watchdogFired: 0, deadlineExpired: 0, pending: 0 });
+  });
+
+  it('completes on the members that took it once the others refused', () => {
+    const q = makeQuorum();
+    q.track(carried('op-1', ['a', 'b']));
+    q.onAck('op-1', 'a');
+    q.noteRefused('op-1', 'a');
+    expect(q.inspect('op-1')?.expectedMembers).toEqual(['a', 'b']);
+    q.noteRefused('op-1', 'b');
+    expect(q.stats()).toMatchObject({ completed: 1, pending: 0 });
+  });
+
+  it('expects a member that refused again only after the fan-out asks it again, and only for that graph', () => {
+    let now = 1_000;
+    const q = makeQuorum({ now: () => now });
+    q.track(carried('op-1', ['a', 'b']));
+    q.noteRefused('op-1', 'a');
+
+    q.track(carried('op-2', ['a', 'b']));
+    expect(q.inspect('op-2')?.expectedMembers).toEqual(['b']);
+    q.track({ ...carried('op-3', ['a']), cgId: 'cg-2' });
+    expect(q.inspect('op-3')?.expectedMembers).toEqual(['a']);
+    q.track(carried('op-4', ['a'], false));
+    expect(q.inspect('op-4')?.expectedMembers).toEqual(['a']);
+
+    now += 2 * 60_000;
+    q.track(carried('op-5', ['a', 'b']));
+    expect(q.inspect('op-5')?.expectedMembers).toEqual(['a', 'b']);
+  });
+
+  it('changes nothing for a share the catalog does not carry', () => {
+    const q = makeQuorum();
+    q.track(carried('op-1', ['a'], false));
+    q.noteRefused('op-1', 'a');
+    expect(q.inspect('op-1')?.expectedMembers).toEqual(['a']);
   });
 });

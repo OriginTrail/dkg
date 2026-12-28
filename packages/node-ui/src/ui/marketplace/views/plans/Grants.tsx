@@ -15,6 +15,7 @@ import { marketplaceApi } from '../../api/client.js';
 import type { Consent, ConsentSigned, Grant } from '../../api/types.js';
 import { fmtAt, fmtHex, fmtTrac, tracOfWei, weiOfTrac } from '../../amounts.js';
 import { ErrorCard, useLoad } from '../../shared.js';
+import { AccountsPending, useAccountsReload } from '../../parts/accounts.js';
 import { Consequence } from '../../parts/Confirm.js';
 import { CopyButton } from '../../parts/CopyButton.js';
 import { Facts } from '../../parts/Item.js';
@@ -146,6 +147,7 @@ function GrantForm({ accounts, initial, onDone, onCancel }: {
 
 export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[]; epoch: number }): React.ReactElement {
   const a = useLoad(() => marketplaceApi.accounts());
+  useAccountsReload(a);
   const [form, setForm] = useState<{ edit?: Given } | null>(null);
   const [removing, setRemoving] = useState<Given | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -178,7 +180,8 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
         {form && <GrantForm key={form.edit ? `${form.edit.accountId}:${form.edit.buyer}` : 'new'} accounts={ownedAccounts} initial={form.edit}
           onCancel={() => setForm(null)} onDone={() => { setForm(null); a.reload(); }} />}
         {a.err && !a.data ? <ErrorCard err={a.err} onRetry={a.reload} /> : null}
-        {a.data && given.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.given.none">{copy('grants.given.none')}</div>}
+        {a.data && <AccountsPending answer={a.data} />}
+        {a.data && !a.data.accountsPending && given.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.given.none">{copy('grants.given.none')}</div>}
         {a.data && given.length > 0 && (
           <div className="ds-table-scroll">
             <table className="data-table mkt-rows">

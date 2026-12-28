@@ -1240,7 +1240,7 @@ describe('GraphSetIndexStore', () => {
     }
   });
 
-  it('restarts an in-flight refresh when a local write lands during the scan', async () => {
+  it('keeps an in-flight refresh, with the written graph in it, when a local write lands during the scan', async () => {
     const inner = new OxigraphStore();
     await inner.insert([q('did:dkg:context-graph:before')]);
     const counting = new CountingStore(inner);
@@ -1259,7 +1259,46 @@ describe('GraphSetIndexStore', () => {
     await expect(listed).resolves.toEqual(
       expect.arrayContaining(['did:dkg:context-graph:before', 'did:dkg:context-graph:after']),
     );
-    expect(counting.listGraphsCalls).toBe(2);
+    expect(counting.listGraphsCalls).toBe(1);
+  });
+
+  it('finishes with one scan although writes overlap it, with the graphs written meanwhile', async () => {
+    const inner = new OxigraphStore();
+    await inner.insert([q('did:dkg:context-graph:kept'), q('did:dkg:context-graph:dropped')]);
+    const counting = new CountingStore(inner);
+    const store = new GraphSetIndexStore(counting);
+    // The answer of the scan is older than the writes that end before the scan does.
+    const scan = counting.listGraphs.bind(counting);
+    let scans = 0;
+    counting.listGraphs = async (options) => {
+      const graphs = await scan(options);
+      scans += 1;
+      if (scans > 20) throw new Error('the listing never ends');
+      await store.insert([q(`did:dkg:context-graph:during-${scans}`)]);
+      await store.dropGraph('did:dkg:context-graph:dropped');
+      return graphs;
+    };
+
+    expect([...await store.listGraphs()].sort()).toEqual([
+      'did:dkg:context-graph:during-1', 'did:dkg:context-graph:kept',
+    ]);
+    expect(scans).toBe(1);
+  });
+
+  it('scans again while a write that names no graphs overlaps', async () => {
+    const counting = new CountingStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(counting);
+    const scan = counting.listGraphs.bind(counting);
+    let scans = 0;
+    counting.listGraphs = async (options) => {
+      const graphs = await scan(options);
+      scans += 1;
+      if (scans <= 3) await store.update(`INSERT DATA { GRAPH <did:dkg:context-graph:opaque-${scans}> { <urn:s> <urn:p> "v" } }`);
+      return graphs;
+    };
+
+    expect(await store.listGraphs()).toHaveLength(3);
+    expect(scans).toBe(4);
   });
 
   it('restarts an in-flight refresh when a deferred SPARQL mutation lands during the scan', async () => {

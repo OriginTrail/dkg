@@ -3,10 +3,10 @@ import { ApiClient } from '../api-client.js';
 import type { ActionOpts } from '../cli-helpers.js';
 import { parseOptionalPositiveInteger } from '../cli-option-parsers.js';
 import { parseJobListPagingOptions, readJobList } from '../job-list-paging.js';
-import { printAsyncJobFailure, printClearJobFailure } from './async-job-failure.js';
+import { printAsyncJobFailure, printClearJobFailure, printShareFailure } from './async-job-failure.js';
 import { requiredContextGraphId, subGraphName, parseShareJobStates, SHARE_JOB_STATES, addContextGraphOption, addSubGraphOption } from './knowledge-asset-options.js';
 import { printJsonOrObject, printPendingCatalogHandoff, assertSharePromotedContent } from './knowledge-asset-render.js';
-import { runAction, publishNextCommand } from './knowledge-asset-action.js';
+import { runAction, publishNextCommand, shareCommand } from './knowledge-asset-action.js';
 
 export function registerKnowledgeAssetShareCommands(kaCmd: Command): void {
   addSubGraphOption(addContextGraphOption(
@@ -33,7 +33,7 @@ export function registerKnowledgeAssetShareCommands(kaCmd: Command): void {
       if (result.shareOperationId) console.log(`  Share op:       ${result.shareOperationId}`);
       printPendingCatalogHandoff(result);
       if (result.publishReady === true) console.log(`  Next:           ${publishNextCommand(name, contextGraphId, opts)}`);
-    }));
+    }, (err) => printShareFailure(err, name, () => shareCommand(name, requiredContextGraphId(opts), opts))));
 
   addSubGraphOption(addContextGraphOption(
     kaCmd

@@ -18,6 +18,7 @@
  * persist, how is it rebuilt). Nothing here is persisted, and the persisted job shape
  * (`lift-job-types.ts`) stays free of derived fields.
  */
+import { recoveryBinding } from './chain-proof-binding.js';
 import {
   compareAcceptedJobs,
   getLiftJobTransactionEvidence,
@@ -41,7 +42,8 @@ import type {
 // Type-only, and erased at emit — the reverse edge (types importing `LiftJobRetryProjection`
 // from here) is type-only too, so nothing circular survives into the JavaScript. The verdict
 // vocabulary stays defined once, beside the resolver contract that produces it.
-import type { AsyncLiftChainProofResolution, AsyncLiftLastChainCheck } from './async-lift-publisher-types.js';
+import { LOOKUP_UNAVAILABLE } from './async-lift-publisher-types.js';
+import type { AsyncLiftChainProofResolution, AsyncLiftLastChainCheck, RecoveryProbe, RecoveryAssessment } from './async-lift-publisher-types.js';
 
 /**
  * Might a transaction have been submitted for this job? Keyed on persisted EVIDENCE, never on the
@@ -347,50 +349,40 @@ export function needsPendingTransactionOverride(job: PersistedLiftJob): boolean 
  * could settle). This answers whether the components that would ask and act are wired up, per
  * WALLET and per OPERATION, because both narrow what can actually be settled.
  *
- * 3825614002 — a publisher instance has a ROLE, and the role is now named and chosen ONCE, at
- * construction. It used to be inferred inside the decision method from which collaborators
- * happened to be installed, so the same oracle meant different things depending on whether a
- * resolver sat beside it and a reader had to reconstruct constructor combinations to know which.
+ * The role is fixed at construction. Admission delegates to the runtime that owns recovery.
  */
 export type HeldJobSettlementCapability = (
-  job: PersistedFailedJob,
+  job: Pick<PersistedLiftJob, 'request'>,
   walletId: string,
   operationKind: 'create' | 'update' | undefined,
-) => boolean;
+) => RecoveryAssessment;
 
 /** Neither a local lane nor an oracle: this instance genuinely has no automatic exit to offer. */
-export const NO_HELD_JOB_SETTLEMENT: HeldJobSettlementCapability = () => false;
+export const NO_HELD_JOB_SETTLEMENT: HeldJobSettlementCapability = () => ({ available: false });
 
 /**
- * The ADMISSION role: this instance holds no resolvers of its own and runs no scheduler, but it is
- * the one that answers clients. It therefore asks the lane that would actually do the work, and
- * that oracle IS the answer — not a narrowing of local wiring it does not have. Consulting a
- * named-recovery resolver here would ask this instance about a collaborator only the runtime has.
+ * Admission asks the live resolver owner. This instance runs no scheduler of its own.
  */
 export function delegatedHeldJobSettlement(
-  capableForWallet: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean,
+  capableForWallet: RecoveryProbe,
 ): HeldJobSettlementCapability {
-  return (_job, walletId, operationKind) => capableForWallet(walletId, operationKind);
+  return (job, walletId, operationKind) => capableForWallet(walletId, operationKind, recoveryBinding(job));
 }
 
 /**
  * The RUNTIME role: this instance owns the lane. An oracle, when present, narrows the answer per
  * wallet and operation; the local wiring still has to be complete on top of that.
  *
- * r12 (3813505773) — a named job needs the named recovery resolver whatever its kind. The create
- * case looks exempt because the absence release is create-only and needs nothing but the reset, but
- * that is only ONE of its outcomes: if the transaction MINED, settling it means building canonical
- * evidence and repairing the lifecycle, which is exactly what that resolver does. Without it a
- * mined create is held forever while the response promised convergence.
+ * Named jobs need canonical evidence and lifecycle repair on a mined create or update.
  */
 export function localHeldJobSettlement(options: {
-  readonly capableForWallet?: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean;
+  readonly capableForWallet?: RecoveryProbe;
   readonly hasNamedRecoveryResolver: boolean;
 }): HeldJobSettlementCapability {
   return (job, walletId, operationKind) => {
-    if (options.capableForWallet && !options.capableForWallet(walletId, operationKind)) return false;
-    if (!isKnowledgeAssetVmPublishJobRequest(job.request)) return true;
-    return options.hasNamedRecoveryResolver;
+    const capability = options.capableForWallet?.(walletId, operationKind, recoveryBinding(job)) ?? { available: true };
+    if (!capability.available) return capability;
+    return { available: !isKnowledgeAssetVmPublishJobRequest(job.request) || options.hasNamedRecoveryResolver };
   };
 }
 
@@ -400,7 +392,7 @@ export function localHeldJobSettlement(options: {
  */
 export function resolveHeldJobSettlementCapability(wiring: {
   readonly hasChainProofResolver: boolean;
-  readonly capableForWallet?: (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean;
+  readonly capableForWallet?: RecoveryProbe;
   readonly hasNamedRecoveryResolver: boolean;
 }): HeldJobSettlementCapability {
   if (!wiring.hasChainProofResolver) {
@@ -569,14 +561,15 @@ export type LiftJobRetryBlockerCode =
 
 export interface LiftJobRetryBlocker {
   readonly code: LiftJobRetryBlockerCode;
-  /** Fixed text for the code: what is wrong, and what an operator can and cannot do about it. */
+  /** Only emitted with recovery_not_configured. */
+  readonly lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number];
   readonly summary: string;
   /** Held job with an incomplete record: EVERY gap, in the order the headline code was chosen. */
   readonly missing?: readonly HeldRecoveryGap[];
   /**
    * `chain_recheck_pending` only, and only when the publisher runtime that runs the re-checks holds an
    * observation for this exact incarnation (GH#2945): the latest re-check that did not settle the job.
-   * Never derived from the record, so it is attached by the daemon, not by {@link describeHeldBlocker}.
+   * Never derived from the record, so it is attached by the daemon, not by {@link heldRetryDecision}.
    */
   readonly lastCheck?: AsyncLiftLastChainCheck;
 }
@@ -672,20 +665,31 @@ function blockerOf(code: LiftJobRetryBlockerCode, missing?: readonly HeldRecover
   return { code, summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY[code], ...(missing ? { missing } : {}) };
 }
 
-/**
- * Why a held job is held, from its record and — when the caller can say — this node's recovery
- * capability. An incomplete record is named by its gaps whatever the node could do; a complete one
- * is `recovery_not_configured` or `chain_recheck_pending` by the capability. With no capability
- * supplied, a complete record gets no blocker rather than a guess.
- */
-export function describeHeldBlocker(
+type HeldDecisionBlocker = Omit<LiftJobRetryBlocker, 'code' | 'lookupUnavailable'> & (
+  | { readonly code: 'recovery_not_configured'; readonly lookupUnavailable?: typeof LOOKUP_UNAVAILABLE[number] }
+  | { readonly code: Exclude<LiftJobRetryBlockerCode, 'recovery_not_configured'>; readonly lookupUnavailable?: never }
+);
+
+/** Admission and detail use one assessment. Missing evidence wins even on a capable runtime. */
+export function heldRetryDecision(
   job: PersistedFailedJob,
-  canSettleHeldJob: ((job: PersistedFailedJob) => boolean) | undefined,
-): LiftJobRetryBlocker | undefined {
+  assess: ((job: PersistedFailedJob) => RecoveryAssessment) | undefined,
+): { retryable: boolean; blocker?: HeldDecisionBlocker } {
   const exit = describeAutomaticRecoveryExit(job);
-  if (!exit.exit) return blockerOf(HELD_GAP_BLOCKER[exit.gaps[0]], exit.gaps);
-  if (!canSettleHeldJob) return undefined;
-  return blockerOf(canSettleHeldJob(job) ? 'chain_recheck_pending' : 'recovery_not_configured');
+  if (!exit.exit) {
+    const code = HELD_GAP_BLOCKER[exit.gaps[0]];
+    return { retryable: false, blocker: { code, summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY[code], missing: exit.gaps } };
+  }
+  if (!assess) return { retryable: false };
+  const assessment = assess(job);
+  if (assessment.available) return { retryable: true, blocker: {
+    code: 'chain_recheck_pending', summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY.chain_recheck_pending,
+  } };
+  const reason = LOOKUP_UNAVAILABLE.find(value => value === assessment.lookupUnavailable);
+  return { retryable: false, blocker: {
+    code: 'recovery_not_configured', summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY.recovery_not_configured,
+    ...(reason ? { lookupUnavailable: reason } : {}),
+  } };
 }
 
 /**
@@ -779,7 +783,7 @@ export function describeRetryProjection(
      * exist")? Only a held job with a COMPLETE record consults it. Omitted, such a job gets no
      * blocker rather than a guess, and the projection keeps the two keys it always had.
      */
-    readonly canSettleHeldJob?: (job: PersistedFailedJob) => boolean;
+    readonly canSettleHeldJob?: (job: PersistedFailedJob) => RecoveryAssessment;
   },
 ): LiftJobRetryProjection {
   const autoRetryEligible = isAutomaticallyRetryableLiftJob(job, options)
@@ -798,14 +802,14 @@ function describeRetryAction(
   autoRetryEligible: boolean,
   options: {
     readonly autoRetryEnabled: boolean;
-    readonly canSettleHeldJob?: (job: PersistedFailedJob) => boolean;
+    readonly canSettleHeldJob?: (job: PersistedFailedJob) => RecoveryAssessment;
   },
 ): { waitingReason?: LiftJobRetryWaitingReason; blocker?: LiftJobRetryBlocker } {
   switch (action) {
     case 'blocked_recovery':
       return { waitingReason: 'recovery' };
     case 'blocked_pending_chain_proof': {
-      const blocker = describeHeldBlocker(job, options.canSettleHeldJob);
+      const { blocker } = heldRetryDecision(job, options.canSettleHeldJob);
       return { waitingReason: 'pending_chain_proof', ...(blocker ? { blocker } : {}) };
     }
     case 'skip_exhausted':
@@ -824,6 +828,11 @@ function describeRetryAction(
       return unhandled;
     }
   }
+}
+
+/** Why a job still in flight does not move: recovery could not settle it, and it has no retry to wait for. */
+export function inFlightRetryBlocker(lastCheck: AsyncLiftLastChainCheck): LiftJobRetryBlocker {
+  return { ...blockerOf('chain_recheck_pending'), lastCheck };
 }
 
 /**

@@ -16,12 +16,32 @@
  */
 
 import { resolve } from 'node:path';
+import { raceStoreWorkAgainstAbort } from '../abortable-store-work-lifecycle.js';
 import { compareCodePoint, parseReadGraphIri } from '@origintrail-official/dkg-core';
 import type { TripleStoreConfig } from '../triple-store-composition.js';
 import { workingMemoryIdentityRule, type ReadGraphRegistrySnapshot, type WorkingMemoryIdentityRule } from './membership.js';
 import type { ReadGraphModes, ViewSemanticsSettings } from './settings.js';
 import type { ReadGraphRegistryFact } from './registry-recognition.js';
 import { readGraphLifecycleState, type ReadGraphStateMirror, type ReadGraphStateRow } from './state.js';
+
+interface GraphQueue {
+  tail?: Promise<void>;
+  revision: number;
+  writers: number;
+  observers: number;
+}
+
+type ObservationResult<T> = { readonly overlapped: true } | {
+  readonly overlapped: false;
+  readonly revision: number;
+  readonly value: T;
+  underLock<R>(commit: () => Promise<R>): Promise<R | undefined>;
+};
+
+/** One check shares a graph revision across its independently retried reads. */
+export interface ReadGraphObservation {
+  attempt<T>(read: (guard: () => void, revision: number) => Promise<T>, signal?: AbortSignal): Promise<ObservationResult<T>>;
+}
 
 /**
  * Locks per read graph. A caller takes the locks of every read graph it works
@@ -30,9 +50,17 @@ import { readGraphLifecycleState, type ReadGraphStateMirror, type ReadGraphState
  * cycle. Locks are held until the work settles, whether it succeeds or not.
  */
 export class ReadGraphLocks {
-  private readonly tails = new Map<string, Promise<void>>();
-  /** Only active optimistic reads retain bookkeeping for a graph. */
-  private readonly observations = new Map<string, Set<{ overlapped: boolean }>>();
+  private readonly queues = new Map<string, GraphQueue>();
+
+  private queue(readGraph: string): GraphQueue {
+    let queue = this.queues.get(readGraph);
+    if (!queue) this.queues.set(readGraph, queue = { revision: 0, writers: 0, observers: 0 });
+    return queue;
+  }
+
+  private retire(readGraph: string, queue: GraphQueue): void {
+    if (!queue.tail && !queue.observers) this.queues.delete(readGraph);
+  }
 
   async withLocks<T>(readGraphs: Iterable<string>, work: () => Promise<T>): Promise<T> {
     const order = [...new Set(readGraphs)].sort(compareCodePoint);
@@ -45,44 +73,111 @@ export class ReadGraphLocks {
     }
   }
 
-  /** Whether a caller holds the lock of a read graph or waits for it. */
-  isLocked(readGraph: string): boolean {
-    return this.tails.has(readGraph);
+  /**
+   * Serialize a read-only view sample with writers without invalidating the
+   * full check's completed probes. Callers that can mark a row dirty must
+   * use withLocks, even when they normally only read.
+   */
+  async withReadOnlyLock<T>(readGraph: string, sample: () => Promise<T>): Promise<T> {
+    const release = await this.acquire(readGraph, false);
+    try {
+      return await sample();
+    } finally {
+      release();
+    }
   }
 
-  /**
-   * Observe work without taking its lock. A held or queued lock skips work;
-   * any request during work invalidates its result, even if it finishes first.
-   * Each observation owns its bookkeeping until work settles, including throws.
-   */
+  /** Whether a caller holds the lock of a read graph or waits for it. */
+  isLocked(readGraph: string): boolean {
+    return this.queues.get(readGraph)?.tail !== undefined;
+  }
+
+  /** A waiting writer invalidates an unlocked read immediately. Once the
+   * checker holds the lock, only earlier holders can have changed the data. */
+  async observeScope<T>(readGraph: string, work: (scope: ReadGraphObservation) => Promise<T>): Promise<T> {
+    const queue = this.queue(readGraph);
+    queue.observers++;
+    let live = true;
+    const attempt = async <V>(read: (guard: () => void, revision: number) => Promise<V>, signal?: AbortSignal): Promise<ObservationResult<V>> => {
+      // Wait for queued writes. A read-only sampler cannot change a probe.
+      if (!live) return { overlapped: true };
+      signal?.throwIfAborted();
+      // Cancellation retires this reader only. The writer still owns its lock.
+      if (queue.writers && queue.tail) {
+        try {
+          await raceStoreWorkAgainstAbort(queue.tail, signal);
+        } finally {
+          signal?.throwIfAborted();
+        }
+      }
+      if (!live || queue.writers) return { overlapped: true };
+      const { revision } = queue;
+      const unchanged = () => live && queue.revision === revision;
+      const stale = Symbol();
+      const guard = () => {
+        signal?.throwIfAborted();
+        if (queue.writers || !unchanged()) throw stale;
+      };
+      try {
+        const value = await read(guard, revision);
+        guard();
+        return {
+          overlapped: false, value, revision,
+          underLock: async (commit) => {
+            // No await between validating the revision and reserving the
+            // single graph. withLocks calls acquire synchronously, and acquire
+            // installs the tail before yielding. Recheck for a closed scope
+            // at callback entry, without rejecting writers queued behind us.
+            signal?.throwIfAborted();
+            if (queue.writers || !unchanged()) return undefined;
+            return this.withLocks([readGraph], async () => {
+              signal?.throwIfAborted();
+              return unchanged() ? commit() : undefined;
+            });
+          },
+        };
+      } catch (error) {
+        if (error !== stale) throw error;
+        return { overlapped: true };
+      }
+    };
+    try {
+      return await work({ attempt });
+    } finally {
+      live = false;
+      queue.observers--;
+      this.retire(readGraph, queue);
+    }
+  }
+
+  /** The original one-shot API skips a busy graph and passes no arguments. */
   async observe<T>(readGraph: string, work: () => Promise<T>): Promise<
     { readonly overlapped: true } | { readonly overlapped: false; readonly value: T }
   > {
     if (this.isLocked(readGraph)) return { overlapped: true };
-    let active = this.observations.get(readGraph);
-    if (!active) this.observations.set(readGraph, active = new Set());
-    const observation = { overlapped: false };
-    active.add(observation);
-    try {
-      const value = await work();
-      return observation.overlapped ? { overlapped: true } : { overlapped: false, value };
-    } finally {
-      active.delete(observation);
-      if (active.size === 0) this.observations.delete(readGraph);
-    }
+    return this.observeScope(readGraph, async (scope) => {
+      const result = await scope.attempt(() => work());
+      return result.overlapped ? result : { overlapped: false, value: result.value } as const;
+    });
   }
 
-  private async acquire(readGraph: string): Promise<() => void> {
-    for (const observation of this.observations.get(readGraph) ?? []) observation.overlapped = true;
-    const previous = this.tails.get(readGraph) ?? Promise.resolve();
+  private async acquire(readGraph: string, writer = true): Promise<() => void> {
+    const queue = this.queue(readGraph);
+    const previous = queue.tail ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>((done) => { release = done; });
     const tail = previous.then(() => held);
-    this.tails.set(readGraph, tail);
+    queue.tail = tail;
+    if (writer) queue.writers++;
     await previous;
     return () => {
+      if (writer) {
+        queue.writers--;
+        queue.revision++;
+      }
       release();
-      if (this.tails.get(readGraph) === tail) this.tails.delete(readGraph);
+      if (queue.tail === tail) delete queue.tail;
+      this.retire(readGraph, queue);
     };
   }
 }
@@ -134,14 +229,34 @@ export class InMemoryReadGraphStateMirror implements ReadGraphStateMirror {
   }
 }
 
+/** For how long a registry is watched once the store was found done with a write given up on. */
+const REGISTRY_WATCH_MS = 60_000;
+
 /**
  * The registry snapshots of context graphs, as the layer last read or
  * recognized them, with the registry facts they come from when the layer
  * read those.
+ *
+ * A registry is unread ({@link isUnread}) once a write may have changed it and
+ * the reading after that write failed, until a later reading succeeds. A
+ * write that the node gave up on may still change it after it was read: the
+ * store can have it waiting behind another update. So after one
+ * ({@link giveUpOnWrite}) it stays unread, whatever is read, until the store
+ * has shown that it is done with that write ({@link outlasted}). Even then it
+ * is watched for a while ({@link isWatched}): nothing tells of a request that
+ * is still on its way to the store.
  */
 export class ReadGraphRegistryCache {
   private readonly snapshots = new Map<string, ReadGraphRegistrySnapshot>();
   private readonly factsByContextGraph = new Map<string, readonly ReadGraphRegistryFact[]>();
+  /** The context graphs whose registry a write may have changed since it was last read. */
+  private readonly unread = new Set<string>();
+  /** How often each context graph's registry was left unread. */
+  private readonly unreadTimes = new Map<string, number>();
+  /** When the last write that may still change each context graph's registry was given up on. */
+  private readonly givenUpAt = new Map<string, number>();
+  /** Until when each context graph's registry is watched. */
+  private readonly watchedUntil = new Map<string, number>();
   /** When each context graph's entry last changed, and when every entry last did. */
   private readonly changedAt = new Map<string, number>();
   private clearedAt = 0;
@@ -151,9 +266,14 @@ export class ReadGraphRegistryCache {
     return this.snapshots.get(contextGraphId);
   }
 
-  /** The facts behind a snapshot, or `undefined` when the snapshot was set without them or they were forgotten. */
+  /** The facts behind a snapshot, or `undefined` when it was set without them or the registry is unread. */
   facts(contextGraphId: string): readonly ReadGraphRegistryFact[] | undefined {
-    return this.factsByContextGraph.get(contextGraphId);
+    return this.isUnread(contextGraphId) ? undefined : this.factsByContextGraph.get(contextGraphId);
+  }
+
+  /** Whether a write may have changed a context graph's registry since it was last read, or may still change it. */
+  isUnread(contextGraphId: string): boolean {
+    return this.unread.has(contextGraphId) || this.mayStillChange(contextGraphId);
   }
 
   /**
@@ -171,6 +291,7 @@ export class ReadGraphRegistryCache {
       subGraphNames: Object.freeze([...snapshot.subGraphNames]),
       childContextGraphRoots: Object.freeze([...snapshot.childContextGraphRoots]),
     }));
+    this.unread.delete(snapshot.contextGraphId);
     if (facts) this.factsByContextGraph.set(snapshot.contextGraphId, Object.freeze([...facts]));
     else this.factsByContextGraph.delete(snapshot.contextGraphId);
     this.changed(snapshot.contextGraphId);
@@ -186,14 +307,63 @@ export class ReadGraphRegistryCache {
     this.changed(contextGraphId);
   }
 
+  /**
+   * Leave the registry unread: its facts are forgotten, and it is read again
+   * by the builder or after the next write that may change it
+   * (`./registry-fences.ts`).
+   */
+  leaveUnread(contextGraphId: string): void {
+    this.unread.add(contextGraphId);
+    this.unreadTimes.set(contextGraphId, this.timesUnread(contextGraphId) + 1);
+    this.forgetFacts(contextGraphId);
+  }
+
+  /**
+   * How often a context graph's registry was left unread. While it is, it can
+   * change and change back, and a read graph then serves again at the
+   * generation it had. So a query that this number changed under may have read
+   * member graphs of another registry than the one its read graph follows.
+   */
+  timesUnread(contextGraphId: string): number {
+    return this.unreadTimes.get(contextGraphId) ?? 0;
+  }
+
+  /** Leave the registry unread, and note that the store may still run a write that changes it. */
+  giveUpOnWrite(contextGraphId: string): void {
+    this.leaveUnread(contextGraphId);
+    this.givenUpAt.set(contextGraphId, this.changes);
+  }
+
+  /** Whether a write that was given up on may still change a context graph's registry. */
+  mayStillChange(contextGraphId: string): boolean {
+    return this.givenUpAt.has(contextGraphId);
+  }
+
+  /**
+   * The store is done with every write given up on by the time the entry had this `version`: each has run or never will
+   * (`./registry-reconciliation.ts`). One given up on later may still run.
+   */
+  outlasted(contextGraphId: string, version: number): void {
+    if ((this.givenUpAt.get(contextGraphId) ?? Infinity) > version) return;
+    this.givenUpAt.delete(contextGraphId);
+    this.watchedUntil.set(contextGraphId, Date.now() + REGISTRY_WATCH_MS);
+  }
+
+  /** Whether the builder reads a context graph's registry at every look, as a write given up on could arrive late. */
+  isWatched(contextGraphId: string): boolean {
+    return (this.watchedUntil.get(contextGraphId) ?? 0) > Date.now();
+  }
+
   /** Forget a snapshot, so the next use reads the registry again. */
   invalidate(contextGraphId: string): void {
+    this.unread.delete(contextGraphId);
     this.snapshots.delete(contextGraphId);
     this.factsByContextGraph.delete(contextGraphId);
     this.changed(contextGraphId);
   }
 
   clear(): void {
+    this.unread.clear();
     this.snapshots.clear();
     this.factsByContextGraph.clear();
     this.clearedAt = ++this.changes;
