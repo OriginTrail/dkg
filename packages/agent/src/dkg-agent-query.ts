@@ -13,9 +13,9 @@ import { queryWithPublicSnapshotTrust } from './public-snapshot-evidence.js';
 import { sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed } from './swm-read-admission.js';
 import { deniedResult } from './query-denied-result.js';
 import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
-import { denyUnheldContextGraphRead } from './unheld-context-graph-read.js';
+import { denyUnheldContextGraphRead, resolveOwnerReadAuthority } from './unheld-context-graph-read.js';
 import { resolveCallerDraftAccess, resolveWorkingMemoryIdentityAliases } from './working-memory-identity.js';
-import { keepsContextGraphId } from './context-graph-names.js';
+import { keepsContextGraphId, resolveForeignSubGraphOwner } from './context-graph-names.js';
 import { resolveRfc64PrivateReadRoster } from './rfc64/private-read-roster-v1.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { canReadUnscopedQuery, withUnscopedDenial } from './unscoped-query-admission.js';
@@ -519,7 +519,8 @@ export class QueryMethods extends DKGAgentBase {
           scopedReadAuthority,
         );
       }
-      if (scopedReadAuthority.outcome === 'denied') {
+      // `<id>/<sub-graph>` can be another context graph's id: its graphs are read through that id only.
+      if (scopedReadAuthority.outcome === 'denied' || await resolveForeignSubGraphOwner(this, scopedContextGraphId, opts.subGraphName)) {
         this.log.info(ctx, `Query denied for context graph "${opts.contextGraphId}" sparql=${queryPreview(sparql, opts.redactQuery)}`);
         // A-1 follow-up review: synthetic deny must match the SPARQL form
         // so ASK / CONSTRUCT / DESCRIBE clients get `false` / empty-quads
@@ -777,15 +778,15 @@ export class QueryMethods extends DKGAgentBase {
     const { authorityReadMode = 'live-current', ...readOpts } = opts;
     return withRpcUsageSite(
       CG_AUTH_RPC_SITES.readAuthority,
-      () => QueryMethods.prototype.resolveContextGraphReadAuthorityWithRegistrationTimeout.call(
+      () => resolveOwnerReadAuthority(this, contextGraphId, id => QueryMethods.prototype.resolveContextGraphReadAuthorityWithRegistrationTimeout.call(
         this,
-        contextGraphId,
+        id,
         readOpts,
         {
           registrationTimeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs,
           authorityReadMode,
         },
-      ),
+      )),
     );
   }
 

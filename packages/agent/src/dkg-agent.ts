@@ -1,4 +1,5 @@
 import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
+import { resolveForeignSubGraphOwner } from './context-graph-names.js';
 import { releaseSyncScheduler } from './sync/backpressure.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
@@ -1551,6 +1552,8 @@ export class DKGAgent extends DKGAgentBase {
       // A member writes into a sub-graph the graph's owner registered (#3293).
       resolveUnregisteredSubGraph: async (contextGraphId, subGraphName) =>
         await agentRef?.resolveSubGraphRegistration(contextGraphId, subGraphName) ?? { registered: false },
+      isForeignSubGraph: async (contextGraphId, subGraphName) =>
+        agentRef !== undefined && await resolveForeignSubGraphOwner(agentRef, contextGraphId, subGraphName) !== undefined,
       retainPreparedSwmObservation: async identity => {
         if (resolvedConfig.dataDir === undefined) return;
         if (!agentRef) throw new Error('Local share observation owner is unavailable');

@@ -10,6 +10,7 @@
  */
 
 
+import { resolveForeignSubGraphOwner } from './context-graph-names.js';
 import { contextGraphBindingAbortReason, raceContextGraphBindingAgainstAbort } from './internal/context-graph-binding-abort.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ApprovedPrivateReplicaAuthority } from './approved-private-replica.js';
@@ -2221,6 +2222,9 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
 
     const exists = await this.contextGraphExists(contextGraphId);
     if (!exists) throw new Error(`Context graph "${contextGraphId}" does not exist`);
+    if (await resolveForeignSubGraphOwner(this, contextGraphId, subGraphName) !== undefined) {
+      throw new Error(`Invalid sub-graph name "${subGraphName}": it is not available in this context graph`);
+    }
 
     const gm = new GraphManager(this.store);
     const uri = sgUri(contextGraphId, subGraphName);
@@ -2287,6 +2291,10 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     const { validateSubGraphName } = await import('@origintrail-official/dkg-core');
     const validation = validateSubGraphName(subGraphName);
     if (!validation.valid) throw new Error(`Invalid sub-graph name "${subGraphName}": ${validation.reason}`);
+
+    if (await resolveForeignSubGraphOwner(this, contextGraphId, subGraphName) !== undefined) {
+      throw new Error(`Invalid sub-graph name "${subGraphName}": it is not available in this context graph`);
+    }
 
     const gm = new GraphManager(this.store);
 

@@ -1,4 +1,5 @@
 import { KA_VM_RECOVERY_INCONSISTENT_CODE } from '@origintrail-official/dkg-core';
+import { resolveContextGraphOverlap } from './context-graph-names.js';
 import { stampPublishedVersion, type PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
@@ -2649,6 +2650,9 @@ export class PublishMethods extends DKGAgentBase {
   ): Promise<void> {
     if (!(await this.shouldCreateImplicitSharedMemoryContextGraph(contextGraphId))) {
       return;
+    }
+    if (await resolveContextGraphOverlap(this, contextGraphId) !== undefined) {
+      throw new Error(`Context graph "${contextGraphId}" does not exist`);
     }
 
     const gm = new GraphManager(this.store);

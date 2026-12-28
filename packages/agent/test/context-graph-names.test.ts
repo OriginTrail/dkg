@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, contextGraphDataGraphUri } from '@origintrail-official/dkg-core';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { DKGAgent } from '../src/index.js';
+
+const OWNER = '0x00000000000000000000000000000000000000ab';
+const OTHER = '0x00000000000000000000000000000000000000ff';
+const PARENT = `${OWNER}/library`;
+const CHILD = `${PARENT}/drafts`;
+/** The same ids with the address in other letters: other ids for the store, and for the rule. */
+const inCapitals = (id: string) => id.replace(OWNER, `0x${OWNER.slice(2).toUpperCase()}`);
+const MARKER_CLASS = 'urn:names:Class';
+const SELECT = `SELECT ?s WHERE { ?s a <${MARKER_CLASS}> }`;
+const SELECT_NAMED = `SELECT ?s WHERE { GRAPH ?g { ?s a <${MARKER_CLASS}> } }`;
+
+type Internals = {
+  contextGraphSubscriptionDormancyById: Map<string, string>;
+};
+
+describe('the context graph that owns a stored name', () => {
+  let agent: DKGAgent | undefined;
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (agent) {
+      await agent.stop();
+      await agent.store.close();
+    }
+    agent = undefined;
+  });
+
+  async function start(): Promise<DKGAgent> {
+    const created = await DKGAgent.create({ name: 'ContextGraphNames', chainAdapter: new MockChainAdapter(), store: new OxigraphStore() });
+    agent = created;
+    vi.spyOn(created, 'peerId', 'get').mockReturnValue('peer-context-graph-names');
+    created.gossip = {
+      subscribe: vi.fn(), unsubscribe: vi.fn(), onMessage: vi.fn(), offMessage: vi.fn(), publish: vi.fn(async () => undefined),
+    } as unknown as DKGAgent['gossip'];
+    const runtime = created as unknown as { rfc64PublicCatalogServiceV1: unknown };
+    vi.spyOn(runtime, 'rfc64PublicCatalogServiceV1', 'get').mockReturnValue({ acceptedPolicySnapshot: () => null });
+    return created;
+  }
+
+  const marker = (subject: string, graph: string) =>
+    ({ subject, predicate: DKG_ONTOLOGY.RDF_TYPE, object: MARKER_CLASS, graph });
+
+  const createPrivate = (node: DKGAgent, id: string) => node.createContextGraph({
+    id, name: 'Private graph', accessPolicy: 1, allowedAgents: [OWNER], callerAgentAddress: OWNER,
+  });
+
+  /** A public context graph that an earlier version already kept, beside whatever is kept now. */
+  async function keepPublic(node: DKGAgent, id: string): Promise<void> {
+    const uri = contextGraphDataGraphUri(id);
+    const ontology = contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY);
+    await node.store.insert([
+      { subject: uri, predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: ontology },
+      { subject: uri, predicate: DKG_ONTOLOGY.SCHEMA_NAME, object: '"Public graph"', graph: ontology },
+      { subject: uri, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: '"public"', graph: ontology },
+    ]);
+    node.setContextGraphSubscription(id, { name: 'Public graph', subscribed: true, synced: true, metaSynced: true });
+  }
+
+  const childGraphs = [
+    contextGraphDataGraphUri(CHILD),
+    `${contextGraphDataGraphUri(CHILD)}/_shared_memory`,
+    `${contextGraphDataGraphUri(CHILD)}/_private`,
+  ];
+
+  /** A kept private `<parent>/drafts` with marked data, and the kept public `<parent>`. */
+  async function pair(): Promise<DKGAgent> {
+    const node = await start();
+    await createPrivate(node, CHILD);
+    await keepPublic(node, PARENT);
+    await node.store.insert([
+      ...childGraphs.map((graph, index) => marker(`urn:names:child:${index}`, graph)),
+      marker('urn:names:parent', contextGraphDataGraphUri(PARENT)),
+      marker('urn:names:notes', `${contextGraphDataGraphUri(PARENT)}/notes`),
+    ]);
+    return node;
+  }
+
+  const read = async (node: DKGAgent, sparql: string, options: Record<string, unknown>) =>
+    (await node.query(sparql, options)).bindings.map((row) => row.s).sort();
+
+  describe('read through the query API', () => {
+    const shapes: ReadonlyArray<readonly [string, string, Record<string, unknown>]> = [
+      ['without a view', SELECT, {}],
+      ['with shared memory', SELECT, { includeSharedMemory: true }],
+      ['with private partitions', SELECT_NAMED, { includePrivate: true }],
+      ['in every partition', SELECT_NAMED, { includeContextGraphPartitions: true }],
+      ['naming the graph', `SELECT ?s WHERE { GRAPH <${contextGraphDataGraphUri(CHILD)}> { ?s a <${MARKER_CLASS}> } }`, {}],
+      ['in the verifiable-memory view', SELECT, { view: 'verifiable-memory' }],
+      ['in the shared-memory view', SELECT, { view: 'shared-working-memory' }],
+    ];
+
+    it.each(shapes)('answers nothing of the longer id through the shorter one, %s', async (_label, sparql, options) => {
+      const node = await pair();
+      // The data are there: the longer id answers its owner.
+      await expect(read(node, SELECT, { contextGraphId: CHILD, callerAgentAddress: OWNER })).resolves.toEqual(['urn:names:child:0']);
+      for (const callerAgentAddress of [OTHER, undefined]) {
+        await expect(read(node, sparql, { ...options, contextGraphId: PARENT, subGraphName: 'drafts', callerAgentAddress })).resolves.toEqual([]);
+      }
+    });
+
+    it('answers the denial a private graph gets, also as an access error', async () => {
+      const node = await pair();
+      const refusal = (options: Record<string, unknown>) => node.query(SELECT, { ...options, callerAgentAddress: OTHER, accessDenied: 'error' })
+        .then(() => 'answered', (error: { name: string; code?: string; message: string }) => [error.name, error.code, error.message]);
+      expect(await refusal({ contextGraphId: PARENT, subGraphName: 'drafts' })).toEqual(await refusal({ contextGraphId: CHILD }));
+    });
+
+    it('keeps the answers of the owner, of the shorter id and of its own sub-graphs', async () => {
+      const node = await pair();
+      await expect(read(node, SELECT, { contextGraphId: CHILD, callerAgentAddress: OWNER })).resolves.toEqual(['urn:names:child:0']);
+      await expect(read(node, SELECT, { contextGraphId: PARENT, callerAgentAddress: OTHER })).resolves.toEqual(['urn:names:parent']);
+      await expect(read(node, SELECT, { contextGraphId: PARENT, subGraphName: 'notes', callerAgentAddress: OTHER })).resolves.toEqual(['urn:names:notes']);
+    });
+
+    it.each(['a dormant', 'a left'])('keeps the names of %s graph with its data', async (state) => {
+      const node = await pair();
+      const joined = `${PARENT}/joined`;
+      const uri = contextGraphDataGraphUri(joined);
+      await node.store.insert([
+        marker('urn:names:joined', uri),
+        ...(state === 'a left' ? [{ subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph: `${uri}/_meta` }] : []),
+      ]);
+      const dormancy = (node as unknown as Internals).contextGraphSubscriptionDormancyById;
+      dormancy.set(joined, state === 'a left' ? 'deactivated' : 'authorityUnavailable');
+      await expect(read(node, SELECT, { contextGraphId: PARENT, subGraphName: 'joined', callerAgentAddress: OTHER })).resolves.toEqual([]);
+      // Once a graph that was left has no data of its own any more, the name is free again.
+      dormancy.set(joined, 'deactivated');
+      await node.store.dropGraph(`${uri}/_meta`);
+      await expect(read(node, SELECT, { contextGraphId: PARENT, subGraphName: 'joined', callerAgentAddress: OTHER })).resolves.toEqual(['urn:names:joined']);
+    });
+
+    it('takes the address in other letters for another id, as the store does', async () => {
+      const node = await pair();
+      const capitals = inCapitals(PARENT);
+      expect(capitals).not.toBe(PARENT);
+      await keepPublic(node, capitals);
+      await node.store.insert([marker('urn:names:capitals', contextGraphDataGraphUri(`${capitals}/drafts`))]);
+      await expect(read(node, SELECT, { contextGraphId: capitals, subGraphName: 'drafts', callerAgentAddress: OTHER })).resolves.toEqual(['urn:names:capitals']);
+      await expect(read(node, SELECT, { contextGraphId: PARENT, subGraphName: 'drafts', callerAgentAddress: OTHER })).resolves.toEqual([]);
+    });
+  });
+
+  describe('named as an id', () => {
+    it('is read under the policy of the kept graph it lies in', async () => {
+      const node = await start();
+      await createPrivate(node, PARENT);
+      await node.store.insert([marker('urn:names:notes', `${contextGraphDataGraphUri(PARENT)}/notes`)]);
+      await expect(read(node, SELECT, { contextGraphId: `${PARENT}/notes`, callerAgentAddress: OWNER })).resolves.toEqual(['urn:names:notes']);
+      await expect(read(node, SELECT, { contextGraphId: `${PARENT}/notes`, callerAgentAddress: OTHER })).resolves.toEqual([]);
+    });
+
+    it.each(['_private', `assertion/${OWNER}/plan`])('answers nothing for the part %s of a kept graph', async (part) => {
+      const node = await start();
+      await keepPublic(node, PARENT);
+      await node.store.insert([marker('urn:names:part', `${contextGraphDataGraphUri(PARENT)}/${part}`)]);
+      await expect(read(node, SELECT, { contextGraphId: `${PARENT}/${part}`, callerAgentAddress: OTHER })).resolves.toEqual([]);
+    });
+  });
+
+  describe('created', () => {
+    const createPublic = (node: DKGAgent, id: string) => node.createContextGraph({ id, name: 'New graph', callerAgentAddress: OTHER });
+
+    it.each([
+      ['around', PARENT], ['inside', `${CHILD}/deeper`],
+    ])('is refused %s a kept one', async (_relation, id) => {
+      const node = await start();
+      await createPrivate(node, CHILD);
+      await expect(createPublic(node, id)).rejects.toThrow(`Context graph "${id}" already exists`);
+      await expect(node.contextGraphExists(id)).resolves.toBe(false);
+    });
+
+    it('is allowed beside a kept one, and with the address in other letters', async () => {
+      const node = await start();
+      await createPrivate(node, CHILD);
+      for (const id of [`${OWNER}/library-2`, `${OWNER}/drafts`, `${PARENT}/draft`, inCapitals(PARENT)]) await createPublic(node, id);
+    });
+
+    it('is allowed under a kept wallet address, except for a name it already uses', async () => {
+      const node = await start();
+      await createPrivate(node, OWNER);
+      await node.createSubGraph(OWNER, 'used');
+      await createPublic(node, `${OWNER}/free`);
+      await expect(createPublic(node, `${OWNER}/used`)).rejects.toThrow('already exists');
+    });
+
+    it('is refused around a graph that was left while its data are stored', async () => {
+      const node = await start();
+      const uri = contextGraphDataGraphUri(CHILD);
+      const dormancy = (node as unknown as Internals).contextGraphSubscriptionDormancyById;
+      dormancy.set(CHILD, 'deactivated');
+      await node.store.insert([{ subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph: `${uri}/_meta` }]);
+      await expect(createPublic(node, PARENT)).rejects.toThrow('already exists');
+      await node.store.dropGraph(`${uri}/_meta`);
+      await createPublic(node, PARENT);
+    });
+
+    it('is refused as a sub-graph, and so are writes into it and its removal', async () => {
+      const node = await pair();
+      await node.createSubGraph(PARENT, 'notes');
+      await expect(node.createSubGraph(PARENT, 'drafts')).rejects.toThrow('Invalid sub-graph name "drafts"');
+      await expect(node.removeSubGraph(PARENT, 'drafts')).rejects.toThrow('Invalid sub-graph name "drafts"');
+      await expect(node.store.hasGraph(contextGraphDataGraphUri(CHILD))).resolves.toBe(true);
+    });
+
+    it('is not created by a first share either', async () => {
+      const node = await start();
+      await createPrivate(node, CHILD);
+      await expect(node.ensureImplicitSharedMemoryContextGraph(PARENT)).rejects.toThrow('does not exist');
+      await node.ensureImplicitSharedMemoryContextGraph(`${OWNER}/library-2`);
+      await expect(node.contextGraphExists(PARENT)).resolves.toBe(false);
+    });
+  });
+});
