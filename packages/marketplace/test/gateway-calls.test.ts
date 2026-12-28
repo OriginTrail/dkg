@@ -89,6 +89,9 @@ const nonceLines = () => ledgerLines('nonce');
 /** The calls the gateway has taken (reading the chain, waiting or running), and those waiting for their turn. */
 const turnsOf = (g: Gateway) => (g as unknown as { turns: { size: number } }).turns.size;
 const waitingOf = (g: Gateway) => (g as unknown as { turns: { waiting: number } }).turns.waiting;
+/** The calls that wait for money which calls running hold, of a budget or a key's. */
+const shortOf = (g: Gateway) => [...(g as unknown as { admission: { room: { names: Map<string, { waiting: Set<unknown> }> } } }).admission.room.names.values()]
+  .reduce((calls, held) => calls + held.waiting.size, 0);
 
 /** A gate that holds every send until `open()`. */
 function holdSends(): () => void {
@@ -376,10 +379,9 @@ describe("a key's budget", () => {
     await setUp({ models: [MODEL, OTHER_MODEL], keyBudget: 1_000n });
     const open = holdSends();
     const both = [call(), call({ ...CHAT, model: OTHER_MODEL })];
-    await until(() => expect(sends).toBe(1));
-    await new Promise((resolve) => setTimeout(resolve, 50));
     // The second waits: only what the first holds, not what it will cost, leaves too little for it.
-    expect([sends, keys.reservedOf(caller.key.keyId)]).toEqual([1, MOST]);
+    await until(() => expect([sends, shortOf(gateway)]).toEqual([1, 1]));
+    expect(keys.reservedOf(caller.key.keyId)).toBe(MOST);
     open();
     // Settled at 120, the second fits: 120 spent and 620 more is within 1,000.
     expect((await Promise.all(both)).map((a) => a.status)).toEqual([200, 200]);

@@ -36,6 +36,7 @@ import {
   type ServeAnswer,
   type ServeResponse,
 } from '../src/index.js';
+import { KeyedLock } from '../src/journal.js';
 import { ServingCalls } from '../src/seller-serving.js';
 import { blocksOf, readOnly } from './block.js';
 
@@ -730,21 +731,26 @@ describe('a nonce two calls ask for at once', () => {
   ])('goes to the first alone, and to the second only if the first gave nothing to sign, on %s of its services', async (_services, other) => {
     await sellWith();
     const id = await fund(10n ** 6n);
-    const pair = (nonce: bigint) => [serve(requestFor(id, { nonce })), serve(requestFor(id, { nonce, ...other }))] as const;
-    const [first, second] = pair(0n);
-    await until(() => running.length === 1);
+    const claims = vi.spyOn(KeyedLock.prototype, 'run');
+    /** Two calls with one nonce, once one runs and the other asked for it too. */
+    const pair = async (nonce: bigint) => {
+      const calls = [serve(requestFor(id, { nonce })), serve(requestFor(id, { nonce, ...other }))];
+      await until(() => running.length === 1 && claims.mock.calls.filter(([key]) => key === `${id}:${nonce}`).length === 2);
+      return calls;
+    };
+    const codes = async (calls: Promise<ServeResponse>[]) => (await Promise.all(calls)).map(codeOf).sort();
+    const calls = await pair(0n);
     await settle();
-    // The second waits for the first, whatever places are free.
+    // The other waits for the one that runs, whatever places are free.
     expect([running.length, ran]).toEqual([1, 1]);
     running[0]!.end();
-    expect([codeOf(await first), codeOf(await second), ran]).toEqual(['ok', 'NonceUsed', 1]);
+    expect([await codes(calls), ran]).toEqual([['NonceUsed', 'ok'], 1]);
 
-    const [failing, after] = pair(1n);
-    await until(() => running.length === 1);
+    const again = await pair(1n);
     running[0]!.end(new UpstreamError('the backend answered 500'));
-    expect(codeOf(await failing)).toBe('UpstreamError');
+    expect(codeOf(await Promise.race(again))).toBe('UpstreamError');
     await until(() => running.length === 1);
     running[0]!.end();
-    expect([codeOf(await after), ran]).toEqual(['ok', 3]);
+    expect([await codes(again), ran]).toEqual([['UpstreamError', 'ok'], 3]);
   });
 });

@@ -91,8 +91,6 @@ const waiting = (onBudget: number, atSeller: number, forMoney = 0, inLine = 0) =
   const short = [...room.names.values()].reduce((calls, held) => calls + held.waiting.size, 0);
   expect([budgets.waiting, sellers.waiting, short, room.lines.waiting]).toEqual([onBudget, atSeller, forMoney, inLine]);
 });
-/** The key has set aside the most that so many of its calls may cost. */
-const reserved = (calls: bigint) => until(() => expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(calls * MOST));
 /** Let calls go as they come, until `calls` are answered. */
 async function letAllGo(calls: Promise<GatewayAnswer>[]): Promise<GatewayAnswer[]> {
   const timer = setInterval(() => { for (const call of wire) call.go(); }, 1);
@@ -387,17 +385,16 @@ describe('the money of calls at once', () => {
         return before.budgetLeft(...budget);
       },
     }));
-    calls.push(fixture.call());
-    await until(() => expect(landed).toBe(COST));
-    await settle();
-    expect(sent).toHaveLength(2);
-    // The first one's answer comes: what it cost, and the most the second may, still leave too little for a third.
+    const third = fixture.call();
+    await waiting(0, 0, 1);
+    expect([landed, sent.length]).toEqual([COST, 2]);
+    // The first answer comes, whosever it is: what that call cost, and the most the other may, still leave too little for a third.
     first!.go();
-    expect((await calls[0]!).status).toBe(200);
-    await settle();
+    expect((await Promise.race(calls)).status).toBe(200);
+    await waiting(0, 0, 1);
     expect(sent).toHaveLength(2);
     second!.go();
-    expect(statuses(await letAllGo(calls))).toEqual([200, 200, 200]);
+    expect(statuses(await letAllGo([...calls, third]))).toEqual([200, 200, 200]);
     expect([sent.length, most, await held()]).toEqual([3, 2, 2n * COST]);
   });
 
@@ -414,18 +411,18 @@ describe('the money of calls at once', () => {
     const [first, second, third] = wire;
     // The key's money is all set aside: a fourth waits until enough of it comes back.
     send(OTHER_CHAT);
-    const has = async (reserved: bigint, spent: bigint, running: unknown[]) => {
+    const has = async (reserved: bigint, spent: bigint, running: unknown[], short = 0) => {
       await onWire(Number(reserved));
-      await settle();
+      await waiting(0, 0, short);
       expect([fixture.keys.reservedOf(caller.key.keyId), await spentOf(caller.key.keyId)]).toEqual([reserved * MOST, spent * COST]);
       expect(wire.slice(0, running.length)).toEqual(running);
       expect(wire).toHaveLength(Number(reserved));
     };
-    await has(3n, 0n, [first, second, third]);
+    await has(3n, 0n, [first, second, third], 1);
     third!.go();
     expect((await calls[2]!).status).toBe(200);
     // 500 came back, of the 620 it may cost.
-    await has(2n, 1n, [first, second]);
+    await has(2n, 1n, [first, second], 1);
     second!.go();
     expect((await calls[1]!).status).toBe(200);
     await has(2n, 2n, [first]);
@@ -443,15 +440,13 @@ describe('the money of calls at once', () => {
     // Not even an empty budget has room for so many units: it does not wait.
     expect(await fixture.call({ ...CHAT, max_tokens: 500 })).toMatchObject({ status: 402, body: { error: { code: 'soft_ceiling' }, left: '120' } });
     const second = fixture.call();
-    await reserved(2n);
-    await settle();
+    await waiting(0, 0, 1);
     expect(sent).toHaveLength(1);
     wire[0]!.go();
     expect((await first).status).toBe(200);
     await onWire(1);
     const third = fixture.call();
-    await reserved(2n);
-    await settle();
+    await waiting(0, 0, 1);
     expect(sent).toHaveLength(2);
     wire[0]!.go();
     expect((await second).status).toBe(200);
@@ -474,7 +469,7 @@ describe('the money of calls at once', () => {
     await onWire(1);
     // It waits for the first call's money, not for the other model, where nothing runs.
     const second = fixture.gateway.chatCompletion(short, OTHER_CHAT);
-    await settle();
+    await waiting(0, 0, 1);
     expect(wire).toHaveLength(1);
     const theirs = fixture.gateway.chatCompletion(other, OTHER_CHAT);
     await onWire(2);
@@ -766,12 +761,11 @@ describe('a seller that changes, or that says less', () => {
     await fixture.setUp(779n);
     fixture.behavior.quoted = older;
     holdCalls();
-    const [first, second] = [fixture.call(), fixture.call()];
+    const calls = [fixture.call(), fixture.call()];
     await waiting(0, 1);
     await onWire(1);
     wire[0]!.lose();
-    expect((await first).status).toBe(503);
-    expect(body(await second).error.code).toBe('no_seller');
+    expect(codes(await Promise.all(calls))).toEqual(['no_seller', 'seller_unreachable']);
     expect(sent).toHaveLength(1);
     expect(fixture.keys.reservedOf(fixture.caller.key.keyId)).toBe(MOST);
   });
@@ -782,14 +776,13 @@ describe('a seller that changes, or that says less', () => {
     holdCalls();
     const calls = [fixture.call(), fixture.call()];
     await onWire(2);
-    calls.push(fixture.call());
-    await reserved(3n);
-    await settle();
+    const third = fixture.call();
+    await waiting(0, 0, 1);
     wire[0]!.lose();
-    expect((await calls[0]!).status).toBe(503);
+    expect(codes([await Promise.race(calls)])).toEqual(['seller_unreachable']);
     wire[0]!.go();
-    expect((await calls[1]!).status).toBe(200);
-    expect(body(await calls[2]!).error.code).toBe('no_seller');
+    expect(codes(await Promise.all(calls))).toEqual(['seller_unreachable', 'served']);
+    expect(codes([await third])).toEqual(['no_seller']);
     expect([sent.length, fixture.keys.reservedOf(fixture.caller.key.keyId), await held()]).toEqual([2, MOST, MOST + COST]);
   });
 
@@ -829,10 +822,10 @@ describe('a seller that changes, or that says less', () => {
     fixture.behavior.quoted = undefined;
     refused.go();
     await until(() => expect(wire[0]).toMatchObject({ pricePerUnit: '10' }));
-    const answers = await letAllGo(calls);
+    const [served, other] = (await letAllGo(calls)).sort((a, b) => a.status - b.status);
     expect(refused.pricePerUnit).toBe('9');
-    expect(answers[0]).toMatchObject({ status: 502, body: { sellerCode: 'WrongPrice' } });
-    expect(answers[1]!.status).toBe(200);
+    expect(served!.status).toBe(200);
+    expect(other).toMatchObject({ status: 502, body: { sellerCode: 'WrongPrice' } });
     expect(sent).toHaveLength(2);
   });
 
