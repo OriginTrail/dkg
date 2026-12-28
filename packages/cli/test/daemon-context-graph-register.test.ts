@@ -241,10 +241,10 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
     expect(later.status).toBe(400);
     expect(later.json).toMatchObject({ code: 'INVALID_CONTEXT_GRAPH_PUBLISHERS', error: expect.stringMatching(/needs "register": true/) });
     expect(created).toEqual([]);
-    const now = await create({ id: 'now-cg', register: true, publishers: [OTHER.toLowerCase()] });
+    const now = await create({ id: 'now-cg', register: true, publishPolicy: 0, publishers: [OTHER.toLowerCase()] });
     expect(now.status).toBe(200);
     expect(now.json).toMatchObject({ registered: true, onChainId: '42' });
-    expect(now.registerOpts.publishers).toEqual([OTHER]);
+    expect(now.registerOpts).toMatchObject({ publishPolicy: 0, publishers: [OTHER] });
     // Before ContextGraphs 10.1.0 the agent refuses a PCA id on an open graph: 400, not 500.
     const olderNetwork = await create({ id: 'open-pca-cg', publishPolicy: 1, pcaAccountId: '7' }, {
       createContextGraph: async () => { throw new Error('`publishAuthorityAccountId` is only valid with curated publishPolicy (0).'); },
