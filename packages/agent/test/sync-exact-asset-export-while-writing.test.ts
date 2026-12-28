@@ -95,6 +95,13 @@ describe('a prepared copy while the node writes other things', () => {
     expect(await prepare(f)).toBe('read');
   });
 
+  it('is not given out as rows either', async () => {
+    const f = writing(30), take = async () => { const copy = (await f.cache.acquire(f.request))!; copy.release(); return copy.wholePayloadExports; };
+    expect([await take(), await take()]).toEqual([1, 0]);
+    f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+    expect([await take(), await take()]).toEqual([1, 1]);
+  });
+
   it.each([['before', 1], ['while', 2]])('is not kept as long as a write goes on that began %s its content was read', async (_when, read) => {
     const f = writing(30), write = { settle: () => {} };
     afterReads(f, read, () => { if (--read === 0) Object.assign(write, f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] })); });

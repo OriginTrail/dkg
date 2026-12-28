@@ -160,6 +160,8 @@ interface ExportSource {
   written(): boolean;
   /** Something is being written at this moment, so no copy is kept now. */
   writing(): boolean;
+  /** The counters of this moment, for the key of kept rows. Null: none may be used or kept now. */
+  rowSnapshot(): { readonly revision: string; unchanged(): boolean } | null;
   /** Throws when the request's copy is not current any more. */
   assertCurrent(): Promise<void>;
 }
@@ -409,6 +411,10 @@ export function createBoundedExactAssetExportCache(params: {
       encodedRevision: checkGraphPublic ? null : found.key,
       written,
       writing: () => !now().reusable,
+      rowSnapshot() {
+        const { key: revision, reusable } = now();
+        return reusable && revision !== null ? { revision, unchanged: () => now().key === revision } : null;
+      },
       async assertCurrent() {
         if (!checkGraphPublic) {
           // Nobody can say whether the graph is still public, so any write ends the copy.
@@ -474,17 +480,15 @@ export function createBoundedExactAssetExportCache(params: {
       if (!known) observeStage('export-metadata-before', stageStarted);
       if (!metadata) return null;
       const source = known?.source ?? captureSource(request, metadata);
-      // Kept rows are only found while nothing was written since: their key holds the counters of this moment.
-      const { key: revision, reusable } = sourceRevision(request.graph, metadata.metaGraph);
-      const key = JSON.stringify([request.graph, metadata.identity, revision]);
+      // Taken now, because something may have been written while a copy was looked for on disk.
+      const snapshot = source.rowSnapshot();
+      const key = JSON.stringify([request.graph, metadata.identity, snapshot?.revision ?? null]);
       prune();
-      if (reusable && revision !== null) {
-        const hit = cache.get(key);
-        if (hit && Date.now() - hit.cachedAt < ttlMs) {
-          throwIfAborted(request.signal);
-          cacheHits += 1;
-          return lease(hit, true, request, source, 0);
-        }
+      const hit = snapshot ? cache.get(key) : undefined;
+      if (hit && Date.now() - hit.cachedAt < ttlMs) {
+        throwIfAborted(request.signal);
+        cacheHits += 1;
+        return lease(hit, true, request, source, 0);
       }
       const id = Symbol('exact-asset-export');
       const rejected = reserve(id, key, request.expectedRows + 1, BUILD_RESERVATION_BYTES, () => {});
@@ -530,7 +534,7 @@ export function createBoundedExactAssetExportCache(params: {
         };
         budget.admit({ id, replaceId: id, key, rows: rows.length, bytesEstimate: heapBytes,
           phase: 'durable_data', onEvict: () => { if (cache.get(key) === entry) cache.delete(key); } });
-        if (reusable && revision !== null && sourceRevision(request.graph, metadata.metaGraph).key === revision) {
+        if (snapshot?.unchanged()) {
           while (cache.size >= maxEntries) {
             const idle = [...cache.values()].find((value) => value.active === 0);
             if (!idle || !discard(idle)) break;
@@ -711,11 +715,11 @@ export function createBoundedExactAssetExportCache(params: {
         const encoded = createEncodedResponseLease({ metadata: metaBytes, body, plainBytes, identity: rows.identity,
           wholePayloadExports: rows.wholePayloadExports ?? 1, encodingDurationMs }, {
           assertCurrent: () => rows.assertCurrent(), release: () => rows.release(),
-          postponePublish: source.writing,
-          publish: source.reusable ? () => {
+          tryPublish: source.reusable ? () => {
+            if (source.writing()) return 'later';
             retainEncoded(key, body, plainBytes, rows.identity);
             // Disk publication must not alias the caller's mutable response buffer.
-            return params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes });
+            return { pending: params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes }) };
           } : undefined,
         }, { changed, invalid });
         transferred = true;

@@ -3,6 +3,8 @@ import { BULK_GRAPH_KIND as K, BULK_GRAPH_CHUNK_BYTES, type BulkGraphFrame, type
 import { servePublicBulkChunk } from '../src/sync/responder/bulk-graph-stream.js';
 import { readBulkJson, type BulkGraphRequest } from '../src/sync/bulk-graph-contract.js';
 import type { PublicAssetServingOptions } from '../src/sync/responder/public-asset-responder.js';
+import { GraphWriteGenTracker } from '@origintrail-official/dkg-storage';
+import { fixture } from './fixtures/exact-batch-stream.js';
 
 describe('100 MB encoded envelope and bounded credits', () => {
   it.each([false, true])('rechecks public authority after a staging-credit wait before exposing the next asset', async prepareAhead => {
@@ -70,4 +72,25 @@ describe('100 MB encoded envelope and bounded credits', () => {
       metadata:new Uint8Array([1]),plainBytes:1,encodingDurationMs:0,assertCurrent:async()=>{},release:()=>{}})}} satisfies PublicAssetServingOptions;
     await expect(servePublicBulkChunk(request,session,options,prepareAhead)).rejects.toThrow('durable acknowledgement');
   });
+  it.each([[true, false], [true, true], [false, false], [false, true]])(
+    'with the real copies and a write after each part, ends an asset while the graph is public: %s (prepares ahead: %s)', async (stays, prepareAhead) => {
+      const writes = new GraphWriteGenTracker(), f = await fixture(2, 20, prefix => writes.getWriteRevision(prefix));
+      const request: BulkGraphRequest = { version: 1, contextGraphId: f.contextGraphId, snapshotDigest: 'a'.repeat(64), assetUals: f.items.map(item => item.ual) };
+      const sent: BulkGraphFrame[] = [], replies: BulkGraphFrame[] = [];
+      let publicGraph = true, bytes = 0;
+      const session = { signal: new AbortController().signal,
+        next: async () => { const reply = replies.shift(); if (!reply) throw new Error('No answer left'); return reply; },
+        send: async (frame: BulkGraphFrame) => {
+          sent.push(frame);
+          if (frame.kind === K.META) bytes = 0;
+          if (frame.kind === K.DATA) { bytes += frame.payload.length; writes.recordWrite({ kind: 'all' }); publicGraph = stays; }
+          if (frame.kind === K.ASSET_END) replies.push(...[K.CREDIT, K.COMMIT].map(kind => ({ kind, index: frame.index, sequence: bytes, payload: new Uint8Array() })));
+        },
+      } satisfies Pick<BulkGraphSession, 'signal' | 'send' | 'next'>;
+      try {
+        const served = servePublicBulkChunk(request, session, { exportCache: f.exportCache, isPublicContextGraph: async () => publicGraph }, prepareAhead);
+        await (stays ? served : expect(served).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' }));
+        expect(sent.map(frame => frame.kind)).toEqual(stays ? [K.META, K.DATA, K.ASSET_END, K.META, K.DATA, K.ASSET_END, K.CHUNK_END] : [K.META, K.DATA]);
+      } finally { await f.close(); }
+    });
 });
