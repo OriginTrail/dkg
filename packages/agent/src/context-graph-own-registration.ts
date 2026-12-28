@@ -25,6 +25,25 @@ export const PRIVATE_GRAPH_PUBLIC_REGISTRATION =
   'its registration on chain is public, and its own metadata says private or lists members without an access policy; the '
   + 'access policy of a registration cannot change, so create the graph under another id and share the content there';
 
+/** The same while nobody knows whether that registration is the owner's. */
+export const PUBLIC_REGISTRATION_OWNER_UNKNOWN =
+  'its registration on chain is public, its own metadata says private, and the owner of the registration could not be read; try again in a moment';
+
+/**
+ * Whether the graph's own records say private: its access policy, or, where no
+ * policy says otherwise, a list of members beside a definition in its own
+ * `_meta`. A public graph is defined in the shared ontology graph, so its list
+ * alone says nothing.
+ */
+export function ownRecordsSayPrivate(
+  meta: Pick<ContextGraphMetaRecord, 'ownRegistration' | 'accessPolicy' | 'hasAgentGate' | 'hasPeerGate'>,
+): boolean {
+  const { accessPolicy: own, declared } = meta.ownRegistration;
+  if (own !== undefined) return own === 'private';
+  if (!meta.hasAgentGate && !meta.hasPeerGate) return false;
+  return meta.accessPolicy === undefined ? declared === true : meta.accessPolicy === 'private';
+}
+
 /** A private graph before its registration is recorded on this node. */
 export interface OpenRegistration {
   readonly status: 'unregistered' | 'pending';

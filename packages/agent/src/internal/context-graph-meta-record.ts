@@ -20,6 +20,8 @@ export interface ContextGraphDelegationMeta {
 
 /** What a graph's own `_meta` says about its registration, apart from what the shared graphs add. */
 export interface OwnContextGraphRegistrationFacts {
+  /** The graph is defined there, as private graphs are. A public graph is defined in the shared ontology graph. */
+  declared?: boolean;
   accessPolicy?: string;
   onChainId?: string;
   curators: string[];

@@ -526,8 +526,8 @@ export class ContextGraphMetaProjection {
   /** Load the graph's own `_meta` into a record that has no facts yet. */
   private async loadOwnFacts(metaGraph: string, uri: string, record: ContextGraphMetaRecord, options: QueryOptions): Promise<void> {
     await this.loadContextGraphFacts(metaGraph, uri, record, options);
-    const { accessPolicy, onChainId, curators } = record;
-    record.ownRegistration = { accessPolicy, onChainId, curators: [...curators] };
+    const { declared, accessPolicy, onChainId, curators } = record;
+    record.ownRegistration = { declared, accessPolicy, onChainId, curators: [...curators] };
   }
 
   private async rebuild(contextGraphId: string, options: QueryOptions): Promise<ContextGraphMetaRecord> {
