@@ -24,9 +24,13 @@ const asOperatorAgent = requestAuthentication({ kind: 'operatorAgent', agentAddr
 const authDisabled = requestAuthentication({ kind: 'anonymous', mode: 'disabled' });
 
 describe('share job changes by caller', () => {
+  let store: OxigraphStore;
   let queue: TripleStoreAsyncPromoteQueue;
 
-  beforeEach(() => { queue = new TripleStoreAsyncPromoteQueue(new OxigraphStore()); });
+  beforeEach(() => {
+    store = new OxigraphStore();
+    queue = new TripleStoreAsyncPromoteQueue(store);
+  });
 
   const enqueue = (agentAddress?: string) => queue.enqueue({
     contextGraphId: 'team', assertionName: 'notes', entities: 'all', ...(agentAddress ? { agentAddress } : {}),
@@ -75,6 +79,17 @@ describe('share job changes by caller', () => {
     expect((await call('DELETE', jobId, authentication)).status).toBe(200);
     expect((await call('POST', `${jobId}/recover`, authentication)).status).toBe(200);
     await queue.cancel(jobId);
+    expect((await call('POST', `${jobId}/clear`, authentication)).body).toEqual({ jobId, outcome: 'cleared' });
+  });
+
+  it.each([['its agent', asOwner], ...operators.slice(0, 1)] as const)('lets %s change a job after the node has started again', async (_who, authentication) => {
+    const jobId = await enqueue(OWNER);
+    queue = new TripleStoreAsyncPromoteQueue(store);
+    expect((await call('DELETE', jobId, asOther)).status).toBe(404);
+    expect((await call('DELETE', jobId, authentication)).status).toBe(200);
+    expect((await call('POST', `${jobId}/recover`, authentication)).status).toBe(200);
+    await queue.cancel(jobId);
+    queue = new TripleStoreAsyncPromoteQueue(store);
     expect((await call('POST', `${jobId}/clear`, authentication)).body).toEqual({ jobId, outcome: 'cleared' });
   });
 
