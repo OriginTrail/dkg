@@ -67,9 +67,9 @@ describe('an own asset that another node publishes', () => {
       publishedNamedKaVmLifecycleWriter: publishedLifecycleWriter, heldStoreContentFence: heldContent,
     });
     agent.log.warn = (_ctx: unknown, message: string) => { warnings.push(message); };
-    const seal = async (text: string) => {
-      await agent.assertion.write(CG, NAME, [REPORT(text)]);
-      return await agent.assertion.finalize(CG, NAME, {
+    const seal = async (text: string, name = NAME) => {
+      await agent.assertion.write(CG, name, [REPORT(text)]);
+      return await agent.assertion.finalize(CG, name, {
         authorAgentAddress: AUTHOR,
         authorSignTypedData: async (data: any) => {
           const signature = ethers.Signature.from(await WALLET.signTypedData(data.domain, data.types, data.message));
@@ -77,9 +77,9 @@ describe('an own asset that another node publishes', () => {
         },
       }) as Seal;
     };
-    const share = async (text: string) => {
-      const sealed = await seal(text);
-      await publisher.assertionPromote(CG, NAME, AUTHOR, {});
+    const share = async (text: string, name = NAME) => {
+      const sealed = await seal(text, name);
+      await publisher.assertionPromote(CG, name, AUTHOR, {});
       return sealed;
     };
     const graphOf = (version: Seal, layer: MemoryLayer) =>
@@ -124,8 +124,8 @@ describe('an own asset that another node publishes', () => {
     };
     return {
       store, agent, publisher, warnings, seal, share, look, graphOf, lifecycle, syncNew, syncHeld,
-      create: () => agent.assertion.create(CG, NAME), reopen: (layer: 'swm' | 'vm') => agent.assertion.pullFrom(CG, NAME, layer),
-      history: () => agent.assertion.history(CG, NAME, { agentAddress: AUTHOR }),
+      create: (name = NAME) => agent.assertion.create(CG, name), reopen: (layer: 'swm' | 'vm') => agent.assertion.pullFrom(CG, NAME, layer),
+      history: (name = NAME) => agent.assertion.history(CG, name, { agentAddress: AUTHOR }),
       record: async (): Promise<string[]> => {
         const result = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { <${lifecycle}> ?p ?o } }`);
         return result.type === 'bindings' ? result.bindings.map(row => `${row['p']!.replace(DKG, '')} ${row['o']}`).sort() : [];
@@ -312,6 +312,45 @@ describe('an own asset that another node publishes', () => {
       expect(await node.record()).toEqual(before);
     });
 
+    await node.agent.workLifetime.drain();
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
+  it('is recorded once its own publish has ended, while another asset stays left to one that still runs', async () => {
+    const { node, first } = await shared();
+    await node.create('monthly-report');
+    const other = await node.share('other', 'monthly-report');
+    const before = await node.record();
+
+    await runQueuedPublish(node.agent, first.kaUal, async () => {
+      await runQueuedPublish(node.agent, other.kaUal, async () => {
+        await node.look(first);
+        await node.look(other);
+      });
+      await node.agent.workLifetime.drain();
+      expect(await node.history('monthly-report')).toMatchObject({ state: 'published', vmCurrentAssertion: root(other) });
+      expect(await node.record()).toEqual(before);
+    });
+
+    await node.agent.workLifetime.drain();
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
+  });
+
+  it('does not keep a publish of this node waiting when somebody else has the lock of the asset as it ends', async () => {
+    const { node, first } = await shared();
+    let release!: () => void;
+    let held: Promise<void> | undefined;
+
+    // Would time out if it waited.
+    await runQueuedPublish(node.agent, first.kaUal, async () => {
+      await node.look(first);
+      held = withKeyedLocks(node.agent.writeLocks, [assertionLifecycleWriteLockKey(CG, NAME, AUTHOR)],
+        () => new Promise<void>(resolve => { release = resolve; }));
+    });
+
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    release();
+    await held;
     await node.agent.workLifetime.drain();
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
