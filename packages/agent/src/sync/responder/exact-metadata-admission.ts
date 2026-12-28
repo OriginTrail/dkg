@@ -1,15 +1,9 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import { isStoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
+import { pause } from './abortable-pause.js';
 export type ExactExportReadPriority = 'normal' | 'background';
 
 export const EXACT_EXPORT_METADATA_OPERATION = 'sync.responder.exactAssetExport.metadata';
 export const EXACT_EXPORT_PAYLOAD_OPERATION = 'sync.responder.exactAssetExport.payload';
-
-/** Waits. When the signal ends it early, it throws the signal's own reason. */
-export async function pause(ms: number, signal?: AbortSignal): Promise<void> {
-  try { await delay(ms, undefined, { signal }); }
-  catch (error) { signal?.throwIfAborted(); throw error; }
-}
 
 /** Retry only the named read that the scheduler proves never started.
  * Queue limits, priority and the caller's existing session deadline stay intact.

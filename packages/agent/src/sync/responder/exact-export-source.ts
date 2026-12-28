@@ -1,5 +1,5 @@
 import type { GraphWriteRevisionSource } from '@origintrail-official/dkg-storage';
-import { pause } from './exact-metadata-admission.js';
+import { pause } from './abortable-pause.js';
 
 /**
  * A check looks again when something was written meanwhile, each time after one of these pauses.
@@ -28,8 +28,8 @@ export interface ExactExportSource {
  * metadata is the same, which is read afresh here, and while the graph is public. The
  * write counters cannot decide it: they also move when the node publishes another asset
  * or signs a confirmation. They tell when to ask about the graph again, and whether both
- * answers belong together: after a write between them, both are asked for once more. An
- * asset without access settings of its own is asked for every time.
+ * answers belong together: after a write between them, both are asked for once more. For
+ * an asset without access settings of its own, the graph is asked about every time.
  */
 export function captureExactExportSource(revisions: GraphWriteRevisionSource | null, asset: {
   readonly graph: string;
@@ -65,8 +65,9 @@ export function captureExactExportSource(revisions: GraphWriteRevisionSource | n
     for (let look = 0; look <= CURRENT_CHECK_PAUSES_MS.length; look += 1) {
       if (look > 0) await pause(CURRENT_CHECK_PAUSES_MS[look - 1]!, asset.signal);
       const start = now().key;
-      if ((asset.onlyGraphSaysPublic || start !== found.key) && (await checkGraphPublic()) !== true) throw changed();
       await checkMetadata();
+      if ((asset.onlyGraphSaysPublic || start !== found.key) && (await checkGraphPublic()) !== true) throw changed();
+      asset.signal?.throwIfAborted();
       if (now().key === start) return;
     }
     throw changed();

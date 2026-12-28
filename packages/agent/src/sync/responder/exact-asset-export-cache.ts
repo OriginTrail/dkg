@@ -401,22 +401,26 @@ export function createBoundedExactAssetExportCache(params: {
     });
   };
 
+  const hasServableRowCount = ({ expectedRows }: Pick<ExactAssetExportRequest, 'expectedRows'>): boolean => (
+    Number.isSafeInteger(expectedRows) && expectedRows >= 1 && expectedRows <= EXACT_ASSET_EXPORT_MAX_ROWS
+  );
+  const readFirstMetadata: typeof readMetadata = async (request, expected) => {
+    const started = performance.now();
+    const metadata = await readMetadata(request, expected);
+    observeExactBatch(() => request.onStage?.('export-metadata-before', performance.now() - started));
+    return metadata;
+  };
+
+  /** The rows for a request that may be served, by the metadata that was read for it and the store as it was then. */
   const acquireRows = async (
     request: ExactAssetExportRequest,
-    known?: { readonly metadata: VerifiedMetadata; readonly source: ExactExportSource },
+    metadata: VerifiedMetadata,
+    source: ExactExportSource,
   ): Promise<ExactAssetExportLease | null> => {
       const observeStage = (stage: ExactAssetExportStage, started: number): void => {
         observeExactBatch(() => request.onStage?.(stage, performance.now() - started));
       };
       throwIfAborted(request.signal);
-      if (!canReadWholeAsset) return refuse('store-capability', request);
-      if (!Number.isSafeInteger(request.expectedRows) || request.expectedRows < 1
-        || request.expectedRows > EXACT_ASSET_EXPORT_MAX_ROWS) return refuse('row-profile', request);
-      let stageStarted = performance.now();
-      const metadata = known?.metadata ?? await readMetadata(request, request);
-      if (!known) observeStage('export-metadata-before', stageStarted);
-      if (!metadata) return null;
-      const source = known?.source ?? captureSource(request, metadata);
       // Taken now, because something may have been written while a copy was looked for on disk.
       const snapshot = source.rowSnapshot();
       const key = JSON.stringify([request.graph, metadata.identity, snapshot?.revision ?? null]);
@@ -432,7 +436,7 @@ export function createBoundedExactAssetExportCache(params: {
       if (rejected) return refuse('build-admission', request, rejected.reason);
       let retained = false;
       try {
-        stageStarted = performance.now();
+        let stageStarted = performance.now();
         const payload = await retryExactPayloadAdmission(() => readBoundedGraphPayload(store, request.graph, {
           expectedQuadCount: request.expectedRows, outputGraph: request.graph, canonicalGraph: '',
           profile: {
@@ -550,21 +554,25 @@ export function createBoundedExactAssetExportCache(params: {
         encodedCacheEntries: encodedCache.size, encodedCacheBytes,
         fallbacks: Object.freeze({ ...fallbacks }) });
     },
-    acquire: request => acquireRows({ ...request, readPriority: request.readPriority ?? 'background' }),
+    async acquire(input) {
+      const request = { ...input, readPriority: input.readPriority ?? 'background' };
+      throwIfAborted(request.signal);
+      if (!canReadWholeAsset) return refuse('store-capability', request);
+      if (!hasServableRowCount(request)) return refuse('row-profile', request);
+      const metadata = await readFirstMetadata(request, request);
+      return metadata && acquireRows(request, metadata, captureSource(request, metadata));
+    },
     async acquireEncoded(input) {
       // Capture scheduling policy so later lease callbacks do not depend on
       // the caller's async scope or subsequent mutation of its request object.
       const scope = { ...input, readPriority: input.readPriority ?? 'background' };
       throwIfAborted(scope.signal);
       if (!canReadWholeAsset) return refuse('store-capability', scope);
-      const started = performance.now();
-      const metadata = await readMetadata(scope);
-      observeExactBatch(() => scope.onStage?.('export-metadata-before', performance.now() - started));
+      const metadata = await readFirstMetadata(scope);
       if (!metadata) return null;
       const request: ExactAssetExportRequest = { ...scope, graph: metadata.envelope.assertionGraph,
         expectedRows: metadata.envelope.publicTripleCount, expectedIdentity: metadata.identity };
-      if (!Number.isSafeInteger(request.expectedRows) || request.expectedRows < 1
-        || request.expectedRows > EXACT_ASSET_EXPORT_MAX_ROWS) return refuse('row-profile', request);
+      if (!hasServableRowCount(request)) return refuse('row-profile', request);
       const metaBytes = ENCODER.encode(serializeResponderRows(metadata.bindings.map(row => ({
         s: request.assetUal, p: row.predicate, o: row.object, g: metadata.metaGraph,
       }))));
@@ -632,7 +640,7 @@ export function createBoundedExactAssetExportCache(params: {
         }
       }
 
-      const rows = await acquireRows(request, { metadata, source });
+      const rows = await acquireRows(request, metadata, source);
       if (!rows) return null;
       let transferred = false;
       try {

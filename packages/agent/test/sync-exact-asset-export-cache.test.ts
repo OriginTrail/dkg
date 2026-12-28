@@ -125,6 +125,18 @@ describe('anonymized legacy public metadata without payload DATA', () => {
     expect(f.query.mock.calls.filter(([, options]) => options?.source?.endsWith('.payload'))).toHaveLength(1);
   });
 
+  it.each(['rows', 'encoded'] as const)('ends %s without settings of their own when the graph stops being public during the last metadata read, on a store without write counters', async kind => {
+    const f = fixture(3); useLegacyMetadata(f);
+    let isPublic = true, stops = false;
+    const query = f.query.getMockImplementation()!, request = { ...f, checkGraphPublic: async () => isPublic };
+    f.query.mockImplementation(async (...input) => { const result = await query(...input); if (stops) isPublic = false; return result; });
+    const lease = (await (kind === 'rows' ? f.cache.acquire(request) : f.cache.acquireEncoded(request)))!;
+    await lease.assertCurrent();
+    stops = true;
+    await expect(lease.assertCurrent()).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
+    lease.release();
+  });
+
   it('keeps ordinary metadata fixture identity fences before consulting the trusted public grant', async () => {
     const f = anonymizedLegacyMetadata(), checkGraphPublic = vi.fn(async () => true);
     f.query.mockResolvedValue({ type: 'bindings', bindings: f.result.bindings.map(row =>

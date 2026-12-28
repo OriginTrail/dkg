@@ -192,8 +192,8 @@ describe('a prepared copy while the node writes other things', () => {
       copy.release();
     });
 
-  it.each([['has', 1], ['has none', 2]] as const)(
-    'ends when the graph stops being public while an asset that %s access settings of its own is looked at', async (own, questions) => {
+  it.each(['has', 'has none'] as const)(
+    'ends when the graph stops being public while an asset that %s access settings of its own is looked at', async own => {
       let state = true;
       const f = writing(30, async () => state);
       if (own === 'has none') f.meta.splice(f.meta.findIndex(quad => quad.predicate === ACCESS_POLICY), 1);
@@ -202,7 +202,7 @@ describe('a prepared copy while the node writes other things', () => {
       f.asked!.mockClear();
       afterReads(f, 1, () => { state = false; f.write(f.metaGraph); });
       await expect(copy.assertCurrent()).rejects.toMatchObject(CHANGED);
-      expect(f.asked).toHaveBeenCalledTimes(questions);
+      expect(f.asked).toHaveBeenCalledOnce();
       copy.release();
     });
 

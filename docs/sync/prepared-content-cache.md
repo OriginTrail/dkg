@@ -53,8 +53,8 @@ a write began while it was read and still goes on, and no save is started then.
 The store's write revisions do not end a transfer by themselves, because they also
 move with writes that have nothing to do with the asset: another asset published
 in the graph, or a confirmation signed for another node. When they moved, the
-responder asks again whether the graph is public, and only then reads the asset's
-metadata. When something is written during that, it does both once more after a
+responder reads the asset's metadata and then asks again whether the graph is
+public. When something is written during that, it does both once more after a
 pause, so that the two answers belong together. The pauses grow from 10 to 640
 milliseconds, and after eight looks the transfer ends. For an asset without access
 settings of its own the responder asks every time. A caller that cannot ask about
