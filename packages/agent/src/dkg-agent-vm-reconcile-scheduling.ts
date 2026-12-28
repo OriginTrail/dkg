@@ -130,7 +130,8 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
    * on when the catch-up confirms the graph's row, so it need not wait for that.
    */
   requestVmReconcilePassAtSubscribe(this: DKGAgent, contextGraphId: string): boolean {
-    return this.requestVmReconcilePassAfterSubscribe(contextGraphId);
+    vmReconcileAwaitedGraphsFor(this).subscribed(contextGraphId, this.reconcileCursors?.has(contextGraphId) === false);
+    return this.requestVmReconcilePass(contextGraphId, (scheduling) => scheduling.triggerLive(contextGraphId));
   }
 
   /**
@@ -151,7 +152,15 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
    * passes may read the chain with requests nothing else needs (see the awaited graphs).
    */
   requestVmReconcilePassAfterSubscribe(this: DKGAgent, contextGraphId: string): boolean {
-    vmReconcileAwaitedGraphsFor(this).subscribed(contextGraphId);
+    const awaited = vmReconcileAwaitedGraphsFor(this);
+    // The pass at the subscribe can have asked before a peer was ready. That must not hold this one back for a minute.
+    // Once per graph, and each peer's own pause stays: one that said it is busy is still left alone.
+    if (awaited.firstCatchupOver(contextGraphId)) {
+      this.vmReconcileRotationPolicy.forgetGraph(contextGraphId);
+      this.clearVmReconcileActiveFetchCooldown(contextGraphId);
+      this.vmReconcileScheduling?.releaseLiveHold(contextGraphId);
+    }
+    awaited.subscribed(contextGraphId);
     return this.requestVmReconcilePass(contextGraphId, (scheduling) => scheduling.triggerLive(contextGraphId));
   }
 

@@ -22,14 +22,26 @@ const MAX_AWAITED = 64;
 
 export class VmReconcileAwaitedGraphs {
   readonly #until = new Map<string, number>();
+  readonly #firstPassAsked = new Set<string>();
   readonly #now: () => number;
 
   constructor(now: () => number = () => performance.now()) { this.#now = now; }
 
-  subscribed(contextGraphId: string): void {
+  /** `first`: no pass has looked at the graph before. */
+  subscribed(contextGraphId: string, first = false): void {
+    if (first) this.#firstPassAsked.add(contextGraphId);
     this.#until.delete(contextGraphId);
     this.#until.set(contextGraphId, this.#now() + AWAITED_MS);
-    if (this.#until.size > MAX_AWAITED) this.#until.delete(this.#until.keys().next().value!);
+    if (this.#until.size > MAX_AWAITED) {
+      const oldest = this.#until.keys().next().value!;
+      this.#until.delete(oldest);
+      this.#firstPassAsked.delete(oldest);
+    }
+  }
+
+  /** The catch-up of a graph's first subscribe is over, and its assets are not here yet. True once. */
+  firstCatchupOver(contextGraphId: string): boolean {
+    return this.#firstPassAsked.delete(contextGraphId) && this.#until.has(contextGraphId);
   }
 
   /** The admission of the chain reads of the graph's next pass. */

@@ -43,6 +43,24 @@ describe('graphs a user waits for', () => {
     expect(awaited.admission('graph-64')).toEqual(AWAITED);
   });
 
+  it('have a first catch-up that ends once, when no pass had looked at them before', () => {
+    const { awaited } = graphs();
+    awaited.subscribed('joined', true);
+    awaited.subscribed('known');
+    expect(awaited.firstCatchupOver('known')).toBe(false);
+    expect(awaited.firstCatchupOver('joined')).toBe(true);
+    expect(awaited.firstCatchupOver('joined')).toBe(false);
+
+    awaited.subscribed('here already', true);
+    awaited.passEnded('here already', 0);
+    expect(awaited.firstCatchupOver('here already')).toBe(false);
+
+    awaited.subscribed('long ago', true);
+    for (let i = 0; i < 64; i += 1) awaited.subscribed(`graph-${i}`);
+    awaited.subscribed('long ago');
+    expect(awaited.firstCatchupOver('long ago')).toBe(false);
+  });
+
   it('belong to one node', () => {
     const node = {};
     vmReconcileAwaitedGraphsFor(node).subscribed('joined');
@@ -53,6 +71,7 @@ describe('graphs a user waits for', () => {
   it('are marked by the subscribe, before its pass is asked for, and by the end of its catch-up', () => {
     const asked: [string, unknown][] = [];
     const agent = {
+      reconcileCursors: new Map([['joined', {}]]),
       requestVmReconcilePass(id: string) { asked.push([id, vmReconcileAwaitedGraphsFor(this).admission(id)]); return true; },
       requestVmReconcilePassAfterSubscribe: VmReconcileSchedulingMethods.prototype.requestVmReconcilePassAfterSubscribe,
     };
