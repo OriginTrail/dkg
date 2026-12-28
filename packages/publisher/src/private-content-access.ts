@@ -80,16 +80,16 @@ export class PrivateContentAccessRecords {
   }
 
   /**
-   * The same for a version that was shared before: its access was recorded then and stays.
+   * The same for a version that was shared before, when the caller names no access now: what was recorded then stays.
    *
    * A share by an earlier release has no record, only the policy it was announced with. A "public" among those can be
-   * the one of the context graph, so it does not count as named, unless the caller `namesIt` again.
+   * the one of the context graph, so it does not count as named.
    */
   async keepShare(
-    version: PrivateContentVersion, metaGraph: string, announced: NamedAccess, startsAnew?: StartsAnew, namesIt = false,
+    version: PrivateContentVersion, metaGraph: string, announced: NamedAccess, startsAnew?: StartsAnew,
   ): Promise<void> {
     if (await this.read(version)) return;
-    await this.recordShare(version, metaGraph, announced.accessPolicy === 'public' && !namesIt
+    await this.recordShare(version, metaGraph, announced.accessPolicy === 'public'
       ? { publisherPeerId: announced.publisherPeerId }
       : announced, startsAnew);
   }
@@ -157,7 +157,10 @@ export class PrivateContentAccessRecords {
         .filter((value): value is string => Boolean(value)),
     )];
     const [previous, otherPrevious] = stored('version');
-    const own = previous && !otherPrevious && /^[1-9]\d*$/.test(previous)
+    // A record under the number of a version without a private part belongs to other content, which was not published.
+    const counts = stored('privateCount');
+    const hadPrivatePart = counts.length === 0 || counts.some((count) => Number(count) !== 0);
+    const own = hadPrivatePart && previous && !otherPrevious && /^[1-9]\d*$/.test(previous)
       ? await this.read({ contextGraphId, scope: createGraphKnowledgeAssetScope(ual, previous), subGraphName }, metaGraph)
       : undefined;
 
@@ -166,7 +169,7 @@ export class PrivateContentAccessRecords {
       : policies.length > 0 ? 'ownerOnly' : undefined;
     const accessPolicy = named.accessPolicy ?? inheritedAccessPolicy({
       accessPolicy: own?.accessPolicy ?? (storedPolicy === 'public' ? undefined : storedPolicy),
-      hasPrivateContent: storedPrivateContent(stored('privateCount')),
+      hasPrivateContent: storedPrivateContent(counts),
     }, hasPrivateContent);
 
     // Distinct real stored owner ids are ambiguous — treat as absent so a

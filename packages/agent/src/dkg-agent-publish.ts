@@ -2984,7 +2984,7 @@ export class PublishMethods extends DKGAgentBase {
         contextGraphId, ual, version, normalizedKnowledgeAssetQuads, opts?.subGraphName);
       await assertCurrent();
       const scope = createGraphKnowledgeAssetScope(ual, version);
-      if (isFromDraft) await this.publisher['privateAccess'].forget({ contextGraphId, scope, subGraphName: opts?.subGraphName });
+      if (isFromDraft || version !== existingSeal?.assertionVersion) await this.publisher['privateAccess'].forget({ contextGraphId, scope, subGraphName: opts?.subGraphName });
       await privateStore.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, normalizedPrivateKnowledgeAssetQuads, opts?.subGraphName);
       if (persistFreshSeal) { await assertCurrent(); await persistFreshSeal(); }
       await stampFinalizedLifecycle(version, root); // Checks authority between its writes.

@@ -13,7 +13,7 @@ import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
-import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namesAccessPolicy, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
+import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, namedAccessOfShare, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { resetAssertionLifecycle } from './assertion-lifecycle-reset.js';
@@ -8047,6 +8047,7 @@ export class DKGPublisher implements Publisher {
     );
     const seal = evidence.seal;
     assertPromoteSeal(seal, sealSubject, opts?.authorAgentAddress);
+    const named = seal.privateTripleCount === 0 ? null : namedAccessOfShare(opts);
     const contentScope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
     // A publish that waited for the same fence as this share gives way to it.
     const kaWriteLockKey = swmKaWriteLockKey(contextGraphId, opts?.subGraphName, contentScope.ual);
@@ -8471,13 +8472,12 @@ export class DKGPublisher implements Publisher {
     if (normalizedPrivateQuads.length > 0) {
       const target: PrivateContentVersion = { contextGraphId, scope: contentScope, subGraphName: opts?.subGraphName };
       const startsAnew = this.startsAnew(contentScope, promoteMetaGraph, contentScope.agentAddress, true);
-      // An operation that was claimed before has its record. A job of an earlier release does not say what was named.
-      const namesPolicy = opts?.recoveryBinding ? opts.recoveryBinding.accessPolicyNamed : namesAccessPolicy(opts);
-      await (durablePromoteIntent || namesPolicy === undefined
-        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent, startsAnew,
-            namesPolicy && (opts?.recoveryBinding?.intent ?? opts)?.accessPolicy === accessPolicy)
-        : this.privateAccess.recordShare(target, promoteMetaGraph,
-            namesPolicy ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }, startsAnew));
+      // The last share that names settings decides, also when it repeats an operation that was claimed before. One that
+      // names none leaves those of the claimed operation. A job of an earlier release does not say what was named.
+      const { publisherPeerId } = operationIntent;
+      await (!named && (durablePromoteIntent || named === undefined)
+        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent, startsAnew)
+        : this.privateAccess.recordShare(target, promoteMetaGraph, { ...named, publisherPeerId }, startsAnew));
     }
     if (!durableShareOperationId) {
       await this.store.insert([operationIdQuad, operationIntentQuad]);

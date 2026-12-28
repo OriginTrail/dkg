@@ -73,6 +73,8 @@ dkg ka list-open-private
 
 Each line has the UAL, the state and version, the context graph, the name, and the number of private triples, as far as the node knows them. `--json` prints the same as JSON. The command needs the node token and changes nothing. It exits with `1` if it could not check some of the assets, and names them.
 
+In the SDK, a share can name the policy: `agent.assertion.promote(contextGraphId, name, { accessPolicy: 'allowList', allowedPeers: [...] })`. Until the version is published, the last share that names one decides, also when it repeats a share that did not complete. A share that names none leaves what an earlier share of the same content named, and otherwise takes the policy of the version before it. The policy that the share was announced to other nodes with stays that of the first share: your node alone decides who gets the private part, by its own record.
+
 An update keeps the access policy of the version before it. To keep the private part of a published asset to your own node:
 
 - In the SDK, call `agent.update` with `accessPolicy: 'ownerOnly'`.
