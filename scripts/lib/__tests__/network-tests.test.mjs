@@ -547,6 +547,8 @@ test('the workflow starts by hand or in the nightly, reads only, needs no secret
     assert.equal(job.permissions, undefined, name);
     for (const step of job.steps) {
       if (step.uses && !step.uses.startsWith('./')) assert.match(step.uses, /@[0-9a-f]{40}$/);
+      // Every job takes the branch or tag that the run was started on: the same commit for all, and no other code fills its caches.
+      if (step.uses?.startsWith('actions/checkout@')) assert.deepEqual(step.with, { 'persist-credentials': false }, name);
       // Inputs reach a script through its environment only.
       assert.doesNotMatch(step.run ?? '', /\$\{\{/, step.name);
     }

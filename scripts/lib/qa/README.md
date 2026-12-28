@@ -252,14 +252,14 @@ How many suites and networks there are, and how long they take in a row by the t
 the list, comes from `scripts/lib/qa/devnet-suites.mjs jobs` (see below). The nightly calls it on
 `testnet-canary` with the word `night` (see
 [the nightly profile](../../../docs/ci-nightly-profile.md#devnet-suites)). Start it
-by hand for a branch or tag:
+by hand for a branch or tag. For an older commit, push a branch that ends there:
 
 ```bash
 gh workflow run network-tests.yml --ref main                              # every suite once
 gh workflow run network-tests.yml --ref main -f suites=comprehensive      # the suites of a release run
 gh workflow run network-tests.yml --ref main -f suites=rfc49-catalog -f times=5
 gh workflow run network-tests.yml --ref main -f suites=none -f in_a_row=true
-gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
+gh workflow run network-tests.yml --ref v10.2.7                           # a released version, from 10.2.7 on
 ```
 
 What such a run would start, with its networks and minutes (`SUITES` takes the same
