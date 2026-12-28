@@ -74,10 +74,6 @@ export const ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION = PROMOTE_C
 export type PromoteFailureClassification = 'transient' | 'cap_exceeded' | 'fatal';
 
 /**
- * A promote request — the payload the queue persists for the worker to
- * replay. Validated at the HTTP layer; the queue stores it verbatim.
- */
-/**
  * An agent that acts on share jobs. It may act on the jobs of its own storage lane
  * (`agentAddress` of the request). The node operator acts without one, on every job.
  */
@@ -85,6 +81,10 @@ export interface PromoteJobCaller {
   readonly agentAddress: string;
 }
 
+/**
+ * A promote request — the payload the queue persists for the worker to
+ * replay. Validated at the HTTP layer; the queue stores it verbatim.
+ */
 interface PromoteRequestScope {
   contextGraphId: string;
   subGraphName?: string;
