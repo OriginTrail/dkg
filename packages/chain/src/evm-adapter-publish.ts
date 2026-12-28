@@ -841,9 +841,13 @@ export class PublishMethods extends EVMChainAdapterBase {
   async readPublishAttribution(result: OnChainPublishResult): Promise<PublishAttribution | undefined> {
     const { convictionCostCovered: cost, attributionInput: input, blockNumber } = result;
     if (!cost || !input) return undefined;
-    const evidence = await this.readTipProvider('publish.attribution', provider =>
-      attributionEvidence(provider, this.hubAddress, { blockNumber, blockHash: input.blockHash }, input.signerWallet, cost.accountId),
-    { deadlineMs: Date.now() + 2_000 }).catch(() => null);
+    const { identityStorage, dkgPublishingConvictionNFT: nft } = this.contracts;
+    const multicall3 = identityStorage && nft && this.backgroundReadBatching.knownMulticall3();
+    const shortcut = multicall3 && { multicall3, identityStorage: String(identityStorage.target), convictionNft: String(nft.target) };
+    // Null comes from an endpoint which is still behind the block: the next one is asked.
+    const evidence = await this.readProviderRetryingNull('publish.attribution', provider =>
+      attributionEvidence(provider, this.hubAddress, { blockNumber, blockHash: input.blockHash }, input.signerWallet, cost.accountId, shortcut),
+    { skipPreferred: true, deadlineMs: Date.now() + 2_000 }).catch(() => null);
     return publishAttribution(input.signerWallet, input.publisherNodeIdentityId, cost, evidence);
   }
 

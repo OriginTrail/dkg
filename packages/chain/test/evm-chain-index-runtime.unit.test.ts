@@ -194,6 +194,7 @@ function harness(options?: {
       () => 'evm:31337',
     )
     : undefined;
+  const observedHeads: number[] = [];
   const runtime = createEvmChainIndexRuntime({
     scope: RUNTIME_SCOPE,
     store,
@@ -240,6 +241,7 @@ function harness(options?: {
         ? read(provider as never)
         : client.read(label, read, readOptions);
     },
+    onHead: (blockNumber) => { observedHeads.push(blockNumber); },
     now: () => nowMs,
     runnerHooks: {
       now: () => nowMs,
@@ -259,6 +261,7 @@ function harness(options?: {
     blocks,
     labels,
     usageConsumers,
+    observedHeads,
     runtime,
     runnerDelays,
     fireRunner: async () => {
@@ -417,6 +420,7 @@ describe('createEvmChainIndexRuntime', () => {
     // The budget check: one head plus one settled-boundary hash, never a
     // per-contract probe.
     expect(h.heads).toHaveBeenCalledTimes(1);
+    expect(h.observedHeads).toEqual([(await h.heads.mock.results[0]!.value)!.number]);
     expect(h.labels.filter((label) => label === 'chainIndex tick getLogs')).toHaveLength(1);
     expect(h.usageConsumers).toContain('chainIndex.head');
     expect(h.usageConsumers).toContain('chainIndex.lineage');
