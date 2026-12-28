@@ -1187,16 +1187,18 @@ describe('SharedMemoryHandler', () => {
     const subGraphName = 'tasks';
     const subGraphGraph = `${DATA_GRAPH}/${subGraphName}`;
     const nquads = `<${ENTITY}> <http://schema.org/name> "SubGraph Handler Test" <${DATA_GRAPH}> .`;
+    const author = ethers.Wallet.createRandom();
     const msg = encodeRootlessWorkspaceRequest({
       contextGraphId: CONTEXT_GRAPH,
       subGraphName,
+      agentAddress: author.address,
       nquads: new TextEncoder().encode(nquads),
       publisherPeerId: '12D3KooWPeer',
       shareOperationId: 'ws-handler-subgraph-dirty',
       timestampMs: Date.now(),
     });
 
-    await handler.handle(msg, '12D3KooWPeer');
+    await handler.handle(await signedWorkspaceShare(msg, author), '12D3KooWPeer');
 
     expect(dirtyQuads).toEqual(
       expect.arrayContaining([

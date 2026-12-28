@@ -11,8 +11,12 @@
  */
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it } from 'vitest';
-import { TypedEventBus } from '@origintrail-official/dkg-core';
+import { peerIdFromPublicKey } from '@libp2p/peer-id';
+import { publicKeyFromRaw } from '@libp2p/crypto/keys';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { TypedEventBus, generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import {
+  DKGPublisher,
   SHARE_AUTHOR_PREDICATE,
   SHARE_CLAIMED_AUTHOR_PREDICATE,
   SharedMemoryHandler,
@@ -94,6 +98,26 @@ describe('the author named in a synced share record', () => {
       expect(await objects(store, SHARE_AUTHOR_PREDICATE)).toEqual([]);
       expect(await objects(store, 'http://dkg.io/ontology/shareOperationId', served.headSubject)).toEqual(['"op-served"']);
       expect(await store.hasGraph(served.assertionGraph)).toBe(true);
+    });
+
+    it.each([
+      ['its author too', false],
+      ['no agent', true],
+    ])('stays a claim, also after a restart, when the record names this node\'s own peer id and %s', async (_name, peerOnly) => {
+      const store = newStore();
+      const keypair = await generateEd25519Keypair();
+      const peer = `"${peerIdFromPublicKey(publicKeyFromRaw(keypair.publicKey)).toString()}"`;
+      await store.insert([
+        ['http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'https://dkg.network/ontology#Agent'],
+        ['https://dkg.network/ontology#peerId', peer],
+      ].map(([predicate, object]) => ({ subject: did(AUTHOR), predicate: predicate!, object: object!, graph: 'did:dkg:context-graph:agents' })));
+      await sync(store, { ...served, meta: served.meta.map((row) => (
+        row.predicate === 'http://dkg.io/ontology/publisherPeerId' || (peerOnly && row.predicate === SHARE_AUTHOR_PREDICATE) ? { ...row, object: peer } : row
+      )) });
+      const publisher = new DKGPublisher({ store, chain: new MockChainAdapter(), eventBus: new TypedEventBus(), keypair });
+      expect(await publisher.migrateSwmAttributionToAgentDid()).toMatchObject({ rewritten: peerOnly ? 1 : 0, skipped: 0 });
+      expect(await objects(store, SHARE_CLAIMED_AUTHOR_PREDICATE)).toEqual([did(AUTHOR)]);
+      expect(await objects(store, SHARE_AUTHOR_PREDICATE)).toEqual([]);
     });
 
     it('leaves an own share under its known author when it comes back with another id', async () => {

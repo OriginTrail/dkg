@@ -58,7 +58,6 @@ import {
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { withKeyedLocks } from './keyed-lock.js';
-import { computeFlatKCRootV10 } from './merkle.js';
 import { KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 /**
@@ -371,6 +370,11 @@ export interface SharedMemoryShareDelivery {
   readonly signer?: string;
 }
 
+/** The EIP-191 digest of `message`, as ethers.hashMessage, which turns the whole message into hex and back first. */
+export function signedMessageDigest(message: Uint8Array): string {
+  return ethers.keccak256(Buffer.concat([ethers.toUtf8Bytes(`${ethers.MessagePrefix}${message.length}`), message]));
+}
+
 /**
  * The agent that signed this delivery of a share into `contextGraphId`, or
  * undefined when the envelope does not prove the agent it names. The envelope signature covers the graph id and the whole share message, the
@@ -393,10 +397,8 @@ export function sharedMemoryShareSigner(
     return undefined;
   }
   try {
-    const recovered = ethers.verifyMessage(
-      computeGossipSigningPayload(envelope.type, envelope.contextGraphId, envelope.timestamp, delivery.signedPayload),
-      ethers.hexlify(envelope.signature),
-    );
+    const message = computeGossipSigningPayload(envelope.type, envelope.contextGraphId, envelope.timestamp, delivery.signedPayload);
+    const recovered = ethers.recoverAddress(signedMessageDigest(message), ethers.hexlify(envelope.signature));
     return knowledgeAssetAgentAddressesEqual(recovered, envelope.agentAddress) ? recovered : undefined;
   } catch {
     return undefined;
@@ -444,12 +446,12 @@ export class SharedMemoryAuthorSealKeeper {
     } = {},
   ) {}
 
-  /** Keep the seal `share` carries, judged against `storedQuads`, the public content stored for it. */
+  /** Keep the seal `share` carries, judged against `merkleRoot`, the content root of what is stored for it. */
   async keep(
     ctx: OperationContext,
     share: StoredSharedMemoryShare,
     scope: Pick<GraphKnowledgeAssetScope, 'ual' | 'assertionVersion' | 'agentAddress'>,
-    storedQuads: readonly Quad[],
+    merkleRoot: () => Uint8Array,
     delivery: SharedMemoryShareDelivery,
   ): Promise<void> {
     if (!share.authorSeal?.length && !share.assertionName) return;
@@ -469,10 +471,7 @@ export class SharedMemoryAuthorSealKeeper {
       publicTripleCount: share.publicTripleCount ?? 0,
       privateTripleCount: share.privateTripleCount ?? 0,
       ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
-      merkleRoot: computeFlatKCRootV10(
-        storedQuads.map((quad) => ({ ...quad, graph: '' })),
-        privateMerkleRoot ? [privateMerkleRoot] : [],
-      ),
+      merkleRoot: merkleRoot(),
     });
     if (verdict.kind !== 'verified') {
       if (verdict.kind === 'rejected') {

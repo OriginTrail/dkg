@@ -1525,16 +1525,15 @@ export class SharedMemoryHandler {
           : undefined;
         const metaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
         let replacedPublisher: string | undefined;
+        let root: Uint8Array | undefined;
+        const contentRoot = (): Uint8Array => root ??= computeFlatKCRootV10(
+          normalized.map((quad) => ({ ...quad, graph: '' })),
+          privateMerkleRoot?.length ? [privateMerkleRoot] : [],
+        );
         const persistLocallyTrustedControls = async (): Promise<void> => {
           // A version whose private part is here was written by this node, and so are its controls.
-          if (
-            (privateTripleCount ?? 0) > 0
-            && await this.privateAccess.holds({ contextGraphId, scope: contentScope, subGraphName })
-          ) return;
-          const merkleRoot = computeFlatKCRootV10(
-            normalized.map((quad) => ({ ...quad, graph: '' })),
-            privateMerkleRoot?.length ? [privateMerkleRoot] : [],
-          );
+          if ((privateTripleCount ?? 0) > 0 && await this.privateAccess.holds({ contextGraphId, scope: contentScope, subGraphName })) return;
+          const merkleRoot = contentRoot();
           // A received share never replaces an entry, which can be the one of this node's own publish or update.
           // Only the entry of the publisher whose share just gave way goes with that share.
           const entry = [this.store, contentScope.ual, contentScope.assertionVersion, ethers.hexlify(merkleRoot)] as const;
@@ -1624,7 +1623,7 @@ export class SharedMemoryHandler {
               // Refresh local-only controls so a retry completes a prior
               // head/sidecar tear.
               await persistLocallyTrustedControls();
-              await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload, signer: author.signer });
+              await this.authorSeals.keep(ctx, sealedShare, contentScope, contentRoot, { envelope, signedPayload, signer: author.signer });
               return swmWriteApplied;
             }
             // A share its author signed can replace one that the author did not sign, unless that copy is owed or published.
@@ -1763,7 +1762,7 @@ export class SharedMemoryHandler {
         // this assertion's locally recomputed root, only after the durable SWM
         // head has committed. Receipt recovery must fail closed without them.
         await persistLocallyTrustedControls();
-        await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload, signer: author.signer });
+        await this.authorSeals.keep(ctx, sealedShare, contentScope, contentRoot, { envelope, signedPayload, signer: author.signer });
 
         return swmWriteApplied;
       });
