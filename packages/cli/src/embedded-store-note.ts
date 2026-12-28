@@ -9,6 +9,6 @@ const GUIDE = 'https://github.com/OriginTrail/dkg/blob/main/docs/use-dkg/storage
 export function embeddedStoreNote(backend: string | undefined): string | undefined {
   if (!SAVED_AS_ONE_FILE.has(backend ?? 'oxigraph-worker')) return undefined;
   return 'Embedded store: all data is kept in memory and every save writes all of it again, which gets slow from about a million rows on. '
-    + 'New nodes use "oxigraph-server", which saves only what changed. '
-    + `Changing store.backend starts with an empty store, your data is not moved: ${GUIDE}`;
+    + 'Read the guide before you change store.backend: the node then starts with an empty store, your data is not moved, '
+    + `and older published assets are not fetched again by themselves: ${GUIDE}`;
 }
