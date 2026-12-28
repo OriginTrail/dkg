@@ -26,6 +26,7 @@ import { strip, stripLiteral } from './dkg-agent-utils.js';
 import type { ContextGraphDelegationMeta, ContextGraphMetaRecord } from './internal/context-graph-meta-record.js';
 import { createMainThreadTimeSlice } from './main-thread-time-slice.js';
 import { FORMER_MEMBER_PREDICATES, judgeFormerMembers, settleFormerMembers, type PendingReadmissions } from './member-readmission.js';
+import { keepPeerStatedRegistrations } from './peer-stated-registration.js';
 import { newestStatedGeneration, RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from './private-roster-version.js';
 
 /**
@@ -335,7 +336,7 @@ export interface AdmittedPeerMetadata {
  * can come from any peer, but only with the signature of the wallet it is for,
  * also from the curator.
  */
-export async function admitPeerMetadata(
+async function admitPeerMetadata(
   host: PeerMetadataHost,
   quads: Quad[],
   fromPeerId: string | undefined,
@@ -428,7 +429,23 @@ export async function admitPeerMetadata(
   return { quads: unchanged ? quads : [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator, pending };
 }
 
-/** The other half of {@link admitPeerMetadata}, once the page is stored: the members it takes back count again. */
+/** What this node stores of a peer's page. Which registrations and further curators come from there is kept beside it. */
+export async function admitPeerPage(
+  host: PeerMetadataHost,
+  quads: Quad[],
+  fromPeerId: string | undefined,
+): Promise<AdmittedPeerMetadata> {
+  const admitted = await admitPeerMetadata(host, quads, fromPeerId);
+  await keepPeerStatedRegistrations(host, admitted.quads, async (contextGraphId, own) => {
+    if (fromPeerId === undefined) return false;
+    if (await approvingCuratorPeerId(host, contextGraphId) === fromPeerId) return true;
+    const curator = curatorWalletOf(contextGraphId, own);
+    return curator !== undefined && signedPeerWalletsOf(host).walletOf(contextGraphId, fromPeerId) === curator;
+  });
+  return admitted;
+}
+
+/** The other half of {@link admitPeerPage}, once the page is stored: the members it takes back count again. */
 export async function settlePeerMetadata(store: TripleStore, { pending }: AdmittedPeerMetadata): Promise<void> {
   for (const [contextGraphId, readmissions] of pending) await settleFormerMembers(store, contextGraphId, readmissions);
 }

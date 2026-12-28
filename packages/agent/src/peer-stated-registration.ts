@@ -4,9 +4,9 @@
  * Which rows of a graph's own `_meta` count for whether the graph is registered.
  *
  * Any node that serves a graph can state its registration and its curator. A
- * registration counts when this node or the graph's curator stated it, and a
- * curator when this node holds it as the first one. What another peer adds is
- * stored as before; that it came from there is kept in a graph of this node
+ * registration counts when this node or the graph's curator stated it, and so
+ * does the first definition that this node gets, with its curator and its
+ * registration. What another peer adds to a definition is stored as before; that it came from there is kept in a graph of this node
  * only, which no node serves or takes from another one.
  */
 import {
@@ -16,7 +16,6 @@ import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 
 import { stripLiteral } from './dkg-agent-utils.js';
 import type { ContextGraphMetaRecord } from './internal/context-graph-meta-record.js';
-import { approvingCuratorPeerId, curatorWalletOf, signedPeerWalletsOf } from './private-graph-member-proof.js';
 
 const PEER_STATED_GRAPH = 'urn:dkg:local:peer-stated-registrations';
 const PEER_STATED = `${PEER_STATED_GRAPH}:row`;
@@ -67,6 +66,23 @@ const saysRegistered = (own: ContextGraphMetaRecord): boolean => (
 const statesRegistration = (quad: Quad): boolean => quad.predicate === CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE
   || (quad.predicate === DKG_ONTOLOGY.DKG_REGISTRATION_STATUS && stripLiteral(quad.object) !== 'unregistered');
 
+/**
+ * Registration claims a relayed (unauthenticated-source) snapshot may not
+ * carry into the local projection. `OnChainId` / `OnChainHash` are the chain
+ * binding `applyCuratorRegistrationBinding` and the cgId resolver read;
+ * `registrationStatus` is the local registration state machine's fence. Only
+ * the `unregistered` placeholder survives: it is what the author writes for an
+ * unregistered graph and it can only make metadata confirmation stricter.
+ */
+export function isRelayedRegistrationClaim(predicate: string, object: string): boolean {
+  if (
+    predicate === `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`
+    || predicate === `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainHash`
+  ) return true;
+  return predicate === DKG_ONTOLOGY.DKG_REGISTRATION_STATUS
+    && stripLiteral(object).trim().toLowerCase() !== 'unregistered';
+}
+
 /** What the graph's own metadata says about its registration, without what only other peers stated. */
 export async function countedRegistrationFacts(
   store: TripleStore, contextGraphId: string, own: ContextGraphMetaRecord,
@@ -95,8 +111,12 @@ export async function countStatedRegistration(store: TripleStore, contextGraphId
 }
 
 /** Before a page from a peer is stored: keep which registrations and further curators come from there. */
-export async function keepPeerStatedRegistrations(host: object, quads: readonly Quad[], fromPeerId: string | undefined): Promise<void> {
-  const { store } = host as PeerMetadataTarget;
+export async function keepPeerStatedRegistrations(
+  host: PeerMetadataTarget,
+  quads: readonly Quad[],
+  isFromCurator: (contextGraphId: string, own: ContextGraphMetaRecord) => Promise<boolean>,
+): Promise<void> {
+  const { store } = host;
   const stated = new Map<string, Quad[]>();
   for (const quad of quads) {
     if (quad.predicate !== DKG_ONTOLOGY.DKG_CURATOR && !statesRegistration(quad)) continue;
@@ -105,16 +125,17 @@ export async function keepPeerStatedRegistrations(host: object, quads: readonly 
     stated.set(contextGraphId, [...stated.get(contextGraphId) ?? [], quad]);
   }
   for (const [contextGraphId, rows] of stated) {
-    const own = await (host as PeerMetadataTarget).getOwnCgMetaFacts(contextGraphId);
+    const own = await host.getOwnCgMetaFacts(contextGraphId);
     const { curators } = await countedRegistrationFacts(store, contextGraphId, own);
     const registration = rows.some(statesRegistration);
-    if (await isCuratorsPeer(host, contextGraphId, { ...own, curators: [...curators] }, fromPeerId)) {
+    if (await isFromCurator(contextGraphId, { ...own, curators: [...curators] })) {
       if (registration) await countStatedRegistration(store, contextGraphId);
       continue;
     }
     const added = new Set<string>();
-    if (registration && !saysRegistered(own)) added.add(REGISTRATION);
     const held = own.curators.map((curator) => curator.toLowerCase());
+    // The first definition this node gets counts with its curator and its registration.
+    if (registration && held.length > 0 && !saysRegistered(own)) added.add(REGISTRATION);
     for (const row of rows) {
       const wallet = row.predicate === DKG_ONTOLOGY.DKG_CURATOR ? WALLET.exec(row.object)?.[0].toLowerCase() : undefined;
       if (wallet !== undefined && held.length > 0 && !held.some((curator) => curator.includes(wallet))) added.add(wallet);
@@ -127,13 +148,4 @@ export async function keepPeerStatedRegistrations(host: object, quads: readonly 
     records.set(subject, new Set([...known, ...missing]));
     await store.insert(missing.map((row) => recordQuad(subject, row)));
   }
-}
-
-async function isCuratorsPeer(
-  host: object, contextGraphId: string, own: ContextGraphMetaRecord, fromPeerId: string | undefined,
-): Promise<boolean> {
-  if (fromPeerId === undefined) return false;
-  if (await approvingCuratorPeerId(host, contextGraphId) === fromPeerId) return true;
-  const curator = curatorWalletOf(contextGraphId, own);
-  return curator !== undefined && signedPeerWalletsOf(host).walletOf(contextGraphId, fromPeerId) === curator;
 }

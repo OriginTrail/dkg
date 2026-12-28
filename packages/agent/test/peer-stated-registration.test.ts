@@ -24,9 +24,9 @@ const status = (value: string) => row(DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, `"${
 const number = (id: string) => row(`${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`, `"${id}"`);
 
 /** A node that holds `held`, and whose row has the number under which another wallet registered the name. */
-async function reader(held: Quad[], seen: readonly string[] = ['77'], owner = OTHER) {
+async function reader(held: Quad[] | undefined, seen: readonly string[] = ['77'], owner = OTHER) {
   const { agent } = await startNode('Reader', sharedChain(), { catalog: false });
-  await agent.store.insert([publicPolicy, ...held]);
+  if (held !== undefined) await agent.store.insert([publicPolicy, ...held]);
   agent.subscribeToContextGraph(GRAPH_ID);
   for (const id of seen) {
     agent.applyOnChainContextGraphObservation(
@@ -97,6 +97,33 @@ describe('the registration that a page from another node states', () => {
     const statuses = new LocalContextGraphRegistrationStatusStore({ store: agent.store, markProjectionDirty: () => {} });
     await statuses.set(GRAPH_ID, 'registered');
     expect(await registered()).toBe(true);
+  }, 60_000);
+});
+
+describe('the first definition that this node gets', () => {
+  const registeredGraph = [publicPolicy, curator(CURATOR), status('registered'), number('5')];
+
+  it('counts with its registration, from any node', async () => {
+    const { page, registered } = await reader(undefined, ['5']);
+    await page(registeredGraph, 'first-peer');
+    expect(await registered()).toBe(true);
+    await page(registeredGraph, 'another-peer');
+    expect(await registered()).toBe(true);
+  }, 60_000);
+
+  it('counts again after this node has dropped the metadata', async () => {
+    const { agent, page, registered } = await reader(registeredGraph.slice(1), ['5']);
+    await agent.store.dropGraph(META);
+    await page(registeredGraph);
+    expect(await registered()).toBe(true);
+  }, 60_000);
+
+  it('leaves a graph without a registration as it is', async () => {
+    const { page, registered } = await reader(undefined);
+    await page([publicPolicy, curator(CURATOR), status('unregistered')], 'first-peer');
+    expect(await registered()).toBe(false);
+    await page([status('registered')], 'another-peer');
+    expect(await registered()).toBe(false);
   }, 60_000);
 });
 
