@@ -577,6 +577,8 @@ node reports it as described below.
   The assets of one version have at most 64 MiB together. When a new asset has
   no room beside rows that are about to leave or to get smaller, those go first.
   Shares that would take a version above that limit wait, the newest first out.
+  A large share can be passed by smaller, newer ones, and waits for as long as
+  those leave no room for it.
   A share that cannot be listed is left out, and the others are listed: one
   whose seal or content is gone or damaged on the author's node, one of which
   the catalog or the published record has another version, and one of more than
@@ -585,9 +587,10 @@ node reports it as described below.
   `name`), the `reason` (`seal`, `content`, `version-conflict`, `too-large` or
   `invalid`) and what the author can do, once for each content of a share and
   after half a minute at the earliest. Sharing the asset again lists it at once.
-  Without a change the node looks again after a minute, then after twice the
-  time each, up to an hour, and `catalog_share_listed_again` says when a named
-  share is listed. When the store is busy, slow or down, nothing is left out:
+  While shares are left out or wait, the node looks again by itself: without a
+  change after a minute, then after twice the time each, up to an hour. So a
+  waiting share is listed once there is room for it, and
+  `catalog_share_listed_again` says when a named share is listed. When the store is busy, slow or down, nothing is left out:
   the whole attempt fails with `catalog_repair_failed` and is repeated.
   Nothing leaves the catalog of a registered private graph. There a share that
   cannot be listed still holds up the author's catalog, and an inventory
@@ -596,8 +599,9 @@ node reports it as described below.
   an hour. An inventory in pages, which only such a graph has, does not do
   this, and counts shares with private content only as well. The log line
   `catalog_full` names the graph, the author, the author's number of rows, how
-  many shares wait (`waitingShares`) or what was refused (`refused`), and what
-  frees a row, at most once an hour.
+  many shares wait (`waitingShares`) or what was refused (`refused`), the size
+  limit (`byteCap`) when shares wait for it, and what frees a row, at most once
+  an hour.
   `rfc64Catalog.authorCatalogCapacity` in the node status counts the scopes at
   the limit (`scopesAtCap`) and the parked placements (`parkedPlacements`).
   Private placement failure diagnostics retain the `catalog_full` count and
