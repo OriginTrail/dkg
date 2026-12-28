@@ -362,6 +362,29 @@ describe('a started node whose signer pays only', () => {
     }
   });
 
+  it('keeps that exception on ContextGraphs 10.1.0, where the PCA only sponsors, under strictEoaCuratorMatch too', async () => {
+    const dir = await tempDir('dkg-node-held-sponsor-');
+    const chain = Object.assign(new ExternallySignedMockChain('mock:31337', payer.address), {
+      supportsContextGraphPublisherList: async () => true,
+    });
+    const { accountId } = await chain.createPublishingConvictionAccount(ethers.parseEther('1000'));
+    const agent = await startNode(dir, true, chain);
+    try {
+      const member = (await agent.registerAgent('graph-member')).agentAddress;
+      for (const strictEoaCuratorMatch of [true, false]) {
+        const id = `${member}/sponsored-${strictEoaCuratorMatch}`;
+        await agent.createContextGraph({ id, name: 'Sponsored graph', accessPolicy: 1, callerAgentAddress: member });
+        const { onChainId } = await agent.registerContextGraph(id, {
+          accessPolicy: 1, publishPolicy: 0, publishAuthorityAccountId: accountId, callerAgentAddress: member, strictEoaCuratorMatch,
+        });
+        // The key held on the node joins the roster; the payer that sent the registration holds the NFT.
+        expect(await chain.getContextGraphParticipantAgents(BigInt(onChainId))).toEqual([member]);
+      }
+    } finally {
+      await agent.stop().catch(() => {});
+    }
+  });
+
   it('refuses the setting beside external author keys', async () => {
     await expect(DKGAgent.create({
       name: 'Refused',

@@ -29,6 +29,7 @@ const contracts = new ethers.Interface([
   'function update(uint256 epochs)',
   'function other(uint256 id)',
   'function createContextGraph(address[] agents, uint256 batch, uint8 access, uint8 publish, address authority, uint256 account, bytes32 nameHash)',
+  'function createContextGraphWithPublishers((address[] participantAgents, address[] publishers, uint256 metadataBatchId, uint8 accessPolicy, uint8 publishPolicy, uint256 sponsorAccountId, bytes32 nameHash) params)',
 ]);
 
 /** The chain after a transaction. `minedAt` is when its receipt appears and its effect can be read. */
@@ -58,7 +59,7 @@ function execute({ allowance, account }: Funds, to: string, data: string): Funds
   if (name === 'publish' && account !== undefined && account >= COST && Number(args.epochs) === LOCK_EPOCHS) {
     return { allowance, account: account - COST };
   }
-  const left = (allowance[to.toLowerCase()] ?? 0n) - (name === 'createContextGraph' ? DEPOSIT : COST);
+  const left = (allowance[to.toLowerCase()] ?? 0n) - (name.startsWith('createContextGraph') ? DEPOSIT : COST);
   return left < 0n ? undefined : { account, allowance: { ...allowance, [to.toLowerCase()]: left } };
 }
 

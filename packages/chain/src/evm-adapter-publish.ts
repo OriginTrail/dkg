@@ -38,7 +38,7 @@ import { publisherPublishPlanByteSize } from './chain-adapter.js';
 import { beginUpdateBindingSession, resolvedUpdateAckDigest } from './evm-update-bindings.js';
 import { AUTHOR_SCHEME_VERSION_V1 } from '@origintrail-official/dkg-core';
 import { resolveQuotedPublisherCandidatePricing } from './publisher-plan.js';
-import { reconcilePublisherCandidateFunding, type PublisherPcaPricingEvidence } from './evm-publisher-funding.js';
+import { pcaCoveredCandidatesFirst, reconcilePublisherCandidateFunding, type PublisherPcaPricingEvidence } from './evm-publisher-funding.js';
 import { errorCode, errorMessage } from './evm-adapter-errors.js';
 import { isRetryableRpcError } from './evm-adapter-rpc.js';
 import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
@@ -49,6 +49,8 @@ type PublisherCandidatePlan = PublisherPublishPlan & {
   signer: EvmSigner;
   address: string;
   pcaPricing: PublisherPcaPricingEvidence;
+  /** `'pca'` when this wallet's PCA covers the publish at its lock (see resolveQuotedPublisherCandidatePricing). */
+  pricingSource: 'pca' | 'direct';
 };
 
 /**
@@ -162,6 +164,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       publisherAddress: signer.address,
       publishEpochs: pricing.publishEpochs,
       tokenAmount: pricing.tokenAmount,
+      pricingSource: pricing.source,
       pcaCandidate: pricing.source === 'pca' ? pricing.pca : pricing.diagnostics.pcaCandidate,
       pcaPricing: diagnostics?.pcaProbeError !== undefined && (
         isRetryableRpcError(diagnostics.pcaProbeError)
@@ -182,7 +185,8 @@ export class PublishMethods extends EVMChainAdapterBase {
   ): Promise<PublisherCandidatePlan> {
     return reconcilePublisherCandidateFunding({
       candidates: plans,
-      assess: (currentPlans) => this._assessFundedCandidates(currentPlans, (plan) => ({
+      // OT-RFC-76: any wallet may send once ContextGraphs is 10.1.0, so try the PCA-covered ones first.
+      assess: (currentPlans) => this._assessFundedCandidates(pcaCoveredCandidatesFirst(currentPlans), (plan) => ({
         kind: 'native+trac',
         nativeFloorWei: this.minPublisherNativeWei,
         tracFloorWei: this.minPublisherTracWei,

@@ -8,8 +8,8 @@
  * Graph NFT. With
  * the registration deposit active and the account's commitment above the
  * waiver floor, the deposit is waived and the payers need no TRAC. Every
- * registered agent of the account may publish into the graph: both payers
- * publish in parallel, the account covers the cost and the author owns the
+ * registered agent of the account can pay for the listed author's publish.
+ * Both payers publish in parallel, the account covers the cost and the author owns the
  * assets. A registration the signer refuses to sign sends nothing and leaves
  * the graph unregistered, so it can be registered again.
  */
@@ -41,7 +41,10 @@ const author = new ethers.Wallet(HARDHAT_KEYS.EXTRA2);
 const CG = 'external-signer-pca-curated';
 const DEPOSIT = ethers.parseEther('100');
 const COMMITTED = ethers.parseEther('100000');
-const CREATE_CONTEXT_GRAPH = ethers.id('createContextGraph(address[],uint256,uint8,uint8,address,uint256,bytes32)').slice(0, 10);
+// OT-RFC-76: against ContextGraphs 10.1.0 the node creates the graph with its publisher list.
+const CREATE_CONTEXT_GRAPH = ethers.id(
+  'createContextGraphWithPublishers((address[],address[],uint256,uint8,uint8,uint256,bytes32))',
+).slice(0, 10);
 
 let snapshotId: string;
 let fake: FakeSigner;
@@ -241,6 +244,33 @@ describe('PCA-backed curated context graph with an external signer', () => {
     expect(transactions.every((request) => request.authorization === `Bearer ${PAYER_TOKEN}`)).toBe(true);
   }, 120_000);
 
+  it.each([0, 1] as const)('waives the deposit and preserves curator access for open contribution (accessPolicy %i)', async (accessPolicy) => {
+    const waiver = await hubContract('ContextGraphWaiverStorage', [
+      'function waivedCgCount(uint256) view returns (uint256)',
+    ]);
+    const storage = await hubContract('ContextGraphStorage', [
+      'function getRegistrationEscrow(uint256) view returns (uint96)',
+      'function getPublishAuthorityAccountId(uint256) view returns (uint256)',
+    ], true);
+    const before = await waiver.waivedCgCount(accountId);
+    const id = `external-signer-pca-open-${accessPolicy}`;
+    await agent.createContextGraph({ id, name: id, accessPolicy });
+    const registered = await agent.registerContextGraph(id, { publishPolicy: 1, publishAuthorityAccountId: accountId });
+    const graphId = BigInt(registered.onChainId);
+
+    expect(await pcaOwner.getContextGraphPublishPolicy(graphId)).toEqual({
+      publishPolicy: 1, publishAuthority: ethers.ZeroAddress,
+    });
+    expect(await waiver.waivedCgCount(accountId)).toBe(before + 1n);
+    expect(await storage.getRegistrationEscrow(graphId)).toBe(0n);
+    expect(await storage.getPublishAuthorityAccountId(graphId)).toBe(0n);
+    if (accessPolicy === 1) {
+      expect(await pcaOwner.getContextGraphParticipantAgents(graphId)).toContain(author.address);
+      expect(await agent.canReadContextGraph(id, { callerAgentAddress: author.address, allowSubscriptionFallback: false })).toBe(true);
+    }
+    expect(await tracBalances()).toEqual([0n, 0n]);
+  }, 120_000);
+
   it('publishes into the graph from both payers in parallel, covered by the account and owned by the author', async () => {
     const chain = (agent as unknown as { chain: EVMChainAdapter }).chain;
     const contextGraphs = await hubContract('ContextGraphs', [
@@ -248,7 +278,7 @@ describe('PCA-backed curated context graph with an external signer', () => {
       'function isAuthorizedAuthor(uint256, address) view returns (bool)',
     ]);
     // OT-RFC-76: any wallet may send and pay; the KA's author must be on the graph's publisher list,
-    // which the registration filled with the author key from the roster.
+    // which the node named at registration: its default agent, the author key.
     for (const payer of payers) expect(await contextGraphs.isAuthorizedPublisher(onChainId, payer.address)).toBe(true);
     expect(await contextGraphs.isAuthorizedAuthor(onChainId, author.address)).toBe(true);
     expect(await contextGraphs.isAuthorizedAuthor(onChainId, payers[1].address)).toBe(false);

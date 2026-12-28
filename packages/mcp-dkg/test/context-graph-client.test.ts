@@ -29,6 +29,7 @@ describe('DkgClient context-graph registration', () => {
       accessPolicy: 1,
       publishPolicy: 0,
       pcaAccountId: 9007199254740993n,
+      publishers: ['0x8ba1f109551bD432803012645Ac136ddd64DBA72'],
     });
 
     expect(calls[0].url).toContain('/api/context-graph/register');
@@ -37,6 +38,7 @@ describe('DkgClient context-graph registration', () => {
       accessPolicy: 1,
       publishPolicy: 0,
       pcaAccountId: '9007199254740993',
+      publishers: ['0x8ba1f109551bD432803012645Ac136ddd64DBA72'],
     });
   });
 

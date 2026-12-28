@@ -194,6 +194,7 @@ describe('async lift publish result mapping', () => {
 
   it.each([
     ['PUBLISH_AUTHOR_NOT_CUSTODIAL', 'authority_forbidden', false],
+    ['AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER', 'authority_forbidden', false],
     ['NO_FUNDED_PUBLISHER_WALLET', 'insufficient_funds', true],
   ] as const)('records the %s failure without evaluating a later rule that would throw', (code, expected, retryable) => {
     // The quorum rule uses `instanceof`, which runs this trap. The rules stop
