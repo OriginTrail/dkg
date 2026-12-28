@@ -14,7 +14,9 @@ A DKG node keeps its knowledge in a triple store. The store you choose decides h
 
 New installs use a **daemon-managed local Oxigraph server** (`store.backend: "oxigraph-server"`). `dkg init`, `dkg openclaw/hermes/mcp setup` and the wizard default all write this block. The daemon fetches the pinned `oxigraph` binary on first boot and runs it on loopback. It gives concurrent reads (MVCC) and incremental RocksDB persistence.
 
-A config with **no** `store` block falls back to the embedded, in-process **`oxigraph-worker`**. It is a single-writer store that rewrites its N-Quads dump under `dataDir` on every flush. It suits development and small nodes.
+A config with **no** `store` block falls back to the embedded, in-process **`oxigraph-worker`**. It is a single-writer store that rewrites its N-Quads dump under `dataDir` on every flush. It suits development and small nodes. With a million rows a save takes about three seconds, and the store answers nothing else meanwhile.
+
+A node on the embedded store says so in its log at the start and in `dkg status`. You can change `store.backend` to `oxigraph-server`, but the new store starts empty: the node does not move your data, and it refuses to start on the new store until you set `DKG_ACCEPT_STORE_RESET=1`. Published assets can usually be fetched again from other nodes. Drafts, and anything only your node holds, stay behind in `store.nq`, so keep that file.
 
 The async share and publish queues can also get store slots of their own, called the store control path. It is on for Blazegraph and managed Oxigraph stores on hosts with more than 2 CPUs. It is off for other backends, including `sparql-http`, and on hosts with 2 CPUs or fewer. The embedded store never uses it. To change it, see [Async Queue Operations](async-queue-operations.md#store-control-path).
 
