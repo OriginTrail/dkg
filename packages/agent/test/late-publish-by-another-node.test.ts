@@ -4,8 +4,11 @@
  * here before this node knows how its own transaction or publish ends. Without either: own-asset-published-elsewhere.
  */
 import { createRpcTimeoutError } from '@origintrail-official/dkg-chain';
+import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, txHash } from './_helpers/late-publish.js';
 
 describe('a version that another node publishes while this node waits for its own transaction', () => {
@@ -53,6 +56,39 @@ describe('a version that another node publishes while this node waits for its ow
       if (isEdited) await expectNextPublishIsUpdate(node, sealed);
       else await expectRecorded(node, sealed);
     });
+
+  it('is recorded as it is, and not as the version of its own transaction that fails later, when it has other content', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    const scope = createGraphKnowledgeAssetScope(sealed.kaUal, 1);
+    const elsewhere = { ...sealed, merkleRoot: await storeKnowledgeAssetThroughSync({
+      store, contextGraphId, scope, triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"elsewhere"', graph: '' }],
+    }) };
+    chain.confirm(elsewhere);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
+    await settleUnconfirmedPublishes(node.agent);
+    await node.agent['workLifetime'].drain();
+    expect(await records()).toHaveLength(1);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+
+    // No sync after that: this alone has to find the other version.
+    chain.answers.set(txHash, { status: 'reverted' });
+    await settleUnconfirmedPublishes(node.agent);
+    await node.agent['workLifetime'].drain();
+
+    expect(await records()).toEqual([]);
+    expect(await node.history()).toMatchObject({
+      state: 'promoted', memoryLayer: 'SWM', vmCurrentAssertion: ethers.hexlify(elsewhere.merkleRoot).slice(2),
+      swmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2),
+    });
+    const own = await store.query(`SELECT ?label WHERE { GRAPH <${
+      knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope)}> { <urn:asset> <urn:label> ?label } }`);
+    expect(own).toMatchObject({ bindings: [{ label: '"first"' }] });
+    await reopen(node);
+    await edit(node);
+    await expectNextPublishIsUpdate(node, elsewhere);
+  });
 
   it('is recorded once the publish of this node has failed before it signed anything', async () => {
     const { sealed, ...node } = await sharedAsset({ withPrivatePart: false });

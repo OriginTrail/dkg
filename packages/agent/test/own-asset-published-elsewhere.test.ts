@@ -102,6 +102,7 @@ describe('an own asset that another node publishes', () => {
     const recovery = () => (DKGAgent as any).createDurableRecoveryCapabilities(agent) as DurableRecoveryHost;
     /** A sync that brings `version`, with the content `texts`, from a member. */
     const syncNew = async (version: Seal, ...texts: string[]) => {
+      published = version;
       const scope = createGraphKnowledgeAssetScope(version.kaUal, version.assertionVersion);
       expect(await storeKnowledgeAssetThroughSync({ store, contextGraphId: CG, scope, triples: texts.map(REPORT) })).toEqual(version.merkleRoot);
       await recovery().reconcile({
@@ -124,6 +125,10 @@ describe('an own asset that another node publishes', () => {
     };
     return {
       store, agent, publisher, warnings, seal, share, look, graphOf, lifecycle, syncNew, syncHeld,
+      /** What the chain has as the current version from now on. */
+      publishedOnChain: (version: Pick<Seal, 'assertionVersion' | 'merkleRoot'>) => { published = { ...version } as Seal; },
+      /** How often the chain is asked for that from now on. */
+      rootReads: () => vi.spyOn(chain, 'getLatestMerkleRoot'),
       create: (name = NAME) => agent.assertion.create(CG, name), reopen: (layer: 'swm' | 'vm') => agent.assertion.pullFrom(CG, NAME, layer),
       history: (name = NAME) => agent.assertion.history(CG, name, { agentAddress: AUTHOR }),
       record: async (): Promise<string[]> => {
@@ -239,7 +244,8 @@ describe('an own asset that another node publishes', () => {
 
   it.each([
     ['names it as an earlier one', true, 'published'], ['has never named it', false, 'published'],
-    ['names it as an earlier one, with a draft on top', true, 'created'],
+    ['names it as an earlier one, with a draft on top', true, 'created'], ['has never named it, with a draft on top', false, 'created'],
+    ['has never named it, with another share on top', false, 'promoted'],
   ] as const)(
     'never goes back to an older version that is still the confirmed one here, when its record %s', async (_how, isNamed, state) => {
     const { node, first } = await shared();
@@ -251,14 +257,71 @@ describe('an own asset that another node publishes', () => {
       contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: second.kaUal, merkleRoot: root(second),
       packedKaId: second.reservedKaId, priorAssertion: isNamed ? root(first) : 'ee'.repeat(32),
     });
-    if (state === 'created') await node.reopen('swm');
+    node.publishedOnChain(second);
+    if (state !== 'published') await node.reopen('swm');
+    if (state === 'promoted') await node.share('third');
     const record = await node.record();
+    const reads = node.rootReads();
 
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
     await node.syncHeld(first);
 
     expect(await node.record()).toEqual(record);
     expect(await node.history()).toMatchObject({ state, vmCurrentAssertion: root(second) });
+    // Its number tells for an asset that counts as published.
+    expect(reads).toHaveBeenCalledTimes(state === 'published' ? 0 : 2);
+    expect(node.warnings).toEqual([]);
+  });
+
+  it('never goes back from a version of another node, whose number its own record does not have', async () => {
+    const { node, first } = await shared();
+    await node.syncNew(first, 'first');
+    const later = { assertionVersion: '3', merkleRoot: ethers.getBytes(`0x${'33'.repeat(32)}`) };
+    await applyPublishedNamedKaVmLifecycle(node.store, {
+      contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: first.kaUal, merkleRoot: ethers.hexlify(later.merkleRoot),
+      packedKaId: first.reservedKaId,
+    });
+    node.publishedOnChain(later);
+    const record = await node.record();
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    await node.syncHeld(first);
+
+    expect(await node.record()).toEqual(record);
+    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: '33'.repeat(32) });
+  });
+
+  it('asks the chain once for each version that takes the place of another one, and again when that fails', async () => {
+    const { node, first } = await shared();
+    const reads = node.rootReads();
+    const recorded = async (version: Seal) => {
+      reads.mockClear();
+      await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(version));
+      return { version: (await node.history()).vmCurrentAssertion, reads: reads.mock.calls };
+    };
+    // Another version, that the author has gone on from with a draft, so nothing but this tells that it is the newer one.
+    const publishElsewhere = async (number: number, text: string) => {
+      const merkleRoot = await storeKnowledgeAssetThroughSync({
+        store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, number), triples: [REPORT(text)],
+      });
+      const version = { ...first, assertionVersion: String(number), merkleRoot };
+      node.publishedOnChain(version);
+      return version;
+    };
+    await node.reopen('swm');
+    const one = await publishElsewhere(1, 'elsewhere');
+    expect(await recorded(one)).toEqual({ version: root(one), reads: [] });
+
+    const next = await publishElsewhere(2, 'elsewhere, again');
+    reads.mockRejectedValueOnce(new Error('no endpoint answers'));
+    expect(await recorded(next)).toMatchObject({ version: root(one) });
+    expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: no endpoint answers`]);
+    expect(await recorded(next)).toEqual({ version: root(next), reads: [[first.reservedKaId]] });
+    expect(await recorded(next)).toEqual({ version: root(next), reads: [] });
+    // An adapter that cannot tell changes nothing.
+    const last = await publishElsewhere(3, 'elsewhere, for the last time');
+    Object.assign(node.agent.chain, { getLatestMerkleRoot: undefined });
+    expect(await recorded(last)).toMatchObject({ version: root(next) });
   });
 
   it('follows a later version that has the content of an earlier one again', async () => {
@@ -269,6 +332,7 @@ describe('an own asset that another node publishes', () => {
     await storeKnowledgeAssetThroughSync({
       store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 3), triples: [REPORT('first')],
     });
+    node.publishedOnChain(first);
 
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
 
@@ -292,6 +356,7 @@ describe('an own asset that another node publishes', () => {
     const elsewhere = await storeKnowledgeAssetThroughSync({
       store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 2), triples: [REPORT('elsewhere')],
     });
+    node.publishedOnChain({ assertionVersion: '2', merkleRoot: elsewhere });
 
     await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal });
 

@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
+import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri,
   createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, parseAssertionSealQuads, type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import {
-  PROV_WAS_REVISION_OF, SWM_SHARE_COMPLETE_PRED, assertionLifecycleWriteLockKey, isVmPublishRunning, readAssertionLifecycleRecord,
+  SWM_SHARE_COMPLETE_PRED, assertionLifecycleWriteLockKey, isVmPublishRunning, readAssertionLifecycleRecord,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
 } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLifecycleLiteral } from './assertion-finalize-lifecycle.js';
 import { bareRoot } from './internal/bare-root.js';
-import { assertionRevisionUri } from './internal/named-ka-vm-lifecycle-mutation.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import type { PublishedNamedKaVmLifecycleInput, PublishedNamedKaVmLifecycleWriter } from './named-ka-vm-lifecycle.js';
 
@@ -47,6 +47,7 @@ export async function finishConfirmedPublish(
  * Bring the author's record up to date with a publish that another node sent, once its version is confirmed here. An
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
+ * A record that names another version already changes only when the chain says that this one is the current one.
  * A publish that runs on this node records its own result, and must not find the lock taken for this: the asset is left
  * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also
  * records its result, as long as its transaction can still be mined: it has more to do than this. When it was not that
@@ -54,7 +55,7 @@ export async function finishConfirmedPublish(
  */
 export async function recordPublishElsewhere(
   host: PublishHost & {
-    readonly publisher: object; leaveToPublish(runsUnder: string): void; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
+    readonly publisher: object; readonly chain: Pick<ChainAdapter, 'getLatestMerkleRoot'>; leaveToPublish(runsUnder: string): void; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
   }, asset: NamedAsset,
 ): Promise<void> {
   const key = lifecycleKey(asset);
@@ -72,8 +73,21 @@ export async function recordPublishElsewhere(
     const { publishedUal } = confirmed.version;
     if (await host.isPublishOpen(publishedUal, () => host.leaveToPublish(publishedUal))) return;
     if (confirmed.isShare) await markAsPublished(host, asset, confirmed.version);
-    else if (!confirmed.isNamed) await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
+    else if (!confirmed.isNamed && await isNewest(host.chain, confirmed.version)) {
+      await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
+    }
   });
+}
+
+/**
+ * Whether no later version than this one is known. The record names the root of what is published, but not its number,
+ * and the store can still have a version from before that. So the chain decides between two, and without its answer the
+ * record stays as it is.
+ */
+async function isNewest(chain: Pick<ChainAdapter, 'getLatestMerkleRoot'>, version: ConfirmedVersion): Promise<boolean> {
+  if (version.priorAssertion === undefined) return true;
+  const current = await chain.getLatestMerkleRoot?.(version.packedKaId);
+  return current !== undefined && ethers.hexlify(current) === version.merkleRoot;
 }
 
 /** Not while the shared copy is there: whoever clears it away comes back to the asset. */
@@ -94,11 +108,12 @@ async function markAsPublished(
 }
 
 type LifecycleRecord = Awaited<ReturnType<typeof readRecord>>;
-type ConfirmedVersion = PublishedNamedKaVmLifecycleInput & { readonly publishedUal: string; readonly scope: GraphKnowledgeAssetScope };
+type ConfirmedVersion = PublishedNamedKaVmLifecycleInput & {
+  readonly publishedUal: string; readonly packedKaId: bigint; readonly scope: GraphKnowledgeAssetScope;
+};
 
 async function readRecord(store: TripleStore, { contextGraphId, name, agentAddress, subGraphName }: NamedAsset) {
   const { bindings, reservedUal } = await readAssertionLifecycleRecord(store, contextGraphId, agentAddress, name, subGraphName);
-  const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
   const states = new Set(bindings.filter(({ p }) => p === 'http://dkg.io/ontology/state').map(({ o }) => stripLifecycleLiteral(o)));
   return {
     reservedUal,
@@ -110,9 +125,6 @@ async function readRecord(store: TripleStore, { contextGraphId, name, agentAddre
       const rows = bindings.filter(row => row.p === `http://dkg.io/ontology/${field}`);
       return rows.length === 1 ? stripLifecycleLiteral(rows[0]!.o) : undefined;
     },
-    /** Whether the record names the version with this root as an earlier one. */
-    hasEarlierVersion: (root: string): boolean =>
-      bindings.some(row => row.p === PROV_WAS_REVISION_OF && row.o === assertionRevisionUri(lifecycle, root)),
   };
 }
 
@@ -124,7 +136,7 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   readonly version: ConfirmedVersion;
   /** The asset counts as shared, and its active seal commits to this very version. */
   readonly isShare: boolean;
-  /** The record names this version as published, or a later one that followed on it. */
+  /** The record names this version as published, or a later one that was sealed here. */
   readonly isNamed: boolean;
 } | undefined> {
   const { contextGraphId, name, agentAddress, subGraphName } = asset;
@@ -139,9 +151,8 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   const bare = bareRoot(root)!;
   const before = bareRoot(record.only('vmCurrentAssertion'));
   // The number is that of the version that was sealed last. For an asset that counts as published this is the published
-  // one. Otherwise it can be a newer one, and only the link to this version tells that the asset has gone past it.
-  const isPast = Number(record.only('assertionVersion')) > Number(scope.assertionVersion)
-    && (record.isPublished || record.hasEarlierVersion(bare));
+  // one. Otherwise it can be a draft that was given up, and says nothing.
+  const isPast = record.isPublished && Number(record.only('assertionVersion')) > Number(scope.assertionVersion);
   return {
     version: {
       ...asset, scope, publishedUal: scope.ual, merkleRoot: root, packedKaId: packKnowledgeAssetIdFromIdentity(scope),
