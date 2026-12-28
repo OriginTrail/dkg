@@ -65,9 +65,12 @@ describe('registrationPublishers', () => {
       .rejects.toThrow(InvalidContextGraphPublishersError);
   });
 
-  it('gives an open graph no list unless one is named', async () => {
+  it('gives an open graph no list, and refuses one named for it, which the chain would not enforce', async () => {
     await expect(registrationPublishers({ explicit: undefined, curated: false, ...NODE_KEYS })).resolves.toBeUndefined();
-    await expect(registrationPublishers({ explicit: [OWNER.toLowerCase()], curated: false })).resolves.toEqual([OWNER]);
+    await expect(registrationPublishers({ explicit: [OWNER.toLowerCase()], curated: false }))
+      .rejects.toThrow(InvalidContextGraphPublishersError);
+    await expect(registrationPublishers({ explicit: [OWNER], curated: false }))
+      .rejects.toThrow('A publisher list applies only to curated contribution (publishPolicy 0)');
     await expect(registrationPublishers({ explicit: [], curated: false })).resolves.toEqual([]);
   });
 
@@ -228,6 +231,26 @@ describe('registering a curated graph with a publisher list', () => {
       expect(chain.registrations).toHaveLength(0);
       await agent.registerContextGraph(id, { callerAgentAddress: OWNER, publishers: [OWNER] });
       expect(chain.registrations).toMatchObject([{ participantAgents: expect.arrayContaining([OWNER]), publishers: [OWNER] }]);
+    } finally {
+      await agent.stop().catch(() => {});
+    }
+  });
+
+  it('refuses a list for a public graph registered with its open default, before sending, and takes it with curated contribution', async () => {
+    const chain = new SponsoringChain('mock:31337', OWNER);
+    const agent = await DKGAgent.create({
+      name: 'PublicGraphList', store: new OxigraphStore(), listenHost: '127.0.0.1', listenPort: 0,
+      chainAdapter: chain, nodeRole: 'edge', publisherAddress: OWNER,
+    });
+    await agent.start();
+    try {
+      const id = 'public-with-list';
+      await agent.createContextGraph({ id, name: id, callerAgentAddress: OWNER });
+      await expect(agent.registerContextGraph(id, { callerAgentAddress: OWNER, publishers: [OWNER] }))
+        .rejects.toThrow(InvalidContextGraphPublishersError);
+      expect(chain.registrations).toHaveLength(0);
+      await agent.registerContextGraph(id, { callerAgentAddress: OWNER, publishPolicy: 0, publishers: [OWNER] });
+      expect(chain.registrations).toMatchObject([{ publishPolicy: 0, publishers: [OWNER] }]);
     } finally {
       await agent.stop().catch(() => {});
     }

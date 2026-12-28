@@ -48,8 +48,8 @@ export interface RegistrationPublisherKeys {
  * which keeps an agent's graph from defaulting to the node's keys, it lists
  * only the registering agent. Any other author, such as a member whose asset
  * the curator publishes, must be added to the list. An open graph admits every
- * author, so without a given list it gets none (`undefined`: create it the old
- * way).
+ * author, so a list named for it is refused, and without one it gets none
+ * (`undefined`: create it the old way).
  */
 export async function registrationPublishers(input: RegistrationPublisherKeys & {
   explicit: unknown;
@@ -60,6 +60,12 @@ export async function registrationPublishers(input: RegistrationPublisherKeys & 
     const given = normalizeContextGraphPublishers(input.explicit);
     if (input.curated && given.length === 0) {
       throw new InvalidContextGraphPublishersError('A curated context graph needs at least one publisher.');
+    }
+    if (!input.curated && given.length > 0) {
+      // An open graph admits every author, so a list registered with it would not be enforced.
+      throw new InvalidContextGraphPublishersError(
+        'A publisher list applies only to curated contribution (publishPolicy 0); an open graph admits every author. Register the graph as curated, or name no publishers.',
+      );
     }
     return given;
   }

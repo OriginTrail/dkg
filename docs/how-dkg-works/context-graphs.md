@@ -39,7 +39,7 @@ Use the Context Graph boundary for a collaboration and its policy; use sub-graph
 
 From ContextGraphs 10.1.0 on, a curated graph binds a Knowledge Asset only when the asset's **author** is on the graph's publisher list. The wallet that sends and pays for the publish does not need to be listed. The node checks the list before it collects ACKs and refuses an unlisted author with `AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER` (HTTP 403).
 
-- **At registration**, name the list with `--publisher <address>` (repeatable) on `dkg context-graph register`, or `publishers` on `POST /api/context-graph/register`. Without it, the node lists its own author keys: the registering agent (the graph's curator), the node's default agent, and the key that authors publishes made with the node token. An open graph has no list.
+- **At registration**, name the list with `--publisher <address>` (repeatable) on `dkg context-graph register`, or `publishers` on `POST /api/context-graph/register`. Without it, the node lists its own author keys: the registering agent (the graph's curator), the node's default agent, and the key that authors publishes made with the node token. An open graph has no list: the node refuses one named for it (`INVALID_CONTEXT_GRAPH_PUBLISHERS`, HTTP 400), so register the graph with curated contribution (`--publish-policy 0`) to restrict its authors.
 - **Later**, only the graph's owner, the wallet that holds its NFT, can change the list. Ask the node that curates the graph:
 
   ```bash

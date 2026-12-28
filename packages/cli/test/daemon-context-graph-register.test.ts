@@ -20,7 +20,7 @@ import { ApiClient } from '../src/api-client.js';
 import { registerContextGraphCommand } from '../src/commands/context-graph.js';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
-import { publisherListUnsupportedError } from '@origintrail-official/dkg-chain';
+import { InvalidContextGraphPublishersError, publisherListUnsupportedError } from '@origintrail-official/dkg-chain';
 
 const AUTHOR = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
 const OTHER = '0x2546BcD3c84621e976D8185a91A922aE77ECEc30';
@@ -251,6 +251,30 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
     });
     expect(olderNetwork.status).toBe(400);
     expect(olderNetwork.json.error).toMatch(/only valid with curated publishPolicy/);
+  });
+
+  it('OT-RFC-76: hands the agent a named list with the stored open policy, and answers its refusal with 400', async () => {
+    const seen: any[] = [];
+    const refuseOpenList = async (_id: string, opts: any) => {
+      seen.push(opts);
+      if (opts.publishPolicy !== 0) {
+        throw new InvalidContextGraphPublishersError('A publisher list applies only to curated contribution (publishPolicy 0); an open graph admits every author.');
+      }
+      return { onChainId: '42', txHash: '0x' + 'ab'.repeat(32) };
+    };
+    const storedOpen = async () => ({ publishPolicy: 1, publishAuthorityAccountId: undefined });
+    const refused = await runRegisterRouteCaptureOpts(
+      { id: 'public-list-cg', publishers: [AUTHOR] },
+      { getStoredContextGraphRegistrationOptions: storedOpen, registerContextGraph: refuseOpenList },
+    );
+    expect(refused.status).toBe(400);
+    expect(refused.json).toMatchObject({ code: 'INVALID_CONTEXT_GRAPH_PUBLISHERS', error: expect.stringMatching(/only to curated contribution/) });
+    const curated = await runRegisterRouteCaptureOpts(
+      { id: 'public-list-cg', publishPolicy: 0, publishers: [AUTHOR] },
+      { getStoredContextGraphRegistrationOptions: storedOpen, registerContextGraph: refuseOpenList },
+    );
+    expect(curated.status).toBe(200);
+    expect(seen).toMatchObject([{ publishPolicy: 1, publishers: [AUTHOR] }, { publishPolicy: 0, publishers: [AUTHOR] }]);
   });
 
   it("OT-RFC-76: maps the agent's publisher-list and PCA-sponsor refusals", async () => {
