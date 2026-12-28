@@ -1436,7 +1436,8 @@ export class SharedMemoryHandler {
       onPhase?.('decode', 'end');
 
       const author = await proveShareAuthor({ share: request, scope: contentScope, quads, delivery: { envelope, signedPayload },
-        rostered, envelopeVerified: rostered || trustedReplay, contractAuthorSeal: this.contractAuthorSeal });
+        rostered, envelopeVerified: rostered || trustedReplay, contractAuthorSeal: this.contractAuthorSeal,
+        logInfo: (message) => this.log.info(ctx, message) });
       if (!author.accepted) {
         this.log.warn(ctx, `SWM write rejected: neither the envelope nor the seal of ${contentScope.ual} proves its author`);
         return rejectOutcome('agent envelope verification failed', author.retryable);

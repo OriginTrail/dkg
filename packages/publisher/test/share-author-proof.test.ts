@@ -187,10 +187,10 @@ describe('a share of a contract-wallet author', () => {
     expect(await authorsOf(store)).toEqual({ author: [did(OTHER.address)], claimed: [] });
   });
 
-  it('is taken with the author as a claim when the contract does not confirm the seal', async () => {
+  it('is taken as a share of the agent that signed it when the contract does not confirm the seal', async () => {
     const { store, handler } = receiver(async () => 'unconfirmed');
     expect(await handler.handle(await fromWallet(), PEER)).toMatchObject({ applied: true });
-    expect(await authorsOf(store)).toEqual({ author: [did(OTHER.address)], claimed: [did(AUTHOR.address)] });
+    expect(await authorsOf(store)).toEqual({ author: [did(OTHER.address)], claimed: [] });
   });
 
   it('can be offered again when the chain shows no contract', async () => {
@@ -241,10 +241,10 @@ describe('a share into the root scope of a graph without a roster', () => {
     expect(await authorsOf(store, '')).toEqual({ author: [], claimed: [did(AUTHOR.address)] });
   });
 
-  it('is recorded under the agent that signed it, with another author as a claim', async () => {
+  it('is recorded under the agent that signed it, when the asset is another author\'s', async () => {
     const { store, handler } = receiver();
     expect(await handler.handle(await signedWorkspaceShare(await shareOf('one', { subGraphName: '' }), OTHER), PEER)).toMatchObject({ applied: true });
-    expect(await authorsOf(store, '')).toEqual({ author: [did(OTHER.address)], claimed: [did(AUTHOR.address)] });
+    expect(await authorsOf(store, '')).toEqual({ author: [did(OTHER.address)], claimed: [] });
   });
 });
 

@@ -11,14 +11,17 @@
  * envelopes, so either one is enough.
  *
  *  - In a graph with a roster, the envelope was verified against the roster
- *    before, and its signer is recorded.
+ *    before.
  *  - In a graph without one, a share into a named sub-graph is taken only when
- *    its author is proven. Into the root scope it is taken as before, and a
- *    name without a proof is kept as a claim (`share-author-record.ts`).
+ *    its author is proven. Into the root scope it is taken without a proof.
  *  - The seal of a contract-wallet author can be checked only on the chain,
  *    which is asked once, and only where the envelope is validly signed. Where
- *    the contract does not confirm the seal, the share is taken and the name
- *    stays a claim.
+ *    the contract does not confirm the seal, the share is taken all the same,
+ *    as one of the agent that signed it.
+ *
+ * The recorded author is the agent that signed the envelope, or without one the
+ * author the seal proves. Where neither signature holds, the name is kept as a
+ * claim (`share-author-record.ts`).
  */
 
 import {
@@ -58,6 +61,7 @@ export interface ShareAuthorInput {
   /** Whether the envelope's signature was verified already. */
   readonly envelopeVerified: boolean;
   readonly contractAuthorSeal?: ContractAuthorSealOracle;
+  readonly logInfo?: (message: string) => void;
 }
 
 export type ShareAuthorVerdict =
@@ -112,15 +116,19 @@ export async function proveShareAuthor(input: ShareAuthorInput): Promise<ShareAu
   if (!share.subGraphName) {
     return signer === undefined
       ? { accepted: true, claimedAgentAddress: checksummed(delivery.envelope?.agentAddress) ?? author }
-      : { accepted: true, signer, agentAddress: signer, claimedAgentAddress: author };
+      : { accepted: true, signer, agentAddress: signer };
   }
   const toAsk = seal.kind === 'rejected' ? seal.contractSeal : undefined;
   if (signer === undefined || toAsk === undefined || input.contractAuthorSeal === undefined) {
     return { accepted: false, retryable: false };
   }
   const answer = await input.contractAuthorSeal(author, toAsk.digest, toAsk.signature);
-  if (answer === 'confirmed') return { accepted: true, signer, agentAddress: signer };
-  if (answer === 'unconfirmed') return { accepted: true, signer, agentAddress: signer, claimedAgentAddress: author };
+  if (answer !== 'no-contract') {
+    if (answer === 'unconfirmed') {
+      input.logInfo?.(`the contract ${author} does not confirm the seal of ${scope.ual}; recorded as a share of ${signer}`);
+    }
+    return { accepted: true, signer, agentAddress: signer };
+  }
   // A chain that cannot be reached looks the same as an address without a contract, so the sender may offer it again.
   return { accepted: false, retryable: true };
 }

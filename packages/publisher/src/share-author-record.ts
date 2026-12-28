@@ -6,8 +6,8 @@
  * `prov:wasAttributedTo <did:dkg:agent:…>` is written only for an author this
  * node knows: its own agent, the signer of the share's envelope, or the signer
  * of the asset's author seal. A name that came without such a proof is kept
- * beside it as `dkg:claimedAuthor`, so readers can still show it, and can tell
- * the two apart.
+ * as `dkg:claimedAuthor` instead, so readers can still show it, and can tell
+ * the two apart. A record holds one name: two records are compared by it.
  *
  * A sync carries the record of a share without its envelope or its seal. So the
  * names in a synced record are claims here ({@link receivedShareAuthorRows}).
@@ -30,24 +30,19 @@ const SHARED_MEMORY_META_SUFFIX = '/_shared_memory_meta';
 export interface ShareAuthorNames {
   /** An author this node knows. */
   readonly agentAddress?: string;
-  /** An author the share names without a proof this node could check. */
+  /** Without {@link agentAddress}: the author the share names without a proof this node could check. */
   readonly claimedAgentAddress?: string;
   /** The publisher's peer id as an RDF literal. */
   readonly publisherLiteral: string;
 }
 
-/** The rows that name the author of the share `subject`; the publisher's peer id where there is no name at all. */
-export function shareAuthorRows(subject: string, names: ShareAuthorNames, graph: string): Quad[] {
+/** The row that names the author of the share `subject`; the publisher's peer id where there is no name at all. */
+export function shareAuthorRow(subject: string, names: ShareAuthorNames, graph: string): Quad {
   const { agentAddress, claimedAgentAddress, publisherLiteral } = names;
-  const rows: Quad[] = [];
-  if (agentAddress) rows.push({ subject, predicate: SHARE_AUTHOR_PREDICATE, object: toAgentDid(agentAddress), graph });
-  if (claimedAgentAddress) {
-    rows.push({ subject, predicate: SHARE_CLAIMED_AUTHOR_PREDICATE, object: toAgentDid(claimedAgentAddress), graph });
-  }
-  if (rows.length === 0) {
-    rows.push({ subject, predicate: SHARE_AUTHOR_PREDICATE, object: publisherLiteral, graph });
-  }
-  return rows;
+  if (agentAddress) return { subject, predicate: SHARE_AUTHOR_PREDICATE, object: toAgentDid(agentAddress), graph };
+  return claimedAgentAddress
+    ? { subject, predicate: SHARE_CLAIMED_AUTHOR_PREDICATE, object: toAgentDid(claimedAgentAddress), graph }
+    : { subject, predicate: SHARE_AUTHOR_PREDICATE, object: publisherLiteral, graph };
 }
 
 /** Synced shared-memory metadata, with the authors it names as claims. A peer id (a literal) stays as it is. */

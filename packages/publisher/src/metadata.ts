@@ -12,7 +12,7 @@ import { nextEventId } from './assertion-lifecycle-events.js';
 import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
 export { generateAssertionWrittenMetadata, type AssertionWrittenMeta } from './assertion-lifecycle-events.js';
 import { ENTITY_SHARE_METADATA_PREDICATES as ENTITY_SHARE } from './entity-share-metadata.js';
-import { shareAuthorRows } from './share-author-record.js';
+import { shareAuthorRow } from './share-author-record.js';
 import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, tryUpdateWithTouchedGraphs } from '@origintrail-official/dkg-storage';
 import {
@@ -1119,7 +1119,7 @@ export function generateKnowledgeAssetShareMetadata(
     mq(subject, `${DKG}publicQuadsCount`, intLit(meta.publicTripleCount), swmMetaGraph),
     mq(subject, `${DKG}privateTripleCount`, intLit(privateTripleCount), swmMetaGraph),
     mq(subject, `${DKG}publisherPeerId`, lit(meta.publisherPeerId), swmMetaGraph),
-    ...shareAuthorRows(subject, { ...meta, publisherLiteral: lit(meta.publisherPeerId) }, swmMetaGraph),
+    shareAuthorRow(subject, { ...meta, publisherLiteral: lit(meta.publisherPeerId) }, swmMetaGraph),
     mq(subject, `${DKG}publishedAt`, dateLit(meta.timestamp), swmMetaGraph),
   ];
   if (privateMerkleRoot?.length === 32) {
