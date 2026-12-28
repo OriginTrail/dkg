@@ -8,17 +8,24 @@
  * once and lets the node make the requests with which it checks them.
  */
 import { ethers } from 'ethers';
-import {
-  RpcRequestGovernor, withGroupedContractReads, withRpcRequestContext, type ChainAdapter, type RpcRequestGovernorClock,
-} from '@origintrail-official/dkg-chain';
+import { activeRpcRequestContext, type ChainAdapter, type RpcRequestGovernorClock } from '@origintrail-official/dkg-chain';
 import { buildReconciledKnowledgeAssetUal } from '../../src/ka-identity.js';
 import type { OrdinalOutcome } from '../../src/chain-reconciler.js';
 import type { VmReconcileSchedulingRuntime } from '../../src/vm-reconcile-dispatcher.js';
 import { exactAssetUalsForSelection, type ExactAssetSelection } from '../../src/sync/exact-assets.js';
+import { RpcRequestGovernor } from '../../../chain/src/rpc-request-governor.js';
+import { withGroupedContractReads, withRpcRequestContext } from '../../../chain/src/rpc-request-transport.js';
 import { makeAdapter } from '../../../chain/test/fixtures/request-counting-adapter.js';
 import { createVmRecoveryHostHarness } from './vm-recovery-host.js';
 
 const CORE = '12D3KooWBudgetedJoinCore';
+
+/**
+ * The agent asks through the built chain package, and the adapter and the budget
+ * here are its sources: two copies, each with a request context of its own. This
+ * carries the context of the agent's read over to theirs.
+ */
+const asAsked = <T>(read: () => T): T => withRpcRequestContext(activeRpcRequestContext(), read);
 
 export interface SimulatedClock extends RpcRequestGovernorClock {
   /** End the clock; its waits then never fire. */
@@ -109,21 +116,21 @@ export async function budgetedNode(options: {
   const kaIdOf = (cg: bigint, ordinal: bigint) => cg * 100_000n + ordinal;
 
   const chain = h.chainAdapter as ChainAdapter;
-  chain.getBlockNumber = async () => { await request('head'); return 1_000; };
-  chain.getContextGraphKCCount = async (cg) => {
+  chain.getBlockNumber = () => asAsked(async () => { await request('head'); return 1_000; });
+  chain.getContextGraphKCCount = (cg) => asAsked(async () => {
     await request('count');
     return BigInt(graphs.get(cg.toString())!.assets);
-  };
-  chain.getContextGraphKCAt = async (cg, ordinal) => {
+  });
+  chain.getContextGraphKCAt = (cg, ordinal) => asAsked(async () => {
     await evm.adapter.getContextGraphKCAt(cg, ordinal);
     return kaIdOf(cg, ordinal);
-  };
-  chain.getContextGraphLiveAuthority = async () => {
+  });
+  chain.getContextGraphLiveAuthority = () => asAsked(async () => {
     await request('authority block');
     await request('authority');
     return { active: true, accessPolicy: 0, participantAgents: [] };
-  };
-  chain.getKnowledgeAssetUpdateContext = (kaId) => evm.adapter.getKnowledgeAssetUpdateContext(kaId);
+  });
+  chain.getKnowledgeAssetUpdateContext = (kaId) => asAsked(() => evm.adapter.getKnowledgeAssetUpdateContext(kaId));
 
   node.startVmRefreshWorker = () => undefined;
   node.healStrandedScopedKCs = async () => undefined;
@@ -137,7 +144,9 @@ export async function budgetedNode(options: {
     const outcome = await look.apply(h.agent, args);
     if (outcome.status !== 'pending' || outcome.recovery === undefined || !held.has(outcome.recovery.ual)) return outcome;
     const kaId = BigInt(outcome.recovery.kaId);
-    await Promise.all([evm.adapter.getLatestMerkleRoot(kaId), evm.adapter.getLatestMerkleRootPublisher(kaId)]);
+    await asAsked(() => Promise.all([
+      evm.adapter.getLatestMerkleRoot(kaId), evm.adapter.getLatestMerkleRootPublisher(kaId),
+    ]));
     return { status: 'reconciled', blockNumber: 100 };
   };
   const fetched: { readonly graph: string; readonly assets: number }[] = [];
@@ -148,9 +157,11 @@ export async function budgetedNode(options: {
     (exchange as { onWorkStarted?: () => void } | undefined)?.onWorkStarted?.();
     fetched.push({ graph: graph as string, assets: uals.length });
     if (!options.peerIsEmpty) {
-      await withGroupedContractReads(() => Promise.all(uals.map((_, i) => evm.adapter.getLatestMerkleRoot(BigInt(i + 1)))));
-      await request('signed version');
-      await request('signed version block');
+      await asAsked(async () => {
+        await withGroupedContractReads(() => Promise.all(uals.map((_, i) => evm.adapter.getLatestMerkleRoot(BigInt(i + 1)))));
+        await request('signed version');
+        await request('signed version block');
+      });
       for (const ual of uals) {
         held.add(ual);
         arrivals.push({ graph: graph as string, at: clock.now() });
