@@ -44,9 +44,17 @@ Each file contains one bounded KA, not an entire graph or a new wire chunk.
 Every hit first reads the current metadata and checks the public profile. The
 responder's existing graph authority checks still run. A checksum, strict byte
 bounds, absolute retention age and manifest-key equality validate the disk
-copy before use. Metadata and available source write revisions are fenced again
-before completing the asset. A changed version or any changed metadata selects
-a different key. An unstable source revision cannot reuse a prepared copy.
+copy before use. The asset's metadata is read again before and after sending, and
+any change to it ends the transfer. A changed version or any changed metadata
+selects a different key. An unstable source revision cannot reuse a prepared copy.
+
+The store's write revisions do not end a transfer by themselves, because they also
+move with writes that have nothing to do with the asset: another asset published
+in the graph, or a confirmation signed for another node. When they moved, the
+responder asks again whether the graph is public, and only then reads the asset's
+metadata. For an asset without access settings of its own it asks every time. A
+caller that cannot ask about the graph keeps the strict rule, where any such
+write ends the transfer.
 
 Process-local write-generation numbers are deliberately absent from disk keys:
 a restart can reuse a previously verified immutable assertion selected by the
