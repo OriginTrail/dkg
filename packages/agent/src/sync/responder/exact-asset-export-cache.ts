@@ -421,8 +421,9 @@ export function createBoundedExactAssetExportCache(params: {
       const start = sourceRevision(request.graph, source.metaGraph);
       if ((metadata.accessPolicy === 'absent' || start.key !== source.key) && (await checkGraphPublic()) !== true) throw changed();
       await readProfile(request, metadata.identity);
-      if (!writtenSince(request, start)) return;
+      if (!writtenSince(request, start)) { observeExactBatch(() => request.onStage?.(`looks-${look + 1}-${start.key === source.key ? 'quiet' : 'written'}` as never, 0)); return; }
     }
+    observeExactBatch(() => request.onStage?.('looks-over-written' as never, 0));
     throw changed();
   };
 
