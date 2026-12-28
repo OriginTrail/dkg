@@ -755,6 +755,8 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
   it('preserves registered-public authority over stale local private metadata', async () => {
     const { agent, registrations, queryExecution } = await fixture({ publicGraph: false });
     registrations.get(PRIVATE_CG)!.accessPolicy = 0;
+    // The owner is an agent of this node, as the creator of a graph always is.
+    Object.assign(agent, { defaultAgentAddress: OWNER });
     registeredBy(agent, OWNER);
     await expect(agent.isPrivateContextGraph(PRIVATE_CG)).resolves.toBe(true);
     const result = await agent.query(markerQuery(privatePrefix), { callerAgentAddress: OUTSIDER });

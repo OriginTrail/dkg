@@ -544,13 +544,13 @@ describe('a private graph whose name another wallet registered', () => {
 
   describe('with a list of members and no access policy, as older versions left it', () => {
     /** The graph on the node that created it and on another one, registered as public by an earlier wallet of its owner. */
-    const older = async (declaredIn: 'the shared graph' | 'its own metadata') => {
+    const older = async (declaredIn: 'the shared graph' | 'its own metadata' | 'no graph') => {
       const chain = new MockChainAdapter();
       const saved = new SavedRows();
       const first = await startNode(chain, saved);
       const reader = await startNode(chain);
       const id = `${first.address}/handbook`;
-      if (declaredIn === 'its own metadata') await createPrivate(first, id, reader);
+      if (declaredIn !== 'the shared graph') await createPrivate(first, id, reader);
       else {
         await first.agent.createContextGraph({ id, name: id, callerAgentAddress: first.address });
         await first.agent.store.insert([first, reader].map((node) => ({
@@ -559,6 +559,7 @@ describe('a private graph whose name another wallet registered', () => {
         await first.agent.store.deleteByPattern({ graph: contextGraphMetaUri(id), predicate: DKG_ONTOLOGY.RDF_TYPE });
       }
       await first.agent.store.deleteByPattern({ subject: contextGraphDataUri(id), predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY });
+      if (declaredIn === 'no graph') await first.agent.store.deleteByPattern({ subject: contextGraphDataUri(id), predicate: DKG_ONTOLOGY.RDF_TYPE });
       await setOwnFact(first, id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered');
       const onChainId = await registerAs(chain, OTHER_WALLET, id, PUBLIC, []);
       const owner = await restart(first, chain, saved);
@@ -567,6 +568,11 @@ describe('a private graph whose name another wallet registered', () => {
       const rows = await owner.agent.store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
       if (rows.type !== 'bindings') throw new Error('expected rows');
       await reader.agent.store.insert(rows.bindings.map((row) => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph })));
+      if (declaredIn === 'the shared graph') {
+        await reader.agent.store.insert([{
+          subject: contextGraphDataUri(id), predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: contextGraphDataUri('ontology'),
+        }]);
+      }
       reader.agent.setContextGraphSubscription(id, { name: id, subscribed: true, synced: true, metaSynced: true }, { persist: false });
       for (const node of [owner, reader]) seeRegistration(node, id, onChainId, PUBLIC, OTHER_WALLET);
       return { id, nodes: [owner, reader] };
@@ -582,14 +588,34 @@ describe('a private graph whose name another wallet registered', () => {
       }
     });
 
-    it('stays private when its own metadata defines it', async () => {
-      const { id, nodes: both } = await older('its own metadata');
+    it.each(['its own metadata', 'no graph'] as const)('stays private when %s defines it', async (declaredIn) => {
+      const { id, nodes: both } = await older(declaredIn);
       for (const node of both) {
         await expect(node.agent.canReadContextGraph(id, { callerAgentAddress: OTHER_WALLET })).resolves.toBe(false);
         await expect(node.agent.isContextGraphPublicOnChain(id, {})).resolves.toBe(false);
         await expect(shareSecret(node, id).catch((error: Error) => error.message)).resolves.not.toContain(SECRET);
       }
     });
+  });
+
+  it('stays private on the node that created it, without a policy row, beside a public registration that was transferred to its owner', async () => {
+    const chain = new MockChainAdapter();
+    const saved = new SavedRows();
+    const first = await startNode(chain, saved);
+    const other = await startNode(chain);
+    await shareProfiles(first, other);
+    const id = `${first.address}/payroll`;
+    await createPrivate(first, id);
+    await first.agent.store.deleteByPattern({ graph: contextGraphMetaUri(id), predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY });
+    const owner = { ...await restart(first, chain, saved), address: first.address };
+    await owner.agent.rehydrateContextGraphsFromDurableState();
+    owner.agent.setContextGraphSubscription(id, { name: id, subscribed: true, synced: true, metaSynced: true }, { persist: false });
+    const onChainId = await registerAs(chain, OTHER_WALLET, id, PUBLIC, []);
+    await chain.__transferContextGraphOwnership(BigInt(onChainId), first.address);
+    seeRegistration(owner, id, onChainId, PUBLIC, first.address);
+    await expect(shareSecret(owner, id).catch((error: Error) => error.message)).resolves.not.toContain(SECRET);
+    await expect(owner.agent.canReadContextGraph(id, { callerAgentAddress: other.address })).resolves.toBe(false);
+    await expect(owner.agent.isContextGraphPublicOnChain(id, {})).resolves.toBe(false);
   });
 
   it.each([['can be read', true], ['cannot be read', false]] as const)(
@@ -765,6 +791,19 @@ describe('a member of a private graph whose name another wallet registered', () 
     },
   );
 
+  it('asks to try again while the owner of a private registration cannot be read, and then goes by the one of the curator', async () => {
+    const { chain, owner, member, other, id } = await memberOfPayroll();
+    await member.agent.store.insert([{
+      subject: contextGraphDataUri(id), predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: `"${other.address}"`, graph: contextGraphMetaUri(id),
+    }]);
+    await registerAs(chain, owner.address, id, PRIVATE, [owner.address, member.address]);
+    const read = vi.spyOn(chain, 'readContextGraphStorageRange').mockRejectedValue(new Error('chain unavailable'));
+    await expect(member.agent.resolveRegisteredContextGraphAuthority(id))
+      .resolves.toMatchObject({ kind: 'unavailable', detail: expect.stringMatching(/could not be read; try again/) });
+    read.mockRestore();
+    await expect(recipientsOf(member, id)).resolves.toEqual([owner.address, member.address].sort());
+  });
+
   it('goes by a public registration of the curator once the graph\'s own metadata names it', async () => {
     const { chain, owner, member, other, id, copyMetadata } = await memberOfPayroll();
     const onChainId = await registerAs(chain, owner.address, id, PUBLIC, []);
@@ -899,6 +938,108 @@ describe('a member of a private graph whose name another wallet registered', () 
     await copyMetadata();
     await expect(recipientsOf(member, id)).resolves.toEqual([...participants].sort());
   });
+});
+
+describe('a private graph that a node created under the address of another wallet', () => {
+  /** Two members of the owner's graph that created it themselves, with the lists that they were given. */
+  async function createdUnderTheOwnersAddress(registeredFirst: boolean, by: 'the owner' | 'another wallet' = 'the owner') {
+    const chain = new MockChainAdapter();
+    const saved = new SavedRows();
+    const owner = await startNode(chain);
+    const member = await startNode(chain, saved);
+    const outsider = await startNode(chain);
+    await shareProfiles(member, owner, outsider);
+    const id = `${owner.address}/payroll`;
+    await createPrivate(owner, id, member);
+    const register = async () => {
+      const wallet = by === 'the owner' ? owner.address : OTHER_WALLET;
+      const agents = by === 'the owner' ? [owner.address, member.address] : [OTHER_WALLET, outsider.address];
+      const number = await registerAs(chain, wallet, id, PRIVATE, agents);
+      for (const node of [owner, member, outsider]) seeRegistration(node, id, number, PRIVATE, wallet);
+      return number;
+    };
+    const first = registeredFirst ? await register() : undefined;
+    await createPrivate(member, id, owner);
+    await createPrivate(outsider, id);
+    for (const node of [member, outsider]) {
+      const created = node.agent.subscribedContextGraphs.get(id);
+      node.agent.setContextGraphSubscription(id, { ...created, name: id, subscribed: true, synced: true, metaSynced: true }, {});
+      vi.spyOn(node.agent, 'refreshMetaFromCurator').mockResolvedValue(false);
+    }
+    return { chain, saved, owner, member, outsider, id, onChainId: first ?? await register() };
+  }
+
+  describe.each([['before', false], ['after', true]] as const)('%s its owner registered it', (_label, registeredFirst) => {
+    const start = () => createdUnderTheOwnersAddress(registeredFirst);
+
+    it('uses that registration', async () => {
+      const { owner, member, id, onChainId } = await start();
+      await expect(member.agent.getContextGraphOnChainId(id)).resolves.toBe(onChainId);
+      await expect(member.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({ kind: 'private', onChainId: BigInt(onChainId) });
+      await expect(recipientsOf(member, id)).resolves.toEqual([owner.address, member.address].sort());
+      await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: member.address })).resolves.toBe(true);
+    });
+
+    it('refuses an agent that the registration leaves out, whatever its own list says', async () => {
+      const { outsider, id } = await start();
+      await expect(outsider.agent.canReadContextGraph(id, { callerAgentAddress: outsider.address })).resolves.toBe(false);
+    });
+
+    it('goes on when the metadata of the owner has come in beside its own', async () => {
+      const { owner, member, id, onChainId } = await start();
+      const [subject, graph] = [contextGraphDataUri(id), contextGraphMetaUri(id)];
+      await member.agent.store.insert([
+        { subject, predicate: DKG_ONTOLOGY.DKG_CURATOR, object: `did:dkg:agent:${owner.address}`, graph },
+        { subject, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph },
+      ]);
+      await expect(member.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({ kind: 'private', onChainId: BigInt(onChainId) });
+      await expect(shareSecret(member, id)).resolves.not.toContain(SECRET);
+    });
+  });
+
+  it('keeps its own copy private beside a public registration, until the metadata of the owner names that one', async () => {
+    const chain = new MockChainAdapter();
+    const [owner, member] = [await startNode(chain), await startNode(chain)];
+    const id = `${owner.address}/handbook`;
+    await createPrivate(member, id, owner);
+    const onChainId = await registerAs(chain, owner.address, id, PUBLIC, []);
+    seeRegistration(member, id, onChainId, PUBLIC, owner.address);
+    await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: OTHER_WALLET })).resolves.toBe(false);
+    await expect(member.agent.isContextGraphPublicOnChain(id, {})).resolves.toBe(false);
+    await member.agent.store.insert([{ subject: contextGraphDataUri(id), predicate: ON_CHAIN_ID, object: `"${onChainId}"`, graph: contextGraphMetaUri(id) }]);
+    await expect(member.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({ kind: 'public', onChainId: BigInt(onChainId) });
+  });
+
+  it('uses a registration of another wallet once the metadata of the owner names it', async () => {
+    const { owner, member, id, onChainId } = await createdUnderTheOwnersAddress(true, 'another wallet');
+    const [subject, graph] = [contextGraphDataUri(id), contextGraphMetaUri(id)];
+    await member.agent.store.insert([
+      { subject, predicate: DKG_ONTOLOGY.DKG_CURATOR, object: `did:dkg:agent:${owner.address}`, graph },
+      { subject, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph },
+      { subject, predicate: ON_CHAIN_ID, object: `"${onChainId}"`, graph },
+    ]);
+    await expect(member.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({ kind: 'private', onChainId: BigInt(onChainId) });
+  });
+
+  it('uses the registration of the owner after a restart too', async () => {
+    const { chain, saved, owner, member, id, onChainId } = await createdUnderTheOwnersAddress(false);
+    expect(member.agent.subscribedContextGraphs.get(id)?.onChainId).toBe(onChainId);
+    const restarted = await restart(member, chain, saved);
+    await restarted.agent.rehydrateContextGraphsFromDurableState();
+    await expect(restarted.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({
+      kind: 'private', onChainId: BigInt(onChainId), participantAgents: expect.arrayContaining([owner.address, member.address]),
+    });
+  });
+
+  it.each([['before', true], ['after', false]] as const)(
+    'does not use a registration of a third wallet, made %s it was created', async (_label, registeredFirst) => {
+      const { owner, member, outsider, id } = await createdUnderTheOwnersAddress(registeredFirst, 'another wallet');
+      await expect(member.agent.getContextGraphOnChainId(id)).resolves.toBeNull();
+      await expect(recipientsOf(member, id)).resolves.toEqual([owner.address, member.address].sort());
+      await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: outsider.address })).resolves.toBe(false);
+      await expect(shareSecret(member, id)).resolves.not.toContain(SECRET);
+    },
+  );
 });
 
 describe('the payload of a permanent publish', () => {

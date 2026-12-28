@@ -33,15 +33,15 @@ export const PUBLIC_REGISTRATION_OWNER_UNKNOWN =
  * Whether the graph's own records say private: its access policy, or, where no
  * policy says otherwise, a list of members beside a definition in its own
  * `_meta`. A public graph is defined in the shared ontology graph, so its list
- * alone says nothing.
+ * alone says nothing. Defined nowhere here, it counts as private, as in isPrivateContextGraph.
  */
 export function ownRecordsSayPrivate(
-  meta: Pick<ContextGraphMetaRecord, 'ownRegistration' | 'accessPolicy' | 'hasAgentGate' | 'hasPeerGate'>,
+  meta: Pick<ContextGraphMetaRecord, 'ownRegistration' | 'accessPolicy' | 'declared' | 'hasAgentGate' | 'hasPeerGate'>,
 ): boolean {
   const { accessPolicy: own, declared } = meta.ownRegistration;
   if (own !== undefined) return own === 'private';
   if (!meta.hasAgentGate && !meta.hasPeerGate) return false;
-  return meta.accessPolicy === undefined ? declared === true : meta.accessPolicy === 'private';
+  return meta.accessPolicy === undefined ? declared === true || !meta.declared : meta.accessPolicy === 'private';
 }
 
 /** A private graph before its registration is recorded on this node. */

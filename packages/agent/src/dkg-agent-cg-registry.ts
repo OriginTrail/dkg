@@ -964,7 +964,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }
 
     const withheld = this.contextGraphBindingState.isWithheld(contextGraphId)
-      ? await this.resolveWithheldRegistrationBinding(contextGraphId, options.signal)
+      ? await this.resolveWithheldRegistrationBinding(contextGraphId, options.signal, options.durableSubscriptionBinding?.onChainId)
       : undefined;
     if (withheld !== undefined && withheld !== 'member') return withheld;
 
