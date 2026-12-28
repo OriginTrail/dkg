@@ -148,17 +148,18 @@ describe('a receipt around its landing', () => {
     clock = Date.now();
     vi.spyOn(Date, 'now').mockImplementation(() => clock);
   });
-  /** What a budget whose balance is 1,000 says to a call of 700, and to one of 900, beside a receipt of 200. */
-  const says = (of: SellerLedger, subscriptionId = SUB, before: readonly ServedCall[] = [], used?: ReadonlySet<string>) => [700n, 900n].map((maxValueWei) => {
+  /** What a budget whose balance is 1,000 says to calls of 700, 900 and 1,001, beside a receipt of 200. */
+  const says = (of: SellerLedger, subscriptionId = SUB, before: readonly ServedCall[] = [], used?: ReadonlySet<string>) => [700n, 900n, 1_001n].map((maxValueWei) => {
     const asked = { requestDigest: ethers.id('next'), subscriptionId, budgetIndex: 0 };
     const answer = of.hold({ ...asked, maxValueWei }, 1_000n, before, used);
     of.letGo(asked);
     return answer;
   });
-  const OWED = ['held', 'short'];
-  /** The balance may have the receipt or not. */
-  const LATELY = ['held', 'unsure'];
-  const LONG_AGO = ['held', 'held'];
+  const OWED = ['held', 'short', 'short'];
+  /** The balance may have the receipt or not: it is not recorded as landed yet, or was lately. */
+  const UNDER_WAY = ['held', 'landing', 'short'];
+  const LATELY = ['held', 'unsure', 'short'];
+  const LONG_AGO = ['held', 'held', 'short'];
 
   it('counts as owed until its landing is on disk, and from then on as one that landed lately, for ten minutes', async () => {
     const { requestDigest } = call(0);
@@ -180,6 +181,29 @@ describe('a receipt around its landing', () => {
     expect([ledger.stateOf(requestDigest), says(ledger)]).toEqual(['landed', LATELY]);
     clock += 10 * MINUTE;
     expect(says(ledger)).toEqual(LONG_AGO);
+  });
+
+  it('is one that a balance may have already while its own batch is under way, and no other', async () => {
+    const [mine, next, theirs] = [call(0), call(1), call(0, 5, OTHER)];
+    const send = (batchId: string, { requestDigest }: ServedCall) =>
+      ledger.recordSent({ batchId, epoch: 5, at: 10, hash: ethers.id(batchId), wallet: ethers.ZeroAddress, nonce: 1, digests: [requestDigest] });
+    for (const c of [mine, theirs]) await ledger.recordServed(c);
+    await send('theirs', theirs);
+    expect([says(ledger), says(ledger, OTHER)]).toEqual([OWED, UNDER_WAY]);
+    await send('mine', mine);
+    expect([ledger, await readBack()].map((l) => says(l))).toEqual([UNDER_WAY, UNDER_WAY]);
+    // A read at one block then tells: the balance lacks it, or has it.
+    expect([new Set<string>(), new Set([mine.requestDigest])].map((used) => says(ledger, SUB, [], used))).toEqual([OWED, LONG_AGO]);
+    // Another of the budget's, in no batch, is owed either way: 800 is there at most.
+    await ledger.recordServed(next);
+    const most = (maxValueWei: bigint) => ledger.hold({ requestDigest: ethers.id('next'), subscriptionId: SUB, budgetIndex: 0, maxValueWei }, 1_000n, []);
+    expect([800n, 801n].map(most)).toEqual(['landing', 'short']);
+    await ledger.recordRefused(next.requestDigest, 'OutsideTime');
+    // Seen landed by its nonce before its batch is known to have reverted, it counts once.
+    await ledger.recordLanded(null, null, [mine.requestDigest]);
+    expect(says(ledger)).toEqual(LATELY);
+    await ledger.recordReverted('theirs');
+    expect(says(ledger, OTHER)).toEqual(OWED);
   });
 
   it('stays one that landed lately for a read that began while it was, and counts once', async () => {
