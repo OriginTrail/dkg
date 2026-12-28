@@ -288,19 +288,21 @@ describe('a version that another node publishes while this node waits for its ow
       const during = vi.fn();
       vi.spyOn(handler, 'handleChainReconciledKC').mockImplementationOnce(async (...version) => {
         // A look that has the lock of the asset asks the chain, and gets no answer until the recovery has ended.
+        const reads = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot');
         const asked = new Promise<void>(resolve => {
-          vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => { resolve(); return recovered.then(() => null); });
+          reads.mockImplementationOnce(() => { resolve(); return recovered.then(() => null); });
         });
         const outcome = await confirm(...version);
         await Promise.race([asked, agent['workLifetime'].drain()]);
-        during(looked.mock.calls.length, (await node.history())!.state);
+        during({ looks: looked.mock.calls.length, chainReads: reads.mock.calls.length, state: (await node.history())!.state });
         return outcome;
       });
       const recovered: Promise<unknown> = recover().catch((error: unknown) => error);
 
       expect(await recovered).toBeUndefined();
 
-      expect(during.mock.calls).toEqual([[1, 'promoted']]);
+      // The look saw that the recovery has the asset, and left it alone.
+      expect(during.mock.calls).toEqual([[{ looks: 1, chainReads: 0, state: 'promoted' }]]);
       expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
       await expectReceipt();
       await agent['workLifetime'].drain();

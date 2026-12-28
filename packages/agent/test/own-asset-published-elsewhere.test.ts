@@ -221,6 +221,15 @@ describe('an own asset that another node publishes', () => {
 
     expect(await node.history()).toMatchObject({ state: 'promoted', memoryLayer: 'SWM', vmCurrentAssertion: root(first) });
     expect(await node.content(node.graphOf(other, MemoryLayer.SharedWorkingMemory))).toContain('"other"');
+    // Later syncs look at it again, because it is still shared. They neither ask the chain nor write anything.
+    const reads = node.chainReads();
+    const written = vi.spyOn(node.agent, 'publishedNamedKaVmLifecycleWriter');
+    const looked = vi.spyOn(node.agent, 'recordPublishesElsewhere');
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    await node.syncHeld(first);
+    expect(looked).toHaveBeenCalledTimes(2);
+    expect(reads).not.toHaveBeenCalled();
+    expect(written).not.toHaveBeenCalled();
     await node.reopen('swm');
     expect((await node.share('next')).assertionVersion).toBe('2');
   });
@@ -876,9 +885,20 @@ describe('an own asset that another node publishes', () => {
 
   it('is recorded as well when a sync brings the published version', async () => {
     const { node, first } = await shared();
+    const steps: string[] = [];
+    node.agent.retireLegacySwmAfterVerifiedVmTwin = async () => {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      steps.push('the shared copy is cleared away');
+    };
+    const announce = node.agent.onVersionConfirmed.bind(node.agent);
+    vi.spyOn(node.agent, 'onVersionConfirmed').mockImplementation((version: Parameters<typeof announce>[0]) => {
+      steps.push('looked at');
+      announce(version);
+    });
 
     await node.syncNew(first, 'first');
 
+    expect(steps).toEqual(['the shared copy is cleared away', 'looked at']);
     expect(await node.content(node.graphOf(first, MemoryLayer.SharedWorkingMemory))).toEqual([]);
     expect(node.warnings).toEqual([]);
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
