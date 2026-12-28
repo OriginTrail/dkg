@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * A stored graph name belongs to the context graph with the longest matching id
+ * that a node keeps, between real nodes: `atlas/notes` is a private graph of the
+ * keeper's node, and `atlas` a public graph of another node that has a sub-graph
+ * `notes` of its own.
+ */
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { contextGraphDataUri } from '@origintrail-official/dkg-core';
+import {
+  NAME, askSync, followPublicGraph, graphsHolding, publicGraph, recordSubGraph, shareDigests, shareText, statement, textsRead,
+  type RuleNode,
+} from './_helpers/graph-rule-nodes.js';
+import { connect, eventually, shareKeyWith, sharedChain, startNode, stopNodes } from './_helpers/listed-member-nodes.js';
+
+const OUTER = 'atlas';
+const INNER = 'atlas/notes';
+const NOTES = 'notes';
+const REPORTS = 'reports';
+const SHARED = 'a note for the members';
+const PUBLISHED = 'a published note for the members';
+const REPORT = 'a report for everybody';
+const DENIED = '__DKG_SYNC_DENIED__';
+
+/** Every way to name the shared or the published content of a graph in a query. */
+const ROUTES = [
+  { graphSuffix: '_shared_memory' },
+  { includeSharedMemory: true },
+  { view: 'shared-working-memory' },
+  { view: 'verifiable-memory' },
+  { includePrivate: true },
+  {},
+] as const;
+
+const createPrivate = (keeper: RuleNode, id: string) => keeper.agent.createContextGraph({
+  id, name: id, accessPolicy: 1, callerAgentAddress: keeper.address,
+});
+
+/** The graphs with this text, once the node holds it. */
+const holds = (node: RuleNode, id: string, text: string) => eventually(
+  () => graphsHolding(node.agent, id, text), (graphs) => graphs.length > 0, 30_000,
+);
+
+describe('a node that keeps a private graph and the public graph whose name its id continues', () => {
+  let keeper: RuleNode;
+  let other: RuleNode;
+  let member: RuleNode;
+  let secondAgent: string;
+
+  beforeAll(async () => {
+    const chain = sharedChain();
+    [keeper, other, member] = [
+      await startNode('keeper', chain), await startNode('other', chain), await startNode('member', chain),
+    ];
+    secondAgent = (await keeper.agent.registerAgent('second')).agentAddress;
+    await connect(other.agent, keeper.agent);
+    await connect(member.agent, keeper.agent);
+    await createPrivate(keeper, INNER);
+    await shareText(keeper.agent, INNER, 'note', SHARED);
+    await shareKeyWith(keeper.agent, member.agent, member.address);
+    await keeper.agent.inviteAgentToContextGraph(INNER, member.address, keeper.address);
+    await keeper.agent.store.insert([{ ...statement(PUBLISHED), graph: contextGraphDataUri(INNER) }]);
+
+    const onChainId = await publicGraph(other, OUTER, [REPORTS, NOTES]);
+    await followPublicGraph(keeper, other, OUTER, onChainId);
+    await recordSubGraph(keeper.agent, OUTER, NOTES);
+    await shareText(other.agent, OUTER, 'report', REPORT, REPORTS);
+    expect(await holds(keeper, OUTER, REPORT)).toHaveLength(1);
+  }, 90_000);
+  afterAll(stopNodes, 60_000);
+
+  describe('answers its own agents', () => {
+    it('gives the private graph to its owner under its own id', async () => {
+      for (const options of ROUTES.slice(0, 3)) {
+        expect(await textsRead(keeper.agent, { ...options, contextGraphId: INNER, callerAgentAddress: keeper.address }))
+          .toContain(`"${SHARED}"`);
+      }
+      expect(await textsRead(keeper.agent, { contextGraphId: INNER, callerAgentAddress: keeper.address })).toEqual([`"${PUBLISHED}"`]);
+    });
+
+    it.each(ROUTES)('gives nothing of it to another agent under its own id, with %o', async (options) => {
+      expect(await textsRead(keeper.agent, { ...options, contextGraphId: INNER, callerAgentAddress: secondAgent })).toEqual([]);
+    });
+
+    it.each(ROUTES)('gives nothing of it to another agent as a sub-graph of the public graph, with %o', async (options) => {
+      expect(await textsRead(keeper.agent, {
+        ...options, contextGraphId: OUTER, subGraphName: NOTES, callerAgentAddress: secondAgent,
+      })).toEqual([]);
+    });
+
+    it.each(ROUTES)('gives nothing of it to another agent that names its graph in a question to the public graph, with %o', async (options) => {
+      const [sharedGraph] = await graphsHolding(keeper.agent, INNER, SHARED);
+      for (const subGraphName of [undefined, NOTES]) {
+        for (const graph of [sharedGraph, contextGraphDataUri(INNER)]) {
+          const { bindings } = await keeper.agent.query(`SELECT ?text WHERE { GRAPH <${graph}> { ?s <${NAME}> ?text } }`, {
+            ...options, contextGraphId: OUTER, callerAgentAddress: secondAgent, ...(subGraphName ? { subGraphName } : {}),
+          }).catch(() => ({ bindings: [] }));
+          expect(bindings).toEqual([]);
+        }
+      }
+    });
+
+    it('gives a sub-graph of the public graph to every agent', async () => {
+      for (const callerAgentAddress of [keeper.address, secondAgent]) {
+        for (const options of ROUTES.slice(0, 3)) {
+          expect(await textsRead(keeper.agent, { ...options, contextGraphId: OUTER, subGraphName: REPORTS, callerAgentAddress }))
+            .toEqual([`"${REPORT}"`]);
+        }
+      }
+    });
+  });
+
+  describe('answers other nodes', () => {
+    const STEPS = [
+      { includeSharedMemory: true, phase: 'meta' }, { includeSharedMemory: true, phase: 'data' },
+      { includeSharedMemory: false, phase: 'meta' }, { includeSharedMemory: false, phase: 'data' },
+    ] as const;
+
+    it.each(STEPS)('refuses a node without membership the private graph, with %o', async (step) => {
+      expect(await askSync(other, keeper, INNER, step)).toBe(DENIED);
+    });
+
+    it.each(STEPS)('gives a node that asks for the public graph nothing of the private one, with %o', async (step) => {
+      const page = await askSync(other, keeper, OUTER, step);
+      for (const text of [SHARED, PUBLISHED, `<${contextGraphDataUri(INNER)}/`, `<${contextGraphDataUri(INNER)}> .`]) {
+        expect(page).not.toContain(text);
+      }
+    });
+
+    it('gives a member the private graph, in each step', async () => {
+      const [digest] = await shareDigests(keeper.agent, INNER);
+      expect(await askSync(member, keeper, INNER, { phase: 'meta' })).toContain(digest);
+      expect(await askSync(member, keeper, INNER, { phase: 'data' })).toContain(SHARED);
+      expect(await askSync(member, keeper, INNER, { phase: 'snapshot', snapshotRef: digest })).toContain(SHARED);
+      expect(await askSync(member, keeper, INNER, { phase: 'data', includeSharedMemory: false })).toContain(PUBLISHED);
+    });
+
+    it('gives a node the shares of the public graph, in each step', async () => {
+      const [digest] = await shareDigests(keeper.agent, OUTER, REPORTS);
+      expect(await askSync(other, keeper, OUTER, { phase: 'meta' })).toContain(digest);
+      expect(await askSync(other, keeper, OUTER, { phase: 'data' })).toContain(REPORT);
+      expect(await askSync(other, keeper, OUTER, { phase: 'snapshot', snapshotRef: digest })).toContain(REPORT);
+    });
+
+    it.each([INNER, OUTER, 'an-unrelated-graph'])('gives a node without membership no share of the private graph by its digest, asked for in %s', async (id) => {
+      const [digest] = await shareDigests(keeper.agent, INNER);
+      expect(digest).toMatch(/^sha256:/);
+      expect(await askSync(other, keeper, id, { phase: 'snapshot', snapshotRef: digest })).not.toContain(SHARED);
+    });
+  });
+
+  it('stores a share for the public graph\'s sub-graph of that name nowhere in the private graph', async () => {
+    const text = 'a note of the public graph';
+    await shareText(other.agent, OUTER, 'their-note', text, NOTES);
+    await shareText(other.agent, OUTER, 'later-report', 'a later report', REPORTS);
+    expect(await holds(keeper, OUTER, 'a later report')).toHaveLength(1);
+    await other.agent.awaitInFlightSubstrateFanOuts();
+    expect(await graphsHolding(keeper.agent, INNER, text)).toEqual([]);
+    expect(await textsRead(keeper.agent, { contextGraphId: INNER, graphSuffix: '_shared_memory', callerAgentAddress: keeper.address }))
+      .toEqual([`"${SHARED}"`]);
+  });
+});
+
+describe('an id that is made while a node keeps a private graph', () => {
+  afterEach(stopNodes, 60_000);
+
+  async function keeperOfNotes() {
+    const keeper = await startNode('keeper', sharedChain());
+    const secondAgent = (await keeper.agent.registerAgent('second')).agentAddress;
+    await createPrivate(keeper, INNER);
+    await shareText(keeper.agent, INNER, 'note', SHARED);
+    const create = (id: string) => keeper.agent.createContextGraph({ id, name: id, accessPolicy: 0, callerAgentAddress: secondAgent });
+    return { keeper, secondAgent, create };
+  }
+
+  it.each([OUTER, `${INNER}/plans`])('is refused when its names overlap with those of the kept graph: %s', async (id) => {
+    const { keeper, secondAgent, create } = await keeperOfNotes();
+    await expect(create(id)).rejects.toThrow();
+    expect(await keeper.agent.contextGraphExists(id)).toBe(false);
+    for (const options of ROUTES) {
+      expect(await textsRead(keeper.agent, { ...options, contextGraphId: OUTER, subGraphName: NOTES, callerAgentAddress: secondAgent })).toEqual([]);
+    }
+  });
+
+  it('is taken when its names lie beside those of the kept graph', async () => {
+    const { keeper, create } = await keeperOfNotes();
+    for (const id of ['atlas-two', 'atlas/notes-two', 'atlas/reports', `${keeper.address}/notes`, `${keeper.address}/notes-two`]) {
+      await create(id);
+      expect(await keeper.agent.contextGraphExists(id)).toBe(true);
+    }
+  });
+
+  it('leaves its name to the kept graph when a sub-graph is made in the shorter graph', async () => {
+    const chain = sharedChain();
+    const keeper = await startNode('keeper', chain);
+    const other = await startNode('other', chain);
+    await connect(other.agent, keeper.agent);
+    await createPrivate(keeper, INNER);
+    await followPublicGraph(keeper, other, OUTER, await publicGraph(other, OUTER));
+    await expect(keeper.agent.createSubGraph(OUTER, NOTES)).rejects.toThrow();
+    await expect(keeper.agent.createSubGraph(OUTER, REPORTS)).resolves.toMatchObject({ uri: contextGraphDataUri(`${OUTER}/${REPORTS}`) });
+  });
+});
+
+describe('a Core that keeps a private graph', () => {
+  afterEach(stopNodes, 60_000);
+
+  it('follows an announced public graph by itself, but not one whose names overlap', async () => {
+    const chain = sharedChain();
+    const core = await startNode('core', chain, { nodeRole: 'core' });
+    const other = await startNode('other', chain);
+    await createPrivate(core, INNER);
+    await publicGraph(other, OUTER, [NOTES]);
+    await publicGraph(other, 'almanac', [NOTES]);
+    await connect(other.agent, core.agent);
+    const follows = (id: string) => core.agent.subscribedContextGraphs.get(id)?.subscribed === true;
+    await eventually(() => follows('almanac'), Boolean);
+    expect(follows('almanac')).toBe(true);
+    expect(follows(OUTER)).toBe(false);
+  });
+});
