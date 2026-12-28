@@ -2,9 +2,10 @@
 
 /**
  * Which calls the chain has the nonces of as used (OT-RFC-27): those have landed. The nonces of a subscription's calls at
- * one seller are the bits of 256-bit words, so the calls of a word are looked up in one read.
+ * one seller are the bits of 256-bit words, so the calls of a word are looked up in one read. Also how a buyer and a seller
+ * both read that beside what budgets have left, at one block.
  */
-import type { MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import type { MarketplaceChainAdapter, SettlementRead, SettlementView } from '@origintrail-official/dkg-chain';
 
 /** How many words a scan reads at once. */
 export const WORDS_AT_ONCE = 4;
@@ -42,4 +43,28 @@ export async function usedCalls(
     }));
   }
   return used;
+}
+
+/**
+ * Whether a used nonce, as a settlement read found it, counts as its call's landing. By the block's hash it does. By its
+ * number it is no proof, as the node that answered may be on a chain of its own: it counts only for a call seen to land.
+ */
+export const nonceCounts = (evidence: SettlementRead['evidence'], seenToLand: boolean): boolean => evidence === 'anchored' || seenToLand;
+
+/**
+ * What budgets of a subscription have left at a settlement read's block, and which calls landed by it, as their nonces say.
+ * The two are asked for at once, and this ends once both have, whatever came of either: a read that ended with the first
+ * failure would leave words to be asked for after it, and one of those may show that the block changed. What a failure of
+ * either means is its caller's to say.
+ */
+export async function leftAndLanded(
+  reader: Pick<SettlementView, 'budgetLeft' | 'nonceWord'>, subscriptionId: string, budgets: readonly number[], calls: readonly NoncedCall[],
+): Promise<{ left: PromiseSettledResult<bigint[]>; landed: PromiseSettledResult<Set<string>> }> {
+  const asked = budgets.map((index) => reader.budgetLeft(subscriptionId, index));
+  // Handled from the start: one may fail while nonces are still asked for.
+  void Promise.allSettled(asked);
+  const [landed] = await Promise.allSettled([usedCalls(reader, calls)]);
+  // Only now: of those that failed by then, the one listed first says why.
+  const [left] = await Promise.allSettled([Promise.all(asked)]);
+  return { left, landed };
 }

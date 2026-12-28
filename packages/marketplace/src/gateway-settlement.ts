@@ -5,7 +5,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import type { BuyerLedger } from './buyer-ledger.js';
 import { budgetOf, isKept, type BudgetCharge as Charge, type BudgetView, type FoundLanded, type HeldReceipt, type LandedAt } from './gateway-book.js';
-import { WORDS_AT_ONCE, usedCalls, wordOf } from './nonce-words.js';
+import { WORDS_AT_ONCE, leftAndLanded, nonceCounts, usedCalls, wordOf } from './nonce-words.js';
 
 /** What balances are read from: a budget's value too, as it may have been topped up. */
 export type BalanceSource = SettlementSource & Pick<MarketplaceChainAdapter, 'getBudgets'>;
@@ -108,24 +108,17 @@ async function readBalances(
       Promise.all(items.map(async item => ({ ...item, used: item.known.addUsed(await reader.budgetUsed(id, item.index)) }))),
       reader.ancestry && foundBefore(reader.ancestry, latest),
     ]);
-    // Asked for only now: alone it would not tell what was used, as the budget may have been topped up. It is awaited after
-    // the nonces, as a look that ends early would leave some to be asked for after it. The promise is the reader's own,
-    // which handles its failure: one made from it could fail before it is awaited, with nothing to handle that.
-    const asked = spent.map(item => ({ ...item, left: reader.budgetLeft(id, item.index) }));
-    // Read by number, a nonce is no proof that a call landed which was not seen to.
-    const mayCount = ({ released }: Charge) => byHash || released;
-    const uncertain = asked.flatMap(({ view, used }) => used === 0n ? [] : view.charges.filter(mayCount))
+    const mayCount = ({ released }: Charge) => nonceCounts(evidence, released);
+    const uncertain = spent.flatMap(({ view, used }) => used === 0n ? [] : view.charges.filter(mayCount))
       .map(({ call }) => call).filter(call => !before?.calls.has(call.callId));
-    let found = new Set<string>();
-    let problem: unknown;
-    try {
-      found = await usedCalls(reader, uncertain);
-    } catch (error) {
-      // The calls asked for keep their holds. If a read found that the block changed, the balances do not count either:
-      // `readAtSettlement` then reads again, or ends with that.
-      problem = error;
-    }
-    const read = await Promise.all(asked.map(async item => ({ ...item, left: await item.left })));
+    // What is left is asked for only now: alone it would not tell what was used, as the budget may have been topped up.
+    const { left: lefts, landed } = await leftAndLanded(reader, id, spent.map(({ index }) => index), uncertain);
+    if (lefts.status === 'rejected') throw lefts.reason;
+    // Without the nonces, the calls asked for keep their holds. If a read found that the block changed, the balances do not
+    // count either: `readAtSettlement` then reads again, or ends with that.
+    const found = landed.status === 'fulfilled' ? landed.value : new Set<string>();
+    const problem: unknown = landed.status === 'rejected' ? landed.reason : undefined;
+    const read = spent.map((item, i) => ({ ...item, left: lefts.value[i]! }));
     // By hash, the two add up to what it was funded with by that block: it may have been topped up since its value was read.
     // By number, they may be of two blocks, from two nodes behind an endpoint's address: more than it is listed with is no
     // funding then. That is asked for again first, as it may have been topped up.

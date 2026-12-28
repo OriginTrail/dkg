@@ -24,7 +24,7 @@
  */
 import { readAtSettlement, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import type { SellerLedger } from './ledger.js';
-import { usedCalls } from './nonce-words.js';
+import { leftAndLanded, nonceCounts } from './nonce-words.js';
 import { DEFAULT_PARALLEL_CALLS, Places, shareOf, type PlaceAsk } from './places.js';
 
 /** What of a service says how many of its calls run at once. */
@@ -90,12 +90,14 @@ export class ServingCalls {
     const receipts = this.ledger.receiptsOf(subscriptionId, budgetIndex, landed)
       .map(({ call: r, state }) => ({ ...r, callId: r.requestDigest, seller: r.request.seller, state }));
     const second = await readAtSettlement(this.chain, async ({ reader, evidence }) => {
-      const left = reader.budgetLeft(subscriptionId, budgetIndex);
-      // Those whose nonces are used at the balance's block. As at a buyer (gateway-settlement.ts), a read by the block's
-      // number shows that only of receipts recorded as landed. The two are asked for at once, and the balance is awaited
-      // last: a read that ends early would leave nonces to be asked for after it.
-      const has = await usedCalls(reader, receipts.filter((r) => evidence === 'anchored' || r.state === 'landed'));
-      return { left: await left, has };
+      const { left, landed: has } = await leftAndLanded(
+        reader, subscriptionId, [budgetIndex], receipts.filter((r) => nonceCounts(evidence, r.state === 'landed')),
+      );
+      // Neither tells without the other what is left. The nonces' failure goes first: no other look is made where a contract
+      // refused them.
+      if (has.status === 'rejected') throw has.reason;
+      if (left.status === 'rejected') throw left.reason;
+      return { left: left.value[0]!, has: has.value };
     }).catch((error: unknown) => {
       // Too little is left by all that is known then: a buyer goes on to another seller, and does not leave this one out.
       if (held === 'landing') return undefined;

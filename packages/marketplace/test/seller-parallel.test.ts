@@ -38,7 +38,7 @@ import {
 } from '../src/index.js';
 import { KeyedLock } from '../src/journal.js';
 import { ServingCalls } from '../src/seller-serving.js';
-import { blocksOf, readOnly } from './block.js';
+import { WAYS, blocksOf, readOnly } from './block.js';
 
 const SELLER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const SESSION = new ethers.Wallet(`0x${'33'.repeat(32)}`);
@@ -388,7 +388,8 @@ describe('a budget that calls at once share', () => {
       });
     });
 
-    it('covers a call for all that is left, once the balance has every receipt', async () => {
+    it.each(WAYS)('covers a call for all that is left, once the balance has every receipt, read %s', async (way) => {
+      if (way === 'by number') byNumber();
       await land(600_000n);
       // What another service's call owes is of a budget of its own.
       const elsewhere = serve({ ...call(MOST), serviceId: B });
@@ -585,6 +586,15 @@ describe('a budget that calls at once share', () => {
       expect(await all(900_000n)).toEqual(['Unavailable']);
       expect(looks).toHaveBeenCalledOnce();
       expect(last).toEqual({ word: 4n, failed: true });
+    });
+
+    it('is not asked for again where a contract refuses the nonces, though the balance got no answer', async () => {
+      await land(600_000n);
+      const refused = Object.assign(new Error('execution reverted'), { code: 'CALL_EXCEPTION' });
+      const block = { ...await blockNow(), budgetLeft: noAnswer, nonceWord: async () => { throw refused; } };
+      const looks = vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => block);
+      expect(await all(400_000n)).toEqual(['Unavailable']);
+      expect(looks).toHaveBeenCalledOnce();
     });
 
     it('is asked for at another block where it fails at the newest', async () => {
