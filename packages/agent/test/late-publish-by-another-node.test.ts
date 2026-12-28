@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Another node publishes the asset while a transaction of this node for the same version is not settled. The version is
- * here before this node knows how its own transaction ends. Without such a transaction: own-asset-published-elsewhere.
+ * here before this node knows how its own transaction or publish ends. Without either: own-asset-published-elsewhere.
  */
 import { createRpcTimeoutError } from '@origintrail-official/dkg-chain';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,7 +11,7 @@ import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, 
 describe('a version that another node publishes while this node waits for its own transaction', () => {
   const late = latePublishFixture();
   const {
-    later, records, META, ownSettings, reopen, edit, reconcile, expectNextPublishIsUpdate, timedOutPublish, expectRecorded,
+    later, records, META, ownSettings, reopen, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, timedOutPublish, expectRecorded,
   } = late;
   let { store, chain } = late;
   beforeEach(() => { ({ store, chain } = late); });
@@ -53,6 +53,22 @@ describe('a version that another node publishes while this node waits for its ow
       if (isEdited) await expectNextPublishIsUpdate(node, sealed);
       else await expectRecorded(node, sealed);
     });
+
+  it('is recorded once the publish of this node has failed before it signed anything', async () => {
+    const { sealed, ...node } = await sharedAsset({ withPrivatePart: false });
+    node.send.mockImplementationOnce(async () => {
+      chain.confirm(sealed);
+      await reconcile(node, sealed);
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      throw new Error('no node takes the transaction');
+    });
+
+    await expect(node.publish()).rejects.toThrow('no node takes the transaction');
+
+    // There is no transaction to ask about, and no other sync.
+    await node.agent['workLifetime'].drain();
+    await expectRecorded(node, sealed);
+  });
 
   it('is recorded when the publish is tried again, finds that its transaction has failed, and then has nothing to send', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });

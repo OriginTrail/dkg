@@ -11,15 +11,15 @@ import {
   MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext,
   generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
-import { DKGPublisher, assertionLifecycleWriteLockKey, whileVmPublishRuns, withKeyedLocks } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, assertionLifecycleWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import type { DurableRecoveryHost } from '../src/durable-recovery-host.js';
 import { createAgentStoreComposition } from '../src/internal/agent-store-composition.js';
-import { lookAgainAfter } from '../src/internal/left-to-own-publish.js';
-import { runQueuedPublish } from '../src/late-publish-record.js';
+import { whileOwnPublishRuns } from '../src/internal/left-to-own-publish.js';
+import { onePublishAtATime, runQueuedPublish } from '../src/late-publish-record.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { createGraphScopedDurableManifestPlan } from '../src/sync/durable-integrity.js';
 import { stubAgent } from './_helpers/foreign-author-resolution-fixtures.js';
@@ -237,7 +237,8 @@ describe('an own asset that another node publishes', () => {
     expect((await node.share('second')).assertionVersion).toBe('2');
   });
 
-  it('never goes back to an older version that is still the confirmed one here', async () => {
+  it.each([['names it as an earlier one', true], ['has never named it', false]])(
+    'never goes back to an older version that is still the confirmed one here, when its record %s', async (_how, isNamed) => {
     const { node, first } = await shared();
     await node.syncNew(first, 'first');
     await node.reopen('vm');
@@ -245,7 +246,7 @@ describe('an own asset that another node publishes', () => {
     // Recorded as published, while the store still has the version before.
     await applyPublishedNamedKaVmLifecycle(node.store, {
       contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: second.kaUal, merkleRoot: root(second),
-      packedKaId: second.reservedKaId, priorAssertion: root(first),
+      packedKaId: second.reservedKaId, priorAssertion: isNamed ? root(first) : 'ee'.repeat(32),
     });
     const record = await node.record();
 
@@ -272,10 +273,33 @@ describe('an own asset that another node publishes', () => {
     expect((await node.share('fourth')).assertionVersion).toBe('4');
   });
 
-  /** Both ways in which a publish of this node counts as running, with the look back once it has ended. */
+  it('follows a version of another node also when its author has given up drafts with higher numbers', async () => {
+    const { node, first } = await shared();
+    // Recorded as published before the version is here, so nothing but the record numbers the drafts.
+    await applyPublishedNamedKaVmLifecycle(node.store, {
+      contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: first.kaUal, merkleRoot: root(first), packedKaId: first.reservedKaId,
+    });
+    await node.reopen('swm');
+    await node.share('second');
+    await node.reopen('swm');
+    expect((await node.share('third')).assertionVersion).toBe('3');
+    const elsewhere = await storeKnowledgeAssetThroughSync({
+      store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 2), triples: [REPORT('elsewhere')],
+    });
+
+    await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal });
+
+    expect(await node.history()).toMatchObject({ state: 'promoted', vmCurrentAssertion: ethers.hexlify(elsewhere).slice(2) });
+  });
+
+  /** All ways in which a publish of this node counts as running, with the look back once it has ended. */
   const running: [string, (node: Node, version: Seal, publish: () => Promise<unknown>) => Promise<unknown>][] = [
-    ['a publish', (node, _version, publish) => lookAgainAfter(node.agent, () =>
-      whileVmPublishRuns(node.publisher, assertionLifecycleWriteLockKey(CG, NAME, AUTHOR), publish))],
+    ['a publish', (node, _version, publish) => whileOwnPublishRuns(node.agent, assertionLifecycleWriteLockKey(CG, NAME, AUTHOR), publish)],
+    ['a joinable publish', (node, version, publish) => onePublishAtATime(node.agent, undefined, async claim => {
+      await null; // It reads the seal first.
+      claim({ ...version, assertionVersion: BigInt(version.assertionVersion) } as never);
+      return publish();
+    })],
     ['a queued publish or a direct update', (node, version, publish) => runQueuedPublish(node.agent, version.kaUal, publish)],
   ];
 
@@ -321,18 +345,22 @@ describe('an own asset that another node publishes', () => {
     await node.create('monthly-report');
     const other = await node.share('other', 'monthly-report');
     const before = await node.record();
+    const looked = vi.spyOn(node.agent, 'recordPublishesElsewhere');
 
     await runQueuedPublish(node.agent, first.kaUal, async () => {
       await runQueuedPublish(node.agent, other.kaUal, async () => {
         await node.look(first);
         await node.look(other);
+        looked.mockClear();
       });
       await node.agent.workLifetime.drain();
+      expect(looked.mock.calls).toEqual([[[expect.objectContaining({ name: 'monthly-report' })]]]);
       expect(await node.history('monthly-report')).toMatchObject({ state: 'published', vmCurrentAssertion: root(other) });
       expect(await node.record()).toEqual(before);
     });
 
     await node.agent.workLifetime.drain();
+    expect(looked).toHaveBeenCalledTimes(2);
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
   });
 
@@ -375,8 +403,8 @@ describe('an own asset that another node publishes', () => {
     const before = await node.record();
     const key = assertionLifecycleWriteLockKey(CG, NAME, AUTHOR);
     let release!: () => void;
-    const publish = lookAgainAfter(node.agent, () => whileVmPublishRuns(node.publisher, key, () =>
-      withKeyedLocks(node.agent.writeLocks, [key], () => new Promise<void>(resolve => { release = resolve; }))));
+    const publish = whileOwnPublishRuns(node.agent, key, () =>
+      withKeyedLocks(node.agent.writeLocks, [key], () => new Promise<void>(resolve => { release = resolve; })));
 
     // Would time out if it waited.
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
@@ -399,12 +427,12 @@ describe('an own asset that another node publishes', () => {
     await node.look(first, 'started');
     await vi.waitFor(() => expect(node.agent.writeLocks.get(key)).not.toBe(gate));
 
-    await lookAgainAfter(node.agent, () => whileVmPublishRuns(node.publisher, key, async () => {
+    await whileOwnPublishRuns(node.agent, key, async () => {
       release();
       await held;
       await node.agent.workLifetime.drain();
       expect(await node.record()).toEqual(before);
-    }));
+    });
 
     await node.agent.workLifetime.drain();
     expect(await node.history()).toMatchObject({ state: 'published' });

@@ -145,13 +145,16 @@ export function latePublishFixture() {
       vmCurrentAssertion: ethers.hexlify(first.merkleRoot).slice(2) });
   }
 
-  async function timedOutPublish({ withPrivatePart = true } = {}) {
+  async function sharedAsset({ withPrivatePart = true } = {}) {
     recordsAtSend.length = 0;
     const node = await startNode();
-    const { assertion } = node.agent;
-    await assertion.create(contextGraphId, name);
+    await node.agent.assertion.create(contextGraphId, name);
     await writeFirst(node, withPrivatePart);
-    const sealed = await sealAndShare(node);
+    return { ...node, sealed: await sealAndShare(node) };
+  }
+
+  async function timedOutPublish(options?: { withPrivatePart?: boolean }) {
+    const { sealed, ...node } = await sharedAsset(options);
     await expect(node.publish()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
     expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
     return { ...node, sealed };
@@ -177,6 +180,6 @@ export function latePublishFixture() {
   return {
     get store() { return store; }, get chain() { return chain; },
     later, startNode, recordsAtSend, records, META, ownSettings, seal, sealAndShare, reopen,
-    writeFirst, restoreFirst, edit, reconcile, expectNextPublishIsUpdate, timedOutPublish, expectRecorded, failCatalogUpdateOnce,
+    writeFirst, restoreFirst, edit, reconcile, expectNextPublishIsUpdate, sharedAsset, timedOutPublish, expectRecorded, failCatalogUpdateOnce,
   };
 }
