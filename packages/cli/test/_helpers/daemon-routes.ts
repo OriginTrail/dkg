@@ -114,7 +114,7 @@ export function routesOf(file: string, text = readFileSync(file, 'utf8')): Found
       const value = textOf(node.right);
       const asked = node.left.getText(source);
       if (value === undefined) return undefined;
-      if (METHODS.has(value) && /method$/.test(asked)) return part({ methods: [value] });
+      if (METHODS.has(value) && asked.endsWith('method')) return part({ methods: [value] });
       if (PATH_NAME.test(asked)) return part({ paths: routed([value]) });
       // The steps of a knowledge asset: /:name/:layer/:verb, the layer often in an outer condition.
       if (asked === 'verb') return part({ paths: layersAround(node).map((layer) => `/api/knowledge-assets/x/${layer}/${value}`) });
