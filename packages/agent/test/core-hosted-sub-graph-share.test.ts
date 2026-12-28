@@ -11,6 +11,7 @@
  * member's share. The root scope stays with the catalog, and every check of
  * the share handler still runs.
  */
+import { ethers } from 'ethers';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { contextGraphDataUri, createOperationContext } from '@origintrail-official/dkg-core';
@@ -26,13 +27,14 @@ import {
   type PublicSwmTargetV1,
   type SwmTargetExecutorPortsV1,
 } from '../src/sync/requester/swm-target-executor.js';
-import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } from
+import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire, signedWorkspaceShare } from
   '../../publisher/test/_helpers/rootless-workspace.js';
 import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
 import { registerTestSyncHandler } from './_helpers/sync-responder.js';
 
 const CG = '0x1111111111111111111111111111111111111111/core-hosted-sub-graph';
 const SUB = 'reports';
+const AUTHOR = ethers.Wallet.createRandom();
 const MEMBER = '12D3KooWMemberSharesThroughACore';
 const ANOTHER_PEER = '12D3KooWAnotherPeerReplaysTheShare';
 
@@ -88,6 +90,7 @@ describe('a Core that hosts a catalog-owned public graph', () => {
   function share(options: { subGraphName?: string; publisherPeerId?: string } = {}) {
     shares += 1;
     return encodeRootlessWorkspaceRequest({
+      agentAddress: AUTHOR.address,
       contextGraphId: wire,
       ...(options.subGraphName === undefined ? {} : { subGraphName: options.subGraphName }),
       nquads: new TextEncoder().encode(
@@ -113,14 +116,25 @@ describe('a Core that hosts a catalog-owned public graph', () => {
   it('applies a member\'s share into a named sub-graph although it does not subscribe to the graph', async () => {
     const bytes = share({ subGraphName: SUB });
 
-    await expect(internals.getOrCreateSharedMemoryHandler().handle(bytes, MEMBER)).resolves.toMatchObject({ applied: true });
+    await expect(internals.getOrCreateSharedMemoryHandler().handle(await signedWorkspaceShare(bytes, AUTHOR), MEMBER)).resolves.toMatchObject({ applied: true });
     expect(await holds(bytes)).toBe(true);
+  });
+
+  it('declines a share into a named sub-graph that nothing proves to be its author\'s', async () => {
+    const bytes = share({ subGraphName: SUB });
+
+    await expect(internals.getOrCreateSharedMemoryHandler().handle(bytes, MEMBER)).resolves.toMatchObject({
+      applied: false,
+      retryable: false,
+      reason: 'agent envelope verification failed',
+    });
+    expect(await holds(bytes)).toBe(false);
   });
 
   it('declines a share into the root, which the catalog owns', async () => {
     const bytes = share();
 
-    await expect(internals.getOrCreateSharedMemoryHandler().handle(bytes, MEMBER)).resolves.toMatchObject({
+    await expect(internals.getOrCreateSharedMemoryHandler().handle(await signedWorkspaceShare(bytes, AUTHOR), MEMBER)).resolves.toMatchObject({
       applied: false,
       retryable: false,
       reason: expect.stringContaining('legacy SWM apply is not authoritative for root scope'),
@@ -134,11 +148,11 @@ describe('a Core that hosts a catalog-owned public graph', () => {
     const handler = internals.getOrCreateSharedMemoryHandler();
 
     // Sent by a peer that is not its publisher.
-    await expect(handler.handle(replayed, ANOTHER_PEER)).resolves.toMatchObject({
+    await expect(handler.handle(await signedWorkspaceShare(replayed, AUTHOR), ANOTHER_PEER)).resolves.toMatchObject({
       applied: false,
       reason: expect.stringContaining('does not match sender'),
     });
-    await expect(handler.handle(badName, MEMBER)).resolves.toMatchObject({
+    await expect(handler.handle(await signedWorkspaceShare(badName, AUTHOR), MEMBER)).resolves.toMatchObject({
       applied: false,
       reason: expect.stringContaining('invalid subGraphName'),
     });
@@ -148,7 +162,7 @@ describe('a Core that hosts a catalog-owned public graph', () => {
   it('declines a sub-graph share where it neither hosts nor subscribes, and on an Edge', async () => {
     internals.subscribedContextGraphs.set(CG, { subscribed: false, synced: false, syncMode: 'always-on' });
     const notHosted = share({ subGraphName: SUB });
-    await expect(internals.getOrCreateSharedMemoryHandler().handle(notHosted, MEMBER)).resolves.toMatchObject({
+    await expect(internals.getOrCreateSharedMemoryHandler().handle(await signedWorkspaceShare(notHosted, AUTHOR), MEMBER)).resolves.toMatchObject({
       applied: false,
       reason: expect.stringContaining(`legacy SWM apply is not authoritative for subgraph "${SUB}"`),
     });
@@ -156,7 +170,7 @@ describe('a Core that hosts a catalog-owned public graph', () => {
     internals.subscribedContextGraphs.set(CG, { subscribed: false, synced: false, syncMode: 'always-on', coreHosted: true });
     internals.config.nodeRole = 'edge';
     const onEdge = share({ subGraphName: SUB });
-    await expect(internals.getOrCreateSharedMemoryHandler().handle(onEdge, MEMBER)).resolves.toMatchObject({
+    await expect(internals.getOrCreateSharedMemoryHandler().handle(await signedWorkspaceShare(onEdge, AUTHOR), MEMBER)).resolves.toMatchObject({
       applied: false,
       reason: expect.stringContaining(`legacy SWM apply is not authoritative for subgraph "${SUB}"`),
     });
@@ -167,7 +181,7 @@ describe('a Core that hosts a catalog-owned public graph', () => {
 
   it('serves the applied share to a pull: an owner connected only to the Core holds it', async () => {
     const bytes = share({ subGraphName: SUB });
-    await expect(internals.getOrCreateSharedMemoryHandler().handle(bytes, MEMBER)).resolves.toMatchObject({ applied: true });
+    await expect(internals.getOrCreateSharedMemoryHandler().handle(await signedWorkspaceShare(bytes, AUTHOR), MEMBER)).resolves.toMatchObject({ applied: true });
     // The Core serves the share as any member does: its metadata, and its
     // content as the snapshot the share handler kept.
     const core = registerTestSyncHandler(internals.store, {

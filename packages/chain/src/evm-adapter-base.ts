@@ -4034,22 +4034,21 @@ export class EVMChainAdapterBase {
    * does on-chain (see ChainAdapter.hasContractCode for the full
    * rationale). Treats a JSON-RPC failure as "unknown" (returns
    * `false` so the EOA recovery path stays in effect) — safer to
-   * preserve the existing strict check than to silently accept a
-   * potentially-bad signature when the provider is flaky.
+   * preserve the existing strict check than to silently accept a potentially-bad
+   * signature when the provider is flaky. With `strict`, the failure is thrown.
    */
-  async hasContractCode(address: string): Promise<boolean> {
+  async hasContractCode(address: string, options: { strict?: boolean } = {}): Promise<boolean> {
     try {
       const code = await this.readProvider('hasContractCode getCode', (p) => p.getCode(address));
       return code !== undefined && code !== null && code !== '0x' && code.length > 2;
-    } catch {
+    } catch (error) {
+      if (options.strict) throw error;
       return false;
     }
   }
 
   async verifyContractSignature(
-    address: string,
-    digest: string,
-    signature: string,
+    address: string, digest: string, signature: string, options: { strict?: boolean } = {},
   ): Promise<boolean> {
     const wallet = new Contract(
       ethers.getAddress(address),
@@ -4065,7 +4064,8 @@ export class EVMChainAdapterBase {
         signature,
       );
       return magic.toLowerCase() === '0x1626ba7e';
-    } catch {
+    } catch (error) {
+      if (options.strict && isRetryableRpcError(error)) throw error;
       return false;
     }
   }

@@ -2005,19 +2005,19 @@ export interface ChainAdapter extends MarketplaceCapability, IndexedContextGraph
    * helper returns `true` and let the on-chain verifier be the source of
    * truth. Optional: adapters without a chain (mock / no-chain) leave this
    * undefined and the EOA path remains in effect (no regression — those
-   * paths never reach the on-chain contract anyway).
+   * paths never reach the on-chain contract anyway). A failed read is `false`, or an error with `strict`.
    */
-  hasContractCode?(address: string): Promise<boolean>;
+  hasContractCode?(address: string, options?: { strict?: boolean }): Promise<boolean>;
 
   /**
    * Verify an EIP-1271 signature for a contract-backed author. Update
    * preparation uses this before durable staging; omitting the capability for
    * an address with code makes that preparation fail closed.
+   * A chain that does not answer reads as `false`, or as an error with `strict`.
    */
   verifyContractSignature?(
-    address: string,
-    digest: string,
-    signature: string,
+    address: string, digest: string, signature: string,
+    options?: { strict?: boolean },
   ): Promise<boolean>;
 
   // On-Chain Context Graphs (ContextGraphs contract)

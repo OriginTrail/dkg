@@ -7,6 +7,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad } from '@origintrail-official/dkg-storage';
+import { SHARE_CLAIMED_AUTHOR_PREDICATE } from './share-author-record.js';
 import { isWorkspaceKnowledgeAssetHeadSubject, workspaceOperationPublicSliceSubject, workspaceOperationSubject } from './workspace-metadata-subjects.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -40,7 +41,7 @@ export const ENTITY_SHARE_METADATA_PREDICATES = Object.freeze({
 const F = ENTITY_SHARE_METADATA_PREDICATES;
 const COMMON_FIELDS = [
   F.contextGraphId, F.shareOperationId, F.subGraphName,
-  F.publisherPeerId, F.publishedAt, F.wasAttributedTo,
+  F.publisherPeerId, F.publishedAt, F.wasAttributedTo, SHARE_CLAIMED_AUTHOR_PREDICATE,
 ];
 const SLICE_FIELDS: ReadonlySet<string> = new Set([...COMMON_FIELDS, F.publicSliceRootEntity,
   F.publicQuadsDigest, F.publicQuadsCount, F.publicSnapshotRef, F.publicSnapshotGraph]);

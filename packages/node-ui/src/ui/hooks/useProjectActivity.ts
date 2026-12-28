@@ -103,6 +103,8 @@ export interface ActivityItem {
    */
   at: Date | null;
   authorUri: string | null;
+  /** The share names `authorUri` without a signature this node could check. */
+  authorClaimed?: boolean;
   /**
    * Primary rdf:type of the entity (first match from ACTIVITY_TYPES),
    * or `null` for `'added'` rows whose entity doesn't have one of the
@@ -399,6 +401,8 @@ export function bucketActivity(items: ActivityItem[], now: Date = new Date()): A
  */
 export interface PromotionAttribution {
   agent: string;
+  /** The share only claims `agent`; see `WorkspaceOperationEvent.claimed`. */
+  claimed?: boolean;
   opUri: string;
   publishedAt: string;
   subGraph?: string;
@@ -478,6 +482,7 @@ export function buildPromotionEvents(
       // who moved this entity into SWM), not the original `prov:
       // wasAttributedTo` author. Different events, different agents.
       authorUri: evt.agent,
+      ...(evt.claimed ? { authorClaimed: true } : {}),
       // Promotion is intentionally not a "typed activity" — clears
       // the `typeIri` filter contract: typed-only callers won't see
       // promotion rows. Renderer leans on `event === 'promoted'`.
