@@ -52,7 +52,9 @@ The store's write revisions do not end a transfer by themselves, because they al
 move with writes that have nothing to do with the asset: another asset published
 in the graph, or a confirmation signed for another node. When they moved, the
 responder asks again whether the graph is public, and only then reads the asset's
-metadata. For an asset without access settings of its own it asks every time. A
+metadata. When something is written during that, it does both once more after a
+short pause, up to eight times in about 1.3 seconds, so the two answers belong
+together. For an asset without access settings of its own it asks every time. A
 caller that cannot ask about the graph keeps the strict rule, where any such
 write ends the transfer.
 

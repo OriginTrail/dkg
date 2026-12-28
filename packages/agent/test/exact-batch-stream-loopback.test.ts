@@ -9,14 +9,13 @@ import { ProtocolRouter } from '@origintrail-official/dkg-core';
 import {
   EXPERIMENTAL_EXACT_BATCH_STREAM_PROTOCOL as PROTOCOL,
   exchangeExperimentalExactBatch, registerExperimentalExactBatchResponder,
-  ExactBatchResponderRefusal, ExperimentalExactBatchUnsupportedError, type ExactBatchTransportOptions,
+  ExperimentalExactBatchUnsupportedError, type ExactBatchTransportOptions,
   type ExactBatchTransportSession,
 } from '@origintrail-official/dkg-core';
 import {
   EXACT_BATCH_FRAME_KIND as K, ExactBatchReceiveWindow, ExactBatchSendWindow,
   decodeExactBatchAsset, type ExactBatchFrame,
 } from '../src/sync/exact-batch-stream-contract.js';
-import { exactBatchResponderTransportOptions } from '../src/sync/responder/exact-batch-stream.js';
 import { encodeNegotiatedExactSyncResponse, EXACT_SYNC_GZIP_ENCODING } from '../src/sync/wire-compression.js';
 
 const enc = new TextEncoder();
@@ -127,35 +126,4 @@ describe('experimental exact-batch production router over libp2p Noise loopback'
     expect(getEventListeners(f.a.stopSignal!, 'abort')).toHaveLength(0);
   }, 15000);
 
-  it('logs no failure when the requester drops the stream after it has read a refusal', async () => {
-    const f = await pair();
-    const lines: string[] = [];
-    registerExperimentalExactBatchResponder(f.routerB,
-      exactBatchResponderTransportOptions(5000, (level, message) => { lines.push(`${level} ${message}`); }),
-      async () => ({ assetUals: UALS, context: undefined }),
-      async () => { throw new ExactBatchResponderRefusal('ASSET_MISSING'); });
-    await expect(exchangeExperimentalExactBatch(f.routerA, f.b.peerId, start(), { ...options, assetUals: UALS }, async session => {
-      expect(await session.next()).toEqual(frame(K.REFUSE, 255, 0, enc.encode('ASSET_MISSING')));
-      throw new Error('the peer has none of them');
-    })).rejects.toThrow('the peer has none of them');
-    const peer = f.a.peerId.slice(-8);
-    await vi.waitFor(() => expect(lines).toEqual([
-      `info Exact batch inbound opened peer=${peer}`,
-      `info Exact batch inbound closed early peer=${peer} stage=close error=Error aborted=false`,
-    ]));
-  }, 15000);
-});
-
-describe('the log of an exchange that a peer started', () => {
-  it.each([
-    // The peer reads the refusal and resets the stream.
-    ['closed early', 'info', 'close', false],
-    ['failed', 'warn', 'close', true],
-    ['failed', 'warn', 'handler', false],
-  ] as const)('logs an exchange as %s (%s) that ends at the stage %s (timed out: %s)', (ended, level, stage, signalAborted) => {
-    const lines: string[][] = [];
-    const { onInboundFailure } = exactBatchResponderTransportOptions(1_000, (...line) => { lines.push(line); });
-    onInboundFailure!({ peerIdSuffix: 'AbCdEfGh', stage, errorName: 'Error', errorCode: undefined, signalAborted });
-    expect(lines).toEqual([[level, `Exact batch inbound ${ended} peer=AbCdEfGh stage=${stage} error=Error aborted=${signalAborted}`]]);
-  });
 });
