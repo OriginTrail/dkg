@@ -55,7 +55,7 @@ export async function servePublicBulkChunk(request: BulkGraphRequest, session: P
     if (options.servingWithheld?.(request.contextGraphId)
       || !await options.isPublicContextGraph(request.contextGraphId, signal)) throw new Error('Bulk graph public authority changed');
     return options.exportCache.acquireEncoded({ contextGraphId: request.contextGraphId, assetUal: request.assetUals[index]!, readPriority: 'normal',
-      signal, authorizeMissingAccessPolicy: () => options.isPublicContextGraph(request.contextGraphId, signal),
+      signal, checkGraphPublic: () => options.isPublicContextGraph(request.contextGraphId, signal),
       onStage: (stage, ms) => observe(() => options.onStage?.(stage, index, ms, context)),
       onFallback: (reason, budgetReason) => observe(() => options.onFallback?.(reason, index, context, budgetReason)) });
   };
