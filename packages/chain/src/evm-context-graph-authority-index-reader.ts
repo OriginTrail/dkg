@@ -2,7 +2,8 @@
 
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createAuthorityIndexBlockReadV1 } from './authority-index-block-reads.js';
-import { contextGraphAuthorityProjectionAnchorProvenByLogV1, contextGraphFinalizedNameAbsenceAnchorHoldsV1, peekRetainedAuthoritySnapshotsV1 } from './evm-context-graph-authority-retained.js';
+import { createAuthorityAnchorCheckV1 } from './evm-context-graph-authority-anchor-check.js';
+import { contextGraphFinalizedNameAbsenceAnchorHoldsV1, peekRetainedAuthoritySnapshotsV1 } from './evm-context-graph-authority-retained.js';
 export { contextGraphAuthorityProjectionAnchorProvenByLogV1, contextGraphFinalizedNameAbsenceAnchorHoldsV1 } from './evm-context-graph-authority-retained.js';
 import { snapshotAuthorityRevisionTargetsV1, snapshotAuthorityNameHashTargetsV1, authoritySnapshotV1, projectAuthoritySnapshotsByNameHashesV1 } from './evm-context-graph-authority-snapshot.js';
 import { ethers, type Contract, type JsonRpcProvider } from 'ethers';
@@ -417,6 +418,11 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
   const readBlock = createAuthorityIndexBlockReadV1({
     lifecycleSignal: () => lifecycleAbort.signal, track: read => lifecycle.run(read),
   });
+  const checkAnchor = createAuthorityAnchorCheckV1({
+    currentSource: () => dependencies.chainEventLogAuthority?.(),
+    contractAddress: () => dependencies.requireContextGraphStorage().getAddress(),
+    readTipProvider: dependencies.readTipProvider, readBlock,
+  });
   let ownScope: string | undefined;
   let closed = false;
   const assertOpen = (): void => {
@@ -746,32 +752,10 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       scope,
       signal: options.signal,
       project: read,
-      validateAnchor: async (cached) => {
-        // THE SAME short-circuit the escalating read uses. Without it a bounded
-        // reader pays a block read the live path would have avoided, which
-        // inverts the whole point: the read that was trying to save an
-        // `eth_call` ends up costing an `eth_getBlockByNumber` the live caller
-        // never spends.
-        const provenByLog = await contextGraphAuthorityProjectionAnchorProvenByLogV1(
-          cached,
-          dependencies.chainEventLogAuthority?.(),
-          await dependencies.requireContextGraphStorage().getAddress(),
-        );
-        options.signal?.throwIfAborted();
-        if (provenByLog === true) return true;
-        return dependencies.readTipProvider(
-          `${operationLabel} cached projection anchor`,
-          async (provider) => {
-            const anchor = await withRpcUsageConsumer(
-              'authorityProjection.validateAnchor',
-              () => readBlock(provider, cached.finalized.number, `${operationLabel} cached projection anchor block`, options.signal),
-            );
-            if (anchor?.hash == null) return undefined;
-            return anchor.hash.toLowerCase() === cached.finalized.hash.toLowerCase();
-          },
-          { signal: options.signal },
-        );
-      },
+      // THE SAME check the escalating read uses: its log short-circuit keeps a
+      // bounded reader from paying a block read the live path would have avoided.
+      // Only bounded callers come here, so they share the block read, too.
+      validateAnchor: (cached) => checkAnchor(cached, operationLabel, { signal: options.signal, freshness: 'bounded' }),
       onServed: options.onContextGraphAuthorityProjectionServed,
     });
   };
@@ -819,29 +803,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       signal: options.signal,
       project: read,
       ...(incomplete === undefined ? {} : { validateIncomplete: incomplete.retained }),
-      validateAnchor: async (cached) => {
-        const provenByLog = await contextGraphAuthorityProjectionAnchorProvenByLogV1(
-          cached,
-          dependencies.chainEventLogAuthority?.(),
-          await dependencies.requireContextGraphStorage().getAddress(),
-        );
-        // `anchorHolds` has no caller signal of its own. Re-check after that
-        // await before either serving the cache or beginning provider fallback.
-        options.signal?.throwIfAborted();
-        if (provenByLog === true) return true;
-        return dependencies.readTipProvider(
-          `${operationLabel} cached projection anchor`,
-          async (provider) => {
-            const anchor = await withRpcUsageConsumer(
-              'authorityProjection.validateAnchor',
-              () => readBlock(provider, cached.finalized.number, `${operationLabel} cached projection anchor block`, options.signal),
-            );
-            if (anchor?.hash == null) return undefined;
-            return anchor.hash.toLowerCase() === cached.finalized.hash.toLowerCase();
-          },
-          { signal: options.signal },
-        );
-      },
+      validateAnchor: (cached) => checkAnchor(cached, operationLabel, options),
       onServed: options.onContextGraphAuthorityProjectionServed,
       refresh: () => rescanFinalizedProjection(
         operationLabel,
