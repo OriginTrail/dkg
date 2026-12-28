@@ -18,7 +18,9 @@
  *   balance may have it already. Where the budget would not cover a call if the
  *   balance lacked those that had landed lately when its read began, or did
  *   since, or would if it had those of a batch under way, it is read again at
- *   one block, with which receipts it has there, and the others count.
+ *   one block, with which receipts it has there, and the others count. The
+ *   first balance still counts then: that block may be an earlier one, which
+ *   lacks what other sellers took since.
  */
 import { readAtSettlement, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import type { SellerLedger } from './ledger.js';
@@ -82,22 +84,27 @@ export class ServingCalls {
     const { subscriptionId, budgetIndex } = call;
     // Taken before the balance is asked for: by the time it is there, they may have landed long ago.
     const landed = this.ledger.landedLately(subscriptionId, budgetIndex);
-    const held = this.ledger.hold(call, await this.chain.budgetLeft(subscriptionId, budgetIndex), landed);
+    const left = await this.chain.budgetLeft(subscriptionId, budgetIndex);
+    const held = this.ledger.hold(call, left, landed);
     if (held === 'held' || held === 'short') return held === 'held';
     const receipts = this.ledger.receiptsOf(subscriptionId, budgetIndex, landed)
-      .map(({ call: r, landed }) => ({ ...r, callId: r.requestDigest, seller: r.request.seller, landed }));
-    const read = await readAtSettlement(this.chain, async ({ reader, evidence }) => {
+      .map(({ call: r, state }) => ({ ...r, callId: r.requestDigest, seller: r.request.seller, state }));
+    const second = await readAtSettlement(this.chain, async ({ reader, evidence }) => {
       const left = reader.budgetLeft(subscriptionId, budgetIndex);
       // Those whose nonces are used at the balance's block. As at a buyer (gateway-settlement.ts), a read by the block's
       // number shows that only of receipts recorded as landed. The two are asked for at once, and the balance is awaited
       // last: a read that ends early would leave nonces to be asked for after it.
-      const used = await usedCalls(reader, receipts.filter((r) => evidence === 'anchored' || r.landed));
-      return { left: await left, used };
+      const has = await usedCalls(reader, receipts.filter((r) => evidence === 'anchored' || r.state === 'landed'));
+      return { left: await left, has };
     }).catch((error: unknown) => {
       // Too little is left by all that is known then: a buyer goes on to another seller, and does not leave this one out.
       if (held === 'landing') return undefined;
       throw error;
     });
-    return read !== undefined && this.ledger.hold(call, read.left, landed, read.used) === 'held';
+    if (second === undefined) return false;
+    // The first balance may have any receipt that was sent when it came, unless its batch is known to have failed since. It
+    // has no other, so no more is left than it leaves beside those.
+    const sent = receipts.filter((r) => r.state !== 'served' && this.ledger.stateOf(r.callId) !== 'served');
+    return this.ledger.holdBy(call, [{ left, has: new Set(sent.map((r) => r.callId)) }, second], landed);
   }
 }

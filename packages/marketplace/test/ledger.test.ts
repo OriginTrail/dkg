@@ -149,9 +149,9 @@ describe('a receipt around its landing', () => {
     vi.spyOn(Date, 'now').mockImplementation(() => clock);
   });
   /** What a budget whose balance is 1,000 says to calls of 700, 900 and 1,001, beside a receipt of 200. */
-  const says = (of: SellerLedger, subscriptionId = SUB, before: readonly ServedCall[] = [], used?: ReadonlySet<string>) => [700n, 900n, 1_001n].map((maxValueWei) => {
-    const asked = { requestDigest: ethers.id('next'), subscriptionId, budgetIndex: 0 };
-    const answer = of.hold({ ...asked, maxValueWei }, 1_000n, before, used);
+  const says = (of: SellerLedger, subscriptionId = SUB, before: readonly ServedCall[] = [], has?: ReadonlySet<string>) => [700n, 900n, 1_001n].map((maxValueWei) => {
+    const asked = { requestDigest: ethers.id('next'), subscriptionId, budgetIndex: 0, maxValueWei };
+    const answer = !has ? of.hold(asked, 1_000n, before) : of.holdBy(asked, [{ left: 1_000n, has }], before) ? 'held' : 'short';
     of.letGo(asked);
     return answer;
   });
@@ -206,6 +206,17 @@ describe('a receipt around its landing', () => {
     expect(says(ledger, OTHER)).toEqual(OWED);
   });
 
+  it('is owed beside each balance that lacks it, and a call is held only where every one covers it', async () => {
+    const mine = call(0);
+    await ledger.recordServed(mine);
+    // By the first 800 is left, and by the second 700.
+    const balances = [{ left: 1_000n, has: new Set<string>() }, { left: 700n, has: new Set([mine.requestDigest]) }];
+    const holds = (name: string, maxValueWei: bigint, by = balances) => ledger.holdBy({ requestDigest: ethers.id(name), subscriptionId: SUB, budgetIndex: 0, maxValueWei }, by, []);
+    expect([holds('a', 701n), holds('a', 701n, [...balances].reverse()), ledger.owed(SUB, 0)]).toEqual([false, false, 200n]);
+    // What the first takes is gone for the next, by either.
+    expect([holds('a', 300n), holds('b', 401n), holds('b', 400n), holds('c', 1n), ledger.owed(SUB, 0)]).toEqual([true, false, true, false, 900n]);
+  });
+
   it('stays one that landed lately for a read that began while it was, and counts once', async () => {
     const [landed, elsewhere] = [call(0), call(0, 5, OTHER)];
     for (const c of [landed, elsewhere]) {
@@ -218,7 +229,7 @@ describe('a receipt around its landing', () => {
     clock += 10 * MINUTE;
     expect([says(ledger), says(ledger, SUB, before)]).toEqual([LONG_AGO, LATELY]);
     // A read at one block then tells: the balance lacks it, or has it.
-    expect(ledger.receiptsOf(SUB, 0, before)).toEqual([{ call: landed, landed: true }]);
+    expect(ledger.receiptsOf(SUB, 0, before)).toEqual([{ call: landed, state: 'landed' }]);
     expect([new Set<string>(), new Set([landed.requestDigest])].map((used) => says(ledger, SUB, before, used))).toEqual([OWED, LONG_AGO]);
     // One that lands before that read ends counts beside it.
     const during = call(1);

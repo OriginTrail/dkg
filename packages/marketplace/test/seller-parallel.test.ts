@@ -300,20 +300,35 @@ describe('a budget that calls at once share', () => {
     });
     const call = (value: bigint) => requestFor(id, { nonce: nonce++, maxUnits: value / PRICE, maxValueWei: value });
     const later = (seconds: number) => { clock += seconds * 1_000; now += seconds; };
-    /** A call served at all it may cost, and a batch sent with its receipt. What the seller has recorded once that ended. */
-    async function send(value: bigint, over: Partial<ServiceRequest> = {}) {
+    /** A call served at all it may cost. */
+    async function spend(value: bigint, over: Partial<ServiceRequest> = {}) {
       const units = Number(value / PRICE);
       const request = { ...call(value), ...over };
       const { connector: backend } = seller.services.get(request.serviceId)!;
       vi.spyOn(backend, 'complete').mockResolvedValueOnce({ content: 'x', promptTokens: units - 8, completionTokens: 8 });
       expect(codeOf(await serve(request))).toBe('ok');
+    }
+    /** A batch sent with the receipts that wait for one. What the seller has recorded once that ended. */
+    function sendBatch() {
       later(31);
       seller.lander.landNow();
       return seller.lander.tick();
     }
-    /** The same, whose receipt lands on the chain, and is recorded as landed. */
+    async function send(value: bigint, over: Partial<ServiceRequest> = {}) {
+      await spend(value, over);
+      return sendBatch();
+    }
+    /** A call served at all it may cost, whose receipt lands on the chain, and is recorded as landed. */
     async function land(value: bigint, over: Partial<ServiceRequest> = {}) {
       expect(await send(value, over)).toMatchObject({ sent: [expect.anything()] });
+    }
+    /** The same, whose receipt is in a batch that is sent, and is not mined. */
+    async function sendUnmined(value: bigint) {
+      vi.spyOn(chain, 'submitReceiptBatch').mockImplementationOnce(async (_groups, opts) => {
+        await opts!.onBroadcast!({ txHash: ethers.id('receipts'), wallet: SELLER.address, nonce: 0, signedTx: '0x' });
+        throw new Error('not mined in time');
+      });
+      expect(await send(value)).toMatchObject({ sent: [], waiting: true });
     }
     /** The same, whose receipt lands on the chain, and is recorded as landed only by the function this returns. */
     async function landUnrecorded(value: bigint, over: Partial<ServiceRequest> = {}): Promise<() => Promise<void>> {
@@ -630,16 +645,71 @@ describe('a budget that calls at once share', () => {
       });
 
       it('covers no more than before while the batch is not mined', async () => {
-        vi.spyOn(chain, 'submitReceiptBatch').mockImplementationOnce(async (_groups, opts) => {
-          await opts!.onBroadcast!({ txHash: ethers.id('receipts'), wallet: SELLER.address, nonce: 0, signedTx: '0x' });
-          throw new Error('not mined in time');
-        });
-        expect(await send(600_000n)).toMatchObject({ sent: [], waiting: true });
+        await sendUnmined(600_000n);
         const reads = counted();
         expect(await all(400_000n + PRICE)).toEqual(['BudgetExhausted']);
         expect(reads()).toEqual([1, 1]);
         expect(await all(400_000n)).toEqual(['ok']);
         expect(reads()).toEqual([2, 1]);
+      });
+    });
+
+    describe('beside those of another seller, which only the balance by itself has,', () => {
+      let before: SettlementView;
+      beforeEach(async () => {
+        before = await blockNow();
+        await land(200_000n);
+      });
+      /** The other's are 500,000, so 300,000 is there. A read at one block has all of it still. `meanwhile` ends before that does. */
+      function readsAt(before: SettlementView, meanwhile: () => Promise<unknown> = async () => {}) {
+        const read = chain.budgetLeft.bind(chain);
+        vi.spyOn(chain, 'budgetLeft').mockImplementation(async (...of) => await read(...of) - 500_000n);
+        let ended: Promise<unknown> | undefined;
+        vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => {
+          await (ended ??= meanwhile());
+          return before;
+        });
+      }
+
+      it('cover no more calls at once than that one does', async () => {
+        readsAt(before);
+        expect(await all(250_000n, 250_000n)).toEqual(['BudgetExhausted', 'ok']);
+      });
+
+      it.each<[string, () => Promise<() => Promise<unknown>>]>([
+        ['waits for its batch', async () => {
+          await spend(100_000n);
+          return async () => {};
+        }],
+        ['lands meanwhile', async () => {
+          await spend(100_000n);
+          return async () => expect(await sendBatch()).toMatchObject({ sent: [expect.anything()] });
+        }],
+        ['is in a batch that another transaction turns out to have taken the place of', async () => {
+          await sendUnmined(100_000n);
+          return async () => {
+            vi.spyOn(chain, 'getMinedNonce').mockResolvedValueOnce(1);
+            await seller.lander.resolve();
+            expect(seller.ledger.inState('served')).toHaveLength(1);
+          };
+        }],
+        ['is of a call that ends meanwhile', async () => {
+          let end!: () => void;
+          vi.spyOn(seller.services.get(A)!.connector, 'complete').mockImplementationOnce(() => new Promise((resolve) => {
+            end = () => resolve({ content: 'x', promptTokens: 9_992, completionTokens: 8 });
+          }));
+          const other = serve(call(100_000n));
+          await until(() => end !== undefined);
+          return async () => {
+            end();
+            expect(codeOf(await other)).toBe('ok');
+          };
+        }],
+      ])('count beside one that not even that balance can have, as it %s', async (_what, begin) => {
+        readsAt(before, await begin());
+        // 200,000 of the 300,000 is left.
+        expect(await all(150_000n, 150_000n)).toEqual(['BudgetExhausted', 'ok']);
+        expect(seller.ledger.owed(id, 0)).toBeGreaterThanOrEqual(COST);
       });
     });
   });

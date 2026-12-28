@@ -183,6 +183,13 @@ const LATELY_MS = 10 * 60_000;
 
 /** A call as its budget counts it while it is served. */
 type HeldCall = Pick<ServedCall, 'requestDigest' | 'subscriptionId' | 'budgetIndex'>;
+type CallToHold = HeldCall & { maxValueWei: bigint };
+
+/** A budget's balance, and which of its receipts (`receiptsOf`) it has, or may have, by request digest. */
+interface KnownBalance {
+  left: bigint;
+  has: ReadonlySet<string>;
+}
 
 export class SellerLedger {
   private readonly journal: Journal<unknown>;
@@ -264,7 +271,12 @@ export class SellerLedger {
 
   /** What a budget's calls may still take of it: its receipts not landed, and the most its calls being served may cost. */
   owed(subscriptionId: string, budgetIndex: number): bigint {
-    return this.unlanded(subscriptionId, budgetIndex) + sumOf(this.serving.get(budgetKey(subscriptionId, budgetIndex))?.values() ?? []);
+    return this.unlanded(subscriptionId, budgetIndex) + this.beingServed(budgetKey(subscriptionId, budgetIndex));
+  }
+
+  /** The most that a budget's calls being served may cost, by its key. */
+  private beingServed(budget: string): bigint {
+    return sumOf(this.serving.get(budget)?.values() ?? []);
   }
 
   /**
@@ -279,13 +291,13 @@ export class SellerLedger {
     return [...new Map([...before, ...now].map((call) => [call.requestDigest, call])).values()];
   }
 
-  /** A budget's receipts that a balance may have or lack: those not recorded as `landed`, and those `landedLately` gives. */
-  receiptsOf(subscriptionId: string, budgetIndex: number, before: readonly ServedCall[]): { call: ServedCall; landed: boolean }[] {
+  /** A budget's receipts that a balance may have or lack: those not recorded as landed, and those `landedLately` gives. */
+  receiptsOf(subscriptionId: string, budgetIndex: number, before: readonly ServedCall[]): { call: ServedCall; state: ReceiptState }[] {
     const open = [...(this.nonces.get(subscriptionId)?.values() ?? [])].flatMap((digest) => this.calls.get(digest) ?? [])
       .filter(({ call, state }) => call.budgetIndex === budgetIndex && isOpen(state));
     return [
-      ...open.map(({ call }) => ({ call, landed: false })),
-      ...this.landedLately(subscriptionId, budgetIndex, before).map((call) => ({ call, landed: true })),
+      ...open.map(({ call, state }) => ({ call, state })),
+      ...this.landedLately(subscriptionId, budgetIndex, before).map((call) => ({ call, state: 'landed' as const })),
     ];
   }
 
@@ -377,21 +389,30 @@ export class SellerLedger {
    * covers that beside what the budget's other calls may still take. `left` is the budget's balance, and `before` the
    * receipts that had `landedLately` when its read began. It may lack them, or any that landed since: `'unsure'` when it
    * would not cover the call then. It may have those of a batch under way, though they count as owed until that is recorded
-   * as landed: `'landing'` when it covers the call only then. With `used`, the budget's receipts (`receiptsOf`) known to be
-   * in the balance, every other one counts as not in it.
+   * as landed: `'landing'` when it covers the call only then.
    */
-  hold(
-    { requestDigest, subscriptionId, budgetIndex, maxValueWei }: HeldCall & { maxValueWei: bigint },
-    left: bigint, before: readonly ServedCall[], used?: ReadonlySet<string>,
-  ): 'held' | 'short' | 'unsure' | 'landing' {
-    const budget = budgetKey(subscriptionId, budgetIndex);
-    const serving = this.serving.get(budget) ?? new Map<string, bigint>();
-    const lacking = used && this.receiptsOf(subscriptionId, budgetIndex, before).map(({ call }) => call).filter((call) => !used.has(call.requestDigest));
-    const over = left - (lacking ? worthOf(lacking) : this.unlanded(subscriptionId, budgetIndex)) - sumOf(serving.values()) - maxValueWei;
-    if (over < 0n) return !lacking && over + this.underWay(budget) >= 0n ? 'landing' : 'short';
-    if (!lacking && over < worthOf(this.landedLately(subscriptionId, budgetIndex, before))) return 'unsure';
-    this.serving.set(budget, serving.set(requestDigest, maxValueWei));
+  hold(call: CallToHold, left: bigint, before: readonly ServedCall[]): 'held' | 'short' | 'unsure' | 'landing' {
+    const { subscriptionId, budgetIndex } = call;
+    const over = left - this.owed(subscriptionId, budgetIndex) - call.maxValueWei;
+    if (over < 0n) return over + this.underWay(budgetKey(subscriptionId, budgetIndex)) >= 0n ? 'landing' : 'short';
+    if (over < worthOf(this.landedLately(subscriptionId, budgetIndex, before))) return 'unsure';
+    this.startServing(call);
     return 'held';
+  }
+
+  /** The same where it is known which receipts a balance has: each of them has to cover the call beside those that it lacks. */
+  holdBy(call: CallToHold, balances: readonly KnownBalance[], before: readonly ServedCall[]): boolean {
+    const { subscriptionId, budgetIndex, maxValueWei } = call;
+    const receipts = this.receiptsOf(subscriptionId, budgetIndex, before).map((receipt) => receipt.call);
+    const taken = this.beingServed(budgetKey(subscriptionId, budgetIndex)) + maxValueWei;
+    const covered = balances.every(({ left, has }) => left - worthOf(receipts.filter(({ requestDigest }) => !has.has(requestDigest))) >= taken);
+    if (covered) this.startServing(call);
+    return covered;
+  }
+
+  private startServing({ requestDigest, subscriptionId, budgetIndex, maxValueWei }: CallToHold): void {
+    const budget = budgetKey(subscriptionId, budgetIndex);
+    this.serving.set(budget, (this.serving.get(budget) ?? new Map<string, bigint>()).set(requestDigest, maxValueWei));
   }
 
   /** A call no longer served: what it still held is given back. */
