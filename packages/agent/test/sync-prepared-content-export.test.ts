@@ -175,6 +175,29 @@ describe('prepared assertion reuse across responder restarts', () => {
   });
 });
 
+it.each(['another asset', 'the access of the asset'] as const)('looks again when %s is written while the copy is read from disk', async kind => {
+  const f = fixture(3); let revision = 1, saved: PreparedContent | undefined;
+  Object.assign(f.store, { getWriteRevision: () => ({ generation: revision, stable: true }) });
+  const asked = vi.fn(async () => true), request = { ...f, authorizeMissingAccessPolicy: asked };
+  const take = (get: () => PreparedContent | null) => createBoundedExactAssetExportCache({ store: f.store, budget: f.budget,
+    preparedContentCache: { get: async () => get(), put: async (_key, content) => { saved = content; } } }).acquireEncoded(request);
+  const cold = (await take(() => null))!; await cold.assertCurrent(); cold.release();
+  const baseline = f.budget.stats(), warm = take(() => {
+    if (kind === 'the access of the asset') f.meta.find(quad => quad.predicate === 'http://dkg.io/ontology/accessPolicy')!.object = '"private"';
+    revision++;
+    return saved!;
+  });
+  if (kind === 'another asset') {
+    const copy = (await warm)!;
+    expect(copy.wholePayloadExports).toBe(0);
+    expect(asked).toHaveBeenCalledOnce();
+    copy.release();
+  } else {
+    await expect(warm).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
+    expect(f.budget.stats()).toEqual(baseline);
+  }
+});
+
 it('owns a cancelled prepared-read reservation until the disk read settles', async () => {
   const f=fixture(3), controller=new AbortController();
   let enter!:()=>void, finish!:()=>void;
