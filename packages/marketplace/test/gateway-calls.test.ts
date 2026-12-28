@@ -408,20 +408,27 @@ describe('calls that hold their bound (re-review)', () => {
     expect(kept.request.issuedAt).toBeLessThan(now - 10);
   });
 
-  it('takes a seller out of routing for the epoch once it refused or left unanswered so many calls, and lists them', async () => {
-    await setUp();
+  it.each([
+    ['', undefined, MAX_UNSETTLED_PER_SELLER],
+    // Eight for each call that may run at once, though these run one after the other.
+    [', more where more than four run at once', 5, 40],
+  ])('takes a seller out of routing for the epoch once it refused or left unanswered so many calls%s, and lists them', async (_more, parallelCalls, most) => {
+    await setUp({ turns: { parallelCalls } });
     const { epoch } = await chain.getEpochTimes();
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
     // Refused for good: it is demoted, but alone it is still tried.
     tamper = () => ({ ok: false, code: 'UnitsTooFew', retry: false });
-    for (let i = 0; i <= MAX_UNSETTLED_PER_SELLER; i++) expect((await call()).status).toBe(502);
+    for (let i = 0; i < most; i++) expect((await call()).status).toBe(502);
+    // As many as it may, also for a restarted node, which has a router of its own.
+    await restart(true);
+    expect((await call()).status).toBe(502);
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
-    expect(gateway.heldValue(subscriptionId, 0)).toBe(BigInt(MAX_UNSETTLED_PER_SELLER + 1) * MOST);
+    expect(gateway.heldValue(subscriptionId, 0)).toBe(BigInt(most + 1) * MOST);
     // The held value has its calls: each at its most value, with why.
     const { calls } = await gateway.activity();
-    expect(calls).toHaveLength(MAX_UNSETTLED_PER_SELLER + 1);
+    expect(calls).toHaveLength(most + 1);
     expect(calls[0]).toMatchObject({ state: 'held', units: Number(MOST / PRICE), value: String(MOST), problem: 'UnitsTooFew', keyId: caller.key.keyId });
-    // A restarted node, with a router of its own, leaves the seller out too.
+    // Restarted once more, it leaves the seller out too.
     await restart(true);
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'no_seller' } } });
   });

@@ -170,9 +170,11 @@ describe('several calls on one budget', () => {
       return answer;
     });
     await onWire(4);
+    // Whose call each of them is, by its question. They may be sent in any order, and each once.
+    const order = wire.map(({ message }) => questions.indexOf(message.body.messages.at(-1)!.content as string));
+    expect([...order].sort()).toEqual([0, 1, 2, 3]);
     // What each caller is to get, by what was sent for it, not by what comes back.
-    const sentFor = questions.map((question) => wire.find(({ message }) => message.body.messages.at(-1)!.content === question)!);
-    expect(sentFor).toEqual(wire);
+    const sentFor = questions.map((_, i) => wire[order.indexOf(i)]!);
     const domain = (await fixture.chain.getMarketplaceContracts()).requestDomain;
     const own = questions.map((question, i) =>
       [`the answer to ${question}`, 7 + (i + 1), hashServiceRequest(domain, requestFromWire(sentFor[i]!.message.request))]);
@@ -180,17 +182,18 @@ describe('several calls on one budget', () => {
     // The seller is done with them in one order, and answers in another. Neither is the one they were sent in.
     const served = sentFor.map((call) => call.serve());
     await until(() => expect(runs.size).toBe(4));
-    for (const i of [2, 0, 3, 1]) {
+    const [first, second, third, last] = order as [number, number, number, number];
+    for (const i of [third, first, last, second]) {
       runs.get(questions[i]!)!();
       await served[i];
     }
-    for (const i of [3, 1]) {
+    for (const i of [last, second]) {
       sentFor[i]!.go();
       await calls[i];
     }
-    expect(answered).toEqual([3, 1]);
+    expect(answered).toEqual([last, second]);
     // The last two answers come together.
-    for (const i of [2, 0]) sentFor[i]!.go();
+    for (const i of [third, first]) sentFor[i]!.go();
     expect((await Promise.all(calls)).map(body).map((answer) => [answer.choices[0].message.content, answer.usage.total_tokens, answer.marketplace.callId])).toEqual(own);
   });
 
