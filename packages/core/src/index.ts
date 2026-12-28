@@ -32,6 +32,7 @@ export * from './query-result.js';
 export * from './publisher-extension.js';
 export * from './imported-artifact-bytes.js';
 export * from './imported-artifact-metadata.js';
+export * from './imported-file-records.js';
 export * from './sync-control-object.js';
 export * from './sync-checkpoint-state.js';
 export * from './cg-policy-objects.js';

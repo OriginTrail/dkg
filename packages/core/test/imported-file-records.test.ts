@@ -1,0 +1,88 @@
+import { describe, expect, it, vi } from 'vitest';
+import { keccak256ContentHash } from '../src/imported-artifact-bytes.js';
+import { readImportedFileRecords } from '../src/imported-file-records.js';
+import { ImportedArtifactMetadataError, resolveImportedArtifactMetadata } from '../src/imported-artifact-metadata.js';
+
+const AGENT = `0x${'aB'.repeat(20)}`;
+const OTHER = `0x${'cd'.repeat(20)}`;
+const HASH = keccak256ContentHash(Buffer.from('source'));
+const CG = `${AGENT}/team`;
+const ROOT = `did:dkg:context-graph:${CG}`;
+const read = (rows: ReadonlyArray<readonly [string, string]>, hash = HASH) => {
+  const query = vi.fn(async (_sparql: string) => ({ type: 'bindings', bindings: rows.map(([g, s]) => ({ g, s })) }));
+  return { query, result: readImportedFileRecords({ hash, query }) };
+};
+
+describe('the import records of a file', () => {
+  const imported = [`${ROOT}/_meta`, `${ROOT}/assertion/${AGENT}/report`] as const;
+
+  it('reads the importing agent and graph from the record, also under a sub-graph', async () => {
+    const { result } = read([imported, [`${ROOT}/_meta`, `${ROOT}/docs/assertion/${OTHER}/copy`]]);
+    expect(await result).toEqual({ namedBy: [], records: [
+      { contextGraphId: CG, agentAddress: AGENT, assertionUri: imported[1], shared: false },
+      { contextGraphId: CG, subGraphName: 'docs', agentAddress: OTHER, assertionUri: `${ROOT}/docs/assertion/${OTHER}/copy`, shared: false },
+    ] });
+  });
+
+  it.each([
+    ['its draft', `_working_memory/${AGENT.toLowerCase()}/7`, false],
+    ['its share', `_shared_memory/${AGENT.toLowerCase()}/7`, true],
+    ['its published asset', `_verifiable_memory/${AGENT.toLowerCase()}/7`, true],
+    ['a share of another agent', `_shared_memory/${OTHER}/7`, false],
+    ['a share in a sub-graph', `docs/_shared_memory/${AGENT.toLowerCase()}/7`, false],
+  ])('counts an import as shared when %s names the file: %s', async (_what, graph, shared) => {
+    const { records } = await read([imported, [`${ROOT}/${graph}`, 'urn:any']]).result;
+    expect(records).toMatchObject([{ agentAddress: AGENT, shared }]);
+  });
+
+  it('takes no record from the content of an asset', async () => {
+    const draftCalledMeta = `${ROOT}/assertion/${OTHER}/_meta`;
+    expect(await read([
+      [`${ROOT}/_working_memory/${OTHER}/3`, imported[1]],
+      [draftCalledMeta, `${ROOT}/assertion/${OTHER}/assertion/${OTHER}/report`],
+      [`${ROOT}/_meta`, `did:dkg:context-graph:elsewhere/assertion/${OTHER}/report`],
+    ]).result).toEqual({ records: [], namedBy: [OTHER] });
+  });
+
+  it('asks the store only for a hash in the recorded form', async () => {
+    for (const hash of ['sha256:' + 'a'.repeat(64), 'keccak256:"} DROP', '']) {
+      const { query, result } = read([imported], hash);
+      expect(await result).toEqual({ records: [], namedBy: [] });
+      expect(query).not.toHaveBeenCalled();
+    }
+    const { query, result } = read([], HASH.toUpperCase().replace('KECCAK', 'keccak'));
+    await result;
+    expect(query.mock.calls[0][0]).toContain(`"${HASH}"`);
+  });
+});
+
+describe('import metadata for a reader that may not see every record', () => {
+  const assertionUri = `${ROOT}/assertion/${AGENT}/report`;
+  const older = keccak256ContentHash(Buffer.from('older'));
+  const resolve = (accept: boolean | undefined, options: { status?: string; shared?: string; requested?: string } = {}) => resolveImportedArtifactMetadata({
+    contextGraphId: CG, assertionUri, allowSharedMemoryFallback: true, requestedFileHash: options.requested,
+    ...(accept === undefined ? {} : { acceptDurable: async () => accept }),
+    query: async (sparql) => ({ type: 'bindings', bindings: sparql.includes('SELECT ?fileHash')
+      ? [{ fileHash: HASH, contentType: 'text/plain', extractionStatus: options.status ?? 'completed', structuralTripleCount: '1' }]
+      : sparql.includes('SELECT ?sourceFile') && options.shared ? [{ sourceFile: `urn:dkg:file:${options.shared}`, contentType: 'text/plain' }] : [] }),
+  });
+
+  it('gives the record when it is accepted, and checks the requested hash then', async () => {
+    expect(await resolve(true)).toMatchObject({ source: 'durable', sourceFileHash: HASH });
+    await expect(resolve(true, { requested: older })).rejects.toMatchObject({ code: 'hash_mismatch' });
+  });
+
+  it('answers with the shared content, or as if there were no import, when it is not', async () => {
+    expect(await resolve(false, { shared: older })).toMatchObject({ source: 'shared-memory', sourceFileHash: older });
+    for (const options of [{}, { requested: older }, { status: 'skipped' }]) {
+      await expect(resolve(false, options)).rejects.toMatchObject({ code: 'not_found' });
+    }
+    await expect(resolve(undefined, { status: 'skipped' })).rejects.toBeInstanceOf(ImportedArtifactMetadataError);
+    await expect(resolve(undefined, { status: 'skipped' })).rejects.toMatchObject({ code: 'incomplete' });
+  });
+
+  it('passes on a store that cannot answer', async () => {
+    await expect(resolveImportedArtifactMetadata({ contextGraphId: CG, assertionUri, acceptDurable: async () => true,
+      query: async () => { throw new Error('store is away'); } })).rejects.toThrow('store is away');
+  });
+});
