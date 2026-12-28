@@ -78,16 +78,17 @@ async function readFrom(other: 'behind' | 'on a fork', takes: readonly ('hash' |
 }
 
 describe.each(['behind', 'on a fork'] as const)('at an address whose balances come from a node %s', (other) => {
-  it.each([
-    ['by hash', ['hash', 'number']], ['by number, where it takes no hash', ['number']],
-  ] as const)('a budget read %s keeps back what another node used beside its own call', async (_how, takes) => {
-    // The call landed after the last block that both have, and then before one that both have had for long.
-    for (const landedAt of [NEWEST - 2, NEWEST - 50]) {
+  describe.each([
+    ['after the last block that both have', NEWEST - 2], ['before one that both have had for long', NEWEST - 50],
+  ])('where its own call landed %s', (_when, landedAt) => {
+    it.each([
+      ['by hash', ['hash', 'number']], ['by number, where it takes no hash', ['number']],
+    ] as const)('a budget read %s keeps back what another node used beside it', async (_how, takes) => {
       await readFrom(other, takes, landedAt);
       // 240 and 120 are used, and 620 is over 950 beside that.
       expect(await fixture.call()).toMatchObject({ status: 402, body: { error: { code: 'soft_ceiling' }, serviceId: SERVICE, left: '590' } });
-    }
-    expect((await fixture.call(upTo(590))).status).toBe(200);
+      expect((await fixture.call(upTo(590))).status).toBe(200);
+    });
   });
 
   it('a budget that cannot be read at a block has its calls try again', async () => {
