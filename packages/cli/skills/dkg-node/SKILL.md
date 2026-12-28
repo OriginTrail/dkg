@@ -765,8 +765,8 @@ and does not promote, finalize, or publish.
 - `GET /api/file/{fileHash}` — fetch a stored file. Accepts `sha256:<hex>`,
   `keccak256:<hex>`, or bare `<hex>` (treated as sha256). The daemon does not
   persist the original content type; pass `?contentType=...` when inline preview
-  matters. An agent token reads the files of its own imports, and those of imports
-  that were shared or published in a context graph it may read; any other file is a 404.
+  matters. An agent token reads the files of its own imports and memory turns, and those
+  that others shared or published in a context graph it may read; any other file is a 404.
 
 ## 8. Node Administration
 

@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ethers } from 'ethers';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DKGAgent, KaNumberAllocator } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -12,6 +13,7 @@ import { contextGraphAssertionUri, ExtractionPipelineRegistry, keccak256ContentH
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { handleFileServingRoutes } from '../src/daemon/routes/file-serving.js';
 import { handleKnowledgeAssetsRoutes } from '../src/daemon/routes/knowledge-assets.js';
+import { handleMemoryRoutes } from '../src/daemon/routes/memory.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import type { ExtractionStatusRecord } from '../src/extraction-status.js';
 import { FileStore } from '../src/file-store.js';
@@ -20,6 +22,8 @@ import { BOUNDARY, buildMultipart } from './import-file-test-helpers.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
 const CG = 'agent-drafts-and-files';
+const DKG = 'http://dkg.io/ontology/';
+const REMOTE = `0x${'ab'.repeat(20)}`;
 const ARTIFACT = '/api/knowledge-assets/import-artifact';
 const text = (name: string) => `# ${name}\n\nContent of ${name}.\n`;
 const keccak = (content: string) => keccak256ContentHash(Buffer.from(content));
@@ -52,30 +56,52 @@ describe('drafts and files of one agent', () => {
       requestAgentAddress: agentAddress } as unknown as RequestContext;
     await handleKnowledgeAssetsRoutes(ctx);
     if (!res.writableEnded) await handleFileServingRoutes(ctx);
+    if (!res.writableEnded && url.pathname === '/api/memory/turn') await handleMemoryRoutes(ctx);
     return { status: res.statusCode, body: res.body };
   }
   const asset = (name: string, suffix = '', query = '') =>
     `/api/knowledge-assets/${encodeURIComponent(name)}${suffix}?contextGraphId=${CG}${query}`;
   const importUri = (name: string, author = owner) => contextGraphAssertionUri(CG, author, name);
 
-  async function importFile(caller: string, name: string, content = text(name), contentType = 'text/markdown') {
+  async function importFile(caller: string, name: string, content = text(name), contentType = 'text/markdown', subGraphName?: string) {
     const result = await call(caller, `/api/knowledge-assets/${name}/wm/import-file`, buildMultipart([
       { kind: 'text', name: 'contextGraphId', value: CG },
+      ...(subGraphName ? [{ kind: 'text' as const, name: 'subGraphName', value: subGraphName }] : []),
       { kind: 'file', name: 'file', filename: `${name}.md`, contentType, content: Buffer.from(content) }]));
     expect(result.status, result.body).toBe(200);
   }
-  async function share(name: string, author: string) {
-    await agent.assertion.finalize(CG, name, { agentAddress: author, authorAgentAddress: author });
-    await agent.assertion.promote(CG, name, { agentAddress: author, authorAgentAddress: author });
+  async function share(name: string, author: string, subGraphName?: string) {
+    const options = { agentAddress: author, authorAgentAddress: author, ...(subGraphName ? { subGraphName } : {}) };
+    await agent.assertion.finalize(CG, name, options);
+    await agent.assertion.promote(CG, name, options);
   }
+  /** A draft whose content says that it comes from a file. */
+  async function mention(author: string, name: string, hash: string, more: Array<{ subject: string; predicate: string; object: string }> = []) {
+    await agent.assertion.create(CG, name, { agentAddress: author });
+    await agent.assertion.write(CG, name, [{ subject: importUri(name, author), predicate: `${DKG}sourceFile`, object: `urn:dkg:file:${hash}` }, ...more]
+      .map((quad) => ({ ...quad, graph: '' })), { agentAddress: author });
+  }
+  /** Rows that came from elsewhere, or from an earlier version of the node. */
+  const contentIn = (graph: string, hash: string, subject = 'urn:doc') => store.insert([['sourceFile', `urn:dkg:file:${hash}`], ['sourceContentType', '"text/markdown"']]
+    .map(([name, object]) => ({ subject, predicate: `${DKG}${name}`, object, graph: `did:dkg:context-graph:${graph}` })));
+  const storeFile = async (content: string) => (await fileStore.put(Buffer.from(content), 'text/markdown')).keccak256;
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), 'dkg-agent-files-'));
     fileStore = new FileStore(directory);
-    agent = await DKGAgent.create({ name: CG, store, chainAdapter: new MockChainAdapter(),
+    const wallet = ethers.Wallet.createRandom();
+    const signMessage = async (digest: Uint8Array) => {
+      const { r, yParityAndS } = ethers.Signature.from(await wallet.signMessage(digest));
+      return { r: ethers.getBytes(r), vs: ethers.getBytes(yParityAndS) };
+    };
+    const chain = Object.assign(new MockChainAdapter('mock:31337', wallet.address), {
+      getOperationalPrivateKey: () => wallet.privateKey, signMessage, signMessageAs: (_address: string, digest: Uint8Array) => signMessage(digest) });
+    agent = await DKGAgent.create({ name: CG, store, chainAdapter: chain,
       kaNumberAllocator: new KaNumberAllocator(makeTestKaNumberStore()), nodeRole: 'edge', listenHost: '127.0.0.1', listenPort: 0 });
     await agent.start();
-    owner = (await agent.registerAgent('owner')).agentAddress;
+    // The agent of the publishing key, which is the default agent of the node.
+    owner = agent.getDefaultAgentAddress() as string;
+    expect(owner).toBe(wallet.address);
     member = (await agent.registerAgent('member')).agentAddress;
     outsider = (await agent.registerAgent('outsider')).agentAddress;
     await agent.createContextGraph({ id: CG, name: CG, accessPolicy: 1, callerAgentAddress: owner, allowedAgents: [owner, member] });
@@ -196,6 +222,7 @@ describe('drafts and files of one agent', () => {
 
   describe('stored files', () => {
     const file = (hash: string) => `/api/file/${encodeURIComponent(hash)}`;
+    const statuses = (hash: string) => Promise.all([owner, member, outsider].map(async (caller) => (await call(caller, file(hash))).status));
 
     it('gives an agent the files of its own imports under each form of the hash', async () => {
       const bytes = Buffer.from(text('notes'));
@@ -228,26 +255,133 @@ describe('drafts and files of one agent', () => {
 
     it('goes by the import record, not by what other content says about the file', async () => {
       const hash = keccak(text('notes'));
-      await agent.assertion.create(CG, 'mention', { agentAddress: member });
-      await agent.assertion.write(CG, 'mention', [
-        { subject: importUri('mention', member), predicate: 'http://dkg.io/ontology/sourceFile', object: `urn:dkg:file:${hash}`, graph: '' },
-        { subject: importUri('notes'), predicate: 'http://dkg.io/ontology/sourceFileHash', object: `"${hash}"`, graph: '' },
-      ], { agentAddress: member });
-      expect((await call(member, file(hash))).status).toBe(404);
+      await mention(member, 'mention', hash, [{ subject: importUri('notes'), predicate: `${DKG}sourceFileHash`, object: `"${hash}"` }]);
+      expect(await statuses(hash)).toEqual([200, 404, 404]);
       await share('mention', member);
-      expect((await call(member, file(hash))).status).toBe(404);
+      expect(await statuses(hash)).toEqual([200, 404, 404]);
       const read = await call(member, `${ARTIFACT}/read`, { contextGraphId: CG, assertionUri: importUri('mention', member), kind: 'source', hash });
       expect(read.body).not.toContain('bytesB64');
-      expect((await call(owner, file(hash))).status).toBe(200);
     });
 
-    it('gives an agent a file that only its own asset names, like that of a memory turn', async () => {
-      const turn = await fileStore.put(Buffer.from('a turn'), 'text/markdown');
-      await agent.assertion.create(CG, 'turn', { agentAddress: owner });
-      await agent.assertion.write(CG, 'turn', [{ subject: 'urn:turn:1', predicate: 'http://dkg.io/ontology/sourceFile',
-        object: `urn:dkg:file:${turn.keccak256}`, graph: '' }], { agentAddress: owner });
-      expect(await call(owner, file(turn.keccak256))).toEqual({ status: 200, body: 'a turn' });
-      expect((await call(member, file(turn.keccak256))).status).toBe(404);
+    it.each(['discarded', 'replaced'])('does not open the file of a %s import to an agent whose own content names it', async (end) => {
+      const hash = keccak(text(end));
+      await importFile(owner, end);
+      if (end === 'discarded') await agent.assertion.discard(CG, end, { agentAddress: owner });
+      else await importFile(owner, end, text('a newer version'));
+      extractionStatus.clear();
+      await mention(member, `names-${end}`, hash);
+      expect((await call(member, file(hash))).status).toBe(404);
+      await share(`names-${end}`, member);
+      expect((await call(member, file(hash))).status).toBe(404);
+      const read = await call(member, `${ARTIFACT}/read`, { contextGraphId: CG, assertionUri: importUri(`names-${end}`, member), kind: 'source', hash });
+      expect(read.body).not.toContain('bytesB64');
+    });
+
+    it('keeps the shared version open beside a newer import that is still a draft', async () => {
+      const newer = text('newer version');
+      await importFile(owner, 'report');
+      await share('report', owner);
+      await agent.assertion.pullFrom(CG, 'report', 'swm', { agentAddress: owner });
+      await importFile(owner, 'report', newer);
+      extractionStatus.clear();
+      expect((await statuses(keccak(text('report')))).slice(1)).toEqual([200, 404]);
+      const read = await call(member, `${ARTIFACT}/read-markdown`, { contextGraphId: CG, assertionUri: importUri('report') });
+      expect(JSON.parse(read.body)).toMatchObject({ markdown: text('report') });
+      expect(await statuses(keccak(newer))).toEqual([200, 404, 404]);
+    });
+
+    it('opens a file that an agent of another node has shared and this node has fetched', async () => {
+      const hash = await storeFile('from another node');
+      await contentIn(`${CG}/_shared_memory/${REMOTE}/7`, hash, importUri('remote', REMOTE));
+      expect(await statuses(hash)).toEqual([200, 200, 404]);
+      const read = await call(member, `${ARTIFACT}/read-markdown`, { contextGraphId: CG, assertionUri: importUri('remote', REMOTE) });
+      expect(JSON.parse(read.body)).toMatchObject({ markdown: 'from another node' });
+    });
+
+    it.each(['', '/context/42', '/_shared_memory', '/_verifiable_memory/3'])('counts content in the graphs of the earlier layouts as shared: %s', async (part) => {
+      const name = `earlier${part.replace(/\W/g, '-')}`;
+      await importFile(owner, name);
+      extractionStatus.clear();
+      const fetched = await storeFile(`fetched ${part}`);
+      const read = () => call(member, `${ARTIFACT}/read-markdown`, { contextGraphId: CG, assertionUri: importUri(name) });
+      expect((await read()).status).toBe(404);
+      for (const hash of [keccak(text(name)), fetched]) await contentIn(`${CG}${part}`, hash, importUri(name));
+      for (const hash of [keccak(text(name)), fetched]) expect(await statuses(hash)).toEqual([200, 200, 404]);
+      expect(JSON.parse((await read()).body)).toMatchObject({ markdown: text(name) });
+    });
+
+    it('follows a sub-graph as its context graph', async () => {
+      await agent.createSubGraph(CG, 'team');
+      for (const name of ['team-draft', 'team-report']) await importFile(owner, name, text(name), 'text/markdown', 'team');
+      await share('team-report', owner, 'team');
+      extractionStatus.clear();
+      expect(await statuses(keccak(text('team-draft')))).toEqual([200, 404, 404]);
+      expect(await statuses(keccak(text('team-report')))).toEqual([200, 200, 404]);
+      const turn = await call(owner, '/api/memory/turn', { contextGraphId: CG, subGraphName: 'team', markdown: '# Team turn' });
+      const { fileHash, assertionName } = JSON.parse(turn.body);
+      expect(await statuses(fileHash)).toEqual([200, 404, 404]);
+      await share(assertionName, owner, 'team');
+      expect(await statuses(fileHash)).toEqual([200, 200, 404]);
+      const fetched = await storeFile('fetched for the team');
+      await contentIn(`${CG}/team/_shared_memory/${REMOTE}/7`, fetched);
+      expect(await statuses(fetched)).toEqual([200, 200, 404]);
+    });
+
+    it('goes by the rules of a context graph whose name continues that of another', async () => {
+      const { ownId, hash } = { ownId: `${owner}/shelf`, hash: await storeFile('on the shelf') };
+      await agent.createContextGraph({ id: ownId, name: 'shelf', accessPolicy: 1, callerAgentAddress: owner, allowedAgents: [owner] });
+      await contentIn(`${ownId}/_shared_memory/${REMOTE}/7`, hash);
+      expect(await statuses(hash)).toEqual([200, 404, 404]);
+      const unknown = await storeFile('in a graph this node does not know');
+      await contentIn(`no-such-graph/part/_shared_memory/${REMOTE}/7`, unknown);
+      expect(await statuses(unknown)).toEqual([404, 404, 404]);
+    });
+
+    it('opens the file of a published import to the readers of the graph', async () => {
+      await importFile(owner, 'published');
+      await share('published', owner);
+      // Stands in for the Core nodes that confirm the storage of a publish.
+      agent.createV10ACKProvider = (() => async () => {
+        const { r, yParityAndS } = ethers.Signature.from(await ethers.Wallet.createRandom().signMessage('stored'));
+        return [{ peerId: 'core', signatureR: ethers.getBytes(r), signatureVS: ethers.getBytes(yParityAndS), nodeIdentityId: 1n }];
+      }) as never;
+      await agent.registerContextGraph(CG, { callerAgentAddress: owner } as never);
+      const result = await agent.publishFromFinalizedAssertion(CG, 'published', { agentAddress: owner, clearSharedMemoryAfter: true } as never);
+      expect(result.status).toBe('confirmed');
+      extractionStatus.clear();
+      const { bindings } = await store.query(`SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s <${DKG}sourceFile> <urn:dkg:file:${keccak(text('published'))}> } }`) as { bindings: Array<{ g: string }> };
+      expect(bindings.filter(({ g }) => g.includes('/_verifiable_memory/'))).toHaveLength(1);
+      expect(bindings.filter(({ g }) => g.includes('/_shared_memory/'))).toHaveLength(0);
+      expect(await statuses(keccak(text('published')))).toEqual([200, 200, 404]);
+      const read = await call(member, `${ARTIFACT}/read-markdown`, { contextGraphId: CG, assertionUri: importUri('published') });
+      expect(JSON.parse(read.body)).toMatchObject({ markdown: text('published') });
+    });
+
+    it('gives an agent the file of its own memory turn, and the members once it is shared', async () => {
+      const markdown = '# A turn\n\nof the owner';
+      const turn = await call(owner, '/api/memory/turn', { contextGraphId: CG, markdown });
+      expect(turn.status, turn.body).toBe(200);
+      const { fileHash, assertionName } = JSON.parse(turn.body);
+      await mention(member, 'names-turn', fileHash);
+      expect((await call(owner, file(fileHash))).body).toBe(markdown);
+      expect(await statuses(fileHash)).toEqual([200, 404, 404]);
+      // A turn is not a completed import.
+      expect((await call(owner, `${ARTIFACT}/resolve`, { contextGraphId: CG, assertionUri: importUri(assertionName) })).status).toBe(404);
+      await share(assertionName, owner);
+      expect(await statuses(fileHash)).toEqual([200, 200, 404]);
+    });
+
+    it('knows a turn without a record by the whole text in the draft of its agent', async () => {
+      const description = (name: string, author: string, body: string) => [{ subject: importUri(name, author), predicate: 'http://schema.org/description', object: JSON.stringify(body) }];
+      const short = '# An earlier turn "with" quotes\n\tand — signs \\ too';
+      const long = `# Long\n\n${'word '.repeat(500)}`;
+      for (const [name, markdown] of [['earlier', short], ['earlier-long', long]]) {
+        const hash = await storeFile(markdown);
+        await mention(owner, name, hash, description(name, owner, markdown.length > 2000 ? `${markdown.slice(0, 2000)}...` : markdown));
+        await mention(member, `${name}-guess`, hash, description(`${name}-guess`, member, '# An earlier turn'));
+        // Of a longer text the draft has the beginning only.
+        expect(await statuses(hash)).toEqual([name === 'earlier' ? 200 : 404, 404, 404]);
+      }
     });
 
     it('finds the owner of a running import in the memory of the node', async () => {
