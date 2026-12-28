@@ -6,6 +6,7 @@ import {
   contextGraphDataUri, contextGraphMetaUri, encodeSwmSenderKeyPackageAck,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
+import { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
 import {
   agentsConfirmedByMetadata, isOwnersPrivateRegistration, namedRegistration, ownersOfOpenRegistration,
 } from '../src/context-graph-own-registration.js';
@@ -41,6 +42,7 @@ interface Internals {
   refreshMetaSyncedFlags(ids: string[]): Promise<void>;
   hasConfirmedMetaState(id: string): Promise<boolean>;
   makeWayForNamedRegistration(id: string, named: string | undefined): Promise<void>;
+  getCgMeta(id: string): Promise<object>;
   getContextGraphOnChainPolicy(id: string): Promise<{ accessPolicy?: number }>;
   canReadContextGraph(id: string, options: object): Promise<boolean>;
   authorizeSyncRequest(request: object, peerId: string): Promise<boolean>;
@@ -526,6 +528,19 @@ describe('a member of a private graph whose name another wallet registered', () 
     await expect(recipientsOf(member, id)).resolves.toEqual([owner.address, member.address].sort());
   });
 
+  it.each([['public', PUBLIC], ['private', PRIVATE]] as const)(
+    'sends nothing with a %s registration while its own metadata cannot be read', async (_label, policy) => {
+      const { chain, owner, member, id } = await memberOfPayroll();
+      const onChainId = await registerAs(chain, OTHER_WALLET, id, policy, policy === PRIVATE ? [owner.address, member.address] : []);
+      seeRegistration(member, id, onChainId, policy, OTHER_WALLET);
+      const failing = vi.spyOn(member.agent, 'getCgMeta').mockRejectedValue(new Error('store unavailable'));
+      await expect(recipientsOf(member, id)).rejects.toThrow();
+      await expect(member.agent.isContextGraphPublicOnChain(id, {})).resolves.toBe(false);
+      failing.mockRestore();
+      if (policy === PRIVATE) await expect(recipientsOf(member, id)).resolves.toEqual([owner.address, member.address].sort());
+    },
+  );
+
   it('keeps the number that its own metadata names', async () => {
     const { chain, owner, member, id, copyMetadata } = await memberOfPayroll();
     const { onChainId } = await owner.agent.registerContextGraph(id, { callerAgentAddress: owner.address });
@@ -646,6 +661,20 @@ describe('agentsConfirmedByMetadata', () => {
 
   it('gives only listed agents of a named registration that is not the owner\'s', () => {
     expect(agentsConfirmedByMetadata(facts({ onChainId: '7' }), 7n, [A, B], true)).toEqual([A]);
+  });
+});
+
+describe('a graph whose numbers are withheld', () => {
+  it('takes no number by its name until it is released', () => {
+    const bindings = new ContextGraphBindingState();
+    const subscription = {};
+    const nameHash = ethers.id('payroll');
+    bindings.withhold('payroll', []);
+    expect(bindings.bindReverseCandidate('payroll', subscription, '7', nameHash))
+      .toEqual({ previous: undefined, current: undefined, changed: false, onChainIdChanged: false });
+    expect(subscription).toEqual({});
+    bindings.release('payroll');
+    expect(bindings.bindReverseCandidate('payroll', subscription, '7', nameHash)).toMatchObject({ changed: true, current: { onChainId: '7' } });
   });
 });
 
