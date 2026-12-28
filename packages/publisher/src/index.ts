@@ -490,7 +490,7 @@ export {
   type PromoteJobPage,
   type PromoteJobState,
   type PromoteLease,
-  type PromoteListFilter,
+  type PromoteJobCaller, type PromoteListFilter,
   type PromoteListPageRequest,
   type PromotePostCommitRecoveryEvent,
   type PromoteRecoverySummary, type PromoteInspectionObserver,

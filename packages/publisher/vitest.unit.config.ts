@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: [
+      'test/promote-job-caller.test.ts',
       'test/catalog-commitment.test.ts',
       'test/publish-confirmation-bound.test.ts',
       'test/publish-confirmation-reorg.test.ts',
