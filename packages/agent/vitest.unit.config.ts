@@ -717,6 +717,10 @@ export default defineConfig({
       // gate that keeps it self-healing, and the digest binding that makes an
       // equal-count version change safe.
       "test/swm-materialization-witness.test.ts",
+      // Several nodes in one process, each with the calls and messages of a real one.
+      "test/context-graph-names-between-nodes.test.ts",
+      "test/registrations-between-nodes.test.ts",
+      "test/share-authors-between-nodes.test.ts",
       "test/swm-materialization-budget.test.ts",
       "test/replace-subject-agent-wrapper.test.ts",
       "test/mutation-observed-store-control-options.test.ts",
