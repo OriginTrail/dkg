@@ -5,7 +5,8 @@
  * a few blocks behind and do not always answer. A look at the newest block may fail, also once the balance was read, and
  * is then followed by one some way back:
  *   - the gateway never takes a budget to have more left than it has, in all or under its soft ceiling, whichever of the
- *     blocks it read for a call shows most of what others used, whatever became of that look;
+ *     blocks it read for a call shows most of what others used, whatever became of that look. Nor does a read tell more
+ *     that is asked again once calls were sent, answered or landed since;
  *   - it says so when all it could read was of a block where the budget had less value than the call was given for it;
  *   - once its endpoints are at the latest block, and nothing goes on beside the read or did lately, it finds what is left
  *     exactly, or says that the chain did not answer.
@@ -178,6 +179,7 @@ it.each(WAYS)('is never more than there is, and found exactly where the chain st
         expect(availableNow(), `seed ${seed}, call ${i}, look ${looks}, by now`).toBeLessThanOrEqual(left(index));
         if (problem === undefined) expect(funded, `seed ${seed}, call ${i}, look ${looks}, funded`).toBeGreaterThanOrEqual(value);
         step();
+        expect(availableNow(), `seed ${seed}, call ${i}, look ${looks}, by now, once more happened`).toBeLessThanOrEqual(left(index));
       }
     }
     standStill();

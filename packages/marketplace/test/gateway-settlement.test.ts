@@ -27,6 +27,27 @@ it('snapshots a single budget without walking the epoch and invalidates on equal
   expect(book.snapshot(1, ['sub:2']).views[0]!.charges).toEqual([]);
 });
 
+it('tells what is left by the time it is asked: a call sent since counts at its most, and at its cost once its receipt is there', async () => {
+  const book = new CallBook();
+  const view: SettlementView = { budgetLeft: async () => 1_000n, budgetUsed: async () => 0n, nonceWord: async () => 0n, verifyCanonical: async () => {} };
+  const chain = { settlementSnapshot: async () => view } as unknown as BalanceSource;
+  const [read] = await availableAtSettlement(chain, { budgetSnapshot: book.snapshot.bind(book) }, 1, 'sub', [{ index: 0, value: 1_000n }]);
+  const by = () => [read!.available, read!.availableNow(), read!.current()];
+  expect(by()).toEqual([1_000n, 1_000n, true]);
+  const sent = { ...receipts[0]!, epoch: 1, budgetIndex: 0, state: 'open', request: { nonce: '0', maxValueWei: '620' } } as HeldReceipt;
+  book.record(sent);
+  expect(by()).toEqual([1_000n, 380n, false]);
+  // Another budget's changes nothing here.
+  book.record({ ...sent, callId: 'another', budgetIndex: 1 });
+  expect(by()).toEqual([1_000n, 380n, false]);
+  const settled = { ...sent, state: 'held', receipt: { valueWei: '130' } } as HeldReceipt;
+  book.record(settled);
+  expect(by()).toEqual([1_000n, 870n, false]);
+  // The balance read was of before it landed.
+  book.landed(settled);
+  expect(by()).toEqual([1_000n, 870n, false]);
+});
+
 describe('calls found landed before', () => {
   const FUNDED = 10n ** 9n;
   /** What every call here may cost, and costs. */

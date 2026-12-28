@@ -36,7 +36,7 @@ import {
   type ServeAnswer,
   type ServeResponse,
 } from '../src/index.js';
-import { KeyedLock } from '../src/journal.js';
+import { Journal, KeyedLock } from '../src/journal.js';
 import { ServingCalls } from '../src/seller-serving.js';
 import { WAYS, blocksOf, readOnly } from './block.js';
 
@@ -263,6 +263,23 @@ describe('a budget that calls at once share', () => {
     await until(() => running.length === 1);
     running[0]!.end();
     expect(codeOf(await last)).toBe('ok');
+  });
+
+  it('gets back what a call held when its receipt cannot be written: its place is free then, and it is not answered', async () => {
+    await sellWith({ parallelCalls: 1 });
+    // One call at its most.
+    const id = await fund(MOST);
+    const unwritten = serve(requestFor(id));
+    await until(() => running.length === 1);
+    const write = vi.spyOn(Journal.prototype, 'append').mockRejectedValueOnce(new Error('no space left on device'));
+    running[0]!.end();
+    expect(codeOf(await unwritten)).toBe('Unavailable');
+    expect(write.mock.calls).toEqual([[expect.objectContaining({ type: 'served' })]]);
+    expect(seller.ledger.owed(id, 0)).toBe(0n);
+    const next = serve(requestFor(id, { nonce: 1n }));
+    await until(() => running.length === 1);
+    running[0]!.end();
+    expect([codeOf(await next), ran, seller.ledger.owed(id, 0)]).toEqual(['ok', 2, COST]);
   });
 
   it('counts a call once as its receipt takes the place of what it held', async () => {
