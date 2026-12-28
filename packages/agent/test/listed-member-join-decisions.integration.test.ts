@@ -216,8 +216,9 @@ describe('the requests of a join the node does by itself, and the decisions on t
   }, 90_000);
 
   it.each([
-    ['this version', false], ['an earlier version, which takes a rejection only from the notice', true],
-  ])('keeps a request rejected that the node sends again, also once the curator\'s node can read the list: %s', async (_version, earlier) => {
+    ['this version', false, false], ['this version, which reads the notice first', false, true],
+    ['an earlier version, which takes a rejection only from the notice', true, false],
+  ])('keeps a request rejected that the node sends again, also once the curator\'s node can read the list: %s', async (_version, earlier, noticeFirst) => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const member = await startNode('Member', chain);
@@ -228,6 +229,8 @@ describe('the requests of a join the node does by itself, and the decisions on t
     const authority = withoutChain(curator.agent);
     const state = () => joinState(member.agent, contextGraphId, member.address);
     if (earlier) withoutRejectedGeneration(member.agent);
+    const messenger = messengerOf(member.agent);
+    const send = messenger.sendReliable.bind(messenger);
     const requests = joinMessagesOf(member.agent);
     const notices = joinMessagesOf(curator.agent);
     const rejections = rejectionsTold(member.agent);
@@ -245,6 +248,13 @@ describe('the requests of a join the node does by itself, and the decisions on t
     aMinuteLater();
     forwarded.mockClear();
     if (earlier) notice.mockImplementationOnce(async () => {}); // Sent below, once the answer has been read.
+    if (noticeFirst) {
+      vi.spyOn(messenger, 'sendReliable').mockImplementationOnce(async (...args) => {
+        const answer = await send(...args);
+        expect(await eventually(state, (current) => current?.status !== 'pending')).toMatchObject({ status: 'rejected' });
+        return answer;
+      });
+    }
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
     if (earlier) {
       expect(await answerOf(forwarded)).toEqual({ kind: 'failed', reason: expect.stringContaining('already rejected') });
@@ -253,6 +263,8 @@ describe('the requests of a join the node does by itself, and the decisions on t
       expect(rejections()).toEqual([]);
       expect(notice).toHaveBeenCalledTimes(2);
       await notify(...notice.mock.calls[1]!);
+    } else {
+      expect(await answerOf(forwarded)).toEqual({ kind: 'decided', status: 'rejected' }); // The node is through with the answer.
     }
     // It is told, instead of an approval of a request that the curator rejected.
     expect(await eventually(state, (current) => current?.status !== 'pending'))

@@ -352,6 +352,18 @@ describe('the agent\'s side of a listed member\'s join', () => {
     reads.mockRestore();
     expect(() => agent.unsubscribeFromContextGraph('\ud800')).not.toThrow();
     expect(said()).toEqual([]);
+    // A write that stops halfway leaves both values, and the same command again completes it.
+    for (const [command, left] of [['unsubscribeFromContextGraph', true], ['subscribeToContextGraph', false]] as const) {
+      const fault = vi.spyOn(store as TripleStore & Required<Pick<TripleStore, 'deleteByPatternWithoutCount'>>, 'deleteByPatternWithoutCount')
+        .mockRejectedValueOnce(new Error('the disk is full'));
+      agent[command](asked);
+      expect((await stored(asked))?.sort()).toEqual(['"false"', '"true"']);
+      fault.mockRestore();
+      agent[command](asked);
+      expect(await stored(asked)).toEqual([`"${left}"`]);
+    }
+    expect(said()).toHaveLength(2);
+    warnings.mockClear();
     const insert = store.insert.bind(store);
     vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
       if (quads.some(({ subject }) => subject === requesterJoinGraphSubject(agent.contextGraphWireId(asked)))) throw new Error('the disk is full');

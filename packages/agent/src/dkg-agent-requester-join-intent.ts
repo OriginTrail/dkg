@@ -32,13 +32,12 @@ import {
 interface GraphsLeft { readonly byWireId: Map<string, boolean>; readonly others?: true; unstored?: ReadonlySet<string> }
 const graphsLeft = new WeakMap<DKGAgent, GraphsLeft>();
 
-/** What is stored of that, or undefined. A write that stopped halfway can leave both, and then they left it. */
-async function readStoredLeft(store: Pick<TripleStore, 'query'>, wireId: string): Promise<boolean | undefined> {
+/** What is stored of that: nothing or one value, or both after a write that stopped halfway, and then they left it. */
+async function readStoredLeft(store: Pick<TripleStore, 'query'>, wireId: string): Promise<readonly boolean[]> {
   const result = await store.query(`SELECT ?left WHERE {
     GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { <${requesterJoinGraphSubject(wireId)}> <${REQUESTER_JOIN_STATE_GRAPH_LEFT}> ?left . }
   }`);
-  if (result.type !== 'bindings' || result.bindings.length === 0) return undefined;
-  return result.bindings.some(({ left }) => stripLiteral(left ?? '') === 'true');
+  return result.type === 'bindings' ? result.bindings.map(({ left }) => stripLiteral(left ?? '') === 'true') : [];
 }
 
 export class RequesterJoinIntentMethods extends DKGAgentBase {
@@ -133,9 +132,9 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   /** Whether there was something to store, and it is. Only for a write in the lane of `REQUESTER_JOIN_STATE_GRAPH`. */
   async storeGraphLeft(this: DKGAgent, contextGraphId: string, wireId: string, left: boolean): Promise<boolean> {
     const stored = await readStoredLeft(this.store, wireId);
-    if (stored === left) return false;
+    if (stored.length === 1 && stored[0] === left) return false;
     // Without a request no approval can come. The hash doesn't tell: requests are stored under the name.
-    if (stored === undefined && contextGraphId.toLowerCase() !== wireId
+    if (stored.length === 0 && contextGraphId.toLowerCase() !== wireId
       && (await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return false;
     const row = {
       graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(wireId), predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT,
@@ -155,8 +154,12 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   ): Promise<() => boolean> {
     const wireId = this.contextGraphWireId(contextGraphId);
     const known = () => graphsLeft.get(this)?.byWireId.get(wireId) ?? graphsLeft.get(this)?.others;
-    const stored = known() ?? await readStoredLeft(this.store, wireId) ?? leaveTracked !== true;
-    return () => known() ?? stored;
+    const read = async () => {
+      const stored = await readStoredLeft(this.store, wireId);
+      return stored.length > 0 ? stored.includes(true) : leaveTracked !== true;
+    };
+    const before = known() ?? await read();
+    return () => known() ?? before;
   }
 
   /**
