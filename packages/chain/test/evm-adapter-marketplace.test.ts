@@ -363,15 +363,17 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(await seller.budgetUsed(subscriptionId, 0)).toBe(500_000n);
     expect(await seller.budgetLeft(subscriptionId, 0)).toBe(10n ** 9n - 500_000n);
     expect(await seller.budgetLeft(subscriptionId, 1)).toBe(0n);
-    expect(await seller.nonceWord(subscriptionId, sellerId, 0n)).toBe(0b111n);
-    const shows = async (view: SettlementView, used: bigint, nonces: bigint) => {
+    // The seller's first 256 nonces, and the 256 after them.
+    const noncesOf = (of: Pick<SettlementView, 'nonceWord'>) => Promise.all([0n, 1n].map((word) => of.nonceWord(subscriptionId, sellerId, word)));
+    expect(await noncesOf(seller)).toEqual([0b111n, 0n]);
+    const shows = async (view: SettlementView, used: bigint, nonces: bigint[]) => {
       expect(await view.budgetLeft(subscriptionId, 0)).toBe(10n ** 9n - used);
       expect(await view.budgetUsed(subscriptionId, 0)).toBe(used);
-      expect(await view.nonceWord(subscriptionId, sellerId, 0n)).toBe(nonces);
+      expect(await noncesOf(view)).toEqual(nonces);
       await view.verifyCanonical();
     };
     const looks = await everyLook(seller);
-    for (const view of looks) await shows(view, 500_000n, 0b111n);
+    for (const view of looks) await shows(view, 500_000n, [0b111n, 0n]);
     const { ancestry: snapshot } = looks[0]!;
     const node = await seller.getNodeEpoch(sellerId, epoch);
     expect(node.servedValue).toBe(batch.counted);
@@ -386,8 +388,8 @@ describe('the marketplace mixin on Hardhat', () => {
 
     // A node that stops once a batch is signed, before it is sent, has sent nothing. The signed transaction it was
     // given lands as signed when sent again, under its own hash and nonce; once its nonce is used, it is not sent.
-    const late = requestOf(FIRST, 3n, 100n);
-    const lateReceipt = { requestDigest: hashServiceRequest(domain, late), resultCommitment: ethers.id('result 3'), units: 100n, valueWei: 100_000n, completedAt: late.issuedAt };
+    const late = requestOf(FIRST, 256n, 100n);
+    const lateReceipt = { requestDigest: hashServiceRequest(domain, late), resultCommitment: ethers.id('result 256'), units: 100n, valueWei: 100_000n, completedAt: late.issuedAt };
     const lateGroup = { subscriptionId, budgetIndex: 0, minCounted: 0n, items: [receiptItemOf(late, lateReceipt, signServiceRequest(session.privateKey, domain, late))] };
     const nonceBefore = await seller.getMinedNonce(seller.getSignerAddress());
     const stopped: Array<{ txHash: string; signedTx: string }> = [];
@@ -404,6 +406,7 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(await seller.getMinedNonce(seller.getSignerAddress())).toBe(nonceBefore + 1);
     await seller.rebroadcastReceiptBatch(stopped[0]!.signedTx);
     expect(await seller.getMinedNonce(seller.getSignerAddress())).toBe(nonceBefore + 1);
+    expect(await noncesOf(seller)).toEqual([0b111n, 1n]);
 
     // A batch mined and reverted: sent past the simulation, with its own gas limit, by a wallet that is no node's.
     const sender = new Wallet(HARDHAT_KEYS.EXTRA2, createProvider());
@@ -430,13 +433,13 @@ describe('the marketplace mixin on Hardhat', () => {
     for (const reader of await everyLook(seller)) {
       expect(await reader.nonceWord(subscriptionId, sellerId, 0n)).toBe(before);
       expect(await reader.budgetLeft(subscriptionId, 0)).toBe(await previous.budgetLeft(subscriptionId, 0));
-      await shows(reader, 600_000n, 0b1111n);
+      await shows(reader, 600_000n, [0b111n, 1n]);
       // Of the blocks read before, those of its own chain are behind it.
       expect(await reader.ancestry!.follows(snapshot!.anchor)).toBe(true);
       expect(await reader.ancestry!.follows({ ...snapshot!.anchor, hash: ethers.id('another fork') })).toBe(false);
       expect(await snapshot!.follows(reader.ancestry!.anchor)).toBe(false);
     }
     // Those from before the last batch landed still show what was there then.
-    for (const view of looks) await shows(view, 500_000n, 0b111n);
+    for (const view of looks) await shows(view, 500_000n, [0b111n, 0n]);
   });
 });
