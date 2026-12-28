@@ -72,6 +72,20 @@ describe('FileWorkspacePublicSnapshotStore', () => {
     }
   });
 
+  it.each(['[["cut in the mid', '[["only a subject"]]'])('says that a damaged legacy JSON snapshot is damaged: %s', async (content) => {
+    const snapshotDir = await mkdtemp(join(tmpdir(), 'dkg-publisher-public-snapshots-'));
+    const jsonPath = snapshotFilePath(snapshotDir, SNAPSHOT_DIGEST, 'json');
+    try {
+      await mkdir(dirname(jsonPath), { recursive: true });
+      await writeFile(jsonPath, content, 'utf8');
+      await expect(new FileWorkspacePublicSnapshotStore(snapshotDir).getSnapshot(SNAPSHOT_DIGEST)).rejects.toMatchObject({
+        name: 'WorkspaceSnapshotIntegrityError', message: `Invalid shared-memory public snapshot blob ${SNAPSHOT_DIGEST}`,
+      });
+    } finally {
+      await rm(snapshotDir, { recursive: true, force: true });
+    }
+  });
+
   it('rejects malformed N-Quads snapshots without falling back to legacy JSON', async () => {
     const snapshotDir = await mkdtemp(join(tmpdir(), 'dkg-publisher-public-snapshots-'));
     const publicSnapshotStore = new FileWorkspacePublicSnapshotStore(snapshotDir);
