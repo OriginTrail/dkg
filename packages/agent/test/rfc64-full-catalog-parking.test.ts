@@ -723,6 +723,22 @@ describe('share-time projection of a full author catalog', () => {
     expect(s.lines('catalog_full')).toHaveLength(1);
   });
 
+  it('names the size when the shares that wait have too many bytes together, and tries again by itself', async () => {
+    const s = supervisor(node());
+    s.reconcile.mockResolvedValue({
+      status: 'existing', appliedHead: null, successorsApplied: 0, targetAssetCount: 3, inventoryHeadObjectDigest: 'inventory-1',
+      waitingShares: 2, waitingForBytes: true,
+    } as never);
+    s.shareTimeRequest();
+    await s.owner.whenIdle();
+    expect(s.lines('catalog_full')).toEqual([expect.objectContaining({
+      waitingShares: 2, rows: 5, byteCap: 64 * 1024 * 1024, help: expect.stringContaining('64 MiB together'),
+    })]);
+    expect(s.reconcile).toHaveBeenCalledTimes(1);
+    await s.advance(65_000);
+    expect(s.reconcile).toHaveBeenCalledTimes(2);
+  });
+
   it('tries a list that left shares out again by itself, less and less often, and only while the node serves the graph', async () => {
     const s = supervisor(node());
     const projected = (unlistableShares?: number) => ({

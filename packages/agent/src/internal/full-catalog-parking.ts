@@ -17,6 +17,7 @@ import {
   type CatalogRepairDiagnosticV1,
 } from '../rfc64/catalog-repair-diagnostics-v1.js';
 import { CATALOG_FULL_RETRY_INTERVAL_MS_V1 } from '../rfc64/catalog-repair-retry-v1.js';
+import { RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1 } from '../rfc64/public-catalog-native-transport-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
   '../rfc64/finalized-private-placement-repair-store-v1.js';
 import { Rfc64SwmInventoryCatalogReconcilerErrorV1 } from '../rfc64/swm-inventory-catalog-reconciler-v1.js';
@@ -64,7 +65,9 @@ import { findAuthorCatalogFullErrorV1 } from './author-catalog-capacity.js';
 export const FULL_CATALOG_RECHECK_INTERVAL_MS_V1 = CATALOG_FULL_RETRY_INTERVAL_MS_V1;
 /** For the operator, in the log line of a full catalog. */
 export const FULL_CATALOG_HELP_V1 = 'New shares wait for a free row. A row is free once a listed share is published or its '
-  + 'time in shared memory is up. A private graph registered on chain keeps its rows: share further assets into another graph.';
+  + 'time in shared memory is up. A private graph registered on chain keeps its rows: share further assets into another graph. '
+  + 'The shares of one author in one graph may also have 64 MiB together: above that new shares wait for room in the same way, '
+  + 'and further assets go into another graph.';
 /** Scopes whose list of held assets is kept; a list is at most a catalog's rows of UALs. */
 export const MAX_FULL_CATALOG_DETAILED_SCOPES_V1 = 64;
 /** Named scopes above which times that no longer suppress a log line are dropped. */
@@ -286,18 +289,21 @@ export class FullCatalogParkingV1 {
     return true;
   }
 
-  /** A share-time projection went through; the log names a catalog that had no row for `waitingShares`. */
+  /** A share-time projection went through; the log names a catalog that had no room for `waitingShares`. */
   projectionDone(
     repair: Readonly<{ contextGraphId: string; authorAddress: string }>,
     listedShares: number,
     waitingShares: number,
+    /** Some of them wait for bytes, not for a row. */
+    waitingForBytes?: boolean,
   ): void {
     if (waitingShares === 0) {
       this.#waiting.delete(namedScopeV1(repair));
       return;
     }
     this.#waiting.set(namedScopeV1(repair), repair.contextGraphId);
-    this.#name(repair, { waitingShares }, listedShares + waitingShares, 0);
+    this.#name(repair, { waitingShares, ...(waitingForBytes && { byteCap: RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1 }) },
+      listedShares + waitingShares, 0);
   }
 
   /** Supervisor status: two counts. `repairs` are the supervisor's share-time projection repairs. */
@@ -401,7 +407,7 @@ export class FullCatalogParkingV1 {
 
   #name(
     scope: Readonly<{ contextGraphId: string; authorAddress: string }>,
-    outcome: 'placement' | 'projection' | Readonly<{ waitingShares: number }>,
+    outcome: 'placement' | 'projection' | Readonly<{ waitingShares: number; byteCap?: number }>,
     rows: number | null,
     parkedPlacements: number,
   ): void {

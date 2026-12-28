@@ -324,6 +324,7 @@ describe('an author with more shares than the list has room for', () => {
 
   it('lists a share that waits for bytes once the listed ones have expired, with nothing new shared', async () => {
     const author = await startAgent('full-list-bytes-expired');
+    const warnings = captured(author, 'warn');
     await shareMany(author, 1, 1);
     const { limit } = bytes;
     // Room for two of these shares.
@@ -334,6 +335,7 @@ describe('an author with more shares than the list has room for', () => {
       const later = await share(author, 3n, 'asset-3', '1', true, 'public', false, '', new Date());
       await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
       expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '2' });
+      expect(fullLines(warnings)).toEqual([expect.objectContaining({ waitingShares: 1, byteCap: bytes.limit })]);
       await expect(expireShares(author)).resolves.toBe(2);
       anHourLater();
       await vi.waitFor(() => expect(inventoryRows(author)).toEqual(uals([later])), { timeout: 20_000, interval: 100 });

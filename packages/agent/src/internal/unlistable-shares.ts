@@ -104,6 +104,16 @@ export function unlistableSharesV1(owner: object, scope: string): ReadonlySet<st
 
 type LogV1 = Readonly<Record<'info' | 'warn', (ctx: OperationContext, message: string) => void>>;
 
+/** What an attempt did not list; each is absent when there is nothing to say. */
+export interface UnlistedCountsV1 {
+  /** Shares a full catalog has no room for yet. */
+  readonly waitingShares?: number;
+  /** Some of them wait because the assets of one version have too many bytes together. */
+  readonly waitingForBytes?: true;
+  /** Shares that can't be listed as they are. They are tried again. */
+  readonly unlistableShares?: number;
+}
+
 /** An attempt is through: which assets are listed, and how many shares are not, by why. */
 export function settleUnlistableSharesV1(
   owner: object,
@@ -116,11 +126,7 @@ export function settleUnlistableSharesV1(
     leftOut?: Readonly<{ refused: readonly UnlistableShareV1[]; noRoom: readonly string[] }>;
     log: LogV1;
   }>,
-): Readonly<{
-  listed: readonly Readonly<{ kaUal: string; assertionVersion: string }>[];
-  waitingShares?: number;
-  unlistableShares?: number;
-}> {
+): UnlistedCountsV1 & Readonly<{ listed: readonly Readonly<{ kaUal: string; assertionVersion: string }>[] }> {
   const { prepared, leftOut } = input;
   const untried = new Set([...prepared.waiting, ...leftOut?.noRoom ?? []]);
   const unlistable: readonly UnlistableShareV1[] = [...leftOut?.refused ?? [],
@@ -131,6 +137,7 @@ export function settleUnlistableSharesV1(
     listed: prepared.assets.flatMap(({ seal: { kaUal, assertionVersion } }) => (
       notListed.has(kaUal) ? [] : [Object.freeze({ kaUal, assertionVersion })])),
     ...(untried.size > 0 && { waitingShares: untried.size }),
+    ...((leftOut?.noRoom.length ?? 0) > 0 && { waitingForBytes: true as const }),
     ...(unlistable.length > 0 && { unlistableShares: unlistable.length }),
   };
 }

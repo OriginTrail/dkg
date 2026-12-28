@@ -508,7 +508,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       if (signal.aborted) return;
       repair.retry.reset();
       repair.diagnostic = null;
-      this.#fullCatalogs.projectionDone(repair, reconciliation?.targetAssetCount ?? 0, reconciliation?.waitingShares ?? 0);
+      this.#fullCatalogs.projectionDone(repair, reconciliation?.targetAssetCount ?? 0, reconciliation?.waitingShares ?? 0, reconciliation?.waitingForBytes);
       repair.unlistableRecheck = nextUnlistableRecheckV1(repair.unlistableRecheck,
         reconciliation?.inventoryHeadObjectDigest ?? '', (reconciliation?.unlistableShares ?? 0) + (reconciliation?.waitingShares ?? 0));
       if (reconciliation === null) {

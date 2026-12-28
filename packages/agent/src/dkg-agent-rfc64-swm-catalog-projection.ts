@@ -74,7 +74,7 @@ import { expiredInventoryRowsV1 } from './internal/expired-inventory-row.js';
 import { finalizedRowSweepRestsV1, healFinalizedSwmInventoryRowsV1 } from './internal/finalized-row-heal.js';
 import { inventoryRowIdentityV1, inventoryRowRemovalOutcomeV1, sweepExpiredInventoryRowsV1 } from './internal/full-inventory-sweep.js';
 import { claimListRowsV1, listRowClaimsV1, settleListRowClaimsV1 } from './internal/list-row-claims.js';
-import { settleUnlistableSharesV1, shareFaultV1, unlistableSharesV1 } from './internal/unlistable-shares.js';
+import { settleUnlistableSharesV1, shareFaultV1, unlistableSharesV1, type UnlistedCountsV1 } from './internal/unlistable-shares.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from './rfc64/finalized-private-placement-repair-store-v1.js';
 
 const RFC64_DEFAULT_CATALOG_DELEGATION_EXPIRES_AT_V1 =
@@ -94,12 +94,8 @@ export interface ReconcileRfc64PublicCatalogFromSwmInventoryParamsV1 {
 }
 
 export interface ReconcileRfc64PublicCatalogFromSwmInventoryResultV1
-  extends ReconcileRfc64PublicRootCatalogExactSetResultV1 {
+  extends ReconcileRfc64PublicRootCatalogExactSetResultV1, UnlistedCountsV1 {
   readonly inventoryHeadObjectDigest: Digest32V1;
-  /** Shares a full catalog has no row for yet; absent when there are none. */
-  readonly waitingShares?: number;
-  /** Shares that can't be listed as they are; absent when there are none. They are tried again. */
-  readonly unlistableShares?: number;
 }
 
 interface ResolvedRfc64CatalogAuthoringLaneBaseV1 {
