@@ -16,6 +16,18 @@ describe('a version that another node publishes while this node waits for its ow
   let { store, chain } = late;
   beforeEach(() => { ({ store, chain } = late); });
 
+  /** The publish again: it signs its transaction again, and a minute later a faster one in its place. */
+  const publishWithTwoTransactions = async (node: Pick<Awaited<ReturnType<typeof timedOutPublish>>, 'send' | 'publish'>) => {
+    chain.answers.set(txHash, { status: 'reverted' });
+    node.send.mockImplementationOnce(async (...[, , options]) => {
+      await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
+      later(MINUTE);
+      await options!.onPhase?.(`chain:txreplaced:tx-${replacedBy}`, 'start');
+      throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
+    });
+    await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
+  };
+
   it.each(['is still shared', 'is a draft with other content'])(
     'is recorded as the publish of another node when its own transaction fails later, while it %s', async (own) => {
       const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
@@ -111,15 +123,7 @@ describe('a version that another node publishes while this node waits for its ow
 
   it.each([['first', txHash, replacedBy], ['second', replacedBy, txHash]])('is not recorded while one of its two transactions is open, although no node knows the %s one', async (_which, unknown, open) => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
-    chain.answers.set(txHash, { status: 'reverted' });
-    // The repeat signs that transaction again, and later a faster one in its place.
-    node.send.mockImplementationOnce(async (...[, , options]) => {
-      await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
-      later(MINUTE);
-      await options!.onPhase?.(`chain:txreplaced:tx-${replacedBy}`, 'start');
-      throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
-    });
-    await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
+    await publishWithTwoTransactions(node);
     chain.confirm(sealed);
     chain.answers.delete(unknown);
     chain.answers.set(open, { status: 'pending-mempool' });
@@ -132,6 +136,47 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toMatchObject({ state: 'promoted' });
 
     later(15 * MINUTE);
+    await settleUnconfirmedPublishes(node.agent);
+    expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
+  it('is recorded before edited content gets its number, also while no node knows either of two transactions', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    await publishWithTwoTransactions(node);
+    await reopen(node);
+    await edit(node);
+    chain.confirm(sealed);
+    chain.answers.clear();
+    await reconcile(node, sealed);
+    expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+    later(3 * MINUTE);
+
+    await expectNextPublishIsUpdate(node, sealed);
+    expect(await records()).toHaveLength(2); // Either can still turn up.
+  });
+
+  it.each(['is found after all', 'is signed and sent again'])('is not recorded while a transaction is open that no node knew before and that %s', async (how) => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.answers.clear();
+    later(3 * MINUTE);
+    await settleUnconfirmedPublishes(node.agent);
+    const isFound = how === 'is found after all';
+    if (isFound) {
+      chain.answers.set(txHash, { status: 'pending-mempool' });
+      await settleUnconfirmedPublishes(node.agent);
+    } else {
+      node.send.mockImplementationOnce(async (...[, , options]) => {
+        await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
+        throw createRpcTimeoutError(`tx ${txHash} timed out waiting for a receipt`, { txHash });
+      });
+      await expect(node.publish()).rejects.toMatchObject({ txHash });
+    }
+    chain.confirm(sealed);
+    chain.answers.clear();
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    later(3 * MINUTE);
     await settleUnconfirmedPublishes(node.agent);
     expect(await node.history()).toMatchObject({ state: 'published' });
   });

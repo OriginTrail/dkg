@@ -35,11 +35,11 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
   /**
    * Bring this node's records of own assets up to date with what another node has published. What fails now is done with
-   * the next sync. `failedTxHash`: a transaction of this node that did not publish them, although it can still be kept.
+   * the next sync.
    */
-  async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>, failedTxHash?: string): Promise<void> {
+  async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>): Promise<void> {
     const host = {
-      ...this.confirmedPublishHost(), publisher: this.publisher, isPublishOpen: (kaUal: string) => isPublishOpen(this, kaUal, failedTxHash),
+      ...this.confirmedPublishHost(), publisher: this.publisher, isPublishOpen: (kaUal: string) => isPublishOpen(this, kaUal),
     };
     for (const asset of assets) {
       await recordPublishElsewhere(host, asset)
@@ -57,10 +57,10 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
   }
 
   /** Record the version of an own asset that is confirmed in this node's store, if there is one. Never throws. */
-  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef, failedTxHash?: string): Promise<void> {
+  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<void> {
     try {
       const asset = await findOwnAsset(this.store, version, () => this.ownAuthors());
-      if (asset) await this.recordPublishesElsewhere([asset], failedTxHash);
+      if (asset) await this.recordPublishesElsewhere([asset]);
     } catch (error) {
       this.warnNotRecorded(version.ual, error);
     }

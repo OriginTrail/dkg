@@ -126,6 +126,7 @@ export default defineConfig({
       "test/expired-share-name.test.ts",
       "test/rfc64-full-inventory-sweep.test.ts",
       "test/own-asset-records.test.ts",
+      "test/own-asset-published-elsewhere.test.ts",
       "test/swm-target-executor.test.ts",
       "test/swm-target-executor-read-graph-pass.test.ts",
       "test/finalized-swm-twin-memo.test.ts",
