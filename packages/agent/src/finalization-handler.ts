@@ -27,7 +27,7 @@ import {
   type PublicFinalizedMaterializationVersionSnapshot,
 } from '@origintrail-official/dkg-chain';
 import {
-  readCurrentAssertionVersion,
+  readStoredAsset,
   generateGraphKnowledgeAssetMetadata,
   compareMaterializedVersion, readMaterializedVersion,
   writeMaterializedVersion, materializedVersionQuad,
@@ -974,7 +974,7 @@ export class FinalizationHandler {
     });
     if (outcome === 'stale') {
       this.markProcessed(dedupeKey);
-      this.log.info(ctx, `Finalization: newer graph-scoped assertion already materialized for ${scope.ual}`);
+      this.log.info(ctx, `Finalization: this node keeps what it already has for ${scope.ual}`);
       return 'already-confirmed';
     }
 
@@ -2015,8 +2015,9 @@ export class FinalizationHandler {
     const safeAccess = resolveGraphScopedAccessEnvelope(head, requestedAccess);
 
     const outcome = await withMaterializationLock(metaGraph, scope.ual, async () => {
-      const currentAssertion = await readCurrentAssertionVersion(this.store, metaGraph, scope.ual);
-      if (currentAssertion !== undefined && currentAssertion > BigInt(scope.assertionVersion)) return 'stale' as const;
+      const stored = await readStoredAsset(this.store, { contextGraphId, metaGraph, ual: scope.ual });
+      if (stored.version !== undefined && stored.version > BigInt(scope.assertionVersion)) return 'stale' as const;
+      if (stored.keepsMetadata) return 'stale' as const;
       if (input.recordUnchanged && !(await input.recordUnchanged())) return 'record-changed' as const;
       const currentMaterializedVersion = await readMaterializedVersion(
         this.store,

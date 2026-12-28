@@ -405,7 +405,7 @@ import { observedReadAuthorityDecision } from './internal/context-graph-authorit
 import { runBoundedOperation } from './bounded-operation.js';
 import { logCompletedQuery, queryPreview } from './query-log.js';
 import { isRfc64UnregisteredOwnerUnresolvedErrorV1 } from './dkg-agent-rfc64-catalog.js';
-import type { Rfc64UnregisteredAuthoritySeedFetchOutcomeV1 } from './dkg-agent-rfc64-seed-fetch.js';
+import type { Rfc64UnregisteredAuthoritySeedFetchOutcomeV1 } from './dkg-agent-rfc64-seed-fetch.js'; import { isOwnerSearchMiss } from './rfc64-seed-owner-search.js';
 import {
   CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES,
   withRpcUsageSite,
@@ -799,6 +799,8 @@ export class QueryMethods extends DKGAgentBase {
       signal?: AbortSignal;
       /** Durable readiness fences require a live roster, not a bounded read. */
       freshness?: 'live' | 'bounded';
+      /** May dial the graph's owner for its signed settings: only a call a local user waits for sets it. */
+      connectToOwner?: boolean;
       /**
        * Freshly loaded durable row for this exact bootstrap candidate. Its
        * canonical numeric id may skip name discovery, but never the fresh
@@ -901,20 +903,18 @@ export class QueryMethods extends DKGAgentBase {
             if (!isRfc64UnregisteredOwnerUnresolvedErrorV1(error)) return initial;
 
             // A replica that connected after the graph was created, or an
-            // edge that never syncs the ontology graph, may hold no owner-
-            // signed seed at all. Pull it from currently connected peers
-            // (bounded fan-out, first verified envelope wins) under the same
-            // caller signal, so the fan-out can never outlive the caller's
-            // budget. The fetched seed is only persisted through the keyed
-            // store, never accepted here: the reconcile fences still decide.
+            // edge that never syncs the ontology graph, may hold no seed at
+            // all. Pull it from connected peers, or with `connectToOwner` from
+            // the owner's node, bounded and within the caller's signal. It is
+            // only persisted, never accepted here: the fences still decide.
             let fetched: Rfc64UnregisteredAuthoritySeedFetchOutcomeV1;
             try {
-              fetched = await this.fetchRfc64UnregisteredAuthoritySeedFromPeersV1(contextGraphId, signal);
+              fetched = await this.fetchRfc64UnregisteredAuthoritySeedFromPeersV1(contextGraphId, signal, { connectToOwner: opts.connectToOwner });
             } catch {
               return initial;
             }
             if (signal.aborted) return initial;
-            if (fetched !== 'fetched' && fetched !== 'already-present') return initial;
+            if (fetched !== 'fetched' && fetched !== 'already-present') return isOwnerSearchMiss(fetched) ? { ...initial, ownerSearch: fetched } : initial;
             try {
               await this.reconcileRfc64CatalogAccessAuthorityV1(contextGraphId, signal, finalizedAbsence);
             } catch {

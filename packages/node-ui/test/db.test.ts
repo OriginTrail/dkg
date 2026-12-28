@@ -280,6 +280,28 @@ describe('DashboardDB — operations', () => {
     expect(operation!.error_message).toBe('connection refused');
   });
 
+  const endings = {
+    completed: (operation_id: string) => db.completeOperation({ operation_id, duration_ms: 10, triple_count: 1 }),
+    failed: (operation_id: string) => db.failOperation({ operation_id, duration_ms: 20, error_message: 'refused' }),
+    cancelled: (operation_id: string) => db.cancelOperation({ operation_id, duration_ms: 30, error_message: 'left' }),
+  };
+  it.each([
+    ['completed', 'failed'],
+    ['completed', 'cancelled'],
+    ['failed', 'completed'],
+    ['failed', 'cancelled'],
+    ['cancelled', 'completed'],
+    ['cancelled', 'failed'],
+  ] as const)('an operation recorded as %s stays so when "%s" comes late', (first, late) => {
+    db.insertOperation({ operation_id: 'op-late', operation_name: 'publish', started_at: 1000 });
+    endings[first]('op-late');
+    const { operation: recorded } = db.getOperation('op-late');
+    expect(recorded!.status).toBe({ completed: 'success', failed: 'error', cancelled: 'cancelled' }[first]);
+
+    endings[late]('op-late');
+    expect(db.getOperation('op-late').operation).toEqual(recorded);
+  });
+
   it('filters operations by name and status', () => {
     db.insertOperation({ operation_id: 'a', operation_name: 'publish', started_at: 1000 });
     db.insertOperation({ operation_id: 'b', operation_name: 'query', started_at: 2000 });
@@ -813,6 +835,29 @@ describe('DashboardDB — operation cost', () => {
     const { operation } = db.getOperation('op-partial');
     expect(operation!.tx_hash).toBe('0xfirst');
     expect(operation!.gas_used).toBe(100000);
+  });
+});
+
+describe('DashboardDB — spending summary', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('each period counts the paid publishes since its start, and "all" counts every one', () => {
+    const now = Date.UTC(2026, 5, 30);
+    vi.useFakeTimers({ toFake: ['Date'], now });
+    const day = 86_400_000;
+    for (const [ageDays, trac] of [[0.5, 1], [3, 2], [20, 4], [100, 8]]) {
+      const operation_id = `paid-${ageDays}`;
+      db.insertOperation({ operation_id, operation_name: 'publish', started_at: now - ageDays * day });
+      db.setOperationCost({ operation_id, gas_cost_eth: 0.001, trac_cost: trac });
+    }
+
+    const { periods } = db.getSpendingSummary();
+    expect(periods.map(({ label, publishCount, totalTrac }) => ({ label, publishCount, totalTrac }))).toEqual([
+      { label: '24h', publishCount: 1, totalTrac: 1 },
+      { label: '7d', publishCount: 2, totalTrac: 3 },
+      { label: '30d', publishCount: 3, totalTrac: 7 },
+      { label: 'all', publishCount: 4, totalTrac: 15 },
+    ]);
   });
 });
 

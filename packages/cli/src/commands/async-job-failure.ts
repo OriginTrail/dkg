@@ -108,6 +108,13 @@ export function printShareFailure(err: unknown, name: string, shareCommand: () =
     }
     console.error(`Created and sealed Knowledge Asset "${name}", but the node could not confirm its share to SWM (${message}).`);
     if (typeof body.recoveryJobId === 'string') console.error(`  Follow:  ${FOLLOW.share.command} ${body.recoveryJobId}`);
+    if (body.recoveryState === 'inspection-required' && typeof body.recoveryJobId === 'string') {
+      // The failed job holds the asset's name: another share is refused until it is recovered.
+      console.error(`  Next:    remove the cause, then dkg ka recover-share-job ${body.recoveryJobId}; publish once that job has succeeded, `
+        + 'and do not create the asset again');
+      console.error('  Note:    if recovery is refused, as after a partial promote, check what reached SWM before you share the content under another name');
+      return;
+    }
     console.error(`  Next:    ${shareCommand()} shares it; publish after that, and do not create the asset again`);
     return;
   }

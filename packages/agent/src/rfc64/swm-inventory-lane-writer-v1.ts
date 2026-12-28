@@ -81,17 +81,20 @@ export async function maintainLaneSwmInventoryV1(
   }
 }
 
-/** One confirmed asset's exact removal, from whichever inventory holds it. */
+/** One confirmed asset's exact removal, from whichever inventory holds it. A flat one also takes `moreRows` and counts them. */
 export async function removeLaneSwmInventoryV1(
   store: Rfc64SwmAuthorInventoryOperationsV1,
   lane: SwmInventoryLaneV1,
   input: RemoveRfc64SwmAuthorInventoryInputV1,
-): Promise<SwmInventoryWriteResultV1<'applied' | 'absent'>> {
+): Promise<SwmInventoryWriteResultV1<'applied' | 'absent'> & { readonly removedRows?: number }> {
   const paged = pagedWriter(store, lane);
   if (paged && pagedState(paged, input.scope) !== 'none') return removePagedSwmAuthorInventoryV1(paged, input);
   try {
     const result = await removeRfc64SwmAuthorInventoryRowV1(store, input);
-    return { status: result.status, attempts: result.attempts, headObjectDigest: (result.snapshot?.head.objectDigest as Digest32V1 | undefined) ?? null };
+    return {
+      status: result.status, attempts: result.attempts, removedRows: result.removedRows,
+      headObjectDigest: (result.snapshot?.head.objectDigest as Digest32V1 | undefined) ?? null,
+    };
   } catch (cause) {
     if (paged && routesToPages(cause)) return removePagedSwmAuthorInventoryV1(paged, input);
     throw cause;

@@ -97,7 +97,7 @@ describe('canonical finalization receipt capability', () => {
     receipt.logs[0].address = storageAddress;
     receipt.logs.push({ ...receipt.logs[0] });
     await expect(chain.verifyKAUpdate(TX_HASH, KA_ID, PUBLISHER)).resolves.toMatchObject({
-      verified: true, merkleRootCount: 2n });
+      verified: true, merkleRootCount: 2n, authorAddress: AUTHOR });
     await expect(chain.resolveCanonicalFinalizationReceipt(TX_HASH, options)).resolves.toEqual({ status: 'rejected' });
     receipt.logs.pop();
     receipt.logs[0].data = '0x';

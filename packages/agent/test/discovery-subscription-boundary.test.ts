@@ -676,6 +676,9 @@ describe('Context Graph discovery/subscription boundary', () => {
 
     try {
       await agent.start();
+      // The start's first read of chain events also reports #9 and binds its
+      // name-hash row. Let it finish, so that only the calls below are counted.
+      await (agent as any).chainPoller.waitForCurrentPoll();
       await agent.discoverContextGraphsFromStorage();
       const bind = vi.spyOn(agent, 'bindSubscriptionOnChainId');
       const ontologyGraph = contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY);

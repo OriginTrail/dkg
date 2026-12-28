@@ -5,7 +5,7 @@
  *
  * Why this is not one assertion. A catch-up job is keyed by the id its subscribe
  * was made with, and the daemon's tracker (packages/cli/src/daemon/routes/
- * context-graph.ts, query.ts `latestCatchupJobIdFor`) maps ids to jobs like this:
+ * context-graph.ts, catchup-status-lookup.ts `lookupCatchupStatus`) maps ids to jobs like this:
  *
  *   - a job made under the CLEARTEXT id is the latest job of the cleartext id, and
  *     the on-chain id finds it through the row it names;

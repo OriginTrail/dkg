@@ -67,7 +67,7 @@ export const UNFOLLOWED_LOADS = new Map([
   ['packages/agent/scripts/bench-sync-telemetry.mjs: pathToFileURL(distFile).href',
     "the agent's built dist/sync/attempt-telemetry.js, built from agent source the agent rule routes"],
   ['ci.yml nightly-devnet: $cli_entry',
-    'devnet.sh starts packages/cli/dist/cli.js from the shared build artifact for the workflow commit. The pilot uses the default single-version layout.'],
+    'devnet.sh starts packages/cli/dist/cli.js from the build of network-tests.yml for the workflow commit, or a released version\'s under .devnet-versions/. Only the nightly runs it.'],
   ['scripts/devnet.sh: $cli_entry',
     "the CLI entry a devnet node starts from (node_cli_entry): packages/cli/dist/cli.js, built from CLI source whose rule selects both lanes that reach devnet.sh (the CLI lane and the browser suite), or a released version's under .devnet-versions/, outside the repository's files"],
   // Files a child-process or worker call runs that no reading resolves.
@@ -90,7 +90,6 @@ export const UNFOLLOWED_LOADS = new Map([
   ["packages/cli/test/auto-update-versioned-e2e.test.ts: join(releasesDirPath, 'current/packages/cli/dist/cli.js')", 'the generated CLI in a temporary activated slot; its real identity reader is bundled from the repository manifest source'],
   ["packages/cli/test/blazegraph-image-metadata.test.ts: join(cleanCliDir, 'blazegraph-image-metadata.cjs')",
     "a copy of packages/cli/blazegraph-image-metadata.cjs in a temporary checkout; the file itself routes by the CLI rule"],
-  ['packages/cli/test/blue-green-integration.test.ts: cmd', 'the git commands its git() helper runs in temporary repositories'],
   ['packages/cli/test/foreground-supervisor.test.ts: workerScript', 'a worker script the test writes to a temporary directory'],
   ['packages/cli/test/oxigraph-managed-caller-abort.e2e.test.ts: ...args',
     "the supervisor's own spawn arguments, passed through a wrapper that records each child's pid; they launch the Oxigraph server binary, not a repository file"],

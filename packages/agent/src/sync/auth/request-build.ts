@@ -15,10 +15,6 @@ import type { SyncRequestSigner } from './request-signing.js';
 // narrows results, so old responders ignore it and new ones honor it.
 export type SyncPhase = 'data' | 'meta' | 'snapshot' | 'catalog';
 
-// NOTE: a structurally-identical `SyncRequestEnvelope` is also declared in
-// `dkg-agent-types.ts` (used by `parseSyncRequest`'s return type and the agent
-// modules). The two MUST be kept in lockstep — adding a field here without
-// mirroring it there silently drops it on the parse/responder path.
 export interface SyncRequestEnvelope {
   contextGraphId: string;
   offset: number;
@@ -28,6 +24,7 @@ export interface SyncRequestEnvelope {
   requesterPeerId?: string;
   requestId?: string;
   issuedAtMs?: number;
+  refusalV1?: boolean;
   syncSessionId?: string;
   requesterIdentityId?: string;
   requesterAgentAddress?: string;
@@ -103,6 +100,7 @@ interface BuildSyncRequestParams {
   authSelector?: string;
   sinceBatchId?: string;
   assetUals?: string[];
+  refusalV1?: boolean;
   syncSessionId?: string;
   needsAuth: boolean;
   /**
@@ -229,11 +227,11 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
           ? '|catalog'
           // Byte-budget tokens make the otherwise implicit DATA phase explicit,
           // so upgraded parsers have an unambiguous start for the keyed tail.
-          : useByteBudgetPage
+          : useByteBudgetPage || params.refusalV1
             ? '|data'
             : '';
     const tail = encodePipeSyncRequestTail({
-      responseEncoding,
+      responseEncoding, refusalV1: params.refusalV1,
       pageMode: useByteBudgetPage ? SYNC_BYTE_BUDGET_PAGE_MODE : undefined,
       pageRowsHint: useByteBudgetPage ? requestedLimit : undefined,
       syncSessionId,
@@ -312,6 +310,7 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
   if (syncSessionId) request.syncSessionId = syncSessionId;
   if (sinceBatchId) request.sinceBatchId = sinceBatchId;
   if (assetUals) request.assetUals = assetUals;
+  if (params.refusalV1) request.refusalV1 = true;
   if (responseEncoding) request.responseEncoding = responseEncoding;
   if (useByteBudgetPage) {
     request.pageMode = SYNC_BYTE_BUDGET_PAGE_MODE;

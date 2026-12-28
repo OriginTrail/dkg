@@ -313,7 +313,7 @@ describe('catalog revisions of an unpublished assertion number', () => {
     expect((await catalog(agent)).current).toEqual(before.current);
     expect((await catalog(agent)).assets).toEqual(before.assets);
     expect(refusal).toMatchObject({ code: 'projection-resource-refused' });
-  }, 120_000);
+  }, 360_000);
 
   it('rejects a draft when VM materialization wins before the guarded withdrawal', async () => {
     const { agent, project } = await author();

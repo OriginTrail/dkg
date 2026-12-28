@@ -17,6 +17,22 @@ export async function readPublishJobs(store: TripleStore, asset: PublishedName, 
   return (await Promise.all(keys.map(key => jobs.vmPublishCandidates(key, { source })))).flat();
 }
 
+/** Has this job a transaction out whose fate the queue does not know? */
+const hasOpenTransaction = (job: PersistedLiftJob): boolean =>
+  isFailedJob(job) ? isHeldForChainProof(job) : job.status === 'broadcast' || job.status === 'included';
+
+/** The queued publishes of the asset that have such a transaction, with what they carry and when it was sent. */
+export async function readOpenQueuedTransactions(
+  store: TripleStore, asset: PublishedName,
+): Promise<{ readonly jobId: string; readonly merkleRoot?: string; readonly sentAtMs: number }[]> {
+  return (await readPublishJobs(store, asset, 'publisher.newContent.queuedJobs')).filter(hasOpenTransaction).map(job => ({
+    jobId: job.jobId,
+    merkleRoot: isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish.sealMerkleRoot : undefined,
+    // Not the time of the last change: the queue looks at a held job again and again.
+    sentAtMs: job.timestamps.broadcastAt ?? job.timestamps.acceptedAt,
+  }));
+}
+
 /**
  * For a publish that has no job itself: throws while a queued publish of the
  * same version has a transaction out whose fate is open, because a second one
@@ -28,8 +44,7 @@ export async function refuseBesideQueuedTransaction(
   for (const job of await readPublishJobs(store, asset, 'publisher.directPublish.queuedJobs')) {
     const request = isKnowledgeAssetVmPublishJobRequest(job.request) ? job.request.knowledgeAssetVmPublish : undefined;
     if (BigInt(request?.assertionVersion ?? 0) !== BigInt(assertionVersion)) continue;
-    const isOpen = isFailedJob(job) ? isHeldForChainProof(job) : job.status === 'broadcast' || job.status === 'included';
-    if (!isOpen) continue;
+    if (!hasOpenTransaction(job)) continue;
     throw new LiftJobPendingChainProofError(
       `The queued publish ${job.jobId} of "${asset.name}" has sent a transaction that is not settled yet. No second transaction `
         + 'was sent. The job records the asset as published once the chain confirms it; GET /api/publisher/job shows its state.'

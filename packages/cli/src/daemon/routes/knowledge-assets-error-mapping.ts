@@ -119,6 +119,12 @@ export function respondPublishStagingFence(
   context: Readonly<Record<string, string | undefined>>,
   options: { carriesContent?: boolean } = {},
 ): boolean {
+  const { code, message } = (e ?? {}) as { code?: unknown; message?: string };
+  if (options.carriesContent && code === 'PUBLISH_INTENT_STALE') {
+    // Another version is published by now. The message says how this content can follow it.
+    jsonResponse(res, 409, { code, error: String(message) });
+    return true;
+  }
   const body = classifyPublishStagingFence(e);
   if (body === undefined) return false;
   process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
@@ -217,6 +223,8 @@ const ASSERTION_CODE_STATUS: ReadonlyMap<string, number> = new Map([
   ['KA_RESERVED_ID_MISMATCH', 409],
   ['ASSERTION_EMPTY', 409],
   ['KA_WM_LIFECYCLE_REQUIRED', 409],
+  // An asset of the old kind: it can be read, and no lifecycle step changes it.
+  ['LEGACY_KA_READ_ONLY', 409],
   // A discard of a name that has no record and no contents.
   ['KA_NOT_FOUND', 404],
   ['KA_WM_LIFECYCLE_CORRUPT', 500],
@@ -240,6 +248,13 @@ function classifySubGraphLookupUnavailable(e: any): AssertionFailureResponse | u
     headers: { 'Retry-After': SUB_GRAPH_LOOKUP_RETRY_AFTER_SECONDS } };
 }
 
+/** New content of an asset while a publish of it is open: nothing was changed, and the same call works once that has its result. */
+function classifyOpenPublish(e: any): AssertionFailureResponse | undefined {
+  if (e?.code !== 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS') return undefined;
+  return { status: 503, partialDisposition: 'unavailable', body: { error: e.message, code: e.code, retryable: true },
+    headers: { 'Retry-After': PUBLISH_STAGING_RETRY_AFTER_SECONDS } };
+}
+
 /** Answers {@link classifySubGraphLookupUnavailable}; false when `e` is something else. */
 export function respondSubGraphLookupUnavailable(res: RequestContext["res"], e: unknown): boolean {
   const failure = classifySubGraphLookupUnavailable(e);
@@ -251,6 +266,8 @@ export function respondSubGraphLookupUnavailable(res: RequestContext["res"], e: 
 /** Shared typed lifecycle classification; callers retain route-specific recovery. */
 export function respondAssertionCodeError(res: RequestContext["res"], e: any): boolean {
   if (respondSubGraphLookupUnavailable(res, e)) return true;
+  const open = classifyOpenPublish(e);
+  if (open) { jsonResponse(res, open.status, open.body, undefined, open.headers); return true; }
   const status = ASSERTION_CODE_STATUS.get(e?.code);
   if (status === undefined) return false;
   jsonResponse(res, status, { error: e.message, code: e.code });
@@ -267,9 +284,6 @@ export function respondSubGraphRefusal(res: RequestContext["res"], e: any): bool
  * VM publishing keeps its own mapping so chain failures remain server errors.
  */
 export function classifyAssertionError(e: any, context?: PromoteRecoveryContext): AssertionFailureResponse {
-  if ((context?.phase === 'wm-discard' || context?.phase === 'wm-import-file') && e?.code === 'LEGACY_KA_READ_ONLY') {
-    return { status: 409, body: { error: e.message, code: e.code } };
-  }
   const recovery = classifyPromoteRecoveryError(e, context);
   if (recovery) return recovery;
   const failure = classifyAssertionErrorBody(e);
@@ -295,7 +309,7 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
     return { status: unconfirmed ? 503 : 409, body: { error: e.message, code: e.code,
       curatorDelivery: unconfirmed ? 'unconfirmed' : 'rejected', contextGraphId: e.contextGraphId } };
   }
-  const lookup = classifySubGraphLookupUnavailable(e);
+  const lookup = classifySubGraphLookupUnavailable(e) ?? classifyOpenPublish(e);
   if (lookup) return lookup;
   const status = ASSERTION_CODE_STATUS.get(e?.code);
   if (status !== undefined) return { status, body: { error: e.message, code: e.code } };
@@ -310,6 +324,19 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
   return { status: invalid ? 400 : 500, body: { error: msg } };
 }
 
+/**
+ * For a route with an answer of its own, such as EPCIS capture: whether the
+ * knowledge-asset write routes answer `e` as a retryable 503, and the
+ * `Retry-After` they send with it. It says nothing of what was already written.
+ */
+export function classifyRetryableUnavailable(e: unknown): { headers?: Record<string, string> } | undefined {
+  if (isRetryableContextGraphAuthorityUnavailableError(e)) {
+    return { headers: { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS } };
+  }
+  const { status, body, headers } = classifyAssertionError(e);
+  return status === 503 && body.retryable === true ? { headers } : undefined;
+}
+
 export function respondAssertionError(res: RequestContext["res"], e: any, context?: PromoteRecoveryContext): void {
   const failure = classifyAssertionError(e, context);
   jsonResponse(res, failure.status, failure.body, undefined, failure.headers);
@@ -320,6 +347,25 @@ export function respondCatalogPublicationAdmissionError(res: RequestContext['res
   if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== CATALOG_PUBLICATION_ADMISSION_CODE) return false;
   jsonResponse(res, 400, { code: CATALOG_PUBLICATION_ADMISSION_CODE, error: error instanceof Error ? error.message : String(error) });
   return true;
+}
+
+function pendingProofGuidance(err: LiftJobPendingChainProofError): string {
+  const clear = `POST /api/publisher/clear-job ${JSON.stringify({ jobId: err.existingJobId, allowPendingTransaction: true })}`
+    + ' as the enqueuing agent or node operator. Without the flag the clear refuses this job.';
+  if (err.blocker?.code === 'recovery_not_configured') switch (err.blocker.lookupUnavailable) {
+    case 'wallet-adapter-missing':
+      return 'Restore the publisher adapter for the recorded signer. If restoration is impossible, '
+        + 'independently check the transaction before using ' + clear;
+    case 'publish-lookup-unsupported':
+      return 'Configure transaction lookup (resolvePublishTransaction) on the recorded signer’s publisher adapter. '
+        + 'If unavailable, independently check the transaction before using ' + clear;
+    default: return 'Restore chain recovery for this publisher.';
+  }
+  if (err.retryable) {
+    return 'Chain recovery re-checks this job every tick. It finalizes mined jobs and requeues provably absent '
+      + 'transactions when safe. If a dropped transaction stays held, check it yourself before using ' + clear;
+  }
+  return "This job's record gives chain recovery no automatic exit. Check the transaction yourself before using " + clear;
 }
 
 /** Only pre-enqueue failures can attest that this request created no job. */
@@ -354,22 +400,12 @@ export function respondAsyncVmPublishError(
   // that can move THIS job (the proof-first dispatcher re-checks it every recover() tick —
   // canonical recognition, or the create-only absence release), so re-submitting converges
   // without an operator; it is still not a deadline — while the chain stays silent the 503
-  // keeps coming. `false` means the record has no automatic exit (a legacy no-nonce create,
-  // an update with no formable recognition question): retrying will 503 forever, and the
-  // by-id clear is the only move.
+  // keeps coming. A held job may need restored runtime wiring or a record-specific remedy.
+  // The typed blocker distinguishes these even if the dispatcher never ran.
   if (err instanceof LiftJobPendingChainProofError) {
     return jsonResponse(res, 503, {
       code: err.code,
-      error: `${err.message}. ${err.retryable
-        ? 'Chain recovery re-checks this job every tick and releases it once the chain can '
-          + 'account for the transaction: if it mined, recovery finalizes this job; if it is '
-          + 'provably absent and this job may safely re-run, recovery puts it back on the '
-          + 'queue. A dropped transaction on a job recovery may not re-run blind stays held '
-          + 'until you check it yourself and clear the job with '
-        : 'This job\'s record gives chain recovery no automatic exit (no provable absence '
-          + 'and no formable recognition), so retrying will not release it. Check the '
-          + 'transaction yourself, then clear the job with '
-      }POST /api/publisher/clear-job {"jobId":"${err.existingJobId}","allowPendingTransaction":true}, as the agent that ENQUEUED that job (an agent's override covers only its own admission lane) or with the node-operator token. Without the flag the clear refuses this job.`,
+      error: `${err.message}. ${pendingProofGuidance(err)}`,
       retryable: err.retryable,
       existingJobId: err.existingJobId,
       // GH#2942 - WHY this job is held (what its record lacks, or whether this node can act on

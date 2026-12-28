@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { DurableSyncResult } from '../dkg-agent-types.js';
+import type { DurableSyncCounters, DurableSyncResult } from '../dkg-agent-types.js';
 import type { DurableSyncAdmissionOutcome } from './requester/admission-boundary.js';
-export type DurableRecoveryDiagnostics = Omit<DurableSyncResult, 'complete'>;
+export type DurableRecoveryDiagnostics = DurableSyncCounters;
 export interface ExactRecoveryActionOutcome {
   readonly diagnostics: DurableRecoveryDiagnostics;
   readonly selection: 'complete' | 'incomplete';
@@ -10,7 +10,7 @@ export interface ExactRecoveryActionOutcome {
 }
 /** Strip lane completion at the action boundary; graph completion belongs to the owner. */
 export function recoveryActionDiagnostics(result: DurableSyncResult): DurableRecoveryDiagnostics {
-  const { complete: _complete, ...diagnostics } = result;
+  const { complete: _complete, notAttempted: _notAttempted, ...diagnostics } = result;
   return diagnostics;
 }
 export function exactRecoveryActionOutcome(

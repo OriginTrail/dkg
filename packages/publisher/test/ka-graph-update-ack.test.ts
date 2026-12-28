@@ -16,6 +16,7 @@ import {
   TypedEventBus,
   createGraphKnowledgeAssetScope,
   decodeStorageACK,
+  decodeUpdateIntent,
   encodeUpdateIntent,
   generateEd25519Keypair,
   isStorageACKDecline,
@@ -71,6 +72,11 @@ const PEER = { toString: () => 'publisher-peer' };
 const UPDATE_TX_HASH = `0x${'42'.padStart(64, '0')}`;
 
 class ProducerUpdateChain extends MockChainAdapter {
+  /** What the update costs at the moment; it goes up as soon as somebody has asked for it. */
+  private price = 1000n;
+  /** The amount the update was sent with. As on the EVM adapter, today's price unless the caller names one. */
+  sentTokenAmount?: bigint;
+
   constructor() {
     super('otp:20430', AUTHOR);
   }
@@ -81,10 +87,12 @@ class ProducerUpdateChain extends MockChainAdapter {
   }
 
   async getUpdateAckDigestFields() {
+    const newTokenAmount = this.price;
+    this.price += 500n;
     return {
       contextGraphId: BigInt(TARGET_CG_ID),
       preUpdateMerkleRootCount: 1n,
-      newTokenAmount: 1000n,
+      newTokenAmount,
       mintAmount: 0n,
       burnTokenIds: [],
     };
@@ -93,6 +101,7 @@ class ProducerUpdateChain extends MockChainAdapter {
   override async updateKnowledgeCollectionV10(
     params: V10UpdateKAParams,
   ): Promise<TxResult> {
+    this.sentTokenAmount = params.boundNewTokenAmount ?? this.price;
     await params.onBroadcast?.({ txHash: UPDATE_TX_HASH });
     return {
       success: true,
@@ -144,6 +153,7 @@ type CapturedUpdateParams = Parameters<V10UpdateACKProvider>[0];
 interface GraphUpdateRun {
   result: PublishResult;
   params: CapturedUpdateParams;
+  sentTokenAmount?: bigint;
   privateRoot?: Uint8Array;
 }
 
@@ -151,6 +161,8 @@ interface RunGraphUpdateOptions {
   publicQuads: Quad[];
   privateQuads?: Quad[];
   fromSharedMemory?: boolean;
+  stageOperation?: boolean;
+  observeRequest?: (wire: Uint8Array) => void;
 }
 
 async function runGraphUpdate(
@@ -158,6 +170,8 @@ async function runGraphUpdate(
     publicQuads,
     privateQuads = [],
     fromSharedMemory = false,
+    stageOperation = false,
+    observeRequest,
   }: RunGraphUpdateOptions,
   receiverStore = new OxigraphStore(),
 ): Promise<GraphUpdateRun> {
@@ -200,7 +214,10 @@ async function runGraphUpdate(
   const handler = createHandler({ store: receiverStore });
   const collector = new ACKCollector({
     gossipPublish: async () => {},
-    sendP2P: async (_peerId, _protocol, data) => handler.updateHandler(data, PEER),
+    sendP2P: async (_peerId, _protocol, data) => {
+      observeRequest?.(data);
+      return handler.updateHandler(data, PEER);
+    },
     getConnectedCorePeers: () => ['core-1'],
     verifyIdentity: async () => true,
     log: () => {},
@@ -246,7 +263,17 @@ async function runGraphUpdate(
   };
 
   let result: PublishResult;
-  if (fromSharedMemory) {
+  if (stageOperation) {
+    const stagedOperation = await publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+      contextGraphId: SOURCE_CG_ID, shareOperationId: 'direct-update',
+      kaUal: UAL, assertionVersion: 2, quads: publicQuads,
+      privateTripleCount: privateQuads.length, privateMerkleRoot: privateRoot,
+      publisherPeerId: 'publisher-peer', agentAddress: AUTHOR,
+    });
+    result = await publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1(KA_ID, {
+      ...commonOptions, privateQuads, stagedOperation,
+    });
+  } else if (fromSharedMemory) {
     await store.insert(publicQuads.map((quad) => ({ ...quad, graph: EXACT_SWM_GRAPH })));
     result = await publisher.updateKnowledgeAssetFromSharedMemory(KA_ID, commonOptions);
   } else {
@@ -262,6 +289,7 @@ async function runGraphUpdate(
   return {
     result,
     params: captured,
+    sentTokenAmount: chain.sentTokenAmount,
     ...(privateRoot === undefined ? {} : { privateRoot }),
   };
 }
@@ -478,6 +506,44 @@ describe('StorageACKHandler graph-scoped updates', () => {
     expect(params.newByteSize).toBe(BigInt(stagingQuads.length));
     expect(new TextDecoder().decode(stagingQuads)).toContain(`<${EXACT_VM_GRAPH}>`);
     expect(new TextDecoder().decode(stagingQuads)).not.toContain(`<${EXACT_SWM_GRAPH}>`);
+  });
+
+  it('sends an update with the amount the Cores signed, also when the price has gone up since', async () => {
+    const { result, params, sentTokenAmount } = await runGraphUpdate({
+      publicQuads: [{ subject: 'urn:entity:producer', predicate: 'urn:p:value', object: '"v2"', graph: '' }],
+    });
+
+    expect(result.status).toBe('confirmed');
+    expect(params.newTokenAmount).toBe(1000n);
+    expect(sentTokenAmount).toBe(1000n);
+  });
+
+  it('confirms a staged /api/update on an empty core without forwarding the private partition', async () => {
+    // Mirror agent.update: the local immutable operation is the source, not
+    // the receiving core's SWM (which the previous publish drained).
+    const subject = 'urn:bob';
+    const requests: Buffer[] = [];
+    const { result, params, privateRoot } = await runGraphUpdate({
+      stageOperation: true,
+      publicQuads: [{ subject, predicate: 'urn:name', object: '"Bob"', graph: '' }],
+      privateQuads: [
+        { subject, predicate: 'urn:email', object: '"bob@secret.test"', graph: '' },
+        { subject, predicate: 'urn:phone', object: '"555-PRIVATE"', graph: '' },
+      ],
+      observeRequest: wire => requests.push(Buffer.from(wire)),
+    });
+    expect(result.status).toBe('confirmed');
+    expect(params.privateMerkleRoot).toEqual(privateRoot);
+    expect(params.privateTripleCount).toBe(2);
+    expect(requests.length).toBeGreaterThan(0);
+    for (const wire of requests) {
+      // The receiving core records the count it is sent, not the publisher's own.
+      expect(decodeUpdateIntent(wire)).toMatchObject({ publicTripleCount: 1, privateTripleCount: 2 });
+      expect(wire.includes('urn:name')).toBe(true);
+      for (const term of ['urn:email', 'urn:phone', 'bob@secret.test', '555-PRIVATE']) {
+        expect(wire.includes(term)).toBe(false);
+      }
+    }
   });
 
   it('inlines an exact-limit public-only graph update', async () => {

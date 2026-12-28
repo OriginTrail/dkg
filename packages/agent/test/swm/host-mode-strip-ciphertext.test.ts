@@ -117,7 +117,8 @@ describe('OT-RFC-49 WS-A — host-mode private-ciphertext strip', () => {
 
   afterEach(async () => {
     await Promise.all(agents.splice(0).map((a) => a.stop().catch(() => {}).then(() => a.store.close().catch(() => {}))));
-    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+    // Subscribing records it in the host store in the background, which may still write then.
+    await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true, maxRetries: 5 })));
   });
 
   /** A core with a host-mode store installed. `strip` toggles the WS-A flag;

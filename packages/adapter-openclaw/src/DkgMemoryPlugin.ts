@@ -216,7 +216,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
         'Returning empty result set for this call; lazy re-probe has been scheduled by the resolver, ' +
         'so the next search after the probe lands will proceed normally.',
       );
-      return { hits: [] };
+      return { hits: [], note: 'Nothing was searched: the node\'s agent address is not known yet. Ask again in a moment.' };
     }
 
     const keywords = query.toLowerCase().split(/\s+/).filter(k => k.length >= 2);

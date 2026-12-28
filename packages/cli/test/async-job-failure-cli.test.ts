@@ -9,6 +9,7 @@ import { Command } from 'commander';
 import { ApiClient, DaemonOutcomeUnknownError } from '../src/api-client.js';
 import { registerKnowledgeAssetCommand } from '../src/commands/knowledge-asset.js';
 import { registerPublisherCommand } from '../src/commands/publisher.js';
+import { assertOneShotShareComplete } from '../src/commands/knowledge-asset-render.js';
 
 const INDETERMINATE = {
   code: 'PROMOTE_ADMISSION_UNAVAILABLE',
@@ -162,5 +163,29 @@ describe('async share and publish commands on failure (#3574)', () => {
       '  Existing job:      lift-job-6',
       '  Follow:            dkg publisher job lift-job-6 (read this job before you run publish-async again)',
     ]);
+  });
+});
+
+describe('dkg ka create --share when the answer carries the share job of a failed share call', () => {
+  const answer = { swmShared: undefined, publishReady: false, errors: [{ phase: 'swm-share', error: 'refused' }] };
+  const failure = (job: Record<string, unknown>) => () => assertOneShotShareComplete({ ...answer, ...job }, 'notes', 'team');
+
+  it('says that a completed job has shared the asset', () => {
+    expect(failure({ recoveryState: 'completed', recoveryJobId: 'promote-1' })).toThrow(
+      'phase=swm-share refused. The node reports share job promote-1 as completed, so the asset is in Shared Working Memory: do not create it again',
+    );
+  });
+
+  it('names a job that has to be looked at, and how to look', () => {
+    expect(failure({ recoveryState: 'inspection-required', recoveryJobId: 'promote-1' })).toThrow(
+      'phase=swm-share refused. The share is not confirmed, share job promote-1 is inspection-required, and a share of this name is refused '
+        + 'until that job is recovered: look at it with dkg ka share-job promote-1, remove the cause, then run dkg ka recover-share-job promote-1. '
+        + 'If that is refused, as after a partial promote, check what reached Shared Working Memory before you share the content under another name. '
+        + 'Do not create the asset again under this name',
+    );
+  });
+
+  it('adds nothing to a failed share without a recovery state', () => {
+    expect(failure({})).toThrow(/phase=swm-share refused$/);
   });
 });

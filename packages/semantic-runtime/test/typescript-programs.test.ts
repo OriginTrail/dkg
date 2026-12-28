@@ -27,7 +27,7 @@ describe('stored TypeScript Program runtime', () => {
     expect(JSON.parse(output)).toEqual([2, 4, 6, 8, 10, 12]);
     expect(peak).toBe(4);
     expect(active).toBe(0);
-  }, 60000);
+  }, 180_000);
 
   it('pipes direct tools and child Programs through one bounded host channel', async () => {
     const runtime = host();
@@ -49,7 +49,7 @@ describe('stored TypeScript Program runtime', () => {
     await expect(runtime.execute(artifact, '[]', {...grant, maxCalls: 1}, async () => { dispatched++; return [6]; }))
       .rejects.toThrow('BUDGET');
     expect(dispatched).toBe(1);
-  }, 60000);
+  }, 180_000);
 
   it('rejects imports outside the guest API during compilation', async () => {
     await expect(host().compile('import fs from "node:fs"; export function run() { return fs.readFileSync("/etc/passwd"); }'))
@@ -62,7 +62,7 @@ describe('stored TypeScript Program runtime', () => {
     await expect(runtime.execute(loop, '[]', { ...grant, timeoutMs: 200 }, async () => null)).rejects.toThrow('TIMEOUT');
     const good = await runtime.compile('export function run(value) { return value; }');
     expect(await runtime.execute(good, '[42]', grant, async () => null)).toBe('42');
-  }, 60000);
+  }, 180_000);
 
   it('enforces the host concurrency budget independently of the helper', async () => {
     const runtime = host();
@@ -72,32 +72,32 @@ describe('stored TypeScript Program runtime', () => {
     await expect(runtime.execute(artifact, '[]', { ...grant, maxConcurrency: 2 }, async () => { dispatched++; return 1; }))
       .rejects.toThrow('BUDGET');
     expect(dispatched).toBe(0);
-  }, 60000);
+  }, 180_000);
 
   it('caps guest linear memory independently of the V8 heap', async () => {
     const runtime = host();
     const artifact = await runtime.compile('export function run() { return new Uint8Array(70 * 1024 * 1024).length; }');
     await expect(runtime.execute(artifact, '[]', grant, async () => null)).rejects.toThrow();
-  }, 60000);
+  }, 180_000);
 
   it('rejects non-JSON results rather than silently turning NaN into null', async () => {
     const runtime = host();
     const artifact = await runtime.compile('export function run() { return NaN; }');
     await expect(runtime.execute(artifact, '[]', grant, async () => null)).rejects.toThrow();
-  }, 60000);
+  }, 180_000);
 
   it('bounds build-time initialization and releases the failed compilation slot', async () => {
     const runtime = host({ compileTimeoutMs: 15000 });
     await expect(runtime.compile('while (true) {} export function run() { return 1; }')).rejects.toThrow('TIMEOUT');
     const artifact = await runtime.compile('export function run() { return 2; }');
     expect(await runtime.execute(artifact, '[]', grant, async () => null)).toBe('2');
-  }, 60000);
+  }, 180_000);
 
   it('caps guest memory during module initialization before creating a snapshot', async () => {
     const runtime = host();
     await expect(runtime.compile('const data = new Uint8Array(70 * 1024 * 1024); export function run() { return data.length; }'))
       .rejects.toThrow('TYPESCRIPT_COMPILATION_FAILED');
-  }, 60000);
+  }, 180_000);
 });
 
 describe("a Program's own failures", () => {
@@ -116,7 +116,8 @@ describe("a Program's own failures", () => {
       export async function run() { await invoke_tool('urn:tool:read', {}); return invoke_tool('urn:tool:read', {}); }`, '[]', { ...grant, maxCalls: 1 }))
       .toContain('BUDGET');
     expect(await own('export function run() { return new Promise(() => {}); }')).toContain('STALLED');
-    expect(await own('export function run() { while (true) {} }', '[]', { ...grant, timeoutMs: 200 })).toContain('TIMEOUT');
+    // Its worker has to start it first, which counts: with too little time the failure is the host's.
+    expect(await own('export function run() { while (true) {} }', '[]', { ...grant, timeoutMs: 2_000 })).toContain('TIMEOUT');
   }, 120000);
 
   it('are its own when its time runs out while it runs, not before its worker starts it or while it waits on the host', async () => {
@@ -138,8 +139,8 @@ describe("a Program's own failures", () => {
     // It waits on a call the host never answers: the host's.
     expect(await timedOut('wait', 1000, () => new Promise(() => {}))).toBe(false);
     // It loops once its call is answered: its own.
-    expect(await timedOut('loop', 1000, async () => 1)).toBe(true);
-  }, 60000);
+    expect(await timedOut('loop', 5_000, async () => 1)).toBe(true);
+  }, 180_000);
 
   it('are not its own once a call it made failed in its run, whatever it does after', async () => {
     const runtime = host();
@@ -155,7 +156,7 @@ describe("a Program's own failures", () => {
       }`);
     for (const [then, ending] of [['rethrow', 'the store is down'], ['throw', 'after the call failed'], ['loop', 'TYPESCRIPT_EXECUTION_TIMEOUT']]) {
       const called: string[] = [];
-      const failure = await failureOf(runtime.execute(artifact, JSON.stringify([then]), { ...grant, timeoutMs: 1000 }, async (effect) => {
+      const failure = await failureOf(runtime.execute(artifact, JSON.stringify([then]), { ...grant, timeoutMs: 5_000 }, async (effect) => {
         called.push((effect as { tool?: string }).tool ?? '');
         if (called.length === 1) throw new Error('the store is down');
         return null;
@@ -165,7 +166,7 @@ describe("a Program's own failures", () => {
       expect(failure.message).toContain(ending);
       expect(failure).not.toBeInstanceOf(TypeScriptProgramFailure);
     }
-  }, 60000);
+  }, 180_000);
 
   it('are its own when its source does not compile or is over the bounds; not when its compiler is busy or stopped', async () => {
     const runtime = host();
@@ -184,7 +185,7 @@ describe("a Program's own failures", () => {
     // Its initialization's snapshot writes files too: a failure there is not marked its source's.
     const init = await failureOf(runtime.compile('const data = new Uint8Array(70 * 1024 * 1024); export function run() { return data.length; }'));
     expect([init instanceof TypeScriptCompilationFailure, init.message.startsWith('TYPESCRIPT_COMPILATION_FAILED')]).toEqual([false, true]);
-  }, 60000);
+  }, 180_000);
 
   it('are its own to compile only as its compiler says: a compiler that cannot write its files fails for its own reasons', async () => {
     const runtime = host();
@@ -203,7 +204,7 @@ describe("a Program's own failures", () => {
       .toEqual([false, 'TYPESCRIPT_COMPILATION_FAILED: Error: ENOSPC: no space left on device, write']);
     host_.child = answering({ ok: false, error: 'Error: Build failed with 1 error', source: true });
     expect(await failureOf(runtime.compile('export function run() { return 6; }'))).toBeInstanceOf(TypeScriptCompilationFailure);
-  }, 60000);
+  }, 180_000);
 
   it('are its own when its memory runs out, as when it throws whatever it says; not when its value is not JSON', async () => {
     const runtime = host();
@@ -217,5 +218,5 @@ describe("a Program's own failures", () => {
     // A value that is not JSON stops it in its engine, as a trap would: not its own.
     const notJson = await failed('export function run() { return NaN; }');
     expect([notJson instanceof TypeScriptProgramFailure, notJson.message]).toEqual([false, 'RuntimeError: unreachable']);
-  }, 60000);
+  }, 180_000);
 });

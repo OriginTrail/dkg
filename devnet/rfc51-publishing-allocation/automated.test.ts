@@ -37,9 +37,10 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
+import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
 
 const REPO_ROOT = resolve(__dirname, '../..');
-const RPC = 'http://127.0.0.1:8545';
+const RPC = devnetRpc();
 const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 
 interface DevnetNode {

@@ -549,7 +549,7 @@ describe('RFC-64 finalized VM agent precommit', () => {
   });
 
   it('refuses the heads of a graph for ten minutes after its chain read ran out of time', async () => {
-    const start = performance.now();
+    const start = Math.ceil(performance.now()); // A whole number: fractions round, and 10 minutes later would come out short.
     let clockAhead = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => start + clockAhead);
     let readTakesMs = 1_000;
@@ -594,7 +594,7 @@ describe('RFC-64 finalized VM agent precommit', () => {
   });
 
   it('takes the next list of a graph after a long read that found an asset missing from the list', async () => {
-    const start = performance.now();
+    const start = Math.ceil(performance.now());
     let clockAhead = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => start + clockAhead);
     const fixture = finalizedChainFixture();

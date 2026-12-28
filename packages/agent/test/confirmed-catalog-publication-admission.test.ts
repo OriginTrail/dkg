@@ -34,7 +34,7 @@ function fixture(enabled = true) {
   const entered = vi.fn(() => { throw new Error('publication preparation entered'); });
   const submit = vi.fn(); const sign = vi.fn(); const consume = vi.fn(); const reserve = vi.fn();
   const agent = Object.assign(Object.create(DKGAgent.prototype), {
-    config: confirmedPublicationCatalogConfigV1(enabled), resolveFinalizedAssertionPublishAuthor: entered,
+    localAgents: new Map(), config: confirmedPublicationCatalogConfigV1(enabled), resolveFinalizedAssertionPublishAuthor: entered,
     store: { query: entered, insert: consume },
     publisher: { publish: submit, update: submit, clearSwmShareComplete: consume, reserveKaId: reserve },
     chain: { publishToContextGraph: submit, updateKnowledgeAsset: submit },

@@ -106,21 +106,20 @@ export interface StartDaemonOpts {
   env?: Record<string, string | undefined>;
   /** Seed durable daemon state after config/wallet setup but before process start. */
   prepareHome?: (home: string) => Promise<void>;
+  /**
+   * An existing folder to use as the node's home instead of a new temporary one, for example on a file system of its
+   * own. One that already holds a config.json is a stopped node: it starts again as it is, and nothing is seeded. A
+   * start that fails leaves the folder there.
+   */
+  home?: string;
 }
 
-/** Boot a real edge daemon against the shared Hardhat node and wait for readiness. */
-export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveDaemon> {
-  if (!existsSync(CLI_ENTRY)) {
-    throw new Error(
-      `CLI not built at ${CLI_ENTRY}. Run "pnpm --filter @origintrail-official/dkg build" first.`,
-    );
-  }
-  const authEnabled = opts.authEnabled ?? true;
-  const home = await mkdtemp(join(tmpdir(), 'dkg-live-daemon-'));
-  // The daemon owns both ephemeral binds. Its private home supplies readiness
-  // evidence, so an unrelated HTTP listener cannot satisfy our startup check.
-  const apiPort = 0;
-  const listenPort = 0;
+/** Write the config and the wallets of a new node into `home`. */
+async function seedHome(
+  home: string,
+  opts: StartDaemonOpts,
+  { apiPort, listenPort }: { apiPort: number; listenPort: number },
+): Promise<void> {
   const defaultChain = Object.prototype.hasOwnProperty.call(opts.extraConfig ?? {}, 'chain')
     ? { type: 'mock' as const }
     : (() => {
@@ -143,7 +142,7 @@ export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveD
       apiHost: '127.0.0.1',
       nodeRole: 'edge',
       relay: 'none',
-      auth: { enabled: authEnabled },
+      auth: { enabled: opts.authEnabled ?? true },
       store: { backend: 'oxigraph-worker', options: { path: join(home, 'store.nq') } },
       chain: defaultChain,
       ...(opts.publisherEnabled ? { publisher: { enabled: true } } : {}),
@@ -170,6 +169,24 @@ export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveD
   }
 
   await opts.prepareHome?.(home);
+}
+
+/** Boot a real edge daemon against the shared Hardhat node and wait for readiness. */
+export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveDaemon> {
+  if (!existsSync(CLI_ENTRY)) {
+    throw new Error(
+      `CLI not built at ${CLI_ENTRY}. Run "pnpm --filter @origintrail-official/dkg build" first.`,
+    );
+  }
+  const authEnabled = opts.authEnabled ?? true;
+  const home = opts.home ?? await mkdtemp(join(tmpdir(), 'dkg-live-daemon-'));
+  // The daemon owns both ephemeral binds. Its private home supplies readiness
+  // evidence, so an unrelated HTTP listener cannot satisfy our startup check.
+  const apiPort = 0;
+  const listenPort = 0;
+  if (!existsSync(join(home, 'config.json'))) await seedHome(home, opts, { apiPort, listenPort });
+  // The port of a run before this one says nothing about the daemon started here.
+  await rm(join(home, 'api.port'), { force: true });
 
   const childEnv: Record<string, string | undefined> = {
     ...process.env,
@@ -228,7 +245,7 @@ export async function startLiveDaemon(opts: StartDaemonOpts = {}): Promise<LiveD
     return daemon;
   } catch (error) {
     await owner.stop();
-    await rm(home, { recursive: true, force: true });
+    if (!opts.home) await rm(home, { recursive: true, force: true });
     throw error;
   }
 }

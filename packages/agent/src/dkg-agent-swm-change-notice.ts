@@ -20,6 +20,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { coreHostedOwnerPeerIds } from './core-hosted-definition.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import { askBackForLists } from './internal/ask-back-for-lists.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { rfc64UnregisteredAuthorityOwnerV1 } from './rfc64/unregistered-authority-transport-v1.js';
 import { RFC64_PUBLIC_CATALOG_ANNOUNCE_MAX_PEERS_V1 } from './rfc64/catalog-peers-v1.js';
@@ -278,14 +279,19 @@ export class SwmChangeNoticeMethods extends DKGAgentBase {
    * Where a catalog-head replay request records its peer: the graph's
    * followers. A peer the request made a follower goes to the notifier, which
    * tells it of a recent change it may lack (after this node restarted, say).
+   * A peer that refused this node's own request is asked again.
    */
   swmCatalogHeadReplayFollowerPortsV1(this: DKGAgent): {
     readonly followers: SharedMemoryFollowers;
     readonly onNewFollower: (contextGraphId: string, peerId: string) => void;
+    readonly onAsked: (contextGraphId: string, peerId: string) => void;
   } {
     return {
       followers: sharedMemoryFollowersOf(this),
       onNewFollower: (contextGraphId, peerId) => this.swmChangeNotifierV1().afterNewFollower(contextGraphId, peerId),
+      onAsked: (contextGraphId, peerId) => {
+        askBackForLists(this, this.rfc64BackgroundWorkDispatcherV1, contextGraphId, peerId);
+      },
     };
   }
 

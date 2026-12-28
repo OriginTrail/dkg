@@ -50,7 +50,12 @@ export function isSwmAuthorInventoryErrorV1(
 
 export type SwmAuthorInventoryMutationV1 =
   | { readonly kind: 'upsert'; readonly row: SwmAuthorInventoryRowV1 }
-  | { readonly kind: 'remove'; readonly kaUal: SwmAuthorInventoryRowV1['kaUal'] };
+  | {
+      readonly kind: 'remove';
+      readonly kaUal: SwmAuthorInventoryRowV1['kaUal'];
+      /** Flat inventories only: further rows that go in the same successor. */
+      readonly moreKaUals?: readonly SwmAuthorInventoryRowV1['kaUal'][];
+    };
 
 export interface CompareAndSwapSwmAuthorInventoryInputV1 {
   readonly snapshot: LocalSwmInventorySnapshot;

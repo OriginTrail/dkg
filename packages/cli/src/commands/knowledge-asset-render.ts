@@ -26,7 +26,7 @@ export function assertSharePromotedContent(result: KnowledgeAssetShareResponse, 
 
 export function assertOneShotShareComplete(result: KnowledgeAssetCreateResponse, name: string, contextGraphId: string): void {
   const prefix = `Knowledge asset create/share completed partially for "${name}" in ${contextGraphId}`;
-  assertNoLifecycleErrors(result, prefix);
+  assertNoLifecycleErrors(result, prefix, shareJobNote(result));
   if (result.swmShared !== true) {
     throw new Error(`${prefix}: missing swmShared:true. Retry with dkg ka share after inspecting the draft`);
   }
@@ -54,10 +54,25 @@ export function assertPublishComplete(result: KnowledgeAssetPublishResponse, nam
   }
 }
 
-function assertNoLifecycleErrors(result: { errors?: unknown }, prefix: string): void {
+/** A share can report an error although its job completed, or leave a job that has to be looked at. */
+function shareJobNote({ recoveryState: state, recoveryJobId: job }: KnowledgeAssetCreateResponse): string {
+  if (state !== 'completed' && state !== 'inspection-required') return '';
+  const named = typeof job === 'string' ? `share job ${job}` : "the share's job";
+  if (state === 'completed') {
+    return `. The node reports ${named} as completed, so the asset is in Shared Working Memory: do not create it again`;
+  }
+  const recover = typeof job === 'string'
+    ? ` and a share of this name is refused until that job is recovered: look at it with dkg ka share-job ${job}, remove the cause, `
+      + `then run dkg ka recover-share-job ${job}. If that is refused, as after a partial promote, check what reached Shared Working `
+      + 'Memory before you share the content under another name. Do'
+    : ': do';
+  return `. The share is not confirmed, ${named} is ${state},${recover} not create the asset again under this name`;
+}
+
+function assertNoLifecycleErrors(result: { errors?: unknown }, prefix: string, note = ''): void {
   const errors = Array.isArray(result.errors) ? result.errors : [];
   if (errors.length > 0) {
-    throw new Error(`${prefix}: ${errors.map(formatLifecycleDetail).join('; ')}`);
+    throw new Error(`${prefix}: ${errors.map(formatLifecycleDetail).join('; ')}${note}`);
   }
 }
 

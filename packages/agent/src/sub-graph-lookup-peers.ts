@@ -99,13 +99,18 @@ async function publicGraphOwnerWallet(agent: SubGraphLookupPeersAgent, contextGr
   return await holdsAuthoritativePublicDefinitionV1(agent.store, contextGraphId).catch(() => false) ? wallet : undefined;
 }
 
-/**
- * The nodes this node's agent registry lists for `wallet`, connected ones
- * first, then the newest. An entry is the listed node's own word. That is
- * enough here: it only decides who is asked, and any peer may serve a
- * registration.
- */
+/** The first {@link SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES} of {@link listedNodesOfWallet}. */
 export async function ownerNodesByWallet(agent: SubGraphLookupPeersAgent, wallet: string, signal: AbortSignal): Promise<string[]> {
+  return (await listedNodesOfWallet(agent, wallet, signal)).slice(0, SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES);
+}
+
+/**
+ * The nodes this node's agent registry lists for `wallet`, never this one:
+ * connected ones first, then the newest. An entry is the listed node's own
+ * word. That is enough here: it only decides who is asked, and any peer may
+ * serve a registration.
+ */
+export async function listedNodesOfWallet(agent: SubGraphLookupPeersAgent, wallet: string, signal: AbortSignal): Promise<string[]> {
   const connected = connectedPeerIds(agent);
   try {
     const listed = await agent.discovery.findCurrentAgentPeerIds(wallet, {
@@ -115,7 +120,7 @@ export async function ownerNodesByWallet(agent: SubGraphLookupPeersAgent, wallet
     return [
       ...others.filter((peerId) => connected.has(peerId)),
       ...others.filter((peerId) => !connected.has(peerId)),
-    ].slice(0, SUB_GRAPH_RESOLUTION_MAX_OWNER_NODES);
+    ];
   } catch {
     throwIfOperationAborted(signal);
     return [];

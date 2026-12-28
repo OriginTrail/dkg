@@ -2,6 +2,7 @@ import { Logger, createOperationContext, currentAsyncAdmissionDiagnosticContext 
 import { isStoreOperationTimeoutError, isStoreSchedulerBusyError, type TripleStore } from '@origintrail-official/dkg-storage';
 import { hasUnfinishedBoundObligation, storedPromoteLaneScope } from './async-promote-ownership.js';
 import { PromoteJobConflictError, type PromoteJob, type PromoteRequest } from './async-promote-queue-types.js';
+import { storageShortageCode, withStorageShortage } from './storage-shortage.js';
 import { ACTIVE_PROMOTE_STATES, promoteLaneConflictScope, promoteLaneScopesConflict, uniquenessKey } from './async-promote-queue-utils.js';
 
 export type PromoteAdmissionPhase = 'lock' | 'graph' | 'conflict' | 'persist';
@@ -23,7 +24,7 @@ export class PromoteAdmissionError extends Error {
   readonly retryable = true;
   readonly evidence: PromoteAdmissionEvidence;
   constructor(evidence: PromoteAdmissionEvidence, cause?: unknown) {
-    super('Async share admission could not be confirmed', { cause });
+    super(withStorageShortage('Async share admission could not be confirmed', storageShortageCode(cause)), { cause });
     if (evidence.admissionOutcome === 'indeterminate') {
       if (evidence.phase !== 'persist' || typeof evidence.jobId !== 'string' || !evidence.jobId) {
         throw new TypeError('Indeterminate admission requires a persistence job ID');

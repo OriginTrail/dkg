@@ -5,6 +5,63 @@
   "description": "Connects a local OpenClaw agent to a DKG V10 node for node-backed chat, memory, and agent-network capabilities.",
   "kind": "memory",
   "channels": ["dkg-ui"],
+  "contracts": {
+    "tools": [
+      "dkg_status",
+      "dkg_wallet_balances",
+      "dkg_list_context_graphs",
+      "dkg_context_graph_create",
+      "dkg_context_graph_invite",
+      "dkg_participant_add",
+      "dkg_participant_remove",
+      "dkg_participant_list",
+      "dkg_join_request_list",
+      "dkg_join_request_approve",
+      "dkg_join_request_reject",
+      "dkg_subscribe",
+      "dkg_query",
+      "dkg_query_catalog_list",
+      "dkg_query_catalog_run",
+      "dkg_query_catalog_save",
+      "dkg_find_agents",
+      "dkg_send_message",
+      "dkg_read_messages",
+      "dkg_invoke_skill",
+      "dkg_knowledge_asset_create",
+      "dkg_knowledge_asset_write",
+      "dkg_knowledge_asset_finalize",
+      "dkg_knowledge_asset_share",
+      "dkg_knowledge_asset_publish",
+      "dkg_knowledge_asset_pull_from",
+      "dkg_knowledge_asset_discard",
+      "dkg_knowledge_asset_import_file",
+      "dkg_knowledge_asset_query",
+      "dkg_knowledge_asset_import_artifact_resolve",
+      "dkg_knowledge_asset_import_artifact_read_markdown",
+      "dkg_knowledge_asset_semantic_enrichment_write",
+      "dkg_knowledge_asset_history",
+      "dkg_sub_graph_create",
+      "dkg_sub_graph_list",
+      "memory_search",
+      "dkg_marketplace_services",
+      "dkg_marketplace_buy",
+      "dkg_marketplace_call",
+      "dkg_marketplace_budget"
+    ]
+  },
+  "channelConfigs": {
+    "dkg-ui": {
+      "label": "DKG UI",
+      "description": "Chat with this OpenClaw agent from the DKG Node UI.",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "enabled": { "type": "boolean", "description": "Enable DKG UI to OpenClaw chat bridge" },
+          "port": { "type": "number", "description": "Bridge port. dkg openclaw setup keeps it equal to plugins.entries.adapter-openclaw.config.channel.port, which the adapter reads." }
+        }
+      }
+    }
+  },
   "configSchema": {
     "type": "object",
     "properties": {

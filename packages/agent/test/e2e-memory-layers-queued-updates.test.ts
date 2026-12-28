@@ -22,7 +22,7 @@ import {
   knowledgeAssetLayerGraphUri,
   MemoryLayer,
 } from '@origintrail-official/dkg-core';
-import { DKGAgent, agents, createAgent, ENTITY_BASE } from './_helpers/memory-layers.js';
+import { DKGAgent, agents, createAgent, ENTITY_BASE, expectPublishedNames, reopenEmpty } from './_helpers/memory-layers.js';
 
 describe('queued named KA UPDATE retry [GH#2482]', () => {
   type RetryCase = {
@@ -95,7 +95,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
     await agent.assertion.promote(cg, name);
     expect((await agent.publishFromFinalizedAssertion(cg, name)).status).toBe('confirmed');
 
-    await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+    await reopenEmpty(agent, cg, name);
     await agent.assertion.write(cg, name, [
       { subject: root, predicate: 'http://schema.org/name', object: '"v2"' },
     ]);
@@ -263,6 +263,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
         memoryLayer: MemoryLayer.VerifiableMemory,
         vmCurrentAssertion: fixture.intent.sealMerkleRoot.slice(2),
       });
+      await expectPublishedNames(fixture.agent, fixture.cg, fixture.root, ['"v2"']);
       // Successful finalization consumes the SWM head and its operation metadata;
       // the immutable queue request remains available as the completed job record.
       expect(await resolvePublishedKnowledgeAssetWorkspaceHead({
@@ -354,6 +355,8 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       const scope = createGraphKnowledgeAssetScope(newerIntent.kaUal!, newerIntent.assertionVersion!);
       const kaId = (BigInt(scope.agentAddress) << 96n) | BigInt(scope.kaNumber);
       expect(await (agent as any).chain.getMerkleRootCount(kaId)).toBe(2n);
+      // The newer draft was opened from the abandoned one and added a statement to it.
+      await expectPublishedNames(agent, cg, root, ['"newer than the abandoned draft"', '"v2"']);
     });
   }, 240_000);
 
@@ -430,6 +433,7 @@ describe('queued named KA UPDATE retry [GH#2482]', () => {
       expect(finalized?.status, JSON.stringify(finalized?.failure)).toBe('finalized');
       expect(dispatch).toHaveBeenCalledOnce();
       expect(await vmObjects()).toEqual(['"public C"']);
+      await expectPublishedNames(agent, cg, root, ['"public C"']);
 
       // Re-opening the published version yields the replacement's private payload only.
       await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });

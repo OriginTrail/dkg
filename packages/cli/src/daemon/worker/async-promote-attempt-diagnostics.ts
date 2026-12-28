@@ -2,7 +2,7 @@ import type {
   ContextGraphAuthorityFailureSite,
   RegisteredContextGraphAuthorityUnavailableReason,
 } from '@origintrail-official/dkg-agent';
-import { getPromoteSwmCommit, jobFailureText, type PromoteJob } from '@origintrail-official/dkg-publisher';
+import { getPromoteSwmCommit, jobFailureText, storageShortageCode, type PromoteJob } from '@origintrail-official/dkg-publisher';
 import { isStoreOperationTimeoutError, isStoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { diagnosticPromoteStage } from '../promote-stage-diagnostics.js';
 import {
@@ -198,7 +198,8 @@ export function logPromoteAttemptFailure(input: {
     const authoritySite = safePromoteAuthorityToken(cause, 'site', SAFE_PROMOTE_AUTHORITY_SITES);
     const storeFailure = safePromoteStoreFailure(input.err) ?? safePromoteStoreFailure(cause);
     const authorityOrigin = safePromoteAuthorityOrigin(cause);
-    const causeCode = safePromoteRetryCauseCode(cause);
+    // A lack of room is named wherever it sits in the chain: a commit tail can wrap another one.
+    const causeCode = safePromoteRetryCauseCode(cause) ?? storageShortageCode(input.err);
     input.log(
       `[async-promote-worker] ${JSON.stringify({
         event: 'async_promote_attempt_failed',

@@ -296,16 +296,9 @@ describe('Access Protocol', () => {
     const { nodeA, nodeB } = await setupTwoNodes();
 
     const storeA = new OxigraphStore();
-    const { result, bus } = await publishWithPrivate(storeA, { publisherPeerId: nodeA.peerId });
+    const { result, bus } = await publishWithPrivate(storeA, { publisherPeerId: nodeB.peerId, accessPolicy: 'ownerOnly' });
 
     const kaUal = `${result.ual}/1`;
-    const kcUal = result.ual;
-    const metaGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/_meta`;
-
-    await storeA.insert([
-      { subject: kcUal, predicate: 'http://dkg.io/ontology/accessPolicy', object: '"ownerOnly"', graph: metaGraph },
-      { subject: kcUal, predicate: 'http://dkg.io/ontology/publisherPeerId', object: `"${nodeB.peerId}"`, graph: metaGraph },
-    ]);
 
     const accessHandler = new AccessHandler(storeA, bus);
     const routerA = new ProtocolRouter(nodeA);
@@ -355,7 +348,7 @@ describe('Access Protocol', () => {
     const accessResult = await accessClient.requestAccess(nodeA.peerId, kaUal);
 
     expect(accessResult.granted).toBe(false);
-    expect(accessResult.rejectionReason).toContain('owner identity missing');
+    expect(accessResult.rejectionReason).toContain('no access record');
   }, 20000);
 
   it('denies ownerOnly access when owner identity is missing', async () => {

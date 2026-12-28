@@ -53,6 +53,8 @@ export interface OrdinarySharedMemorySyncLane {
 export type SyncOnConnectPeerOutcome =
   | {
       reconcilerDisposition: 'clear';
+      /** Partial progress cannot certify the entire requested scope. */
+      partial?: true;
       fresh: boolean;
       progress: boolean;
     }
@@ -482,6 +484,9 @@ async function runSessionSyncOnConnect(
     }
     const retryRequired = sawBackoffWorthyFailure
       || (sawFailedPhase && !madeProgress);
+    // An access denial alone clears peer backoff without earning progress.
+    // A committed but incomplete prefix cannot retire a pending graph retry.
+    const partial = sawFailedPhase || (sawExplicitIncompleteDurableResult && madeProgress);
     const recordsPeerAccounting = madeProgress || retryRequired || cleanDurableRound || sawDeniedPhase;
     if (recordsPeerAccounting) {
       context.onSyncAccounting?.(
@@ -494,6 +499,7 @@ async function runSessionSyncOnConnect(
             }
           : {
               reconcilerDisposition: 'clear',
+              ...(partial ? { partial: true as const } : {}),
               fresh: !sawDeniedPhase && !sawFailedPhase && cleanDurableRound,
               progress: madeProgress,
             },

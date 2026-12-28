@@ -370,7 +370,7 @@ type Step = 'progress' | 'meta' | 'missing' | 'done';
  * taken comes back deferred, as the admission defers it; a slice that takes it
  * holds it until the test releases the slice.
  */
-function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readonly string[]; stop?: AbortSignal } = {}) {
+function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readonly string[]; stop?: AbortSignal; catalog?: () => boolean | Promise<boolean> } = {}) {
   const outOfScope = new Set<string>();
   const { clock, advance } = manualClock();
   const store = new MemorySyncCheckpointStore();
@@ -388,6 +388,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
 
   const dependencies = (graph: string): DurableRecoveryRunnerDependencies => ({
     checkpointStore: store,
+    graphRoundRefusal: async () => await options.catalog?.() ? 'catalog-authoritative' as const : undefined,
     isRunning: () => true,
     resolvePreferredPeerId: async () => undefined,
     connectRequestedPeer: async () => {},
@@ -465,11 +466,12 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
 }
 
 /** One owner: its first slice leaves a missing asset to it, its exact request comes back as `exact`, and any later slice completes the graph. */
-async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
+async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome, disableAfterSlice = false) {
   const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
   const slices: Array<{ peerId: string; ownerFetchesMissingAssets?: boolean }> = [];
   const warnings: string[] = [];
   let exactRequests = 0;
+  const assets: string[] = [];
   const execution = await runner.run({ contextGraphId: 'g', dependencies: {
     checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
     connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
@@ -481,10 +483,11 @@ async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
         ? { result: createIncompleteDurableSyncResult(), decision: { strategy: 'exact-missing', batches: [[ASSET]] } }
         : { result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } });
     },
-    executeExactSlice: async () => { exactRequests += 1; return exact; },
+    graphRoundRefusal: async () => disableAfterSlice && slices.length > 0 ? 'durable-disabled' : undefined,
+    executeExactSlice: async (_peer, batch) => { exactRequests += 1; assets.push(...batch); return exact; },
     logDebug: () => {}, logInfo: () => {}, logWarn: (message) => { warnings.push(message); },
   } });
-  return { execution, slices, warnings, exactRequests, health: peerHealth(runner, 'g', PEERS[0]!) };
+  return { execution, slices, warnings, exactRequests, assets, health: peerHealth(runner, 'g', PEERS[0]!) };
 }
 
 describe('durable recovery under local backpressure', () => {
@@ -508,6 +511,63 @@ describe('durable recovery under local backpressure', () => {
     expect(removed.every(graph => !node.turns.isDeferred(graph))).toBe(true);
     expect(node.attempts.filter(attempt => attempt.graph.startsWith('removed-'))).toHaveLength(removed.length);
     expect(node.warnings).toEqual([]);
+  });
+
+  it('returns catalog ownership to a foreground joiner while the slot stays occupied', async () => {
+    let catalog = false;
+    const node = oneSlotNode({ g: ['done'] }, { catalog: () => catalog });
+    node.takeSlot();
+    expect((await node.run('g', [PEERS[0]])).outcome).toBe('deferred');
+    catalog = true;
+    expect(await node.run('g', [PEERS[1]])).toMatchObject({
+      outcome: 'no-progress', result: { notAttempted: 'catalog-authoritative', deferredBackpressure: 0 },
+      peerResults: [], slices: 0,
+    });
+    expect(node.attempts).toHaveLength(1);
+    catalog = false;
+    node.freeSlot();
+    node.advance(1_000);
+    await node.release('g');
+    await settle(() => node.ran.length === 1);
+    expect(node.attempts.map(a => a.peerId)).toEqual([PEERS[0], PEERS[0]]);
+  });
+
+  it.each([['newer first', [1, 0]], ['older first', [0, 1]]] as const)(
+    'retries with the newest caller\'s peers when eligibility reads overlap (%s)', async (_label, order) => {
+      const gates = [Promise.withResolvers<boolean>(), Promise.withResolvers<boolean>()];
+      const eligible = vi.fn<() => boolean | Promise<boolean>>(() => false);
+      const node = oneSlotNode({ g: ['done'] }, { catalog: eligible });
+      node.takeSlot();
+      expect((await node.run('g', [PEERS[0]])).outcome).toBe('deferred');
+      for (const gate of gates) eligible.mockReturnValueOnce(gate.promise);
+      const callers = [node.run('g', [PEERS[1]]), node.run('g', [PEERS[0]])];
+      for (const index of order) {
+        gates[index]!.resolve(false);
+        expect((await callers[index]!).outcome).toBe('deferred');
+      }
+      node.freeSlot();
+      node.advance(1_000);
+      await node.release('g');
+      await settle(() => node.ran.length === 1);
+      expect(node.attempts.map(a => a.peerId)).toEqual([PEERS[0], PEERS[0]]);
+    });
+
+  it('joins recovery when the queued owner starts during a foreground eligibility read', async () => {
+    const gate = Promise.withResolvers<boolean>();
+    const eligible = vi.fn<() => boolean | Promise<boolean>>(() => false);
+    const node = oneSlotNode({ g: ['done'] }, { catalog: eligible });
+    node.takeSlot();
+    expect((await node.run('g', [PEERS[0]])).outcome).toBe('deferred');
+    eligible.mockReturnValueOnce(gate.promise);
+    const foreground = node.run('g', [PEERS[1]]);
+    node.freeSlot();
+    node.advance(1_000);
+    await settle(() => node.pending.length === 1);
+    gate.resolve(false);
+    await macrotask();
+    await node.release('g');
+    expect(await foreground).toMatchObject({ outcome: 'terminal', slices: 1, peerId: PEERS[0], result: { complete: true } });
+    expect(node.attempts).toHaveLength(2);
   });
 
   it('ends a round whose slice finds no free slot, charges no peer, and retries after its back-off', async () => {
@@ -649,6 +709,104 @@ describe('durable recovery under local backpressure', () => {
     expect(node.ran).toEqual(['a', 'a', 'b', 'a']);
   });
 
+  it.each(['changed', 'error', 'unavailable'] as const)('settles on eligibility change or lookup failure (%s)', async mode => {
+    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const checkpointStore = new MemorySyncCheckpointStore();
+    const remove = vi.spyOn(checkpointStore, 'delete');
+    const logWarn = vi.fn();
+    let discovered = false;
+    let ran = false;
+    const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      checkpointStore, isRunning: () => true, resolvePreferredPeerId: async () => undefined,
+      connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
+      admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: ids => [...ids],
+      isSyncCapable: async () => { discovered = true; return true; },
+      graphRoundRefusal: async () => {
+        if (mode === 'changed' && discovered) return true as const;
+        if (ran || mode === 'unavailable') throw new Error('registry unavailable');
+      },
+      executeSlice: async (_peer, recovery) => {
+        ran = true;
+        recovery.meta.state = { checkpointKey: 'meta:g', quads: [], bytesReceived: 3, nextOffset: 1, rawNextOffset: 1 };
+        return { result: { ...createIncompleteDurableSyncResult(), insertedTriples: 7, checkpointAdvances: 1 },
+          decision: { strategy: 'full', continuation: 'full-graph' }, admission: 'work-started' };
+      },
+      logDebug: () => {}, logInfo: () => {}, logWarn,
+    } });
+    if (mode === 'unavailable') {
+      expect(execution).toMatchObject({ eligibilityFailed: true, slices: 0, peerResults: [], result: { notAttempted: true } });
+      expect(discovered).toBe(false);
+      expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('registry unavailable'));
+    } else if (mode === 'changed') {
+      expect(execution.eligibilityFailed).toBeUndefined();
+      expect(execution).toMatchObject({ slices: 0, peerResults: [], result: { notAttempted: true } });
+      expect(ran).toBe(false);
+      expect(logWarn).not.toHaveBeenCalled();
+    } else {
+      expect(execution).toMatchObject({ outcome: 'no-progress', eligibilityFailed: true, slices: 1,
+        result: { insertedTriples: 7, checkpointAdvances: 1, complete: false },
+        peerResults: [{ result: { eligibilityFailed: true, insertedTriples: 7, failedPeers: 0 } }] });
+      expect(execution.result.eligibilityFailed).toBe(true);
+      expect(execution.result.notAttempted).toBeUndefined();
+      expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('registry unavailable'));
+      expect(remove).toHaveBeenCalledWith('meta:g');
+    }
+  });
+
+  it.each([false, true])('distinguishes a skipped graph from prior real slices (prior=%s)', async prior => {
+    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const peers: string[] = [];
+    const slices: DurableRecoverySlice[] = [];
+    if (prior) slices.push({ result: { ...createIncompleteDurableSyncResult(), bytesReceived: 29 },
+      decision: { strategy: 'full', continuation: 'full-graph' }, admission: 'work-started' });
+    const discover = vi.fn(async () => undefined);
+    const graphRoundRefusal = vi.fn(async () => slices.length ? undefined : true as const);
+    const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true,
+      connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
+      admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
+      isSyncCapable: async () => true,
+      graphRoundRefusal, resolvePreferredPeerId: discover,
+      executeSlice: async (peerId) => { peers.push(peerId); return slices.shift()!; },
+      logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
+    } });
+
+    expect(graphRoundRefusal).toHaveBeenCalledTimes(prior ? 3 : 1);
+    expect(discover).toHaveBeenCalledTimes(prior ? 1 : 0);
+    expect(peers).toHaveLength(prior ? 1 : 0);
+    expect(execution.slices).toBe(prior ? 1 : 0);
+    expect(execution.peerResults).toHaveLength(prior ? 1 : 0);
+    expect(execution.result.notAttempted).toBe(prior ? undefined : true);
+    expect(execution.result.bytesReceived).toBe(prior ? 29 : 0);
+  });
+
+  it.each([1, 2])('stops while graph eligibility lookup %i is pending', async lookup => {
+    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const discover = vi.fn(async () => undefined);
+    const executeSlice = vi.fn(async (): Promise<never> => { throw new Error('unexpected slice'); });
+    let running = true;
+    let checks = 0;
+    const result = runner.run({ contextGraphId: 'g', dependencies: {
+      checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => running, resolvePreferredPeerId: discover,
+      connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
+      admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: ids => [...ids],
+      isSyncCapable: async () => true, executeSlice,
+      graphRoundRefusal: async () => {
+        if (++checks === lookup) { entered.resolve(); await gate.promise; }
+        return undefined;
+      },
+      logDebug: () => {}, logInfo: () => {}, logWarn: vi.fn(),
+    } });
+    await entered.promise;
+    running = false;
+    gate.resolve();
+    expect(await result).toMatchObject({ slices: 0, peerResults: [], result: { notAttempted: true } });
+    expect(discover).toHaveBeenCalledTimes(lookup - 1);
+    expect(executeSlice).not.toHaveBeenCalled();
+  });
+
   it('reads a deferral from the slice\'s admission, not from its diagnostics', async () => {
     const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
     const slices: DurableRecoverySlice[] = [
@@ -704,6 +862,14 @@ describe('durable recovery under local backpressure', () => {
     expect(node.attempts).toEqual([{ graph: 'g', peerId: PEERS[0] }, { graph: 'g', peerId: 'exact' }]);
     expect(node.warnings).toEqual([]);
     expect(node.health('g', PEERS[0])).toMatchObject({ attempts: 1 });
+  });
+
+  it('finishes a queued exact request after graph eligibility changes and declines graph fallback', async () => {
+    const result = await ownerWithExactRequest(
+      exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false, 'work-started'), true,
+    );
+    expect(result.assets).toEqual([ASSET.ual]);
+    expect(result.slices).toEqual([{ peerId: PEERS[0], ownerFetchesMissingAssets: true }]);
   });
 
   it('ends the round when admission refuses an exact request, even with no deferral in its diagnostics', async () => {

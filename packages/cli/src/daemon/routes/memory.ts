@@ -65,8 +65,6 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   DKGAgent,
-  classifySwmCatchupPeerOutcome,
-  createSwmCatchupPeerSelector,
   loadOpWallets,
   swmCatchupOwnerPeerIds,
 } from '@origintrail-official/dkg-agent';
@@ -74,6 +72,14 @@ import { computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooL
 import { retrieveMemorySearch } from "./memory-search-retrieval.js";
 import { buildAutoRegisterFailureBody } from "./shared-assertion-helpers.js";
 import { handleSharedMemoryHostCatchupRoute } from './shared-memory-host-catchup.js';
+import {
+  recordSwmCatchupPeerOutcome,
+  swmCatchupPeerSelector,
+  swmCatchupResultFromInserted,
+  swmNobodyAskedHint,
+  uniquePeerIds,
+  type SwmCatchupDetailedResult,
+} from './shared-memory-catchup-peers.js';
 import {
   DashboardDB,
   MetricsCollector,
@@ -447,57 +453,6 @@ function decodeReservedKaId(val: unknown): bigint | undefined {
   return n;
 }
 
-const swmCatchupPeerSelector = createSwmCatchupPeerSelector();
-
-type SwmCatchupDetailedResult = {
-  localYield?: true;
-  localYieldFailedPhases?: number;
-  insertedTriples: number;
-  fetchedDataTriples?: number;
-  fetchedMetaTriples?: number;
-  deniedPhases?: number;
-  failedPeers?: number;
-  failedPhases?: number;
-  timedOutPhases?: number;
-  backoffWorthyFailures?: number;
-};
-
-function swmCatchupResultFromInserted(insertedTriples: number): SwmCatchupDetailedResult {
-  return { insertedTriples };
-}
-
-function swmCatchupOutcomeInput(result: SwmCatchupDetailedResult, errorMessage?: string) {
-  return {
-    // Preserve the agent's symbol-keyed internal cause model through this
-    // in-process edge. JSON responses still expose only the legacy fields.
-    ...result,
-    errorMessage,
-  };
-}
-
-function recordSwmCatchupPeerOutcome(
-  contextGraphId: string,
-  peerId: string,
-  result: SwmCatchupDetailedResult,
-  errorMessage?: string,
-): void {
-  const outcome = classifySwmCatchupPeerOutcome(
-    swmCatchupOutcomeInput(result, errorMessage),
-  );
-  if (outcome) swmCatchupPeerSelector.record(contextGraphId, peerId, outcome);
-}
-
-function uniquePeerIds(peerIds: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const peerId of peerIds) {
-    if (!peerId || seen.has(peerId)) continue;
-    seen.add(peerId);
-    out.push(peerId);
-  }
-  return out;
-}
-
 export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
   const {
     req,
@@ -742,6 +697,8 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       durableComplete?: boolean;
       durableDiagnostics?: DurableLegDiagnostics;
       swmError?: string;
+      /** Why the peer was not asked; answered as `swmError` when nobody was. */
+      swmNotAsked?: string;
       durableError?: string;
       error?: string;
     };
@@ -756,6 +713,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       durableInsertedTriples: number;
     };
     const perCgLegs: PerCgLeg[] = [];
+    const hints: string[] = [];
     for (const cgId of cgIds) {
       const canUseSharedMemory = includeSharedMemory
         && await canUseSharedMemoryForContextGraph(cgId);
@@ -770,6 +728,13 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         });
         continue;
       }
+      // Only the owner's peer serves a private graph's shared memory: find it before the peers are chosen. A peer
+      // the caller names is asked without that when this node knows it as the owner's.
+      if (canUseSharedMemory && !(peerIdParam && (await privateCuratorPeersForContextGraph(cgId))?.includes(peerIdParam))) {
+        await withTimeout(Promise.resolve(agent.connectPrivateGraphOwner?.(cgId)), PER_PEER_SWM_BUDGET_MS, `Owner lookup for ${cgId}`)
+          .catch((err: any) => console.warn(`[shared-memory] catch-up goes on without the owner's peer: ${err?.message ?? String(err)}`));
+      }
+      if (canUseSharedMemory && peerIdParam) await agent.takeNamedOwnerPeer?.(cgId, peerIdParam);
       const baseCandidatePeers = await candidatePeersForContextGraph(cgId);
       // An explicit peerId is an operator-directed bounded probe. libp2p's identify-backed peerStore can lag a live
       // connection, so an absent protocol advertisement must not suppress the wire negotiation the operator requested.
@@ -787,6 +752,14 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
             ownerPeerIds: await swmCatchupOwnerPeerIds(agent, cgId),
           }).selectedPeers
         : [];
+      // An empty list stands for the owner's own node, which asks nobody.
+      if (canUseSharedMemory && swmSelectedPeers.length === 0 && (privateCuratorPeerIds
+        ? privateCuratorPeerIds.length > 0
+        : await agent.isPrivateContextGraph(cgId).catch(() => false))) {
+        hints.push(swmNobodyAskedHint({
+          contextGraphId: cgId, namedPeerId: peerIdParam, ownerPeerIds: privateCuratorPeerIds, connectedPeerIds: connectedPeerIds(),
+        }));
+      }
       const durableSelectedPeers = includeDurable
         ? uniquePeerIds(baseCandidatePeers).filter((peerId) => !unsupportedPeers.has(peerId))
         : [];
@@ -819,6 +792,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
           let durableDiagnostics: DurableLegDiagnostics | undefined;
           let durableFailureReasons: DurableCatchupFailureReason[] | undefined;
           let swmError: string | undefined;
+          let swmNotAsked: string | undefined;
           let durableError: string | undefined;
           if (swmSelected.has(candidate)) {
             try {
@@ -844,6 +818,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
                 ? (syncExecution as Awaited<ReturnType<typeof agent.syncSelectedSharedMemoryFromPeerDetailed>>).shared
                 : syncExecution) as SwmCatchupDetailedResult;
               swm = Number(syncResult.insertedTriples ?? 0);
+              swmNotAsked = syncResult.notAsked;
               recordSwmCatchupPeerOutcome(
                 cgId,
                 candidate,
@@ -886,12 +861,15 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
             durableComplete,
             durableDiagnostics,
             swmError,
+            swmNotAsked,
             durableError,
           } as PerPeerLeg;
         }),
       );
+      const nobodyAsked = settled.every((s) => s.status === 'fulfilled' && s.value.swmNotAsked !== undefined);
       const perPeer: PerPeerLeg[] = settled.map((s, idx) => {
         if (s.status === 'fulfilled') {
+          const swmError = s.value.swmError ?? (nobodyAsked ? s.value.swmNotAsked : undefined);
           return {
             peerId: directSelectedPeers[idx],
             insertedTriples: s.value.insertedTriples,
@@ -899,7 +877,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
             ...(s.value.durableState ? { durableState: s.value.durableState } : {}),
             ...(s.value.durableComplete !== undefined ? { durableComplete: s.value.durableComplete } : {}),
             ...(s.value.durableDiagnostics ? { durableDiagnostics: s.value.durableDiagnostics } : {}),
-            ...(s.value.swmError ? { swmError: s.value.swmError } : {}),
+            ...(swmError ? { swmError } : {}),
             ...(s.value.durableError ? { durableError: s.value.durableError } : {}),
           };
         }
@@ -1120,6 +1098,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       ...(durableOutcome.errorBody ?? {}),
       contextGraphIds: cgIds,
       peersAttempted: perPeerAggregate.size,
+      ...(hints.length > 0 ? { hint: hints.join(' ') } : {}),
       includeSharedMemory,
       includeDurable,
       ...(durableOutcome.complete !== undefined ? { durableComplete: durableOutcome.complete } : {}),

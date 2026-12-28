@@ -737,6 +737,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
         authPurpose: typeof parsed.authPurpose === 'string' ? parsed.authPurpose : undefined,
         authSelector: typeof parsed.authSelector === 'string' ? parsed.authSelector : undefined,
         ...normalizeByteBudgetPageHint(parsed.pageMode, parsed.pageRowsHint),
+        refusalV1: parsed.refusalV1 === true,
         responseEncoding: normalizeExactSyncResponseEncoding(parsed.responseEncoding),
         targetPeerId: parsed.targetPeerId,
         requesterPeerId: parsed.requesterPeerId,
@@ -907,10 +908,8 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       requesterPeerId: this.peerId,
       phase,
       snapshotRef,
-      // Phase C: only forwarded for the durable DATA phase — SWM has no
-      // `dkg:batchId` (pre-chain) and meta must never be narrowed. The hint
-      // is gap-safe only when it comes from a CONTIGUOUS watermark, so it is
-      // supplied explicitly by callers, never auto-derived from local MAX().
+      refusalV1: phase === 'data' && !!syncSessionId && !includeSharedMemory && !exactAssetUals && !recovery,
+      // Only a caller-supplied contiguous durable DATA watermark is gap-safe.
       sinceBatchId: phase === 'data' && !includeSharedMemory ? sinceBatchId : undefined,
       assetUals: !includeSharedMemory && phase !== 'catalog' ? exactAssetUals : undefined,
       syncSessionId: phase === 'snapshot' ? undefined : syncSessionId,

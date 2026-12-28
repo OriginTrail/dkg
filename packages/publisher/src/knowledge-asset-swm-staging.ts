@@ -27,6 +27,7 @@ import {
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
   tryResolveKnowledgeAssetWorkspaceHead,
+  type KnowledgeAssetWorkspaceHead,
 } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
@@ -182,6 +183,40 @@ async function readHead(
   };
 }
 
+const normalizePeers = (peers: readonly string[] = []): string => JSON.stringify(
+  [...new Set(peers.map((peer) => peer.trim()).filter(Boolean))].sort(),
+);
+
+/**
+ * The head, when it names a share by the same peer of exactly the staged content. A direct update of
+ * a version that was shared before leaves such a head alone, as a queued one does: the author's
+ * inventory row names that share, and it is what stays when the chain refuses the update. The
+ * staged operation has rows of its own either way.
+ */
+async function headOfOwnShare(
+  input: StageKnowledgeAssetSharedWorkingMemoryStorageInputV1,
+  kaUal: string,
+  staged: Pick<KnowledgeAssetWorkspaceHead, 'assertionVersion' | 'publicQuadsDigest' | 'publicTripleCount'>,
+): Promise<KnowledgeAssetWorkspaceHead | undefined> {
+  const { store, graphManager, contextGraphId, subGraphName, privateMerkleRoot } = input;
+  const resolution = await tryResolveKnowledgeAssetWorkspaceHead({
+    store, graphManager, contextGraphId, kaUal, subGraphName,
+  });
+  if (resolution.status !== 'resolved') return undefined;
+  const { head } = resolution;
+  return head.assertionVersion === staged.assertionVersion
+    && head.publicQuadsDigest === staged.publicQuadsDigest
+    && head.publicTripleCount === staged.publicTripleCount
+    && head.privateTripleCount === (input.privateTripleCount ?? 0)
+    && head.privateMerkleRoot?.toLowerCase()
+      === (privateMerkleRoot === undefined ? undefined : `0x${toHex(privateMerkleRoot)}`)
+    && head.publisherPeerId === input.publisherPeerId?.trim()
+    && (input.accessPolicy === undefined || (head.access.accessPolicy === input.accessPolicy
+      && normalizePeers(head.access.allowedPeers) === normalizePeers(input.allowedPeers)))
+    ? head
+    : undefined;
+}
+
 /**
  * Stage one complete graph-scoped SWM snapshot under the publisher-owned
  * canonical per-store lock domain. The returned reference names immutable
@@ -218,9 +253,6 @@ async function stageUnderWriteLock(
         kaUal: scope.ual,
         subGraphName: input.subGraphName,
       });
-      const normalizePeers = (peers: readonly string[] = []): string => JSON.stringify(
-        [...new Set(peers.map((peer) => peer.trim()).filter(Boolean))].sort(),
-      );
       const privateMerkleRoot = input.privateMerkleRoot === undefined
         ? undefined
         : `0x${toHex(input.privateMerkleRoot)}`;
@@ -304,6 +336,14 @@ async function stageUnderWriteLock(
         publicQuadsDigest,
       });
     }
+    const ownShare = await headOfOwnShare(input, scope.ual, {
+      assertionVersion: scope.assertionVersion,
+      publicQuadsDigest,
+      publicTripleCount: publicQuads.length,
+    });
+    // An update that names no settings gets those of the share: it takes the share's place when that expires.
+    const { accessPolicy, allowedPeers } = input.accessPolicy === undefined && ownShare?.access.kind === 'persisted'
+      ? ownShare.access : input;
     const priorSwmGraphs = await resolveSharedMemoryScopeGraphs(
       input.store,
       swmBucket,
@@ -352,8 +392,8 @@ async function stageUnderWriteLock(
       ...(input.publisherPeerId === undefined
         ? {}
         : { publisherPeerId: input.publisherPeerId }),
-      ...(input.accessPolicy === undefined ? {} : { accessPolicy: input.accessPolicy }),
-      ...(input.allowedPeers === undefined ? {} : { allowedPeers: input.allowedPeers }),
+      ...(accessPolicy === undefined ? {} : { accessPolicy }),
+      ...(allowedPeers === undefined ? {} : { allowedPeers }),
       ...(input.agentAddress === undefined ? {} : { agentAddress: input.agentAddress }),
       ...(input.subGraphName === undefined ? {} : { subGraphName: input.subGraphName }),
       ...(input.timestamp === undefined ? {} : { timestamp: input.timestamp }),
@@ -361,7 +401,7 @@ async function stageUnderWriteLock(
         ? {}
         : { publicSnapshotStore: input.publicSnapshotStore }),
     });
-    await storeKnowledgeAssetWorkspaceHead({
+    if (ownShare === undefined) await storeKnowledgeAssetWorkspaceHead({
       store: input.store,
       graphManager,
       contextGraphId: input.contextGraphId,

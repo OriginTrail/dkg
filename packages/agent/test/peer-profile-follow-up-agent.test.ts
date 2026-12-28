@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PROTOCOL_SYNC, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import { buildAgentProfile } from '../src/profile.js';
 import { PEER_PROFILE_FOLLOW_UP_DELAYS_MS } from '../src/sync/peer-profile-follow-up.js';
@@ -90,4 +90,30 @@ describe('follow-up pull of a peer\'s own agent profile', () => {
     expect(agentsPulls(withProfile.pulls.calls)).toHaveLength(1);
     expect(agentsPulls(edge.pulls.calls)).toEqual([]);
   });
+
+  it('aborts an in-flight follow-up when its peer sync session closes and starts no later pull', async () => {
+    const { agent, pulls } = await connectingAgent('ProfileFollowUpClosed', 'core', Infinity);
+    agents.push(agent);
+    let pullSignal: AbortSignal | undefined;
+    let drained = false;
+    agent.syncFromPeerDetailed = async (...args) => {
+      if (args[5]?.source !== 'catchup-background') return pulls(...args);
+      pullSignal = args[5].signal;
+      await new Promise<void>((resolve) => {
+        pullSignal!.addEventListener('abort', () => { drained = true; resolve(); }, { once: true });
+      });
+      return emptyDetailedSync({ completedPhases: 0 });
+    };
+    const followUpPull = vi.spyOn(agent, 'syncFromPeerDetailed');
+    expect(await agent.trySyncFromPeer(PEER)).toBe('synced');
+    await vi.waitFor(() => expect(pullSignal).toBeDefined(), { timeout: FIRST_FOLLOW_UP_MS });
+    expect(pullSignal!.aborted).toBe(false);
+    agent.peerSyncSession.close();
+    expect(pullSignal!.aborted).toBe(true);
+    expect(drained).toBe(true);
+    // Even after the next delay, a pull returning after close cannot continue the episode.
+    await new Promise((resolve) => setTimeout(resolve, PEER_PROFILE_FOLLOW_UP_DELAYS_MS[1] + 100));
+    expect(followUpPull).toHaveBeenCalledTimes(2);
+  }, 20_000);
+
 });

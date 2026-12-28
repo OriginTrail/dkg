@@ -30,7 +30,7 @@ const MAX_REGISTRATIONS_OF_ONE_NAME = 8;
 const MAX_OVERTAKEN_LOOKUPS = 8;
 const OVERTAKEN_LOOKUP_PAUSE_MS = 2_000;
 
-type NameLookupChain = Pick<ChainAdapter,
+export type NameLookupChain = Pick<ChainAdapter,
   'resolveContextGraphIdByNameHash' | 'resolveContextGraphIdsByNameHashes' | 'readContextGraphStorageRange'
   | 'getContextGraphLiveAuthority'>;
 
@@ -50,6 +50,8 @@ export interface ContextGraphNameClaim {
   readonly localMembers: () => Promise<readonly string[]>;
   /** How long the read of a registration that was found may take. */
   readonly timeoutMs: number;
+  /** A Context Graph that is on chain already. Endpoints that don't know it yet give no answer about the name. */
+  readonly newestContextGraphId?: bigint;
 }
 
 /**
@@ -64,6 +66,15 @@ function registrationLookupError(contextGraphId: string, cause: unknown): Contex
   ), { cause });
 }
 
+/** A registration of this owner that this node doesn't use yet, because the graph here is not the same. */
+export interface DifferentRegistration {
+  readonly number: string;
+  readonly owner: string;
+  /** What is different, as the reason why it isn't used. */
+  readonly because: string;
+  readonly wayOut: string;
+}
+
 /**
  * The name is on chain, but this node can't use that registration. The message
  * avoids the phrase "already registered", which clients read as success.
@@ -74,15 +85,28 @@ export class ContextGraphNameTakenError extends Error {
   /** The answer when that registration can also be from an earlier transaction of this node. */
   readonly #pendingMessage: string;
 
-  constructor(contextGraphId: string, reason: string, advice = ' Create the graph under another id.', pendingAdvice = advice) {
+  /** Known: no earlier transaction of this node can still be mined. */
+  nothingOpen = false;
+
+  constructor(
+    readonly contextGraphId: string, reason: string, advice = ' Create the graph under another id.', pendingAdvice = advice,
+    readonly different?: DifferentRegistration,
+  ) {
     const refusal = `Context graph "${contextGraphId}" was not registered and nothing was sent: ${reason}`;
     super(refusal + advice);
     this.name = 'ContextGraphNameTakenError';
     this.#pendingMessage = refusal + pendingAdvice;
   }
 
-  /** The same answer after an earlier transaction of this node whose outcome is not known. */
+  /** The answer after an earlier transaction of this node, which may be the one that is on chain. */
   whilePending(): this {
+    if (this.different !== undefined) {
+      const { number, owner, because, wayOut } = this.different;
+      this.message = `Context graph "${this.contextGraphId}" is on chain as number ${number}, registered by ${owner}, so its registration ` +
+        `does not have to be paid again. This node does not use it yet, because ${because} ${wayOut}` +
+        (this.nothingOpen ? '' : ' If another node made that registration, the one that this node has sent before may still be mined, so it sends no second one.');
+      return this;
+    }
     this.message = `${this.#pendingMessage} An earlier registration of this graph from this node may still be mined, so the ` +
       'node keeps it as pending and sends no second one. Registering again only checks the chain.';
     return this;
@@ -113,11 +137,12 @@ export function looksUpContextGraphNames(chain: NameLookupChain): boolean {
  */
 async function lookUpContextGraphName(
   chain: NameLookupChain,
-  nameHash: string,
+  { nameHash, newestContextGraphId }: ContextGraphNameClaim,
   signal: AbortSignal,
 ): Promise<bigint | null> {
   if (typeof chain.resolveContextGraphIdsByNameHashes === 'function') {
-    const onChainId = (await chain.resolveContextGraphIdsByNameHashes([nameHash], { signal })).get(nameHash);
+    const options = newestContextGraphId === undefined ? { signal } : { signal, newestContextGraphId };
+    const onChainId = (await chain.resolveContextGraphIdsByNameHashes([nameHash], options)).get(nameHash);
     if (onChainId === undefined) throw new Error('the lookup left the name out of its answer');
     return onChainId;
   }
@@ -138,7 +163,7 @@ export async function findOwnContextGraphRegistration(
   let onChainId: bigint | null;
   try {
     onChainId = await runBoundedOperation(
-      (signal) => withRetry(() => lookUpContextGraphName(chain, claim.nameHash, signal), {
+      (signal) => withRetry(() => lookUpContextGraphName(chain, claim, signal), {
         maxAttempts: MAX_OVERTAKEN_LOOKUPS, baseDelayMs: OVERTAKEN_LOOKUP_PAUSE_MS, maxDelayMs: OVERTAKEN_LOOKUP_PAUSE_MS,
         isRetryable: isContextGraphNameHashOvertaken, signal,
       }),
@@ -268,11 +293,20 @@ async function requireOwnRegistration(
   }
   if (entry.accessPolicy !== accessPolicy) {
     const policyName = (policy: number) => (policy === LOCAL_ACCESS_CURATED ? 'private' : 'public');
+    const [there, here] = [policyName(entry.accessPolicy), policyName(accessPolicy)];
     throw new ContextGraphNameTakenError(
       contextGraphId,
-      `its registration ${onChainId} is ${policyName(entry.accessPolicy)}, the graph on this node is ` +
-      `${policyName(accessPolicy)}, and the access policy of a registration cannot change.`,
+      `its registration ${onChainId} is ${there}, the graph on this node is ` +
+      `${here}, and the access policy of a registration cannot change.`,
       ' To use the registered graph, subscribe to it instead of creating it. Otherwise create this one under another id.',
+      undefined,
+      {
+        number: onChainId, owner: entry.owner,
+        because: `that registration is ${there} and the graph on this node is ${here}. Both have to be the same.`,
+        wayOut: 'The policy on chain cannot change, and no call changes the one on this node: it comes with the metadata of another node ' +
+          `of the owner. Once that node has sent the graph as ${there} again, register again, which uses number ${onChainId} and sends ` +
+          `nothing. Only if the graph has to be ${here}, create it under another id, which is a new registration and is paid again.`,
+      },
     );
   }
   if (accessPolicy === LOCAL_ACCESS_CURATED) {
@@ -280,25 +314,34 @@ async function requireOwnRegistration(
     const onChainOnly = agentsMissingFrom(members, latest.participantAgents);
     const localOnly = agentsMissingFrom(latest.participantAgents, members);
     if (onChainOnly.length > 0 || localOnly.length > 0) {
+      const differences = `${listAgents('On chain only', onChainOnly)}${listAgents('On this node only', localOnly)}`;
       throw new ContextGraphNameTakenError(
         contextGraphId,
         `the participants of its registration ${onChainId} are not the agents this node allows. The participants on ` +
-        `chain get the content of a private graph.${listAgents('On chain only', onChainOnly)}${listAgents('On this node only', localOnly)}`,
+        `chain get the content of a private graph.${differences}`,
         ' Add or remove agents, here or on a node that uses the registration, until both lists are the same, and ' +
         'register again. Otherwise create the graph under another id.',
+        undefined,
+        {
+          number: onChainId, owner: entry.owner,
+          because: `its participants, who get the content of a private graph, are not the agents this node allows.${differences}`,
+          wayOut: 'Add or remove agents, here or on a node that uses the registration, until both lists are the same, and register again, ' +
+            `which uses number ${onChainId} and sends nothing. Here agents can be changed once this node has learned the number from ` +
+            'the chain, which it does by itself, usually within a minute.',
+        },
       );
     }
   }
   return entry;
 }
 
-function agentsMissingFrom(list: readonly string[], agents: readonly string[]): string[] {
+export function agentsMissingFrom(list: readonly string[], agents: readonly string[]): string[] {
   const listed = new Set(list.map((agent) => agent.toLowerCase()));
   return agents.filter((agent) => !listed.has(agent.toLowerCase()));
 }
 
 /** One sentence with the first three agents and how many more there are. */
-function listAgents(where: string, agents: readonly string[]): string {
+export function listAgents(where: string, agents: readonly string[]): string {
   if (agents.length === 0) return '';
   return ` ${where}: ${agents.slice(0, 3).join(', ')}${agents.length > 3 ? ` and ${agents.length - 3} more` : ''}.`;
 }

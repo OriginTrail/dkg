@@ -14,7 +14,7 @@ export type {
   PromoteListFilter,
   PromoteListPageRequest,
   PromotePostCommitRecoveryEvent,
-  PromoteRecoverySummary,
+  PromoteRecoverySummary, PromoteInspectionObserver,
   PromoteRequest,
   BoundPromoteRequest,
   BoundPromoteJob,

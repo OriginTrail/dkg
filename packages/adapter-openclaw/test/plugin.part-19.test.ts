@@ -245,6 +245,28 @@ describe("DkgNodePlugin", () => {
       }
     });
 
+    it('replaces the channel client on token rotation with memory disabled', async () => {
+      const dkgHome = fs.mkdtempSync(path.join(require('os').tmpdir(), 'dkg-refresh-'));
+      const file = path.join(dkgHome, 'auth.token');
+      fs.writeFileSync(file, 'first-token');
+      const plugin = new DkgNodePlugin({
+        daemonUrl: 'http://127.0.0.1:9200', dkgHome, memory: { enabled: false }, channel: { enabled: true, port: 0 },
+      });
+      try {
+        plugin.register(makeMockApi());
+        const state = plugin as any;
+        expect(state.client.apiToken).toBe('first-token');
+        expect(state.memoryResolverApi).toBeNull();
+        fs.writeFileSync(file, 'second-token');
+        await plugin.refreshAgentIdentity();
+        expect(state.client.apiToken).toBe('second-token');
+        expect(state.channelPlugin.client).toBe(state.client);
+      } finally {
+        await plugin.stop();
+        fs.rmSync(dkgHome, { recursive: true, force: true });
+      }
+    });
+
     it('honors config.dkgHome for node-level auth.token without using agent-keystore identity auth', async () => {
       const customHome = path.join(require('os').tmpdir(), `dkg-custom-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
       fs.mkdirSync(customHome, { recursive: true });
@@ -269,7 +291,7 @@ describe("DkgNodePlugin", () => {
         }
         if (url.includes('/api/agent/identity')) {
           identityRequests.push(init ?? {});
-          return new Response(JSON.stringify(identityResult(ETH_PRIMARY).identity), {
+          return new Response(JSON.stringify(identityResult(identityRequests.length === 1 ? ETH_PRIMARY : ETH_SECONDARY_LC).identity), {
             status: 200,
             headers: { 'content-type': 'application/json' },
           });
@@ -300,6 +322,14 @@ describe("DkgNodePlugin", () => {
         expect(identityRequests.length).toBeGreaterThanOrEqual(1);
         const auth = new Headers(identityRequests.at(-1)?.headers as HeadersInit).get('authorization');
         expect(auth).toBe('Bearer CUSTOM-NODE-TOKEN');
+        expect(identityRequests).toHaveLength(1);
+        fs.writeFileSync(path.join(customHome, 'auth.token'), 'ROTATED-TEST-TOKEN');
+        await plugin.refreshAgentIdentity();
+        expect(identityRequests).toHaveLength(2);
+        expect(new Headers(identityRequests.at(-1)?.headers).get('authorization')).toBe('Bearer ROTATED-TEST-TOKEN');
+        const resolver = (plugin as any).memorySessionResolver;
+        expect(resolver.getDefaultAgentAddress()).toBe(ETH_SECONDARY_LC);
+        expect(resolver.getSession('new')?.agentAddress).toBe(ETH_SECONDARY_LC);
       } finally {
         await plugin.stop();
         globalThis.fetch = originalFetch;
