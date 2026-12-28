@@ -33,12 +33,12 @@ afterEach(() => {
 });
 
 /** The engine writes the text of each graph, as in a large store, unless `maxRowsInMemory` says otherwise. */
-function save(store: oxigraph.Store, maxRowsInMemory = 0): string {
+async function save(store: oxigraph.Store, maxRowsInMemory = 0, letReadsIn = async () => true): Promise<string> {
   directory ||= mkdtempSync(join(tmpdir(), 'dkg-snapshot-content-'));
   const path = join(directory, 'store.nq');
   const fd = openSync(path, 'w');
   try {
-    for (const text of captureOxigraphSnapshot(store, fd, maxRowsInMemory)) writeFileSync(fd, text);
+    for (const text of await captureOxigraphSnapshot(store, fd, letReadsIn, maxRowsInMemory)) writeFileSync(fd, text);
   } finally { closeSync(fd); }
   return path;
 }
@@ -98,10 +98,10 @@ function storeWithEveryKindOfTerm(): oxigraph.Store {
 }
 
 describe('the content of a saved embedded store', () => {
-  it('has exactly the rows, byte for byte, that a save row by row has', () => {
+  it('has exactly the rows, byte for byte, that a save row by row has', async () => {
     const store = storeWithEveryKindOfTerm();
     const match = vi.spyOn(oxigraph.Store.prototype, 'match');
-    const path = save(store);
+    const path = await save(store);
     expect(match).not.toHaveBeenCalled(); // No row became a JavaScript object.
     match.mockRestore();
     const lines = linesOf(path);
@@ -109,33 +109,33 @@ describe('the content of a saved embedded store', () => {
     expect(lines).toEqual(rowByRow(store));
   });
 
-  it('has the same rows in a small store, which returns its text', () => {
+  it('has the same rows in a small store, which returns its text', async () => {
     const store = storeWithEveryKindOfTerm();
     const dump = vi.spyOn(oxigraph.Store.prototype, 'dump');
-    const path = save(store, store.size);
+    const path = await save(store, store.size);
     expect(dump).not.toHaveBeenCalled();
     expect(linesOf(path)).toEqual(rowByRow(store));
   });
 
-  it('loads back as the same data, and saves the same data again', () => {
+  it('loads back as the same data, and saves the same data again', async () => {
     const store = storeWithEveryKindOfTerm();
     const second = new oxigraph.Store();
-    loadOxigraphSnapshot(second, save(store));
+    loadOxigraphSnapshot(second, await save(store));
     expect(second.size).toBe(store.size);
     expect(shapeOf(second)).toEqual(shapeOf(store));
     // One blank node stays one node in all graphs.
     const shared = 'SELECT (COUNT(DISTINCT ?b) AS ?n) { { <urn:to> <urn:blank> ?b } UNION { GRAPH ?g { <urn:to> <urn:blank> ?b } } }';
     expect((second.query(shared) as Map<string, oxigraph.Term>[])[0]!.get('n')!.value).toBe('1');
     const third = new oxigraph.Store();
-    loadOxigraphSnapshot(third, save(second));
+    loadOxigraphSnapshot(third, await save(second));
     expect(shapeOf(third)).toEqual(shapeOf(store));
   });
 
-  it.each([0, 1])('writes an empty store as an empty file (up to %s rows in memory)', (maxRowsInMemory) => {
-    expect(readFileSync(save(new oxigraph.Store(), maxRowsInMemory), 'utf8')).toBe('');
+  it.each([0, 1])('writes an empty store as an empty file (up to %s rows in memory)', async (maxRowsInMemory) => {
+    expect(readFileSync(await save(new oxigraph.Store(), maxRowsInMemory), 'utf8')).toBe('');
   });
 
-  it('writes a graph row by row when its text is too long for one string', () => {
+  it('writes a graph row by row when its text is too long for one string', async () => {
     const store = storeWithEveryKindOfTerm();
     const dump = oxigraph.Store.prototype.dump;
     let refused = 0;
@@ -144,41 +144,87 @@ describe('the content of a saved embedded store', () => {
       if (text.length > 100_000) { refused++; throw new RangeError('Cannot create a string longer than 100000'); }
       return text;
     });
-    const path = save(store);
+    const path = await save(store);
     expect(refused).toBeGreaterThan(1);
     expect(linesOf(path)).toEqual(rowByRow(store));
+    // The engine may lose memory with every try, so the next save does not try these graphs again.
+    const before = refused;
+    expect(linesOf(await save(store))).toEqual(rowByRow(store));
+    expect(refused).toBe(before);
   });
 
   it.each([
     ['a graph is missing', (text: string) => (text.includes('urn:row:2999') ? '' : text)],
     ['the last row is cut off', (text: string) => text.slice(0, -1)],
     ['a row is there twice', (text: string) => text + text.slice(0, text.indexOf('\n') + 1)],
-  ])('starts over from a list of all rows when %s', (_what, spoil) => {
+  ])('starts over from a list of all rows when %s', async (_what, spoil) => {
     const store = storeWithEveryKindOfTerm();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const dump = oxigraph.Store.prototype.dump;
     vi.spyOn(oxigraph.Store.prototype, 'dump').mockImplementation(function (this: oxigraph.Store, options) {
       return spoil(dump.call(this, options));
     });
-    const path = save(store);
+    const path = await save(store);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(linesOf(path)).toEqual(rowByRow(store));
   });
 
-  it('writes everything when the disk takes only part of each write', () => {
+  it('starts over from a list of all rows when the engine cannot read one graph at all', async () => {
+    const store = storeWithEveryKindOfTerm();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const failsFor = (graph: unknown) => { if (String(graph) === '<urn:large>') throw new WebAssembly.RuntimeError('unreachable'); };
+    const { dump, match } = oxigraph.Store.prototype;
+    vi.spyOn(oxigraph.Store.prototype, 'dump').mockImplementation(function (this: oxigraph.Store, options) {
+      failsFor(options.from_graph_name);
+      return dump.call(this, options);
+    });
+    vi.spyOn(oxigraph.Store.prototype, 'match').mockImplementation(function (this: oxigraph.Store, ...terms) {
+      failsFor(terms[3]);
+      return match.apply(this, terms);
+    });
+    const path = await save(store);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toContain('unreachable');
+    expect(linesOf(path)).toEqual(rowByRow(store));
+  });
+
+  it('lets reads in between two graphs, and starts over in one go if a write came through', async () => {
+    const store = storeWithEveryKindOfTerm();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let clock = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock += 1_000);
+    let pauses = 0;
+    expect(linesOf(await save(store, 0, async () => { pauses++; return true; }))).toEqual(rowByRow(store));
+    expect(pauses).toBeGreaterThan(100);
+    expect(warn).not.toHaveBeenCalled();
+
+    // One row less and one more in a graph that is already written: the number of rows stays the same.
+    let writes = 0;
+    const path = await save(store, 0, async () => {
+      writes++;
+      store.delete(quad(namedNode('urn:value'), namedNode('urn:typed'), literal('true', namedNode(`${XSD}boolean`)), defaultGraph()));
+      store.add(quad(namedNode('urn:late'), namedNode('urn:p'), literal('late'), defaultGraph()));
+      return false;
+    });
+    expect(writes).toBe(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(linesOf(path)).toEqual(rowByRow(store));
+  });
+
+  it('writes everything when the disk takes only part of each write', async () => {
     const store = storeWithEveryKindOfTerm();
     disk.take = 10_000;
-    expect(linesOf(save(store))).toEqual(rowByRow(store));
+    expect(linesOf(await save(store))).toEqual(rowByRow(store));
     expect(disk.taken).toBeGreaterThan(100_000);
   });
 
   it('keeps the last good file when the disk is full half way, and saves everything later', async () => {
     const store = new oxigraph.Store();
     store.add(quad(namedNode('urn:first'), namedNode('urn:p'), literal('saved'), defaultGraph()));
-    const path = save(store);
+    const path = await save(store);
     const lastGood = readFileSync(path, 'utf8');
     const full = storeWithEveryKindOfTerm();
-    const writer = new OxigraphSnapshotWriter(path, (fd) => captureOxigraphSnapshot(full, fd, 0));
+    const writer = new OxigraphSnapshotWriter(path, (fd, letReadsIn) => captureOxigraphSnapshot(full, fd, letReadsIn, 0));
     writer.changing();
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     Object.assign(disk, { failAfter: 200_000, taken: 0 });
@@ -197,8 +243,8 @@ describe('the content of a saved embedded store', () => {
     const late = quad(namedNode('urn:late'), namedNode('urn:p'), literal('late'), namedNode('urn:graph'));
     directory = mkdtempSync(join(tmpdir(), 'dkg-snapshot-content-'));
     const path = join(directory, 'store.nq');
-    const writer = new OxigraphSnapshotWriter(path, (fd) => {
-      const text = captureOxigraphSnapshot(store, fd, maxRowsInMemory);
+    const writer = new OxigraphSnapshotWriter(path, async (fd, letReadsIn) => {
+      const text = await captureOxigraphSnapshot(store, fd, letReadsIn, maxRowsInMemory);
       writer.changing();
       store.add(late);
       return text;

@@ -2,6 +2,7 @@
 import { statSync } from 'node:fs';
 import { mkdir, open, rename } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 
 const MIN_DELAY_MS = 50;
 const MAX_DELAY_MS = 5_000;
@@ -16,13 +17,17 @@ export class OxigraphSnapshotWriter {
   private unsaved: boolean;
   /** The file as loaded or last saved; undefined without one. */
   private saved: string | undefined;
+  private reading: Promise<void> | undefined;
   private lastCostMs = 0;
   private readonly fixedDelayMs: number | undefined;
 
   constructor(
     private readonly path: string,
-    /** Reads the whole store before it returns. What it did not write to the open, empty file itself is returned. */
-    private readonly capture: (fd: number) => Iterable<string>,
+    /**
+     * Reads the whole store. What it did not write to the open, empty file itself is returned.
+     * `letReadsIn` runs waiting calls and answers whether the store is still unchanged.
+     */
+    private readonly capture: (fd: number, letReadsIn: () => Promise<boolean>) => Promise<Iterable<string>>,
     fixedDelayMs?: number,
   ) {
     this.fixedDelayMs = typeof fixedDelayMs === 'number' && Number.isFinite(fixedDelayMs) && fixedDelayMs >= 0
@@ -38,6 +43,11 @@ export class OxigraphSnapshotWriter {
       const { dev, ino, size, mtimeNs } = statSync(this.path, { bigint: true });
       return [dev, ino, size, mtimeNs].join(':');
     } catch { return undefined; }
+  }
+
+  /** Set while a save reads the store. Writes wait for it, reads need not. */
+  get whileReading(): Promise<void> | undefined {
+    return this.reading;
   }
 
   /** Call before every change of the store: a change that fails half way counts, too. */
@@ -108,7 +118,13 @@ export class OxigraphSnapshotWriter {
         // No await between clearing these and capture: later writes belong to the next snapshot.
         this.dirty = false;
         this.unsaved = false;
-        for (const chunk of this.capture(file.fd)) await file.writeFile(chunk, 'utf-8');
+        let read!: () => void;
+        this.reading = new Promise((resolve) => { read = resolve; });
+        let rest: Iterable<string>;
+        try {
+          rest = await this.capture(file.fd, async () => { await nextTurn(); return !this.unsaved; });
+        } finally { this.reading = undefined; read(); }
+        for (const chunk of rest) await file.writeFile(chunk, 'utf-8');
         await file.sync();
       } finally { await file.close(); }
       await rename(temporary, this.path);

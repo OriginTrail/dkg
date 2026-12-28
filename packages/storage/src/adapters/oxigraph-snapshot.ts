@@ -9,7 +9,9 @@ const ROW_END = ' .\n';
  * Up to this many rows are read into JavaScript at once and written while the
  * store answers other calls. Beyond it that takes more and more time and memory.
  */
-const MAX_ROWS_IN_MEMORY = 300_000;
+const MAX_ROWS_IN_MEMORY = 600_000;
+/** A large store works at least this long on a save before it lets waiting reads in. */
+const MIN_WORK_MS = 50;
 
 /** Read errors must not quarantine a valid snapshot as malformed RDF. */
 export class OxigraphSnapshotReadError extends Error {
@@ -99,32 +101,37 @@ class SnapshotOutput {
 
 /**
  * Take one consistent snapshot of the store, as N-Quads, for an open and empty
- * file. Everything that reads the store happens before this returns, so that
- * no write can come between two rows. The caller writes the returned text.
+ * file. The caller writes the returned text.
  *
- * A small store returns all its text. A large one is already in the file: one
- * registered JavaScript object per row would take many seconds for a million
- * of them, and each such pass slows down the next one, so there the engine
- * writes the text of each graph itself. Graph by graph, only the text of the
- * largest graph is in memory, far below the longest string Node.js can hold.
+ * A small store is read before this first gives up control, and returns all its
+ * text. A large one is already in the file: one registered JavaScript object
+ * per row would take many seconds for a million of them, and each such pass
+ * slows down the next one, so there the engine writes the text of each graph
+ * itself. Graph by graph, only the text of the largest graph is in memory.
  *
- * The rows written must be as many as the store holds. If they are not, the
- * file is written again from a list of all rows.
+ * `letReadsIn` lets waiting calls run between two graphs. The caller holds
+ * writes back until the end; if one came through, `letReadsIn` answers false.
+ *
+ * The rows written must be as many as the store holds. If they are not, or the
+ * engine fails, the file is written again from a list of all rows, in one go.
  */
-export function captureOxigraphSnapshot(
-  store: oxigraph.Store, fd: number, maxRowsInMemory = MAX_ROWS_IN_MEMORY,
-): Iterable<string> {
+export async function captureOxigraphSnapshot(
+  store: oxigraph.Store, fd: number, letReadsIn: () => Promise<boolean>, maxRowsInMemory = MAX_ROWS_IN_MEMORY,
+): Promise<Iterable<string>> {
   const held = store.size;
   if (held <= maxRowsInMemory) return serializeRows(store.match());
   const output = new SnapshotOutput(fd);
-  let written = writeGraph(store, oxigraph.defaultGraph(), output);
-  for (const row of store.query(NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY) as Map<string, GraphName>[]) {
-    const graph = row.get('g')!;
-    written += writeGraph(store, graph, output);
-    release(graph);
+  let problem: string | undefined;
+  try {
+    const written = await writeGraphs(store, output, letReadsIn);
+    if (written !== held) problem = written === undefined ? 'a write came between two graphs' : `${written} rows of ${held}`;
+  } catch (error) {
+    // The disk says why with a code. Another try would only fill it again.
+    if ((error as NodeJS.ErrnoException).code !== undefined) throw error;
+    problem = String(error);
   }
-  if (written !== held) {
-    console.warn(`[OxigraphStore] saving by graph gave ${written} rows of ${held}; saving from a list of all rows instead.`);
+  if (problem !== undefined) {
+    console.warn(`[OxigraphStore] saving graph by graph failed (${problem}); saving from a list of all rows instead.`);
     output.startOver();
     for (const text of serializeRows(store.match())) output.write(text);
   }
@@ -132,15 +139,53 @@ export function captureOxigraphSnapshot(
   return [];
 }
 
+/** Returns the number of rows written, or undefined after a write to the store. */
+async function writeGraphs(
+  store: oxigraph.Store, output: SnapshotOutput, letReadsIn: () => Promise<boolean>,
+): Promise<number | undefined> {
+  let workedFrom = performance.now();
+  let pauseAfter = MIN_WORK_MS;
+  let written = writeGraph(store, oxigraph.defaultGraph(), output);
+  for (const row of store.query(NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY) as Map<string, GraphName>[]) {
+    const now = performance.now();
+    if (now - workedFrom >= pauseAfter) {
+      if (!await letReadsIn()) return undefined;
+      workedFrom = performance.now();
+      // Work as long as the reads took: they at most double the time that writes wait.
+      pauseAfter = Math.max(MIN_WORK_MS, workedFrom - now);
+    }
+    const graph = row.get('g')!;
+    written += writeGraph(store, graph, output);
+    release(graph);
+  }
+  return written;
+}
+
 type GraphName = oxigraph.NamedNode | oxigraph.BlankNode | oxigraph.DefaultGraph;
+
+/**
+ * Graphs whose text was too long for one string or for the memory the engine
+ * has left. Running out of memory costs the engine the memory it had taken for
+ * that text, so it must not try again with every save.
+ */
+const tooLong = new WeakMap<oxigraph.Store, Set<string>>();
+
+function dumpGraph(store: oxigraph.Store, graph: GraphName): string | undefined {
+  const name = graph.toString();
+  if (tooLong.get(store)?.has(name)) return undefined;
+  try {
+    return store.dump({ format: 'application/n-triples', from_graph_name: graph });
+  } catch {
+    if (!tooLong.has(store)) tooLong.set(store, new Set());
+    tooLong.get(store)!.add(name);
+    return undefined;
+  }
+}
 
 /** Returns the number of rows written. */
 function writeGraph(store: oxigraph.Store, graph: GraphName, output: SnapshotOutput): number {
-  let text: string;
-  try {
-    text = store.dump({ format: 'application/n-triples', from_graph_name: graph });
-  } catch {
-    // This graph alone is longer than the longest string.
+  const text = dumpGraph(store, graph);
+  if (text === undefined) {
     const rows = store.match(null, null, null, graph);
     for (const chunk of serializeRows(rows)) output.write(chunk);
     return rows.length;
