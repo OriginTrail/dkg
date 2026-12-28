@@ -9,7 +9,6 @@ import { describe, expect, it } from 'vitest';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION, TypedEventBus, contextGraphMetaUri, encodeWorkspacePublishRequest } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { receivedShareAuthorRows } from '../src/index.js';
-import { SHARE_TIME_LEAD_LIMIT_MS } from '../src/share-author-record.js';
 import { storageAckLedgerEntryQuads } from '../src/storage-ack-ledger.js';
 import { SharedMemoryHandler } from '../src/workspace-handler.js';
 import { workspaceOperationSubject } from '../src/workspace-metadata-subjects.js';
@@ -21,6 +20,8 @@ const HOST = '12D3KooWHostThatReplaysTheShare';
 const AUTHOR = new ethers.Wallet(`0x${'11'.repeat(32)}`);
 const UAL = `did:dkg:evm:31337/${AUTHOR.address.toLowerCase()}/7`;
 const T0 = Date.now() - 60_000;
+/** How far ahead of a node's clock the time of a synced share still counts. */
+const LEAD_LIMIT = 10 * 60_000;
 const SHARED_AT = { B: T0, C: T0 + 20_000, D: T0 + 40_000, Ahead: T0 + 10 * 365 * 86_400_000 };
 type Name = keyof typeof SHARED_AT;
 const CONFLICT = { applied: false, retryable: false, reason: expect.stringContaining('CONFLICTING_KA_ASSERTION_VERSION') };
@@ -125,7 +126,7 @@ describe.each(PLACES)('the time that a synced share states, in %s', (_place, sub
   });
 
   it('counts a little ahead of the node\'s clock, and no more when it is far ahead, unless the author\'s clock is', async () => {
-    const [near, far] = [Date.now() + SHARE_TIME_LEAD_LIMIT_MS - 60_000, Date.now() + SHARE_TIME_LEAD_LIMIT_MS + 60_000];
+    const [near, far] = [Date.now() + LEAD_LIMIT - 60_000, Date.now() + LEAD_LIMIT + 60_000];
     await expectSteps(await memberWith('C', sub, OPEN, near), [['B', CONFLICT, 'C']]);
     await expectSteps(await memberWith('C', sub, OPEN, far), [['B', TAKEN, 'B']]);
     await expectSteps(await memberWith('Ahead', sub, OPEN), [['B', TAKEN, 'B']]);

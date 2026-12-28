@@ -36,7 +36,7 @@ const SHARE_AUTHOR_PROOF_PREDICATE = 'http://dkg.io/ontology/authorProof';
 export type ShareAuthorProof = 'seal' | 'none';
 
 /** A synced copy whose time lies further ahead of this node's clock states a time that cannot be true. */
-export const SHARE_TIME_LEAD_LIMIT_MS = 10 * 60_000;
+const SHARE_TIME_LEAD_LIMIT_MS = 10 * 60_000;
 
 const SHARED_MEMORY_META_SUFFIX = '/_shared_memory_meta';
 
