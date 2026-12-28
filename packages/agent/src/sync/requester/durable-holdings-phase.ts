@@ -47,6 +47,8 @@ export async function prepareDurableHoldingsPhase(input: {
     if (unfinished && plan.kind !== 'full') {
       // Only the round that finds every asset settles the graph and asks the chain about the held ones.
       settlement.assertCurrent();
+      // Only reading every asset would find all lost rows. On such a store, one download brings them back sooner.
+      if (unfinished.lostContent) return { kind: 'full', held: 0, continuation: 'holdings-undecided' };
       if (plan.kind === 'fetch-missing') return { ...plan, manifest, descriptors: [] };
       const left = unfinished.assets.size;
       if (unfinished.contentReads > 0 && left < (holdings.uncheckedBefore ?? Number.POSITIVE_INFINITY)) return undecided(left, false);

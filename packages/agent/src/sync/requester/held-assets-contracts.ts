@@ -11,9 +11,10 @@ export interface HeldAssetsProof {
   readonly held: HeldAssetMembership;
   /**
    * Assets the proof ran out of time for, with the number of assets it read itself.
-   * They are neither held nor missing: the next proof goes on with them.
+   * They are neither held nor missing: the next proof goes on with them. With `lostContent`,
+   * rows were gone under intact metadata, which may be true of these assets too.
    */
-  readonly unfinished?: Readonly<{ assets: ReadonlySet<string>; contentReads: number }>;
+  readonly unfinished?: Readonly<{ assets: ReadonlySet<string>; contentReads: number; lostContent: boolean }>;
   /** Retain a subset of already-proven assets without repeating their content reads. */
   retain(uals: ReadonlySet<string>): void;
   /** Reconcile eligible confirmed copies while this content proof remains live. */

@@ -139,4 +139,17 @@ describe('recovery of a held graph on a slow store', () => {
     expect(await recover()).toMatchObject({ outcome: 'terminal', rows: rowsOf(assets) });
     expect(await raw.countQuads(lost.graph)).toBe(lost.payload.length);
   });
+
+  it('downloads the graph once when content is lost and the check of the rest does not end', async () => {
+    const assets = graph(60);
+    const { raw, recover } = await heldOnSlowStore(assets, () => 1_000);
+    const lost = assets.filter((_, index) => index % 2 === 1);
+    for (const { graph: uri } of lost) await raw.dropGraph(uri);
+    const from = Date.now();
+    expect(await recover()).toMatchObject({ outcome: 'terminal', rows: rowsOf(assets), exactRows: 0 });
+    expect(Date.now() - from).toBeLessThan(35_000);
+    for (const { graph: uri, payload } of lost) expect(await raw.countQuads(uri)).toBe(payload.length);
+    // Then the check goes on where it stopped, as always.
+    expect(await recover()).toMatchObject({ outcome: 'terminal', rows: 0 });
+  });
 });

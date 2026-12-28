@@ -39,6 +39,8 @@ export interface HeldAssetsCheck {
   readonly unchecked: ReadonlySet<string>;
   /** Assets whose content this check itself read to the end. */
   readonly contentReads: number;
+  /** The rows of an asset are gone or changed although its metadata is right. */
+  readonly lostContent: boolean;
 }
 
 export interface HeldAssetsCheckOptions {
@@ -100,7 +102,7 @@ export async function checkHeldGraphScopedAssets(
     else (verified?.wasUnfinished(descriptor.assertionGraph) ? unreadAgain : unread).push(descriptor);
   }
   let missing = request.descriptors.length - eligible.length;
-  let contentReads = 0, failures = 0, lastReadAt = Date.now();
+  let lostContent = false, contentReads = 0, failures = 0, lastReadAt = Date.now();
   for (const descriptor of [...unread, ...unreadAgain]) {
     request.signal?.throwIfAborted();
     const left = Math.min(lastReadAt + HELD_CHECK_IDLE_LIMIT_MS,
@@ -130,12 +132,12 @@ export async function checkHeldGraphScopedAssets(
     }
     request.signal?.throwIfAborted();
     contentReads += 1; failures = 0; lastReadAt = Date.now();
-    if (content.status !== 'verified') { missing += 1; continue; }
+    if (content.status !== 'verified') { missing += 1; lostContent = true; continue; }
     const digest = workspacePublicQuadsDigest(content.quads);
     verified?.remember(request.contextGraphId, descriptor.assertionGraph, descriptor, digest);
     hold(descriptor, digest);
   }
-  return { held, unchecked, contentReads };
+  return { held, unchecked, contentReads, lostContent };
 }
 
 /** The assets whose stored metadata names exactly the wanted version, content, route and controls. */

@@ -24,10 +24,10 @@ export function createDurableHeldStore(
       if (!proof) return undefined;
       try {
         request.signal?.throwIfAborted();
-        const { held, unchecked, contentReads } = await checkHeldGraphScopedAssets(store, request,
+        const { held, unchecked, contentReads, lostContent } = await checkHeldGraphScopedAssets(store, request,
           { confirmation: confirmation(), verified: proof.verified, limited });
         proof.assertCurrent(); request.signal?.throwIfAborted();
-        return { held, ...(unchecked.size > 0 ? { unfinished: { assets: unchecked, contentReads } } : {}), assertCurrent: proof.assertCurrent, close: proof.close,
+        return { held, ...(unchecked.size > 0 ? { unfinished: { assets: unchecked, contentReads, lostContent } } : {}), assertCurrent: proof.assertCurrent, close: proof.close,
           retain: uals => {
             proof.assertCurrent();
             if ([...uals].some(ual => !held.has(ual))) throw new Error('Cannot retain an unproven held asset');
