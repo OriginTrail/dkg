@@ -119,6 +119,7 @@ import {
   type EvmChainIndexContract,
 } from './evm-chain-index-runtime.js';
 import { BlockTimeEstimator, earlyReceiptLookupsMs } from './receipt-poll-cadence.js';
+import { receiptFoundEarly } from './receipt-wait.js';
 import { EvmChainIndexRuntimeOwner } from './evm-chain-index-runtime-owner.js';
 import { acquireEvmEventScanHorizonLease } from './evm-event-scan-horizon-lease.js';
 // The tick cadence resolver lives with the projection cache because `T` is ONE
@@ -4366,6 +4367,7 @@ export class EVMChainAdapterBase {
       effectiveGasPrice: receipt.gasPrice ? BigInt(receipt.gasPrice) : undefined,
       gasCostWei: receipt.gasUsed && receipt.gasPrice ? BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice) : undefined,
       tokenAmount: params.tokenAmount,
+      ...receiptFoundEarly(receipt),
       ...(convictionCostCovered ? {
         convictionCostCovered,
         attributionInput: { signerWallet: txSigner.address, publisherNodeIdentityId: params.publisherNodeIdentityId, blockHash: receipt.blockHash },

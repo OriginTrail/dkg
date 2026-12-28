@@ -23,8 +23,8 @@ import type { RpcRequestClass } from './rpc-request-transport.js';
 import type { RpcUsageWindow } from './rpc-usage.js';
 import type { MarketplaceCapability } from './marketplace.js';
 import type { ContextGraphAuthorityIndexSnapshots } from './context-graph-authority-index-snapshot.js';
-import type { ContextGraphAuthorityProjectionServedEvidence } from
-  './context-graph-authority-index-projection.js';
+import type { ContextGraphAuthorityProjectionServedEvidence } from './context-graph-authority-index-projection.js';
+import type { ReceiptFoundEarly } from './receipt-wait.js';
 export type { ContextGraphAuthorityIndexId } from
   './context-graph-authority-index-id.js';
 /**
@@ -266,7 +266,7 @@ export function buildKnowledgeAssetUal(
   return `did:dkg:${chainId}/${knowledgeAssetsContract.toLowerCase()}/${kaId.toString()}`;
 }
 
-export interface OnChainPublishResult {
+export interface OnChainPublishResult extends ReceiptFoundEarly {
   batchId: bigint;
   /** Greenfield: equals `batchId` when tokenId == kaId. */
   kaId?: bigint;
@@ -440,7 +440,7 @@ export interface ExtendStorageParams {
   tokenAmount: bigint;
 }
 
-export interface TxResult {
+export interface TxResult extends ReceiptFoundEarly {
   hash: string;
   blockNumber: number;
   /**

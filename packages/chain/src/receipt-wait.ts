@@ -3,6 +3,23 @@
 import { createRpcTimeoutError, isChainRpcTransportError } from './chain-rpc-transport-error.js';
 import { isRetryableRpcError, sleep } from './evm-adapter-rpc.js';
 
+/** Part of a publish's or an update's result when an early lookup found its receipt. */
+export interface ReceiptFoundEarly {
+  /**
+   * When it was found (`Date.now()`). The endpoints of other nodes may not show
+   * the transaction yet, so whoever tells them about it should wait a moment.
+   */
+  receiptFoundEarlyAtMs?: number;
+}
+
+const foundEarlyAtMs = new WeakMap<object, number>();
+
+/** For the result made from `receipt`: empty unless an early lookup found it. */
+export function receiptFoundEarly(receipt: object): ReceiptFoundEarly {
+  const atMs = foundEarlyAtMs.get(receipt);
+  return atMs === undefined ? {} : { receiptFoundEarlyAtMs: atMs };
+}
+
 export interface ReceiptWaitTimeoutContext {
   txHash: string;
   receiptTimeoutMs: number;
@@ -151,7 +168,10 @@ export async function waitForReceiptWithDeadline<TReceipt>(
     const deadlineReached = Date.now() >= deadlineMs;
     if (!deadlineReached) {
       const receipt = await pollReceipts(deadlineMs, earlyLookup);
-      if (receipt) return accept(receipt);
+      if (receipt) {
+        if (earlyLookup && typeof receipt === 'object') foundEarlyAtMs.set(receipt, Date.now());
+        return accept(receipt);
+      }
       earlyLookup = false;
       // A lookup may consume the remaining budget; run the deadline decision next.
       if (Date.now() >= deadlineMs) continue;

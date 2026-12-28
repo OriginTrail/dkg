@@ -1,6 +1,7 @@
 import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
 import { releaseSyncScheduler } from './sync/backpressure.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
+import { announceOnChainChange, sendHeldAnnouncements } from './announce-on-chain-change.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
@@ -2638,6 +2639,10 @@ export class DKGAgent extends DKGAgentBase {
   async stop(): Promise<void> {
     if (!this.started) return;
     sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
+    // Held announcements go out now; the drain of the detached sends below waits for them.
+    const announced = sendHeldAnnouncements(this.gossipSession.live()?.manager)
+      .finally(() => { this.inFlightSubstrateFanOuts.delete(announced); });
+    this.inFlightSubstrateFanOuts.add(announced);
     this.graphScopedStoreClosed = true;
     this.beginShutdown();
     // Fence ACK routes, retries, and self sends before shutdown awaits.
@@ -3642,12 +3647,10 @@ export class DKGAgent extends DKGAgentBase {
 
     const topic = contextGraphPublishTopic(contextGraphId);
     this.log.info(ctx, `Broadcasting to topic ${topic}`);
-    try {
-      return await this.gossip.publish(topic, msg);
-    } catch {
-      this.log.warn(ctx, `No peers subscribed to ${topic} yet`);
-      return [];
-    }
+    return announceOnChainChange(this, {
+      topic, encode: () => msg, asset: result.ual, onChain,
+      failed: () => this.log.warn(ctx, `No peers subscribed to ${topic} yet`),
+    });
   }
 
   // ── Working Memory Assertion Operations (spec §6) ───────────────────

@@ -1,4 +1,5 @@
 import { isEvmBlockUnavailableError } from './evm-error-text.js';
+import { receiptFoundEarly } from './receipt-wait.js';
 import { decodeV9UpdateReceiptLog, decodeV10UpdateReceiptLog, type UpdateReceiptFacts } from './update-receipt-facts.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -1470,6 +1471,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       txIndex: receipt.index,
       success: receipt.status === 1,
       publisherAddress: signer.address,
+      ...receiptFoundEarly(receipt),
     };
   }
 }

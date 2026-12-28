@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RPC_RECEIPT_POLL_INTERVAL_MS } from '../src/evm-adapter-constants.js';
 import { BLOCK_TIME_MAX_AGE_MS, BlockTimeEstimator, earlyReceiptLookupsMs } from '../src/receipt-poll-cadence.js';
-import { waitForReceiptWithDeadline } from '../src/receipt-wait.js';
+import { receiptFoundEarly, waitForReceiptWithDeadline } from '../src/receipt-wait.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 
 const PK = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
@@ -105,6 +105,14 @@ describe('receipt wait with early lookups', () => {
     expect(early.lookedAt).toEqual([0, 250, 500]);
   });
 
+  it('says when an early lookup found the receipt, and only then', async () => {
+    const foundAt = async (options: Parameters<typeof run>[0]) => receiptFoundEarly((await run(options)).settled.value as object);
+    expect(await foundAt({ minedAtMs: 300, earlyLookupsMs: EARLY })).toEqual({ receiptFoundEarlyAtMs: 500 });
+    expect(await foundAt({ minedAtMs: 0, earlyLookupsMs: EARLY })).toEqual({});
+    expect(await foundAt({ minedAtMs: 1_500, earlyLookupsMs: EARLY })).toEqual({});
+    expect(await foundAt({ minedAtMs: 300 })).toEqual({});
+  });
+
   it('makes three more lookups at most, and keeps every regular one at its time', async () => {
     const regular = await run({ minedAtMs: 5_900, lookupMs: 100 });
     const early = await run({ minedAtMs: 5_900, lookupMs: 100, earlyLookupsMs: EARLY });
@@ -203,8 +211,12 @@ describe('the adapter chooses the lookups', () => {
       await settle(adapter.getBlockNumber());
       await vi.advanceTimersByTimeAsync(12_000);
     }
-    await expect(settle(write(label))).resolves.toMatchObject({ status: 1 });
+    const startedAt = Date.now();
+    const receipt = await settle(write(label));
+    expect(receipt).toMatchObject({ status: 1 });
     expect(lookedAt).toEqual(expected);
+    const last = expected[expected.length - 1]!;
+    expect(receiptFoundEarly(receipt)).toEqual(last < 2_000 ? { receiptFoundEarlyAtMs: startedAt + last } : {});
     expect(sent).toHaveLength(1);
   });
 
