@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+import { existsSync } from 'node:fs';
 import { mkdir, open, rename } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type oxigraph from 'oxigraph';
-import { serializeOxigraphSnapshot } from './oxigraph-snapshot.js';
 
 const MIN_DELAY_MS = 50;
 const MAX_DELAY_MS = 5_000;
@@ -11,21 +10,33 @@ const MAX_DELAY_MS = 5_000;
 export class OxigraphSnapshotWriter {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private active: Promise<void> | undefined;
+  /** Changes wait for a background save. */
   private dirty = false;
+  /** The store may differ from the file, also through changes that asked for no background save. */
+  private unsaved: boolean;
   private lastCostMs = 0;
   private readonly fixedDelayMs: number | undefined;
 
   constructor(
     private readonly path: string,
-    private readonly capture: () => readonly oxigraph.Quad[],
+    /** Reads the whole store before it returns. What it did not write to the open, empty file itself is returned. */
+    private readonly capture: (fd: number) => Iterable<string>,
     fixedDelayMs?: number,
   ) {
     this.fixedDelayMs = typeof fixedDelayMs === 'number' && Number.isFinite(fixedDelayMs) && fixedDelayMs >= 0
       ? Math.floor(fixedDelayMs) : undefined;
+    // The store was just loaded from this file, if there is one.
+    this.unsaved = !existsSync(path);
+  }
+
+  /** Call before every change of the store: a change that fails half way counts, too. */
+  changing(): void {
+    this.unsaved = true;
   }
 
   /** The first dirty write arms a timer; later writes never postpone that deadline. */
   schedule(): void {
+    this.unsaved = true;
     this.dirty = true;
     this.arm();
   }
@@ -48,11 +59,15 @@ export class OxigraphSnapshotWriter {
     this.timer = undefined;
   }
 
-  /** Always capture again, including writes that deliberately deferred background persistence. */
+  /**
+   * Save everything, including writes that deliberately deferred background
+   * persistence. A file that already holds all of it is left alone.
+   */
   async flush(): Promise<void> {
     this.cancelTimer();
     // Draining a failed earlier save must not skip this barrier's final recovery attempt.
     while (this.active) { try { await this.active; } catch { /* The explicit save below owns the result. */ } }
+    if (!this.unsaved && existsSync(this.path)) return;
     // Completion of an earlier snapshot may have armed a timer for writes after its capture.
     this.cancelTimer();
     await this.run();
@@ -77,12 +92,12 @@ export class OxigraphSnapshotWriter {
     const temporary = `${this.path}.tmp`;
     try {
       await mkdir(directory, { recursive: true });
-      // No await between clearing dirty and capture: later writes belong to the next snapshot.
-      this.dirty = false;
-      const quads = this.capture();
       const file = await open(temporary, 'w');
       try {
-        for (const chunk of serializeOxigraphSnapshot(quads)) await file.writeFile(chunk, 'utf-8');
+        // No await between clearing these and capture: later writes belong to the next snapshot.
+        this.dirty = false;
+        this.unsaved = false;
+        for (const chunk of this.capture(file.fd)) await file.writeFile(chunk, 'utf-8');
         await file.sync();
       } finally { await file.close(); }
       await rename(temporary, this.path);
@@ -93,6 +108,7 @@ export class OxigraphSnapshotWriter {
       } catch { /* The complete file was renamed; some platforms cannot sync a directory. */ }
     } catch (error) {
       this.dirty = true;
+      this.unsaved = true;
       console.error(`[OxigraphStore] flushNow failed for ${this.path}: ${String(error)}. Tmp file (${temporary}) may need cleanup.`);
       throw error instanceof Error ? error : new Error(`OxigraphStore flush failed: ${String(error)}`);
     }

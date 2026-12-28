@@ -9,7 +9,7 @@ import { withheldGraphQueryDataset } from './withheld-graph-dataset.js';
 import { existsSync, renameSync } from 'node:fs';
 import { OxigraphSnapshotWriter } from './oxigraph-snapshot-writer.js';
 import { guardEngineForEmbeddedStore } from './oxigraph-engine-guard.js';
-import { loadOxigraphSnapshot, OxigraphSnapshotReadError } from './oxigraph-snapshot.js';
+import { loadOxigraphSnapshot, OxigraphSnapshotReadError, captureOxigraphSnapshot } from './oxigraph-snapshot.js';
 import { OxigraphStoreReadOnlyError, type OxigraphStoreOptions } from './oxigraph-read-only.js';
 import type {
   TripleStore,
@@ -124,7 +124,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     this.readOnly = options.readOnly === true;
     if (persistPath) {
       this.hydrateSync(persistPath);
-      if (!this.readOnly) this.snapshots = new OxigraphSnapshotWriter(persistPath, () => this.store.match(), options.flushDelayMs);
+      if (!this.readOnly) this.snapshots = new OxigraphSnapshotWriter(persistPath, (fd) => captureOxigraphSnapshot(this.store, fd), options.flushDelayMs);
     }
   }
 
@@ -191,6 +191,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   /** The native store for a write. A read-only store refuses before anything changes. */
   private get writable(): OxStore {
     if (this.readOnly) throw new OxigraphStoreReadOnlyError(this.persistPath);
+    this.snapshots?.changing();
     return this.store;
   }
 

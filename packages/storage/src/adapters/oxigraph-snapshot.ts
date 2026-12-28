@@ -1,7 +1,15 @@
-import { closeSync, openSync, readSync } from 'node:fs';
-import type oxigraph from 'oxigraph';
+import { closeSync, ftruncateSync, openSync, readSync, writeSync } from 'node:fs';
+import oxigraph from 'oxigraph';
+import { NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY } from './graph-enumeration-query.js';
 
 const SNAPSHOT_CHUNK_BYTES = 64 * 1024;
+/** Ends every line the engine writes. Line breaks inside a literal are escaped, so it occurs nowhere else. */
+const ROW_END = ' .\n';
+/**
+ * Up to this many rows are read into JavaScript at once and written while the
+ * store answers other calls. Beyond it that takes more and more time and memory.
+ */
+const MAX_ROWS_IN_MEMORY = 300_000;
 
 /** Read errors must not quarantine a valid snapshot as malformed RDF. */
 export class OxigraphSnapshotReadError extends Error {
@@ -59,17 +67,108 @@ function* readSnapshotChunks(
   }
 }
 
+/** The file behind one save. It knows its own position, so that a save can start over in the same file. */
+class SnapshotOutput {
+  private pending = '';
+  private position = 0;
+
+  constructor(private readonly fd: number) {}
+  /** `text` holds whole rows only, so no character is split between two writes. */
+  write(text: string): void {
+    this.pending += text;
+    if (this.pending.length >= SNAPSHOT_CHUNK_BYTES) this.end();
+  }
+
+  end(): void {
+    const bytes = Buffer.from(this.pending, 'utf8');
+    this.pending = '';
+    for (let done = 0; done < bytes.length;) {
+      const count = writeSync(this.fd, bytes, done, bytes.length - done, this.position);
+      if (count === 0) throw new Error('the disk accepted no more data');
+      done += count;
+      this.position += count;
+    }
+  }
+
+  startOver(): void {
+    this.pending = '';
+    this.position = 0;
+    ftruncateSync(this.fd, 0);
+  }
+}
+
 /**
- * Serialize the captured native snapshot without one string for the whole store.
- * Oxigraph's Quad.toString is its N-Quads term serializer, without the final dot.
- * The chunk bound excludes a single larger quad: individual RDF terms still need
- * to fit in JavaScript strings. The native quad array itself scales with count.
+ * Take one consistent snapshot of the store, as N-Quads, for an open and empty
+ * file. Everything that reads the store happens before this returns, so that
+ * no write can come between two rows. The caller writes the returned text.
+ *
+ * A small store returns all its text. A large one is already in the file: one
+ * registered JavaScript object per row would take many seconds for a million
+ * of them, and each such pass slows down the next one, so there the engine
+ * writes the text of each graph itself. Graph by graph, only the text of the
+ * largest graph is in memory, far below the longest string Node.js can hold.
+ *
+ * The rows written must be as many as the store holds. If they are not, the
+ * file is written again from a list of all rows.
  */
-export function* serializeOxigraphSnapshot(quads: readonly oxigraph.Quad[]): Generator<string> {
+export function captureOxigraphSnapshot(
+  store: oxigraph.Store, fd: number, maxRowsInMemory = MAX_ROWS_IN_MEMORY,
+): Iterable<string> {
+  const held = store.size;
+  if (held <= maxRowsInMemory) return serializeRows(store.match());
+  const output = new SnapshotOutput(fd);
+  let written = writeGraph(store, oxigraph.defaultGraph(), output);
+  for (const row of store.query(NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY) as Map<string, GraphName>[]) {
+    const graph = row.get('g')!;
+    written += writeGraph(store, graph, output);
+    release(graph);
+  }
+  if (written !== held) {
+    console.warn(`[OxigraphStore] saving by graph gave ${written} rows of ${held}; saving from a list of all rows instead.`);
+    output.startOver();
+    for (const text of serializeRows(store.match())) output.write(text);
+  }
+  output.end();
+  return [];
+}
+
+type GraphName = oxigraph.NamedNode | oxigraph.BlankNode | oxigraph.DefaultGraph;
+
+/** Returns the number of rows written. */
+function writeGraph(store: oxigraph.Store, graph: GraphName, output: SnapshotOutput): number {
+  let text: string;
+  try {
+    text = store.dump({ format: 'application/n-triples', from_graph_name: graph });
+  } catch {
+    // This graph alone is longer than the longest string.
+    const rows = store.match(null, null, null, graph);
+    for (const chunk of serializeRows(rows)) output.write(chunk);
+    return rows.length;
+  }
+  // The engine leaves out the graph's name when it writes a single graph.
+  const rowEnd = graph.termType === 'DefaultGraph' ? ROW_END : ` ${graph.toString()}${ROW_END}`;
+  let written = 0;
+  for (let from = 0; from < text.length;) {
+    const to = text.indexOf('\n', from + SNAPSHOT_CHUNK_BYTES) + 1 || text.length;
+    const rows = text.slice(from, to).split(ROW_END);
+    written += rows.length - 1;
+    output.write(rows.join(rowEnd));
+    from = to;
+  }
+  return written;
+}
+
+/**
+ * The text of rows in chunks of whole rows. A chunk is larger than its bound
+ * only for a single larger row. Oxigraph's Quad.toString is its N-Quads term
+ * serializer, without the final dot.
+ */
+function* serializeRows(rows: readonly oxigraph.Quad[]): Generator<string> {
   let chunk = '';
   let bytes = 0;
-  for (const quad of quads) {
-    const line = `${quad.toString()} .\n`;
+  for (const row of rows) {
+    const line = `${row.toString()}${ROW_END}`;
+    release(row);
     const lineBytes = Buffer.byteLength(line);
     if (bytes > 0 && bytes + lineBytes > SNAPSHOT_CHUNK_BYTES) {
       yield chunk;
@@ -78,11 +177,11 @@ export function* serializeOxigraphSnapshot(quads: readonly oxigraph.Quad[]): Gen
     }
     chunk += line;
     bytes += lineBytes;
-    if (bytes >= SNAPSHOT_CHUNK_BYTES) {
-      yield chunk;
-      chunk = '';
-      bytes = 0;
-    }
   }
   if (bytes > 0) yield chunk;
+}
+
+/** Give a native object back at once. Oxigraph's declarations omit the optional wasm-bindgen hook. */
+function release(native: object): void {
+  (native as Partial<Disposable>)[Symbol.dispose]?.();
 }
