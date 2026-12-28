@@ -453,6 +453,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // From this boundary onward the graph exists durably. Origin is an
     // immutable fact, so publish its runtime projection before any best-effort
     // subscription, membership, gossip, or RFC-64 follow-up can run.
+    if (opts.private || isCurated) await this.withholdUntilRegistered(opts.id, [curatorDid]);
     await this.persistLocalContextGraphOrigin(opts.id, 'local-create');
 
     // Keyed seed store row for the owner-signed replica authority. The graph is
@@ -752,6 +753,13 @@ export class ContextGraphMethods extends DKGAgentBase {
     const nameClaimFor = async (accessPolicy: number): Promise<ContextGraphNameClaim> => ({
       contextGraphId: id, nameHash: this.contextGraphNameCommitment(id).toLowerCase(), curator: ownerAddress, wallet: await this.getRegistrationTxSignerAddress(),
       namedCurators: async () => (await this.getCgMeta(id)).curators, accessPolicy,
+      publishAuthorities: async () => {
+        const account = opts?.publishAuthorityAccountId ?? (await this.getStoredContextGraphRegistrationOptions(id)).publishAuthorityAccountId;
+        return [
+          await this.getChainPublishAuthorityAddress(id),
+          account === undefined ? undefined : await this.chain.getPublishingConvictionAccountOwner?.(BigInt(account)),
+        ];
+      },
       localMembers: () => roster.participantAgents(id), timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
     });
     const registrationStatus = await admitStoreStep(() => this.readLocalContextGraphRegistrationStatus(id));
@@ -830,6 +838,7 @@ export class ContextGraphMethods extends DKGAgentBase {
 
       this.invalidateListContextGraphsCache();
       this.contextGraphMetaProjection.markDirty(id);
+      this.contextGraphBindingState.release(id);
       const sub = this.subscribedContextGraphs.get(id);
       if (sub) {
         const next = { ...sub, onChainHash: reconciledNameHash };
@@ -1027,7 +1036,19 @@ export class ContextGraphMethods extends DKGAgentBase {
       if (onChainLive && await readOwnContextGraphRegistration(this.chain, nameClaim, BigInt(existingOnChainId)) !== null) {
         this.log.info(ctx, `Context graph "${id}" already has on-chain ID ${existingOnChainId} — skipping chain call`);
         await storeOwner(isCuratedRegistration);
+        // Members go by the number that the graph's metadata names, as after a registration from here.
+        await admitStoreStep(() => replaceContextGraphMetadataFact(this.store, id, {
+          predicate: CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE,
+          object: `"${existingOnChainId}"`,
+          graphs: contextGraphMetadataGraphs(id, { curated: isCuratedRegistration }),
+          alsoInsert: [{
+            subject: contextGraphUri, predicate: `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainHash`,
+            object: `"${this.contextGraphNameCommitment(id).toLowerCase()}"`, graph: cgMetaGraph,
+          }],
+        }));
         await persistRegistrationStatus('registered');
+        this.contextGraphMetaProjection.markDirty(id);
+        this.contextGraphBindingState.release(id);
         return { onChainId: existingOnChainId, txHash: undefined, alreadyOnChain: true };
       }
       this.log.warn(
@@ -1358,6 +1379,7 @@ export class ContextGraphMethods extends DKGAgentBase {
       // wouldn't be useful.
 
       // Update in-memory subscription record and ensure we're subscribed
+      this.contextGraphBindingState.release(id);
       const sub = this.subscribedContextGraphs.get(id);
       if (sub) {
         const next = { ...sub, onChainHash: nameHash };

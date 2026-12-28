@@ -650,7 +650,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       return rememberMiss();
     }
     const matchesCommitment = (localCgId: string) =>
-      localContextGraphIdMatchesCommittedNameHash(
+      !this.contextGraphBindingState.isWithheld(localCgId) && localContextGraphIdMatchesCommittedNameHash(
         localCgId,
         committedNameHash,
         (candidate) => this.isWireIdKeyedSubscription(candidate),
@@ -778,7 +778,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     // a finalized numeric snapshot batch and validates its id/name evidence.
     const plan = finalizedTargetPlan(
       this, this.contextGraphBindingState.authorityIndexOnChainIdFor.bind(this.contextGraphBindingState),
-      contextGraphIds, durableBindingHints,
+      contextGraphIds.filter((id) => !this.contextGraphBindingState.isWithheld(id)), durableBindingHints,
     );
     const { targets, reverseBindingTargets } = plan;
     if (reverseBindingTargets.length === 0) {
@@ -963,6 +963,11 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
         detail: 'registration is in flight; chain binding discovery is suspended',
       };
     }
+
+    const withheld = this.contextGraphBindingState.isWithheld(contextGraphId)
+      ? await this.resolveWithheldRegistrationBinding(contextGraphId, options.signal, options.durableSubscriptionBinding?.onChainId)
+      : undefined;
+    if (withheld !== undefined && withheld !== 'member') return withheld;
 
     // Rehydration deliberately resolves authority before installing the
     // subscription. Without this explicit same-row hint, the authoritative
@@ -1154,6 +1159,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       return (await resolveApprovedPrivateReplicaUnregisteredBinding('legacy-current'))
         ?? { kind: 'unregistered' };
     };
+    if (withheld === 'member') return resolveLegacyUnregisteredBinding();
 
     // A durable numeric binding is already authoritative and must stay on the
     // zero-RPC fast path. Invalid durable values may be repaired only by the
@@ -1492,6 +1498,11 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     | { onChainId: string; provenance: 'authoritative' | 'ontology' }
     | { onChainId: string; provenance: 'reverse-name-hash'; nameHash: string }
   ) | null> {
+    if (this.contextGraphBindingState.isWithheld(contextGraphId)) {
+      // Neither a graph that isn't registered nor one whose registration isn't on chain yet has a number.
+      if (await this.readWithheldRegistration(contextGraphId, { signal: options.signal }) !== undefined) return null;
+    }
+
     const currentBinding = await this.resolveCurrentNameHashContextGraphBinding(
       contextGraphId,
       { signal: options.signal, onRpcRead: options.onRpcRead },
@@ -1553,6 +1564,8 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     contextGraphId: string,
     claimedOnChainId: string,
   ): ProvenOnChainBinding | null {
+    // `?.`: as below. A name proves nothing for a graph whose bindings are withheld.
+    if (this.contextGraphBindingState?.isWithheld(contextGraphId)) return null;
     return proveOnChainIdClaim(
       contextGraphId,
       claimedOnChainId,
@@ -1772,6 +1785,11 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       resolveOnChainId,
     });
     let accessPolicy = cacheKey === undefined ? undefined : this.onChainAccessPolicyCache.get(cacheKey);
+    // A public registration says nothing about a private graph, unless the graph's owner made it.
+    const isPublicHere = async (): Promise<boolean> => accessPolicy === 0
+      && await this.staysPrivateBesideRegistration?.(
+        contextGraphId, async () => this.subscribedContextGraphs.get(contextGraphId)?.onChainId ?? resolveOnChainId(), { signal },
+      ) !== true;
     // Codex review on #872 — `publishPolicy` is mutable on-chain
     // (`PublishPolicyUpdated`) but the cache is only seeded by
     // `ContextGraphCreated`. Treat entries older than
@@ -1862,7 +1880,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       }
       if (!registeredViaStatus && !registeredViaOnChainId) {
         return {
-          ...(accessPolicy === 0 || accessPolicy === 1 ? { accessPolicy } : {}),
+          ...(accessPolicy === 1 || await isPublicHere() ? { accessPolicy } : {}),
           ...(publishPolicy === 0 || publishPolicy === 1 ? { publishPolicy } : {}),
         };
       }
@@ -2063,7 +2081,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }
 
     return {
-      ...(accessPolicy === 0 || accessPolicy === 1 ? { accessPolicy } : {}),
+      ...(accessPolicy === 1 || await isPublicHere() ? { accessPolicy } : {}),
       ...(publishPolicy === 0 || publishPolicy === 1 ? { publishPolicy } : {}),
     };
   }

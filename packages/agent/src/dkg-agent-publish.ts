@@ -3810,10 +3810,12 @@ export class PublishMethods extends DKGAgentBase {
       // 'unregistered': no on-chain slot at all (a pure-local CG). Fall back to
       // the local allowlist-implies-private heuristic; absent that, keep the
       // long-standing plaintext-inline default for local-only workspaces.
+      // A failed read is no answer about it.
       try {
-        if (await this.isPrivateContextGraph(cgId)) return true;
-      } catch { /* fall through to the plaintext-inline default */ }
-      return false;
+        return await this.isPrivateContextGraph(cgId);
+      } catch {
+        return null;
+      }
     };
     const explicitRawTarget = explicitPolicyTargetContextGraphId !== undefined && /^\d+$/.test(targetCgId.trim());
     let sourceIsCurated: boolean | null;

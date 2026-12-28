@@ -660,7 +660,9 @@ describe('a registration that is left pending', () => {
       await expect(change.remove()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_REGISTRATION_PENDING' });
       const [name] = [agent().contextGraphNameCommitment(ID)];
       expect((await chain.resolveContextGraphIdsByNameHashes([name])).get(name)).toBe(1n);
-      agent().stageOnChainContextGraphBindingFromNameHash(name, '1');
+      agent().applyOnChainContextGraphObservation({
+        contextGraphId: '1', owner: await agent().getRegistrationTxSignerAddress(), accessPolicy: 1, publishPolicy: 0, nameHash: name, observedAtBlock: 1,
+      }, { source: 'event' });
       await change.remove();
       expect(await onChain()).not.toContain(LEAVES.toLowerCase());
       expect(await status()).toBe('pending');

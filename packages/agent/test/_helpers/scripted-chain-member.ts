@@ -55,7 +55,7 @@ export function scriptedChain(tickMs = 6_000) {
   const registrations: { blockNumber: number; topics: string[]; data: string }[] = [];
   const store = new MemoryChainEventLogStore();
   /** Graph 7 as the contract itself answers for it, once it is registered. */
-  const graph = { owner: undefined as string | undefined, members: [] as string[] };
+  const graph = { owner: undefined as string | undefined, members: [] as string[], nameHash: null as string | null };
   const chain = { nowMs: Date.now(), head: 200, requests: 0, indexRuns: true, endpointFails: false,
     /** What each request waits for first, such as a limit of the requests a second. */
     admit: async (): Promise<void> => undefined,
@@ -146,7 +146,7 @@ export function scriptedChain(tickMs = 6_000) {
     /** Mine a block that registers `nameHash` for `owner`. The index sees it with its next pass. */
     register(nameHash: string, owner: string, members = [owner]) {
       chain.head += 1;
-      Object.assign(graph, { owner, members });
+      Object.assign(graph, { owner, members, nameHash: nameHash.toLowerCase() });
       registrations.push({
         blockNumber: chain.head,
         ...storageInterface.encodeEventLog('ContextGraphCreated', [
@@ -179,6 +179,13 @@ export async function memberNode(
   vi.spyOn(adapter, 'getContextGraphLiveAuthority').mockImplementation(async () => ({
     owner: chain.graph.owner, active: chain.graph.owner !== undefined, accessPolicy: 1,
     participantAgents: chain.graph.members,
+  }));
+  vi.spyOn(adapter, 'readContextGraphStorageRange').mockImplementation(async () => ({
+    storageAddress: STORAGE, anchorBlockNumber: chain.head, anchorBlockHash: blockHash(chain.head), latestId: 7n, nextId: 8n,
+    entries: chain.graph.owner === undefined ? [] : [{
+      contextGraphId: '7', owner: chain.graph.owner.toLowerCase(), active: true, createdAt: 1, accessPolicy: 1, publishPolicy: 0,
+      publishAuthority: null, nameHash: chain.graph.nameHash,
+    }],
   }));
   const store = new OxigraphStore();
   const agent = await DKGAgent.create({ name: 'CatalogMember', chainAdapter: adapter, store });
