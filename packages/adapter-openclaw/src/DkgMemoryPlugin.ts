@@ -29,7 +29,7 @@
  * `21_TRI_MODAL_MEMORY.md §5`.
  */
 
-import { sparqlString, validateSubGraphName } from '@origintrail-official/dkg-core';
+import { MEMORY_SEARCH_CANDIDATES, memorySearchWords, sparqlString, validateSubGraphName } from '@origintrail-official/dkg-core';
 import { concreteContextGraphId, type DkgDaemonClient } from './dkg-client.js';
 import { unreadLayers, type MemorySearchOutcome } from './unread-layers.js';
 import type {
@@ -171,13 +171,9 @@ export class DkgMemorySearchManager implements MemorySearchManager {
 
   /** `search`, and the layers that could not be read: for the tool, which names them. */
   async runSearch(query: string, options?: MemorySearchOptions): Promise<MemorySearchOutcome> {
-    // B37: The clamped value is interpolated directly into the SPARQL
-    // `LIMIT` clause below, so it must be an integer. A fractional
-    // input like `2.5` would produce `LIMIT 2.5`, which is invalid
-    // SPARQL and gets swallowed by the per-query `.catch` blocks as
-    // an empty result set. `Math.floor` after the clamp keeps any
-    // fractional caller intent ("give me roughly 2-3 results") mapped
-    // to the nearest valid integer without breaking the query.
+    // B37: how many hits come back. `Math.floor` after the clamp keeps a
+    // fractional caller intent ("give me roughly 2-3 results") a whole number.
+    // Each layer hands over `MEMORY_SEARCH_CANDIDATES` rows to choose from.
     const limit = Math.floor(Math.max(1, Math.min(100, options?.maxResults ?? 10)));
     const minScore = options?.minScore ?? 0;
     const sessionKey = options?.sessionKey ?? this.deps.sessionKey;
@@ -219,7 +215,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
       return { hits: [], note: 'Nothing was searched: the node\'s agent address is not known yet. Ask again in a moment.' };
     }
 
-    const keywords = query.toLowerCase().split(/\s+/).filter(k => k.length >= 2);
+    const keywords = memorySearchWords(query);
     if (keywords.length === 0) {
       return { hits: [] };
     }
@@ -246,7 +242,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
         FILTER(STRLEN(STR(?text)) >= 20)
         FILTER(${filter})
       }
-      LIMIT ${limit}`;
+      LIMIT ${MEMORY_SEARCH_CANDIDATES}`;
 
     // Fan-out layout: 3 queries against the agent-context CG (working,
     // shared, verified views) + (when a project CG is resolved) 3

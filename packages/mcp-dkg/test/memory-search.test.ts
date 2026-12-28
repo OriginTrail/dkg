@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { sparqlString } from '@origintrail-official/dkg-core';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { DkgClient, DkgHttpError } from '../src/client.js';
 import { registerMemorySearchTool } from '../src/tools/memory-search.js';
@@ -239,5 +241,44 @@ describe('dkg_memory_search names the layers it could not read', () => {
     const text = await search({});
     expect(text).toContain('across 6 layers');
     expect(text).not.toContain('notSearched');
+  });
+});
+
+// The same table as the OpenClaw adapter's and the Hermes plugin's tests.
+const examples: Array<[string, string[]]> = JSON.parse(
+  readFileSync(new URL('../../core/test/fixtures/memory-search-words.json', import.meta.url), 'utf8'),
+);
+
+describe('dkg_memory_search — the words it looks for', () => {
+  const searchWith = (rows: Array<Record<string, unknown>>) => {
+    const server = new FakeServer();
+    const client = new FakeClient({
+      query: async ({ sparql }) => ({ bindings: rows.slice(0, Number(/LIMIT (\d+)/.exec(sparql)![1])) }),
+    });
+    registerMemorySearchTool(server.asMcpServer(), client.asDkgClient(), makeConfig());
+    return { server, client };
+  };
+
+  it.each(examples)('looks for the words of %j', async (question, words) => {
+    const { server, client } = searchWith([]);
+    await server.call('dkg_memory_search', { query: question });
+    if (words.length === 0) {
+      expect(client.queryCalls).toHaveLength(0);
+      return;
+    }
+    const { sparql } = client.queryCalls[0];
+    for (const word of words) expect(sparql).toContain(`CONTAINS(LCASE(STR(?text)), ${sparqlString(word)})`);
+    expect(sparql.match(/CONTAINS\(/g)).toHaveLength(words.length);
+  });
+
+  it('ranks a stored fact first although thirty rows sharing less of the question come before it', async () => {
+    const rows = Array.from({ length: 30 }, (_, i) => ({ uri: `urn:other:${i}`, text: `Where the paint order ${i} went is not recorded.` }));
+    rows.push({ uri: 'urn:fact', text: 'The harbourlantern is kept where the north quay ends.' });
+    const { server } = searchWith(rows);
+    const result = await server.call('dkg_memory_search', { query: 'Where is the harbourlantern?', limit: 5 });
+    expect(result.content[0].text).toContain('5 hit(s)');
+    const first = result.content[0].text.split('### 1.')[1].split('### 2.')[0];
+    expect(first).toContain('north quay');
+    expect(first).toContain('score=1.00');
   });
 });

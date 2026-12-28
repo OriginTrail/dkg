@@ -1,4 +1,4 @@
-import { validateSubGraphName } from '@origintrail-official/dkg-core';
+import { MEMORY_SEARCH_CANDIDATES, memorySearchWords, validateSubGraphName } from '@origintrail-official/dkg-core';
 /**
  * `dkg_memory_search` — trust-weighted, multi-tier, multi-CG-fan-out
  * recall over agent-context WM/SWM/VM (and the project CG's matching
@@ -244,10 +244,9 @@ export function registerMemorySearchTool(
         );
       }
 
-      // Tokenise into ≥2-char keywords; the daemon's SPARQL filter strips
-      // shorter tokens silently, so a 1-char query would look like "no
-      // hits". We reject explicitly above instead.
-      const keywords = trimmed.toLowerCase().split(/\s+/).filter((k) => k.length >= 2);
+      // Words of two characters or more; a 1-char query would look like "no
+      // hits", so it is rejected explicitly above instead.
+      const keywords = memorySearchWords(trimmed);
       if (keywords.length === 0) return ok(`No hits for "${trimmed}".`);
 
       const filterClause = keywords
@@ -264,7 +263,7 @@ export function registerMemorySearchTool(
   FILTER(STRLEN(STR(?text)) >= 20)
   FILTER(${filterClause})
 }
-LIMIT ${cap}`;
+LIMIT ${MEMORY_SEARCH_CANDIDATES}`;
 
       const scopes: Array<{ prefix: 'agent-context' | 'project'; contextGraphId: string; subGraphName?: string }> = [
         { prefix: 'agent-context', contextGraphId: AGENT_CONTEXT_GRAPH },
