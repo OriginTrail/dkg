@@ -13,11 +13,12 @@ import {
   TypedEventBus,
   buildAuthorAttestationTypedData,
   contextGraphMetaUri,
+  decodeWorkspacePublishRequest,
   encodeWorkspacePublishRequest,
   type AssertionSeal,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { computeFlatKCRootV10 } from '../src/index.js';
+import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
+import { computeFlatKCRootV10, resolveKnowledgeAssetWorkspaceHead } from '../src/index.js';
 import {
   CONTRACT_AUTHOR_SEALS_PER_MINUTE,
   CONTRACT_AUTHOR_SEALS_PER_SENDER,
@@ -310,6 +311,47 @@ describe('the next share of an asset that another peer shared before', () => {
     expect(text.type === 'bindings' && text.bindings.map((row) => row['o'])).toEqual(['"mine"']);
     expect((await authorsOf(store, '')).author).toEqual([did(AUTHOR.address)]);
     expect(await handler.handle(await signed('two', { version: 2 }), PEER)).toMatchObject({ applied: true });
+  });
+
+  const recorded = (store: OxigraphStore, share: Uint8Array, subGraphName = '') => resolveKnowledgeAssetWorkspaceHead({
+    store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: decodeWorkspacePublishRequest(share).kaUal!,
+    ...(subGraphName ? { subGraphName } : {}),
+  });
+
+  it.each<[string, string, () => Promise<Uint8Array>]>([
+    ['unsigned', '', () => shareOf('one', { ...root, peer: OTHER_PEER })],
+    ['signed by another agent', '', () => signed('one', { peer: OTHER_PEER }, OTHER)],
+    ['with a copy of the author\'s seal', SUB, () => shareOf('one', { sealedBy: AUTHOR, peer: OTHER_PEER })],
+  ])('gives the publisher\'s place to the author when the same content came first %s', async (_how, subGraphName, earlier) => {
+    const { store, handler } = receiver();
+    const first = await earlier();
+    const mine = await signed('one', { subGraphName });
+    await handler.handle(first, OTHER_PEER);
+    const control = async () => {
+      const rows = await store.query(`SELECT ?o WHERE { GRAPH ?g { ?s <http://dkg.io/ontology/publisherPeerId> ?o } FILTER(!STRENDS(STR(?g), "_shared_memory_meta")) }`);
+      return rows.type === 'bindings' ? rows.bindings.map((row) => row['o']) : [];
+    };
+    expect(await control()).toEqual([`"${OTHER_PEER}"`]);
+    expect(await handler.handle(mine, PEER)).toMatchObject({ applied: true });
+    expect((await recorded(store, await shareOf('one'), subGraphName))?.publisherPeerId).toBe(PEER);
+    expect(await control()).toEqual([`"${PEER}"`]);
+    expect(await handler.handle(first, OTHER_PEER)).toMatchObject(CONFLICT);
+  });
+
+  it('stays with the first of two nodes of one author that share the same content, however often both send it', async () => {
+    const { store, handler } = receiver();
+    const share = await shareOf('one', root);
+    const [here, there] = [await signedWorkspaceShare(share, AUTHOR), await signedWorkspaceShare(encodeWorkspacePublishRequest({
+      ...decodeWorkspacePublishRequest(share), publisherPeerId: OTHER_PEER, shareOperationId: 'op-there',
+    }), AUTHOR)];
+    expect(await handler.handle(here, PEER)).toMatchObject({ applied: true });
+    for (let round = 0; round < 3; round += 1) {
+      expect(await handler.handle(there, OTHER_PEER)).toMatchObject(CONFLICT);
+      expect(await handler.handle(here, PEER)).toMatchObject({ applied: true });
+      expect((await recorded(store, share))?.publisherPeerId).toBe(PEER);
+    }
+    // The other node goes on with the next version all the same.
+    expect(await handler.handle(await signed('two', { version: 2, peer: OTHER_PEER }), OTHER_PEER)).toMatchObject({ applied: true });
   });
 
   it('leaves one of the same version in place when that one is signed, or when nobody proves the new one', async () => {

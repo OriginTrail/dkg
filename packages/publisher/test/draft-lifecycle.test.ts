@@ -2839,7 +2839,7 @@ describe('Working Memory Assertion Lifecycle', () => {
       { subject: `did:dkg:context-graph:${CG_ID}`, predicate: RDF_TYPE, object: `${DKG}ContextGraph`, graph: CG_META },
     ]);
 
-    // Another node sent these shares, so each agent is kept as a claim.
+    // A profile proves nothing about a share, so each agent is kept as a claim.
     // First pass: rewrite resolvable rows (OP_KNOWN + SNAPSHOT_LEGACY = 2),
     // leave the unresolved one, drop a marker.
     const r1 = await publisher.migrateSwmAttributionToAgentDid();

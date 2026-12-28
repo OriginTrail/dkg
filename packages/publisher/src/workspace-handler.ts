@@ -40,6 +40,7 @@ import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
 import {
   hasLocalControlEntry,
+  readLocalControlEntry,
   replaceLocallyTrustedKnowledgeAssetControlEnvelope,
 } from './metadata.js';
 import { ensureSubGraphRegistration } from './sub-graph-registration.js';
@@ -59,7 +60,7 @@ import { computeFlatKCRootV10 } from './merkle.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
 import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
-import { shareAuthorIsOnlyClaimed } from './share-author-record.js';
+import { authorProvenBySealRow, shareGivesWayToItsAuthor } from './share-author-record.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
 import {
@@ -1522,6 +1523,8 @@ export class SharedMemoryHandler {
               shareOperationId,
             }))
           : undefined;
+        const metaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
+        let replacedPublisher: string | undefined;
         const persistLocallyTrustedControls = async (): Promise<void> => {
           // A version whose private part is here was written by this node, and so are its controls.
           if (
@@ -1533,21 +1536,15 @@ export class SharedMemoryHandler {
             privateMerkleRoot?.length ? [privateMerkleRoot] : [],
           );
           // A received share never replaces an entry, which can be the one of this node's own publish or update.
-          if (await hasLocalControlEntry(
-            this.store, contentScope.ual, contentScope.assertionVersion, ethers.hexlify(merkleRoot),
-          )) return;
+          // Only the entry of the publisher whose share just gave way goes with that share.
+          const entry = [this.store, contentScope.ual, contentScope.assertionVersion, ethers.hexlify(merkleRoot)] as const;
+          if (await hasLocalControlEntry(...entry)
+            && (replacedPublisher === undefined || (await readLocalControlEntry(...entry))?.publisherPeerId !== replacedPublisher)) return;
           await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
             this.store,
             contentScope.ual,
-            {
-              assertionVersion: contentScope.assertionVersion,
-              merkleRoot,
-            },
-            {
-              publisherPeerId,
-              accessPolicy: graphAccessPolicy,
-              allowedPeers: graphAllowedPeers,
-            },
+            { assertionVersion: contentScope.assertionVersion, merkleRoot },
+            { publisherPeerId, accessPolicy: graphAccessPolicy, allowedPeers: graphAllowedPeers },
           );
         };
         const incomingPrivateRootHex = privateMerkleRoot?.length
@@ -1630,9 +1627,10 @@ export class SharedMemoryHandler {
               await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload, signer: author.signer });
               return swmWriteApplied;
             }
-            // A share its author signed replaces one whose author is only claimed, unless that copy is owed or published.
+            // A share its author signed can replace one that the author did not sign, unless that copy is owed or published.
+            const sameContent = currentHead.publicQuadsDigest === publicDigest && currentHead.privateMerkleRoot?.toLowerCase() === incomingPrivateRootHex;
             const givesWay = author.signedByAuthor
-              && await shareAuthorIsOnlyClaimed(this.store, this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName), contextGraphId, currentHead.shareOperationIds)
+              && await shareGivesWayToItsAuthor(this.store, metaGraph, contextGraphId, currentHead.shareOperationIds, contentScope.agentAddress, sameContent)
               && !await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName)
               && !await this.holdsPublishedVersion(contextGraphId, contentScope.ual, currentVersion, 'publisher.swm.graphScoped.publishedSameVersion');
             if (!givesWay) {
@@ -1640,6 +1638,7 @@ export class SharedMemoryHandler {
               this.log.warn(ctx, `SWM validation rejected: ${reason}`);
               return rejectWithinLocks('validation', reason);
             }
+            replacedPublisher = currentHead.publisherPeerId;
           }
           if (!author.signedByAuthor && currentHead.publisherPeerId !== publisherPeerId) {
             const reason = `KA_PUBLISHER_MISMATCH: ${contentScope.ual} is owned in SWM by ${currentHead.publisherPeerId}, not ${publisherPeerId}`;
@@ -1749,6 +1748,7 @@ export class SharedMemoryHandler {
           timestamp: operationTimestamp,
           publicSnapshotStore: this.publicSnapshotStore,
         });
+        if (author.provenBySeal) await this.store.insert([authorProvenBySealRow(contextGraphId, shareOperationId, metaGraph)]);
         await storeKnowledgeAssetWorkspaceHead({
           store: this.store,
           graphManager: this.graphManager,

@@ -24,8 +24,9 @@
  * claim (`share-author-record.ts`).
  *
  * An author who signed the envelope goes on with the asset from any node: the
- * record of a share that another peer sent does not hold the next version back,
- * and one that only claims its author gives way in the same version too.
+ * record of a share that another peer sent does not hold the next version back.
+ * In the same version it gives way when it only claims its author, or when it has
+ * the same content and the author did not sign it.
  */
 
 import {
@@ -76,6 +77,8 @@ export type ShareAuthorVerdict =
       readonly signer?: string;
       /** The asset's author signed the envelope. */
       readonly signedByAuthor?: boolean;
+      /** Nobody signed the envelope, and the seal proves the author. */
+      readonly provenBySeal?: boolean;
       readonly agentAddress?: string;
       readonly claimedAgentAddress?: string;
     }
@@ -123,7 +126,7 @@ export async function proveShareAuthor(input: ShareAuthorInput): Promise<ShareAu
   }
   const author = ethers.getAddress(scope.agentAddress);
   const seal = judgeSeal(input);
-  if (seal.kind === 'verified') return { accepted: true, signer, agentAddress: signer ?? author };
+  if (seal.kind === 'verified') return { accepted: true, signer, provenBySeal: signer === undefined, agentAddress: signer ?? author };
 
   if (!share.subGraphName) {
     return { accepted: true, claimedAgentAddress: checksummed(delivery.envelope?.agentAddress) ?? author };

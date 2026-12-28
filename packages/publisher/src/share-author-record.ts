@@ -17,17 +17,18 @@
  * Rows stored before this distinction carry no mark. Who may read the private
  * part of a share, and who may send its next version, goes by the publisher
  * peer id and the asset's UAL, never by a name here. The one decision that looks
- * at the form: a share its author signed replaces a record of the same version
- * whose author is only claimed ({@link shareAuthorIsOnlyClaimed}).
+ * at the record: which share of the same version gives way to one its author
+ * signed ({@link shareGivesWayToItsAuthor}).
  */
 
 import { toAgentDid } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { ethers } from 'ethers';
 import { workspaceOperationSubject } from './workspace-metadata-subjects.js';
 
 export const SHARE_AUTHOR_PREDICATE = 'http://www.w3.org/ns/prov#wasAttributedTo';
 export const SHARE_CLAIMED_AUTHOR_PREDICATE = 'http://dkg.io/ontology/claimedAuthor';
+/** Says that a known author is proven by the asset's seal alone, in a share that nobody signed. */
+const SHARE_AUTHOR_PROOF_PREDICATE = 'http://dkg.io/ontology/authorProof';
 
 const SHARED_MEMORY_META_SUFFIX = '/_shared_memory_meta';
 
@@ -47,6 +48,11 @@ export function shareAuthorRow(subject: string, names: ShareAuthorNames, graph: 
   return claimedAgentAddress
     ? { subject, predicate: SHARE_CLAIMED_AUTHOR_PREDICATE, object: toAgentDid(claimedAgentAddress), graph }
     : { subject, predicate: SHARE_AUTHOR_PREDICATE, object: publisherLiteral, graph };
+}
+
+/** The row beside {@link shareAuthorRow} for a share whose author only the seal proves. */
+export function authorProvenBySealRow(contextGraphId: string, shareOperationId: string, graph: string): Quad {
+  return { subject: workspaceOperationSubject(contextGraphId, shareOperationId), predicate: SHARE_AUTHOR_PROOF_PREDICATE, object: '"seal"', graph };
 }
 
 /** Synced shared-memory metadata, with the authors it names as claims. A peer id (a literal) stays as it is. */
@@ -70,21 +76,27 @@ export function isShareAuthorPredicate(predicate: string): boolean {
   return predicate === SHARE_AUTHOR_PREDICATE || predicate === SHARE_CLAIMED_AUTHOR_PREDICATE;
 }
 
-/** Whether the records of these operations of one share name its author, and all of them only as a claim. */
-export async function shareAuthorIsOnlyClaimed(
-  store: Pick<TripleStore, 'query'>, metaGraph: string, contextGraphId: string, shareOperationIds: readonly string[],
+/**
+ * Whether the share that these operation records describe gives way to one of the
+ * same version that its author signed. With other content it does when its author
+ * is only claimed. With the same content it does unless the author signed it too,
+ * so that two nodes of one author never take turns.
+ */
+export async function shareGivesWayToItsAuthor(
+  store: Pick<TripleStore, 'query'>, metaGraph: string, contextGraphId: string,
+  shareOperationIds: readonly string[], author: string, sameContent: boolean,
 ): Promise<boolean> {
   const operations = shareOperationIds.map((id) => `<${workspaceOperationSubject(contextGraphId, id)}>`);
-  const names = await store.query(
-    `SELECT DISTINCT ?name WHERE { GRAPH <${metaGraph}> { VALUES ?operation { ${operations.join(' ')} } `
-      + `?operation ?name ?author . FILTER(?name IN (<${SHARE_AUTHOR_PREDICATE}>, <${SHARE_CLAIMED_AUTHOR_PREDICATE}>)) } }`,
+  const result = await store.query(
+    `SELECT ?operation ?name ?value WHERE { GRAPH <${metaGraph}> { VALUES ?operation { ${operations.join(' ')} } `
+      + `?operation ?name ?value . FILTER(?name IN (<${SHARE_AUTHOR_PREDICATE}>, <${SHARE_CLAIMED_AUTHOR_PREDICATE}>, <${SHARE_AUTHOR_PROOF_PREDICATE}>)) } }`,
     { source: 'publisher.swm.shareAuthorNames' },
   );
-  return names.type === 'bindings' && names.bindings.length === 1
-    && names.bindings[0]!['name'] === SHARE_CLAIMED_AUTHOR_PREDICATE;
-}
-
-/** The libp2p peer id of a node with this Ed25519 public key. */
-export function peerIdOfPublicKey(publicKey: Uint8Array): string {
-  return ethers.encodeBase58(ethers.concat(['0x002408011220', publicKey]));
+  if (result.type !== 'bindings') return false;
+  const names = result.bindings.filter((row) => row['name'] !== SHARE_AUTHOR_PROOF_PREDICATE);
+  if (!sameContent) return names.length > 0 && names.every((row) => row['name'] === SHARE_CLAIMED_AUTHOR_PREDICATE);
+  const bySeal = new Set(result.bindings.filter((row) => !names.includes(row)).map((row) => row['operation']));
+  return !names.some((row) => (
+    row['name'] === SHARE_AUTHOR_PREDICATE && row['value'] === toAgentDid(author) && !bySeal.has(row['operation'])
+  ));
 }

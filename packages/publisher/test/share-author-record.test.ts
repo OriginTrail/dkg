@@ -5,7 +5,6 @@ import { describe, expect, it } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
-import { ethers } from 'ethers';
 import {
   DKGPublisher,
   SHARE_AUTHOR_PREDICATE,
@@ -14,7 +13,6 @@ import {
   receivedShareAuthorRows,
   servedShareAuthorPredicate,
 } from '../src/index.js';
-import { peerIdOfPublicKey } from '../src/share-author-record.js';
 
 const META = 'did:dkg:context-graph:records/_shared_memory_meta';
 const AGENTS = 'did:dkg:context-graph:agents';
@@ -43,28 +41,18 @@ describe('share author rows in a sync', () => {
 });
 
 describe('the peer id in an old share record', () => {
-  it('is that of a node\'s public key as libp2p writes it', () => {
-    expect(peerIdOfPublicKey(ethers.getBytes('0xea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c')))
-      .toBe('12D3KooWRawPbxPtP1eZaJpumGnyWX2DcUyd3RQnydr3eAto4Az7');
-  });
-
-  it.each([
-    ['this node', true, SHARE_AUTHOR_PREDICATE],
-    ['another node', false, SHARE_CLAIMED_AUTHOR_PREDICATE],
-  ])('becomes the agent of %s at the next start', async (_whose, own, predicate) => {
+  it('becomes a claim of the agent that the peer\'s profile names, at the next start', async () => {
     const store = new OxigraphStore();
-    const keypair = await generateEd25519Keypair();
-    const publisher = new DKGPublisher({ store, chain: new MockChainAdapter(), eventBus: new TypedEventBus(), keypair });
-    const peer = own ? peerIdOfPublicKey(keypair.publicKey) : OTHER_PEER;
+    const publisher = new DKGPublisher({ store, chain: new MockChainAdapter(), eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair() });
     const agent = `did:dkg:agent:${AGENT}`;
     await store.insert([
       { subject: agent, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: `${REGISTRY}Agent`, graph: AGENTS },
-      { subject: agent, predicate: `${REGISTRY}peerId`, object: `"${peer}"`, graph: AGENTS },
-      row(SHARE_AUTHOR_PREDICATE, `"${peer}"`),
+      { subject: agent, predicate: `${REGISTRY}peerId`, object: `"${OTHER_PEER}"`, graph: AGENTS },
+      row(SHARE_AUTHOR_PREDICATE, `"${OTHER_PEER}"`),
     ]);
     expect(await publisher.migrateSwmAttributionToAgentDid()).toMatchObject({ rewritten: 1, skipped: 0 });
     const names = await store.query(`SELECT ?p ?o WHERE { GRAPH <${META}> { ?s ?p ?o . FILTER(isIRI(?o)) } }`);
-    expect(names.type === 'bindings' && names.bindings.map((name) => ({ ...name }))).toEqual([{ p: predicate, o: agent }]);
+    expect(names.type === 'bindings' && names.bindings.map((name) => ({ ...name }))).toEqual([{ p: SHARE_CLAIMED_AUTHOR_PREDICATE, o: agent }]);
     expect(await publisher.migrateSwmAttributionToAgentDid()).toMatchObject({ rewritten: 0 });
   });
 });
