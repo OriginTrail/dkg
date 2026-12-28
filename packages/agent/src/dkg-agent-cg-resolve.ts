@@ -51,7 +51,6 @@ import { runBoundedOperation } from './bounded-operation.js';
 import type { ContextGraphAuthorityReadMode, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import type { LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
 import { resolveFinalizedOnChainAccessPolicyState } from './internal/context-graph-authority/finalized-context-graph-access-policy.js';
-import { PRIVATE_GRAPH_PUBLIC_REGISTRATION } from './context-graph-own-registration.js';
 import { resolveFinalizedContextGraphNameBindingV1 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
 /** Outcome of one bounded finalized authority snapshot read for a numeric id. */
 export type FinalizedContextGraphAuthoritySnapshotReadV1 =
@@ -1206,14 +1205,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     }
     const accessPolicy = accessPolicyState.accessPolicy;
     if (accessPolicy === 0) {
-      return await this.isDeclaredPrivateContextGraph(contextGraphId, { signal: options.signal })
-        ? {
-            kind: 'unavailable',
-            onChainId,
-            reason: 'chain-access-policy-unavailable',
-            detail: PRIVATE_GRAPH_PUBLIC_REGISTRATION,
-          }
-        : { kind: 'public', onChainId };
+      return this.authorityOfPublicRegistration(contextGraphId, onChainId, { signal: options.signal });
     }
 
     const cacheKey = onChainId.toString();

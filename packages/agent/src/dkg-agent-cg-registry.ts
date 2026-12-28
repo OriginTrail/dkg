@@ -963,10 +963,10 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       };
     }
 
-    if (this.contextGraphBindingState.isWithheld(contextGraphId)) {
-      const withheld = await this.resolveWithheldRegistrationBinding(contextGraphId, options.signal);
-      if (withheld !== undefined) return withheld;
-    }
+    const withheld = this.contextGraphBindingState.isWithheld(contextGraphId)
+      ? await this.resolveWithheldRegistrationBinding(contextGraphId, options.signal)
+      : undefined;
+    if (withheld !== undefined && withheld !== 'member') return withheld;
 
     // Rehydration deliberately resolves authority before installing the
     // subscription. Without this explicit same-row hint, the authoritative
@@ -1158,6 +1158,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       return (await resolveApprovedPrivateReplicaUnregisteredBinding('legacy-current'))
         ?? { kind: 'unregistered' };
     };
+    if (withheld === 'member') return resolveLegacyUnregisteredBinding();
 
     // A durable numeric binding is already authoritative and must stay on the
     // zero-RPC fast path. Invalid durable values may be repaired only by the

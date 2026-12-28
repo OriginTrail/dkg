@@ -105,7 +105,7 @@ async function startNode(chain: MockChainAdapter, saved?: SavedRows): Promise<Te
   const peerId = `12D3KooWRegistration${peers}`;
   const created = await DKGAgent.create({
     name: `registration-${peers}`, chainAdapter: chain, kaNumberAllocator: makeTestKaNumberAllocator(),
-    ...(saved?.config ?? {}),
+    ...saved?.config,
   } as unknown as Parameters<typeof DKGAgent.create>[0]);
   nodes.push(created);
   const agent = created as unknown as Internals & DKGAgent;
@@ -478,14 +478,53 @@ describe('a member of a private graph whose name another wallet registered', () 
     return { chain, owner, member, other, id, copyMetadata, refresh };
   }
 
-  it('sends nothing while the only registration is public', async () => {
-    const { chain, member, id } = await memberOfPayroll();
-    const onChainId = await registerAs(chain, OTHER_WALLET, id, PUBLIC, []);
-    seeRegistration(member, id, onChainId, PUBLIC, OTHER_WALLET);
-    await expect(shareSecret(member, id)).rejects.toMatchObject(UNAVAILABLE);
-    expect(member.gossip).toEqual([]);
-    await expect(member.agent.isContextGraphPublicOnChain(id, {})).resolves.toBe(false);
-    await expect(member.agent.getContextGraphOnChainPolicy(id)).resolves.not.toHaveProperty('accessPolicy');
+  it.each([['is public', PUBLIC], ['leaves the member out', PRIVATE]] as const)(
+    'goes on for its own members while the only registration %s', async (_label, policy) => {
+      const { chain, owner, member, other, id, copyMetadata, refresh } = await memberOfPayroll();
+      const members = [owner.address, member.address].sort();
+      const onChainId = await registerAs(chain, OTHER_WALLET, id, policy, policy === PRIVATE ? [other.address, owner.address] : []);
+      seeRegistration(member, id, onChainId, policy, OTHER_WALLET);
+      await expect(shareSecret(member, id)).resolves.not.toContain(SECRET);
+      await expect(recipientsOf(member, id)).resolves.toEqual(members);
+      expect(member.keysSentTo).not.toContain(other.peerId);
+      expect(member.agent.subscribedContextGraphs.get(id)?.onChainId).toBeUndefined();
+      await expect(member.agent.getContextGraphOnChainId(id)).resolves.toBeNull();
+      await expect(member.agent.isContextGraphPublicOnChain(id, {})).resolves.toBe(false);
+      await expect(member.agent.getContextGraphOnChainPolicy(id)).resolves.not.toHaveProperty('accessPolicy');
+      await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: member.address })).resolves.toBe(true);
+      await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: other.address })).resolves.toBe(false);
+      await expect(answersSync(member, owner, id)).resolves.toBe(true);
+      await expect(answersSync(member, other, id)).resolves.toBe(false);
+      expect(refresh).toHaveBeenCalledWith(id);
+
+      // Once the owner's metadata names its own registration, the member takes that one.
+      const own = await registerAs(chain, chain.signerAddress, id, PRIVATE, members);
+      await setOwnFact(owner, id, ON_CHAIN_ID, own);
+      await setOwnFact(owner, id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered');
+      await copyMetadata();
+      vi.spyOn(member.agent, 'hasConfirmedMetaState').mockResolvedValue(true);
+      await expect(recipientsOf(member, id)).resolves.toEqual(members);
+      seeRegistration(member, id, own, PRIVATE, chain.signerAddress, 6);
+      await member.agent.refreshMetaSyncedFlags([id]);
+      await expect(member.agent.getContextGraphOnChainId(id)).resolves.toBe(own);
+      await expect(recipientsOf(member, id)).resolves.toEqual(members);
+    },
+  );
+
+  it('does not take a registration of its own wallet for the one of the owner', async () => {
+    const { chain, owner, member, id } = await memberOfPayroll();
+    const onChainId = await registerAs(chain, chain.signerAddress, id, PRIVATE, [owner.address]);
+    seeRegistration(member, id, onChainId, PRIVATE, chain.signerAddress);
+    await expect(recipientsOf(member, id)).resolves.toEqual([owner.address, member.address].sort());
+    await expect(member.agent.getContextGraphOnChainId(id)).resolves.toBeNull();
+  });
+
+  it('goes by the registration of the curator, also when that leaves an agent out', async () => {
+    const { chain, owner, member, id } = await memberOfPayroll();
+    const onChainId = await registerAs(chain, owner.address, id, PRIVATE, [owner.address]);
+    seeRegistration(member, id, onChainId, PRIVATE, owner.address);
+    await expect(recipientsOf(member, id)).resolves.toEqual([owner.address]);
+    await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: member.address })).resolves.toBe(false);
   });
 
   it('answers with the policy of a public registration for a public graph', async () => {
