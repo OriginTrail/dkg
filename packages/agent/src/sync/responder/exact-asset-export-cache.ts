@@ -28,7 +28,7 @@ import {
   encodeNegotiatedExactSyncResponse,
 } from '../wire-compression.js';
 import { serializeResponderRows } from './row-serialization.js';
-import { parseResponderAssetMetadata, type ResponderAssetMetadataBinding } from './asset-metadata.js';
+import { parseResponderAssetMetadata, type ResponderAssetMetadata, type ResponderAssetMetadataBinding } from './asset-metadata.js';
 
 /** Separate from the broad snapshot loader: unsigned public hints cannot raise these. */
 export const EXACT_ASSET_EXPORT_MAX_ROWS = 16_384;
@@ -41,6 +41,8 @@ const BUILD_RESERVATION_BYTES = 80 * 1024 * 1024;
 const RESPONSE_RESERVATION_BYTES = 96 * 1024 * 1024;
 const METADATA_MAX_ROWS = 128;
 const METADATA_MAX_BYTES = 64 * 1024;
+/** How often a check looks at the graph and the asset, at most. It looks again when something was written meanwhile. */
+const CURRENT_CHECK_MAX_LOOKS = 5;
 const ENCODER = new TextEncoder();
 // Compressed performance copies share the ordinary responder budget. These
 // bounds are local construction limits, never unsigned request allowances.
@@ -163,6 +165,8 @@ interface EncodedEntry {
   lastUsedAt: number;
   active: number;
 }
+
+const metaGraphOf = (request: { contextGraphId: string }): string => `did:dkg:context-graph:${request.contextGraphId}/_meta`;
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
   if (!signal?.aborted) return;
@@ -296,12 +300,16 @@ export function createBoundedExactAssetExportCache(params: {
     };
   };
 
-  const readMetadata = async (
+  /**
+   * The asset's metadata as the store has it now. With the identity of an earlier read, all of
+   * it has to be the same: its content, its access settings and whether it is confirmed.
+   */
+  const readProfile = async (
     request: ExactAssetEncodedExportRequest,
-    expected?: Pick<ExactAssetExportRequest, 'graph' | 'expectedRows' | 'expectedIdentity'>,
-  ): Promise<VerifiedMetadata | null> => {
+    expectedIdentity?: string,
+  ): Promise<ResponderAssetMetadata | null> => {
     throwIfAborted(request.signal);
-    const metaGraph = `did:dkg:context-graph:${request.contextGraphId}/_meta`;
+    const metaGraph = metaGraphOf(request);
     let result;
     try { result = await retryExactMetadataAdmission(() => store.query(`
       SELECT ?predicate ?object WHERE {
@@ -312,27 +320,36 @@ export function createBoundedExactAssetExportCache(params: {
       signal: request.signal, maxResponseBytes: METADATA_MAX_BYTES,
     }), request.signal, waitMs => observeExactBatch(() => request.onStage?.('export-metadata-admission-retry', waitMs)), request.readPriority); } catch (error) {
       if (error instanceof StoreResponseTooLargeError) {
-        if (expected?.expectedIdentity !== undefined) throw changed();
+        if (expectedIdentity !== undefined) throw changed();
         return refuse('metadata-profile', request);
       }
       throw error;
     }
     throwIfAborted(request.signal);
     if (result.type !== 'bindings' || result.bindings.length > METADATA_MAX_ROWS) {
-      if (expected?.expectedIdentity !== undefined) throw changed();
+      if (expectedIdentity !== undefined) throw changed();
       return refuse('metadata-profile', request);
     }
     const metadata = parseResponderAssetMetadata(result.bindings,
       { contextGraphId: request.contextGraphId, ual: request.assetUal });
     if (!metadata) {
-      if (expected?.expectedIdentity !== undefined) throw changed();
+      if (expectedIdentity !== undefined) throw changed();
       throw invalid();
     }
     // A retained export must never silently downgrade into the paged fallback
     // after its metadata changes, including a new private/over-limit profile.
+    if (expectedIdentity !== undefined && metadata.identity !== expectedIdentity) throw changed();
+    return metadata;
+  };
+
+  /** Reads the metadata for a new copy, and decides whether the asset may be served. */
+  const readMetadata = async (
+    request: ExactAssetEncodedExportRequest,
+    expected?: Pick<ExactAssetExportRequest, 'graph' | 'expectedRows' | 'expectedIdentity'>,
+  ): Promise<VerifiedMetadata | null> => {
+    const metadata = await readProfile(request, expected?.expectedIdentity);
+    if (!metadata) return null;
     const { identity, confirmed: parsed } = metadata;
-    throwIfAborted(request.signal);
-    if (expected?.expectedIdentity !== undefined && identity !== expected.expectedIdentity) throw changed();
     if (parsed.state !== 'confirmed') {
       if (parsed.state === 'absent' && expected === undefined) {
         throw new ExactBatchAssetMissingError();
@@ -352,7 +369,7 @@ export function createBoundedExactAssetExportCache(params: {
     if (expected && (parsed.envelope.assertionGraph !== expected.graph || parsed.envelope.publicTripleCount !== expected.expectedRows)) {
       throw changed();
     }
-    return { identity, accessPolicy: metadata.accessPolicy, envelope: parsed.envelope, metaGraph, bindings: metadata.bindings };
+    return { identity, accessPolicy: metadata.accessPolicy, envelope: parsed.envelope, metaGraph: metaGraphOf(request), bindings: metadata.bindings };
   };
 
   const sourceRevision = (graph: string, metaGraph: string): SourceRevision => {
@@ -372,20 +389,21 @@ export function createBoundedExactAssetExportCache(params: {
    * A copy was checked against the root in the asset's metadata. It is current while that
    * metadata is the same, which is read afresh here, and while the graph is public. The
    * write counters cannot decide it: they also move when the node publishes another asset
-   * or signs a confirmation. They tell when to ask about the graph again. An asset without
-   * access settings of its own is asked for every time. A caller that has nobody to ask
-   * gets the strict rule, where any such write ends the copy.
+   * or signs a confirmation. They tell when to ask about the graph again, and whether both
+   * answers belong together: after a write between them, both are asked for once more. An
+   * asset without access settings of its own is asked for every time. A caller that has
+   * nobody to ask gets the strict rule, where any such write ends the copy.
    */
   const assertSourceCurrent = async (request: ExactAssetExportRequest, metadata: VerifiedMetadata, source: SourceRevision): Promise<void> => {
     const graphIsPublic = request.authorizeMissingAccessPolicy;
-    if (graphIsPublic && (metadata.accessPolicy === 'absent' || writtenSince(request, source))
-      && (await graphIsPublic()) !== true) throw changed();
-    // The asset's metadata comes last: its access settings may change while the question is
-    // answered. The same metadata has the same settings, so the question stays answered.
-    const current = await readMetadata({ ...request, ...(graphIsPublic ? { authorizeMissingAccessPolicy: async () => true } : {}) },
-      { ...request, expectedIdentity: metadata.identity });
-    if (!current || (!graphIsPublic && writtenSince(request, source))) throw changed();
-    throwIfAborted(request.signal);
+    for (let look = 1; look <= (graphIsPublic ? CURRENT_CHECK_MAX_LOOKS : 1); look += 1) {
+      const start = graphIsPublic ? sourceRevision(request.graph, source.metaGraph) : source;
+      if (graphIsPublic && (metadata.accessPolicy === 'absent' || start.key !== source.key)
+        && (await graphIsPublic()) !== true) throw changed();
+      await readProfile(request, metadata.identity);
+      if (!writtenSince(request, start)) return;
+    }
+    throw changed();
   };
 
   const lease = (

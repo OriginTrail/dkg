@@ -145,3 +145,17 @@ describe('experimental exact-batch production router over libp2p Noise loopback'
     ]));
   }, 15000);
 });
+
+describe('the log of an exchange that a peer started', () => {
+  it.each([
+    // The peer reads the refusal and resets the stream.
+    ['closed early', 'info', 'close', false],
+    ['failed', 'warn', 'close', true],
+    ['failed', 'warn', 'handler', false],
+  ] as const)('logs an exchange as %s (%s) that ends at the stage %s (timed out: %s)', (ended, level, stage, signalAborted) => {
+    const lines: string[][] = [];
+    const { onInboundFailure } = exactBatchResponderTransportOptions(1_000, (...line) => { lines.push(line); });
+    onInboundFailure!({ peerIdSuffix: 'AbCdEfGh', stage, errorName: 'Error', errorCode: undefined, signalAborted });
+    expect(lines).toEqual([[level, `Exact batch inbound ${ended} peer=AbCdEfGh stage=${stage} error=Error aborted=${signalAborted}`]]);
+  });
+});
