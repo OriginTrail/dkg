@@ -43,8 +43,12 @@ export function exactBatchResponderTransportOptions(timeoutMs: number,
   log: (level: 'info' | 'warn', message: string) => void): ExactBatchTransportOptions {
   return { ...exactBatchTransportOptions(timeoutMs),
     onInboundOpen: peer => log('info', `Exact batch inbound opened peer=${peer}`),
-    onInboundFailure: ({ peerIdSuffix, stage, errorName, errorCode, signalAborted }) =>
-      log('warn', `Exact batch inbound failed peer=${peerIdSuffix} stage=${stage} error=${errorName}${errorCode ? ` code=${errorCode}` : ''} aborted=${signalAborted}`) };
+    onInboundFailure: ({ peerIdSuffix, stage, errorName, errorCode, signalAborted }) => {
+      // The peer has the whole answer then, often only that the asset is not here, and did not wait for the orderly end.
+      const answered = stage === 'close' && !signalAborted;
+      log(answered ? 'info' : 'warn', `Exact batch inbound ${answered ? 'closed early' : 'failed'} peer=${peerIdSuffix} stage=${stage} `
+        + `error=${errorName}${errorCode ? ` code=${errorCode}` : ''} aborted=${signalAborted}`);
+    } };
 }
 
 /** Bind directly to Core's explicit registerExperimentalExactBatchResponder. */

@@ -10,7 +10,7 @@ import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { buildSyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 import { SyncVerifyWorker } from '../src/sync-verify-worker.js';
 import { registerSyncHandler, type ExperimentalExactBatchResponderResources } from '../src/sync/responder/sync-handler.js';
-import { createExactBatchResponderBinding } from '../src/sync/responder/exact-batch-stream.js';
+import { createExactBatchResponderBinding, exactBatchResponderTransportOptions } from '../src/sync/responder/exact-batch-stream.js';
 import { parseResponderAssetMetadata } from '../src/sync/responder/asset-metadata.js';
 import { consumeExactBatchVerifiedSession, exchangeExactBatchVerified, exactBatchStartFrame, type ExactBatchAgentSession } from '../src/sync/requester/exact-batch-stream.js';
 import { authenticateVerifiedGraphScopedAsset, materializeVerifiedGraphScopedAsset } from '../src/sync/requester/graph-scoped-materialization.js';
@@ -253,6 +253,18 @@ describe('exact batch normal verifier/materializer binding', () => {
           .rejects.toMatchObject({ refusal: 'DENIED' } satisfies Partial<ExactBatchResponderRefusal>);
       }
     } finally { await f.close(); }
+  });
+
+  it.each([
+    // The peer reads the refusal and resets the stream.
+    ['closed early', 'info', 'close', false],
+    ['failed', 'warn', 'close', true],
+    ['failed', 'warn', 'handler', false],
+  ] as const)('logs an exchange as %s (%s) that ends at the stage %s (timed out: %s)', (ended, level, stage, signalAborted) => {
+    const lines: string[][] = [];
+    const { onInboundFailure } = exactBatchResponderTransportOptions(1_000, (...line) => { lines.push(line); });
+    onInboundFailure!({ peerIdSuffix: 'AbCdEfGh', stage, errorName: 'Error', errorCode: undefined, signalAborted });
+    expect(lines).toEqual([[level, `Exact batch inbound ${ended} peer=AbCdEfGh stage=${stage} error=Error aborted=${signalAborted}`]]);
   });
 
   it('sends BUSY after second-asset bytes when its final metadata fence times out', async () => {
