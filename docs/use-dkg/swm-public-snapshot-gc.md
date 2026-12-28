@@ -51,6 +51,11 @@ GC is enabled unless `gc.enabled` is `false`. When enabled, the store:
    process.
 6. Rejects a new snapshot with error code `SNAPSHOT_STORAGE_CAPACITY` when the
    write would consume `hardReserveBytes` and GC cannot recover enough space.
+   A share that meets this has already reached Shared Working Memory, so its
+   answer keeps the code `PROMOTE_POST_COMMIT_FAILURE` and names the refusal in
+   `causeCode`. So do `lastError` of its share job and the log event
+   `async_promote_attempt_failed`. The node finishes the share by itself once
+   there is room again. On a disk that is really full `causeCode` is `DISK_FULL`.
 
 The periodic pass also looks at up to 256 persisted page-index rows, resuming
 where the last one stopped, and removes those whose snapshot file is gone. This

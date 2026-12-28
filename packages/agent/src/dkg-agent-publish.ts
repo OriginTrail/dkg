@@ -1,5 +1,5 @@
 import { KA_VM_RECOVERY_INCONSISTENT_CODE } from '@origintrail-official/dkg-core';
-import type { PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
+import { stampPublishedVersion, type PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
 import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
@@ -16,7 +16,10 @@ import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutio
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
-import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
+import { clearSharedCopyAfterConfirmedUpdate, noteVersionBesideNewerContent, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
+import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
+import { NoDraftLeft, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
+import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
 /**
  * Publish / share write-pipeline extracted from dkg-agent.ts as a mixin
@@ -52,6 +55,7 @@ import { join } from 'node:path';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
 
 import { resolveFinalizedAssertionAuthor } from './finalized-assertion-author.js';
+import { catalogShareAuthors, type CatalogShareSealHost } from './catalog-share-author-seal.js';
 
 
 /**
@@ -1373,7 +1377,7 @@ export class PublishMethods extends DKGAgentBase {
   async publishAsync(this: DKGAgent,
     contextGraphIdOrUal: string,
     content: PublishAsyncContent,
-    opts?: PublishAsyncOpts,
+    opts?: PublishAsyncOpts & { onContentWrite?: (asset: { name: string; agentAddress: string }) => void }, // once, before writing
   ): Promise<{ captureID: string }> {
     const contextGraphId = normalizePublishContextGraphId(contextGraphIdOrUal);
     const assertionName = `async-${randomUUID()}`;
@@ -1530,14 +1534,15 @@ export class PublishMethods extends DKGAgentBase {
         })(),
     );
 
-    // Reuse the named-KA lifecycle rather than maintaining a second async
-    // content model. Finalize canonicalizes the complete RDF set once, assigns
-    // the UAL, and materializes the exact WM graph; promote moves that graph to
-    // SWM and persists the immutable operation snapshot consumed by the queue.
+    // Reuse the named-KA lifecycle rather than a second async content model: finalize canonicalizes
+    // the complete RDF set once, assigns the UAL and materializes the exact WM graph; promote moves
+    // that graph to SWM and persists the immutable operation snapshot consumed by the queue.
     await withExpiredShareReleased(
-      { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName },
+      { publisher: this.publisher, store: this.store, config: this.config, contextGraphId, name: assertionName, agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName,
+        finishConfirmedPublish: () => this.finishConfirmedPublish(contextGraphId, assertionName, { agentAddress: lifecycleAgentAddress, subGraphName: opts?.subGraphName }) },
       () => this.publisher.assertionCreate(contextGraphId, assertionName, lifecycleAgentAddress, opts?.subGraphName),
     );
+    opts?.onContentWrite?.({ name: assertionName, agentAddress: lifecycleAgentAddress }); // from here on it may be stored
     if (publicQuads.length > 0) {
       await this.publisher.assertionWrite(
         contextGraphId,
@@ -2016,7 +2021,11 @@ export class PublishMethods extends DKGAgentBase {
       allowedPeers?: PublishOptions['allowedPeers'];
     },
   ): Promise<PublishResult> {
-    return withRootlessUpdateLock(contextGraphId, kaId, async () => {
+    const arrivedAtMs = Date.now();
+    // Another caller has the asset's turn already when it updates a share by name.
+    const isDirect = opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] !== true;
+    const ownTurn = isDirect ? ualOfKnowledgeAssetId(this.chain.chainId, kaId) : undefined;
+    return withRootlessUpdateLock(contextGraphId, kaId, () => runQueuedPublish(this, ownTurn, async () => {
     const ctx = opts?.operationCtx ?? createOperationContext('update');
     const onPhase = opts?.onPhase;
     this.log.info(ctx, `Starting update of kaId=${kaId} in context graph "${contextGraphId}" with ${quads.length} triples`);
@@ -2136,6 +2145,22 @@ export class PublishMethods extends DKGAgentBase {
       throw new Error('Graph-scoped update private Merkle root does not match canonical private content');
     }
 
+    const request: DirectUpdateRequest = {
+      contextGraphId, subGraphName: opts.subGraphName, shareOperationId: ctx.operationId,
+      kaUal: updateScope.ual, assertionVersion: updateScope.assertionVersion,
+      sealMerkleRoot: ethers.hexlify(canonicalMerkleRoot) as `0x${string}`,
+      publicTripleCount: canonicalParts.publicQuads.length,
+      ...(canonicalPrivateMerkleRoot ? { privateMerkleRoot: ethers.hexlify(canonicalPrivateMerkleRoot) as `0x${string}` } : {}),
+      privateTripleCount: canonicalParts.privateQuads.length,
+      accessPolicy: opts.accessPolicy, allowedPeers: opts.allowedPeers, namedAccess: namedAccessOf(opts),
+      signerAddress: opts.precomputedUpdateAttestation.authorAddress,
+    };
+    const confirmedEarlier = (onChainResult: PublishResult['onChainResult']): PublishResult => ({
+      kaId, ual: updateScope.ual, merkleRoot: canonicalMerkleRoot, kaManifest: [], status: 'confirmed', onChainResult });
+    // Before the staging, which replaces the content that an open transaction of the asset needs.
+    const earlier = isDirect ? await settleBeforeDirectUpdate(this, request, arrivedAtMs) : {};
+    if (earlier.done) return confirmedEarlier(earlier.done);
+
     // A queued UPDATE already owns a promoted immutable snapshot. Reuse it
     // without rewriting either private content or the operation/head metadata
     // that same-job retry validates. Direct updates still stage fresh content.
@@ -2177,6 +2202,7 @@ export class PublishMethods extends DKGAgentBase {
         allowedPeers: opts?.allowedPeers,
       } : {}),
     });
+      if (earlier.recordStaged) return confirmedEarlier(await earlier.recordStaged());
       // GH #842: thread the on-chain cgId so the publisher can promote the update
       // payload into the per-cgId partition the RS prover reads. Without it,
       // updated KAs stay unprovable (data-corrupted / leaf-count-mismatch).
@@ -2278,10 +2304,16 @@ export class PublishMethods extends DKGAgentBase {
         // private payload out to CG members (member distribution). Public → undefined.
         encryptInlineChunked: updateEncryptInlineChunked,
       };
-      const result = await publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1(
-        kaId,
-        publisherUpdateOptions,
-      );
+      const send = (sendOptions: typeof publisherUpdateOptions) =>
+        publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1(kaId, sendOptions);
+      const result = isDirect
+        ? await publishKeepingTransactions(this, { contextGraphId, name: updateScope.ual, kaUal: updateScope.ual,
+          merkleRoot: canonicalMerkleRoot, isUpdate: true, direct: request, opts: { operationCtx: ctx, onPhase } },
+        (keepingPhase) => send({ ...publisherUpdateOptions, onPhase: keepingPhase }))
+        : await send(publisherUpdateOptions);
+      if (isDirect && result.status === 'confirmed' && result.onChainResult) {
+        await closeDirectUpdate(this, request, result.onChainResult);
+      }
     this.log.info(ctx, `Update complete — status=${result.status}`);
 
     onPhase?.('broadcast', 'start');
@@ -2331,8 +2363,21 @@ export class PublishMethods extends DKGAgentBase {
     }
     onPhase?.('broadcast', 'end');
 
+    // The update of a named asset, direct or queued, is cleaned up by its own caller.
+    if (result.status === 'confirmed' && opts?.[INTERNAL_ROOTLESS_UPDATE_ORIGIN] !== true) {
+      await clearSharedCopyAfterConfirmedUpdate(this, publisher, this.log, ctx, {
+        contextGraphId, subGraphName: opts?.subGraphName,
+        sharedMemoryScope: {
+          kind: 'named-lifecycle',
+          identity: { agentAddress: updateScope.agentAddress, kaNumber: BigInt(updateScope.kaNumber) },
+        },
+        kaUal: updateScope.ual, assertionVersion: updateScope.assertionVersion, label: updateScope.ual,
+        confirmed: { publicQuads: canonicalParts.publicQuads, privateMerkleRoot: canonicalPrivateMerkleRoot },
+      });
+    }
+
     return result;
-    });
+    }));
   }
 
   /**
@@ -2673,21 +2718,14 @@ export class PublishMethods extends DKGAgentBase {
     },
   ): Promise<void> {
     const [publicDraft, privateDraft] = await Promise.all([
-      this.publisher.assertionQuery(
-        contextGraphId,
-        name,
-        agentAddress,
-        opts?.subGraphName,
-      ),
-      this.publisher.assertionQueryPrivate(
-        contextGraphId,
-        name,
-        agentAddress,
-        opts?.subGraphName,
-      ),
+      this.publisher.assertionQuery(contextGraphId, name, agentAddress, opts?.subGraphName),
+      this.publisher.assertionQueryPrivate(contextGraphId, name, agentAddress, opts?.subGraphName),
     ]);
     if (publicDraft.length === 0 && privateDraft.length === 0) return;
-    await this.assertionFinalize(contextGraphId, name, agentAddress, opts);
+    // The draft can be gone after the wait for an open publish. That is seen under the lock, so every other failure stays one.
+    await this.assertionFinalize(contextGraphId, name, agentAddress, { ...opts, onlyDraft: true }).catch((error: unknown) => {
+      if (!(error instanceof NoDraftLeft)) throw error;
+    });
   }
 
   /**
@@ -2728,7 +2766,7 @@ export class PublishMethods extends DKGAgentBase {
     const guard = opts?.guard === undefined ? undefined : parseFinalizeGuard(opts.guard);
     const specifiedAuthor = opts?.authorAgentAddress ?? opts?.preSignedAuthorAttestation?.address;
     if (guard && specifiedAuthor) requireFinalizeMatch(specifiedAuthor.toLowerCase() === guard.expectedAuthorAddress);
-    return this.publisher.prepareAssertionShareSeal(contextGraphId, name, agentAddress, opts?.subGraphName, async () => {
+    return afterOpenPublish(this, (assertFree) => this.publisher.prepareAssertionShareSeal(contextGraphId, name, agentAddress, opts?.subGraphName, async () => {
     const guardedLifecycle = guard
       ? await readGuardedFinalizeLifecycle(this.store, guard, contextGraphId, name, agentAddress, opts?.subGraphName)
       : undefined;
@@ -2831,6 +2869,7 @@ export class PublishMethods extends DKGAgentBase {
       agentAddress,
       opts?.subGraphName,
     );
+    if (opts?.onlyDraft && rawQuads.length === 0 && rawPrivateQuads.length === 0) throw new NoDraftLeft();
     if (
       rawPrivateQuads.length === 0
       && existingSeal?.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
@@ -3018,8 +3057,12 @@ export class PublishMethods extends DKGAgentBase {
         reservedKaId: reReservedKaId,
         schemeVersion: existingSeal.authorSchemeVersion,
       });
-      // Repair an interrupted finalize through the same commit protocol as a fresh seal.
-      await commitFinalized(existingSeal.kaUal, existingSeal.authorAddress, existingSeal.assertionVersion, existingSeal.merkleRoot);
+      // Repair an interrupted finalize through the same commit protocol as a fresh seal. Other content can have been
+      // published with its number since: the draft gets the next one then.
+      await assertFree({ contextGraphId, name, agentAddress, subGraphName: opts?.subGraphName, kaUal: existingSeal.kaUal, merkleRoot });
+      const assertionVersion = await numberOfSealedDraft(this.store, contextGraphId, existingSeal);
+      await commitFinalized(existingSeal.kaUal, existingSeal.authorAddress, assertionVersion, existingSeal.merkleRoot,
+        assertionVersion === existingSeal.assertionVersion ? undefined : () => renumberSeal(this.store, metaGraph, existingMetaQuads, assertionVersion));
       return {
         ...(guard ? { guardedOutcome: 'already_sealed' as const } : {}),
         assertionUri,
@@ -3029,11 +3072,9 @@ export class PublishMethods extends DKGAgentBase {
         rootEntities: [],
         contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
         kaUal: existingSeal.kaUal,
-        assertionVersion: existingSeal.assertionVersion,
+        assertionVersion,
         publicTripleCount: existingSeal.publicTripleCount,
-        ...(existingSeal.privateMerkleRoot !== undefined
-          ? { privateMerkleRoot: existingSeal.privateMerkleRoot }
-          : {}),
+        ...(existingSeal.privateMerkleRoot !== undefined ? { privateMerkleRoot: existingSeal.privateMerkleRoot } : {}),
         privateTripleCount: existingSeal.privateTripleCount,
         schemeVersion: existingSeal.authorSchemeVersion,
         chainId: existingSeal.chainId,
@@ -3262,15 +3303,16 @@ export class PublishMethods extends DKGAgentBase {
       );
     }
 
-    // GH#2958 — a draft of a PUBLISHED KA is numbered from the confirmed record `update()` will
-    // validate, not from the lifecycle counter. That counter is "last FINALIZED": it only ever
-    // grows, so every finalized update that is abandoned before it is published (superseded,
-    // discarded, replaced by pull-from) would push the next draft one number too high, past
-    // what `update()`, the publisher and the chain accept, and the KA could never be updated
-    // again. An abandoned draft instead shares its number with its successor, as an
-    // unpublished mint already does. The lifecycle counter above stays the fallback for a
-    // record that cannot answer. The number is not signed (the attestation binds merkleRoot,
-    // author, reservedKaId and scheme), so deriving it here changes no signature.
+    const kaNumber = reservedKaId & ((1n << 96n) - 1n);
+    const kaUal = `did:dkg:${this.chain.chainId}/${authorAddress.toLowerCase()}/${kaNumber}`;
+    // Nothing of an asset that was never finalized can be on its way to the chain.
+    if (hasConfirmedVm || persistedAssertionVersion !== undefined) {
+      await assertFree({ contextGraphId, name, agentAddress, subGraphName: opts?.subGraphName, kaUal, merkleRoot });
+    }
+    // GH#2958 — a draft of a PUBLISHED KA is numbered from the confirmed record that `update()` validates, not from the
+    // lifecycle counter. That one only grows, so each finalized update that is given up before it is published would push
+    // the next draft past what `update()` and the chain accept. The counter is the fallback for a record that cannot
+    // answer. The number is not signed, so deriving it here changes no signature.
     if (hasConfirmedVm) {
       const next = await this._nextUpdateVersionOrUndefined(reservedKaId, contextGraphId, opts?.subGraphName);
       if (next === undefined && persistedAssertionVersion === undefined) {
@@ -3360,8 +3402,6 @@ export class PublishMethods extends DKGAgentBase {
 
     // 10. Persist the seal as `_meta` triples.
     const finalizedAtIso = new Date().toISOString();
-    const kaNumber = reservedKaId & ((1n << 96n) - 1n);
-    const kaUal = `did:dkg:${this.chain.chainId}/${authorAddress.toLowerCase()}/${kaNumber}`;
     const sealQuads = buildAssertionSealQuads({
       assertionUri,
       metaGraph,
@@ -3428,7 +3468,7 @@ export class PublishMethods extends DKGAgentBase {
       kav10Address,
       eip712Digest,
     };
-    }, opts?.executionAuthority);
+    }, opts?.executionAuthority));
   }
 
   /**
@@ -4049,10 +4089,21 @@ export class PublishMethods extends DKGAgentBase {
     });
   }
 
+  /** What it takes of this agent to look up and keep the author's seal of a catalog share. */
+  catalogShareSealHost(this: DKGAgent): CatalogShareSealHost {
+    return {
+      store: this.store, writeLocks: this.writeLocks, log: this.log,
+      isCuratorOf: (contextGraphId) => this.isCuratorOf(contextGraphId),
+      localAuthors: () => [...(this.defaultAgentAddress ? [this.defaultAgentAddress] : []), ...this.localAgents.keys()],
+      loadSharedQuads: ({ contextGraphId, subGraphName }, scope) =>
+        this._loadSelectedSWMQuads(contextGraphId, 'all', subGraphName, scope),
+    };
+  }
+
   /**
    * GH#1778 — resolve the AUTHOR of a named assertion for VM publish, when the
    * caller may not be the author (a curator publishing a member-shared rootless
-   * KA whose seal was delivered under the member's coordinate by durable sync).
+   * KA whose seal came with the share, by gossip or by the signed catalog).
    * Thin delegate to {@link resolveFinalizedAssertionAuthor}, which owns the
    * store/URI/EVM lookup so it lives beside the coordinate helpers rather than
    * in this publish mixin. See that function for the full resolution rule.
@@ -4094,6 +4145,7 @@ export class PublishMethods extends DKGAgentBase {
       ...(opts.selectedAuthorAgentAddress !== undefined
         ? { selectedAuthorAgentAddress: opts.selectedAuthorAgentAddress }
         : {}),
+      otherAuthors: (only) => catalogShareAuthors(this.catalogShareSealHost(), { contextGraphId, name, subGraphName: opts.subGraphName }, only),
     });
   }
 
@@ -4161,11 +4213,9 @@ export class PublishMethods extends DKGAgentBase {
   }
 
   /**
-   * GH#2958 — the version a finalized update of this KA must carry, read from the SAME confirmed
-   * record `update()` validates, so the number a draft is sealed with and the number `update()`
-   * demands cannot disagree. `undefined` when that record cannot answer (not materialized here,
-   * not confirmed yet, corrupt or legacy): the caller then falls back to its own rule. Anything
-   * else (a store failure) propagates - a transient read error must never silently pick a number.
+   * GH#2958 — the version a finalized update of this KA must carry, read from the SAME confirmed record that `update()`
+   * validates. `undefined` when that record cannot answer (not here, not confirmed yet, corrupt or legacy): the caller
+   * then has its own rule. A store failure propagates - a transient read error must never silently pick a number.
    */
   async _nextUpdateVersionOrUndefined(
     this: DKGAgent,
@@ -4215,15 +4265,10 @@ export class PublishMethods extends DKGAgentBase {
     options: Pick<PublishedNamedKaVmLifecycleInput, 'packedKaId' | 'priorAssertion' | 'preserveVerifiedVmProof'>
       & Partial<Pick<PublishedNamedKaVmLifecycleInput, 'merkleRoot'>> = {},
   ): Promise<void> {
+    const { contextGraphId, name, subGraphName } = request;
     const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
-    await this.publishedNamedKaVmLifecycleWriter({
-      contextGraphId: request.contextGraphId,
-      agentAddress,
-      name: request.name,
-      subGraphName: request.subGraphName,
-      publishedUal,
-      ...options,
-      merkleRoot: options.merkleRoot ?? request.sealMerkleRoot,
+    await stampPublishedVersion(this.store, this.publishedNamedKaVmLifecycleWriter, {
+      contextGraphId, agentAddress, name, subGraphName, publishedUal, ...options, merkleRoot: options.merkleRoot ?? request.sealMerkleRoot,
     });
   }
 
@@ -4571,7 +4616,7 @@ export class PublishMethods extends DKGAgentBase {
             { packedKaId: recovered.reservedKaId, merkleRoot: recovered.materialization.merkleRoot,
               preserveVerifiedVmProof: lifecycleAuthor.incomplete },
           );
-        } else {
+        } else if (!await noteVersionBesideNewerContent(this, input, recovered)) {
           this.log.info(ctx, `Recovered receipt for "${request.name}" without lifecycle stamping because `
             + 'the current named assertion no longer matches the queued assertion');
         }
@@ -5015,8 +5060,8 @@ export class PublishMethods extends DKGAgentBase {
       // (`<cgName>/context/<cgId>/_meta`) that the RS prover reads from.
       // Without this the prover 404'd with `KCNotFoundError` on every
       // freshly-published KC even though the SWM payload had been
-      // replicated — see scripts/devnet-test-rfc39-comprehensive.sh
-      // Scenario A. We pass the *publisher-resolved* `onChainId` (which
+      // replicated — see scripts/devnet-test-random-sampling.sh, which
+      // proves a published asset. We pass the *publisher-resolved* `onChainId` (which
       // includes both explicit REMAP targets and the auto-lookup fallback)
       // rather than the REMAP-only `ctxGraphIdStr`.
       const broadcastCgId = onChainId != null ? String(onChainId) : undefined;

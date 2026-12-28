@@ -5,6 +5,14 @@ import type { VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.
 import type { SyncPageProgress } from './page-fetch.js';
 
 /**
+ * Receives the underlying fetch, including when joining an existing one.
+ * A waiter can detach on cancellation before this promise settles.
+ */
+export interface PageFetchLifetime {
+  trackPhysicalFetch(completion: Promise<unknown>): void;
+}
+
+/**
  * Optional modifiers for one Agent-owned page fetch.
  *
  * Keep these named: checkpoint identity, cancellation, recovery semantics and
@@ -16,6 +24,7 @@ export interface SyncPageFetchOptions {
   readonly snapshotRef?: string;
   readonly sinceBatchId?: string;
   readonly signal?: AbortSignal;
+  readonly lifetime?: PageFetchLifetime;
   readonly recovery?: boolean;
   readonly forceFreshSession?: boolean;
   /** Completed canonical META generation that defines a durable DATA plan. */

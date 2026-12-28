@@ -4504,6 +4504,34 @@ describe('createKnowledgeAssets / updateKnowledgeCollectionV10 — approval sign
     expect((signSpy.calls[0][0] as ethers.Wallet).address).toBe(walletA.address);
   });
 
+  // 100 more bytes at an ask of 1024 for five epochs cost 500, on top of the 99 paid so far.
+  it.each([
+    { named: 598n, sent: 599n },
+    { named: 599n, sent: 599n },
+    { named: 600n, sent: 600n },
+  ])('update path: sends $sent when the caller names $named and 599 is the least the contract takes', async ({ named, sent }) => {
+    const { a, walletA, populateSpy } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    (a as any).contracts.knowledgeAssetStorage = connectable({
+      getLatestMerkleRootPublisher: async () => walletA.address,
+      getMerkleRoots: async () => ['0x00'],
+      getKnowledgeAssetUpdateContext: async () => [1n, 1n, 100n, 7n, 99n, false, 1n],
+    });
+    (a as any).contracts.contextGraphStorage = connectable({ kaToContextGraph: async () => 7n });
+    (a as any).contracts.askStorage = connectable({ getStakeWeightedAverageAsk: async () => 1_024n });
+    (a as any).provider.getNetwork = async () => ({ chainId: 31337n });
+    (a as any).getCurrentEpoch = async () => 2n;
+    (a as any).resolveCurrentTokenAmount = async () => 99n;
+    (a as any).getIdentityId = async () => 0n;
+    const signature = { r: new Uint8Array(32), vs: new Uint8Array(32) };
+
+    await expect(a.updateKnowledgeCollectionV10({
+      kaId: 42n, newMerkleRoot: new Uint8Array(32), newByteSize: 200n, newMerkleLeafCount: 1, newTokenAmount: named,
+      authorAddress: walletA.address, authorR: signature.r, authorVS: signature.vs, authorSchemeVersion: 1,
+      ackSignatures: [{ identityId: 1n, ...signature }],
+    })).rejects.toThrow('SENTINEL_STOP_AFTER_APPROVE');
+    expect((populateSpy.calls[0] as any[])[0]).toMatchObject({ id: 42n, newByteSize: 200n, newTokenAmount: sent });
+  });
+
   it('update path: approve fires from the on-chain publisher wallet, NOT a round-robin pick from the pool', async () => {
     // `updateKnowledgeCollectionV10` resolves the signer by looking up
     // `getLatestMerkleRootPublisher(kaId)` first; only if that wallet is not
@@ -4741,6 +4769,94 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     expect(caught.message).toContain(walletB.address);
     expect(caught.message).toMatch(/Fund one of these wallets/i);
     expect(caught.cause).toBeDefined(); // original error preserved
+  });
+
+  it('names the wallets to fund when the chosen one has run empty since it was picked', async () => {
+    const { a, walletA, walletB, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    tracByAddr.set(lc(walletA.address), ONE); tracByAddr.set(lc(walletB.address), 0n);
+    (a as any).prepareSignerTransaction = recorder(async () => {
+      tracByAddr.set(lc(walletA.address), 0n); // another write of this wallet was paid meanwhile
+      throw Object.assign(new Error('execution reverted: ERC20: transfer amount exceeds balance'), { code: 'CALL_EXCEPTION' });
+    });
+
+    const caught: any = await a.createKnowledgeAssets(makeV10PublishParams()).catch((e: unknown) => e);
+    expect(caught.code).toBe('NO_FUNDED_PUBLISHER_WALLET');
+    expect(caught.message).toMatch(/Fund one of these wallets/i);
+    expect(caught.balances).toEqual([
+      { address: walletA.address, nativeWei: ONE, tracWei: 0n },
+      { address: walletB.address, nativeWei: ONE, tracWei: 0n },
+    ]);
+  });
+
+  it.each(['available', 'offline', 'stalled'])('attributes a mined PCA publish to the selected wallet with %s history', async history => {
+    const { getPcaLogicInterface } = await import('../src/evm-adapter-errors.js');
+    const { pcaReader } = await import('./pca-attribution-reader.js');
+    const { a, walletA, walletB } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    expect(walletB.address).not.toBe(walletA.address);
+    const kas = new ethers.Interface(['event KnowledgeAssetCreated(uint256 id, address author)']);
+    const created = kas.encodeEventLog('KnowledgeAssetCreated', [55n, ethers.ZeroAddress]);
+    const covered = getPcaLogicInterface().encodeEventLog('CostCovered', [7n, 42n, 1000n, 700n, 500n, 200n]);
+    const hash = `0x${'ab'.repeat(32)}`;
+    (a as any).contracts.knowledgeAssetStorage = { target: PARITY_KA_ADDRESS, interface: kas };
+    const dispatch = recorder(async () => ({
+      hash, blockNumber: 123, blockHash: `0x${'cd'.repeat(32)}`, index: 0,
+      logs: [{ address: PARITY_KA_ADDRESS, ...created }, { address: ethers.ZeroAddress, ...covered }],
+    }));
+    (a as any).dispatchSerializedV10Write = dispatch;
+    (a as any).getFinalizedBlockTimestamp = recorder(async () => 1_700);
+    const getBlock = recorder(async (_height: number) => {
+      if (history === 'stalled') return new Promise<never>(() => {});
+      if (history === 'offline') throw new Error('historical header unavailable');
+      return { hash: `0x${'cd'.repeat(32)}` };
+    });
+    const evidence = pcaReader((a as any).hubAddress, 123, 7n);
+    // Stub only the RPCs. Keep the production tip-read policy and its deadline.
+    Object.assign((a as any).provider, { getBlock, call: evidence.call });
+    const result = await a.createKnowledgeAssets({
+      ...makeV10PublishParams(walletB.address), publisherNodeIdentityId: 33n,
+    });
+    // The publish returns, and is recorded, before anyone asks for these facts.
+    expect(getBlock.calls).toEqual([]);
+    expect(evidence.lookups).toEqual([]);
+    const read = () => a.readPublishAttribution(result);
+    let attribution: Awaited<ReturnType<typeof read>>;
+    if (history === 'stalled') {
+      vi.useFakeTimers();
+      try {
+        const done = read().then(value => { attribution = value; });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(getBlock.calls).toEqual([[123]]);
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(attribution).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(attribution).toBeDefined();
+        await done;
+      } finally {
+        vi.useRealTimers();
+      }
+    } else {
+      attribution = await read();
+    }
+    expect(evidence.lookups).toEqual([walletB.address]);
+    expect(getBlock.calls).toEqual([[123]]);
+    expect(dispatch.calls).toHaveLength(1);
+    expect(result).toMatchObject({
+      kaId: 55n, txHash: hash, blockNumber: 123, blockTimestamp: 1_700,
+      convictionCostCovered: {
+        accountId: 7n, epoch: 42, baseCost: 1000n, discountedCost: 700n, drawnFromEpoch: 500n, drawnFromTopUp: 200n,
+      },
+    });
+    expect(attribution).toMatchObject({
+      signerWallet: walletB.address, publisherNodeIdentityId: '33', pcaAccountId: '7',
+      ...(history === 'available' ? {
+        signerNodeIdentityId: '11', pcaPrimaryNode: '22', allocationNode: '22',
+        allocationStatus: 'designated', publisherDiffersFromPrimary: true,
+      } : {
+        signerNodeIdentityId: null, allocationStatus: 'unknown', allocationNode: null,
+        pcaPrimaryNode: null, publisherDiffersFromPrimary: null,
+      }),
+    });
+    expect(await a.readPublishAttribution({ ...result, convictionCostCovered: undefined })).toBeUndefined();
   });
 
   it('names the publish receipt block timestamp read by the receipt block hash', async () => {
@@ -5633,6 +5749,26 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
       tokenAmount: 1_000n,
     });
     expect(quoteCalls).toBe(2);
+  });
+
+  it('asks for the price of a conviction account again when the first question failed', async () => {
+    const { a, walletA, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    tracByAddr.set(lc(walletA.address), 0n); // only the account can pay, and it is locked for 24 epochs
+    (a as any).contracts.dkgPublishingConvictionNFT = {};
+    (a as any).getConvictionAgentAccountId = async () => 42n;
+    (a as any).getConvictionAccountLockDurationEpochs = async () => 24;
+    (a as any).convictionAccountCanCover = async (_accountId: bigint, cost: bigint) => cost <= 24n;
+    const asked: number[] = [];
+    (a as any).quoteRequiredPublishTokenAmount = async (_bytes: bigint, epochs: number) => {
+      if (asked.push(epochs) === 1) throw Object.assign(new Error('no endpoint answered'), { code: 'RPC_ENDPOINTS_EXHAUSTED' });
+      return BigInt(epochs);
+    };
+
+    await expect(a.resolvePublisherPublishPlan({
+      contextGraphId: CG, publisherAddress: walletA.address,
+      billableByteSize: 100n, effectiveByteSize: 100n, defaultPublishEpochs: 12,
+    })).resolves.toMatchObject({ publisherAddress: walletA.address, publishEpochs: 24, tokenAmount: 24n });
+    expect(asked).toEqual([24, 12, 24]);
   });
 
   // ── dispatcher Phase 3: the generalized selectSigner seam (RS/relay/update

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { MemoryLayer, assertionLifecycleUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore } from '@origintrail-official/dkg-storage';
 import { buildNamedKaVmLifecycleMutation, type PublishedNamedKaVmLifecycleInput } from './internal/named-ka-vm-lifecycle-mutation.js';
 import type { ObservedStoreMutation } from './internal/observed-store-mutation.js';
@@ -24,6 +25,21 @@ export async function applyPublishedNamedKaVmLifecycle(
   input: PublishedNamedKaVmLifecycleInput,
 ): Promise<void> {
   await applyOrderedReplacements(store, buildNamedKaVmLifecycleMutation(input));
+}
+
+/**
+ * After a confirmed publish. A draft that was opened while it ran stays a draft: marked as published, it could not be
+ * shared any more. For a caller that holds the asset's lifecycle lock.
+ */
+export async function stampPublishedVersion(
+  store: TripleStore, stamp: PublishedNamedKaVmLifecycleWriter, input: PublishedNamedKaVmLifecycleInput,
+): Promise<void> {
+  const lifecycle = assertionLifecycleUri(input.contextGraphId, input.agentAddress, input.name, input.subGraphName);
+  const draft = await store.query(
+    `ASK { GRAPH <${contextGraphMetaUri(input.contextGraphId)}> { <${lifecycle}> <http://dkg.io/ontology/memoryLayer> "${MemoryLayer.WorkingMemory}" } }`,
+    { source: 'agent.publish.openedDraft' },
+  );
+  await stamp(draft.type === 'boolean' && draft.value ? { ...input, besideNewerContent: true } : input);
 }
 
 /** Compose over the configured decorated store and its observed fallback at agent construction. */

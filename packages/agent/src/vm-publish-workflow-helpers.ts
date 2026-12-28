@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { type AssertionEvent, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
+import { type AssertionEvent, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, PUBLISH_NOT_FULL_SHARE_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
 import { type Quad } from '@origintrail-official/dkg-storage';
 import { generatedPrivateCatalogTripleKeys, type PublishOptions, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 
@@ -15,6 +15,18 @@ export function updateAttestationNotCustodialError(authorAddress: string): Error
         + `with a pre-signed UpdateAuthorAttestation instead.`,
     ),
     { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE },
+  );
+}
+
+/** The refusal of a publish, queued or not, of an asset that has no complete share in shared memory. */
+export function notFullShareError(contextGraphId: string, name: string): Error {
+  return Object.assign(
+    new Error(
+      `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
+        `resident in Shared Memory. It may be a partial or an unsealed share, or one that has been published ` +
+        `already or has expired. Seal and share the full asset (entities:"all") before publishing.`,
+    ),
+    { code: PUBLISH_NOT_FULL_SHARE_CODE },
   );
 }
 

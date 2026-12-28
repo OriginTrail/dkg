@@ -5,8 +5,6 @@ import {
   VmReconcileDispatcher,
   RecentUalSet,
   RecentReconcileEvidenceMap,
-  type ChainReconcilerDeps,
-  type OrdinalRecoveryTarget,
   type OrdinalOutcome,
 } from '../src/chain-reconciler.js';
 import {
@@ -14,6 +12,7 @@ import {
   VmReconcileQueueFullError,
 } from '../src/vm-reconcile-service.js';
 import { CONFIRMATION_AGE_MS, createCursorState } from '../src/reconcile-cursor.js';
+import { makeDeps, recoveryTarget } from './support/chain-reconciler-fixture.js';
 
 /**
  * Phase B — sweep + cursor orchestration (B.2/B.4). The cursor math itself is
@@ -21,42 +20,6 @@ import { CONFIRMATION_AGE_MS, createCursorState } from '../src/reconcile-cursor.
  * gap-fill, watermark-persist-only-on-move, reorg depth, pending-retry, plus
  * the VM scheduler and UAL dedupe.
  */
-
-function makeDeps(overrides: Partial<ChainReconcilerDeps> = {}): {
-  deps: ChainReconcilerDeps;
-  persisted: Array<{ cg: string; watermark: number }>;
-  attempted: number[];
-} {
-  const persisted: Array<{ cg: string; watermark: number }> = [];
-  const attempted: number[] = [];
-  const deps: ChainReconcilerDeps = {
-    getKCCount: async () => 0,
-    getHeadBlock: async () => undefined,
-    reconcileOrdinal: async (_cg, _onchain, ordinal) => {
-      attempted.push(ordinal);
-      return { status: 'reconciled', blockNumber: 0 };
-    },
-    persistWatermark: (cg, watermark) => persisted.push({ cg, watermark }),
-    confirmationDepth: 0,
-    log: () => undefined,
-    ...overrides,
-  };
-  return { deps, persisted, attempted };
-}
-
-function recoveryTarget(
-  ordinal: number,
-  overrides: Partial<OrdinalRecoveryTarget> = {},
-): OrdinalRecoveryTarget {
-  return {
-    ordinal,
-    ual: `did:dkg:base:84532/0x0000000000000000000000000000000000000001/${ordinal}`,
-    merkleRoot: `0x${ordinal.toString(16).padStart(64, '0')}`,
-    kaId: String(ordinal),
-    reason: 'no-swm',
-    ...overrides,
-  };
-}
 
 describe('reconcileContextGraph — sweep', () => {
   it('reconciles [watermark, head) and advances + persists the watermark', async () => {
@@ -1136,6 +1099,28 @@ describe('reconcileContextGraph — sweep', () => {
     expect(state.watermark).toBe(1);
     expect([...state.ahead.keys()].sort((a, b) => a - b)).toEqual([2, 3, 4, 5, 6, 7]);
     expect(persisted).toEqual([{ cg: 'cg', watermark: 1 }]);
+  });
+
+  it('goes on with the oldest gaps after a pass that failed among the newest assets', async () => {
+    const attempts: number[][] = [];
+    const { deps } = makeDeps({
+      getKCCount: async () => 12,
+      maxOrdinalsPerPass: 4,
+      recentOrdinalsPerPass: 3,
+      reconcileOrdinal: async (_cg, _onchain, ordinal) => {
+        attempts[attempts.length - 1]!.push(ordinal);
+        if (attempts.length === 1 && ordinal === 10) throw new Error('ordinal 10 exploded');
+        return { status: 'already', blockNumber: 0 };
+      },
+    });
+    const state = createCursorState(0);
+
+    attempts.push([]);
+    await expect(reconcileContextGraph(deps, state, 'cg', 1n)).rejects.toThrow('ordinal 10 exploded');
+    attempts.push([]);
+    await reconcileContextGraph(deps, state, 'cg', 1n);
+
+    expect(attempts).toEqual([[0, 9, 10], [1, 8, 10, 11]]);
   });
 
   it('keeps worker completions when batch recovery rejects under the same binding', async () => {

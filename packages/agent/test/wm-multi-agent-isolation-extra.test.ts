@@ -348,80 +348,35 @@ describe('A-1: WM is per-agent — two agents co-hosted on one node', () => {
     },
   );
 
-  // SKIPPED under the uniform per-KA layout (rc.17, no-backwards-compat): WM graphs are
-  // keyed by {evmAddress}/{number}, and a number is only allocatable for a valid EVM
-  // author — so peerId-keyed WM is no longer a layout. Legacy peerId callers
-  // (ChatMemoryManager) must resolve peerId→EVM at the WM entry points; tracked follow-up.
-  it.skip(
-    'A-1 (Codex PR #242 iter-9 re-review): default-agent self-reads via peerId alias ' +
-      'must resolve to the same canonical identity. Legacy WM callers ' +
-      '(ChatMemoryManager, SKILL.md examples) use `agentAddress=<peerId>` — an ' +
-      'agent-scoped token whose callerAgentAddress is the default agent\'s EVM ' +
-      'address must be able to read that legacy namespace without falling into ' +
-      "the A-1 mismatch deny branch.",
-    async () => {
-      const cgId = freshCgId('wm-iso-peerid');
-      await node!.createContextGraph({ id: cgId, name: 'WM Iso peerId', description: '' });
+  // New drafts are kept under the agent's address. A node that is older than that
+  // layout still has drafts of its default agent under the peer ID, and the two names
+  // stand for one identity, so a read has to find both. Nothing writes the old layout
+  // any more: the test puts that draft into the store itself.
+  it.each([
+    ['its peer ID', () => ({ agentAddress: node!.peerId })],
+    ['its address', () => ({ agentAddress: node!.getDefaultAgentAddress()! })],
+    ['no address', () => ({})],
+  ])('the default agent finds its earlier and its new drafts when it asks with %s', async (_name, asked) => {
+    const cgId = freshCgId('wm-iso-peerid');
+    const defaultA = node!.getDefaultAgentAddress()!;
+    await node!.createContextGraph({ id: cgId, name: 'WM Iso peerId', description: '' });
+    await node!.assertion.create(cgId, 'new-draft');
+    await node!.assertion.write(cgId, 'new-draft', [
+      { subject: 'urn:wm:new', predicate: 'http://schema.org/description', object: '"new"', graph: '' },
+    ]);
+    await node!.store.insert([{
+      subject: 'urn:wm:earlier', predicate: 'http://schema.org/description', object: '"earlier"',
+      graph: contextGraphAssertionUri(cgId, node!.peerId, 'earlier-draft'),
+    }]);
 
-      const defaultA = node!.getDefaultAgentAddress()!;
-      const peerId = node!.peerId;
-      expect(
-        peerId,
-        'this test needs the node to expose a peerId — otherwise the ' +
-          'alias case we are pinning does not exist',
-      ).toBeTruthy();
-
-      // Seed the legacy peerId-keyed WM namespace for the default
-      // agent (this is the path ChatMemoryManager still writes to).
-      const assertionName = 'legacy-peerid-wm';
-      await node!.publisher.assertionCreate(cgId, assertionName, peerId!);
-      await node!.publisher.assertionWrite(cgId, assertionName, peerId!, [
-        {
-          subject: 'urn:wm:legacy:peerid-note',
-          predicate: 'http://schema.org/description',
-          object: '"legacy peerId-keyed WM"',
-          graph: '',
-        },
-      ]);
-
-      // Authenticated as the default agent (EVM), read with the
-      // peerId alias. Pre-iter-9 this fell into
-      // `callerAddr.toLowerCase() !== targetAddr.toLowerCase()` and
-      // returned 0 bindings even though both identifiers point at
-      // the same identity.
-      const viaPeerId = await node!.query(
-        `SELECT ?s ?o WHERE { ?s <http://schema.org/description> ?o }`,
-        {
-          contextGraphId: cgId,
-          view: 'working-memory',
-          agentAddress: peerId!,
-          callerAgentAddress: defaultA,
-        },
-      );
-      expect(
-        viaPeerId.bindings.length,
-        'default-agent read with agentAddress=peerId must resolve to the same WM namespace',
-      ).toBe(1);
-
-      // And the omitted-agentAddress case: if the caller is the
-      // default agent, the iter-9 default preserves legacy peerId
-      // semantics so pre-existing peerId-keyed data stays
-      // accessible.
-      const viaOmit = await node!.query(
-        `SELECT ?s ?o WHERE { ?s <http://schema.org/description> ?o }`,
-        {
-          contextGraphId: cgId,
-          view: 'working-memory',
-          callerAgentAddress: defaultA,
-          // agentAddress intentionally omitted
-        },
-      );
-      expect(
-        viaOmit.bindings.length,
-        'default-agent omitted-agentAddress must default to peerId-keyed WM for legacy data access',
-      ).toBe(1);
-    },
-  );
+    const read = async (caller: string) => (await node!.query(
+      'SELECT ?s WHERE { ?s <http://schema.org/description> ?o }',
+      { contextGraphId: cgId, view: 'working-memory', callerAgentAddress: caller, ...asked() },
+    )).bindings.map((row) => row['s']).sort();
+    expect(await read(defaultA)).toEqual(['urn:wm:earlier', 'urn:wm:new']);
+    // For the other agent on this node both stay out of reach.
+    expect(await read(agentB.agentAddress)).toEqual([]);
+  });
 
   it(
     'A-1 (Codex PR #242 iter-4): cross-agent WM mutation is REJECTED, not silently swallowed ' +

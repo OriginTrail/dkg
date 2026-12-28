@@ -51,6 +51,8 @@ async function fixture(rowCount = 10_000) {
       } }));
     } catch { res.statusCode = 500; res.end('test-store-failure'); }
   });
+  // The store and this server share one event loop: where it is busy for the usual 5 s, the server closes the connection the next read uses.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Test HTTP address absent');

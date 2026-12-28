@@ -8,6 +8,7 @@ import type { ContextGraphAuthorityIndexId } from '../src/chain-adapter.js';
 import { ContextGraphAuthorityIndexRetryableError } from
   '../src/context-graph-authority-index.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
+import { getRpcFailoverStats } from '../src/rpc-failover-log.js';
 import { activeRpcRequestAbortSignal } from '../src/rpc-request-transport.js';
 import { RPC_LOG_SCAN_TIMEOUT_MS } from '../src/evm-adapter-constants.js';
 import { RpcEndpointsExhaustedError } from '../src/chain-rpc-transport-error.js';
@@ -409,6 +410,87 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     snapshots.open();
     await snapshots.refresh();
     gate.release();
+  });
+
+  it.each([1, 2])('scans once more when a contract change resets the index under a scan (%i endpoints)', async (endpoints) => {
+    const harness = makeIndexedAuthorityAdapter();
+    bindProductionRpcTipReader(harness, Array.from({ length: endpoints }, () => harness.provider));
+    const before = getRpcFailoverStats();
+    const gate = harness.holdIndexPageRead();
+    const pending = harness.adapter.getContextGraphAuthoritySnapshot(9n);
+    await gate.entered;
+    (harness.adapter as any).finalizeKnownHubRotation();
+    await expect(pending).resolves.toMatchObject({ contextGraphId: '9' });
+    expect(harness.evidence.readOptions).toHaveLength(2);
+    // No endpoint failed, so none is counted as failed.
+    const { servedByEndpointHost: _served, ...failures } = getRpcFailoverStats();
+    expect(before).toMatchObject(failures);
+  });
+
+  it('refreshes once more when a contract change resets the index under the regular refresh', async () => {
+    const harness = makeIndexedAuthorityAdapter();
+    bindProductionRpcTipReader(harness);
+    const gate = harness.holdIndexPageRead();
+    const pending = harness.adapter.contextGraphAuthorityIndexSnapshots!.refresh();
+    await gate.entered;
+    (harness.adapter as any).finalizeKnownHubRotation();
+    await expect(pending).resolves.toBeUndefined();
+    expect(harness.evidence.readOptions).toHaveLength(2);
+  });
+
+  // With three reads of one graph, one scans and the others wait for it.
+  it.each([1, 3])('reads the new contract when the one that keeps the context graphs is replaced under a scan (%i reads)', async (reads) => {
+    const harness = makeIndexedAuthorityAdapter();
+    bindProductionRpcTipReader(harness);
+    const { contextGraphStorage } = (harness.adapter as any).contracts;
+    const movedTo = `0x${'99'.repeat(20)}`;
+    const { getLogs } = harness.provider;
+    const addresses: string[] = [];
+    harness.provider.getLogs = async (filter) => {
+      addresses.push(filter.address);
+      return getLogs({ ...filter, address: GOVERNANCE }); // The stand-in chain knows one address.
+    };
+    const gate = harness.holdIndexPageRead();
+    const pending = Promise.all(Array.from({ length: reads }, () => harness.adapter.getContextGraphAuthoritySnapshot(9n)));
+    await gate.entered;
+    (harness.adapter as any).contracts.contextGraphStorage = {
+      connect: () => ({ ...contextGraphStorage.connect(), getAddress: async () => movedTo }),
+      getAddress: async () => movedTo,
+    };
+    (harness.adapter as any).finalizeKnownHubRotation();
+    await expect(pending).resolves.toMatchObject(Array.from({ length: reads }, () => ({ contextGraphId: '9', governanceContract: movedTo })));
+    expect(new Set(addresses)).toEqual(new Set([GOVERNANCE, movedTo]));
+  });
+
+  it('starts over again when another contract change resets the index under the next scan', async () => {
+    const harness = makeIndexedAuthorityAdapter();
+    bindProductionRpcTipReader(harness);
+    let gate = harness.holdIndexPageRead();
+    const pending = harness.adapter.getContextGraphAuthoritySnapshot(9n);
+    for (const last of [false, true]) {
+      await Promise.race([gate.entered, pending]);
+      if (!last) gate = harness.holdIndexPageRead();
+      (harness.adapter as any).finalizeKnownHubRotation();
+    }
+    await expect(pending).resolves.toMatchObject({ contextGraphId: '9' });
+    expect(harness.evidence.readOptions).toHaveLength(3);
+  });
+
+  it.each([
+    ['its caller leaves', (_adapter: EVMChainAdapter, caller: AbortController) => caller.abort(new Error('caller left')), 'caller left'],
+    ['the adapter is destroyed', (adapter: EVMChainAdapter) => adapter.destroy(), 'chain adapter was destroyed'],
+  ] as const)('does not start over when %s', async (_name, end, reason) => {
+    const harness = makeIndexedAuthorityAdapter();
+    bindProductionRpcTipReader(harness);
+    const gate = harness.holdIndexPageRead();
+    const caller = new AbortController();
+    const pending = harness.adapter.getContextGraphAuthoritySnapshot(9n, { signal: caller.signal });
+    const rejected = expect(pending).rejects.toThrow(reason);
+    await gate.entered;
+    end(harness.adapter, caller);
+    (harness.adapter as any).finalizeKnownHubRotation();
+    await rejected;
+    expect(harness.evidence.readOptions).toHaveLength(1);
   });
 
   it('also cancels a core refresh waiting for its chain head before any index page exists', async () => {

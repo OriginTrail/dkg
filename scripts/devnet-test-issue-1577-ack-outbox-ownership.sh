@@ -15,7 +15,9 @@ stopped=0
 
 fail() { echo "[#1577] FAIL: $*" >&2; exit 1; }
 cleanup() {
-  if [[ "$stopped" == 1 ]]; then "$ROOT/scripts/devnet.sh" restart-node "$TARGET" >/dev/null 2>&1 || true; fi
+  [[ "$stopped" == 1 ]] || return 0
+  "$ROOT/scripts/devnet.sh" restart-node "$TARGET" >/dev/null 2>&1 || true
+  rejoin_node "$TARGET" || { echo "[#1577] FAIL: node$TARGET is not back in the network" >&2; exit 1; }
 }
 trap cleanup EXIT INT TERM
 . "$ROOT/scripts/devnet-lib.sh"
@@ -54,17 +56,19 @@ NODE
 }
 baseline="$(count_ack_rows)"
 
-"$ROOT/scripts/devnet.sh" stop-node "$TARGET" >/dev/null
+# The quorum needs every Core that stays, so the publisher must reach all of
+# them; earlier tests restart nodes.
+for n in 1 2 3 4; do
+  [[ "$n" == "$TARGET" ]] || rejoin_node "$n" || fail "node$n is not connected to every node"
+done
+target_peer="$(field "$(body_of "$(api "$TARGET" GET /api/status)")" peerId)"
 stopped=1
-sleep 5
+"$ROOT/scripts/devnet.sh" stop-node "$TARGET" >/dev/null
+for _ in $(seq 1 60); do [[ -z "$(connection_opened_at "$PUBLISHER" "$target_peer")" ]] && break; sleep 1; done
 
 name="issue-1577-$(date +%s)-$$"
-subject="urn:issue:1577:$name"
-api "$PUBLISHER" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG\",\"name\":\"$name\"}" >/dev/null
-api "$PUBLISHER" POST "/api/knowledge-assets/$name/wm/write" \
-  "{\"contextGraphId\":\"$CG\",\"quads\":[{\"subject\":\"$subject\",\"predicate\":\"http://schema.org/name\",\"object\":\"\\\"ack ownership probe\\\"\",\"graph\":\"\"}]}" >/dev/null
-api "$PUBLISHER" POST "/api/knowledge-assets/$name/wm/finalize" "{\"contextGraphId\":\"$CG\"}" >/dev/null
-api "$PUBLISHER" POST "/api/knowledge-assets/$name/swm/share" "{\"contextGraphId\":\"$CG\"}" >/dev/null
+share_statement "$PUBLISHER" "$CG" "$name" "urn:issue:1577:$name" "ack ownership probe" || fail "the asset was not shared, so there is nothing to publish"
+node_up "$TARGET" && fail "node$TARGET is still running"
 published="$(api "$PUBLISHER" POST "/api/knowledge-assets/$name/vm/publish" "{\"contextGraphId\":\"$CG\"}")"
 [[ "$(code_of "$published")" == 200 ]] || fail "publish did not reach quorum: $(body_of "$published")"
 [[ "$(field "$(body_of "$published")" status)" == confirmed ]] || fail "publish was not confirmed"

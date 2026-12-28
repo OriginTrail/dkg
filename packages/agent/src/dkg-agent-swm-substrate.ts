@@ -419,7 +419,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     const subscription = this.installContextGraphSubscription(contextGraphId, options);
     this.contextGraphSubscriptionActivations.replaceLiveIntent(contextGraphId, subscription);
     // An explicit subscribe, not a start-up restore: the graph is in use here (#3251).
-    if (options?.persist !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
+    if (options?.activity !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
     return subscription;
   }
 
@@ -463,6 +463,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     // holders: ask for one bounded fetch. Startup rehydration subscribes
     // through here too. The request is O(1) and does its checks detached.
     this.requestOnDemandAgentsPhonebook(contextGraphId, 'subscribe');
+    this.requestListedMemberJoin(contextGraphId); // A member added by wallet address joins by itself (#2862).
     return subscription;
   }
 
@@ -1267,7 +1268,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           classifyOnChainSlot: (onChainId) => this.classifyOntologyBindingSlot(onChainId),
           persistContextGraphSubscription: (id) => this.persistContextGraphSubscriptionState(id),
         },
-        { requireContextGraphSubscriptionSetter: true },
+        { requireContextGraphSubscriptionSetter: true, writeLocks: this.writeLocks },
       );
     }
     return this.gossipPublishHandler;
@@ -2080,6 +2081,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (!this.updateHandler) {
       this.updateHandler = new UpdateHandler(this.store, this.chain, this.eventBus, {
         knownBatchContextGraphs: this.publisher.knownBatchContextGraphs,
+        writeLocks: this.writeLocks,
         // GH #842: let the receiver promote applied updates into the per-cgId
         // partition the RS prover reads, so updated KAs are provable on all
         // nodes, not just the publisher.

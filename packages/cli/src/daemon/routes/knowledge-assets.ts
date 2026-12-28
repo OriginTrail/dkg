@@ -4,7 +4,7 @@ import { admitShareWhileConnected } from '../share-admission-lifetime.js';
 import { handleKnowledgeAssetPullFrom } from './knowledge-asset-pull-from.js';
 import { handleShareJobCollection } from './share-job-collection.js';
 import { handlePublishedDescriptorRepair } from './published-descriptor-repair.js';
-import { historyForWrite } from '../history-for-write.js';
+import { awaitOpenPublishOf, historyForWrite } from '../history-for-write.js';
 import { promoteConflictResponse } from './promote-admission-response.js';
 import { partialDurableShareFailure, classifySynchronousShareFailure, synchronousShareFailureDecision } from './durable-share-response.js';
 import { durableSynchronousShare, shareOperationFields, synchronousShareSuccessBody } from './durable-synchronous-share.js';
@@ -62,7 +62,7 @@ import {
 } from "../http-utils.js";
 import { validateWritableQuads } from "../knowledge-asset-quad-validation.js";
 import { validatePreSignedAuthorAttestation } from "./memory.js";
-import { recordActivityAndNotify, recordPcaDiscount } from "./knowledge-asset-notifications.js";
+import { readPublishAttribution, recordActivityAndNotify, recordPcaDiscount } from "./knowledge-asset-notifications.js";
 import {
   handleKaImportArtifactResolve,
   handleKaImportArtifactRead,
@@ -102,7 +102,7 @@ import {
   respondAmbiguousAssertionAuthor,
   respondAuthorSelectionError,
   respondPublicationPricingPolicyError,
-  respondRetryablePublishAuthorityError, respondSubGraphLookupUnavailable,
+  respondRetryablePublishAuthorityError, respondSubGraphRefusal,
   classifyPublishStagingFence,
   respondPublishStagingFence,
 } from './knowledge-assets-error-mapping.js';
@@ -828,11 +828,11 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       } catch {
         /* treat a failed lookup as "does not exist yet" */
       }
-      // OT-RFC-43 §F2 — the kaId is stamped (in the author's namespace) at
-      // create. It MUST match the author the seal is later finalized under, or
-      // finalize throws KaIdNamespaceMismatch. So stamp under the same resolved
-      // author the finalize uses: the body author, else the token's agent (else
-      // undefined → the daemon's default agent for node/admin tokens).
+      // Before anything is written: the same request can then be sent again.
+      if (shouldFinalize && prior) await awaitOpenPublishOf(agent, resolvedContextGraphId, name, prior, { subGraphName, ...atomicAuthorLane });
+      // OT-RFC-43 §F2 — the kaId is stamped (in the author's namespace) at create. It MUST match the author the
+      // seal is later finalized under, or finalize throws KaIdNamespaceMismatch: the body author, else the token's
+      // agent (else undefined → the daemon's default agent for node/admin tokens).
       let createDisposition: 'created' | 'sealed-noop' | undefined;
       const assertionUri = await agent.assertion.create(resolvedContextGraphId, name, {
         subGraphName,
@@ -842,12 +842,12 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           : { reservedKaId: atomicCreateAuthor.reservedKaId }),
         onDisposition: (disposition) => { createDisposition = disposition; },
       });
-      // The engine reports whether create opened a draft or observed an active
-      // seal while it still holds the lifecycle lock. That closes the race
-      // between the pre-read and create without adding an unconditional second
-      // store read: a successful create must remain successful when an optional
-      // store tail is unavailable after the mutation.
-      let sealedStatus = typeof prior?.status === 'string' && prior.status !== 'draft-open'
+      // The engine reports under the lifecycle lock whether create opened a draft
+      // or observed an active seal, so an opened draft answers `draft-open` whatever
+      // was read before. No unconditional second store read: a successful create
+      // must remain successful when an optional store tail is unavailable after
+      // the mutation.
+      let sealedStatus = createDisposition !== 'created' && typeof prior?.status === 'string' && prior.status !== 'draft-open'
         ? prior.status
         : undefined;
       const sealedCreateNoop = createDisposition === 'sealed-noop'
@@ -977,6 +977,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           }
           if (pub?.onChainResult?.convictionCostCovered) {
             result.convictionCostCovered = pub.onChainResult.convictionCostCovered;
+            const publishAttribution = await readPublishAttribution(ctx, pub.onChainResult);
+            if (publishAttribution) result.publishAttribution = publishAttribution;
           }
           if (typeof pub?.sharedMemoryClearError === "string") result.sharedMemoryClearError = sanitizeRpcMessage(pub.sharedMemoryClearError);
           // PR #972: only a fully-confirmed publish is "vm-confirmed"; a partial
@@ -1481,6 +1483,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         }
         recordPcaDiscount(ctx, contextGraphId, pub?.onChainResult);
         const storageAckPeerIds = storageAckPeerIdsFromPublishResult(pub);
+        const publishAttribution = await readPublishAttribution(ctx, pub?.onChainResult);
         // Full publish payload (PR #971) so clients can reconcile sealed↔minted.
         return jsonResponse(res, httpStatus, {
           kaId: pub?.kaId,
@@ -1494,6 +1497,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             : {}),
           ...(Array.isArray(pub?.kas) ? { kas: pub.kas } : {}),
           ...(pub?.onChainResult?.blockNumber !== undefined ? { blockNumber: pub.onChainResult.blockNumber } : {}),
+          ...(publishAttribution ? { publishAttribution } : {}),
           ...(pub?.onChainResult?.convictionCostCovered ? { convictionCostCovered: pub.onChainResult.convictionCostCovered } : {}),
           ...(typeof pub?.contextGraphError === "string" ? { contextGraphError: pub.contextGraphError } : {}),
           ...(typeof pub?.sharedMemoryClearError === "string" ? { sharedMemoryClearError: sanitizeRpcMessage(pub.sharedMemoryClearError) } : {}),
@@ -1525,7 +1529,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // relabel an author-selection failure whose message happens to contain
         // "is not finalized" as a generic VM_PUBLISH_PRECONDITION.
         if (respondCatalogPublicationAdmissionError(res, e)) return;
-        if (respondPublicationPricingPolicyError(res, e) || respondSubGraphLookupUnavailable(res, e)) return;
+        if (respondPublicationPricingPolicyError(res, e) || respondSubGraphRefusal(res, e)) return;
         if (respondAuthorSelectionError(res, e)) return;
         if (respondIfStoreUnavailable(res, e)) return;
         // GH#2958 — the finalized version is not the next publishable one (the async lane maps

@@ -16,6 +16,7 @@
 
 import type { Contract, ethers } from 'ethers';
 import type { EvmSigner } from './evm-signer.js';
+import type { BeforeRegistrationBroadcast } from './context-graph-registration-transaction.js';
 import type { GasLimitBufferOptions } from './gas-limit-buffer.js';
 import { isInsufficientFundsError } from './evm-adapter-errors.js';
 import { isTransactionNotSubmitted } from './transaction-submission.js';
@@ -35,10 +36,12 @@ export interface ContractWriteOptions extends GasLimitBufferOptions {
   spendsTrac?: bigint;
   /** Runs in the wallet's lane before the write is prepared, with the lane's own sender. */
   approveFirst?: (send: ContractWriteSender) => Promise<void>;
+  /** Runs once this write is signed, before it is sent; not for the approval. If it fails, nothing is sent. */
+  beforeBroadcast?: BeforeRegistrationBroadcast;
 }
 
 /** Did this error end the write before an endpoint can have taken it? A used nonce doesn't prove that. */
-function isSurelyNotSent(err: unknown): boolean {
+export function isSurelyNotSent(err: unknown): boolean {
   const { mayHaveBeenAccepted } = (err ?? {}) as { mayHaveBeenAccepted?: unknown };
   if (mayHaveBeenAccepted !== undefined) return mayHaveBeenAccepted === false;
   return isTransactionNotSubmitted(err) || isChainWriteAheadHookError(err) || isInsufficientFundsError(err);

@@ -20,13 +20,13 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { type ChainAdapter, type EventFilter } from '@origintrail-official/dkg-chain';
 import {
-  acceptIncomingPublicQuads,
+  acceptIncomingPublicQuads, dropPublishedShare,
   computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot, skolemizeByEntity,
   generateTentativeMetadata, getTentativeStatusQuad, getConfirmedStatusQuad,
   generateGraphKnowledgeAssetMetadata,
   resolveKnowledgeAssetWorkspaceHead,
   workspacePublicQuadsDigest,
-  shouldApplyMaterialization,
+  admitRootScopedMetadata, keepsRootScopedMetadata, shouldApplyMaterialization,
   withMaterializationLock,
   writeMaterializedVersion,
   validatePublishRequest, parseSimpleNQuads, ensureSubGraphRegistration, assertWritableQuadTerms, assertNoReceivedProtocolMetadata,
@@ -188,6 +188,8 @@ export interface GossipPublishHandlerOptions {
    * keep the historical in-memory map fallback.
    */
   requireContextGraphSubscriptionSetter?: boolean;
+  /** The node's shared-memory write locks. */
+  writeLocks?: Map<string, Promise<void>>;
 }
 
 export class GossipPublishHandler {
@@ -195,6 +197,7 @@ export class GossipPublishHandler {
   private readonly chain: ChainAdapter | undefined;
   private readonly subscribedContextGraphs: Map<string, ContextGraphSub>;
   private readonly callbacks: GossipPublishHandlerCallbacks;
+  private readonly writeLocks: Map<string, Promise<void>>;
   private readonly log = new Logger('GossipPublishHandler');
 
   constructor(
@@ -211,6 +214,7 @@ export class GossipPublishHandler {
     this.chain = chain;
     this.subscribedContextGraphs = subscribedContextGraphs;
     this.callbacks = callbacks;
+    this.writeLocks = options.writeLocks ?? new Map();
   }
 
   private setContextGraphSubscription(
@@ -634,14 +638,14 @@ export class GossipPublishHandler {
             if (!verified) {
               const confirmed = await this.store.query(
                 `ASK { GRAPH <${assertSafeIri(metaGraph)}> { ` +
-                  `<${assertSafeIri(graphPublish.scope.ual)}> ` +
-                  `<http://dkg.io/ontology/status> "confirmed" } }`,
+                  `<${assertSafeIri(graphPublish.scope.ual)}> <http://dkg.io/ontology/status> "confirmed" } }`,
                 { source: 'agent.gossipPublish.confirmedGuard' },
               );
               if (confirmed.type === 'boolean' && confirmed.value) {
                 return 'stale' as const;
               }
             }
+            if (await keepsRootScopedMetadata(this.store, request.contextGraphId, graphPublish.scope.ual)) return 'stale' as const;
             if (!(await shouldApplyMaterialization(
               this.store,
               metaGraph,
@@ -674,15 +678,6 @@ export class GossipPublishHandler {
               graphPublish.scope.ual,
               incomingVersion,
             );
-            if (verified) {
-              const swmGraph = knowledgeAssetLayerGraphUri(
-                request.contextGraphId,
-                MemoryLayer.SharedWorkingMemory,
-                graphPublish.scope,
-                subGraphName,
-              );
-              await this.store.dropGraph(swmGraph);
-            }
             return 'applied' as const;
           },
         );
@@ -695,6 +690,9 @@ export class GossipPublishHandler {
           return;
         }
         this.callbacks.markCgMetaDirtyFromQuads?.(metadata);
+        const newer = verified
+          ? await dropPublishedShare(this.store, this.writeLocks, { contextGraphId: request.contextGraphId, subGraphName, scope: graphPublish.scope }) : undefined;
+        if (newer !== undefined) this.log.info(ctx, `Kept the shared version ${newer} of ${graphPublish.scope.ual}`);
         this.log.info(
           ctx,
           `Graph-scoped publish ${graphPublish.scope.ual} stored as ` +
@@ -768,7 +766,7 @@ export class GossipPublishHandler {
         // heartbeat grows `agents/_meta` without bound and stalls offset-0
         // sync (the agents slice of #1221), so skip the tracking write here.
         if (!isAgentRegistryContextGraph(request.contextGraphId)) {
-          const metaQuads = generateTentativeMetadata(kcMeta, kaMetadata);
+          const metaQuads = await admitRootScopedMetadata(this.store, generateTentativeMetadata(kcMeta, kaMetadata));
           await this.store.insert(metaQuads);
           this.callbacks.markCgMetaDirtyFromQuads?.(metaQuads);
         }

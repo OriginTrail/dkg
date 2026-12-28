@@ -226,7 +226,12 @@ is.
 - **The node UI has a new look,** with a Marketplace section in its
   sidebar.
 - **Marketplace seller names and RPC diagnostics.**
-  Consumer vocabulary version 7 adds `profileStorage.getName`. Refresh clients
+  Consumer vocabulary version 7 adds `profileStorage.getName`. Version 8 adds
+  `cgStorage.getContextGraph:cgAuth.listedJoin`,
+  `kas.getMerkleRootAuthorByIndex` and four reads that were counted as `other`:
+  `chronos.startTime`, `chronos.epochLength`,
+  `authorityProjection.absentNameHead` and
+  `authorityProjection.absentNameAnchor`. Refresh clients
   that validate the exact vocabulary. Names are optional display text and
   may be shared by different sellers. Keep using the numeric identity for
   routing and accounting.

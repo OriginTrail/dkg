@@ -33,9 +33,8 @@ test('a gap turns the failures it explains into expected ones and its own check 
   assert.deepEqual(gapSummaries({}, [SAMPLE]), []);
 });
 
-test('no gap covers a member of a registered graph: every such check is reported as it is (#3264 retired)', () => {
-  // The open gaps are the one-graph promotion suite's; none covers these checks.
-  assert.deepEqual(KNOWN_GAPS.map(gap => gap.issue), ['#3293', '#3294', '#3296']);
+test('no gap is open: every check is reported as it is', () => {
+  assert.deepEqual(KNOWN_GAPS, []);
   const lacking = { registered: true, private: false, member: true, definitionHeld: false, definitionSeen: false };
   for (const check of ['definition', 'synced']) {
     assert.deepEqual(classify({ check, outcome: 'fail', text: 'seen', evidence: lacking }), { verdict: 'fail', text: 'seen', gap: null });
@@ -94,11 +93,11 @@ test('a refused write fails its case, the owner\'s and a member\'s alike', () =>
     caseId, node: { label: 'node9 (member2)' },
     record: {
       author, graph, sub: null, value: `${author.role} live root (1)`,
-      error: 'the author refused the asset: HTTP 404', errorCode: 'CONTEXT_GRAPH_NOT_FOUND', definitionHeld: false,
+      error: 'the author refused the asset: HTTP 404', errorCode: 'CONTEXT_GRAPH_NOT_FOUND',
     },
   });
-  report.reportPair(refused(1, { role: 'owner', label: 'node7 (owner)', member: false }), { boundMs: 60_000, definitionSeen: false });
-  report.reportPair(refused(2, { role: 'member1', label: 'node8 (member1)', member: true }), { boundMs: 60_000, definitionSeen: false });
+  report.reportPair(refused(1, { role: 'owner', label: 'node7 (owner)', member: false }), { boundMs: 60_000 });
+  report.reportPair(refused(2, { role: 'member1', label: 'node8 (member1)', member: true }), { boundMs: 60_000 });
   assert.deepEqual(report.summary('Results'), ['1', '2']);
   assert.ok(lines.includes('  [FAIL] case 1: "owner live root (1)" by node7 (owner) in registered root at node9 (member2): not written, the author refused the asset: HTTP 404'), lines.join('\n'));
   assert.ok(lines.includes('  [FAIL] case 2: "member1 live root (1)" by node8 (member1) in registered root at node9 (member2): not written, the author refused the asset: HTTP 404'), lines.join('\n'));

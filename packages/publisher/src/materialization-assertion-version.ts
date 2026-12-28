@@ -23,7 +23,7 @@ export async function readStoredAssertionVersions(
   return decodeAssertionVersions(result.bindings, ual);
 }
 
-function* decodeAssertionVersions(rows: readonly Record<string, string>[], ual: string): Iterable<bigint> {
+export function* decodeAssertionVersions(rows: readonly Record<string, string>[], ual: string): Iterable<bigint> {
   for (const row of rows) {
     const raw = row.version;
     const lexical = raw?.match(/^"([^"\\]*(?:\\.[^"\\]*)*)"(?:\^\^.*|@.*)?$/)?.[1] ?? raw;
@@ -43,8 +43,12 @@ export async function readCurrentAssertionVersion(
 ): Promise<bigint | undefined> {
   assertSafeIri(metaGraph);
   assertSafeIri(ual);
+  return greatestAssertionVersion(await readStoredAssertionVersions(store, metaGraph, ual, options));
+}
+
+export function greatestAssertionVersion(versions: Iterable<bigint>): bigint | undefined {
   let latest: bigint | undefined;
-  for (const version of await readStoredAssertionVersions(store, metaGraph, ual, options)) {
+  for (const version of versions) {
     if (latest === undefined || version > latest) latest = version;
   }
   return latest;

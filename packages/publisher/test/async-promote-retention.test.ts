@@ -180,7 +180,11 @@ describe('retention batch against the real queue', () => {
     const store = new OxigraphStore();
     await put(store, mk('no-state', 'succeeded', {}, 10 * W), mk('two-states', 'succeeded', {}, 10 * W + 1), mk('state-differs', 'succeeded', {}, 10 * W + 2), mk('two-payloads', 'succeeded', {}, 10 * W + 3), mk('control', 'succeeded', {}, 10 * W + 4));
     await store.deleteByPattern({ subject: jobSubject('no-state'), predicate: PROMOTE_STATE, graph: GRAPH });
-    await store.insert([{ subject: jobSubject('two-states'), predicate: PROMOTE_STATE, object: literal('failed'), graph: GRAPH }]);
+    await store.insert([{ subject: jobSubject('two-states'), predicate: PROMOTE_STATE, object: literal('running'), graph: GRAPH }]);
+    const { readWorkerSnapshot } = await import('../src/promote-worker-snapshot.js');
+    expect((await readWorkerSnapshot(store, GRAPH, 'running')).inspection).toEqual([
+      { subject: jobSubject('two-states'), reason: 'conflicting-states' },
+    ]);
     await store.deleteByPattern({ subject: jobSubject('state-differs'), predicate: PROMOTE_STATE, graph: GRAPH });
     await store.insert([{ subject: jobSubject('state-differs'), predicate: PROMOTE_STATE, object: literal('failed'), graph: GRAPH }]);
     await store.insert([{ subject: jobSubject('two-payloads'), predicate: PROMOTE_PAYLOAD, object: literal(JSON.stringify(mk('two-payloads', 'succeeded', { reason: 'second' }, 10 * W + 3))), graph: GRAPH }]);

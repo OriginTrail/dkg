@@ -46,7 +46,7 @@ import {
   type EpochFunding,
   type EpochTimes,
   type EpochTotals,
-  type KnowledgeAssetExtension,
+  type KnowledgeAssetExtension, type KnowledgeAssetExtensionOptions,
   type MarketplaceChainAdapter,
   type MarketplaceContracts,
   type MarketplaceWriteOptions,
@@ -498,25 +498,8 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
   async submitReceiptBatch(groups: ReceiptGroup[], opts: ReceiptBatchSendOptions = {}): Promise<ReceiptBatch> {
     await this.init();
     const arg = groups.map(({ subscriptionId, budgetIndex, minCounted, items }) => ({ subscriptionId, budgetIndex, minCounted, items }));
-    const sendFrom = async (signer: EvmSigner) => {
-      const qs = await this.resolveContract('QueryInferenceSettlement');
-      let signedTx = '';
-      return this.dispatchSerializedV10Write(
-        signer,
-        'receipt batch',
-        opts.onBroadcast ? (signal) => opts.onBroadcast!({ ...signal, wallet: signer.address, signedTx }) : undefined,
-        async () => {
-          const signed = await this.signPreparedTransaction(
-            await this.prepareAcrossProviders(qs, 'submitReceiptBatch', [arg], signer, 'marketplace submitReceiptBatch'),
-          );
-          signedTx = signed.signedTx;
-          return signed;
-        },
-        (hash) => { throw new Error(`Receipt batch ${hash} was sent but has no receipt`); },
-        undefined,
-        opts.onBeforeReplacementBroadcast,
-      );
-    };
+    const sendFrom = async (signer: EvmSigner) =>
+      this.sendRecorded('receipt batch', await this.resolveContract('QueryInferenceSettlement'), 'submitReceiptBatch', [arg], signer, opts);
     const receipt = await this.withHubStaleRetryAny(async () => {
       try {
         return await this.sendFromRegisteredSigner(sendFrom);
@@ -528,6 +511,27 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const batch = landedBatchOf(receipt);
     if (!batch) throw new Error(`Receipt batch ${receipt.hash} succeeded but logged no ReceiptBatchAccepted`);
     return batch;
+  }
+
+  /** Prepared (simulated) and signed first, then `opts.onBroadcast`, then sent; sped up only with a hook for the speed-ups. */
+  private sendRecorded(
+    kind: 'receipt batch' | 'extension', contract: Contract, method: string, args: readonly unknown[], signer: EvmSigner,
+    opts: ReceiptBatchSendOptions & { spendsTrac?: bigint },
+  ): Promise<ethers.TransactionReceipt> {
+    let signedTx = '';
+    return this.dispatchSerializedV10Write(
+      signer, kind,
+      opts.onBroadcast ? (signal) => opts.onBroadcast!({ ...signal, wallet: signer.address, signedTx }) : undefined,
+      async () => {
+        const signed = await this.signPreparedTransaction(
+          await this.prepareAcrossProviders(contract, method, args, signer, `marketplace ${method}`, { spendsTrac: opts.spendsTrac }),
+        );
+        signedTx = signed.signedTx;
+        return signed;
+      },
+      (hash) => { throw new Error(`The ${kind} ${hash} was sent but has no receipt`); },
+      undefined, opts.onBeforeReplacementBroadcast,
+    );
   }
 
   /**
@@ -601,13 +605,13 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
    * from `opts.from`, or else from the wallet a publish would pay from, chosen as a publish's is: among the
    * operational wallets, one with gas and the TRAC the extension costs, the best-funded when none has.
    */
-  async extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: MarketplaceWriteOptions): Promise<KnowledgeAssetExtension> {
+  async extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: KnowledgeAssetExtensionOptions): Promise<KnowledgeAssetExtension> {
     await this.init();
     const asked = opts?.from === undefined ? undefined : this.findSignerByAddress(opts.from);
     if (opts?.from !== undefined && !asked) throw new Error(`Cannot send from ${opts.from}: it is not one of this node's operational wallets`);
     const { knowledgeAssetStorage: kas, askStorage } = this.contracts;
     if (!kas || !askStorage) throw new Error('DKGKnowledgeAssets or AskStorage not available: cannot extend a Knowledge Asset');
-    const { byteSize } = await this.readKnowledgeAssetUpdateContext(kas, kaId);
+    const { byteSize, endEpoch: endBefore } = await this.readKnowledgeAssetUpdateContext(kas, kaId);
     const ask = BigInt(await this.readContract(askStorage, 'askStorage.getStakeWeightedAverageAsk', 'getStakeWeightedAverageAsk'));
     const quoted = (ask * byteSize * BigInt(epochs)) / 1024n;
     const tokenAmount = quoted > 0n ? quoted : 1n;
@@ -624,17 +628,27 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     });
     const lifecycle = () => this.resolveContract('KnowledgeAssetsLifecycle');
     await this.ensureV10ApproveTrac(signer, await (await lifecycle()).getAddress(), tokenAmount, 'extend knowledge asset');
-    const receipt = await this.marketplaceSend(lifecycle, 'extendKnowledgeAssetLifetime', [kaId, epochs, tokenAmount], { from: signer.address });
-    // The epoch it was paid in, by its block's time. It is paid by now: a read of that which fails leaves the epoch out.
-    const paidIn = async (): Promise<number | undefined> => {
-      const minedAt = await this.getBlockTimestamp(receipt.blockNumber);
-      if (minedAt <= 0) return undefined;
-      return Number(await this.readContract(await this.resolveContract('Chronos'), 'chronos.epochAtTimestamp', 'epochAtTimestamp', minedAt));
-    };
-    const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
+    const receipt = await this.marketplaceSend(lifecycle, 'extendKnowledgeAssetLifetime', [kaId, epochs, tokenAmount], { from: signer.address }, opts?.onBroadcast && {
+      spendsTrac: tokenAmount,
+      onBroadcast: ({ signedTx, txHash }) => opts.onBroadcast!({
+        kaId: String(kaId), endEpoch: Number(endBefore), tokenAmount: String(tokenAmount), signedTx, txHashes: [txHash],
+      }),
+      onBeforeReplacementBroadcast: opts.onBeforeReplacementBroadcast,
+    });
+    const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), this.epochPaidIn(receipt.blockNumber)]);
     return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
 
+  /** The epoch an extension was paid in, by its block's time. It is paid by now: a read that fails leaves the epoch out. */
+  protected async epochPaidIn(blockNumber: number): Promise<number | undefined> {
+    try {
+      const minedAt = await this.getBlockTimestamp(blockNumber);
+      if (minedAt <= 0) return undefined;
+      return Number(await this.readContract(await this.resolveContract('Chronos'), 'chronos.epochAtTimestamp', 'epochAtTimestamp', minedAt));
+    } catch {
+      return undefined;
+    }
+  }
 
   async budgetLeft(subscriptionId: string, budgetIndex: number): Promise<bigint> {
     await this.init();
@@ -761,19 +775,21 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
 
   /**
    * Send `method` from `opts.from`, or the primary wallet, under the Hub
-   * self-heal retry; `contract` resolves the contract again for the retry.
+   * self-heal retry; `contract` resolves the contract again for the retry. `recorded`: with its hooks (`sendRecorded`).
    */
   protected async marketplaceSend(
     contract: () => Promise<Contract>,
     method: string,
     args: readonly unknown[],
     opts: MarketplaceWriteOptions | undefined,
+    recorded?: ReceiptBatchSendOptions & { spendsTrac: bigint },
   ): Promise<ethers.TransactionReceipt> {
     await this.init();
     const signer = opts?.from === undefined ? this.signer : this.findSignerByAddress(opts.from);
     if (!signer) throw new Error(`Cannot send from ${opts?.from}: it is not one of this node's operational wallets`);
     return this.withHubStaleRetryAny(async () => {
       try {
+        if (recorded) return await this.sendRecorded('extension', await contract(), method, args, signer, recorded);
         return await this.sendContractTransaction(await contract(), method, args, signer, `marketplace ${method}`);
       } catch (err) {
         enrichEvmError(err);

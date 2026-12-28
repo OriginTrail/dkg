@@ -414,15 +414,16 @@ export class QueryHandler {
       return errorResponse(opId, 'ERROR', 'Invalid request: missing rdfType');
     }
 
-    const sparql = `SELECT DISTINCT ?entity WHERE { ?entity a <${assertSafeIri(rdfType)}> } LIMIT ${limit}`;
+    // One more than asked for shows whether anything is left out.
+    const sparql = `SELECT DISTINCT ?entity WHERE { ?entity a <${assertSafeIri(rdfType)}> } LIMIT ${limit + 1}`;
     const result = await this.queryEngine.query(sparql, remoteLookupOptions(contextGraphId, 'verifiable-memory'));
-    const entityUris = result.bindings.map(b => b['entity']);
+    const entityUris = result.bindings.slice(0, limit).map(b => b['entity']);
 
     return {
       operationId: opId,
       status: 'OK',
       entityUris,
-      truncated: entityUris.length >= limit,
+      truncated: result.bindings.length > limit,
       resultCount: entityUris.length,
     };
   }

@@ -19,14 +19,20 @@ function variantsFor(input) {
   );
 }
 
+/** The time this process has worked. A clock would also count the time other programs take on a busy machine. */
+function workedMs() {
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1_000;
+}
+
 function runBatch(variants, iterations, sample) {
   const expectedLength = detect(variants[0]).length;
   let resultLength = 0;
-  const startedAt = performance.now();
+  const startedAt = workedMs();
   for (let index = 0; index < iterations; index++) {
     resultLength += detect(variants[(index + sample) % variants.length]).length;
   }
-  const elapsedMs = performance.now() - startedAt;
+  const elapsedMs = workedMs() - startedAt;
   if (resultLength !== expectedLength * iterations) {
     throw new Error(
       `SPARQL benchmark result mismatch: expected ` +

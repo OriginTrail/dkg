@@ -237,7 +237,10 @@ describe('E2E: queued VM publish retries after a round with a local self-ACK mis
       }, { timeout: 30_000, interval: 500 }).toBe(true);
     }
 
+    // Writing appends: v1 is dropped from the reopened draft, so that the update replaces it.
     await publisherCore.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
+    await publisherCore.assertion.discard(contextGraphId, name);
+    await publisherCore.assertion.create(contextGraphId, name);
     await publisherCore.assertion.write(contextGraphId, name, [
       { subject, predicate: 'http://schema.org/name', object: '"v2"' },
     ]);
@@ -262,5 +265,10 @@ describe('E2E: queued VM publish retries after a round with a local self-ACK mis
     expect(await publisherCore.assertion.history(contextGraphId, name)).toMatchObject({
       vmCurrentAssertion: intent.sealMerkleRoot.slice(2),
     });
+    const shown = await publisherCore.query(
+      `SELECT ?name WHERE { <${subject}> <http://schema.org/name> ?name }`,
+      { contextGraphId, view: 'verifiable-memory' },
+    );
+    expect(shown.bindings.map((row) => row['name'])).toEqual(['"v2"']);
   }, 240_000);
 });

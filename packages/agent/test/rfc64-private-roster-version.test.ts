@@ -9,6 +9,7 @@ import { contextGraphDataGraphUri, contextGraphMetaGraphUri } from '@origintrail
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 
 import { DKGAgent } from '../src/dkg-agent.js';
+import { newestStatedGeneration } from '../src/private-roster-version.js';
 
 const CG = '0xabc/private-roster';
 const SUBJECT = contextGraphDataGraphUri(CG);
@@ -142,6 +143,12 @@ describe('the roster generation of a private graph', () => {
   });
 
   // A plain literal: the store keeps its text, where it rewrites a typed integer.
+  it('is the newest that rows from a peer state, whatever else they say', () => {
+    const other = { ...generation('99'), predicate: 'https://dkg.network/ontology#other' };
+    expect(newestStatedGeneration([generation('5'), generation('12'), generation('007'), generation('9'), other])).toBe(12n);
+    expect(newestStatedGeneration([generation('soon'), other])).toBeUndefined();
+  });
+
   it('still refuses a generation that is not canonical, also beside a valid one', async () => {
     const { agent } = await nodeHolding([
       generation('1791911793700'),

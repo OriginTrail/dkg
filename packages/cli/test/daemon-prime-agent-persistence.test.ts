@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DkgConfig } from '../src/config.js';
 import { normalizePrimeAgentPersistTurnPayload } from '../src/daemon/prime-agent.js';
 import { handlePrimeAgentRoutes } from '../src/daemon/routes/prime-agent.js';
+import { requestAuthentication } from './_helpers/request-authentication.js';
 
 let agentDir: string;
 let sessionsDir: string;
@@ -150,6 +151,7 @@ describe('/api/prime-agent-channel/stream', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/stream',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
       memoryManager,
     } as any);
 
@@ -184,6 +186,7 @@ describe('/api/prime-agent-channel/stream', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/stream',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
       memoryManager,
     } as any);
 
@@ -236,6 +239,7 @@ describe('/api/prime-agent-channel/stream', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/stream',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
       memoryManager,
     } as any);
 
@@ -280,6 +284,7 @@ describe('/api/prime-agent-channel/stream', () => {
       config: enabledConfig(),
       bridgeAuthToken: 'bridge-token',
       path: '/api/prime-agent-channel/stream',
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
       memoryManager,
     } as any);
 
@@ -512,6 +517,7 @@ describe('/api/prime-agent-channel/stream', () => {
         config: enabledConfig(),
         bridgeAuthToken: 'bridge-token',
         path,
+        authentication: requestAuthentication({ kind: 'nodeOperator' }),
       } as any);
 
       // With no live descriptor, reaching target selection would return 409.

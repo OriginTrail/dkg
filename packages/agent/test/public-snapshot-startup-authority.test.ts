@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { sealPublicGraphSnapshot } from '@origintrail-official/dkg-chain';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
+import { projectContextGraphSubscriptionWrite } from '../src/context-graph-subscription-writer.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { PublicSnapshotMethods } from '../src/dkg-agent-public-snapshot.js';
 
@@ -75,6 +76,30 @@ describe('snapshot waits for persisted startup authority', () => {
     await expect(pending).resolves.toMatchObject({ assets: 0, current: true });
     expect(a.router.send).toHaveBeenCalledTimes(2);
     expect(a.workLifetime.physicalRuns.size).toBe(0);
+  });
+
+  it.each([true, false])('goes on when the Core starts to host the subscribed graph, and stops when hosting ends (starts=%s)', async starts => {
+    const { a, active, replace } = fixture();
+    const hosted = { ...active(), coreHosted: true };
+    replace(starts ? active() : hosted);
+    await finish(a);
+    const entered = Promise.withResolvers<void>(), answer = Promise.withResolvers<void>();
+    const send = a.router.send.getMockImplementation();
+    a.router.send.mockImplementationOnce(async (...args: unknown[]) => { entered.resolve(); await answer.promise; return send(...args); });
+    const pending = run(a);
+    const settled = starts ? expect(pending).resolves.toMatchObject({ assets: 0, current: true })
+      : expect(pending).rejects.toThrow('No configured core supplied a valid public snapshot');
+    await entered.promise;
+    // The row the writer stores for a first hosting: a copy, in the same subscription's line.
+    const previous = a.subscribedContextGraphs.get(graph), next = starts ? hosted : active();
+    const plan = projectContextGraphSubscriptionWrite({ contextGraphId: graph, previous, next: { ...next } as any,
+      wireOnlySubscription: null, localWireId: ethers.id(graph), routeOwner: () => undefined, isDormantMember: () => false,
+      normalizeWireId: hash => hash.toLowerCase(), syncScoped: true });
+    expect(plan.continuesLine).toBe(starts);
+    if (plan.continuesLine) continueContextGraphSubscriptionLine(previous, plan.subscription);
+    a.subscribedContextGraphs.set(graph, plan.subscription);
+    answer.resolve();
+    await settled;
   });
 
   it('does not capture a provisional row that a failed activation rolls back', async () => {

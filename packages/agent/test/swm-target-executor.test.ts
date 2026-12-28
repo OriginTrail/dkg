@@ -610,4 +610,32 @@ describe('SwmTargetExecutorV1 public finalized-twin wiring', () => {
       subGraphName: undefined,
     });
   });
+
+  it('keeps a shared operation that names a second entity when the first one is replaced', async () => {
+    const store = new OxigraphStore();
+    stores.push(store);
+    const contextGraphId = 'two-entities-one-operation';
+    const graph = contextGraphWorkspaceMetaGraphUri(contextGraphId);
+    const row = (predicate: string, object: string): Quad => ({ subject: 'urn:dkg:share:op', predicate, object, graph });
+    await store.insert([
+      row(DKG_ENTITY, 'urn:entity:first'),
+      row(DKG_ENTITY, 'urn:entity:second'),
+      row('http://dkg.io/ontology/shareOperationId', '"op"'),
+    ]);
+    const runtime = createSwmRecoveryMutationRuntimeV1({
+      store,
+      recordDrops: () => undefined,
+      invalidateListContextGraphsCache: () => undefined,
+    });
+    const stored = async () => {
+      const rows = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { <urn:dkg:share:op> ?p ?o } }`);
+      return rows.type === 'bindings' ? rows.bindings.map(({ o }) => o).sort() : [];
+    };
+
+    await runtime.replaceMetaForRoots(contextGraphId, [{ entity: 'urn:entity:first' }], []);
+    expect(await stored()).toEqual(['"op"', 'urn:entity:second']);
+
+    await runtime.replaceMetaForRoots(contextGraphId, [{ entity: 'urn:entity:second' }], []);
+    expect(await stored()).toEqual([]);
+  });
 });

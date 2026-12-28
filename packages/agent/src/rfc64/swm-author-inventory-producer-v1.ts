@@ -81,6 +81,8 @@ export interface MergeRfc64SwmAuthorInventoryRowsResultV1 {
 export interface RemoveRfc64SwmAuthorInventoryResultV1 {
   readonly status: 'applied' | 'absent';
   readonly attempts: number;
+  /** How many of the named rows this removal took out. */
+  readonly removedRows: number;
   readonly snapshot: LocalSwmInventorySnapshot | null;
 }
 
@@ -209,27 +211,30 @@ export async function mergeRfc64SwmAuthorInventoryRowsV1(
   });
 }
 
-/** Remove one KA after it leaves the active SWM-only set (normally VM confirmation). */
+/**
+ * Remove one KA after it leaves the active SWM-only set (normally VM confirmation), and with it any
+ * `moreRows`, in one signed successor. A named row that is no longer the inventory's stays out of it.
+ */
 export async function removeRfc64SwmAuthorInventoryRowV1(
   inventory: Rfc64SwmAuthorInventoryOperationsV1,
   input: RemoveRfc64SwmAuthorInventoryInputV1,
 ): Promise<RemoveRfc64SwmAuthorInventoryResultV1> {
   const prepared = prepareSwmInventoryRemovalInputV1(input);
-  const mutation = Object.freeze({ kind: 'remove' as const, kaUal: prepared.expectedRow.kaUal });
+  const expected = new Map([prepared.expectedRow, ...prepared.moreRows].map((row) => [row.kaUal, row]));
   return coordinateFlatMutationV1<RemoveRfc64SwmAuthorInventoryResultV1>(inventory, prepared, 'removal', (current, attempt) => {
-    const currentRow = current?.rows.find(({ kaUal }) => kaUal === prepared.expectedRow.kaUal);
-    if (!isExpectedSwmInventoryRowV1(currentRow, prepared.expectedRow)) {
+    const [first, ...more] = (current?.rows ?? []).filter((row) => {
+      const named = expected.get(row.kaUal);
+      return named !== undefined && isExpectedSwmInventoryRowV1(row, named);
+    }).map(({ kaUal }) => kaUal);
+    if (current === null || first === undefined) {
       return Object.freeze({
         kind: 'return' as const,
-        result: Object.freeze({ status: 'absent' as const, attempts: attempt, snapshot: current }),
+        result: Object.freeze({ status: 'absent' as const, attempts: attempt, removedRows: 0, snapshot: current }),
       });
     }
-    if (current === null) {
-      throw new Rfc64SwmAuthorInventoryProducerErrorV1(
-        'swm-inventory-producer-history',
-        'an exact SWM inventory removal requires a current signed snapshot',
-      );
-    }
+    const mutation = Object.freeze({
+      kind: 'remove' as const, kaUal: first, ...(more.length === 0 ? {} : { moreKaUals: Object.freeze(more) }),
+    });
     const transition = applySwmAuthorInventoryMutationV1(current.rows, mutation);
     if (transition.status !== 'applied') {
       throw new Rfc64SwmAuthorInventoryProducerErrorV1(
@@ -245,6 +250,7 @@ export async function removeRfc64SwmAuthorInventoryRowV1(
       commit: (signedHead: FlatSignedHeadV1, committedAttempt: number) => Object.freeze({
         status: 'applied' as const,
         attempts: committedAttempt,
+        removedRows: 1 + more.length,
         snapshot: swapFlatHeadV1(inventory, current, transition.rows, mutation, signedHead).snapshot,
       }),
     });

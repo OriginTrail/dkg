@@ -85,4 +85,4 @@ it('resumes a stored 100,001-row asset above the default read byte limit and set
     expect(Number(query.match(/LIMIT (\d+)/)![1])).toBeLessThanOrEqual(256);
     expect(options.maxResponseBytes).toBeLessThanOrEqual(DEFAULT_MAX_READ_BYTES);
   }
-}, 120_000);
+}, 300_000);

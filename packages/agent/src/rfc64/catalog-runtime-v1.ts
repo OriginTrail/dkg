@@ -14,12 +14,12 @@ export interface Rfc64CatalogRuntimeOptionsV1 {
     close: () => Promise<void>;
   }>;
   readonly publicCatalog: Rfc64PublicCatalogRuntimeOwnerV1;
-  /** Ordered independent workloads started after public transport admission. */
   readonly workloads: readonly Rfc64CatalogWorkloadOwnerV1[];
 }
 
 /** Semantic lifecycle surface implemented by each feature-local workload owner. */
 export interface Rfc64CatalogWorkloadOwnerV1 {
+  closeAdmission?(): void;
   start(ctx: OperationContext): void;
   whenIdle(): Promise<void>;
   close(): Promise<void>;
@@ -35,6 +35,9 @@ extends Rfc64CatalogWorkloadOwnerV1 {
 export interface Rfc64PublicCatalogRuntimeOwnerV1 extends Rfc64CatalogWorkloadOwnerV1 {
   closeReceiverAdmission(): Promise<void>;
 }
+
+// Only a failed reset after a completed drain is retryable on this instance.
+export class DeferredCatalogResetV1 extends Error {}
 
 export class Rfc64CatalogRuntimeV1 {
   readonly #options: Rfc64CatalogRuntimeOptionsV1;
@@ -88,17 +91,18 @@ export class Rfc64CatalogRuntimeV1 {
 
   #armClose(closing: Promise<void>): void {
     this.#close = closing;
-    void closing.then(() => {
+    const retired = () => {
       if (this.#close === closing) this.#close = null;
       this.#started = false;
       this.#inventoryObserversStartAttempted = false;
       this.#mutationPersistenceStartAttempted = false;
       this.#publicCatalogStartAttempted = false;
       this.#workloadsStartAttempted.clear();
-    }, () => {
-      // A failed owner did not prove that its resource closed. Keep the
-      // rejected close promise as a permanent fence: callers may observe the
-      // failure again, but same-instance restart cannot reopen partial state.
+    };
+    void closing.then(retired, error => {
+      // A failed resource close still fences restart, including a second
+      // failure alongside a recoverable reset (reported as AggregateError).
+      if (error instanceof DeferredCatalogResetV1) retired();
     });
   }
 
@@ -114,6 +118,10 @@ export class Rfc64CatalogRuntimeV1 {
         if (result.status === 'rejected') failures.push(result.reason);
       }
     };
+    for (const owner of this.#workloadsStartAttempted) {
+      try { owner.closeAdmission?.(); }
+      catch (error) { failures.push(error); }
+    }
     await settle(this.#inventoryObserversStartAttempted
       ? [this.#options.inventoryObservers.close]
       : []);

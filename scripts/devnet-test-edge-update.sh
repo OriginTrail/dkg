@@ -22,7 +22,7 @@
 # The script does NOT exercise `dkg init` (interactive; ~12 prompts).
 # That command's monorepo guard + `--role` flag are covered by unit
 # tests in `packages/cli/test/rfc-41-bundle-b.test.ts`. The runbook in
-# `docs/devnet/EDGE_UPDATE_VALIDATION.md` documents the bypass.
+# `docs/archive/internal/devnet/EDGE_UPDATE_VALIDATION.md` documents the bypass.
 #
 # Verdaccio runs locally as the npm registry. Because the CLI declares
 # 10+ `workspace:*` dependencies, the script must publish EVERY public
@@ -41,13 +41,16 @@
 #   5. Bootstrap a minimal Edge `config.json` under DKG_HOME.
 #   6. `dkg update <v2>` → assert previous-version file + new binary version.
 #   7. `dkg rollback` → assert binary version back to v1.
-#   8. Trap cleans up: stop verdaccio, rm scratch root.
+#   8. The daemon's own updates, with a running node
+#      (scripts/lib/edge-auto-update/check.mjs): off, on, and two broken versions.
+#   9. Trap cleans up: stop verdaccio, rm scratch root.
 #
 # Exit 0 on full round-trip pass. Non-zero on any assertion failure
 # with a clear "[edge-update] FAIL: ..." line on stderr.
 #
-# Runtime: ~3-5 minutes (verdaccio cold-start + pack/publish of ~15
-# workspace packages + two `npm install -g` round-trips dominate).
+# Runtime: 10 to 15 minutes. Stages 1 to 7 take 3 to 5 (verdaccio's start,
+# pack/publish of ~15 workspace packages, three `npm install -g`); stage 8
+# waits for the daemon's checks and installs five times more.
 
 set -euo pipefail
 
@@ -61,15 +64,37 @@ CLI_PKG_DIR="$REPO_ROOT/packages/cli"
 log()  { echo "[edge-update] $*"; }
 warn() { echo "[edge-update] WARN: $*" >&2; }
 fail() { echo "[edge-update] FAIL: $*" >&2; exit 1; }
+# Runs a command quietly; when it fails, shows what it said and what the
+# registry logged, because the scratch folder is removed at the end.
+quietly() {
+  local what="$1"; shift
+  "$@" >"$SCRATCH_ROOT/last-command.log" 2>&1 && return 0
+  tail -40 "$SCRATCH_ROOT/last-command.log" >&2
+  registry_failed "$what failed"
+}
+registry_failed() {
+  echo "[edge-update] last lines of the registry's log:" >&2
+  tail -20 "$VERDACCIO_LOG" >&2 2>/dev/null || true
+  fail "$*"
+}
+
+# npm reads its settings from names in any case, and a lower-case one can win over
+# the ones set below: `npm run` itself passes on npm_config_prefix, which would
+# make this script install into the real global folder.
+for name in $(compgen -e); do
+  case "$name" in [nN][pP][mM]_[cC][oO][nN][fF][iI][gG]_*) unset "$name" ;; esac
+done
 
 # ---------------------------------------------------------------------------
 # Tunables (env-overridable).
 # ---------------------------------------------------------------------------
 
 VERDACCIO_PORT="${VERDACCIO_PORT:-4873}"
-# Allow the operator to pre-create a scratch root (useful for debugging
-# state between runs); otherwise mktemp.
-SCRATCH_ROOT="${EDGE_UPDATE_SCRATCH:-$(mktemp -d -t dkg-edge-update.XXXXXX)}"
+# EDGE_UPDATE_SCRATCH says where the scratch root goes. The root itself is always
+# a new folder: at the end the script removes it and stops every node whose CLI
+# is installed in it, which must be neither another run's nor a real one.
+SCRATCH_ROOT="$(mktemp -d "${EDGE_UPDATE_SCRATCH:-${TMPDIR:-/tmp}}/dkg-edge-update.XXXXXX")"
+SCRATCH_ROOT="$(cd "$SCRATCH_ROOT" && pwd -P)"
 KEEP_SCRATCH="${EDGE_UPDATE_KEEP_SCRATCH:-0}"
 
 NPM_PREFIX="$SCRATCH_ROOT/npm-global"
@@ -92,11 +117,19 @@ log "verdaccio:    http://127.0.0.1:$VERDACCIO_PORT (log: $VERDACCIO_LOG)"
 # ---------------------------------------------------------------------------
 
 VERDACCIO_PID=""
+AUTO_UPDATE_PID=""
 ORIGINAL_PKG_JSON_BACKUP=""
 
 cleanup() {
   local exit_code=$?
   set +e
+  # First what starts the node of stage 8, then the node itself: its supervisor
+  # is detached and would go on without its home.
+  [ -z "$AUTO_UPDATE_PID" ] || kill "$AUTO_UPDATE_PID" 2>/dev/null
+  if ! node "$REPO_ROOT/scripts/lib/edge-auto-update/node-processes.mjs" "$NPM_PREFIX"; then
+    warn "the node of stage 8 could not be stopped"
+    [ "$exit_code" -ne 0 ] || exit_code=1
+  fi
   if [ -n "$VERDACCIO_PID" ] && kill -0 "$VERDACCIO_PID" 2>/dev/null; then
     log "stopping verdaccio (pid=$VERDACCIO_PID)"
     kill "$VERDACCIO_PID" 2>/dev/null
@@ -135,7 +168,12 @@ auth:
     # max_users: -1 disables registration but does NOT disable
     # anonymous access — \$anonymous below still works.
     max_users: -1
-uplinks: {}
+# Third-party packages come from npmjs. Ours never do: without a proxy, a
+# version that this script did not publish is missing here instead of being
+# fetched from outside.
+uplinks:
+  npmjs:
+    url: https://registry.npmjs.org/
 packages:
   '@origintrail-official/*':
     access: \$anonymous
@@ -145,6 +183,7 @@ packages:
     access: \$anonymous
     # Block accidental publishes of unrelated packages.
     publish: \$authenticated
+    proxy: npmjs
 log:
   type: stdout
   format: pretty
@@ -157,25 +196,19 @@ registry=http://127.0.0.1:$VERDACCIO_PORT/
 @origintrail-official:registry=http://127.0.0.1:$VERDACCIO_PORT/
 EOF
 
-# PUBLIC_REGISTRY is the upstream we fetch verdaccio's own package
-# from. Required because once `NPM_CONFIG_REGISTRY` flips to the
-# scratch verdaccio (below, after it's up), a cold `npx -y
-# verdaccio@<pin>` would chicken-and-egg itself — npx would try to
-# fetch verdaccio's tarball from `http://127.0.0.1:$VERDACCIO_PORT/`
-# and get ECONNREFUSED before the registry has been launched.
+# The registry's own package comes from npmjs, before NPM_CONFIG_REGISTRY
+# points at the registry itself.
 PUBLIC_REGISTRY="https://registry.npmjs.org/"
 
 # Verdaccio version is pinned to keep this gate reproducible — an
 # unpinned `@latest` would let an upstream Verdaccio release break
 # CI without any change in this repo. Bump deliberately by editing
 # this constant; verify the new version against the manual runbook
-# in docs/devnet/EDGE_UPDATE_VALIDATION.md before merging.
+# in docs/archive/internal/devnet/EDGE_UPDATE_VALIDATION.md before merging.
 VERDACCIO_VERSION="${VERDACCIO_VERSION:-6.7.2}"
 
 # DKG_HOME, NPM_CONFIG_PREFIX, NPM_CONFIG_USERCONFIG can be exported
-# unconditionally — they don't affect the `npx verdaccio` fetch
-# (npx's own cache lives outside our scratch prefix). NPM_CONFIG_REGISTRY
-# is the dangerous one and is applied AFTER verdaccio is up.
+# unconditionally. NPM_CONFIG_REGISTRY is applied AFTER verdaccio is up.
 export NPM_CONFIG_USERCONFIG="$NPMRC"
 export NPM_CONFIG_PREFIX="$NPM_PREFIX"
 # `dkg init` and `dkg rollback` read DKG_HOME for state. Without this
@@ -186,31 +219,34 @@ export DKG_HOME="$DKG_HOME_DIR"
 # `@origintrail-official/dkg` the operator might already have.
 export PATH="$NPM_PREFIX/bin:$PATH"
 
-log "stage 1: launching verdaccio@$VERDACCIO_VERSION (npx fetch via $PUBLIC_REGISTRY)"
-# Inline `NPM_CONFIG_REGISTRY` override for the npx subprocess only:
-# npx fetches verdaccio's tarball from the public registry, NOT from
-# the local verdaccio that doesn't exist yet. The export below
-# (after verdaccio is reachable) then flips NPM_CONFIG_REGISTRY to
-# the scratch instance for all subsequent npm/dkg invocations.
-NPM_CONFIG_REGISTRY="$PUBLIC_REGISTRY" nohup npx -y "verdaccio@$VERDACCIO_VERSION" \
-  --listen "$VERDACCIO_PORT" --config "$VERDACCIO_CONFIG" \
+# What npm itself says counts, before anything is installed.
+SEEN_PREFIX="$(npm config get prefix 2>/dev/null)" || fail "npm doesn't say what its prefix is"
+[ "$SEEN_PREFIX" -ef "$NPM_PREFIX" ] || fail "npm would install into $SEEN_PREFIX, not into $NPM_PREFIX"
+
+log "stage 1: installing verdaccio@$VERDACCIO_VERSION from $PUBLIC_REGISTRY"
+# Downloaded first, so that the wait below is for the start alone, and started
+# directly, so that the PID to stop is the registry's own.
+quietly "installing verdaccio" env NPM_CONFIG_REGISTRY="$PUBLIC_REGISTRY" \
+  npm install --prefix "$SCRATCH_ROOT/verdaccio" --no-audit --no-fund "verdaccio@$VERDACCIO_VERSION"
+# The address is written out: a bare port listens on "localhost", which can be
+# the IPv6 address only.
+node "$SCRATCH_ROOT/verdaccio/node_modules/.bin/verdaccio" \
+  --listen "http://127.0.0.1:$VERDACCIO_PORT" --config "$VERDACCIO_CONFIG" \
   >"$VERDACCIO_LOG" 2>&1 &
 VERDACCIO_PID=$!
 
-# Wait for verdaccio to be ready.
-for i in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:$VERDACCIO_PORT/-/ping" >/dev/null 2>&1; then
+VERDACCIO_UP=0
+for i in $(seq 1 120); do
+  # The process first: another registry on this port must not answer for it.
+  kill -0 "$VERDACCIO_PID" 2>/dev/null || registry_failed "verdaccio exited during its start"
+  if curl -fsS --max-time 5 "http://127.0.0.1:$VERDACCIO_PORT/-/ping" >/dev/null 2>&1; then
+    VERDACCIO_UP=1
     log "verdaccio up after ${i}s (pid=$VERDACCIO_PID)"
     break
   fi
-  if ! kill -0 "$VERDACCIO_PID" 2>/dev/null; then
-    fail "verdaccio process exited during startup — see $VERDACCIO_LOG"
-  fi
   sleep 1
 done
-if ! curl -fsS "http://127.0.0.1:$VERDACCIO_PORT/-/ping" >/dev/null 2>&1; then
-  fail "verdaccio did not respond to /-/ping within 60s — see $VERDACCIO_LOG"
-fi
+[ "$VERDACCIO_UP" = "1" ] || registry_failed "verdaccio did not answer /-/ping within 120s"
 
 # Verdaccio is now serving — safe to flip the default registry. Every
 # subsequent npm / dkg invocation in this shell now uses the scratch
@@ -227,11 +263,10 @@ export NPM_CONFIG_REGISTRY="http://127.0.0.1:$VERDACCIO_PORT/"
 # (.github/workflows/npm-publish.yml step "Pack public packages") and
 # publish every non-private `packages/*` to verdaccio at v1.
 #
-# v1 = the repo's current version (e.g. `10.0.0-rc.11`).
-# v2 = `<v1>-edge-update-test.1`. Suffix keeps semver order so npm
-#      correctly considers v2 > v1, AND `^v1` does NOT match v2 (npm's
-#      caret semantics on prereleases are strict), so v2 CLI installs
-#      sit cleanly on top of v1 workspace deps already in verdaccio.
+# v1 = the repo's current version (e.g. `10.2.4`).
+# v2 = a pre-release of the next patch version (`10.2.5-edge-update-test.1`),
+#      which is newer than v1. `10.2.4-edge-update-test.1` would be older. When
+#      v1 is a pre-release itself, v2 only adds the suffix.
 #
 # Pre-requisite: `pnpm build` must have produced `packages/*/dist/`
 # before this script runs. Otherwise `pnpm pack` emits stub tarballs
@@ -241,7 +276,10 @@ export NPM_CONFIG_REGISTRY="http://127.0.0.1:$VERDACCIO_PORT/"
 
 cd "$REPO_ROOT"
 V1_VERSION="$(node -p "require('./packages/cli/package.json').version")"
-V2_VERSION="${V1_VERSION}-edge-update-test.1"
+V2_VERSION="$(V1="$V1_VERSION" node -p '
+  const [release, pre] = [process.env.V1.split("-")[0], process.env.V1.includes("-")];
+  const [major, minor, patch] = release.split(".").map(Number);
+  pre ? `${process.env.V1}.edge-update-test.1` : `${major}.${minor}.${patch + 1}-edge-update-test.1`')"
 log "stage 2: v1=$V1_VERSION  v2=$V2_VERSION"
 
 # Sanity-check that the workspace is built.
@@ -313,8 +351,8 @@ log "restored $CLI_PKG_DIR/package.json"
 log "stage 3: publishing $(ls -1 "$TARBALL_DIR"/*.tgz | wc -l | tr -d ' ') tarballs to verdaccio"
 for tarball in "$TARBALL_DIR"/*.tgz; do
   pkg_name="$(tar -xOf "$tarball" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0,'utf-8')).name")"
-  npm publish --registry "$NPM_CONFIG_REGISTRY" "$tarball" >/dev/null 2>&1 \
-    || fail "npm publish failed for $tarball ($pkg_name) — see $VERDACCIO_LOG"
+  # A tag of its own: newer npm versions refuse to publish a pre-release without one.
+  quietly "npm publish of $pkg_name" npm publish --tag edge-update-test --registry "$NPM_CONFIG_REGISTRY" "$tarball"
 done
 log "published all tarballs"
 
@@ -347,7 +385,7 @@ printf '%s' "$VERSIONS_JSON" | \
         process.exit(1);
       }
     });
-  ' || fail "verdaccio is missing CLI v1 or v2 — see $VERDACCIO_LOG"
+  ' || fail "verdaccio is missing CLI v1 or v2"
 log "verdaccio knows CLI v1 + v2"
 
 # ---------------------------------------------------------------------------
@@ -359,8 +397,7 @@ log "verdaccio knows CLI v1 + v2"
 # ---------------------------------------------------------------------------
 
 log "stage 4: npm install -g @origintrail-official/dkg@$V1_VERSION"
-npm install -g "@origintrail-official/dkg@$V1_VERSION" >/dev/null \
-  || fail "initial install failed"
+quietly "the first install" npm install -g "@origintrail-official/dkg@$V1_VERSION"
 
 INSTALLED_BIN="$NPM_PREFIX/bin/dkg"
 [ -x "$INSTALLED_BIN" ] || fail "expected dkg binary at $INSTALLED_BIN after install"
@@ -403,7 +440,8 @@ cat > "$DKG_HOME/config.json" <<EOF
   "apiPort": 8901,
   "autoUpdate": {
     "enabled": false,
-    "source": "npm"
+    "source": "npm",
+    "allowPrerelease": true
   },
   "auth": {
     "enabled": false
@@ -424,8 +462,7 @@ log "config.json nodeRole=edge, autoUpdate.source=npm"
 # ---------------------------------------------------------------------------
 
 log "stage 6: dkg update $V2_VERSION"
-"$INSTALLED_BIN" update "$V2_VERSION" >/dev/null 2>&1 \
-  || fail "dkg update $V2_VERSION failed — re-run with EDGE_UPDATE_KEEP_SCRATCH=1 and inspect $DKG_HOME"
+quietly "dkg update $V2_VERSION" "$INSTALLED_BIN" update "$V2_VERSION"
 
 PREV_FILE="$DKG_HOME/previous-version"
 [ -f "$PREV_FILE" ] || fail "expected $PREV_FILE after dkg update (Edge rollback breadcrumb)"
@@ -447,13 +484,30 @@ log "binary now reports $REPORTED_V2"
 # ---------------------------------------------------------------------------
 
 log "stage 7: dkg rollback (expected back to $V1_VERSION)"
-"$INSTALLED_BIN" rollback >/dev/null 2>&1 \
-  || fail "dkg rollback failed — re-run with EDGE_UPDATE_KEEP_SCRATCH=1 and inspect $DKG_HOME"
+quietly "dkg rollback" "$INSTALLED_BIN" rollback
 
 REPORTED_ROLLBACK="$("$INSTALLED_BIN" --version 2>&1 | tail -1 | tr -d '\r\n')"
 [ "$REPORTED_ROLLBACK" = "$V1_VERSION" ] \
   || fail "expected dkg --version=$V1_VERSION after rollback, got: $REPORTED_ROLLBACK"
 log "binary back to $REPORTED_ROLLBACK after rollback — round-trip complete"
+
+# ---------------------------------------------------------------------------
+# Stage 8 — the daemon's own updates.
+#
+# Nobody runs `dkg update` here: a node on v1 finds the newer versions itself, or
+# leaves them alone when updates are off. Its DKG_HOME is a new one.
+# ---------------------------------------------------------------------------
+
+log "stage 8: a running node and newer versions in the registry"
+AUTO_UPDATE_SCRATCH="$SCRATCH_ROOT" AUTO_UPDATE_TARBALL="$V2_TARBALL" \
+AUTO_UPDATE_V1="$V1_VERSION" AUTO_UPDATE_NEWER="$V2_VERSION" AUTO_UPDATE_REGISTRY="$NPM_CONFIG_REGISTRY" \
+  node "$REPO_ROOT/scripts/lib/edge-auto-update/check.mjs" &
+# In the background, so that a signal ends this script at once and not after the check.
+AUTO_UPDATE_PID=$!
+AUTO_UPDATE_RESULT=0
+wait "$AUTO_UPDATE_PID" || AUTO_UPDATE_RESULT=$?
+AUTO_UPDATE_PID=""
+[ "$AUTO_UPDATE_RESULT" -eq 0 ] || fail "the daemon's own updates, see above"
 
 # ---------------------------------------------------------------------------
 # Done.
