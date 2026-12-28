@@ -3,7 +3,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createAuthorityIndexBlockReadV1, createAuthorityIndexNewestGraphReadV1 } from './authority-index-block-reads.js';
 import { createAuthorityAnchorCheckV1 } from './evm-context-graph-authority-anchor-check.js';
-import { createNameAbsenceAdmissionV1, type IncompleteAdmissionV1 } from './evm-context-graph-name-absence.js';
+import { createNameAbsenceAdmissionV1, NameCheckEndpointError, reportConfirmedByChainV1, type IncompleteAdmissionV1 } from './evm-context-graph-name-absence.js';
 import { peekRetainedAuthoritySnapshotsV1 } from './evm-context-graph-authority-retained.js';
 export { contextGraphAuthorityProjectionAnchorProvenByLogV1, contextGraphFinalizedNameAbsenceAnchorHoldsV1 } from './evm-context-graph-authority-retained.js';
 import { snapshotAuthorityRevisionTargetsV1, snapshotAuthorityNameHashTargetsV1, authoritySnapshotV1, projectAuthoritySnapshotsByNameHashesV1 } from './evm-context-graph-authority-snapshot.js';
@@ -609,6 +609,8 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
             );
             await logged.stabilize();
             const admission = await admitContextGraphAuthorityLogFold(logAnswerServes, logged.value, provider);
+            // As if the head read below had failed: the next endpoint may answer.
+            if (admission.kind === 'fault' && admission.fault instanceof NameCheckEndpointError) throw admission.fault.cause;
             // The fence belongs to the captured source generation. A Hub
             // rotation, runtime rebuild, or shutdown may replace/remove that
             // source while `anchorHolds` is awaiting the store. Re-read the
@@ -622,6 +624,8 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
               if (admission.kind === 'fault') {
                 return contextGraphAuthorityIndexProjectionFault(admission.fault);
               }
+              // The log said what it can. Asking it again would only ask the chain again.
+              break;
             }
           } catch (error) {
             options.signal?.throwIfAborted();
@@ -889,9 +893,10 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     const nameHashes = snapshotAuthorityNameHashTargetsV1(rawNameHashes);
     options.signal?.throwIfAborted();
     if (nameHashes.length === 0) return new Map();
+    const reported = reportConfirmedByChainV1(options);
     return readFinalizedProjection(
       operationLabel,
-      options,
+      reported.options,
       ({ view }) => {
         const resolved = new Map<string, bigint>();
         for (const [nameHash, state] of view.statesByNameHashes(nameHashes)) {
@@ -899,7 +904,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         }
         return { complete: resolved.size === nameHashes.length, value: resolved };
       },
-      finalizedNameAbsenceAdmission(operationLabel, options),
+      finalizedNameAbsenceAdmission(operationLabel, options, nameHashes, reported.onConfirmed),
     );
   };
 
@@ -911,11 +916,12 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     const nameHashes = snapshotAuthorityNameHashTargetsV1(rawNameHashes);
     options.signal?.throwIfAborted();
     if (nameHashes.length === 0) return new Map();
+    const reported = reportConfirmedByChainV1(options);
     return readFinalizedProjection(
       operationLabel,
-      options,
+      reported.options,
       (projection) => projectAuthoritySnapshotsByNameHashesV1(nameHashes, projection),
-      finalizedNameAbsenceAdmission(operationLabel, options),
+      finalizedNameAbsenceAdmission(operationLabel, options, nameHashes, reported.onConfirmed),
     );
   };
 

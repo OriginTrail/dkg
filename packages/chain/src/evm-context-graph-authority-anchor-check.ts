@@ -6,6 +6,7 @@ import type { ContextGraphAuthorityIndexProjection } from './context-graph-autho
 import { contextGraphAuthorityProjectionAnchorProvenByLogV1 } from './evm-context-graph-authority-retained.js';
 import { withRpcUsageConsumer } from './rpc-usage.js';
 import type { ReadOpts } from './rpc-failover-client.js';
+import { activeRpcRequestContext } from './rpc-request-transport.js';
 import { waitForSignal } from './wait-for-signal.js';
 
 /** How long "the anchor block is still the same" answers further bounded reads, from the moment the chain was asked. */
@@ -15,7 +16,7 @@ interface SharedAnchorCheck {
   /** When the check that said "still the same" asked the chain. */
   provenAtMs?: number;
   /** The check under way, and when it began. It never rejects: true is "still the same", false is no such answer. */
-  running?: Readonly<{ startedAtMs: number; settled: Promise<boolean> }>;
+  running?: Readonly<{ startedAtMs: number; lane: string; settled: Promise<boolean> }>;
 }
 
 interface AnchorCheckDependencies {
@@ -33,8 +34,8 @@ interface AnchorCheckDependencies {
  * Is the block a kept projection is anchored at still on the chain?
  *
  * The node's own log answers first, without a request. Where it can't, the
- * block is read from an endpoint. Bounded reads share that request: those that
- * run at the same time wait for one answer, and "still the same" counts for
+ * block is read from an endpoint. Bounded reads share that request: those of the
+ * same request class and priority that run at the same time wait for one answer, and "still the same" counts for
  * {@link SHARED_AUTHORITY_ANCHOR_CHECK_MS}. This is less than a bounded read
  * accepts from the log, which speaks for its projection until the next pass of
  * the index without any look at the chain. Every other answer (another hash, no
@@ -74,14 +75,16 @@ export function createAuthorityAnchorCheckV1(dependencies: AnchorCheckDependenci
     if (check === undefined) checks.set(cached, check = {});
     const isRecent = (sinceMs: number): boolean => performance.now() - sinceMs < SHARED_AUTHORITY_ANCHOR_CHECK_MS;
     if (check.provenAtMs !== undefined && isRecent(check.provenAtMs)) return true;
+    const { requestClass, admissionPriority } = activeRpcRequestContext();
+    const lane = `${requestClass}|${admissionPriority ?? ''}`;
     const { running } = check;
-    if (running !== undefined && isRecent(running.startedAtMs)
+    if (running !== undefined && running.lane === lane && isRecent(running.startedAtMs)
       && await waitForSignal(running.settled, signal)) return true;
     signal?.throwIfAborted();
 
     const startedAtMs = performance.now();
     const answer = readAnchor(cached, operationLabel, signal);
-    const mine = { startedAtMs, settled: answer.then((isCurrent) => isCurrent === true, () => false) };
+    const mine = { startedAtMs, lane, settled: answer.then((isCurrent) => isCurrent === true, () => false) };
     check.running = mine;
     try {
       const isCurrent = await answer;

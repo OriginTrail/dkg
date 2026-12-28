@@ -15,6 +15,7 @@ import type { ContextGraphAuthorityReadOptions } from '../src/chain-adapter.js';
 import { ContextGraphAuthorityIndex } from '../src/context-graph-authority-index.js';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { createEvmContextGraphAuthorityIndexRevisionReaderV1 } from '../src/evm-context-graph-authority-index-reader.js';
+import { reportConfirmedByChainV1 } from '../src/evm-context-graph-name-absence.js';
 import { MemoryChainEventLogStore } from './helpers/chain-event-log.js';
 import { MemoryAuthorityIndexStore } from './helpers/context-graph-authority-index.js';
 
@@ -43,6 +44,9 @@ function open({ log = false, graphs = [1, 2] }: { log?: boolean; graphs?: readon
     counter: undefined as undefined | (() => unknown),
     anchorBlock: undefined as undefined | (() => Promise<null>),
     eventsVisibleTo: FAR,
+    /** Members removed from a graph, with the block. */
+    removals: [] as { readonly block: number; readonly id: number; readonly member: string }[],
+    whileLogIsChecked: undefined as undefined | (() => void),
     reads: [] as string[], inFlight: 0, mostInFlight: 0,
   };
   const hash = (block: number): string => (
@@ -53,6 +57,13 @@ function open({ log = false, graphs = [1, 2] }: { log?: boolean; graphs?: readon
       BigInt(graph.id), OWNER, graph.nameHash, [OWNER], `0x${'44'.repeat(32)}`, 1, 0, OWNER, 7n,
     ]),
   });
+  const rows = (from = 0, through = FAR) => [
+    ...chain.graphs.map((graph) => ({ ...row(graph), index: 0 })),
+    ...chain.removals.map(({ block, id, member }) => ({
+      blockNumber: block, blockHash: hash(block), transactionHash: hash(0xaa), address: STORAGE, index: 1,
+      ...abi.encodeEventLog('AgentParticipantRemoved', [BigInt(id), member]),
+    })),
+  ].filter(({ blockNumber }) => blockNumber >= from && blockNumber <= through);
   const request = async <T>(what: string, answer: () => T | Promise<T>): Promise<T> => {
     chain.reads.push(what);
     chain.inFlight += 1;
@@ -66,8 +77,8 @@ function open({ log = false, graphs = [1, 2] }: { log?: boolean; graphs?: readon
       const number = tag === 'latest' ? chain.head : tag;
       return { number, hash: hash(number), timestamp: Math.floor(Date.now() / 1_000) };
     }),
-    getLogs: ({ fromBlock, toBlock }: { fromBlock: number; toBlock: number }) => request('logs', () => chain.graphs
-      .filter(({ block }) => block >= fromBlock && block <= Math.min(toBlock, chain.eventsVisibleTo)).map(row)),
+    getLogs: ({ fromBlock, toBlock }: { fromBlock: number; toBlock: number }) => request('logs', () => (
+      rows(fromBlock, Math.min(toBlock, chain.eventsVisibleTo)))),
     getNetwork: async () => ({ chainId: 31337n }),
     call: () => request('counter', async () => ethers.toBeHex(
       await (chain.counter?.() ?? Math.max(0, ...chain.graphs.map(({ id }) => id))) as number, 32)),
@@ -87,7 +98,7 @@ function open({ log = false, graphs = [1, 2] }: { log?: boolean; graphs?: readon
         family: 'context-graph-authority', address: STORAGE, floorBlock: DEPLOY_BLOCK,
         coveredFromBlock: DEPLOY_BLOCK, coveredThroughBlock: chain.head,
       }],
-    }, chain.graphs.map((graph) => ({ ...row(graph), logIndex: 0, settled: true })));
+    }, rows().map(({ index, ...stored }) => ({ ...stored, logIndex: index, settled: true })));
   };
   const ages = () => ({ nowMs: Date.now(), maxHeadAgeMs: 3 * TICK_MS, headTimestampToleranceMs: 300_000 });
   const source = {
@@ -99,8 +110,11 @@ function open({ log = false, graphs = [1, 2] }: { log?: boolean; graphs?: readon
     }),
     resolveAnchor: async (input: { deploymentBlockNumber: number; finalityConfirmations: number }) =>
       resolveChainIndexAuthorityAnchor({ ...input, ...ages(), state: await store.load(SCOPE), contractAddress: STORAGE }),
-    anchorHolds: (anchor: Parameters<typeof chainIndexAuthorityAnchorHolds>[1]) =>
-      chainIndexAuthorityAnchorHolds(() => store.load(SCOPE), anchor, ages()),
+    anchorHolds: async (anchor: Parameters<typeof chainIndexAuthorityAnchorHolds>[1]) => {
+      const holds = await chainIndexAuthorityAnchorHolds(() => store.load(SCOPE), anchor, ages());
+      chain.whileLogIsChecked?.();
+      return holds;
+    },
   };
   if (log) tick();
   const reader = createEvmContextGraphAuthorityIndexRevisionReaderV1({
@@ -116,12 +130,12 @@ function open({ log = false, graphs = [1, 2] }: { log?: boolean; graphs?: readon
   });
   reader.snapshots.open();
   /** One live check after a new block: whether the name is registered, and what was read for the answer. */
-  const check = async (options: ContextGraphAuthorityReadOptions = {}) => {
+  const check = async (options: ContextGraphAuthorityReadOptions = {}, names = [WANTED]) => {
     chain.head += 1;
     chain.reads = [];
     chain.mostInFlight = 0;
-    const found = await reader.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes!([WANTED], options);
-    return { registered: found.has(WANTED), reads: [...chain.reads].sort() };
+    const found = await reader.resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes!(names, options);
+    return { registered: found.has(WANTED), reads: [...chain.reads].sort(), found };
   };
   const register = (id: number, nameHash = WANTED) => {
     chain.head += 1;
@@ -137,7 +151,7 @@ describe('a live check of a name that is not registered', () => {
     const { chain, check } = open();
     expect((await check()).registered).toBe(false);
     for (let again = 0; again < 5; again += 1) {
-      expect(await check()).toEqual({ registered: false, reads: ONE_ROUND_TRIP });
+      expect(await check()).toMatchObject({ registered: false, reads: ONE_ROUND_TRIP });
       expect(chain.mostInFlight).toBe(2);
     }
   });
@@ -145,12 +159,12 @@ describe('a live check of a name that is not registered', () => {
   it('is as short on a contract without any graph', async () => {
     const { check } = open({ graphs: [] });
     await check();
-    expect(await check()).toEqual({ registered: false, reads: ONE_ROUND_TRIP });
+    expect(await check()).toMatchObject({ registered: false, reads: ONE_ROUND_TRIP });
   });
 
   it('is answered from the first pass of the node\'s own log, too', async () => {
     const { chain, check } = open({ log: true });
-    expect(await check()).toEqual({ registered: false, reads: ONE_ROUND_TRIP });
+    expect(await check()).toMatchObject({ registered: false, reads: ONE_ROUND_TRIP });
     expect(chain.mostInFlight).toBe(2);
   });
 
@@ -181,11 +195,44 @@ describe('a live check of a name that is not registered', () => {
         const { chain, check, register } = open({ log });
         register(3, name('first'));
         expect((await check()).registered).toBe(false);
-        expect(await check()).toEqual({ registered: false, reads: ONE_ROUND_TRIP });
+        expect(await check()).toMatchObject({ registered: false, reads: ONE_ROUND_TRIP });
         const { block } = chain.graphs.pop()!;
         chain.graphs.push({ block, id: 3, nameHash: WANTED });
         Object.assign(chain, { forkFrom: block, fork: 1 });
         expect((await check()).registered).toBe(true);
+      });
+
+      it('says that the chain confirmed it, with the age of the kept data', async () => {
+        const { check } = open({ log });
+        await check();
+        vi.advanceTimersByTime(1_000);
+        const served: unknown[] = [];
+        const onContextGraphAuthorityProjectionServed = (how: unknown) => { served.push(how); };
+        expect((await check({ onContextGraphAuthorityProjectionServed })).reads).toEqual(ONE_ROUND_TRIP);
+        expect(served).toEqual([{ source: 'scan', ageMs: 1_000 }]);
+      });
+
+      it('sees at once that a member was removed when one of several names is registered', async () => {
+        const { chain, check } = open({ log });
+        const names = [name('graph-1'), WANTED];
+        const members = async () => (await check({}, names)).found.get(names[0]!)!.participantAgents.length;
+        expect(await members()).toBe(1);
+        expect(await members()).toBe(1);
+        chain.removals.push({ block: chain.head += 1, id: 1, member: OWNER });
+        expect(await members()).toBe(0);
+      });
+
+      it('fails after one round trip at an endpoint that cannot read the block', async () => {
+        const { chain, check } = open({ log });
+        await check();
+        const failure = Object.assign(new Error('refused'), { code: 'SERVER_ERROR' });
+        chain.anchorBlock = async () => { throw failure; };
+        // The number may fail first.
+        for (const counter of [undefined, () => { throw new Error('refused, too'); }]) {
+          chain.counter = counter;
+          await expect(check()).rejects.toBe(failure);
+          expect(chain.reads.sort()).toEqual(ONE_ROUND_TRIP);
+        }
       });
 
       it('goes on to the scan while the number is ahead of the events', async () => {
@@ -235,6 +282,57 @@ describe('a live check of a name that is not registered', () => {
     const { reads } = await check();
     expect(reads).not.toContain('counter');
     expect(reads).toEqual(expect.arrayContaining(['head', 'logs']));
+  });
+
+  it('hands the read to the next endpoint with the error of the first, also for a new pass of the log', async () => {
+    const { chain, check, tick } = open({ log: true });
+    const failure = new Error('refused');
+    chain.anchorBlock = async () => { throw failure; };
+    await expect(check()).rejects.toBe(failure);
+    expect(chain.reads.sort()).toEqual(ONE_ROUND_TRIP);
+    chain.anchorBlock = undefined;
+    tick();
+    expect(await check()).toMatchObject({ registered: false, reads: ONE_ROUND_TRIP });
+  });
+
+  it('asks once per pass of the log when the answer is no', async () => {
+    const { chain, check } = open({ log: true });
+    chain.counter = () => 3;
+    const { registered, reads } = await check();
+    expect(registered).toBe(false);
+    expect(reads.filter((read) => read === 'counter')).toHaveLength(1);
+    expect(reads).toEqual(expect.arrayContaining(['head', 'logs']));
+  });
+
+  it.each(['caller', 'reader'])('leaves no failure without an owner when the %s ends during the look at the log', async (who) => {
+    const { chain, check, reader } = open({ log: true });
+    const unowned: unknown[] = [];
+    const note = (reason: unknown) => { unowned.push(reason); };
+    process.on('unhandledRejection', note);
+    try {
+      const leaving = new AbortController();
+      chain.whileLogIsChecked = () => {
+        chain.whileLogIsChecked = undefined;
+        if (who === 'caller') leaving.abort(new Error('left')); else void reader.snapshots.close();
+      };
+      await expect(check({ signal: leaving.signal })).rejects.toThrow();
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      expect(unowned).toEqual([]);
+    } finally { process.off('unhandledRejection', note); }
+  });
+
+  it('does not turn an answer after a failed refresh into a sign of life', () => {
+    const served: unknown[] = [];
+    const { options, onConfirmed } = reportConfirmedByChainV1({
+      onContextGraphAuthorityProjectionServed: ({ source }) => { served.push(source); },
+    });
+    const report = (source: 'log' | 'stale-cache') => (
+      options.onContextGraphAuthorityProjectionServed!({ source, ageMs: 1 }));
+    report('log');
+    onConfirmed();
+    report('stale-cache');
+    report('log');
+    expect(served).toEqual(['log', 'stale-cache', 'scan']);
   });
 
   it('ends with its caller', async () => {

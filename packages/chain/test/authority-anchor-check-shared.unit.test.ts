@@ -13,6 +13,7 @@ import { ContextGraphAuthorityIndex } from '../src/context-graph-authority-index
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { SHARED_AUTHORITY_ANCHOR_CHECK_MS } from '../src/evm-context-graph-authority-anchor-check.js';
 import { createEvmContextGraphAuthorityIndexRevisionReaderV1 } from '../src/evm-context-graph-authority-index-reader.js';
+import { withRpcRequestContext } from '../src/rpc-request-transport.js';
 import { rpcUsageConsumerContext } from '../src/rpc-usage-issuer-context.js';
 import { MemoryAuthorityIndexStore } from './helpers/context-graph-authority-index.js';
 
@@ -145,6 +146,28 @@ describe('the check of the block a kept projection is anchored at', () => {
     await expect(first).rejects.toThrow('left');
     release();
     await expect(second).resolves.toEqual([OWNER, MEMBER]);
+  });
+
+  it('does not make a foreground read wait for a check of the background', async () => {
+    const { chain, members } = open();
+    await members();
+    let release!: () => void;
+    chain.hold = new Promise((resolve) => { release = resolve; });
+    const background = withRpcRequestContext({ requestClass: 'background' }, () => members());
+    await vi.waitFor(() => { expect(chain.anchorChecks).toBe(1); });
+    chain.hold = undefined;
+    const foreground = (admissionPriority?: 'authority') => (
+      withRpcRequestContext({ requestClass: 'foreground', admissionPriority }, () => members()));
+    const first = await Promise.race([
+      foreground('authority'), new Promise((resolve) => { setTimeout(() => resolve('it waits'), 1_000); }),
+    ]);
+    expect(first).toEqual([OWNER, MEMBER]);
+    expect(chain.anchorChecks).toBe(2);
+    // What it learned counts for everybody, as before.
+    await foreground();
+    expect(chain.anchorChecks).toBe(2);
+    release();
+    await background;
   });
 
   it('leaves the moment in which a removed member is noticed where it was', async () => {

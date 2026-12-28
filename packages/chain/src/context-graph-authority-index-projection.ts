@@ -102,8 +102,9 @@ export interface ContextGraphAuthorityIndexProjectionOptions {
 /**
  * How one finalized authority read was answered.
  *
- *  - `scan` exercised the RPC pool NOW. This is the only member that is a
- *    first-hand statement about the pool's liveness.
+ *  - `scan` exercised the RPC pool NOW, by a scan or by confirming an absent
+ *    name at the chain. This is the only member that is a first-hand statement
+ *    about the pool's liveness.
  *  - `cache` was answered by a projection still inside its configured tick.
  *    Second-hand, but its provenance is exact: some earlier `scan` of this
  *    same read class produced it, and {@link ageMs} dates that scan.

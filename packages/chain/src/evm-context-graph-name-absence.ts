@@ -9,6 +9,9 @@ import { resolveEvmFinalityAnchorWithHeadV1 } from './evm-finality-anchor.js';
 import type { ReadOpts } from './rpc-failover-client.js';
 import { withRpcUsageConsumer } from './rpc-usage.js';
 
+/** An endpoint failed to read a block for the check of a fresh fold. `cause` is its own error. */
+export class NameCheckEndpointError extends Error {}
+
 /**
  * When a read may be given an answer some of its targets are absent from. One
  * policy for both places such an answer can come from, so that they cannot
@@ -67,51 +70,61 @@ interface NameAbsenceDependencies {
  *    give number N to another name.
  *
  * Both are asked at the same time, for every check anew. They can only confirm
- * an absence. A gap in the numbers, another number or hash, no such view, an
- * error or a time-out all lead to the comparison and the scan that decided
- * before.
+ * an absence. A gap in the numbers, another number or hash, or a number that
+ * can't be read all lead to the comparison and the scan that decided before. So
+ * does a read of several names of which one is registered.
+ *
+ * An endpoint that can't read the block fails the read, or hands it to the next
+ * endpoint, at once: the comparison would only ask it for a block again.
  */
 export function createNameAbsenceAdmissionV1(dependencies: NameAbsenceDependencies) {
-  const confirmOn = async (
-    provider: JsonRpcProvider,
-    projection: ContextGraphAuthorityIndexCompletedProjection,
-    storage: Contract,
-    graphs: bigint,
-    operationLabel: string,
-    signal: AbortSignal | undefined,
-  ): Promise<boolean> => {
-    const [newest, anchor] = await Promise.all([
-      withRpcUsageConsumer('authorityProjection.absentNameHead', () => dependencies.readNewestGraph(
-        provider, storage, `${operationLabel} absent-name newest graph`, signal,
-      )),
-      withRpcUsageConsumer('authorityProjection.absentNameAnchor', () => dependencies.readBlock(
-        provider, projection.finalized.number, `${operationLabel} absent-name projection block`, signal,
-      )),
-    ]);
-    return newest === graphs && anchor?.hash?.toLowerCase() === projection.finalized.hash.toLowerCase();
-  };
-
-  /** Never throws for the chain's sake: whatever is not a clear yes is a no. */
   const nothingRegisteredSince = async (
     projection: ContextGraphAuthorityIndexCompletedProjection,
+    nameHashes: readonly string[],
     operationLabel: string,
     signal: AbortSignal | undefined,
     on: <T>(read: (provider: JsonRpcProvider) => Promise<T>) => Promise<T>,
   ): Promise<boolean> => {
+    // A graph that is there has members and settings that may have changed, and a
+    // confirmed absence says nothing about them.
+    if (projection.view.statesByNameHashes(nameHashes).size > 0) return false;
     const graphs = projection.view.graphCountWithoutGap();
     if (graphs === undefined) return false;
+    /** Whether the endpoint asked last failed to read a block. */
+    let blockFailed = false;
     try {
       const storage = dependencies.contextGraphStorage();
       if ((await storage.getAddress()).toLowerCase() !== projection.contractAddress.toLowerCase()) return false;
-      return await on((provider) => confirmOn(provider, projection, storage, graphs, operationLabel, signal));
-    } catch {
+      return await on(async (provider) => {
+        // `async`, so that a read refused before its request leaves the other one with an owner.
+        const [newest, anchor] = await Promise.allSettled([
+          withRpcUsageConsumer('authorityProjection.absentNameHead', async () => dependencies.readNewestGraph(
+            provider, storage, `${operationLabel} absent-name newest graph`, signal,
+          )),
+          withRpcUsageConsumer('authorityProjection.absentNameAnchor', async () => dependencies.readBlock(
+            provider, projection.finalized.number, `${operationLabel} absent-name projection block`, signal,
+          )),
+        ]);
+        blockFailed = anchor.status === 'rejected';
+        if (anchor.status === 'rejected') throw anchor.reason;
+        if (newest.status === 'rejected') throw newest.reason;
+        return newest.value === graphs
+          && anchor.value?.hash?.toLowerCase() === projection.finalized.hash.toLowerCase();
+      });
+    } catch (error) {
+      if (blockFailed) throw error;
       return false;
     } finally {
       signal?.throwIfAborted();
     }
   };
 
-  return (operationLabel: string, options: ContextGraphAuthorityReadOptions): IncompleteAdmissionV1 => Object.freeze({
+  return (
+    operationLabel: string,
+    options: ContextGraphAuthorityReadOptions,
+    nameHashes: readonly string[],
+    onConfirmedByChain: () => void,
+  ): IncompleteAdmissionV1 => Object.freeze({
     retained: async (
       cached: ContextGraphAuthorityIndexProjection, served: Readonly<{ withinTick: boolean }>,
     ): Promise<boolean | 'anchor-checked'> => {
@@ -121,9 +134,10 @@ export function createNameAbsenceAdmissionV1(dependencies: NameAbsenceDependenci
         contractAddress: await dependencies.contextGraphStorage().getAddress(),
         withinTick: served.withinTick,
         nothingRegisteredSince: async () => {
-          confirmed = await nothingRegisteredSince(cached, operationLabel, options.signal, (read) => dependencies.readTipProvider(
+          confirmed = await nothingRegisteredSince(cached, nameHashes, operationLabel, options.signal, (read) => dependencies.readTipProvider(
             `${operationLabel} absent-name check`, read, { signal: options.signal },
           ));
+          if (confirmed) onConfirmedByChain();
           return confirmed;
         },
         readCurrentFinalized: async () => (await dependencies.readTipProvider(
@@ -145,9 +159,36 @@ export function createNameAbsenceAdmissionV1(dependencies: NameAbsenceDependenci
       });
       return confirmed ? 'anchor-checked' : holds;
     },
-    freshLogFold: (fold: ContextGraphAuthorityIndexCompletedProjection, provider: JsonRpcProvider) => (
-      options.freshness === 'bounded'
-        || nothingRegisteredSince(fold, operationLabel, options.signal, (read) => read(provider))
-    ),
+    freshLogFold: async (fold: ContextGraphAuthorityIndexCompletedProjection, provider: JsonRpcProvider) => {
+      if (options.freshness === 'bounded') return true;
+      const confirmed = await nothingRegisteredSince(
+        fold, nameHashes, operationLabel, options.signal, (read) => read(provider),
+      ).catch((cause: unknown) => { throw new NameCheckEndpointError('Endpoint failed the name check', { cause }); });
+      if (confirmed) onConfirmedByChain();
+      return confirmed;
+    },
   });
+}
+
+/**
+ * Options for a read whose absent names the chain itself may confirm. An endpoint
+ * that did so is alive, whatever the projection was made of, so such an answer is
+ * reported as `scan`. Its age stays the age of the data. A `stale-cache` answer
+ * still says that a refresh failed.
+ */
+export function reportConfirmedByChainV1(options: ContextGraphAuthorityReadOptions): Readonly<{
+  options: ContextGraphAuthorityReadOptions;
+  onConfirmed: () => void;
+}> {
+  const report = options.onContextGraphAuthorityProjectionServed;
+  let confirmed = false;
+  return {
+    onConfirmed: () => { confirmed = true; },
+    options: report === undefined ? options : {
+      ...options,
+      onContextGraphAuthorityProjectionServed: (served) => report(
+        confirmed && served.source !== 'stale-cache' ? Object.freeze({ ...served, source: 'scan' as const }) : served,
+      ),
+    },
+  };
 }
