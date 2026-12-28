@@ -518,10 +518,11 @@ export async function hasUnconfirmedPublish(store: DKGAgent['store'], kaUal: str
   return (await readRecords({ store }, kaUal)).length > 0;
 }
 
-/** When it is not this transaction that published the asset, another one may have: its version is recorded then. */
+/** When new content no longer waits for this transaction, another one may have published the asset: its version is recorded then. */
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, signal?: AbortSignal): Promise<Settlement> {
   const settlement = await settleTransaction(agent, record, signal);
-  if (settlement.state === 'gone') await agent.recordVersionConfirmed({ ...record.request, ual: record.request.kaUal! }, record.txHash);
+  const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
+  if (!isAwaited) await agent.recordVersionConfirmed({ ...record.request, ual: record.request.kaUal! }, record.txHash);
   return settlement;
 }
 

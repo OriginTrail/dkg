@@ -400,12 +400,15 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name)).toMatchObject({ assertionVersion: '2' });
   });
 
-  it('is recorded although its transaction is still open after a quarter of an hour, and gets its access settings once that is mined', async () => {
+  it.each([
+    ['another node publishes it', async (reconciled: () => Promise<void>) => { later(16 * MINUTE); await reconciled(); }],
+    ['the timer asks again', async (reconciled: () => Promise<void>) => { await reconciled(); later(16 * MINUTE); }],
+  ])('is recorded although its transaction is still open after a quarter of an hour, when %s, and gets its access settings once that is mined', async (_when, publish) => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
     chain.answers.set(txHash, { status: 'pending-mempool' });
-    later(16 * MINUTE);
-    await reconcile(node, sealed);
+    await publish(() => reconcile(node, sealed));
+    await settleUnconfirmedPublishes(node.agent);
     expect(await node.history()).toMatchObject({ state: 'published' });
     expect(await records()).toHaveLength(1);
 
