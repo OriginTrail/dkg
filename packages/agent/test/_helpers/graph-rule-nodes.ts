@@ -5,7 +5,7 @@
  * one for as bytes on the wire, and what a node then holds and answers.
  */
 import { ethers } from 'ethers';
-import { expect } from 'vitest';
+import { expect, vi } from 'vitest';
 import {
   PROTOCOL_SWM_UPDATE,
   PROTOCOL_SYNC,
@@ -16,7 +16,7 @@ import {
 import type { DKGAgent } from '../../src/index.js';
 import type { SyncRequestEnvelope } from '../../src/sync/auth/request-build.js';
 import { generateSubGraphRegistration } from '@origintrail-official/dkg-publisher';
-import { eventually, startNode } from './listed-member-nodes.js';
+import { eventually, startNode, type sharedChain } from './listed-member-nodes.js';
 
 export type RuleNode = Awaited<ReturnType<typeof startNode>>;
 export const NAME = 'http://schema.org/name';
@@ -131,4 +131,46 @@ export async function shareDigests(node: DKGAgent, contextGraphId: string, subGr
   const result = await node.store.query(`SELECT DISTINCT ?digest WHERE { GRAPH <${
     contextGraphSharedMemoryMetaUri(contextGraphId, subGraphName)}> { ?share <http://dkg.io/ontology/publicQuadsDigest> ?digest } }`);
   return result.type === 'bindings' ? result.bindings.map((row) => String(row['digest']).replace(/^"|"$/g, '')) : [];
+}
+
+/** Register the hash of a graph's name on chain from any wallet, without its owner's node. */
+export async function registerName(
+  chain: ReturnType<typeof sharedChain>, wallet: string, contextGraphId: string, accessPolicy: 0 | 1, participantAgents: string[] = [],
+): Promise<string> {
+  const { contextGraphId: onChainId } = await chain.viewOf(wallet).createOnChainContextGraph({
+    accessPolicy, publishPolicy: 1, nameHash: ethers.id(contextGraphId), participantAgents,
+  });
+  return onChainId.toString();
+}
+
+/** The node learns of a registration from the chain, as it does when it reads the event. */
+export function observeRegistration(
+  node: DKGAgent, contextGraphId: string, onChainId: string, owner: string, accessPolicy: 0 | 1,
+): void {
+  node.applyOnChainContextGraphObservation({
+    contextGraphId: onChainId, owner, accessPolicy, publishPolicy: 1, nameHash: ethers.id(contextGraphId), observedAtBlock: 5,
+  }, { source: 'event' });
+}
+
+/** Whatever reaches the node's peer of a graph's shares, as text: over the graph's topic, and sent directly. */
+export async function shareTraffic(listener: DKGAgent, sender: DKGAgent, contextGraphId: string): Promise<() => string[]> {
+  const received: string[] = [];
+  const topic = contextGraphSharedMemoryTopic(sender.gossipWireIdFor(contextGraphId));
+  const keep = (data: Uint8Array) => { received.push(new TextDecoder().decode(data)); };
+  listener.gossip.subscribe(topic);
+  listener.gossip.onMessage(topic, async (_topic, data) => { keep(data); });
+  const direct = listener.handleSwmUpdate.bind(listener);
+  vi.spyOn(listener, 'handleSwmUpdate').mockImplementation((data, from) => { keep(data); return direct(data, from); });
+  const subscribers = await eventually(() => sender.gossip.getSubscribers(topic), (peers) => peers.includes(listener.peerId));
+  expect(subscribers).toContain(listener.peerId);
+  return () => [...received];
+}
+
+/** A node's agent asks to join a private graph, and its owner admits it; ends when the member's node has the graph's metadata. */
+export async function admitMember(owner: RuleNode, member: RuleNode, contextGraphId: string): Promise<void> {
+  const request = await member.agent.signJoinRequest(contextGraphId, member.address);
+  await member.agent.forwardJoinRequest(contextGraphId, request, 'member', owner.agent.peerId);
+  await owner.agent.approveJoinRequest(contextGraphId, member.address, owner.address);
+  const has = await eventually(() => member.agent.hasConfirmedMetaState(contextGraphId).catch(() => false), Boolean, 30_000);
+  expect(has, 'the member has the metadata').toBe(true);
 }

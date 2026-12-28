@@ -53,7 +53,11 @@ export function sharedChain() {
     viewOf(signer: string): MockChainAdapter {
       const view = new MockChainAdapter('mock:31337', signer);
       Object.assign(view, { contextGraphs: Reflect.get(first, 'contextGraphs') });
-      return view;
+      // One number for each registration, whichever node makes it.
+      return Object.defineProperty(view, 'nextContextGraphId', {
+        get: () => Reflect.get(first, 'nextContextGraphId'),
+        set: (next: bigint) => { Reflect.set(first, 'nextContextGraphId', next); },
+      });
     },
   };
 }
