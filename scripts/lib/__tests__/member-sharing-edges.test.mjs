@@ -550,6 +550,18 @@ test('the topology is read again while only one side of a link lists it, and rep
   const gone = ['node9 (member2) holds no connection to node7 (owner)', 'node7 (owner) holds no connection to node9 (member2)'];
   assert.deepEqual(await read({ ...whole, 7: [8] }, { ...whole, 7: [8], 9: [] }), { problems: gone, times: 2 });
   assert.deepEqual(await read({ ...whole, 7: [8], 9: [] }, whole), { problems: gone, times: 1 });
+  // The same goes for the other member, and for the two members, who must not reach each other.
+  const other = ['node8 (member1) holds no connection to node7 (owner)', 'node7 (owner) holds no connection to node8 (member1)'];
+  assert.deepEqual(await read({ ...whole, 7: [9], 8: [] }, whole), { problems: other, times: 1 });
+  const reached = ['node8 (member1) holds 1 connection(s) to node9 (member2)', 'node9 (member2) holds 1 connection(s) to node8 (member1)'];
+  assert.deepEqual(await read({ ...whole, 8: [7, 9], 9: [7, 8] }, whole), { problems: reached, times: 1 });
+  // A side that never lists it is a problem after five seconds.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  let done;
+  const never = read({ ...whole, 7: [8] }).finally(() => { done = Date.now(); });
+  for (; done === undefined && Date.now() < 60_000; t.mock.timers.tick(100)) await new Promise(setImmediate);
+  assert.deepEqual(await never, { problems: gone.slice(1), times: 51 });
+  assert.equal(done, 5_000);
 });
 
 test('case 6: a given-up feeder that cannot be stopped stays for the stop after case 6', async t => {

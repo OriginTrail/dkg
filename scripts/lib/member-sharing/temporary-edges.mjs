@@ -24,7 +24,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSyn
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brief, lastLines, waitFor } from './devnet.mjs';
-import { connectionsObservation, linksSettling, topologyProblems, workerEnds, workersThatLeft } from '../qa/member-sharing.mjs';
+import { connectionsObservation, judgeTopology, workerEnds, workersThatLeft } from '../qa/member-sharing.mjs';
 
 // devnet.sh addnode takes node numbers up to 10 (one Hardhat key each).
 export const NODE_CANDIDATES = [7, 8, 9, 10];
@@ -441,19 +441,19 @@ export class TemporaryEdges {
    * The topology every conclusion rests on: each member reaches the owner
    * through a relay only, the members reach each other not at all, and no
    * member is connected to a peer outside the devnet. One reading of each
-   * node's connections, all at once; while only one side of a link lists it
-   * (linksSettling), they are read again for up to five seconds. Returns the
-   * problems, or none.
+   * node's connections, all at once; while nothing but one side of a link is
+   * missing, they are read again for up to five seconds. Returns the problems,
+   * or none (judgeTopology).
    */
   async topologyProblems() {
     const { owner, member1, member2 } = this;
-    const links = [[member1, owner, 'relayed'], [owner, member1, 'relayed'], [member2, owner, 'relayed'], [owner, member2, 'relayed'], [member1, member2, 'none'], [member2, member1, 'none']];
+    const links = [[member1, owner, 'relayed'], [member2, owner, 'relayed'], [member1, member2, 'none']];
     const known = await this.devnetPeers();
     const { problems } = await waitFor(async () => {
       const answers = await Promise.all(this.nodes.map(node => this.devnet.api(node, 'GET', '/api/connections')));
       const observations = new Map(this.nodes.map((node, i) => [node.number, connectionsObservation(answers[i].status, answers[i].json)]));
-      const problems = topologyProblems({ observations, links, members: this.members, known });
-      return { ok: !linksSettling({ observations, links }, problems), problems };
+      const { problems, settling } = judgeTopology({ observations, links, members: this.members, known });
+      return { ok: !settling, problems };
     }, 5_000, 100);
     return problems;
   }
