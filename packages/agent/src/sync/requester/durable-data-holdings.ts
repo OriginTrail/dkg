@@ -186,9 +186,11 @@ export function planDurableDataFromHoldings(
   unchecked?: ReadonlySet<string>,
 ): DurableDataStrategy {
   const missing = manifest.descriptors.filter((descriptor) => !held.has(descriptor.ual) && !unchecked?.has(descriptor.ual));
-  if (missing.length === 0) return { kind: 'held', assets: manifest.descriptors.length - (held.elsewhere ?? 0) };
+  const elsewhere = held.elsewhere ?? 0;
+  if (missing.length === 0) return { kind: 'held', assets: manifest.descriptors.length - elsewhere };
+  // Full rounds would download every one of these again, also what another context graph syncs.
   const heldAssets = manifest.descriptors.length - missing.length;
-  if (!ownerFetchesMissingAssets || heldAssets === 0) return { kind: 'full', held: heldAssets };
+  if (!ownerFetchesMissingAssets || heldAssets === 0) return { kind: 'full', held: heldAssets - elsewhere };
 
   const batches: MissingDurableAsset[][] = [];
   let batchRows = 0;
@@ -208,10 +210,10 @@ export function planDurableDataFromHoldings(
     }
   }
   const fullGraphRounds = Math.max(1, Math.ceil(manifest.manifestRowCount / budget.softRows));
-  if (batches.length >= fullGraphRounds + heldAssets) return { kind: 'full', held: heldAssets };
+  if (batches.length >= fullGraphRounds + heldAssets) return { kind: 'full', held: heldAssets - elsewhere };
   return {
     kind: 'fetch-missing',
-    held: heldAssets,
+    held: heldAssets - elsewhere,
     batches,
     rows: missing.reduce((rows, descriptor) => rows + descriptor.publicTripleCount, 0),
     ...(unchecked?.size ? { unchecked: { assets: unchecked.size, wait: false } } : {}),

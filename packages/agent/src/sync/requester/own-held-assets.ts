@@ -9,19 +9,18 @@ import type { ProveHeldAssets } from './held-assets-contracts.js';
  * them, so for this one they count as settled: they are neither read, nor fetched, nor stored.
  */
 export function proveOwnHeldAssets(prove: ProveHeldAssets, keeps: KeepsContextGraphId | undefined): ProveHeldAssets {
-  return async request => {
+  return async (request, ...options) => {
     const own = request.descriptors.filter(copy => ownsStoredGraph(request.contextGraphId, copy.assertionGraph, keeps));
-    if (own.length === request.descriptors.length) return prove(request);
-    const proof = await prove({ ...request, descriptors: own });
+    if (own.length === request.descriptors.length) return prove(request, ...options);
+    const proof = await prove({ ...request, descriptors: own }, ...options);
     if (proof === undefined) return undefined;
     const ownUals = new Set(own.map(copy => copy.ual));
     const settled = new Set(request.descriptors.map(copy => copy.ual).filter(ual => !ownUals.has(ual)));
+    // Everything else the proof says is about own assets, and stays as it is.
     return {
+      ...proof,
       held: { has: ual => settled.has(ual) || proof.held.has(ual), elsewhere: settled.size },
       retain: uals => proof.retain(new Set([...uals].filter(ual => !settled.has(ual)))),
-      ...(proof.reconcile ? { reconcile: ctx => proof.reconcile!(ctx) } : {}),
-      assertCurrent: () => proof.assertCurrent(),
-      close: () => proof.close(),
     };
   };
 }

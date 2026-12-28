@@ -8,6 +8,7 @@ import { SyncVerifyWorker } from '../src/sync-verify-worker.js';
 import * as verification from '../src/sync-verify-worker-impl.js';
 import { encodeChangelogResponse, type ChangelogDeltaRecord } from '../src/sync/changelog/wire.js';
 import { foreignRecordSubjects, graphsOutsideOf, keptContextGraphIdsInside, ownsStoredGraph, ownSyncedRows } from '../src/sync/owned-graphs.js';
+import { describeDurableHoldingsPlan, planDurableDataFromHoldings } from '../src/sync/requester/durable-data-holdings.js';
 import { confirmOwnHeldAssets, proveOwnHeldAssets } from '../src/sync/requester/own-held-assets.js';
 import { CG, PEER, createHeldProductionHarness, stopHeldProductionAgents } from './_helpers/durable-held-production.js';
 import { DKG_NS, subGraphRegistrationQuads, workspaceOpQuads } from './_helpers/sync-responder.js';
@@ -96,6 +97,28 @@ describe('what a peer lists for another kept context graph counts as settled', (
     expect(await proveOwnHeldAssets(prove, keeps)({ contextGraphId: PARENT, descriptors: [copies[0]] } as never)).toBeUndefined();
     expect(await proveOwnHeldAssets(prove, keeps)(request)).toBeUndefined();
     expect(prove).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([[true], [false]])('and the limits of a check and what it left go through (own assets only: %s)', async ownOnly => {
+    const unfinished = { assets: new Set(['own']), contentReads: 0, lostContent: false }, limits = { limited: true, brief: true };
+    const prove = vi.fn(async (..._args: unknown[]) => ({ held: new Set<string>(), unfinished }));
+    const result = await proveOwnHeldAssets(prove as never, keeps)(
+      { contextGraphId: PARENT, descriptors: ownOnly ? [copies[0]] : copies } as never, limits);
+    expect(prove.mock.calls[0]![1]).toBe(limits);
+    expect(result!.unfinished).toBe(unfinished);
+  });
+
+  it('beside assets that are held, missing or not checked yet', () => {
+    const uals = ['held', 'missing', 'unread', 'child'];
+    const manifest = { manifestRowCount: 4, descriptors: uals.map(ual => ({ ual, assertionVersion: '1', publicTripleCount: 1 })) } as never;
+    const held = { has: (ual: string) => ual === 'held' || ual === 'child', elsewhere: 1 };
+    const plan = planDurableDataFromHoldings(manifest, held, true, undefined, new Set(['unread']));
+    // Only what is missing is fetched, and the count of held assets has the own ones.
+    expect(plan).toMatchObject({ kind: 'fetch-missing', held: 2, batches: [[{ ual: 'missing' }]], unchecked: { assets: 1 } });
+    expect(describeDurableHoldingsPlan(PARENT, manifest, plan as never))
+      .toContain('1 of 4 assets already held, 1 still to be checked; leaving 1 asset(s)');
+    expect(planDurableDataFromHoldings(manifest, held, false, undefined, new Set(['unread']))).toEqual({ kind: 'full', held: 2 });
+    expect(planDurableDataFromHoldings(manifest, held, true, undefined, new Set(['missing', 'unread']))).toEqual({ kind: 'held', assets: 3 });
   });
 });
 
