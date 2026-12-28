@@ -852,6 +852,7 @@
     "test/selected-swm-meta-transfer-coordinator.test.ts": 212,
     "test/selected-swm-meta-transfer-graphs.test.ts": 86,
     "test/selected-vm-reconcile-target-revalidate.test.ts": 15,
+    "test/share-access-settings.test.ts": 50000,
     "test/share-during-publish.test.ts": 6296,
     "test/share-member-list-refresh.test.ts": 4267,
     "test/share-reconciliation-facade.test.ts": 48,

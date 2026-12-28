@@ -118,9 +118,10 @@ async function waitForResult(agent: DKGAgent, content: NewContent, settled: Set<
   }
 }
 
-const waitEnd = (): number => {
+/** When a wait that counts from `from` ends. */
+export const waitEnd = (from = Date.now()): number => {
   const { timeoutMs, answerWithinMs } = openPublishWait;
-  return Date.now() + Math.max(0, Math.min(timeoutMs, (writeAnswerTimeLeftMs() ?? Infinity) - (answerWithinMs - timeoutMs)));
+  return Date.now() + Math.max(0, Math.min(from + timeoutMs - Date.now(), (writeAnswerTimeLeftMs() ?? Infinity) - (answerWithinMs - timeoutMs)));
 };
 
 /**

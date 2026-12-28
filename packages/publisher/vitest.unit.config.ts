@@ -191,6 +191,7 @@ export default defineConfig({
       'test/ka-graph-one-copy.test.ts',
       'test/rootless-access.test.ts',
       'test/private-content-access.test.ts',
+      'test/named-share-access.test.ts',
       'test/agents-meta-bound.test.ts',
       'test/ack-collector.test.ts',
       'test/ack-collector-diagnostics.test.ts',
