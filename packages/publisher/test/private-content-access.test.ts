@@ -620,7 +620,8 @@ describe('who may read the private part of a Knowledge Asset', () => {
         await store.insert([row(kaUal, 'batchId', batchId(77n))]);
         await new UpdateHandler(store, {
           chainId: '31337', verifyKAUpdate: async () => ({ verified: true, onChainMerkleRoot: newMerkleRoot, blockNumber: 1, txIndex: 0 }),
-        } as unknown as ChainAdapter, new TypedEventBus()).handle(encodeKAUpdateRequest({
+          getKAContextGraphId: async () => 1n,
+        } as unknown as ChainAdapter, new TypedEventBus(), { resolveOnChainCgId: async () => '1' }).handle(encodeKAUpdateRequest({
           contextGraphId: CG, batchId: 77n, manifest: [{ rootEntity: 'urn:member:other', privateTripleCount: 0 }],
           nquads: new TextEncoder().encode(quads.map((quad) => `<${quad.subject}> <${quad.predicate}> ${quad.object} <${CG_URI}> .`).join('\n')),
           publisherPeerId: OTHER, publisherAddress: AUTHOR, txHash: '0xabc', blockNumber: 1n, newMerkleRoot, timestampMs: BigInt(Date.now()),

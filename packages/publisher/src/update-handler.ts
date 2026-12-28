@@ -28,6 +28,7 @@ import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import { dropPublishedShare } from './newer-catalog-share.js';
 import { isReceivedUpdateByNewOwner } from './update-by-new-owner.js';
 import { keepsRootScopedMetadata } from './root-scoped-metadata.js';
+import { updateGraphMismatch } from './update-graph-binding.js';
 import {
   promoteUpdatedKaToPerCgId,
   resolveUalByBatchId,
@@ -250,6 +251,16 @@ export class UpdateHandler {
             this.log.info(ctx, `KA update skipped: (block=${verifiedBlockNumber}, txIndex=${txIdx}) <= last applied (block=${last.blockNumber}, txIndex=${last.txIndex}) for batchId=${batchId}`);
             return;
           }
+        }
+      }
+
+      // The transaction gives the asset's content, and the chain the graph the
+      // asset is in: an update is applied in that graph only, in either format.
+      if (this.chain.chainId !== 'none') {
+        const mismatch = await updateGraphMismatch(this.chain, this.resolveOnChainCgId, contextGraphId, BigInt(batchId));
+        if (mismatch !== undefined) {
+          this.log.warn(ctx, `KA update rejected: ${mismatch}`);
+          return;
         }
       }
 
@@ -528,40 +539,6 @@ export class UpdateHandler {
           `match local chain ${this.chain.chainId}`,
       );
       return;
-    }
-    if (this.chain.chainId !== 'none') {
-      if (!this.chain.getKAContextGraphId || !this.resolveOnChainCgId) {
-        this.log.warn(
-          ctx,
-          'KA update rejected: graph-scoped chain/context-graph binding views are unavailable',
-        );
-        return;
-      }
-      try {
-        const [chainContextGraphId, requestedContextGraphId] = await Promise.all([
-          this.chain.getKAContextGraphId(kaId),
-          this.resolveOnChainCgId(request.contextGraphId),
-        ]);
-        if (
-          requestedContextGraphId === null
-          || BigInt(requestedContextGraphId) !== chainContextGraphId
-        ) {
-          this.log.warn(
-            ctx,
-            `KA update rejected: context graph ${request.contextGraphId} resolves to ` +
-              `${requestedContextGraphId ?? '(unknown)'}, but chain binds kaId=${kaId} to ` +
-              `${chainContextGraphId}`,
-          );
-          return;
-        }
-      } catch (err) {
-        this.log.warn(
-          ctx,
-          `KA update rejected: unable to verify chain/context-graph binding for kaId=${kaId}: ` +
-            `${err instanceof Error ? err.message : String(err)}`,
-        );
-        return;
-      }
     }
     if (
       verifiedMerkleRootCount !== undefined

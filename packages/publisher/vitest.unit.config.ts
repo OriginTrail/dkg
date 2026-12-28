@@ -182,6 +182,7 @@ export default defineConfig({
       'test/assertion-draft-recovery.test.ts',
       'test/ka-graph-update-ack.test.ts',
       'test/ka-graph-update-handler.test.ts',
+      'test/update-graph-binding.test.ts',
       'test/peer-write-term-validation.test.ts',
       'test/protocol-metadata.test.ts',
       'test/ka-graph-private-only-publish.test.ts',
