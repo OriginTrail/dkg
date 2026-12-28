@@ -53,7 +53,7 @@ import {
 } from './verified-asset-preparation.js';
 import type { DurableSyncBudget } from './durable-sync-budget.js';
 import { prepareDurableHoldingsPhase, type PreparedDurableDataStrategy } from './durable-holdings-phase.js';
-import { type DurableDataStrategy } from './durable-data-holdings.js';
+import type { DurableDataStrategy, FullRoundContinuation } from './durable-data-holdings.js';
 import {
   normalizeDurableSyncContext,
   type LegacyDurableSyncContext, type NormalizedDurableSyncContext,
@@ -378,7 +378,7 @@ interface DurableGraphExecutionResult extends Omit<DurableSyncExecutionResult, '
   /** Unfinalized physical counters and terminal boundaries fold without losing evidence. */
   readonly progress: DurableSyncAccumulator;
   readonly dataStrategy?: DurableDataStrategy<unknown, {
-    readonly graphScoped: boolean; readonly continuation: 'full-graph' | 'reconsider-holdings' }>;
+    readonly graphScoped: boolean; readonly continuation: FullRoundContinuation }>;
   readonly resumeRejection?: DurableResumeRejection;
   readonly continueFanout: boolean;
 }
@@ -434,7 +434,7 @@ export async function runGraphOwnedDurableSyncDetailed(
     : strategy.kind === 'full' ? (strategy.graphScoped
       ? { strategy: 'full', continuation: strategy.continuation } : { strategy: 'legacy' })
     : strategy.kind === 'held' ? { strategy: 'held' }
-    : { strategy: 'exact-missing', batches: strategy.batches };
+    : { strategy: 'exact-missing', batches: strategy.batches, unchecked: strategy.unchecked };
   return { result: finishDurableSync(sharedContext, graph.progress),
     decision: graph.resumeRejection === undefined ? decision
       : { ...decision, resumeRejection: graph.resumeRejection } };

@@ -45,6 +45,7 @@ import {
 } from '../src/evm-adapter-constants.js';
 import { DEFAULT_RPC_REQUEST_GOVERNOR_POLICY } from '../src/rpc-request-governor.js';
 import { CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS } from '../src/evm-context-graph-name-hash-fence.js';
+import { waitForReceiptWithDeadline } from '../src/receipt-wait.js';
 import { connectable } from './connectable.js';
 
 // Isolate the process-wide RPC failover stats + dedup window before EVERY test
@@ -403,6 +404,18 @@ describe('EVMChainAdapter historical KA update verification', () => {
     await expect(adapter.verifyKAUpdate('0xreceipt', kaId, publisher))
       .resolves.toEqual({ verified: false });
     expect(latestRead.calls).toHaveLength(0);
+  });
+
+  it('tells a receipt that no endpoint shows yet from one that failed', async () => {
+    const { adapter } = adapterWithHistoricalRead([]);
+    let receipt: { status: number } | null = null;
+    (adapter as any).getTransactionReceiptWithFailover = async () => receipt;
+
+    await expect(adapter.verifyKAUpdate('0xreceipt', kaId, publisher))
+      .resolves.toEqual({ verified: false, receiptPending: true });
+    receipt = { status: 0 };
+    await expect(adapter.verifyKAUpdate('0xreceipt', kaId, publisher))
+      .resolves.toEqual({ verified: false });
   });
 
   it.each([
@@ -4530,6 +4543,49 @@ describe('createKnowledgeAssets / updateKnowledgeCollectionV10 — approval sign
       ackSignatures: [{ identityId: 1n, ...signature }],
     })).rejects.toThrow('SENTINEL_STOP_AFTER_APPROVE');
     expect((populateSpy.calls[0] as any[])[0]).toMatchObject({ id: 42n, newByteSize: 200n, newTokenAmount: sent });
+  });
+
+  it.each([true, false])('says in the results of a publish and an update when an early look found the receipt (%s)', async (early) => {
+    const { a, walletA } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    const created = { name: 'KnowledgeAssetCreated', args: { id: 42n, author: walletA.address } };
+    (a as any).contracts.knowledgeAssetStorage = {
+      ...connectable({
+        getLatestMerkleRootPublisher: async () => walletA.address, getMerkleRoots: async () => ['0x00'],
+        getKnowledgeAssetUpdateContext: async () => [1n, 1n, 100n, 7n, 99n, false, 1n],
+      }),
+      target: PARITY_KA_ADDRESS, interface: { parseLog: () => created },
+    };
+    (a as any).contracts.contextGraphStorage = connectable({ kaToContextGraph: async () => 7n });
+    (a as any).contracts.askStorage = connectable({ getStakeWeightedAverageAsk: async () => 1_024n });
+    (a as any).provider.getNetwork = async () => ({ chainId: 31337n });
+    (a as any).getCurrentEpoch = async () => 2n;
+    (a as any).resolveCurrentTokenAmount = async () => 99n;
+    (a as any).getIdentityId = async () => 0n;
+    (a as any).getFinalizedBlockTimestamp = async () => 1;
+    // The real wait, so that the mark has to get from there into the results.
+    (a as any).dispatchSerializedV10Write = () => waitForReceiptWithDeadline({
+      txHash: '0xabc', receiptTimeoutMs: 5_000, pollIntervalMs: early ? 1_000 : 20, earlyLookupsMs: early ? [10] : [],
+      getReceipt: (() => { let looks = 0; return async () => (looks++ === 0 ? null : {
+        hash: '0xabc', status: 1, blockNumber: 5, blockHash: ethers.ZeroHash, index: 0,
+        logs: [{ address: PARITY_KA_ADDRESS, topics: [], data: '0x' }],
+      }); })(),
+      assertSuccessfulReceipt: () => undefined, formatTimeoutMessage: () => 'timed out',
+    });
+    const signature = { r: new Uint8Array(32), vs: new Uint8Array(32) };
+    const startedAt = Date.now();
+    const results = [
+      await a.createKnowledgeAssets(makeV10PublishParams(walletA.address)),
+      await a.updateKnowledgeCollectionV10({
+        kaId: 42n, newMerkleRoot: new Uint8Array(32), newByteSize: 200n, newMerkleLeafCount: 1, newTokenAmount: 600n,
+        authorAddress: walletA.address, authorR: signature.r, authorVS: signature.vs, authorSchemeVersion: 1,
+        ackSignatures: [{ identityId: 1n, ...signature }],
+      }),
+    ];
+    for (const result of results) {
+      expect(result.blockNumber).toBe(5);
+      if (early) expect(result.receiptFoundEarlyAtMs).toBeGreaterThanOrEqual(startedAt);
+      else expect(result).not.toHaveProperty('receiptFoundEarlyAtMs');
+    }
   });
 
   it('update path: approve fires from the on-chain publisher wallet, NOT a round-robin pick from the pool', async () => {

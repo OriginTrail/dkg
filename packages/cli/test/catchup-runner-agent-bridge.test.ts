@@ -392,6 +392,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer', 'cg-approved']);
     expect(calls.durable).toHaveLength(1);
     expect(recovery).toHaveBeenCalledOnce();
+    expect(recovery).toHaveBeenCalledWith('cg-approved', { candidatePeerIds: ['peer'], candidatesAreSyncCapable: true, callerWaits: true });
     expect(admission).toHaveBeenCalledTimes(4);
   });
 

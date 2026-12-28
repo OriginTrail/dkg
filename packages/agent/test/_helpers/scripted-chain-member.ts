@@ -117,6 +117,8 @@ export function scriptedChain(tickMs = 6_000) {
       .filter(({ blockNumber }) => blockNumber >= fromBlock && blockNumber <= toBlock)
       .map((entry) => ({ ...row(entry), index: 0 }))),
     getNetwork: async () => ({ chainId: 31337n }),
+    // `getLatestContextGraphId()`, the one view that is read here: the graph of this chain has the number 7.
+    call: async () => request(() => ethers.toBeHex(registrations.length === 0 ? 0 : 7, 32)),
   } as unknown as JsonRpcProvider;
   const reader = createEvmContextGraphAuthorityIndexRevisionReaderV1({
     index: new ContextGraphAuthorityIndex(new MemoryAuthorityIndexStore(), undefined, { tickMs, now: () => chain.nowMs }),

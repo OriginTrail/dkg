@@ -4,19 +4,55 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+## [10.2.8] - 2026-12-30
+
+Fixes and improvements after 10.2.7. Nothing changes on chain or in the stored
+formats, so a node updates from 10.2.7 by restarting. If you use OpenClaw,
+restart it after the update. If you use the Hermes plugin, run
+`dkg hermes setup` once after the update.
+
+### Changed
+
+- A share into a private context graph that isn't registered on chain answers
+  much sooner, above all on a chain that makes several blocks a second. The
+  node still asks the chain every time whether the graph has been registered
+  meanwhile, now in two requests at the same time instead of several one after
+  the other. It also makes fewer chain requests in the background. (#NNNN)
+- Memory search finds a stored fact by its name, also when the name stands
+  next to punctuation, as in a question that ends with `?`, and after earlier
+  questions worded like the new one. Matches are ranked by how rare their
+  words are, and each memory layer offers up to 200 of them. This covers
+  `memory_search` and the automatic recall in OpenClaw, `dkg_memory_search` in
+  the MCP server and `memory_search` in Hermes. A search can take longer on a
+  large store. (#NNNN)
+
 ### Fixed
 
+- A new asset reaches the nodes that follow its graph sooner, also when the
+  other nodes don't have it yet at the first question. For its first ten
+  minutes a node asks for it again after about 10, 20, 40, 80 and 160 seconds,
+  on its own timer. It no longer waits for the graph's next event, or for the
+  one-minute pause after a download that brought nothing. (#4559)
+- Publishing a new asset into a private context graph that is registered on
+  chain no longer holds up the node. For each such publish the node read
+  through its whole log of chain events; now it reads the events of that one
+  graph. With a large log it could answer nothing for seconds. (#4553)
 - The private part of a shared draft can be requested before the draft is
   published, also when the id of its context graph has a slash, as in
   `0x…/name`. Before, the node refused every such request, even from a peer on
-  the allow list. (#4557)
-
-- A new asset reaches the nodes that follow its graph within seconds, also when
-  the other nodes did not have it yet at the first question. A node asks for it
-  again after about 10, 20, 40, 80 and 160 seconds, on its own timer. It no
-  longer waits for the graph's next event, or for the one-minute pause after a
-  download that brought nothing. (#4559)
-
+  the allow list. `GET /api/access/open-private` also takes every `nextCursor`
+  it has given as `cursor`; before, it refused some. (#4557)
+- A queued publish no longer ends as failed when another transaction of the
+  same wallet, such as a storage proof, takes the number (nonce) that the TRAC
+  approval before the publish was about to use. The node tries the same job
+  again by itself. A job whose publish may have gone out stays held, as
+  before. (#4555)
+- When another member's node, such as the curator's, publishes an asset that
+  you shared, your node now marks it as published, also when it learns of it
+  only from the chain. If you have reopened, discarded or shared the asset
+  again meanwhile, your content stays, and your next version is numbered after
+  the published one. Before, it could be numbered as the first version again.
+  (#4560)
 - The chat hooks of the MCP package also run when the path in an assistant's
   settings goes through a link, such as a linked checkout. (#4551)
 

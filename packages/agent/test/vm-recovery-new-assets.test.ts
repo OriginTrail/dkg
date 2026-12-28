@@ -398,6 +398,40 @@ describe('a new asset', () => {
     expect(net.upkeep.mock.calls.length).toBe(upkeep + 1);
   });
 
+  describe.each([['found', true], ['not found', () => false]])('that a pass finds before its event (curator %s)', (_found, curatorKnown) => {
+    it('is asked for from the other peers first when only some were asked by then', async () => {
+      const net = await graph([
+        { confirmedAt: 0, heldAt: 0 },
+        { confirmedAt: 10 * SECOND, heldAt: NEVER },
+        { confirmedAt: 10 * SECOND, eventAfter: 5 * SECOND, heldAt: NEVER },
+      ], { answerMs: 2 * SECOND, curatorKnown });
+      await net.runUntil(MINUTE);
+      const questions = net.questionsFor(2);
+      expect(questions[0]!.at).toBeLessThan(15 * SECOND);
+      expect(questions[3]!.at).toBeGreaterThan(15 * SECOND);
+      expect(questions.slice(0, 4).map(({ peerId }) => peerId).sort()).toEqual([...PEERS].sort());
+      // That was its first round: the second one follows ten seconds after it.
+      expect(questions[4]!.at - questions[3]!.at).toBeLessThanOrEqual(16 * SECOND);
+    });
+
+    it('is asked for from all of them once more at the event when all were asked by then', async () => {
+      const net = await graph([
+        { confirmedAt: 0, heldAt: 0 },
+        { confirmedAt: 10 * SECOND, heldAt: NEVER },
+        { confirmedAt: 10 * SECOND, eventAfter: 5 * SECOND, heldAt: 12 * SECOND },
+      ], { curatorKnown });
+      await net.runUntil(MINUTE);
+      expect(net.questionsFor(2).filter(({ at }) => at === 10 * SECOND)).toHaveLength(PEERS.length);
+      expect(net.arrivedAt.get(2)).toBe(15 * SECOND);
+    });
+  });
+
+  it('is asked for from the first peer again at the event of another version in the middle of a round', async () => {
+    const net = await graph([{ confirmedAt: 0, heldAt: NEVER, updatedAt: 3 * SECOND, updateEvent: true }], { answerMs: 2 * SECOND });
+    await net.runUntil(MINUTE);
+    expect(net.questionsFor(0).map(({ at, peerId }) => [at / SECOND, peerId])).toEqual([[0, PEERS[0]], [2, PEERS[1]], [4, PEERS[0]]]);
+  });
+
   it('arrives within seconds in a steady row of which each event comes when the next one is on chain', async () => {
     const row = Array.from({ length: 20 }, (_, i) => {
       const confirmedAt = (10 + 6 * i) * SECOND;
@@ -408,6 +442,32 @@ describe('a new asset', () => {
     const waited = row.map(({ heldAt }, i) => (net.arrivedAt.get(i + 1) ?? NEVER) - heldAt);
     expect(Math.max(...waited)).toBeLessThanOrEqual(10 * SECOND);
   });
+
+  // The node asks for events every so many seconds: one answer reports all assets of that time, and a pass counts some before it.
+  describe.each([[6, 6, 8, 0], [4, 12, 14, 0], [4, 12, 14, 60]])(
+    'in a random row, one in about %i s, events every %i s, the first peer has it after %i s or up to 12 s more, %i older ones are missing',
+    (gap, poll, after, missing) => {
+      it.each([1, 2, 3, 4, 5, 6, 7, 8])('arrives by its next round (row %i)', async (seed) => {
+        let last = seed * 7_919;
+        const random = (upTo: number) => { last = (last * 48_271) % 2_147_483_647; return (last / 2_147_483_647) * upTo; };
+        let at = 10;
+        const row = Array.from({ length: 24 }, () => {
+          at += random(2 * gap);
+          const event = Math.ceil((at + poll) / poll) * poll;
+          const first = at + after + random(12);
+          return { event, first, confirmedAt: at * SECOND, eventAfter: (event - at) * SECOND, heldAt: (peerId: string) => (first + 3 * PEERS.indexOf(peerId)) * SECOND };
+        });
+        const net = await graph([...older(missing), { confirmedAt: 0, heldAt: 0 }, ...row]);
+        await net.runUntil((at + 300) * SECOND);
+        // Rounds come 10, 30, 70, 150 ... s after the event, on a grid of 5 s: at any time the next one is as far away as the event is past, and 15 s.
+        const beyond = row.map(({ event, first }, i) => {
+          const since = Math.max(event, first);
+          return (net.arrivedAt.get(missing + 1 + i) ?? NEVER) / SECOND - since - (since - event + 15);
+        });
+        expect(Math.max(...beyond)).toBeLessThanOrEqual(0);
+      });
+    },
+  );
 
   it('is looked at once in its round when the chain does not answer', async () => {
     const net = await graph([{ confirmedAt: 0, heldAt: 0 }, { confirmedAt: 10 * SECOND, heldAt: NEVER }]);

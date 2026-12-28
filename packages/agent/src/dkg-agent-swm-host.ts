@@ -308,17 +308,14 @@ import {
 import { adoptScan, CONFIRMATION_AGE_MS, copyCursor, createCursorState, restartScan, type CursorState } from './reconcile-cursor.js';
 import { resolveVmRecoveryExperimentPolicy } from './vm-recovery-experiment-policy.js';
 import { VmRecoveryTimingObserver } from './vm-recovery-timing-observer.js';
-import {
-  VmRecoveryPhaseRecorder,
-  noteVmReconcilePassEnd,
-  observeVmRecoveryTiming,
-  vmReconcilePassGapMs,
-} from './vm-recovery-phase-timing.js';
+import { VmRecoveryPhaseRecorder, noteVmReconcilePassEnd, observeVmRecoveryTiming, vmReconcilePassGapMs } from './vm-recovery-phase-timing.js';
+import { vmReconcileAwaitedGraphsFor } from './internal/vm-reconcile-awaited-graphs.js';
 import {
   existingVmRecoveryPreparation,
   vmRecoveryPreparationFor,
   type VmRecoveryPreparationScope,
 } from './vm-recovery-preparation.js';
+import { saveVmReconcileProgress, vmExchangePremises, vmReconcileSubscriptionTargetHolds } from './internal/vm-reconcile-held-target.js';
 import { forgetVmRecoverySize, forgetVmRecoverySizes, vmRecoverySizingReader } from './vm-recovery-size-memory.js';
 import { planVmRecoveryTransport, VmRecoveryTransportPreparation, VM_EXACT_MICROBATCH_LIMITS } from './vm-recovery-transport-plan.js';
 import { EXACT_BATCH_STREAM_PROTOCOL } from './sync/exact-batch-stream-contract.js';
@@ -345,6 +342,7 @@ import type {
 } from './vm-refresh.js';
 import { readVmRefreshVersionView } from './vm-refresh-version-view.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
+import { copyStrandedMetadata, noteRsHealTry, rsHealWaitKey, rsHealWaits } from './internal/rs-heal-metadata-copy.js';
 
 /** Graph-scoped KA metadata marker; its presence names the metadata graph. */
 const GRAPH_KA_CONTENT_SCOPE_VERSION_PREDICATE = 'http://dkg.io/ontology/contentScopeVersion';
@@ -4301,11 +4299,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // Automatic passes (the historical catch-up walk above all) run in the
     // background RPC class and store lane, so they cannot take the capacity
     // reserved for publishing, StorageACKs and API reads. An operator's
-    // manual request keeps the caller's class.
+    // manual request keeps the caller's class. The reads of a graph a user has
+    // just joined may also take requests that such work leaves unused.
     const runInLane = <T>(work: () => Promise<T>): Promise<T> => source === 'manual'
       ? work()
       : withOwnedRpcRequestContext(
-        { requestClass: 'background', ...(lifecycleSignal ? { signal: lifecycleSignal } : {}) },
+        { requestClass: 'background', ...vmReconcileAwaitedGraphsFor(this).admission(localCgId),
+          ...(lifecycleSignal ? { signal: lifecycleSignal } : {}) },
         () => withDefaultStoreWorkPriority('background', work),
       );
     // A chain read attempt that the node's own RPC admission refused was
@@ -4525,6 +4525,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // A mixed slice can lack a short retry while still missing a read.
         this.vmReconcileScheduling?.recordSweepOutcome(response, result, refusedReads.met);
       }
+      if (isTargetCurrent()) vmReconcileAwaitedGraphsFor(this).passEnded(localCgId, result.pending);
       noteVmReconcilePassEnd(this, localCgId, performance.now());
       return response;
     }).catch((err: unknown): never => {
@@ -4536,8 +4537,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       // The pass stopped because its target is no longer the graph's current
       // one, on a node that is not shutting down: the graph's row was stored
-      // again under it with a change, by a catch-up or a sync round that
-      // ended, for one. That is not a failure of the graph. Asked again
+      // again under it with a change that the pass or an exchange of it
+      // depends on. That is not a failure of the graph. Asked again
       // shortly, it gets a pass on the row as it is now; left as a failed pass
       // it lost its live nudges until its turn in the periodic sweep. Only a
       // graph the sweep would still select is asked again.
@@ -4943,9 +4944,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         && current.record.onChainContextGraphId === target.onChainId
         && current.record.nameHash === target.nameHash;
     }
-    const current = this.subscribedContextGraphs.get(localCgId);
-    return current === target.sub
-      && this.contextGraphBindingState.targetStillCurrent(localCgId, current, target)
+    return vmReconcileSubscriptionTargetHolds(this.contextGraphBindingState, localCgId, this.subscribedContextGraphs.get(localCgId), target)
       && this.reconcileCursors.get(localCgId) === expectedCursor;
   }
 
@@ -4964,7 +4963,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
   ): Promise<boolean> {
     const current = () => this.isVmReconcileTargetCurrent(localCgId, target, lifecycleGeneration);
     if (!current()) return false;
-    if (target.kind === 'subscription' && target.bindingKind === 'authoritative') return true;
+    if (target.kind === 'subscription' && (target.bindingKind === 'authoritative'
+      || this.contextGraphBindingState.targetConfirmed(localCgId, this.subscribedContextGraphs.get(localCgId), target))) return true;
     try {
       const finalized = await this.resolveFinalizedVmReconcileBinding(localCgId, current, signal);
       if (finalized.kind !== 'legacy-current') {
@@ -5112,8 +5112,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return;
     }
     const sub = this.subscribedContextGraphs.get(localCgId);
-    if (!sub || sub !== target.sub) return;
-    if (target.bindingKind === 'reverse-name-hash') {
+    if (!sub) return;
+    if (target.bindingKind === 'reverse-name-hash' && sub.onChainId === undefined) {
       // Reverse-derived progress is valid only for this process-local,
       // revalidated target. The live cursor advances after this returns; never
       // copy its watermark into the shared/durable subscription object.
@@ -5130,14 +5130,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // row (always-on member intent, or a Core's host-only obligation) is saved
     // before the live cursor moves. An on-demand subscription writes nothing:
     // like the subscription itself, its progress lives only in this process.
-    await this.persistContextGraphSyncStateStrict(
-      localCgId,
-      { ...sub, lastReconciledOrdinal: watermark },
-      'VM reconcile cursor',
-      isTargetCurrent,
-    );
-    if (!isTargetCurrent()) return;
-    sub.lastReconciledOrdinal = watermark;
+    const saved = await saveVmReconcileProgress({
+      watermark,
+      row: () => this.subscribedContextGraphs.get(localCgId),
+      holds: isTargetCurrent,
+      save: (row, isCurrent) => this.persistContextGraphSyncStateStrict(localCgId, row, 'VM reconcile cursor', isCurrent),
+    });
+    if (!saved) return;
     this.emitReplication({
       contextGraphId: localCgId,
       onChainCgId: target.onChainId,
@@ -5252,11 +5251,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     try {
       const capturedOnChainId = target.onChainId;
       const canApply = () => isCurrent()
-        && (!(this.subscribedContextGraphs instanceof Map)
-          || this.subscribedContextGraphs.get(localCgId) === target.sub)
-        && this.contextGraphBindingState.targetStillCurrent(
+        && vmReconcileSubscriptionTargetHolds(
+          this.contextGraphBindingState,
           localCgId,
-          target.sub,
+          this.subscribedContextGraphs instanceof Map ? this.subscribedContextGraphs.get(localCgId) : target.sub,
           target,
         );
       if (!canApply()) {
@@ -5342,6 +5340,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // exactly as the extractor does for its `ual`.
         const ual = stripBindingQuotes(row['ual'] ?? '');
         if (!ual || !isSafeIri(ual)) continue;
+        const waitKey = rsHealWaitKey(localCgId, capturedOnChainId, ual);
+        if (rsHealWaits(this, waitKey)) continue;
         // Derive the stranded KC's EXACT per-KA VM graph from its batchId. The
         // chain adapter sets batchId === kaId for the createKnowledgeAssets
         // publish path (evm-adapter-publish.ts / evm-adapter-base.ts), so ?b is
@@ -5466,42 +5466,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
               if (!canApply()) return;
             }
 
-            // `update()` is not an atomic transaction on every supported HTTP
-            // store. Remove the completion marker first, copy metadata without
-            // that marker, and stamp completion only after the copy succeeds.
-            // Any partial copy therefore remains visible to the next heal.
             if (!canApply()) return;
-            await update(
-              `DELETE WHERE {
-                 GRAPH <${scopedMeta}> {
-                   <${ual}> <${DKG}materializedVersion> ?oldVersion
-                 }
-               }`,
-              [scopedMeta],
-            );
-            if (!canApply()) return;
-            await update(
-              `INSERT {
-                 GRAPH <${scopedMeta}> { ?s ?p ?o }
-               }
-               WHERE {
-                 GRAPH <${legacyMeta}> {
-                   ?s ?p ?o .
-                   FILTER(?s = <${ual}> || STRSTARTS(STR(?s), "${ual}/"))
-                   FILTER(?p != <${DKG}materializedVersion>)
-                 }
-               }`,
-              [scopedMeta],
-            );
-            if (!canApply()) return;
-            await update(
-              `INSERT DATA {
-                 GRAPH <${scopedMeta}> {
-                   <${ual}> <${DKG}materializedVersion> "${version.blockNumber}:${version.txIndex}"
-                 }
-               }`,
-              [scopedMeta],
-            );
+            await copyStrandedMetadata({
+              store: this.store, update: sparql => update(sparql, [scopedMeta]),
+              queryOptions: rsHealStoreOptions('parts', signal),
+              legacyMeta, scopedMeta, ual, rootCount: roots.length, version, canApply,
+            });
 
             if (canApply()) {
               this.log.info(
@@ -5510,14 +5480,16 @@ export class SwmHostModeMethods extends DKGAgentBase {
               );
             }
           }, { signal });
+          noteRsHealTry(this, waitKey);
         } catch (err) {
           if (isStoreSchedulerBusyError(err)) throw err;
           if (signal?.aborted || !canApply()) {
             return { status: 'skipped', reason: 'not-current' };
           }
+          const waitMs = noteRsHealTry(this, waitKey, err);
           this.log.warn(
             createOperationContext('system'),
-            `RS heal: relocate failed for ${ual} (cg=${capturedOnChainId}): ${err instanceof Error ? err.message : String(err)}`,
+            `RS heal: relocate failed for ${ual} (cg=${capturedOnChainId}${waitMs ? `, next try in ${waitMs / 60_000} min` : ''}): ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }
@@ -6066,7 +6038,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // executor begins. Do not retain attempt evidence or emit a fetch event
     // until this exact lifecycle has been re-proved at the ownership boundary.
     if (!isRecoveryCurrent()) return { kind: 'not-started-stale' };
-
+    const premisesHold = vmExchangePremises(this.contextGraphBindingState, localCgId, () => this.subscribedContextGraphs.get(localCgId));
     const useCachedLegacyFallback = exactRecoveryTransportMode !== 'stream-required'
       && this.vmReconcileExactFilterUnsupported(peerId);
 
@@ -6196,7 +6168,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (phases && exchangeInterval) phases.chargeSince('exchange', exchangeInterval.startedAt, exchangeInterval.before);
     if (!isRecoveryCurrent()) return { kind: workStarted ? 'stale-after-attempt' : 'not-started-stale' };
     if (localAdmissionDeferred) return { kind: 'local-admission-deferred' };
-
+    if (workStarted && disposition === 'incomplete' && !premisesHold()) return { kind: 'stale-after-attempt' };
     // A stream that answered busy or broke says nothing about the peer's data: its
     // setback policy decides whether the targets still pending keep their turn at it.
     // A private graph's curator interrupted mid-transfer keeps the targets' turn for
@@ -6910,6 +6882,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
         localAdmissionDeferred = true;
         break;
       }
+      // Its exchange stopped on a change of the row that the pass itself goes on with: asked again shortly.
+      if (execution.kind === 'stale-after-attempt' && isRecoveryCurrent()) { staleRecovery(); throw new VmReconcileQueueClosedError(); }
       if (execution.kind !== 'completed' || !isRecoveryCurrent()) return staleRecovery();
       batchTiming.complete({ peerId, assets: batchAttempts.length,
         candidates: eligible.length - eligibleIndex, kind: providerAttempt.kind,

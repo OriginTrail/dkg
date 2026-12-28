@@ -572,6 +572,7 @@ export {
   type WorkspacePublicSnapshotStore,
   type WorkspaceSnapshotIO,
 } from './workspace-snapshot-store.js';
+export { WorkspaceSnapshotIntegrityError } from './workspace-snapshot-error.js';
 export { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 export { UpdateHandler } from './update-handler.js';
 export { ChainEventPoller, type ChainEventPollerConfig, type CursorPersistence, type OnContextGraphCreated } from './chain-event-poller.js';
@@ -605,6 +606,7 @@ export { overlayLocallyAuthenticatedGraphKnowledgeAssetMetadataV1 } from './grap
 export { withMaterializationLocks } from './materialization-lock-group.js';
 export { readCurrentAssertionVersion } from './materialization-assertion-version.js';
 export { admitRootScopedMetadata, keepsRootScopedMetadata, readStoredAsset } from './root-scoped-metadata.js';
+export { readLocallyTrustedControlsOfAssets } from './trusted-controls-of-assets.js';
 
 export { classifyQueuedSharePreparation } from './bind-promote-recovery.js';
 export type { ACKDiagnosticSummary } from './ack-diagnostics.js';

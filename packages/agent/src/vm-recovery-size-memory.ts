@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import { BoundedLruCache } from '@origintrail-official/dkg-core';
+import { forgetExchangeChainViews } from './sync/requester/exchange-chain-views.js';
 import {
   vmRecoveryFootprintFromUpdateContext,
   type VmRecoveryFootprintSizingReader,
@@ -106,8 +107,9 @@ export function vmRecoverySizingReader(
     : null;
 }
 
-/** `host` learned of a new version of the asset. */
+/** `host` learned of a new version of the asset. What the exchanges under way read about it goes too. */
 export function forgetVmRecoverySize(host: object, kaId: bigint): void {
+  forgetExchangeChainViews(host, kaId);
   memories.get(host)?.forget(kaId);
 }
 

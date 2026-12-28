@@ -391,7 +391,7 @@ export function stuckTransactionRecoveryFor(
 /** Canonical adapter receipt wait, including optional same-nonce recovery. */
 export function waitForRecoverableTransactionReceipt(
   options: Pick<WaitForReceiptWithDeadlineOptions<TransactionReceipt>,
-    'txHash' | 'receiptTimeoutMs' | 'getReceipt' | 'isReceiptEligible'> & { label: string },
+    'txHash' | 'receiptTimeoutMs' | 'earlyLookupsMs' | 'getReceipt' | 'isReceiptEligible'> & { label: string },
   recovery?: StuckTransactionRecovery,
 ): Promise<TransactionReceipt> {
   const { label, receiptTimeoutMs } = options;

@@ -26,9 +26,8 @@ import {
   generateShareMetadata,
   toHex,
 } from './metadata.js';
-import {
-  computePrivateRootV10 as computePrivateRoot,
-} from './merkle.js';
+import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
+import { WorkspaceSnapshotIntegrityError } from './workspace-snapshot-error.js';
 import { workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import {
   publisherWorkspaceOperationSemanticsKey,
@@ -1044,7 +1043,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
       );
     }
     if (existence.value) {
-      throw new Error(
+      throw new WorkspaceSnapshotIntegrityError(
         `Immutable graph-scoped public snapshot metadata is corrupt for ` +
         `share operation ${params.shareOperationId}`,
       );
@@ -1060,14 +1059,14 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
   const actualUal = stripLiteral(row?.['kaUal'])?.trim() ?? '';
   const actualVersion = stripLiteral(row?.['assertionVersion'])?.trim() ?? '';
   if (scopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
-    throw new Error(`Share operation ${params.shareOperationId} is not graph-scoped v2`);
+    throw new WorkspaceSnapshotIntegrityError(`Share operation ${params.shareOperationId} is not graph-scoped v2`);
   }
   const actualScope = createGraphKnowledgeAssetScope(actualUal, actualVersion);
   if (
     actualScope.ual !== expectedScope.ual ||
     actualScope.assertionVersion !== expectedScope.assertionVersion
   ) {
-    throw new Error(
+    throw new WorkspaceSnapshotIntegrityError(
       `Graph-scoped public snapshot identity mismatch for share operation ${params.shareOperationId}`,
     );
   }
@@ -1083,7 +1082,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
     || !Number.isSafeInteger(expectedCount)
     || expectedCount < 0
   ) {
-    throw new Error(
+    throw new WorkspaceSnapshotIntegrityError(
       `Immutable graph-scoped public snapshot is missing or corrupt for ` +
       `share operation ${params.shareOperationId}`,
     );
@@ -1102,7 +1101,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
     }
   } else if (snapshotGraph) {
     if (!isSafeIri(snapshotGraph)) {
-      throw new Error(
+      throw new WorkspaceSnapshotIntegrityError(
         `Immutable graph-scoped public snapshot metadata is corrupt for ` +
         `share operation ${params.shareOperationId}: unsafe snapshot graph`,
       );
@@ -1130,7 +1129,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
     quads.length !== expectedCount ||
     workspacePublicQuadsDigest(quads) !== expectedDigest
   ) {
-    throw new Error(
+    throw new WorkspaceSnapshotIntegrityError(
       `Immutable graph-scoped public snapshot is missing or corrupt for ` +
       `share operation ${params.shareOperationId}`,
     );

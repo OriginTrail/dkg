@@ -20,6 +20,7 @@ import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertio
 import { clearSharedCopyAfterConfirmedUpdate, noteVersionBesideNewerContent, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
 import { NoDraftLeft, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
+import { announceOnChainChange } from './announce-on-chain-change.js';
 import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
 /**
@@ -2322,6 +2323,7 @@ export class PublishMethods extends DKGAgentBase {
     // event, which refreshes their Verifiable Memory from the curator. The
     // graph's update topic carries public updates only.
     if (result.onChainResult && result.publicQuads && !isCuratedUpdate) {
+      const failed = (err: unknown) => this.log.warn(ctx, `Failed to broadcast KA update: ${err instanceof Error ? err.message : String(err)}`);
       try {
         const dataGraph = knowledgeAssetLayerGraphUri(
           contextGraphId,
@@ -2356,10 +2358,12 @@ export class PublishMethods extends DKGAgentBase {
           subGraphName: opts?.subGraphName,
         });
         const topic = contextGraphUpdateTopic(contextGraphId);
-        await this.gossip.publish(topic, message);
-        this.log.info(ctx, `Broadcast KA update for batchId=${kaId} on ${topic}`);
+        await announceOnChainChange(this, {
+          topic, encode: () => message, asset: updateScope.ual, onChain: result.onChainResult, failed,
+          sent: () => this.log.info(ctx, `Broadcast KA update for batchId=${kaId} on ${topic}`),
+        });
       } catch (err) {
-        this.log.warn(ctx, `Failed to broadcast KA update: ${err instanceof Error ? err.message : String(err)}`);
+        failed(err);
       }
     }
     onPhase?.('broadcast', 'end');
@@ -5119,12 +5123,11 @@ export class PublishMethods extends DKGAgentBase {
       };
 
       const topic = contextGraphFinalizationTopic(contextGraphId);
-      try {
-        await this.gossip.publish(topic, encodeFinalizationMessage(msg));
-        this.log.info(ctx, `Broadcast finalization for ${result.ual} to ${topic}${broadcastCgId ? ` (contextGraph=${broadcastCgId})` : ''}${result.contextGraphError ? ' (ctx-graph registration failed, omitting targetContextGraphId)' : ''}`);
-      } catch {
-        this.log.warn(ctx, `No peers subscribed to ${topic} yet`);
-      }
+      await announceOnChainChange(this, {
+        topic, encode: () => encodeFinalizationMessage(msg), asset: result.ual, onChain: result.onChainResult,
+        sent: () => this.log.info(ctx, `Broadcast finalization for ${result.ual} to ${topic}${broadcastCgId ? ` (contextGraph=${broadcastCgId})` : ''}${result.contextGraphError ? ' (ctx-graph registration failed, omitting targetContextGraphId)' : ''}`),
+        failed: () => this.log.warn(ctx, `No peers subscribed to ${topic} yet`),
+      });
     }
 
     recordPublishOutcome(result.status, 'swm', publishStartedAt, chainId);
