@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { assertSafeIri, createGraphKnowledgeAssetScope, type GraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
-import type { PrivateContentStore, TripleStore } from '@origintrail-official/dkg-storage';
+import { LOCAL_TRUSTED_KA_CONTROLS_GRAPH, deleteByPatternWithoutCount, type PrivateContentStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { AccessPolicy } from './access-handler.js';
 import { rdfLiteralLexicalValue } from './graph-metadata-envelope.js';
 import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
@@ -59,6 +59,11 @@ export class PrivateContentAccessRecords {
     });
   }
 
+  /** Remove the record of a version that gets other content: the share of that content names its access anew. */
+  async forget(version: PrivateContentVersion): Promise<void> {
+    await deleteByPatternWithoutCount(this.store, { graph: LOCAL_TRUSTED_KA_CONTROLS_GRAPH, subject: this.subject(version) });
+  }
+
   /**
    * Record the access of a version that is shared: what the caller of the share names, else what `resolve` finds.
    *
@@ -78,13 +83,13 @@ export class PrivateContentAccessRecords {
    * The same for a version that was shared before: its access was recorded then and stays.
    *
    * A share by an earlier release has no record, only the policy it was announced with. A "public" among those can be
-   * the one of the context graph, so it does not count as named.
+   * the one of the context graph, so it does not count as named, unless the caller `namesIt` again.
    */
   async keepShare(
-    version: PrivateContentVersion, metaGraph: string, announced: NamedAccess, startsAnew?: StartsAnew,
+    version: PrivateContentVersion, metaGraph: string, announced: NamedAccess, startsAnew?: StartsAnew, namesIt = false,
   ): Promise<void> {
     if (await this.read(version)) return;
-    await this.recordShare(version, metaGraph, announced.accessPolicy === 'public'
+    await this.recordShare(version, metaGraph, announced.accessPolicy === 'public' && !namesIt
       ? { publisherPeerId: announced.publisherPeerId }
       : announced, startsAnew);
   }

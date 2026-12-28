@@ -8472,12 +8472,12 @@ export class DKGPublisher implements Publisher {
       const target: PrivateContentVersion = { contextGraphId, scope: contentScope, subGraphName: opts?.subGraphName };
       const startsAnew = this.startsAnew(contentScope, promoteMetaGraph, contentScope.agentAddress, true);
       // An operation that was claimed before has its record. A job of an earlier release does not say what was named.
-      const policyNamed = durablePromoteIntent ? undefined
-        : opts?.recoveryBinding ? opts.recoveryBinding.accessPolicyNamed : namesAccessPolicy(opts);
-      await (policyNamed === undefined
-        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent, startsAnew)
+      const namesPolicy = opts?.recoveryBinding ? opts.recoveryBinding.accessPolicyNamed : namesAccessPolicy(opts);
+      await (durablePromoteIntent || namesPolicy === undefined
+        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent, startsAnew,
+            namesPolicy && (opts?.recoveryBinding?.intent ?? opts)?.accessPolicy === accessPolicy)
         : this.privateAccess.recordShare(target, promoteMetaGraph,
-            policyNamed ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }, startsAnew));
+            namesPolicy ? operationIntent : { publisherPeerId: operationIntent.publisherPeerId }, startsAnew));
     }
     if (!durableShareOperationId) {
       await this.store.insert([operationIdQuad, operationIntentQuad]);
