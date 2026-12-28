@@ -1,11 +1,14 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import * as ownedRound from '../src/durable-recovery-owned-round.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import { createSyncWorkAdmission, type SyncWorkAdmission } from '../src/sync/work-admission.js';
 import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
+
+afterEach(() => vi.restoreAllMocks());
 
 it('keeps independently budgeted lifecycle fetches separate and forwards their admission policy', async () => {
   const agent = await DKGAgent.create({
@@ -94,7 +97,7 @@ it('skips graph-owned recovery before candidate setup when the catalog refuses l
     await agent.start();
     const catalog = vi.spyOn(agent, 'canUseLegacyDurableSyncForContextGraphV1').mockResolvedValue(false);
     const admit = vi.spyOn(agent, 'ensurePeerAdmittedForRecovery').mockResolvedValue(true);
-    const round = vi.spyOn(agent, 'runGraphOwnedDurableRecoveryRound');
+    const round = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery');
     const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
     const recovery = await agent.syncDurableRecoveryContextGraph('catalog-cg', {
       candidatePeerIds: [candidate], candidatesAreSyncCapable: true, restrictToCandidatePeerIds: true,
@@ -129,7 +132,7 @@ it('lets an approved private member through both durable paths and turns an outs
     vi.spyOn(agent, 'ensurePeerAdmittedForRecovery').mockResolvedValue(true);
     vi.spyOn(agent, 'ensurePeerConnected').mockResolvedValue(undefined as never);
     const complete = { ...createIncompleteDurableSyncResult(), complete: true };
-    const round = vi.spyOn(agent, 'runGraphOwnedDurableRecoveryRound').mockResolvedValue({
+    const round = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery').mockResolvedValue({
       result: complete, decision: { strategy: 'legacy' }, admission: 'work-started',
     });
     const transfer = vi.spyOn(agent, 'runLegacyDurableSync').mockResolvedValue(complete);

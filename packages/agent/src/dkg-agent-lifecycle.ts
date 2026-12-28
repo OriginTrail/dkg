@@ -4,21 +4,18 @@ import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
 import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
-import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
-import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
+import { createGraphOwnedRecoveryRequests } from './durable-recovery-owner-requests.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
 // SPDX-License-Identifier: Apache-2.0
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
 import { isCommittedSubscription, waitForSubscriptionActivation, type OwnedSubscriptionActivation } from './context-graph-subscription-activation-state.js';
-import type { DurableRecoveryRoundOutcome } from './sync/durable-recovery-round.js';
 import { normalizeExactAssetFetchPolicy } from './sync/requester/durable-sync-compat.js';
 import { exactAssetFetchSessionPolicy, requireUalOnlyExactAssetSelection } from './sync/requester/exact-durable-fetch.js';
 import { runDurableRecovery } from './durable-recovery-execution.js';
-import { runExactRecovery, type AgentExactRecoveryRequest } from './exact-recovery-execution.js';
+import { runExactRecovery } from './exact-recovery-execution.js';
 import { callerAdmissionBoundary } from './sync/requester/admission-boundary.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
-import { DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
 import type { PersistedNameBinding } from './context-graph-persisted-name-aliases.js';
 import type { ExactKnowledgeAssetSyncOptions, ExactKnowledgeAssetRefreshSyncOptions, DurableSyncOptions, ExactKnowledgeAssetSyncResult, PhysicalDurableSyncResult, AdmittedDurableSyncResult, LegacyDurableContextGraphOptions } from './durable-recovery-types.js';
 export type { DurableSyncOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
@@ -415,8 +412,6 @@ function startRehydrationAuthorityBudget(budgetMs: number): RehydrationAuthority
 // scan and then waiting for an unrelated periodic reconciler. The cap is a
 // hard safety bound; the no-progress guard below is the normal termination.
 const MAX_POST_APPROVAL_CURATOR_SYNC_ROUNDS = 64;
-/** A recovery owner stops starting new assets after this scheduling quantum. */
-const DURABLE_RECOVERY_SETTLEMENT_SLICE_TIMEOUT_MS = 120_000;
 
 // pending-join-approvals.ts reads the approvals that still wait in the
 // substrate outbox, for listPendingJoinApprovalRetries(), and exports the
@@ -5059,19 +5054,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     )).result;
   }
 
-  async runGraphOwnedDurableRecoveryRound(this: DKGAgent, request: AgentGraphOwnedRecoveryRequest): Promise<DurableRecoveryRoundOutcome> {
-    const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
-    return runGraphOwnedDurableRecovery({ ...request, host,
-      authority: host.resolveOrdinaryAuthority(request.ctx, {}) });
-  }
-
-  /** The exact request of a graph's owner. Callers of the SDK use `syncExactKnowledgeAssetsFromPeerDetailed`. */
-  async runGraphOwnedExactRecovery(this: DKGAgent, request: AgentExactRecoveryRequest): Promise<ExactKnowledgeAssetSyncResult> {
-    const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
-    return runExactRecovery({ ...request, host,
-      authority: host.resolveOrdinaryAuthority(request.ctx, {}) });
-  }
-
   async runLegacyDurableSyncDetailed(this: DKGAgent,
     ctx: OperationContext,
     remotePeerId: string,
@@ -6568,6 +6550,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       };
     }
     const ctx = createOperationContext('sync');
+    const stopSignal = () => this.node.stopSignal ?? undefined;
     return this.durableRecovery.run({
       contextGraphId,
       options,
@@ -6599,26 +6582,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           toString: () => peerId,
         }),
         graphRoundRefusal: () => LifecycleSyncMethods.prototype.durableSyncRefusalV1.call(this, contextGraphId),
-        executeSlice: async (peerId, recovery, admission) => {
-          return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,
-            recovery, admission,
-            options: { stopOnBackoffWorthyFailure: true, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS,
-              settlementSliceTimeoutMs: DURABLE_RECOVERY_SETTLEMENT_SLICE_TIMEOUT_MS,
-              signal: this.node.stopSignal ?? undefined, priority: FOREGROUND_CATCHUP_SYNC_PRIORITY, source: 'vm-recovery' },
-          });
-        },
-        executeExactSlice: async (peerId, assetUals, admission) => {
-          const exact = await this.runGraphOwnedExactRecovery({ ctx, remotePeerId: peerId, contextGraphId, admission,
-            policy: exactAssetFetchSessionPolicy(createUalOnlyExactAssetSelection(assetUals)),
-            options: { signal: this.node.stopSignal, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS } });
-          return exactRecoveryActionOutcome(exact.result, exact.disposition === 'found');
-        },
+        ...createGraphOwnedRecoveryRequests({ ctx, contextGraphId, stopSignal,
+          capabilities: () => DKGAgentBase.createDurableRecoveryCapabilities(this) }),
         logDebug: (message) => this.log.debug(ctx, message),
         logInfo: (message) => this.log.info(ctx, message),
         logWarn: (message) => this.log.warn(ctx, message),
-        stopSignal: () => this.node.stopSignal ?? undefined,
+        stopSignal,
         inRecoveryScope: () => (this.config.syncContextGraphs ?? []).includes(contextGraphId),
-        // The terms of the round's own admission (`executeSlice` above).
+        // The terms of the round's own admission, see `createGraphOwnedRecoveryRequests`.
         admissionAvailable: () => !syncAdmissionWouldBeRefused(resolveAgentSyncGlobalBackpressure(this.config), {
           contextGraphId, lane: 'durable', priority: FOREGROUND_CATCHUP_SYNC_PRIORITY,
           priorityClass: syncPriorityClass(FOREGROUND_CATCHUP_SYNC_PRIORITY), source: 'vm-recovery',

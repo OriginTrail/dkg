@@ -22,6 +22,7 @@ import { runCuratorMetaRefreshFromPeer } from '../src/curator-meta-refresh.js';
 import { holdsAuthoritativePublicDefinitionV1 } from '../src/context-graph-meta-confirmation.js';
 import { buildAuthoritativePublicMetaQuads } from '../src/context-graph-public-meta-proof.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import * as ownedRound from '../src/durable-recovery-owned-round.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
 import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
@@ -710,10 +711,9 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
         ensurePeerAdmittedForRecovery: async () => true,
         isPrivateContextGraph: async () => false,
         canUseLegacyDurableSyncForContextGraphV1: async () => true,
-        runGraphOwnedDurableRecoveryRound: LifecycleSyncMethods.prototype.runGraphOwnedDurableRecoveryRound,
       });
       Object.assign(agent.config, { syncContextGraphs: [contextGraphId] });
-      const rounds = vi.spyOn(agent, 'runGraphOwnedDurableRecoveryRound');
+      const rounds = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery');
       const recover = () => LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(agent as never, contextGraphId, {
         candidatePeerIds: [SERVING_PEER_ID], restrictToCandidatePeerIds: true, candidatesAreSyncCapable: true,
       });

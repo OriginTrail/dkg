@@ -23,7 +23,6 @@ export interface GraphOwnedDurableRecoveryRequest {
   readonly admission: DurableSyncAdmissionBoundary;
   readonly options?: DurableRecoverySchedulingOptions;
 }
-export type AgentGraphOwnedRecoveryRequest = Omit<GraphOwnedDurableRecoveryRequest, 'host' | 'authority'>;
 
 export async function runGraphOwnedDurableRecovery(request: GraphOwnedDurableRecoveryRequest): Promise<DurableRecoveryRoundOutcome> {
   const { host, authority, ctx, remotePeerId, contextGraphId, recovery, admission, options } = request;

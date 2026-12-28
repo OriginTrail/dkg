@@ -19,7 +19,6 @@ export interface ExactRecoveryRequest {
   /** The caller's own boundary for this one request: it says how far admission let it go, also when it throws. */
   readonly admission?: DurableSyncAdmissionBoundary;
 }
-export type AgentExactRecoveryRequest = Omit<ExactRecoveryRequest, 'host' | 'authority'>;
 
 export async function runExactRecovery(request: ExactRecoveryRequest): Promise<ExactKnowledgeAssetSyncResult> {
   const { host, authority, ctx, remotePeerId, contextGraphId, policy, options, admission } = request;
