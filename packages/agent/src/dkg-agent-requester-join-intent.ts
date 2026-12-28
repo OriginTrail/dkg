@@ -27,9 +27,10 @@ import {
 /**
  * Whether the user left a graph, or wants it, as this process saw it last, by the
  * hash of its name (`contextGraphWireId`). It goes before what is stored.
- * `others`: they left every graph that is not in here.
+ * `clearing`: they left every graph that is not in here, and it settles once that
+ * is stored, or could not be.
  */
-interface GraphsLeft { readonly byWireId: Map<string, boolean>; readonly others?: true }
+interface GraphsLeft { readonly byWireId: Map<string, boolean>; readonly clearing?: Promise<unknown> }
 const graphsLeft = new WeakMap<DKGAgent, GraphsLeft>();
 
 /**
@@ -106,15 +107,16 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * another clear then stores it.
    */
   async noteUserLeftAllGraphs(this: DKGAgent): Promise<void> {
-    graphsLeft.set(this, { byWireId: new Map(), others: true });
     const row = { graph: REQUESTER_JOIN_STATE_GRAPH, subject: REQUESTER_JOIN_ALL_GRAPHS, predicate: REQUESTER_JOIN_STATE_LAST_CLEAR };
+    const clearing = this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
+      const { clears } = await readStoredWish(this.store);
+      await this.store.insert([{ ...row, object: `"${randomUUID()}"` }]);
+      for (const clear of clears) await deleteByPatternWithoutCount(this.store, { ...row, object: `"${clear}"` });
+      await this.store.flush?.();
+    });
+    graphsLeft.set(this, { byWireId: new Map(), clearing: clearing.catch(() => undefined) });
     try {
-      await this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
-        const { clears } = await readStoredWish(this.store);
-        await this.store.insert([{ ...row, object: `"${randomUUID()}"` }]);
-        for (const clear of clears) await deleteByPatternWithoutCount(this.store, { ...row, object: `"${clear}"` });
-        await this.store.flush?.();
-      });
+      await clearing;
     } catch (error) {
       throw new Error('clearContextGraphSubscriptions: could not store that the user left every context graph '
         + `(${error instanceof Error ? error.message : String(error)}); after a restart, a late approval of a join request `
@@ -140,7 +142,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   knownGraphLeft(this: DKGAgent, contextGraphId: string): boolean | undefined {
     const known = graphsLeft.get(this);
     const wireId = known && this.wireIdOfGraph(contextGraphId);
-    return (wireId === undefined ? undefined : known?.byWireId.get(wireId)) ?? known?.others;
+    return (wireId === undefined ? undefined : known?.byWireId.get(wireId)) ?? (known?.clearing && true);
   }
 
   /** Whether there was something to store, and it is. Only for a write in the lane of `REQUESTER_JOIN_STATE_GRAPH`. */
@@ -167,6 +169,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * a request of an earlier version, which stored nothing of this.
    */
   async readGraphWish(this: DKGAgent, contextGraphId: string): Promise<GraphWish> {
+    await graphsLeft.get(this)?.clearing; // What the user asks for after a clear must not be stored with an id from before it.
     const { lastClear, wantedSince: ofGraph } = await readStoredWish(this.store, this.wireIdOfGraph(contextGraphId));
     const known = () => this.knownGraphLeft(contextGraphId);
     return {

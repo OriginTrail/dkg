@@ -13,7 +13,7 @@ import {
   requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LAST_CLEAR, REQUESTER_JOIN_STATE_WANTED_SINCE,
 } from '../src/requester-join-state-record.js';
 import {
-  joinState, messengerOf, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach,
+  joinState, messengerOf, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -404,6 +404,50 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     for (const graph of [active, ended]) expect(await approve(graph)).toEqual({ kind: 'withdrawn' });
   }, 90_000);
 
+  it.each([
+    ['before its id is there', 'insert'], ['before the one of the clear before is gone', 'deleteByPatternWithoutCount'],
+  ] as const)('counts a request that the user makes by hand after a clear that is still being stored, %s', async (_when, write) => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let { agent, address, wallet, dataDir } = await startNode('Member', chain, saved);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    await agent.clearContextGraphSubscriptions(); // So there is an earlier one.
+    const store = Reflect.get(agent, 'store') as TripleStore & Required<Pick<TripleStore, 'update' | 'deleteByPatternWithoutCount'>>;
+    const run = store[write].bind(store) as (...args: unknown[]) => Promise<never>;
+    let release!: () => void;
+    const isReleased = new Promise<void>((resolve) => { release = resolve; });
+    const held = vi.fn();
+    vi.spyOn(store, write).mockImplementation(async (...args: unknown[]) => {
+      if (JSON.stringify(args).includes(REQUESTER_JOIN_STATE_LAST_CLEAR)) {
+        held();
+        await isReleased;
+      }
+      return run(...args);
+    });
+    const clearing = agent.clearContextGraphSubscriptions();
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
+    // A request that did not wait for the clear would be written only once that, and that the user asked, are through.
+    const update = store.update.bind(store);
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      release();
+      await clearing;
+      await agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
+      return update(...args);
+    });
+    vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValueOnce({ delivered: false, error: 'out of reach' });
+    const asking = agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, 'curator');
+    await Promise.race([asking, sleep(500)]);
+    release();
+    await clearing;
+    expect(await asking).toMatchObject({ queued: true });
+    const { requestGeneration } = (await joinState(agent, graph, address))!;
+    expect(await startAutomatic(agent, graph, address, requestGeneration, 'curator')).toMatchObject({ kind: 'started' });
+    await agent.stop();
+    ({ agent } = await startNode('Member', chain, { wallet, dataDir, ...saved }));
+    expect(await startAutomatic(agent, graph, address, requestGeneration, 'curator')).toMatchObject({ kind: 'started' });
+    expect(await agent.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+  }, 60_000);
+
   it.each(['first', 'last'] as const)('counts a graph as left when the write of that stopped halfway, whichever value the store returns %s', async (place) => {
     const chain = sharedChain();
     const saved = savedRows();
@@ -442,6 +486,7 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
   it.each([
     ['leaves it', 'withdrawn'], ['clears all subscriptions', 'withdrawn'], ['leaves it, and subscribes it again', 'approved'],
     ['leaves it, and asks for it by hand again', 'approved'], ['clears all subscriptions, and asks for it by hand again', 'approved'],
+    ['clears all subscriptions, and comes back to it by the hash of its name', 'approved'],
     ['clears all subscriptions, with a request of an earlier version', 'withdrawn'],
     ['leaves it, right before a request by hand goes on record', 'not asked'],
   ] as const)('does not take a subscription that the node starts for the choice of a user who %s', async (does, kind) => {
@@ -483,6 +528,9 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     }
     if (does.endsWith('by hand again')) expect(await askByHand(member.agent)).toMatchObject({ queued: true });
     if (does.endsWith('subscribes it again')) member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    if (does.endsWith('hash of its name')) {
+      member.agent.subscribeToContextGraph(member.agent.contextGraphWireId(graph), { syncMode: 'on-demand' });
+    }
     for (const isRestarted of [false, true]) {
       if (isRestarted) {
         await member.agent.stop();

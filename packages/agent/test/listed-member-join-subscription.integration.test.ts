@@ -8,7 +8,7 @@ import { SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 import type { ContextGraphSubscriptionRecord } from '../src/index.js';
 import {
-  aMinuteLater, answerOf, connect, eventually, intentsOf, isApproved, joinMessagesOf, joinState, privateGraph,
+  aMinuteLater, answerOf, connect, encoded, eventually, intentsOf, isApproved, joinMessagesOf, joinState, logOf, messengerOf, privateGraph,
   received, savedRows, share, sharedChain, startNode, stopNodesAfterEach, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
@@ -190,6 +190,33 @@ describe("the user's subscription, across a join the node does by itself", () =>
     expect(await eventually(() => after.agent.hasConfirmedMetaState(contextGraphId), Boolean, 40_000)).toBe(true);
     expect(await joinState(after.agent, contextGraphId, after.address)).toMatchObject({ status: 'approved' });
   }, 120_000);
+
+  it('sends the user\'s request again only once they come back to a graph that they left, and that the node has subscribed since', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const { agent, address } = await startNode('Member', chain);
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, { allowedAgents: [address] });
+    const { peerId } = curator.agent;
+    vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValueOnce({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    await agent.forwardJoinRequest(contextGraphId, await agent.signJoinRequest(contextGraphId, address), undefined, peerId);
+    agent.unsubscribeFromContextGraph(contextGraphId);
+    await connect(agent, curator.agent);
+    aMinuteLater();
+    const requests = joinMessagesOf(agent);
+    const before = requests().length;
+    const joined = vi.spyOn(agent, 'forwardAutomaticJoinRequest');
+    const said = logOf(agent, contextGraphId);
+    // As a Core does for a graph that it finds on chain.
+    agent.startContextGraphSubscription(contextGraphId, { onChainId, syncMode: 'always-on' });
+    expect(await answerOf(joined)).toEqual({ kind: 'left' });
+    await eventually(said, (messages) => messages.some((message) => message.includes('its user has left it since')));
+    expect(requests()).toHaveLength(before);
+    expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: 'pending', origin: 'manual' });
+
+    agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    expect(await eventually(() => joinState(agent, contextGraphId, address), isApproved, 40_000)).toMatchObject({ origin: 'manual-retry' });
+    expect(requests()).toHaveLength(before + 1);
+  }, 90_000);
 
   it('leaves a subscription alone that the node starts by itself after the user has left the graph beside an approval', async () => {
     const chain = sharedChain();
