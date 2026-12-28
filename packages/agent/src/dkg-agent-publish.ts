@@ -18,6 +18,7 @@ import { isTransientInventorySignerFailure } from './internal/promote/share-inve
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
 import { clearSharedCopyAfterConfirmedUpdate, noteVersionBesideNewerContent, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
+import { keepPrivatePartOfDraft } from './internal/draft-beside-update.js';
 import { NoDraftLeft, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
 import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
@@ -2166,13 +2167,10 @@ export class PublishMethods extends DKGAgentBase {
     // that same-job retry validates. Direct updates still stage fresh content.
     const queuedOperation = opts?.[INTERNAL_QUEUED_UPDATE_OPERATION];
     if (!queuedOperation) {
-      const graphManager = new GraphManager(this.store);
-      const updatePrivateStore = new PrivateContentStore(this.store, graphManager);
+      const updatePrivateStore = new PrivateContentStore(this.store, new GraphManager(this.store));
+      if (isDirect) await keepPrivatePartOfDraft(this, updatePrivateStore, contextGraphId, updateScope, opts?.subGraphName);
       await updatePrivateStore.replaceKnowledgeAssetPrivateTriples(
-        contextGraphId,
-        updateScope,
-        canonicalParts.privateQuads,
-        opts?.subGraphName,
+        contextGraphId, updateScope, canonicalParts.privateQuads, opts?.subGraphName,
       );
     }
     // Stage a direct update, or validate the existing queued snapshot, before

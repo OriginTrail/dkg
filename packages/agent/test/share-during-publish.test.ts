@@ -1,6 +1,6 @@
 import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationReceipt, type CanonicalFinalizationReceiptReadOptions, type CanonicalFinalizationReceiptResolution, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
-import { MemoryLayer, TypedEventBus, buildUpdateAuthorAttestationTypedData, createGraphKnowledgeAssetScope, createOperationContext, knowledgeAssetLayerGraphUri, startWriteAnswerDeadline, withWriteAnswerClock } from '@origintrail-official/dkg-core';
-import { TripleStoreAsyncLiftPublisher, generateGraphKnowledgeAssetMetadata, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
+import { MemoryLayer, TypedEventBus, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, decodeAccessResponse, ed25519Sign, encodeAccessRequest, generateEd25519Keypair, knowledgeAssetLayerGraphUri, startWriteAnswerDeadline, withWriteAnswerClock } from '@origintrail-official/dkg-core';
+import { AccessHandler, TripleStoreAsyncLiftPublisher, generateGraphKnowledgeAssetMetadata, resolveKnowledgeAssetWorkspaceHead, type UpdateOptions } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -152,12 +152,12 @@ describe('content that is shared while a publish of the same asset is open', () 
     return agent;
   }
   /** `/api/update` with this content, signed by the asset's owner. */
-  async function directUpdate(agent: DKGAgent, kaId: bigint, label: string) {
+  async function directUpdate(agent: DKGAgent, kaId: bigint, label: string, withPrivatePart = true, access: Pick<UpdateOptions, 'accessPolicy' | 'allowedPeers'> = {}) {
     const quad = (predicate: string, object: string): Quad => ({ subject: 'urn:asset', predicate, object: `"${object}"`, graph: '' });
     const send = async (root: Uint8Array) => {
       const typed = buildUpdateAuthorAttestationTypedData({ chainId: 31337n, kav10Address: contract, kaId, newMerkleRoot: root, authorAddress: wallet.address, schemeVersion: 1 });
       const signature = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
-      return agent.update(kaId, contextGraphId, [quad('urn:label', label)], [quad('urn:secret', `secret ${label}`)], { precomputedUpdateAttestation: {
+      return agent.update(kaId, contextGraphId, [quad('urn:label', label)], withPrivatePart ? [quad('urn:secret', `secret ${label}`)] : [], { ...access, precomputedUpdateAttestation: {
         expectedNewMerkleRoot: root, authorAddress: wallet.address, schemeVersion: 1,
         signature: { r: ethers.getBytes(signature.r), vs: ethers.getBytes(signature.yParityAndS) } } });
     };
@@ -308,6 +308,160 @@ describe('content that is shared while a publish of the same asset is open', () 
     expect(await intent(agent)).toMatchObject({ kaUal: ual, assertionVersion: '3' });
     expect(await secretsOf(ual!, '2')).toEqual(['"secret sent"']);
     await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).resolves.toMatchObject({ status: 'confirmed' });
+  });
+
+  describe('beside a draft of its next version, a direct update', () => {
+    const finalize = (agent: DKGAgent) => agent.assertion.finalize(contextGraphId, name, { authorAgentAddress: wallet.address });
+    const drafts = {
+      'that is only written': (agent: DKGAgent) => edit(agent, 'new', 'vm'),
+      'that is finalized': async (agent: DKGAgent) => { await edit(agent, 'new', 'vm'); await finalize(agent); },
+      'that is finalized and has only a private part': async (agent: DKGAgent) => {
+        await agent.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
+        await agent.assertion.discard(contextGraphId, name);
+        await agent.assertion.create(contextGraphId, name);
+        await agent.assertion.write(contextGraphId, name, { private: { '@id': 'urn:asset', 'urn:secret': 'secret new' } } as never);
+        await finalize(agent);
+      },
+      'that was shared, changed and finalized again': async (agent: DKGAgent) => {
+        await edit(agent, 'old', 'vm');
+        await share(agent);
+        await edit(agent, 'new');
+        await finalize(agent);
+      },
+    };
+    async function besideDraft(draft: keyof typeof drafts) {
+      const agent = await publishedFirst();
+      const { reservedUal: ual, kaNumber } = (await history(agent))!;
+      await drafts[draft](agent);
+      return { agent, ual: ual!, kaId: BigInt(wallet.address) << 96n | BigInt(kaNumber!) };
+    }
+
+    describe.each(Object.keys(drafts) as (keyof typeof drafts)[])('%s', (draft) => {
+      it.each([true, false])('leaves its private part alone (the update has one: %s)', async (withPrivatePart) => {
+        const { agent, ual, kaId } = await besideDraft(draft);
+        await expect(directUpdate(agent, kaId, 'sent', withPrivatePart)).resolves.toMatchObject({ status: 'confirmed' });
+        expect(await secretsOf(ual, '2')).toEqual(withPrivatePart ? ['"secret sent"'] : []);
+
+        await expectShared(agent, ual, '3');
+        await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).resolves.toMatchObject({ status: 'confirmed' });
+        expect(await secretsOf(ual, '2')).toEqual(withPrivatePart ? ['"secret sent"'] : []);
+        expect(await secretsOf(ual, '3')).toEqual(['"secret new"']);
+      });
+    });
+
+    /** Where the private part of the draft is, whatever its place is called. */
+    async function placesOfDraft(ual: string) {
+      const found = await store.query('SELECT ?g WHERE { GRAPH ?g { ?s <urn:secret> "secret new" } } ORDER BY ?g');
+      return (found.type === 'bindings' ? found.bindings : []).map(({ g }) => g!.split('/_private/')[1]!.replace(ual.split('/').slice(-2).join('/'), 'asset'));
+    }
+    const ofDraft = `_working_memory/${wallet.address.toLowerCase()}:${name}`;
+
+    it('moves it to the place of open drafts, where it is until the draft is shared, finalized again or discarded', async () => {
+      const { agent, ual, kaId } = await besideDraft('that is finalized');
+      expect(await placesOfDraft(ual)).toEqual(['asset/assertions/2']);
+      await directUpdate(agent, kaId, 'sent');
+      expect(await placesOfDraft(ual)).toEqual([ofDraft]);
+      await expect(write(agent, 'more')).rejects.toMatchObject({ code: 'KA_ASSERTION_ALREADY_FINALIZED' });
+      await expect(finalize(agent)).resolves.toMatchObject({ assertionVersion: '3', privateTripleCount: 1 });
+      expect(await placesOfDraft(ual)).toEqual(['asset/assertions/3']);
+      // The next update takes that number as well.
+      await directUpdate(agent, kaId, 'sent again');
+      expect(await placesOfDraft(ual)).toEqual([ofDraft]);
+      expect(await secretsOf(ual, '3')).toEqual(['"secret sent again"']);
+      await agent.assertion.discard(contextGraphId, name);
+      expect(await placesOfDraft(ual)).toEqual([]);
+      expect(await secretsOf(ual, '2')).toEqual(['"secret sent"']);
+    });
+
+    it('that is refused before it is sent, and then repeated, leaves the draft complete each time', async () => {
+      const { agent, ual, kaId } = await besideDraft('that is finalized');
+      const send = vi.spyOn(chain, 'send').mockRejectedValue(new Error('not enough funds'));
+      await expect(directUpdate(agent, kaId, 'refused')).rejects.toThrow('not enough funds');
+      await expect(directUpdate(agent, kaId, 'refused again')).rejects.toThrow('not enough funds');
+      expect(await placesOfDraft(ual)).toEqual([ofDraft]);
+      send.mockRestore();
+      await expectShared(agent, ual, '2');
+      await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).resolves.toMatchObject({ status: 'confirmed' });
+      expect(await secretsOf(ual, '2')).toEqual(['"secret new"']);
+    });
+
+    it('waits for a finalize that has begun, and keeps what that finalizes', async () => {
+      const { agent, ual, kaId } = await besideDraft('that is only written');
+      const materialize = agent.publisher.materializeCanonicalWorkingMemory.bind(agent.publisher);
+      let updated: Promise<unknown> | undefined;
+      vi.spyOn(agent.publisher, 'materializeCanonicalWorkingMemory').mockImplementationOnce(async (...input) => {
+        updated = directUpdate(agent, kaId, 'sent');
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(chain.sent).toHaveLength(1);
+        return materialize(...input);
+      });
+      await expect(finalize(agent)).resolves.toMatchObject({ assertionVersion: '2' });
+      await expect(updated).resolves.toMatchObject({ status: 'confirmed' });
+      expect(await secretsOf(ual, '2')).toEqual(['"secret sent"']);
+      await expectShared(agent, ual, '3');
+    });
+
+    it('is not sent when the private part of the draft cannot be kept', async () => {
+      const { agent, ual, kaId } = await besideDraft('that is finalized');
+      vi.spyOn(PrivateContentStore.prototype, 'storeKnowledgeAssetPrivateDraftTriples').mockRejectedValue(new Error('the disk is full'));
+      await expect(directUpdate(agent, kaId, 'sent')).rejects.toThrow('the disk is full');
+      expect(chain.sent).toHaveLength(1);
+      expect(await secretsOf(ual, '2')).toEqual(['"secret new"']);
+    });
+
+    describe('with access settings of its own', () => {
+      /** What `peerId` gets when it asks for the private part of the asset: of the shared version, else of the published one. */
+      async function readBy(peerId: string, kaUal: string) {
+        await store.insert([{ graph: contextGraphMetaUri(contextGraphId), subject: `did:dkg:context-graph:${contextGraphId}`,
+          predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'http://dkg.io/ontology/ContextGraph' }]);
+        const { publicKey, secretKey } = await generateEd25519Keypair();
+        const answer = decodeAccessResponse(await new AccessHandler(store, new TypedEventBus()).handler(encodeAccessRequest({
+          kaUal, requesterPeerId: peerId, paymentProof: new Uint8Array(0), requesterPublicKey: publicKey,
+          requesterSignature: await ed25519Sign(new TextEncoder().encode(kaUal), secretKey),
+        }), peerId as never));
+        return answer.granted ? /"(.*)"/.exec(new TextDecoder().decode(answer.nquads))?.[1] : 'refused';
+      }
+
+      it.each([
+        ['ownerOnly', {}, ['refused', 'refused']],
+        ['allowList', { allowedPeers: ['friend'] }, ['secret sent', 'refused']],
+        ['public', {}, ['secret sent', 'secret sent']],
+      ] as const)('(%s) lets nobody read the draft before that is shared', async (accessPolicy, peers, answers) => {
+        const { agent, ual, kaId } = await besideDraft('that is finalized');
+        await directUpdate(agent, kaId, 'sent', true, { accessPolicy, ...peers } as never);
+        expect([await readBy('friend', ual), await readBy('stranger', ual), await readBy('peer', ual)])
+          .toEqual([...answers, accessPolicy === 'allowList' ? 'refused' : 'secret sent']);
+        await finalize(agent);
+        expect([await readBy('friend', ual), await readBy('stranger', ual)]).toEqual(answers);
+      });
+
+      it('that is refused before it is sent does not open the draft that takes the number', async () => {
+        const { agent, ual, kaId } = await besideDraft('that is finalized');
+        const send = vi.spyOn(chain, 'send').mockRejectedValue(new Error('not enough funds'));
+        await expect(directUpdate(agent, kaId, 'sent', true, { accessPolicy: 'public' })).rejects.toThrow('not enough funds');
+        send.mockRestore();
+        await finalize(agent);
+        expect(await readBy('stranger', ual)).toBe('refused');
+        await expectShared(agent, ual, '2');
+        await agent.publishFromFinalizedAssertion(contextGraphId, name);
+        expect([await readBy('stranger', ual), await readBy('peer', ual)]).toEqual(['refused', 'secret new']);
+      });
+
+      it.each([
+        ['that is only written', 'allowList', { allowedPeers: ['friend'] }, ['secret new', 'refused']],
+        ['that is finalized', 'allowList', { allowedPeers: ['friend'] }, ['secret new', 'refused']],
+        ['that is only written', 'ownerOnly', {}, ['refused', 'refused']],
+        ['that is finalized', 'ownerOnly', {}, ['refused', 'refused']],
+        ['that is only written', 'public', {}, ['secret new', 'secret new']],
+        ['that is finalized', 'public', {}, ['secret new', 'secret new']],
+      ] as const)('passes them on to a draft %s once that is published after it, as every version does to the next (%s)', async (draft, accessPolicy, peers, answers) => {
+        const { agent, ual, kaId } = await besideDraft(draft);
+        await directUpdate(agent, kaId, 'sent', true, { accessPolicy, ...peers } as never);
+        await expectShared(agent, ual, '3');
+        await agent.publishFromFinalizedAssertion(contextGraphId, name);
+        expect([await readBy('friend', ual), await readBy('stranger', ual)]).toEqual(answers);
+      });
+    });
   });
 
   it.each([[2, true], [20, true], [2, false]])('succeeds for each of %i calls that wait together (with a public part: %s)', async (calls, withPublicPart) => {
