@@ -74,10 +74,15 @@ describe.each([
       for (const { address } of [first, second]) expect(failure!.message).toContain(address);
       expect(failure!.message).not.toContain(`agent ${owner.address}`);
       expect(failure!.message).toContain('POST /api/context-graph/invite');
+      expect(failure!.message).toContain('sends its join request again (dkg context-graph request-join)');
     }
 
     for (const { agent } of [first, second]) await owner.agent.inviteToContextGraph(id, agent.peerId, owner.address);
-    await copyList();
+    // As the message says: a member's node takes the new list over once its agent asks to join again.
+    for (const { agent, address } of [first, second]) {
+      await agent.forwardJoinRequest(id, await agent.signJoinRequest(id, address), 'member', owner.agent.peerId);
+      expect(await eventually(() => agent.getContextGraphAllowedPeers(id), (list) => list?.length === 3, 30_000)).toHaveLength(3);
+    }
     if (catalog) await owner.agent.assertion.promote(id, 'report');
     else await shareText(owner.agent, id, 'next', 'the next one');
     for (const member of [first, second]) {

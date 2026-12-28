@@ -32,7 +32,9 @@ export class ContextGraphNodeListIncompleteError extends Error {
       + (one ? `${input.member} ${agents[0]}` : `each of the ${input.member}s ${agents.join(', ')}`)
       + ' has no recipient key advertised by a peer in the context graph allowlist.'
       + ` The owner of the context graph adds ${one ? 'the node of this member' : 'a node of each of these members'}`
-      + ' with an invitation by node id (POST /api/context-graph/invite with contextGraphId and peerId). Then share again.',
+      + ' with an invitation by node id (POST /api/context-graph/invite with contextGraphId and peerId).'
+      + ' After it, each member that has already joined sends its join request again (dkg context-graph request-join),'
+      + ' which needs no approval: its node takes the new list over then. After that, share again.',
       input.cause === undefined ? undefined : { cause: input.cause },
     );
     this.name = 'ContextGraphNodeListIncompleteError';
