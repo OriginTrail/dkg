@@ -70,6 +70,22 @@ async function keepsWithStored(agent: object, ids: Iterable<string>): Promise<(i
   return stored === undefined ? keeps : id => keeps(id) || stored.has(id);
 }
 
+const MAX_UNDECLARED_NAMES = 4_096;
+const undeclaredNames = new WeakMap<object, BoundedLruCache<string, true>>();
+
+/**
+ * Whether the store declares a context graph with this id. Memory has a row for a graph that this
+ * node creates, follows or leaves, so a name that the store did not declare is looked up only once.
+ */
+async function isDeclaredInStore(agent: object, contextGraphId: string): Promise<boolean> {
+  let undeclared = undeclaredNames.get(agent);
+  if (undeclared === undefined) undeclaredNames.set(agent, undeclared = new BoundedLruCache(MAX_UNDECLARED_NAMES));
+  if (undeclared.get(contextGraphId)) return false;
+  if (await isKnownContextGraphUri(stateOf(agent).store, contextGraphDataGraphUri(contextGraphId))) return true;
+  undeclared.set(contextGraphId, true);
+  return false;
+}
+
 function* prefixesOf(name: string): Iterable<string> {
   for (let end = name.indexOf('/'); end >= 0; end = name.indexOf('/', end + 1)) yield name.slice(0, end);
   yield name;
@@ -91,27 +107,17 @@ export async function resolveForeignSubGraphOwner(
   return foreignSubGraphOwner(contextGraphId, subGraphName, await keepsWithStored(agent, [name]));
 }
 
-const MAX_UNDECLARED_NAMES = 4_096;
-const undeclaredNames = new WeakMap<object, BoundedLruCache<string, true>>();
-
 /**
  * Whether `<contextGraphId>/<subGraphName>` is read through its own id only, because it is another
- * context graph here. Memory has a row for a graph that this node creates, follows or leaves. One
- * that only the store declares is looked up once for a name, and after that memory decides.
+ * context graph here.
  */
 export async function readsForeignSubGraph(
   agent: object, contextGraphId: string, subGraphName: string | null | undefined,
 ): Promise<boolean> {
   // Names that can't be a sub-graph's are refused where the query is checked.
   if (!subGraphName || !validateSubGraphName(subGraphName).valid || !validateContextGraphId(contextGraphId).valid) return false;
-  if (await resolveForeignSubGraphOwner(agent, contextGraphId, subGraphName) !== undefined) return true;
-  const name = `${contextGraphId}/${subGraphName}`;
-  let undeclared = undeclaredNames.get(agent);
-  if (undeclared === undefined) undeclaredNames.set(agent, undeclared = new BoundedLruCache(MAX_UNDECLARED_NAMES));
-  if (undeclared.get(name)) return false;
-  if (await isKnownContextGraphUri(stateOf(agent).store, contextGraphDataGraphUri(name))) return true;
-  undeclared.set(name, true);
-  return false;
+  return await resolveForeignSubGraphOwner(agent, contextGraphId, subGraphName) !== undefined
+    || await isDeclaredInStore(agent, `${contextGraphId}/${subGraphName}`);
 }
 
 /** What an id that lies under a kept context graph names: that graph, and whether a sub-graph of it. */
@@ -123,7 +129,7 @@ export interface GoverningContextGraph {
 
 /**
  * The kept context graph whose policy governs an id that is not kept itself, or `undefined` when
- * the id stands for itself: it is kept, or lies under no kept context graph.
+ * the id stands for itself: it is kept or declared here, or lies under no kept context graph.
  */
 export async function resolveGoverningContextGraph(
   agent: object, contextGraphId: string,
@@ -132,10 +138,10 @@ export async function resolveGoverningContextGraph(
   const owner = owningContextGraphId(contextGraphId, await keepsWithStored(agent, prefixesOf(contextGraphId)));
   if (owner === undefined || owner === contextGraphId) return undefined;
   const segments = contextGraphId.slice(owner.length + 1).split('/');
-  return {
-    contextGraphId: owner,
-    namesSubGraph: segments.every(segment => !segment.startsWith('_') && segment !== 'assertion' && segment !== 'draft'),
-  };
+  const namesSubGraph = segments.every(segment => !segment.startsWith('_') && segment !== 'assertion' && segment !== 'draft');
+  // A graph that only the store still declares keeps its own policy.
+  if (namesSubGraph && await isDeclaredInStore(agent, contextGraphId)) return undefined;
+  return { contextGraphId: owner, namesSubGraph };
 }
 
 function* knownIds(agent: object): Iterable<string> {

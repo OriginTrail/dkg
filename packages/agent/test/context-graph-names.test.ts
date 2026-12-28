@@ -150,6 +150,20 @@ describe('the context graph that owns a stored name', () => {
       await expect(read(node, sparql, { ...options, contextGraphId: PARENT, subGraphName: 'drafts', callerAgentAddress: OTHER })).resolves.toEqual([]);
     });
 
+    it('reads a graph that only the store declares under its own policy', async () => {
+      const node = await start();
+      await keepPublic(node, PARENT);
+      const uri = contextGraphDataGraphUri(CHILD);
+      const fact = (predicate: string, object: string) => ({ subject: uri, predicate, object, graph: `${uri}/_meta` });
+      await node.store.insert([
+        marker('urn:names:child:0', uri),
+        fact(DKG_ONTOLOGY.RDF_TYPE, DKG_ONTOLOGY.DKG_CONTEXT_GRAPH), fact(DKG_ONTOLOGY.DKG_ACCESS_POLICY, '"private"'),
+        fact(DKG_ONTOLOGY.DKG_ALLOWED_AGENT, `"${OWNER}"`),
+      ]);
+      await expect(read(node, SELECT, { contextGraphId: CHILD, callerAgentAddress: OTHER })).resolves.toEqual([]);
+      await expect(read(node, SELECT, { contextGraphId: CHILD, callerAgentAddress: OWNER })).resolves.toEqual(['urn:names:child:0']);
+    });
+
     it('looks the declaration of a sub-graph name up once, and sees a graph that is kept later', async () => {
       const node = await start();
       await keepPublic(node, PARENT);
@@ -173,6 +187,29 @@ describe('the context graph that owns a stored name', () => {
       await expect(read(node, SELECT, { contextGraphId: capitals, subGraphName: 'drafts', callerAgentAddress: OTHER })).resolves.toEqual(['urn:names:capitals']);
       await expect(read(node, SELECT, { contextGraphId: PARENT, subGraphName: 'drafts', callerAgentAddress: OTHER })).resolves.toEqual([]);
     });
+  });
+
+  it('starts again with both graphs of a saved pair, created or followed, and deletes neither', async () => {
+    const node = await start();
+    const followed = ['library', 'library/drafts'];
+    const saved = [PARENT, CHILD, ...followed].map(id => ({ id, name: id, subscribed: true, synced: true, metaSynced: true, syncScoped: true }));
+    const remove = vi.fn(async () => undefined);
+    const config = (node as unknown as { config: Record<string, unknown> }).config;
+    config.contextGraphSubscriptionStore = { loadAll: async () => saved, save: async () => undefined, delete: remove };
+    config.contextGraphMembershipStore = {
+      loadAll: async () => [PARENT, CHILD].map(contextGraphId => ({
+        contextGraphId, principalType: 'agent', principalId: OWNER, status: 'active', source: 'local-create', updatedAt: 1 })),
+      upsert: async () => undefined, delete: async () => undefined,
+    };
+    const authority = vi.spyOn(node, 'resolveContextGraphSubscriptionBootstrapAuthority');
+    await node.rehydrateContextGraphSubscriptions();
+
+    const asked = new Map(await Promise.all(authority.mock.calls.map(async ([id], i) =>
+      [id, (await authority.mock.results[i]!.value as { reason: string }).reason] as const)));
+    expect([...asked.keys()].sort()).toEqual(saved.map(({ id }) => id).sort());
+    expect([...asked.values()]).not.toContain('context-graph-not-held');
+    for (const { id } of saved) expect(node.keepsContextGraphLocally(id), id).toBe(true);
+    expect(remove).not.toHaveBeenCalled();
   });
 
   describe('named as an id', () => {
