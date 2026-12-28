@@ -3,7 +3,7 @@
 import { checkInitialize } from '../scripts/mcp-registry/initialize-check.mjs';
 import { assertRenderedFor, readReleaseTarget, renderServerJson } from '../scripts/mcp-registry/manifest.mjs';
 
-void checkInitialize({ command: 'npx', args: ['--yes', 'pkg@1.0.0'], env: { DKG_HOME: '/tmp' }, timeoutMs: 1_000 });
+void checkInitialize({ command: 'npx', args: ['--yes', 'pkg@1.0.0'], env: { DKG_HOME: '/tmp' }, cwd: '/tmp', timeoutMs: 1_000 });
 
 // @ts-expect-error misspelled option
 void checkInitialize({ command: 'npx', timeoutMS: 1_000 });
