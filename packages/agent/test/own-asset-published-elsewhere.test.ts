@@ -296,7 +296,7 @@ describe('an own asset that another node publishes', () => {
   const running: [string, (node: Node, version: Seal, publish: () => Promise<unknown>) => Promise<unknown>][] = [
     ['a publish', (node, _version, publish) => whileOwnPublishRuns(node.agent, assertionLifecycleWriteLockKey(CG, NAME, AUTHOR), publish)],
     ['a joinable publish', (node, version, publish) => onePublishAtATime(node.agent, undefined, async claim => {
-      await null; // It reads the seal first.
+      await Promise.resolve(); // It reads the seal first.
       claim({ ...version, assertionVersion: BigInt(version.assertionVersion) } as never);
       return publish();
     })],

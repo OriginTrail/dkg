@@ -48,9 +48,9 @@ export async function finishConfirmedPublish(
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
  * A publish that runs on this node records its own result, and must not find the lock taken for this: the asset is left
- * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also records its result, as
- * long as its transaction can still be mined: it has more to do than this. When it was not that transaction, whoever
- * finds out comes back here. What is kept of it stays.
+ * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also
+ * records its result, as long as its transaction can still be mined: it has more to do than this. When it was not that
+ * transaction, whoever finds out comes back here. What is kept of it stays.
  */
 export async function recordPublishElsewhere(
   host: PublishHost & {
