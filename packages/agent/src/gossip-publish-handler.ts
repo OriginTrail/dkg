@@ -153,6 +153,7 @@ export interface GossipPublishHandlerCallbacks {
    * standalone handlers fall back to an in-memory passive catalogue record.
    */
   recordDiscoveredContextGraph?: (id: string, metadata: ContextGraphDiscoveryMetadata) => void;
+  namesForeignStorage?: (id: string, subGraphName: string | undefined) => Promise<boolean>; // Stored under a name of another context graph?
   /**
    * Same semantics as `DKGAgent#hasConfirmedMetaState`: returns true when the
    * local store already has a trustworthy public announcement for this CG
@@ -296,6 +297,7 @@ export class GossipPublishHandler {
         return;
       }
 
+      if (await this.callbacks.namesForeignStorage?.(request.contextGraphId, request.subGraphName || undefined)) return this.log.warn(ctx, `Gossip: rejected publish for "${request.contextGraphId}": its graph name is not available in this context graph`);
       const graphManager = new GraphManager(this.store);
       await graphManager.ensureContextGraph(request.contextGraphId);
 

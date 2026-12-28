@@ -113,9 +113,19 @@ function* knownIds(agent: object): Iterable<string> {
   yield* state.localContextGraphProvenance?.localCreates?.() ?? [];
 }
 
+/** The other ids memory has a row for that lie around or inside this one, kept or not. */
+export function relatedContextGraphIds(agent: object, contextGraphId: string): ReadonlySet<string> {
+  const inside = `${contextGraphId}/`;
+  const related = new Set<string>();
+  for (const id of knownIds(agent)) {
+    if (id.startsWith(inside) || (contextGraphId.startsWith(id) && contextGraphId[id.length] === '/')) related.add(id);
+  }
+  return related;
+}
+
 /** The kept context graph whose stored names a new id would share, from memory. */
 export function keptContextGraphOverlap(agent: object, contextGraphId: string): ContextGraphNameOverlap | undefined {
-  return overlappingContextGraph(contextGraphId, knownIds(agent), keepsOf(agent));
+  return overlappingContextGraph(contextGraphId, relatedContextGraphIds(agent, contextGraphId), keepsOf(agent));
 }
 
 /** Whether `<contextGraphId>/<name…>` is in use here as a sub-graph: registered, or with stored graphs. */
@@ -127,26 +137,46 @@ export async function usesStoredName(agent: object, contextGraphId: string, stor
 }
 
 /**
- * The context graph that stands in the way of a new id, in either direction. A graph that was left
+ * The context graphs that stand in the way of a new id, in either direction. A graph that was left
  * counts while its data are stored. A graph whose id is only a wallet address does not stand in the
  * way of that wallet's `<address>/<name>` ids, except for names it already uses for sub-graphs.
  */
-export async function resolveContextGraphOverlap(
+export async function resolveContextGraphOverlaps(
   agent: object, contextGraphId: string,
-): Promise<ContextGraphNameOverlap | undefined> {
-  const around = `${contextGraphId}/`;
-  const related = new Set(prefixesOf(contextGraphId));
-  for (const id of knownIds(agent)) if (id.startsWith(around)) related.add(id);
-  const keeps = await keepsWithStored(agent, related);
-  const overlap = overlappingContextGraph(contextGraphId, related, keeps);
-  if (overlap?.relation !== 'inside' || !isWalletNamespaceId(overlap.keptId)) return overlap;
-  if (await usesStoredName(agent, overlap.keptId, contextGraphId)) return overlap;
-  return overlappingContextGraph(contextGraphId, related, id => id !== overlap.keptId && keeps(id));
+): Promise<ContextGraphNameOverlap[]> {
+  const related = relatedContextGraphIds(agent, contextGraphId);
+  if (related.size === 0) return [];
+  const keeps = await keepsWithStored(agent, [contextGraphId, ...related]);
+  const overlaps: ContextGraphNameOverlap[] = [];
+  const passed = new Set<string>();
+  for (;;) {
+    const overlap = overlappingContextGraph(contextGraphId, related, id => !passed.has(id) && keeps(id));
+    if (overlap === undefined) return overlaps;
+    passed.add(overlap.keptId);
+    if (overlap.relation === 'around' || !isWalletNamespaceId(overlap.keptId)
+      || await usesStoredName(agent, overlap.keptId, contextGraphId)) overlaps.push(overlap);
+  }
+}
+
+/** Whether a new id shares stored names with a context graph that is here already. */
+export async function overlapsContextGraph(agent: object, contextGraphId: string): Promise<boolean> {
+  return (await resolveContextGraphOverlaps(agent, contextGraphId)).length > 0;
+}
+
+/**
+ * Whether content that arrives for `<contextGraphId>[/<subGraphName>]` would be stored under a name
+ * that belongs to another context graph.
+ */
+export async function namesForeignStorage(
+  agent: object, contextGraphId: string, subGraphName: string | null | undefined,
+): Promise<boolean> {
+  return await resolveGoverningContextGraph(agent, contextGraphId) !== undefined
+    || await resolveForeignSubGraphOwner(agent, contextGraphId, subGraphName) !== undefined;
 }
 
 /** Refuse to create a context graph whose stored names another one here already has. */
 export async function assertContextGraphNameFree(agent: object, contextGraphId: string): Promise<void> {
-  if (await resolveContextGraphOverlap(agent, contextGraphId) !== undefined) {
+  if (await overlapsContextGraph(agent, contextGraphId)) {
     throw new Error(`Context graph "${contextGraphId}" already exists`);
   }
 }

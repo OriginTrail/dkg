@@ -28,6 +28,7 @@ import {
   isProtocolUnsupportedError,
 } from '@origintrail-official/dkg-core';
 
+import { refusesResolvedName } from './context-graph-auto-follow.js';
 import { rememberBounded } from './bounded-map.js';
 import { connectedPeersCoresFirst } from './connected-peers.js';
 import { conflictsWithOwnedContextGraphBinding } from './context-graph-chain-discovery-binding.js';
@@ -282,8 +283,9 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     contextGraphId: string,
   ): 'binding-conflict' | null {
     // Two different on-chain slots share this name commitment. Merging them
-    // would splice two graphs together.
+    // would splice two graphs together. Nor may a name become one that belongs to a graph kept here.
     return isBoundElsewhere(this.subscribedContextGraphs.get(contextGraphId), target.onChainId)
+      || refusesResolvedName(this, contextGraphId, target.onChainId, this.contextGraphNamePlaceholder(target.nameHash)?.subscription.subscribed !== true)
       ? 'binding-conflict'
       : null;
   }

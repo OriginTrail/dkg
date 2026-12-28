@@ -53,6 +53,9 @@ function notHeld(source: ContextGraphReadAuthorityDecision['source']): ContextGr
   return { outcome: 'denied', grantScope: 'none', source, reason: 'context-graph-not-held', metadataBootstrap: 'forbidden' };
 }
 
+/** The denial of an id whose stored names belong to another context graph. */
+export const CONTEXT_GRAPH_NOT_HELD: ContextGraphReadAuthorityDecision = Object.freeze(notHeld('legacy-local'));
+
 /**
  * Read authority for an id, taken from the context graph that owns its stored name. `<id>/<name>`
  * under a kept `<id>` is that graph's sub-graph, so its policy answers. An id that names a partition
@@ -65,5 +68,5 @@ export async function resolveOwnerReadAuthority(
 ): Promise<ContextGraphReadAuthorityDecision> {
   const governing = await resolveGoverningContextGraph(agent, contextGraphId);
   if (governing === undefined) return resolve(contextGraphId);
-  return governing.namesSubGraph ? resolve(governing.contextGraphId) : notHeld('legacy-local');
+  return governing.namesSubGraph ? resolve(governing.contextGraphId) : CONTEXT_GRAPH_NOT_HELD;
 }

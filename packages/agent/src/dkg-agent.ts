@@ -1,4 +1,5 @@
 import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
+import { followDiscoveredContextGraph, isHeldBack, needsFollowCheck } from './context-graph-auto-follow.js';
 import { resolveForeignSubGraphOwner } from './context-graph-names.js';
 import { releaseSyncScheduler } from './sync/backpressure.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
@@ -1949,6 +1950,9 @@ export class DKGAgent extends DKGAgentBase {
       existing, metadata, this.contextGraphSubscriptionDormancyById.get(contextGraphId),
     );
     if (next === existing) return existing;
+    const followsByItself = (this.config.nodeRole ?? 'edge') === 'core' && options.allowCoreCompatibilityActivation !== false;
+    const needsCheck = followsByItself && (!existing || isHeldBack(this, contextGraphId, existing))
+      && needsFollowCheck(this, contextGraphId);
 
     const invalidExplicitOnChainId = metadata.onChainId !== undefined
       && authoritativeOnChainId === undefined;
@@ -1967,19 +1971,18 @@ export class DKGAgent extends DKGAgentBase {
     // Only an admitted member/host's enrichment belongs in durable state.
     const persistEnrichment = options.persist !== false
       && (existing?.subscribed === true || existing?.coreHosted === true);
-    this.setContextGraphSubscription(contextGraphId, next, { persist: persistEnrichment });
+    // An id that must be checked first does not take over the hosting of its name-hash row either.
+    this.setContextGraphSubscription(contextGraphId, next, { persist: persistEnrichment, deferWireAdoption: needsCheck || undefined });
 
-    if (
-      !existing
-      && (this.config.nodeRole ?? 'edge') === 'core'
-      && options.allowCoreCompatibilityActivation !== false
-    ) {
-      this.subscribeToContextGraph(contextGraphId, {
-        activity: false,
-        trackSyncScope: options.trackSyncScope,
-        persist: options.persist,
-        syncMode: 'always-on',
-      });
+    if (followsByItself && (!existing || needsCheck)) {
+      followDiscoveredContextGraph(this, contextGraphId, metadata, needsCheck, ({ persist }) => {
+        this.subscribeToContextGraph(contextGraphId, {
+          activity: false,
+          trackSyncScope: options.trackSyncScope,
+          persist,
+          syncMode: 'always-on',
+        });
+      }, { persist: options.persist });
     }
 
     return this.subscribedContextGraphs.get(contextGraphId) ?? next;
