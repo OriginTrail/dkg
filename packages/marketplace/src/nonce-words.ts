@@ -53,18 +53,21 @@ export const nonceCounts = (evidence: SettlementRead['evidence'], seenToLand: bo
 
 /**
  * What budgets of a subscription have left at a settlement read's block, and which calls landed by it, as their nonces say.
- * The two are asked for at once, and this ends once both have, whatever came of either: a read that ended with the first
- * failure would leave words to be asked for after it, and one of those may show that the block changed. What a failure of
- * either means is its caller's to say.
+ * The two are asked for at once, and this ends once every balance and the nonces have come or failed: a read that ended with
+ * the first failure would leave words to be asked for after it, and one of those may show that the block changed. Of several
+ * balances that fail, the one listed first says why. What a failure of either means is its caller's to say.
  */
 export async function leftAndLanded(
   reader: Pick<SettlementView, 'budgetLeft' | 'nonceWord'>, subscriptionId: string, budgets: readonly number[], calls: readonly NoncedCall[],
 ): Promise<{ left: PromiseSettledResult<bigint[]>; landed: PromiseSettledResult<Set<string>> }> {
-  const asked = budgets.map((index) => reader.budgetLeft(subscriptionId, index));
-  // Handled from the start: one may fail while nonces are still asked for.
-  void Promise.allSettled(asked);
-  const [landed] = await Promise.allSettled([usedCalls(reader, calls)]);
-  // Only now: of those that failed by then, the one listed first says why.
-  const [left] = await Promise.allSettled([Promise.all(asked)]);
-  return { left, landed };
+  const [balances, [landed]] = await Promise.all([
+    Promise.allSettled(budgets.map((index) => reader.budgetLeft(subscriptionId, index))),
+    Promise.allSettled([usedCalls(reader, calls)]),
+  ]);
+  const value: bigint[] = [];
+  for (const balance of balances) {
+    if (balance.status === 'rejected') return { left: balance, landed };
+    value.push(balance.value);
+  }
+  return { left: { status: 'fulfilled', value }, landed };
 }

@@ -61,19 +61,22 @@ describe('what budgets have left, and which calls landed', () => {
     expect(await both).toEqual({ left: { status: 'fulfilled', value: [11n, 10n] }, landed: LANDED });
   });
 
-  it('are both told where a balance does not come: every word is asked for all the same', async () => {
+  it('are both told where a balance does not come: every word is asked for all the same, and the other balance waited for', async () => {
     const { asked, answer, both, isOver, words } = reading();
     answer('left 0').fails(gone);
-    expect([await isOver(), await words(0, 3), asked.at(-1), await words(4, 4)]).toEqual([false, false, 'word 4', true]);
+    expect([await isOver(), await words(0, 3), asked.at(-1), await words(4, 4)]).toEqual([false, false, 'word 4', false]);
+    answer('left 1').with(11n);
+    expect(await isOver()).toBe(true);
     expect(await both).toEqual({ left: { status: 'rejected', reason: gone }, landed: LANDED });
   });
 
-  it('tell why the balance listed first did not come, where two had failed by the time the nonces were in', async () => {
+  it.each([['left 0', 'left 1'], ['left 1', 'left 0']])('tell why the balance listed first did not come, where two do not: %s fails, then the nonces come, then %s fails', async (first, last) => {
     const { answer, both, isOver, words } = reading();
-    answer('left 0').fails(gone);
-    expect(await isOver()).toBe(false);
-    answer('left 1').fails(refused);
-    expect([await words(0, 3), await words(4, 4)]).toEqual([false, true]);
+    const fail = (name: string) => answer(name).fails(name === 'left 1' ? refused : gone);
+    fail(first);
+    expect([await words(0, 3), await words(4, 4)]).toEqual([false, false]);
+    fail(last);
+    expect(await isOver()).toBe(true);
     expect(await both).toEqual({ left: { status: 'rejected', reason: refused }, landed: LANDED });
   });
 
