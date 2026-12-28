@@ -237,8 +237,11 @@ describe('an own asset that another node publishes', () => {
     expect((await node.share('second')).assertionVersion).toBe('2');
   });
 
-  it.each([['names it as an earlier one', true], ['has never named it', false]])(
-    'never goes back to an older version that is still the confirmed one here, when its record %s', async (_how, isNamed) => {
+  it.each([
+    ['names it as an earlier one', true, 'published'], ['has never named it', false, 'published'],
+    ['names it as an earlier one, with a draft on top', true, 'created'],
+  ] as const)(
+    'never goes back to an older version that is still the confirmed one here, when its record %s', async (_how, isNamed, state) => {
     const { node, first } = await shared();
     await node.syncNew(first, 'first');
     await node.reopen('vm');
@@ -248,13 +251,14 @@ describe('an own asset that another node publishes', () => {
       contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: second.kaUal, merkleRoot: root(second),
       packedKaId: second.reservedKaId, priorAssertion: isNamed ? root(first) : 'ee'.repeat(32),
     });
+    if (state === 'created') await node.reopen('swm');
     const record = await node.record();
 
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
     await node.syncHeld(first);
 
     expect(await node.record()).toEqual(record);
-    expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(second) });
+    expect(await node.history()).toMatchObject({ state, vmCurrentAssertion: root(second) });
   });
 
   it('follows a later version that has the content of an earlier one again', async () => {
@@ -273,7 +277,8 @@ describe('an own asset that another node publishes', () => {
     expect((await node.share('fourth')).assertionVersion).toBe('4');
   });
 
-  it('follows a version of another node also when its author has given up drafts with higher numbers', async () => {
+  it.each(['', ', and a write that stopped halfway left its record as published too'])(
+    'follows a version of another node also when its author has given up drafts with higher numbers%s', async (half) => {
     const { node, first } = await shared();
     // Recorded as published before the version is here, so nothing but the record numbers the drafts.
     await applyPublishedNamedKaVmLifecycle(node.store, {
@@ -283,13 +288,14 @@ describe('an own asset that another node publishes', () => {
     await node.share('second');
     await node.reopen('swm');
     expect((await node.share('third')).assertionVersion).toBe('3');
+    if (half) await node.store.insert([{ graph: META, subject: node.lifecycle, predicate: `${DKG}state`, object: '"published"' }]);
     const elsewhere = await storeKnowledgeAssetThroughSync({
       store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 2), triples: [REPORT('elsewhere')],
     });
 
     await node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal });
 
-    expect(await node.history()).toMatchObject({ state: 'promoted', vmCurrentAssertion: ethers.hexlify(elsewhere).slice(2) });
+    expect(await node.history()).toMatchObject({ ...(half ? {} : { state: 'promoted' }), vmCurrentAssertion: ethers.hexlify(elsewhere).slice(2) });
   });
 
   /** All ways in which a publish of this node counts as running, with the look back once it has ended. */
