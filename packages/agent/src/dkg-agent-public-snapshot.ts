@@ -1,3 +1,4 @@
+import { assertContextGraphNameFree } from './context-graph-names.js';
 import { checkpointObservationAcceptor } from './snapshot-checkpoint-inventory.js';
 export { PublicCheckpointMethods } from './dkg-agent-public-checkpoint.js';
 import { PublicSnapshotProofRuntime } from './public-snapshot-proof-runtime.js';
@@ -98,6 +99,7 @@ export class PublicSnapshotMethods extends PublicSnapshotSessionMethods {
       const { normalized: { contextGraphId, onChainId, mode, transport }, initial, sourcePlan,
         signal, deadline, startedAt, admitSubscription, assertCurrent, isCurrent, readFresh } = session;
       const snapshot = initial.snapshot;
+      await assertContextGraphNameFree(this, contextGraphId);
       session.assertInitialInventoryCurrent();
       // From admission onward every captured write premise stays strict.
       // A validated public snapshot admits this job without scheduling the

@@ -3018,6 +3018,11 @@ export class EVMChainAdapterBase {
     return this.signerPool.map((s) => s.address);
   }
 
+  /** The node's admin wallet address, when this adapter holds that wallet. */
+  getAdminAddress(): string | undefined {
+    return this.adminSigner?.address;
+  }
+
   /** Primary operational private key (0x hex); throws `OperationalKeyUnavailableError` for external signers. */
   getOperationalPrivateKey(): string {
     return operationalPrivateKeyOf(this.signer);

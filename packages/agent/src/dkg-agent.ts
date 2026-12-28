@@ -1,4 +1,6 @@
 import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
+import { followDiscoveredContextGraph, isHeldBack, needsFollowCheck, recordRegistrationOnceFree } from './context-graph-auto-follow.js';
+import { givesWayToOuter, resolveForeignSubGraphOwner } from './context-graph-names.js';
 import { releaseSyncScheduler } from './sync/backpressure.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import { announceOnChainChange, sendHeldAnnouncements } from './announce-on-chain-change.js';
@@ -1552,6 +1554,8 @@ export class DKGAgent extends DKGAgentBase {
       // A member writes into a sub-graph the graph's owner registered (#3293).
       resolveUnregisteredSubGraph: async (contextGraphId, subGraphName) =>
         await agentRef?.resolveSubGraphRegistration(contextGraphId, subGraphName) ?? { registered: false },
+      isForeignSubGraph: async (contextGraphId, subGraphName) =>
+        agentRef !== undefined && await resolveForeignSubGraphOwner(agentRef, contextGraphId, subGraphName) !== undefined,
       retainPreparedSwmObservation: async identity => {
         if (resolvedConfig.dataDir === undefined) return;
         if (!agentRef) throw new Error('Local share observation owner is unavailable');
@@ -1924,6 +1928,8 @@ export class DKGAgent extends DKGAgentBase {
        * until host-mode custody is independent (#1611).
        */
       allowCoreCompatibilityActivation?: boolean;
+      /** The id gave way to the graph around it, and its name was found free for this registration. */
+      nameChecked?: boolean;
     } = {},
   ): ContextGraphSub {
     const existing = this.subscribedContextGraphs.get(contextGraphId);
@@ -1943,10 +1949,20 @@ export class DKGAgent extends DKGAgentBase {
       );
       return existing;
     }
+    if (authoritativeOnChainId !== undefined && options.nameChecked !== true
+      && (existing?.subscribed || existing?.coreHosted) && givesWayToOuter(this, contextGraphId)) {
+      recordRegistrationOnceFree(this, contextGraphId, authoritativeOnChainId, () => {
+        this.recordDiscoveredContextGraph(contextGraphId, metadata, { trackSyncScope: options.trackSyncScope, nameChecked: true });
+      });
+      return existing;
+    }
     const next = projectDiscoveredContextGraphSubscription(
       existing, metadata, this.contextGraphSubscriptionDormancyById.get(contextGraphId),
     );
     if (next === existing) return existing;
+    const followsByItself = (this.config.nodeRole ?? 'edge') === 'core' && options.allowCoreCompatibilityActivation !== false;
+    const needsCheck = followsByItself && (!existing || isHeldBack(this, contextGraphId, existing))
+      && needsFollowCheck(this, contextGraphId);
 
     const invalidExplicitOnChainId = metadata.onChainId !== undefined
       && authoritativeOnChainId === undefined;
@@ -1965,19 +1981,18 @@ export class DKGAgent extends DKGAgentBase {
     // Only an admitted member/host's enrichment belongs in durable state.
     const persistEnrichment = options.persist !== false
       && (existing?.subscribed === true || existing?.coreHosted === true);
-    this.setContextGraphSubscription(contextGraphId, next, { persist: persistEnrichment });
+    // An id that must be checked first does not take over the hosting of its name-hash row either.
+    this.setContextGraphSubscription(contextGraphId, next, { persist: persistEnrichment, deferWireAdoption: needsCheck || undefined });
 
-    if (
-      !existing
-      && (this.config.nodeRole ?? 'edge') === 'core'
-      && options.allowCoreCompatibilityActivation !== false
-    ) {
-      this.subscribeToContextGraph(contextGraphId, {
-        activity: false,
-        trackSyncScope: options.trackSyncScope,
-        persist: options.persist,
-        syncMode: 'always-on',
-      });
+    if (followsByItself && (!existing || needsCheck)) {
+      followDiscoveredContextGraph(this, contextGraphId, metadata, needsCheck, ({ persist }) => {
+        this.subscribeToContextGraph(contextGraphId, {
+          activity: false,
+          trackSyncScope: options.trackSyncScope,
+          persist,
+          syncMode: 'always-on',
+        });
+      }, { persist: options.persist });
     }
 
     return this.subscribedContextGraphs.get(contextGraphId) ?? next;

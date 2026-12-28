@@ -120,7 +120,7 @@ import {
 } from './metadata.js';
 import { isPartOfRootScopedAsset } from './root-scoped-metadata.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
-import { hasSubGraphRegistration, requireSubGraphRegistration, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
+import { hasSubGraphRegistration, requireSubGraphRegistration, type ForeignSubGraphCheck, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
   resolveKnowledgeAssetWorkspaceHead,
@@ -496,6 +496,8 @@ export interface DKGPublisherConfig {
   resolveDurableRootMaterializationAtomicCompanion?: DurableRootAtomicCompanionResolver;
   /** Asked before a write into a sub-graph this node has not registered is refused (#3293). */
   resolveUnregisteredSubGraph?: UnregisteredSubGraphResolver;
+  /** Asked before every write into a sub-graph: whether its stored name belongs to another context graph. */
+  isForeignSubGraph?: ForeignSubGraphCheck;
   /**
    * RFC ka-metadata-trim Phase 3 (P3.3) — `metadata.provenanceEvents` config.
    * Default `true`. When `false` ("lite mode"), the lifecycle writers skip the
@@ -1004,6 +1006,7 @@ export class DKGPublisher implements Publisher {
   private readonly resolveDurableRootMaterializationAtomicCompanion?:
     DurableRootAtomicCompanionResolver;
   private readonly resolveUnregisteredSubGraph?: UnregisteredSubGraphResolver;
+  private readonly isForeignSubGraph?: ForeignSubGraphCheck;
   /** Authors whose allocator floor has been reconciled against the chain this process. */
   private readonly reconciledKaAuthors = new Set<string>();
   /** RFC ka-metadata-trim P3.3 — gate for the lifecycle PROV event rows (default true). */
@@ -1020,6 +1023,7 @@ export class DKGPublisher implements Publisher {
     this.resolveDurableRootMaterializationAtomicCompanion =
       config.resolveDurableRootMaterializationAtomicCompanion;
     this.resolveUnregisteredSubGraph = config.resolveUnregisteredSubGraph;
+    this.isForeignSubGraph = config.isForeignSubGraph;
     this.provenanceEvents = config.provenanceEvents !== false;
     this.eventBus = config.eventBus;
     this.keypair = config.keypair;
@@ -2578,7 +2582,7 @@ export class DKGPublisher implements Publisher {
       if (!sgValidation.valid) throw new Error(`Invalid sub-graph name: ${sgValidation.reason}`);
 
       const sgUri = contextGraphSubGraphUri(options.contextGraphId, options.subGraphName);
-      await requireSubGraphRegistration(this.store, options.contextGraphId, options.subGraphName, this.resolveUnregisteredSubGraph);
+      await requireSubGraphRegistration(this.store, options.contextGraphId, options.subGraphName, this.resolveUnregisteredSubGraph, this.isForeignSubGraph);
 
       options = {
         ...options,
@@ -6600,7 +6604,7 @@ export class DKGPublisher implements Publisher {
   ): Promise<void> {
     if (subGraphName === undefined) return;
     DKGPublisher.validateOptionalSubGraph(subGraphName);
-    await requireSubGraphRegistration(this.store, contextGraphId, subGraphName, this.resolveUnregisteredSubGraph);
+    await requireSubGraphRegistration(this.store, contextGraphId, subGraphName, this.resolveUnregisteredSubGraph, this.isForeignSubGraph);
   }
 
   clearSubGraphOwnership(ownershipKey: string): void {

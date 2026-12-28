@@ -429,10 +429,13 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     }]);
     const execute = DKGQueryEngine.prototype.query;
     queryExecution.mockImplementationOnce(async (sparql, options) => {
-      await agent.createContextGraph({
-        id: alias, name: 'Private alias of an existing graph URI', accessPolicy: 1,
-        callerAgentAddress: OWNER,
-      });
+      // The parent stores data under this name, so creating the alias is refused; its stored state is written here.
+      await agent.store.insert([
+        [DKG_ONTOLOGY.RDF_TYPE, DKG_ONTOLOGY.DKG_CONTEXT_GRAPH],
+        [DKG_ONTOLOGY.DKG_ACCESS_POLICY, '"private"'],
+        [DKG_ONTOLOGY.DKG_CURATOR, `did:dkg:agent:${OWNER}`],
+      ].map(([predicate, object]) => ({ subject: graph, predicate, object, graph: `${graph}/_meta` })));
+      agent.setContextGraphSubscription(alias, { name: 'Private alias', subscribed: true, synced: true, metaSynced: true });
       registrations.set(alias, { onChainId: 7n, accessPolicy: 1, participantAgents: [OWNER] });
       const marker = {
         subject: PRIVATE_MARKER, predicate: DKG_ONTOLOGY.RDF_TYPE, object: MARKER_CLASS, graph,

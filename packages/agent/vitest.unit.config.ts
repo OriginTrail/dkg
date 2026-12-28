@@ -219,6 +219,8 @@ export default defineConfig({
       "test/context-graph-held-graphs.test.ts",
       "test/read-graph-declared-updates.test.ts",
       "test/query-unheld-context-graph.test.ts",
+      "test/context-graph-names.test.ts",
+      "test/context-graph-names-from-peers.test.ts",
       "test/unheld-context-graph-read.test.ts",
       "test/unscoped-query-admission.test.ts",
       "test/prepare-unscoped-context-graph-read-checks.test.ts",

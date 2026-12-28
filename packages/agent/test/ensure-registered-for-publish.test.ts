@@ -151,7 +151,9 @@ let created = 0;
 
 async function nodeWithGraph(
   chain: MockChainAdapter, id: string, accessPolicy: 0 | 1,
-  options: { private?: boolean; allowedAgents?: string[]; callerAgentAddress?: string } = {},
+  { prepare, ...options }: {
+    private?: boolean; allowedAgents?: string[]; callerAgentAddress?: string; prepare?: (agent: any) => void;
+  } = {},
 ): Promise<any> {
   created += 1;
   const agent = await DKGAgent.create({ name: `first-publish-${created}`, chainAdapter: chain }) as any;
@@ -159,6 +161,7 @@ async function nodeWithGraph(
   agent.gossip = {
     subscribe: vi.fn(), unsubscribe: vi.fn(), onMessage: vi.fn(), offMessage: vi.fn(), publish: vi.fn(async () => undefined),
   };
+  prepare?.(agent);
   await agent.createContextGraph({ id, name: id, callerAgentAddress: chain.signerAddress, accessPolicy, ...options });
   return agent;
 }
@@ -653,8 +656,13 @@ describe('registering a graph whose name is on chain', () => {
     const members = [CURATOR, OTHER_CURATOR];
     const here = await nodeWithGraph(chain, id, accessPolicy, {
       callerAgentAddress: CURATOR, ...(accessPolicy === 1 ? { allowedAgents: members } : {}),
+      // The operator may use the address of a further agent of the node, which is gone afterwards.
+      prepare: (agent) => {
+        agent.defaultAgentAddress = CURATOR;
+        agent.localAgents.set(OTHER_CURATOR, { agentAddress: OTHER_CURATOR });
+      },
     });
-    here.defaultAgentAddress = CURATOR;
+    here.localAgents.delete(OTHER_CURATOR);
     const theirs = await registerAs(chain, chain.signerAddress, id, accessPolicy, accessPolicy === 1 ? members : []);
     return { here, theirs, registrations: vi.spyOn(chain, 'createOnChainContextGraph') };
   }

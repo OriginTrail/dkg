@@ -403,7 +403,7 @@ import { rfc64ExecutionPlanAllowsLegacySyncV1 } from
 import { projectRfc64CatalogTransportStateV1 } from
   './rfc64/catalog-rollout-authority-v1.js';
 import { rfc64CatalogAuthorityRetainedDuringRefreshV1 } from './dkg-agent-rfc64-catalog.js';
-
+import { namesForeignStorage } from './context-graph-names.js';
 import type { ContextGraphSubscribeOptions, ContextGraphUnsubscribeOptions } from './context-graph-subscription-writer.js';
 export type { ContextGraphSubscribeOptions } from './context-graph-subscription-writer.js';
 
@@ -1265,7 +1265,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           getCgMeta: (id) => this.getCgMeta(id),
           getContextGraphOnChainId: (id) => this.getContextGraphOnChainId(id),
           classifyOnChainSlot: (onChainId) => this.classifyOntologyBindingSlot(onChainId),
-          persistContextGraphSubscription: (id) => this.persistContextGraphSubscriptionState(id),
+          persistContextGraphSubscription: (id) => this.persistContextGraphSubscriptionState(id), namesForeignStorage: (id, subGraphName) => namesForeignStorage(this, id, subGraphName),
         },
         { requireContextGraphSubscriptionSetter: true, writeLocks: this.writeLocks },
       );
@@ -1332,7 +1332,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // A private graph's root scope keeps the legacy member lane while its
         // RFC-64 authority is not active (#2858). A member's root write that only
         // an unfinished authority refresh keeps out is declined for now (`null`).
-        legacyApplyAllowedOracle: async (cgId: string, subGraphName: string | null) => (
+        legacyApplyAllowedOracle: async (cgId: string, subGraphName: string | null) => !await namesForeignStorage(this, cgId, subGraphName) && (
           this.rfc64LegacySwmApplyAllowedForScope(cgId, subGraphName)
           || (subGraphName === null && await resolvePrivateRootLegacyApply(
             () => this.resolvePrivateRootSwmLegacyLaneV1(cgId, {}, true),
@@ -2100,7 +2100,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           // Defensive: resolve a missing pre-cd68fa689 wire CG id locally.
           resolveContextGraphOnChainId: (cgName: string) =>
             this.getContextGraphOnChainId(cgName),
-          workspaceWriteLocks: this.writeLocks,
+          workspaceWriteLocks: this.writeLocks, namesForeignStorage: (id, subGraphName) => namesForeignStorage(this, id, subGraphName),
           retireConfirmedGraphScopedSwmTwinIfOrphaned: (() => {
             const retireOrphaned = createRetireConfirmedGraphScopedSwmTwinIfOrphaned({
               store: this.store,
