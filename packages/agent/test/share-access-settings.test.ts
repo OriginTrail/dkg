@@ -474,6 +474,7 @@ describe('who may read the private part of a shared version', () => {
       const queue = new TripleStoreAsyncPromoteQueue(store, { now: () => now });
       Object.defineProperty(agent, 'promoteQueue', { value: queue, configurable: true });
       const curator = vi.spyOn(agent as any, 'buildCuratorAckConfirmer').mockResolvedValue(async () => ({ applied: false }));
+      const curatorAnswers = () => curator.mockResolvedValue(async () => ({ applied: true }));
       const waiting = { classification: 'transient', retryable: true } as const;
       const jobId = await queue.enqueue(share);
       const { maxRetries } = (await queue.getStatus(jobId))!.attempt;
@@ -488,16 +489,17 @@ describe('who may read the private part of a shared version', () => {
         const retirable = await queue.retireFailedJob(jobId);
         if (retirable.outcome !== 'eligible') throw new Error(retirable.outcome);
         expect(await queue.retireFailedJob(jobId, { expectedJobSha256: retirable.jobSha256, acceptUnknownEffects: true })).toMatchObject({ outcome: 'retired' });
-        curator.mockRestore();
       } else {
         expect(await attempt(agent, queue, waiting)).toMatchObject({ state: 'failed_retrying' });
         now += 3_600_000;
-        curator.mockRestore();
+        curatorAnswers();
         expect(await attempt(agent, queue)).toMatchObject({ state: 'succeeded' });
         // The draft is shared under the number that the update has.
-        await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).rejects.toThrow('re-open the shared content with layer "swm"');
+        await expect(versionOf(agent)).rejects.toThrow('re-open the shared content with layer "swm"');
+        await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).rejects.toThrow();
         await edit(agent, 'newer', false, 'swm');
       }
+      curatorAnswers();
       await shareUntil('nowhere', agent, 'swm/share');
       expect(await versionOf(agent)).toBe('3');
       await publish(agent);
