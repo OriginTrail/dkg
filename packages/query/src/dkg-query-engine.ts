@@ -12,7 +12,8 @@ import { QueryResultTooLargeError } from './query-result-size-error.js';
 import { type ContentPartition } from './content-partition-policy.js';
 import { classifyScopedContentGraph, isKnownChildContextGraphPartition, queryOptionNamingReadGraphPartition } from './scoped-content-partition.js';
 import { stripSparqlLiteralValue } from './query-binding.js';
-import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority, isDeclaredChildContextGraph } from './scoped-content-graph-catalog.js';
+import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority } from './scoped-content-graph-catalog.js';
+import { ChildContextGraphFence } from './child-context-graph-fence.js';
 import { resolveCombinedRouteScope, resolveLegacyRouteScope } from './legacy-route-scope.js';
 import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { resolveQueryReadPlan, type QueryReadPlan } from './query-read-plan.js';
@@ -132,6 +133,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   private readonly sparqlEngine: SparqlEngineFamily | null;
   private readonly graphManager: GraphManager;
   private readonly scopedContentGraphDiscoveryMemo: ScopedContentGraphDiscoveryMemo;
+  private readonly childContextGraphFence: ChildContextGraphFence;
   private readonly explicitGraphMembership = new ExplicitGraphMembershipCheck();
 
   /** The node's read graphs, for merged view queries; none when the node keeps none. */
@@ -148,9 +150,9 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     this.viewSemanticsDelta = options.viewSemanticsDelta;
     this.sparqlEngine = sparqlEngineOf(store);
     this.graphManager = new GraphManager(store);
-    this.scopedContentGraphDiscoveryMemo = new ScopedContentGraphDiscoveryMemo(
-      asGraphWriteRevisionSource(store),
-    );
+    const revisions = asGraphWriteRevisionSource(store);
+    this.scopedContentGraphDiscoveryMemo = new ScopedContentGraphDiscoveryMemo(revisions);
+    this.childContextGraphFence = new ChildContextGraphFence(revisions);
   }
 
   /** Counts of the explicit-graph membership check, which runs beside the enumeration. */
@@ -244,13 +246,14 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     return this.sparqlEngine === 'oxigraph' ? requireQueryDataset(reads) : reads;
   }
 
-  /** A scoped query without a view. As in a view, a child context graph's graphs are never a sub-graph's; read after the answer. */
-  private async queryScoped(scope: PreparedGraphScope, options: QueryOptions | undefined,
+  /** A scoped query without a view. As in a view, a child context graph's graphs are never a sub-graph's. */
+  private queryScoped(scope: PreparedGraphScope, options: QueryOptions | undefined,
     plan: ScopedQueryReadPlan, reads: QueryStoreReadContext): Promise<QueryResult> {
-    const result = await this.queryScopedRoute(scope, options, plan, reads);
     const { contextGraphId, subGraphName } = plan.policy;
-    return subGraphName && await isDeclaredChildContextGraph(contextGraphId, subGraphName, reads.catalog.query)
-      ? emptyResultForSparql(scope.source) : result;
+    const run = () => this.queryScopedRoute(scope, options, plan, reads);
+    return subGraphName
+      ? this.childContextGraphFence.guard(contextGraphId, subGraphName, reads.catalog.query, run, () => emptyResultForSparql(scope.source))
+      : run();
   }
 
   private queryScopedRoute(scope: PreparedGraphScope, options: QueryOptions | undefined,
