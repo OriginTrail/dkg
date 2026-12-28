@@ -292,6 +292,7 @@ export default defineConfig({
       "test/pca-v10-facade.test.ts",
       "test/ensure-registered-for-publish.test.ts",
       "test/context-graph-registration-refused.test.ts",
+      "test/private-graph-registration-name.test.ts",
       "test/sync-verify-collapsed.test.ts",
       "test/sync-verify-rootless.test.ts",
       "test/nquads-text-forms.test.ts",

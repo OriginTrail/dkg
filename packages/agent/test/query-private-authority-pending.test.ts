@@ -747,13 +747,13 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     expect(queryExecution).toHaveBeenCalledOnce();
   });
 
-  it('preserves registered-public authority over stale local private metadata', async () => {
+  it('reads a graph that its own metadata calls private under that policy, also with a public registration', async () => {
     const { agent, registrations, queryExecution } = await fixture({ publicGraph: false });
     registrations.get(PRIVATE_CG)!.accessPolicy = 0;
     await expect(agent.isPrivateContextGraph(PRIVATE_CG)).resolves.toBe(true);
-    const result = await agent.query(markerQuery(privatePrefix), { callerAgentAddress: OUTSIDER });
-    expect(result.bindings).toHaveLength(2);
-    expect(queryExecution).toHaveBeenCalledOnce();
+    await expect(agent.query(markerQuery(privatePrefix), { callerAgentAddress: OUTSIDER }))
+      .rejects.toMatchObject(AUTHORITY_UNAVAILABLE);
+    expect(queryExecution).not.toHaveBeenCalled();
   });
 
   it('asks to retry unscoped reads when another possible metadata owner is unavailable but preserves scoped public reads', async () => {

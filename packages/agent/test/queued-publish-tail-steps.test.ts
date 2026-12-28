@@ -132,6 +132,7 @@ function harness(options: {
       calls.push('readGraphId()');
       return '1';
     },
+    contextGraphBindingState: { isWithheld: () => false },
     _resolveInlineEncryption: async () => ({}),
     _buildPrecomputedUpdateAttestationForSeal: async () => ({}),
     update: async (...passed: unknown[]) => {

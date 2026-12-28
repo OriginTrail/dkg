@@ -148,6 +148,7 @@ function makeAgentLike(opts: {
     chain,
     onChainAccessPolicyCache: new Map<string, 0 | 1>(),
     isPrivateContextGraph: recorder(async () => opts.isPrivate ?? false),
+    isDeclaredPrivateContextGraph: recorder(async () => false),
   } as any;
   // `probeIsCurated` now consults the on-chain-public override first; bind
   // the real prototype method so the harness exercises production code.
@@ -1016,6 +1017,7 @@ function makeQueuedAgentHarness(options: {
   publishStatus?: 'tentative' | 'confirmed';
   chain?: Record<string, unknown>;
   onChainContextGraphId?: string | null;
+  withheldBindings?: boolean;
   encryptInlinePayload?: unknown;
   encryptInlineChunked?: unknown;
 }) {
@@ -1050,6 +1052,7 @@ function makeQueuedAgentHarness(options: {
     _resolveEncryptInlineChunked: recorder(async () => options.encryptInlineChunked),
     _stampPointer: recorder(async () => undefined),
     resolveRfc64CatalogAuthoringLaneV1: () => null,
+    contextGraphBindingState: { isWithheld: () => options.withheldBindings ?? false },
   };
   agentLike.retireLegacySwmAfterConfirmedLocalPublish =
     (DKGAgent.prototype as any).retireLegacySwmAfterConfirmedLocalPublish;
@@ -1498,7 +1501,11 @@ describe('DKGAgent.publishQueuedKnowledgeAssetVmPublish inline encryption routin
     expect(publishCall).not.toHaveProperty('publishContextGraphId');
   });
 
-  it('fails queued same-CG publishes before publisher execution when the CG is not on chain', async () => {
+  it.each([
+    ['the CG is not on chain', false, undefined],
+    // Queued before the graph's own registration was known.
+    ['the queued number is not from its own registration', true, '77'],
+  ])('fails queued same-CG publishes before publisher execution when %s', async (_label, withheldBindings, queuedId) => {
     const { agentLike, publisherPublish } = makeQueuedAgentHarness({
       peerId: 'did:dkg:agent:queued-unregistered',
       ual: 'did:dkg:local/should-not-publish',
@@ -1507,6 +1514,7 @@ describe('DKGAgent.publishQueuedKnowledgeAssetVmPublish inline encryption routin
         getKnowledgeAssetsLifecycleAddress: recorder(async () => QUEUED_TEST_LIFECYCLE),
       },
       onChainContextGraphId: null,
+      withheldBindings,
     });
     const unregisteredQuads = [{
       subject: 'urn:test:queued-unregistered',
@@ -1527,6 +1535,7 @@ describe('DKGAgent.publishQueuedKnowledgeAssetVmPublish inline encryption routin
       await (DKGAgent.prototype as any).publishQueuedKnowledgeAssetVmPublish.call(bindInlineEncryptionFactory(agentLike), request, {
         contextGraphId: request.contextGraphId,
         quads: unregisteredQuads,
+        ...(queuedId === undefined ? {} : { publishContextGraphId: queuedId }),
       });
     } catch (err) {
       thrown = err;
