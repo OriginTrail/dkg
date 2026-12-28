@@ -320,7 +320,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
     const peerId = curator.agent.peerId;
     const rejections = rejectionsTold(agent);
     const sent = vi.spyOn(messengerOf(agent), 'sendReliable');
-    for (const queued of [false, true]) {
+    for (const [queued, error] of [[false, 'refused'], [true, 'refused'], [true, undefined]] as const) {
       const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
       const send = (answer: object) => {
         sent.mockResolvedValueOnce({ delivered: true, response: encoded(answer) });
@@ -329,7 +329,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
       expect(await send({ ok: true, status: 'pending' })).toEqual({ kind: 'sent' });
       const asked = (await joinState(agent, graph, address))!;
       const isNamed = named === 'its own';
-      const refusal = { ok: false, error: 'refused', rejectedGeneration: isNamed ? asked.requestGeneration : named };
+      const refusal = { ok: false, error, rejectedGeneration: isNamed ? asked.requestGeneration : named };
       if (queued) {
         await agent.handleJoinRequestOutboxResponse({ peerId, requestPayload: sent.mock.lastCall![2], response: encoded(refusal) });
       } else {
@@ -339,7 +339,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
         .toEqual(isNamed ? { ...asked, status: 'rejected', sentAt: expect.any(Number) } : asked);
       expect(rejections().filter(({ contextGraphId }) => contextGraphId === graph)).toEqual(isNamed ? [{
         contextGraphId: graph, agentAddress: address,
-        ...(queued ? { source: 'join-request-outbox-response', reason: 'refused' } : { source: 'join-rejected' }),
+        ...(queued ? { source: 'join-request-outbox-response', reason: error ?? 'join request rejected' } : { source: 'join-rejected' }),
       }] : []);
       // An open one is sent again as it was.
       expect(await send({ ok: true, status: 'pending' })).toEqual(isNamed ? { kind: 'decided', status: 'rejected' } : { kind: 'sent' });
@@ -373,7 +373,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
         return isRejected;
       });
       expect(await send(two!.agent.peerId))
-        .toEqual(told === 'unread' ? { kind: 'failed', reason: 'already rejected' } : { kind: 'decided', status: told });
+        .toEqual(told === status ? { kind: 'decided', status } : { kind: 'failed', reason: 'already rejected' });
       expect(await joinState(agent, graph, address)).toMatchObject({ status, requestGeneration, curatorPeerId: one!.agent.peerId });
       expect(rejections()).toEqual([]);
       if (status === 'approved') expect(intentsOf(agent).get(graph)).toBe(address.toLowerCase());
