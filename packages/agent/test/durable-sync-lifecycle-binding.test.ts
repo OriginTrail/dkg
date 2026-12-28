@@ -8,6 +8,7 @@ import * as recoveryExecution from '../src/durable-recovery-execution.js';
 import * as recoveryAuthority from '../src/durable-recovery-authority.js';
 import * as exactRecovery from '../src/exact-recovery-execution.js';
 import * as ownedRound from '../src/durable-recovery-owned-round.js';
+import type { GraphOwnedDurableRecoveryRequest } from '../src/durable-recovery-owned-round.js';
 import { fixtureRoot } from './verified-asset-root-fixture.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -2560,7 +2561,7 @@ describe('agent composition of the owner requests', () => {
   it('makes each round with its own input, admission boundary, capabilities and authority, and the current shutdown signal', async () => {
     const h = await requests();
     for (const requesterScope of ['durable-recovery-meta:first', 'durable-recovery-meta:second']) {
-      const recovery = { meta: { requesterScope }, holdings: {} };
+      const recovery = { meta: { requesterScope }, holdings: {} } as unknown as GraphOwnedDurableRecoveryRequest['recovery'];
       const admission = new DurableSyncAdmissionBoundary();
       h.node.stopSignal = new AbortController().signal;
       expect(await h.executeSlice('peer', recovery, admission)).toMatchObject({ decision: { strategy: 'legacy' } });
@@ -2573,9 +2574,9 @@ describe('agent composition of the owner requests', () => {
       expect(given.admission).toBe(admission);
       expect(given.options!.signal).toBe(h.node.stopSignal);
     }
-    const [[first], [second]] = h.round.mock.calls as [[{ host: object; authority: object }], [{ host: object; authority: object }]];
-    expect(second.host).not.toBe(first.host);
-    expect(second.authority).not.toBe(first.authority);
+    const [first, second] = h.round.mock.calls.map(([request]) => request);
+    expect(second!.host).not.toBe(first!.host);
+    expect(second!.authority).not.toBe(first!.authority);
   });
   it('makes each exact request with its own assets, admission boundary, capabilities and authority, and the current shutdown signal', async () => {
     const h = await requests();
@@ -2588,13 +2589,13 @@ describe('agent composition of the owner requests', () => {
         policy: exactAssetFetchSessionPolicy(createUalOnlyExactAssetSelection(assetUals)),
         options: { signal: h.node.stopSignal, totalTimeoutMs: DURABLE_RECOVERY_HARD_TIMEOUT_MS } });
       const given = h.exact.mock.lastCall![0];
-      expect(given.policy.selection.assetUals).toEqual(assetUals);
+      expect(given.policy.selection).toMatchObject({ kind: 'ual-only', assetUals });
       expect(given.admission).toBe(admission);
       expect(given.options.signal).toBe(h.node.stopSignal);
     }
-    const [[first], [second]] = h.exact.mock.calls as [[{ host: object; authority: object }], [{ host: object; authority: object }]];
-    expect(second.host).not.toBe(first.host);
-    expect(second.authority).not.toBe(first.authority);
+    const [first, second] = h.exact.mock.calls.map(([request]) => request);
+    expect(second!.host).not.toBe(first!.host);
+    expect(second!.authority).not.toBe(first!.authority);
   });
   it.each([['incomplete', true], ['found', false]] as const)('does not complete %s / stored=%s', async (disposition, complete) => {
     const h = await requests({ disposition, complete });

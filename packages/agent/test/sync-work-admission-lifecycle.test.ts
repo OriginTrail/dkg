@@ -133,7 +133,7 @@ it('lets an approved private member through both durable paths and turns an outs
     vi.spyOn(agent, 'ensurePeerConnected').mockResolvedValue(undefined as never);
     const complete = { ...createIncompleteDurableSyncResult(), complete: true };
     const round = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery').mockResolvedValue({
-      result: complete, decision: { strategy: 'legacy' }, admission: 'work-started',
+      result: complete, decision: { strategy: 'legacy' },
     });
     const transfer = vi.spyOn(agent, 'runLegacyDurableSync').mockResolvedValue(complete);
     const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
