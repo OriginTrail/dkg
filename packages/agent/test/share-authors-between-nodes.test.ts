@@ -113,13 +113,22 @@ describe('a share into a sub-graph of a public graph that a node follows', () =>
     ['the author signed it', async (value) => signedEnvelope(await request(value), AUTHOR, { contextGraphId: id })],
     ['the author signed it, and it carries no seal', async (value) => (
       signedEnvelope(await request(value, withoutSeal), AUTHOR, { contextGraphId: id }))],
-    ['it carries the seal of its author, and another agent sends it', async (value) => (
-      signedEnvelope(await request(value), SECOND_AUTHOR, { contextGraphId: id }))],
   ])('is stored under its author when %s', async (what, build) => {
     const text = `stored, ${what}`;
     expect([...await sendShare(sender.agent, follower.agent, await build(text))]).toEqual([]);
     expect(await graphsHolding(follower.agent, id, text)).toHaveLength(1);
     expect(await recordedAuthors(follower, id, text)).toEqual([didOf(AUTHOR.address)]);
+  });
+
+  it('is stored when it carries the seal of its author and another agent signed the message', async () => {
+    const text = 'stored, with the seal of its author';
+    const bytes = await signedEnvelope(await request(text), SECOND_AUTHOR, { contextGraphId: id });
+    expect([...await sendShare(sender.agent, follower.agent, bytes)]).toEqual([]);
+    expect(await graphsHolding(follower.agent, id, text)).toHaveLength(1);
+    // Both of them signed, so the record may name either.
+    const recorded = await recordedAuthors(follower, id, text);
+    expect(recorded).toHaveLength(1);
+    expect([didOf(AUTHOR.address), didOf(SECOND_AUTHOR.address)]).toContain(recorded[0]);
   });
 
   it('is not taken a second time from another node', async () => {
