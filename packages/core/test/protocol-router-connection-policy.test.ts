@@ -168,6 +168,26 @@ describe('scoped duplex ownership', () => {
     expect(f.stream.abort).toHaveBeenCalled();
   });
 
+  it.each([
+    // Once a peer has read a refusal, it has no reason to wait for the orderly end.
+    ['refused', 'reset', []], ['refused', 'closed', []], ['refused', 'aborted', ['close']], ['refused', 'unsent', ['close']],
+    [undefined, 'closed', []], [undefined, 'reset', ['close']], [undefined, 'aborted', ['close']],
+  ] as const)('after a handler that ended as %s, reports a stream that ends %s at %j', async (ended, status, reported) => {
+    const f = fixture();
+    const onInboundFailure = vi.fn();
+    f.stream.close = async () => {
+      if (status === 'unsent') throw new Error('the last bytes could not be sent');
+      setImmediate(() => { f.stream.status = status; f.stream.dispatchEvent(new Event('close')); });
+    };
+    f.router.registerDuplexStream(PROTOCOL,
+      async () => ({ requestData: REQUEST, continuation: undefined }), async () => ended,
+      { ...OPTIONS, maxRequestBytes: 10, onInboundFailure });
+    const inbound = f.handle.mock.calls[0]![1] as (stream: Stream, connection: ReturnType<typeof f.connection>) => Promise<void>;
+    await inbound(f.stream as unknown as Stream, f.connection());
+    expect(onInboundFailure.mock.calls.map(([failure]) => failure.stage)).toEqual(reported);
+    expect(getEventListeners(f.stream, 'close')).toHaveLength(0);
+  });
+
   it('isolates rejecting async open and failure observers from admission and cleanup', async () => {
     const f = fixture();
     f.admission.mockResolvedValue(false);

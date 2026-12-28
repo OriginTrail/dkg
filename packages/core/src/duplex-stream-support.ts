@@ -43,3 +43,43 @@ export function notifyInboundFailure(options: InboundDuplexDiagnostics, peerId: 
       errorCode: safeTag(error !== null && typeof error === 'object' && 'code' in error ? error.code : undefined),
       signalAborted: signal.aborted }));
 }
+
+export function asAbortError(reason: unknown): Error {
+  if (reason instanceof Error) {
+    if (reason.name === 'AbortError') return reason;
+    const err = new Error(reason.message || 'aborted');
+    (err as Error & { name: string }).name = 'AbortError';
+    (err as Error & { cause?: unknown }).cause = reason;
+    return err;
+  }
+  const err = new Error(typeof reason === 'string' ? reason : 'aborted');
+  (err as Error & { name: string }).name = 'AbortError';
+  return err;
+}
+
+/** With `peerMayReset` (it has read a refusal), a reset by the peer is as good an end as a close. */
+export async function closeDuplexStream(stream: Stream, signal: AbortSignal, peerMayReset = false): Promise<void> {
+  // close() flushes and half-closes only the writable end. Wait for the
+  // peer's half-close too: resetting immediately could discard final bytes
+  // already handed to the transport but not yet consumed by the peer.
+  let onClose!: () => void;
+  let onAbort!: () => void;
+  const settled = new Promise<void>((resolve, reject) => {
+    // Only the peer itself leaves the stream 'reset'. After a failure on this side it is 'aborted'.
+    onClose = () => stream.status === 'closed' || (peerMayReset && stream.status === 'reset')
+      ? resolve() : reject(new Error('Duplex stream closed before settlement'));
+    onAbort = () => reject(asAbortError(signal.reason));
+    stream.addEventListener('close', onClose, { once: true });
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  // The close operation may fail before the close-event promise is awaited.
+  void settled.catch(() => undefined);
+  try {
+    if (signal.aborted) throw asAbortError(signal.reason);
+    await stream.close({ signal });
+    if (stream.status !== 'closed') await settled;
+  } finally {
+    stream.removeEventListener('close', onClose);
+    signal.removeEventListener('abort', onAbort);
+  }
+}

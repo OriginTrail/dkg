@@ -130,6 +130,26 @@ describe('experimental exact-batch production router over libp2p Noise loopback'
     expect(getEventListeners(f.a.stopSignal!, 'abort')).toHaveLength(0);
   }, 15000);
 
+  it('reports a peer that drops an answer, but not one that drops the stream after a refusal', async () => {
+    const f = await pair(), reported: string[] = [];
+    let refuse = true;
+    registerExperimentalExactBatchResponder(f.routerB, { ...options, onInboundFailure: ({ stage }) => { reported.push(stage); } },
+      async () => ({ assetUals: UALS, context: undefined }),
+      async (_context, session) => {
+        if (refuse) throw new ExactBatchResponderRefusal('ASSET_MISSING');
+        await session.send(frame(K.BATCH_END, 255, UALS.length));
+      });
+    // Like the node's own requester, this one ends with an error, and its router resets the stream then.
+    const ask = () => exchangeExperimentalExactBatch(f.routerA, f.b.peerId, start(), { ...options, assetUals: UALS },
+      async session => { throw new Error(`has read ${(await session.next())!.kind}`); });
+    await expect(ask()).rejects.toThrow(`has read ${K.REFUSE}`);
+    await expect(ask()).rejects.toThrow(`has read ${K.REFUSE}`); // By now the first reset has arrived.
+    expect(reported).toEqual([]);
+    refuse = false;
+    await expect(ask()).rejects.toThrow(`has read ${K.BATCH_END}`);
+    await vi.waitFor(() => expect(reported).toEqual(['close']));
+  }, 15000);
+
   it('node stop cancels a pending duplex read without ACK or request replay', async () => {
     const f = await pair(), entered = gate(), responded = gate();
     const stopSignal = f.a.stopSignal!;
