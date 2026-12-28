@@ -99,7 +99,7 @@ describe('sub-graph registration', () => {
       sharedMemoryOwnedEntities: new Map(),
       markContextGraphMetaDirtyFromQuads: (quads) => { dirty.push(...quads); },
     });
-    const write = (subject: string, shareOperationId: string) => signedWorkspaceShare(encodeRootlessWorkspaceRequest({
+    const message = (subject: string, shareOperationId: string) => encodeRootlessWorkspaceRequest({
       agentAddress: AUTHOR.address,
       contextGraphId: CG,
       subGraphName: 'notes',
@@ -107,7 +107,12 @@ describe('sub-graph registration', () => {
       publisherPeerId: '12D3KooWWriter',
       shareOperationId,
       timestampMs: Date.now(),
-    }), AUTHOR);
+    });
+    const write = (subject: string, shareOperationId: string) => signedWorkspaceShare(message(subject, shareOperationId), AUTHOR);
+
+    // A share that is not proven to be its author's registers nothing.
+    expect((await handler.handle(message('urn:note:0', 'live-write-0'), '12D3KooWWriter')).applied).toBe(false);
+    expect(await registrationRows(store)).toEqual([]);
 
     expect((await handler.handle(await write('urn:note:1', 'live-write-1'), '12D3KooWWriter')).applied).toBe(true);
     const registered = await registrationRows(store);
