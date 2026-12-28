@@ -99,9 +99,15 @@ async function share(name: string): Promise<Answer> {
   return answer;
 }
 async function inSharedMemory(name: string): Promise<boolean> {
-  const answer = await call('POST', '/api/query', {
+  const ask = () => call('POST', '/api/query', {
     contextGraphId: CG, view: 'shared-working-memory', sparql: `SELECT ?o WHERE { <${subjectOf(name)}> ?p ?o }`,
   });
+  let answer = await ask();
+  // Right after a start the node may still load its shared memory. It says so then, and to ask again.
+  for (let again = 0; again < 40 && answer.status === 503 && answer.body?.retryable === true; again++) {
+    await sleep(250);
+    answer = await ask();
+  }
   expect(answer.status, answer.text).toBe(200);
   return answer.text.includes(valueOf(name));
 }
