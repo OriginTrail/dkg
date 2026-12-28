@@ -31,6 +31,7 @@ from urllib.parse import urlencode
 from agent.memory_provider import MemoryProvider
 from tools.registry import tool_error
 from .rdf_object_normalization import is_rdf_term as _is_rdf_term, quote_literal as _quote_literal
+from .memory_words import MEMORY_SEARCH_CANDIDATES, keyword_overlap as _keyword_overlap, memory_search_words as _memory_search_words
 
 logger = logging.getLogger(__name__)
 
@@ -1712,11 +1713,11 @@ class DKGMemoryProvider(MemoryProvider):
         if self._offline or not self._client:
             return json.dumps(_cache_memory_search(query, self._cache, limit))
 
-        keywords = [k for k in query.lower().split() if len(k) >= 2]
+        keywords = _memory_search_words(query)
         if not keywords:
             return json.dumps({"query": query, "count": 0, "scope": None, "hits": []})
 
-        sparql = _build_memory_search_sparql(keywords, limit)
+        sparql = _build_memory_search_sparql(keywords)
         agent_address = self._client._resolve_agent_address()
         if "context_graph" in args:
             return tool_error('"context_graph" is not a supported parameter on memory_search. Use "context_graph_id".')
@@ -3289,7 +3290,7 @@ def _access_policy_requires_register_error(args: Dict[str, Any]) -> Optional[str
     return None
 
 
-def _build_memory_search_sparql(keywords: List[str], limit: int) -> str:
+def _build_memory_search_sparql(keywords: List[str]) -> str:
     filters = " || ".join(
         f'CONTAINS(LCASE(STR(?text)), "{_escape_sparql(keyword)}")'
         for keyword in keywords
@@ -3300,7 +3301,7 @@ def _build_memory_search_sparql(keywords: List[str], limit: int) -> str:
         "FILTER(isLiteral(?text)) "
         "FILTER(STRLEN(STR(?text)) >= 2) "
         f"FILTER({filters}) "
-        f"}} LIMIT {limit}"
+        f"}} LIMIT {MEMORY_SEARCH_CANDIDATES}"
     )
 
 
@@ -3311,13 +3312,6 @@ def _binding_value(value: Any) -> str:
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         text = text[1:-1]
     return text.replace('\\"', '"').replace("\\n", "\n")
-
-
-def _keyword_overlap(text: str, keywords: List[str]) -> float:
-    lower = text.lower()
-    if not keywords:
-        return 0.0
-    return len([keyword for keyword in keywords if keyword in lower]) / len(keywords)
 
 
 def _memory_search_layer(context_graph_id: str, view: str) -> str:
@@ -3339,7 +3333,7 @@ def _left_out_layers(layers: List[str], all_not_ready: bool) -> Dict[str, Any]:
 
 
 def _cache_memory_search(query: str, cache: Dict[str, Any], limit: int) -> Dict[str, Any]:
-    keywords = [k for k in query.lower().split() if len(k) >= 2]
+    keywords = _memory_search_words(query)
     hits: List[Dict[str, Any]] = []
     for target in ("memory", "user"):
         entries = cache.get(target, [])

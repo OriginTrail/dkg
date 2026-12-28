@@ -1,6 +1,16 @@
 """Recall routing, trust ranking, duplicate suppression, and offline fallback."""
+import importlib
 import json
+import re
+from pathlib import Path
+
 import pytest
+
+# The same table as the MCP tool's and the OpenClaw adapter's tests.
+EXAMPLES = json.loads(
+    (Path(__file__).resolve().parents[2] / "core" / "test" / "fixtures" / "memory-search-words.json")
+    .read_text(encoding="utf-8")
+)
 
 
 def tool(provider, name, args):
@@ -59,7 +69,7 @@ def test_memory_search_queries_all_layers_and_ranks_before_limiting(provider_fac
     def query(path, payload):
         assert path == "/api/query"
         assert 'CONTAINS(LCASE(STR(?text)), "tea")' in payload["sparql"]
-        assert payload["sparql"].endswith("LIMIT 4")
+        assert payload["sparql"].endswith("LIMIT 200")
         if payload["view"] == "working-memory":
             assert payload["agentAddress"] == "0x" + "1" * 40
         else:
@@ -90,7 +100,7 @@ def test_search_no_identity_names_working_memory_as_left_out_and_does_not_duplic
     assert tool(provider, "memory_search", {"query": "tea", "limit": 999}) == {"query": "tea", "count": 0, "scope": None, "hits": [], **left_out}
     assert provider_factory.post.call_count == 2
     assert {c.args[1]["view"] for c in provider_factory.post.call_args_list} == {"shared-working-memory", "verifiable-memory"}
-    assert all(c.args[1]["sparql"].endswith("LIMIT 100") for c in provider_factory.post.call_args_list)
+    assert all(c.args[1]["sparql"].endswith("LIMIT 200") for c in provider_factory.post.call_args_list)
 
 
 def test_search_distinguishes_failed_queries_from_successful_empty_results(provider_factory):
@@ -270,3 +280,41 @@ def test_find_agents_omits_explicit_null_filters(provider_factory):
     provider_factory.get.reset_mock()
     provider.handle_tool_call("dkg_find_agents", {"framework": None})
     provider_factory.get.assert_called_once_with("/api/agents")
+
+
+@pytest.mark.parametrize("question,words", EXAMPLES)
+def test_memory_words_follow_the_shared_table(provider_factory, plugin_module, question, words):
+    rule = importlib.import_module(plugin_module.__name__ + ".memory_words")
+    assert rule.memory_search_words(question) == words
+    provider = provider_factory()
+    provider_factory.post.reset_mock()
+    provider_factory.post.return_value = {"bindings": []}
+    tool(provider, "memory_search", {"query": question})
+    if not words:
+        provider_factory.post.assert_not_called()
+        return
+    sparql = provider_factory.post.call_args.args[1]["sparql"]
+    for word in words:
+        literal = word.replace("\\", "\\\\").replace('"', '\\"')
+        assert f'CONTAINS(LCASE(STR(?text)), "{literal}")' in sparql
+    assert sparql.count("CONTAINS(") == len(words)
+
+
+def test_search_ranks_a_fact_first_although_thirty_weaker_rows_come_before_it(provider_factory):
+    provider = provider_factory()
+    rows = [{"uri": f"urn:other:{i}", "text": f"Where the paint order {i} went is not recorded."} for i in range(30)]
+    rows.append({"uri": "urn:fact", "text": "The harbourlantern is kept where the north quay ends."})
+    provider_factory.post.side_effect = lambda path, payload: {
+        "bindings": rows[: int(re.search(r"LIMIT (\d+)", payload["sparql"]).group(1))]
+    }
+    hits = tool(provider, "memory_search", {"query": "Where is the harbourlantern?", "limit": 5})["hits"]
+    assert len(hits) == 5
+    assert "north quay" in hits[0]["snippet"] and hits[0]["score"] == 1.0
+
+
+def test_offline_search_takes_punctuation_off_the_words(provider_factory):
+    provider = provider_factory()
+    provider._offline = True
+    provider._cache = {"memory": [{"content": "harbourlantern is kept at the north quay"}]}
+    result = tool(provider, "memory_search", {"query": "Where is (harbourlantern)?"})
+    assert result["count"] == 1
