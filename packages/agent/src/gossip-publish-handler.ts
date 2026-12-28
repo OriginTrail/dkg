@@ -15,8 +15,7 @@ import {
   deleteByPatternWithoutCount,
   GraphManager,
   tryReplaceGraphAtomically,
-  type TripleStore,
-  type Quad,
+  type TripleStore, type Quad,
 } from '@origintrail-official/dkg-storage';
 import { type ChainAdapter, type EventFilter } from '@origintrail-official/dkg-chain';
 import {
@@ -143,6 +142,7 @@ function resolveGraphScopedPublishRequest(
 export interface GossipPublishHandlerCallbacks {
   contextGraphExists: (id: string) => Promise<boolean>;
   getContextGraphOwner: (id: string) => Promise<string | null>;
+  isKnownRegistered?: (id: string) => Promise<boolean>; // without a chain read
   setContextGraphSubscription?: (id: string, next: ContextGraphSub, options?: { persist?: boolean }) => void;
   /**
    * Record a Context Graph learned from ontology gossip. Agent-backed callers
@@ -287,7 +287,7 @@ export class GossipPublishHandler {
       const quads = assertWritableQuadTerms(parseSimpleNQuads(nquadsStr), request.kas?.map((ka) => ka.rootEntity));
       assertNoReceivedProtocolMetadata(quads);
       const graphPublish = resolveGraphScopedPublishRequest(request);
-      if (!graphPublish && !acceptsUnscopedPublishGossip(this.chain, request)) {
+      if (!graphPublish && !await acceptsUnscopedPublishGossip(this.chain, request.contextGraphId, this.callbacks.isKnownRegistered)) {
         this.log.info(ctx, `Gossip: ignored an old-format publish for "${request.contextGraphId}": this graph takes graph-scoped publishes`);
         return;
       }

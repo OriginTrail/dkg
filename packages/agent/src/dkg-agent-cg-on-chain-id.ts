@@ -84,6 +84,31 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
   }
 
   /**
+   * Whether this node knows that `contextGraphId` is registered: its row has an
+   * on-chain id, and that id is the graph's own. A registration carries only
+   * the hash of a name, so an id that the name led to counts once the graph's
+   * own metadata names it or its owner is a curator there; without a curator
+   * there, the row decides. No chain read, and no store read for a graph
+   * without an id. False also when it cannot be told.
+   */
+  async isKnownRegisteredContextGraph(this: DKGAgent, contextGraphId: string): Promise<boolean> {
+    const onChainId = this.contextGraphBindingState.authorityIndexOnChainIdFor(
+      contextGraphId, this.subscribedContextGraphs.get(contextGraphId),
+    );
+    if (onChainId === undefined) return false;
+    try {
+      const own = await this.getOwnCgMetaFacts(contextGraphId);
+      if (own.onChainId === onChainId || own.curators.length === 0) return true;
+      const owner = this.onChainContextGraphFacts.get(onChainId)?.owner;
+      return !!owner && own.curators.some((curator) => (
+        curator.replace(/^did:dkg:agent:/u, '').toLowerCase() === owner.toLowerCase()
+      ));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * The row this node keeps for on-chain Context Graph `onChainId`: the row
    * admitted wire owner or unique retained row bound to both the slot and its
    * committed name hash, either an explicit hash-keyed row or verified

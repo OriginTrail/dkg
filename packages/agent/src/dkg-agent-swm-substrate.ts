@@ -1254,11 +1254,11 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         this.subscribedContextGraphs,
         {
           contextGraphExists: (id) => this.contextGraphExists(id),
-          // Gossip validation compares `approvedBy`/`revokedBy` against the
-          // contextGraph owner. Those triples are emitted with `dkg:creator` (peer
-          // DID) so peers validate against the same creator-scoped DID.
-          // `dkg:curator` (wallet DID) is for local authorization only.
+          // Gossip validation compares `approvedBy`/`revokedBy` against the contextGraph owner.
+          // Those triples are emitted with `dkg:creator` (peer DID) so peers validate against the
+          // same creator-scoped DID. `dkg:curator` (wallet DID) is for local authorization only.
           getContextGraphOwner: (id) => this.getContextGraphCreator(id),
+          isKnownRegistered: (id) => this.isKnownRegisteredContextGraph(id),
           setContextGraphSubscription: (id, next, options) => this.setContextGraphSubscription(id, next, options),
           recordDiscoveredContextGraph: (id, next) => { this.recordDiscoveredContextGraph(id, next); },
           hasConfirmedMetaState: (id) => this.hasConfirmedMetaState(id),
