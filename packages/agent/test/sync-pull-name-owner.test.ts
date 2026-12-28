@@ -81,6 +81,7 @@ describe('what a peer lists for another kept context graph counts as settled', (
     const result = (await proveOwnHeldAssets(prove as never, keeps)(request))!;
     expect(prove.mock.calls[0]![0].descriptors).toEqual([copies[0]]);
     expect(['own', 'child', 'missing'].map(ual => result.held.has(ual))).toEqual([true, true, false]);
+    expect(result.held.elsewhere).toBe(1);
     result.retain(new Set(['own', 'child']));
     expect(proof.retain).toHaveBeenCalledWith(new Set(['own']));
     await result.reconcile!({} as never); result.assertCurrent(); result.close();

@@ -137,8 +137,8 @@ export class RecoveryMaterializationOwner {
         authenticationDeadline,
         signal: operationSignal,
       }) => !ownsStoredGraph(asset.contextGraphId, asset.assertionGraph, ports.keepsContextGraphId)
-        // The graph's owner syncs it. Nothing is left to do here, so the page settles.
-        ? Promise.resolve('unchanged' as const)
+        // The graph's owner syncs it. The page settles, and nothing counts as stored or held here.
+        ? Promise.resolve('stale' as const)
         : runGraphScopedOperation({
         contextGraphId: asset.contextGraphId,
         signal: operationSignal,

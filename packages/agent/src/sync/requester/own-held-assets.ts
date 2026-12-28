@@ -17,7 +17,7 @@ export function proveOwnHeldAssets(prove: ProveHeldAssets, keeps: KeepsContextGr
     const ownUals = new Set(own.map(copy => copy.ual));
     const settled = new Set(request.descriptors.map(copy => copy.ual).filter(ual => !ownUals.has(ual)));
     return {
-      held: { has: ual => settled.has(ual) || proof.held.has(ual) },
+      held: { has: ual => settled.has(ual) || proof.held.has(ual), elsewhere: settled.size },
       retain: uals => proof.retain(new Set([...uals].filter(ual => !settled.has(ual)))),
       ...(proof.reconcile ? { reconcile: ctx => proof.reconcile!(ctx) } : {}),
       assertCurrent: () => proof.assertCurrent(),

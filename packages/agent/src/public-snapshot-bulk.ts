@@ -49,9 +49,10 @@ export async function recoverPublicSnapshotBulk(agent: PublicSnapshotBulkHost, o
             },
             commit: async (assets, commitSignal) => {
               assertCurrent();
-              const authenticated = assets.map(asset => options.evidence.authenticate(asset).asset)
-                .filter(asset => ownsStoredGraph(contextGraphId, asset.assertionGraph, agent.keepsContextGraphId));
-              if (authenticated.length === 0) return authenticated;
+              const authenticated = assets.map(asset => options.evidence.authenticate(asset).asset);
+              // A committed group is stored whole, so one with a graph that another kept context graph owns is not started.
+              if (!authenticated.every(asset => ownsStoredGraph(contextGraphId, asset.assertionGraph, agent.keepsContextGraphId)))
+                throw new Error('Bulk group is not stored: a graph in it belongs to another context graph of this node');
               const outcome = await materializeVerifiedGraphScopedGroup({ store: agent.store, assets: authenticated,
                 options: { priority: 'background', source: 'agent.publicSnapshot.bulkGroup', signal: commitSignal },
                 assertCurrent: () => { commitSignal.throwIfAborted(); assertCurrent(); },

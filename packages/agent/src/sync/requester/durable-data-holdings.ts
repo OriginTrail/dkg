@@ -166,7 +166,7 @@ export function planDurableDataFromHoldings(
   budget: DurableDataRoundBudget = DEFAULT_DURABLE_DATA_ROUND_BUDGET,
 ): DurableDataStrategy {
   const missing = manifest.descriptors.filter((descriptor) => !held.has(descriptor.ual));
-  if (missing.length === 0) return { kind: 'held', assets: manifest.descriptors.length };
+  if (missing.length === 0) return { kind: 'held', assets: manifest.descriptors.length - (held.elsewhere ?? 0) };
   const heldAssets = manifest.descriptors.length - missing.length;
   if (!ownerFetchesMissingAssets || heldAssets === 0) return { kind: 'full', held: heldAssets };
 
@@ -206,6 +206,8 @@ export function settleHeldDurableData(input: {
   readonly remotePeerId: string;
   readonly contextGraphId: string;
   readonly manifest: GraphScopedDurableManifestPlan;
+  /** The manifest's assets that are stored here. */
+  readonly assets?: number;
   readonly accumulator: DurableSyncAccumulator;
   readonly deleteCheckpoint: DurableSyncContext['deleteCheckpoint'];
   readonly setCheckpoint: DurableSyncContext['setCheckpoint'];
@@ -219,8 +221,8 @@ export function settleHeldDurableData(input: {
   recordDurableSyncDiagnostics(input.accumulator, {
     resumedPhases: 1,
     completedPhases: 1,
-    // Readiness evidence for a completion that inserted nothing: every asset is stored and current.
-    verifiedHeldAssets: manifest.descriptors.length,
+    // Readiness evidence for a completion that inserted nothing: these assets are stored and current.
+    verifiedHeldAssets: input.assets ?? manifest.descriptors.length,
   });
 }
 
@@ -230,11 +232,11 @@ export function settleHeldDurableData(input: {
  * which makes the round complete. A fetch-missing round stays incomplete; the
  * owner fetches what it left. Returns the round's log line.
  */
-export function settleDurableDataFromHoldings(input: Parameters<typeof settleHeldDurableData>[0] & {
+export function settleDurableDataFromHoldings(input: Omit<Parameters<typeof settleHeldDurableData>[0], 'assets'> & {
   readonly plan: Exclude<DurableDataStrategy, { kind: 'full' }>;
 }): string {
   const { plan, accumulator } = input;
-  if (plan.kind === 'held') settleHeldDurableData(input);
+  if (plan.kind === 'held') settleHeldDurableData({ ...input, assets: plan.assets });
   markDurableTerminalBoundary(accumulator, plan.kind === 'held');
   return describeDurableHoldingsPlan(input.contextGraphId, input.manifest, plan);
 }
