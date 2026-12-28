@@ -12,6 +12,7 @@ import { activeRpcRequestContext, type ChainAdapter, type RpcRequestGovernorCloc
 import { buildReconciledKnowledgeAssetUal } from '../../src/ka-identity.js';
 import type { OrdinalOutcome } from '../../src/chain-reconciler.js';
 import type { VmReconcileSchedulingRuntime } from '../../src/vm-reconcile-dispatcher.js';
+import type { VmRecoveryStreamSetbackPolicy } from '../../src/vm-recovery-stream-setback-policy.js';
 import { exactAssetUalsForSelection, type ExactAssetSelection } from '../../src/sync/exact-assets.js';
 import { RpcRequestGovernor } from '../../../chain/src/rpc-request-governor.js';
 import { withGroupedContractReads, withRpcRequestContext } from '../../../chain/src/rpc-request-transport.js';
@@ -70,9 +71,11 @@ export function budgetClock(startupDelay: number): SimulatedClock {
 interface Seams {
   setContextGraphSubscription(id: string, row: Record<string, unknown>, options: { persist: boolean }): unknown;
   applyOnChainContextGraphObservation(observation: Record<string, unknown>, options: { source: 'event' }): unknown;
+  requestVmReconcilePassAtSubscribe(id: string): boolean;
   requestVmReconcilePassAfterSubscribe(id: string): boolean;
   ensureVmReconcileScheduling(): VmReconcileSchedulingRuntime<unknown>;
   scheduleVmReconcileSweep(): void;
+  readonly vmReconcileStreamSetbackPolicy: VmRecoveryStreamSetbackPolicy;
   startVmRefreshWorker: () => void;
   healStrandedScopedKCs: () => Promise<undefined>;
   reconcileChainOrdinal(...args: unknown[]): Promise<OrdinalOutcome>;
@@ -82,7 +85,7 @@ interface Seams {
 
 export async function budgetedNode(options: {
   readonly clock: SimulatedClock;
-  /** Peers answer without the assets asked for. */
+  /** Peers answer without the assets asked for, until `peerIsReady`. */
   readonly peerIsEmpty?: boolean;
   /** How long the chain takes for an answer. */
   readonly answerMs?: number;
@@ -93,6 +96,7 @@ export async function budgetedNode(options: {
   });
   const node = h.agent as unknown as Seams;
   const { clock } = options;
+  let peerIsEmpty = options.peerIsEmpty === true;
   const governor = new RpcRequestGovernor(undefined, { clock });
   const evm = makeAdapter();
   const wire = evm.adapter as unknown as {
@@ -156,7 +160,8 @@ export async function budgetedNode(options: {
     const uals = 'kind' in asked ? exactAssetUalsForSelection(asked) : asked;
     (exchange as { onWorkStarted?: () => void } | undefined)?.onWorkStarted?.();
     fetched.push({ graph: graph as string, assets: uals.length });
-    if (!options.peerIsEmpty) {
+    const found = !peerIsEmpty;
+    if (found) {
       await asAsked(async () => {
         await withGroupedContractReads(() => Promise.all(uals.map((_, i) => evm.adapter.getLatestMerkleRoot(BigInt(i + 1)))));
         await request('signed version');
@@ -167,7 +172,6 @@ export async function budgetedNode(options: {
         arrivals.push({ graph: graph as string, at: clock.now() });
       }
     }
-    const found = !options.peerIsEmpty;
     return {
       admission: 'work-started', disposition: found ? 'found' : 'incomplete',
       result: { fetchedDataTriples: found ? uals.length : 0, fetchedMetaTriples: found ? uals.length : 0,
@@ -201,8 +205,13 @@ export async function budgetedNode(options: {
       graphs.set(id, { id, assets });
       node.setContextGraphSubscription(name, { subscribed: true, synced: false, syncMode: 'always-on', onChainId: id },
         { persist: false });
-      node.requestVmReconcilePassAfterSubscribe(name);
+      node.requestVmReconcilePassAtSubscribe(name);
     },
+    /** The catch-up of the subscribe is over. */
+    catchupOver: (name: string) => node.requestVmReconcilePassAfterSubscribe(name),
+    /** From now on the peer has every asset. */
+    peerIsReady(): void { peerIsEmpty = false; },
+    peerPauses: { peerId: CORE, policy: node.vmReconcileStreamSetbackPolicy },
     /** The scan of the chain comes to the graph's registration. */
     foundOnChain(name: string, id: string): void {
       node.applyOnChainContextGraphObservation({ contextGraphId: id, owner: ethers.ZeroAddress, accessPolicy: 0,

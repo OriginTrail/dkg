@@ -83,12 +83,13 @@ class SharedExchangeChainViews implements ExchangeChainViews {
   ) {}
 
   async viewsFor(kaId: bigint, signal?: AbortSignal): Promise<KnowledgeAssetChainViews | undefined> {
-    await this.#reading;
-    // One asset alone gains nothing over its own read.
-    if (!this.#fresh() && !this.#unavailable && this.expected.has(kaId) && this.expected.size > 1) {
-      this.#reading = this.#read([kaId, ...[...this.expected].filter((id) => id !== kaId)], signal);
+    // One asset alone gains nothing over its own read. Callers at the same moment share one read.
+    if (!this.#reading && !this.#fresh() && !this.#unavailable && this.expected.has(kaId) && this.expected.size > 1) {
+      this.#reading = this.#read([kaId, ...[...this.expected].filter((id) => id !== kaId)], signal)
+        .finally(() => { this.#reading = undefined; });
+    }
+    if (this.#reading) {
       await this.#reading;
-      this.#reading = undefined;
       signal?.throwIfAborted();
     }
     this.expected.delete(kaId);

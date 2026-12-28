@@ -251,6 +251,8 @@ export default defineConfig({
       "test/confirmed-operation-rdf-recovery.test.ts",
       "test/vm-reconcile-awaited-graphs.test.ts",
       "test/vm-reconcile-join-budget.test.ts",
+      "test/vm-reconcile-join-first-pass.test.ts",
+      "test/exchange-chain-views-shared-read.test.ts",
       "test/vm-recovery-local-admission.test.ts",
       "test/vm-reconcile-read-authority-wait.test.ts",
       "test/vm-reconcile-read-authority-index.test.ts",
