@@ -416,7 +416,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     return state;
   }
 
-  /** A list that left shares out is tried again from time to time, while the node keeps lists for the graph. */
+  /** A list that left shares out or waiting is tried again from time to time, while the node keeps lists for the graph. */
   #unlistableRecheckDue({ unlistableRecheck, contextGraphId }: MutableAuthorRepairStatusV1): boolean {
     if (unlistableRecheck === undefined || Date.now() < unlistableRecheck.atMs) return false;
     try { return this.#dependencies.acceptsPublicRootLane(contextGraphId); } catch { return false; }
@@ -510,7 +510,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       repair.diagnostic = null;
       this.#fullCatalogs.projectionDone(repair, reconciliation?.targetAssetCount ?? 0, reconciliation?.waitingShares ?? 0);
       repair.unlistableRecheck = nextUnlistableRecheckV1(repair.unlistableRecheck,
-        reconciliation?.inventoryHeadObjectDigest ?? '', reconciliation?.unlistableShares ?? 0);
+        reconciliation?.inventoryHeadObjectDigest ?? '', (reconciliation?.unlistableShares ?? 0) + (reconciliation?.waitingShares ?? 0));
       if (reconciliation === null) {
         Object.assign(repair, {
           outcome: 'no-inventory',

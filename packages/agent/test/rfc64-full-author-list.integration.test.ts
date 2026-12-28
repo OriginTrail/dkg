@@ -322,6 +322,29 @@ describe('an author with more shares than the list has room for', () => {
     expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled' });
   }, 120_000);
 
+  it('lists a share that waits for bytes once the listed ones have expired, with nothing new shared', async () => {
+    const author = await startAgent('full-list-bytes-expired');
+    await shareMany(author, 1, 1);
+    const { limit } = bytes;
+    // Room for two of these shares.
+    bytes.limit = Math.floor(bytes.last * 2.5);
+    try {
+      await shareMany(author, 2, 2);
+      // Its time is not up: it is shared now.
+      const later = await share(author, 3n, 'asset-3', '1', true, 'public', false, '', new Date());
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+      expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '2' });
+      await expect(expireShares(author)).resolves.toBe(2);
+      anHourLater();
+      await vi.waitFor(() => expect(inventoryRows(author)).toEqual(uals([later])), { timeout: 20_000, interval: 100 });
+      await vi.waitFor(() => expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '1' }), { timeout: 20_000, interval: 100 });
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+      expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled', inventoryRowCount: '1' });
+    } finally {
+      bytes.limit = limit;
+    }
+  }, 120_000);
+
   it('keeps the row of a revised share when an expired one that is still listed is shared again', async () => {
     const author = await startAgent('full-list-revised-returned');
     await shareMany(author, 11, 11);

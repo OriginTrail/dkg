@@ -70,7 +70,7 @@ export const UNLISTABLE_SHARE_NAMED_AFTER_MS_V1 = 30_000;
 /** Lines in the log for one attempt; the next one goes on with the others. */
 export const UNLISTABLE_SHARES_NAMED_AT_ONCE_V1 = 20;
 
-/** When a list that left shares out is tried again without a change by its author. */
+/** When a list that left shares out or waiting is tried again without a change by its author. */
 export interface UnlistableRecheckV1 {
   readonly atMs: number;
   readonly delayMs: number;
@@ -81,10 +81,10 @@ export interface UnlistableRecheckV1 {
 export function nextUnlistableRecheckV1(
   before: UnlistableRecheckV1 | undefined,
   inventoryHead: string,
-  unlistableShares: number,
+  sharesNotListed: number,
   now = Date.now(),
 ): UnlistableRecheckV1 | undefined {
-  if (unlistableShares === 0) return undefined;
+  if (sharesNotListed === 0) return undefined;
   const delayMs = before?.inventoryHead === inventoryHead ? Math.min(before.delayMs * 2, 3_600_000) : 60_000;
   return { atMs: now + delayMs, delayMs, inventoryHead };
 }
