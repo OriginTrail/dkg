@@ -30,7 +30,7 @@ export class UpdateReceiptLooks {
       bytes: message.byteLength,
       answer,
       notYet: ({ receiptPending }) => receiptPending === true,
-      // Anyone can announce a transaction that doesn't exist, so what the node itself asks the chain goes first.
+      // Anyone can announce a transaction that doesn't exist, so these looks get only the background share of the budget.
       look: (signal) => withRpcRequestContext({ requestClass: 'background', signal }, ask),
     });
   }

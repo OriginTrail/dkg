@@ -539,7 +539,7 @@ export class FinalizationRecovery<
         look: async (signal) => {
           if ((await this.getStore()?.get(key))?.state !== 'RECEIVED') return false;
           // The chain first: until it shows the transaction, the graph store has nothing to do. Anyone can announce one
-          // that does not exist, so what the node itself asks goes before this, and nobody waits for the entry meanwhile.
+          // that does not exist, so this gets only the background share of the budget, and nobody waits for the entry meanwhile.
           const canonical = await withRpcRequestContext({ requestClass: 'background', signal }, () => this.resolveCanonicalReceipt(input.candidate));
           if (receiptNotVisibleYet(canonical)) return true;
           if (canonical.status === 'pending') return false; // No answer: the worker goes on from the first look.
