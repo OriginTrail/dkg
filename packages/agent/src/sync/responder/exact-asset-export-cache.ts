@@ -421,8 +421,9 @@ export function createBoundedExactAssetExportCache(params: {
           const start = now().key;
           if ((metadata.accessPolicy === 'absent' || start !== found.key) && (await checkGraphPublic()) !== true) throw changed();
           await readProfile(request, metadata.identity);
-          if (now().key === start) return;
+          if (now().key === start) { observeExactBatch(() => request.onStage?.(`looks-${look + 1}-${start === found.key ? 'quiet' : 'written'}` as never, 0)); return; }
         }
+        observeExactBatch(() => request.onStage?.('looks-over-written' as never, 0));
         throw changed();
       },
     };
@@ -711,7 +712,7 @@ export function createBoundedExactAssetExportCache(params: {
         const encoded = createEncodedResponseLease({ metadata: metaBytes, body, plainBytes, identity: rows.identity,
           wholePayloadExports: rows.wholePayloadExports ?? 1, encodingDurationMs }, {
           assertCurrent: () => rows.assertCurrent(), release: () => rows.release(),
-          postponePublish: source.writing,
+          postponePublish: () => { const writing = source.writing(); observeExactBatch(() => request.onStage?.(`keep-${writing ? 'later' : 'now'}` as never, 0)); return writing; },
           publish: source.reusable ? () => {
             retainEncoded(key, body, plainBytes, rows.identity);
             // Disk publication must not alias the caller's mutable response buffer.
