@@ -34,7 +34,7 @@ export async function finishConfirmedPublish(
 ): Promise<boolean> {
   return withKeyedLocks(host.writeLocks, [lifecycleKey(asset)], async () => {
     const record = await readRecord(host.store, asset);
-    if (record.only('state') !== 'promoted') return false;
+    if (!record.isShared) return false;
     const confirmed = await readConfirmed(host.store, asset, record);
     if (!confirmed?.isShare || !await markAsPublished(host, asset, confirmed.version)) return false;
     // The asset is marked, so this must not fail it. What stays is dropped by the timer.
@@ -89,8 +89,11 @@ type ConfirmedVersion = PublishedNamedKaVmLifecycleInput & { readonly publishedU
 async function readRecord(store: TripleStore, { contextGraphId, name, agentAddress, subGraphName }: NamedAsset) {
   const { bindings, reservedUal } = await readAssertionLifecycleRecord(store, contextGraphId, agentAddress, name, subGraphName);
   const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
+  const states = new Set(bindings.filter(({ p }) => p === 'http://dkg.io/ontology/state').map(({ o }) => stripLifecycleLiteral(o)));
   return {
     reservedUal,
+    /** The asset counts as shared, also when a store that takes the rows one by one stopped before it removed that state. */
+    isShared: states.has('promoted') && [...states].every(state => state === 'promoted' || state === 'published'),
     /** The value of a field that has just one. */
     only: (field: string): string | undefined => {
       const rows = bindings.filter(row => row.p === `http://dkg.io/ontology/${field}`);
@@ -129,7 +132,7 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
       ...asset, scope, publishedUal: scope.ual, merkleRoot: root, packedKaId: packKnowledgeAssetIdFromIdentity(scope),
       priorAssertion: before && /^[0-9a-f]{64}$/.test(before) && before !== bare ? before : undefined,
     },
-    isShare: record.only('state') === 'promoted' && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
+    isShare: record.isShared && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
     isNamed: before === bare
       || (record.hasEarlierVersion(bare) && Number(record.only('assertionVersion')) > Number(scope.assertionVersion)),
   };

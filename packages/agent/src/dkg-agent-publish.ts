@@ -4349,17 +4349,22 @@ export class PublishMethods extends DKGAgentBase {
     return { author: history.agentAddress, incomplete: false };
   }
 
+  /** The asset's lifecycle lock, for a recovery that says it runs and then tries once to take it. */
+  private static recoveryLifecycleKey(
+    agent: DKGAgent, { contextGraphId, name, agentAddress, subGraphName }: AsyncKnowledgeAssetVmPublishRecoveryInput['request'],
+  ): string {
+    return assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress ?? agent.defaultAgentAddress ?? agent.peerId, subGraphName);
+  }
+
   async finalizeRecoveredQueuedKnowledgeAssetVmPublish(
     this: DKGAgent,
     input: AsyncKnowledgeAssetVmPublishRecoveryInput,
   ): Promise<void> {
     // The queue job is the operation this recovery serves: every line it logs carries [from:<jobId>].
     const ctx = createOperationContext('publishFromSWM', input.job.jobId);
-    const { contextGraphId, name, agentAddress, subGraphName } = input.request;
     try {
       // It tries only once for the lifecycle lock, so nothing may take that to record the version it confirms.
-      await whileVmPublishRuns(this.publisher,
-        assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress ?? this.defaultAgentAddress ?? this.peerId, subGraphName),
+      await whileVmPublishRuns(this.publisher, PublishMethods.recoveryLifecycleKey(this, input.request),
         () => this._finalizeRecoveredQueuedKnowledgeAssetVmPublish(input, ctx));
     } catch (error) {
       // One line when the reason appears or changes, then summaries: see the module.
@@ -4603,14 +4608,10 @@ export class PublishMethods extends DKGAgentBase {
     // `stale-target` means a still-newer local version won the race. Do not
     // regress its pointer; the exact publish receipt is nevertheless repaired.
     if (materialization !== 'stale-target') {
-      const author = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
-      const lifecycleKey = assertionLifecycleWriteLockKey(
-        request.contextGraphId, request.name, author, request.subGraphName,
-      );
       throwIfRecoveryDeadlineReached(signal);
       // This finalizer holds the queue's global claim lock. Never wait behind
       // a lifecycle writer, which can itself need queue admission.
-      const lifecycleRepair = await tryWithKeyedLocks(this.writeLocks, [lifecycleKey], async () => {
+      const lifecycleRepair = await tryWithKeyedLocks(this.writeLocks, [PublishMethods.recoveryLifecycleKey(this, request)], async () => {
         throwIfRecoveryDeadlineReached(signal);
         const lifecycleAuthor = await this._resolveRecoveredKnowledgeAssetVmLifecycleAuthor(request);
         throwIfRecoveryDeadlineReached(signal);

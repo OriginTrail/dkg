@@ -422,9 +422,8 @@ describe('an own asset that another node publishes', () => {
       const isWhole = writes < failAt;
       if (!isWhole) {
         expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: store is busy`]);
-        // Only a member gives a record back that has lost its state.
-        const isWithoutState = !(await node.record()).some(row => row.startsWith('state '));
-        if (how === 'finds the version here' && !isWithoutState) await node.syncHeld(second);
+        expect((await node.record()).filter(row => row.startsWith('state '))).not.toEqual([]);
+        if (how === 'finds the version here') await node.syncHeld(second);
         else await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(second));
       }
       const fields = /^(state|memoryLayer|vmCurrentAssertion|wmCurrentAssertion|publishedUal|assertionGraph|http:\/\/www\.w3\.org\/ns\/prov#wasRevisionOf) /;

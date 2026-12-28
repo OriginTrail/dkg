@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { MemoryLayer, assertionLifecycleUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
-import { VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
-import { STATE_PRED, buildNamedKaVmLifecycleMutation, type PublishedNamedKaVmLifecycleInput } from './internal/named-ka-vm-lifecycle-mutation.js';
+import { buildNamedKaVmLifecycleMutation, type PublishedNamedKaVmLifecycleInput } from './internal/named-ka-vm-lifecycle-mutation.js';
 import type { ObservedStoreMutation } from './internal/observed-store-mutation.js';
 
 export type { PublishedNamedKaVmLifecycleInput } from './internal/named-ka-vm-lifecycle-mutation.js';
@@ -14,17 +13,27 @@ export type PublishedNamedKaVmLifecycleWriter = (input: PublishedNamedKaVmLifecy
  * version, then the state. While the record does not name the version, or still has the asset as shared, it is written again.
  */
 async function applyOrderedReplacements(store: TripleStore, plan: ReturnType<typeof buildNamedKaVmLifecycleMutation>): Promise<void> {
-  const replace = async (quads: readonly Quad[]) => {
-    for (const quad of quads) {
-      await deleteByPatternWithoutCount(store, { subject: quad.subject, predicate: quad.predicate, graph: quad.graph });
-      await store.insert([quad]);
-    }
+  const { first, version, state } = plan.replacements;
+  const replace = async (quad: Quad) => {
+    await deleteByPatternWithoutCount(store, { subject: quad.subject, predicate: quad.predicate, graph: quad.graph });
+    await store.insert([quad]);
   };
-  const ofPredicate = (predicate: string) => plan.replacements.filter(quad => quad.predicate === predicate);
-  await replace(plan.replacements.filter(({ predicate }) => predicate !== VM_CURRENT_ASSERTION_PRED && predicate !== STATE_PRED));
+  for (const quad of first) await replace(quad);
   for (const removal of plan.deletions) await deleteByPatternWithoutCount(store, removal);
   if (plan.appendOnly.length) await store.insert([...plan.appendOnly]);
-  await replace([...ofPredicate(VM_CURRENT_ASSERTION_PRED), ...ofPredicate(STATE_PRED)]);
+  if (version) await replace(version);
+  if (state) await replaceState(store, state);
+}
+
+/** The new state first, and then the old one goes: a record without any state could be a draft just as well, and nothing here would complete it. */
+async function replaceState(store: TripleStore, state: Quad): Promise<void> {
+  const before = await store.query(
+    `SELECT ?state WHERE { GRAPH <${state.graph}> { <${state.subject}> <${state.predicate}> ?state } }`, { source: 'agent.publish.earlierState' },
+  );
+  if (before.type !== 'bindings') throw new Error('Cannot read the state of the published asset');
+  await store.insert([state]);
+  const outdated = before.bindings.flatMap(({ state: object }) => (object && object !== state.object ? [{ ...state, object }] : []));
+  if (outdated.length > 0) await store.delete(outdated);
 }
 
 /** Explicit compatibility writer; no store-identity discovery or wrapper traversal. */
