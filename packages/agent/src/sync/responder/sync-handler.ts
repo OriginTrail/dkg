@@ -6,6 +6,7 @@ import {
   QuietRetryableHandlerError,
   withSpan,
   getMetrics,
+  type KeepsContextGraphId,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
 import { supportsBoundedExactGraphExport, type TripleStore } from '@origintrail-official/dkg-storage';
@@ -59,6 +60,8 @@ import { createBoundedExactAssetExportCache, type ExactAssetExportLease, type Ex
 import { createResponderDurableMetaPlanMemo } from './durable-meta-plan.js';
 import { encodeSyncRefusal, formatSyncNotServable } from '../not-servable.js';
 import { createSyncResponderCooling, SyncCoolingFailure } from './serve-cooling.js';
+import { ownSubGraphNameMemo } from './owned-graphs.js';
+import { createSnapshotMembership } from './snapshot-membership.js';
 import { raceAgainstAbort, throwIfAborted } from './responder-row-page.js';
 import { encodeResolvedExactSyncResponse } from '../wire-compression.js';
 
@@ -121,6 +124,8 @@ interface RegisterSyncHandlerParams {
     remotePeerId: string,
     options?: { signal?: AbortSignal },
   ) => Promise<boolean>;
+  /** Whether this node keeps a context graph with this id, from memory: a kept graph's own names are served for it only. */
+  keepsContextGraphId?: KeepsContextGraphId;
   /** Called for every shared-memory request this node authorized; the requester follows that graph. */
   onSharedMemoryRequestAuthorized?: (contextGraphId: string, remotePeerId: string) => void;
   /** Default absent. Experimental registrations reuse these exact owned resources. */
@@ -435,6 +440,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     publicSnapshotStore,
     parseSyncRequest,
     authorizeSyncRequest,
+    keepsContextGraphId,
     shouldWithholdDurableMeta,
     servingWithheld,
     logWarn,
@@ -495,14 +501,15 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     cacheWarned = true;
     params.logWarn(createOperationContext('sync'), `Prepared content cache ${operation} failed (${preparedCacheFailureCause(error)}); using verified export`);
   }) : undefined;
-  const exactAssetExportCache = createBoundedExactAssetExportCache({ store, budget: responderSnapshotBudget, preparedContentCache });
+  const exactAssetExportCache = createBoundedExactAssetExportCache({ store, keepsContextGraphId, budget: responderSnapshotBudget, preparedContentCache });
   const swmDataExactGraphPlanMemo = createResponderExactGraphPagePlanMemo(
     DURABLE_DATA_SYNC_SESSION_TTL_MS,
     SYNC_RESPONDER_SHARED_MEMORY_SNAPSHOT_LIMIT,
   );
   const syncSessionTokens = new Map<string, SyncSessionTokenEntry>();
   const subGraphRegistrationMemo = createResponderSubGraphRegistrationMemo(store);
-  const swmAdmissionMemo = createResponderSwmAdmissionMemo(store);
+  const swmAdmissionMemo = ownSubGraphNameMemo(createResponderSwmAdmissionMemo(store), keepsContextGraphId);
+  const snapshotMembership = createSnapshotMembership(store);
   const limiter = createSyncResponderLimiter();
   const cooling = createSyncResponderCooling({
     logWarn: (message) => logWarn(createOperationContext('sync'), message),
@@ -726,6 +733,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
           if (!snapshotRef || !publicSnapshotStore) {
             return new TextEncoder().encode('');
           }
+          if (!await snapshotMembership.belongsTo(contextGraphId, snapshotRef, () => swmAdmissionMemo.get(contextGraphId, { signal }), signal)) return new TextEncoder().encode('');
           const page = publicSnapshotStore.getSnapshotPage
             ? await raceAgainstAbort(
               publicSnapshotStore.getSnapshotPage(snapshotRef, offset, limit, { signal }),
@@ -774,6 +782,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
             freshMetaPlanMemo: freshSwmMetaPlanMemo,
             releaseCacheOnShortPage: !usesByteBudgetPage,
           });
+          if (publicSnapshotStore) snapshotMembership.noteServedMetadata(contextGraphId, rows);
           const queryDurationMs = Date.now() - queryStartedAt;
           const serializeStartedAt = Date.now();
           const serialized = pageFraming.serialize(rows);
@@ -951,6 +960,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
           assetUals,
           exactGraphReadMode: durableDataPolicy.exactGraphReadMode,
           exactAssetExportCache: durableDataPolicy.usesExactAssetExport ? exactAssetExportCache : undefined,
+          keepsContextGraphId,
         });
         const rows = page.rows;
         if (page.responseLease) exactExportLeases.push(page.responseLease);

@@ -1,3 +1,4 @@
+import type { KeepsContextGraphId } from '@origintrail-official/dkg-core';
 import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { GraphMembershipSnapshot } from '../graph-membership-snapshot.js';
 import type { ExactGraphReadMode } from './durable-data-request-policy.js';
@@ -21,6 +22,7 @@ import {
 } from './exact-graph-reader.js';
 import { createSessionPlanGetter, readResponderRowsPage, type RowListCache } from './responder-row-page.js';
 import { exactAssetFilterKey } from '../exact-assets.js';
+import { ownsStoredGraph } from './owned-graphs.js';
 import {
   SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE,
   SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
@@ -55,6 +57,8 @@ interface DurableDataPageBaseParams {
   exactGraphReadMode?: ExactGraphReadMode;
   /** Negotiated single-KA gzip only; plain and older readers keep conservative paging. */
   exactAssetExportCache?: ExactAssetExportCache;
+  /** Graphs that another kept context graph owns are not part of this one. */
+  keepsContextGraphId?: KeepsContextGraphId;
 }
 
 export interface ExactDataSession {
@@ -167,7 +171,8 @@ async function loadExactDataSession(params: ExactDataPageParams, cache: RowListC
   const prefix = `did:dkg:context-graph:${params.contextGraphId}/_meta`;
   const revision = revisionSource?.getWriteRevision(prefix);
   const manifest = await readGraphScopedVmManifest(params.store, params.contextGraphId, signal, params.assetUals);
-  const entries = manifest.confirmedEntries.filter(entry => requested.has(entry.ual));
+  const entries = manifest.confirmedEntries.filter(entry => requested.has(entry.ual)
+    && ownsStoredGraph(params.contextGraphId, entry.graph, params.keepsContextGraphId));
   const payloadRevisions = revisionSource ? entries.map(entry => {
     const current = revisionSource.getWriteRevision(entry.graph);
     return { prefix: entry.graph, generation: current.generation, stable: current.stable };

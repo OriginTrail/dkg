@@ -7,6 +7,7 @@ import {
   assertSafeIri,
   sparqlString,
   validateSubGraphName,
+  type KeepsContextGraphId,
   contextGraphCatalogUri,
   createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri,
@@ -66,6 +67,7 @@ import {
   type ExactGraphPagePlanMemo,
   type GraphScopedVmManifest,
 } from './exact-graph-reader.js';
+import { ownsStoredGraph } from './owned-graphs.js';
 import {
   createSessionPlanGetter,
   readResponderRowsPage,
@@ -1029,6 +1031,7 @@ function createAdmissionContext(
   opts: {
     includeTopMeta?: boolean;
     graphScopedVmManifest?: GraphScopedVmManifest;
+    keepsContextGraphId?: KeepsContextGraphId;
   } = {},
 ): {
   cgPrefix: string;
@@ -1047,6 +1050,7 @@ function createAdmissionContext(
   };
   let assertionGraphs: Set<string> | null = null;
   const isAdmitted = (signal?: AbortSignal) => async (graph: string): Promise<boolean> => {
+    if (!ownsStoredGraph(contextGraphId, graph, opts.keepsContextGraphId)) return false;
     const graphWithoutMeta = graph.endsWith('/_meta')
       ? graph.slice(0, -'/_meta'.length)
       : graph;
@@ -1083,6 +1087,8 @@ export async function readChangelogDeltaPage(params: {
   limit: number;
   maxResponseBytes?: number;
   signal?: AbortSignal;
+  /** Graphs that another kept context graph owns are left out of the page, names included. */
+  keepsContextGraphId?: KeepsContextGraphId;
 }): Promise<ChangelogSyncResponse> {
   const head = await params.reader.changelogHead(
     syncResponderStoreOptions(params.signal, 'sync.responder.changelogHead'),
@@ -1118,7 +1124,7 @@ export async function readChangelogDeltaPage(params: {
   const { isCandidateGraph, isAdmitted } = createAdmissionContext(
     params.store,
     params.contextGraphId,
-    { includeTopMeta: true, graphScopedVmManifest },
+    { includeTopMeta: true, graphScopedVmManifest, keepsContextGraphId: params.keepsContextGraphId },
   );
   const lastOp = new Map<string, { seq: number; op: ChangeOp }>();
   for (const r of raw) {
@@ -1252,7 +1258,7 @@ export async function readDurableDataPage(params: Omit<ExactDataPageParams, 'exa
         const { cgPrefix, isCandidateGraph, isAdmitted } = createAdmissionContext(
           params.store,
           params.contextGraphId,
-          { graphScopedVmManifest: manifest },
+          { graphScopedVmManifest: manifest, keepsContextGraphId: params.keepsContextGraphId },
         );
         // A just-committed exact graph may precede a stale external graph-list
         // cache. Include every confirmed non-empty manifest graph explicitly;
@@ -1300,6 +1306,7 @@ export async function readDurableDataPage(params: Omit<ExactDataPageParams, 'exa
   const { cgPrefix, topMetaGraph, isCandidateGraph, isAdmitted } =
     createAdmissionContext(params.store, params.contextGraphId, {
       graphScopedVmManifest: manifest,
+      keepsContextGraphId: params.keepsContextGraphId,
     });
   const candidateGraphs = dedupeStrings([
     ...params.graphMembership.equalOrUnder(cgPrefix, isCandidateGraph),
