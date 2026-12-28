@@ -128,6 +128,15 @@ async function startNode(chain: MockChainAdapter, saved?: SavedRows): Promise<Te
   return { agent, address: record.agentAddress, peerId, key: record.workspaceEncryptionKeys[0]!, wallet: new ethers.Wallet(record.privateKey!), gossip, keysSentTo };
 }
 
+/** The same node after a restart: its saved rows and its own agent. */
+async function restart(node: TestNode, chain: MockChainAdapter, saved: SavedRows): Promise<TestNode> {
+  const restarted = await startNode(chain, saved);
+  const agentsOf = (agent: DKGAgent) => (agent as unknown as { localAgents: Map<string, unknown> }).localAgents;
+  for (const [address, record] of agentsOf(node.agent)) agentsOf(restarted.agent).set(address, record);
+  Object.assign(restarted.agent, { defaultAgentAddress: node.address });
+  return restarted;
+}
+
 /** Whether `node` answers a signed request of `requester`, from its own peer, for the shared memory of a graph. */
 async function answersSync(node: TestNode, requester: TestNode, contextGraphId: string): Promise<boolean> {
   requests += 1;
@@ -269,7 +278,7 @@ describe('a private graph whose name another wallet registered', () => {
       const saved = new SavedRows();
       const { chain, owner, id, onChainId } = await takenName({ saved });
       saved.rows.set(id, { ...saved.rows.get(id), id, name: id, subscribed: true, synced: true, syncScoped: false, onChainId } as { id: string });
-      const restarted = await startNode(chain, saved);
+      const restarted = await restart(owner, chain, saved);
       await restarted.agent.rehydrateContextGraphsFromDurableState();
       expect(restarted.agent.subscribedContextGraphs.has(id)).toBe(true);
       expect(restarted.agent.subscribedContextGraphs.get(id)?.onChainId).toBeUndefined();
@@ -346,8 +355,7 @@ describe('a private graph whose name another wallet registered', () => {
     const ids = ['open', 'registered'].map((name) => `${owner.address}/${name}`) as [string, string];
     for (const id of ids) await createPrivate(owner, id);
     const { onChainId } = await owner.agent.registerContextGraph(ids[1], { callerAgentAddress: owner.address });
-    const restarted = await startNode(chain, saved);
-    Object.assign(restarted.agent, { defaultAgentAddress: owner.address });
+    const restarted = await restart(owner, chain, saved);
     const query = saved.store.query.bind(saved.store);
     const failing = vi.spyOn(saved.store, 'query').mockImplementation(async (sparql, options) => {
       if (options?.source === 'agent.contextGraph.openPrivateRegistrations') throw new Error('store unavailable');
@@ -376,8 +384,7 @@ describe('a private graph whose name another wallet registered', () => {
       const onChainId = await registerAs(chain, OTHER_WALLET, id, policy, policy === PRIVATE ? [other.address, owner.address] : []);
       await setOwnFact(owner, id, ON_CHAIN_ID, onChainId);
       await setOwnFact(owner, id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered');
-      const restarted = await startNode(chain, saved);
-      Object.assign(restarted.agent, { defaultAgentAddress: owner.address });
+      const restarted = await restart(owner, chain, saved);
       await restarted.agent.rehydrateContextGraphsFromDurableState();
       seeRegistration(restarted, id, onChainId, policy, OTHER_WALLET);
       await expect(restarted.agent.getContextGraphOnChainId(id)).resolves.toBe(onChainId);
