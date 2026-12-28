@@ -47,6 +47,7 @@ function recoveryHost() {
   const config = scope.view;
   const durableRecoveryProgress = new DurableRecoveryProgress(scope.syncScope);
   const host = {
+    configOwner: scope,
     config,
     started: true,
     node: { stopSignal: undefined, libp2p: { getConnections: () => [] } },

@@ -23,10 +23,12 @@ export interface RecoveryAttempt {
   attemptEnded(outcome: DurableRecoveryExecutionOutcome | undefined): void;
 }
 
-/** Hears of each recovery attempt of a graph. */
+/** Hears of each recovery attempt of a graph, and of each time that a graph waiting for a sync slot is put off again. */
 export interface RecoveryAttemptObserver {
   /** The attempt starts. The runner ends each one once, with `attemptEnded`. */
   startAttempt(contextGraphId: string): RecoveryAttempt;
+  /** See the constructor of `DurableRecoveryTurns` for when it does, and for the refusal that the admission counts itself. */
+  putOffAgain(contextGraphId: string): void;
 }
 
 /**
@@ -65,6 +67,8 @@ export class DurableRecoveryProgress implements RecoveryAttemptObserver {
     if (graph.attempts > 0) this.markRecovering(contextGraphId, graph);
     this.keep(contextGraphId, graph);
   }
+
+  putOffAgain(contextGraphId: string): void { syncProgressUsage.recordDurableDeferral(contextGraphId); }
 
   startAttempt(contextGraphId: string): RecoveryAttempt {
     const graph = this.graphs.get(contextGraphId)

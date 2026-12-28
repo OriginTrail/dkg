@@ -2632,7 +2632,7 @@ describe('agent composition of the owner requests', () => {
       runContextGraphSyncWithBackpressure: slots[expected.slot],
       canUseLegacyDurableSyncForContextGraphV1: async () => true,
     });
-    const { admission, failure } = await runRecoveryRequest<{ failure?: string }>(async (boundary) => {
+    const { admission, result: { failure } } = await runRecoveryRequest<{ failure?: string }>(async (boundary) => {
       if (expected.request === 'exact') await executeExactSlice!('peer', [ual], boundary);
       else await executeSlice('peer', { meta: { requesterScope: 'durable-recovery-meta:composition' }, holdings: {} }, boundary);
       return {};

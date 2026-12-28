@@ -6603,7 +6603,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         logInfo: (message) => this.log.info(ctx, message),
         logWarn: (message) => this.log.warn(ctx, message),
         stopSignal,
-        inRecoveryScope: () => (this.config.syncContextGraphs ?? []).includes(contextGraphId),
+        inRecoveryScope: () => this.configOwner.syncScope.has(contextGraphId),
         // The terms of the round's own admission, see `createGraphOwnedRecoveryRequests`.
         admissionAvailable: () => !syncAdmissionWouldBeRefused(resolveAgentSyncGlobalBackpressure(this.config), {
           contextGraphId, lane: 'durable', priority: FOREGROUND_CATCHUP_SYNC_PRIORITY,

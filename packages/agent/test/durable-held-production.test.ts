@@ -12,7 +12,6 @@ import { classifyDurableProgress, createIncompleteDurableSyncResult } from '../s
 import type { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import type { DurableRecoveryRoundDecision } from '../src/sync/durable-recovery-round.js';
 import { DurableRecoveryRunner } from '../src/sync/durable-recovery-runner.js';
-import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
 import { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { continueContextGraphSubscriptionLine } from '../src/context-graph-subscription-policy.js';
@@ -191,9 +190,7 @@ it('counts an exact request that finds no sync slot once, after the round before
   const h = await createHeldProductionHarness({ missingAsset: true, oneSyncSlot: true });
   h.agent.trackSyncContextGraph(CG);
   const { clock, advance } = manualClock();
-  h.internal.durableRecovery = new DurableRecoveryRunner({
-    observer: h.internal.durableRecoveryProgress, turns: new DurableRecoveryTurns(clock),
-  });
+  h.internal.durableRecovery = new DurableRecoveryRunner({ observer: h.internal.durableRecoveryProgress, clock });
   const runs = vi.spyOn(h.internal.durableRecovery, 'run');
   const rounds = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery');
   // Between the round and the exact request that it asks for, another graph's transfer takes the only slot.

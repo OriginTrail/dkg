@@ -20,14 +20,14 @@ export function exactRecoveryActionOutcome(result: DurableSyncResult, found: boo
  * admission boundary of its own to whatever admits its work. Only that boundary is asked, so nothing
  * depends on whether the request threw: then `failed` makes the result of its error.
  */
-export async function runRecoveryRequest<T extends object>(
+export async function runRecoveryRequest<T>(
   request: (admission: DurableSyncAdmissionBoundary) => Promise<T>,
   failed: (error: unknown) => T,
-): Promise<T & { readonly admission: DurableSyncAdmissionOutcome }> {
+): Promise<{ readonly result: T; readonly admission: DurableSyncAdmissionOutcome }> {
   const admission = new DurableSyncAdmissionBoundary();
   let result: T;
   try { result = await request(admission); } catch (error) { result = failed(error); }
-  return { ...result, admission: admission.snapshot() };
+  return { result, admission: admission.snapshot() };
 }
 
 /** What the round does after an exact or graph action, and how the action counts for the health of its peer. */

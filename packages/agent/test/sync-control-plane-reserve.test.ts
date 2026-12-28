@@ -24,10 +24,13 @@ import { buildAuthoritativePublicMetaQuads } from '../src/context-graph-public-m
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import * as ownedRound from '../src/durable-recovery-owned-round.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
-import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
+import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
+import * as recoveryGraph from '../src/durable-recovery-graph.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import type { SyncAdmissionSource, SyncSchedulerLane } from '../src/sync/policy.js';
+import { AgentConfigOwner } from '../src/agent-config-owner.js';
+import type { ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
 import { manualClock } from './_helpers/manual-clock.js';
 import { pageResult } from './_helpers/sync-requester-fixtures.js';
 
@@ -557,8 +560,11 @@ function createOneSlotMember(store: TripleStore, contextGraphId: string) {
   const log = { info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
   const summaryLines: string[] = [];
   const stop = new AbortController();
+  const configOwner = new AgentConfigOwner({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 } as unknown as ResolvedDKGAgentConfig);
+  const durableRecoveryProgress = new DurableRecoveryProgress(configOwner.syncScope);
   const agent = {
-    config: { syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0 },
+    configOwner,
+    config: configOwner.view,
     peerId: 'local-peer',
     node: {
       stopSignal: stop.signal,
@@ -576,7 +582,8 @@ function createOneSlotMember(store: TripleStore, contextGraphId: string) {
     contextGraphMetaProjection: { markDirty: noop },
     subscribedContextGraphs: new Map([[contextGraphId, {}]]),
     syncCheckpoints: new Map<string, number>(),
-    durableRecovery: new DurableRecoveryRunner(),
+    durableRecoveryProgress,
+    durableRecovery: new DurableRecoveryRunner({ observer: durableRecoveryProgress }),
     log,
     controlPlaneRefusals: new ControlPlaneRefusalSummary({ emit: (line) => summaryLines.push(line) }),
   };
@@ -687,8 +694,10 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
       expect(dependencies.stopSignal!()).toBe(restarted.signal);
       // The recovery scope is the node's live sync scope.
       expect(dependencies.inRecoveryScope!()).toBe(false);
-      (member.agent.config as { syncContextGraphs?: string[] }).syncContextGraphs = [contextGraphId];
+      member.agent.configOwner.addSyncContextGraph(contextGraphId);
       expect(dependencies.inRecoveryScope!()).toBe(true);
+      member.agent.configOwner.removeSyncContextGraph(contextGraphId);
+      expect(dependencies.inRecoveryScope!()).toBe(false);
     } finally {
       run.mockRestore();
       await store.close();
@@ -705,15 +714,22 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
       const agent = Object.assign(member.agent, {
         started: true,
         syncCheckpoints: new MemorySyncCheckpointStore(),
-        durableRecovery: new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(clock) }),
+        durableRecovery: new DurableRecoveryRunner({ clock, observer: member.agent.durableRecoveryProgress }),
         networkAdmissionCoordinator: { isProbeBackedOff: () => false },
         resolvePreferredSyncPeerId: async () => undefined,
         ensurePeerAdmittedForRecovery: async () => true,
         isPrivateContextGraph: async () => false,
         canUseLegacyDurableSyncForContextGraphV1: async () => true,
       });
-      Object.assign(agent.config, { syncContextGraphs: [contextGraphId] });
+      agent.configOwner.addSyncContextGraph(contextGraphId);
       const rounds = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery');
+      // What a round does once the admission let it in: here it completes the graph, while it holds the only slot.
+      const othersMeanwhile: string[] = [];
+      const transferred = vi.spyOn(recoveryGraph, 'runAdmittedGraphOwnedDurableGraph').mockImplementation(async () => {
+        othersMeanwhile.push(await running(keep(member.admit('urn:cg:third', 'durable:urn:cg:third:peer', 'on-connect')))
+          .then(() => 'admitted', (error: { reason?: string }) => error.reason ?? 'failed'));
+        return { result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } };
+      });
       const recover = () => LifecycleSyncMethods.prototype.syncDurableRecoveryContextGraph.call(agent as never, contextGraphId, {
         candidatePeerIds: [SERVING_PEER_ID], restrictToCandidatePeerIds: true, candidatesAreSyncCapable: true,
       });
@@ -731,18 +747,16 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
       advance(1);
       expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
       expect(rounds).toHaveBeenCalledOnce();
-      expect(member.fetches).toEqual([]);
+      expect(transferred).not.toHaveBeenCalled();
 
-      // Once the slot is free, the retry starts a round and counts nothing.
+      // Once the slot is free, the retry's round passes the real admission, runs its transfer once and counts nothing.
       transfer.release();
       await transfer.done;
-      rounds.mockImplementation(async ({ admission }) => {
-        admission.startWork();
-        return { result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } };
-      });
       advance(2_000);
       await vi.waitFor(() => expect(rounds).toHaveBeenCalledTimes(2));
       await expect(rounds.mock.results[1]!.value).resolves.toMatchObject({ decision: { strategy: 'legacy' } });
+      expect(transferred).toHaveBeenCalledOnce();
+      expect(othersMeanwhile).toEqual(['queue_full']);
       expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
     } finally {
       await store.close();

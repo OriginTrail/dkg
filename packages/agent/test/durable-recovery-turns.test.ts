@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import { syncProgressUsage } from '@origintrail-official/dkg-core';
 import {
   DURABLE_RECOVERY_PARKED_IDLE_MS,
   DurableRecoveryTurns,
@@ -82,9 +81,10 @@ describe('durable recovery turns', () => {
     expect(runs).toEqual(['b', 'c']);
   });
 
-  it('counts each ask that puts a waiting graph off, also while a turn is being handed over', () => {
+  it('reports each ask that puts a waiting graph off again, also while a turn is being handed over', () => {
     const { clock, advance } = manualClock();
-    const turns = new DurableRecoveryTurns(clock);
+    const putOff: string[] = [];
+    const turns = new DurableRecoveryTurns(clock, (graph) => { putOff.push(graph); });
     const runs: string[] = [];
     turns.sliceStarting('a');
     turns.refused('b', retryOf(runs, 'b'));
@@ -92,12 +92,13 @@ describe('durable recovery turns', () => {
     turns.sliceRan('a');
     void turns.handOver('a', retryOf(runs, 'a'));
     expect(runs).toEqual(['b']);
+    // The refusals of b and c are the admission's to count, and a gave its slot away.
+    expect(putOff).toEqual([]);
 
     // b does not start the slice it was handed. c asks again every second: its delay does not grow.
-    syncProgressUsage.reset();
     for (let second = 1; second <= 5; second += 1) {
       advance(1_000);
-      expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+      expect(putOff.splice(0)).toEqual(['c']);
       expect(turns.isDeferred('c')).toBe(true);
     }
     expect(runs).toEqual(['b']);
@@ -105,7 +106,7 @@ describe('durable recovery turns', () => {
     turns.sliceStarting('b');
     advance(1_000);
     expect(runs).toEqual(['b', 'c']);
-    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
+    expect(putOff).toEqual([]);
   });
 
   it('hands the slot on in the order graphs waited, and lets a continuing owner wait at the back', async () => {
@@ -297,9 +298,10 @@ describe('durable recovery turns', () => {
     expect(runs).toEqual(['d1', 'd2', 'd2']);
   });
 
-  it('counts one deferral for a parked owner that stops waiting, and none for a hand-over or a stop', async () => {
+  it('reports a parked owner that stops waiting once, and no hand-over or stop', async () => {
     const { clock, advance } = manualClock();
-    const turns = new DurableRecoveryTurns(clock);
+    const putOff: string[] = [];
+    const turns = new DurableRecoveryTurns(clock, (graph) => { putOff.push(graph); });
     const runs: string[] = [];
     // The slot is free when a's slice releases it, and b's round takes it. Then other work holds it.
     let free = true;
@@ -315,7 +317,6 @@ describe('durable recovery turns', () => {
       free = false;
       return turn;
     };
-    syncProgressUsage.reset();
 
     // b ends its round while the slot is free: a goes on, and nothing was put off.
     const resumed = park();
@@ -328,13 +329,13 @@ describe('durable recovery turns', () => {
     stop.abort();
     await expect(stopped).resolves.toBe(false);
     turns.roundEnded('b');
-    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0, deferredGraphs: 0 });
+    expect(putOff).toEqual([]);
 
     // Other work holds the slot until a stops waiting. Its first retry then finds the slot free.
     const parked = park();
     turns.roundEnded('b');
     advance(DURABLE_RECOVERY_PARKED_IDLE_MS - 1);
-    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 0 });
+    expect(putOff).toEqual([]);
     advance(1);
     await expect(parked).resolves.toBe(false);
     expect(turns.isDeferred('a')).toBe(true);
@@ -342,7 +343,7 @@ describe('durable recovery turns', () => {
     free = true;
     advance(1_000);
     expect(runs).toEqual(['a']);
-    expect(syncProgressUsage.take()).toMatchObject({ durableDeferrals: 1, deferredGraphs: 1 });
+    expect(putOff).toEqual(['a']);
   });
 
   it('keeps time with the process clock by default', async () => {
@@ -420,8 +421,12 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
   const outOfScope = new Set<string>();
   const { clock, advance } = manualClock();
   const store = new MemorySyncCheckpointStore();
-  const turns = new DurableRecoveryTurns(clock);
-  const runner = new DurableRecoveryRunner({ turns });
+  const putOff: string[] = [];
+  const runner = new DurableRecoveryRunner({ clock, observer: {
+    startAttempt: () => ({ actionEnded: () => {}, attemptEnded: () => {} }),
+    putOffAgain: (graph) => { putOff.push(graph); },
+  } });
+  const { turns } = runner as unknown as { turns: DurableRecoveryTurns };
   const selected = new Set(options.selected ?? []);
   let holder: string | undefined;
   const attempts: Array<{ graph: string; peerId: string }> = [];
@@ -508,7 +513,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
   };
   const health = (graph: string, peerId: string) => peerHealth(runner, graph, peerId);
   return {
-    run, release, health, advance, turns, attempts, asked, refused, ran, pending, warnings,
+    run, release, health, advance, turns, attempts, asked, refused, ran, pending, warnings, putOff,
     takeSlot: () => { holder = 'other'; },
     freeSlot: () => { holder = undefined; },
     unsubscribe: (graph: string) => { outOfScope.add(graph); },
@@ -517,7 +522,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
 
 /** One owner: its first slice leaves a missing asset to it, its exact request ends as `exact`, and any later slice completes the graph. */
 async function ownerWithExactRequest(exact: Request<ExactRecoveryActionOutcome>, disableAfterSlice = false) {
-  const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+  const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
   const slices: Array<{ peerId: string; ownerFetchesMissingAssets?: boolean }> = [];
   const warnings: string[] = [];
   let exactRequests = 0;
@@ -574,6 +579,8 @@ describe('durable recovery under local backpressure', () => {
       peerResults: [], slices: 0,
     });
     expect(node.attempts).toHaveLength(1);
+    // The admission counts the first refusal, and a caller that no longer wants the graph puts nothing off.
+    expect(node.putOff).toEqual([]);
     catalog = false;
     node.freeSlot();
     node.advance(1_000);
@@ -595,6 +602,8 @@ describe('durable recovery under local backpressure', () => {
         gates[index]!.resolve(false);
         expect((await callers[index]!).outcome).toBe('deferred');
       }
+      // Each caller finds the graph waiting, also the one whose peers are not used.
+      expect(node.putOff).toEqual(['g', 'g']);
       node.freeSlot();
       node.advance(1_000);
       await node.release('g');
@@ -760,7 +769,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it.each(['changed', 'error', 'unavailable'] as const)('settles on eligibility change or lookup failure (%s)', async mode => {
-    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const checkpointStore = new MemorySyncCheckpointStore();
     const remove = vi.spyOn(checkpointStore, 'delete');
     const logWarn = vi.fn();
@@ -805,7 +814,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it.each([false, true])('distinguishes a skipped graph from prior real slices (prior=%s)', async prior => {
-    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const peers: string[] = [];
     const slices: Array<Request<DurableRecoveryRoundOutcome>> = [];
     if (prior) slices.push(inSlot({ result: { ...createIncompleteDurableSyncResult(), bytesReceived: 29 },
@@ -832,7 +841,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it.each([1, 2])('stops while graph eligibility lookup %i is pending', async lookup => {
-    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const entered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     const discover = vi.fn(async () => undefined);
@@ -859,7 +868,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it('reads a deferral from the slice\'s admission, not from its diagnostics', async () => {
-    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const slices: Array<Request<DurableRecoveryRoundOutcome>> = [
       // Admitted work whose diagnostics carry a deferral of something else: an ordinary slice without progress.
       inSlot({ result: { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 }, decision: { strategy: 'full', continuation: 'full-graph' } }),
@@ -883,7 +892,7 @@ describe('durable recovery under local backpressure', () => {
   });
 
   it('treats a slice that leaves missing assets as an ordinary one when the owner has no exact request', async () => {
-    const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
+    const runner = new DurableRecoveryRunner({ clock: manualClock().clock });
     const peers: string[] = [];
     const execution = await runner.run({ contextGraphId: 'g', dependencies: {
       checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,

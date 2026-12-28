@@ -202,7 +202,8 @@ export function createDurableGraphScheduler(input: {
 
 /**
  * The one report of a refused legacy sync or recovery round; the changelog lane has its own, in
- * `runChangelogLane`. Every refusal counts for the `sync_progress` line. Admission logs a refusal itself, directly or in its summary, unless it
+ * `runChangelogLane`. Every refusal counts for the `sync_progress` line; a graph that then waits and is put off again
+ * counts through the recovery's observer. Admission logs a refusal itself, directly or in its summary, unless it
  * says that it did not: only that one needs a line of its own.
  */
 export function reportDurableDeferral(
