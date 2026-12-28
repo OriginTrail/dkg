@@ -137,7 +137,7 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
             lease = await options.exportCache.acquireEncoded({ contextGraphId: request.contextGraphId, assetUal, readPriority: 'normal',
               signal: session.signal,
               // The source fence also protects the final ASSET_END.
-              authorizeMissingAccessPolicy: () => readPublicAuthority(request.contextGraphId, session.signal),
+              checkGraphPublic: () => readPublicAuthority(request.contextGraphId, session.signal),
               onStage: (stage, durationMs) => options.onStage?.(stage, assetIndex, durationMs, context),
               onFallback: (reason, budgetReason) => observeExactBatch(() => options.onFallback?.(reason, assetIndex, context, budgetReason)) });
             const encodingMs = lease?.encodingDurationMs ?? 0;
@@ -175,10 +175,10 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
           }
           observeExactBatch(() => options.onStage?.('send', assetIndex, performance.now() - started, context));
           started = performance.now();
-          // A warm revisionless lease is an earlier independently verified
-          // immutable assertion, not proof that present physical DATA remains
-          // unchanged. Fresh metadata/public profile and available revisions
-          // fence every serve. Receiver chain authentication remains required.
+          // A warm lease is an earlier independently verified immutable
+          // assertion, not proof that present physical DATA remains unchanged.
+          // Fresh metadata/public profile fence every serve. Receiver chain
+          // authentication remains required.
           await prepared.assertCurrent();
           session.signal.throwIfAborted();
           observeExactBatch(() => options.onStage?.('source-fence', assetIndex, performance.now() - started, context));

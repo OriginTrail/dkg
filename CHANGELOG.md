@@ -11,6 +11,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   again after about 10, 20, 40, 80 and 160 seconds, on its own timer. It no
   longer waits for the graph's next event, or for the one-minute pause after a
   download that brought nothing. (#4559)
+- A node that keeps publishing into a graph hands over all the assets that
+  another node asks it for in one request. Before, any other write could end
+  such a transfer after two or three assets, and the rest came with the next
+  round. (#4562)
 
 ## [10.2.7] - 2026-12-28
 
