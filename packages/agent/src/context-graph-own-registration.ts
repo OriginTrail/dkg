@@ -22,8 +22,8 @@ const STATE_BATCH_SIZE = 32;
 
 /** Why a public registration has no authority over a graph whose own metadata says private. */
 export const PRIVATE_GRAPH_PUBLIC_REGISTRATION =
-  'its registration on chain is public and its own metadata says private; the access policy of a registration cannot '
-  + 'change, so the content needs a graph under another id';
+  'its registration on chain is public, and its own metadata says private or lists members without an access policy; the '
+  + 'access policy of a registration cannot change, so create the graph under another id and share the content there';
 
 /** A private graph before its registration is recorded on this node. */
 export interface OpenRegistration {

@@ -424,6 +424,28 @@ describe('a private graph whose name another wallet registered', () => {
     },
   );
 
+  it.each([['public', PUBLIC], ['private', PRIVATE]] as const)(
+    'stays private when its metadata has members but no policy, with a %s registration of another wallet', async (_label, policy) => {
+      const chain = new MockChainAdapter();
+      const saved = new SavedRows();
+      const first = await startNode(chain, saved);
+      const other = await startNode(chain);
+      await shareProfiles(first, other);
+      const id = `${first.address}/payroll`;
+      await createPrivate(first, id);
+      await first.agent.store.deleteByPattern({ graph: contextGraphMetaUri(id), predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY });
+      const owner = await restart(first, chain, saved);
+      await owner.agent.rehydrateContextGraphsFromDurableState();
+      owner.agent.setContextGraphSubscription(id, { name: id, subscribed: true, synced: true, metaSynced: true }, { persist: false });
+      await expect(shareSecret(owner, id)).resolves.not.toContain(SECRET);
+      const onChainId = await registerAs(chain, OTHER_WALLET, id, policy, policy === PRIVATE ? [other.address, owner.address] : []);
+      seeRegistration(owner, id, onChainId, policy, OTHER_WALLET);
+      await expect(shareSecret(owner, id).catch((error: Error) => error.message)).resolves.not.toContain(SECRET);
+      expect(owner.keysSentTo).not.toContain(other.peerId);
+      await expect(answersSync(owner, other, id)).resolves.toBe(false);
+    },
+  );
+
   it('leaves a public graph with its registration, whoever made it', async () => {
     const chain = new MockChainAdapter();
     const owner = await startNode(chain);

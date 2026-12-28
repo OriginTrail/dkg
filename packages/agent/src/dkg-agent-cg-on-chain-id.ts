@@ -560,7 +560,10 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     options: { signal?: AbortSignal } = {},
   ): Promise<boolean> {
     try {
-      return (await this.getCgMeta(contextGraphId, options)).ownRegistration.accessPolicy === 'private';
+      const meta = await this.getCgMeta(contextGraphId, options);
+      const own = meta.ownRegistration.accessPolicy;
+      // Without a policy anywhere, a list of members or peers says private, as in isPrivateContextGraph.
+      return own === 'private' || (own === undefined && meta.accessPolicy === undefined && (meta.hasAgentGate || meta.hasPeerGate));
     } catch {
       return true;
     }
