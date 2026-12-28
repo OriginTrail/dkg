@@ -31,6 +31,7 @@ export interface ContextGraphMetaRecord {
   curators: string[];
   accessPolicy?: string;
   createdAt?: string;
+  registrationStatus?: string;
   allowedPeers: string[];
   allowedAgents: string[];
   participantAgents: string[];

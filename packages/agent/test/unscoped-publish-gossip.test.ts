@@ -2,6 +2,7 @@
 /** Which graphs take publish gossip in the old format, and what the publishing node says about it. */
 import { describe, expect, it, vi } from 'vitest';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
 import { ContextGraphOnChainIdMethods } from '../src/dkg-agent-cg-on-chain-id.js';
 import { acceptsUnscopedPublishGossip, publishReachMessage } from '../src/unscoped-publish-gossip.js';
@@ -51,7 +52,7 @@ describe('isKnownRegisteredContextGraph', () => {
   const OTHER = '0x2222222222222222222222222222222222222222';
   const curators = [`did:dkg:agent:${OWNER}`];
 
-  function ask(row: { onChainId?: string } | undefined, own: { onChainId?: string; curators: string[] } | Error, owner?: string | null) {
+  function ask(row: { onChainId?: string } | undefined, own: { onChainId?: string; registrationStatus?: string; curators: string[] } | Error, owner?: string | null) {
     const read = vi.fn(async () => {
       if (own instanceof Error) throw own;
       return own;
@@ -61,6 +62,7 @@ describe('isKnownRegisteredContextGraph', () => {
       subscribedContextGraphs: new Map(row ? [['invoices', row]] : []),
       onChainContextGraphFacts: new Map(owner === undefined ? [] : [['5', { owner }]]),
       getOwnCgMetaFacts: read,
+      store: new OxigraphStore(),
     };
     const answer = ContextGraphOnChainIdMethods.prototype.isKnownRegisteredContextGraph.call(node as never, 'invoices');
     return { read, answer };
@@ -69,6 +71,8 @@ describe('isKnownRegisteredContextGraph', () => {
   it.each([
     ['its own metadata names the id of the row', { onChainId: '5', curators }, undefined],
     ['its own metadata names it, whoever owns the registration', { onChainId: '5', curators }, OTHER],
+    ['its own metadata names another id', { onChainId: '6', curators }, OTHER],
+    ['its own metadata says registered without an id', { registrationStatus: 'registered', curators }, OTHER],
     ['its curator owns the registration', { curators }, OWNER],
     ['its own metadata names no curator', { curators: [] }, OTHER],
   ])('yes when %s', async (_label, own, owner) => {
@@ -77,7 +81,7 @@ describe('isKnownRegisteredContextGraph', () => {
 
   it.each([
     ['another wallet owns the registration', { curators }, OTHER],
-    ['its own metadata names another id', { onChainId: '6', curators }, OTHER],
+    ['its own metadata says unregistered', { registrationStatus: 'unregistered', curators }, OTHER],
     ['the owner of the registration is not known', { curators }, undefined],
     ['the registration has no owner', { curators }, null],
     ['its own metadata cannot be read', new Error('store busy'), OWNER],

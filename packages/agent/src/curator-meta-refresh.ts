@@ -70,6 +70,7 @@ import {
   noteCuratorRegistrationRefusal,
 } from './curator-registration-refusal.js';
 import { judgeFormerMembers, settleFormerMembers } from './member-readmission.js';
+import { countStatedRegistration } from './peer-stated-registration.js';
 import { unprovenDelegations } from './private-graph-member-proof.js';
 
 export interface CuratorMetaRefreshOptions {
@@ -582,6 +583,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
       throw new Error('Triple store does not support atomic curator metadata replacement');
     }
     if (former.pending !== undefined) await settleFormerMembers(agent.store, contextGraphId, former.pending);
+    if (authoritative.relayedMemberList === undefined) await countStatedRegistration(agent.store, contextGraphId);
     return true;
   } finally {
     // A decorated store can commit and then throw while appending its changelog.
@@ -606,9 +608,7 @@ async function executeCuratorMetaRefresh(
     throwIfOperationAborted,
     options.curatorDialAddressHint,
   );
-  const connected = typeof connectionResult === 'boolean'
-    ? connectionResult
-    : await connectionResult;
+  const connected = typeof connectionResult === 'boolean' ? connectionResult : await connectionResult;
   if (!connected) return false;
 
   try {

@@ -37,10 +37,7 @@ const DKG_NS = 'https://dkg.network/ontology#';
 const LEGACY_DKG_NS = 'http://dkg.io/ontology/';
 const CONTEXT_GRAPH_PREFIX = 'did:dkg:context-graph:';
 
-const SUB_GRAPH_TYPE_URIS = new Set([
-  `${DKG_NS}SubGraph`,
-  `${LEGACY_DKG_NS}SubGraph`,
-]);
+const SUB_GRAPH_TYPE_URIS = new Set([`${DKG_NS}SubGraph`, `${LEGACY_DKG_NS}SubGraph`]);
 
 const DIRECT_META_PREDICATES = new Set([
   DKG_ONTOLOGY.RDF_TYPE,
@@ -709,6 +706,9 @@ export class ContextGraphMetaProjection {
         break;
       case `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`:
         record.onChainId ??= object;
+        break;
+      case DKG_ONTOLOGY.DKG_REGISTRATION_STATUS: // A synced copy can keep the earlier value beside it.
+        if (record.registrationStatus !== 'registered') record.registrationStatus = object;
         break;
       default:
         break;
