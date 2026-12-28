@@ -95,12 +95,33 @@ describe('a prepared copy while the node writes other things', () => {
     expect(await prepare(f)).toBe('read');
   });
 
-  it('is not kept when it was made during a write', async () => {
-    const f = writing(30), write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+  it.each([['before', 1], ['while', 2]])('is not kept as long as a write goes on that began %s its content was read', async (_when, read) => {
+    const f = writing(30), write = { settle: () => {} };
+    afterReads(f, read, () => { if (--read === 0) Object.assign(write, f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] })); });
     expect(await prepare(f)).toBe('read');
     write.settle();
     expect([await prepare(f), await prepare(f)]).toEqual(['read', 'kept']);
     expect(f.payloads()).toBe(2);
+  });
+
+  it('is not kept by a request that began during a write, also when that has ended', async () => {
+    const f = writing(30), write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+    const copy = (await f.cache.acquireEncoded(f.request))!;
+    write.settle();
+    await copy.assertCurrent();
+    expect(f.cache.stats().encodedCacheEntries).toBe(0);
+    copy.release();
+  });
+
+  it('is kept at the next check when something is being written at the first', async () => {
+    const f = writing(30), copy = (await f.cache.acquireEncoded(f.request))!;
+    const write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+    await copy.assertCurrent();
+    expect(f.cache.stats().encodedCacheEntries).toBe(0);
+    write.settle();
+    await copy.assertCurrent();
+    expect(f.cache.stats().encodedCacheEntries).toBe(1);
+    copy.release();
   });
 
   it.each(['rows', 'encoded'] as const)('is finished as %s although something is written during the first reads', async kind => {

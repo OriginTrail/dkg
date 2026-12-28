@@ -31,16 +31,13 @@ describe('a node that goes on writing while it sends', () => {
 
   it('delivers the whole batch at the end of a publish, when one write follows the other', async () => {
     const { f, write } = await writing(3);
-    let publishEnds = 0;
-    const wire = duplex(f.receiver.assetUals, frame => {
-      if (frame.kind === K.DATA && frame.assetIndex === 1) publishEnds = performance.now() + 200;
-      return frame;
-    });
-    const query = f.store.query.bind(f.store); // Until then something is written during each read.
-    f.store.query = async (...input: Parameters<typeof query>) => { const result = await query(...input); if (performance.now() < publishEnds) write(); return result; };
+    let sent = false, looks = 0;
+    const wire = duplex(f.receiver.assetUals, frame => { if (frame.assetIndex === 1) sent = frame.kind === K.DATA; return frame; });
+    const query = f.store.query.bind(f.store); // Between the content of the second asset and its end, five looks meet a write.
+    f.store.query = async (...input: Parameters<typeof query>) => { const result = await query(...input); if (sent && ++looks <= 5) write(); return result; };
     try {
       await run(f, wire);
-      expect(performance.now()).toBeGreaterThan(publishEnds);
+      expect(looks).toBe(6);
       expect(f.applied).toEqual(f.receiver.assetUals);
     } finally { wire.abort(); await f.close(); }
   });

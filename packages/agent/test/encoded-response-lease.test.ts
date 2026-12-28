@@ -48,6 +48,16 @@ describe('encoded response finalization ownership', () => {
     await expect(f.lease.assertCurrent()).rejects.toThrow('changed');
     expect(f.ownership.publish).toHaveBeenCalledTimes(1);
   });
+  it('publishes at the first check that does not postpone it, and only then', async () => {
+    const f = fixture(() => {}), postpone = vi.fn(() => true);
+    Object.assign(f.ownership, { postponePublish: postpone });
+    await f.lease.assertCurrent(); await f.lease.assertCurrent();
+    expect(f.ownership.publish).not.toHaveBeenCalled();
+    postpone.mockReturnValueOnce(false);
+    await f.lease.assertCurrent(); await f.lease.assertCurrent();
+    expect(f.ownership.publish).toHaveBeenCalledTimes(1);
+    expect(postpone).toHaveBeenCalledTimes(3); f.lease.release();
+  });
   it('does not publish after the initial source fence fails', async () => {
     const f = fixture(() => {});
     f.ownership.assertCurrent.mockRejectedValueOnce(new Error('source changed'));
