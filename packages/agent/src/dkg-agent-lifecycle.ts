@@ -9223,7 +9223,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const deactivatedIds: string[] = [];
     const activeUserIdSet = new Set(activeUserIds);
     // The user leaves every graph, the dormant ones too: a later approval must not subscribe them again.
-    this.noteUserLeftAllGraphs(activeUserIds);
+    const leaving = this.noteUserLeftAllGraphs(activeUserIds);
+    void leaving.catch(() => undefined); // Awaited below, once the rest is done.
     let failed = 0;
     if (store) {
       cleared = 0;
@@ -9263,6 +9264,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         (failed > 0 ? ` (${failed} failed to delete — see warnings)` : '') +
         `; tore down ${activeUserIds.length} active in-memory subscription(s); system context graphs preserved`,
     );
+    await leaving;
     return cleared;
   }
 

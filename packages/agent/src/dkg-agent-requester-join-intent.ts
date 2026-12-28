@@ -26,9 +26,10 @@ import {
 /**
  * Whether the user left a graph or subscribed it, as this process saw it last, by
  * the hash of its name (`contextGraphWireId`). It goes before what is stored.
- * `others`: they left every graph that is not in here.
+ * `others`: they left every graph that is not in here. `unstored`: the graphs
+ * whose rows are still to be stored after that.
  */
-interface GraphsLeft { readonly byWireId: Map<string, boolean>; readonly others?: true }
+interface GraphsLeft { readonly byWireId: Map<string, boolean>; readonly others?: true; unstored?: ReadonlySet<string> }
 const graphsLeft = new WeakMap<DKGAgent, GraphsLeft>();
 
 /** What is stored of that, or undefined. A write that stopped halfway can leave both, and then they left it. */
@@ -64,27 +65,14 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    */
   noteUserSubscriptionChange(this: DKGAgent, contextGraphId: string, change: 'left' | 'subscribed'): void {
     const left = change === 'left';
-    let wireId: string;
-    try {
-      wireId = this.contextGraphWireId(contextGraphId);
-    } catch {
-      return; // Not valid UTF-16, so it names no graph.
-    }
+    const wireId = this.wireIdOfGraph(contextGraphId);
+    if (wireId === undefined) return;
     const known = graphsLeft.get(this) ?? { byWireId: new Map<string, boolean>() };
     known.byWireId.set(wireId, left);
     graphsLeft.set(this, known);
-    const isNamed = contextGraphId.toLowerCase() !== wireId;
-    if (isNamed && !this.isOfAnotherCurator(contextGraphId)) return;
+    if (!this.canHaveJoinRequest(contextGraphId, wireId)) return;
     void this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
-      const stored = await readStoredLeft(this.store, wireId);
-      if (stored === left) return;
-      // Without a request no approval can come. The hash doesn't tell: requests are stored under the name.
-      if (stored === undefined && isNamed && (await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return;
-      const row = {
-        graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(wireId), predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT,
-      };
-      await this.store.insert([{ ...row, object: `"${left}"` }]);
-      await deleteByPatternWithoutCount(this.store, { ...row, object: `"${!left}"` });
+      await this.storeGraphLeft(contextGraphId, wireId, left);
       await this.store.flush?.();
     }).catch((error: unknown) => this.log.warn(
       createOperationContext('system'),
@@ -99,22 +87,62 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * without which one counts as left until the user subscribes the graph. For the
    * `subscribed` graphs that is not enough: the node may be sending the request
    * again right now, and if that fails, what was stored of it comes back.
+   * All of it counts at once. Rejects when it could not be stored for the time
+   * after a restart: another clear then stores all of it, also for the graphs
+   * that are no longer subscribed.
    */
-  noteUserLeftAllGraphs(this: DKGAgent, subscribed: Iterable<string>): void {
-    graphsLeft.set(this, { byWireId: new Map(), others: true });
-    for (const contextGraphId of subscribed) this.noteUserSubscriptionChange(contextGraphId, 'left');
+  async noteUserLeftAllGraphs(this: DKGAgent, subscribed: readonly string[]): Promise<void> {
+    const unstored = new Set([...graphsLeft.get(this)?.unstored ?? [], ...subscribed]);
+    const known: GraphsLeft = { byWireId: new Map(), others: true, unstored };
+    graphsLeft.set(this, known);
     // A decision writes a state again from the cache.
     const states = this.requesterJoinStateCache();
     for (const [key, state] of states) if (state.leaveTracked) states.set(key, { ...state, leaveTracked: undefined });
-    void this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
-      const graph = REQUESTER_JOIN_STATE_GRAPH;
-      await deleteByPatternWithoutCount(this.store, { graph, predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT, object: '"false"' });
-      await deleteByPatternWithoutCount(this.store, { graph, predicate: REQUESTER_JOIN_STATE_LEAVE_TRACKED });
-      await this.store.flush?.();
-    }).catch((error: unknown) => this.log.warn(
-      createOperationContext('system'),
-      `Could not store that the user left every context graph: ${error instanceof Error ? error.message : String(error)}`,
-    ));
+    try {
+      await this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
+        for (const contextGraphId of unstored) {
+          const wireId = this.wireIdOfGraph(contextGraphId);
+          if (wireId !== undefined && this.canHaveJoinRequest(contextGraphId, wireId)) await this.storeGraphLeft(contextGraphId, wireId, true);
+        }
+        const graph = REQUESTER_JOIN_STATE_GRAPH;
+        await deleteByPatternWithoutCount(this.store, { graph, predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT, object: '"false"' });
+        await deleteByPatternWithoutCount(this.store, { graph, predicate: REQUESTER_JOIN_STATE_LEAVE_TRACKED });
+        await this.store.flush?.();
+      });
+      known.unstored = undefined;
+    } catch (error) {
+      throw new Error('clearContextGraphSubscriptions: could not store that the user left every context graph '
+        + `(${error instanceof Error ? error.message : String(error)}); after a restart, a late approval of a join request `
+        + 'could subscribe its graph again. Resolve the store error and clear the subscriptions again.', { cause: error });
+    }
+  }
+
+  /** The hash that a graph is known by, or undefined for an id that is not valid UTF-16, and names no graph. */
+  wireIdOfGraph(this: DKGAgent, contextGraphId: string): string | undefined {
+    try {
+      return this.contextGraphWireId(contextGraphId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Whether this node can have asked to join the graph. An id that is only a hash doesn't tell. */
+  canHaveJoinRequest(this: DKGAgent, contextGraphId: string, wireId: string): boolean {
+    return contextGraphId.toLowerCase() === wireId || this.isOfAnotherCurator(contextGraphId);
+  }
+
+  /** Only for a write in the lane of `REQUESTER_JOIN_STATE_GRAPH`. */
+  async storeGraphLeft(this: DKGAgent, contextGraphId: string, wireId: string, left: boolean): Promise<void> {
+    const stored = await readStoredLeft(this.store, wireId);
+    if (stored === left) return;
+    // Without a request no approval can come. The hash doesn't tell: requests are stored under the name.
+    if (stored === undefined && contextGraphId.toLowerCase() !== wireId
+      && (await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return;
+    const row = {
+      graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(wireId), predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT,
+    };
+    await this.store.insert([{ ...row, object: `"${left}"` }]);
+    await deleteByPatternWithoutCount(this.store, { ...row, object: `"${!left}"` });
   }
 
   /**

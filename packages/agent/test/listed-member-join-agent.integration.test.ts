@@ -16,7 +16,8 @@ import { JOIN_DELEGATION_VALIDITY_MS } from '../src/dkg-agent-constants.js';
 import { ListedMemberJoinMethods } from '../src/dkg-agent-listed-member-join.js';
 import { joinRequestOfUser } from '../src/requester-join-policy.js';
 import {
-  requesterJoinGraphSubject, requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LEAVE_TRACKED,
+  requesterJoinGraphSubject, requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH,
+  REQUESTER_JOIN_STATE_GRAPH_LEFT, REQUESTER_JOIN_STATE_LEAVE_TRACKED,
   type RequesterJoinRequestSummary,
 } from '../src/requester-join-state-record.js';
 import {
@@ -487,35 +488,90 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await left()).toEqual([true, true, true, true]);
   }, 90_000);
 
-  it('counts every graph as left also when that cannot be stored, until the user subscribes one again', async () => {
-    const { agent, address } = await startNode('Member', sharedChain());
-    const [ended, again] = [1, 2].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string];
+  it.each([
+    ['what a graph that was subscribed stores', 'insert', REQUESTER_JOIN_STATE_GRAPH_LEFT],
+    ['what all requests lose', 'deleteByPatternWithoutCount', REQUESTER_JOIN_STATE_LEAVE_TRACKED],
+  ] as const)('counts every graph as left also when the store fails, and tells, until another clear stores it: %s', async (_what, write, failing) => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const { address } = member;
+    const graphs = [1, 2, 3].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string, string];
+    const [active, ended, again] = graphs;
     const generation = `0x${'1'.repeat(64)}`;
-    for (const graph of [ended, again]) {
-      await agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
-      agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
-      await startAutomatic(agent, graph, address, generation, 'curator');
-      agent.deleteContextGraphSubscription(graph); // The node forgets it by itself.
+    const send = async (graph: string) => {
+      const sending = await startAutomatic(member.agent, graph, address, generation, 'curator');
+      if (sending.kind !== 'started') throw new Error(sending.kind);
+      return sending;
+    };
+    for (const graph of graphs) {
+      await member.agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
+      member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+      await send(graph);
+      if (graph !== active) member.agent.deleteContextGraphSubscription(graph); // The node forgets it by itself.
     }
+    const sending = await send(active);
     // As an approval that is being applied asks, whenever it needs to know.
-    const hasLeft = await agent.readGraphLeft(ended, (await joinState(agent, ended, address))!);
+    const hasLeft = await member.agent.readGraphLeft(ended, (await joinState(member.agent, ended, address))!);
     expect(hasLeft()).toBe(false);
-    const store = Reflect.get(agent, 'store') as TripleStore & { deleteByPatternWithoutCount: TripleStore['deleteByPattern'] };
+    const store = Reflect.get(member.agent, 'store') as TripleStore & { deleteByPatternWithoutCount: TripleStore['deleteByPattern'] };
+    const run = (store[write] as (...args: unknown[]) => Promise<never>).bind(store);
+    const fault = vi.spyOn(store, write).mockImplementation(async (...args: unknown[]) => {
+      if ([args[0]].flat().some((quad) => (quad as { predicate?: string }).predicate === failing)) throw new Error('the disk is full');
+      return run(...args);
+    });
+    await expect(member.agent.clearContextGraphSubscriptions()).rejects.toThrow(/left every context graph \(the disk is full\).* clear the subscriptions again/u);
+    // The rest of the clear is done, and it counts for as long as the node runs.
+    expect(member.agent.subscribedContextGraphs.has(active)).toBe(false);
+    expect(hasLeft()).toBe(true);
+    member.agent.subscribeToContextGraph(again, { syncMode: 'on-demand' });
+    member.agent.endContextGraphSubscription(again, { persist: false });
+    const approve = (graph: string) => member.agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator');
+    expect(await approve(again)).toMatchObject({ kind: 'approved' });
+
+    fault.mockRestore();
+    await member.agent.clearContextGraphSubscriptions();
+    // The one that the node was sending does not go out, and what was stored of it comes back.
+    expect(await member.agent.restoreRequesterJoinStateAfterFailedForward(active, address, generation, sending.previous)).toBe(true);
+    expect(await joinState(member.agent, active, address)).toMatchObject({ leaveTracked: true });
+    await member.agent.stop();
+    member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
+    for (const graph of [active, ended]) expect(await approve(graph)).toEqual({ kind: 'withdrawn' });
+  }, 90_000);
+
+  it.each(['first', 'last'] as const)('counts a graph as left when the write of that stopped halfway, whichever value the store returns %s', async (place) => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const { address } = member;
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = `0x${'1'.repeat(64)}`;
+    await member.agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
+    member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    await startAutomatic(member.agent, graph, address, generation, 'curator');
+    await member.agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {}); // What is queued.
+    const store = Reflect.get(member.agent, 'store') as TripleStore & { deleteByPatternWithoutCount: TripleStore['deleteByPattern'] };
     const remove = store.deleteByPatternWithoutCount.bind(store);
     vi.spyOn(store, 'deleteByPatternWithoutCount').mockImplementation(async (pattern, ...rest) => {
-      if (pattern.predicate === REQUESTER_JOIN_STATE_LEAVE_TRACKED) throw new Error('the disk is full');
+      if (pattern.predicate === REQUESTER_JOIN_STATE_GRAPH_LEFT) throw new Error('the disk is full');
       return remove(pattern, ...rest);
     });
-    const warnings = vi.spyOn(Reflect.get(agent, 'log') as { warn(...args: unknown[]): void }, 'warn');
-    await agent.clearContextGraphSubscriptions();
-    expect(hasLeft()).toBe(true);
-    await agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {}); // What is queued.
-    expect(warnings.mock.calls.map(([, message]) => String(message))).toEqual([expect.stringMatching(/^Could not store .* left every context graph: the disk is full$/u)]);
-    agent.subscribeToContextGraph(again, { syncMode: 'on-demand' });
-    agent.endContextGraphSubscription(again, { persist: false });
-    const approve = (graph: string) => agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator');
-    expect(await approve(ended)).toEqual({ kind: 'withdrawn' });
-    expect(await approve(again)).toMatchObject({ kind: 'approved' });
+    member.agent.unsubscribeFromContextGraph(graph);
+    await member.agent.stop();
+    member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
+    const restarted = Reflect.get(member.agent, 'store') as TripleStore;
+    const query = restarted.query.bind(restarted);
+    const read: string[][] = [];
+    vi.spyOn(restarted, 'query').mockImplementation(async (...args) => {
+      const result = await query(...args);
+      if (!args[0].includes(REQUESTER_JOIN_STATE_GRAPH_LEFT) || result.type !== 'bindings') return result;
+      const isLeft = ({ left }: Record<string, string>) => Number(left!.includes('true'));
+      const bindings = [...result.bindings].sort((a, b) => (place === 'first' ? isLeft(b) - isLeft(a) : isLeft(a) - isLeft(b)));
+      read.push(bindings.map(({ left }) => left!));
+      return { ...result, bindings };
+    });
+    expect(await member.agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
+    expect(read[0]).toEqual(place === 'first' ? ['"true"', '"false"'] : ['"false"', '"true"']);
   }, 60_000);
 
   it('tells why a request did not go out when sending it throws', async () => {
