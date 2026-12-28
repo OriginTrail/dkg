@@ -370,7 +370,7 @@ import {
 } from './chain-reconciler.js';
 import type { ContextGraphReconcileResult } from './vm-reconcile-service.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
-import { VmRefreshQueue } from './vm-refresh.js';
+import { VmRefreshQueue } from './vm-refresh.js'; import { vmLearnedRootsOf } from './vm-learned-roots.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
 // (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
 // the approvals that still wait there, for listPendingJoinApprovalRetries(),
@@ -671,6 +671,7 @@ export class DKGAgentBase {
         verifyContextGraphBinding: (id, onChainId, signal) => agent.requireLocalCgMatchesOnChainSlot(id, onChainId, ctx, { signal }),
         resolveAuthority: (id, signal) => agent.resolveRegisteredContextGraphAuthority(id, { authorityReadMode: 'finalized-index-or-live', signal }),
         warn: message => agent.log.warn(ctx, message),
+        noteLatestRoot: (id, ual, latestRoot) => vmLearnedRootsOf(agent).note(id, ual, latestRoot),
       }, input),
     };
   }

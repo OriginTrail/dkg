@@ -164,7 +164,12 @@ export async function authenticateVerifiedGraphScopedAsset(
   asset: VerifiedGraphScopedAsset,
   verifyContextGraphBinding?: VerifyContextGraphBinding,
   receivedAt = new Date(),
-  options: { signal?: AbortSignal; sharedViews?: ExchangeChainViews } = {},
+  options: {
+    signal?: AbortSignal;
+    sharedViews?: ExchangeChainViews;
+    /** The peer sent another version than the chain's latest, whose root is `latestRoot`. The asset is refused. */
+    onOtherRoot?: (latestRoot: string) => void;
+  } = {},
 ): Promise<AuthenticatedGraphScopedAsset> {
   const receivedAtMs = receivedAt.getTime();
   if (!Number.isFinite(receivedAtMs)) {
@@ -198,7 +203,7 @@ export async function authenticateVerifiedGraphScopedAsset(
   const provenance = resolveProvenance(chain, asset, options.signal);
   provenance.catch(() => undefined);
   const compare = async (read: Awaited<ReturnType<typeof views.read>>) => ({
-    boundContextGraphId: read.boundContextGraphId,
+    latestRoot: read.latestRoot, boundContextGraphId: read.boundContextGraphId,
     evidence: await validateGraphScopedChainEvidence(asset, read, verifyContextGraphBinding, options.signal),
   });
   // A shared answer only accepts. One that does not match may be older than the asset, so the asset's own views decide.
@@ -206,7 +211,12 @@ export async function authenticateVerifiedGraphScopedAsset(
   let compared = shared && await compare(shared);
   if (compared?.evidence.kind !== 'match') compared = await compare(await views.read());
   const { boundContextGraphId, evidence } = compared;
-  if (evidence.kind === 'mismatch') throw Object.assign(new Error(evidence.message), { code: evidence.code });
+  if (evidence.kind === 'mismatch') {
+    if (evidence.code === 'VM_CHAIN_ROOT_MISMATCH' && compared.latestRoot.length === 32) {
+      options.onOtherRoot?.(`0x${Buffer.from(compared.latestRoot).toString('hex')}`);
+    }
+    throw Object.assign(new Error(evidence.message), { code: evidence.code });
+  }
   const claimed = await provenance;
 
   let materializedBlock: number;

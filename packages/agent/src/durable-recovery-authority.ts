@@ -56,6 +56,8 @@ export interface RecoveryAuthorityDependencies {
   verifyContextGraphBinding(id: string, onChainId: string, signal?: AbortSignal): Promise<boolean>;
   resolveAuthority(id: string, signal?: AbortSignal): Promise<RegisteredContextGraphAuthority>;
   warn(message: string): void;
+  /** A peer sent another version of the asset than the chain's latest, whose root is `latestRoot`. */
+  noteLatestRoot?(contextGraphId: string, ual: string, latestRoot: string): void;
 }
 
 /** Construct an exchange-owned policy without exposing lifecycle internals on DKGAgent. */
@@ -76,6 +78,7 @@ export function createRecoveryAuthority(
       || (await dependencies.resolveAuthority(id, signal)).kind === 'public',
     authenticate: (asset, deadline, signal) => authenticateDurableGraphScopedAsset({
       chain: dependencies.chain, asset, verifyContextGraphBinding, sharedViews, deadline, signal,
+      onOtherRoot: latestRoot => dependencies.noteLatestRoot?.(asset.contextGraphId, asset.ual, latestRoot),
       onRetry: (error, attempt, maxAttempts) => dependencies.warn(
         `Retrying graph-scoped durable authentication for ${asset.ual} `
         + `after transient chain verification failure (${attempt}/${maxAttempts}): `
