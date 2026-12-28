@@ -117,19 +117,21 @@ describe('a share into a sub-graph of a public graph that a node follows', () =>
     expect(await recordedAuthors(follower, id, text)).toEqual([didOf(AUTHOR.address)]);
   });
 
-  it('is not taken a second time from another node, or for another graph', async () => {
+  it('is not taken a second time from another node', async () => {
     const text = 'sent once';
     const bytes = await signedEnvelope(await request(text), AUTHOR, { contextGraphId: id });
     expect([...await sendShare(sender.agent, follower.agent, bytes)]).toEqual([]);
     const before = await recordedAuthors(follower, id, text);
     expect([...await sendShare(owner.agent, follower.agent, bytes)]).toEqual([...FANOUT_RESPONSE_REJECTED]);
+    expect(await graphsHolding(follower.agent, id, text)).toHaveLength(1);
+    expect(await recordedAuthors(follower, id, text)).toEqual(before);
+  });
 
+  it('is not stored when its author signed it for another graph', async () => {
     const elsewhere = 'signed for another graph';
     const other = await signedEnvelope(await request(elsewhere, withoutSeal), AUTHOR, { contextGraphId: `${id}-two` });
     expect([...await sendShare(sender.agent, follower.agent, other)]).toEqual([...FANOUT_RESPONSE_REJECTED]);
     expect(await graphsHolding(follower.agent, id, elsewhere)).toEqual([]);
-    expect(await graphsHolding(follower.agent, id, text)).toHaveLength(1);
-    expect(await recordedAuthors(follower, id, text)).toEqual(before);
   });
 
   it('reaches the other nodes from every agent of a node, with the ordinary calls', async () => {
