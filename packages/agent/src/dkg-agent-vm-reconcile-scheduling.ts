@@ -233,10 +233,10 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
   }
 
   /**
-   * The walk settles an asset that has a confirmed copy, and does not come back to it. `latestRoot` is the last root
-   * that the chain named for the asset while it was open. When the copy has another one, it goes to the refresh that
-   * the update's event would start, at once: the walk has just looked at the copy, so a staged version gets no
-   * further time to be promoted.
+   * The walk settles an asset that has a confirmed copy, and does not come back to it. `roots` are what the chain has
+   * named for the asset: read while it was open, or by the event of an update, which can go by before the copy is
+   * confirmed. When the copy has another one, it goes to the refresh that the event would start, at once: the walk has
+   * just looked at the copy, so a staged version gets no further time to be promoted. Without roots nothing is read.
    *
    * The refresh reads the chain's latest version itself, so an older root costs that read and never replaces a
    * newer copy. Whatever fails here is left to the event.
@@ -245,15 +245,17 @@ export class VmReconcileSchedulingMethods extends DKGAgentBase {
     this: DKGAgent,
     localCgId: string,
     onChainCgId: bigint,
-    asset: { readonly ual: string; readonly kaId: bigint; readonly latestRoot: string },
+    asset: { readonly ual: string; readonly kaId: bigint; readonly roots: readonly string[] },
     isTargetCurrent: () => boolean = () => this.isVmReconcileTargetSelected(localCgId),
   ): Promise<void> {
-    const { ual, kaId, latestRoot } = asset;
+    const { ual, kaId, roots } = asset;
+    if (roots.length === 0) return;
     const ctx = createOperationContext('system');
     try {
       const local = await this.readVmRefreshLocalState(localCgId, ual);
-      if (local.kind !== 'confirmed' || local.merkleRoot === latestRoot || !isTargetCurrent()) return;
-      const offered = this.vmRefreshQueue.offerLearned({ localCgId, ual, kaId, merkleRoot: latestRoot });
+      const merkleRoot = local.kind === 'confirmed' ? roots.find(root => root !== local.merkleRoot) : undefined;
+      if (merkleRoot === undefined || !isTargetCurrent()) return;
+      const offered = this.vmRefreshQueue.offerLearned({ localCgId, ual, kaId, merkleRoot });
       this.log.info(ctx, `VM refresh: ${ual} in "${localCgId}" does not hold the chain's latest root; `
         + { recorded: 'refresh queued', held: 'its refresh is queued already', full: 'it waits for the event of its update' }[offered]);
       this.startVmRefreshWorker(localCgId, onChainCgId.toString(), isTargetCurrent, this.workLifetime?.signal);

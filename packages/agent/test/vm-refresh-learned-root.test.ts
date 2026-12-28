@@ -154,7 +154,7 @@ describe('a confirmed copy whose asset the chain has named another root for', ()
     await pass();
     expect([await held(), fetches.mock.calls.length, node.vmRefreshQueue.size]).toEqual([2, 1, 0]);
     expect(lines('VM refresh')).toEqual([]);
-    expect(vmLearnedRootsOf(node).size).toBe(0);
+    expect(vmLearnedRootsOf(node).take(CG, ual, kaId)).toEqual([]);
   });
 
   /** The pass finds version 2 on the chain, and its peer still has version 1. */
@@ -245,6 +245,19 @@ describe('a confirmed copy whose asset the chain has named another root for', ()
     vmLearnedRootsOf(node).note(CG, ual, rootHexOf(1));
     await pass();
     expect([await held(), fetches.mock.calls.length, node.vmRefreshQueue.size]).toEqual([2, 0, 0]);
+  });
+
+  it('is refreshed when the event of the update had gone by before the copy was confirmed', async () => {
+    const { node, state, answers, sends, store, pass, event, fetches, held } = await startMember();
+    answers.splice(0, 1, sends(2));
+    state.onChain = 2;
+    expect(await event(2)).toEqual([]);
+    await store(1);
+    await pass();
+    expect([await held(), fetches.mock.calls.length, node.vmRefreshQueue.size]).toEqual([2, 1, 0]);
+    // It is settled now, and the root of the event is no reason to look again.
+    await pass();
+    expect(fetches).toHaveBeenCalledTimes(1);
   });
 
   it('waits for the event when its own look at the copy fails', async () => {
@@ -415,6 +428,10 @@ describe('a root read from the chain in the refresh queue', () => {
     const roots = new VmLearnedRoots(2);
     for (const asset of ['a', 'b', 'c']) roots.note(CG, asset, `0x${asset}`);
     roots.note(CG, 'c', '0xCC');
-    expect([roots.size, roots.take(CG, 'a'), roots.take(CG, 'C'), roots.take(CG, 'c'), roots.size]).toEqual([2, undefined, '0xcc', undefined, 1]);
+    expect([roots.take(CG, 'a', 1n), roots.take(CG, 'C', 1n), roots.take(CG, 'c', 1n)]).toEqual([[], ['0xcc'], []]);
+    // The event of an update names no graph: each graph that settles the asset gets its root.
+    for (const id of [1n, 2n, 3n]) roots.noteUpdate(id, `0x0${id}`);
+    roots.note(CG, 'c', '0xCC');
+    expect([roots.take(CG, 'c', 3n), roots.take('other', 'c', 3n), roots.take(CG, 'c', 1n)]).toEqual([['0xcc', '0x03'], ['0x03'], []]);
   });
 });

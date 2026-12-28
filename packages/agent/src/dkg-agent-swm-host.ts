@@ -3386,6 +3386,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       && !lifecycleSignal?.aborted
       && this.workLifetime.generation === lifecycleGeneration;
     if (!isLifecycleCurrent() || kaId <= 0n || merkleRoot.length !== 32) return [];
+    const eventRoot = ethers.hexlify(merkleRoot).toLowerCase();
+    // Before the reads: an older copy can be confirmed here only after the event has gone by.
+    vmLearnedRootsOf(this).noteUpdate(kaId, eventRoot);
     this.expireVmRefreshTargets(ctx);
     const update = `update${blockNumber === undefined ? '' : ` at block ${blockNumber}`}`;
 
@@ -3407,7 +3410,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       );
     }
 
-    const eventRoot = ethers.hexlify(merkleRoot).toLowerCase();
     this.vmReconcileRotationPolicy.noteEvent(kaId.toString(), eventRoot);
     const queued: VmRefreshTarget[] = [];
     if (holders.length === 0) {
@@ -7142,8 +7144,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // never visited again. When the chain named another root for the asset
       // while it was open here, that refresh starts now.
       { const stop = await blocked(); if (stop) return stop; }
-      const latestRoot = vmLearnedRootsOf(this).take(localCgId, ual);
-      if (latestRoot) await this.refreshVmCopyBehindChain(localCgId, onChainCgId, { ual, kaId, latestRoot }, options.isTargetCurrent);
+      await this.refreshVmCopyBehindChain(localCgId, onChainCgId, { ual, kaId, roots: vmLearnedRootsOf(this).take(localCgId, ual, kaId) }, options.isTargetCurrent);
       this.clearVmReconcileRotationStateForSlot(localCgId, onChainCgId, ordinal);
       this.emitReplication({
         contextGraphId: localCgId, onChainCgId: onChainCgId.toString(),
@@ -7319,10 +7320,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
     if (outcome === 'promoted' || outcome === 'already-confirmed' || outcome === 'stale-target') {
       // `stale-target`: the copy was stored at a later block than this pass's head, and can still be an older version.
-      const latestRoot = vmLearnedRootsOf(this).take(localCgId, ual) ?? readRoot;
-      if (outcome === 'stale-target' || latestRoot !== readRoot) {
-        await this.refreshVmCopyBehindChain(localCgId, onChainCgId, { ual, kaId, latestRoot }, options.isTargetCurrent);
-      }
+      const known = vmLearnedRootsOf(this).take(localCgId, ual, kaId);
+      const roots = outcome === 'stale-target' ? [readRoot, ...known] : known.filter(root => root !== readRoot);
+      await this.refreshVmCopyBehindChain(localCgId, onChainCgId, { ual, kaId, roots }, options.isTargetCurrent);
     }
     const rememberSlotBlock = options.rememberFinalizedEvidence === false
       ? undefined

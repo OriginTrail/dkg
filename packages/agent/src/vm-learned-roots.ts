@@ -4,30 +4,34 @@ import { rememberBounded } from './bounded-map.js';
 const keyOf = (localCgId: string, ual: string): string => `${localCgId}\0${ual.toLowerCase()}`;
 
 /**
- * The latest root of an asset, as this node read it from the chain while the asset was still open in the walk.
+ * What the chain has named as the root of an asset before the walk settled it here: read by this node while the asset
+ * was open, or in the event of an update.
  *
- * The walk settles an asset from its confirmed copy without a chain read. The root that a read of the same asset
- * gave before that tells whether the copy still is the latest version. Each root is taken once: the asset is
- * settled then, and the walk does not come back to it.
+ * The walk settles an asset from its confirmed copy without a chain read. These roots tell whether the copy still is
+ * the latest version. What was read is taken once: the asset is settled then, and the walk does not come back to it.
  */
 export class VmLearnedRoots {
-  readonly #roots = new Map<string, string>();
+  readonly #read = new Map<string, string>();
+  readonly #updates = new Map<bigint, string>();
 
   constructor(private readonly maxEntries: number) {}
 
-  get size(): number { return this.#roots.size; }
-
-  /** `latestRoot` is 0x-prefixed hex. A later read replaces an earlier one. */
+  /** This node read `latestRoot` (0x-prefixed hex) for the open asset. A later read replaces an earlier one. */
   note(localCgId: string, ual: string, latestRoot: string): void {
-    rememberBounded(this.#roots, keyOf(localCgId, ual), latestRoot.toLowerCase(), this.maxEntries);
+    rememberBounded(this.#read, keyOf(localCgId, ual), latestRoot.toLowerCase(), this.maxEntries);
   }
 
-  /** The root that was read last, and forget it. */
-  take(localCgId: string, ual: string): string | undefined {
+  /** The event of an update named `merkleRoot`. It names no graph, so it stays for each one that settles the asset. */
+  noteUpdate(kaId: bigint, merkleRoot: string): void {
+    rememberBounded(this.#updates, kaId, merkleRoot.toLowerCase(), this.maxEntries);
+  }
+
+  /** The distinct roots known for the asset. What was read for this graph is forgotten. */
+  take(localCgId: string, ual: string, kaId: bigint): string[] {
     const key = keyOf(localCgId, ual);
-    const root = this.#roots.get(key);
-    this.#roots.delete(key);
-    return root;
+    const roots = [this.#read.get(key), this.#updates.get(kaId)].filter(root => root !== undefined);
+    this.#read.delete(key);
+    return [...new Set(roots)];
   }
 }
 
