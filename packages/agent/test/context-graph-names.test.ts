@@ -449,6 +449,21 @@ describe('the context graph that owns a stored name', () => {
         await node.ensureImplicitSharedMemoryContextGraph(`${OWNER}/notes/x`, { callerAgentAddress: OWNER });
         await expect(node.contextGraphExists(`${OWNER}/notes/x`)).resolves.toBe(true);
       });
+
+      it('is not started by another agent that shares first', async () => {
+        const node = await withAgents();
+        const quads = [marker('urn:names:first', '')], first = { localOnly: true, callerAgentAddress: OTHER };
+        for (const id of [PARENT, OWNER, `${PARENT}/x`]) {
+          await expect(node.share(id, quads, first)).rejects.toThrow(`Context graph "${id}" does not exist`);
+          await expect(node.conditionalShare(id, quads, [], first)).rejects.toThrow(`Context graph "${id}" does not exist`);
+        }
+        expect((await node.store.listGraphs()).filter(graph => graph.startsWith(contextGraphDataGraphUri(OWNER)))).toEqual([]);
+        await createPrivate(node, PARENT);
+        // An id of another node may be shared into before it is followed here.
+        vi.spyOn(node.node, 'peerId', 'get').mockReturnValue(node.peerId as never);
+        await node.share(`${ELSEWHERE}/library`, quads, first);
+        await expect(node.contextGraphExists(`${ELSEWHERE}/library`)).resolves.toBe(true);
+      });
     });
 
     it('is not created by a first share either', async () => {

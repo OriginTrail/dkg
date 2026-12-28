@@ -1,4 +1,5 @@
 import { KA_VM_RECOVERY_INCONSISTENT_CODE } from '@origintrail-official/dkg-core';
+import { localAgentRecord } from './node-held-author.js';
 import { keepsContextGraphId, mayStartContextGraph, namesSubGraphHere } from './context-graph-names.js';
 import { stampPublishedVersion, type PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -2393,6 +2394,7 @@ export class PublishMethods extends DKGAgentBase {
     const sgLabel = opts?.subGraphName ? ` (sub-graph: ${opts.subGraphName})` : '';
     this.log.info(ctx, `Sharing ${quads.length} quads to SWM for context graph ${contextGraphId}${sgLabel}${opts?.localOnly ? ' (local-only)' : ''}`);
     const shouldCreateImplicitContextGraph = await this.shouldCreateImplicitSharedMemoryContextGraph(contextGraphId);
+    if (shouldCreateImplicitContextGraph) await this.assertMayShareFirst(contextGraphId, opts?.callerAgentAddress);
     const gossipSigner = opts?.localOnly ? null : await this.resolveWorkspaceGossipSigningAgent(contextGraphId);
 
     // The gossip envelope is signed before the write commits, and the strict
@@ -2568,6 +2570,7 @@ export class PublishMethods extends DKGAgentBase {
     const sgLabel = opts?.subGraphName ? ` (sub-graph: ${opts.subGraphName})` : '';
     this.log.info(ctx, `CAS write: ${quads.length} quads, ${conditions.length} conditions for ${contextGraphId}${sgLabel}`);
     const shouldCreateImplicitContextGraph = await this.shouldCreateImplicitSharedMemoryContextGraph(contextGraphId);
+    if (shouldCreateImplicitContextGraph) await this.assertMayShareFirst(contextGraphId, opts?.callerAgentAddress);
     const gossipSigner = opts?.localOnly ? null : await this.resolveWorkspaceGossipSigningAgent(contextGraphId);
     // Signed (and curator-confirmed) before the commit — same seam as share()
     // (both flow through _shareImpl), after the conditions are checked.
@@ -2646,6 +2649,20 @@ export class PublishMethods extends DKGAgentBase {
     return true;
   }
 
+  /**
+   * Refuse a first share that would start a graph which is somebody else's to start. A share into
+   * `<address>/<name>` of another node may come before the graph is followed; the bare address, a
+   * longer id, and every id of an agent of this node are for that wallet and the operator.
+   */
+  async assertMayShareFirst(this: DKGAgent, contextGraphId: string, caller: string | undefined): Promise<void> {
+    const [address, ...names] = contextGraphId.split('/');
+    const isOwnersToStart = names.length !== 1 || localAgentRecord(this.localAgents, address!) !== undefined;
+    if ((isOwnersToStart && !keepsContextGraphId(this, contextGraphId) && !mayStartContextGraph(this, contextGraphId, caller))
+      || await namesSubGraphHere(this, contextGraphId)) {
+      throw new Error(`Context graph "${contextGraphId}" does not exist`);
+    }
+  }
+
   async ensureImplicitSharedMemoryContextGraph(this: DKGAgent,
     contextGraphId: string,
     opts: { callerAgentAddress?: string } = {},
@@ -2653,12 +2670,7 @@ export class PublishMethods extends DKGAgentBase {
     if (!(await this.shouldCreateImplicitSharedMemoryContextGraph(contextGraphId))) {
       return;
     }
-    // A share into `<address>/<name>` may come before the graph is followed; a longer id is its owner's to start.
-    if ((contextGraphId.split('/').length > 2 && !keepsContextGraphId(this, contextGraphId)
-      && !mayStartContextGraph(this, contextGraphId, opts.callerAgentAddress))
-      || await namesSubGraphHere(this, contextGraphId)) {
-      throw new Error(`Context graph "${contextGraphId}" does not exist`);
-    }
+    await this.assertMayShareFirst(contextGraphId, opts.callerAgentAddress);
 
     const gm = new GraphManager(this.store);
     const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
