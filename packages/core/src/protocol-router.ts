@@ -13,7 +13,7 @@ import {
 } from './message-stream-pool.js';
 import { withSpan, getMetrics } from './telemetry-api.js';
 import { RelayOnlyPeerMemory } from './relay-only-peer-memory.js';
-import { boundDuplexStreamBuffers, notifyInboundFailure, notifyInboundOpen,
+import { asAbortError, boundDuplexStreamBuffers, closeDuplexStream, notifyInboundFailure, notifyInboundOpen, type DuplexStreamEnd,
   validateDuplexStreamOptions, type InboundDuplexDiagnostics, type InboundDuplexStage } from './duplex-stream-support.js';
 
 type AbortableByteStream = Stream | (AsyncIterable<Uint8Array> & { abort(reason?: unknown): void });
@@ -770,7 +770,7 @@ export class ProtocolRouter {
       boundDuplexStreamBuffers(stream, options.maxReadBufferBytes);
       const result = await exchange(stream, signal);
       if (signal.aborted) throw asAbortError(signal.reason);
-      await this.closeDuplexStream(stream, signal);
+      await closeDuplexStream(stream, signal);
       return result;
     } finally {
       if (stream && stream.status !== 'closed') abortStream(stream, new Error('duplex stream scope ended'));
@@ -779,13 +779,17 @@ export class ProtocolRouter {
     }
   }
 
-  /** Read a bounded request, then retain its continuation for duplex work. */
+  /**
+   * Read a bounded request, then retain its continuation for duplex work. The
+   * handler can allow the peer to reset the stream at the end. By default it
+   * has to close it, and a reset is reported.
+   */
   registerDuplexStream<T>(
     protocolId: string,
     readRequest: (stream: Stream, signal: AbortSignal) => Promise<DuplexStreamRequest<T>>,
     handler: (request: DuplexStreamRequest<T> & {
       peerId: string; stream: Stream; signal: AbortSignal;
-    }) => Promise<void>,
+    }) => Promise<DuplexStreamEnd>,
     options: DuplexStreamOptions & { maxRequestBytes: number },
   ): void {
     validateDuplexStreamOptions(options, this.maxReadBytes);
@@ -814,11 +818,11 @@ export class ProtocolRouter {
         await this.requirePeerAccepted(peerId, protocolId, 'inbound', { signal, timeoutMs: options.timeoutMs });
         if (signal.aborted) throw asAbortError(signal.reason);
         stage = 'handler';
-        await handler({ ...request, peerId, stream, signal });
+        const end = await handler({ ...request, peerId, stream, signal });
         if (signal.aborted) throw asAbortError(signal.reason);
         stage = 'close';
         stream.removeEventListener('close', onClose);
-        await this.closeDuplexStream(stream, signal);
+        await closeDuplexStream(stream, signal, end);
       } catch (error) {
         // Do not log authenticated request bytes, metadata, URLs or tokens.
         notifyInboundFailure(options, peerId, stage, error, signal);
@@ -831,30 +835,6 @@ export class ProtocolRouter {
         lifecycle.release();
       }
     }, { runOnLimitedConnection: true });
-  }
-
-  private async closeDuplexStream(stream: Stream, signal: AbortSignal): Promise<void> {
-    // close() flushes and half-closes only the writable end. Wait for the
-    // peer's half-close too: resetting immediately could discard final bytes
-    // already handed to the transport but not yet consumed by the peer.
-    let onClose!: () => void;
-    let onAbort!: () => void;
-    const settled = new Promise<void>((resolve, reject) => {
-      onClose = () => stream.status === 'closed' ? resolve() : reject(new Error('Duplex stream closed before settlement'));
-      onAbort = () => reject(asAbortError(signal.reason));
-      stream.addEventListener('close', onClose, { once: true });
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-    // The close operation may fail before the close-event promise is awaited.
-    void settled.catch(() => undefined);
-    try {
-      if (signal.aborted) throw asAbortError(signal.reason);
-      await stream.close({ signal });
-      if (stream.status !== 'closed') await settled;
-    } finally {
-      stream.removeEventListener('close', onClose);
-      signal.removeEventListener('abort', onAbort);
-    }
   }
 
   /**
@@ -1978,19 +1958,6 @@ function abortStream(stream: AbortableByteStream, reason: unknown): void {
       /* stream may already be torn down */
     }
   }
-}
-
-function asAbortError(reason: unknown): Error {
-  if (reason instanceof Error) {
-    if (reason.name === 'AbortError') return reason;
-    const err = new Error(reason.message || 'aborted');
-    (err as Error & { name: string }).name = 'AbortError';
-    (err as Error & { cause?: unknown }).cause = reason;
-    return err;
-  }
-  const err = new Error(typeof reason === 'string' ? reason : 'aborted');
-  (err as Error & { name: string }).name = 'AbortError';
-  return err;
 }
 
 function isAbortRelatedError(
