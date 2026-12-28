@@ -104,7 +104,7 @@ import {
   canonicalPublishPayload,
   resolveLiftWorkspaceSlice,
   validateLiftPublishPayload,
-  subtractFinalizedExactQuads,
+  subtractFinalizedExactQuads, contractAuthorSealOracle,
   TripleStoreAsyncLiftPublisher,
   TripleStoreAsyncPromoteQueue,
   FileWorkspacePublicSnapshotStore,
@@ -1281,7 +1281,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         localAgentAddresses: () => [...this.localAgents.keys()],
         // GH#3294 — the graph's curator publishes its members' shared assets,
         // so it keeps the author seals their shares carry; other nodes do not.
-        keepsAuthorSeals: (cgId: string) => this.isCuratorOf(cgId),
+        keepsAuthorSeals: (cgId: string) => this.isCuratorOf(cgId), contractAuthorSeal: contractAuthorSealOracle(this.chain),
         contextGraphMetaOracle: async (cgId: string) => {
           // The approved-private proof authorizes this receiver only. Another
           // member can be revoked after the metadata snapshot but before that
