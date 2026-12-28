@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   encodePublishRequest,
   DKG_ONTOLOGY,
@@ -11,7 +11,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
-import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, NoChainAdapter, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   computeFlatKCRootV10,
   generateKCMetadata,
@@ -74,7 +74,7 @@ function createHandler(store?: OxigraphStore, callbacks?: Partial<{
   setContextGraphSubscription: (id: string, next: ContextGraphSub) => void;
   recordDiscoveredContextGraph: (id: string, metadata: ContextGraphDiscoveryMetadata) => void;
   getContextGraphOnChainId: (id: string) => Promise<string | null>;
-}>) {
+}>, chain?: ChainAdapter) {
   const s = store ?? new OxigraphStore();
   const subscriptions = new Map<string, ContextGraphSub>();
   return {
@@ -82,7 +82,7 @@ function createHandler(store?: OxigraphStore, callbacks?: Partial<{
     subscriptions,
     handler: new GossipPublishHandler(
       s,
-      undefined,
+      chain,
       subscriptions,
       {
         contextGraphExists: callbacks?.contextGraphExists ?? (async () => false),
@@ -104,9 +104,84 @@ function createHandler(store?: OxigraphStore, callbacks?: Partial<{
   };
 }
 
+describe('a publish in the old format, on a node with a chain', () => {
+  const { AGENTS, ONTOLOGY } = SYSTEM_CONTEXT_GRAPHS;
+  const GRAPH_URI = `did:dkg:context-graph:${CONTEXT_GRAPH}`;
+  const manifest = {
+    ual: 'did:dkg:mock:31337/0x3333333333333333333333333333333333333333/9',
+    kas: [{ tokenId: 1, rootEntity: 'http://s', privateMerkleRoot: new Uint8Array(0), privateTripleCount: 0 }],
+  };
+  const chain = new MockChainAdapter();
+  const quadsIn = async (store: OxigraphStore) => {
+    const result = await store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }');
+    return result.type === 'bindings' ? result.bindings : [];
+  };
+
+  it.each([
+    ['with a UAL and a manifest', manifest],
+    ['with a UAL only', { ual: manifest.ual }],
+    ['with triples only', {}],
+    ['into a sub-graph', { ...manifest, subGraphName: 'invoices' }],
+    ['that names no graph', { ...manifest, contextGraphId: '' }],
+  ])('%s is not stored', async (_label, message) => {
+    const { store, subscriptions, handler } = createHandler(undefined, { contextGraphExists: async () => true }, chain);
+    const verify = vi.spyOn(handler as unknown as { verifyGossipOnChain(): Promise<boolean> }, 'verifyGossipOnChain')
+      .mockResolvedValue(true);
+    await handler.handlePublishMessage(makePublishMessage(message), CONTEXT_GRAPH, undefined, '12D3KooWPublisher');
+    await expect(quadsIn(store)).resolves.toEqual([]);
+    expect(subscriptions.size).toBe(0);
+    expect(verify).not.toHaveBeenCalled();
+  });
+
+  it('is still stored in the ontology and, for an agent profile, in the agent registry', async () => {
+    const { store, handler } = createHandler(undefined, undefined, chain);
+    await handler.handlePublishMessage(makePublishMessage({ contextGraphId: ONTOLOGY }), ONTOLOGY);
+    await expect(quadsIn(store)).resolves.toMatchObject([{ g: `did:dkg:context-graph:${ONTOLOGY}`, s: 'http://s' }]);
+
+    const { quads, rootEntity } = buildAgentProfile({
+      peerId: 'peer-1', name: 'Agent', skills: [], agentAddress: '0x1111111111111111111111111111111111111111',
+      lastSeen: new Date().toISOString(),
+    });
+    await handler.handlePublishMessage(makePublishMessage({
+      ual: manifest.ual,
+      contextGraphId: AGENTS,
+      nquads: quads.map(({ subject, predicate, object }) => (
+        `<${subject}> <${predicate}> ${object.startsWith('"') ? object : `<${object}>`} .`
+      )).join('\n'),
+      kas: [{ ...manifest.kas[0]!, rootEntity }],
+    }), AGENTS, undefined, 'peer-1');
+    expect((await quadsIn(store)).filter((row) => row['g'] === `did:dkg:context-graph:${AGENTS}`).length)
+      .toBeGreaterThan(0);
+  });
+
+  it.each([AGENTS, ONTOLOGY])('is stored in no other graph when it comes over the topic of %s', async (system) => {
+    const { store, handler } = createHandler(undefined, { contextGraphExists: async () => true }, chain);
+    await handler.handlePublishMessage(makePublishMessage({ contextGraphId: CONTEXT_GRAPH }), system);
+    await handler.handlePublishMessage(makePublishMessage({ contextGraphId: system, subGraphName: 'invoices' }), system);
+    await expect(quadsIn(store)).resolves.toEqual([]);
+    // The same holds for a graph named in the triples.
+    await handler.handlePublishMessage(makePublishMessage({
+      contextGraphId: system, nquads: `<http://s> <http://p> <http://o> <${GRAPH_URI}> .`,
+    }), system);
+    expect((await quadsIn(store)).map((row) => row['g'])).not.toContain(GRAPH_URI);
+  });
+
+  it.each([['without a chain', undefined], ['with no chain configured', new NoChainAdapter()]] as const)(
+    'is the only format of a node %s, which still stores it',
+    async (_label, noChain) => {
+      const { store, handler } = createHandler(undefined, undefined, noChain);
+      await handler.handlePublishMessage(makePublishMessage({}), CONTEXT_GRAPH);
+      await expect(quadsIn(store)).resolves.toMatchObject([{ g: GRAPH_URI, s: 'http://s' }]);
+    },
+  );
+});
+
 describe('GossipPublishHandler', () => {
-  it('materializes a graph-scoped KA into one exact VM graph without root metadata', async () => {
-    const { store, handler } = createHandler();
+  it.each([
+    ['without a chain', undefined],
+    ['with a chain', new MockChainAdapter()],
+  ])('materializes a graph-scoped KA into one exact VM graph without root metadata (%s)', async (_label, chain) => {
+    const { store, handler } = createHandler(undefined, undefined, chain);
     const author = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8';
     const kaNumber = 41n;
     const packedKaId = (BigInt(author) << 96n) | kaNumber;

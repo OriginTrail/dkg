@@ -36,14 +36,11 @@ import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { ethers } from 'ethers';
 import { gossipedAgentProfileQuads, storeAgentProfileQuads } from './agent-profile-updates.js';
 import type { ContextGraphMetaRecord } from './context-graph-meta-projection.js';
-import type {
-  ContextGraphDiscoveryMetadata,
-  ContextGraphSub,
-  ContextGraphSubInput,
-} from './dkg-agent-types.js';
+import type { ContextGraphDiscoveryMetadata, ContextGraphSub, ContextGraphSubInput } from './dkg-agent-types.js';
 import { normalizeContextGraphSubscriptionTransition } from './context-graph-subscription-policy.js';
 import { protobufScalarToBigInt, protobufScalarToNumber } from './protobuf-scalars.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
+import { acceptsUnscopedPublishGossip } from './unscoped-publish-gossip.js';
 
 /** One registration announces one binding; more in a message are dropped unread. */
 const MAX_ONTOLOGY_GOSSIP_BINDING_CLASSIFICATIONS = 4;
@@ -290,7 +287,10 @@ export class GossipPublishHandler {
       const quads = assertWritableQuadTerms(parseSimpleNQuads(nquadsStr), request.kas?.map((ka) => ka.rootEntity));
       assertNoReceivedProtocolMetadata(quads);
       const graphPublish = resolveGraphScopedPublishRequest(request);
-
+      if (!graphPublish && !acceptsUnscopedPublishGossip(this.chain, request)) {
+        this.log.info(ctx, `Gossip: ignored an old-format publish for "${request.contextGraphId}": this graph takes graph-scoped publishes`);
+        return;
+      }
       if (quads.length === 0 && !request.ual) {
         this.log.warn(ctx, 'Gossip: empty broadcast with no UAL, ignoring');
         return;

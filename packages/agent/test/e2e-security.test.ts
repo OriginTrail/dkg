@@ -133,6 +133,7 @@ describe('Private triple confidentiality via GossipSub', () => {
       kaNumberAllocator: makeTestKaNumberAllocator(),
       name: 'PrivacyPublisher',
       listenPort: 0,
+      nodeRole: 'core',
       skills: [],
       chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
     });
@@ -140,6 +141,7 @@ describe('Private triple confidentiality via GossipSub', () => {
       kaNumberAllocator: makeTestKaNumberAllocator(),
       name: 'PrivacyReceiver',
       listenPort: 0,
+      nodeRole: 'core',
       skills: [],
       chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC1_OP),
     });
@@ -152,6 +154,7 @@ describe('Private triple confidentiality via GossipSub', () => {
 
     const CONTEXT_GRAPH = 'privacy-test';
     await agentA.createContextGraph({ id: CONTEXT_GRAPH, name: 'Privacy', description: '' });
+    await agentA.registerContextGraph(CONTEXT_GRAPH);
     agentA.subscribeToContextGraph(CONTEXT_GRAPH);
     agentB.subscribeToContextGraph(CONTEXT_GRAPH);
     await sleep(500);
@@ -599,6 +602,7 @@ describe('Private triple confidentiality via sync protocol', () => {
       kaNumberAllocator: makeTestKaNumberAllocator(),
       name: 'SyncPublisher',
       listenPort: 0,
+      nodeRole: 'core',
       skills: [],
       chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
     });
@@ -606,6 +610,7 @@ describe('Private triple confidentiality via sync protocol', () => {
       kaNumberAllocator: makeTestKaNumberAllocator(),
       name: 'SyncReceiver',
       listenPort: 0,
+      nodeRole: 'core',
       skills: [],
       chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC1_OP),
     });
@@ -618,6 +623,7 @@ describe('Private triple confidentiality via sync protocol', () => {
 
     const CONTEXT_GRAPH = 'sync-privacy-test';
     await agentA.createContextGraph({ id: CONTEXT_GRAPH, name: 'SyncPrivacy', description: '' });
+    await agentA.registerContextGraph(CONTEXT_GRAPH);
     agentA.subscribeToContextGraph(CONTEXT_GRAPH);
     agentB.subscribeToContextGraph(CONTEXT_GRAPH);
     await sleep(500);
