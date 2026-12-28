@@ -5,7 +5,9 @@
 // 998 Hub transaction of the run that first deploys the storage, never again;
 // the lists of the other existing graphs are written after the switch in
 // bounded batches (runFillBatches, scripts/fill-context-graph-publishers.ts).
-// Exercised against a mocked HRE: no chain, no real deploy.
+// Exercised against a mocked HRE: no chain. A new contract's deployment is
+// mocked; one the deployment record names as deployed goes through the real
+// Helpers.deploy, which decides whether the Hub batch initializes it again.
 
 import * as fs from 'fs';
 import * as os from 'os';
@@ -25,8 +27,10 @@ import {
   resumePublisherSwitch,
   runFillBatches,
 } from '../utils/context-graph-publisher-fill';
+import { Helpers } from '../utils/helpers';
 
-const ABI = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'abi', 'ContextGraphs.json'), 'utf-8'));
+const abiOf = (name: string) => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'abi', `${name}.json`), 'utf-8'));
+const ABI = abiOf('ContextGraphs');
 const iface = new Interface(ABI);
 const EXTRA = '0x294cC3E9A1e34A4F2BAeAeb420290D0313Cf70ee';
 const STORE = '0x' + '11'.repeat(20);
@@ -60,7 +64,8 @@ function buildMockHre(opts: {
     artifacts: { readArtifact: async () => ({ deployedBytecode: '0x1234' }) },
     ethers: {
       provider: { getCode: async () => opts.stagedCode ?? '0x1234' },
-      getContractAt: async () => ({
+      getContractAt: async (_abi: unknown, address?: string) => ({
+        getAddress: async () => address,
         hub: async () => opts.stagedHub ?? '0x' + '22'.repeat(20),
         'isContract(string)': async (name: string) => name === 'ContextGraphPublisherStorage' && registered !== null,
         getContractAddress: async (name: string) => name === 'KnowledgeAssetsLifecycle' ? KAL : name === 'ContextGraphs' ? OLD_FACADE : registered,
@@ -70,7 +75,7 @@ function buildMockHre(opts: {
         getContextGraphOwner: async () => STORE,
         getParticipantAgents: async () => opts.roster ?? [],
         owner: async () => EXTRA,
-        interface: new Interface(JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'abi', 'Hub.json'), 'utf-8'))),
+        interface: new Interface(abiOf('Hub')),
         setAndReinitializeContracts: async (...args: unknown[]) => {
           batches.push(args);
           return { hash: '0x123', wait: async () => ({ status: 1, blockNumber: 1, gasUsed: 1n }) };
@@ -84,27 +89,38 @@ function buildMockHre(opts: {
           Hub: { evmAddress: '0x' + '22'.repeat(20) },
           ContextGraphs: { evmAddress: recorded.ContextGraphs ? FACADE : OLD_FACADE },
           ...('ContextGraphPublisherStorage' in recorded ? { ContextGraphPublisherStorage: { evmAddress: STORE } } : {}),
+          ...('KnowledgeAssetsLifecycle' in recorded ? { KnowledgeAssetsLifecycle: { evmAddress: KAL } } : {}),
         },
       },
       inConfig: (name: string) => name in recorded,
       isDeployed: (name: string) => recorded[name] === true,
-      deploy: async ({ newContractName }: { newContractName: string }) => {
+      deploy: async (params: { newContractName: string; newContractNameInHub?: string }) => {
+        const { newContractName } = params;
         deployed.push(newContractName);
+        // A recorded contract goes through the real helper, which queues it for
+        // initialization by its ABI: the switch's KnowledgeAssetsLifecycle comes from there.
+        if (hre.helpers.isDeployed(params.newContractNameInHub ?? newContractName)) {
+          await Helpers.prototype.deploy.call(hre.helpers as never, params);
+          return;
+        }
         const addr = newContractName === 'ContextGraphs' ? FACADE : newContractName === 'KnowledgeAssetsLifecycle' ? KAL : STORE;
-        if (addr !== STORE) hre.helpers.contractsForReinitialization.push(addr);
-        if (!recorded[newContractName] && !hre.helpers.newContracts.some((c) => c.name === newContractName)) {
+        if (hre.helpers.hasFunction(newContractName, 'initialize')) hre.helpers.contractsForReinitialization.push(addr);
+        if (!hre.helpers.newContracts.some((c) => c.name === newContractName)) {
           hre.helpers.newContracts.push({ name: newContractName, addr });
         }
       },
+      hasFunction: (name: string, fn: string) => Helpers.prototype.hasFunction.call(hre.helpers as never, name, fn),
       contractsForReinitialization: [] as string[],
       newAssetStorageContracts: [],
       newHashFunctions: [],
       newScoreFunctions: [],
-      getAbi: () => ABI,
+      getAbi: abiOf,
       newContracts: (opts.newContracts ?? []).map((name) => ({ name, addr: '0x' + '11'.repeat(20) })),
       setParametersEncodedData,
     },
   };
+  // The real Helpers.deploy reads the HRE from its helpers.
+  Object.assign(hre.helpers, { hre });
   return { hre, deployed, setParametersEncodedData, batches };
 }
 
