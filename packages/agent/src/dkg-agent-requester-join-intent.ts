@@ -4,53 +4,77 @@
  * Which of this node's agents a graph belongs to: the one it asks to join with,
  * or was approved as. The graph is fetched as that agent. A join by hand and one
  * that the node does by itself (`listed-member-join.ts`) share these rules.
- * Also whether the user has left a graph that they asked to join.
+ * Also the user's own commands to subscribe and to leave a graph, and whether
+ * they have left one that they asked to join.
  */
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
+import type { ContextGraphSub } from './dkg-agent-types.js';
+import type { ContextGraphSubscribeOptions, ContextGraphUnsubscribeOptions } from './context-graph-subscription-writer.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
 import { withRequesterJoinGraphLock } from './requester-join-locks.js';
 import { joinRequestOfUser, type IsNextJoinRequest } from './requester-join-policy.js';
 import {
-  requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_GRAPH_LEFT,
+  requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_GRAPH_LEFT, type RequesterJoinRequestState,
 } from './requester-join-state-record.js';
 
-/** Whether the user left a graph or subscribed it, as this process saw it last. It goes before what is stored. */
+/**
+ * Whether the user left a graph or subscribed it, as this process saw it last, by
+ * the hash of its name (`contextGraphWireId`). It goes before what is stored.
+ */
 const graphsLeft = new WeakMap<DKGAgent, Map<string, boolean>>();
 
-async function isStoredAsLeft(store: Pick<TripleStore, 'query'>, contextGraphId: string): Promise<boolean> {
+async function isStoredAsLeft(store: Pick<TripleStore, 'query'>, wireId: string): Promise<boolean> {
   const result = await store.query(`SELECT ?left WHERE {
-    GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { <${requesterJoinGraphSubject(contextGraphId)}> <${REQUESTER_JOIN_STATE_GRAPH_LEFT}> ?left . }
+    GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { <${requesterJoinGraphSubject(wireId)}> <${REQUESTER_JOIN_STATE_GRAPH_LEFT}> ?left . }
   } LIMIT 1`);
   return result.type === 'bindings' && result.bindings.length > 0;
 }
 
 export class RequesterJoinIntentMethods extends DKGAgentBase {
+  /** The user subscribes the graph. What the node does by itself goes through `startContextGraphSubscription`. */
+  subscribeToContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphSubscribeOptions): ContextGraphSub {
+    const subscription = this.startContextGraphSubscription(contextGraphId, options);
+    this.noteUserSubscriptionChange(contextGraphId, 'subscribed');
+    return subscription;
+  }
+
+  /** The user leaves the graph. What the node does by itself goes through `endContextGraphSubscription`. */
+  unsubscribeFromContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
+    this.endContextGraphSubscription(contextGraphId, options);
+    this.noteUserSubscriptionChange(contextGraphId, 'left');
+  }
+
   /**
-   * The user has left the graph, or subscribed it. What the node does by itself
-   * (`byUser: false`) is not told here. It counts at once for an approval that is
-   * being applied, and is stored for one that arrives after a restart, which ends
-   * an on-demand subscription without the user leaving. It is written in the
-   * graph's line of subscription writes: they keep their order, and a stop waits
-   * for them. The id may still be the hash of the graph's name, which says
-   * nothing of the curator: `isSubscribedByUser` then tells it to the name.
+   * The user has left the graph, or subscribed it. It counts at once for an
+   * approval that is being applied, and is stored for one that arrives after a
+   * restart, which ends an on-demand subscription without the user leaving. The
+   * writes for one graph keep their order, and a stop waits for them. The id may
+   * still be the hash of the graph's name: it is the same record.
    */
   noteUserSubscriptionChange(this: DKGAgent, contextGraphId: string, change: 'left' | 'subscribed'): void {
     const left = change === 'left';
+    let wireId: string;
+    try {
+      wireId = this.contextGraphWireId(contextGraphId);
+    } catch {
+      return; // Not valid UTF-16, so it names no graph.
+    }
     const known = graphsLeft.get(this) ?? new Map<string, boolean>();
-    graphsLeft.set(this, known.set(contextGraphId, left));
-    if (!this.isOfAnotherCurator(contextGraphId)) return;
-    void this.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {
-      if (await isStoredAsLeft(this.store, contextGraphId) === left) return;
-      const subject = requesterJoinGraphSubject(contextGraphId);
+    graphsLeft.set(this, known.set(wireId, left));
+    const isNamed = contextGraphId.toLowerCase() !== wireId;
+    if (isNamed && !this.isOfAnotherCurator(contextGraphId)) return;
+    void this.enqueueContextGraphSubscriptionPersistWrite(wireId, async () => {
+      if (await isStoredAsLeft(this.store, wireId) === left) return;
+      const subject = requesterJoinGraphSubject(wireId);
       if (!left) {
         await deleteByPatternWithoutCount(this.store, { graph: REQUESTER_JOIN_STATE_GRAPH, subject });
       } else {
-        // Without a request no approval can come.
-        if ((await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return;
+        // Without a request no approval can come. The hash doesn't tell: requests are stored under the name.
+        if (isNamed && (await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return;
         await this.store.insert([
           { graph: REQUESTER_JOIN_STATE_GRAPH, subject, predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT, object: '"true"' },
         ]);
@@ -62,15 +86,17 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     ));
   }
 
-  /** Whether it was the user who subscribed this id last, since the node started. */
-  isSubscribedByUser(this: DKGAgent, contextGraphId: string): boolean {
-    return graphsLeft.get(this)?.get(contextGraphId) === false;
-  }
-
-  /** Whether the user has left the graph, to be asked again at any later moment. */
-  async readGraphLeft(this: DKGAgent, contextGraphId: string): Promise<() => boolean> {
-    const known = () => graphsLeft.get(this)?.get(contextGraphId);
-    const stored = known() ?? await isStoredAsLeft(this.store, contextGraphId);
+  /**
+   * Whether the user has left the graph since their request for it, to be asked
+   * again at any later moment. For a request without `leaveTracked` nobody knows,
+   * so it counts as left until they subscribe the graph.
+   */
+  async readGraphLeft(
+    this: DKGAgent, contextGraphId: string, { leaveTracked }: Pick<RequesterJoinRequestState, 'leaveTracked'>,
+  ): Promise<() => boolean> {
+    const wireId = this.contextGraphWireId(contextGraphId);
+    const known = () => graphsLeft.get(this)?.get(wireId);
+    const stored = known() ?? (leaveTracked !== true || await isStoredAsLeft(this.store, wireId));
     return () => known() ?? stored;
   }
 

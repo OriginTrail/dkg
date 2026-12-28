@@ -1618,7 +1618,7 @@ describe('private read authorization uses the on-chain participant roster', () =
     });
     vi.spyOn(agent, 'resolveRegisteredContextGraphAuthority').mockResolvedValue({ kind: 'unregistered' });
     vi.spyOn(agent, 'isPrivateContextGraph').mockResolvedValue(false);
-    const subscribe = vi.spyOn(agent, 'subscribeToContextGraph');
+    const subscribe = vi.spyOn(agent, 'startContextGraphSubscription');
 
     await agent.rehydrateContextGraphsFromDurableState();
 
@@ -1680,7 +1680,7 @@ describe('private read authorization uses the on-chain participant roster', () =
       reason: 'test-chain-unavailable',
       metadataBootstrap: 'eligible',
     });
-    const subscribe = vi.spyOn(agent, 'subscribeToContextGraph');
+    const subscribe = vi.spyOn(agent, 'startContextGraphSubscription');
 
     await agent.rehydrateContextGraphsFromDurableState();
 
@@ -2041,9 +2041,10 @@ describe('private read authorization uses the on-chain participant roster', () =
       metadataBootstrap: 'eligible',
     });
     const refreshFlags = vi.spyOn(agent, 'refreshMetaSyncedFlags').mockResolvedValue(undefined);
-    const subscribe = vi.spyOn(agent, 'subscribeToContextGraph').mockImplementation(
+    const subscribe = vi.spyOn(agent, 'startContextGraphSubscription').mockImplementation(
       () => (agent as DKGAgent).getSubscribedContextGraphs().get(contextGraphId)!,
     );
+    const byUser = vi.spyOn(agent, 'noteUserSubscriptionChange');
     const persistMembership = vi.spyOn(agent, 'persistLocalNodeMembership')
       .mockImplementation(() => undefined);
     const catchUp = vi.spyOn(agent, 'runImmediatePostApprovalSync').mockResolvedValue(undefined);
@@ -2076,8 +2077,8 @@ describe('private read authorization uses the on-chain participant roster', () =
       persist: false,
       syncMode: 'always-on',
       activity: false,
-      byUser: false,
     });
+    expect(byUser).not.toHaveBeenCalled(); // The node resumes it by itself.
     expect(persistMembership).toHaveBeenCalledWith(
       contextGraphId,
       'rehydrated-subscription',
@@ -2130,7 +2131,7 @@ describe('private read authorization uses the on-chain participant roster', () =
     const refreshFlags = vi.spyOn(agent, 'refreshMetaSyncedFlags').mockImplementation(async () => {
       if (stopsDuring === 'the readiness flag refresh') stop.abort();
     });
-    const subscribe = vi.spyOn(agent, 'subscribeToContextGraph').mockImplementation(
+    const subscribe = vi.spyOn(agent, 'startContextGraphSubscription').mockImplementation(
       () => (agent as DKGAgent).getSubscribedContextGraphs().get(contextGraphId)!,
     );
     const persistMembership = vi.spyOn(agent, 'persistLocalNodeMembership')
@@ -2181,7 +2182,7 @@ describe('private read authorization uses the on-chain participant roster', () =
     vi.spyOn(agent, 'hasConfirmedApprovedMemberMetaState').mockResolvedValue(false);
     const readAuthority = vi.spyOn(agent, 'resolveContextGraphReadAuthority');
     const refreshFlags = vi.spyOn(agent, 'refreshMetaSyncedFlags');
-    const subscribe = vi.spyOn(agent, 'subscribeToContextGraph');
+    const subscribe = vi.spyOn(agent, 'startContextGraphSubscription');
     const persistMembership = vi.spyOn(agent, 'persistLocalNodeMembership');
     const catchUp = vi.spyOn(agent, 'runImmediatePostApprovalSync').mockResolvedValue(undefined);
 
@@ -2242,7 +2243,7 @@ describe('private read authorization uses the on-chain participant roster', () =
       metadataBootstrap: decision.metadataBootstrap,
     });
     const refreshFlags = vi.spyOn(agent, 'refreshMetaSyncedFlags').mockResolvedValue(undefined);
-    const subscribe = vi.spyOn(agent, 'subscribeToContextGraph');
+    const subscribe = vi.spyOn(agent, 'startContextGraphSubscription');
     const persistMembership = vi.spyOn(agent, 'persistLocalNodeMembership');
     const catchUp = vi.spyOn(agent, 'runImmediatePostApprovalSync').mockResolvedValue(undefined);
 
@@ -2315,7 +2316,7 @@ describe('private read authorization uses the on-chain participant roster', () =
     const local = await agent.registerAgent('Restart no-metadata member');
     localAgentAddress = local.agentAddress;
     await agent.markDefaultAgent(localAgentAddress);
-    const subscribe = vi.spyOn(agent, 'subscribeToContextGraph');
+    const subscribe = vi.spyOn(agent, 'startContextGraphSubscription');
     const resume = vi.spyOn(agent, 'resumePendingJoinApprovalMetadata')
       .mockResolvedValue(undefined);
 
@@ -2393,7 +2394,7 @@ describe('private read authorization uses the on-chain participant roster', () =
     const local = await agent.registerAgent('Revoked restart member');
     localAgentAddress = local.agentAddress;
     await agent.markDefaultAgent(localAgentAddress);
-    const subscribe = vi.spyOn(agent, 'subscribeToContextGraph');
+    const subscribe = vi.spyOn(agent, 'startContextGraphSubscription');
     const resume = vi.spyOn(agent, 'resumePendingJoinApprovalMetadata')
       .mockResolvedValue(undefined);
 

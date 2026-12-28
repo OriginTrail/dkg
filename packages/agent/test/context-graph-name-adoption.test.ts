@@ -148,7 +148,7 @@ describe('adopting a verified cleartext id', () => {
     const target = { nameHash: NAME_HASH, onChainId: ON_CHAIN_ID };
     await expect(internals.adoptVerifiedContextGraphCleartext(target, CLEARTEXT, 'peer-protocol'))
       .resolves.toBe(true);
-    expect(byUser.mock.calls).toEqual([[CLEARTEXT, 'subscribed']]); // As the user's own, which it was.
+    expect(byUser).not.toHaveBeenCalled(); // It was the user's own, and is one record under both ids.
     await waitFor(() => store.deleted.includes(NAME_HASH)
       && store.saved.some((row) => row.id === CLEARTEXT && row.onChainHash === NAME_HASH));
 
@@ -270,7 +270,7 @@ describe('adopting a verified cleartext id', () => {
   it('lets a later answer adopt after an earlier adoption failed', async () => {
     const internals = await boot();
     subscribeByNameHash(internals);
-    vi.spyOn(internals, 'unsubscribeFromContextGraph')
+    vi.spyOn(internals, 'endContextGraphSubscription')
       .mockImplementationOnce(() => { throw new Error('gossip layer restarting'); });
     const target = { nameHash: NAME_HASH, onChainId: ON_CHAIN_ID };
     const first = internals.adoptVerifiedContextGraphCleartext(target, CLEARTEXT, 'peer-protocol');

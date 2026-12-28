@@ -165,7 +165,7 @@ describe('public snapshot job ownership', () => {
       agent.setContextGraphSubscription(graph, { subscribed:intent !== 'inactive-core-hosted', synced:false,
         syncMode:intent === 'always-on' ? 'always-on' : 'on-demand', coreHosted:intent.endsWith('core-hosted') }, {persist:false});
       const transition = vi.spyOn(agent, 'setContextGraphSubscription');
-      const subscribe = vi.spyOn(agent, 'subscribeToContextGraph');
+      const subscribe = vi.spyOn(agent, 'startContextGraphSubscription');
       await expect(run(agent,'rpc-only')).resolves.toMatchObject({assets:0,current:true});
       expect(transition.mock.calls.filter(([id]) => id === graph)).toHaveLength(1);
       if (intent !== 'inactive-core-hosted') expect(subscribe).not.toHaveBeenCalled();

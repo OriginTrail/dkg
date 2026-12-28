@@ -518,6 +518,30 @@ describe('ListedMemberJoiner', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('sends a request again whose rejection it could not store, and tells the user only once that is on record', async () => {
+    let requests: RequesterJoinRequestSummary[] = [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: false }];
+    const { deps, joiner } = setup({
+      joinRequests: async () => requests,
+      join: vi.fn<ListedMemberJoinDeps['join']>()
+        .mockResolvedValueOnce({ kind: 'rejection-not-stored' })
+        .mockImplementationOnce(async () => {
+          requests = [{ agentAddress: AGENT, status: 'rejected', agentChosenByUser: false }];
+          return { kind: 'decided', status: 'rejected' };
+        }),
+    });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.log.info).not.toHaveBeenCalled();
+    expect(String(deps.log.debug.mock.calls[0])).toContain('rejected its request, which this node could not store');
+    await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[0]!);
+    expect(deps.join).toHaveBeenCalledTimes(2);
+    expect(deps.log.info).not.toHaveBeenCalled();
+    await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[1]!);
+    expect(deps.log.info.mock.calls.map(String)).toEqual([expect.stringContaining('rejected the join request')]);
+    expect(deps.join).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.each<[string, Partial<ListedMemberJoinDeps>]>([
     ['the graph is not subscribed or has its metadata', { isWaiting: () => false }],
     ['the store already confirms the graph', { hasConfirmedMetadata: async () => true }],

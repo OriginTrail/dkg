@@ -630,7 +630,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     // scope and durable member row). The row itself stays for the canonical
     // promotion below.
     if (wasSubscribed) {
-      this.unsubscribeFromContextGraph(target.nameHash, { byUser: false, persist: false, supersededBy: contextGraphId });
+      this.endContextGraphSubscription(target.nameHash, { persist: false, supersededBy: contextGraphId });
     }
 
     // Promote through the canonical setter. The placeholder is the reverse
@@ -652,7 +652,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     // and a catch-up that updates the row would cancel it.
     const triggerReconcile = () => this.vmReconcileScheduling?.triggerLive(contextGraphId);
     if (wasSubscribed) {
-      this.subscribeToContextGraph(contextGraphId, { byUser: this.isSubscribedByUser(target.nameHash), syncMode, onChainId: target.onChainId });
+      this.startContextGraphSubscription(contextGraphId, { syncMode, onChainId: target.onChainId });
       void this.syncContextGraphFromConnectedPeers(contextGraphId, { includeSharedMemory: true })
         .catch((error: unknown) => {
           this.log.debug(
@@ -684,7 +684,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     const placeholder = this.contextGraphNamePlaceholder(nameHash);
     if (placeholder === null || placeholder.subscription.subscribed !== true) return;
     if (conflictsWithOwnedContextGraphBinding(placeholder.subscription.onChainId, this.subscribedContextGraphs.get(contextGraphId)?.onChainId)) return;
-    this.unsubscribeFromContextGraph(nameHash, { byUser: false, persist: false, supersededBy: contextGraphId });
+    this.endContextGraphSubscription(nameHash, { persist: false, supersededBy: contextGraphId });
   }
 
   /** Native ownership callbacks for post-commit durable name migration. */

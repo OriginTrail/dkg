@@ -283,15 +283,19 @@ export class ListedMemberJoiner {
       if (joined.kind !== 'sent') {
         // Unsubscribed just before it was sent.
         if (!deps.isWaiting(contextGraphId)) return DONE;
-        if (joined.kind === 'failed') {
-          return { kind: 'retry', tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
+        switch (joined.kind) {
+          case 'failed':
+            return { kind: 'retry', tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
+          case 'unrepeatable':
+            deps.log.info(noticeOf(contextGraphId, listed[0], { reason: joined.kind, agentAddress, status: 'pending' }));
+            return DONE;
+          case 'decided':
+            return { kind: 'retry', tell: false, reason: `the curator ${joined.status} the request before this one` };
+          case 'rejection-not-stored':
+            return { kind: 'retry', tell: false, reason: 'the curator rejected its request, which this node could not store' };
+          case 'superseded':
+            return changed;
         }
-        if (joined.kind === 'unrepeatable') {
-          deps.log.info(noticeOf(contextGraphId, listed[0], { reason: joined.kind, agentAddress, status: 'pending' }));
-          return DONE;
-        }
-        return joined.kind === 'decided'
-          ? { kind: 'retry', tell: false, reason: `the curator ${joined.status} the request before this one` } : changed;
       }
       if (!again) {
         deps.log.info(

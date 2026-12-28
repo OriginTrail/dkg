@@ -406,11 +406,12 @@ import type { ContextGraphSubscribeOptions, ContextGraphUnsubscribeOptions } fro
 export type { ContextGraphSubscribeOptions } from './context-graph-subscription-writer.js';
 
 export class SwmSubstrateMethods extends DKGAgentBase {
-  subscribeToContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphSubscribeOptions): ContextGraphSub {
+  /** What subscribing a graph does, whoever wants it. For the user: `subscribeToContextGraph`. */
+  startContextGraphSubscription(this: DKGAgent, contextGraphId: string, options?: ContextGraphSubscribeOptions): ContextGraphSub {
     // A name hash this node already resolved (and holds no row for) is the
     // verified cleartext graph: never mint a second, empty identity for it.
     const adoptedCleartextId = this.resolveContextGraphIdAlias(contextGraphId);
-    if (adoptedCleartextId !== null) return this.subscribeToContextGraph(adoptedCleartextId, options);
+    if (adoptedCleartextId !== null) return this.startContextGraphSubscription(adoptedCleartextId, options);
     // Subscribing the cleartext of a graph held only by its name hash moves
     // the subscription: nothing may keep running under the hash id.
     if (options?.deferWireAdoption !== true) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
@@ -418,7 +419,6 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     this.contextGraphSubscriptionActivations.replaceLiveIntent(contextGraphId, subscription);
     // An explicit subscribe, not a start-up restore: the graph is in use here (#3251).
     if (options?.activity !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
-    if (options?.byUser !== false) this.noteUserSubscriptionChange(contextGraphId, 'subscribed');
     return subscription;
   }
 
@@ -589,7 +589,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   /**
-   * Inverse of {@link subscribeToContextGraph}: drop the LIVE member
+   * Inverse of {@link startContextGraphSubscription}: drop the LIVE member
    * subscription (publish / app / update / finalization + member-mode SWM
    * gossip, and the sync scope) while preserving any `coreHosted` hosting
    * obligation. After this the node no longer receives the finalization
@@ -605,10 +605,9 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    * devnet where storage cores otherwise auto-subscribe to everything they
    * host, masking the host-only fill path.
    */
-  unsubscribeFromContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
+  endContextGraphSubscription(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
     this.removeContextGraphSubscriptionNetwork(contextGraphId, options);
     this.contextGraphSubscriptionActivations.unsubscribe(contextGraphId);
-    if (options?.byUser !== false) this.noteUserSubscriptionChange(contextGraphId, 'left');
   }
 
   /** Internal rollback primitive: removes network effects while retaining the activation owner. */

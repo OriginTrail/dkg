@@ -791,7 +791,7 @@ describe('metadata of a join approved while the node runs (#3109)', () => {
         };
       });
       const refreshFlags = vi.spyOn(member, 'refreshMetaSyncedFlags').mockResolvedValue(undefined);
-      const subscribe = vi.spyOn(member, 'subscribeToContextGraph').mockImplementation(
+      const subscribe = vi.spyOn(member, 'startContextGraphSubscription').mockImplementation(
         () => member.getSubscribedContextGraphs().get(contextGraphId)!,
       );
       vi.spyOn(member, 'persistLocalNodeMembership').mockImplementation(() => undefined);

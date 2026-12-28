@@ -229,13 +229,24 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(await answerOf(forwarded)).toEqual({ kind: 'sent' });
     const first = (await state())!;
     // The first notice of the rejection is lost.
+    const notify = curator.agent.notifyJoinRejection.bind(curator.agent);
     const notice = vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementationOnce(async () => {});
     await curator.agent.rejectJoinRequest(contextGraphId, member.address, curator.address);
     authority.mockRestore();
     expect(await state()).toEqual(first);
 
     aMinuteLater();
+    forwarded.mockClear();
+    if (earlier) notice.mockImplementationOnce(async () => {}); // Sent below, once the answer has been read.
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
+    if (earlier) {
+      expect(await answerOf(forwarded)).toEqual({ kind: 'failed', reason: expect.stringContaining('already rejected') });
+      expect(requests()[1]!.answer!.response).toEqual({ ok: false, error: expect.any(String) });
+      expect(await state()).toEqual(first);
+      expect(rejections()).toEqual([]);
+      expect(notice).toHaveBeenCalledTimes(2);
+      await notify(...notice.mock.calls[1]!);
+    }
     // It is told, instead of an approval of a request that the curator rejected.
     expect(await eventually(state, (current) => current?.status !== 'pending'))
       .toMatchObject({ status: 'rejected', requestGeneration: first.requestGeneration });
@@ -292,7 +303,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
       .toEqual({ kind: 'decided', status: 'rejected' });
     const rejected = await state();
     expect(rejected).toEqual({
-      ...asked, status: 'rejected', origin: 'manual-retry', sentAt: expect.any(Number),
+      ...asked, status: 'rejected', origin: 'manual-retry', leaveTracked: true, sentAt: expect.any(Number),
       curatorPeerId: curator.agent.peerId, sentToPeerIds: [other.agent.peerId, curator.agent.peerId],
     });
     expect(intentsOf(agent).has(contextGraphId)).toBe(false);
@@ -415,7 +426,8 @@ describe('the requests of a join the node does by itself, and the decisions on t
     forwarded.mockClear();
     aMinuteLater();
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
-    expect(await answerOf(forwarded)).toEqual({ kind: 'decided', status: 'rejected' });
+    // Nothing is decided here: what is on record is still the open request.
+    expect(await answerOf(forwarded)).toEqual({ kind: 'rejection-not-stored' });
     expect(await state()).toEqual(first);
     expect(rejections()).toEqual([]);
     // Nobody asks for the next attempt.
@@ -585,7 +597,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
       expect(again).toMatchObject({ to: curator.agent.peerId, answer: { response: { ok: true, status: 'pending' } } });
       const state = () => joinState(after.agent, contextGraphId, after.address);
       const kept = await state();
-      expect(kept).toEqual({ ...open, origin, sentAt: expect.any(Number) });
+      expect(kept).toEqual({ ...open, origin, sentAt: expect.any(Number), ...(by === 'the user' ? { leaveTracked: true } : {}) });
       expect(kept!.sentAt).toBeGreaterThan(open.sentAt!);
       expect(await curator.agent.listPendingJoinRequests(contextGraphId)).toHaveLength(1);
       authority.mockRestore();

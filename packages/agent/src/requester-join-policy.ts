@@ -157,8 +157,10 @@ export interface JoinRequestDelivery {
   queued?: boolean;
   errors: string[];
   refusal?: string;
-  /** The refusal says that the curator decided on this very request before: what stands for it now. */
+  /** The refusal says that the curator decided on this very request before: what is on record for it now. */
   decided?: 'approved' | 'rejected';
+  /** It says that the curator rejected this very request, which could not be stored: the request stays open here. */
+  rejectionNotStored?: true;
   alreadyMember?: boolean;
   autoApproved?: boolean;
   /** Not sent: the node holds the curator's approval, and fetches the graph's metadata. */
@@ -170,12 +172,15 @@ export type AutomaticJoinRequestResult =
   /** Nothing is left to send: the curator's node has it, or gets it as soon as it can be reached, or approved it before. */
   | { readonly kind: 'sent' }
   | AutomaticJoinRequestDropped
+  /** The curator rejected it, and this node could not store that: it is sent again, and told the same. */
+  | { readonly kind: 'rejection-not-stored' }
   | { readonly kind: 'failed'; readonly reason: string };
 
 /** The one reading of a delivery for a request that the node sends by itself. */
 export function automaticJoinRequestResult(delivery: JoinRequestDelivery): AutomaticJoinRequestResult {
-  const { delivered, queued, alreadyMember, decided, refusal, errors } = delivery;
+  const { delivered, queued, alreadyMember, decided, rejectionNotStored, refusal, errors } = delivery;
   if (decided !== undefined) return { kind: 'decided', status: decided };
+  if (rejectionNotStored === true) return { kind: 'rejection-not-stored' };
   if (delivered > 0 || queued === true || alreadyMember === true) return { kind: 'sent' };
   return { kind: 'failed', reason: refusal ?? errors[0] ?? 'no reason given' };
 }
@@ -243,7 +248,8 @@ export function automaticJoinRequest(isNext: IsNextJoinRequest): JoinRequestRule
       state: {
         ...request,
         status: 'pending',
-        origin: previous === null || previous.origin === 'automatic' ? 'automatic' : 'manual-retry',
+        ...(previous === null || previous.origin === 'automatic'
+          ? { origin: 'automatic' } : { origin: 'manual-retry', leaveTracked: true }),
         ...(sentToPeerIds.length > 1 ? { sentToPeerIds } : {}),
         ...(previous?.choice === undefined ? {} : { choice: previous.choice }),
       },

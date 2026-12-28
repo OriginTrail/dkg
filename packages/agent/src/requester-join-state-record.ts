@@ -54,6 +54,13 @@ export interface RequesterJoinRequestState {
    * `automatic` request, and like `sentAt`.
    */
   choice?: number;
+  /**
+   * On a `manual-retry`: from when it was last sent, for a subscription, the node
+   * stores that the user leaves the graph. Absent on one that an earlier version
+   * sent, which kept no record of that: for this one, that nothing is stored
+   * doesn't say that the user stayed.
+   */
+  leaveTracked?: true;
 }
 
 /** What tells one of this node's own requests for a graph from another. */
@@ -101,6 +108,7 @@ export const REQUESTER_JOIN_STATE_ORIGIN = 'urn:dkg:local:requester-join-state:o
 export const REQUESTER_JOIN_STATE_SENT_AT = 'urn:dkg:local:requester-join-state:sent-at-ms';
 export const REQUESTER_JOIN_STATE_ISSUED_AT = 'urn:dkg:local:requester-join-state:issued-at-ms';
 export const REQUESTER_JOIN_STATE_CHOICE = 'urn:dkg:local:requester-join-state:choice';
+export const REQUESTER_JOIN_STATE_LEAVE_TRACKED = 'urn:dkg:local:requester-join-state:leave-tracked';
 
 export function requesterJoinStateKey(contextGraphId: string, agentAddress: string): string {
   return `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
@@ -118,10 +126,12 @@ export const REQUESTER_JOIN_STATE_GRAPH_LEFT = 'urn:dkg:local:requester-join-sta
 
 /**
  * Not a row of a request, because it outlives what happens to one: a request
- * that did not go out gets back the state from before it.
+ * that did not go out gets back the state from before it. `wireId` is the hash
+ * of the graph's name (`contextGraphWireId`), so that it is one row whether the
+ * user knows the graph by its name or only by the hash.
  */
-export function requesterJoinGraphSubject(contextGraphId: string): string {
-  return `urn:dkg:local:requester-join-state:graph:${createHash('sha256').update(contextGraphId).digest('hex')}`;
+export function requesterJoinGraphSubject(wireId: string): string {
+  return `urn:dkg:local:requester-join-state:graph:${wireId}`;
 }
 
 /** The curator that signed an approval, as a state keeps it, or null when it names none. */
@@ -136,7 +146,7 @@ export function curatorBindingOfRequest(
 
 /** The stored states of `subjects`, each with its subject as `?request`. */
 export function requesterJoinStateQuery(subjects: readonly string[]): string {
-  return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?choice ?request WHERE {
+  return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?choice ?leaveTracked ?request WHERE {
     VALUES ?request { ${subjects.map((subject) => `<${subject}>`).join(' ')} }
     GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
       ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
@@ -149,6 +159,7 @@ export function requesterJoinStateQuery(subjects: readonly string[]): string {
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_SENT_AT}> ?sentAt . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_ISSUED_AT}> ?issuedAt . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CHOICE}> ?choice . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_LEAVE_TRACKED}> ?leaveTracked . }
     }
   }`;
 }
@@ -182,6 +193,7 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     ...(sentAt === undefined ? {} : { sentAt }),
     ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
     ...(choice === undefined ? {} : { choice }),
+    ...(value('leaveTracked') === 'true' ? { leaveTracked: true } : {}),
   };
 }
 
@@ -203,5 +215,6 @@ export function requesterJoinStateRows(state: RequesterJoinRequestState): Array<
     ...(sentAt === undefined ? [] : [[REQUESTER_JOIN_STATE_SENT_AT, `"${sentAt}"`] as const]),
     ...(issuedAtMs === undefined ? [] : [[REQUESTER_JOIN_STATE_ISSUED_AT, `"${issuedAtMs}"`] as const]),
     ...(choice === undefined ? [] : [[REQUESTER_JOIN_STATE_CHOICE, `"${choice}"`] as const]),
+    ...(state.leaveTracked === undefined ? [] : [[REQUESTER_JOIN_STATE_LEAVE_TRACKED, '"true"'] as const]),
   ];
 }

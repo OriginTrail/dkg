@@ -1369,7 +1369,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       if (status === 'approved') {
         const subscription = await approvedJoinSubscription(
           contextGraphId, current.origin, () => this.subscribedContextGraphs.get(contextGraphId),
-          () => this.readGraphLeft(contextGraphId),
+          () => this.readGraphLeft(contextGraphId, current),
         );
         if (subscription === 'withdrawn') return { kind: 'withdrawn' };
         decided = { kind: 'approved', subscription };
@@ -3232,24 +3232,25 @@ export class JoinRequestMethods extends DKGAgentBase {
 
   /**
    * The answer to a request says that the curator rejected it, before it was sent
-   * again. Resolves what stands for the request: another node of the curator may
-   * have decided it first. A rejection that cannot be stored is one all the same:
-   * the request stays open, and is told the same when it is sent again.
+   * again. Resolves what is on record for the request now: another node of the
+   * curator may have decided it first. When the rejection cannot be stored, the
+   * request stays open, and is told the same when it is sent again.
    */
   private async takeRejectionFromReply(this: DKGAgent,
     contextGraphId: string, agentAddress: string, requestGeneration: string, curatorPeerId: string,
-  ): Promise<'approved' | 'rejected' | undefined> {
-    const isRejected = await this.finalizeRequesterJoinRejection({
-      contextGraphId, agentAddress, requestGeneration, expectedCuratorPeerId: curatorPeerId, verdict: 'rejected', source: 'join-rejected',
-    }).catch((error: unknown) => {
+  ): Promise<Pick<JoinRequestDelivery, 'decided' | 'rejectionNotStored'>> {
+    try {
+      if (await this.finalizeRequesterJoinRejection({
+        contextGraphId, agentAddress, requestGeneration, expectedCuratorPeerId: curatorPeerId, verdict: 'rejected', source: 'join-rejected',
+      })) return { decided: 'rejected' };
+    } catch (error: unknown) {
       this.log.warn(createOperationContext('system'), `Could not store that the join request for "${contextGraphId}" was rejected: ${
         error instanceof Error ? error.message : String(error)}`);
-      return true;
-    });
-    if (isRejected) return 'rejected';
+      return { rejectionNotStored: true };
+    }
     // When it cannot be read, this is a refusal like any other: the next attempt reads it again.
     const current = await this.readRequesterJoinRequestState(contextGraphId, agentAddress).catch(() => null);
-    return current?.requestGeneration !== requestGeneration || current.status === 'pending' ? undefined : current.status;
+    return current?.requestGeneration !== requestGeneration || current.status === 'pending' ? {} : { decided: current.status };
   }
 
   /**
@@ -3377,9 +3378,9 @@ export class JoinRequestMethods extends DKGAgentBase {
         // `not curator` and does not relay; broadcasting just leaks the
         // delegation payload to unrelated peers without any chance of
         // delivery). Return the rejection now.
-        const decided = verdict === 'rejected'
-          ? await this.takeRejectionFromReply(contextGraphId, agentAddress, requestGeneration, curatorPeerId) : undefined;
-        return { delivered: 0, errors, refusal, ...(decided === undefined ? {} : { decided }) };
+        const taken = verdict === 'rejected'
+          ? await this.takeRejectionFromReply(contextGraphId, agentAddress, requestGeneration, curatorPeerId) : {};
+        return { delivered: 0, errors, refusal, ...taken };
       } catch (dialErr) {
         forgetAcceptedBy(curatorPeerId);
         const msg = dialErr instanceof Error ? dialErr.message : String(dialErr);

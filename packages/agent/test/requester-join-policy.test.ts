@@ -15,6 +15,8 @@ const open = (over: Partial<RequesterJoinRequestState> = {}): RequesterJoinReque
 });
 /** Another agent, which the user picked third. */
 const REQUESTS = [requesterJoinRequestSummary('0xother', open({ origin: 'manual', choice: 3 }))];
+/** From now on the node stores that the user leaves the graph. */
+const RETRY = { origin: 'manual-retry', leaveTracked: true } as const;
 const automatic = (isNext = true) => automaticJoinRequest(() => isNext);
 
 describe('what goes on record for a join request', () => {
@@ -35,9 +37,10 @@ describe('what goes on record for a join request', () => {
     ['its own again, at the same node', open({ curatorPeerId: 'b' }), { origin: 'automatic' }],
     ['its own at one more node', open(), { origin: 'automatic', sentToPeerIds: ['a', 'b'] }],
     ['its own at a node that had it', open({ sentToPeerIds: ['b', 'a'] }), { origin: 'automatic', sentToPeerIds: ['b', 'a'] }],
-    ['the user\'s', open({ origin: 'manual', choice: 2 }), { origin: 'manual-retry', choice: 2, sentToPeerIds: ['a', 'b'] }],
-    ['the user\'s once more', open({ origin: 'manual-retry', choice: 2, curatorPeerId: 'b' }), { origin: 'manual-retry', choice: 2 }],
-    ['one of an earlier version, whose node is not known', open({ origin: 'manual', curatorPeerId: undefined }), { origin: 'manual-retry' }],
+    ['the user\'s', open({ origin: 'manual', choice: 2 }), { ...RETRY, choice: 2, sentToPeerIds: ['a', 'b'] }],
+    ['the user\'s once more', open({ ...RETRY, choice: 2, curatorPeerId: 'b' }), { ...RETRY, choice: 2 }],
+    ['one that an earlier version sent again', open({ origin: 'manual-retry', curatorPeerId: 'b' }), RETRY],
+    ['one of an earlier version, whose node is not known', open({ origin: 'manual', curatorPeerId: undefined }), RETRY],
   ])('the node sends %s', (_what, previous, state) => {
     const isNext = vi.fn(() => true);
     const pending = automaticJoinRequest(isNext)(REQUEST, previous, REQUESTS);
@@ -65,6 +68,7 @@ describe('what a delivery means for a request that the node sends by itself', ()
     ['it waits for the curator\'s node', { delivered: 0, queued: true, errors: [] }, { kind: 'sent' }],
     ['the node holds the approval', { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true }, { kind: 'sent' }],
     ['the curator rejected this very request', { ...refused, decided: 'rejected' }, { kind: 'decided', status: 'rejected' }],
+    ['it rejected it, which could not be stored', { ...refused, rejectionNotStored: true }, { kind: 'rejection-not-stored' }],
     ['another node of the curator had approved it', { ...refused, decided: 'approved' }, { kind: 'decided', status: 'approved' }],
     ['the curator\'s node refused it', refused, { kind: 'failed', reason: 'refused' }],
     ['the curator\'s node was out of reach', { delivered: 0, errors: ['b: dial failed', 'later'] }, { kind: 'failed', reason: 'b: dial failed' }],

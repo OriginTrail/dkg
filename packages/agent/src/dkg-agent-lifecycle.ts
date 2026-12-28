@@ -2814,8 +2814,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             // no spurious denial. Other gossip topics (publish/app/
             // update/finalization) wire up immediately as before.
             const wirePredecessor = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
-            const { syncMode } = this.subscribeToContextGraph(contextGraphId, {
-              deferSharedMemoryGossipSubscribe: true, byUser: false,
+            const { syncMode } = this.startContextGraphSubscription(contextGraphId, {
+              deferSharedMemoryGossipSubscribe: true,
               syncMode: liveSyncMode,
               // The exact approval snapshot was committed above. Scheduling
               // the ordinary background persistence here would reintroduce
@@ -3113,7 +3113,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
     // Subscribe to both system context graph GossipSub topics
     for (const systemContextGraph of [SYSTEM_CONTEXT_GRAPHS.AGENTS, SYSTEM_CONTEXT_GRAPHS.ONTOLOGY]) {
-      this.subscribeToContextGraph(systemContextGraph, { syncMode: 'always-on' });
+      this.startContextGraphSubscription(systemContextGraph, { syncMode: 'always-on' });
     }
     this.applyStartupContextGraphGossipPlan();
 
@@ -7454,8 +7454,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     await this.refreshMetaSyncedFlags([contextGraphId]);
     const current = this.subscribedContextGraphs.get(contextGraphId);
     if (!current?.subscribed || stopping()) return 'stop';
-    this.subscribeToContextGraph(contextGraphId, {
-      activity: false, byUser: false, persist: false,
+    this.startContextGraphSubscription(contextGraphId, {
+      activity: false, persist: false,
       syncMode: current.syncMode,
     });
     this.persistLocalNodeMembership(contextGraphId, 'rehydrated-subscription');
@@ -9197,7 +9197,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
 
     // Tear down active in-memory USER subscriptions (gossip topics + sync scope),
-    // then REMOVE the registry entry. `unsubscribeFromContextGraph` only flips
+    // then REMOVE the registry entry. `endContextGraphSubscription` only flips
     // `subscribed` to false — it keeps the entry for the host-mode/reconcile path
     // — but this recovery endpoint must leave NO trace of the cleared CGs, or
     // read fallbacks would still see the IDs in `subscribedContextGraphs` even
@@ -9205,7 +9205,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // + coreHosted CGs, so this only drops the cleared non-hosted user entries.)
     for (const id of activeUserIds) {
       try {
-        this.unsubscribeFromContextGraph(id, { byUser: false, persist: false, updateRehydrationStatus: false });
+        this.endContextGraphSubscription(id, { persist: false, updateRehydrationStatus: false });
         this.deleteContextGraphMember(id, 'node', this.peerId);
       } catch {
         /* best-effort teardown */

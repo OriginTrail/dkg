@@ -1971,8 +1971,8 @@ export class DKGAgent extends DKGAgentBase {
       && (this.config.nodeRole ?? 'edge') === 'core'
       && options.allowCoreCompatibilityActivation !== false
     ) {
-      this.subscribeToContextGraph(contextGraphId, {
-        activity: false, byUser: false,
+      this.startContextGraphSubscription(contextGraphId, {
+        activity: false,
         trackSyncScope: options.trackSyncScope,
         persist: options.persist,
         syncMode: 'always-on',
