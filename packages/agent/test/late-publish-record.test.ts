@@ -401,17 +401,20 @@ describe('a first publish whose transaction is mined after the wait for it ended
   });
 
   it.each([
-    ['another node publishes it', async (reconciled: () => Promise<void>) => { later(16 * MINUTE); await reconciled(); }],
-    ['the timer asks again', async (reconciled: () => Promise<void>, agent: Parameters<typeof settleUnconfirmedPublishes>[0]) => {
-      await reconciled();
-      later(16 * MINUTE);
-      await settleUnconfirmedPublishes(agent);
-    }],
-  ])('is recorded although its transaction is still open after a quarter of an hour, when %s, and gets its access settings once that is mined', async (_when, publish) => {
+    ['another node publishes it', true],
+    ['the timer asks again', false],
+  ])('is recorded although its transaction is still open after a quarter of an hour, when %s, and gets its access settings once that is mined', async (_when, isPublishedLate) => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
     chain.answers.set(txHash, { status: 'pending-mempool' });
-    await publish(() => reconcile(node, sealed), node.agent);
+    if (isPublishedLate) later(16 * MINUTE);
+    await reconcile(node, sealed);
+    if (!isPublishedLate) {
+      // Its own transaction could still record it, so far.
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      later(16 * MINUTE);
+      await settleUnconfirmedPublishes(node.agent);
+    }
     expect(await node.history()).toMatchObject({ state: 'published' });
     expect(await records()).toHaveLength(1);
 
@@ -419,6 +422,56 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await settleUnconfirmedPublishes(node.agent);
     await expectRecorded(node, sealed);
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
+  });
+
+  it('is not recorded while a second transaction for it is open, although the first one has failed', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    later(16 * MINUTE);
+    node.send.mockImplementationOnce(async (...[, , options]) => {
+      await options!.onPhase?.(`chain:txsigned:tx-${replacedBy}`, 'start');
+      throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
+    });
+    await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
+    expect(await records()).toHaveLength(2);
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'reverted' }).set(replacedBy, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+
+    await settleUnconfirmedPublishes(node.agent);
+    expect(await records()).toHaveLength(1);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    chain.answers.set(replacedBy, { status: 'reverted' });
+    await settleUnconfirmedPublishes(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
+  it.each([['first', txHash, replacedBy], ['second', replacedBy, txHash]])('is not recorded while one of its two transactions is open, although no node knows the %s one', async (_which, unknown, open) => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.answers.set(txHash, { status: 'reverted' });
+    // The repeat signs that transaction again, and later a faster one in its place.
+    node.send.mockImplementationOnce(async (...[, , options]) => {
+      await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
+      later(MINUTE);
+      await options!.onPhase?.(`chain:txreplaced:tx-${replacedBy}`, 'start');
+      throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
+    });
+    await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
+    chain.confirm(sealed);
+    chain.answers.delete(unknown);
+    chain.answers.set(open, { status: 'pending-mempool' });
+    later(5 * MINUTE);
+    await reconcile(node, sealed);
+
+    // Both stay kept: an unknown transaction can turn up again.
+    await settleUnconfirmedPublishes(node.agent);
+    expect(await records()).toHaveLength(2);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+
+    later(15 * MINUTE);
+    await settleUnconfirmedPublishes(node.agent);
+    expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
   it('is recorded before the recovery of its queue job, which then adds its receipt', async () => {

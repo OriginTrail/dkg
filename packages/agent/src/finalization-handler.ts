@@ -98,6 +98,7 @@ import {
   createDurableFinalizationRecoveryEligibility,
   type FinalizationRecoveryEligibility,
 } from './finalization-recovery-eligibility.js';
+import type { ConfirmedVersionRef } from './sync/own-asset-records.js';
 /**
  * Resolves a local context-graph id (the topic/CG name used in gossip) to
  * its on-chain numeric id. Returns `null`/`undefined` for CGs that aren't
@@ -198,7 +199,7 @@ export interface FinalizationHandlerOptions {
     ctx: OperationContext,
   ) => Promise<void>;
   /** A version is confirmed here, and its shared copy cleared away. Called with locks of the asset held, so it must not wait. */
-  onVersionConfirmed?: (version: { contextGraphId: string; ual: string }) => void;
+  onVersionConfirmed?: (version: ConfirmedVersionRef) => void;
   lifecycleLogOptions?: FinalizationLifecycleLogOptions;
   recoveryStore?: FinalizationRecoveryStore;
   runtime?: FinalizationRuntime;
@@ -1894,7 +1895,7 @@ export class FinalizationHandler {
         : { privateMerkleRoot: input.head.privateMerkleRoot }),
       expectedMerkleRoot: ethers.hexlify(input.expectedMerkleRoot),
     }), input.ctx);
-    this.onVersionConfirmed?.({ contextGraphId: input.contextGraphId, ual: input.scope.ual });
+    this.onVersionConfirmed?.({ contextGraphId: input.contextGraphId, ual: input.scope.ual, merkleRoot: ethers.hexlify(input.expectedMerkleRoot) });
   }
 
   private async repairExactGraphScopedVmMetadata(input: {

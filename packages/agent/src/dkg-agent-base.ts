@@ -31,7 +31,6 @@ import type { RecentSharedMemoryPullRuntime } from './recent-shared-memory-pull-
  * unchanged. The constructor is `protected` (was `private`) so subclasses can
  * be declared; external construction still goes through `DKGAgent.create`.
  */
-import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { PeerSyncSession } from './sync/peer-sync-session.js';
 import { controlPlaneRefusalSummary } from './sync/control-plane-refusals.js';
@@ -1597,7 +1596,7 @@ export class DKGAgentBase {
    * a literal over the protocol size limit are dropped + tombstoned BEFORE the insert, so the sync cursor can pass them. */
   protected async insertSyncedQuadsAndInvalidateListCache(quads: Quad[], { fromPeerId, ...options }: QueryOptions & { fromPeerId?: string } = {}): Promise<void> {
     const admitted = await admitPeerMetadata(this as unknown as PeerMetadataHost, quads, fromPeerId);
-    const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, await admitRootScopedMetadata(this.store, admitted.quads, options), () => (this as unknown as DKGAgent).ownAuthors(), options);
+    const { quads: kept, publishedElsewhere } = await withoutOwnAssetRecords(this.store, await admitRootScopedMetadata(this.store, admitted.quads, options), () => this.ownAuthors(), options);
     const inserted = await storeAgentProfileQuads(this.store, kept, (writes) => insertWithOversizeGuard(
       (kept) => this.store.insert(kept, options),
       writes, { recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam) }, 'durable-sync',
@@ -1609,6 +1608,7 @@ export class DKGAgentBase {
     if (publishedElsewhere.length > 0) await (this as unknown as DKGAgent).recordPublishesElsewhere(publishedElsewhere);
     askCuratorsForMembers(this as unknown as PeerMetadataHost, admitted.askCurator);
   }
+  protected ownAuthors(): (string | undefined)[] { return [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId]; }
   protected get gossipRegistered() { return this.gossipSession.gossipRegistered; }
   protected get sharedMemoryGossipRegistered() { return this.gossipSession.sharedMemoryGossipRegistered; }
 

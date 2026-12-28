@@ -33,6 +33,7 @@ import type { DKGAgent } from './dkg-agent.js';
 import { WALLET_ID_WITHOUT_JOB, clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
+import { succeedsWithin } from './internal/succeeds-within.js';
 
 /** Node-local: `urn:dkg:local:*` graphs are never served or synced. */
 const GRAPH = 'urn:dkg:local:unconfirmed-publishes';
@@ -107,17 +108,6 @@ function runtimeOf(agent: DKGAgent): Runtime {
     runtimeByAgent.set(agent, runtime);
   }
   return runtime;
-}
-
-/** Did `work` succeed within the time a publish waits for its record? */
-async function succeedsInTime(work: Promise<void>): Promise<boolean> {
-  let timer: NodeJS.Timeout | undefined;
-  const limit = new Promise<boolean>((resolve) => { timer = setTimeout(resolve, KEEP_WAIT_MS, false); });
-  try {
-    return await Promise.race([work.then(() => true, () => false), limit]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -209,6 +199,15 @@ export async function readOtherPublishes(
   return { isRunning: false, sent: records.filter(({ request }) => isOther(request.sealMerkleRoot)) };
 }
 
+/**
+ * Whether this node can still record a publish of the asset by itself: one runs, or a transaction other than
+ * `exceptTxHash` was sent and has not been open for long. Reads only, also under the asset's lock.
+ */
+export async function isPublishOpen(agent: DKGAgent, kaUal: string, exceptTxHash?: string): Promise<boolean> {
+  const { isRunning, sent } = await readOtherPublishes(agent, kaUal);
+  return isRunning || sent.some(({ txHash, signedAtMs }) => txHash !== exceptTxHash && Date.now() - signedAtMs < HOLD_BACK_PENDING_MS);
+}
+
 /** Ask the chain about such a transaction, and record what is confirmed: does new content still have to wait for it? Never throws. */
 export async function holdsBackNewContent(agent: DKGAgent, record: UnconfirmedPublish, onlyWithoutResult = false): Promise<boolean> {
   let until = record.signedAtMs + HOLD_BACK_PENDING_MS;
@@ -255,7 +254,7 @@ export async function publishKeepingTransactions<T>(
     const first = write(txHash, signedAtMs);
     const entry = { txHash, written: first };
     signed.push(entry);
-    if (await succeedsInTime(first)) return;
+    if (await succeedsWithin(first, KEEP_WAIT_MS)) return;
     // The send goes on now; a write that failed is tried once more beside it.
     const again = first
       .catch(async () => { await delay(KEEP_RETRY_DELAY_MS); await write(txHash, signedAtMs); })
@@ -274,7 +273,7 @@ export async function publishKeepingTransactions<T>(
   const forgetRefused = async (error: unknown): Promise<void> => {
     const [only, ...others] = signed;
     if (!only || others.length > 0 || !isDefinitivePreAcceptanceSendFailure(error)) return;
-    if (!await succeedsInTime(only.written) || publishing.get(kaUal) !== 1) return;
+    if (!await succeedsWithin(only.written, KEEP_WAIT_MS) || publishing.get(kaUal) !== 1) return;
     // Two records of one hash: an earlier publish signed the same bytes, and this refusal says nothing about that one.
     const records = (await readRecords(agent, kaUal)).filter(({ txHash }) => txHash === only.txHash);
     if (records.length === 1) await forgetTransaction(agent, only.txHash);

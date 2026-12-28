@@ -5,11 +5,12 @@ import {
   createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, parseAssertionSealQuads, type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import {
-  SWM_SHARE_COMPLETE_PRED, assertionLifecycleWriteLockKey, isVmPublishRunning, readAssertionLifecycleRecord,
+  PROV_WAS_REVISION_OF, SWM_SHARE_COMPLETE_PRED, assertionLifecycleWriteLockKey, isVmPublishRunning, readAssertionLifecycleRecord,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
 } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLifecycleLiteral } from './assertion-finalize-lifecycle.js';
+import { assertionRevisionUri } from './internal/named-ka-vm-lifecycle-mutation.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import type { PublishedNamedKaVmLifecycleInput, PublishedNamedKaVmLifecycleWriter } from './named-ka-vm-lifecycle.js';
 
@@ -86,12 +87,18 @@ type ConfirmedVersion = PublishedNamedKaVmLifecycleInput & { readonly publishedU
 
 async function readRecord(store: TripleStore, { contextGraphId, name, agentAddress, subGraphName }: NamedAsset) {
   const { bindings, reservedUal } = await readAssertionLifecycleRecord(store, contextGraphId, agentAddress, name, subGraphName);
-  const all = (predicate: string) => bindings.filter(row => row.p === predicate).map(row => stripLifecycleLiteral(row.o)!);
-  const only = (field: string): string | undefined => {
-    const values = all(`http://dkg.io/ontology/${field}`);
-    return values.length === 1 ? values[0] : undefined;
+  const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
+  return {
+    reservedUal,
+    /** The value of a field that has just one. */
+    only: (field: string): string | undefined => {
+      const rows = bindings.filter(row => row.p === `http://dkg.io/ontology/${field}`);
+      return rows.length === 1 ? stripLifecycleLiteral(rows[0]!.o) : undefined;
+    },
+    /** Whether the record names the version with this root as an earlier one. */
+    hasEarlierVersion: (root: string): boolean =>
+      bindings.some(row => row.p === PROV_WAS_REVISION_OF && row.o === assertionRevisionUri(lifecycle, root)),
   };
-  return { reservedUal, all, only };
 }
 
 /**
@@ -115,15 +122,14 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   const scope = createGraphKnowledgeAssetScope(reservedUal, confirmed.envelope.assertionVersion);
 
   const before = record.only('vmCurrentAssertion')?.toLowerCase().replace(/^0x/, '');
-  const lifecycle = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
-  const isPrior = record.all('http://www.w3.org/ns/prov#wasRevisionOf').includes(`${lifecycle}#assertion-${root.slice(2)}`);
   return {
     version: {
       ...asset, scope, publishedUal: scope.ual, merkleRoot: root, packedKaId: packKnowledgeAssetIdFromIdentity(scope),
       priorAssertion: before && /^[0-9a-f]{64}$/.test(before) && before !== root.slice(2) ? before : undefined,
     },
     isShare: record.only('state') === 'promoted' && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
-    isNamed: before === root.slice(2) || (isPrior && Number(record.only('assertionVersion')) > Number(scope.assertionVersion)),
+    isNamed: before === root.slice(2)
+      || (record.hasEarlierVersion(root.slice(2)) && Number(record.only('assertionVersion')) > Number(scope.assertionVersion)),
   };
 }
 

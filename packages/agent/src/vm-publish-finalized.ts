@@ -5,7 +5,7 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { HOLD_BACK_PENDING_MS, forgetUnconfirmedPublishes, onePublishAtATime, publishKeepingTransactions, readOtherPublishes, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
+import { forgetUnconfirmedPublishes, isPublishOpen, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
@@ -13,7 +13,7 @@ import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, res
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finishConfirmedPublish, recordPublishElsewhere } from './finish-confirmed-publish.js';
-import { findOwnAsset, type OwnAsset } from './sync/own-asset-records.js';
+import { findOwnAsset, type ConfirmedVersionRef, type OwnAsset } from './sync/own-asset-records.js';
 import { waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
 import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
@@ -38,39 +38,32 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
    * the next sync. `failedTxHash`: a transaction of this node that did not publish them, although it can still be kept.
    */
   async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>, failedTxHash?: string): Promise<void> {
-    const isPublishOpen = async (kaUal: string) => {
-      const { isRunning, sent } = await readOtherPublishes(this, kaUal);
-      return isRunning || sent.some(({ txHash, signedAtMs }) => txHash !== failedTxHash && Date.now() - signedAtMs < HOLD_BACK_PENDING_MS);
+    const host = {
+      ...this.confirmedPublishHost(), publisher: this.publisher, isPublishOpen: (kaUal: string) => isPublishOpen(this, kaUal, failedTxHash),
     };
     for (const asset of assets) {
-      await recordPublishElsewhere({ ...this.confirmedPublishHost(), publisher: this.publisher, isPublishOpen }, asset)
+      await recordPublishElsewhere(host, asset)
         .catch((error: unknown) => this.warnNotRecorded(asset.name, error));
     }
   }
 
   /**
-   * A version has just been confirmed in this node's store, and its shared copy cleared away. Does not keep the caller
-   * waiting: it can hold locks of the asset.
+   * A version is confirmed in this node's store, and its shared copy cleared away. A sync says so each time for what the
+   * node holds, so that a record that could not be written is written then. Does not keep the caller waiting: it can hold
+   * locks of the asset.
    */
-  onVersionConfirmed(this: DKGAgent, version: { readonly contextGraphId: string; readonly ual: string }): void {
+  onVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): void {
     this.workLifetime.track(this.recordVersionConfirmed(version));
   }
 
   /** Record the version of an own asset that is confirmed in this node's store, if there is one. Never throws. */
-  async recordVersionConfirmed(
-    this: DKGAgent, version: { readonly contextGraphId: string; readonly ual: string }, failedTxHash?: string,
-  ): Promise<void> {
+  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef, failedTxHash?: string): Promise<void> {
     try {
       const asset = await findOwnAsset(this.store, version, () => this.ownAuthors());
       if (asset) await this.recordPublishesElsewhere([asset], failedTxHash);
     } catch (error) {
       this.warnNotRecorded(version.ual, error);
     }
-  }
-
-  /** Whose assets are this node's own. */
-  ownAuthors(this: DKGAgent): (string | undefined)[] {
-    return [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId];
   }
 
   private warnNotRecorded(this: DKGAgent, asset: string, error: unknown): void {
