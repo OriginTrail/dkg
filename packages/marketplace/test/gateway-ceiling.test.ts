@@ -269,6 +269,21 @@ describe.each(WAYS)('a budget read %s', (way) => {
     expect([(await first.answer).status, (await second).status, next.length]).toEqual([200, 200, 0]);
   });
 
+  it('sends nothing and asks for another try when the chain no longer answers once a call that was waited for has ended', async () => {
+    const first = await running(upTo(430));
+    reads = 0;
+    const second = call(upTo(600));
+    // 520 is left beside the first, which may give back 430.
+    await vi.waitFor(() => expect(reads).toBe(1), { timeout: 20_000 });
+    next.push(...(tells ? [noAnswer, noAnswer] : [noAnswer]));
+    first.end();
+    expect((await first.answer).status).toBe(200);
+    // It is not refused for good by what was left before that.
+    expect([await second, fixture.keys.reservedOf(fixture.caller.key.keyId), next]).toMatchObject([busy, 0n, []]);
+    expect((await fixture.ledgerLines('call')).filter(({ state }) => state === 'open')).toHaveLength(1);
+    await served(upTo(600));
+  });
+
   it('counts a call that the job sees land while the balance is read', async () => {
     await twoLanded();
     // The balance has the two calls, and by the time it is there they have left the held value.

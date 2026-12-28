@@ -116,8 +116,8 @@ interface SellerParts {
  */
 function holdNextConnection(limit?: number) {
   const { connectionGater, upgrader } = (seller.node.libp2p as unknown as { components: SellerParts }).components;
-  /** Connections the seller set up since, the most streams that waited on the one held, and why its muxer closed it. */
-  const held = { connections: 0, early: 0, failure: undefined as Error | undefined };
+  /** Connections the seller set up since, how many streams may wait on the one held, the most that did, and why its muxer closed it. */
+  const held = { connections: 0, limit: 0, early: 0, failure: undefined as Error | undefined };
   let letGo!: () => void;
   const enough = new Promise<void>((resolve) => { letGo = resolve; });
 
@@ -126,6 +126,7 @@ function holdNextConnection(limit?: number) {
     vi.spyOn(factory, 'createStreamMuxer').mockImplementationOnce((connection) => {
       const muxer = create(connection);
       if (limit !== undefined) muxer.maxEarlyStreams = limit;
+      held.limit = muxer.maxEarlyStreams;
       const [onRemoteStream, abort] = [muxer.onRemoteStream.bind(muxer), muxer.abort.bind(muxer)];
       muxer.abort = (err) => {
         held.failure ??= err;
@@ -161,6 +162,8 @@ it('carries every call a gateway may have under way to one seller at once, befor
   // They all came while it was half set up, and none was sent again on another.
   expect(held.early).toBeGreaterThanOrEqual(MOST);
   expect([held.connections, held.failure, connection.status]).toEqual([1, undefined, 'open']);
+  // As many again may wait there: room for what other protocols open beside them.
+  expect(held.limit).toBeGreaterThanOrEqual(2 * MOST);
 }, 30_000);
 
 it('answers every one of them when the connection fails while they run, and hands none to the seller twice', async () => {
