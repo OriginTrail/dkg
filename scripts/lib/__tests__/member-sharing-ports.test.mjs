@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -26,12 +27,13 @@ async function hold(t, port, handler) {
 }
 
 /**
- * A free port, held by this test. It and all ports that a devnet around it has are below the ones that systems give to
- * servers without a port of their own and to outgoing connections: otherwise another process can take one of them.
+ * A free port from 15,000 to 29,999, held by this test. The ports of a devnet around it go from 3,009 below it to 100
+ * above it, so up to 30,099. All of them have to stay below the ones that systems give to servers without a port of
+ * their own and to outgoing connections (from 32,768 on Linux, 49,152 on macOS): another process can take one of those.
  */
 async function heldPort(t) {
   for (;;) {
-    const held = await hold(t, 15_000 + Math.floor(Math.random() * 15_000));
+    const held = await hold(t, randomInt(15_000, 30_000));
     if (held) return held;
   }
 }
