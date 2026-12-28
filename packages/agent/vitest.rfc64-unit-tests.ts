@@ -21,6 +21,9 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-finalized-twin-inventory-row.integration.test.ts",
   // #3134 — an author with more shares than the signed list has rows.
   "test/rfc64-full-author-list.integration.test.ts",
+  "test/rfc64-unlistable-share.integration.test.ts",
+  "test/unlistable-shares.test.ts",
+  "test/listable-catalog-target.test.ts",
   "test/rfc64-finalized-row-heal.test.ts",
   "test/rfc64-inventory-v1-scalars.test.ts",
   "test/rfc64-legacy-swm-boundary-v1.test.ts",

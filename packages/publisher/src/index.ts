@@ -572,6 +572,7 @@ export {
   type WorkspacePublicSnapshotStore,
   type WorkspaceSnapshotIO,
 } from './workspace-snapshot-store.js';
+export { WorkspaceSnapshotIntegrityError } from './workspace-snapshot-error.js';
 export { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 export { UpdateHandler } from './update-handler.js';
 export { ChainEventPoller, type ChainEventPollerConfig, type CursorPersistence, type OnContextGraphCreated } from './chain-event-poller.js';
