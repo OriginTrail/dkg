@@ -402,13 +402,16 @@ describe('a first publish whose transaction is mined after the wait for it ended
 
   it.each([
     ['another node publishes it', async (reconciled: () => Promise<void>) => { later(16 * MINUTE); await reconciled(); }],
-    ['the timer asks again', async (reconciled: () => Promise<void>) => { await reconciled(); later(16 * MINUTE); }],
+    ['the timer asks again', async (reconciled: () => Promise<void>, agent: Parameters<typeof settleUnconfirmedPublishes>[0]) => {
+      await reconciled();
+      later(16 * MINUTE);
+      await settleUnconfirmedPublishes(agent);
+    }],
   ])('is recorded although its transaction is still open after a quarter of an hour, when %s, and gets its access settings once that is mined', async (_when, publish) => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
     chain.answers.set(txHash, { status: 'pending-mempool' });
-    await publish(() => reconcile(node, sealed));
-    await settleUnconfirmedPublishes(node.agent);
+    await publish(() => reconcile(node, sealed), node.agent);
     expect(await node.history()).toMatchObject({ state: 'published' });
     expect(await records()).toHaveLength(1);
 
