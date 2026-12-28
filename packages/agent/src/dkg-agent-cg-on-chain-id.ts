@@ -597,7 +597,8 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     contextGraphId: string,
     onChainId: bigint,
     participantAgents: string[],
-    options: { signal?: AbortSignal } = {},
+    /** `wholeRoster`: to change the members on chain, which needs the ones that only the chain has, too. */
+    options: { signal?: AbortSignal; wholeRoster?: boolean } = {},
   ): Promise<RegisteredContextGraphAuthority> {
     const unconfirmed = (detail: string) => ({
       kind: 'unavailable', onChainId, reason: 'local-chain-binding-unavailable', detail,
@@ -613,9 +614,13 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       if (await this.goesOnWithoutRegistration(contextGraphId, onChainId, participantAgents, options)) {
         return await this.authorityWithoutRegistration(contextGraphId, options);
       }
-      confirmed = agentsConfirmedByMetadata(
-        meta, onChainId, participantAgents, createdHere && await this.isRegisteredByAnotherWallet(onChainId, curators),
-      );
+      // On the node that created the graph, first the agents that its own list confirms too.
+      confirmed = agentsConfirmedByMetadata(meta, onChainId, participantAgents, createdHere);
+      if (createdHere && confirmed?.length !== participantAgents.length
+        && !await this.isRegisteredByAnotherWallet(onChainId, curators)) {
+        confirmed = agentsConfirmedByMetadata(meta, onChainId, participantAgents);
+        if (options.wholeRoster && confirmed !== null) confirmed = participantAgents;
+      }
     } catch (error) {
       return unconfirmed(error instanceof Error ? error.message : String(error));
     }

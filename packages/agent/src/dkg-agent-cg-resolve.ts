@@ -1103,6 +1103,8 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
        * callers keep current-state reads. Defaults to `live-current`.
        */
       authorityReadMode?: ContextGraphAuthorityReadMode;
+      /** The owner's change of the members on chain: also the agents that only the chain has. */
+      wholeRoster?: boolean;
       /**
        * With a finalized read mode: consume the snapshot only to prove the
        * immutable PUBLIC policy bit. A PRIVATE snapshot is not consumed for
@@ -1281,7 +1283,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       participantAgents.push(checksum);
     }
     this.onChainParticipantAgentsCache.set(cacheKey, participantAgents);
-    return this.confirmPrivateRegistrationRoster(contextGraphId, onChainId, participantAgents, { signal: options.signal });
+    return this.confirmPrivateRegistrationRoster(contextGraphId, onChainId, participantAgents, { signal: options.signal, wholeRoster: options.wholeRoster });
   }
 
   /**
