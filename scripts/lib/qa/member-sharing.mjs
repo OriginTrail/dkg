@@ -61,15 +61,16 @@ export function inScope(graphCell, scope) {
  * What the connections of one node to one peer say about the topology.
  * `link` is { readable, total, relayed } (from /api/connections); `expect` is
  * 'relayed' (at least one connection, every one through a relay) or 'none'.
- * Returns the problem as a sentence, or null. An unreadable list is a
- * problem: it says nothing about the link.
+ * Returns { verdict, problem }: 'ok' and null, or what is wrong and the
+ * sentence for it. An unreadable list is a problem: it says nothing about the
+ * link.
  */
-export function linkProblem(link, expect, from, to) {
-  if (!link?.readable) return `the connections of ${from} could not be read`;
-  if (expect === 'none') return link.total > 0 ? `${from} holds ${link.total} connection(s) to ${to}` : null;
-  if (link.total === 0) return `${from} holds no connection to ${to}`;
-  if (link.relayed !== link.total) return `${from} holds ${link.total - link.relayed} direct connection(s) to ${to}`;
-  return null;
+export function judgeLink(link, expect, from, to) {
+  if (!link?.readable) return { verdict: 'unreadable', problem: `the connections of ${from} could not be read` };
+  if (expect === 'none' && link.total > 0) return { verdict: 'forbidden', problem: `${from} holds ${link.total} connection(s) to ${to}` };
+  if (expect !== 'none' && link.total === 0) return { verdict: 'missing', problem: `${from} holds no connection to ${to}` };
+  if (expect !== 'none' && link.relayed !== link.total) return { verdict: 'direct', problem: `${from} holds ${link.total - link.relayed} direct connection(s) to ${to}` };
+  return { verdict: 'ok', problem: null };
 }
 
 /**
@@ -193,35 +194,38 @@ export function connectionsObservation(httpStatus, json) {
 /**
  * The topology every conclusion rests on, judged from one observation of each
  * node's connections (`observations`: node number -> connectionsObservation).
- * `links` are [from, to, 'relayed' | 'none'] between node records ({ number,
- * label, peerId }); `members` must hold no connection to a peer outside the
- * devnet (`known`: its peer ids), which could carry the graph. A node whose
- * connections could not be read fails every link from it. Returns { problems,
- * settling }: the problems as sentences, those of the links first, or none;
- * and whether another reading may settle them, because each is a relayed link
- * that only the other node lists. Each side enters a new connection by itself,
- * 20 ms apart on a node that had just restarted.
+ * `links` are [one, other, 'relayed' | 'none'] between node records ({ number,
+ * label, peerId }), each judged from both ends; `members` must hold no
+ * connection to a peer outside the devnet (`known`: its peer ids), which could
+ * carry the graph. A node whose connections could not be read fails every link
+ * it is an end of. Returns { problems, settling }: the problems as sentences,
+ * those of the links first, or none; and whether another reading may settle
+ * them, because each is a relayed link that one end lacks and the other lists
+ * as it should be. Each end enters a new connection by itself, 20 ms apart on
+ * a node that had just restarted.
  */
 export function judgeTopology({ observations, links, members, known }) {
-  const found = []; // [problem, whether another reading may settle it]
   const between = (from, to) => {
     const seen = observations.get(from.number);
     if (!seen?.readable) return { readable: false };
     const mine = seen.connections.filter(c => c.peerId === to.peerId);
     return { readable: true, total: mine.length, relayed: mine.filter(c => c.transport === 'relayed').length };
   };
-  for (const [from, to, expect] of links) {
-    const link = between(from, to);
-    const problem = linkProblem(link, expect, from.label, to.label);
-    if (problem) found.push([problem, expect === 'relayed' && link.total === 0 && between(to, from).total > 0]);
-  }
-  for (const member of members) {
+  const judged = links.map(([one, other, expect]) => [[one, other], [other, one]]
+    .map(([from, to]) => judgeLink(between(from, to), expect, from.label, to.label)));
+  const strangers = members.flatMap(member => {
     const seen = observations.get(member.number);
-    if (!seen?.readable) continue; // reported by the link checks
-    const strangers = [...new Set(seen.connections.map(c => c.peerId).filter(id => typeof id === 'string' && !known.has(id)))];
-    if (strangers.length) found.push([`${member.label} is connected to ${strangers.length} peer(s) that are no node of this devnet (${strangers.map(id => id.slice(-8)).join(', ')}): they could carry the graph`, false]);
-  }
-  return { problems: found.map(([problem]) => problem), settling: found.length > 0 && found.every(([, settling]) => settling) };
+    if (!seen?.readable) return []; // reported by the link checks
+    const ids = [...new Set(seen.connections.map(c => c.peerId).filter(id => typeof id === 'string' && !known.has(id)))];
+    if (ids.length === 0) return [];
+    return [`${member.label} is connected to ${ids.length} peer(s) that are no node of this devnet (${ids.map(id => id.slice(-8)).join(', ')}): they could carry the graph`];
+  });
+  const wrong = judged.filter(ends => ends.some(({ problem }) => problem));
+  const oneEndLacksIt = ends => ['missing', 'ok'].every(wanted => ends.some(({ verdict }) => verdict === wanted));
+  return {
+    problems: [...wrong.flat().map(({ problem }) => problem).filter(Boolean), ...strangers],
+    settling: strangers.length === 0 && wrong.length > 0 && wrong.every(oneEndLacksIt),
+  };
 }
 
 /** Where a write went, and the write as the report names it. */

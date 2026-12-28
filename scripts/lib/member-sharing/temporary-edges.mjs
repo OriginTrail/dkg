@@ -447,7 +447,7 @@ export class TemporaryEdges {
    */
   async topologyProblems() {
     const { owner, member1, member2 } = this;
-    const links = [[member1, owner, 'relayed'], [owner, member1, 'relayed'], [member2, owner, 'relayed'], [owner, member2, 'relayed'], [member1, member2, 'none'], [member2, member1, 'none']];
+    const links = [[member1, owner, 'relayed'], [member2, owner, 'relayed'], [member1, member2, 'none']];
     const known = await this.devnetPeers();
     const { problems } = await waitFor(async () => {
       const answers = await Promise.all(this.nodes.map(node => this.devnet.api(node, 'GET', '/api/connections')));
