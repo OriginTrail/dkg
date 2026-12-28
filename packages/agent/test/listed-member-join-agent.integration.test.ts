@@ -9,6 +9,7 @@ import { generateKeyPair } from '@libp2p/crypto/keys';
 import { peerIdFromPrivateKey } from '@libp2p/peer-id';
 import { ethers } from 'ethers';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
+import type { ContextGraphSubscribeOptions } from '../src/context-graph-subscription-writer.js';
 import type { DKGAgent } from '../src/index.js';
 import { curatorPeerCandidates } from '../src/curator-peer-candidates.js';
 import { JOIN_DELEGATION_VALIDITY_MS } from '../src/dkg-agent-constants.js';
@@ -279,7 +280,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       // What was stored of the request comes back, and does not bring the graph back.
       expect(await before.agent.restoreRequesterJoinStateAfterFailedForward(graph, before.address, generation, last.previous)).toBe(true);
     } else {
-      before.agent.unsubscribeFromContextGraph(graph, { persist: false, supersededBy: 'another-id' });
+      before.agent.unsubscribeFromContextGraph(graph, { byUser: false, persist: false, supersededBy: 'another-id' });
     }
     await before.agent.stop();
     const after = await startNode('Member', chain, { wallet: before.wallet, dataDir: before.dataDir });
@@ -323,6 +324,56 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(said()).toEqual([expect.stringMatching(/was left: the disk is full$/u)]);
     expect(await agent.decideRequesterJoinRequest(asked, address, generation, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
   }, 60_000);
+
+  it.each<[string, ContextGraphSubscribeOptions | undefined, number, number]>([
+    ['the user', undefined, 1, 1],
+    ['the user, until the next start', { persist: false }, 1, 1],
+    ['the user, without a sign of use', { activity: false }, 0, 1],
+    ['the node', { byUser: false }, 1, 0],
+  ])('tells apart that a graph is in use and that its user wants it: subscribed by %s', async (_who, options, used, wanted) => {
+    const { agent } = await startNode('Member', sharedChain());
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const activity = vi.spyOn(Reflect.get(agent, 'recentSharedMemoryPulls') as { noteActivity(id: string): void }, 'noteActivity');
+    const user = vi.spyOn(agent, 'noteUserSubscriptionChange');
+    agent.subscribeToContextGraph(graph, options);
+    expect(activity.mock.calls).toEqual(Array.from({ length: used }, () => [graph]));
+    expect(user.mock.calls).toEqual(Array.from({ length: wanted }, () => [graph, 'subscribed']));
+  }, 60_000);
+
+  it('goes by what the user did last with a graph, across restarts, and not by what the node did with it since', async () => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    let member = await startNode('Member', chain, saved);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    await member.agent.setRequesterJoinRequestPending(graph, member.address, `0x${'1'.repeat(64)}`, 'curator');
+    const isSubscribed = () => member.agent.subscribedContextGraphs.get(graph)?.subscribed === true;
+    const restart = async () => {
+      await member.agent.stop();
+      member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
+    };
+    const expectLeft = async (left: boolean) => {
+      expect((await member.agent.readGraphLeft(graph))()).toBe(left);
+      await restart();
+      expect((await member.agent.readGraphLeft(graph))()).toBe(left);
+    };
+    member.agent.subscribeToContextGraph(graph);
+    member.agent.unsubscribeFromContextGraph(graph);
+    await expectLeft(true);
+    // The node finds the name of a graph that it follows by its hash, and moves that subscription to it. A restart restores it.
+    const nameHash = ethers.keccak256(ethers.toUtf8Bytes(graph)).toLowerCase();
+    const created = await chain.first.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash });
+    const onChainId = String(created.contextGraphId);
+    expect(member.agent.stageOnChainContextGraphBindingFromNameHash(nameHash, onChainId)).toBe(nameHash);
+    member.agent.subscribeToContextGraph(nameHash, { byUser: false, syncMode: 'always-on' });
+    expect(await member.agent.adoptVerifiedContextGraphCleartext({ nameHash, onChainId }, graph, 'local-store')).toBe(true);
+    expect(isSubscribed()).toBe(true);
+    await expectLeft(true);
+    expect(isSubscribed()).toBe(true);
+    member.agent.subscribeToContextGraph(graph);
+    await expectLeft(false);
+    member.agent.unsubscribeFromContextGraph(graph);
+    await expectLeft(true);
+  }, 120_000);
 
   it('counts a graph as left when the user clears all subscriptions, also one that is only stored', async () => {
     const saved = savedRows();
@@ -376,7 +427,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await agent.decideRequesterJoinRequest(graph, address, first, 'rejected', 'a')).toEqual({ kind: 'stale' });
 
     // The one that decided keeps the others for as long as its decision is not applied.
-    expect(await agent.decideRequesterJoinRequest(graph, address, first, 'rejected', 'c')).toEqual({ kind: 'rejected' });
+    expect(await agent.decideRequesterJoinRequest(graph, address, first, 'rejected', 'c')).toEqual({ kind: 'rejected', isNew: true });
     expect(await deciders(first)).toBe('c');
     expect(await agent.restoreRequesterJoinDecisionAfterFailedApply(graph, address, first, 'rejected')).toBe(true);
     expect(await deciders(first)).toBe('bcd');
@@ -426,7 +477,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       // It stays open, so a decision on it still counts.
       expect(now).toEqual(open);
       expect(await agent.decideRequesterJoinRequest(contextGraphId, address, first.requestGeneration, 'rejected', curator.agent.peerId))
-        .toEqual({ kind: 'rejected' });
+        .toEqual({ kind: 'rejected', isNew: true });
     }
   }, 60_000);
 
@@ -464,11 +515,11 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await joinState(agent, graph, address)).toEqual(asked);
     const decide = (peerId: string) => agent.decideRequesterJoinRequest(graph, address, asked.requestGeneration, 'rejected', peerId);
     for (const peerId of [three.agent.peerId, STRANGER]) expect(await decide(peerId)).toEqual({ kind: 'stale' });
-    expect(await decide(one.agent.peerId)).toEqual({ kind: byNode ? 'rejected' : 'stale' });
+    expect(await decide(one.agent.peerId)).toEqual(byNode ? { kind: 'rejected', isNew: true } : { kind: 'stale' });
     expect(await joinState(agent, graph, address))
       .toEqual(byNode ? { ...asked, status: 'rejected', curatorPeerId: one.agent.peerId } : asked);
     // The request was open for both of them, and one has decided it.
-    expect(await decide(two.agent.peerId)).toEqual({ kind: byNode ? 'stale' : 'rejected' });
+    expect(await decide(two.agent.peerId)).toEqual(byNode ? { kind: 'stale' } : { kind: 'rejected', isNew: true });
   }, 60_000);
 
   it('fetches as the agent whose approval it goes on with, not as one that has left the list', async () => {

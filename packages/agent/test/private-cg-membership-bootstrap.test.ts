@@ -832,7 +832,7 @@ describe('private CG membership bootstrap recovery', () => {
       agentAddress,
       previousGeneration,
       'rejected',
-    )).toEqual({ kind: 'rejected' });
+    )).toEqual({ kind: 'rejected', isNew: true });
 
     const delegation = await agent.signJoinRequest(contextGraphId, agentAddress);
     const currentGeneration = agent.getJoinRequestGeneration(delegation);
@@ -1189,7 +1189,7 @@ describe('private CG membership bootstrap recovery', () => {
       // The request waits for the lock that the rejection holds.
       const rejected = agent!.decideRequesterJoinRequest(contextGraphId, agentAddress, generation, 'rejected', curatorPeerId);
       const recorded = start(...args);
-      expect(await rejected).toEqual({ kind: 'rejected' });
+      expect(await rejected).toEqual({ kind: 'rejected', isNew: true });
       return recorded;
     });
 

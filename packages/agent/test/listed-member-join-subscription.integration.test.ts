@@ -324,6 +324,8 @@ describe("the user's subscription, across a join the node does by itself", () =>
     expect(await joinState(after.agent, contextGraphId, after.address)).toEqual(
       subscribes ? expect.objectContaining({ status: 'approved' }) : sent,
     );
+    // That the node applied an approval says nothing about what the user wants.
+    expect((await after.agent.readGraphLeft(contextGraphId))()).toBe((last ?? steps.at(-1)) === 'leaves');
   }, 120_000);
 
   it.each([

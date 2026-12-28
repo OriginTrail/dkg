@@ -2815,7 +2815,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             // update/finalization) wire up immediately as before.
             const wirePredecessor = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
             const { syncMode } = this.subscribeToContextGraph(contextGraphId, {
-              deferSharedMemoryGossipSubscribe: true,
+              deferSharedMemoryGossipSubscribe: true, byUser: false,
               syncMode: liveSyncMode,
               // The exact approval snapshot was committed above. Scheduling
               // the ordinary background persistence here would reintroduce
@@ -2922,6 +2922,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             agentAddress: rejectedAddr,
             requestGeneration,
             expectedCuratorPeerId: peerId.toString(),
+            verdict: 'rejected',
             source: 'join-rejected',
           });
           if (!decisionApplied) {
@@ -7454,7 +7455,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const current = this.subscribedContextGraphs.get(contextGraphId);
     if (!current?.subscribed || stopping()) return 'stop';
     this.subscribeToContextGraph(contextGraphId, {
-      activity: false, persist: false,
+      activity: false, byUser: false, persist: false,
       syncMode: current.syncMode,
     });
     this.persistLocalNodeMembership(contextGraphId, 'rehydrated-subscription');
@@ -9204,7 +9205,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // + coreHosted CGs, so this only drops the cleared non-hosted user entries.)
     for (const id of activeUserIds) {
       try {
-        this.unsubscribeFromContextGraph(id, { persist: false, updateRehydrationStatus: false });
+        this.unsubscribeFromContextGraph(id, { byUser: false, persist: false, updateRehydrationStatus: false });
         this.deleteContextGraphMember(id, 'node', this.peerId);
       } catch {
         /* best-effort teardown */
@@ -9221,8 +9222,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const clearedIds: string[] = [];
     const deactivatedIds: string[] = [];
     const activeUserIdSet = new Set(activeUserIds);
-    // The user leaves the dormant graphs too: a later approval must not subscribe them again.
-    for (const id of persistedUserIds) if (!activeUserIdSet.has(id)) this.noteGraphLeft(id, true);
+    // The user leaves all of them, the dormant ones too: a later approval must not subscribe them again.
+    for (const id of new Set([...activeUserIds, ...persistedUserIds])) this.noteUserSubscriptionChange(id, 'left');
     let failed = 0;
     if (store) {
       cleared = 0;

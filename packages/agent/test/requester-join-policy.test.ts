@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /** The one rule for a join request that goes on record, made by the user or by the node itself (#2862). */
 import { describe, expect, it, vi } from 'vitest';
+import { joinRequestRefusal, type JoinRequestRefusal, type JoinRequestReply } from '../src/join-request-reply.js';
 import {
   automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, type AutomaticJoinRequestResult, type JoinRequestDelivery,
   type PendingJoinRequest,
@@ -63,11 +64,25 @@ describe('what a delivery means for a request that the node sends by itself', ()
     ['the curator\'s node took it', { delivered: 1, errors: [] }, { kind: 'sent' }],
     ['it waits for the curator\'s node', { delivered: 0, queued: true, errors: [] }, { kind: 'sent' }],
     ['the node holds the approval', { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true }, { kind: 'sent' }],
-    ['the curator rejected this very request', { ...refused, rejected: true }, { kind: 'decided', status: 'rejected' }],
+    ['the curator rejected this very request', { ...refused, decided: 'rejected' }, { kind: 'decided', status: 'rejected' }],
+    ['another node of the curator had approved it', { ...refused, decided: 'approved' }, { kind: 'decided', status: 'approved' }],
     ['the curator\'s node refused it', refused, { kind: 'failed', reason: 'refused' }],
     ['the curator\'s node was out of reach', { delivered: 0, errors: ['b: dial failed', 'later'] }, { kind: 'failed', reason: 'b: dial failed' }],
     ['nobody said why', { delivered: 0, errors: [] }, { kind: 'failed', reason: 'no reason given' }],
   ])('%s', (_what, delivery, result) => {
     expect(automaticJoinRequestResult(delivery)).toEqual(result);
+  });
+});
+
+describe('what a refusal says of a join request', () => {
+  it.each<[string, JoinRequestReply, JoinRequestRefusal]>([
+    ['that names it', { error: 'already rejected', rejectedGeneration: 'a' }, { verdict: 'rejected', reason: 'already rejected' }],
+    ['that names another one', { error: 'already rejected', rejectedGeneration: 'b' }, { verdict: 'refused', reason: 'already rejected' }],
+    ['that names none, as earlier versions send it', { error: 'already rejected' }, { verdict: 'refused', reason: 'already rejected' }],
+    ['with text to clean', { error: ' limit\n\treached ' }, { verdict: 'refused', reason: 'limit reached' }],
+    ['without a reason', { rejectedGeneration: 'a' }, { verdict: 'rejected', reason: '' }],
+    ['with something else for a reason', { error: { code: 7 }, rejectedGeneration: ['a'] }, { verdict: 'refused', reason: '' }],
+  ])('%s', (_what, reply, refusal) => {
+    expect(joinRequestRefusal({ ok: false, ...reply }, 'a')).toEqual(refusal);
   });
 });

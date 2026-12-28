@@ -16,7 +16,7 @@ export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
  * - `manual-retry`: the node sent a pending request of the user's again, for a
  *   subscription. The agent stays the user's choice, and the approval
  *   subscribes the graph as the approval of theirs would, unless they have left
- *   it by then (`noteGraphLeft`).
+ *   it by then (`noteUserSubscriptionChange`).
  */
 export type JoinRequestOrigin = 'manual' | 'automatic' | 'manual-retry';
 

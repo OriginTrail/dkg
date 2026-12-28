@@ -398,10 +398,8 @@ import {
 } from '@origintrail-official/dkg-chain';
 import { SharedMemoryGossipAuthorityRead } from './internal/swm-gossip-authority-read.js';
 import { createSwmWriteGateRefreshOracle } from './internal/context-graph-authority/swm-write-gate-refresh.js';
-import { rfc64ExecutionPlanAllowsLegacySyncV1 } from
-  './rfc64/public-catalog-activation-config-v1.js';
-import { projectRfc64CatalogTransportStateV1 } from
-  './rfc64/catalog-rollout-authority-v1.js';
+import { rfc64ExecutionPlanAllowsLegacySyncV1 } from './rfc64/public-catalog-activation-config-v1.js';
+import { projectRfc64CatalogTransportStateV1 } from './rfc64/catalog-rollout-authority-v1.js';
 import { rfc64CatalogAuthorityRetainedDuringRefreshV1 } from './dkg-agent-rfc64-catalog.js';
 
 import type { ContextGraphSubscribeOptions, ContextGraphUnsubscribeOptions } from './context-graph-subscription-writer.js';
@@ -418,7 +416,9 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (options?.deferWireAdoption !== true) this.retireLiveContextGraphNamePlaceholderFor(contextGraphId);
     const subscription = this.installContextGraphSubscription(contextGraphId, options);
     this.contextGraphSubscriptionActivations.replaceLiveIntent(contextGraphId, subscription);
-    if (options?.activity !== false) this.noteGraphInUse(contextGraphId, options); // Not a start-up restore (#3251).
+    // An explicit subscribe, not a start-up restore: the graph is in use here (#3251).
+    if (options?.activity !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
+    if (options?.byUser !== false) this.noteUserSubscriptionChange(contextGraphId, 'subscribed');
     return subscription;
   }
 
@@ -608,7 +608,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   unsubscribeFromContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
     this.removeContextGraphSubscriptionNetwork(contextGraphId, options);
     this.contextGraphSubscriptionActivations.unsubscribe(contextGraphId);
-    if (options?.supersededBy === undefined) this.noteGraphLeft(contextGraphId, true);
+    if (options?.byUser !== false) this.noteUserSubscriptionChange(contextGraphId, 'left');
   }
 
   /** Internal rollback primitive: removes network effects while retaining the activation owner. */

@@ -9,7 +9,6 @@
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
-import type { ContextGraphSubscribeOptions } from './context-graph-subscription-writer.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refetch.js';
@@ -31,23 +30,16 @@ async function isStoredAsLeft(store: Pick<TripleStore, 'query'>, contextGraphId:
 
 export class RequesterJoinIntentMethods extends DKGAgentBase {
   /**
-   * The graph was subscribed, not only restored or discovered: it is in use here, and its user has not left it. An
-   * approval that is applied subscribes it with `persist: false`, and says nothing about what the user wants.
+   * The user has left the graph, or subscribed it. What the node does by itself
+   * (`byUser: false`) is not told here. It counts at once for an approval that is
+   * being applied, and is stored for one that arrives after a restart, which ends
+   * an on-demand subscription without the user leaving. It is written in the
+   * graph's line of subscription writes: they keep their order, and a stop waits
+   * for them.
    */
-  noteGraphInUse(this: DKGAgent, contextGraphId: string, options?: Pick<ContextGraphSubscribeOptions, 'persist'>): void {
-    this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
-    if (options?.persist !== false) this.noteGraphLeft(contextGraphId, false);
-  }
-
-  /**
-   * The user has left the graph (`left`), or subscribed it. It counts at once
-   * for an approval that is being applied, and is stored for one that arrives
-   * after a restart, which ends an on-demand subscription without the user
-   * leaving. It is written in the graph's line of subscription writes: they keep
-   * their order, and a stop waits for them.
-   */
-  noteGraphLeft(this: DKGAgent, contextGraphId: string, left: boolean): void {
+  noteUserSubscriptionChange(this: DKGAgent, contextGraphId: string, change: 'left' | 'subscribed'): void {
     if (!this.isOfAnotherCurator(contextGraphId)) return;
+    const left = change === 'left';
     const known = graphsLeft.get(this) ?? new Map<string, boolean>();
     graphsLeft.set(this, known.set(contextGraphId, left));
     void this.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {
@@ -65,7 +57,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
       await this.store.flush?.();
     }).catch((error: unknown) => this.log.warn(
       createOperationContext('system'),
-      `Could not store that "${contextGraphId}" was ${left ? 'left' : 'subscribed'}: ${error instanceof Error ? error.message : String(error)}`,
+      `Could not store that "${contextGraphId}" was ${change}: ${error instanceof Error ? error.message : String(error)}`,
     ));
   }
 

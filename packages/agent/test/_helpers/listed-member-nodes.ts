@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
+import { DKGEvent, PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.js';
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
 import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
@@ -197,6 +197,25 @@ type Messenger = {
 };
 export const messengerOf = (agent: DKGAgent) => Reflect.get(agent, 'messenger') as Messenger;
 export const decoded = (bytes: unknown) => JSON.parse(new TextDecoder().decode(bytes as Uint8Array));
+export const encoded = (body: object) => new TextEncoder().encode(JSON.stringify(body));
+
+/** From now on the node reads the answers to its join requests as an earlier version does, which knows nothing of `rejectedGeneration`. */
+export function withoutRejectedGeneration(agent: DKGAgent): void {
+  const messenger = messengerOf(agent);
+  const send = messenger.sendReliable.bind(messenger);
+  messenger.sendReliable = async (...args) => {
+    const sent = await send(...args) as { response?: Uint8Array };
+    if (args[1] !== PROTOCOL_JOIN_REQUEST || sent.response === undefined) return sent;
+    const { rejectedGeneration: _unknown, ...answer } = decoded(sent.response);
+    return { ...sent, response: encoded(answer) };
+  };
+}
+
+/** The rejections that the node tells its user from now on. */
+export function rejectionsTold(agent: DKGAgent): () => { contextGraphId: string }[] {
+  const { mock } = vi.spyOn(agent.eventBus, 'emit');
+  return () => mock.calls.flatMap(([event, data]) => (event === DKGEvent.JOIN_REJECTED ? [data as { contextGraphId: string }] : []));
+}
 
 /** What the node sends over the join protocol from now on, and to which peer; `answer` once it is known, with its response decoded. */
 export function joinMessagesOf(agent: DKGAgent) {

@@ -130,7 +130,8 @@ export function mayDecideJoinRequest(
 export type RequesterJoinDecision =
   /** `subscription`: how the graph is subscribed with it, now and until that is done. */
   | { readonly kind: 'approved'; readonly subscription: ApprovedJoinSubscription }
-  | { readonly kind: 'rejected' }
+  /** `isNew`: it was not rejected before, so nobody has been told. */
+  | { readonly kind: 'rejected'; readonly isNew: boolean }
   /** An approval nobody waits for any more, of a request that the node sent (`approvedJoinSubscription`). */
   | { readonly kind: 'withdrawn' }
   /** Of another generation or curator, or decided otherwise before. */
@@ -156,8 +157,8 @@ export interface JoinRequestDelivery {
   queued?: boolean;
   errors: string[];
   refusal?: string;
-  /** The refusal is the curator's rejection of this very request. */
-  rejected?: boolean;
+  /** The refusal says that the curator decided on this very request before: what stands for it now. */
+  decided?: 'approved' | 'rejected';
   alreadyMember?: boolean;
   autoApproved?: boolean;
   /** Not sent: the node holds the curator's approval, and fetches the graph's metadata. */
@@ -173,8 +174,8 @@ export type AutomaticJoinRequestResult =
 
 /** The one reading of a delivery for a request that the node sends by itself. */
 export function automaticJoinRequestResult(delivery: JoinRequestDelivery): AutomaticJoinRequestResult {
-  const { delivered, queued, alreadyMember, rejected, refusal, errors } = delivery;
-  if (rejected === true) return { kind: 'decided', status: 'rejected' };
+  const { delivered, queued, alreadyMember, decided, refusal, errors } = delivery;
+  if (decided !== undefined) return { kind: 'decided', status: decided };
   if (delivered > 0 || queued === true || alreadyMember === true) return { kind: 'sent' };
   return { kind: 'failed', reason: refusal ?? errors[0] ?? 'no reason given' };
 }

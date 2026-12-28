@@ -102,6 +102,8 @@ export function projectContextGraphSubscriptionWrite(input: SubscriptionWrite) {
 export interface ContextGraphSubscribeOptions {
   /** User activity renews safety-net pulls independently of persistence. Startup and discovery set false. */
   activity?: boolean;
+  /** False when the node subscribes by itself: it restores, moves or discovers a graph, or applies an approval. */
+  byUser?: boolean;
   trackSyncScope?: boolean;
   persist?: boolean;
   deferSharedMemoryGossipSubscribe?: boolean;
@@ -120,6 +122,8 @@ export interface ContextGraphUnsubscribeOptions {
   updateRehydrationStatus?: boolean;
   rollbackSlotRelease?: ContextGraphSubscriptionRollbackSlotRelease;
   supersededBy?: string;
+  /** False when the node only retires an id that the graph no longer goes by. */
+  byUser?: boolean;
 }
 
 /** Saving verified host metadata need not transfer a member's delivery route. */

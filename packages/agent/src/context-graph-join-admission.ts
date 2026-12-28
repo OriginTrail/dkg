@@ -124,6 +124,8 @@ export interface ContextGraphJoinAdmissionHost {
   }): Promise<void>;
   /** Whether the curator rejected this very request, by its generation. */
   hasRejectedJoinRequest(contextGraphId: string, agentAddress: string, requestGeneration: string): Promise<boolean>;
+  /** Tell the requester again; does not wait for it. */
+  notifyJoinRejection(contextGraphId: string, agentAddress: string, requestGeneration: string): void;
   getJoinRequestStatus(contextGraphId: string, agentAddress: string): Promise<string | null>;
   hasJoinRequestRecord(contextGraphId: string, agentAddress: string): Promise<boolean>;
   markJoinRequestApproved(contextGraphId: string, agentAddress: string): Promise<void>;
@@ -403,6 +405,8 @@ export class ContextGraphJoinAdmission {
     // the answer. Only a newly signed one asks again.
     const { contextGraphId, delegation: { agentAddress }, requestGeneration } = request;
     if (await this.host.hasRejectedJoinRequest(contextGraphId, agentAddress, requestGeneration)) {
+      // The answer names the request as rejected. An earlier version of the requester's node takes that from a notice only.
+      this.host.notifyJoinRejection(contextGraphId, agentAddress, requestGeneration);
       throw new JoinRequestDecidedError('rejected', requestGeneration);
     }
     let unread: JoinAdmissionMembersUnreadError | undefined;
