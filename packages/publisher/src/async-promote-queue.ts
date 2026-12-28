@@ -8,6 +8,7 @@ export type {
   PromoteFailureClassification,
   PromoteFailureTransition,
   PromoteJob,
+  PromoteJobCaller,
   PromoteJobPage,
   PromoteJobState,
   PromoteLease,

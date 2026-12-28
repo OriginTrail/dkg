@@ -9,6 +9,7 @@ import {
 import { canAdministerNode } from '../auth.js';
 import { handleRequest, type HandleRequestInput } from './handle-request.js';
 import { requestChatMemory } from './memory-tool-context.js';
+import { hasRouteFor } from './route-access.js';
 
 interface DashboardOptions {
   url: URL;
@@ -27,7 +28,7 @@ interface DashboardOptions {
 export async function dispatchDaemonRequest(input: HandleRequestInput, ui: DashboardOptions): Promise<void> {
   const { req, res, dashDb, authentication } = input;
   const memoryManager = requestChatMemory(input.memoryManager, authentication);
-  const handled = await handleNodeUIRequest(
+  const handled = hasRouteFor(authentication, req.method, ui.url.pathname) && await handleNodeUIRequest(
     req, res, ui.url, dashDb, ui.staticDir, undefined, ui.metricsCollector, ui.uiToken, memoryManager,
     ui.llmSettings, ui.telemetrySettings, ui.corsOrigin, ui.relayStatsProvider, ui.markMetricsConsumer,
     canAdministerNode(authentication),

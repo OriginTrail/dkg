@@ -2571,11 +2571,7 @@ export class DkgNodePlugin {
 
   private async handleStatus(): Promise<OpenClawToolResult> {
     try {
-      const [status, wallets] = await Promise.all([
-        this.client.getFullStatus(),
-        this.client.getWallets().catch(() => ({ wallets: [] })),
-      ]);
-      return this.json({ ...status, walletAddresses: wallets.wallets });
+      return this.json(await this.client.getFullStatus());
     } catch (err: any) {
       return this.daemonError(err);
     }
@@ -3353,8 +3349,9 @@ export class DkgNodePlugin {
 
   private async handleWalletBalances(): Promise<OpenClawToolResult> {
     try {
-      const result = await this.client.getWalletBalances();
-      return this.json(result);
+      // The addresses are there for the node operator's token. RPC endpoints stay out of the conversation.
+      const { rpcUrl: _rpcUrl, rpcUrls: _rpcUrls, error, ...result } = await this.client.getWalletBalances();
+      return this.json({ ...result, ...(error ? { error: error.replace(/https?:\/\/[^\s,)'"]+/gi, '[rpc]') } : {}) });
     } catch (err: any) {
       return this.daemonError(err);
     }

@@ -64,6 +64,9 @@ function makeRes(): FakeRes {
   return res;
 }
 
+/** The plugins here open the path they are asked on; test/route-access.test.ts has the others. */
+const DECLARED: RoutePlugin['routes'] = [{ methods: 'GET', path: '/api/test', access: 'token' }];
+
 function makeCtx(
   routePlugins: RoutePlugin[],
   res = makeRes(),
@@ -73,9 +76,9 @@ function makeCtx(
   res: FakeRes;
 } {
   const ctx = {
-    req: {} as never,
+    req: { method: 'GET' } as never,
     res: res as unknown as ServerResponse,
-    routePlugins,
+    routePlugins: routePlugins.map((plugin) => ({ routes: DECLARED, ...plugin })),
     path: '/api/test',
     publisherState,
     actor: createRequestActor(

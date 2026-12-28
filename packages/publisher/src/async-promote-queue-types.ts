@@ -77,6 +77,14 @@ export type PromoteFailureClassification = 'transient' | 'cap_exceeded' | 'fatal
  * A promote request — the payload the queue persists for the worker to
  * replay. Validated at the HTTP layer; the queue stores it verbatim.
  */
+/**
+ * An agent that acts on share jobs. It may act on the jobs of its own storage lane
+ * (`agentAddress` of the request). The node operator acts without one, on every job.
+ */
+export interface PromoteJobCaller {
+  readonly agentAddress: string;
+}
+
 interface PromoteRequestScope {
   contextGraphId: string;
   subGraphName?: string;
@@ -324,8 +332,9 @@ export interface AsyncPromoteQueue {
   listForSelector?(selector: PromoteSelector): Promise<PromoteJob[]>;
   reconcileShare?(input: ShareReconciliationInput): Promise<ShareReconciliationResult>;
   // RFC §3.4
-  cancel(jobId: string): Promise<void>;
-  recover(jobId: string): Promise<void>;
+  /** With a `caller`, a job of another agent is answered like a missing one. */
+  cancel(jobId: string, caller?: PromoteJobCaller): Promise<void>;
+  recover(jobId: string, caller?: PromoteJobCaller): Promise<void>;
   // Worker-side surface — used by the in-process worker loop (PR #3); never
   // exposed via HTTP. Each worker passes its own opaque `workerId` (typically
   // the daemon process id + a slot index).
@@ -377,7 +386,7 @@ export interface PromoteShareReconciler {
  * jobs. Reuses the shared TerminalJobClearOutcome for symmetry with the lift clearer.
  */
 export interface PromoteTerminalJobClearer {
-  clearTerminalJob(jobId: string): Promise<TerminalJobClearOutcome>;
+  clearTerminalJob(jobId: string, caller?: PromoteJobCaller): Promise<TerminalJobClearOutcome>;
 }
 
 export interface AsyncPromoteQueueConfig {

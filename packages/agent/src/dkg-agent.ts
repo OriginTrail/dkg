@@ -156,7 +156,7 @@ import {
   parseWorkspacePublicSnapshotNQuads,
   type AsyncPromoteQueue, type AsyncPromoteQueueConfig,
   type PromoteRetentionOwner, type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler, type TerminalJobClearOutcome,
-  type PromoteJob, type PromoteListFilter,
+  type PromoteJob, type PromoteJobCaller, type PromoteListFilter,
   wrapAsRpcPreconditionIfApplicable,
   resolveStorageAckTiming,
   type PublishOptions, type PublishResult, type PhaseCallback, type KAMetadata, type CASCondition,
@@ -4224,16 +4224,16 @@ export class DKGAgent extends DKGAgentBase {
       async listPromoteAsyncJobs(filter?: PromoteListFilter): Promise<PromoteJob[]> {
         return agent.promoteQueue.list(filter);
       },
-      async cancelPromoteAsync(jobId: string): Promise<void> {
-        return agent.promoteQueue.cancel(jobId);
+      async cancelPromoteAsync(jobId: string, caller?: PromoteJobCaller): Promise<void> {
+        return agent.promoteQueue.cancel(jobId, caller);
       },
-      async recoverPromoteAsync(jobId: string): Promise<void> {
-        return agent.promoteQueue.recover(jobId);
+      async recoverPromoteAsync(jobId: string, caller?: PromoteJobCaller): Promise<void> {
+        return agent.promoteQueue.recover(jobId, caller);
       },
       // #1837 — atomic by-jobId terminal clear (record removal). Distinct from
       // cancelPromoteAsync (queued abort, retains the row).
-      async clearPromoteAsync(jobId: string): Promise<TerminalJobClearOutcome> {
-        return agent.promoteQueue.clearTerminalJob(jobId);
+      async clearPromoteAsync(jobId: string, caller?: PromoteJobCaller): Promise<TerminalJobClearOutcome> {
+        return agent.promoteQueue.clearTerminalJob(jobId, caller);
       },
     };
   }

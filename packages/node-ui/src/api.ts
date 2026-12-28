@@ -70,13 +70,15 @@ export interface TelemetrySettingsCallbacks {
   setTelemetryEnabled: (enabled: boolean) => Promise<{ ok: boolean; error?: string }>;
 }
 
+const OPERATOR_RECORDS = /^\/api\/(operations|failed-operations|error-hotspots|query-history|saved-queries)(\/|$)/;
+
 /**
  * Handles all /api/metrics, /api/operations, /api/node-log, /api/query-history,
  * /api/saved-queries, and /ui routes. Returns true if the request was handled.
  *
  * `authToken` is embedded in the served dashboard shell as-is; the caller
- * decides whether this request may receive it. Node-wide settings changes and
- * node log reads require `callerCanAdministerNode`, which defaults to false.
+ * decides whether this request may receive it. Node-wide settings changes, node log reads
+ * and operation and query records require `callerCanAdministerNode`, which defaults to false.
  */
 export async function handleNodeUIRequest(
   req: IncomingMessage,
@@ -217,8 +219,9 @@ export async function handleNodeUIRequest(
     return json(res, 200, { events: db.getReplicationEventsForCg(cg, limit) });
   }
 
-  // --- Error hotspots ---
+  // --- Operation and query records: they hold the work of every caller ---
 
+  if (OPERATOR_RECORDS.test(path) && !callerCanAdministerNode) return nodeAdminRequired(res, `${req.method} ${path}`, 'use the operation and query records');
   if (req.method === 'GET' && path === '/api/error-hotspots') {
     const periodMs = parseInt(url.searchParams.get('periodMs') ?? String(7 * 86_400_000), 10);
     const hotspots = db.getErrorHotspots(periodMs);

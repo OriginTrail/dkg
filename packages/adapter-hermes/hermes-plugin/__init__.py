@@ -1865,7 +1865,13 @@ class DKGMemoryProvider(MemoryProvider):
     def _handle_wallet(self, args: Dict[str, Any]) -> str:
         if self._offline:
             return tool_error("DKG daemon is offline.")
-        return json.dumps(self._client._get("/api/wallets/balances"))
+        result = self._client._get("/api/wallets/balances")
+        # The addresses are there for the node operator's token. RPC endpoints stay out of the conversation.
+        if isinstance(result, dict):
+            result = {key: value for key, value in result.items() if key not in ("rpcUrl", "rpcUrls")}
+            if isinstance(result.get("error"), str):
+                result["error"] = re.sub(r"https?://[^\s,)'\"]+", "[rpc]", result["error"])
+        return json.dumps(result)
 
     def _handle_list_context_graphs(self, args: Dict[str, Any]) -> str:
         if self._offline:

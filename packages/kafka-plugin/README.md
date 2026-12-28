@@ -11,6 +11,9 @@ the private payload graph:
 - `GET /api/kafka/streams` lists readable KafkaStream KAs.
 - `GET /api/kafka/streams/:ual` returns the readable KafkaStream KA for a UAL.
 
+Agent-scoped tokens may call these routes: the plugin declares them in `routes`.
+The reads answer for the graphs the calling agent may read.
+
 ## Extension schemas
 
 Build extension schemas with Zod 4.6.6 or later in the 4.x series. Rebuild
