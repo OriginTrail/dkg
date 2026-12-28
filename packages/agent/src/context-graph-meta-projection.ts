@@ -134,6 +134,7 @@ function emptyContextGraphMetaRecord(
     participantAgents: [],
     participantIdentityIds: [],
     revokedAgents: [],
+    ownRegistration: { curators: [] },
     delegations: [],
     subGraphs: [],
     hasAgentGate: false,
@@ -518,8 +519,15 @@ export class ContextGraphMetaProjection {
     assertSafeIri(metaGraph);
 
     const record = emptyContextGraphMetaRecord(contextGraphId, uri);
-    await this.loadContextGraphFacts(metaGraph, uri, record, options);
+    await this.loadOwnFacts(metaGraph, uri, record, options);
     return record;
+  }
+
+  /** Load the graph's own `_meta` into a record that has no facts yet. */
+  private async loadOwnFacts(metaGraph: string, uri: string, record: ContextGraphMetaRecord, options: QueryOptions): Promise<void> {
+    await this.loadContextGraphFacts(metaGraph, uri, record, options);
+    const { accessPolicy, onChainId, curators } = record;
+    record.ownRegistration = { accessPolicy, onChainId, curators: [...curators] };
   }
 
   private async rebuild(contextGraphId: string, options: QueryOptions): Promise<ContextGraphMetaRecord> {
@@ -547,7 +555,7 @@ export class ContextGraphMetaProjection {
     // AGENTS and `_catalog` sources can only contribute existence, description and
     // a private access class. The shared ONTOLOGY seed keeps a public graph's
     // definition.
-    await this.loadContextGraphFacts(metaGraph, uri, record, options);
+    await this.loadOwnFacts(metaGraph, uri, record, options);
     await this.loadContextGraphFacts(agentsGraph, uri, record, options, agentsGraphMayState);
     await this.loadContextGraphFacts(catalogGraph, uri, record, options, isCatalogFact);
     await this.loadContextGraphFacts(ontologyGraph, uri, record, options, ontologyGraphMayState);
