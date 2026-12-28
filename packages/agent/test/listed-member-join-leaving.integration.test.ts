@@ -486,6 +486,10 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
   it.each([
     ['leaves it', 'withdrawn'], ['clears all subscriptions', 'withdrawn'], ['leaves it, and subscribes it again', 'approved'],
     ['leaves it, and asks for it by hand again', 'approved'], ['clears all subscriptions, and asks for it by hand again', 'approved'],
+    ['leaves it, asks for it by hand again, and restarts the node at once', 'approved'],
+    ['clears all subscriptions, asks for it by hand again, and restarts the node at once', 'approved'],
+    ['leaves it, and tries an invite that does not name the curator', 'withdrawn'],
+    ['clears all subscriptions, and tries an invite that does not name the curator', 'withdrawn'],
     ['clears all subscriptions, and comes back to it by the hash of its name', 'approved'],
     ['clears all subscriptions, with a request of an earlier version', 'withdrawn'],
     ['leaves it, right before a request by hand goes on record', 'not asked'],
@@ -526,12 +530,17 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
       if (does.startsWith('leaves it')) member.agent.unsubscribeFromContextGraph(graph);
       else await member.agent.clearContextGraphSubscriptions();
     }
-    if (does.endsWith('by hand again')) expect(await askByHand(member.agent)).toMatchObject({ queued: true });
+    if (/asks for it by hand again/.test(does)) expect(await askByHand(member.agent)).toMatchObject({ queued: true });
+    if (does.endsWith('not name the curator')) {
+      await expect(member.agent.forwardJoinRequest(graph, await member.agent.signJoinRequest(graph, address), undefined, ''))
+        .rejects.toThrow('requires curatorPeerId');
+    }
     if (does.endsWith('subscribes it again')) member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
     if (does.endsWith('hash of its name')) {
       member.agent.subscribeToContextGraph(member.agent.contextGraphWireId(graph), { syncMode: 'on-demand' });
     }
-    for (const isRestarted of [false, true]) {
+    // At once: only the request by hand has been stored by then.
+    for (const isRestarted of does.endsWith('at once') ? [true] : [false, true]) {
       if (isRestarted) {
         await member.agent.stop();
         member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });

@@ -3146,6 +3146,20 @@ export class JoinRequestMethods extends DKGAgentBase {
     curatorPeerId: string,
     options: { reRequest?: boolean } = {},
   ): Promise<JoinRequestDelivery> {
+    if (!curatorPeerId) {
+      // Required: V10 invites carry the curator's libp2p peer-id
+      // (`<cgId>\n<peerId>`). Without it we can't authenticate the
+      // returning `join-approved` / `join-rejected` notification —
+      // caching arbitrary broadcast acceptors as trusted decision
+      // senders is a security hole (any peer that ack'd the broadcast
+      // could later forge a decision message). Fail fast at the entry
+      // point with a clear error so the UI can surface it to the user.
+      throw new Error(
+        `forwardJoinRequest requires curatorPeerId. ` +
+        `The invite code must include the curator's peer id (V10 format: "<cgId>\\n<peerId>"). ` +
+        `Ask the curator to share an updated invite code.`,
+      );
+    }
     this.noteUserGraphChange(contextGraphId, 'asked for'); // Whatever they left before.
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     return withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
@@ -3203,20 +3217,6 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentName: string | undefined,
     curatorPeerId: string,
   ): Promise<JoinRequestDelivery> {
-    if (!curatorPeerId) {
-      // Required: V10 invites carry the curator's libp2p peer-id
-      // (`<cgId>\n<peerId>`). Without it we can't authenticate the
-      // returning `join-approved` / `join-rejected` notification —
-      // caching arbitrary broadcast acceptors as trusted decision
-      // senders is a security hole (any peer that ack'd the broadcast
-      // could later forge a decision message). Fail fast at the entry
-      // point with a clear error so the UI can surface it to the user.
-      throw new Error(
-        `forwardJoinRequest requires curatorPeerId. ` +
-        `The invite code must include the curator's peer id (V10 format: "<cgId>\\n<peerId>"). ` +
-        `Ask the curator to share an updated invite code.`,
-      );
-    }
     const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, manualJoinRequest);
     return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, start));
   }

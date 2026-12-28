@@ -14,6 +14,20 @@ import {
   subscribeAndLook, unconditionally, withoutChain, withoutRejectedGeneration,
 } from './_helpers/listed-member-nodes.js';
 
+/** How many tasks wait for the lock of an approval: they asked for it, and have not begun. */
+const approvalLock = vi.hoisted(() => ({ waiting: 0 }));
+vi.mock('../src/requester-join-locks.js', async (importOriginal) => {
+  const locks = await importOriginal<typeof import('../src/requester-join-locks.js')>();
+  const withJoinApprovalLock: typeof locks.withJoinApprovalLock = (agent, key, task) => {
+    approvalLock.waiting += 1;
+    return locks.withJoinApprovalLock(agent, key, () => {
+      approvalLock.waiting -= 1;
+      return task();
+    });
+  };
+  return { ...locks, withJoinApprovalLock };
+});
+
 stopNodesAfterEach();
 
 describe('the requests of a join the node does by itself, and the decisions on them', () => {
@@ -484,14 +498,21 @@ describe('the requests of a join the node does by itself, and the decisions on t
     const rejections = rejectionsTold(agent);
     const persist = agent.persistJoinApprovalStateStrict.bind(agent);
     const decide = agent.decideRequesterJoinRequest.bind(agent);
+    let goOn!: () => void;
     const recorded = new Promise<void>((resolve) => {
       vi.spyOn(agent, 'decideRequesterJoinRequest').mockImplementationOnce(async (...args) => {
         const decision = await decide(...args);
-        resolve();
-        await sleep(100);
+        await new Promise<void>((release) => { goOn = release; resolve(); });
         return decision;
       });
     });
+    const theRequestWaits = async () => {
+      await vi.waitFor(() => expect(approvalLock.waiting).toBe(1), { timeout: 10_000 });
+      await sleep(0); // By now it would have a lock that nobody holds.
+      expect(approvalLock.waiting).toBe(1);
+      expect(await joinState(agent, graph, address)).toMatchObject({ status: 'approved' });
+      expect(answered).not.toHaveBeenCalled();
+    };
     let finish!: () => void;
     const storing = vi.spyOn(agent, 'persistJoinApprovalStateStrict').mockImplementationOnce(async (...args) => {
       await new Promise<void>((resolve) => { finish = resolve; });
@@ -520,10 +541,10 @@ describe('the requests of a join the node does by itself, and the decisions on t
     const answered = vi.fn();
     const asking = ask().finally(answered);
     if (isRefused) expect(await answerOf(refused)).toBe(false);
+    await theRequestWaits(); // The approval is on record.
+    goOn();
     await vi.waitFor(() => expect(storing).toHaveBeenCalled());
-    await sleep(100);
-    expect(await joinState(agent, graph, address)).toMatchObject({ status: 'approved' });
-    expect(answered).not.toHaveBeenCalled();
+    await theRequestWaits(); // What goes with it is being stored.
     finish();
     expect(await asking).toEqual(answer);
     expect(sent).toHaveBeenCalledTimes(isRefused || then === 'cannot be stored' ? 1 : 0);
