@@ -2,8 +2,8 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { ExactAssetEncodedExportLease } from './exact-asset-export-cache.js';
 
-/** Not at this moment, so the next check asks again. Or started, with the I/O that may still go on. */
-type Publication = 'later' | { readonly pending?: Promise<void> };
+/** Not at this moment, so the next check asks again. Or finished. Or started, with the I/O that still goes on. */
+export type Publication = 'later' | 'done' | { readonly pending: Promise<void> };
 
 /** Own validation, one-time publication, and response fencing through physical I/O. */
 export function createEncodedResponseLease(
@@ -43,7 +43,7 @@ export function createEncodedResponseLease(
           publication = attempt;
         }
         // Only asynchronous persistence adds a physical I/O boundary.
-        if (publication.pending) { await publication.pending; await validate(); }
+        if (publication !== 'done') { await publication.pending; await validate(); }
         checkBytes();
       } finally { activeFences--; releaseOwner(); }
     },

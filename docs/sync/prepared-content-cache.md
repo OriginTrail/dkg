@@ -47,7 +47,8 @@ bounds, absolute retention age and manifest-key equality validate the disk
 copy before use. The asset's metadata is read again before and after sending, and
 any change to it ends the transfer. A changed version or any changed metadata
 selects a different key. A request that begins while the source is being written
-neither reuses nor saves a prepared copy, and no save is started during such a write.
+neither reuses nor saves a prepared copy. A copy from disk is not used either when
+a write began while it was read and still goes on, and no save is started then.
 
 The store's write revisions do not end a transfer by themselves, because they also
 move with writes that have nothing to do with the asset: another asset published

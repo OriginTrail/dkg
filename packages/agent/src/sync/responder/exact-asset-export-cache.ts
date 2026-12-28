@@ -1,6 +1,7 @@
 import { createEncodedResponseLease } from './encoded-response-lease.js';
+import { captureExactExportSource, type ExactExportSource } from './exact-export-source.js';
 import type { PreparedContentCache } from './prepared-content-cache.js';
-import { EXACT_EXPORT_METADATA_OPERATION, EXACT_EXPORT_PAYLOAD_OPERATION, pause,
+import { EXACT_EXPORT_METADATA_OPERATION, EXACT_EXPORT_PAYLOAD_OPERATION,
   retryExactMetadataAdmission, retryExactPayloadAdmission, type ExactExportReadPriority } from './exact-metadata-admission.js';
 import { assertSafeIri, compareCodePoint, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import {
@@ -41,11 +42,6 @@ const BUILD_RESERVATION_BYTES = 80 * 1024 * 1024;
 const RESPONSE_RESERVATION_BYTES = 96 * 1024 * 1024;
 const METADATA_MAX_ROWS = 128;
 const METADATA_MAX_BYTES = 64 * 1024;
-/**
- * A check looks again when something was written meanwhile, each time after one of these pauses.
- * At the end of a publish the writes follow each other for a few tenths of a second.
- */
-const CURRENT_CHECK_PAUSES_MS = [10, 20, 40, 80, 160, 320, 640];
 const ENCODER = new TextEncoder();
 // Compressed performance copies share the ordinary responder budget. These
 // bounds are local construction limits, never unsigned request allowances.
@@ -148,22 +144,6 @@ interface VerifiedMetadata {
   readonly envelope: ConfirmedGraphKnowledgeAssetMetadataEnvelope;
   readonly metaGraph: string;
   readonly bindings: readonly ResponderAssetMetadataBinding[];
-}
-
-/** The store as a request found it after its first look at the metadata, and what a write since then means for its copy. */
-interface ExportSource {
-  /** Nothing was being written. Otherwise the request uses no copy that was kept, and leaves none. */
-  readonly reusable: boolean;
-  /** The write counters in the key of an encoded copy. Null: the copy is also found after a write. */
-  readonly encodedRevision: string | null;
-  /** Something was written since. */
-  written(): boolean;
-  /** Something is being written at this moment, so no copy is kept now. */
-  writing(): boolean;
-  /** The counters of this moment, for the key of kept rows. Null: none may be used or kept now. */
-  rowSnapshot(): { readonly revision: string; unchanged(): boolean } | null;
-  /** Throws when the request's copy is not current any more. */
-  assertCurrent(): Promise<void>;
 }
 
 interface EncodedEntry {
@@ -383,62 +363,19 @@ export function createBoundedExactAssetExportCache(params: {
       metaGraph: contextGraphMetaGraphUri(request.contextGraphId), bindings: metadata.bindings };
   };
 
-  const sourceRevision = (graph: string, metaGraph: string): { key: string | null; reusable: boolean } => {
-    if (!revisions) return { key: null, reusable: true };
-    const meta = revisions.getWriteRevision(metaGraph);
-    const body = revisions.getWriteRevision(graph);
-    // An indeterminate remote write never proves quiescence. Keep its token
-    // as a local-write fence, but only fresh count/root-verified assertion
-    // bytes may be served: neither row nor encoded caches may replay it.
-    return { key: JSON.stringify([meta.generation, body.generation, meta.stable, body.stable]),
-      reusable: meta.stable && body.stable };
-  };
-  /**
-   * A copy was checked against the root in the asset's metadata. It is current while that
-   * metadata is the same, which is read afresh here, and while the graph is public. The
-   * write counters cannot decide it: they also move when the node publishes another asset
-   * or signs a confirmation. They tell when to ask about the graph again, and whether both
-   * answers belong together: after a write between them, both are asked for once more. An
-   * asset without access settings of its own is asked for every time.
-   */
-  const captureSource = (request: ExactAssetExportRequest, metadata: VerifiedMetadata): ExportSource => {
-    const { checkGraphPublic } = request;
-    const now = () => sourceRevision(request.graph, metadata.metaGraph);
-    const found = now();
-    const written = () => now().key !== found.key;
-    return {
-      reusable: found.reusable,
-      encodedRevision: checkGraphPublic ? null : found.key,
-      written,
-      writing: () => !now().reusable,
-      rowSnapshot() {
-        const { key: revision, reusable } = now();
-        return reusable && revision !== null ? { revision, unchanged: () => now().key === revision } : null;
-      },
-      async assertCurrent() {
-        if (!checkGraphPublic) {
-          // Nobody can say whether the graph is still public, so any write ends the copy.
-          await readProfile(request, metadata.identity);
-          if (written()) throw changed();
-          return;
-        }
-        for (let look = 0; look <= CURRENT_CHECK_PAUSES_MS.length; look += 1) {
-          if (look > 0) await pause(CURRENT_CHECK_PAUSES_MS[look - 1]!, request.signal);
-          const start = now().key;
-          if ((metadata.accessPolicy === 'absent' || start !== found.key) && (await checkGraphPublic()) !== true) throw changed();
-          await readProfile(request, metadata.identity);
-          if (now().key === start) return;
-        }
-        throw changed();
-      },
-    };
-  };
+  const captureSource = (request: ExactAssetExportRequest, metadata: VerifiedMetadata): ExactExportSource => (
+    captureExactExportSource(revisions, {
+      graph: request.graph, metaGraph: metadata.metaGraph, checkGraphPublic: request.checkGraphPublic, signal: request.signal,
+      onlyGraphSaysPublic: metadata.accessPolicy === 'absent',
+      checkMetadata: async () => { await readProfile(request, metadata.identity); }, changed,
+    })
+  );
 
   const lease = (
     entry: ExportEntry,
     keep: boolean,
     request: ExactAssetExportRequest,
-    source: ExportSource,
+    source: ExactExportSource,
     wholePayloadExports: 0 | 1,
   ): ExactAssetExportLease | null => {
     const response = reserveResponseLease(entry, Symbol('exact-export-response'));
@@ -466,7 +403,7 @@ export function createBoundedExactAssetExportCache(params: {
 
   const acquireRows = async (
     request: ExactAssetExportRequest,
-    known?: { readonly metadata: VerifiedMetadata; readonly source: ExportSource },
+    known?: { readonly metadata: VerifiedMetadata; readonly source: ExactExportSource },
   ): Promise<ExactAssetExportLease | null> => {
       const observeStage = (stage: ExactAssetExportStage, started: number): void => {
         observeExactBatch(() => request.onStage?.(stage, performance.now() - started));
@@ -648,11 +585,10 @@ export function createBoundedExactAssetExportCache(params: {
         try {
           const prepared = await params.preparedContentCache.get(diskKey);
           throwIfAborted(request.signal);
-          if (prepared) {
-            if (source.written()) await source.assertCurrent();
+          if (prepared && await source.admitsPreparedCopy()) {
             // Keep the read reservation as response ownership even if memory retention declines.
             const body = prepared.body; // get() transfers ownership; retention below makes its own copy.
-            if (!source.writing()) retainEncoded(key, body, prepared.plainBytes, metadata.identity);
+            retainEncoded(key, body, prepared.plainBytes, metadata.identity);
             const response = createEncodedResponseLease({ metadata: metaBytes, body, plainBytes: prepared.plainBytes,
               identity: metadata.identity, wholePayloadExports: 0, encodingDurationMs: 0 }, {
               assertCurrent: source.assertCurrent,
@@ -715,12 +651,13 @@ export function createBoundedExactAssetExportCache(params: {
         const encoded = createEncodedResponseLease({ metadata: metaBytes, body, plainBytes, identity: rows.identity,
           wholePayloadExports: rows.wholePayloadExports ?? 1, encodingDurationMs }, {
           assertCurrent: () => rows.assertCurrent(), release: () => rows.release(),
-          tryPublish: source.reusable ? () => {
-            if (source.writing()) return 'later';
+          tryPublish: () => {
+            if (!source.canRetainNow()) return 'later';
             retainEncoded(key, body, plainBytes, rows.identity);
             // Disk publication must not alias the caller's mutable response buffer.
-            return { pending: params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes }) };
-          } : undefined,
+            const pending = params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes });
+            return pending ? { pending } : 'done';
+          },
         }, { changed, invalid });
         transferred = true;
         return encoded;

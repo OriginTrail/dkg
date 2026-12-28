@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createEncodedResponseLease } from '../src/sync/responder/encoded-response-lease.js';
+import { createEncodedResponseLease, type Publication } from '../src/sync/responder/encoded-response-lease.js';
 
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
-function fixture(tryPublish?: () => 'later' | { pending?: Promise<void> }) {
+function fixture(tryPublish?: () => Publication) {
   const body = new Uint8Array([1, 2, 3]), metadata = new Uint8Array([4, 5]);
   const ownership = { assertCurrent: vi.fn(async () => {}), release: vi.fn(), ...(tryPublish ? { tryPublish: vi.fn(tryPublish) } : {}) };
   const lease = createEncodedResponseLease({ body, metadata, plainBytes: 3, identity: 'snapshot',
@@ -51,12 +51,12 @@ describe('encoded response finalization ownership', () => {
   it('publishes at the first check that allows it, and only then', async () => {
     const f = fixture(() => 'later');
     await f.lease.assertCurrent(); await f.lease.assertCurrent();
-    f.ownership.tryPublish!.mockReturnValue({});
+    f.ownership.tryPublish!.mockReturnValue('done');
     await f.lease.assertCurrent(); await f.lease.assertCurrent();
-    expect(f.ownership.tryPublish!.mock.results.map(({ value }) => value)).toEqual(['later', 'later', {}]); f.lease.release();
+    expect(f.ownership.tryPublish!.mock.results.map(({ value }) => value)).toEqual(['later', 'later', 'done']); f.lease.release();
   });
   it('does not publish after the initial source fence fails', async () => {
-    const f = fixture(() => ({}));
+    const f = fixture(() => 'done');
     f.ownership.assertCurrent.mockRejectedValueOnce(new Error('source changed'));
     await expect(f.lease.assertCurrent()).rejects.toThrow('source changed');
     expect(f.ownership.tryPublish).not.toHaveBeenCalled(); f.lease.release();
