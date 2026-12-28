@@ -617,7 +617,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       // On the node that created the graph, first the agents that its own list confirms too.
       confirmed = agentsConfirmedByMetadata(meta, onChainId, participantAgents, createdHere);
       if (createdHere && confirmed?.length !== participantAgents.length
-        && !await this.isRegisteredByAnotherWallet(onChainId, curators)) {
+        && !await this.isRegisteredByAnotherWallet(onChainId, curators, options)) {
         confirmed = agentsConfirmedByMetadata(meta, onChainId, participantAgents);
         if (options.wholeRoster && confirmed !== null) confirmed = participantAgents;
       }
@@ -631,10 +631,14 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       : { kind: 'private', onChainId, participantAgents: [...confirmed] };
   }
 
-  /** Whether the chain facts here name an owner that is neither a curator of the graph nor a wallet of this node. */
-  private async isRegisteredByAnotherWallet(this: DKGAgent, onChainId: bigint, curators: readonly string[]): Promise<boolean> {
-    const owner = this.onChainContextGraphFacts.get(onChainId.toString())?.owner;
-    if (owner === undefined || owner === null) return false;
+  /** Whether the registration belongs to neither a curator of the graph nor a wallet of this node, or its owner can't be read. */
+  private async isRegisteredByAnotherWallet(
+    this: DKGAgent, onChainId: bigint, curators: readonly string[], options: { signal?: AbortSignal },
+  ): Promise<boolean> {
+    const id = onChainId.toString();
+    if (!this.onChainContextGraphFacts.get(id)?.owner) await this.readContextGraphStorageIdOnDemand(id, options);
+    const owner = this.onChainContextGraphFacts.get(id)?.owner;
+    if (!owner) return true;
     const { getSignerAddresses } = this.chain as { getSignerAddresses?: () => string[] };
     return !registeredByOneOf(owner, [
       ...curators.map((curator) => curator.replace(/^did:dkg:agent:/u, '')),

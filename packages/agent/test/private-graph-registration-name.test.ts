@@ -404,6 +404,26 @@ describe('a private graph whose name another wallet registered', () => {
     },
   );
 
+  it.each([['can be read', true], ['cannot be read', false]] as const)(
+    'keeps to its own members after a restart with a saved number whose owner is not known and %s', async (_label, readable) => {
+      const chain = new MockChainAdapter();
+      const saved = new SavedRows();
+      const owner = await startNode(chain, saved);
+      const other = await startNode(chain);
+      await shareProfiles(owner, other);
+      const id = `${owner.address}/payroll`;
+      await createPrivate(owner, id);
+      const onChainId = await registerAs(chain, OTHER_WALLET, id, PRIVATE, [other.address, owner.address]);
+      await setOwnFact(owner, id, ON_CHAIN_ID, onChainId);
+      await setOwnFact(owner, id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered');
+      const restarted = await restart(owner, chain, saved);
+      await restarted.agent.rehydrateContextGraphsFromDurableState();
+      if (!readable) vi.spyOn(chain, 'readContextGraphStorageRange').mockRejectedValue(new Error('chain unavailable'));
+      await expect(recipientsOf(restarted, id)).resolves.toEqual([owner.address]);
+      await expect(answersSync(restarted, other, id)).resolves.toBe(false);
+    },
+  );
+
   it('leaves a public graph with its registration, whoever made it', async () => {
     const chain = new MockChainAdapter();
     const owner = await startNode(chain);
