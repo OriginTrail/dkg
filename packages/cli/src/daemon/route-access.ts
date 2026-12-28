@@ -75,8 +75,6 @@ export const ROUTE_ACCESS: readonly RouteAccessRow[] = Object.freeze([
     'GET /api/wallets/balances',
     'GET /api/identity',
     'GET /api/random-sampling/status',
-    'GET /api/slo',
-    'GET /api/diagnostics/backpressure',
     // From this computer only.
     'GET /api/diagnostics/rpc-usage',
     'GET /api/events',
@@ -87,6 +85,19 @@ export const ROUTE_ACCESS: readonly RouteAccessRow[] = Object.freeze([
     'POST /api/register-adapter',
     'POST /api/local-agent-integrations/connect',
   ]),
+  ...operator('read the counters of the node', ['GET /api/slo', 'GET /api/diagnostics/backpressure']),
+  ...operator('read the replication records of the node', [
+    'GET /api/replication/per-cg',
+    'GET /api/replication/timeline',
+    'GET /api/replication/cursors',
+    'GET /api/replication/events',
+  ]),
+  ...operator('list or change the subscriptions and snapshots of the node', [
+    'GET DELETE /api/context-graph/subscriptions',
+    'GET POST /api/context-graph/snapshot-checkpoint',
+    'GET POST /api/context-graph/snapshot-sync',
+  ]),
+  ...operator('retire share jobs', ['GET POST /api/knowledge-assets/swm/share-jobs/:jobId/retire']),
   ...operator('create the node identity', ['POST /api/identity/ensure']),
   ...operator('rewrite node metadata', ['POST /api/random-sampling/backfill-percgid-meta']),
   ...operator('stop the node', ['POST /api/shutdown']),
@@ -103,10 +114,6 @@ export const ROUTE_ACCESS: readonly RouteAccessRow[] = Object.freeze([
     'GET /api/metrics/history',
     'GET /api/relay/stats',
     'GET /api/replication/summary',
-    'GET /api/replication/per-cg',
-    'GET /api/replication/timeline',
-    'GET /api/replication/cursors',
-    'GET /api/replication/events',
     'GET /api/operation-stats',
     'GET /api/success-rates',
     'GET /api/per-type-stats',
@@ -203,7 +210,6 @@ export const ROUTE_ACCESS: readonly RouteAccessRow[] = Object.freeze([
   ...rows('graphRead',
     'GET /api/context-graph/list',
     'GET /api/context-graph/exists',
-    'GET /api/context-graph/subscriptions',
     'GET /api/context-graph/:id/members',
     'GET /api/context-graph/:id/authority',
     'GET /api/context-graph/:id/participants',
@@ -219,9 +225,6 @@ export const ROUTE_ACCESS: readonly RouteAccessRow[] = Object.freeze([
     'POST /api/context-graph/register',
     'POST /api/context-graph/invite',
     'POST /api/context-graph/rename',
-    'DELETE /api/context-graph/subscriptions',
-    'GET POST /api/context-graph/snapshot-checkpoint',
-    'GET POST /api/context-graph/snapshot-sync',
     'POST /api/context-graph/:id/add-participant',
     'POST /api/context-graph/:id/remove-participant',
     'PUT /api/context-graph/:id/join-policy',
@@ -301,7 +304,6 @@ export const ROUTE_ACCESS: readonly RouteAccessRow[] = Object.freeze([
     'DELETE /api/knowledge-assets/swm/share-jobs/:jobId',
     'POST /api/knowledge-assets/swm/share-jobs/:jobId/recover',
     'POST /api/knowledge-assets/swm/share-jobs/:jobId/clear',
-    'GET POST /api/knowledge-assets/swm/share-jobs/:jobId/retire',
     'POST /api/knowledge-assets',
     // Retired; the route names the ones to use instead.
     'POST /api/knowledge-assets/publish',
@@ -441,7 +443,9 @@ export const ROUTE_ACCESS: readonly RouteAccessRow[] = Object.freeze([
 type RowOf = (method: string | undefined, path: string) => RouteAccessRow | undefined;
 interface PathPattern { readonly segments: readonly string[]; readonly open: boolean; readonly row: RouteAccessRow }
 
-function fits({ segments, open }: PathPattern, asked: readonly string[]): boolean {
+/** Whether a path has the segments of a pattern; a slash at the end makes no difference. */
+function fits({ segments, open }: PathPattern, path: readonly string[]): boolean {
+  const asked = !open && path.at(-1) === '' ? path.slice(0, -1) : path;
   if (open ? asked.length <= segments.length : asked.length !== segments.length) return false;
   return segments.every((segment, i) => (segment.startsWith(':') ? asked[i] !== '' : segment === asked[i]));
 }

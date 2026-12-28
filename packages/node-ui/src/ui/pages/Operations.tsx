@@ -227,11 +227,12 @@ function ReplicationTab() {
   const periodMs = periodToMs(period);
 
   const { data: summary, refreshing: summaryRefreshing } = useViewFetch(readReplicationSummary, [periodMs], 5_000);
-  const { data: perCgData, refreshing: perCgDataRefreshing } = useViewFetch(readReplicationPerCg, [periodMs], 5_000);
+  const { data: perCgData, forbidden, refreshing: perCgDataRefreshing } = useViewFetch(readReplicationPerCg, [periodMs], 5_000);
   const { data: cursorsData, refreshing: cursorsDataRefreshing } = useViewFetch(readReplicationCursors, [], 5_000);
   const { data: timelineData, refreshing: timelineDataRefreshing } = useViewFetch(readTimeline, [periodMs, selectedCg], 5_000);
   const { data: eventsData, refreshing: eventsDataRefreshing } = useViewFetch(readEvents, [selectedCg], 5_000);
 
+  if (forbidden) return operatorOnly;
   const perCg: ReplicationPerCgRow[] = perCgData?.rows ?? [];
   const cursors = cursorsData?.cursors ?? [];
   const buckets = (timelineData?.buckets ?? []).map((b) => ({ ...b, t: formatTime(b.bucket) }));

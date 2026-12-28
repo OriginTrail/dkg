@@ -1067,7 +1067,7 @@ export class DkgClient {
   }
 
   /**
-   * Node status: peer ID, connected peers, multiaddrs, wallet addresses.
+   * Node status: peer ID, connected peers, multiaddrs.
    * Wraps `GET /api/status` (the same endpoint the OpenClaw adapter calls
    * at `getFullStatus`).
    */

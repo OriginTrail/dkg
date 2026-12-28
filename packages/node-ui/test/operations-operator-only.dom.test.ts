@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   fetchOperationsWithPhases: vi.fn(),
   fetchErrorHotspots: vi.fn(),
   fetchNodeLog: vi.fn(),
+  fetchReplicationPerCg: vi.fn(),
 }));
 vi.mock('../src/ui/api.js', async (original) => ({
   ...(await original<typeof import('../src/ui/api.js')>()),
@@ -17,6 +18,9 @@ vi.mock('../src/ui/api.js', async (original) => ({
   fetchStatus: vi.fn(async () => ({})),
   fetchSuccessRates: vi.fn(async () => ({ rates: [] })),
   fetchPerTypeStats: vi.fn(async () => ({ buckets: [], types: [], series: {} })),
+  fetchReplicationSummary: vi.fn(async () => ({})),
+  fetchReplicationCursors: vi.fn(async () => ({ cursors: [] })),
+  fetchReplicationTimeline: vi.fn(async () => ({ buckets: [] })),
 }));
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -49,6 +53,7 @@ async function open(tab: string) {
 const TABS = [
   ['All operations', mocks.fetchOperationsWithPhases, { operations: [], total: 0 }, 'No operations recorded'],
   ['Errors', mocks.fetchErrorHotspots, { hotspots: [] }, 'No errors in this period'],
+  ['Replication', mocks.fetchReplicationPerCg, { rows: [] }, 'No activity in this period'],
   ['Logs', mocks.fetchNodeLog, { lines: [], totalSize: 0 }, 'No log lines found'],
 ] as const;
 

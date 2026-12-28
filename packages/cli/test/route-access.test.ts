@@ -136,6 +136,9 @@ describe('operator rows', () => {
     ['GET', '/api/operations'], ['GET', '/api/operations/op-1'], ['GET', '/api/failed-operations'], ['GET', '/api/error-hotspots'],
     ['GET', '/api/query-history'], ['GET', '/api/saved-queries'], ['DELETE', '/api/saved-queries/1'],
     ['GET', '/api/operational-wallets'], ['GET', '/api/integrations'], ['POST', '/api/context-graph/recover-shared-memory'],
+    ['GET', '/api/slo'], ['GET', '/api/diagnostics/backpressure'], ['GET', '/api/replication/events'],
+    ['GET', '/api/context-graph/subscriptions'], ['DELETE', '/api/context-graph/subscriptions'],
+    ['POST', '/api/context-graph/snapshot-sync'], ['GET', '/api/knowledge-assets/swm/share-jobs/x/retire'],
     ['POST', '/api/shutdown'], ['POST', '/api/publisher/cancel'], ['GET', '/api/marketplace/keys'],
   ])('include %s %s', (method, path) => {
     expect(routeAccessRow(method, path)?.access).toBe('operator');
@@ -202,6 +205,15 @@ describe('a route without a row', () => {
       }
       expect(plugin.handle).toHaveBeenCalledTimes(3);
     });
+  });
+
+  it.each([
+    ['GET', '/api/knowledge-assets/a/', '/api/knowledge-assets/:name'],
+    ['GET', '/api/knowledge-assets/a/wm/', '/api/knowledge-assets/:name/wm'],
+    ['POST', '/api/knowledge-assets/a/vm/repair-descriptor/', '/api/knowledge-assets/:name/vm/repair-descriptor'],
+    ['GET', '/ui/', '/ui/*'],
+  ])('has the row of the same path without a slash at the end: %s %s', (method, path, row) => {
+    expect(routeAccessRow(method, path)?.path).toBe(row);
   });
 
   it.each(['/api/shutdown/', '/api//shutdown', '/api/knowledge-assets/a//vm/publish', '/api/knowledge-assets/a/vm/publish/more', '/api/operations/'])(

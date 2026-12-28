@@ -43,8 +43,8 @@ export function registerHealthTools(
     {
       title: 'DKG Node Status',
       description:
-        'Show DKG node status: peer ID, connected peers, multiaddrs, ' +
-        'and wallet addresses. Call this to verify the daemon is ' +
+        'Show DKG node status: peer ID, connected peers and ' +
+        'multiaddrs. Call this to verify the daemon is ' +
         'running and to diagnose connectivity issues.',
       inputSchema: {},
     },
