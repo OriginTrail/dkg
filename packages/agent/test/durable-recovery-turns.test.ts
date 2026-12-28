@@ -595,7 +595,7 @@ describe('durable recovery under local backpressure', () => {
       const eligible = vi.fn<() => boolean | Promise<boolean>>(() => false);
       const node = oneSlotNode({ g: ['done'] }, { catalog: eligible });
       node.takeSlot();
-      expect((await node.run('g', [PEERS[0]])).outcome).toBe('deferred');
+      expect((await node.run('g', [PEERS[1]])).outcome).toBe('deferred');
       for (const gate of gates) eligible.mockReturnValueOnce(gate.promise);
       const callers = [node.run('g', [PEERS[1]]), node.run('g', [PEERS[0]])];
       for (const index of order) {
@@ -608,7 +608,7 @@ describe('durable recovery under local backpressure', () => {
       node.advance(1_000);
       await node.release('g');
       await settle(() => node.ran.length === 1);
-      expect(node.attempts.map(a => a.peerId)).toEqual([PEERS[0], PEERS[0]]);
+      expect(node.attempts.map(a => a.peerId)).toEqual([PEERS[1], PEERS[0]]);
     });
 
   it('joins recovery when the queued owner starts during a foreground eligibility read', async () => {
