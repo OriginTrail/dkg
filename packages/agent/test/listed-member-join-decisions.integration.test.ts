@@ -202,9 +202,12 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(held.mock.calls).toEqual([[contextGraphId, member.address, first.requestGeneration]]);
     aMinuteLater();
     forwarded.mockClear();
+    const rejections = rejectionsTold(member.agent);
+    const answered = vi.spyOn(member.agent, 'handleJoinRequestOutboxResponse');
+    // The curator's node gives no answer just then, so the request that the node sends again is queued.
+    const unanswered = by === 'node' && vi.spyOn(curator.agent, 'processIncomingJoinRequest')
+      .mockRejectedValue(Object.assign(new Error('busy'), { name: 'RetryableJoinAdmissionError' }));
     if (by === 'node') {
-      // The curator's node is out of reach just then, so the request waits for it.
-      vi.spyOn(messengerOf(member.agent), 'sendReliable').mockResolvedValueOnce({ delivered: false, error: 'out of reach' });
       member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
       expect(await answerOf(forwarded)).toEqual({ kind: 'sent' });
       expect(requests()).toMatchObject([{ answer: { delivered: true } }, { answer: { delivered: false } }]);
@@ -221,7 +224,19 @@ describe('the requests of a join the node does by itself, and the decisions on t
 
     await notify(contextGraphId, member.address, first.requestGeneration);
     expect(await state()).toEqual(by === 'node' ? { ...second, status: 'rejected' } : second);
-    if (by === 'user') return;
+    expect(rejections()).toHaveLength(by === 'node' ? 1 : 0);
+    if (!unanswered) return;
+    // The queued copy is that same request. It still arrives, and its answer changes nothing.
+    unanswered.mockRestore();
+    expect(answered).not.toHaveBeenCalled();
+    await messengerOf(member.agent).processOutboxTick(Date.now() + 60 * 60_000); // However often the node tried meanwhile.
+    expect(await answerOf(answered)).toBeUndefined();
+    expect(answered.mock.calls.map(([{ requestPayload, response }]) => [decoded(requestPayload), decoded(response)])).toEqual([[
+      expect.objectContaining({ contextGraphId, requestGeneration: first.requestGeneration }),
+      expect.objectContaining({ ok: false, rejectedGeneration: first.requestGeneration }),
+    ]]);
+    expect(await state()).toEqual({ ...second, status: 'rejected' });
+    expect(rejections()).toHaveLength(1);
     // It is final for the node.
     await subscribeAndLook(
       member.agent, contextGraphId, onChainId, { kind: 'listed', agents: [member.address] }, 'rejected the join request',
