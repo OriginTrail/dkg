@@ -564,11 +564,14 @@ When the daemon is running, it exposes a local HTTP API (default: `http://localh
 - `POST /api/query`, `POST /api/query-remote` — SPARQL querying
 - `POST /api/endorse`, `POST /api/verify`, `POST /api/update` — Verifiable Memory trust operations
 - `GET /api/peers`, `GET /api/connections`, `GET /api/agents` — network introspection
-- `GET /api/wallets/balances`, `GET /api/chain/rpc-health` — wallet and chain health
+- `GET /api/wallets/balances`, `GET /api/chain/rpc-health` — wallet and chain health (wallet addresses and RPC endpoints with the node-admin token)
+- `GET /api/operations`, `GET /api/failed-operations`, `GET /api/error-hotspots`, `GET /api/query-history`, `/api/saved-queries` — operation and query records (node-admin token)
 - `GET /api/diagnostics/backpressure` — node-admin scheduler pressure snapshot
 - `POST /api/diagnostics/cpu-profile` — node-admin CPU profile of the daemon's main thread, written to `<DKG home>/diagnostics` ([Troubleshooting](../../docs/use-dkg/troubleshooting.md#slow-or-stalled-node-record-a-cpu-profile))
 - `POST /api/knowledge-assets/{name}/swm/share-async`, `GET /api/knowledge-assets/swm/share-jobs`, `GET /api/publisher/jobs`, `GET /api/publisher/stats` — async share and publish queues (client contract: [Async Share and Publish Jobs](../../docs/build/async-jobs.md); paging: [Listing async jobs](../../docs/references/api.md#listing-async-jobs))
 - `GET /api/events` — Server-Sent Events stream for real-time notifications
+
+Who may call a route is in one table, `src/daemon/route-access.ts`. A new route needs a row there: without one it answers only the node operator. Route plugins check their callers themselves.
 
 `GET /api/info` retains its legacy `chain.rpcUrl`, `chain.rpcUrls`, and
 `chain.hubAddress` keys for response-shape compatibility. RPC endpoint values
