@@ -1,8 +1,8 @@
 import { createEncodedResponseLease } from './encoded-response-lease.js';
 import type { PreparedContentCache } from './prepared-content-cache.js';
-import { EXACT_EXPORT_METADATA_OPERATION, EXACT_EXPORT_PAYLOAD_OPERATION,
+import { EXACT_EXPORT_METADATA_OPERATION, EXACT_EXPORT_PAYLOAD_OPERATION, pause,
   retryExactMetadataAdmission, retryExactPayloadAdmission, type ExactExportReadPriority } from './exact-metadata-admission.js';
-import { assertSafeIri, compareCodePoint } from '@origintrail-official/dkg-core';
+import { assertSafeIri, compareCodePoint, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import {
   StoreResponseTooLargeError,
   ExactGraphReadError,
@@ -41,8 +41,11 @@ const BUILD_RESERVATION_BYTES = 80 * 1024 * 1024;
 const RESPONSE_RESERVATION_BYTES = 96 * 1024 * 1024;
 const METADATA_MAX_ROWS = 128;
 const METADATA_MAX_BYTES = 64 * 1024;
-/** How often a check looks at the graph and the asset, at most. It looks again when something was written meanwhile. */
-const CURRENT_CHECK_MAX_LOOKS = 5;
+/**
+ * A check looks again when something was written meanwhile, each time after one of these pauses.
+ * At the end of a publish the writes follow each other for a few tenths of a second.
+ */
+const CURRENT_CHECK_PAUSES_MS = [10, 20, 40, 80, 160, 320, 640];
 const ENCODER = new TextEncoder();
 // Compressed performance copies share the ordinary responder budget. These
 // bounds are local construction limits, never unsigned request allowances.
@@ -95,13 +98,13 @@ export interface ExactAssetExportRequest {
   /** Request-scoped bounded reason; never exposes a selector or budget key. */
   readonly onFallback?: (reason: ExactAssetExportFallbackReason, budgetReason?: SyncRowSnapshotBudgetError['reason']) => unknown;
   /**
-   * Trusted local authority read for legacy metadata with no KA accessPolicy.
-   * Absence stays strict by default. Every metadata fence reads authority again;
-   * explicit policy or private commitments can never use this exception.
-   * A fence also asks when the store was written meanwhile. Without somebody
-   * to ask, any write to the graph's metadata or to the asset ends the lease.
+   * Trusted local authority read: is the graph public? It decides two things.
+   * Legacy metadata with no KA accessPolicy is served only with it, and every
+   * fence reads it again; explicit policy or private commitments can never use
+   * this exception. And a write to the graph's metadata or to the asset makes
+   * the fence ask and look again. Without it, any such write ends the lease.
    */
-  readonly authorizeMissingAccessPolicy?: () => Promise<boolean>;
+  readonly checkGraphPublic?: () => Promise<boolean>;
 }
 
 /** Encoded exports derive graph/count/identity from their own bounded metadata read. */
@@ -154,6 +157,14 @@ interface SourceRevision {
   readonly reusable: boolean;
 }
 
+/** The store when a request began, and what a write after that means for the copies. */
+interface ExportSource extends SourceRevision {
+  /** With somebody to ask, a write is a reason to look again. Otherwise it ends the copy. */
+  readonly checkGraphPublic: ExactAssetExportRequest['checkGraphPublic'];
+  /** The counters in the key of an encoded copy. Null: the copy is also found after a write. */
+  readonly encodedRevision: string | null;
+}
+
 interface EncodedEntry {
   readonly id: symbol;
   readonly key: string;
@@ -165,8 +176,6 @@ interface EncodedEntry {
   lastUsedAt: number;
   active: number;
 }
-
-const metaGraphOf = (request: { contextGraphId: string }): string => `did:dkg:context-graph:${request.contextGraphId}/_meta`;
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
   if (!signal?.aborted) return;
@@ -309,7 +318,7 @@ export function createBoundedExactAssetExportCache(params: {
     expectedIdentity?: string,
   ): Promise<ResponderAssetMetadata | null> => {
     throwIfAborted(request.signal);
-    const metaGraph = metaGraphOf(request);
+    const metaGraph = contextGraphMetaGraphUri(request.contextGraphId);
     let result;
     try { result = await retryExactMetadataAdmission(() => store.query(`
       SELECT ?predicate ?object WHERE {
@@ -358,7 +367,7 @@ export function createBoundedExactAssetExportCache(params: {
     }
     if (metadata.accessPolicy !== 'public') {
       if (metadata.accessPolicy !== 'absent' || parsed.envelope.privateTripleCount !== 0
-        || !request.authorizeMissingAccessPolicy || (await request.authorizeMissingAccessPolicy()) !== true) {
+        || !request.checkGraphPublic || (await request.checkGraphPublic()) !== true) {
         return refuse('non-public', request);
       }
       // Authorization is mandatory control flow, never an observation. Its
@@ -369,7 +378,8 @@ export function createBoundedExactAssetExportCache(params: {
     if (expected && (parsed.envelope.assertionGraph !== expected.graph || parsed.envelope.publicTripleCount !== expected.expectedRows)) {
       throw changed();
     }
-    return { identity, accessPolicy: metadata.accessPolicy, envelope: parsed.envelope, metaGraph: metaGraphOf(request), bindings: metadata.bindings };
+    return { identity, accessPolicy: metadata.accessPolicy, envelope: parsed.envelope,
+      metaGraph: contextGraphMetaGraphUri(request.contextGraphId), bindings: metadata.bindings };
   };
 
   const sourceRevision = (graph: string, metaGraph: string): SourceRevision => {
@@ -382,6 +392,11 @@ export function createBoundedExactAssetExportCache(params: {
     return { metaGraph, key: JSON.stringify([meta.generation, body.generation, meta.stable, body.stable]),
       reusable: meta.stable && body.stable };
   };
+  /** The only place that decides what a write means. The key and the fence below go by it. */
+  const captureSource = (request: ExactAssetExportRequest, metaGraph: string): ExportSource => {
+    const { checkGraphPublic } = request, revision = sourceRevision(request.graph, metaGraph);
+    return { ...revision, checkGraphPublic, encodedRevision: checkGraphPublic ? null : revision.key };
+  };
   const writtenSince = (request: ExactAssetExportRequest, source: SourceRevision): boolean => (
     sourceRevision(request.graph, source.metaGraph).key !== source.key
   );
@@ -391,15 +406,20 @@ export function createBoundedExactAssetExportCache(params: {
    * write counters cannot decide it: they also move when the node publishes another asset
    * or signs a confirmation. They tell when to ask about the graph again, and whether both
    * answers belong together: after a write between them, both are asked for once more. An
-   * asset without access settings of its own is asked for every time. A caller that has
-   * nobody to ask gets the strict rule, where any such write ends the copy.
+   * asset without access settings of its own is asked for every time.
    */
-  const assertSourceCurrent = async (request: ExactAssetExportRequest, metadata: VerifiedMetadata, source: SourceRevision): Promise<void> => {
-    const graphIsPublic = request.authorizeMissingAccessPolicy;
-    for (let look = 1; look <= (graphIsPublic ? CURRENT_CHECK_MAX_LOOKS : 1); look += 1) {
-      const start = graphIsPublic ? sourceRevision(request.graph, source.metaGraph) : source;
-      if (graphIsPublic && (metadata.accessPolicy === 'absent' || start.key !== source.key)
-        && (await graphIsPublic()) !== true) throw changed();
+  const assertSourceCurrent = async (request: ExactAssetExportRequest, metadata: VerifiedMetadata, source: ExportSource): Promise<void> => {
+    const { checkGraphPublic } = source;
+    if (!checkGraphPublic) {
+      // Nobody can say whether the graph is still public, so any write ends the copy.
+      await readProfile(request, metadata.identity);
+      if (writtenSince(request, source)) throw changed();
+      return;
+    }
+    for (let look = 0; look <= CURRENT_CHECK_PAUSES_MS.length; look += 1) {
+      if (look > 0) await pause(CURRENT_CHECK_PAUSES_MS[look - 1]!, request.signal);
+      const start = sourceRevision(request.graph, source.metaGraph);
+      if ((metadata.accessPolicy === 'absent' || start.key !== source.key) && (await checkGraphPublic()) !== true) throw changed();
       await readProfile(request, metadata.identity);
       if (!writtenSince(request, start)) return;
     }
@@ -411,7 +431,7 @@ export function createBoundedExactAssetExportCache(params: {
     keep: boolean,
     request: ExactAssetExportRequest,
     metadata: VerifiedMetadata,
-    source: SourceRevision,
+    source: ExportSource,
     wholePayloadExports: 0 | 1,
   ): ExactAssetExportLease | null => {
     const response = reserveResponseLease(entry, Symbol('exact-export-response'));
@@ -452,7 +472,7 @@ export function createBoundedExactAssetExportCache(params: {
       const metadata = knownMetadata ?? await readMetadata(request, request);
       if (!knownMetadata) observeStage('export-metadata-before', stageStarted);
       if (!metadata) return null;
-      const source = sourceRevision(request.graph, metadata.metaGraph);
+      const source = captureSource(request, metadata.metaGraph);
       const { key: revision, reusable } = source;
       const key = JSON.stringify([request.graph, metadata.identity, revision]);
       prune();
@@ -607,10 +627,9 @@ export function createBoundedExactAssetExportCache(params: {
         s: request.assetUal, p: row.predicate, o: row.object, g: metadata.metaGraph,
       }))));
       if (metaBytes.byteLength > EXACT_BATCH_MAX_FRAME_BYTES) return refuse('metadata-profile', request);
-      const source = sourceRevision(request.graph, metadata.metaGraph);
+      const source = captureSource(request, metadata.metaGraph);
       const { reusable } = source;
-      // The key holds the asset's metadata, and that is enough where the graph can be asked about: see assertSourceCurrent.
-      const key = encodedKey(request, metadata, request.authorizeMissingAccessPolicy ? null : source.key);
+      const key = encodedKey(request, metadata, source.encodedRevision);
       pruneEncoded();
       // Disk keys exclude process-local write generations. The full confirmed
       // metadata identity selects an immutable assertion across restarts; fresh

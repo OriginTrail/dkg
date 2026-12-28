@@ -1,18 +1,30 @@
 import { exactAssetExportFixture as fixture } from './fixtures/exact-asset-export.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { GraphWriteGenTracker } from '@origintrail-official/dkg-storage';
 import { createBoundedExactAssetExportCache } from '../src/sync/responder/exact-asset-export-cache.js';
 
-afterEach(() => vi.restoreAllMocks());
+// The pauses between two looks are written down and not waited for.
+const pauses = vi.hoisted(() => ({ ms: [] as number[], lasts: 0, during: () => {} }));
+vi.mock('node:timers/promises', async original => {
+  const timers = await original<typeof import('node:timers/promises')>();
+  return { ...timers, setTimeout: (ms: number, value?: unknown, options?: { signal?: AbortSignal }) => {
+    pauses.ms.push(ms);
+    pauses.during();
+    return timers.setTimeout(pauses.lasts, value, options);
+  } };
+});
+
+afterEach(() => { vi.restoreAllMocks(); Object.assign(pauses, { ms: [], lasts: 0, during: () => {} }); });
 
 describe('a prepared copy while the node writes other things', () => {
   const CHANGED = { code: 'SYNC_EXACT_EXPORT_CHANGED' }, ACCESS_POLICY = 'http://dkg.io/ontology/accessPolicy';
   /** The store counts its writes with the tracker of the node's own stores. */
   function writing(rows: number, isPublic: (() => Promise<boolean>) | null = async () => true) {
-    const f = fixture(rows), writes = new GraphWriteGenTracker(), metaGraph = `did:dkg:context-graph:${f.contextGraphId}/_meta`;
+    const f = fixture(rows), writes = new GraphWriteGenTracker(), metaGraph = contextGraphMetaGraphUri(f.contextGraphId);
     Object.assign(f.store, { getWriteRevision: (prefix: string) => writes.getWriteRevision(prefix) });
     const asked = isPublic ? vi.fn(isPublic) : undefined;
-    return { ...f, writes, metaGraph, asked, request: { ...f, ...(asked ? { authorizeMissingAccessPolicy: asked } : {}) },
+    return { ...f, writes, metaGraph, asked, request: { ...f, ...(asked ? { checkGraphPublic: asked } : {}) },
       cache: createBoundedExactAssetExportCache({ store: f.store, budget: f.budget }),
       write: (...graphs: string[]) => writes.recordWrite({ kind: 'graphs', graphs }),
       payloads: () => f.reads.filter(read => read.options?.source?.endsWith('.payload')).length };
@@ -22,6 +34,13 @@ describe('a prepared copy while the node writes other things', () => {
   function afterReads(f: Writing, times: number, act: () => void) {
     const query = f.query.getMockImplementation()!;
     f.query.mockImplementation(async (sparql, options) => { const result = await query(sparql, options); if (times-- > 0) act(); return result; });
+  }
+  /** Prepares the asset for one peer, up to the check at the end. Was its content read for that, or was there a kept copy? */
+  async function prepare(f: Writing): Promise<'read' | 'kept'> {
+    const copy = (await f.cache.acquireEncoded(f.request))!;
+    await copy.assertCurrent();
+    copy.release();
+    return copy.wholePayloadExports === 1 ? 'read' : 'kept';
   }
   // None of these writes changes what the copy holds, and each one moves a counter that covers the asset.
   const UNRELATED: Array<[string, (f: Writing) => void]> = [
@@ -60,14 +79,28 @@ describe('a prepared copy while the node writes other things', () => {
     }
   });
 
-  it('outlasts a write that is still going on, but is not kept for the next peer', async () => {
-    const f = writing(30), first = (await f.cache.acquireEncoded(f.request))!;
+  it.each(['somebody', 'nobody'] as const)('meets a write that is still going on, with %s to ask about the graph', async who => {
+    const f = writing(30, who === 'nobody' ? null : undefined), copy = (await f.cache.acquireEncoded(f.request))!;
+    await copy.assertCurrent();
     f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
-    await first.assertCurrent();
-    const second = (await f.cache.acquireEncoded(f.request))!;
-    await second.assertCurrent();
-    expect(second.wholePayloadExports).toBe(1);
-    first.release(); second.release();
+    if (who === 'nobody') await expect(copy.assertCurrent()).rejects.toMatchObject(CHANGED);
+    else { await copy.assertCurrent(); expect(f.asked).toHaveBeenCalledOnce(); }
+    copy.release();
+  });
+
+  it('is not given to a peer that asks during a write', async () => {
+    const f = writing(30);
+    expect([await prepare(f), await prepare(f)]).toEqual(['read', 'kept']);
+    f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+    expect(await prepare(f)).toBe('read');
+  });
+
+  it('is not kept when it was made during a write', async () => {
+    const f = writing(30), write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+    expect(await prepare(f)).toBe('read');
+    write.settle();
+    expect([await prepare(f), await prepare(f)]).toEqual(['read', 'kept']);
+    expect(f.payloads()).toBe(2);
   });
 
   it.each(['rows', 'encoded'] as const)('is finished as %s although something is written during the first reads', async kind => {
@@ -80,14 +113,26 @@ describe('a prepared copy while the node writes other things', () => {
     expect(f.budget.stats().snapshots).toBe(kind === 'rows' ? 0 : 1); // Rows are only found again while nothing was written.
   });
 
-  it.each([[0, 0], [1, 1], [4, 4], [5, 4]])('looks again after a write during each of %i looks, five times at most', async (writes, questions) => {
+  it.each([[0, 0], [1, 1], [7, 7], [8, 7]])('looks again after a write during each of %i looks, eight times at most', async (writes, questions) => {
     const f = writing(30), copy = (await f.cache.acquireEncoded(f.request))!;
     f.reads.length = 0;
     afterReads(f, writes, () => f.write(f.metaGraph));
-    if (writes < 5) await copy.assertCurrent();
+    if (writes < 8) await copy.assertCurrent();
     else await expect(copy.assertCurrent()).rejects.toMatchObject(CHANGED);
-    expect(f.reads).toHaveLength(Math.min(writes + 1, 5));
+    expect(f.reads).toHaveLength(Math.min(writes + 1, 8));
     expect(f.asked).toHaveBeenCalledTimes(questions); // The first look has nothing to ask: nothing was written before it.
+    expect(pauses.ms).toEqual([10, 20, 40, 80, 160, 320, 640].slice(0, writes)); // Each one is longer, so they outlast the end of a publish.
+    copy.release();
+  });
+
+  it('ends a pause when the request is cancelled, and does not look again', async () => {
+    const f = writing(30), stop = new AbortController(), copy = (await f.cache.acquireEncoded({ ...f.request, signal: stop.signal }))!;
+    f.reads.length = 0;
+    afterReads(f, 1, () => f.write(f.metaGraph));
+    pauses.lasts = 600_000;
+    pauses.during = () => { setImmediate(() => stop.abort(new Error('the peer has gone'))); };
+    await expect(copy.assertCurrent()).rejects.toThrow('the peer has gone');
+    expect(f.reads).toHaveLength(1);
     copy.release();
   });
 
@@ -147,7 +192,7 @@ describe('a prepared copy while the node writes other things', () => {
   it('asks for each peer by itself, also about a copy that was kept', async () => {
     const f = writing(30), first = (await f.cache.acquireEncoded(f.request))!;
     await first.assertCurrent();
-    const no = vi.fn(async () => false), second = (await f.cache.acquireEncoded({ ...f.request, authorizeMissingAccessPolicy: no }))!;
+    const no = vi.fn(async () => false), second = (await f.cache.acquireEncoded({ ...f.request, checkGraphPublic: no }))!;
     expect(second.wholePayloadExports).toBe(0);
     f.write(f.metaGraph);
     await expect(second.assertCurrent()).rejects.toMatchObject(CHANGED);

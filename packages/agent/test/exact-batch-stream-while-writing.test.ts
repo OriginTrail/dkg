@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { GraphWriteGenTracker } from '@origintrail-official/dkg-storage';
 import { EXACT_BATCH_FRAME_KIND as K } from '../src/sync/exact-batch-stream-contract.js';
 import { duplex, fixture, run } from './fixtures/exact-batch-stream.js';
@@ -8,7 +9,7 @@ describe('a node that goes on writing while it sends', () => {
   const writing = async (assets: number) => {
     const writes = new GraphWriteGenTracker(), f = await fixture(assets, 20, prefix => writes.getWriteRevision(prefix));
     return { f, write: () => { writes.recordWrite({ kind: 'all' });
-      writes.recordWrite({ kind: 'graphs', graphs: [`did:dkg:context-graph:${f.contextGraphId}/_meta`] }); } };
+      writes.recordWrite({ kind: 'graphs', graphs: [contextGraphMetaGraphUri(f.contextGraphId)] }); } };
   };
 
   it('delivers the whole batch and prepares each asset once', async () => {
@@ -25,6 +26,22 @@ describe('a node that goes on writing while it sends', () => {
       expect(f.exportCache.stats().exports).toBe(6);
       const { maxRows, maxBytesEstimate } = f.resources.snapshotBudget.limits();
       expect(f.resources.snapshotBudget.headroom()).toEqual({ maxRows, maxBytesEstimate }); // No copy is held any more.
+    } finally { wire.abort(); await f.close(); }
+  });
+
+  it('delivers the whole batch at the end of a publish, when one write follows the other', async () => {
+    const { f, write } = await writing(3);
+    let publishEnds = 0;
+    const wire = duplex(f.receiver.assetUals, frame => {
+      if (frame.kind === K.DATA && frame.assetIndex === 1) publishEnds = performance.now() + 200;
+      return frame;
+    });
+    const query = f.store.query.bind(f.store); // Until then something is written during each read.
+    f.store.query = async (...input: Parameters<typeof query>) => { const result = await query(...input); if (performance.now() < publishEnds) write(); return result; };
+    try {
+      await run(f, wire);
+      expect(performance.now()).toBeGreaterThan(publishEnds);
+      expect(f.applied).toEqual(f.receiver.assetUals);
     } finally { wire.abort(); await f.close(); }
   });
 
