@@ -17,8 +17,6 @@ interface NamedAsset { contextGraphId: string; name: string; agentAddress: strin
 
 interface PublishHost {
   store: TripleStore; writeLocks: Map<string, Promise<void>>; stampPublishedLifecycle: PublishedNamedKaVmLifecycleWriter;
-  /** Drops what the node keeps about transactions for this content: none is open any more. */
-  forgetTransactions: (kaUal: string, merkleRoot: string) => Promise<void>;
 }
 
 const lifecycleKey = ({ contextGraphId, name, agentAddress, subGraphName }: NamedAsset) =>
@@ -26,14 +24,20 @@ const lifecycleKey = ({ contextGraphId, name, agentAddress, subGraphName }: Name
 
 /**
  * Run the last step of a publish that the chain confirmed, when the node stopped before it or its store was too busy:
- * mark the asset as published. Returns whether it did. Otherwise nothing is written.
+ * mark the asset as published. Returns whether it did. Otherwise nothing is written. `forgetTransactions` drops what the
+ * node keeps about transactions for this content: none is open any more.
  */
-export async function finishConfirmedPublish(host: PublishHost, asset: NamedAsset): Promise<boolean> {
+export async function finishConfirmedPublish(
+  host: PublishHost & { forgetTransactions(kaUal: string, merkleRoot: string): Promise<void> }, asset: NamedAsset,
+): Promise<boolean> {
   return withKeyedLocks(host.writeLocks, [lifecycleKey(asset)], async () => {
     const record = await readRecord(host.store, asset);
     if (record.only('state') !== 'promoted') return false;
     const confirmed = await readConfirmed(host.store, asset, record);
-    return confirmed !== undefined && confirmed.isShare && markAsPublished(host, asset, confirmed.version);
+    if (!confirmed?.isShare || !await markAsPublished(host, asset, confirmed.version)) return false;
+    // The asset is marked, so this must not fail it. What stays is dropped by the timer.
+    await host.forgetTransactions(confirmed.version.publishedUal, confirmed.version.merkleRoot).catch(() => undefined);
+    return true;
   });
 }
 
@@ -42,10 +46,11 @@ export async function finishConfirmedPublish(host: PublishHost, asset: NamedAsse
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
  * A publish that runs on this node records its own result, and must not find the lock taken for this. So does one whose
- * wait ended, which still has more to do than this: its transaction is kept until then.
+ * wait has ended, as long as its transaction can still be mined: it has more to do than this. When it was not that
+ * transaction, whoever finds out comes back here. What is kept of it stays.
  */
 export async function recordPublishElsewhere(
-  host: PublishHost & { readonly publisher: object; hasOpenTransaction(kaUal: string): Promise<boolean> }, asset: NamedAsset,
+  host: PublishHost & { readonly publisher: object; isPublishOpen(kaUal: string): Promise<boolean> }, asset: NamedAsset,
 ): Promise<void> {
   const key = lifecycleKey(asset);
   if (isVmPublishRunning(host.publisher, key)) return;
@@ -53,7 +58,7 @@ export async function recordPublishElsewhere(
     if (isVmPublishRunning(host.publisher, key)) return;
     const record = await readRecord(host.store, asset);
     const confirmed = await readConfirmed(host.store, asset, record);
-    if (!confirmed || await host.hasOpenTransaction(confirmed.version.publishedUal)) return;
+    if (!confirmed || await host.isPublishOpen(confirmed.version.publishedUal)) return;
     if (confirmed.isShare) await markAsPublished(host, asset, confirmed.version);
     else if (!confirmed.isNamed) await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
   });
@@ -63,7 +68,7 @@ export async function recordPublishElsewhere(
 async function markAsPublished(
   host: PublishHost, { contextGraphId, name, agentAddress, subGraphName }: NamedAsset, version: ConfirmedVersion,
 ): Promise<boolean> {
-  const { scope, publishedUal, merkleRoot } = version;
+  const { scope } = version;
   const sharedCopy = assertSafeIri(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, scope, subGraphName));
   const resident = await host.store.query(`ASK { GRAPH <${sharedCopy}> { ?s ?p ?o } }`, { source: 'agent.finishConfirmedPublish.sharedCopy' });
   if (resident.type !== 'boolean' || resident.value) return false;
@@ -73,8 +78,6 @@ async function markAsPublished(
     predicate: SWM_SHARE_COMPLETE_PRED,
   });
   await host.stampPublishedLifecycle(version);
-  // The asset is marked, so this must not fail it. What stays is dropped by the timer.
-  await host.forgetTransactions(publishedUal, merkleRoot).catch(() => undefined);
   return true;
 }
 

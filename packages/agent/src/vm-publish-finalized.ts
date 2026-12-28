@@ -5,7 +5,7 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { forgetUnconfirmedPublishes, hasUnconfirmedPublish, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
+import { HOLD_BACK_PENDING_MS, forgetUnconfirmedPublishes, onePublishAtATime, publishKeepingTransactions, readOtherPublishes, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
@@ -24,23 +24,27 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
   /** Mark an asset, by default one of the default agent, as published when the chain confirmed it and only that step is missing. */
   async finishConfirmedPublish(this: DKGAgent, contextGraphId: string, name: string, owner?: { agentAddress: string; subGraphName?: string }): Promise<boolean> {
     return finishConfirmedPublish(
-      this.confirmedPublishHost(),
+      { ...this.confirmedPublishHost(), forgetTransactions: (kaUal, merkleRoot) => forgetUnconfirmedPublishes(this, kaUal, merkleRoot) },
       { contextGraphId, name, agentAddress: owner?.agentAddress ?? this.defaultAgentAddress ?? this.peerId, subGraphName: owner?.subGraphName },
     );
   }
 
   private confirmedPublishHost(this: DKGAgent) {
-    return {
-      store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter,
-      forgetTransactions: (kaUal: string, merkleRoot: string) => forgetUnconfirmedPublishes(this, kaUal, merkleRoot),
-      hasOpenTransaction: (kaUal: string) => hasUnconfirmedPublish(this.store, kaUal),
-    };
+    return { store: this.store, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter };
   }
 
-  /** Bring this node's records of own assets up to date with what another node has published. What fails now is done with the next sync. */
-  async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>): Promise<void> {
+  /**
+   * Bring this node's records of own assets up to date with what another node has published. What fails now is done with
+   * the next sync. `failedTxHash`: a transaction of this node that did not publish them, although it can still be kept.
+   */
+  async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>, failedTxHash?: string): Promise<void> {
+    const isPublishOpen = async (kaUal: string) => {
+      const { isRunning, sent } = await readOtherPublishes(this, kaUal);
+      return isRunning || sent.some(({ txHash, signedAtMs }) => txHash !== failedTxHash && Date.now() - signedAtMs < HOLD_BACK_PENDING_MS);
+    };
     for (const asset of assets) {
-      await recordPublishElsewhere(this.confirmedPublishHost(), asset).catch((error: unknown) => this.warnNotRecorded(asset.name, error));
+      await recordPublishElsewhere({ ...this.confirmedPublishHost(), publisher: this.publisher, isPublishOpen }, asset)
+        .catch((error: unknown) => this.warnNotRecorded(asset.name, error));
     }
   }
 
@@ -49,9 +53,19 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
    * waiting: it can hold locks of the asset.
    */
   onVersionConfirmed(this: DKGAgent, version: { readonly contextGraphId: string; readonly ual: string }): void {
-    this.workLifetime.track(findOwnAsset(this.store, version, () => this.ownAuthors())
-      .then(asset => asset && this.recordPublishesElsewhere([asset]))
-      .catch((error: unknown) => this.warnNotRecorded(version.ual, error)));
+    this.workLifetime.track(this.recordVersionConfirmed(version));
+  }
+
+  /** Record the version of an own asset that is confirmed in this node's store, if there is one. Never throws. */
+  async recordVersionConfirmed(
+    this: DKGAgent, version: { readonly contextGraphId: string; readonly ual: string }, failedTxHash?: string,
+  ): Promise<void> {
+    try {
+      const asset = await findOwnAsset(this.store, version, () => this.ownAuthors());
+      if (asset) await this.recordPublishesElsewhere([asset], failedTxHash);
+    } catch (error) {
+      this.warnNotRecorded(version.ual, error);
+    }
   }
 
   /** Whose assets are this node's own. */

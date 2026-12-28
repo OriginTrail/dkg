@@ -230,6 +230,32 @@ describe('a first publish whose transaction is mined after the wait for it ended
     expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
   });
 
+  it.each(['is still shared', 'is a draft with other content'])(
+    'is recorded as the publish of another node when its own transaction fails later, while it %s', async (own) => {
+      const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+      const isEdited = own !== 'is still shared';
+      if (isEdited) {
+        await reopen(node);
+        await edit(node);
+      }
+      // The version is on the chain, by another transaction. The one of this node still waits.
+      chain.confirm(sealed);
+      chain.answers.set(txHash, { status: 'pending-mempool' });
+      await reconcile(node, sealed);
+      await settleUnconfirmedPublishes(node.agent);
+      await node.agent['workLifetime'].drain();
+      expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+
+      chain.answers.set(txHash, { status: 'reverted' });
+      await settleUnconfirmedPublishes(node.agent);
+      await node.agent['workLifetime'].drain();
+
+      expect(await records()).toEqual([]);
+      expect(node.send).toHaveBeenCalledOnce();
+      if (isEdited) await expectNextPublishIsUpdate(node, sealed);
+      else await expectRecorded(node, sealed);
+    });
+
   it('is not recorded when the transaction carries other content', async () => {
     const { sealed, ...node } = await timedOutPublish();
     chain.confirm(sealed, new Uint8Array(32).fill(9));
@@ -332,10 +358,13 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await edit(node);
     chain.confirm(sealed);
     await reconcile(node, sealed);
-    // The transaction itself is not found for a while, so the edited content is shared without waiting for it.
+    // The transaction itself is not found for a while, so the edited content is shared without waiting for it. That the
+    // version is here already is not recorded, as when the store is busy.
     chain.answers.delete(txHash);
     later(3 * MINUTE);
+    const record = vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue();
     await sealAndShare(node);
+    record.mockRestore();
     chain.confirm(sealed);
     if (catalogFails) failCatalogUpdateOnce(node);
 
@@ -349,6 +378,58 @@ describe('a first publish whose transaction is mined after the wait for it ended
     await reopen(node);
     await expectNextPublishIsUpdate(node, sealed);
     expect(node.send).toHaveBeenCalledOnce();
+  });
+
+  it('is recorded before edited content gets its number, also while no node knows the transaction', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    await reopen(node);
+    await edit(node);
+    chain.confirm(sealed);
+    await reconcile(node, sealed);
+    chain.answers.delete(txHash);
+    later(3 * MINUTE);
+
+    await expectNextPublishIsUpdate(node, sealed);
+
+    // It is kept, because only it brings the access settings.
+    expect(await records()).toHaveLength(1);
+    chain.confirm(sealed);
+    await settleUnconfirmedPublishes(node.agent);
+    expect(await records()).toEqual([]);
+    expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
+    expect(await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name)).toMatchObject({ assertionVersion: '2' });
+  });
+
+  it('is recorded although its transaction is still open after a quarter of an hour, and gets its access settings once that is mined', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    later(16 * MINUTE);
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'published' });
+    expect(await records()).toHaveLength(1);
+
+    chain.confirm(sealed);
+    await settleUnconfirmedPublishes(node.agent);
+    await expectRecorded(node, sealed);
+    expect(await ownSettings(sealed.kaUal)).toEqual({ accessPolicy: 'public', publisherPeerId: 'peer', allowedPeers: [] });
+  });
+
+  it('is recorded before the recovery of its queue job, which then adds its receipt', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    // What the recovery of a job gets. A job keeps no transaction beside itself.
+    const recovery = vi.spyOn(node.agent, 'finalizeRecoveredQueuedKnowledgeAssetVmPublish').mockRejectedValueOnce(new Error('stopped'));
+    await settleUnconfirmedPublishes(node.agent);
+    const [input] = recovery.mock.calls[0]!;
+    await store.deleteByPattern({ graph: RECORDS });
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'published' });
+
+    await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(input);
+
+    await expectRecorded(node, sealed);
+    expect(await store.query(`ASK { GRAPH <${META}> { ?asset ?p "${txHash}" } }`)).toMatchObject({ value: true });
   });
 
   it('holds back edited content, and is recorded once its own content, which that replaced, is shared again', async () => {
