@@ -18,7 +18,7 @@ describe('the import records of a file', () => {
 
   it('reads the importing agent and graph from the record, also under a sub-graph', async () => {
     const { result } = read([imported, [`${ROOT}/_meta`, `${ROOT}/docs/assertion/${OTHER}/copy`]]);
-    expect(await result).toEqual({ namedBy: [], records: [
+    expect(await result).toEqual({ sharedAssets: [], records: [
       { contextGraphId: CG, agentAddress: AGENT, assertionUri: imported[1], shared: false },
       { contextGraphId: CG, subGraphName: 'docs', agentAddress: OTHER, assertionUri: `${ROOT}/docs/assertion/${OTHER}/copy`, shared: false },
     ] });
@@ -30,9 +30,22 @@ describe('the import records of a file', () => {
     ['its published asset', `_verifiable_memory/${AGENT.toLowerCase()}/7`, true],
     ['a share of another agent', `_shared_memory/${OTHER}/7`, false],
     ['a share in a sub-graph', `docs/_shared_memory/${AGENT.toLowerCase()}/7`, false],
+    ['the part published into another graph', 'context/42', true],
+    ['the earlier shared memory', '_shared_memory', true],
+    ['an earlier published version', '_verifiable_memory/3', true],
+    ['the data graph of a sub-graph', 'docs', false],
+    ['a snapshot', '_shared_memory_snapshots/_/op/ka', false],
+    ['a draft of the earlier layout', `assertion/${AGENT}/report`, false],
   ])('counts an import as shared when %s names the file: %s', async (_what, graph, shared) => {
     const { records } = await read([imported, [`${ROOT}/${graph}`, 'urn:any']]).result;
     expect(records).toMatchObject([{ agentAddress: AGENT, shared }]);
+  });
+
+  it('counts an import as shared when the data graph of its context graph or sub-graph names the file', async () => {
+    const inSubGraph = [`${ROOT}/_meta`, `${ROOT}/docs/assertion/${AGENT}/report`] as const;
+    for (const [record, graph, shared] of [[imported, ROOT, true], [inSubGraph, `${ROOT}/docs`, true], [inSubGraph, ROOT, false]] as const) {
+      expect((await read([record, [graph, 'urn:any']]).result).records).toMatchObject([{ shared }]);
+    }
   });
 
   it('takes no record from the content of an asset', async () => {
@@ -41,13 +54,23 @@ describe('the import records of a file', () => {
       [`${ROOT}/_working_memory/${OTHER}/3`, imported[1]],
       [draftCalledMeta, `${ROOT}/assertion/${OTHER}/assertion/${OTHER}/report`],
       [`${ROOT}/_meta`, `did:dkg:context-graph:elsewhere/assertion/${OTHER}/report`],
-    ]).result).toEqual({ records: [], namedBy: [OTHER] });
+    ]).result).toEqual({ records: [], sharedAssets: [] });
+  });
+
+  it('lists the shared and published assets that name the file, not the drafts', async () => {
+    expect((await read([
+      [`${ROOT}/_working_memory/${OTHER}/3`, 'urn:any'], [`${ROOT}/assertion/${OTHER}/report`, 'urn:any'],
+      [`${ROOT}/_shared_memory/${OTHER}/3`, 'urn:any'], [`${ROOT}/docs/_verifiable_memory/${AGENT}/4`, 'urn:any'],
+      [`${ROOT}/_shared_memory`, 'urn:any'], ['urn:elsewhere/_shared_memory/a/1', 'urn:any'],
+    ]).result).sharedAssets).toEqual([
+      { contextGraphPath: CG, agentAddress: OTHER }, { contextGraphPath: `${CG}/docs`, agentAddress: AGENT }, { contextGraphPath: CG },
+    ]);
   });
 
   it('asks the store only for a hash in the recorded form', async () => {
     for (const hash of ['sha256:' + 'a'.repeat(64), 'keccak256:"} DROP', '']) {
       const { query, result } = read([imported], hash);
-      expect(await result).toEqual({ records: [], namedBy: [] });
+      expect(await result).toEqual({ records: [], sharedAssets: [] });
       expect(query).not.toHaveBeenCalled();
     }
     const { query, result } = read([], HASH.toUpperCase().replace('KECCAK', 'keccak'));

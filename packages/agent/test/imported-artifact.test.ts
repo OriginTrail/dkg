@@ -9,6 +9,7 @@ import {
   type ImportedArtifactRequest,
 } from '../src/imported-artifact.js';
 import { DKGAgent } from '../src/dkg-agent.js';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 
 const contextGraphId = 'cg-artifact';
@@ -123,6 +124,8 @@ function fakeAgent(args: {
   onChainPolicy?: { accessPolicy?: number; publishPolicy?: number };
   allowedAgents?: string[];
   participantAgents?: string[];
+  /** The importing agent has shared the import. */
+  shared?: boolean;
 }) {
   const authorizeSyncRequest = vi.fn(async (
     syncReq: SyncRequestEnvelope,
@@ -154,9 +157,12 @@ function fakeAgent(args: {
       },
     },
     store: {
-      query: vi.fn(async () => ({
+      query: vi.fn(async (sparql: string) => ({
         type: 'bindings',
-        bindings: args.queryBindings ?? [{
+        bindings: sparql.includes('SELECT DISTINCT ?g ?s') ? [
+          { g: `did:dkg:context-graph:${contextGraphId}/_meta`, s: assertionUri },
+          ...(args.shared ? [{ g: `did:dkg:context-graph:${contextGraphId}/_shared_memory/${ownerAgentAddress.toLowerCase()}/1`, s: assertionUri }] : []),
+        ] : sparql.includes('SELECT ?sourceFile ') ? [] : args.queryBindings ?? [{
           fileHash: hash,
           contentType: 'text/markdown',
           extractionStatus: 'completed',
@@ -311,7 +317,7 @@ describe('generic imported artifact peer handler', () => {
 
   it('allows non-owner artifact reads when the requester is an authorized CG read agent', async () => {
     const bytes = Buffer.from('abcdef');
-    const agent = fakeAgent({ bytes, allowedAgents: [otherAgentAddress] });
+    const agent = fakeAgent({ bytes, allowedAgents: [otherAgentAddress], shared: true });
     const nonOwner = await request({}, {
       requesterAgentAddress: otherAgentAddress,
       signer: otherWallet,
@@ -352,9 +358,27 @@ describe('generic imported artifact peer handler', () => {
     expect(res.denied).toBe('denied');
   });
 
+  it.each([
+    ['a member of the graph', { allowedAgents: [otherAgentAddress] }],
+    ['a reader of a public + open graph', { onChainPolicy: { accessPolicy: 0, publishPolicy: 1 } }],
+  ])('has no artifact for %s until the importing agent has shared it', async (_reader, access) => {
+    const read = (requesterAgentAddress: string, signer: ethers.Wallet, overrides = {}) => request(overrides, { requesterAgentAddress, signer });
+    const agent = fakeAgent({ bytes: Buffer.from('abcdef'), ...access });
+    for (const overrides of [{}, { hash: `keccak256:${'b'.repeat(64)}` }]) {
+      const res = await invoke(agent, await read(otherAgentAddress, otherWallet, overrides));
+      expect(res).toMatchObject({ unavailable: true });
+      expect(res.bytesB64).toBeUndefined();
+      expect(res.hashMismatch).toBeUndefined();
+    }
+    expect((await invoke(agent, await read(ownerAgentAddress, ownerWallet))).bytesB64).toBe(Buffer.from('abcd').toString('base64'));
+    const shared = fakeAgent({ bytes: Buffer.from('abcdef'), ...access, shared: true });
+    expect((await invoke(shared, await read(otherAgentAddress, otherWallet))).bytesB64).toBe(Buffer.from('abcd').toString('base64'));
+  });
+
   it('allows non-owner artifact reads on public + open context graphs', async () => {
     const agent = fakeAgent({
       bytes: Buffer.from('abcdef'),
+      shared: true,
       onChainPolicy: { accessPolicy: 0, publishPolicy: 1 },
     });
     const nonOwner = await request();
@@ -858,5 +882,82 @@ describe('generic imported artifact peer handler', () => {
     } finally {
       register.mockRestore();
     }
+  });
+});
+
+describe('sources of imports asked for by other nodes', () => {
+  const graph = `did:dkg:context-graph:${contextGraphId}`;
+  const newer = `keccak256:${'c'.repeat(64)}`;
+  const owner = { requesterAgentAddress: ownerAgentAddress, signer: ownerWallet };
+  const member = { requesterAgentAddress: otherAgentAddress, signer: otherWallet };
+  const uriOf = (author: string, name = 'imported', subGraph = '') => `${graph}/${subGraph}assertion/${author}/${name}`;
+  const record = (fileHash = hash, uri = uriOf(ownerAgentAddress)) => [['sourceFileHash', fileHash], ['sourceContentType', 'text/markdown'], ['extractionStatus', 'completed']]
+    .map(([name, value]) => ({ subject: uri, predicate: `http://dkg.io/ontology/${name}`, object: `"${value}"`, graph: `${graph}/_meta` }));
+  const content = (layer: string, author = ownerAgentAddress, uri = uriOf(author), fileHash = hash) => [['sourceFile', `urn:dkg:file:${fileHash}`], ['sourceContentType', '"text/markdown"']]
+    .map(([name, object]) => ({ subject: uri, predicate: `http://dkg.io/ontology/${name}`, object, graph: `${graph}/${layer}/${author.toLowerCase()}/1` }));
+
+  /** A node that holds these rows and the file. */
+  async function nodeWith(quads: ReturnType<typeof content>, publicOpen = false) {
+    const store = new OxigraphStore();
+    await store.insert(quads);
+    return Object.assign(fakeAgent({ bytes: Buffer.from('abcdef'), allowedAgents: publicOpen ? [] : [ownerAgentAddress, otherAgentAddress],
+      ...(publicOpen ? { onChainPolicy: { accessPolicy: 0, publishPolicy: 1 } } : {}) }), { store });
+  }
+  const answer = async (quads: ReturnType<typeof content>, as: typeof owner, overrides: Partial<ImportedArtifactRequest> = {}) => {
+    const { bytesB64, unavailable, hashMismatch } = await invoke(await nodeWith(quads), await request(overrides, as));
+    return bytesB64 ? 'bytes' : hashMismatch ? 'other hash' : unavailable ? 'unavailable' : 'denied';
+  };
+  const draft = [...record(), ...content('_working_memory')];
+
+  it('serves an import to its agent, and to a member once it is shared or published', async () => {
+    expect(await answer(draft, owner)).toBe('bytes');
+    expect(await answer(draft, member)).toBe('unavailable');
+    for (const layer of ['_shared_memory', '_verifiable_memory']) expect(await answer([...draft, ...content(layer)], member)).toBe('bytes');
+  });
+
+  it.each(['', '/context/42', '/_shared_memory'])('counts content in the graphs of the earlier layouts as shared: %s', async (part) => {
+    expect(await answer([...draft, ...content('_shared_memory').map((quad) => ({ ...quad, graph: `${graph}${part}` }))], member)).toBe('bytes');
+  });
+
+  it('follows the sub-graph of the import', async () => {
+    const uri = uriOf(ownerAgentAddress, 'imported', 'docs/');
+    const inSubGraph = { assertionUri: uri, subGraphName: 'docs' };
+    expect(await answer(record(hash, uri), owner, inSubGraph)).toBe('bytes');
+    expect(await answer(record(hash, uri), member, inSubGraph)).toBe('unavailable');
+    expect(await answer([...record(hash, uri), ...content('_shared_memory', ownerAgentAddress, uri)], member, inSubGraph)).toBe('unavailable');
+    expect(await answer([...record(hash, uri), ...content('docs/_shared_memory', ownerAgentAddress, uri)], member, inSubGraph)).toBe('bytes');
+  });
+
+  it('keeps the shared version open beside a newer import that is still a draft', async () => {
+    const both = [...record(newer), ...content('_working_memory', ownerAgentAddress, undefined, newer), ...content('_shared_memory')];
+    expect(await answer(both, member)).toBe('bytes');
+    expect(await answer(both, member, { hash: newer })).toBe('other hash');
+  });
+
+  it('does not open a file to the agent whose own content names it', async () => {
+    const mention = { assertionUri: uriOf(otherAgentAddress, 'mention') };
+    const rows = content('_shared_memory', otherAgentAddress, mention.assertionUri);
+    // With the import of another agent on this node, and without any record of the file.
+    expect(await answer([...draft, ...rows], member, mention)).toBe('unavailable');
+    expect(await answer(rows, member, mention)).toBe('unavailable');
+    // What another agent has shared opens a copy that this node only fetched.
+    expect(await answer(content('_shared_memory'), member)).toBe('bytes');
+  });
+
+  it('lets the importing agent read its draft from its other node on a public + open graph', async () => {
+    const first = await nodeWith(draft, true);
+    const ask = async (agents: Map<string, { privateKey?: string }>) => {
+      const second = Object.assign(await nodeWith([], true), { peerId: 'peer-remote', localAgents: agents,
+        sendToPeer: async (_peer: string, _protocol: string, data: Uint8Array) =>
+          ImportedArtifactMethods.prototype.handleGetImportedArtifact.call(first as never, data, 'peer-remote') });
+      return ImportedArtifactMethods.prototype.readAssertionArtifact.call(second as never,
+        { contextGraphId, assertionUri, kind: 'source', hash, sourcePeerId: 'peer-local', requestingAgentAddress: ownerAgentAddress });
+    };
+    expect(await ask(new Map([[ownerAgentAddress, { privateKey: ownerWallet.privateKey }]]))).toMatchObject({ totalBytes: 6 });
+    // Without the key of the agent the request stays unsigned, as that of everybody else.
+    expect(await ask(new Map([[ownerAgentAddress, {}]]))).toMatchObject({ unavailable: true });
+    expect(await ask(new Map())).toMatchObject({ unavailable: true });
+    await first.store.insert(content('_shared_memory'));
+    expect(await ask(new Map([[ownerAgentAddress, {}]]))).toMatchObject({ totalBytes: 6 });
   });
 });

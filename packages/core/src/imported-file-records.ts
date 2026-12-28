@@ -12,8 +12,13 @@ const CONTEXT_GRAPH_PREFIX = 'did:dkg:context-graph:';
 const META_SUFFIX = contextGraphMetaUri('').slice(CONTEXT_GRAPH_PREFIX.length);
 /** `[{sub-graph}/]assertion/{agent}/{name}`, what follows the context graph in the URI of an import. */
 const IMPORT_TAIL = /^(?:([^/]+)\/)?assertion\/([^/]+)\/([^/]+)$/;
-/** The agent segment of the graph of one asset, in any layer or in the older name-keyed form. */
-const ASSET_GRAPH_AGENT = /\/(?:_working_memory|_shared_memory|_verifiable_memory|assertion)\/([^/]+)\/[^/]+$/;
+/** What precedes the layer, and the agent, in the graph of a shared or published asset. */
+const SHARED_ASSET_GRAPH = /^did:dkg:context-graph:(.+)\/(?:_shared_memory|_verifiable_memory)\/([^/]+)\/[^/]+$/;
+/**
+ * The graphs of the earlier layouts, which hold the content of all agents: the data graph, the part of it that
+ * was published into another context graph, the shared memory and a published version. No draft is in them.
+ */
+const COMMON_GRAPH = /^did:dkg:context-graph:((?:(?!_|assertion\/)[^/]+\/)*?(?!_|assertion$)[^/]+)(?:\/context\/\d+|\/_shared_memory|\/_verifiable_memory\/[^/]+)?$/;
 
 /** One import of a file, as the node recorded it in the `_meta` graph of the context graph. */
 export interface ImportedFileRecord {
@@ -21,14 +26,19 @@ export interface ImportedFileRecord {
   readonly subGraphName?: string;
   readonly agentAddress: string;
   readonly assertionUri: string;
-  /** The importing agent has shared or published content that names this file as its source. */
+  /** Shared or published content of the importing agent, or of an earlier layout, names this file as its source. */
   readonly shared: boolean;
 }
 
 export interface ImportedFileRecords {
   readonly records: readonly ImportedFileRecord[];
-  /** Agents with an asset, in any layer, that names the file as its source. */
-  readonly namedBy: readonly string[];
+  /** The shared or published assets that name the file as their source. */
+  readonly sharedAssets: readonly {
+    /** `{context graph}` or `{context graph}/{sub-graph}`: the name alone does not tell which. */
+    readonly contextGraphPath: string;
+    /** Undefined for the earlier layouts, whose graphs do not name the author. */
+    readonly agentAddress?: string;
+  }[];
 }
 
 export interface ReadImportedFileRecordsParams {
@@ -43,7 +53,7 @@ export interface ReadImportedFileRecordsParams {
  */
 export async function readImportedFileRecords(params: ReadImportedFileRecordsParams): Promise<ImportedFileRecords> {
   const parsed = parseDkgContentHash(params.hash);
-  if (parsed?.algo !== 'keccak256') return { records: [], namedBy: [] };
+  if (parsed?.algo !== 'keccak256') return { records: [], sharedAssets: [] };
   const hash = formatDkgContentHash(parsed.algo, parsed.hex);
   const result = await params.query(`SELECT DISTINCT ?g ?s WHERE {
     { GRAPH ?g { ?s <${DKG_ONTOLOGY}sourceFileHash> "${hash}" } }
@@ -62,7 +72,12 @@ export async function readImportedFileRecords(params: ReadImportedFileRecordsPar
   const graphs = [...contentGraphs];
   return {
     records: [...imports.values()].map((record) => ({ ...record, shared: isShared(record, graphs) })),
-    namedBy: [...new Set(graphs.flatMap((graph) => ASSET_GRAPH_AGENT.exec(graph)?.[1] ?? []))],
+    sharedAssets: graphs.flatMap((graph) => {
+      const asset = SHARED_ASSET_GRAPH.exec(graph);
+      if (asset) return [{ contextGraphPath: asset[1], agentAddress: asset[2] }];
+      const common = COMMON_GRAPH.exec(graph);
+      return common ? [{ contextGraphPath: common[1] }] : [];
+    }),
   };
 }
 
@@ -81,7 +96,8 @@ function parseImport(graph: string, assertionUri: string): Omit<ImportedFileReco
 function isShared(record: Omit<ImportedFileRecord, 'shared'>, graphs: readonly string[]): boolean {
   const prefixes = [MemoryLayer.SharedWorkingMemory, MemoryLayer.VerifiableMemory].flatMap((layer) =>
     contextGraphLayerPrefixCandidates(record.contextGraphId, layer, record.agentAddress, record.subGraphName));
-  return graphs.some((graph) => prefixes.some((prefix) => graph.startsWith(prefix)));
+  const path = record.subGraphName ? `${record.contextGraphId}/${record.subGraphName}` : record.contextGraphId;
+  return graphs.some((graph) => prefixes.some((prefix) => graph.startsWith(prefix)) || COMMON_GRAPH.exec(graph)?.[1] === path);
 }
 
 function iri(cell: unknown): string {
