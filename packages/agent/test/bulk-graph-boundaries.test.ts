@@ -4,7 +4,9 @@ import { servePublicBulkChunk } from '../src/sync/responder/bulk-graph-stream.js
 import { readBulkJson, type BulkGraphRequest } from '../src/sync/bulk-graph-contract.js';
 import type { PublicAssetServingOptions } from '../src/sync/responder/public-asset-responder.js';
 import { GraphWriteGenTracker } from '@origintrail-official/dkg-storage';
-import { fixture } from './fixtures/exact-batch-stream.js';
+import { createBoundedExactAssetExportCache } from '../src/sync/responder/exact-asset-export-cache.js';
+import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
+import { publicAssetsInStore } from './fixtures/public-assets-in-store.js';
 
 describe('100 MB encoded envelope and bounded credits', () => {
   it.each([false, true])('rechecks public authority after a staging-credit wait before exposing the next asset', async prepareAhead => {
@@ -74,7 +76,9 @@ describe('100 MB encoded envelope and bounded credits', () => {
   });
   it.each([[true, false], [true, true], [false, false], [false, true]])(
     'with the real copies and a write after each part, ends an asset while the graph is public: %s (prepares ahead: %s)', async (stays, prepareAhead) => {
-      const writes = new GraphWriteGenTracker(), f = await fixture(2, 20, prefix => writes.getWriteRevision(prefix));
+      const writes = new GraphWriteGenTracker(), f = await publicAssetsInStore(2, 20, prefix => writes.getWriteRevision(prefix));
+      const exportCache = createBoundedExactAssetExportCache({ store: f.store,
+        budget: createSyncResponderSnapshotBudget({ maxRows: 1_000, maxBytesEstimate: 2 ** 28, maxSnapshotRows: 1_000, maxSnapshotBytesEstimate: 2 ** 27 }) });
       const request: BulkGraphRequest = { version: 1, contextGraphId: f.contextGraphId, snapshotDigest: 'a'.repeat(64), assetUals: f.items.map(item => item.ual) };
       const sent: BulkGraphFrame[] = [], replies: BulkGraphFrame[] = [];
       let publicGraph = true, bytes = 0;
@@ -88,7 +92,7 @@ describe('100 MB encoded envelope and bounded credits', () => {
         },
       } satisfies Pick<BulkGraphSession, 'signal' | 'send' | 'next'>;
       try {
-        const served = servePublicBulkChunk(request, session, { exportCache: f.exportCache, isPublicContextGraph: async () => publicGraph }, prepareAhead);
+        const served = servePublicBulkChunk(request, session, { exportCache, isPublicContextGraph: async () => publicGraph }, prepareAhead);
         await (stays ? served : expect(served).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' }));
         expect(sent.map(frame => frame.kind)).toEqual(stays ? [K.META, K.DATA, K.ASSET_END, K.META, K.DATA, K.ASSET_END, K.CHUNK_END] : [K.META, K.DATA]);
       } finally { await f.close(); }

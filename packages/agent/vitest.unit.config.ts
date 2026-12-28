@@ -416,6 +416,7 @@ export default defineConfig({
       "test/sync-exact-gzip-lifecycle.test.ts",
       "test/sync-wire-compression.test.ts",
       "test/sync-native-export-hostile.test.ts",
+      "test/encoded-response-lease.test.ts",
       "test/sync-exact-asset-export-cache.test.ts",
       "test/sync-exact-asset-export-while-writing.test.ts",
       "test/sync-exact-gzip-export.test.ts",
