@@ -790,7 +790,7 @@ export class ContextGraphMethods extends DKGAgentBase {
         };
         open = await lookUpOpenContextGraphRegistration(this.chain, claim, sent);
         this.contextGraphRegistrationsUnused.delete(id);
-        open = await sendOpenContextGraphRegistrationAgain(this.chain, claimNow, sent, open, opts ?? {}, requireOwner, keepSent, (send) => asRegistration(async () => {
+        open = await sendOpenContextGraphRegistrationAgain(this.chain, claimNow, sent, open, { ...opts, strictPublisher: registrationCaller.callerAgentAddress ?? registrationCaller.defaultAgentAddress }, requireOwner, keepSent, (send) => asRegistration(async () => {
           if (!await stillPending()) throw new Error('its status has changed meanwhile');
           return send();
         }));

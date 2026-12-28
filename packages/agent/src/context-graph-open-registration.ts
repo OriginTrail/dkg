@@ -30,7 +30,11 @@ export interface OpenContextGraphRegistration {
 }
 
 /** What a call to register names itself. */
-type NamedRegistrationOptions = Partial<Pick<SentContextGraphRegistrationCall, 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId' | 'publishers'>>;
+type NamedRegistrationOptions = Partial<Pick<SentContextGraphRegistrationCall, 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId' | 'publishers'>> & {
+  strictEoaCuratorMatch?: boolean;
+  /** The one key that a registration with `strictEoaCuratorMatch` lists when it names none (registrationPublishers). */
+  strictPublisher?: string;
+};
 
 /** The answer to a call with `strictEoaCuratorMatch` when another wallet than the curator's would own the graph on chain. */
 export class StrictEoaCuratorMatchError extends Error {}
@@ -153,12 +157,16 @@ async function outdatedIn(call: SentContextGraphRegistrationCall | undefined, cl
     differs += ` It has ${has === 0n ? 'no pcaAccountId' : `pcaAccountId ${has}`} (--pca-account-id on the command line), and this call ` +
       `${named.publishAuthorityAccountId == null ? 'names none' : `asks for ${wants}`}.`;
   }
-  // A publisher list that the call names has to be the one the transaction registers; a call that names none takes it.
-  if (named.publishers != null && call.publishers === undefined) {
-    if (named.publishers.length > 0) differs += ' It registers no publisher list, and this call names one.';
-  } else if (named.publishers != null && call.publishers !== undefined) {
-    differs += listAgents('Publishers only in that transaction', agentsMissingFrom(named.publishers, call.publishers))
-      + listAgents('Publishers only in this call', agentsMissingFrom(call.publishers, named.publishers));
+  // A publisher list that the call names has to be the one the transaction registers. A call that names none takes it,
+  // unless it asks for strictEoaCuratorMatch: then a transaction with a list may list only the registering agent.
+  const strict = !named.strictEoaCuratorMatch || call.publishers === undefined ? undefined
+    : named.strictPublisher === undefined ? [] : [named.strictPublisher];
+  const wanted = named.publishers ?? strict;
+  if (wanted != null && call.publishers === undefined) {
+    if (wanted.length > 0) differs += ' It registers no publisher list, and this call names one.';
+  } else if (wanted != null && call.publishers !== undefined) {
+    differs += listAgents('Publishers only in that transaction', agentsMissingFrom(wanted, call.publishers))
+      + listAgents('Publishers only in this call', agentsMissingFrom(call.publishers, wanted));
   }
   return differs;
 }

@@ -569,6 +569,18 @@ describe('a registration that is left pending', () => {
       expect(state.sentAgain).toHaveLength(1);
     });
 
+    it('is not sent again for a strict call that names no list when the transaction lists more than the registering agent', async () => {
+      const { state, needsAStep, register, curator } = await leftOpen('no answer');
+      state.again = 'mined';
+      state.sent[0]!.params = { ...state.sent[0]!.params, publishers: [curator, BEN] };
+      expect(await needsAStep(undefined, { strictEoaCuratorMatch: true })).toContain(`Publishers only in that transaction: ${BEN}.`);
+      expect(state.sentAgain).toHaveLength(0);
+      // The same transaction listing only the registering agent is what a strict registration sends.
+      state.sent[0]!.params = { ...state.sent[0]!.params, publishers: [curator.toLowerCase()] };
+      await expect(register({ strictEoaCuratorMatch: true })).resolves.toMatchObject({ onChainId: '1' });
+      expect(state.sentAgain).toHaveLength(1);
+    });
+
     it('is not sent again for a call that leaves out the publishing account it names, and is for one that names it, too', async () => {
       const { account, state, needsAStep, register } = await leftOpen('no answer', { withAccount: true });
       state.again = 'mined';
