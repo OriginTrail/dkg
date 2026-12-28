@@ -176,14 +176,24 @@ export interface JoinRequestDelivery {
   approvedMetadataPending?: boolean;
 }
 
+/** The answer to a join request whose approval the node holds already, shaped as a delivery. */
+export interface HeldJoinApprovalAnswer {
+  readonly delivered: 0;
+  readonly errors: string[];
+  readonly alreadyMember: true;
+  readonly approvedMetadataPending: true;
+}
+export const heldJoinApprovalAnswer = (): HeldJoinApprovalAnswer => (
+  { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true }
+);
+
 /**
  * The one reading of a delivery for a request that the user makes. An approval that came before the refusal is
  * the answer, as when the node holds it before the request is sent.
  */
 export function manualJoinRequestResult(delivery: JoinRequestDelivery): JoinRequestDelivery {
   const { outcome } = delivery;
-  return outcome?.kind === 'decided' && outcome.status === 'approved'
-    ? { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true } : delivery;
+  return outcome?.kind === 'decided' && outcome.status === 'approved' ? heldJoinApprovalAnswer() : delivery;
 }
 
 /** What came of a request that the node wanted to send by itself. */
