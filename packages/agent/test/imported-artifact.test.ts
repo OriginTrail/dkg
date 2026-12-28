@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
+import { contextGraphAssertionUri } from '@origintrail-official/dkg-core';
 import {
   IMPORTED_ARTIFACT_AUTH_PURPOSE,
   IMPORTED_ARTIFACT_MAX_PAGE_BYTES,
@@ -243,6 +244,18 @@ describe('generic imported artifact peer handler', () => {
       truncated: true,
       bytesB64: Buffer.from('abcd').toString('base64'),
     });
+  });
+
+  it('serves a sub-graph of the named context graph, not a name that another kept graph owns', async () => {
+    const read = async (subGraphName: string) => {
+      const agent = Object.assign(fakeAgent({ bytes: Buffer.from('abcdef') }), {
+        subscribedContextGraphs: new Map([contextGraphId, `${contextGraphId}/notes`].map(id => [id, { subscribed: true }])),
+      });
+      const uri = contextGraphAssertionUri(contextGraphId, ownerAgentAddress, 'paper', subGraphName);
+      return invoke(agent, await request({ assertionUri: uri, subGraphName }, { signer: ownerWallet }));
+    };
+    expect(await read('research')).toMatchObject({ bytesB64: Buffer.from('abcd').toString('base64') });
+    expect((await read('notes')).denied).toBe('denied');
   });
 
   it('clamps oversized byte-store reads to the requested protocol page', async () => {

@@ -45,6 +45,14 @@ describe('syncContextGraphIdRefusal', () => {
     expect(syncContextGraphIdRefusal('legacy/_v1', keeps('legacy/_v1', 'legacy'))).toBe('reserved-partition-segment');
   });
 
+  it('looks to the longest kept id for an id with several kept parts', () => {
+    const kept = keeps(KEPT, `${KEPT}/child`);
+    expect(syncContextGraphIdRefusal(`${KEPT}/child/sub`, kept)).toBe('nested-context-graph-id');
+    expect(syncContextGraphIdRefusal(`${KEPT}/child/_meta`, kept)).toBe('reserved-partition-segment');
+    expect(syncContextGraphIdRefusal(`${KEPT}/children`, kept)).toBe('nested-context-graph-id');
+    expect(syncContextGraphIdRefusal(`${KEPT}-children`, kept)).toBeUndefined();
+  });
+
   it.each([
     'agents',
     'ontology',
