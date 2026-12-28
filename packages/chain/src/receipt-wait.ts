@@ -35,6 +35,14 @@ export interface WaitForReceiptWithDeadlineOptions<TReceipt> {
   receiptTimeoutMs: number;
   pollIntervalMs: number;
   /**
+   * Moments, counted from the first empty lookup and ascending, at which the
+   * first poll interval is used to look already (receipt-poll-cadence.ts). They
+   * are extra: the lookup at the end of that interval stays where it was. An
+   * early lookup can only bring a receipt; what else it runs into is left to
+   * the regular one, and a slow or failing endpoint set gets no more of them.
+   */
+  earlyLookupsMs?: readonly number[];
+  /**
    * Fetch one receipt across the configured endpoint set. The absolute
    * deadline is required here so the endpoint pass cannot outlive this wait.
    */
@@ -73,10 +81,34 @@ export async function waitForReceiptWithDeadline<TReceipt>(
   options: WaitForReceiptWithDeadlineOptions<TReceipt>,
 ): Promise<TReceipt> {
   const txHashes = options.txHashes ?? (() => [options.txHash]);
-  let deadlineMs = Date.now() + options.receiptTimeoutMs;
+  const startedAtMs = Date.now();
+  let deadlineMs = startedAtMs + options.receiptTimeoutMs;
   let lastError: unknown;
+  /** Early lookups still to come, and the start of the interval they lie in. */
+  let earlyLookupsMs = [...(options.earlyLookupsMs ?? [])];
+  let firstIntervalAtMs: number | undefined;
+  let inFirstInterval = earlyLookupsMs.length > 0;
 
-  const pollReceipts = async (pollDeadlineMs: number): Promise<TReceipt | null> => {
+  /** The pause before the next lookup, and whether that one is early. */
+  const nextLookup = (): { inMs: number; early: boolean } => {
+    if (!inFirstInterval) return { inMs: options.pollIntervalMs, early: false };
+    const now = Date.now();
+    if (firstIntervalAtMs === undefined) {
+      firstIntervalAtMs = now;
+      // Endpoints this slow would still be answering an early lookup when the regular one is due.
+      if (now - startedAtMs >= options.pollIntervalMs / 2) earlyLookupsMs = [];
+    }
+    const elapsedMs = Math.max(0, now - firstIntervalAtMs);
+    earlyLookupsMs = lastError === undefined ? earlyLookupsMs.filter((atMs) => atMs > elapsedMs) : [];
+    const nextMs = earlyLookupsMs.shift();
+    if (nextMs !== undefined && nextMs < options.pollIntervalMs) {
+      return { inMs: nextMs - elapsedMs, early: true };
+    }
+    inFirstInterval = false;
+    return { inMs: Math.max(0, options.pollIntervalMs - elapsedMs), early: false };
+  };
+
+  const pollReceipts = async (pollDeadlineMs: number, early = false): Promise<TReceipt | null> => {
     // Each hash is looked up and, once its receipt returns, checked for
     // eligibility on its own, so a slow lookup for one hash delays neither
     // the lookup nor the (deadline-bound) finality check of another.
@@ -94,7 +126,7 @@ export async function waitForReceiptWithDeadline<TReceipt>(
         // deadline is consumed, the operation-level RPC_TIMEOUT below is authoritative,
         // carrying the last transport error as cause. Everything outside the retryable and
         // transport sets (deterministic classifications) still aborts immediately.
-        if (!isRetryableRpcError(err) && !isChainRpcTransportError(err)) throw err;
+        if (!early && !isRetryableRpcError(err) && !isChainRpcTransportError(err)) throw err;
         lastError = err;
         return null;
       }
@@ -102,7 +134,7 @@ export async function waitForReceiptWithDeadline<TReceipt>(
       try {
         return (await options.isReceiptEligible?.(found, { deadlineMs: pollDeadlineMs }) ?? true) ? found : null;
       } catch (err) {
-        if (!isRetryableRpcError(err)) throw err;
+        if (!early && !isRetryableRpcError(err)) throw err;
         lastError = err;
         return null;
       }
@@ -114,11 +146,13 @@ export async function waitForReceiptWithDeadline<TReceipt>(
     return receipt;
   };
 
+  let earlyLookup = false;
   for (;;) {
     const deadlineReached = Date.now() >= deadlineMs;
     if (!deadlineReached) {
-      const receipt = await pollReceipts(deadlineMs);
+      const receipt = await pollReceipts(deadlineMs, earlyLookup);
       if (receipt) return accept(receipt);
+      earlyLookup = false;
       // A lookup may consume the remaining budget; run the deadline decision next.
       if (Date.now() >= deadlineMs) continue;
     }
@@ -143,7 +177,9 @@ export async function waitForReceiptWithDeadline<TReceipt>(
         continue;
       case 'continue-polling': {
         if (deadlineReached) break;
-        const sleepMs = Math.min(options.pollIntervalMs, deadlineMs - Date.now());
+        const next = nextLookup();
+        earlyLookup = next.early;
+        const sleepMs = Math.min(next.inMs, deadlineMs - Date.now());
         if (sleepMs > 0) await sleep(sleepMs);
         continue;
       }
