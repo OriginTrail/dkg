@@ -126,4 +126,17 @@ describe('recovery of a held graph on a slow store', () => {
     expect((await recover()).rows).toBeGreaterThanOrEqual(rowsOf([asset(7)]));
     expect(core.writes).toContain(asset(7).ual);
   });
+
+  it('fetches lost content at once when the chain does not confirm the held assets, also during the wait', async () => {
+    const assets = graph(8), lost = assets[3]!;
+    const { core, recover, raw } = await heldOnSlowStore(assets, () => 5);
+    // A check without a result, and the download that finds everything stored: now a wait runs.
+    core.failHoldingsReads(true);
+    expect(await recover()).toMatchObject({ outcome: 'terminal', rows: rowsOf(assets) });
+    core.failHoldingsReads(false);
+    await core.store.dropGraph(lost.graph);
+    core.limitChainAnswersPerRound(2);
+    expect(await recover()).toMatchObject({ outcome: 'terminal', rows: rowsOf(assets) });
+    expect(await raw.countQuads(lost.graph)).toBe(lost.payload.length);
+  });
 });

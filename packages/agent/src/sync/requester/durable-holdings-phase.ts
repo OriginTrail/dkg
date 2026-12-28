@@ -36,12 +36,14 @@ export async function prepareDurableHoldingsPhase(input: {
   const nothingKnown = (continuation: FullRoundContinuation): PreparedDurableDataStrategy =>
     holdings.confirmedByDownload === manifest.manifestDigest ? undecided(manifest.descriptors.length, true)
       : { kind: 'full', held: 0, continuation };
+  let knownMissing = false;
   try {
     const proof = await settlement.proveHoldings(manifest, context.signal);
     if (!proof) return nothingKnown('holdings-undecided');
     const { unfinished } = proof;
     const plan = planDurableDataFromHoldings(manifest, proof.held, holdings.ownerFetchesMissingAssets === true,
       undefined, unfinished?.assets);
+    knownMissing = plan.kind === 'fetch-missing';
     if (unfinished && plan.kind !== 'full') {
       // Only the round that finds every asset settles the graph and asks the chain about the held ones.
       settlement.assertCurrent();
@@ -67,7 +69,9 @@ export async function prepareDurableHoldingsPhase(input: {
     // Invalidated content or ownership must fail the round, even when another preflight operation also failed.
     settlement.assertCurrent();
     if (error instanceof HeldGenerationNotCurrentError || (error instanceof Error && error.name === 'AbortError')) throw error;
-    const strategy = nothingKnown('reconsider-holdings');
+    // Assets known to be missing do not wait until the chain confirms the held ones.
+    const strategy: PreparedDurableDataStrategy = knownMissing
+      ? { kind: 'full', held: 0, continuation: 'reconsider-holdings' } : nothingKnown('reconsider-holdings');
     context.logWarn(context.ctx, `Could not establish held content for "${contextGraphId}"; ${strategy.kind === 'full' ? 'fetching the graph'
       : 'a full download just found it stored, so it is checked again later'}: ${String(error)}`);
     return strategy;
