@@ -162,6 +162,9 @@ export class ContextGraphBindingState {
     ChainAttestedResolutionEntry
   >();
 
+  /** The generation step in which the chain confirmed the id a reverse candidate already named. */
+  private readonly confirmations = new Map<string, { readonly from: number; readonly to: number }>();
+
   /** Never reset: a deleted and recreated local id must not reuse an old fence. */
   private nextGeneration = 0;
 
@@ -273,7 +276,11 @@ export class ContextGraphBindingState {
     this.reverseCandidates.delete(localCgId);
     if (transition.changed) {
       this.forgetChainAttestedResolutionsForLocalId(localCgId);
-      this.bump(localCgId);
+      const from = this.capture(localCgId);
+      const to = this.bump(localCgId);
+      if (transition.previous?.bindingKind === 'reverse-name-hash' && transition.progress === 'retain') {
+        this.confirmations.set(localCgId, { from, to });
+      }
     }
   }
 
@@ -334,6 +341,7 @@ export class ContextGraphBindingState {
   delete(localCgId: string): void {
     this.reverseCandidates.delete(localCgId);
     this.generations.delete(localCgId);
+    this.confirmations.delete(localCgId);
     this.forgetChainAttestedResolutionsForLocalId(localCgId);
   }
 
@@ -359,6 +367,24 @@ export class ContextGraphBindingState {
     const current = this.currentBindingFor(localCgId, subscription);
     return bindingsEqual(current, target)
       && this.isGenerationCurrent(localCgId, target.bindingGeneration);
+  }
+
+  /**
+   * Whether all that happened to the binding of a target resolved by name hash
+   * is that the chain confirmed the same on-chain id.
+   */
+  targetConfirmed(
+    localCgId: string,
+    subscription: ContextGraphBindingSubscription | undefined,
+    target: ContextGraphBindingTarget,
+  ): boolean {
+    const current = this.currentBindingFor(localCgId, subscription);
+    const confirmation = this.confirmations.get(localCgId);
+    return target.bindingKind === 'reverse-name-hash'
+      && current?.bindingKind === 'authoritative'
+      && current.onChainId === target.onChainId
+      && confirmation?.from === target.bindingGeneration
+      && this.isGenerationCurrent(localCgId, confirmation.to);
   }
 
   getChainAttestedResolution(

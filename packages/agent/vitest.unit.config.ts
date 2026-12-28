@@ -255,6 +255,7 @@ export default defineConfig({
       "test/vm-reconcile-local-rpc-refusal.test.ts",
       "test/vm-reconcile-binding-refusal.test.ts",
       "test/vm-reconcile-overtaken-pass.test.ts",
+      "test/vm-reconcile-held-target.test.ts",
       "test/unanswered-authority-read.test.ts",
       "test/unanswered-authority-recheck.test.ts",
       "test/swm-gossip-unanswered-authority.test.ts",
