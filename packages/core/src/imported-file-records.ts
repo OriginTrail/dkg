@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
+  assertionLifecycleUri,
   contextGraphLayerPrefixCandidates,
   contextGraphMetaUri,
   validateContextGraphId,
@@ -26,7 +27,10 @@ export interface ImportedFileRecord {
   readonly subGraphName?: string;
   readonly agentAddress: string;
   readonly assertionUri: string;
-  /** Shared or published content of the importing agent, or of an earlier layout, names this file as its source. */
+  /**
+   * Shared or published content of the importing agent names this file as its source. The graphs of the earlier
+   * layouts do not name the author: they count when this node also recorded the import as shared or published.
+   */
   readonly shared: boolean;
 }
 
@@ -71,7 +75,8 @@ export async function readImportedFileRecords(params: ReadImportedFileRecordsPar
   }
   const graphs = [...contentGraphs];
   return {
-    records: [...imports.values()].map((record) => ({ ...record, shared: isShared(record, graphs) })),
+    records: await Promise.all([...imports.values()].map(async (record) => ({ ...record,
+      shared: isShared(record, graphs) || (isInCommonGraph(record, graphs) && await wasShared(record, params.query)) }))),
     sharedAssets: graphs.flatMap((graph) => {
       const asset = SHARED_ASSET_GRAPH.exec(graph);
       if (asset) return [{ contextGraphPath: asset[1], agentAddress: asset[2] }];
@@ -96,8 +101,20 @@ function parseImport(graph: string, assertionUri: string): Omit<ImportedFileReco
 function isShared(record: Omit<ImportedFileRecord, 'shared'>, graphs: readonly string[]): boolean {
   const prefixes = [MemoryLayer.SharedWorkingMemory, MemoryLayer.VerifiableMemory].flatMap((layer) =>
     contextGraphLayerPrefixCandidates(record.contextGraphId, layer, record.agentAddress, record.subGraphName));
+  return graphs.some((graph) => prefixes.some((prefix) => graph.startsWith(prefix)));
+}
+
+function isInCommonGraph(record: Omit<ImportedFileRecord, 'shared'>, graphs: readonly string[]): boolean {
   const path = record.subGraphName ? `${record.contextGraphId}/${record.subGraphName}` : record.contextGraphId;
-  return graphs.some((graph) => prefixes.some((prefix) => graph.startsWith(prefix)) || COMMON_GRAPH.exec(graph)?.[1] === path);
+  return graphs.some((graph) => COMMON_GRAPH.exec(graph)?.[1] === path);
+}
+
+/** The state that the node recorded for the asset of the import. A new import under the same name is a draft again. */
+async function wasShared(record: Omit<ImportedFileRecord, 'shared'>, query: ReadImportedFileRecordsParams['query']): Promise<boolean> {
+  const name = record.assertionUri.slice(record.assertionUri.lastIndexOf('/') + 1);
+  const lifecycle = assertionLifecycleUri(record.contextGraphId, record.agentAddress, name, record.subGraphName);
+  const { bindings } = await query(`SELECT ?state WHERE { GRAPH <${contextGraphMetaUri(record.contextGraphId)}> { <${lifecycle}> <${DKG_ONTOLOGY}state> ?state } } LIMIT 2`);
+  return bindings?.length === 1 && /^"(?:promoted|published|finalized)"/.test(iri(bindings[0].state));
 }
 
 function iri(cell: unknown): string {

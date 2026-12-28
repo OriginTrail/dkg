@@ -8,8 +8,9 @@ const OTHER = `0x${'cd'.repeat(20)}`;
 const HASH = keccak256ContentHash(Buffer.from('source'));
 const CG = `${AGENT}/team`;
 const ROOT = `did:dkg:context-graph:${CG}`;
-const read = (rows: ReadonlyArray<readonly [string, string]>, hash = HASH) => {
-  const query = vi.fn(async (_sparql: string) => ({ type: 'bindings', bindings: rows.map(([g, s]) => ({ g, s })) }));
+const read = (rows: ReadonlyArray<readonly [string, string]>, hash = HASH, states: readonly string[] = []) => {
+  const query = vi.fn(async (sparql: string) => ({ type: 'bindings', bindings: sparql.startsWith('SELECT ?state')
+    ? states.map((state) => ({ state: `"${state}"` })) : rows.map(([g, s]) => ({ g, s })) }));
   return { query, result: readImportedFileRecords({ hash, query }) };
 };
 
@@ -30,9 +31,6 @@ describe('the import records of a file', () => {
     ['its published asset', `_verifiable_memory/${AGENT.toLowerCase()}/7`, true],
     ['a share of another agent', `_shared_memory/${OTHER}/7`, false],
     ['a share in a sub-graph', `docs/_shared_memory/${AGENT.toLowerCase()}/7`, false],
-    ['the part published into another graph', 'context/42', true],
-    ['the earlier shared memory', '_shared_memory', true],
-    ['an earlier published version', '_verifiable_memory/3', true],
     ['the data graph of a sub-graph', 'docs', false],
     ['a snapshot', '_shared_memory_snapshots/_/op/ka', false],
     ['a draft of the earlier layout', `assertion/${AGENT}/report`, false],
@@ -41,10 +39,26 @@ describe('the import records of a file', () => {
     expect(records).toMatchObject([{ agentAddress: AGENT, shared }]);
   });
 
+  it.each(['', '/context/42', '/_shared_memory', '/_verifiable_memory/3'])('counts a graph without an author only for an import recorded as shared: %s', async (part) => {
+    const rows = [imported, [`${ROOT}${part}`, imported[1]]] as const;
+    for (const state of ['promoted', 'published', 'finalized']) expect((await read(rows, HASH, [state]).result).records).toMatchObject([{ shared: true }]);
+    for (const states of [[], ['created'], ['discarded'], ['created', 'published']]) {
+      const { query, result } = read(rows, HASH, states);
+      expect((await result).records).toMatchObject([{ shared: false }]);
+      expect(query).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('asks for the recorded state only when a graph without an author names the file', async () => {
+    const { query, result } = read([imported, [`${ROOT}/_shared_memory/${OTHER}/7`, 'urn:any']]);
+    await result;
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
   it('counts an import as shared when the data graph of its context graph or sub-graph names the file', async () => {
     const inSubGraph = [`${ROOT}/_meta`, `${ROOT}/docs/assertion/${AGENT}/report`] as const;
     for (const [record, graph, shared] of [[imported, ROOT, true], [inSubGraph, `${ROOT}/docs`, true], [inSubGraph, ROOT, false]] as const) {
-      expect((await read([record, [graph, 'urn:any']]).result).records).toMatchObject([{ shared }]);
+      expect((await read([record, [graph, 'urn:any']], HASH, ['published']).result).records).toMatchObject([{ shared }]);
     }
   });
 

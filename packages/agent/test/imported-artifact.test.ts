@@ -9,6 +9,7 @@ import {
   type ImportedArtifactRequest,
 } from '../src/imported-artifact.js';
 import { DKGAgent } from '../src/dkg-agent.js';
+import { assertionLifecycleUri } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 
@@ -915,8 +916,18 @@ describe('sources of imports asked for by other nodes', () => {
     for (const layer of ['_shared_memory', '_verifiable_memory']) expect(await answer([...draft, ...content(layer)], member)).toBe('bytes');
   });
 
-  it.each(['', '/context/42', '/_shared_memory'])('counts content in the graphs of the earlier layouts as shared: %s', async (part) => {
-    expect(await answer([...draft, ...content('_shared_memory').map((quad) => ({ ...quad, graph: `${graph}${part}` }))], member)).toBe('bytes');
+  it.each(['', '/context/42', '/_shared_memory'])('counts content in the graphs of the earlier layouts for an import recorded as shared: %s', async (part) => {
+    const rows = [...draft, ...content('_shared_memory').map((quad) => ({ ...quad, graph: `${graph}${part}` }))];
+    const state = (value: string) => ({ subject: assertionLifecycleUri(contextGraphId, ownerAgentAddress, 'imported'), predicate: 'http://dkg.io/ontology/state', object: `"${value}"`, graph: `${graph}/_meta` });
+    expect(await answer(rows, member)).toBe('unavailable');
+    expect(await answer([...rows, state('created')], member)).toBe('unavailable');
+    expect(await answer([...rows, state('published')], member)).toBe('bytes');
+  });
+
+  it('does not take what another agent shares about an import for the share of its agent', async () => {
+    const claim = content('_shared_memory', otherAgentAddress, uriOf(ownerAgentAddress));
+    expect(await answer([...draft, ...claim], member)).toBe('unavailable');
+    expect(await answer([...draft, ...claim], owner)).toBe('bytes');
   });
 
   it('follows the sub-graph of the import', async () => {

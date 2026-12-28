@@ -9,7 +9,7 @@ import { ethers } from 'ethers';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DKGAgent, KaNumberAllocator } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { contextGraphAssertionUri, ExtractionPipelineRegistry, keccak256ContentHash, sha256ContentHash } from '@origintrail-official/dkg-core';
+import { assertionLifecycleUri, contextGraphAssertionUri, ExtractionPipelineRegistry, keccak256ContentHash, sha256ContentHash } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { handleFileServingRoutes } from '../src/daemon/routes/file-serving.js';
 import { handleKnowledgeAssetsRoutes } from '../src/daemon/routes/knowledge-assets.js';
@@ -255,12 +255,14 @@ describe('drafts and files of one agent', () => {
 
     it('goes by the import record, not by what other content says about the file', async () => {
       const hash = keccak(text('notes'));
-      await mention(member, 'mention', hash, [{ subject: importUri('notes'), predicate: `${DKG}sourceFileHash`, object: `"${hash}"` }]);
+      await mention(member, 'mention', hash, ['sourceFileHash', 'sourceFile'].map((name) => ({ subject: importUri('notes'), predicate: `${DKG}${name}`, object: name === 'sourceFile' ? `urn:dkg:file:${hash}` : `"${hash}"` })));
       expect(await statuses(hash)).toEqual([200, 404, 404]);
       await share('mention', member);
       expect(await statuses(hash)).toEqual([200, 404, 404]);
-      const read = await call(member, `${ARTIFACT}/read`, { contextGraphId: CG, assertionUri: importUri('mention', member), kind: 'source', hash });
-      expect(read.body).not.toContain('bytesB64');
+      for (const assertionUri of [importUri('mention', member), importUri('notes')]) {
+        const read = await call(member, `${ARTIFACT}/read`, { contextGraphId: CG, assertionUri, kind: 'source', hash });
+        expect(read.body).not.toContain('bytesB64');
+      }
     });
 
     it.each(['discarded', 'replaced'])('does not open the file of a %s import to an agent whose own content names it', async (end) => {
@@ -298,7 +300,7 @@ describe('drafts and files of one agent', () => {
       expect(JSON.parse(read.body)).toMatchObject({ markdown: 'from another node' });
     });
 
-    it.each(['', '/context/42', '/_shared_memory', '/_verifiable_memory/3'])('counts content in the graphs of the earlier layouts as shared: %s', async (part) => {
+    it.each(['', '/context/42', '/_shared_memory', '/_verifiable_memory/3'])('counts content in the graphs of the earlier layouts for an import recorded as shared: %s', async (part) => {
       const name = `earlier${part.replace(/\W/g, '-')}`;
       await importFile(owner, name);
       extractionStatus.clear();
@@ -306,6 +308,11 @@ describe('drafts and files of one agent', () => {
       const read = () => call(member, `${ARTIFACT}/read-markdown`, { contextGraphId: CG, assertionUri: importUri(name) });
       expect((await read()).status).toBe(404);
       for (const hash of [keccak(text(name)), fetched]) await contentIn(`${CG}${part}`, hash, importUri(name));
+      expect(await statuses(keccak(text(name)))).toEqual([200, 404, 404]);
+      expect((await read()).body).not.toContain(`Content of ${name}`);
+      const state = { graph: `did:dkg:context-graph:${CG}/_meta`, subject: assertionLifecycleUri(CG, owner, name), predicate: `${DKG}state` };
+      expect(await store.deleteByPattern(state)).toBe(1);
+      await store.insert([{ ...state, object: '"published"' }]);
       for (const hash of [keccak(text(name)), fetched]) expect(await statuses(hash)).toEqual([200, 200, 404]);
       expect(JSON.parse((await read()).body)).toMatchObject({ markdown: text(name) });
     });

@@ -486,7 +486,7 @@ async function resolveLinkedArtifact(agent: DKGAgent, args: {
     // without one, content opens a file to everybody who may read it but its own author.
     const owner = parseImportedAssertionUri(args.assertionUri, args.contextGraphId)?.assertionAgentAddress;
     const { records } = await readImportedFileRecords({ hash: linkedHash, query });
-    if (records.length === 0 ? args.reader === 'author' : !records.some((record) => (owner !== undefined && isSameAgentAddress(record.agentAddress, owner))
+    if (records.length === 0 ? args.reader === 'author' : !records.some((record) => (args.reader !== 'other' && owner !== undefined && isSameAgentAddress(record.agentAddress, owner))
       || (record.shared && record.contextGraphId === args.contextGraphId))) return null;
   }
   return {
