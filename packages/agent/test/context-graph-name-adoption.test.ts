@@ -143,10 +143,12 @@ describe('adopting a verified cleartext id', () => {
     subscribeByNameHash(internals);
     await waitFor(() => store.saved.some((row) => row.id === NAME_HASH));
     expect(internals.config.syncContextGraphs).toContain(NAME_HASH);
+    const byUser = vi.spyOn(internals, 'noteUserSubscriptionChange');
 
     const target = { nameHash: NAME_HASH, onChainId: ON_CHAIN_ID };
     await expect(internals.adoptVerifiedContextGraphCleartext(target, CLEARTEXT, 'peer-protocol'))
       .resolves.toBe(true);
+    expect(byUser.mock.calls).toEqual([[CLEARTEXT, 'subscribed']]); // As the user's own, which it was.
     await waitFor(() => store.deleted.includes(NAME_HASH)
       && store.saved.some((row) => row.id === CLEARTEXT && row.onChainHash === NAME_HASH));
 
@@ -325,7 +327,9 @@ describe('adopting a verified cleartext id', () => {
     const internals = await boot({ store });
     subscribeByNameHash(internals);
     await waitFor(() => store.saved.some((row) => row.id === NAME_HASH));
+    const byUser = vi.spyOn(internals, 'noteUserSubscriptionChange');
     internals.subscribeToContextGraph(CLEARTEXT, { syncMode: 'always-on' });
+    expect(byUser.mock.calls).toEqual([[CLEARTEXT, 'subscribed']]);
     await waitFor(() => store.deleted.includes(NAME_HASH));
     expect(internals.subscribedContextGraphs.has(NAME_HASH)).toBe(false);
     expect(internals.subscribedContextGraphs.get(CLEARTEXT)).toMatchObject({

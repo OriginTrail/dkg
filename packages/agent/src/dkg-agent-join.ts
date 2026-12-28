@@ -3233,23 +3233,23 @@ export class JoinRequestMethods extends DKGAgentBase {
   /**
    * The answer to a request says that the curator rejected it, before it was sent
    * again. Resolves what stands for the request: another node of the curator may
-   * have decided it first. When the store fails, it counts as rejected all the
-   * same: the request stays open, and is told the same when it is sent again.
+   * have decided it first. A rejection that cannot be stored is one all the same:
+   * the request stays open, and is told the same when it is sent again.
    */
   private async takeRejectionFromReply(this: DKGAgent,
     contextGraphId: string, agentAddress: string, requestGeneration: string, curatorPeerId: string,
   ): Promise<'approved' | 'rejected' | undefined> {
-    try {
-      if (await this.finalizeRequesterJoinRejection({
-        contextGraphId, agentAddress, requestGeneration, expectedCuratorPeerId: curatorPeerId, verdict: 'rejected', source: 'join-rejected',
-      })) return 'rejected';
-      const current = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
-      return current?.requestGeneration !== requestGeneration || current.status === 'pending' ? undefined : current.status;
-    } catch (error) {
+    const isRejected = await this.finalizeRequesterJoinRejection({
+      contextGraphId, agentAddress, requestGeneration, expectedCuratorPeerId: curatorPeerId, verdict: 'rejected', source: 'join-rejected',
+    }).catch((error: unknown) => {
       this.log.warn(createOperationContext('system'), `Could not store that the join request for "${contextGraphId}" was rejected: ${
         error instanceof Error ? error.message : String(error)}`);
-      return 'rejected';
-    }
+      return true;
+    });
+    if (isRejected) return 'rejected';
+    // When it cannot be read, this is a refusal like any other: the next attempt reads it again.
+    const current = await this.readRequesterJoinRequestState(contextGraphId, agentAddress).catch(() => null);
+    return current?.requestGeneration !== requestGeneration || current.status === 'pending' ? undefined : current.status;
   }
 
   /**

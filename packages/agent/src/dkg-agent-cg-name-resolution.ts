@@ -652,7 +652,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     // and a catch-up that updates the row would cancel it.
     const triggerReconcile = () => this.vmReconcileScheduling?.triggerLive(contextGraphId);
     if (wasSubscribed) {
-      this.subscribeToContextGraph(contextGraphId, { byUser: false, syncMode, onChainId: target.onChainId });
+      this.subscribeToContextGraph(contextGraphId, { byUser: this.isSubscribedByUser(target.nameHash), syncMode, onChainId: target.onChainId });
       void this.syncContextGraphFromConnectedPeers(contextGraphId, { includeSharedMemory: true })
         .catch((error: unknown) => {
           this.log.debug(

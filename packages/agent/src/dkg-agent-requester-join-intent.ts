@@ -35,13 +35,14 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * being applied, and is stored for one that arrives after a restart, which ends
    * an on-demand subscription without the user leaving. It is written in the
    * graph's line of subscription writes: they keep their order, and a stop waits
-   * for them.
+   * for them. The id may still be the hash of the graph's name, which says
+   * nothing of the curator: `isSubscribedByUser` then tells it to the name.
    */
   noteUserSubscriptionChange(this: DKGAgent, contextGraphId: string, change: 'left' | 'subscribed'): void {
-    if (!this.isOfAnotherCurator(contextGraphId)) return;
     const left = change === 'left';
     const known = graphsLeft.get(this) ?? new Map<string, boolean>();
     graphsLeft.set(this, known.set(contextGraphId, left));
+    if (!this.isOfAnotherCurator(contextGraphId)) return;
     void this.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {
       if (await isStoredAsLeft(this.store, contextGraphId) === left) return;
       const subject = requesterJoinGraphSubject(contextGraphId);
@@ -59,6 +60,11 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
       createOperationContext('system'),
       `Could not store that "${contextGraphId}" was ${change}: ${error instanceof Error ? error.message : String(error)}`,
     ));
+  }
+
+  /** Whether it was the user who subscribed this id last, since the node started. */
+  isSubscribedByUser(this: DKGAgent, contextGraphId: string): boolean {
+    return graphsLeft.get(this)?.get(contextGraphId) === false;
   }
 
   /** Whether the user has left the graph, to be asked again at any later moment. */

@@ -297,7 +297,10 @@ describe('the requests of a join the node does by itself, and the decisions on t
     });
     expect(intentsOf(agent).has(contextGraphId)).toBe(false);
     expect(rejections()).toEqual([{ contextGraphId, agentAddress: address, source: 'join-rejected' }]);
+    const notices = joinMessagesOf(curator.agent);
     await notify(contextGraphId, address, asked.requestGeneration);
+    // It says what is stored already, so it is not skipped as one that no longer counts.
+    expect(notices().map(({ answer }) => answer?.response)).toEqual([{ ok: true }]);
     expect(await state()).toEqual(rejected);
     expect(rejections()).toHaveLength(1);
 
@@ -345,8 +348,8 @@ describe('the requests of a join the node does by itself, and the decisions on t
     }
   }, 60_000);
 
-  it.each(['approved', 'rejected'] as const)(
-    'reports what one node of the curator decided when the other one answers that it has rejected the request: %s', async (status) => {
+  it.each([['approved', 'approved'], ['rejected', 'rejected'], ['approved', 'unread']] as const)(
+    'reports what one node of the curator decided when the other one answers that it has rejected the request: %s, %s', async (status, told) => {
       const { agent, address } = await startNode('Member', sharedChain());
       const [one, two] = await Promise.all(['One', 'Two'].map((name) => startNode(name, sharedChain())));
       for (const node of [one!, two!]) await connect(agent, node.agent);
@@ -363,7 +366,14 @@ describe('the requests of a join the node does by itself, and the decisions on t
           .toMatchObject({ kind: status });
         return { delivered: true, response: encoded({ ok: false, error: 'already rejected', rejectedGeneration: requestGeneration }) };
       });
-      expect(await send(two!.agent.peerId)).toEqual({ kind: 'decided', status });
+      const finalize = agent.finalizeRequesterJoinRejection.bind(agent);
+      vi.spyOn(agent, 'finalizeRequesterJoinRejection').mockImplementationOnce(async (input) => {
+        const isRejected = await finalize(input);
+        if (told === 'unread') vi.spyOn(agent, 'readRequesterJoinRequestState').mockRejectedValueOnce(new Error('store busy'));
+        return isRejected;
+      });
+      expect(await send(two!.agent.peerId))
+        .toEqual(told === 'unread' ? { kind: 'failed', reason: 'already rejected' } : { kind: 'decided', status: told });
       expect(await joinState(agent, graph, address)).toMatchObject({ status, requestGeneration, curatorPeerId: one!.agent.peerId });
       expect(rejections()).toEqual([]);
       if (status === 'approved') expect(intentsOf(agent).get(graph)).toBe(address.toLowerCase());

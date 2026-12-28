@@ -2076,6 +2076,7 @@ describe('private read authorization uses the on-chain participant roster', () =
       persist: false,
       syncMode: 'always-on',
       activity: false,
+      byUser: false,
     });
     expect(persistMembership).toHaveBeenCalledWith(
       contextGraphId,

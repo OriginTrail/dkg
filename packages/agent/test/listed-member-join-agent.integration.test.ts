@@ -340,7 +340,9 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(user.mock.calls).toEqual(Array.from({ length: wanted }, () => [graph, 'subscribed']));
   }, 60_000);
 
-  it('goes by what the user did last with a graph, across restarts, and not by what the node did with it since', async () => {
+  it.each([
+    ['not by what the node did with it since', false], ['also when they came back to it by the hash of its name', true],
+  ])('goes by what the user did last with a graph, across restarts, %s', async (_what, byUser) => {
     const chain = sharedChain();
     const saved = savedRows();
     let member = await startNode('Member', chain, saved);
@@ -359,15 +361,15 @@ describe('the agent\'s side of a listed member\'s join', () => {
     member.agent.subscribeToContextGraph(graph);
     member.agent.unsubscribeFromContextGraph(graph);
     await expectLeft(true);
-    // The node finds the name of a graph that it follows by its hash, and moves that subscription to it. A restart restores it.
+    // The node finds the name of a graph that is subscribed by its hash, and moves that subscription to it. A restart restores it.
     const nameHash = ethers.keccak256(ethers.toUtf8Bytes(graph)).toLowerCase();
     const created = await chain.first.createOnChainContextGraph({ accessPolicy: 0, publishPolicy: 1, nameHash });
     const onChainId = String(created.contextGraphId);
     expect(member.agent.stageOnChainContextGraphBindingFromNameHash(nameHash, onChainId)).toBe(nameHash);
-    member.agent.subscribeToContextGraph(nameHash, { byUser: false, syncMode: 'always-on' });
+    member.agent.subscribeToContextGraph(nameHash, { byUser, syncMode: 'always-on' });
     expect(await member.agent.adoptVerifiedContextGraphCleartext({ nameHash, onChainId }, graph, 'local-store')).toBe(true);
     expect(isSubscribed()).toBe(true);
-    await expectLeft(true);
+    await expectLeft(!byUser);
     expect(isSubscribed()).toBe(true);
     member.agent.subscribeToContextGraph(graph);
     await expectLeft(false);
