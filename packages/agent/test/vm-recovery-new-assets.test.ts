@@ -37,6 +37,8 @@ afterEach(async () => {
 interface Asset {
   /** When the chain confirms it. Not after 0: it was there before the node looked. */
   readonly confirmedAt: number;
+  /** How much later the node hears of that by an event. A pass can count the asset before it. */
+  readonly eventAfter?: number;
   /** When the peers have it. */
   readonly heldAt: number | ((peerId: string) => number);
   /** When the chain confirms its second version, which the peers have at once. */
@@ -192,13 +194,14 @@ async function graph(
   const execute = node.executeVmReconcileForCg.bind(node);
   node.executeVmReconcileForCg = (key: string, source: VmReconcileSource) => {
     passes.push({ at: elapsed(), source });
-    return execute(key, source);
+    // Otherwise a graph that sets off one pass after the other never lets the clock go on.
+    return passes.at(-1_000)?.at === elapsed() ? Promise.reject(new Error('goes on for ever')) : execute(key, source);
   };
   const runtime: VmReconcileSchedulingRuntime<unknown> = node.ensureVmReconcileScheduling();
   node.prepareVmReconcileSweep = () => ({ scheduling: runtime, bound: [CG], unbound: [] });
   const ctx = createOperationContext('system');
-  for (const [ordinal, { confirmedAt, updatedAt, updateEvent }] of assets.entries()) {
-    if (confirmedAt > 0) setTimeout(() => { void h.agent.handleKARegisteredNudge('1', kaId(ordinal), ctx); }, confirmedAt);
+  for (const [ordinal, { confirmedAt, eventAfter = 0, updatedAt, updateEvent }] of assets.entries()) {
+    if (confirmedAt > 0) setTimeout(() => { void h.agent.handleKARegisteredNudge('1', kaId(ordinal), ctx); }, confirmedAt + eventAfter);
     if (updateEvent) setTimeout(() => { void h.agent.handleKAUpdatedNudge(kaId(ordinal), getBytes(merkleRoot(ordinal)), ctx); }, updatedAt);
   }
   for (let turn = 1; turn <= turns; turn += 1) setTimeout(() => { runtime.triggerPeriodic(CG); }, turn * turnMs);
@@ -375,6 +378,35 @@ describe('a new asset', () => {
     const round = net.asked.slice(before);
     expect(round[0]!.ordinals).toHaveLength(10);
     expect(round.flatMap(({ ordinals }) => ordinals).sort((a, b) => a - b)).toEqual(news.map((_, index) => index + 1));
+  });
+
+  it('is asked for from every peer also when the pass finds a newer one before its event, and the pause holds that one back', async () => {
+    const net = await graph([
+      { confirmedAt: 0, heldAt: NEVER },
+      { confirmedAt: 10 * SECOND, heldAt: (peerId) => peerId === PEERS[3] ? 0 : NEVER },
+      { confirmedAt: 10 * SECOND, eventAfter: 30 * SECOND, heldAt: NEVER },
+    ]);
+    await net.runUntil(9 * SECOND);
+    const [passes, upkeep] = [net.passes.length, net.upkeep.mock.calls.length];
+    await net.runUntil(11 * SECOND);
+    expect([...net.arrivedAt]).toEqual([[1, 10 * SECOND]]);
+    expect(net.questionsFor(2)).toEqual([]);
+    // The graph's own passes end as they always did, with their upkeep, and those for the new asset come after them.
+    const sources = net.passes.slice(passes).map(({ source }) => source);
+    const own = sources.indexOf('new-asset');
+    expect(sources).toEqual([...Array(own).fill('live'), ...Array(sources.length - own).fill('new-asset')]);
+    expect(net.upkeep.mock.calls.length).toBe(upkeep + 1);
+  });
+
+  it('arrives within seconds in a steady row of which each event comes when the next one is on chain', async () => {
+    const row = Array.from({ length: 20 }, (_, i) => {
+      const confirmedAt = (10 + 6 * i) * SECOND;
+      return { confirmedAt, eventAfter: 6 * SECOND, heldAt: confirmedAt + 9 * SECOND };
+    });
+    const net = await graph([{ confirmedAt: 0, heldAt: 0 }, ...row]);
+    await net.runUntil(4 * MINUTE);
+    const waited = row.map(({ heldAt }, i) => (net.arrivedAt.get(i + 1) ?? NEVER) - heldAt);
+    expect(Math.max(...waited)).toBeLessThanOrEqual(10 * SECOND);
   });
 
   it('is looked at once in its round when the chain does not answer', async () => {

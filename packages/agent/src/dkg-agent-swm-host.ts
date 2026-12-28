@@ -4468,11 +4468,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         isCurrent: () => isTargetCurrent() || stillReconciled(),
         canAdmit: () => this.vmRecoverySyncAdmissionAvailable(localCgId),
       };
-      // The scan can go past new assets that a pass had no request left for. They are asked for at once, too.
-      const newAssetIsDue = result.recoveryAttempted === true && this.vmReconcileRotationPolicy.newAssets.isDue(localCgId);
-      if (isTargetCurrent() && result.localAdmissionDeferred) {
-        this.vmReconcileScheduling?.retryLocalAdmission(localCgId, localAdmissionWait);
-      } else if (isLifecycleCurrent() && (result.shouldContinueImmediately || newAssetIsDue)) {
+      const goOn = (next: 'live' | 'new-asset') => {
         // A graph that just fetched from peers takes its next turn behind the
         // graphs the node's sync admission refused while it did. Without that
         // the freed capacity goes back to whichever pass asks first, which is
@@ -4481,8 +4477,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
           && !result.staleTarget
           && isTargetCurrent()
           && this.vmReconcileScheduling?.yieldLocalAdmissionTurn(localCgId, localAdmissionWait) === true;
-        const goesOnWithAll = result.shouldContinueImmediately && source !== 'new-asset';
-        if (!yielded) this.vmReconcileScheduling?.continueLive(localCgId, goesOnWithAll ? 'live' : 'new-asset');
+        if (!yielded) this.vmReconcileScheduling?.continueLive(localCgId, next);
+      };
+      if (isTargetCurrent() && result.localAdmissionDeferred) {
+        this.vmReconcileScheduling?.retryLocalAdmission(localCgId, localAdmissionWait);
+      } else if (isLifecycleCurrent() && result.shouldContinueImmediately) {
+        goOn(source === 'new-asset' ? 'new-asset' : 'live');
       } else if (
         isTargetCurrent()
         && !askAgainAfterLocalRpcRefusal(
@@ -4514,6 +4514,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
           }
         }
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
+        // The scan can stand past new assets that are due, also when their timer asked for this very pass.
+        // A pass for them follows, and goes on as long as it can ask somebody.
+        if ((source !== 'new-asset' || result.recoveryAttempted === true)
+          && this.vmReconcileRotationPolicy.newAssets.isDue(localCgId)) goOn('new-asset');
       }
       if (isTargetCurrent() && target.kind === 'subscription' && source !== 'new-asset') {
         // A mixed slice can lack a short retry while still missing a read.
