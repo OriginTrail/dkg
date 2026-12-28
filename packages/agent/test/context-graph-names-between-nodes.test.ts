@@ -222,7 +222,7 @@ describe('a node that keeps a private graph and is asked to follow a public one'
     await createPrivate(keeper, INNER);
     await publicGraph(other, OUTER);
     await followPublicGraph(keeper, other, 'almanac', await publicGraph(other, 'almanac'));
-    expect(await askToFollow(keeper, OUTER, 'denied')).toMatchObject({ outcome: 'denied' });
+    expect(await askToFollow(keeper, OUTER, 'denied')).toMatchObject({ outcome: 'denied', reason: 'context-graph-not-held' });
   });
 });
 
