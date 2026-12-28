@@ -222,7 +222,7 @@ export class UpdateHandler {
           return;
         }
       } else {
-        const verification = await this.receiptLooks.verify(data, () => this.chain.verifyKAUpdate!(txHash, BigInt(batchId), publisherAddress));
+        const verification = await this.receiptLooks.verify(data, fromPeerId, () => this.chain.verifyKAUpdate!(txHash, BigInt(batchId), publisherAddress));
         if (!verification) return;
         if (!verification.verified) {
           this.log.warn(ctx, `KA update rejected: tx ${txHash} not verified for batchId=${batchId} publisher=${publisherAddress}`);

@@ -1,5 +1,5 @@
 import { transitionFinalizationRecoveryEntry } from './finalization-recovery-transition.js';
-import type { CanonicalFinalizationReceipt, CanonicalFinalizationReceiptResolution, ChainAdapter, EventFilter } from '@origintrail-official/dkg-chain';
+import { withRpcRequestContext, type CanonicalFinalizationReceipt, type CanonicalFinalizationReceiptResolution, type ChainAdapter, type EventFilter } from '@origintrail-official/dkg-chain';
 import { decodeFinalizationMessage, getMetrics, GRAPH_KA_CONTENT_SCOPE_VERSION, LookAgain } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import {
@@ -490,7 +490,8 @@ export class FinalizationRecovery<
       try {
         const result = await this.materialize(
           input,
-          { kind: 'recovery', entry, canonical: known.canonical },
+          // After a busy store the receipt is read again: the chain can have gone back meanwhile.
+          { kind: 'recovery', entry, canonical: attempt === 0 ? known.canonical : undefined },
           known.prepared,
         );
         if (result.outcome !== 'deferred') {
@@ -533,24 +534,23 @@ export class FinalizationRecovery<
   ): Promise<void> {
     try {
       await looks?.until({
-        key,
-        bytes: input.rawMessage.byteLength,
-        answer: true,
-        notYet: (notVisibleYet) => notVisibleYet,
-        look: () => this.withEntryLock(key, async () => {
-          const entry = await this.getStore()?.get(key);
-          if (entry?.state !== 'RECEIVED') return false;
-          // The chain first: until it shows the transaction, the graph store has nothing to do.
-          const canonical = await this.resolveCanonicalReceipt(input.candidate);
+        key, sender: input.sourcePeerId, bytes: input.rawMessage.byteLength,
+        answer: true, notYet: (notVisibleYet) => notVisibleYet,
+        look: async (signal) => {
+          if ((await this.getStore()?.get(key))?.state !== 'RECEIVED') return false;
+          // The chain first: until it shows the transaction, the graph store has nothing to do. Anyone can announce one
+          // that does not exist, so what the node itself asks goes before this, and nobody waits for the entry meanwhile.
+          const canonical = await withRpcRequestContext({ requestClass: 'background', signal }, () => this.resolveCanonicalReceipt(input.candidate));
           if (receiptNotVisibleYet(canonical)) return true;
-          return this.attemptEntry(input, entry, { canonical });
-        }),
+          if (canonical.status === 'pending') return false; // No answer: the worker goes on from the first look.
+          return this.withEntryLock(key, async () => {
+            const entry = await this.getStore()?.get(key);
+            return entry?.state === 'RECEIVED' && this.attemptEntry(input, entry, { canonical });
+          });
+        },
       });
     } catch (error) {
-      this.log.warn(
-        `Finalization recovery could not look again at ${input.candidate.scope.ual}: `
-          + `${error instanceof Error ? error.message : String(error)}`,
-      );
+      this.log.warn(`Finalization recovery could not look again at ${input.candidate.scope.ual}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

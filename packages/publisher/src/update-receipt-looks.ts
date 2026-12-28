@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { KAUpdateVerification } from '@origintrail-official/dkg-chain';
+import { withRpcRequestContext, type KAUpdateVerification } from '@origintrail-official/dkg-chain';
 import { LookAgain } from '@origintrail-official/dkg-core';
 
 /**
@@ -13,6 +13,7 @@ export class UpdateReceiptLooks {
   /** `undefined`: the same message is already waiting, so nothing is left to do for this one. */
   async verify(
     message: Uint8Array,
+    sender: string,
     ask: () => Promise<KAUpdateVerification>,
   ): Promise<KAUpdateVerification | undefined> {
     const looks = this.#looks;
@@ -25,10 +26,12 @@ export class UpdateReceiptLooks {
     if (looks.has(key())) return undefined;
     return looks.until({
       key: key(),
+      sender,
       bytes: message.byteLength,
       answer,
       notYet: ({ receiptPending }) => receiptPending === true,
-      look: ask,
+      // Anyone can announce a transaction that doesn't exist, so what the node itself asks the chain goes first.
+      look: (signal) => withRpcRequestContext({ requestClass: 'background', signal }, ask),
     });
   }
 

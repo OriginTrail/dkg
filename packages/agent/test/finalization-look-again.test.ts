@@ -7,7 +7,7 @@ import {
   encodeFinalizationMessage,
   type FinalizationMessageMsg,
 } from '@origintrail-official/dkg-core';
-import type { CanonicalFinalizationReceiptResolution, ChainAdapter } from '@origintrail-official/dkg-chain';
+import { activeRpcRequestContext, type CanonicalFinalizationReceiptResolution, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import { FINALIZATION_RECOVERY_WORKER_POLL_INTERVAL_MS } from '../src/finalization-recovery-worker.js';
@@ -39,6 +39,10 @@ describe('FinalizationHandler and a chain endpoint that is behind', () => {
   let receipt: (sinceStartMs: number, txHash: string) => CanonicalFinalizationReceiptResolution;
   let binding: (sinceStartMs: number) => bigint;
   let receiptLooks: number[];
+  /** Which part of the request budget each look at a receipt used. */
+  let classes: string[];
+  /** What a look waits for before it asks; the tests change it. */
+  let admitted: () => Promise<void>;
   let bindingLooks: number;
 
   beforeEach(async () => {
@@ -52,6 +56,8 @@ describe('FinalizationHandler and a chain endpoint that is behind', () => {
     receipt = () => confirmed();
     binding = () => 42n;
     receiptLooks = [];
+    classes = [];
+    admitted = async () => {};
     bindingLooks = 0;
     handler = new FinalizationHandler(store, {
       chainId: 'otp:20430',
@@ -60,6 +66,8 @@ describe('FinalizationHandler and a chain endpoint that is behind', () => {
       getKAContextGraphId: async () => { bindingLooks += 1; return binding(Date.now() - start); },
       resolveCanonicalFinalizationReceipt: async (txHash: string) => {
         receiptLooks.push(Date.now() - start);
+        classes.push(activeRpcRequestContext().requestClass);
+        await admitted();
         return receipt(Date.now() - start, txHash);
       },
     } as unknown as ChainAdapter, {
@@ -176,13 +184,77 @@ describe('FinalizationHandler and a chain endpoint that is behind', () => {
     const count = LOOK_AGAIN_MAX_WAITING + 8;
     receipt = (_sinceStart, txHash) => txHash === message.txHash ? confirmed() : { status: 'not-found' };
     for (let i = 0; i < count; i += 1) {
-      // From two senders: the inbox itself takes only so many of one.
-      await deliver({ txHash: `0x${i.toString(16).padStart(64, '0')}` }, `12D3KooWOther${i % 2}`);
+      // From ten senders: one alone gets only a few of the places.
+      await deliver({ txHash: `0x${i.toString(16).padStart(64, '0')}` }, `12D3KooWOther${i % 10}`);
     }
     await deliver();
     expect(await store.countQuads(vmGraph)).toBe(2);
     await pause(2_400);
     expect(receiptLooks).toHaveLength(1 + count + 3 * LOOK_AGAIN_MAX_WAITING);
+  });
+
+  it('still looks again for others when one sender announces many made-up transactions', async () => {
+    let visibleAt = Infinity;
+    receipt = (_sinceStart, txHash) => txHash === message.txHash && Date.now() >= visibleAt ? confirmed() : { status: 'not-found' };
+    // The inbox takes as many of one sender as there are places in all.
+    for (let i = 0; i < LOOK_AGAIN_MAX_WAITING; i += 1) {
+      await deliver({ txHash: `0x${i.toString(16).padStart(64, '0')}` }, '12D3KooWOther');
+    }
+    await deliver();
+    expect(await states()).toEqual(Array(LOOK_AGAIN_MAX_WAITING + 1).fill('RECEIVED'));
+    visibleAt = Date.now() + 200;
+    await vi.waitFor(async () => expect(await states()).toContain('SETTLED'), { timeout: 2_600 });
+    expect(await store.countQuads(vmGraph)).toBe(2);
+  });
+
+  it('asks the chain again in the background class of the request budget only', async () => {
+    receipt = (sinceStart) => sinceStart >= 800 ? confirmed() : { status: 'not-found' };
+    await deliver();
+    await vi.waitFor(async () => expect(await states()).toEqual(['SETTLED']), { timeout: 2_600 });
+    expect(classes).toEqual(['foreground', 'background', 'background']);
+  });
+
+  it('leaves the entry to the worker while a later look waits for its turn, and ends that look at the stop', async () => {
+    receipt = () => classes.at(-1) === 'background' || receiptLooks.length > 2 ? confirmed() : { status: 'not-found' };
+    // The background part of the budget is used up: only the end of the look ends its wait.
+    admitted = () => activeRpcRequestContext().requestClass === 'foreground' ? Promise.resolve() : new Promise((_resolve, reject) => {
+      const { signal } = activeRpcRequestContext();
+      signal?.addEventListener('abort', () => reject(signal.reason));
+    });
+    await deliver();
+    await vi.waitFor(async () => expect(await states()).toEqual(['SETTLED']), { timeout: 2 * FINALIZATION_RECOVERY_WORKER_POLL_INTERVAL_MS });
+    expect(classes).toEqual(['foreground', 'background', 'foreground']);
+    const stopping = Date.now();
+    await handler.stopRecoveryWorker();
+    expect(Date.now() - stopping).toBeLessThan(300);
+  });
+
+  it('leaves the entry as it was when a later look gets no answer', async () => {
+    receipt = () => { if (receiptLooks.length > 1) throw new Error('no endpoint answered'); return { status: 'not-found' }; };
+    await deliver();
+    const [first] = await inbox.list();
+    await pause(1_200);
+    expect(receiptLooks).toHaveLength(2);
+    expect(await inbox.list()).toEqual([first]);
+  });
+
+  it('reads the receipt again after a busy store, and leaves the asset out when the chain has gone back', async () => {
+    receipt = () => receiptLooks.length === 2 ? confirmed() : { status: 'not-found' };
+    await deliver();
+    const query = store.query.bind(store);
+    let busy = false;
+    vi.spyOn(store, 'query').mockImplementation(async (...args) => {
+      if (receiptLooks.length === 2 && !busy) {
+        busy = true;
+        throw new StoreSchedulerBusyError('busy');
+      }
+      return query(...args);
+    });
+    await pause(900);
+    expect(busy).toBe(true);
+    expect(receiptLooks.length).toBeGreaterThanOrEqual(3);
+    expect(await store.countQuads(vmGraph)).toBe(0);
+    expect(await states()).toEqual(['RECEIVED']);
   });
 
   it('ends the waits when the worker stops, and takes up waiting again after a new start', async () => {

@@ -2,13 +2,14 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
   LOOK_AGAIN_MAX_WAITING,
+  LOOK_AGAIN_MAX_WAITING_PER_SENDER,
   MemoryLayer,
   TypedEventBus,
   createGraphKnowledgeAssetScope,
   encodeKAUpdateRequest,
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
-import type { ChainAdapter, KAUpdateVerification } from '@origintrail-official/dkg-chain';
+import { RpcRequestGovernor, activeRpcRequestContext, type ChainAdapter, type KAUpdateVerification } from '@origintrail-official/dkg-chain';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { UpdateHandler, computeFlatKCRootV10 } from '../src/index.js';
 
@@ -32,16 +33,20 @@ describe('UpdateHandler and a chain endpoint that is behind', () => {
   /** What the chain says about a transaction, and how long after the start our endpoints show it. */
   let chain: Map<string, KAUpdateVerification & { visibleAfterMs: number }>;
   let looks: Map<string, number>;
+  /** What a look costs besides; the tests change it. */
+  let ask: () => Promise<void>;
 
   beforeEach(async () => {
     store = new OxigraphStore();
     chain = new Map();
     looks = new Map();
+    ask = async () => {};
     start = Date.now();
     handler = new UpdateHandler(store, {
       chainId: 'otp:20430',
       verifyKAUpdate: async (txHash: string) => {
         looks.set(txHash, (looks.get(txHash) ?? 0) + 1);
+        await ask();
         const { visibleAfterMs, ...known } = chain.get(txHash) ?? { visibleAfterMs: Infinity, verified: false };
         return Date.now() - start >= visibleAfterMs ? known : { verified: false, receiptPending: true };
       },
@@ -121,13 +126,51 @@ describe('UpdateHandler and a chain endpoint that is behind', () => {
 
   it('bounds the looks for many made-up transactions and still applies a real update meanwhile', async () => {
     const count = LOOK_AGAIN_MAX_WAITING + 20;
-    const madeUp = Promise.all(Array.from({ length: count }, (_, i) => handler.handle(update(hash(100 + i), 3, Infinity), 'peer')));
+    const madeUp = Promise.all(Array.from({ length: count }, (_, i) => handler.handle(update(hash(100 + i), 3, Infinity), `peer-${i % 13}`)));
     await handler.handle(update(hash(1), 2, 0), 'peer');
     expect(Date.now() - start).toBeLessThan(500);
     expect(await heldVersions()).toEqual(['"2"']);
     await madeUp;
     const total = [...looks.values()].reduce((sum, n) => sum + n, 0);
     expect(total).toBe(1 + count + 3 * LOOK_AGAIN_MAX_WAITING);
+  });
+
+  it('still looks again for others when one sender announces many made-up transactions', async () => {
+    const madeUp = Array.from({ length: LOOK_AGAIN_MAX_WAITING }, (_, i) => handler.handle(update(hash(100 + i), 3, Infinity), 'one-peer'));
+    await pause(20);
+    await handler.handle(update(hash(1), 2, 300), 'publisher');
+    expect(await heldVersions()).toEqual(['"2"']);
+    await Promise.all(madeUp);
+    const total = [...looks.values()].reduce((sum, n) => sum + n, 0);
+    expect(total).toBe(2 + LOOK_AGAIN_MAX_WAITING + 3 * LOOK_AGAIN_MAX_WAITING_PER_SENDER);
+  });
+
+  it('asks again in the background class of the request budget only', async () => {
+    const classes: string[] = [];
+    ask = async () => { classes.push(activeRpcRequestContext().requestClass); };
+    await handler.handle(update(hash(1), 2, 800), 'peer');
+    expect(classes).toEqual(['foreground', 'background', 'background']);
+  });
+
+  it('keeps the node\'s own requests quick while others announce made-up transactions', async () => {
+    const governor = new RpcRequestGovernor({ startupJitterMs: 0 });
+    ask = async () => { for (let i = 0; i < 2; i += 1) await governor.acquireActiveRequest(); };
+    const madeUp: Promise<void>[] = [];
+    // Four a second for three seconds, each from a sender of its own.
+    const sending = (async () => {
+      for (let i = 0; i < 12; i += 1) {
+        madeUp.push(handler.handle(update(hash(100 + i), 3, Infinity), `peer-${i}`));
+        await pause(250);
+      }
+    })();
+    await pause(2_900);
+    const asked = Date.now();
+    for (let i = 0; i < 12; i += 1) await governor.acquire('foreground');
+    // In the class of the node's own requests, the looks take the whole budget, and these wait for seconds.
+    expect(Date.now() - asked).toBeLessThan(1_500);
+    await sending;
+    handler.endWaits();
+    await Promise.all(madeUp);
   });
 
   it('keeps the newer of two updates when the older one becomes visible later', async () => {
@@ -149,6 +192,18 @@ describe('UpdateHandler and a chain endpoint that is behind', () => {
     await pause(600);
     expect([...looks.values()]).toEqual([1, 1]);
     expect(await heldVersions()).toEqual([]);
+    // Also a look that waits for its turn in the request budget.
+    ask = () => new Promise((_resolve, reject) => {
+      const { signal } = activeRpcRequestContext();
+      if (signal) signal.addEventListener('abort', () => reject(signal.reason));
+      else _resolve();
+    });
+    const queued = handler.handle(update(hash(5), 5, Infinity), 'peer');
+    await pause(600);
+    expect(looks.get(hash(5))).toBe(2);
+    handler.endWaits();
+    await queued;
+    ask = async () => {};
     // The same handler serves the agent's next start.
     await handler.handle(update(hash(3), 4, Date.now() - start + 200), 'peer');
     expect(await heldVersions()).toEqual(['"4"']);

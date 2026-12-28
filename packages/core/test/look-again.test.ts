@@ -3,6 +3,7 @@ import {
   LOOK_AGAIN_AFTER_MS,
   LOOK_AGAIN_MAX_WAITING,
   LOOK_AGAIN_MAX_WAITING_BYTES,
+  LOOK_AGAIN_MAX_WAITING_PER_SENDER,
   LookAgain,
 } from '../src/index.js';
 
@@ -18,10 +19,10 @@ describe('LookAgain', () => {
   afterEach(() => { vi.useRealTimers(); });
 
   /** A look that says `true` ("not yet") until `visibleAfterMs` have passed. */
-  function wait(key: string, visibleAfterMs: number, bytes = 1): Promise<boolean> {
+  function wait(key: string, visibleAfterMs: number, bytes = 1, sender = key): Promise<boolean> {
     const start = Date.now();
     return looks.until({
-      key, bytes, answer: true, notYet: (answer) => answer,
+      key, sender, bytes, answer: true, notYet: (answer) => answer,
       look: async () => {
         askedAt.push(Date.now() - start);
         return Date.now() - start < visibleAfterMs;
@@ -47,7 +48,7 @@ describe('LookAgain', () => {
 
   it('does not ask at all about an answer that is final', async () => {
     const look = vi.fn(async () => true);
-    await expect(looks.until({ key: 'a', bytes: 1, answer: false, notYet: (answer) => answer, look })).resolves.toBe(false);
+    await expect(looks.until({ key: 'a', sender: 'a', bytes: 1, answer: false, notYet: (answer) => answer, look })).resolves.toBe(false);
     expect(look).not.toHaveBeenCalled();
   });
 
@@ -68,8 +69,29 @@ describe('LookAgain', () => {
     expect(looks.size).toBe(0);
   });
 
+  it('leaves places for others when one sender announces a lot', async () => {
+    const many = Array.from({ length: LOOK_AGAIN_MAX_WAITING }, (_, i) => wait(`k${i}`, Infinity, 1, 'one'));
+    expect(looks.size).toBe(LOOK_AGAIN_MAX_WAITING_PER_SENDER);
+    const other = wait('other', 300, 1, 'another');
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(other).resolves.toBe(false);
+    await Promise.all(many);
+    // Its places are free again afterwards.
+    const later = wait('later', 300, 1, 'one');
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(later).resolves.toBe(false);
+  });
+
+  it('counts messages without a sender as those of one', async () => {
+    const until = (key: string) => looks.until({ key, sender: undefined, bytes: 1, answer: true, notYet: (answer) => answer, look: async () => true });
+    const many = Array.from({ length: LOOK_AGAIN_MAX_WAITING }, (_, i) => until(`k${i}`));
+    expect(looks.size).toBe(LOOK_AGAIN_MAX_WAITING_PER_SENDER);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await Promise.all(many);
+  });
+
   it('frees the place of a look that fails', async () => {
-    const failing = looks.until({ key: 'a', bytes: 1, answer: true, notYet: (answer) => answer, look: async () => { throw new Error('no answer'); } });
+    const failing = looks.until({ key: 'a', sender: 'a', bytes: 1, answer: true, notYet: (answer) => answer, look: async () => { throw new Error('no answer'); } });
     const outcome = expect(failing).rejects.toThrow('no answer');
     await vi.advanceTimersByTimeAsync(500);
     await outcome;
@@ -79,7 +101,7 @@ describe('LookAgain', () => {
   it('ends the waits at once when closed, and waits for a look that already runs', async () => {
     let answerLook!: () => void;
     const running = looks.until({
-      key: 'running', bytes: 1, answer: true, notYet: (answer) => answer,
+      key: 'running', sender: 'a', bytes: 1, answer: true, notYet: (answer) => answer,
       look: () => new Promise<boolean>((resolve) => { answerLook = () => resolve(true); }),
     });
     await vi.advanceTimersByTimeAsync(500);
@@ -94,5 +116,16 @@ describe('LookAgain', () => {
     await expect(wait('later', 0)).resolves.toBe(true);
     expect(askedAt).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('tells a look that runs at closing to end, and keeps the last answer', async () => {
+    const running = looks.until({
+      key: 'running', sender: 'a', bytes: 1, answer: 'not yet', notYet: (answer) => answer === 'not yet',
+      // Like a request that waits for its turn: it ends only by the signal.
+      look: (signal) => new Promise<string>((_resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); }),
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await looks.close();
+    await expect(running).resolves.toBe('not yet');
   });
 });
