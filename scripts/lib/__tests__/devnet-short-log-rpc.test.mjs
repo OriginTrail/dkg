@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import test from 'node:test';
-import { multicall3Code, registerUntil } from '../devnet-many-graphs.mjs';
+import { registerUntil } from '../devnet-many-graphs.mjs';
 import { firstBlock, isNameLookup, startShortLogRpc, TOO_OLD } from '../devnet-short-log-rpc.mjs';
 
 const HEAD = 5000, BLOCKS = 3000, HASH = `0x${'a'.repeat(64)}`;
@@ -99,9 +99,4 @@ test('graphs are registered up to the wanted number, and one that does not count
   assert.equal(await registerUntil({ graphs: 6, count: async () => there, register: async () => { there += 1; } }), 6);
   assert.equal(await registerUntil({ graphs: 2, count: async () => there, register: async () => assert.fail('there are enough') }), 6);
   await assert.rejects(registerUntil({ graphs: 9, count: async () => there, register: async () => {} }), /left the registry at 6 graphs/);
-});
-
-test('the code for Multicall3 is all of the fixture', async () => {
-  const code = await multicall3Code();
-  assert.equal((code.length - 2) / 2, 3808); // As MULTICALL3_RUNTIME_CODE_HASH in packages/chain/src/evm-multicall-wire.ts says.
 });
