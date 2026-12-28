@@ -22,7 +22,7 @@ import {
 } from './exact-graph-reader.js';
 import { createSessionPlanGetter, readResponderRowsPage, type RowListCache } from './responder-row-page.js';
 import { exactAssetFilterKey } from '../exact-assets.js';
-import { ownsStoredGraph } from './owned-graphs.js';
+import { ownsStoredGraph } from '../owned-graphs.js';
 import {
   SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE,
   SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,

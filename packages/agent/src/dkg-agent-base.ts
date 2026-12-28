@@ -581,7 +581,7 @@ export class DKGAgentBase {
     const reconcile: DurableRecoveryHost['reconcile'] = (asset, ctx) => reconcileAfterMaterialization(cleanup, asset, ctx);
     const heldStore = createDurableHeldStore(agent.store, agent.heldStoreContentFence, (commitment, ctx) => reconcileAfterHeldAsset(cleanup, commitment, ctx), () => agent.chain.chainId === 'none' ? 'integrity-only' : 'confirmed');
     const materialization = new RecoveryMaterializationOwner({
-      chain: () => agent.chain, store: () => agent.store,
+      chain: () => agent.chain, store: () => agent.store, keepsContextGraphId: id => agent.keepsContextGraphLocally(id),
       isClosed: () => agent.graphScopedStoreClosed,
       subscription: id => agent.subscribedContextGraphs.get(id),
       bindingGeneration: id => agent.contextGraphBindingState.capture(id),
@@ -649,7 +649,7 @@ export class DKGAgentBase {
       },
       storeInsert: ({ quads, signal, fromPeerId }) => agent.insertSyncedQuadsAndInvalidateListCache(quads,
         { priority: 'background', source: 'agent.durableSync.storeInsert', signal, fromPeerId }),
-      heldStore,
+      heldStore, keepsContextGraphId: id => agent.keepsContextGraphLocally(id),
       materialization: scope => materialization.forOperation(scope),
       checkpoints: {
         deleteCheckpoint: key => deleteSyncPageCheckpoint(agent.syncCheckpoints, key),

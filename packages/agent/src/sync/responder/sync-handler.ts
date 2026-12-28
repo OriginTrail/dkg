@@ -60,7 +60,7 @@ import { createBoundedExactAssetExportCache, type ExactAssetExportLease, type Ex
 import { createResponderDurableMetaPlanMemo } from './durable-meta-plan.js';
 import { encodeSyncRefusal, formatSyncNotServable } from '../not-servable.js';
 import { createSyncResponderCooling, SyncCoolingFailure } from './serve-cooling.js';
-import { ownSubGraphNameMemo } from './owned-graphs.js';
+import { ownSubGraphNameMemo } from '../owned-graphs.js';
 import { createSnapshotMembership } from './snapshot-membership.js';
 import { raceAgainstAbort, throwIfAborted } from './responder-row-page.js';
 import { encodeResolvedExactSyncResponse } from '../wire-compression.js';
@@ -124,8 +124,8 @@ interface RegisterSyncHandlerParams {
     remotePeerId: string,
     options?: { signal?: AbortSignal },
   ) => Promise<boolean>;
-  /** Whether this node keeps a context graph with this id, from memory: a kept graph's own names are served for it only. */
-  keepsContextGraphId?: KeepsContextGraphId;
+  /** The ids this node keeps, and those of them inside another id, from memory: a kept graph's own names are served for it only. */
+  keepsContextGraphId?: KeepsContextGraphId; keptIdsInside?: (contextGraphId: string) => readonly string[];
   /** Called for every shared-memory request this node authorized; the requester follows that graph. */
   onSharedMemoryRequestAuthorized?: (contextGraphId: string, remotePeerId: string) => void;
   /** Default absent. Experimental registrations reuse these exact owned resources. */
@@ -440,7 +440,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     publicSnapshotStore,
     parseSyncRequest,
     authorizeSyncRequest,
-    keepsContextGraphId,
+    keepsContextGraphId, keptIdsInside,
     shouldWithholdDurableMeta,
     servingWithheld,
     logWarn,
@@ -872,7 +872,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
                 signal,
               },
             ),
-            offset,
+            offset, keptIdsInside: keptIdsInside?.(contextGraphId),
             limit: durableMetaLimit,
             signal,
             rowListMemo: session ? durableMetaRowsMemo : undefined,

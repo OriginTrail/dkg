@@ -9,6 +9,8 @@ import {
 import { OxigraphStore, type ChangelogReader, type ChangeRecord, type Quad } from '@origintrail-official/dkg-storage';
 import { createRemoteQueryHandler } from '../src/remote-query-handler.js';
 import { createBoundedExactAssetExportCache } from '../src/sync/responder/exact-asset-export-cache.js';
+import { processDurableBatchForWire, parseAndFilterNQuads } from '../src/sync-verify-worker-impl.js';
+import { createGraphScopedDurableManifestPlan } from '../src/sync/durable-integrity.js';
 import { readChangelogDeltaPage } from '../src/sync/responder/graph-plan.js';
 import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
 import { createSnapshotMembership } from '../src/sync/responder/snapshot-membership.js';
@@ -23,6 +25,7 @@ const CHILD = `${PARENT}/notes`;
 const P = contextGraphDataGraphUri(PARENT);
 const C = contextGraphDataGraphUri(CHILD);
 const keeps = (id: string) => id === PARENT || id === CHILD;
+const keptIdsInside = (id: string) => [PARENT, CHILD].filter(kept => kept.startsWith(`${id}/`));
 const NOW = '2026-06-01T00:00:00.000Z';
 const row = (graph: string, value: string): Quad =>
   ({ graph, subject: `urn:row:${value}`, predicate: 'http://schema.org/name', object: JSON.stringify(value) });
@@ -133,6 +136,78 @@ describe('a context graph\'s pages end where another kept context graph\'s name 
       reader, store, contextGraphId, sinceSeq: 0, requesterEra: 'E1', limit: 100, keepsContextGraphId: keeps });
     expect(await read(PARENT)).toMatchObject({ kind: 'delta', nextSeq: 3, records: [{ graph: `${P}/own` }] });
     expect((await read(CHILD) as { records: Array<{ graph: string }> }).records.map(({ graph }) => graph)).toEqual([C, `${C}/gone`]);
+  });
+});
+
+describe('the metadata of a context graph lists its own assets', () => {
+  const own = asset(PARENT, 1, 'parent-sub', 'own');
+  const named = asset(PARENT, 2, 'parent-notes', 'notes');
+  const metaRow = (subject: string, predicate: string, object: string): Quad => ({ graph: `${P}/_meta`, subject, predicate, object });
+  /** A promoted assertion: its lifecycle record, and the rows its name and its graph admit. */
+  const promoted = (name: string, graph: string) => [
+    metaRow(`urn:lifecycle:${name}`, `${DKG_NS}memoryLayer`, '"VM"'),
+    metaRow(`urn:lifecycle:${name}`, `${DKG_NS}assertionGraph`, graph),
+    metaRow(`urn:lifecycle:${name}`, `${DKG_NS}assertionName`, JSON.stringify(name)),
+    metaRow(`${graph}/assertion/${OWNER}/${name}`, `${DKG_NS}label`, JSON.stringify(`named ${name}`)),
+  ];
+  const contents = [...own.quads, ...named.quads, ...subGraphRegistrationQuads(PARENT, 'own'), ...subGraphRegistrationQuads(PARENT, 'notes'),
+    ...promoted('first', `${P}/own`), ...promoted('second', C)];
+  const ofChild = [`<${named.ual}>`, `<${C}>`, 'urn:lifecycle:second', 'named second'];
+  const ofParent = [`<${own.ual}>`, `<${P}/own>`, 'urn:lifecycle:first', 'named first'];
+
+  async function pull(sync: ReturnType<typeof registerTestSyncHandler>, phase: 'data' | 'meta') {
+    let text = '';
+    for (let offset = 0; ;) {
+      const part = await sync.invoke({ ...page(PARENT, phase, false), offset, limit: 7, syncSessionId: `pull-${phase}`, pageMode: 'byte-budget-v1' } as never);
+      if (!part.trim()) return { text, quads: parseAndFilterNQuads(text, phase === 'meta' ? `${P}/_meta` : P, PARENT).quads };
+      text += `${part}\n`;
+      offset += part.split('\n').filter(line => line.trim()).length;
+    }
+  }
+
+  // One row is the most a snapshot may hold in the second lane, so its pages come from the plan.
+  it.each([['a session snapshot', undefined], ['a plan of a large graph', { maxRows: 1_000_000,
+    maxBytesEstimate: Number.MAX_SAFE_INTEGER, maxSnapshotRows: 1, maxSnapshotBytesEstimate: Number.MAX_SAFE_INTEGER }]] as const,
+  )('and a pull verifies all it lists, from %s', async (_lane, snapshotBudget) => {
+    const store = await storeWith(...contents);
+    const query = vi.spyOn(store, 'query');
+    const sync = registerTestSyncHandler(store, { keepsContextGraphId: keeps, keptIdsInside, snapshotBudget });
+    const meta = await pull(sync, 'meta');
+    expect(query.mock.calls.some(([, options]) => options?.source === 'sync.responder.readDurableMetaPlanSubjects')).toBe(snapshotBudget !== undefined);
+    for (const text of ofParent) expect(meta.text).toContain(text);
+    for (const text of ofChild) expect(meta.text).not.toContain(text);
+    const data = await pull(sync, 'data');
+    expect(createGraphScopedDurableManifestPlan(meta.quads, PARENT)!.descriptors.map(({ ual }) => ual)).toEqual([own.ual]);
+    const result = processDurableBatchForWire(data.quads, meta.quads, false);
+    expect(result).toMatchObject({ rejectedKcs: 0, dataRejectedMissingMeta: 0, verifiedGraphScopedDataGraphs: [own.graph] });
+    expect(result.verifiedDataIndexes).toHaveLength(data.quads.length);
+  });
+
+  it.each([undefined, { maxRows: 1_000_000, maxBytesEstimate: Number.MAX_SAFE_INTEGER, maxSnapshotRows: 1,
+    maxSnapshotBytesEstimate: Number.MAX_SAFE_INTEGER }])('and those of every sub-graph while no other graph has its name', async (snapshotBudget) => {
+    const sync = registerTestSyncHandler(await storeWith(...contents), { keepsContextGraphId: id => id === PARENT, keptIdsInside: () => [], snapshotBudget });
+    const { text } = await pull(sync, 'meta');
+    for (const part of [...ofParent, ...ofChild]) expect(text).toContain(part);
+  });
+
+  it('for a chosen asset too', async () => {
+    const sync = registerTestSyncHandler(await storeWith(...contents), { keepsContextGraphId: keeps, keptIdsInside });
+    expect(await sync.invoke(page(PARENT, 'meta', false, [own.ual]))).toContain(own.ual);
+    expect(await sync.invoke(page(PARENT, 'meta', false, [named.ual]))).toBe('');
+  });
+
+  it('in the list of changes too', async () => {
+    const reader: ChangelogReader = { changelogHead: async () => ({ era: 'E1', seq: 1 }),
+      readChanges: async () => [{ seq: 1, graph: `${P}/_meta`, op: 'upsert' }] };
+    const store = await storeWith(...contents);
+    const read = async (keepsContextGraphId: typeof keeps) => {
+      const delta = await readChangelogDeltaPage({ reader, store, contextGraphId: PARENT, sinceSeq: 0, requesterEra: 'E1', limit: 100, keepsContextGraphId });
+      return (delta as { records: Array<{ quads: string }> }).records[0]!.quads;
+    };
+    const quads = await read(keeps);
+    for (const text of ofParent) expect(quads).toContain(text);
+    for (const text of ofChild) expect(quads).not.toContain(text);
+    expect(await read(id => id === PARENT)).toContain(named.ual);
   });
 });
 

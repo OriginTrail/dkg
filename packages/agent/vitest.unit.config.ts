@@ -485,6 +485,8 @@ export default defineConfig({
       "test/swm-snapshot-sync.test.ts",
       "test/sync-responder-protection.test.ts",
       "test/sync-context-graph-id-refusal.test.ts",
+      "test/public-snapshot-bulk-name-owner.test.ts",
+      "test/sync-pull-name-owner.test.ts",
       "test/sync-responder-name-owner.test.ts",
       "test/sync-responder-name-owner-wiring.test.ts",
       "test/sync-on-connect-retry.test.ts",

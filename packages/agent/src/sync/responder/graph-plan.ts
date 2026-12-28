@@ -67,7 +67,7 @@ import {
   type ExactGraphPagePlanMemo,
   type GraphScopedVmManifest,
 } from './exact-graph-reader.js';
-import { ownsStoredGraph } from './owned-graphs.js';
+import { foreignRecordSubjects, graphsOutsideOf, ownsStoredGraph } from '../owned-graphs.js';
 import {
   createSessionPlanGetter,
   readResponderRowsPage,
@@ -843,6 +843,8 @@ export async function readDurableMetaPage(params: {
   store: TripleStore;
   contextGraphId: string;
   registeredSubGraphNames: readonly string[];
+  /** Kept ids inside this one: their names, and the assets in their graphs, are left out of the page. */
+  keptIdsInside?: readonly string[];
   offset: number;
   limit: number;
   signal?: AbortSignal;
@@ -887,9 +889,10 @@ export async function readDurableMetaPage(params: {
       params.assetUals,
     );
     const requested = new Set(params.assetUals);
+    const owns = graphsOutsideOf(params.keptIdsInside ?? []);
     const confirmedUals = manifest.confirmedEntries
-      .map((entry) => entry.ual)
-      .filter((ual) => requested.has(ual));
+      .filter((entry) => requested.has(entry.ual) && owns(entry.graph))
+      .map((entry) => entry.ual);
     return readExactDurableMetaRowsPage(
       params.store,
       params.contextGraphId,
@@ -928,6 +931,7 @@ export async function readDurableMetaPage(params: {
         store: params.store,
         contextGraphId: params.contextGraphId,
         registeredSubGraphNames: params.registeredSubGraphNames,
+        keptIdsInside: params.keptIdsInside,
         budgetKey: cache?.key ?? `durable-meta:${params.contextGraphId}`,
         signal: sessionPlan ? undefined : signal,
       }).catch((error: unknown) => {
@@ -979,6 +983,7 @@ export async function readDurableMetaPage(params: {
             params.store,
             params.contextGraphId,
             params.registeredSubGraphNames,
+            params.keptIdsInside ?? [],
             cache,
           ),
         }
@@ -1121,7 +1126,7 @@ export async function readChangelogDeltaPage(params: {
     params.contextGraphId,
     params.signal,
   );
-  const { isCandidateGraph, isAdmitted } = createAdmissionContext(
+  const { topMetaGraph, isCandidateGraph, isAdmitted } = createAdmissionContext(
     params.store,
     params.contextGraphId,
     { includeTopMeta: true, graphScopedVmManifest, keepsContextGraphId: params.keepsContextGraphId },
@@ -1154,14 +1159,18 @@ export async function readChangelogDeltaPage(params: {
     // Changelog upserts serialize the whole admitted graph. Keep curator-only
     // moderation rows out of that snapshot at the store boundary so a long
     // join-request history is neither materialized nor sent to members.
-    const quads = serializeResponderRows(
-      await readRowsAcrossGraphsExcludingSubjectPrefix(
-        params.store,
-        [graph],
-        DKG_JOIN_REQUEST_SUBJECT_PREFIX,
-        params.signal,
-      ),
+    let rows = await readRowsAcrossGraphsExcludingSubjectPrefix(
+      params.store,
+      [graph],
+      DKG_JOIN_REQUEST_SUBJECT_PREFIX,
+      params.signal,
     );
+    if (graph === topMetaGraph && params.keepsContextGraphId !== undefined) {
+      const foreign = foreignRecordSubjects(rows, readTerms,
+        (name) => ownsStoredGraph(params.contextGraphId, name, params.keepsContextGraphId));
+      if (foreign.size > 0) rows = rows.filter((row) => !foreign.has(row.s));
+    }
+    const quads = serializeResponderRows(rows);
     // Always include at least one record; otherwise stop before exceeding the
     // budget (a single graph over budget is emitted alone, never split).
     if (records.length > 0 && bytes + quads.length > budget) {
@@ -2651,6 +2660,7 @@ async function readBoundedDurableMetaSnapshot(
   store: TripleStore,
   contextGraphId: string,
   registeredSubGraphNames: readonly string[],
+  keptIdsInside: readonly string[],
   cache: RowListCache,
 ): Promise<readonly SyncRow[]> {
   const limits = cache.memo.snapshotLoadLimits ?? {
@@ -2716,8 +2726,11 @@ async function readBoundedDurableMetaSnapshot(
     rawRows,
     contextGraphId,
     registeredSubGraphNames,
+    keptIdsInside,
   );
 }
+
+const readTerms = (row: SyncRow) => [row.s, row.p, row.o] as const;
 
 /**
  * Canonical durable-meta admission over one already-bounded exact graph.
@@ -2733,6 +2746,7 @@ function filterDurableMetaSnapshotRows(
   rows: readonly SyncRow[],
   contextGraphId: string,
   registeredSubGraphNames: readonly string[],
+  keptIdsInside: readonly string[],
 ): SyncRow[] {
   const cgEntity = contextGraphDataGraphUri(contextGraphId);
   const registeredSubjects = new Set(
@@ -2811,6 +2825,10 @@ function filterDurableMetaSnapshotRows(
       (row.p === PROV_GENERATED || row.p === PROV_USED) && nonWorkingSubjects.has(row.o),
     )) admitted.add(subject);
     if (namedByAssertion(subject) !== undefined) admitted.add(subject);
+  }
+
+  if (keptIdsInside.length > 0) {
+    for (const subject of foreignRecordSubjects(rows, readTerms, graphsOutsideOf(keptIdsInside))) admitted.delete(subject);
   }
 
   return rows

@@ -3,7 +3,7 @@ import type { PreparedContentCache } from './prepared-content-cache.js';
 import { EXACT_EXPORT_METADATA_OPERATION, EXACT_EXPORT_PAYLOAD_OPERATION,
   retryExactMetadataAdmission, retryExactPayloadAdmission, type ExactExportReadPriority } from './exact-metadata-admission.js';
 import { assertSafeIri, compareCodePoint, type KeepsContextGraphId } from '@origintrail-official/dkg-core';
-import { ownsStoredGraph } from './owned-graphs.js';
+import { ownsStoredGraph } from '../owned-graphs.js';
 import {
   StoreResponseTooLargeError,
   ExactGraphReadError,

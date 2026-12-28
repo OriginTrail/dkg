@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { OperationContext } from '@origintrail-official/dkg-core';
+import type { KeepsContextGraphId, OperationContext } from '@origintrail-official/dkg-core';
+import { ownsStoredGraph } from './sync/owned-graphs.js';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import type { ContextGraphSub } from './dkg-agent-types.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
@@ -16,6 +17,8 @@ type MaterializationOptions = Parameters<typeof materializeVerifiedGraphScopedAs
 export interface RecoveryMaterializationPorts {
   chain(): ChainAdapter;
   store(): MaterializationOptions['store'];
+  /** Which ids this node keeps, from memory. An asset in a graph that another kept id owns is not stored. */
+  readonly keepsContextGraphId?: KeepsContextGraphId;
   isClosed(): boolean;
   subscription(id: string): ContextGraphSub | undefined;
   bindingGeneration(id: string): number;
@@ -133,7 +136,10 @@ export class RecoveryMaterializationOwner {
         asset,
         authenticationDeadline,
         signal: operationSignal,
-      }) => runGraphScopedOperation({
+      }) => !ownsStoredGraph(asset.contextGraphId, asset.assertionGraph, ports.keepsContextGraphId)
+        // The graph's owner syncs it. Nothing is left to do here, so the page settles.
+        ? Promise.resolve('unchanged' as const)
+        : runGraphScopedOperation({
         contextGraphId: asset.contextGraphId,
         signal: operationSignal,
         closedError: () => asSyncFetchAbortError(new Error(
