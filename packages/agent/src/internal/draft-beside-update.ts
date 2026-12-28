@@ -91,6 +91,11 @@ export async function keepPrivatePartOfDraft(
       if (!seal?.privateMerkleRoot || seal.kaUal !== scope.ual || seal.assertionVersion !== scope.assertionVersion) return;
       const { bindings } = await readAssertionLifecycleRecord(agent.store, contextGraphId, agentAddress, name, subGraphName);
       if (stripLifecycleLiteral(bindings.find(({ p }) => p === `${DKG}memoryLayer`)?.o) !== MemoryLayer.WorkingMemory) return;
+      const job = await agent.publisher['promoteOwnershipReader']({ contextGraphId, assertionName: name, agentAddress, subGraphName });
+      // The job shares the draft under the number that it has now.
+      if (job) throw Object.assign(publishInProgress(scope.ual, `The share job ${job.jobId} of a draft of ${scope.ual} is not finished, and an update waits for that. `
+        + 'Nothing was changed. Try again once it is done; a job that failed is started again with '
+        + `\`dkg ka recover-share-job ${job.jobId}\`.`), { retryable: true });
       const privatePart = await privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName);
       const root = computePrivateRoot(privatePart);
       // Other content is there when an update was staged before and not published; the draft's part was kept then.

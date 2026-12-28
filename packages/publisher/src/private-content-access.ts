@@ -3,6 +3,7 @@ import { assertSafeIri, createGraphKnowledgeAssetScope, type GraphKnowledgeAsset
 import { LOCAL_TRUSTED_KA_CONTROLS_GRAPH, deleteByPatternWithoutCount, type PrivateContentStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { AccessPolicy } from './access-handler.js';
 import { rdfLiteralLexicalValue } from './graph-metadata-envelope.js';
+import { computePrivateRootV10 } from './merkle.js';
 import { inheritedAccessPolicy, storedPrivateContent } from './inherited-access-policy.js';
 import {
   readLocalControlEntry,
@@ -74,6 +75,11 @@ export class PrivateContentAccessRecords {
   ): Promise<void> {
     const { contextGraphId, scope: { ual }, subGraphName } = version;
     const access = await this.resolve({ contextGraphId, ual, subGraphName }, metaGraph, true, named, startsAnew);
+    if (named.accessPolicy === undefined && access.accessPolicy === 'public') {
+      // An earlier share of this content can have named somebody and got no further than this record.
+      const before = await this.read(version);
+      if (before && before.accessPolicy !== 'public') return;
+    }
     await this.record(version, access.accessPolicy === 'allowList' && access.allowedPeers.length === 0
       ? { ...access, accessPolicy: 'ownerOnly' }
       : access);
@@ -92,6 +98,25 @@ export class PrivateContentAccessRecords {
     await this.recordShare(version, metaGraph, announced.accessPolicy === 'public'
       ? { publisherPeerId: announced.publisherPeerId }
       : announced, startsAnew);
+  }
+
+  /**
+   * The same for a share that repeats the operation of an earlier one. What it names is kept with the operation too,
+   * because the content can get another number before it is shared. When it names none, the last share of the operation
+   * that named somebody decides, else what the operation was announced with.
+   */
+  async repeatShare(
+    version: PrivateContentVersion, metaGraph: string, operationId: string, announced: NamedAccess,
+    named: { readonly accessPolicy: AccessPolicy; readonly allowedPeers: readonly string[] } | null | undefined, startsAnew?: StartsAnew,
+  ): Promise<void> {
+    const subject = assertSafeIri(`urn:dkg:local:share-operation:${encodeURIComponent(operationId)}`);
+    const { publisherPeerId } = announced;
+    if (named) {
+      await replaceLocalControls(this.store, subject, { ...named, allowedPeers: [...named.allowedPeers], publisherPeerId: publisherPeerId ?? 'unknown' },
+        { source: 'publisher.privateContentAccess.repeatShare' });
+    }
+    const last = named ?? await readLocalControls(this.store, subject, { source: 'publisher.privateContentAccess.repeatShare' });
+    await (last ? this.recordShare(version, metaGraph, { ...last, publisherPeerId }, startsAnew) : this.keepShare(version, metaGraph, announced, startsAnew));
   }
 
   /** Whether this node holds the private part of a version. Only the node that wrote the content does. */
@@ -138,9 +163,10 @@ export class PrivateContentAccessRecords {
     const { ual, contextGraphId, subGraphName } = asset;
     const safeUal = assertSafeIri(ual);
     const existing = await this.store.query(
-      `SELECT ?policy ?privateCount ?peer ?allowed ?version ?author WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
+      `SELECT ?policy ?privateCount ?privateRoot ?peer ?allowed ?version ?author WHERE { GRAPH <${assertSafeIri(metaGraph)}> {
         { <${safeUal}> <${DKG}accessPolicy> ?policy }
         UNION { <${safeUal}> <${DKG}privateTripleCount> ?privateCount }
+        UNION { <${safeUal}> <${DKG}privateMerkleRoot> ?privateRoot }
         UNION { <${safeUal}> <${DKG}publisherPeerId> ?peer }
         UNION { <${safeUal}> <${DKG}allowedPeer> ?allowed }
         UNION { <${safeUal}> <${DKG}assertionVersion> ?version }
@@ -160,9 +186,12 @@ export class PrivateContentAccessRecords {
     // A record under the number of a version without a private part belongs to other content, which was not published.
     const counts = stored('privateCount');
     const hadPrivatePart = counts.length === 0 || counts.some((count) => Number(count) !== 0);
-    const own = hadPrivatePart && previous && !otherPrevious && /^[1-9]\d*$/.test(previous)
-      ? await this.read({ contextGraphId, scope: createGraphKnowledgeAssetScope(ual, previous), subGraphName }, metaGraph)
-      : undefined;
+    const before = hadPrivatePart && previous && !otherPrevious && /^[1-9]\d*$/.test(previous)
+      ? { contextGraphId, scope: createGraphKnowledgeAssetScope(ual, previous), subGraphName } : undefined;
+    const recordedBefore = before && await this.read(before, metaGraph);
+    // Another node of the same owner can have published that number with other content than the record is about.
+    const own = before && recordedBefore && (recordedBefore.accessPolicy === 'ownerOnly' || await this.holdsPublished(before, stored('privateRoot')))
+      ? recordedBefore : undefined;
 
     const policies = stored('policy');
     const storedPolicy = policies.length === 1 && isAccessPolicy(policies[0]) ? policies[0]
@@ -183,6 +212,13 @@ export class PrivateContentAccessRecords {
       publisherPeerId: named.publisherPeerId?.trim() || (owners.length === 1 ? owners[0]! : 'unknown'),
       allowedPeers,
     };
+  }
+
+  /** Whether the private part that is held here under a published version's number is the published one. */
+  private async holdsPublished({ contextGraphId, scope, subGraphName }: PrivateContentVersion, roots: readonly string[]): Promise<boolean> {
+    if (roots.length !== 1) return roots.length === 0;
+    const root = computePrivateRootV10(await this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName));
+    return root !== undefined && Buffer.from(root).toString('hex') === roots[0]!.replace(/^0x/i, '').toLowerCase();
   }
 
   private subject(version: PrivateContentVersion): string {

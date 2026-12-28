@@ -8472,12 +8472,11 @@ export class DKGPublisher implements Publisher {
     if (normalizedPrivateQuads.length > 0) {
       const target: PrivateContentVersion = { contextGraphId, scope: contentScope, subGraphName: opts?.subGraphName };
       const startsAnew = this.startsAnew(contentScope, promoteMetaGraph, contentScope.agentAddress, true);
-      // The last share that names settings decides, also when it repeats an operation that was claimed before. One that
-      // names none leaves those of the claimed operation. A job of an earlier release does not say what was named.
-      const { publisherPeerId } = operationIntent;
-      await (!named && (durablePromoteIntent || named === undefined)
-        ? this.privateAccess.keepShare(target, promoteMetaGraph, operationIntent, startsAnew)
-        : this.privateAccess.recordShare(target, promoteMetaGraph, { ...named, publisherPeerId }, startsAnew));
+      // The last share that names settings decides, also when it repeats an operation that was claimed before.
+      // A job of an earlier release does not say what was named.
+      await (durablePromoteIntent || named === undefined
+        ? this.privateAccess.repeatShare(target, promoteMetaGraph, operationId, operationIntent, named, startsAnew)
+        : this.privateAccess.recordShare(target, promoteMetaGraph, { ...named, publisherPeerId: operationIntent.publisherPeerId }, startsAnew));
     }
     if (!durableShareOperationId) {
       await this.store.insert([operationIdQuad, operationIntentQuad]);
