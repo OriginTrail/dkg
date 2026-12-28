@@ -419,6 +419,11 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
   ): Promise<OpenRegistration['status'] | undefined> {
     const bindings = this.contextGraphBindingState;
     if (!bindings.isWithheld(contextGraphId) || this.useOwnRegistrationInFacts(contextGraphId)) return undefined;
+    // The usual case needs only the status, because the policy is in memory.
+    if (bindings.withheldOwners(contextGraphId).length > 0
+      && (await this.getCgMeta(contextGraphId, options)).ownRegistration.accessPolicy === 'private'
+      && await this.readLocalContextGraphRegistrationStatus(contextGraphId) === 'unregistered'
+      && bindings.isWithheld(contextGraphId)) return 'unregistered';
     const open = (await readOpenPrivateRegistrations(this.store, [contextGraphId], options)).get(contextGraphId);
     if (open === undefined) {
       bindings.release(contextGraphId);
