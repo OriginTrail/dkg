@@ -151,6 +151,23 @@ describe('a Core that discovers a context graph', () => {
     expect(await discover(node, 'library/drafts', { onChainId: inner })).toBe(true);
   });
 
+  it.each([['of the same owner', OWNER, true], ['of another owner', OTHER, false]])(
+    'follows an id inside another without its records, or inside one created here, when both registrations are %s', async (_label, inner, followed) => {
+      const node = await start('core');
+      const owners: Record<string, string> = { 4: OWNER, 5: OWNER, 9: inner, 10: inner };
+      const read = vi.fn(async (id: bigint) => ({ owner: owners[id.toString()], active: true, accessPolicy: 0, participantAgents: [] }));
+      (node as unknown as Internals).chain.getContextGraphLiveAuthority = read;
+      keep(node, 'library', { onChainId: '4' });
+      expect(await discover(node, 'library/drafts', { onChainId: '9' })).toBe(followed);
+      expect(read.mock.calls.map(([id]) => id).sort()).toEqual([4n, 9n]);
+      await node.createContextGraph({ id: 'created', name: 'Created' });
+      node.setContextGraphSubscription('created', { ...node.getSubscribedContextGraphs().get('created')!, onChainId: '5' });
+      expect(await discover(node, 'created/drafts', { onChainId: '10' })).toBe(followed);
+      // A sub-graph of that name stays what it is, whoever registered the id.
+      await node.createSubGraph('created', 'used');
+      expect(await discover(node, 'created/used', { onChainId: '10' })).toBe(false);
+    });
+
   it('does not follow one whose name the records of the outer graph turn out to use', async () => {
     const node = await start('core');
     await discover(node, 'library', { onChainId: '4' });

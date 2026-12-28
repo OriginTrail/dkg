@@ -1279,6 +1279,38 @@ describe('core VM-promotion guarantees', () => {
       await expect(ask('gate-early/inner', '73')).resolves.toEqual({ ok: true });
     });
 
+    it('signs for a graph inside the id of another one without its records when both have one owner', async () => {
+      const internals = await boot();
+      const outer = 'gate-owned';
+      const names: Record<string, string> = { 60: outer, 70: `${outer}/reports`, 71: `${outer}/foreign`, 72: `${outer}/unread`, 90: 'gate-plain' };
+      internals.chain.getContextGraphNameHash = async (id) => nameHash(names[id.toString()]);
+      let answers = false;
+      const owners = vi.fn(async (id: bigint) => {
+        if (id === 72n && !answers) throw new Error('no answer');
+        return { owner: id === 71n ? '0xother' : '0xowner', active: true, accessPolicy: 0, participantAgents: [] };
+      });
+      (internals.chain as unknown as { getContextGraphLiveAuthority: unknown }).getContextGraphLiveAuthority = owners;
+      agent!.setContextGraphSubscription(outer, { subscribed: true, synced: false, onChainId: '60' });
+      const ask = (contextGraphId: string) =>
+        internals.ensureStorageAckVmPromotion({ contextGraphId, swmGraphId: names[contextGraphId], operation: 'publish' });
+      const reads = (id: bigint) => owners.mock.calls.filter(([asked]) => asked === id).length;
+      const later = { ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE };
+
+      await expect(ask('90')).resolves.toEqual({ ok: true });
+      expect(reads(60n)).toBe(0);
+      await expect(ask('70')).resolves.toEqual({ ok: true });
+      for (const answer of await Promise.all([ask('71'), ask('71')])) expect(answer).toMatchObject(later);
+      await expect(ask('71')).resolves.toMatchObject(later);
+      expect([reads(60n), reads(71n)]).toEqual([1, 1]);
+      // Without an answer it stays open, and the chain is asked again after a pause.
+      for (let i = 0; i < 2; i += 1) await expect(ask('72')).resolves.toMatchObject(later);
+      expect(reads(72n)).toBe(1);
+      answers = true;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+      await expect(ask('72')).resolves.toEqual({ ok: true });
+      clock.mockRestore();
+    });
+
     it('signs for an id that is only a wallet address, and for its sub-graphs when that wallet registered it', async () => {
       const internals = await boot();
       const [own, other, unread] = ['a1', 'a2', 'a3'].map((end) => `0x${'0'.repeat(38)}${end}`);
