@@ -2,6 +2,7 @@
 import type { DurableManifestDigest } from './checkpoint/state.js';
 import type { DurableSyncResult } from '../dkg-agent-types.js';
 import type { MissingDurableAsset } from './requester/durable-data-holdings.js';
+import type { DurableSyncAdmissionOutcome } from './requester/admission-boundary.js';
 
 /** The exact generation and boundary refused by this slice, even after its checkpoint is cleared. */
 export interface DurableResumeRejection {
@@ -21,4 +22,9 @@ export type DurableRecoveryRoundDecision = {
 export interface DurableRecoveryRoundOutcome {
   readonly result: DurableSyncResult;
   readonly decision: DurableRecoveryRoundDecision;
+}
+
+/** A round as a caller of the agent's `runGraphOwnedDurableRecoveryRound` receives it: also whether local admission let it start. */
+export interface DurableRecoverySlice extends DurableRecoveryRoundOutcome {
+  readonly admission: DurableSyncAdmissionOutcome;
 }

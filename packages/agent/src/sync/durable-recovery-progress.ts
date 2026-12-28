@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { syncProgressUsage } from '@origintrail-official/dkg-core';
+import { BoundedLruCache, syncProgressUsage } from '@origintrail-official/dkg-core';
 import type { SyncScope, SyncScopeChange } from '../agent-config-owner.js';
 import type { RecoveryObservation } from './durable-recovery-action.js';
 import type { DurableRecoveryExecutionOutcome } from './durable-recovery-runner.js';
@@ -34,7 +34,7 @@ export interface RecoveryAttemptObserver {
  * which of them it could not confirm as complete, and which finish followed stored assets. The
  * events themselves are counted in `syncProgressUsage`.
  *
- * It holds only a map and a set in memory: nothing here reads the store or the chain, or can fail sync.
+ * It holds only a map and a small cache in memory: nothing here reads the store or the chain, or can fail sync.
  */
 export class DurableRecoveryProgress implements RecoveryAttemptObserver {
   /**
@@ -46,12 +46,12 @@ export class DurableRecoveryProgress implements RecoveryAttemptObserver {
   private readonly graphs = new Map<string, TrackedGraph>();
   /**
    * The other graphs that sync stored something for: outside the sync scope and without a running
-   * attempt. Only the latest are kept, the oldest first: a graph that something is stored for again
-   * is the latest once more.
+   * attempt. Only the latest are kept: a graph that something is stored for again is the latest once more.
    */
-  private readonly storedOutside = new Set<string>();
+  private readonly storedOutside: BoundedLruCache<string, true>;
 
-  constructor(private readonly scope: SyncScope, private readonly maxRememberedOutside = MAX_REMEMBERED_OUTSIDE) {
+  constructor(private readonly scope: SyncScope, maxRememberedOutside = MAX_REMEMBERED_OUTSIDE) {
+    this.storedOutside = new BoundedLruCache(maxRememberedOutside);
     scope.follow((change) => this.scopeChanged(change));
   }
 
@@ -142,12 +142,6 @@ export class DurableRecoveryProgress implements RecoveryAttemptObserver {
       return;
     }
     this.graphs.delete(contextGraphId);
-    if (!graph.stored) return;
-    this.storedOutside.delete(contextGraphId);
-    this.storedOutside.add(contextGraphId);
-    for (const oldest of this.storedOutside) {
-      if (this.storedOutside.size <= this.maxRememberedOutside) return;
-      this.storedOutside.delete(oldest);
-    }
+    if (graph.stored) this.storedOutside.set(contextGraphId, true);
   }
 }

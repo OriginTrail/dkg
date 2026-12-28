@@ -6,6 +6,7 @@ import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.
 import type { DurableRecoveryRoundDecision } from '../src/sync/durable-recovery-round.js';
 import { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
 import * as graph from '../src/durable-recovery-graph.js';
+import { stubOwnedRounds } from './_helpers/owned-recovery.js';
 
 afterEach(() => vi.restoreAllMocks());
 function request() {
@@ -58,4 +59,20 @@ it.each(['cancelled', 'deferred'] as const)('reports not-started explicitly for 
   expect(outcome.result.complete).toBe(false);
   expect(outcome.result.deferredBackpressure).toBe(state === 'deferred' ? 1 : 0);
   expect(physical).not.toHaveBeenCalled();
+});
+it.each(['restoreAllMocks', 'resetAllMocks'] as const)('has rounds replaced for one agent only, and no longer than until %s', async end => {
+  const real = createIncompleteDurableSyncResult();
+  const transfer = () => vi.spyOn(graph, 'runAdmittedGraphOwnedDurableGraph').mockResolvedValue({ result: real, decision: { strategy: 'held' } });
+  const roundOf = async (input: ReturnType<typeof request>) => (await runGraphOwnedDurableRecovery(input)).decision.strategy;
+  const [first, second, untouched] = [request(), request(), request()];
+  const replaced = async () => ({ result: real, decision: { strategy: 'legacy' } as const });
+  transfer();
+  stubOwnedRounds(first.host.owner, replaced);
+  stubOwnedRounds(second.host.owner, replaced);
+  expect([await roundOf(first), await roundOf(second), await roundOf(untouched)]).toEqual(['legacy', 'legacy', 'held']);
+
+  vi[end]();
+  transfer();
+  stubOwnedRounds(second.host.owner, replaced);
+  expect([await roundOf(first), await roundOf(second), await roundOf(untouched)]).toEqual(['held', 'legacy', 'held']);
 });

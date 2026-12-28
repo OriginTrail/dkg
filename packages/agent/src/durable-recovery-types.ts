@@ -16,7 +16,7 @@ import { type DurableSyncResult } from './dkg-agent-types.js';
  * For callers of the agent's sync methods, which turn it into the admission boundary of the internal
  * request (`callerAdmissionBoundary`).
  */
-type WorkStartedOptions = {
+export type WorkStartedOptions = {
   /** Called synchronously when local capacity admits physical work. */
   onWorkStarted?: () => void;
 };

@@ -13,11 +13,17 @@ export function ownedRecoveryBinding(agent: object, ctx: OperationContext) {
 }
 
 const run = ownedRound.runGraphOwnedDurableRecovery;
-const stubs = new WeakMap<object, OwnedRound>();
+/** The spy that is in place, with the agents whose rounds it replaces. They end together. */
+let installed: { readonly dispatch: OwnedRound; readonly rounds: WeakMap<object, OwnedRound> } | undefined;
 
 /** Replace the graph-owned rounds of this agent. Other agents keep theirs, and `vi.restoreAllMocks` ends it. */
 export function stubOwnedRounds(agent: object, round: OwnedRound): void {
-  stubs.set(agent, round);
-  vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery')
-    .mockImplementation(async request => (stubs.get(request.host.owner) ?? run)(request));
+  const spy = vi.spyOn(ownedRound, 'runGraphOwnedDurableRecovery');
+  // Restored or reset since, the spy says nothing of the earlier agents any more: they are back on the real rounds.
+  if (installed === undefined || spy.getMockImplementation() !== installed.dispatch) {
+    const rounds = new WeakMap<object, OwnedRound>();
+    installed = { rounds, dispatch: async request => (rounds.get(request.host.owner) ?? run)(request) };
+    spy.mockImplementation(installed.dispatch);
+  }
+  installed.rounds.set(agent, round);
 }

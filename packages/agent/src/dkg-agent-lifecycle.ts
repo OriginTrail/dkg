@@ -5,6 +5,8 @@ import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { createGraphOwnedRecoveryRequests } from './durable-recovery-owner-requests.js';
+import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
+import type { DurableRecoverySlice } from './sync/durable-recovery-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
 // SPDX-License-Identifier: Apache-2.0
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
@@ -13,7 +15,7 @@ import { normalizeExactAssetFetchPolicy } from './sync/requester/durable-sync-co
 import { exactAssetFetchSessionPolicy, requireUalOnlyExactAssetSelection } from './sync/requester/exact-durable-fetch.js';
 import { runDurableRecovery } from './durable-recovery-execution.js';
 import { runExactRecovery } from './exact-recovery-execution.js';
-import { callerAdmissionBoundary } from './sync/requester/admission-boundary.js';
+import { callerAdmissionBoundary, DurableSyncAdmissionBoundary } from './sync/requester/admission-boundary.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
 import type { PersistedNameBinding } from './context-graph-persisted-name-aliases.js';
@@ -5052,6 +5054,19 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       sinceBatchIdFor,
       options,
     )).result;
+  }
+
+  /**
+   * One round of a graph's durable recovery with a peer, for callers of the agent. The node's own recovery
+   * makes its requests itself (`createGraphOwnedRecoveryRequests`), each with the boundary of its action.
+   */
+  async runGraphOwnedDurableRecoveryRound(this: DKGAgent, request: AgentGraphOwnedRecoveryRequest): Promise<DurableRecoverySlice> {
+    const { onWorkStarted, ...options } = request.options ?? {};
+    const admission = new DurableSyncAdmissionBoundary(onWorkStarted);
+    const host = DKGAgentBase.createDurableRecoveryCapabilities(this);
+    const outcome = await runGraphOwnedDurableRecovery({ ...request, host,
+      authority: host.resolveOrdinaryAuthority(request.ctx, {}), admission, options });
+    return { ...outcome, admission: admission.snapshot() };
   }
 
   async runLegacyDurableSyncDetailed(this: DKGAgent,

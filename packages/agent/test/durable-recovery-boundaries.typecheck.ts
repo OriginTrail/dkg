@@ -1,6 +1,6 @@
-import type { GraphOwnedDurableRecoveryRequest } from '../src/durable-recovery-owned-round.js';
+import type { AgentGraphOwnedRecoveryRequest, GraphOwnedDurableRecoveryRequest } from '../src/durable-recovery-owned-round.js';
 import type { ManifestResumePlan } from '../src/sync/requester/manifest-resume-policy.js';
-import type { DurableRecoveryRoundOutcome } from '../src/sync/durable-recovery-round.js';
+import type { DurableRecoveryRoundOutcome, DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 
 declare const owned: GraphOwnedDurableRecoveryRequest;
@@ -28,6 +28,16 @@ const { admission: _owners, ...withoutBoundary } = owned;
 // @ts-expect-error The owner of a graph always has a boundary for its round.
 const unreported: GraphOwnedDurableRecoveryRequest = withoutBoundary;
 void unreported;
+
+import type { DKGAgent } from '../src/dkg-agent.js';
+// A caller of the agent's own method gives no boundary, hears of the start by callback, and is told the admission.
+void ((agent: DKGAgent, { host: _host, authority: _authority, ...round }: Omit<GraphOwnedDurableRecoveryRequest, 'admission'>): Promise<DurableRecoverySlice> =>
+  agent.runGraphOwnedDurableRecoveryRound({ ...round, options: { ...round.options, onWorkStarted: () => {} } }));
+// @ts-expect-error The agent makes the boundary of the round itself.
+void ((round: GraphOwnedDurableRecoveryRequest) => ({ ctx: round.ctx, remotePeerId: '', contextGraphId: '', recovery: round.recovery, admission: round.admission }) satisfies AgentGraphOwnedRecoveryRequest);
+// @ts-expect-error The slice always says how far local admission let the round go.
+const missingAdmission: DurableRecoverySlice = { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } };
+void missingAdmission;
 
 import type { DetailedDurableSyncResult } from '../src/sync/requester/durable-sync-result.js';
 declare const physical: DetailedDurableSyncResult;
@@ -92,7 +102,6 @@ const requiredConfirmer: ConfirmHeldAssetsCurrent = confirmation.forRound({ budg
 void requiredConfirmer;
 
 import type { DKGAgentConfig, ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
-import type { DKGAgent } from '../src/dkg-agent.js';
 // Before it creates an agent, a caller may put the list of graphs together step by step.
 const requested: DKGAgentConfig = { name: 'node', syncContextGraphs: [] };
 requested.syncContextGraphs!.push('joined');

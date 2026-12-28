@@ -2,7 +2,7 @@
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import type { DurableRecoveryAuthority } from './durable-recovery-authority.js';
-import type { DurableRecoverySchedulingOptions } from './durable-recovery-types.js';
+import type { DurableRecoverySchedulingOptions, WorkStartedOptions } from './durable-recovery-types.js';
 import type { GraphOwnedRecoveryInput } from './sync/requester/graph-owned-recovery.js';
 import type { DurableRecoveryRoundOutcome } from './sync/durable-recovery-round.js';
 import type { DurableSyncAdmissionBoundary } from './sync/requester/admission-boundary.js';
@@ -23,6 +23,10 @@ export interface GraphOwnedDurableRecoveryRequest {
   readonly admission: DurableSyncAdmissionBoundary;
   readonly options?: DurableRecoverySchedulingOptions;
 }
+/** What a caller of the agent's `runGraphOwnedDurableRecoveryRound` gives. The agent adds the rest, for this one round. */
+export type AgentGraphOwnedRecoveryRequest = Omit<GraphOwnedDurableRecoveryRequest, 'host' | 'authority' | 'admission' | 'options'> & {
+  readonly options?: DurableRecoverySchedulingOptions & WorkStartedOptions;
+};
 
 export async function runGraphOwnedDurableRecovery(request: GraphOwnedDurableRecoveryRequest): Promise<DurableRecoveryRoundOutcome> {
   const { host, authority, ctx, remotePeerId, contextGraphId, recovery, admission, options } = request;
