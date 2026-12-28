@@ -30,7 +30,9 @@ update.
 - Each stored graph name now belongs to exactly one context graph, and every
   read, write and signature follows that graph's policy. A context graph can
   have an id inside another one's, such as `library/drafts` beside `library`,
-  as long as `library` has no sub-graph `drafts`.
+  as long as `library` has no sub-graph `drafts`. An agent with a token of its
+  own creates graphs under its own wallet address, or with an id that has no
+  address; the node operator can use any id.
 - Memory search finds a stored fact by its name, also when the name stands
   next to punctuation, as in a question that ends with `?`, and after earlier
   questions worded like the new one. Matches are ranked by how rare their
