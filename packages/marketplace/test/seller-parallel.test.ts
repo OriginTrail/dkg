@@ -541,10 +541,16 @@ describe('a budget that calls at once share', () => {
       // In one more word than are read at once.
       for (let word = 0n; word < 5n; word++) await land(100_000n, { nonce: word << 8n });
       behind(before);
+      let failed = false;
+      let last: unknown;
       const looks = vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => ({
         ...before,
-        budgetLeft: noAnswer,
+        budgetLeft: async () => {
+          failed = true;
+          return noAnswer();
+        },
         nonceWord: async (_id, _seller, word) => {
+          last = { word, failed };
           if (word === 4n) throw new SettlementForked('two blocks');
           // Of the first four, the last one's answer is the last to come.
           for (let i = 0n; i < word; i++) await settle();
@@ -553,6 +559,16 @@ describe('a budget that calls at once share', () => {
       }));
       expect(await all(900_000n)).toEqual(['Unavailable']);
       expect(looks).toHaveBeenCalledOnce();
+      expect(last).toEqual({ word: 4n, failed: true });
+    });
+
+    it('is asked for at another block where it fails at the newest', async () => {
+      await land(600_000n);
+      const block = await blockNow();
+      const looks = vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async (look) =>
+        (look === 'older' ? block : { ...block, budgetLeft: noAnswer }));
+      expect(await all(400_000n)).toEqual(['ok']);
+      expect(looks.mock.calls).toEqual([['newest'], ['older']]);
     });
 
     it('is not known when the read at one block fails: the call is not served, and holds nothing', async () => {
