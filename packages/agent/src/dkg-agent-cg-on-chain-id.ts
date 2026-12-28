@@ -39,10 +39,11 @@ import { agentsMissingFrom, registeredByOneOf } from './context-graph-registered
 import { contextGraphStorageObservation, type OnChainContextGraphFacts } from './context-graph-storage-discovery.js';
 import { resolveRetainedContextGraphNumericBinding } from './context-graph-name-binding-target.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS } from './dkg-agent-constants.js';
+import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS, META_REFRESH_COOLDOWN_MS } from './dkg-agent-constants.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type { ContextGraphRegistrationBinding } from './dkg-agent-cg-registry.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
+import { approvingCuratorPeerId, signedPeerWalletsOf } from './private-graph-member-proof.js';
 import type { RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import { retryStoreAdmission } from './store-admission-retry.js';
 
@@ -53,6 +54,9 @@ type OnDemandStorageRead =
   | { readonly kind: 'absent'; readonly latestId: string }
   | { readonly kind: 'unavailable'; readonly detail: string }
   | { readonly kind: 'unsupported' };
+
+/** Per agent and graph: when to ask the graph's owner (again) for its metadata. */
+const ownerAskTimes = new WeakMap<object, Map<string, number>>();
 
 /** In-flight ContextGraphStorage reads per agent, one per on-chain id. */
 const onChainIdReadFlights = new WeakMap<object, Map<string, Promise<OnDemandStorageRead>>>();
@@ -363,7 +367,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
   }
 
   /** Whether this node created the graph as its owner. */
-  private isOwnCreation(this: DKGAgent, contextGraphId: string): boolean {
+  isOwnCreation(this: DKGAgent, contextGraphId: string): boolean {
     return this.localContextGraphProvenance.hasLocalCreate(contextGraphId) && this.ownerElsewhere(contextGraphId) === undefined;
   }
 
@@ -375,9 +379,12 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
   async isAnothersRegistration(this: DKGAgent, contextGraphId: string, onChainId: bigint, owner: string): Promise<boolean> {
     const { accessPolicy, onChainId: named, curators } = (await this.getCgMeta(contextGraphId)).ownRegistration;
     if (accessPolicy !== 'private' || named === onChainId.toString()) return false;
-    const elsewhere = this.localContextGraphProvenance.hasLocalCreate(contextGraphId) ? this.ownerElsewhere(contextGraphId) : undefined;
-    const owners = elsewhere !== undefined ? [elsewhere] : ownersOfOpenRegistration(curators, undefined);
-    return owners.length > 0 && !registeredByOneOf(owner, owners);
+    const createdHere = this.localContextGraphProvenance.hasLocalCreate(contextGraphId);
+    const elsewhere = createdHere ? this.ownerElsewhere(contextGraphId) : undefined;
+    const owners = elsewhere !== undefined ? [elsewhere]
+      : ownersOfOpenRegistration(curators, createdHere ? await this.getRegistrationTxSignerAddress() : undefined);
+    // Without one known owner, nothing says that it is the graph's own.
+    return !registeredByOneOf(owner, owners);
   }
 
   /**
@@ -467,6 +474,9 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
         if (read.kind === 'unavailable') throw new Error(`its registration ${saved} could not be read: ${read.detail}`);
         if (!bindings.isWithheld(contextGraphId)) return undefined;
       }
+      // Its name is registered by a wallet that the id doesn't name. Only the owner can say whether that one counts.
+      const nameHash = contextGraphNameCommitmentOf(contextGraphId).toLowerCase();
+      if (this.onChainContextGraphFacts.onChainIdsCommitting(nameHash).length > 0) this.askOwnerForMetadata(contextGraphId);
     }
     // The usual case needs only the status, because the policy is in memory.
     if (bindings.withheldOwners(contextGraphId).length > 0
@@ -526,6 +536,26 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     // The owner's current metadata names the registration, if there is one of the owner by now.
     void this.refreshMetaFromCurator(contextGraphId).catch(() => undefined);
     return true;
+  }
+
+  /**
+   * Ask the graph's owner for its current metadata, in the background and with
+   * the pause of every refresh. A copy that this node made under the address of
+   * another wallet names this node, so a peer is asked that approved this node
+   * or that the owner's wallet has signed on.
+   */
+  private askOwnerForMetadata(this: DKGAgent, contextGraphId: string): void {
+    const times = ownerAskTimes.get(this) ?? new Map<string, number>();
+    ownerAskTimes.set(this, times);
+    if ((times.get(contextGraphId) ?? 0) > Date.now()) return;
+    times.set(contextGraphId, Date.now() + META_REFRESH_COOLDOWN_MS);
+    const elsewhere = this.localContextGraphProvenance.hasLocalCreate(contextGraphId) ? this.ownerElsewhere(contextGraphId) : undefined;
+    void (async () => {
+      if (elsewhere === undefined) return this.refreshMetaFromCurator(contextGraphId);
+      const trustedCuratorPeerId = await approvingCuratorPeerId(this, contextGraphId)
+        ?? signedPeerWalletsOf(this).peerOf(contextGraphId, elsewhere);
+      return trustedCuratorPeerId !== undefined && this.refreshMetaFromCurator(contextGraphId, { trustedCuratorPeerId, expectedCuratorAddress: elsewhere });
+    })().catch(() => undefined);
   }
 
   /** Bind the registration that the graph's own metadata names, which its name alone may not single out. */
@@ -705,7 +735,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       return unconfirmed(error instanceof Error ? error.message : String(error));
     }
     if (confirmed?.length === participantAgents.length) return { kind: 'private', onChainId, participantAgents };
-    if (!createdHere) void this.refreshMetaFromCurator(contextGraphId).catch(() => undefined);
+    if (!createdHere) this.askOwnerForMetadata(contextGraphId);
     return confirmed === null
       ? unconfirmed(`the graph's metadata doesn't confirm registration ${onChainId}`)
       : { kind: 'private', onChainId, participantAgents: [...confirmed] };

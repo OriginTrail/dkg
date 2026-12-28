@@ -11,6 +11,7 @@ import {
   agentsConfirmedByMetadata, isOwnersPrivateRegistration, namedRegistration, ownersOfOpenRegistration, readOpenPrivateRegistrations,
 } from '../src/context-graph-own-registration.js';
 import { DKGAgent, type AgentKeyRecord } from '../src/index.js';
+import { signedPeerWalletsOf } from '../src/private-graph-member-proof.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 
 // A registration commits only the hash of a name. A private graph takes the
@@ -1040,6 +1041,196 @@ describe('a private graph that a node created under the address of another walle
       await expect(shareSecret(member, id)).resolves.not.toContain(SECRET);
     },
   );
+});
+
+describe('which registration a private graph has', () => {
+  const root = (id: string, predicate: string, value: string) => ({
+    subject: contextGraphDataUri(id), predicate, object: `"${value}"`, graph: contextGraphMetaUri(id),
+  });
+  const namedOn = async (node: TestNode, id: string) =>
+    (await node.agent.getCgMeta(id) as { ownRegistration: { onChainId?: string } }).ownRegistration.onChainId;
+  const takePage = (node: TestNode, from: TestNode, rows: object[]) => (node.agent as unknown as {
+    insertSyncedQuadsAndInvalidateListCache(quads: object[], options: { fromPeerId: string }): Promise<void>;
+  }).insertSyncedQuadsAndInvalidateListCache(rows, { fromPeerId: from.peerId });
+
+  async function memberOfLedger() {
+    const chain = new MockChainAdapter();
+    const [owner, member, other] = [await startNode(chain), await startNode(chain), await startNode(chain)];
+    await shareProfiles(member, owner, other);
+    const id = `${owner.address}/ledger`;
+    await createPrivate(owner, id, member);
+    const rows = await owner.agent.store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${contextGraphMetaUri(id)}> { ?s ?p ?o } }`);
+    if (rows.type !== 'bindings') throw new Error('expected rows');
+    await member.agent.store.insert(rows.bindings.map((row) => ({
+      subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: contextGraphMetaUri(id),
+    })));
+    member.agent.setContextGraphSubscription(id, { name: id, subscribed: true, synced: true, metaSynced: true }, { persist: false });
+    const refresh = vi.spyOn(member.agent, 'refreshMetaFromCurator').mockResolvedValue(false);
+    // The owner's wallet has signed a request on its own peer.
+    signedPeerWalletsOf(member.agent).note(id, owner.peerId, owner.address);
+    return { chain, owner, member, other, id, refresh };
+  }
+
+  it.each([['private', PRIVATE], ['public', PUBLIC]] as const)(
+    'is not said by a page from another node than the curator\'s, with a %s registration', async (_label, policy) => {
+      const { chain, owner, member, other, id, refresh } = await memberOfLedger();
+      const agents = policy === PRIVATE ? [owner.address, member.address, other.address] : [];
+      const number = await registerAs(chain, OTHER_WALLET, id, policy, agents);
+      await takePage(member, other, [root(id, ON_CHAIN_ID, number), root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered')]);
+      expect(await namedOn(member, id)).toBeUndefined();
+      await expect(member.agent.readLocalContextGraphRegistrationStatus(id)).resolves.toBe('unregistered');
+      expect(refresh).toHaveBeenCalledWith(id);
+      await expect(shareSecret(member, id)).resolves.not.toContain(SECRET);
+      expect(member.keysSentTo).not.toContain(other.peerId);
+      await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: other.address })).resolves.toBe(false);
+      await expect(answersSync(member, other, id)).resolves.toBe(false);
+    },
+  );
+
+  it('is said by a page from the curator\'s node', async () => {
+    const { chain, owner, member, id } = await memberOfLedger();
+    const number = await registerAs(chain, OTHER_WALLET, id, PRIVATE, [owner.address, member.address]);
+    await takePage(member, owner, [root(id, ON_CHAIN_ID, number), root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered')]);
+    expect(await namedOn(member, id)).toBe(number);
+    await expect(member.agent.readLocalContextGraphRegistrationStatus(id)).resolves.toBe('registered');
+    await expect(member.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({ kind: 'private', onChainId: BigInt(number) });
+  });
+
+  it.each([
+    ['names another one', '9', 'registered', '9', false],
+    ['says that there is none', undefined, 'unregistered', undefined, false],
+    ['ends before the number', undefined, 'registered', '7', true],
+  ] as const)('is said by the curator\'s page over an earlier number, when it %s', async (_label, states, status, left, asks) => {
+    const { owner, member, id, refresh } = await memberOfLedger();
+    await member.agent.store.insert([root(id, ON_CHAIN_ID, '7'), root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered')]);
+    refresh.mockClear();
+    await takePage(member, owner, [
+      root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, status), ...(states === undefined ? [] : [root(id, ON_CHAIN_ID, states)]),
+    ]);
+    expect(await namedOn(member, id)).toBe(left);
+    const held = await member.agent.store.query(`SELECT ?n WHERE { GRAPH <${contextGraphMetaUri(id)}> { ?s <${ON_CHAIN_ID}> ?n } }`);
+    expect(held.type === 'bindings' ? held.bindings : []).toHaveLength(left === undefined ? 0 : 1);
+    await expect(member.agent.readLocalContextGraphRegistrationStatus(id)).resolves.toBe(status);
+    expect(refresh.mock.calls.length > 0).toBe(asks);
+  });
+
+  it.each([['private', PRIVATE], ['public', PUBLIC]] as const)(
+    'no longer is a bound %s one that the curator\'s page does not name', async (_label, policy) => {
+      const { chain, owner, member, other, id } = await memberOfLedger();
+      const agents = policy === PRIVATE ? [owner.address, member.address, other.address] : [];
+      const number = await registerAs(chain, OTHER_WALLET, id, policy, agents);
+      await member.agent.store.insert([root(id, ON_CHAIN_ID, number), root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered')]);
+      seeRegistration(member, id, number, policy, OTHER_WALLET);
+      expect(await namedOn(member, id)).toBe(number);
+      await takePage(member, owner, [root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'unregistered')]);
+      expect(await namedOn(member, id)).toBeUndefined();
+      await expect(shareSecret(member, id)).resolves.not.toContain(SECRET);
+      expect(member.keysSentTo).not.toContain(other.peerId);
+      await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: other.address })).resolves.toBe(false);
+      await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: owner.address })).resolves.toBe(true);
+    },
+  );
+
+  it('is said by the curator\'s page also where an earlier page called the graph public', async () => {
+    const { owner, member, other } = await memberOfLedger();
+    const id = `${owner.address}/journal`;
+    signedPeerWalletsOf(member.agent).note(id, owner.peerId, owner.address);
+    const type = { subject: contextGraphDataUri(id), predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: contextGraphMetaUri(id) };
+    const curator = { ...type, predicate: DKG_ONTOLOGY.DKG_CURATOR, object: `did:dkg:agent:${owner.address}` };
+    await takePage(member, other, [type, curator, root(id, DKG_ONTOLOGY.DKG_ACCESS_POLICY, 'public'), root(id, ON_CHAIN_ID, '7')]);
+    expect(await namedOn(member, id)).toBe('7');
+    await takePage(member, owner, [
+      type, curator, root(id, DKG_ONTOLOGY.DKG_ACCESS_POLICY, 'private'), root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'unregistered'),
+    ]);
+    expect(await namedOn(member, id)).toBeUndefined();
+  });
+
+  it('is the one of the owner\'s wallet where the owner\'s metadata says registered without a number', async () => {
+    const { chain, owner, member, id } = await memberOfLedger();
+    const number = await registerAs(chain, owner.address, id, PRIVATE, [owner.address, member.address]);
+    seeRegistration(member, id, number, PRIVATE, owner.address);
+    await takePage(member, owner, [root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered')]);
+    expect(await namedOn(member, id)).toBeUndefined();
+    await expect(member.agent.getContextGraphOnChainId(id)).resolves.toBe(number);
+    await expect(member.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({ kind: 'private', onChainId: BigInt(number) });
+    await expect(recipientsOf(member, id)).resolves.toEqual([owner.address, member.address].sort());
+  });
+
+  it('is not known from a wallet while the metadata names two curators', async () => {
+    const { member, id } = await memberOfLedger();
+    const isAnothers = () => (member.agent as unknown as {
+      isAnothersRegistration(id: string, onChainId: bigint, owner: string): Promise<boolean>;
+    }).isAnothersRegistration(id, 7n, OTHER_WALLET);
+    await expect(isAnothers()).resolves.toBe(true);
+    await member.agent.store.insert([{ ...root(id, DKG_ONTOLOGY.DKG_CURATOR, ''), object: `did:dkg:agent:${member.address}` }]);
+    await expect(isAnothers()).resolves.toBe(true);
+  });
+
+  it('is written into the metadata when registering finds the number bound already', async () => {
+    const chain = new MockChainAdapter();
+    const owner = await startNode(chain);
+    const id = `${owner.address}/ledger`;
+    await createPrivate(owner, id);
+    const number = await registerAs(chain, owner.address, id, PRIVATE, [owner.address]);
+    seeRegistration(owner, id, number, PRIVATE, owner.address);
+    expect(owner.agent.subscribedContextGraphs.get(id)?.onChainId).toBe(number);
+    expect(await namedOn(owner, id)).toBeUndefined();
+    await expect(owner.agent.registerContextGraph(id, { callerAgentAddress: owner.address }))
+      .resolves.toMatchObject({ onChainId: number, alreadyOnChain: true });
+    expect(await namedOn(owner, id)).toBe(number);
+  });
+
+  it.each([['has signed on a peer', true], ['is not known on any peer', false]] as const)(
+    'is asked of the owner by a node that created the graph itself, once the owner\'s wallet %s', async (_label, known) => {
+      const chain = new MockChainAdapter();
+      const [owner, member] = [await startNode(chain), await startNode(chain)];
+      const id = `${owner.address}/ledger`;
+      await createPrivate(member, id, owner);
+      const refresh = vi.spyOn(member.agent, 'refreshMetaFromCurator').mockResolvedValue(false);
+      if (known) signedPeerWalletsOf(member.agent).note(id, owner.peerId, owner.address);
+      const number = await registerAs(chain, OTHER_WALLET, id, PRIVATE, [owner.address, member.address]);
+      await member.agent.resolveRegisteredContextGraphAuthority(id);
+      expect(refresh).not.toHaveBeenCalled();
+      seeRegistration(member, id, number, PRIVATE, OTHER_WALLET);
+      await expect(member.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({ kind: 'unregistered' });
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      expect(refresh.mock.calls).toEqual(known ? [[id, { trustedCuratorPeerId: owner.peerId, expectedCuratorAddress: owner.address }]] : []);
+      // Once per pause, however often it is asked.
+      await member.agent.resolveRegisteredContextGraphAuthority(id);
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      expect(refresh).toHaveBeenCalledTimes(known ? 1 : 0);
+    },
+  );
+
+  it('is taken from the owner\'s metadata by a node that created the graph itself', async () => {
+    const chain = new MockChainAdapter();
+    const [owner, member] = [await startNode(chain), await startNode(chain)];
+    const id = `${owner.address}/ledger`;
+    await shareProfiles(member, owner);
+    await createPrivate(owner, id, member);
+    await createPrivate(member, id, owner);
+    const number = await registerAs(chain, OTHER_WALLET, id, PRIVATE, [owner.address, member.address]);
+    const rows = await owner.agent.store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${contextGraphMetaUri(id)}> { ?s ?p ?o } }`);
+    if (rows.type !== 'bindings') throw new Error('expected rows');
+    const quads = [...rows.bindings.map((row) => ({
+      subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: contextGraphMetaUri(id),
+    })).filter((quad) => quad.predicate !== DKG_ONTOLOGY.DKG_REGISTRATION_STATUS),
+    root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered'), root(id, ON_CHAIN_ID, number)];
+    const fetchSyncPages = vi.fn(async (..._args: unknown[]) => ({ quads, checkpointKey: 'owner', resumedFromOffset: 0, completed: true }));
+    Object.assign(member.agent, { fetchSyncPages });
+    Object.assign((member.agent as unknown as { node: { libp2p: object } }).node.libp2p, {
+      getConnections: () => [{ remotePeer: { toString: () => owner.peerId } }],
+    });
+    signedPeerWalletsOf(member.agent).note(id, owner.peerId, owner.address);
+    seeRegistration(member, id, number, PRIVATE, OTHER_WALLET);
+    await expect(member.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({ kind: 'unregistered' });
+    await vi.waitFor(async () => { expect(await namedOn(member, id)).toBe(number); });
+    expect(fetchSyncPages.mock.calls[0]![1]).toBe(owner.peerId);
+    await vi.waitFor(async () => {
+      await expect(member.agent.resolveRegisteredContextGraphAuthority(id)).resolves.toMatchObject({ kind: 'private', onChainId: BigInt(number) });
+    });
+    await expect(recipientsOf(member, id)).resolves.toEqual([owner.address, member.address].sort());
+  });
 });
 
 describe('the payload of a permanent publish', () => {

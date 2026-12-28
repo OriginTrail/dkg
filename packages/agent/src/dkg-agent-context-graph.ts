@@ -1033,7 +1033,18 @@ export class ContextGraphMethods extends DKGAgentBase {
       if (onChainLive && await readOwnContextGraphRegistration(this.chain, nameClaim, BigInt(existingOnChainId)) !== null) {
         this.log.info(ctx, `Context graph "${id}" already has on-chain ID ${existingOnChainId} — skipping chain call`);
         await storeOwner(isCuratedRegistration);
+        // Members go by the number that the graph's metadata names, as after a registration from here.
+        await admitStoreStep(() => replaceContextGraphMetadataFact(this.store, id, {
+          predicate: CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE,
+          object: `"${existingOnChainId}"`,
+          graphs: contextGraphMetadataGraphs(id, { curated: isCuratedRegistration }),
+          alsoInsert: [{
+            subject: contextGraphUri, predicate: `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainHash`,
+            object: `"${this.contextGraphNameCommitment(id).toLowerCase()}"`, graph: cgMetaGraph,
+          }],
+        }));
         await persistRegistrationStatus('registered');
+        this.contextGraphMetaProjection.markDirty(id);
         this.contextGraphBindingState.release(id);
         return { onChainId: existingOnChainId, txHash: undefined, alreadyOnChain: true };
       }

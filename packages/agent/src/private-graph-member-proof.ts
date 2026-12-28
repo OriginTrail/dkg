@@ -11,6 +11,8 @@
  */
 
 import {
+  assertSafeIri,
+  CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE,
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
   deriveCuratorDidFromCgId,
@@ -202,6 +204,12 @@ class SignedPeerWallets {
     const held = this.held.get(`${peerId}\n${contextGraphId}`);
     return held !== undefined && Date.now() - held.atMs < SIGNED_PEER_WALLET_TTL_MS ? held.wallet : undefined;
   }
+
+  /** The peer that `wallet` signed on last for this graph. */
+  peerOf(contextGraphId: string, wallet: string): string | undefined {
+    return [...this.held.keys()].reverse().map((key) => key.split('\n') as [string, string])
+      .find(([peerId, id]) => id === contextGraphId && this.walletOf(id, peerId) === wallet.toLowerCase())?.[0];
+  }
 }
 
 const signedPeerWallets = new WeakMap<object, SignedPeerWallets>();
@@ -257,6 +265,8 @@ export interface PeerMetadataHost extends CuratorPeerHost {
   getOwnCgMetaFacts(contextGraphId: string): Promise<ContextGraphMetaRecord>;
   readRfc64PrivateRosterVersionV1(contextGraphId: string): Promise<string>;
   refreshMetaFromCurator(contextGraphId: string): Promise<boolean>;
+  /** Whether this node created the graph as its owner, so that its own registration state counts. */
+  isOwnCreation?(contextGraphId: string): boolean;
 }
 
 const META_GRAPH = /^did:dkg:context-graph:(.+)\/_meta$/u;
@@ -266,6 +276,10 @@ const MEMBER_ROWS: ReadonlySet<string> = new Set(
 );
 /** Who is asked for the member list: the first definition a node holds keeps them. */
 const OWNER_ROWS: ReadonlySet<string> = new Set([DKG_ONTOLOGY.DKG_CREATOR, DKG_ONTOLOGY.DKG_CURATOR]);
+/** Which registration is the graph's own: only its curator says so, because its participants get the content. */
+const REGISTRATION_ROWS: ReadonlySet<string> = new Set([
+  CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainHash`, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS,
+]);
 
 const walletOfDid = (did: string): string | undefined => {
   const wallet = did.startsWith(AGENT_DID_PREFIX) ? did.slice(AGENT_DID_PREFIX.length).toLowerCase() : '';
@@ -322,6 +336,8 @@ export interface AdmittedPeerMetadata {
   readonly askCurator: ReadonlySet<string>;
   /** What is left to do once the page is stored, by graph. For {@link settlePeerMetadata}. */
   readonly pending: ReadonlyMap<string, PendingReadmissions>;
+  /** The registration rows of a curator's page, by graph. They replace the ones this node holds. */
+  readonly registrations: ReadonlyMap<string, readonly Quad[]>;
 }
 
 /**
@@ -333,7 +349,9 @@ export interface AdmittedPeerMetadata {
  * The list's version comes from the curator with it; a newer one in another
  * page says that the list changed, so the curator is asked. A signed delegation
  * can come from any peer, but only with the signature of the wallet it is for,
- * also from the curator.
+ * also from the curator. Which registration the graph has comes from the
+ * curator alone, too: its page replaces what this node holds, and a number in
+ * another page is a reason to ask the curator.
  */
 export async function admitPeerMetadata(
   host: PeerMetadataHost,
@@ -345,7 +363,7 @@ export async function admitPeerMetadata(
     const contextGraphId = META_GRAPH.exec(quad.graph)?.[1];
     if (contextGraphId === undefined) continue;
     const isRootRow = quad.subject === contextGraphDataGraphUri(contextGraphId)
-      && (ACCESS_ROW_ROOT_PREDICATES.has(quad.predicate) || OWNER_ROWS.has(quad.predicate)
+      && (ACCESS_ROW_ROOT_PREDICATES.has(quad.predicate) || OWNER_ROWS.has(quad.predicate) || REGISTRATION_ROWS.has(quad.predicate)
         || quad.predicate === RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1);
     const isDelegation = quad.predicate === SIGNED_DELEGATION_PREDICATE && quad.subject.startsWith(memberDelegationPrefix(contextGraphId));
     // Join requests are the curator's own records; no node serves them.
@@ -356,17 +374,29 @@ export async function admitPeerMetadata(
   }
   const askCurator = new Set<string>();
   const pending = new Map<string, PendingReadmissions>();
+  const registrations = new Map<string, readonly Quad[]>();
   const dropped = new Set<Quad>();
   const added: Quad[] = [];
   for (const [contextGraphId, rows] of governed) {
     const known = await host.getCgMeta(contextGraphId);
     const policy = known.accessPolicy?.trim().toLowerCase();
-    if (policy === 'public') continue;
+    const root = contextGraphDataGraphUri(contextGraphId);
+    const statedPolicies = quads.filter((quad) => quad.graph === rows[0]!.graph && quad.subject === root
+      && quad.predicate === DKG_ONTOLOGY.DKG_ACCESS_POLICY).map((quad) => stripLiteral(quad.object).trim().toLowerCase());
+    if (policy === 'public' && !statedPolicies.includes('private')) continue;
     const own = await host.getOwnCgMetaFacts(contextGraphId);
     const curator = curatorWalletOf(contextGraphId, own);
     const approvingPeerId = await approvingCuratorPeerId(host, contextGraphId);
     const fromCurator = fromPeerId !== undefined && (approvingPeerId === fromPeerId
       || (curator !== undefined && signedPeerWalletsOf(host).walletOf(contextGraphId, fromPeerId) === curator));
+    const stated = fromCurator ? rows.filter((quad) => quad.subject === root && REGISTRATION_ROWS.has(quad.predicate)) : [];
+    if (stated.length > 0 && host.isOwnCreation?.(contextGraphId) !== true) {
+      registrations.set(contextGraphId, stated);
+      // A page can end between the state and the number: the whole definition decides then.
+      if (own.ownRegistration.onChainId !== undefined && stated.some((quad) => quad.predicate === DKG_ONTOLOGY.DKG_REGISTRATION_STATUS)
+        && !statesNumberOrNone(stated)) askCurator.add(contextGraphId);
+    }
+    if (policy === 'public') continue;
     const ownAgents = new Set([...host.localAgents.keys()].map((address) => address.toLowerCase()));
     if (curator !== undefined) ownAgents.add(curator);
     const heldOwner = new Map<string, string | undefined>([
@@ -395,12 +425,19 @@ export async function admitPeerMetadata(
       continue;
     }
     let gated = known.hasAgentGate || known.hasPeerGate;
+    const statesPublic = policy === undefined && !gated && statedPolicies.includes('public');
     let droppedMemberRow = false;
     if (!askCurator.has(contextGraphId) && await statesNewerList(host, contextGraphId, rows)) askCurator.add(contextGraphId);
     for (const quad of rows) {
       if (quad.predicate === SIGNED_DELEGATION_PREDICATE || FORMER_MEMBER_PREDICATES.has(quad.predicate)) continue;
       const value = stripLiteral(quad.object);
-      if (OWNER_ROWS.has(quad.predicate) && quad.subject === contextGraphDataGraphUri(contextGraphId)) {
+      if (REGISTRATION_ROWS.has(quad.predicate) && quad.subject === root) {
+        if (statesPublic) continue;
+        dropped.add(quad);
+        if (quad.predicate === CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE && value !== own.ownRegistration.onChainId) askCurator.add(contextGraphId);
+        continue;
+      }
+      if (OWNER_ROWS.has(quad.predicate) && quad.subject === root) {
         const held = heldOwner.get(quad.predicate);
         if (held === undefined) heldOwner.set(quad.predicate, value);
         else if (held !== value) dropped.add(quad);
@@ -417,18 +454,39 @@ export async function admitPeerMetadata(
       if (!heldMembers.has(value.toLowerCase())) askCurator.add(contextGraphId);
     }
     // Without a policy, a member list is what makes a graph private: keep it gated, for nobody.
-    const root = contextGraphDataGraphUri(contextGraphId);
-    const statesPolicy = quads.some((quad) => quad.graph === rows[0]!.graph && quad.subject === root
-      && quad.predicate === DKG_ONTOLOGY.DKG_ACCESS_POLICY);
-    if (droppedMemberRow && !gated && policy === undefined && !statesPolicy) {
+    if (droppedMemberRow && !gated && policy === undefined && statedPolicies.length === 0) {
       added.push({ subject: root, predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: `"${ZERO_ADDRESS}"`, graph: rows[0]!.graph });
     }
   }
   const unchanged = dropped.size === 0 && added.length === 0;
-  return { quads: unchanged ? quads : [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator, pending };
+  return { quads: unchanged ? quads : [...quads.filter((quad) => !dropped.has(quad)), ...added], askCurator, pending, registrations };
+}
+
+/** Whether registration rows name a number, or say that there is none. */
+function statesNumberOrNone(stated: readonly Quad[]): boolean {
+  return stated.some((quad) => quad.predicate === CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE)
+    || stated.some((quad) => quad.predicate === DKG_ONTOLOGY.DKG_REGISTRATION_STATUS && stripLiteral(quad.object).trim() === 'unregistered');
+}
+
+/** Remove the registration rows this node holds beside the ones that the curator's page states. */
+async function settleRegistration(store: TripleStore, contextGraphId: string, stated: readonly Quad[]): Promise<void> {
+  const [graph, subject] = [contextGraphMetaGraphUri(contextGraphId), contextGraphDataGraphUri(contextGraphId)];
+  const states = new Set(stated.map((quad) => quad.predicate));
+  if (statesNumberOrNone(stated)) states.add(CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE);
+  const kept = new Set(stated.map((quad) => `${quad.predicate} ${stripLiteral(quad.object)}`));
+  const held = await store.query(
+    `SELECT ?predicate ?value WHERE { GRAPH <${assertSafeIri(graph)}> { <${assertSafeIri(subject)}> ?predicate ?value .
+      VALUES ?predicate { ${[...REGISTRATION_ROWS].map((predicate) => `<${predicate}>`).join(' ')} } } }`,
+    { source: 'agent.contextGraph.curatorRegistration' },
+  );
+  const outdated = (held.type === 'bindings' ? held.bindings : [])
+    .map((row) => ({ graph, subject, predicate: row['predicate']!, object: row['value']! }))
+    .filter((quad) => states.has(quad.predicate) && !kept.has(`${quad.predicate} ${stripLiteral(quad.object)}`));
+  if (outdated.length > 0) await store.delete(outdated);
 }
 
 /** The other half of {@link admitPeerMetadata}, once the page is stored: the members it takes back count again. */
-export async function settlePeerMetadata(store: TripleStore, { pending }: AdmittedPeerMetadata): Promise<void> {
+export async function settlePeerMetadata(store: TripleStore, { pending, registrations }: AdmittedPeerMetadata): Promise<void> {
   for (const [contextGraphId, readmissions] of pending) await settleFormerMembers(store, contextGraphId, readmissions);
+  for (const [contextGraphId, stated] of registrations) await settleRegistration(store, contextGraphId, stated);
 }
