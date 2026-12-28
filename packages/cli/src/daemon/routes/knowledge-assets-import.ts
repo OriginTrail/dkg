@@ -298,8 +298,8 @@ function resolveImportedArtifactForRead(
   return resolveImportedArtifact(ctx, raw, guard, opts);
 }
 
-async function mayReadLocalArtifact(ctx: RequestContext, { namedBy, hash, contextGraphId }: AssertionArtifactResolution): Promise<boolean> {
-  return namedBy === 'durable' || mayReadLocalCopy(ctx, { hash, contextGraphId, knownFromContent: namedBy === 'shared-memory' });
+async function mayReadLocalArtifact(ctx: RequestContext, { namedBy, hash, contextGraphId, assertionAgentAddress }: AssertionArtifactResolution): Promise<boolean> {
+  return namedBy === 'durable' || mayReadLocalCopy(ctx, { hash, contextGraphId, agentAddress: assertionAgentAddress, knownFromContent: namedBy === 'shared-memory' });
 }
 
 // POST /api/knowledge-assets/import-artifact/resolve

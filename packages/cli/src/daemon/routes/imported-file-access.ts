@@ -20,6 +20,7 @@ import {
   type ReadImportedFileRecordsParams,
 } from '@origintrail-official/dkg-core';
 import { authenticatedAgentAddress, canAdministerNode } from '../../auth.js';
+import { MEMORY_TURN_BODY_CHARS } from '../memory-turn.js';
 import { actorFromRequestContext, type RequestContext } from './context.js';
 
 /** The agent whose own files the request is limited to; undefined for the node operator. */
@@ -41,12 +42,12 @@ export async function isSharedImport(ctx: RequestContext, assertionUri: string, 
  */
 export async function mayReadLocalCopy(
   ctx: RequestContext,
-  file: { hash: string; contextGraphId: string; knownFromContent: boolean },
+  file: { hash: string; contextGraphId: string; agentAddress: string; knownFromContent: boolean },
 ): Promise<boolean> {
   const reader = fileReaderOf(ctx);
   if (reader === undefined || hasOwnExtraction(ctx, reader, file.hash)) return true;
   const { records } = await fileRecords(ctx, file.hash);
-  if (records.length === 0) return file.knownFromContent;
+  if (records.length === 0) return file.knownFromContent && !isReader(ctx, file.agentAddress, reader);
   return records.some((record) => isReader(ctx, record.agentAddress, reader)
     || (record.shared && record.contextGraphId === file.contextGraphId));
 }
@@ -62,12 +63,20 @@ export async function resolveStoredFileAccess(ctx: RequestContext, requestedHash
   const parsed = parseDkgContentHash(requestedHash);
   const hash = parsed?.algo === 'keccak256' ? formatDkgContentHash(parsed.algo, parsed.hex) : keccak256ContentHash(bytes);
   if (hasOwnExtraction(ctx, reader, hash)) return { outcome: 'allowed' };
-  const { records, namedBy } = await fileRecords(ctx, hash);
+  const { records, sharedAssets } = await fileRecords(ctx, hash);
   if (records.some((record) => isReader(ctx, record.agentAddress, reader))) return { outcome: 'allowed' };
-  // Files that are not imports (a memory turn) have no record: the asset of the agent names them.
-  if (records.length === 0) return { outcome: namedBy.some((author) => isReader(ctx, author, reader)) ? 'allowed' : 'refused' };
   let unavailable: StoredFileAccess | undefined;
-  for (const id of new Set(records.filter((record) => record.shared).map((record) => record.contextGraphId))) {
+  const graphs = new Set(records.filter((record) => record.shared).map((record) => record.contextGraphId));
+  if (records.length === 0) {
+    if (await hasOwnTurn(ctx, reader, hash, bytes)) return { outcome: 'allowed' };
+    // The copy came from another node, or its import was replaced: what others shared names it.
+    const paths = sharedAssets.filter(({ agentAddress }) => agentAddress === undefined || !isReader(ctx, agentAddress, reader)).map((asset) => asset.contextGraphPath);
+    for (const path of new Set(paths)) {
+      const id = await contextGraphOfPath(ctx, path);
+      if (id !== undefined) graphs.add(id);
+    }
+  }
+  for (const id of graphs) {
     const admission = await withRpcUsageSite(CONTEXT_GRAPH_AUTHORITY_RPC_SITES.query, async () => admitContextGraphReadCaller(
       await denyUnheldContextGraphRead(ctx.agent, id,
         await ctx.agent.resolveContextGraphReadAuthority(id, { callerAgentAddress: reader }), { accessDenied: 'error' }), reader));
@@ -75,6 +84,30 @@ export async function resolveStoredFileAccess(ctx: RequestContext, requestedHash
     if (admission.outcome === 'unavailable') unavailable = admission;
   }
   return unavailable ?? { outcome: 'refused' };
+}
+
+/** A path that is itself a context graph of this node goes by its own rules, otherwise by those of its parent. */
+async function contextGraphOfPath(ctx: RequestContext, path: string): Promise<string | undefined> {
+  const slash = path.lastIndexOf('/');
+  if (slash < 0) return path;
+  for (const id of [path, path.slice(0, slash)]) {
+    if (ctx.agent.keepsContextGraphLocally(id) || await ctx.agent.contextGraphExists(id)) return id;
+  }
+  return undefined;
+}
+
+/** A memory turn stored without a record: a draft of the agent that holds the whole text of the file. */
+async function hasOwnTurn(ctx: RequestContext, reader: string, hash: string, bytes: Uint8Array): Promise<boolean> {
+  if (bytes.byteLength > 4 * MEMORY_TURN_BODY_CHARS) return false;
+  const text = Buffer.from(bytes).toString('utf8');
+  if (text.length === 0 || text.length > MEMORY_TURN_BODY_CHARS) return false;
+  const result = await ctx.agent.store.query(`SELECT DISTINCT ?g WHERE { GRAPH ?g {
+    ?turn <http://dkg.io/ontology/sourceFile> <urn:dkg:file:${hash}> ; <http://schema.org/description> ${JSON.stringify(text)} } }`,
+  { source: 'api.imported_file.turn' });
+  return result.type === 'bindings' && result.bindings.some((row) => {
+    const author = /\/(?:_working_memory|assertion)\/([^/]+)\/[^/]+$/.exec(row.g ?? '')?.[1];
+    return author !== undefined && isReader(ctx, author, reader);
+  });
 }
 
 function fileRecords(ctx: RequestContext, hash: string): Promise<ImportedFileRecords> {
