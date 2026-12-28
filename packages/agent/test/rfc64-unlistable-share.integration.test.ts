@@ -80,7 +80,7 @@ describe('a share that cannot be listed', () => {
   it.each([
     ['its seal has another root', async (author: DKGAgent) => {
       const uri = contextGraphAssertionUri(CONTEXT_GRAPH_ID, MEMBER, 'asset-1');
-      const root = (await quadsAbout(author, uri)).find(({ subject, predicate }) => subject === uri && /MerkleRoot$/.test(predicate))!;
+      const root = (await quadsAbout(author, uri)).find(({ subject, predicate }) => subject === uri && predicate.endsWith('MerkleRoot'))!;
       const object = root.object.replace(/[0-9a-f]{64}/i, 'ab'.repeat(32));
       expect(object).not.toBe(root.object);
       await author.store.delete([root]);
