@@ -3116,12 +3116,11 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(r.skipped).toBe(0);
 
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${SWM_META}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?p ?o WHERE { GRAPH <${SWM_META}> { <${OP}> ?p ?o . FILTER(?p IN (<${PROV}wasAttributedTo>, <${DKG}claimedAuthor>)) } }`,
     );
-    if (after.type === 'bindings') {
-      expect(after.bindings.length).toBe(1);
-      expect(after.bindings[0]['o']).toBe(`did:dkg:agent:${ADDR}`);
-    }
+    // One agent, kept as a claim: a profile proves nothing about a share.
+    expect(after.type === 'bindings' ? after.bindings.map((row) => [row['p'], row['o']]) : after.type)
+      .toEqual([[`${DKG}claimedAuthor`, `did:dkg:agent:${ADDR}`]]);
   });
 
   it('GH #748 Codex round 2: ambiguous peer→agent mapping (multi-agent-per-node) leaves literal in place', async () => {
