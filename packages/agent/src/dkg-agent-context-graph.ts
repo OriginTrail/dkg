@@ -750,6 +750,13 @@ export class ContextGraphMethods extends DKGAgentBase {
     const nameClaimFor = async (accessPolicy: number): Promise<ContextGraphNameClaim> => ({
       contextGraphId: id, nameHash: this.contextGraphNameCommitment(id).toLowerCase(), curator: ownerAddress, wallet: await this.getRegistrationTxSignerAddress(),
       namedCurators: async () => (await this.getCgMeta(id)).curators, accessPolicy,
+      publishAuthorities: async () => {
+        const account = opts?.publishAuthorityAccountId ?? (await this.getStoredContextGraphRegistrationOptions(id)).publishAuthorityAccountId;
+        return [
+          await this.getChainPublishAuthorityAddress(id),
+          account === undefined ? undefined : await this.chain.getPublishingConvictionAccountOwner?.(BigInt(account)),
+        ];
+      },
       localMembers: () => roster.participantAgents(id), timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
     });
     const registrationStatus = await admitStoreStep(() => this.readLocalContextGraphRegistrationStatus(id));

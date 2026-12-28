@@ -329,6 +329,53 @@ describe('a private graph whose name another wallet registered', () => {
     await expect(owner.agent.registerContextGraph(id, { callerAgentAddress: owner.address })).rejects.toMatchObject(TAKEN);
   });
 
+  describe('that was transferred to the owner', () => {
+    const AUTHORITY = '0x3333333333333333333333333333333333333333';
+    /** Another wallet makes it with this publish authority and transfers it to the owner. */
+    const transferred = async (publishAuthority: (owner: TestNode, chain: MockChainAdapter) => string) => {
+      const chain = new MockChainAdapter();
+      const owner = await startNode(chain);
+      const id = `${owner.address}/payroll`;
+      await createPrivate(owner, id);
+      const own = chain.signerAddress;
+      Object.assign(chain, { signerAddress: OTHER_WALLET });
+      const { contextGraphId } = await chain.createOnChainContextGraph({
+        accessPolicy: 1, publishPolicy: 0, publishAuthority: publishAuthority(owner, chain), nameHash: ethers.id(id), participantAgents: [owner.address],
+      });
+      Object.assign(chain, { signerAddress: own });
+      await chain.__transferContextGraphOwnership(contextGraphId, owner.address);
+      const register = (options: object = {}) => owner.agent.registerContextGraph(id, { callerAgentAddress: owner.address, ...options });
+      return { chain, owner, id, onChainId: contextGraphId.toString(), register };
+    };
+
+    it('is not taken while another wallet is its publish authority', async () => {
+      const { owner, id, register } = await transferred(() => AUTHORITY);
+      await expect(register()).rejects.toMatchObject(TAKEN);
+      await expect(register()).rejects.toThrow(`names ${AUTHORITY} as its publish authority`);
+      await expect(owner.agent.readLocalContextGraphRegistrationStatus(id)).resolves.toBe('unregistered');
+    });
+
+    it.each([
+      ['its curator', (owner: TestNode) => owner.address],
+      ['the wallet that registers for it', (_owner: TestNode, chain: MockChainAdapter) => chain.signerAddress],
+    ])('is taken when its publish authority is %s', async (_label, authority) => {
+      const { onChainId, register } = await transferred(authority);
+      await expect(register()).resolves.toMatchObject({ onChainId, alreadyOnChain: true });
+    });
+
+    it('is taken when the owner of the publishing account of the graph is its publish authority', async () => {
+      const { chain, owner, id, onChainId, register } = await transferred(() => AUTHORITY);
+      const accountOwner = vi.spyOn(chain, 'getPublishingConvictionAccountOwner').mockImplementation(async (account) => (
+        account === 5n ? AUTHORITY : OTHER_WALLET));
+      await setOwnFact(owner, id, DKG_ONTOLOGY.DKG_PUBLISH_AUTHORITY_ACCOUNT_ID, '6');
+      await expect(register()).rejects.toMatchObject(TAKEN);
+      accountOwner.mockRejectedValueOnce(new Error('chain unavailable'));
+      await expect(register()).rejects.toMatchObject(UNAVAILABLE);
+      await setOwnFact(owner, id, DKG_ONTOLOGY.DKG_PUBLISH_AUTHORITY_ACCOUNT_ID, '5');
+      await expect(register()).resolves.toMatchObject({ onChainId, alreadyOnChain: true });
+    });
+  });
+
   it('finds the registration that it sent itself, when the answer to it was lost', async () => {
     const chain = new MockChainAdapter();
     const owner = await startNode(chain);

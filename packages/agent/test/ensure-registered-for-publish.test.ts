@@ -177,8 +177,10 @@ describe('first publish into a graph another node of the same owner registered',
     expect(registrations).toHaveBeenCalledTimes(1);
 
     // A lookup without an answer is no proof that the name is free.
-    const lookup = vi.spyOn(chain, 'resolveContextGraphIdByNameHash')
-      .mockRejectedValueOnce(new Error('no answer from the chain'));
+    // A private graph has no number before its registration, so only the lookup of the registration itself asks.
+    const lookup = kind === 'public'
+      ? vi.spyOn(chain, 'resolveContextGraphIdByNameHash') : vi.spyOn(chain, 'resolveContextGraphIdsByNameHashes');
+    lookup.mockRejectedValueOnce(new Error('no answer from the chain'));
     await expect(here.ensureRegisteredForPublish(id, { callerAgentAddress: owner })).rejects.toThrow('no answer from the chain');
     expect(registrations).toHaveBeenCalledTimes(1);
 
@@ -366,7 +368,7 @@ describe('registering a graph whose name is on chain', () => {
       };
       const outcome = findOwnContextGraphRegistration(busy, {
         contextGraphId: 'busy', nameHash: ethers.id('busy'), curator: CURATOR, wallet: undefined, accessPolicy: 0,
-        namedCurators: async () => [], localMembers: async () => [], timeoutMs: 20,
+        namedCurators: async () => [], publishAuthorities: async () => [], localMembers: async () => [], timeoutMs: 20,
       }).catch((error: unknown) => error);
       await vi.advanceTimersByTimeAsync(14_000);
 
@@ -630,7 +632,10 @@ describe('registering a graph whose name is on chain', () => {
     expect(await status(here, id)).toBe('unregistered');
 
     // A number that a chain event has bound gets the same check.
-    here.bindOnChainContextGraphIdFromNameHash(ethers.id(id), theirs);
+    here.applyOnChainContextGraphObservation({
+      contextGraphId: theirs, owner, accessPolicy: 1, publishPolicy: 0, nameHash: ethers.id(id), observedAtBlock: 1,
+    }, { source: 'event' });
+    expect(here.subscribedContextGraphs.get(id)?.onChainId).toBe(theirs);
     await expect(here.registerContextGraph(id, { callerAgentAddress: owner })).rejects.toMatchObject(refused);
     expect(await status(here, id)).toBe('unregistered');
 
@@ -838,7 +843,7 @@ describe('registering a graph whose name is on chain', () => {
     };
     const claim = {
       contextGraphId: 'silent', nameHash: ethers.id('silent'), curator: CURATOR, wallet: undefined, accessPolicy: 0,
-      namedCurators: async () => [], localMembers: async () => [], timeoutMs: 20,
+      namedCurators: async () => [], publishAuthorities: async () => [], localMembers: async () => [], timeoutMs: 20,
     };
 
     await expect(findOwnContextGraphRegistration(silent, claim, 20)).rejects.toMatchObject({
