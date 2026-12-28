@@ -25,8 +25,9 @@
  *
  * An author who signed the envelope goes on with the asset from any node: the
  * record of a share that another peer sent does not hold the next version back.
- * In the same version it gives way when it only claims its author, or when it has
- * the same content and the author did not sign it.
+ * In the same version it gives way when it only claims its author, unless it came
+ * with a sync and is the later one, or when it has the same content and the author
+ * did not sign it.
  */
 
 import {

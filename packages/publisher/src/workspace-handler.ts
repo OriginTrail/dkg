@@ -60,7 +60,7 @@ import { computeFlatKCRootV10 } from './merkle.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
 import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
-import { authorProvenBySealRow, shareGivesWayToItsAuthor } from './share-author-record.js';
+import { dropShareAuthorProof, isSignedLater, shareAuthorProofRow, shareGivesWayToItsAuthor } from './share-author-record.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
 import {
@@ -1623,13 +1623,16 @@ export class SharedMemoryHandler {
               // Refresh local-only controls so a retry completes a prior
               // head/sidecar tear.
               await persistLocallyTrustedControls();
+              if (author.signedByAuthor) await dropShareAuthorProof(this.store, metaGraph, contextGraphId, shareOperationId);
               await this.authorSeals.keep(ctx, sealedShare, contentScope, contentRoot, { envelope, signedPayload, signer: author.signer });
               return swmWriteApplied;
             }
-            // A share its author signed can replace one that the author did not sign, unless that copy is owed or published.
+            // A share its author signed can replace one that the author did not sign, unless that copy is owed or published
+            // or came with a sync and may be the author's later share.
             const sameContent = currentHead.publicQuadsDigest === publicDigest && currentHead.privateMerkleRoot?.toLowerCase() === incomingPrivateRootHex;
             const givesWay = author.signedByAuthor
-              && await shareGivesWayToItsAuthor(this.store, metaGraph, contextGraphId, currentHead.shareOperationIds, contentScope.agentAddress, sameContent)
+              && await shareGivesWayToItsAuthor(this.store, metaGraph, contextGraphId, currentHead.shareOperationIds, contentScope.agentAddress,
+                { sameContent, signedLater: isSignedLater(operationTimestamp, currentHead.operationAliases) })
               && !await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName)
               && !await this.holdsPublishedVersion(contextGraphId, contentScope.ual, currentVersion, 'publisher.swm.graphScoped.publishedSameVersion');
             if (!givesWay) {
@@ -1747,7 +1750,8 @@ export class SharedMemoryHandler {
           timestamp: operationTimestamp,
           publicSnapshotStore: this.publicSnapshotStore,
         });
-        if (author.provenBySeal) await this.store.insert([authorProvenBySealRow(contextGraphId, shareOperationId, metaGraph)]);
+        const proof = author.provenBySeal ? 'seal' : author.claimedAgentAddress && 'none';
+        if (proof) await this.store.insert([shareAuthorProofRow(contextGraphId, shareOperationId, proof, metaGraph)]);
         await storeKnowledgeAssetWorkspaceHead({
           store: this.store,
           graphManager: this.graphManager,

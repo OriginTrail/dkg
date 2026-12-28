@@ -152,6 +152,25 @@ describe('the author named in a synced share record', () => {
       expect(await new SharedMemoryHandler(store, new TypedEventBus()).handle(next, 'peer-source')).toMatchObject({ applied: true });
       expect(await objects(store, SHARE_AUTHOR_PREDICATE, `urn:dkg:share:${CG}:op-next`)).toEqual([did(AUTHOR)]);
     });
+
+    it.each([
+      ['only with the sync', async () => {}],
+      ['from its author before the sync', hold],
+    ])('leaves the author\'s latest share in place when an earlier one arrives after it, and the latest came %s', async (_name, before) => {
+      const [earlierAt, latestAt] = [Date.now() - 60_000, Date.now() - 40_000];
+      const latest = by(AUTHOR, share({ version: 1, operationId: 'op-latest', marker: 'latest', ual: UAL, sharedAt: new Date(latestAt) }));
+      const store = newStore();
+      await before(store, latest);
+      await sync(store, latest);
+      const earlier = await signedWorkspaceShare(encodeRootlessWorkspaceRequest({
+        contextGraphId: CG, agentAddress: AUTHOR.address, kaNumber: '7', kaUal: UAL, assertionVersion: '1',
+        nquads: new TextEncoder().encode(`<urn:snap:earlier> <http://schema.org/status> "earlier" <did:dkg:context-graph:${CG}> .`),
+        publisherPeerId: 'peer-source', shareOperationId: 'op-earlier', timestampMs: earlierAt,
+      }), AUTHOR);
+      expect(await new SharedMemoryHandler(store, new TypedEventBus()).handle(earlier, 'peer-source'))
+        .toMatchObject({ applied: false, reason: expect.stringContaining('CONFLICTING_KA_ASSERTION_VERSION') });
+      expect(await objects(store, 'http://dkg.io/ontology/shareOperationId', latest.headSubject)).toEqual(['"op-latest"']);
+    });
   });
 
   it('leaves a publisher\'s peer id and rows of other graphs as they are', () => {

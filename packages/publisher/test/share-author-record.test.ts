@@ -32,6 +32,13 @@ describe('share author rows in a sync', () => {
       .toEqual([row(SHARE_CLAIMED_AUTHOR_PREDICATE, `did:dkg:agent:${AGENT}`), ...others]);
   });
 
+  it('come without what the serving node says about their proof', () => {
+    const elsewhere = row('http://dkg.io/ontology/authorProof', '"seal"', 'did:dkg:context-graph:records/_meta');
+    expect(receivedShareAuthorRows([
+      ...['"seal"', '"none"'].map((proof) => row('http://dkg.io/ontology/authorProof', proof)), elsewhere,
+    ])).toEqual([elsewhere]);
+  });
+
   it('are served under the one name every version reads', () => {
     expect(servedShareAuthorPredicate(SHARE_CLAIMED_AUTHOR_PREDICATE)).toBe(SHARE_AUTHOR_PREDICATE);
     expect(servedShareAuthorPredicate(SHARE_AUTHOR_PREDICATE)).toBe(SHARE_AUTHOR_PREDICATE);
