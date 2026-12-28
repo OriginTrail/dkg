@@ -307,12 +307,8 @@ import {
 import { adoptScan, CONFIRMATION_AGE_MS, copyCursor, createCursorState, restartScan, type CursorState } from './reconcile-cursor.js';
 import { resolveVmRecoveryExperimentPolicy } from './vm-recovery-experiment-policy.js';
 import { VmRecoveryTimingObserver } from './vm-recovery-timing-observer.js';
-import {
-  VmRecoveryPhaseRecorder,
-  noteVmReconcilePassEnd,
-  observeVmRecoveryTiming,
-  vmReconcilePassGapMs,
-} from './vm-recovery-phase-timing.js';
+import { VmRecoveryPhaseRecorder, noteVmReconcilePassEnd, observeVmRecoveryTiming, vmReconcilePassGapMs } from './vm-recovery-phase-timing.js';
+import { vmReconcileAwaitedGraphsFor } from './internal/vm-reconcile-awaited-graphs.js';
 import {
   existingVmRecoveryPreparation,
   vmRecoveryPreparationFor,
@@ -4300,11 +4296,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // Automatic passes (the historical catch-up walk above all) run in the
     // background RPC class and store lane, so they cannot take the capacity
     // reserved for publishing, StorageACKs and API reads. An operator's
-    // manual request keeps the caller's class.
+    // manual request keeps the caller's class. The reads of a graph a user has
+    // just joined may also take requests that such work leaves unused.
     const runInLane = <T>(work: () => Promise<T>): Promise<T> => source === 'manual'
       ? work()
       : withOwnedRpcRequestContext(
-        { requestClass: 'background', ...(lifecycleSignal ? { signal: lifecycleSignal } : {}) },
+        { requestClass: 'background', ...vmReconcileAwaitedGraphsFor(this).admission(localCgId),
+          ...(lifecycleSignal ? { signal: lifecycleSignal } : {}) },
         () => withDefaultStoreWorkPriority('background', work),
       );
     // A chain read attempt that the node's own RPC admission refused was
@@ -4520,6 +4518,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         // A mixed slice can lack a short retry while still missing a read.
         this.vmReconcileScheduling?.recordSweepOutcome(response, result, refusedReads.met);
       }
+      if (isTargetCurrent()) vmReconcileAwaitedGraphsFor(this).passEnded(localCgId, result.pending);
       noteVmReconcilePassEnd(this, localCgId, performance.now());
       return response;
     }).catch((err: unknown): never => {

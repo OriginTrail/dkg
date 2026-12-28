@@ -249,6 +249,8 @@ export default defineConfig({
       "test/publish-protocol-registration.test.ts",
       "test/exact-graph-content-export.test.ts",
       "test/confirmed-operation-rdf-recovery.test.ts",
+      "test/vm-reconcile-awaited-graphs.test.ts",
+      "test/vm-reconcile-join-budget.test.ts",
       "test/vm-recovery-local-admission.test.ts",
       "test/vm-reconcile-read-authority-wait.test.ts",
       "test/vm-reconcile-read-authority-index.test.ts",
