@@ -135,7 +135,15 @@ export interface VerifiedSharedMemoryAuthorSeal {
 export type SharedMemoryAuthorSealVerdict =
   | { readonly kind: 'absent' }
   | { readonly kind: 'verified'; readonly verified: VerifiedSharedMemoryAuthorSeal }
-  | { readonly kind: 'rejected'; readonly reason: string };
+  | {
+      readonly kind: 'rejected';
+      readonly reason: string;
+      /**
+       * Set when only the signature is open: the seal fits the share, and no key
+       * recovers to its author. A contract-wallet author's seal looks like this.
+       */
+      readonly contractSeal?: { readonly digest: string; readonly signature: string };
+    };
 
 function hexOrNull(bytes: Uint8Array | undefined): string | null {
   return bytes && bytes.length > 0 ? ethers.hexlify(bytes).toLowerCase() : null;
@@ -191,12 +199,14 @@ export function verifySharedMemoryAuthorSeal(
     const digest = ethers.TypedDataEncoder.hash(typedData.domain, typedData.types, typedData.message);
     // ECDSA recovery proves an EOA author. A contract-wallet author's
     // signature can only be checked on chain, so such a seal is not kept here.
-    const recovered = ethers.recoverAddress(
-      digest,
-      ethers.Signature.from({ r: payload.authorAttestationR, yParityAndS: payload.authorAttestationVS }),
-    );
+    const signature = ethers.Signature.from({ r: payload.authorAttestationR, yParityAndS: payload.authorAttestationVS });
+    const recovered = ethers.recoverAddress(digest, signature);
     if (recovered.toLowerCase() !== payload.authorAddress) {
-      throw new Error(`the signature recovers ${recovered}, not the author ${payload.authorAddress}`);
+      return {
+        kind: 'rejected',
+        reason: `the signature recovers ${recovered}, not the author ${payload.authorAddress}`,
+        contractSeal: { digest, signature: signature.serialized },
+      };
     }
 
     return {
@@ -348,20 +358,22 @@ async function replaceKeptSeal(
 export interface SharedMemoryShareDelivery {
   readonly envelope?: GossipEnvelopeMsg;
   readonly signedPayload: Uint8Array;
+  /** The envelope's signer, when it was recovered for this graph before. */
+  readonly signer?: string;
 }
 
 /**
- * Whether `author` signed this delivery of a share into `contextGraphId`. The
- * envelope signature covers the graph id and the whole share message, the
+ * The agent that signed this delivery of a share into `contextGraphId`, or
+ * undefined when the envelope does not prove the agent it names. The envelope signature covers the graph id and the whole share message, the
  * assertion name included. No freshness window applies: an aged envelope (a
  * retried or replayed share) proves the same authorship, and the share's own
  * version checks ran before.
  */
-export function sharedMemoryShareSignedBy(
+export function sharedMemoryShareSigner(
   delivery: SharedMemoryShareDelivery,
   contextGraphId: string,
-  author: string,
-): boolean {
+): string | undefined {
+  if (delivery.signer !== undefined) return delivery.signer;
   const { envelope } = delivery;
   if (
     !envelope?.signature?.length
@@ -369,18 +381,27 @@ export function sharedMemoryShareSignedBy(
     || envelope.type !== GOSSIP_TYPE_WORKSPACE_PUBLISH
     || envelope.contextGraphId !== contextGraphId
   ) {
-    return false;
+    return undefined;
   }
   try {
     const recovered = ethers.verifyMessage(
       computeGossipSigningPayload(envelope.type, envelope.contextGraphId, envelope.timestamp, delivery.signedPayload),
       ethers.hexlify(envelope.signature),
     );
-    return knowledgeAssetAgentAddressesEqual(recovered, author)
-      && knowledgeAssetAgentAddressesEqual(envelope.agentAddress, author);
+    return knowledgeAssetAgentAddressesEqual(recovered, envelope.agentAddress) ? recovered : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/** Whether `author` signed this delivery of a share into `contextGraphId`. */
+export function sharedMemoryShareSignedBy(
+  delivery: SharedMemoryShareDelivery,
+  contextGraphId: string,
+  author: string,
+): boolean {
+  const signer = sharedMemoryShareSigner(delivery, contextGraphId);
+  return signer !== undefined && knowledgeAssetAgentAddressesEqual(signer, author);
 }
 
 /** The fields of a stored share that its author seal is judged against. */

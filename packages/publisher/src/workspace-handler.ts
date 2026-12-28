@@ -58,6 +58,7 @@ import type { AdmissionMetadata, AgentEnvelopeVerdict, SwmAgentGateRefreshOracle
 import { computeFlatKCRootV10 } from './merkle.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
+import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
 import {
@@ -85,6 +86,7 @@ interface WorkspaceRequestApplyContext {
   readonly signedPayload: Uint8Array;
   readonly allowedPeers: string[] | null;
   readonly trustedReplay: boolean;
+  readonly rostered: boolean;
 }
 
 type SharedMemoryLifecycleValue = string | number | bigint | (() => string | number | bigint | undefined);
@@ -231,6 +233,7 @@ export class SharedMemoryHandler {
   private readonly writeLocks: Map<string, Promise<void>>;
   private readonly localAgentAddresses?: () => readonly string[] | Promise<readonly string[]>;
   private readonly authorSeals: SharedMemoryAuthorSealKeeper;
+  private readonly contractAuthorSeal?: ContractAuthorSealOracle;
   private readonly contextGraphMetaOracle?: (
     contextGraphId: string,
   ) => Promise<ContextGraphMetaOracleRecord | null>;
@@ -388,6 +391,7 @@ export class SharedMemoryHandler {
       writeLocks?: Map<string, Promise<void>>;
       localAgentAddresses?: () => readonly string[] | Promise<readonly string[]>;
       keepsAuthorSeals?: (contextGraphId: string) => boolean | Promise<boolean>;
+      contractAuthorSeal?: ContractAuthorSealOracle;
       contextGraphMetaOracle?: (
         contextGraphId: string,
       ) => Promise<ContextGraphMetaOracleRecord | null>;
@@ -480,6 +484,7 @@ export class SharedMemoryHandler {
     this.writeLocks = options?.writeLocks ?? new Map();
     this.localAgentAddresses = options?.localAgentAddresses;
     this.authorSeals = new SharedMemoryAuthorSealKeeper(store, this.log, options);
+    this.contractAuthorSeal = options?.contractAuthorSeal;
     this.contextGraphMetaOracle = options?.contextGraphMetaOracle;
     this.agentGateRefreshOracle = options?.agentGateRefreshOracle;
     this.publicAccessPolicyOracle = options?.publicAccessPolicyOracle
@@ -1121,7 +1126,7 @@ export class SharedMemoryHandler {
 
       const applyContext: WorkspaceRequestApplyContext = {
         contextGraphId, encodedSubGraphName, fromPeerId, ctx, onPhase,
-        envelope, signedPayload, allowedPeers, trustedReplay,
+        envelope, signedPayload, allowedPeers, trustedReplay, rostered: agentGateAddresses !== null,
       };
       if (decoded.senderKeyMessage) {
         if (!supportsEncryptedPayload) {
@@ -1224,7 +1229,7 @@ export class SharedMemoryHandler {
     context: WorkspaceRequestApplyContext,
   ): Promise<SharedMemoryApplyOutcome> {
     const { contextGraphId, encodedSubGraphName, fromPeerId, onPhase, envelope, signedPayload,
-      allowedPeers, trustedReplay } = context;
+      allowedPeers, trustedReplay, rostered } = context;
     let ctx = context.ctx;
     let verifiedLifecycleFields: SharedMemoryLifecycleFields | undefined;
     type SwmWriteDecision =
@@ -1419,6 +1424,24 @@ export class SharedMemoryHandler {
         outcome: 'received',
       });
 
+      let quads: Quad[];
+      try {
+        quads = parseSimpleNQuads(new TextDecoder().decode(nquads));
+        assertNoReceivedProtocolMetadata(quads);
+      } catch (error) {
+        const reason = `INVALID_KA_RDF: ${error instanceof Error ? error.message : String(error)}`;
+        this.log.warn(ctx, `SWM write rejected: ${reason}`);
+        return rejectOutcome(reason, false);
+      }
+      onPhase?.('decode', 'end');
+
+      const author = await proveShareAuthor({ share: request, scope: contentScope, quads, delivery: { envelope, signedPayload },
+        rostered, envelopeVerified: rostered || trustedReplay, contractAuthorSeal: this.contractAuthorSeal });
+      if (!author.accepted) {
+        this.log.warn(ctx, `SWM write rejected: neither the envelope nor the seal of ${contentScope.ual} proves its author`);
+        return rejectOutcome('agent envelope verification failed', author.retryable);
+      }
+
       await this.graphManager.ensureContextGraph(contextGraphId);
 
       if (subGraphName) {
@@ -1434,18 +1457,6 @@ export class SharedMemoryHandler {
           this.log.info(ctx, `Auto-registered sub-graph "${subGraphName}" in context graph "${contextGraphId}" from SWM`);
         }
       }
-
-      const nquadsStr = new TextDecoder().decode(nquads);
-      let quads: Quad[];
-      try {
-        quads = parseSimpleNQuads(nquadsStr);
-        assertNoReceivedProtocolMetadata(quads);
-      } catch (error) {
-        const reason = `INVALID_KA_RDF: ${error instanceof Error ? error.message : String(error)}`;
-        this.log.warn(ctx, `SWM write rejected: ${reason}`);
-        return rejectOutcome(reason, false);
-      }
-      onPhase?.('decode', 'end');
 
       const expectedWireGraph = this.graphManager.dataGraphUri(contextGraphId);
       const swmGraph = knowledgeAssetLayerGraphUri(
@@ -1616,7 +1627,7 @@ export class SharedMemoryHandler {
               // Refresh local-only controls so a retry completes a prior
               // head/sidecar tear.
               await persistLocallyTrustedControls();
-              await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload });
+              await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload, signer: author.signer });
               return swmWriteApplied;
             }
             const reason =
@@ -1717,20 +1728,6 @@ export class SharedMemoryHandler {
         await invalidateSwmMaterializationWitness(this.store, swmGraph, {
           source: 'publisher.swm.graphScopedReplace.witnessInvalidate',
         }).catch(() => {});
-        // The gossip envelope carries the verified author address
-        // (`verifyAgentEnvelope` above already cryptographically bound
-        // it to `recovered`); use it for SWM `prov:wasAttributedTo` so
-        // attribution survives peer-key rotation. Falls back to peer-ID
-        // literal in the writer if envelope agentAddress is missing or
-        // unparseable. See GH #748.
-        let senderAgentAddress: string | undefined;
-        if (envelope?.agentAddress && envelope.agentAddress.length > 0) {
-          try {
-            senderAgentAddress = ethers.getAddress(envelope.agentAddress);
-          } catch {
-            senderAgentAddress = undefined;
-          }
-        }
         await storeKnowledgeAssetOperationPublicQuads({
           store: this.store,
           graphManager: this.graphManager,
@@ -1744,7 +1741,8 @@ export class SharedMemoryHandler {
           publisherPeerId,
           accessPolicy: graphAccessPolicy,
           allowedPeers: graphAllowedPeers,
-          agentAddress: senderAgentAddress ?? contentScope.agentAddress,
+          // An agent address, so that the name survives peer-key rotation (GH #748).
+          agentAddress: author.agentAddress, claimedAgentAddress: author.claimedAgentAddress,
           subGraphName,
           timestamp: operationTimestamp,
           publicSnapshotStore: this.publicSnapshotStore,
@@ -1763,7 +1761,7 @@ export class SharedMemoryHandler {
         // this assertion's locally recomputed root, only after the durable SWM
         // head has committed. Receipt recovery must fail closed without them.
         await persistLocallyTrustedControls();
-        await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload });
+        await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload, signer: author.signer });
 
         return swmWriteApplied;
       });

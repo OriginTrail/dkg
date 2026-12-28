@@ -915,7 +915,7 @@ type StoreKnowledgeAssetOperationPublicQuadsParams = {
   publisherPeerId?: string;
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   allowedPeers?: readonly string[];
-  agentAddress?: string;
+  agentAddress?: string; claimedAgentAddress?: string;
   subGraphName?: string;
   timestamp?: Date;
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
@@ -967,7 +967,7 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
       publisherPeerId,
       accessPolicy: params.accessPolicy,
       allowedPeers: params.allowedPeers,
-      agentAddress: params.agentAddress?.trim() || undefined,
+      agentAddress: params.agentAddress?.trim() || undefined, claimedAgentAddress: params.claimedAgentAddress,
       timestamp,
       subGraphName,
     },
