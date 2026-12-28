@@ -234,7 +234,7 @@ export function createMutationObservedStore(
       ? (sparql, options) => invalidateAfterMutation(
         () => innerStore.update!(sparql, options),
         () => true,
-        { everything: true },
+        { everything: true, writtenGraphs: options?.writtenGraphs },
         'update',
       )
       : undefined,
