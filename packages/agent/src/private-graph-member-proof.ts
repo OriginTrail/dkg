@@ -396,6 +396,8 @@ export async function admitPeerMetadata(
       if (own.ownRegistration.onChainId !== undefined && stated.some((quad) => quad.predicate === DKG_ONTOLOGY.DKG_REGISTRATION_STATUS)
         && !statesNumberOrNone(stated)) askCurator.add(contextGraphId);
     }
+    // Its curator now says private: a number from while it counted as public needs the whole definition.
+    if (policy === 'public' && own.ownRegistration.onChainId !== undefined && !statesNumberOrNone(stated)) askCurator.add(contextGraphId);
     if (policy === 'public') continue;
     const ownAgents = new Set([...host.localAgents.keys()].map((address) => address.toLowerCase()));
     if (curator !== undefined) ownAgents.add(curator);

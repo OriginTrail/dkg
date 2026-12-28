@@ -1047,8 +1047,13 @@ describe('which registration a private graph has', () => {
   const root = (id: string, predicate: string, value: string) => ({
     subject: contextGraphDataUri(id), predicate, object: `"${value}"`, graph: contextGraphMetaUri(id),
   });
-  const namedOn = async (node: TestNode, id: string) =>
-    (await node.agent.getCgMeta(id) as { ownRegistration: { onChainId?: string } }).ownRegistration.onChainId;
+  /** The number that the graph's own metadata names on a node. */
+  const namedOn = async (node: TestNode, id: string): Promise<string | undefined> => {
+    const rows = await node.agent.store.query(
+      `SELECT ?n WHERE { GRAPH <${contextGraphMetaUri(id)}> { <${contextGraphDataUri(id)}> <${ON_CHAIN_ID}> ?n } }`);
+    const numbers = (rows.type === 'bindings' ? rows.bindings : []).map((row) => /^"([^"]*)"/u.exec(row['n']!)![1]!);
+    return numbers.length > 1 ? numbers.sort().join(' and ') : numbers[0];
+  };
   const takePage = (node: TestNode, from: TestNode, rows: object[]) => (node.agent as unknown as {
     insertSyncedQuadsAndInvalidateListCache(quads: object[], options: { fromPeerId: string }): Promise<void>;
   }).insertSyncedQuadsAndInvalidateListCache(rows, { fromPeerId: from.peerId });
@@ -1086,6 +1091,32 @@ describe('which registration a private graph has', () => {
       await expect(answersSync(member, other, id)).resolves.toBe(false);
     },
   );
+
+  it.each([
+    ['a member', 'private', PRIVATE], ['a member', 'public', PUBLIC], ['the owner', 'private', PRIVATE], ['the owner', 'public', PUBLIC],
+  ] as const)('is not said by the shared ontology graph: on the node of %s, with a %s registration', async (who, _label, policy) => {
+    const { chain, owner, member, other, id } = await memberOfLedger();
+    await shareProfiles(owner, member, other);
+    const node = who === 'a member' ? member : owner;
+    const agents = policy === PRIVATE ? [owner.address, member.address, other.address] : [];
+    const number = await registerAs(chain, OTHER_WALLET, id, policy, agents);
+    const ontology = contextGraphDataUri('ontology');
+    await takePage(node, other, [
+      { ...root(id, ON_CHAIN_ID, number), graph: ontology },
+      { ...root(id, `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainHash`, ethers.id(id)), graph: ontology },
+    ]);
+    // As at every start, and before each discovery in the store.
+    const moved = await (node.agent as unknown as {
+      relocatePrivateContextGraphMetadata(): Promise<{ movedToMeta: readonly string[] }>;
+    }).relocatePrivateContextGraphMetadata();
+    expect(moved.movedToMeta).toEqual([id]);
+    expect(await namedOn(node, id)).toBeUndefined();
+    await expect(shareSecret(node, id)).resolves.not.toContain(SECRET);
+    expect(node.keysSentTo).not.toContain(other.peerId);
+    await expect(node.agent.canReadContextGraph(id, { callerAgentAddress: other.address })).resolves.toBe(false);
+    const listed = who === 'a member' ? owner : member;
+    await expect(node.agent.canReadContextGraph(id, { callerAgentAddress: listed.address })).resolves.toBe(true);
+  });
 
   it('is said by a page from the curator\'s node', async () => {
     const { chain, owner, member, id } = await memberOfLedger();
@@ -1143,6 +1174,20 @@ describe('which registration a private graph has', () => {
       type, curator, root(id, DKG_ONTOLOGY.DKG_ACCESS_POLICY, 'private'), root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'unregistered'),
     ]);
     expect(await namedOn(member, id)).toBeUndefined();
+  });
+
+  it('is asked of the curator when its page says private after a number from a public one', async () => {
+    const { owner, member, other, refresh } = await memberOfLedger();
+    const id = `${owner.address}/journal`;
+    signedPeerWalletsOf(member.agent).note(id, owner.peerId, owner.address);
+    const type = { ...root(id, DKG_ONTOLOGY.RDF_TYPE, ''), object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH };
+    const curator = { ...type, predicate: DKG_ONTOLOGY.DKG_CURATOR, object: `did:dkg:agent:${owner.address}` };
+    await takePage(member, other, [type, curator, root(id, DKG_ONTOLOGY.DKG_ACCESS_POLICY, 'public'), root(id, ON_CHAIN_ID, '7')]);
+    // The curator's answer in two parts.
+    await takePage(member, owner, [root(id, ON_CHAIN_ID, '9'), root(id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered')]);
+    refresh.mockClear();
+    await takePage(member, owner, [type, curator, root(id, DKG_ONTOLOGY.DKG_ACCESS_POLICY, 'private')]);
+    expect(refresh).toHaveBeenCalledWith(id);
   });
 
   it('is the one of the owner\'s wallet where the owner\'s metadata says registered without a number', async () => {
