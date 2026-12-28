@@ -736,12 +736,13 @@ describe('a seller that changes, or that says less', () => {
       calls.push(fixture.gateway.chatCompletion(caller, CHAT));
       await onWire(i + 1);
     }
+    const asks = (content: string) => ({ ...CHAT, messages: [{ role: 'user', content }] });
     // One call waits for a place on the budget with the quote of four, and another with the next one, of one.
-    calls.push(fixture.gateway.chatCompletion(a!, CHAT));
+    calls.push(fixture.gateway.chatCompletion(a!, asks('the second of a')));
     await waiting(1, 0);
     says = 1;
     fixture.router.requote(fixture.seller.gate.identityId);
-    calls.push(fixture.gateway.chatCompletion(e!, CHAT));
+    calls.push(fixture.gateway.chatCompletion(e!, asks('the first of e')));
     await waiting(2, 0);
     // The place `b` leaves goes to `e`, whose key has none running, and the one `c` leaves to the older quote's call.
     wire[1]!.go();
@@ -749,6 +750,11 @@ describe('a seller that changes, or that says less', () => {
     wire[1]!.go();
     await waiting(0, 2);
     expect(wire).toHaveLength(2);
+    // Once none runs, the seller gets them in the order they got those places.
+    wire[0]!.go();
+    wire[0]!.go();
+    await onWire(1);
+    expect(wire[0]!.message.body.messages.at(-1)!.content).toBe('the first of e');
     expect(statuses(await letAllGo(calls))).toEqual(Array(6).fill(200));
   });
 

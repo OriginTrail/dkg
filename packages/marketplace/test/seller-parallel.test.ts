@@ -144,19 +144,19 @@ afterEach(async () => {
 });
 
 describe('calls of one subscription at once', () => {
-  it('run as many together as the quote says, and the rest in the order they came', async () => {
-    await sellWith({ parallelCalls: 3 });
+  it.each([['three, where that is set', 3, { parallelCalls: 3 }], ['four, where nothing is', 4, {}]])('run as many together as the quote says, and the rest in the order they came: %s', async (_what, atOnce, set) => {
+    await sellWith(set);
     const id = await fund(10n ** 6n);
-    expect((await seller.quote({ services: [A] })).offers[0]!.parallelCalls).toBe(3);
+    expect((await seller.quote({ services: [A] })).offers[0]!.parallelCalls).toBe(atOnce);
     const ended: bigint[] = [];
     const calls = [0n, 1n, 2n, 3n, 4n].map((nonce) => serve(requestFor(id, { nonce })).then((r) => { ended.push(nonce); return r; }));
-    await until(() => running.length === 3 && waiting() === 2);
+    await until(() => running.length === atOnce && waiting() === 5 - atOnce);
     await settle();
-    expect(running).toHaveLength(3);
-    // One ends, and one that waited takes its place: never more than three.
-    for (const left of [3, 3, 2, 1, 0]) {
+    expect(running).toHaveLength(atOnce);
+    // One ends, and one that waited takes its place: never more than that.
+    for (const left of [4, 3, 2, 1, 0]) {
       running[0]!.end();
-      await until(() => running.length === left);
+      await until(() => running.length === Math.min(atOnce, left));
     }
     const answers = await Promise.all(calls) as ServeAnswer[];
     expect(answers.map(codeOf)).toEqual(['ok', 'ok', 'ok', 'ok', 'ok']);
