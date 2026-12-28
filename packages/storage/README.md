@@ -70,9 +70,8 @@ are in-memory stores and provide no restart durability.
   answers other calls. In a larger store the engine writes the text of one
   graph after the other, straight to the temporary file. Between two graphs the
   store answers waiting reads; writes wait until the last graph is written. The
-  number of rows written must match the store, otherwise, or when the engine
-  fails, the file is written again from a list of all rows. Both ways write the
-  same rows, byte for byte.
+  number of rows written must match the store, otherwise the file is written
+  again from a list of all rows. Both ways write the same rows, byte for byte.
 - No text holds the whole store, so a snapshot can exceed V8's approximately
   512 MiB single-string limit. A single graph whose text exceeds it, or the
   engine's memory, is written row by row from then on. Hydration feeds file

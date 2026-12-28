@@ -112,8 +112,8 @@ class SnapshotOutput {
  * `letReadsIn` lets waiting calls run between two graphs. The caller holds
  * writes back until the end; if one came through, `letReadsIn` answers false.
  *
- * The rows written must be as many as the store holds. If they are not, or the
- * engine fails, the file is written again from a list of all rows, in one go.
+ * The rows written must be as many as the store holds. If they are not, the
+ * file is written again from a list of all rows, in one go.
  */
 export async function captureOxigraphSnapshot(
   store: oxigraph.Store, fd: number, letReadsIn: () => Promise<boolean>, maxRowsInMemory = MAX_ROWS_IN_MEMORY,
@@ -121,17 +121,10 @@ export async function captureOxigraphSnapshot(
   const held = store.size;
   if (held <= maxRowsInMemory) return serializeRows(store.match());
   const output = new SnapshotOutput(fd);
-  let problem: string | undefined;
-  try {
-    const written = await writeGraphs(store, output, letReadsIn);
-    if (written !== held) problem = written === undefined ? 'a write came between two graphs' : `${written} rows of ${held}`;
-  } catch (error) {
-    // The disk says why with a code. Another try would only fill it again.
-    if ((error as NodeJS.ErrnoException).code !== undefined) throw error;
-    problem = String(error);
-  }
-  if (problem !== undefined) {
-    console.warn(`[OxigraphStore] saving graph by graph failed (${problem}); saving from a list of all rows instead.`);
+  const written = await writeGraphs(store, output, letReadsIn);
+  if (written !== held) {
+    const why = written === undefined ? 'was interrupted by a write' : `gave ${written} rows of ${held}`;
+    console.warn(`[OxigraphStore] saving by graph ${why}; saving from a list of all rows instead.`);
     output.startOver();
     for (const text of serializeRows(store.match())) output.write(text);
   }

@@ -135,13 +135,16 @@ describe('the content of a saved embedded store', () => {
     expect(readFileSync(await save(new oxigraph.Store(), maxRowsInMemory), 'utf8')).toBe('');
   });
 
-  it('writes a graph row by row when its text is too long for one string', async () => {
+  it.each([
+    ['one string', new RangeError('Cannot create a string longer than 100000')],
+    ['the memory of the engine', new WebAssembly.RuntimeError('unreachable')],
+  ])('writes a graph row by row when its text is too long for %s', async (_what, failure) => {
     const store = storeWithEveryKindOfTerm();
     const dump = oxigraph.Store.prototype.dump;
     let refused = 0;
     vi.spyOn(oxigraph.Store.prototype, 'dump').mockImplementation(function (this: oxigraph.Store, options) {
       const text = dump.call(this, options);
-      if (text.length > 100_000) { refused++; throw new RangeError('Cannot create a string longer than 100000'); }
+      if (text.length > 100_000) { refused++; throw failure; }
       return text;
     });
     const path = await save(store);
@@ -166,25 +169,6 @@ describe('the content of a saved embedded store', () => {
     });
     const path = await save(store);
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(linesOf(path)).toEqual(rowByRow(store));
-  });
-
-  it('starts over from a list of all rows when the engine cannot read one graph at all', async () => {
-    const store = storeWithEveryKindOfTerm();
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const failsFor = (graph: unknown) => { if (String(graph) === '<urn:large>') throw new WebAssembly.RuntimeError('unreachable'); };
-    const { dump, match } = oxigraph.Store.prototype;
-    vi.spyOn(oxigraph.Store.prototype, 'dump').mockImplementation(function (this: oxigraph.Store, options) {
-      failsFor(options.from_graph_name);
-      return dump.call(this, options);
-    });
-    vi.spyOn(oxigraph.Store.prototype, 'match').mockImplementation(function (this: oxigraph.Store, ...terms) {
-      failsFor(terms[3]);
-      return match.apply(this, terms);
-    });
-    const path = await save(store);
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0]![0]).toContain('unreachable');
     expect(linesOf(path)).toEqual(rowByRow(store));
   });
 
