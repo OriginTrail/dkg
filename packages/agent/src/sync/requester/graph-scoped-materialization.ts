@@ -1,6 +1,6 @@
 import { prepareGraphScopedChainViewRead, validateGraphScopedChainEvidence, type GraphScopedChainEvidence, type VerifyContextGraphBinding } from './graph-scoped-chain-views.js';
 import { packKnowledgeAssetIdFromIdentity } from '../../ka-identity.js';
-import { executeGraphScopedPublication } from './graph-scoped-publication.js';
+import { executeGraphScopedPublication, type HeldCopyPolicy } from './graph-scoped-publication.js';
 import {
   parseDeterministicKnowledgeAssetUal,
 } from '@origintrail-official/dkg-core';
@@ -317,7 +317,7 @@ export interface GraphScopedRecoveryResult {
  * heals replicas that were poisoned by the former insert-only path.
  */
 export async function materializeVerifiedGraphScopedAsset(params: GraphScopedMaterializationRequest): Promise<GraphScopedMaterializationOutcome> {
-  return (await writeVerifiedGraphScopedAsset(params, { keepHeldCopy: false })).outcome;
+  return (await writeVerifiedGraphScopedAsset(params, 'replace')).outcome;
 }
 
 /**
@@ -327,11 +327,11 @@ export async function materializeVerifiedGraphScopedAsset(params: GraphScopedMat
  * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
  */
 export async function recoverVerifiedGraphScopedAsset(params: GraphScopedMaterializationRequest): Promise<GraphScopedRecoveryResult> {
-  return writeVerifiedGraphScopedAsset(params, { keepHeldCopy: true });
+  return writeVerifiedGraphScopedAsset(params, 'keep-exact');
 }
 
 async function writeVerifiedGraphScopedAsset(
-  params: GraphScopedMaterializationRequest, { keepHeldCopy }: { readonly keepHeldCopy: boolean },
+  params: GraphScopedMaterializationRequest, heldCopies: HeldCopyPolicy,
 ): Promise<GraphScopedRecoveryResult> {
   const {
     store,
@@ -367,15 +367,13 @@ async function writeVerifiedGraphScopedAsset(
     if (!replaced) throw Object.assign(new Error(ATOMIC_REPLACE_UNSUPPORTED_MESSAGE_V1(capability)),
       { code: 'VM_ATOMIC_REPLACE_UNSUPPORTED' });
   };
-  const result = await executeGraphScopedPublication<GraphScopedRecoveryResult>({ store, assets: [asset], options, assertCurrent,
-    shouldQuarantineCommitted, lockAlreadyHeldByCaller, requireCurrentMetadata: false,
-    stale: () => nothingAdded('stale'),
-    complete: (added) => isCurrent?.() === false ? nothingAdded('quarantined') : { outcome: 'applied', contentAdded: added.length > 0 },
-    ...(keepHeldCopy ? { unchanged: () => nothingAdded('unchanged') } : {}),
+  const result = await executeGraphScopedPublication({ store, assets: [asset], options, assertCurrent,
+    shouldQuarantineCommitted, lockAlreadyHeldByCaller, requireCurrentMetadata: false, heldCopies,
     publish: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic data/metadata replacement'),
     quarantine: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic stale-binding quarantine'),
   });
-  return result === 'quarantined' ? nothingAdded(result) : result;
+  if (result.outcome !== 'applied') return nothingAdded(result.outcome);
+  return isCurrent?.() === false ? nothingAdded('quarantined') : result;
 }
 
 type PublishReceipt = Awaited<ReturnType<NonNullable<ChainAdapter['resolvePublishByTxHash']>>>;
