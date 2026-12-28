@@ -182,7 +182,7 @@ describe('exact Context Graph asset fetch', () => {
       wireIdToLocalCgId: new Map<string, string>(),
       contextGraphWireId: (value: string) => value.toLowerCase(),
       contextGraphNameCommitment: () => NAME_HASH,
-      getCgMeta: vi.fn(async () => ({})),
+      getCgMeta: vi.fn(async () => ({ ownRegistration: { curators: [] } })),
       confirmPrivateRegistrationRoster: DKGAgent.prototype.confirmPrivateRegistrationRoster,
       localCgIdForWireId: DKGAgent.prototype.localCgIdForWireId,
       resolveContextGraphNameHashBindingTarget:
