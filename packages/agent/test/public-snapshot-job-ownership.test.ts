@@ -22,6 +22,7 @@ import { DKGAgent } from '../src/dkg-agent.js';
 import type { ContextGraphSubscriptionRecord } from '../src/dkg-agent-types.js';
 import { PublicSnapshotMethods } from '../src/dkg-agent-public-snapshot.js';
 import { SwmHostModeMethods } from '../src/dkg-agent-swm-host.js';
+import { REQUESTER_JOIN_STATE_GRAPH } from '../src/requester-join-state-record.js';
 
 const graph = 'snapshot-ownership';
 const request = { contextGraphId: graph, onChainId: '1', trustedCorePeerIds: ['core'] };
@@ -141,7 +142,8 @@ describe('public snapshot job ownership', () => {
       const callsAfterOperator = admit.mock.calls.length;
       await rejection;
       expect(admit).toHaveBeenCalledTimes(callsAfterOperator);
-      expect(insert).not.toHaveBeenCalled();
+      // The clear itself is stored, and nothing of the snapshot.
+      expect(insert.mock.calls.flatMap(([rows]) => rows).filter(({ graph }) => graph !== REQUESTER_JOIN_STATE_GRAPH)).toEqual([]);
       if (action === 'clear') expect(agent.getSubscribedContextGraphs().has(graph)).toBe(false);
     } finally { await agent.stop(); }
   });
