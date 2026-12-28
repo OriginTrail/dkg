@@ -117,11 +117,12 @@ export interface RouterDeps {
  * What the router has of one seller's quote for one service: the quote kept, and a new one asked for and not here yet,
  * which the picks that need it at once share. When the quote no longer holds, both go: an answer asked for before then
  * goes to the picks that wait for it, and to no other. Each says something of the peer it was asked of alone: once a
- * newer offer names another, that one is asked for its own.
+ * newer offer names another, that one is asked for its own. It does not change: another takes its place with each new
+ * request, by which that knows whether it is the present one, and with each answer that counts.
  */
 interface Quoted {
-  kept?: { peerId: string; at: number; quote: QuoteResponse };
-  asking?: { peerId: string; epoch: number; answer: Promise<QuoteResponse | null> };
+  readonly kept?: { peerId: string; at: number; quote: QuoteResponse };
+  readonly asking?: { peerId: string; epoch: number; answer: Promise<QuoteResponse | null> };
 }
 
 /** Who a quote is asked of, as an offer or a route names them. */
@@ -307,38 +308,31 @@ export class Router {
   private quoteOf(from: Quoting, serviceId: string, epoch: number): Promise<QuoteResponse | null> {
     const kept = this.keptQuote(from, serviceId, epoch);
     if (kept) return Promise.resolve(kept);
-    const key = `${from.seller}:${serviceId}`;
-    const quoted = this.quotes.get(key) ?? {};
-    this.quotes.set(key, quoted);
-    if (quoted.asking?.peerId === from.peerId && quoted.asking.epoch === epoch) return quoted.asking.answer;
-    const asking: NonNullable<Quoted['asking']> = { peerId: from.peerId, epoch, answer: Promise.resolve(null) };
-    quoted.asking = asking;
-    asking.answer = this.newQuote(from, serviceId, () => {
-      if (this.quotes.get(key)?.asking !== asking) return undefined;
-      delete quoted.asking;
-      return quoted;
+    const { seller, peerId } = from;
+    const key = `${seller}:${serviceId}`;
+    const before = this.quotes.get(key);
+    if (before?.asking?.peerId === peerId && before.asking.epoch === epoch) return before.asking.answer;
+    const answer = this.newQuote(peerId, serviceId).then((quote) => {
+      const own = quote?.seller === seller.toString() ? quote : null;
+      // The seller's quotes were dropped since, or one for another epoch or of another peer was asked for. This one says
+      // nothing of the seller now, so none having come does not leave the seller out either.
+      if (this.quotes.get(key) !== asked) return own;
+      if (quote) this.quotes.set(key, { kept: own ? { peerId, at: this.clock(), quote: own } : before?.kept });
+      else this.unreachable(seller);
+      return own;
     });
-    return asking.answer;
+    const asked: Quoted = { kept: before?.kept, asking: { peerId, epoch, answer } };
+    this.quotes.set(key, asked);
+    return answer;
   }
 
-  /**
-   * A new quote, or `null` when none came. `mine` ends the request, and answers where its quote is kept: nowhere when
-   * the seller's quotes were dropped since, or one for another epoch or of another peer was asked for. Such a request says
-   * nothing of the seller now, so its failing does not leave the seller out either.
-   */
-  private async newQuote({ seller, peerId }: Quoting, serviceId: string, mine: () => Quoted | undefined): Promise<QuoteResponse | null> {
-    let quote: QuoteResponse;
+  /** What a peer quotes for `serviceId`; `null` when no answer came, or one that does not read as a quote. */
+  private async newQuote(peerId: string, serviceId: string): Promise<QuoteResponse | null> {
     try {
-      // A quote that does not read as one counts as no answer.
-      quote = quoteResponseFromWire(await this.deps.quote(peerId, [serviceId]));
+      return quoteResponseFromWire(await this.deps.quote(peerId, [serviceId]));
     } catch {
-      if (mine()) this.unreachable(seller);
       return null;
     }
-    const quoted = mine();
-    if (quote.seller !== seller.toString()) return null;
-    if (quoted) quoted.kept = { peerId, at: this.clock(), quote };
-    return quote;
   }
 
   /** The quote kept from `from` for `serviceId`, while it is for `epoch` and within five minutes from when it came. */

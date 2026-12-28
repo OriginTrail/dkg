@@ -119,9 +119,9 @@ describe('a route picked a while ago, or by several calls at once', () => {
       quote: async (peerId, services) => {
         expect(peerId).toBe(state.peerId);
         state.asked++;
-        const { epoch = 1, ...said } = state.quoted;
+        const { epoch = 1, seller = '1', ...said } = state.quoted;
         await state.gate;
-        return { seller: '1', epoch, offers: services.map((s) => ({ serviceId: s, pricePerUnit: '10', available: true, capacity: null, ...said })) };
+        return { seller, epoch, offers: services.map((s) => ({ serviceId: s, pricePerUnit: '10', available: true, capacity: null, ...said })) };
       },
       clock: () => state.clock,
     });
@@ -195,6 +195,23 @@ describe('a route picked a while ago, or by several calls at once', () => {
     expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
     expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
     expect(state.asked).toBe(3);
+  });
+
+  it('comes from no quote that names another seller, which leaves its own neither out nor without the last one it gave', async () => {
+    const { router, state, hold, pick } = setUp({ parallelCalls: 3 });
+    await pick();
+    const last = () => router.lastQuote(1n, SERVICE);
+    // Out by now, and still the last one while the next is asked for, and after an answer that is not this seller's.
+    state.clock = 5 * 60_000;
+    state.quoted = { seller: '2', parallelCalls: 5 };
+    const open = hold();
+    const picking = router.pick(SERVICE, 1, 100n);
+    await askedFor(state, 2);
+    expect(last()).toEqual({ available: true, at: 0 });
+    open();
+    expect([await picking, last()]).toEqual([null, { available: true, at: 0 }]);
+    state.quoted = { parallelCalls: 4 };
+    expect([await pick(), last(), router.placesAt(ROUTE, SERVICE, 1), state.asked]).toEqual([ROUTE, { available: true, at: 300 }, 4, 3]);
   });
 
   it('comes from a quote of its own peer: one that a newer offer names is asked for its own, and says itself what it runs at once and takes', async () => {
