@@ -88,4 +88,19 @@ describe('an old-format update in the graph of its asset', () => {
     await send(store, ['urn:invoice:1']);
     expect(await values(store, mine)).toEqual(['"4"']);
   });
+
+  it('leaves the shared content of an asset whose metadata this node keeps, as the node that published it', async () => {
+    const store = new OxigraphStore();
+    const mine = `${new GraphManager(store).sharedMemoryUri(CG)}/${AUTHOR}/7`;
+    await store.insert([
+      own('"4"', mine),
+      { subject: UAL, predicate: `${DKG}batchId`, object: `"${KA_ID}"^^<${INT}>`, graph: META },
+      { subject: UAL, predicate: `${DKG}accessPolicy`, object: '"ownerOnly"', graph: META },
+      { subject: UAL, predicate: `${DKG}rootEntity`, object: 'urn:invoice:1', graph: META },
+      { subject: UAL, predicate: `${DKG}privateTripleCount`, object: `"1"^^<${INT}>`, graph: META },
+      { subject: 'urn:invoice:1', predicate: 'urn:p:note', object: '"private"', graph: `did:dkg:context-graph:${CG}/_private` },
+    ]);
+    await send(store, ['urn:invoice:1']);
+    expect(await values(store, mine)).toEqual(['"4"']);
+  });
 });
