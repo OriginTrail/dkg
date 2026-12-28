@@ -457,7 +457,10 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       || (participants !== 'public' && agentsMissingFrom(participants, members).length === 0)) return false;
     const open = (await readOpenPrivateRegistrations(this.store, [contextGraphId], options)).get(contextGraphId);
     if (open?.status !== 'unregistered') return false;
-    const owner = this.onChainContextGraphFacts.get(onChainId.toString())?.owner;
+    const number = onChainId.toString();
+    // Once: from here on the graph's number is withheld, and its owner's registration ends that by itself.
+    if (participants !== 'public' && !this.onChainContextGraphFacts.get(number)?.owner) await this.readContextGraphStorageIdOnDemand(number, options);
+    const owner = this.onChainContextGraphFacts.get(number)?.owner;
     if (participants !== 'public' && owner && registeredByOneOf(owner, ownersOfOpenRegistration(open.curators, undefined))) {
       // The curator's own registration decides who is in the graph. The metadata here is older than it.
       void this.refreshMetaFromCurator(contextGraphId).catch(() => undefined);

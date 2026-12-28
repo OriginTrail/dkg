@@ -754,14 +754,16 @@ describe('a member of a private graph whose name another wallet registered', () 
     await expect(member.agent.getContextGraphOnChainId(id)).resolves.toBeNull();
   });
 
-  it('goes by the registration of the curator, also when that leaves an agent out', async () => {
-    const { chain, owner, member, id, refresh } = await memberOfPayroll();
-    const onChainId = await registerAs(chain, owner.address, id, PRIVATE, [owner.address]);
-    seeRegistration(member, id, onChainId, PRIVATE, owner.address);
-    await expect(recipientsOf(member, id)).resolves.toEqual([owner.address]);
-    expect(refresh).toHaveBeenCalledWith(id);
-    await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: member.address })).resolves.toBe(false);
-  });
+  it.each([['seen as an event', true], ['that only the chain has', false]] as const)(
+    'goes by a registration of the curator %s, also when that leaves an agent out', async (_label, seen) => {
+      const { chain, owner, member, id, refresh } = await memberOfPayroll();
+      const onChainId = await registerAs(chain, owner.address, id, PRIVATE, [owner.address]);
+      if (seen) seeRegistration(member, id, onChainId, PRIVATE, owner.address);
+      await expect(recipientsOf(member, id)).resolves.toEqual([owner.address]);
+      expect(refresh).toHaveBeenCalledWith(id);
+      await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: member.address })).resolves.toBe(false);
+    },
+  );
 
   it('goes by a public registration of the curator once the graph\'s own metadata names it', async () => {
     const { chain, owner, member, other, id, copyMetadata } = await memberOfPayroll();
