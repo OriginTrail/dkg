@@ -411,7 +411,7 @@ export {
   assertSafeRdfTerm,
   UnsafeSparqlValueError,
 } from './sparql-safe.js';
-export { memorySearchWords, MEMORY_SEARCH_CANDIDATES } from './memory-search-words.js';
+export { memorySearchWords, memoryRowRanker, compareMemoryRanks, unseenMemoryWords, addUnseenMemoryRows, MEMORY_SEARCH_CANDIDATES, MEMORY_SEARCH_SECOND_ROWS, type MemoryRowRank } from './memory-search-words.js';
 export {
   formatIriPrefix,
   formatSparqlTerm,
