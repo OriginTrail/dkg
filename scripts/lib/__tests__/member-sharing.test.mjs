@@ -3,7 +3,7 @@ import test from 'node:test';
 import { classify } from '../qa/known-gaps.mjs';
 import {
   caseVerdicts, connectionsObservation, describe, foldRead, foldSubscription, freshSubscription, inScope, judgeHeld,
-  linkProblem, linksSettling, literalText, pairHeld, pairResult, sharedMemoryScope, subscriptionResults, topologyProblems,
+  judgeTopology, linkProblem, literalText, pairHeld, pairResult, sharedMemoryScope, subscriptionResults,
   workerEnds, workersThatLeft,
 } from '../qa/member-sharing.mjs';
 
@@ -189,7 +189,9 @@ test('the topology is judged from one reading of each node, with the diagnostics
   };
   const observe = overrides => new Map(Object.entries({ ...answers, ...overrides }).map(([number, connections]) => [Number(number),
     connections === null ? connectionsObservation(503, { error: 'busy' }) : connectionsObservation(200, { connections })]));
-  const judge = overrides => topologyProblems({ observations: observe(overrides), links, members: [member1, member2], known });
+  const assess = overrides => judgeTopology({ observations: observe(overrides), links, members: [member1, member2], known });
+  const judge = overrides => assess(overrides).problems;
+  const settling = overrides => assess(overrides).settling;
   assert.deepEqual(judge({}), []);
   // A direct link to the owner, a link between the members, a stranger.
   assert.deepEqual(judge({ 8: [relayed('peer-owner'), direct('peer-owner'), relayed('peer-member2'), direct('peer-elsewhere1')] }), [
@@ -203,7 +205,6 @@ test('the topology is judged from one reading of each node, with the diagnostics
     'the connections of node9 (member2) could not be read',
   ]);
   // A link that only one side lists may still be opening: another reading tells, unless anything else is wrong.
-  const settling = overrides => linksSettling({ observations: observe(overrides), links }, judge(overrides));
   const early = [relayed('peer-member1'), direct('peer-core1')];
   assert.deepEqual(judge({ 7: early }), ['node7 (owner) holds no connection to node9 (member2)']);
   assert.equal(settling({ 7: early }), true);
@@ -212,6 +213,7 @@ test('the topology is judged from one reading of each node, with the diagnostics
   for (const unread of [{ 7: null }, { 7: early, 9: null }]) assert.equal(settling(unread), false, 'one side could not be read');
   assert.equal(settling({ 7: early, 9: [direct('peer-owner')] }), false, 'the other side reached it directly');
   assert.equal(settling({ 7: early, 8: [relayed('peer-owner'), relayed('peer-member2')] }), false, 'the members reach each other');
+  assert.equal(settling({ 7: early, 8: [relayed('peer-owner'), direct('peer-elsewhere1')] }), false, 'a member knows a stranger');
   assert.deepEqual(connectionsObservation(200, { connections: 'none' }), { readable: false });
   assert.deepEqual(connectionsObservation(200, null), { readable: false });
 });

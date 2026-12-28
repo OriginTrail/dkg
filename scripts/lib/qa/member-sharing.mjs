@@ -195,36 +195,33 @@ export function connectionsObservation(httpStatus, json) {
  * node's connections (`observations`: node number -> connectionsObservation).
  * `links` are [from, to, 'relayed' | 'none'] between node records ({ number,
  * label, peerId }); `members` must hold no connection to a peer outside the
- * devnet (`known`: its peer ids), which could carry the graph. Returns the
- * problems as sentences, those of the links first, or none. A node whose
- * connections could not be read fails every link from it.
+ * devnet (`known`: its peer ids), which could carry the graph. A node whose
+ * connections could not be read fails every link from it. Returns { problems,
+ * settling }: the problems as sentences, those of the links first, or none;
+ * and whether another reading may settle them, because each is a relayed link
+ * that only the other node lists. Each side enters a new connection by itself,
+ * 20 ms apart on a node that had just restarted.
  */
-export function topologyProblems({ observations, links, members, known }) {
-  const problems = [];
-  for (const [from, to, expect] of links) {
+export function judgeTopology({ observations, links, members, known }) {
+  const found = []; // [problem, whether another reading may settle it]
+  const between = (from, to) => {
     const seen = observations.get(from.number);
-    const mine = seen?.readable ? seen.connections.filter(c => c.peerId === to.peerId) : null;
-    const link = mine ? { readable: true, total: mine.length, relayed: mine.filter(c => c.transport === 'relayed').length } : { readable: false };
+    if (!seen?.readable) return { readable: false };
+    const mine = seen.connections.filter(c => c.peerId === to.peerId);
+    return { readable: true, total: mine.length, relayed: mine.filter(c => c.transport === 'relayed').length };
+  };
+  for (const [from, to, expect] of links) {
+    const link = between(from, to);
     const problem = linkProblem(link, expect, from.label, to.label);
-    if (problem) problems.push(problem);
+    if (problem) found.push([problem, expect === 'relayed' && link.total === 0 && between(to, from).total > 0]);
   }
   for (const member of members) {
     const seen = observations.get(member.number);
     if (!seen?.readable) continue; // reported by the link checks
     const strangers = [...new Set(seen.connections.map(c => c.peerId).filter(id => typeof id === 'string' && !known.has(id)))];
-    if (strangers.length) problems.push(`${member.label} is connected to ${strangers.length} peer(s) that are no node of this devnet (${strangers.map(id => id.slice(-8)).join(', ')}): they could carry the graph`);
+    if (strangers.length) found.push([`${member.label} is connected to ${strangers.length} peer(s) that are no node of this devnet (${strangers.map(id => id.slice(-8)).join(', ')}): they could carry the graph`, false]);
   }
-  return problems;
-}
-
-/**
- * Whether `problems` (topologyProblems) are links that one node lists and the other does not, and nothing else. Each
- * side enters a new connection by itself, 20 ms apart on a node that had just restarted, so another reading tells.
- */
-export function linksSettling({ observations, links }, problems) {
-  const lists = (from, to) => observations.get(from.number)?.connections?.some(c => c.peerId === to.peerId);
-  const oneSided = links.filter(([from, to, expect]) => expect === 'relayed' && lists(from, to) === false && lists(to, from));
-  return oneSided.length > 0 && oneSided.length === problems.length;
+  return { problems: found.map(([problem]) => problem), settling: found.length > 0 && found.every(([, settling]) => settling) };
 }
 
 /** Where a write went, and the write as the report names it. */
