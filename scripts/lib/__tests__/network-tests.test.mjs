@@ -551,6 +551,13 @@ test('the workflow starts by hand or in the nightly, reads only, needs no secret
       assert.doesNotMatch(step.run ?? '', /\$\{\{/, step.name);
     }
   }
+  // Fetching the code can hang. The first try ends after its limit without ending the job, and a second one follows.
+  for (const name of ['build', 'network']) {
+    const [first, second, ...more] = workflow.jobs[name].steps.filter(({ uses }) => uses?.startsWith('actions/checkout@'));
+    assert.equal(more.length, 0, name);
+    assert.deepEqual([first.id, first['continue-on-error'], first['timeout-minutes']], ['code', true, 5], name);
+    assert.deepEqual(second, { uses: first.uses, if: "steps.code.outcome != 'success'", 'timeout-minutes': 5, with: first.with }, name);
+  }
   assert.ok(workflow.on.workflow_dispatch.inputs.times.description.includes(`at most ${MAX_JOBS} networks`));
   // Every step has a limit, and the job's own is longer than all of them: a job that GitHub cancels turns the run red
   // even with continue-on-error, a step that reaches its limit does not.

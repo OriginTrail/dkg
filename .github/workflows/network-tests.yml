@@ -75,7 +75,17 @@ jobs:
             'ahead '*|'identical '*) echo "commit=${answer#* }" >> "$GITHUB_OUTPUT" ;;
             *) echo "::error::$COMMIT is not part of $GITHUB_REF_NAME"; exit 1 ;;
           esac
+      # In about one of 90 jobs GitHub doesn't deliver the code within five minutes. A second try gets it.
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        id: code
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+          ref: ${{ steps.commit.outputs.commit }}
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: steps.code.outcome != 'success'
+        timeout-minutes: 5
         with:
           persist-credentials: false
           ref: ${{ steps.commit.outputs.commit }}
@@ -158,6 +168,14 @@ jobs:
       NETWORK_OUT: /tmp/network-out
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        id: code
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+          ref: ${{ needs.build.outputs.commit }}
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: steps.code.outcome != 'success'
         timeout-minutes: 5
         with:
           persist-credentials: false
