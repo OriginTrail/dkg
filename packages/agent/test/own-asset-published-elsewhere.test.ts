@@ -335,11 +335,13 @@ describe('an own asset that another node publishes', () => {
     expect(await node.record()).toEqual(before);
   });
 
-  it('is left to the recovery of a publish job, which tries only once for the lock of the asset', async () => {
+  it.each([['names its author', AUTHOR], ['is of the default agent', undefined]])(
+    'is left to the recovery of a publish job, which tries only once for the lock of the asset: one that %s', async (_job, agentAddress) => {
     const { node, first } = await shared();
     const before = await node.record();
     let recorded: string[] | undefined;
     Object.assign(node.agent, {
+      defaultAgentAddress: AUTHOR,
       namedKaRecoveryPendingLog: { deferred: () => {}, finalized: () => {} },
       _finalizeRecoveredQueuedKnowledgeAssetVmPublish: async () => {
         await node.look(first);
@@ -347,7 +349,7 @@ describe('an own asset that another node publishes', () => {
       },
     });
 
-    await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({ request: { contextGraphId: CG, name: NAME, agentAddress: AUTHOR }, job: { jobId: 'job' } });
+    await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({ request: { contextGraphId: CG, name: NAME, agentAddress }, job: { jobId: 'job' } });
 
     expect(recorded).toEqual(before);
     await node.agent.recordPublishesElsewhere([{ contextGraphId: CG, agentAddress: AUTHOR, name: NAME }]);
@@ -409,7 +411,7 @@ describe('an own asset that another node publishes', () => {
       const failing = new Proxy(node.store, { get(target, key) {
         const value = Reflect.get(target, key, target);
         if (typeof value !== 'function') return value;
-        if (key !== 'insert' && !String(key).startsWith('deleteByPattern')) return value.bind(target);
+        if (key !== 'insert' && !String(key).startsWith('delete')) return value.bind(target);
         return async (...args: unknown[]) => {
           if (++writes === failAt) throw new Error('store is busy');
           return value.apply(target, args);
