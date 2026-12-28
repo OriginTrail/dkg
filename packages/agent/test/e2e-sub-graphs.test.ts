@@ -324,11 +324,11 @@ describe('Sub-graph replication (two agents)', () => {
   it('sub-graph publish on A replicates to B', async () => {
     const agentA = await DKGAgent.create({
       kaNumberAllocator: makeTestKaNumberAllocator(),
-      name: 'SubReplicaA', listenPort: 0, nodeRole: 'core', skills: [], chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
+      name: 'SubReplicaA', listenPort: 0, skills: [], chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
     });
     const agentB = await DKGAgent.create({
       kaNumberAllocator: makeTestKaNumberAllocator(),
-      name: 'SubReplicaB', listenPort: 0, nodeRole: 'core', skills: [], chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
+      name: 'SubReplicaB', listenPort: 0, skills: [], chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
     });
     agents.push(agentA, agentB);
 
@@ -341,7 +341,6 @@ describe('Sub-graph replication (two agents)', () => {
     await sleep(2000);
 
     await agentA.createContextGraph({ id: 'sg-replica', name: 'Replica', description: '' });
-    await agentA.registerContextGraph('sg-replica');
     await agentA.createSubGraph('sg-replica', 'data');
 
     agentA.subscribeToContextGraph('sg-replica');

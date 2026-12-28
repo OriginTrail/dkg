@@ -85,7 +85,6 @@ describe('Network E2E (3 nodes + relay)', () => {
       kaNumberAllocator: makeTestKaNumberAllocator(),
       name: 'NodeA',
       framework: 'OpenClaw',
-      nodeRole: 'core',
       listenPort: 0,
       relayPeers: [relayAddr],
       skills: [{
@@ -100,7 +99,6 @@ describe('Network E2E (3 nodes + relay)', () => {
       kaNumberAllocator: makeTestKaNumberAllocator(),
       name: 'NodeB',
       framework: 'ElizaOS',
-      nodeRole: 'core',
       listenPort: 0,
       relayPeers: [relayAddr],
       skills: [{
@@ -119,7 +117,6 @@ describe('Network E2E (3 nodes + relay)', () => {
       kaNumberAllocator: makeTestKaNumberAllocator(),
       name: 'NodeC',
       framework: 'DKG',
-      nodeRole: 'core',
       listenPort: 0,
       relayPeers: [relayAddr],
       skills: [],
@@ -199,8 +196,6 @@ describe('Network E2E (3 nodes + relay)', () => {
       name: 'Memes ContextGraph',
       description: 'Rare knowledge memes',
     });
-    // Only a publish to a registered graph is taken over by other nodes.
-    await nodeA.registerContextGraph('memes');
 
     const existsA = await nodeA.contextGraphExists('memes');
     expect(existsA).toBe(true);
@@ -249,7 +244,8 @@ describe('Network E2E (3 nodes + relay)', () => {
       { subject: 'did:dkg:entity:pepe-001', predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'http://schema.org/CreativeWork', graph: '' },
     ]);
     expect(resultA.kaId).toBeDefined();
-    expect(resultA.status).toBe('confirmed');
+    expect(resultA.kaManifest.length).toBe(1);
+    expect(resultA.kaManifest[0].rootEntity).toBe('did:dkg:entity:pepe-001');
 
     // NodeA has its own triples, NodeB and NodeC get them via GossipSub
     for (const [label, node] of [['A', nodeA], ['B', nodeB], ['C', nodeC]] as const) {

@@ -32,8 +32,6 @@ const agent = await DKGAgent.create({
 await agent.start();
 
 // Publish Knowledge Assets (positional args)
-// Other nodes take over a publish to a context graph that is registered on chain
-// (`agent.registerContextGraph(id)`). In a graph that isn't, use `agent.share(id, quads)`.
 const result = await agent.publish('urn:contextGraph:example', quads, privateQuads);
 
 // Query the knowledge graph

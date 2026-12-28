@@ -183,6 +183,7 @@ export default defineConfig({
       'test/ka-graph-update-ack.test.ts',
       'test/ka-graph-update-handler.test.ts',
       'test/update-graph-binding.test.ts',
+      'test/old-format-update-shares.test.ts',
       'test/peer-write-term-validation.test.ts',
       'test/protocol-metadata.test.ts',
       'test/ka-graph-private-only-publish.test.ts',
