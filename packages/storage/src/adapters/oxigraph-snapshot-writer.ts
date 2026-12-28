@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { existsSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { mkdir, open, rename } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
@@ -14,6 +14,8 @@ export class OxigraphSnapshotWriter {
   private dirty = false;
   /** The store may differ from the file, also through changes that asked for no background save. */
   private unsaved: boolean;
+  /** The file as loaded or last saved; undefined without one. */
+  private saved: string | undefined;
   private lastCostMs = 0;
   private readonly fixedDelayMs: number | undefined;
 
@@ -26,7 +28,16 @@ export class OxigraphSnapshotWriter {
     this.fixedDelayMs = typeof fixedDelayMs === 'number' && Number.isFinite(fixedDelayMs) && fixedDelayMs >= 0
       ? Math.floor(fixedDelayMs) : undefined;
     // The store was just loaded from this file, if there is one.
-    this.unsaved = !existsSync(path);
+    this.saved = this.fileNow();
+    this.unsaved = this.saved === undefined;
+  }
+
+  /** Tells whether somebody else changed, replaced or removed the file. */
+  private fileNow(): string | undefined {
+    try {
+      const { dev, ino, size, mtimeNs } = statSync(this.path, { bigint: true });
+      return [dev, ino, size, mtimeNs].join(':');
+    } catch { return undefined; }
   }
 
   /** Call before every change of the store: a change that fails half way counts, too. */
@@ -67,7 +78,7 @@ export class OxigraphSnapshotWriter {
     this.cancelTimer();
     // Draining a failed earlier save must not skip this barrier's final recovery attempt.
     while (this.active) { try { await this.active; } catch { /* The explicit save below owns the result. */ } }
-    if (!this.unsaved && existsSync(this.path)) return;
+    if (!this.unsaved && this.saved !== undefined && this.fileNow() === this.saved) return;
     // Completion of an earlier snapshot may have armed a timer for writes after its capture.
     this.cancelTimer();
     await this.run();
@@ -101,6 +112,7 @@ export class OxigraphSnapshotWriter {
         await file.sync();
       } finally { await file.close(); }
       await rename(temporary, this.path);
+      this.saved = this.fileNow();
       // Best-effort directory fsync, matching the existing persistence contract.
       try {
         const dir = await open(directory, 'r');

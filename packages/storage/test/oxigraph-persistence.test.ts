@@ -15,8 +15,10 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -367,15 +369,32 @@ describe('OxigraphStore persistence', () => {
       expect(fileOf(path)).toBe(second);
     });
 
-    it('writes the file again when it is gone', async () => {
+    it.each([
+      ['removed', (path: string) => rmSync(path)],
+      ['emptied', (path: string) => truncateSync(path)],
+      ['cut off', (path: string) => truncateSync(path, 60)],
+      ['replaced by a file of the same length', (path: string) => {
+        writeFileSync(`${path}.other`, readFileSync(path, 'utf8').replace('Alice', 'Carol'));
+        renameSync(`${path}.other`, path);
+      }],
+    ])('writes the file again when somebody else has %s it', async (_what, change) => {
       const path = join(dir, 'store.nq');
+      const names = () => new OxigraphStore(path, { readOnly: true })
+        .query('SELECT ?name WHERE { GRAPH <http://ex.org/g1> { ?s <http://schema.org/name> ?name } } ORDER BY ?name');
+      const everything = { type: 'bindings', bindings: [{ name: '"Alice"' }, { name: '"Bob"' }] };
       const store = new OxigraphStore(path);
       await store.insert(SAMPLE);
       await store.flush();
-      rmSync(path);
+      change(path);
+      await store.flush();
+      expect(await names()).toEqual(everything);
       await store.close();
-      const reopened = new OxigraphStore(path, { readOnly: true });
-      expect(await reopened.countQuads()).toBe(SAMPLE.length);
+
+      // Also when the store was only opened, and had never saved itself.
+      const reopened = new OxigraphStore(path);
+      change(path);
+      await reopened.close();
+      expect(await names()).toEqual(everything);
     });
 
     it('still saves what a write changed before it failed', async () => {
