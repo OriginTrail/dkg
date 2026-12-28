@@ -531,7 +531,11 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     late!.takeBack();
     expect(left()).toBe(false);
     leave();
-    [ask(), ask()].forEach((request) => request.takeBack());
+    // Neither of two goes out, and the end of a request that was taken back already doesn't bring the graph back.
+    for (const request of [ask(), ask()]) {
+      request.takeBack();
+      request.keep();
+    }
     expect(left()).toBe(true);
     // What the user did after they asked stays, whatever becomes of the request, and doesn't count for a later one.
     for (const [change, isLeft] of [
