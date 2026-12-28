@@ -405,6 +405,18 @@ describe('EVMChainAdapter historical KA update verification', () => {
     expect(latestRead.calls).toHaveLength(0);
   });
 
+  it('tells a receipt that no endpoint shows yet from one that failed', async () => {
+    const { adapter } = adapterWithHistoricalRead([]);
+    let receipt: { status: number } | null = null;
+    (adapter as any).getTransactionReceiptWithFailover = async () => receipt;
+
+    await expect(adapter.verifyKAUpdate('0xreceipt', kaId, publisher))
+      .resolves.toEqual({ verified: false, receiptPending: true });
+    receipt = { status: 0 };
+    await expect(adapter.verifyKAUpdate('0xreceipt', kaId, publisher))
+      .resolves.toEqual({ verified: false });
+  });
+
   it.each([
     'RPC_ENDPOINTS_EXHAUSTED',
     'RPC_RECEIPT_LOOKUP_FAILED',
