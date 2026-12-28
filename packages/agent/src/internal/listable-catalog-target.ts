@@ -46,10 +46,10 @@ export async function listableCatalogTargetV1(input: Readonly<{
   /** By UAL: what the last version took off. A revised asset is missing from one version only, so its room is kept. */
   returning?: () => Promise<ReadonlySet<string>>;
   signal?: AbortSignal;
-}>): Promise<ListableCatalogTargetV1> {
+}>, earlier: ReadonlyMap<Asset, UnlistableShareV1> = new Map()): Promise<ListableCatalogTargetV1> {
   const { store, scope, deployment, current, signal, verifiedRows } = input;
   const heldById = new Map(current.map((asset) => [asset.seal.reservedKaId, asset]));
-  const refused = new Map<Asset, UnlistableShareV1>();
+  const refused = new Map(earlier);
   const noRoom = new Set<Asset>();
   const refuse = (asset: Asset, reason: UnlistableShareV1['reason']) => refused.set(asset, { kaUal: asset.seal.kaUal, reason });
   const requestedIds = new Set(input.requested.map(({ seal }) => seal.reservedKaId));
@@ -70,7 +70,7 @@ export async function listableCatalogTargetV1(input: Readonly<{
   let bytes = (changes.length === 0 ? [] : [...kept, ...current.filter(({ seal }) => requestedIds.has(seal.reservedKaId))])
     .reduce((total, asset) => total + bundleBytesOf(asset), 0n);
   const turn = ({ held, asset }: (typeof changes)[number]) => held !== undefined ? 0 : returning?.has(asset.seal.kaUal) ? 1 : 2;
-  const byAge = [...changes].sort((left, right) => turn(left) - turn(right)
+  const byAge = changes.filter(({ asset }) => !refused.has(asset)).sort((left, right) => turn(left) - turn(right)
     || Date.parse(left.asset.seal.assertionFinalizedAt) - Date.parse(right.asset.seal.assertionFinalizedAt));
   for (const { held, asset } of byAge) {
     const size = bundleBytesOf(asset);
@@ -80,6 +80,7 @@ export async function listableCatalogTargetV1(input: Readonly<{
     else bytes += more;
   }
 
+  const refusedBeforeChecks = refused.size;
   const leftOut = (asset: Asset) => refused.has(asset) || noRoom.has(asset);
   const target = () => {
     const taken = requested.filter((asset) => !leftOut(asset));
@@ -107,6 +108,8 @@ export async function listableCatalogTargetV1(input: Readonly<{
   for (const asset of await conflictingCatalogAssetsV1(store, scope, changes.filter(({ asset }) => !leftOut(asset)), signal)) {
     refuse(asset, 'version-conflict');
   }
+  // What the checks refused needs no room: it is given out again, without them, to the assets that wait.
+  if (noRoom.size > 0 && refused.size > refusedBeforeChecks) return listableCatalogTargetV1(input, refused);
   return Object.freeze({
     target: Object.freeze(target()),
     refused: Object.freeze([...refused.values()]),

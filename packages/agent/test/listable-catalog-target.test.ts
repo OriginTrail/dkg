@@ -110,6 +110,24 @@ describe('what a list can take', () => {
     expect(refused).toEqual([{ kaUal: bad.seal.kaUal, reason: 'invalid' }]);
   });
 
+  it('gives the room of a new asset that is refused to one that waits', async () => {
+    const [other, b, c] = await Promise.all([asset(9), asset(2, '1', 'text', '2026-07-20T00:00:00.000Z'), asset(3, '1', 'text', '2026-07-21T00:00:00.000Z')]);
+    const bad = { ...(await asset(1, '1', 'text', '2026-07-19T00:00:00.000Z')), projectionBytes: other!.projectionBytes };
+    limits.version = Number(bundleBytesOf(b!)) * 2 + 60;
+    const { target, refused, noRoom } = await listable([], [bad, b!, c!]);
+    expect(numbers(target)).toEqual(['2v1', '3v1']);
+    expect([refused, noRoom]).toEqual([[{ kaUal: bad.seal.kaUal, reason: 'invalid' }], []]);
+  });
+
+  it('gives the room of a newer content that is refused to one that waits', async () => {
+    const [listed, older, other] = await Promise.all([asset(1, '2'), asset(1, '1', 'x'.repeat(3_000)), asset(2)]);
+    // The older version fits beside nothing else.
+    limits.version = Number(bundleBytesOf(older!)) + 60;
+    const { target, refused, noRoom } = await listable([listed!], [older!, other!]);
+    expect(numbers(target)).toEqual(['1v2', '2v1']);
+    expect([refused, noRoom]).toEqual([[{ kaUal: older!.seal.kaUal, reason: 'version-conflict' }], []]);
+  });
+
   it('is refused as a whole when no single asset is the reason', async () => {
     const [a, b] = await Promise.all([asset(1), asset(2, '1', 'text', undefined, 'asset-1')]);
     await expect(listable([], [a!, b!])).rejects.toThrow();
