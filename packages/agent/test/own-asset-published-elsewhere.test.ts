@@ -16,8 +16,11 @@ import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { DKGAgent } from '../src/dkg-agent.js';
+import type { DurableRecoveryHost } from '../src/durable-recovery-host.js';
+import { createAgentStoreComposition } from '../src/internal/agent-store-composition.js';
 import { runQueuedPublish } from '../src/late-publish-record.js';
-import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
+import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
+import { createGraphScopedDurableManifestPlan } from '../src/sync/durable-integrity.js';
 import { stubAgent } from './_helpers/foreign-author-resolution-fixtures.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
@@ -39,8 +42,10 @@ describe('an own asset that another node publishes', () => {
   afterEach(async () => { await Promise.all(stores.splice(0).map(store => store.close())); });
 
   async function open() {
-    const store = new OxigraphStore();
-    stores.push(store);
+    const raw = new OxigraphStore();
+    stores.push(raw);
+    // As the agent composes it: held content is watched while a sync proves it.
+    const { store, heldContent, publishedLifecycleWriter } = createAgentStoreComposition(raw, () => {}, { begin: () => () => {} });
     let published: Seal | undefined;
     const chain = {
       chainId: 'mock:31337', getEvmChainId: async () => 31337n, hasContractCode: async () => false,
@@ -58,7 +63,7 @@ describe('an own asset that another node publishes', () => {
       node: { peerId: agent.peerId }, chain, publisher, writeLocks: publisher.writeLocks, workspaceOwnedEntities: new Map(),
       eventBus: new TypedEventBus(), workLifetime: new AgentWorkLifetime(), kaNumberAllocator: makeTestKaNumberAllocator(),
       reconciledKaAuthors: new Set<string>(), invalidateListContextGraphsCache: () => {}, retireLegacySwmAfterVerifiedVmTwin: async () => {},
-      publishedNamedKaVmLifecycleWriter: (input: PublishedNamedKaVmLifecycleInput) => applyPublishedNamedKaVmLifecycle(store, input),
+      publishedNamedKaVmLifecycleWriter: publishedLifecycleWriter, heldStoreContentFence: heldContent,
     });
     agent.log.warn = (_ctx: unknown, message: string) => { warnings.push(message); };
     const seal = async (text: string) => {
@@ -89,8 +94,35 @@ describe('an own asset that another node publishes', () => {
       return outcome;
     };
     const lifecycle = assertionLifecycleUri(CG, AUTHOR, NAME);
+    const quads = async (graph: string, subject = '?s'): Promise<Quad[]> => {
+      const result = await store.query(`CONSTRUCT { ${subject} ?p ?o } WHERE { GRAPH <${graph}> { ${subject} ?p ?o } }`);
+      return result.type === 'quads' ? result.quads.map(quad => ({ ...quad, graph })) : [];
+    };
+    const recovery = () => (DKGAgent as any).createDurableRecoveryCapabilities(agent) as DurableRecoveryHost;
+    /** A sync that brings `version`, with the content `text`, from a member. */
+    const syncNew = async (version: Seal, text: string) => {
+      const scope = createGraphKnowledgeAssetScope(version.kaUal, version.assertionVersion);
+      expect(await storeKnowledgeAssetThroughSync({ store, contextGraphId: CG, scope, triples: [REPORT(text)] })).toEqual(version.merkleRoot);
+      await recovery().reconcile({
+        contextGraphId: CG, ual: version.kaUal, metadataQuads: await quads(META, `<${version.kaUal}>`),
+        dataQuads: await quads(graphOf(version, MemoryLayer.VerifiableMemory)),
+      } as never, createOperationContext('sync'));
+      await agent.workLifetime.drain();
+    };
+    /** A sync for which this node already holds `version` from an earlier one. No member serves the author's record with it. */
+    const syncHeld = async (version: Seal) => {
+      const { descriptors } = createGraphScopedDurableManifestPlan(await quads(META, `<${version.kaUal}>`), CG)!;
+      const proof = (await recovery().heldStore!.prove({ contextGraphId: CG, descriptors }))!;
+      try {
+        expect(proof.held.has(version.kaUal)).toBe(true);
+        await proof.reconcile!(createOperationContext('sync'));
+        await agent.workLifetime.drain();
+        // The author's record is no content of the asset: a write to it must not end the sync.
+        proof.assertCurrent();
+      } finally { proof.close(); }
+    };
     return {
-      store, agent, publisher, warnings, seal, share, look, graphOf, lifecycle,
+      store, agent, publisher, warnings, seal, share, look, graphOf, lifecycle, syncNew, syncHeld,
       create: () => agent.assertion.create(CG, NAME), reopen: (layer: 'swm' | 'vm') => agent.assertion.pullFrom(CG, NAME, layer),
       history: () => agent.assertion.history(CG, NAME, { agentAddress: AUTHOR }),
       record: async (): Promise<string[]> => {
@@ -206,7 +238,7 @@ describe('an own asset that another node publishes', () => {
 
   it('never goes back to an older version that is still the confirmed one here', async () => {
     const { node, first } = await shared();
-    await node.look(first);
+    await node.syncNew(first, 'first');
     await node.reopen('vm');
     const second = await node.share('second');
     // Recorded as published, while the store still has the version before.
@@ -217,6 +249,7 @@ describe('an own asset that another node publishes', () => {
     const record = await node.record();
 
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    await node.syncHeld(first);
 
     expect(await node.record()).toEqual(record);
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(second) });
@@ -326,6 +359,45 @@ describe('an own asset that another node publishes', () => {
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
+  it.each(['is still shared', 'is a draft', 'is half recorded'])(
+    'is recorded by a sync that finds the version here, when the first write failed and the asset %s', async (own) => {
+      const { node, first } = await shared();
+      if (own === 'is a draft') await node.reopen('swm');
+      const write = node.agent.publishedNamedKaVmLifecycleWriter;
+      node.agent.publishedNamedKaVmLifecycleWriter = async () => {
+        // A store without updates takes the rows one by one, and the version comes before the state.
+        if (own === 'is half recorded') {
+          await node.store.insert([{ graph: META, subject: node.lifecycle, predicate: `${DKG}vmCurrentAssertion`, object: `"${root(first)}"` }]);
+        }
+        throw new Error('store is busy');
+      };
+      await node.syncNew(first, 'first');
+      expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: store is busy`]);
+      expect((await node.history()).state).not.toBe('published');
+
+      const writer = vi.fn(write);
+      node.agent.publishedNamedKaVmLifecycleWriter = writer;
+      await node.syncHeld(first);
+
+      expect(node.warnings).toHaveLength(1);
+      expect(await node.history()).toMatchObject({ state: own === 'is a draft' ? 'created' : 'published', vmCurrentAssertion: root(first) });
+      expect(writer).toHaveBeenCalledOnce();
+    });
+
+  it('costs a sync that finds the version here one query once it is recorded', async () => {
+    const { node, first } = await shared();
+    await node.syncNew(first, 'first');
+    const record = await node.record();
+    const asked = vi.spyOn(node.store, 'query');
+    const looked = vi.spyOn(node.agent, 'recordPublishesElsewhere');
+
+    await node.syncHeld(first);
+
+    expect(asked.mock.calls.filter(([, options]) => options?.source === 'agent.ownAssetRecords.byUal')).toHaveLength(1);
+    expect(looked).not.toHaveBeenCalled();
+    expect(await node.record()).toEqual(record);
+  });
+
   it('is recorded with the next sync when the store does not even answer whose asset it is', async () => {
     const { node, first } = await shared();
     const query = node.store.query.bind(node.store);
@@ -354,6 +426,8 @@ describe('an own asset that another node publishes', () => {
     const query = vi.spyOn(node.store, 'query');
 
     expect(await node.look(first)).toBe('promoted');
+    await node.syncNew(first, 'first');
+    await node.syncHeld(first);
 
     expect(query.mock.calls.map(([, options]) => options?.source)).not.toContain('agent.ownAssetRecords.byUal');
     expect(await node.record()).toEqual(before);
@@ -361,21 +435,10 @@ describe('an own asset that another node publishes', () => {
 
   it('is recorded as well when a sync brings the published version', async () => {
     const { node, first } = await shared();
-    vi.spyOn(node.agent, 'onVersionConfirmed').mockImplementationOnce(() => {});
-    await node.look(first);
-    expect(await node.history()).toMatchObject({ state: 'promoted' });
-    const quads = async (graph: string, subject = '?s'): Promise<Quad[]> => {
-      const result = await node.store.query(`CONSTRUCT { ${subject} ?p ?o } WHERE { GRAPH <${graph}> { ${subject} ?p ?o } }`);
-      return result.type === 'quads' ? result.quads.map(quad => ({ ...quad, graph })) : [];
-    };
-    const { reconcile } = (DKGAgent as any).createDurableRecoveryCapabilities(node.agent);
 
-    await reconcile({
-      contextGraphId: CG, ual: first.kaUal, metadataQuads: await quads(META, `<${first.kaUal}>`),
-      dataQuads: await quads(node.graphOf(first, MemoryLayer.VerifiableMemory)),
-    }, createOperationContext('sync'));
-    await node.agent.workLifetime.drain();
+    await node.syncNew(first, 'first');
 
+    expect(await node.content(node.graphOf(first, MemoryLayer.SharedWorkingMemory))).toEqual([]);
     expect(node.warnings).toEqual([]);
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
   });

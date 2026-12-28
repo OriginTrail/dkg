@@ -1655,7 +1655,8 @@ describe('durable sync lifecycle chain binding', () => {
         } satisfies FinalizedSwmTwinRetirement);
         return 'retired';
       });
-      const retireLegacySwmAfterVerifiedVmTwin = vi.fn(async () => {});
+      let endRetirement!: () => void;
+      const retireLegacySwmAfterVerifiedVmTwin = vi.fn(() => new Promise<void>(resolve => { endRetirement = resolve; }));
       const warnings = vi.fn();
       const onVersionConfirmed = vi.fn();
       const storeGraphScopedAsset = await captureGraphScopedStore(chain, warnings, {
@@ -1664,9 +1665,14 @@ describe('durable sync lifecycle chain binding', () => {
         },
       });
 
-      await expect(storeGraphScopedAsset(
-        graphScopedStoreRequest(graphScopedAsset(root), Date.now() + 60_000),
-      )).resolves.toBe('applied');
+      const stored = storeGraphScopedAsset(graphScopedStoreRequest(graphScopedAsset(root), Date.now() + 60_000));
+      await vi.waitFor(() => expect(retireLegacySwmAfterVerifiedVmTwin).toHaveBeenCalled());
+      await new Promise(resolve => setImmediate(resolve));
+      // The author's record may follow only once the shared copy is gone.
+      expect(onVersionConfirmed).not.toHaveBeenCalled();
+      endRetirement();
+      await expect(stored).resolves.toBe('applied');
+      expect(onVersionConfirmed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ contextGraphId, ual }));
 
       // A root marker must never be retired on the evidence of a subgraph twin.
       expect(retireLegacySwmAfterVerifiedVmTwin).toHaveBeenCalledExactlyOnceWith({
@@ -1675,9 +1681,6 @@ describe('durable sync lifecycle chain binding', () => {
         assertionVersion: 2n,
         subGraphName,
       });
-      // The author's record may follow only once the shared copy is gone.
-      expect(onVersionConfirmed).toHaveBeenCalledExactlyOnceWith({ contextGraphId, ual });
-      expect(onVersionConfirmed).toHaveBeenCalledAfter(retireLegacySwmAfterVerifiedVmTwin);
       expect(warnings).not.toHaveBeenCalled();
     },
   );

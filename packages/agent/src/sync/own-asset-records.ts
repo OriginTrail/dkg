@@ -14,6 +14,9 @@ const NAMES_PER_REQUEST = 128;
 interface OwnRows { readonly lifecycle: string; readonly seal: boolean; readonly event?: true; readonly asset?: OwnAsset }
 export interface OwnAsset { readonly contextGraphId: string; readonly agentAddress: string; readonly name: string; readonly subGraphName?: string }
 
+/** A version that is confirmed in this node's store. */
+export interface ConfirmedVersionRef { readonly contextGraphId: string; readonly ual: string; readonly merkleRoot?: string }
+
 export interface OwnAssetRecords {
   /** The page without the rows that this node has a record for. */
   readonly quads: Quad[];
@@ -121,20 +124,27 @@ export async function withoutOwnAssetRecords(
   return { quads: [...kept, ...states], publishedElsewhere: [...publishedElsewhere.values()] };
 }
 
-/** The record of this node's own asset with the address `ual`: none for an asset of another author. */
+/**
+ * The own asset of this node that a confirmed version belongs to. None for an asset of another author, and none when its
+ * record is up to date already: it names the root as published, and the asset does not count as shared.
+ */
 export async function findOwnAsset(
-  store: TripleStore, { contextGraphId, ual }: { readonly contextGraphId: string; readonly ual: string }, ownAuthors: () => Iterable<string | undefined>,
+  store: TripleStore, { contextGraphId, ual, merkleRoot }: ConfirmedVersionRef, ownAuthors: () => Iterable<string | undefined>,
 ): Promise<OwnAsset | undefined> {
   const authors = addressesOf(ownAuthors());
   // Most of what is confirmed here belongs to others, and that needs no look at the store.
   if (!authors.has(parseDeterministicKnowledgeAssetUal(ual).agentAddress.toLowerCase())) return undefined;
   const graph = contextGraphMetaUri(contextGraphId);
   const result = await store.query(
-    `SELECT ?record WHERE { GRAPH ${sparqlIri(graph)} { ?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)} } }`,
+    `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)} .
+      OPTIONAL { ?record <${DKG}state> ?state } OPTIONAL { ?record <${VM_CURRENT_ASSERTION_PRED}> ?published } } }`,
     { source: 'agent.ownAssetRecords.byUal' },
   );
   if (result.type !== 'bindings') throw new Error('Cannot read the record of the own asset');
-  const assets = result.bindings.flatMap(({ record }) => ownRows({ graph, subject: record ?? '' }, authors)?.asset ?? []);
+  if (merkleRoot !== undefined && result.bindings.every(({ state, published }) =>
+    published !== undefined && bareRoot(published) === bareRoot(merkleRoot) && state?.replace(/^"|"$/g, '') !== 'promoted')) return undefined;
+  const records = new Set(result.bindings.map(({ record }) => record ?? ''));
+  const assets = [...records].flatMap(subject => ownRows({ graph, subject }, authors)?.asset ?? []);
   return assets.length === 1 ? assets[0] : undefined;
 }
 
