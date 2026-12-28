@@ -9,8 +9,12 @@
 //   - a node that reads a row back from its store in another form logs the
 //     refusal with NQUADS_BYTE_LIMIT_EXCEEDED or "post-read differs" /
 //     "post-read failed". A full devnet run without the defect has none.
-// Neither line names its context graph, so they are judged by node and by time:
-// the text handed in is what the node wrote since the run started.
+// An author also logs {"event":"catalog_share_left_out",...} for a share that
+// it cannot put on its list; a run damages no share, so one such line is a
+// defect.
+//
+// Lines are judged by node and by time, as the first two do not name their
+// context graph: the text handed in is what the node wrote since the run started.
 //
 // "No such line" only means something when the text is the node's log of this
 // run. A file that is missing, empty, rotated away or not this node's log has
@@ -25,6 +29,7 @@
 import { pathToFileURL } from 'node:url';
 
 const REPAIR_FAILED = '"event":"catalog_repair_failed"';
+const LEFT_OUT = '"event":"catalog_share_left_out"';
 const REPEATED = /"consecutiveFailures":([2-9]|[1-9][0-9]+)\b/;
 const REFUSED = /NQUADS_BYTE_LIMIT_EXCEEDED|post-read (differs|failed)/;
 
@@ -38,6 +43,8 @@ export function judgeNodeLog(text, { stamp, author = false }) {
     const repeated = failed.filter(line => REPEATED.test(line));
     if (repeated.length) findings.push({ kind: 'repair-failed-repeatedly', count: failed.length, sample: repeated[0] });
     else if (failed.length) findings.push({ kind: 'repair-failed-recovered', count: failed.length, sample: failed[0] });
+    const leftOut = lines.filter(line => line.includes(LEFT_OUT));
+    if (leftOut.length) findings.push({ kind: 'share-left-out', count: leftOut.length, sample: leftOut[0] });
   }
   const refused = lines.filter(line => REFUSED.test(line));
   if (refused.length) findings.push({ kind: 'read-back-refused', count: refused.length, sample: refused[0] });
