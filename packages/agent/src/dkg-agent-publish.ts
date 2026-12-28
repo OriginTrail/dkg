@@ -18,6 +18,7 @@ import { isTransientInventorySignerFailure } from './internal/promote/share-inve
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
 import { clearSharedCopyAfterConfirmedUpdate, noteVersionBesideNewerContent, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
+import { keepPrivatePartOfDraft } from './internal/draft-beside-update.js';
 import { NoDraftLeft, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
 import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
@@ -2166,13 +2167,10 @@ export class PublishMethods extends DKGAgentBase {
     // that same-job retry validates. Direct updates still stage fresh content.
     const queuedOperation = opts?.[INTERNAL_QUEUED_UPDATE_OPERATION];
     if (!queuedOperation) {
-      const graphManager = new GraphManager(this.store);
-      const updatePrivateStore = new PrivateContentStore(this.store, graphManager);
+      const updatePrivateStore = new PrivateContentStore(this.store, new GraphManager(this.store));
+      if (isDirect) await keepPrivatePartOfDraft(this, updatePrivateStore, contextGraphId, updateScope, opts?.subGraphName, arrivedAtMs);
       await updatePrivateStore.replaceKnowledgeAssetPrivateTriples(
-        contextGraphId,
-        updateScope,
-        canonicalParts.privateQuads,
-        opts?.subGraphName,
+        contextGraphId, updateScope, canonicalParts.privateQuads, opts?.subGraphName,
       );
     }
     // Stage a direct update, or validate the existing queued snapshot, before
@@ -2870,6 +2868,7 @@ export class PublishMethods extends DKGAgentBase {
       opts?.subGraphName,
     );
     if (opts?.onlyDraft && rawQuads.length === 0 && rawPrivateQuads.length === 0) throw new NoDraftLeft();
+    const isFromDraft = rawPrivateQuads.length > 0;
     if (
       rawPrivateQuads.length === 0
       && existingSeal?.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
@@ -2984,8 +2983,9 @@ export class PublishMethods extends DKGAgentBase {
       const canonicalGraph = await this.publisher.materializeCanonicalWorkingMemory(
         contextGraphId, ual, version, normalizedKnowledgeAssetQuads, opts?.subGraphName);
       await assertCurrent();
-      await privateStore.replaceKnowledgeAssetPrivateTriples(
-        contextGraphId, createGraphKnowledgeAssetScope(ual, version), normalizedPrivateKnowledgeAssetQuads, opts?.subGraphName);
+      const scope = createGraphKnowledgeAssetScope(ual, version);
+      if (isFromDraft) await this.publisher['privateAccess'].forget({ contextGraphId, scope, subGraphName: opts?.subGraphName });
+      await privateStore.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, normalizedPrivateKnowledgeAssetQuads, opts?.subGraphName);
       if (persistFreshSeal) { await assertCurrent(); await persistFreshSeal(); }
       await stampFinalizedLifecycle(version, root); // Checks authority between its writes.
       await assertCurrent();
