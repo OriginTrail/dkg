@@ -345,6 +345,34 @@ describe('an author with more shares than the list has room for', () => {
     }
   }, 120_000);
 
+  it('keeps the bytes of a revised share for it when another share comes in between', async () => {
+    const author = await startAgent('full-list-bytes-revised');
+    neverExpires(author);
+    await shareMany(author, 1, 1);
+    const { limit } = bytes;
+    // Room for three of these shares.
+    bytes.limit = Math.floor(bytes.last * 3.5);
+    try {
+      await shareMany(author, 12, 13);
+      // This one waits, and comes before 13 in the order of new shares.
+      await shareMany(author, 2, 2);
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+      const lists = signedLists(author, async () => {
+        if (lists.length !== 1) return;
+        await share(author, 20n, 'asset-20', '1', false);
+        await vi.waitFor(() => expect(inventoryRows(author)).toHaveLength(5), 10_000);
+      });
+      // The same version with another text: its row leaves the list in one step and is back in the next.
+      await share(author, 13n, 'asset-13', '1', true, 'public', false, '-r');
+      await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+      expect(lists[0]).toBe('1 12');
+      expect(lists.at(-1)).toBe('1 12 13');
+      expect(memberCatalog(author)).toMatchObject({ inventoryRowCount: '3' });
+    } finally {
+      bytes.limit = limit;
+    }
+  }, 120_000);
+
   it('keeps the row of a revised share when an expired one that is still listed is shared again', async () => {
     const author = await startAgent('full-list-revised-returned');
     await shareMany(author, 11, 11);

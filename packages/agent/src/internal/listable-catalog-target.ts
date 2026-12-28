@@ -43,6 +43,8 @@ export async function listableCatalogTargetV1(input: Readonly<{
   requested: readonly Asset[];
   damaged: ReadonlySet<string>;
   verifiedRows?: Rfc64VerifiedCatalogRowsV1;
+  /** By UAL: what the last version took off. A revised asset is missing from one version only, so its room is kept. */
+  returning?: () => Promise<ReadonlySet<string>>;
   signal?: AbortSignal;
 }>): Promise<ListableCatalogTargetV1> {
   const { store, scope, deployment, current, signal, verifiedRows } = input;
@@ -61,11 +63,14 @@ export async function listableCatalogTargetV1(input: Readonly<{
     changes.push({ held, asset });
     return asset;
   });
-  // Every row that stays counts as it is; then the newer versions, then new assets, the oldest first.
+  // Every row that stays counts as it is; then the newer versions, then the assets the last version took off,
+  // then new assets, the oldest first. Only an asset without a row can have been taken off.
+  const returning = changes.some(({ held }) => held === undefined) ? await input.returning?.() : undefined;
   const limit = BigInt(RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1);
   let bytes = (changes.length === 0 ? [] : [...kept, ...current.filter(({ seal }) => requestedIds.has(seal.reservedKaId))])
     .reduce((total, asset) => total + bundleBytesOf(asset), 0n);
-  const byAge = [...changes].sort((left, right) => Number(left.held === undefined) - Number(right.held === undefined)
+  const turn = ({ held, asset }: (typeof changes)[number]) => held !== undefined ? 0 : returning?.has(asset.seal.kaUal) ? 1 : 2;
+  const byAge = [...changes].sort((left, right) => turn(left) - turn(right)
     || Date.parse(left.asset.seal.assertionFinalizedAt) - Date.parse(right.asset.seal.assertionFinalizedAt));
   for (const { held, asset } of byAge) {
     const size = bundleBytesOf(asset);

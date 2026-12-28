@@ -360,10 +360,12 @@ export class Rfc64CatalogUpsertMethods extends DKGAgentBase {
       await yieldMainThread();
       throwIfAbortedV1(params.signal);
       const held = state?.assets ?? [];
+      const signed = state;
       const leftOut = options.damaged === undefined ? undefined : await listableCatalogTargetV1({
         store: this.store, scope: params.scope, deployment: params.deployment, current: held,
         requested: requestedAssets, damaged: options.damaged, signal: params.signal,
         verifiedRows: this.rfc64VerifiedCatalogRowsV1(params.scope),
+        returning: signed === null ? undefined : () => readKaUalsLeftOutByAppliedHeadV1(persistence, signed),
       });
       const targetAssets = leftOut?.target
         ?? planRfc64CatalogProjectionTargetV1(held, requestedAssets, options.targetPolicy);
