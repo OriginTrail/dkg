@@ -347,12 +347,15 @@ export class VmRecoveryRotationPolicy {
 
   /**
    * The chain's event of an asset. A pass may have met it before that and asked too early: then it starts anew, also
-   * when it was asked for in turns. The registration of an asset sets off a pass by itself, its update only here.
+   * when it was asked for in turns. But when some peers were asked for this very version by then, the others come first.
+   * The registration of an asset sets off a pass by itself, its update only here.
    */
   noteEvent(kaId: string, updatedTo?: string): void {
     for (const slot of this.newAssets.noteEvent(kaId, updatedTo)) {
       this.missing?.forget(slot);
-      this.forgetSlot(this.slotKey(slot));
+      const record = this.records.get(this.slotKey(slot));
+      const halfway = record?.phase === 'collecting' && record.nextRetryAt === 0;
+      if (updatedTo !== undefined || !halfway) this.forgetSlot(this.slotKey(slot));
       if (updatedTo !== undefined) this.newAssets.onDue?.(slot.localCgId);
     }
   }
