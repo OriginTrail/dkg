@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomInt } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -12,7 +13,7 @@ const MARK = '.issue-3251-member-sharing';
 const RELAY1 = '/ip4/127.0.0.1/tcp/10001/p2p/relay1';
 const RELAY2 = '/ip4/127.0.0.1/tcp/10002/p2p/relay2';
 
-/** A server on `port` (0: any free one) until the test ends; null when the port is already held. */
+/** A server on `port` until the test ends; null when the port is already held. */
 async function hold(t, port, handler) {
   const server = createServer(handler);
   const listening = await new Promise((resolve, reject) => {
@@ -25,11 +26,15 @@ async function hold(t, port, handler) {
   return { port: server.address().port, close };
 }
 
-/** A free port, held by this test, with room above it for the ports tried after it. */
+/**
+ * A free port from 15,000 to 29,999, held by this test. The ports of a devnet around it go from 3,009 below it to 100
+ * above it, so up to 30,099. All of them have to stay below the ones that systems give to servers without a port of
+ * their own and to outgoing connections (from 32,768 on Linux, 49,152 on macOS): another process can take one of those.
+ */
 async function heldPort(t) {
   for (;;) {
-    const held = await hold(t, 0);
-    if (held.port < 65_000) return held;
+    const held = await hold(t, randomInt(15_000, 30_000));
+    if (held) return held;
   }
 }
 

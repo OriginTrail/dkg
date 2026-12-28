@@ -99,9 +99,10 @@ async function share(name: string): Promise<Answer> {
   return answer;
 }
 async function inSharedMemory(name: string): Promise<boolean> {
-  const answer = await call('POST', '/api/query', {
+  // Just after a start the node may say that its shared memory is still loading, and to ask again shortly.
+  const answer = await until('the shared memory to load', 15_000, () => call('POST', '/api/query', {
     contextGraphId: CG, view: 'shared-working-memory', sparql: `SELECT ?o WHERE { <${subjectOf(name)}> ?p ?o }`,
-  });
+  }), ({ status, body }) => !(status === 503 && body.retryable === true && body.code === 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE'));
   expect(answer.status, answer.text).toBe(200);
   return answer.text.includes(valueOf(name));
 }
