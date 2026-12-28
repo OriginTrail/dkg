@@ -1,7 +1,7 @@
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager } from '@origintrail-official/dkg-storage';
 import type { EventBus, KAUpdateRequestMsg, OperationContext } from '@origintrail-official/dkg-core';
-import type { ChainAdapter, KAUpdateVerification } from '@origintrail-official/dkg-chain';
+import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   Logger,
   createOperationContext,
@@ -27,6 +27,7 @@ import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
 import { removeCopyOfReplacedVersion } from './replaced-version-copy.js';
 import { dropPublishedShare } from './newer-catalog-share.js';
 import { isReceivedUpdateByNewOwner } from './update-by-new-owner.js';
+import { UpdateReceiptLooks } from './update-receipt-looks.js';
 import { keepsRootScopedMetadata } from './root-scoped-metadata.js';
 import {
   promoteUpdatedKaToPerCgId,
@@ -132,6 +133,7 @@ export class UpdateHandler {
   private readonly chain: ChainAdapter;
   private readonly eventBus: EventBus;
   private readonly log = new Logger('UpdateHandler');
+  private readonly receiptLooks = new UpdateReceiptLooks();
 
   /**
    * Track the highest applied (blockNumber, txIndex) per (contextGraphId:batchId).
@@ -175,6 +177,9 @@ export class UpdateHandler {
     this.writeLocks = options?.writeLocks ?? new Map();
   }
 
+  /** Shutdown: updates that wait for their transaction to become visible are dropped. */
+  endWaits(): void { this.receiptLooks.endWaits(); }
+
   async handle(data: Uint8Array, fromPeerId: string): Promise<void> {
     let ctx = createOperationContext('ka-update');
     try {
@@ -183,14 +188,7 @@ export class UpdateHandler {
         ctx = createOperationContext('ka-update', request.operationId);
       }
       const graphUpdate = resolveGraphScopedUpdateRequest(request);
-      const {
-        contextGraphId: contextGraphId,
-        batchId,
-        nquads,
-        manifest,
-        publisherAddress,
-        txHash,
-      } = request;
+      const { contextGraphId, batchId, nquads, manifest, publisherAddress, txHash } = request;
 
       this.log.info(
         ctx,
@@ -224,7 +222,8 @@ export class UpdateHandler {
           return;
         }
       } else {
-        const verification: KAUpdateVerification = await this.chain.verifyKAUpdate(txHash, BigInt(batchId), publisherAddress);
+        const verification = await this.receiptLooks.verify(data, () => this.chain.verifyKAUpdate!(txHash, BigInt(batchId), publisherAddress));
+        if (!verification) return;
         if (!verification.verified) {
           this.log.warn(ctx, `KA update rejected: tx ${txHash} not verified for batchId=${batchId} publisher=${publisherAddress}`);
           return;
