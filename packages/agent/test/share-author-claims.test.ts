@@ -2,8 +2,12 @@
 
 /**
  * A sync carries the record of a share without the signatures that prove its
- * author. The name in it is kept as a claim: it can be shown, it travels on in
- * the same form as before, and it never takes the place of a known author.
+ * author. The name in it is kept as a claim: it can be shown, and it travels on
+ * in the same form as before.
+ *
+ * This is about the name only. A sync brings in the content of a share as the
+ * serving node holds it, also in the place of a share this node had from its
+ * author, whose name is then a claim too.
  */
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it } from 'vitest';
