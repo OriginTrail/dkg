@@ -11,6 +11,12 @@ EXAMPLES = json.loads(
     (Path(__file__).resolve().parents[2] / "core" / "test" / "fixtures" / "memory-search-words.json")
     .read_text(encoding="utf-8")
 )
+RANKING = json.loads(
+    (Path(__file__).resolve().parents[2] / "core" / "test" / "fixtures" / "memory-search-ranking.json")
+    .read_text(encoding="utf-8")
+)
+QUESTION = "What do you know about harbourlantern?"
+FACT = "The harbourlantern is kept where the north quay ends."
 
 
 def tool(provider, name, args):
@@ -318,3 +324,77 @@ def test_offline_search_takes_punctuation_off_the_words(provider_factory):
     provider._cache = {"memory": [{"content": "harbourlantern is kept at the north quay"}]}
     result = tool(provider, "memory_search", {"query": "Where is (harbourlantern)?"})
     assert result["count"] == 1
+
+
+def rules(plugin_module):
+    return importlib.import_module(plugin_module.__name__ + ".memory_words")
+
+
+@pytest.mark.parametrize("case", RANKING["order"], ids=lambda case: case["name"])
+def test_memory_order_follows_the_shared_table(plugin_module, case):
+    rows = [(text, trust) for text, trust, *copies in case["rows"] for _ in range(copies[0] if copies else 1)]
+    rank = rules(plugin_module).memory_row_ranker(case["words"], [text for text, _ in rows])
+    ordered = sorted(rows, key=lambda row: rank(*row), reverse=True)
+    assert list(dict.fromkeys(text for text, _ in ordered)) == case["order"]
+
+
+@pytest.mark.parametrize("case", RANKING["unseen"], ids=lambda case: case["name"])
+def test_memory_second_round_words_follow_the_shared_table(plugin_module, case):
+    layers = [[text for text, copies in layer for _ in range(copies)] for layer in case["layers"]]
+    assert rules(plugin_module).unseen_memory_words(case["words"], layers) == case["ask"]
+
+
+def earlier(count):
+    return [text for i in range(count) for text in (f"What do you know about topic{i}?", f"Nothing is stored on topic{i} yet.")]
+
+
+def search_drafts(provider_factory, texts, fails=lambda sparql: False):
+    """Drafts answer like a store: the rows with any of the words, up to the limit, in the order given."""
+    provider = provider_factory()
+    provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
+
+    def query(path, payload):
+        sparql = payload["sparql"]
+        if fails(sparql):
+            return {"success": False, "error": "no answer"}
+        words = re.findall(r'CONTAINS\(LCASE\(STR\(\?text\)\), "([^"]*)"\)', sparql)
+        rows = [text for text in texts if any(word in text.lower() for word in words)] if payload["view"] == "working-memory" else []
+        limit = int(re.search(r"LIMIT (\d+)", sparql).group(1))
+        return {"bindings": [{"uri": f"urn:{text}", "text": text} for text in rows[:limit]]}
+
+    provider_factory.post.reset_mock()
+    provider_factory.post.side_effect = query
+    return tool(provider, "memory_search", {"query": QUESTION, "limit": 10})["hits"]
+
+
+def test_search_puts_a_fact_before_thirty_earlier_questions(provider_factory):
+    hits = search_drafts(provider_factory, [*earlier(30), FACT])
+    assert hits[0]["snippet"] == FACT and hits[0]["score"] == 0.1667
+    assert provider_factory.post.call_count == 3
+
+
+def test_search_finds_a_fact_by_its_name_among_20000_everyday_rows(provider_factory):
+    hits = search_drafts(provider_factory, [*earlier(10_000), FACT])
+    assert hits[0]["snippet"] == FACT
+    assert provider_factory.post.call_count == 4
+    again = provider_factory.post.call_args.args[1]["sparql"]
+    assert again.endswith("LIMIT 50") and again.count("CONTAINS(") == 1
+
+
+def test_search_asks_nothing_twice_when_no_layer_was_full(provider_factory):
+    search_drafts(provider_factory, earlier(30))
+    assert provider_factory.post.call_count == 3
+
+
+def test_search_keeps_the_first_rows_when_the_second_round_fails(provider_factory):
+    hits = search_drafts(provider_factory, [*earlier(250), FACT], lambda sparql: sparql.endswith("LIMIT 50"))
+    assert len(hits) == 10
+    assert provider_factory.post.call_count == 4
+
+
+def test_offline_search_puts_the_rare_word_first(provider_factory):
+    provider = provider_factory()
+    provider._offline = True
+    questions = [{"content": f"What do you know about topic{i}?"} for i in range(30)]
+    provider._cache = {"memory": [*questions, {"content": FACT}]}
+    assert tool(provider, "memory_search", {"query": QUESTION, "limit": 5})["hits"][0]["snippet"] == FACT

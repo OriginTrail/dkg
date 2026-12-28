@@ -31,7 +31,9 @@ from urllib.parse import urlencode
 from agent.memory_provider import MemoryProvider
 from tools.registry import tool_error
 from .rdf_object_normalization import is_rdf_term as _is_rdf_term, quote_literal as _quote_literal
-from .memory_words import MEMORY_SEARCH_CANDIDATES, keyword_overlap as _keyword_overlap, memory_search_words as _memory_search_words
+from .memory_words import MEMORY_SEARCH_CANDIDATES, MEMORY_SEARCH_SECOND_ROWS, keyword_overlap as _keyword_overlap
+from .memory_words import add_unseen_memory_rows as _add_unseen_memory_rows, memory_row_ranker as _memory_row_ranker
+from .memory_words import memory_search_words as _memory_search_words, ranked_memory_hits as _ranked_memory_hits
 
 logger = logging.getLogger(__name__)
 
@@ -1717,7 +1719,7 @@ class DKGMemoryProvider(MemoryProvider):
         if not keywords:
             return json.dumps({"query": query, "count": 0, "scope": None, "hits": []})
 
-        sparql = _build_memory_search_sparql(keywords)
+        sparql = _build_memory_search_sparql(keywords, MEMORY_SEARCH_CANDIDATES)
         agent_address = self._client._resolve_agent_address()
         if "context_graph" in args:
             return tool_error('"context_graph" is not a supported parameter on memory_search. Use "context_graph_id".')
@@ -1727,7 +1729,18 @@ class DKGMemoryProvider(MemoryProvider):
             if cg and cg not in context_graphs:
                 context_graphs.append(cg)
 
-        hits: List[Dict[str, Any]] = []
+        def ask(cg: str, view: str, sparql: str) -> Any:
+            scoped = sub_graph_name is not None and cg == project_context_graph and cg != "agent-context"
+            return self._client.query(
+                sparql,
+                cg,
+                view=view,
+                **({"sub_graph_name": sub_graph_name} if scoped else {}),
+                agent_address=agent_address if view == "working-memory" else None,
+            )
+
+        read: List[Tuple[str, str, float]] = []
+        layer_rows: List[List[Any]] = []
         successful_queries, refusal, all_not_ready = 0, "", True
         not_searched: List[str] = []
         for cg in context_graphs:
@@ -1741,37 +1754,44 @@ class DKGMemoryProvider(MemoryProvider):
                     not_searched.append(_memory_search_layer(cg, view))
                     all_not_ready = False
                     continue
-                result = self._client.query(
-                    sparql,
-                    cg,
-                    view=view,
-                    **({"sub_graph_name": sub_graph_name} if sub_graph_name is not None and cg == project_context_graph and cg != "agent-context" else {}),
-                    agent_address=agent_address if view == "working-memory" else None,
-                )
+                result = ask(cg, view, sparql)
                 if _client_result_failed(result):
                     not_searched.append(_memory_search_layer(cg, view))
                     all_not_ready = all_not_ready and result.get("code") == "CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE"
                     refusal = refusal or (f" {not_searched[-1]}: {result['error']}" if cg == project_context_graph and result.get("error") else "")
                     continue
                 successful_queries += 1
-                for binding in _extract_query_bindings(result):
-                    text = _binding_value(binding.get("text") or binding.get("o"))
-                    uri = _binding_value(binding.get("uri") or binding.get("s"))
-                    pred = _binding_value(binding.get("pred") or binding.get("p"))
-                    if not text:
-                        continue
-                    score = _keyword_overlap(text, keywords)
-                    layer = _memory_search_layer(cg, view)
-                    source = "sessions" if cg == "agent-context" else "memory"
-                    hits.append({
-                        "snippet": text[:500],
-                        "layer": layer,
-                        "source": source,
-                        "score": round(score, 4),
-                        "_rank": score * weight,
-                        "path": f"dkg://{cg}/{layer}/{_stable_scope_hash(uri or text)}",
-                        "predicate": pred,
-                    })
+                read.append((cg, view, weight))
+                layer_rows.append(_extract_query_bindings(result))
+
+        def text_of(binding: Dict[str, Any]) -> str:
+            return _binding_value(binding.get("text") or binding.get("o"))
+
+        def ask_again(index: int, unseen: List[str]) -> List[Any]:
+            cg, view, _ = read[index]
+            result = ask(cg, view, _build_memory_search_sparql(unseen, MEMORY_SEARCH_SECOND_ROWS))
+            return [] if _client_result_failed(result) else _extract_query_bindings(result)
+
+        layer_rows = _add_unseen_memory_rows(keywords, layer_rows, text_of, ask_again)
+        rank_row = _memory_row_ranker(keywords, [text_of(row) for rows in layer_rows for row in rows])
+        hits: List[Dict[str, Any]] = []
+        for (cg, view, weight), rows in zip(read, layer_rows):
+            for binding in rows:
+                text = text_of(binding)
+                uri = _binding_value(binding.get("uri") or binding.get("s"))
+                pred = _binding_value(binding.get("pred") or binding.get("p"))
+                if not text:
+                    continue
+                layer = _memory_search_layer(cg, view)
+                hits.append({
+                    "snippet": text[:500],
+                    "layer": layer,
+                    "source": "sessions" if cg == "agent-context" else "memory",
+                    "score": round(_keyword_overlap(text, keywords), 4),
+                    "_rank": rank_row(text, weight),
+                    "path": f"dkg://{cg}/{layer}/{_stable_scope_hash(uri or text)}",
+                    "predicate": pred,
+                })
 
         if not hits and successful_queries == 0:
             if sub_graph_name is not None:
@@ -1794,33 +1814,7 @@ class DKGMemoryProvider(MemoryProvider):
                 **left_out,
             })
 
-        trust_order = {
-            "agent-context-vm": 3,
-            "project-vm": 3,
-            "agent-context-swm": 2,
-            "project-swm": 2,
-            "agent-context-wm": 1,
-            "project-wm": 1,
-        }
-        deduped: Dict[str, Dict[str, Any]] = {}
-        for hit in hits:
-            key = f"{hit.get('source')}::{hit.get('path')}"
-            existing = deduped.get(key)
-            if not existing:
-                deduped[key] = hit
-                continue
-            hit_layer = str(hit.get("layer") or "project-wm")
-            existing_layer = str(existing.get("layer") or "project-wm")
-            if (
-                trust_order.get(hit_layer, 1) > trust_order.get(existing_layer, 1)
-                or (
-                    trust_order.get(hit_layer, 1) == trust_order.get(existing_layer, 1)
-                    and float(hit.get("score", 0)) > float(existing.get("score", 0))
-                )
-            ):
-                deduped[key] = hit
-        ranked = sorted(deduped.values(), key=lambda h: float(h.get("_rank", 0)), reverse=True)[:limit]
-        public_hits = [{k: v for k, v in hit.items() if k != "_rank"} for hit in ranked]
+        public_hits = _ranked_memory_hits(hits, limit)
         return json.dumps({
             "query": query,
             "count": len(public_hits),
@@ -3290,7 +3284,7 @@ def _access_policy_requires_register_error(args: Dict[str, Any]) -> Optional[str
     return None
 
 
-def _build_memory_search_sparql(keywords: List[str]) -> str:
+def _build_memory_search_sparql(keywords: List[str], limit: int) -> str:
     filters = " || ".join(
         f'CONTAINS(LCASE(STR(?text)), "{_escape_sparql(keyword)}")'
         for keyword in keywords
@@ -3301,7 +3295,7 @@ def _build_memory_search_sparql(keywords: List[str]) -> str:
         "FILTER(isLiteral(?text)) "
         "FILTER(STRLEN(STR(?text)) >= 2) "
         f"FILTER({filters}) "
-        f"}} LIMIT {MEMORY_SEARCH_CANDIDATES}"
+        f"}} LIMIT {limit}"
     )
 
 
@@ -3335,6 +3329,9 @@ def _left_out_layers(layers: List[str], all_not_ready: bool) -> Dict[str, Any]:
 def _cache_memory_search(query: str, cache: Dict[str, Any], limit: int) -> Dict[str, Any]:
     keywords = _memory_search_words(query)
     hits: List[Dict[str, Any]] = []
+    cached = [str(entry.get("content", "")) for target in ("memory", "user") if isinstance(cache.get(target), list)
+              for entry in cache[target] if isinstance(entry, dict)]
+    rank_row = _memory_row_ranker(keywords, cached)
     for target in ("memory", "user"):
         entries = cache.get(target, [])
         if not isinstance(entries, list):
@@ -3351,9 +3348,11 @@ def _cache_memory_search(query: str, cache: Dict[str, Any], limit: int) -> Dict[
                 "layer": "local-cache",
                 "source": target,
                 "score": round(score, 4),
+                "_rank": rank_row(content, 1.0),
                 "path": f"local-cache://{target}/{_stable_scope_hash(content)}",
             })
-    ranked = sorted(hits, key=lambda h: float(h.get("score", 0)), reverse=True)[:limit]
+    hits.sort(key=lambda hit: hit["_rank"], reverse=True)
+    ranked = [{key: value for key, value in hit.items() if key != "_rank"} for hit in hits[:limit]]
     return {"query": query, "count": len(ranked), "scope": None, "hits": ranked, "offline": True}
 
 
