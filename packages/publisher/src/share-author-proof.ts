@@ -100,13 +100,18 @@ function judgeSeal({ share, scope, quads }: ShareAuthorInput): SharedMemoryAutho
   }
 }
 
-/** Judge one share. One signature check for a share its author signed; the seal is looked at only otherwise. */
+/**
+ * Judge one share. One signature check for a share its author signed; the seal
+ * is looked at only where the envelope does not settle it.
+ */
 export async function proveShareAuthor(input: ShareAuthorInput): Promise<ShareAuthorVerdict> {
   const { share, scope, delivery, rostered, envelopeVerified } = input;
   const signer = checksummed(envelopeVerified
     ? delivery.envelope?.agentAddress
     : sharedMemoryShareSigner(delivery, share.contextGraphId));
-  if (signer !== undefined && (rostered || knowledgeAssetAgentAddressesEqual(signer, scope.agentAddress))) {
+  if (signer !== undefined && (
+    rostered || !share.subGraphName || knowledgeAssetAgentAddressesEqual(signer, scope.agentAddress)
+  )) {
     return { accepted: true, signer, agentAddress: signer };
   }
   const author = ethers.getAddress(scope.agentAddress);
@@ -114,9 +119,7 @@ export async function proveShareAuthor(input: ShareAuthorInput): Promise<ShareAu
   if (seal.kind === 'verified') return { accepted: true, signer, agentAddress: signer ?? author };
 
   if (!share.subGraphName) {
-    return signer === undefined
-      ? { accepted: true, claimedAgentAddress: checksummed(delivery.envelope?.agentAddress) ?? author }
-      : { accepted: true, signer, agentAddress: signer };
+    return { accepted: true, claimedAgentAddress: checksummed(delivery.envelope?.agentAddress) ?? author };
   }
   const toAsk = seal.kind === 'rejected' ? seal.contractSeal : undefined;
   if (signer === undefined || toAsk === undefined || input.contractAuthorSeal === undefined) {

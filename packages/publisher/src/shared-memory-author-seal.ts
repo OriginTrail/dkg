@@ -145,6 +145,15 @@ export type SharedMemoryAuthorSealVerdict =
       readonly contractSeal?: { readonly digest: string; readonly signature: string };
     };
 
+/** The address `signature` recovers to; a contract's signature may recover to none. */
+function recoveredSigner(digest: string, signature: ethers.Signature): string | undefined {
+  try {
+    return ethers.recoverAddress(digest, signature);
+  } catch {
+    return undefined;
+  }
+}
+
 function hexOrNull(bytes: Uint8Array | undefined): string | null {
   return bytes && bytes.length > 0 ? ethers.hexlify(bytes).toLowerCase() : null;
 }
@@ -200,11 +209,11 @@ export function verifySharedMemoryAuthorSeal(
     // ECDSA recovery proves an EOA author. A contract-wallet author's
     // signature can only be checked on chain, so such a seal is not kept here.
     const signature = ethers.Signature.from({ r: payload.authorAttestationR, yParityAndS: payload.authorAttestationVS });
-    const recovered = ethers.recoverAddress(digest, signature);
-    if (recovered.toLowerCase() !== payload.authorAddress) {
+    const recovered = recoveredSigner(digest, signature);
+    if (recovered?.toLowerCase() !== payload.authorAddress) {
       return {
         kind: 'rejected',
-        reason: `the signature recovers ${recovered}, not the author ${payload.authorAddress}`,
+        reason: `the signature recovers ${recovered ?? 'no address'}, not the author ${payload.authorAddress}`,
         contractSeal: { digest, signature: signature.serialized },
       };
     }

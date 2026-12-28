@@ -1081,9 +1081,9 @@ export class SharedMemoryHandler {
         // (contextGraphId / publisherPeerId / nquads) as a unit, and
         // verifyAgentEnvelope's `envelope.contextGraphId === contextGraphId`
         // check is the cross-CG bind. Freshness is skipped (aged catchup), but
-        // the signature still must hold. Scoped to `trustedReplay` so the LIVE
-        // public path — including the legacy unsigned-public producer — is
-        // unchanged. (publisherPeerId OWNERSHIP attribution is NOT recoverable on
+        // the signature still must hold. Scoped to `trustedReplay` because the
+        // LIVE public path is judged with the author of the share, in
+        // `proveShareAuthor` below. (publisherPeerId OWNERSHIP attribution is NOT recoverable on
         // catchup for an open-publish CG — see the residual note on the PR.)
         if (!envelope || !envelope.agentAddress || !ethers.isAddress(envelope.agentAddress)) {
           const reason = `public context graph "${contextGraphId}" host-catchup envelope is unsigned — refusing to replay`;

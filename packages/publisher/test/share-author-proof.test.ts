@@ -187,6 +187,16 @@ describe('a share of a contract-wallet author', () => {
     expect(await authorsOf(store)).toEqual({ author: [did(OTHER.address)], claimed: [] });
   });
 
+  it('is taken when the contract confirms a seal whose signature belongs to no key', async () => {
+    const ask = vi.fn(async (): Promise<ContractAuthorSealAnswer> => 'confirmed');
+    const { handler } = receiver(ask);
+    // No point of the curve has 5 as its x.
+    const noKey = { signTypedData: async () => ethers.Signature.from({ r: ethers.toBeHex(5, 32), s: ethers.toBeHex(1, 32), v: 27 }).serialized };
+    const share = await shareOf('one', { sealedBy: noKey as unknown as ethers.Wallet });
+    expect(await handler.handle(await signedWorkspaceShare(share, OTHER), PEER)).toMatchObject({ applied: true });
+    expect(ask).toHaveBeenCalledTimes(1);
+  });
+
   it('is taken as a share of the agent that signed it when the contract does not confirm the seal', async () => {
     const { store, handler } = receiver(async () => 'unconfirmed');
     expect(await handler.handle(await fromWallet(), PEER)).toMatchObject({ applied: true });
