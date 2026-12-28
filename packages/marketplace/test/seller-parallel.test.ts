@@ -331,20 +331,25 @@ describe('a budget that calls at once share', () => {
       });
       expect(await send(value)).toMatchObject({ sent: [], waiting: true });
     }
-    /** The same, whose receipt lands on the chain, and is recorded as landed only by the function this returns. */
-    async function landUnrecorded(value: bigint, over: Partial<ServiceRequest> = {}): Promise<() => Promise<void>> {
+    /** The batch of the receipts that wait for one lands on the chain, and is recorded as landed only by the function this returns. */
+    async function mineUnrecorded(): Promise<() => Promise<void>> {
       let record: (() => void) | undefined;
       const recorded = seller.ledger.recordLanded.bind(seller.ledger);
       vi.spyOn(seller.ledger, 'recordLanded').mockImplementation(async (batchId, ...rest) => {
         if (batchId) await new Promise<void>((resolve) => { record = resolve; });
         await recorded(batchId, ...rest);
       });
-      const landing = land(value, over);
+      const landing = sendBatch();
       await until(() => record !== undefined);
       return async () => {
         record!();
-        await landing;
+        expect(await landing).toMatchObject({ sent: [expect.anything()] });
       };
+    }
+    /** The same with a call served at all it may cost. */
+    async function landUnrecorded(value: bigint, over: Partial<ServiceRequest> = {}) {
+      await spend(value, over);
+      return mineUnrecorded();
     }
     const blockNow = () => blocksOf(chain)(id, seller.gate.identityId);
     /** The balance by itself comes from this block from now on, an old one: its endpoint is behind. */
@@ -729,6 +734,72 @@ describe('a budget that calls at once share', () => {
         // 200,000 of the 300,000 is left.
         expect(await all(150_000n, 150_000n)).toEqual(['BudgetExhausted', 'ok']);
         expect(seller.ledger.owed(id, 0)).toBeGreaterThanOrEqual(COST);
+      });
+    });
+
+    describe('beside those of another seller, which only a look that then fails is told of,', () => {
+      let before: SettlementView;
+      beforeEach(async () => {
+        before = await blockNow();
+        await land(200_000n);
+      });
+      /** The other's are 100,000, and landed once the balance by itself was read. The look after this one is at a block without them. */
+      function failing(how: Partial<SettlementView>, next = before) {
+        const newest = blocksOf(chain);
+        return vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async (look) => {
+          if (look === 'older') return next;
+          const block = await newest(id, seller.gate.identityId);
+          return { ...block, budgetLeft: async (...of) => await block.budgetLeft(...of) - 100_000n, ...how };
+        });
+      }
+      const noNonces = { nonceWord: noAnswer };
+      const notConfirmed = { verifyCanonical: noAnswer };
+
+      it.each<[string, Partial<SettlementView>]>([
+        ['its nonces get no answer', noNonces],
+        ['its block is not confirmed', notConfirmed],
+        ['its block is replaced', { verifyCanonical: async () => { throw new SettlementChanged('another block'); } }],
+      ])('cover no more than that look was told, where %s', async (_why, how) => {
+        const looks = failing(how);
+        expect(await all(700_000n + PRICE)).toEqual(['BudgetExhausted']);
+        expect(looks.mock.calls).toEqual([['newest'], ['older']]);
+        expect(await all(700_000n)).toEqual(['ok']);
+      });
+
+      it.each<[string, () => Promise<unknown>, Partial<SettlementView>, 'has it'?]>([
+        ['waits for its batch, as no block has it', () => spend(100_000n), noNonces],
+        ['is in a batch that was not mined, as that look was told', () => sendUnmined(100_000n), notConfirmed],
+        ['is in a batch that was mined, for all that the seller knows', () => landUnrecorded(100_000n), noNonces],
+        ['was sent, though the ledger does not have it as that, as the next look is told', async () => {
+          const submit = chain.submitReceiptBatch.bind(chain);
+          vi.spyOn(chain, 'submitReceiptBatch').mockImplementationOnce(async (groups) => {
+            await submit(groups);
+            throw new Error('no answer');
+          });
+          expect(await send(100_000n)).toMatchObject({ sent: [] });
+          expect(seller.ledger.inState('served')).toHaveLength(1);
+        }, noNonces, 'has it'],
+      ])('count beside one that %s', async (_what, begin, how, next) => {
+        const end = await begin();
+        failing(how, next && await blockNow());
+        // With it, or once it has landed, that look's balance leaves 600,000.
+        expect(await all(600_000n + PRICE)).toEqual(['BudgetExhausted']);
+        expect(await all(600_000n)).toEqual(['ok']);
+        if (typeof end === 'function') await end();
+      });
+
+      it('cover a call beside one whose batch was sent and mined just before that look, for all that the seller knows', async () => {
+        await spend(100_000n);
+        const looks = failing(noNonces);
+        const look = looks.getMockImplementation()!;
+        let end!: () => Promise<void>;
+        looks.mockImplementationOnce(async (...at) => {
+          end = await mineUnrecorded();
+          return look(...at);
+        });
+        expect(await all(600_000n)).toEqual(['ok']);
+        expect(looks.mock.calls).toEqual([['newest'], ['older']]);
+        await end();
       });
     });
   });

@@ -19,8 +19,9 @@
  *   balance lacked those that had landed lately when its read began, or did
  *   since, or would if it had those of a batch under way, it is read again at
  *   one block, with which receipts it has there, and the others count. The
- *   first balance still counts then: that block may be an earlier one, which
- *   lacks what other sellers took since.
+ *   first balance still counts then, and so does one from a look that failed:
+ *   the block read last may be an earlier one, which lacks what other sellers
+ *   took since.
  */
 import { readAtSettlement, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import type { SellerLedger } from './ledger.js';
@@ -89,24 +90,31 @@ export class ServingCalls {
     if (held === 'held' || held === 'short') return held === 'held';
     const receipts = this.ledger.receiptsOf(subscriptionId, budgetIndex, landed)
       .map(({ call: r, state }) => ({ ...r, callId: r.requestDigest, seller: r.request.seller, state }));
-    const second = await readAtSettlement(this.chain, async ({ reader, evidence }) => {
-      const { left, landed: has } = await leftAndLanded(
+    // Each balance that a look was told, and which receipts it has, where the nonces came. It counts whatever becomes of
+    // that look, also where its block is replaced, as at a buyer (`Known`): the next look is at an older block.
+    const told: { left: bigint; has?: ReadonlySet<string> }[] = [];
+    const has = await readAtSettlement(this.chain, async ({ reader, evidence }) => {
+      const { left, landed: used } = await leftAndLanded(
         reader, subscriptionId, [budgetIndex], receipts.filter((r) => nonceCounts(evidence, r.state === 'landed')),
       );
+      if (left.status === 'fulfilled') told.push({ left: left.value[0]!, ...(used.status === 'fulfilled' && { has: used.value }) });
       // Neither tells without the other what is left. The nonces' failure goes first: no other look is made where a contract
       // refused them.
-      if (has.status === 'rejected') throw has.reason;
+      if (used.status === 'rejected') throw used.reason;
       if (left.status === 'rejected') throw left.reason;
-      return { left: left.value[0]!, has: has.value };
+      return used.value;
     }).catch((error: unknown) => {
       // Too little is left by all that is known then: a buyer goes on to another seller, and does not leave this one out.
       if (held === 'landing') return undefined;
       throw error;
     });
-    if (second === undefined) return false;
+    if (has === undefined) return false;
     // The first balance still counts, as that block may be an earlier one. It is taken to have the receipts recorded as
     // landed when it came, and any that the block has: if that is the later one instead, its own balance tells what is left.
-    const first = { left, has: new Set([...second.has, ...receipts.filter((r) => r.state === 'landed').map((r) => r.callId)]) };
-    return this.ledger.holdBy(call, [first, second], landed);
+    const first = { left, has: new Set([...has, ...receipts.filter((r) => r.state === 'landed').map((r) => r.callId)]) };
+    // One told without its nonces may have any receipt that was sent by now. No block has one that was not.
+    const mayHave = () => new Set([...has, ...this.ledger.receiptsOf(subscriptionId, budgetIndex, landed)
+      .filter((r) => r.state !== 'served').map((r) => r.call.requestDigest)]);
+    return this.ledger.holdBy(call, [first, ...told.map((balance) => ({ left: balance.left, has: balance.has ?? mayHave() }))], landed);
   }
 }
