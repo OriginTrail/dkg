@@ -49,6 +49,7 @@ const SAFE_ERROR_NAMES = new Set([
   'CuratorUnconfirmedError',
   'CuratorRejectedError',
   'AssertionNotPersistedError',
+  'ContextGraphNodeListIncompleteError',
 ]);
 const SAFE_ERROR_CODES = new Set([
   'PAYLOAD_TOO_LARGE',
@@ -56,6 +57,7 @@ const SAFE_ERROR_CODES = new Set([
   'CURATOR_UNCONFIRMED',
   'CURATOR_REJECTED',
   'ASSERTION_NOT_PERSISTED',
+  'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE',
 ]);
 
 export function safePromoteErrorIdentity(

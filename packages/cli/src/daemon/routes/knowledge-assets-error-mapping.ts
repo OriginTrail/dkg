@@ -218,6 +218,8 @@ const ASSERTION_CODE_STATUS: ReadonlyMap<string, number> = new Map([
   ['FINALIZE_PRECONDITION_FAILED', 409],
   ['KA_PROMOTE_ACK_REQUIREMENT_CONFLICT', 409],
   ['KA_SHARE_AUTHOR_MISMATCH', 409],
+  // Members of a private graph have no node on its list of node ids: the owner invites those first.
+  ['CONTEXT_GRAPH_NODE_LIST_INCOMPLETE', 409],
   ['KA_SHARE_INVENTORY_SIGNER_UNAVAILABLE', 422],
   ['KA_SLOT_ALREADY_CLAIMED', 409],
   ['KA_RESERVED_ID_MISMATCH', 409],
@@ -277,6 +279,11 @@ export function respondAssertionCodeError(res: RequestContext["res"], e: any): b
 /** Only the refusal of a write into a sub-graph this node does not know: the 400 that says to create it, or the 503 above. */
 export function respondSubGraphRefusal(res: RequestContext["res"], e: any): boolean {
   return (e?.code === SUB_GRAPH_NOT_FOUND_CODE || e?.code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE) && respondAssertionCodeError(res, e);
+}
+
+/** Only the share or publish that waits for the nodes of members on the graph's list. A publish raises it before anything is sent. */
+export function respondNodeListIncomplete(res: RequestContext["res"], e: any): boolean {
+  return e?.code === 'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE' && respondAssertionCodeError(res, e);
 }
 
 /**
