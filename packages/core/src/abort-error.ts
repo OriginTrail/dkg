@@ -2,9 +2,8 @@
 export function asAbortError(reason: unknown): Error {
   if (reason instanceof Error) {
     if (reason.name === 'AbortError') return reason;
-    const err = new Error(reason.message || 'aborted');
+    const err = new Error(reason.message || 'aborted', { cause: reason });
     err.name = 'AbortError';
-    (err as Error & { cause?: unknown }).cause = reason;
     return err;
   }
   const err = new Error(typeof reason === 'string' ? reason : 'aborted');

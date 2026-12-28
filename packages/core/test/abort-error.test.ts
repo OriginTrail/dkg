@@ -13,7 +13,7 @@ describe('the reason of a cancelled signal as an error', () => {
     ['a text', 'the peer has gone', 'the peer has gone'],
     ['anything else', { code: 7 }, 'aborted'],
   ])('makes an AbortError of %s', (_name, reason, message) => {
-    const error = asAbortError(reason) as Error & { cause?: unknown };
+    const error = asAbortError(reason);
     expect(error).toMatchObject({ name: 'AbortError', message });
     expect(error.cause).toBe(reason instanceof Error ? reason : undefined);
   });
