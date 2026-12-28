@@ -1463,8 +1463,7 @@ export class ApiClient {
 
   /** @deprecated Use addAgent instead. */
   async inviteToContextGraph(contextGraphId: string, peerId: string): Promise<{
-    invited: string;
-    contextGraphId: string;
+    invited: string; contextGraphId: string; nodeListed?: boolean; hint?: string;
   }> {
     return this.post('/api/context-graph/invite', { contextGraphId, peerId });
   }

@@ -79,7 +79,9 @@ export function buildContextGraphTools(ctx: DkgToolHost): OpenClawTool[] {
         'Invite a peer to a context graph using their peer ID. For "share this project with my friend" ' +
         'requests, this is the primary user-facing deliverable because it returns a ready-to-share invite code ' +
         'that the friend can paste into Join. Use this when you have a peer ID but not the friend\'s agent ' +
-        'address, or alongside `dkg_participant_add` when you have both identifiers for a private project.',
+        'address, or alongside `dkg_participant_add` when you have both identifiers for a private project. ' +
+        'In a private project the friend becomes a member by joining with the code or by `dkg_participant_add`: ' +
+        '`nodeListed: false` in the result says so, and `hint` names the next step.',
       parameters: {
         type: 'object',
         properties: {

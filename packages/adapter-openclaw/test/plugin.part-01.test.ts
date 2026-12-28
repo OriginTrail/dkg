@@ -812,6 +812,15 @@ describe("DkgNodePlugin", () => {
     });
 
 
+    it('dkg_context_graph_invite hands on what the node says about its list, together with the invite code', async () => {
+      const hint = 'Send its user the invite code.';
+      const { byName } = setupPluginWithFetch({ invited: '12D3KooWfriend', contextGraphId: 'ctx', nodeListed: false, hint });
+      const result = await byName.get('dkg_context_graph_invite')!.execute('tc', { context_graph_id: 'ctx', peer_id: '12D3KooWfriend' });
+      expect(JSON.parse(result.content[0].text)).toMatchObject({ nodeListed: false, hint, inviteCode: expect.stringMatching(/^ctx/) });
+      expect(byName.get('dkg_context_graph_invite')!.description).toContain('`nodeListed: false`');
+    });
+
+
     it('dkg_participant_add forwards snake_case → camelCase body', async () => {
       const { fetchMock, byName } = setupPluginWithFetch({ ok: true, contextGraphId: 'ctx', agentAddress: '0xabc' });
       await byName.get('dkg_participant_add')!.execute('tc', {

@@ -11,6 +11,7 @@ import { classifyContextGraphRegistrationFailure, CONTEXT_GRAPH_AUTHORITY_RPC_SI
 import { ethers } from 'ethers';
 import { assertMayStartContextGraph, assertNewContextGraphNameFree } from './context-graph-names.js';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
+import { keepsMembersByWalletAlone, type UnlistedNodeInvitation } from './node-invitation.js';
 import { replaceContextGraphMetadataFact } from './context-graph-metadata-fact.js';
 import { addExternalAuthorCuratorAsParticipant, isExternalAuthorCurator, isNodeHeldCurator } from './external-author-curator.js';
 import { heldAuthorSigner } from './author-signer.js';
@@ -1429,10 +1430,10 @@ export class ContextGraphMethods extends DKGAgentBase {
   }
 
   /**
-   * Invite a peer to join an existing context graph.
-   * Adds the peer to the local allowlist in `_meta`.
+   * Invite a peer to join an existing context graph. Adds the peer to the local
+   * allowlist in `_meta`; which graphs stay without one: `node-invitation.ts`.
    */
-  async inviteToContextGraph(this: DKGAgent, contextGraphId: string, peerId: string, callerAgentAddress?: string): Promise<void> {
+  async inviteToContextGraph(this: DKGAgent, contextGraphId: string, peerId: string, callerAgentAddress?: string): Promise<UnlistedNodeInvitation | undefined> {
     const ctx = createOperationContext('system');
 
     // Validate peer ID format (libp2p Ed25519 base58btc, e.g. 12D3KooW…)
@@ -1457,22 +1458,19 @@ export class ContextGraphMethods extends DKGAgentBase {
 
     const cgMetaGraph = contextGraphMetaGraphUri(contextGraphId);
     const contextGraphUri = `did:dkg:context-graph:${contextGraphId}`;
-    const escapedPeerId = escapeSparqlLiteral(peerId);
+    const allowedPeerQuad = (peer: string): Quad => ({
+      subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_ALLOWED_PEER, object: `"${escapeSparqlLiteral(peer)}"`, graph: cgMetaGraph,
+    });
 
     const existingAllowlist = await this.getContextGraphAllowedPeers(contextGraphId);
-    const quadsToInsert: Quad[] = [];
-
+    const startsAllowlist = !existingAllowlist?.length;
+    if (startsAllowlist && await keepsMembersByWalletAlone(this, contextGraphId)) {
+      this.log.info(ctx, `Invited peer ${peerId} to context graph "${contextGraphId}", whose members are its agent addresses: no peer allowlist is started`);
+      return { nodeListed: false };
+    }
     // If this is the first allowlist entry (CG was open), also add our own
     // peer ID so the curator doesn't lock themselves out.
-    if (existingAllowlist === null || existingAllowlist.length === 0) {
-      const curatorPeerId = escapeSparqlLiteral(this.peerId);
-      quadsToInsert.push({
-        subject: contextGraphUri,
-        predicate: DKG_ONTOLOGY.DKG_ALLOWED_PEER,
-        object: `"${curatorPeerId}"`,
-        graph: cgMetaGraph,
-      });
-    }
+    const quadsToInsert = startsAllowlist ? [allowedPeerQuad(this.peerId)] : [];
 
     // Skip if already in the allowlist (idempotent).
     //
@@ -1491,15 +1489,10 @@ export class ContextGraphMethods extends DKGAgentBase {
         source: 'allowed-peer',
       });
       this.log.info(ctx, `Peer ${peerId} already in allowlist for "${contextGraphId}" — skipping`);
-      return;
+      return undefined;
     }
 
-    quadsToInsert.push({
-      subject: contextGraphUri,
-      predicate: DKG_ONTOLOGY.DKG_ALLOWED_PEER,
-      object: `"${escapedPeerId}"`,
-      graph: cgMetaGraph,
-    });
+    quadsToInsert.push(allowedPeerQuad(peerId));
 
     await this.store.insert(quadsToInsert);
     this.invalidateListContextGraphsCache();
@@ -1521,7 +1514,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // record of persisted state.
     await this.warnIfAllowlistWriteOnPublicCg(contextGraphId, ctx, 'inviteToContextGraph (peer)');
 
-    if (existingAllowlist === null || existingAllowlist.length === 0) {
+    if (startsAllowlist) {
       this.upsertContextGraphMember({
         contextGraphId,
         principalType: 'node',
@@ -1545,6 +1538,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // authenticated sync protocol, not unauthenticated gossip.
 
     this.log.info(ctx, `Invited peer ${peerId} to context graph "${contextGraphId}"`);
+    return undefined;
   }
 
   /**
