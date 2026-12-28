@@ -488,7 +488,7 @@ export interface FinalizedChainProofSnapshot {
 export interface KAUpdateVerification {
   knowledgeAssetsContract?: string; // Storage which emitted the verified V10 event.
   verified: boolean;
-  receiptPending?: boolean; // Only beside `verified: false`: no endpoint shows a receipt of this transaction yet.
+  receiptPending?: boolean; // Only beside `verified: false`: no endpoint shows this transaction's receipt, or its block, yet.
   onChainMerkleRoot?: Uint8Array; // The root stored on-chain for this batch (from KnowledgeBatchUpdated event).
   /** The block number and the canonical block hash of the on-chain update transaction. */
   blockNumber?: number;

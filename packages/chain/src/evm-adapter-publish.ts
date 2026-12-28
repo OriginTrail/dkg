@@ -1,3 +1,4 @@
+import { isEvmBlockUnavailableError } from './evm-error-text.js';
 import { decodeV9UpdateReceiptLog, decodeV10UpdateReceiptLog, type UpdateReceiptFacts } from './update-receipt-facts.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -472,7 +473,8 @@ export class PublishMethods extends EVMChainAdapterBase {
         // A latest-state fallback can authenticate a historical receipt with
         // a different publisher/root after a later update. V10 verification
         // therefore fails closed when the receipt-block view is unavailable.
-        return { verified: false };
+        // An endpoint that has the receipt but not its block yet is only behind.
+        return isEvmBlockUnavailableError(error) ? { verified: false, receiptPending: true } : { verified: false };
       }
     }
     if (
