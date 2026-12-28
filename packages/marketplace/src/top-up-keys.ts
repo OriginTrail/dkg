@@ -23,7 +23,7 @@
  *   kept key names goes into no other addition (`planAdditionOf`).
  */
 import { randomUUID } from 'node:crypto';
-import { enrichEvmError, isSurelyNotSent } from '@origintrail-official/dkg-chain';
+import { enrichEvmError, isSurelyNotSent, type SubscriptionTopUp } from '@origintrail-official/dkg-chain';
 import type { AutoTopUps } from './auto-top-up.js';
 import { serviceToWire, type PlannedService, type PlannedServiceWire } from './plan.js';
 
@@ -70,6 +70,9 @@ export function applyTopUp(keys: Map<string, TopUpKey>, r: TopUpRecord): void {
     if (kept) kept.done = { txHash: r.txHash, blockNumber: r.blockNumber, ...(r.cost !== undefined ? { cost: r.cost } : {}) };
   }
 }
+
+/** A top-up's answer as its record keeps it. */
+export const doneOf = (sent: SubscriptionTopUp): TopUpDone => ({ txHash: sent.hash, blockNumber: sent.blockNumber, cost: sent.cost.toString() });
 
 /** A key's records as a journal rewritten without the ended epochs keeps them: sent, then its answer; or closed. */
 export function recordsOf(key: string, k: TopUpKey): TopUpRecord[] {

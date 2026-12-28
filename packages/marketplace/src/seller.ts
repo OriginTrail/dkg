@@ -99,8 +99,8 @@ import { inputUnitsBound } from './seller-bounds.js';
 import { CallServices, type CallServeAnswer, type SellerCallService, type SellerCallSetting } from './seller-call.js';
 import { answerOf, minBig, resultOf } from './seller-results.js';
 import { ServingCalls } from './seller-serving.js';
+import { expiresTooSoon, outlastsBuyer, timeoutOf } from './seller-time.js';
 import {
-  PEER_LIMITS,
   WireError,
   callBodyFromWire,
   inferenceBodyFromWire,
@@ -121,18 +121,6 @@ import {
 
 /** New calls stop this long before an epoch ends. */
 export const DEFAULT_STOP_SERVING_SECONDS = 180;
-/** The longest a service's backend takes to answer, when its settings name no time limit. */
-export const DEFAULT_BACKEND_TIMEOUT_MS = 60_000;
-/**
- * The longest time limit a model's backend may have: ten seconds inside the buyer gateway's wait for an answer
- * (`PEER_LIMITS.serveTimeoutMs`). A slower answer reaches a buyer that has stopped waiting, which still pays for it.
- * A call service's is `MAX_CALL_TIMEOUT_MS` (seller-call.ts).
- */
-export const MAX_BACKEND_TIMEOUT_MS = PEER_LIMITS.serveTimeoutMs - 10_000;
-/** How long a service's backend may take, in ms. */
-const timeoutOf = (s: SellerService | SellerCallService): number => ('connector' in s ? s.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS : s.timeoutMs);
-/** What a call needs after its backend answers, before its request expires or its buyer stops waiting: the chain's time, the receipt signed and stored. */
-const RECEIPT_SECONDS = 5;
 /** Calls whose backend ran but gave nothing to sign, kept so a repeat does not run it again: the newest this many. */
 const FAILED_CALLS_KEPT = 10_000;
 /** Subscriptions kept from chain reads, found or missing, and their budgets: the most recently read this many. */
@@ -511,7 +499,7 @@ export class Seller {
     if (!signer) return refusal('BadSignature');
     // 3. Not issued in the future, and not expiring before the backend's longest answer and the receipt after it.
     if (request.issuedAt > times.now) return refusal('NotYetValid');
-    if (this.expiresTooSoon(service, request, times.now)) return refusal('Expired');
+    if (expiresTooSoon(service, request, times.now)) return refusal('Expired');
     // 4. A subscription of this epoch, whose session key signed the call, and that funds the service under its price cap.
     const entry = this.subscriptionEntry(request.subscriptionId, from);
     if (!entry) return refusal('Unavailable');
@@ -545,8 +533,8 @@ export class Seller {
         if (!covered) return refusal('BudgetExhausted');
         // 4 again, by the time the calls before it took, on this host's clock. A model's call is refused too when its buyer
         // may have stopped waiting by the time its receipt is stored: it would pay for no answer. A call service checks that itself.
-        const inTime = () => !this.expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000));
-        if (!inTime() || (model && Date.now() - startedAt + timeoutOf(model) + RECEIPT_SECONDS * 1_000 > PEER_LIMITS.serveTimeoutMs)) return refusal('Expired');
+        const inTime = () => !expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000));
+        if (!inTime() || (model && outlastsBuyer(model, startedAt))) return refusal('Expired');
         // 8. Units for an answer: a call service's call is one unit; a model's, more than the most its input could take.
         const unitCap = minBig(request.maxUnits, request.maxValueWei / request.pricePerUnit);
         if (definition) {
@@ -773,11 +761,6 @@ export class Seller {
     return this.backends.get(service.serviceId.toLowerCase())!;
   }
 
-  /** Whether `request` expires before the service's backend could answer and its receipt be signed, at chain time `now`. */
-  private expiresTooSoon(service: SellerService | SellerCallService, request: ServiceRequest, now: number): boolean {
-    return request.expiry - now < Math.ceil(timeoutOf(service) / 1_000) + RECEIPT_SECONDS;
-  }
-
   private serviceOf(serviceId: string): SellerService | SellerCallService {
     const service = this.services.get(serviceId.toLowerCase()) ?? this.calls.services.get(serviceId.toLowerCase());
     if (!service) throw new Error(`this node sells no service ${serviceId}`);
@@ -802,4 +785,5 @@ export class Seller {
 }
 
 export { cutTo, receiptSignerOf } from './seller-results.js';
+export { DEFAULT_BACKEND_TIMEOUT_MS, MAX_BACKEND_TIMEOUT_MS } from './seller-time.js';
 export type { EpochTimes };
