@@ -61,13 +61,15 @@ def memory_row_ranker(words: List[str], texts: List[str]) -> Callable[[str, floa
     """Ranks a row by the words it contains, as ``(rank, matched words)``.
 
     A word counts for more the fewer of all the rows handed over (``texts``)
-    contain it.
+    contain it. Its weight is squared, so that several words which half of the
+    rows have don't outweigh a rare one.
     """
     every = [text.lower() for text in texts]
-    weights = [
+    plain = [
         max(1e-6, math.log((len(every) + 1) / (sum(word in text for text in every) + 0.5)))
         for word in words
     ]
+    weights = [weight * weight for weight in plain]
 
     def rank(text: str, trust_weight: float) -> Tuple[float, int]:
         lower = text.lower()

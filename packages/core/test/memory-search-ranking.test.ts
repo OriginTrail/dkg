@@ -44,19 +44,4 @@ describe('addUnseenMemoryRows', () => {
     await addUnseenMemoryRows(['lantern'], read, text, async () => { throw new Error('no answer'); });
     expect(read[0].bindings).toHaveLength(200);
   });
-
-  it('stops waiting, and ignores what comes later', async () => {
-    const read = layers();
-    let answer!: (rows: string[]) => void;
-    await addUnseenMemoryRows(['lantern'], read, text, () => new Promise<string[]>((resolve) => { answer = resolve; }), 20);
-    answer(['the lantern']);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(read[0].bindings).toHaveLength(200);
-  });
-
-  it('asks nothing when there is no time left', async () => {
-    const ask = vi.fn(async () => []);
-    await addUnseenMemoryRows(['lantern'], layers(), text, ask, 0);
-    expect(ask).not.toHaveBeenCalled();
-  });
 });

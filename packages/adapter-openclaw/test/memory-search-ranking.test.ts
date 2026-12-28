@@ -53,6 +53,13 @@ describe('memory search order and second round', () => {
     expect(query).toHaveBeenCalledTimes(3);
   });
 
+  it.each([4, 10, 13, 25])('puts the fact first after %i earlier questions whose answers share a word with it', async (count) => {
+    const talk = Array.from({ length: count }, (_, i) => [`What do you know about topic${i}?`, `I cannot tell you anything on topic${i}.`]).flat();
+    const { manager } = managerFor(drafts([...talk, FACT]));
+    const hits = await manager.searchNarrow(QUESTION, { caller: 'hook' });
+    expect(hits[0].snippet).toBe(FACT);
+  });
+
   it('finds the fact by its name among 20,000 rows of everyday words', async () => {
     const store = new OxigraphStore();
     try {
@@ -101,33 +108,10 @@ describe('memory search order and second round', () => {
     expect(query).toHaveBeenCalledTimes(4);
   });
 
-  describe('automatic recall', () => {
-    const rows = drafts([...earlier(250), FACT]);
-
-    it('answers with the rows of the first round when the second one is slow', async () => {
-      vi.spyOn(performance, 'now').mockReturnValue(1_000);
-      const { manager, query } = managerFor((sparql, layer) =>
-        secondRound(sparql) ? new Promise(() => {}) : rows(sparql, layer));
-      const startedAt = Date.now();
-      const hits = await manager.searchNarrow(QUESTION, { caller: 'hook' });
-      expect(Date.now() - startedAt).toBeLessThan(1_500);
-      expect(query).toHaveBeenCalledTimes(4);
-      expect(hits).toHaveLength(5);
-    }, 3_000);
-
-    it('takes what a quick second round brings', async () => {
-      vi.spyOn(performance, 'now').mockReturnValue(1_000);
-      const { manager, query } = managerFor(rows);
-      const hits = await manager.searchNarrow(QUESTION, { caller: 'hook' });
-      expect(query).toHaveBeenCalledTimes(4);
-      expect(hits[0].snippet).toBe(FACT);
-    });
-
-    it('does not ask a second time after a first round of 60 ms or more', async () => {
-      vi.spyOn(performance, 'now').mockReturnValueOnce(1_000).mockReturnValue(1_060);
-      const { manager, query } = managerFor(rows);
-      await manager.searchNarrow(QUESTION, { caller: 'hook' });
-      expect(query).toHaveBeenCalledTimes(3);
-    });
+  it('asks nothing a second time for the automatic recall before a message', async () => {
+    const { manager, query } = managerFor(drafts([...earlier(250), FACT]));
+    const hits = await manager.searchNarrow(QUESTION, { caller: 'hook' });
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(hits).toHaveLength(5);
   });
 });

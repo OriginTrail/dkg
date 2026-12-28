@@ -46,12 +46,16 @@ export const compareMemoryRanks = (a: MemoryRowRank, b: MemoryRowRank): number =
 
 /**
  * Ranks a row by the words it contains. A word counts for more the fewer of all
- * the rows that were handed over (`texts`) contain it.
+ * the rows that were handed over (`texts`) contain it. Its weight is squared, so
+ * that several words which half of the rows have don't outweigh a rare one.
  */
 export function memoryRowRanker(words: string[], texts: string[]): (text: string, trustWeight: number) => MemoryRowRank {
   const all = texts.map((text) => text.toLowerCase());
-  const weights = words.map((word) =>
-    Math.max(1e-6, Math.log((all.length + 1) / (all.filter((text) => text.includes(word)).length + 0.5))));
+  const weights = words.map((word) => {
+    const rows = all.filter((text) => text.includes(word)).length;
+    const weight = Math.max(1e-6, Math.log((all.length + 1) / (rows + 0.5)));
+    return weight * weight;
+  });
   return (text, trustWeight) => {
     const lower = text.toLowerCase();
     let rank = 0;
@@ -80,32 +84,24 @@ export function unseenMemoryWords(words: string[], layers: string[][]): string[]
 
 /**
  * The second round: asks each full layer for the unseen words and adds what it
- * answers to its rows. A question that fails, or is not answered within `waitMs`,
- * adds nothing; with `waitMs` of zero or less nothing is asked.
+ * answers to its rows. A question that fails adds nothing. Each one goes over a
+ * whole layer, so it is for a search somebody asked for, not for one before
+ * every message.
  */
 export async function addUnseenMemoryRows<Row, Layer extends { bindings: Row[] }>(
   words: string[],
   layers: Layer[],
   textOf: (row: Row) => string,
   ask: (layer: Layer, unseen: string[]) => Promise<Row[]>,
-  waitMs?: number,
 ): Promise<void> {
   const unseen = unseenMemoryWords(words, layers.map((layer) => layer.bindings.map(textOf)));
-  if (unseen.length === 0 || (waitMs !== undefined && waitMs <= 0)) return;
-  let waiting = true;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (unseen.length === 0) return;
   const full = layers.filter((layer) => layer.bindings.length >= MEMORY_SEARCH_CANDIDATES);
-  const asked = Promise.all(full.map(async (layer) => {
+  await Promise.all(full.map(async (layer) => {
     try {
-      const rows = await ask(layer, unseen);
-      if (waiting) layer.bindings = layer.bindings.concat(rows);
+      layer.bindings = layer.bindings.concat(await ask(layer, unseen));
     } catch {
       // What the first round brought stands.
     }
   }));
-  await (waitMs === undefined
-    ? asked
-    : Promise.race([asked, new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMs); })]));
-  waiting = false;
-  clearTimeout(timer);
 }

@@ -171,7 +171,6 @@ export class DkgMemorySearchManager implements MemorySearchManager {
 
   /** `search`, and the layers that could not be read: for the tool, which names them. */
   async runSearch(query: string, options?: MemorySearchOptions): Promise<MemorySearchOutcome> {
-    const startedAt = performance.now();
     // B37: how many hits come back. `Math.floor` after the clamp keeps a
     // fractional caller intent ("give me roughly 2-3 results") a whole number.
     // Each layer hands over `MEMORY_SEARCH_CANDIDATES` rows to choose from.
@@ -297,13 +296,13 @@ export class DkgMemorySearchManager implements MemorySearchManager {
 
     if (!settled.some(result => result.succeeded)) throw new Error(`All memory query layers failed; recall is unavailable. ${settled[0].plan.layer}: ${errorMessage(settled[0].error)}`);
 
-    // Words no row had are asked for once more. The automatic recall waits 250 ms for
-    // all of it: it asks only after a quick first round, and not beyond 150 ms.
-    const spent = performance.now() - startedAt;
+    // Words no row had are asked for once more. That goes over whole layers, so the
+    // automatic recall, which runs before every message, does without it.
     const rowText = (binding: any) => bindingValue(binding.text) ?? '';
-    await addUnseenMemoryRows(keywords, settled, rowText,
-      (layer, unseen) => ask(layer.plan, recallSparql(unseen, MEMORY_SEARCH_SECOND_ROWS)),
-      options?.caller !== 'hook' ? undefined : spent < 60 ? 150 - spent : 0);
+    if (options?.caller !== 'hook') {
+      await addUnseenMemoryRows(keywords, settled, rowText,
+        (layer, unseen) => ask(layer.plan, recallSparql(unseen, MEMORY_SEARCH_SECOND_ROWS)));
+    }
 
     // Record the layer counts so a failed recall remains distinguishable from an empty one.
     const totalRawHits = settled.reduce((n, s) => n + s.bindings.length, 0);
