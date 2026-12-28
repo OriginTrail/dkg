@@ -582,8 +582,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     const finalizationTopic = contextGraphFinalizationTopic(contextGraphId);
     this.gossip.subscribe(finalizationTopic);
     this.gossip.onMessage(finalizationTopic, async (_topic, data, from) => {
-      const fh = this.getOrCreateFinalizationHandler();
-      await fh.handleFinalizationMessage(data, contextGraphId, from);
+      await this.getOrCreateFinalizationHandler().handleFinalizationMessage(data, contextGraphId, from);
     });
 
     return subscription;
@@ -2154,6 +2153,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
               );
             }
           },
+          onVersionConfirmed: version => this.onVersionConfirmed(version),
           runtime: this.finalizationRuntime,
         },
       );

@@ -231,6 +231,7 @@ async function captureGraphScopedStore(
     persistContextGraphSyncStateStrict: vi.fn(),
     processDurableBatchInWorker: async () => ({}),
     insertSyncedQuadsAndInvalidateListCache: async () => {},
+    onVersionConfirmed: () => {},
     syncCheckpoints: new Map(),
     oversizeTombstoneLog: { record: () => {} },
     invalidateListContextGraphsCache: vi.fn(),
@@ -1656,9 +1657,10 @@ describe('durable sync lifecycle chain binding', () => {
       });
       const retireLegacySwmAfterVerifiedVmTwin = vi.fn(async () => {});
       const warnings = vi.fn();
+      const onVersionConfirmed = vi.fn();
       const storeGraphScopedAsset = await captureGraphScopedStore(chain, warnings, {
         onAgentLike: (value) => {
-          value.retireLegacySwmAfterVerifiedVmTwin = retireLegacySwmAfterVerifiedVmTwin;
+          Object.assign(value, { retireLegacySwmAfterVerifiedVmTwin, onVersionConfirmed });
         },
       });
 
@@ -1673,6 +1675,9 @@ describe('durable sync lifecycle chain binding', () => {
         assertionVersion: 2n,
         subGraphName,
       });
+      // The author's record may follow only once the shared copy is gone.
+      expect(onVersionConfirmed).toHaveBeenCalledExactlyOnceWith({ contextGraphId, ual });
+      expect(onVersionConfirmed).toHaveBeenCalledAfter(retireLegacySwmAfterVerifiedVmTwin);
       expect(warnings).not.toHaveBeenCalled();
     },
   );
