@@ -29,6 +29,7 @@ import {
 } from '@origintrail-official/dkg-core';
 
 import { rememberBounded } from './bounded-map.js';
+import { connectedPeersCoresFirst } from './connected-peers.js';
 import { conflictsWithOwnedContextGraphBinding } from './context-graph-chain-discovery-binding.js';
 import { runBoundedOperation } from './bounded-operation.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
@@ -36,7 +37,7 @@ import { isUnrecordedNameHashRow } from './context-graph-claim-proof.js';
 import {
   captureInactiveContextGraphNamePredecessor,
   retireCommittedContextGraphNamePredecessors,
-  persistedContextGraphIdAliases,
+  persistedContextGraphIdAliases, type PersistedNameBinding,
 } from './context-graph-persisted-name-aliases.js';
 export { partitionSupersededContextGraphNamePlaceholders } from './context-graph-persisted-name-aliases.js';
 import {
@@ -68,7 +69,7 @@ import {
   type ContextGraphSubscriptionPersistenceProjection,
 } from './context-graph-subscription-policy.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import type { ContextGraphSub, ContextGraphSubscriptionRecord } from './dkg-agent-types.js';
+import type { ContextGraphSub } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { MemorySyncCheckpointStore } from './sync/checkpoint/state.js';
@@ -468,7 +469,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
   /** Replace snapshot-owned aliases from the complete durable row snapshot. */
   recordPersistedContextGraphIdAliases(
     this: DKGAgent,
-    rows: readonly Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainHash' | 'onChainId'>[],
+    rows: readonly PersistedNameBinding[],
   ): void {
     const aliases = stateOf(this).persistedAliases;
     aliases.clear();
@@ -694,7 +695,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     generation: number,
     revision: number | undefined,
     persistence: ContextGraphSubscriptionPersistenceProjection,
-    retired?: Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>,
+    retired?: PersistedNameBinding,
   ): Promise<void> {
     try {
       const store = this.config.contextGraphSubscriptionStore;
@@ -808,15 +809,9 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
     return [];
   }
 
-  /** Connected peers not known to be rejected; cores first (they sync the ontology). */
+  /** Connected peers to ask for a name; cores first, because they sync the ontology. */
   contextGraphNameResolutionPeers(this: DKGAgent): readonly string[] {
-    const libp2p = this.node.libp2p;
-    const connected = new Set(libp2p.getPeers().map((peer) => peer.toString()));
-    connected.delete(libp2p.peerId.toString());
-    const coordinator = this.networkAdmissionCoordinator;
-    const peers = [...connected].filter((peerId) => coordinator === undefined || !coordinator.isRejectedPeer(peerId));
-    const isCore = (peerId: string) => this.peerCapabilityRegistry?.supportsCore(peerId) === true;
-    return peers.sort((a, b) => (Number(isCore(b)) - Number(isCore(a))) || (a < b ? -1 : a > b ? 1 : 0));
+    return connectedPeersCoresFirst(this.node.libp2p, this.networkAdmissionCoordinator, this.peerCapabilityRegistry);
   }
 
   /** From the identify record: true/false (any id of a list), or undefined while identify is pending. */

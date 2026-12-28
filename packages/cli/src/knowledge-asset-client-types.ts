@@ -134,6 +134,8 @@ export interface KnowledgeAssetShareJobView {
     code: string;
     message: string;
     retryable: boolean;
+    /** `SNAPSHOT_STORAGE_CAPACITY` or `DISK_FULL` when the node lacked room. */
+    causeCode?: string;
   };
   reason?: string;
 }

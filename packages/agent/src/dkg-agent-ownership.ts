@@ -371,6 +371,7 @@ import {
   deserializeSwmSenderReceiveState,
   deserializePendingSenderKeyEntry,
 } from './dkg-agent-swm-state.js';
+import { mayDecideJoinRequest } from './requester-join-policy.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 
@@ -626,9 +627,9 @@ export class OwnershipMethods extends DKGAgentBase {
    * Authorise the sender of a join-approved/rejected notification for
    * `(contextGraphId, agentAddress)`. Tries two sources, in order:
    *
-   *   1. The invite-supplied curator persisted with this exact requester
-   *      generation. Persisting it before transport both closes the
-   *      immediate-decision race and survives requester restart.
+   *   1. The peers persisted with this exact requester generation
+   *      (`mayDecideJoinRequest`). Persisting them before transport both closes
+   *      the immediate-decision race and survives requester restart.
    *   2. `joinRequestAcceptedBy` — the legacy in-memory record of peers that
    *      accepted or durably queued this exact request generation.
    *   3. `senderIsContextGraphCurator` — meta-graph curator lookup with
@@ -646,7 +647,7 @@ export class OwnershipMethods extends DKGAgentBase {
     );
     if (
       requesterState?.requestGeneration === requestGeneration &&
-      requesterState.curatorPeerId === senderPeerId
+      mayDecideJoinRequest(requesterState, senderPeerId)
     ) {
       return true;
     }

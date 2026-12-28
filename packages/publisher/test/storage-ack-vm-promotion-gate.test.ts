@@ -671,12 +671,13 @@ describe('StorageACK VM-promotion finality gate', () => {
 
       expect(ack.declineCode).toBe(STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE);
       expect(ack.declineMessage).toContain('awaiting promotion');
-      // The embedding is asked to promote the version the update waits on.
+      // The embedding is asked to promote the version the update waits on, and told who asked.
       expect(h.priorVersions).toEqual([{
         contextGraphId: CG_ID,
         swmGraphId: SWM_GRAPH_ID,
         kaUal: UAL,
         assertionVersion: '1',
+        requestingPeerId: 'publisher-peer',
       }]);
       expect(h.declines.at(-1)?.code).toBe(STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE);
       expect(await head(h.store)).toMatchObject({ assertionVersion: '1' });

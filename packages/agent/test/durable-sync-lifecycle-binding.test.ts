@@ -2287,11 +2287,14 @@ describe('durable sync lifecycle chain binding', () => {
     return { pending, agentLike };
   }
 
-  it('stores a durable asset whose subscription row was stored again with the same binding during authentication', async () => {
-    const captured = { subscribed: true, syncMode: 'always-on', synced: false, onChainId: '14', metaSynced: true };
+  it.each([
     // What a repeated subscribe or a catch-up readiness result stores: the
     // same admission and binding, other readiness bookkeeping.
-    const storedAgain = { ...captured, sharedMemorySynced: false, lastReconciledOrdinal: 3 };
+    ['with other bookkeeping', { sharedMemorySynced: false, lastReconciledOrdinal: 3 }],
+    ['with a first hosting added', { coreHosted: true }],
+  ])('stores a durable asset whose row was stored again %s and the same binding during authentication', async (_what, change) => {
+    const captured = { subscribed: true, syncMode: 'always-on', synced: false, onChainId: '14', metaSynced: true };
+    const storedAgain = { ...captured, ...change };
     mockedMaterialize.mockImplementationOnce(async request => {
       expect(request.isCurrent?.()).toBe(true);
       return { outcome: 'applied', contentAdded: false };
@@ -2331,7 +2334,6 @@ describe('durable sync lifecycle chain binding', () => {
 
   it.each([
     ['is no longer subscribed', (row: Record<string, unknown>) => ({ ...row, subscribed: false })],
-    ['became core-hosted', (row: Record<string, unknown>) => ({ ...row, coreHosted: true })],
     ['changed its lifetime', (row: Record<string, unknown>) => ({ ...row, syncMode: 'on-demand' })],
     ['is bound to another name commitment', (row: Record<string, unknown>) => ({ ...row, onChainHash: `0x${'ab'.repeat(32)}` })],
     ['lost its metadata proof', (row: Record<string, unknown>) => ({ ...row, metaSynced: false })],
@@ -2543,7 +2545,7 @@ describe('agent composition of the owner requests', () => {
   async function request(disposition: 'found' | 'incomplete', complete: boolean) {
     const node = { stopSignal: new AbortController().signal };
     const exact = vi.fn(async (_request: AgentExactRecoveryRequest) => ({ disposition, result: { ...createIncompleteDurableSyncResult(), complete } }));
-    const { executeExactSlice } = await dependenciesOf({ node, runGraphOwnedExactRecovery: exact });
+    const { executeExactSlice } = await dependenciesOf({ node, config: { durableSyncEnabled: true }, runGraphOwnedExactRecovery: exact });
     return { execute: executeExactSlice!, exact, node, admission: new DurableSyncAdmissionBoundary() };
   }
   it('forwards the current shutdown signal, the timeout and the runner\'s own admission boundary on each call', async () => {

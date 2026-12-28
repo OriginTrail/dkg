@@ -7,7 +7,6 @@
  * 2. Two-layer context graph publish (participant sigs): refused by the publishing agent,
  *    because it exists only without a per-KA scope
  * 3. Negative: insufficient receiver signatures → publish rejected
- * 4. Edge node as context graph participant
  */
 import { describe, it, expect, afterAll, beforeAll } from 'vitest';
 import { makeTestKaNumberAllocator } from "./_helpers/ka-allocator.js";
@@ -52,6 +51,7 @@ describe('E2E: ContextGraph publish with receiver signature collection', () => {
   let nodeB: PublishProtocolAgent;
   let nodeC: PublishProtocolAgent;
   let describeSnapshot: string | undefined;
+  let published: Awaited<ReturnType<PublishProtocolAgent['publishFromFinalizedAssertion']>>;
 
   beforeAll(async () => {
     describeSnapshot = await takeSnapshot();
@@ -92,10 +92,6 @@ describe('E2E: ContextGraph publish with receiver signature collection', () => {
       skills: [],
       chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC1_OP),
       nodeRole: 'core',
-      // This suite owns GossipSub/finalization behavior. Receiver startup
-      // catch-up can add the same logical rows from the per-KA VM graph; the
-      // read-both bag-semantics issue is tracked separately in #1270.
-      syncOnConnectEnabled: false,
     });
     nodeC = await createPublishProtocolAgent({
       kaNumberAllocator: makeTestKaNumberAllocator(),
@@ -104,7 +100,6 @@ describe('E2E: ContextGraph publish with receiver signature collection', () => {
       skills: [],
       chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC2_OP),
       nodeRole: 'core',
-      syncOnConnectEnabled: false,
     });
 
     await nodeA.start();
@@ -176,6 +171,7 @@ describe('E2E: ContextGraph publish with receiver signature collection', () => {
     expect(result.ual).toBeDefined();
     expect(result.onChainResult).toBeDefined();
     expect(result.onChainResult!.batchId).toBeGreaterThan(0n);
+    published = result;
 
     // A has data in the data graph
     const aData = await nodeA.query(
@@ -207,18 +203,17 @@ describe('E2E: ContextGraph publish with receiver signature collection', () => {
     expect(cBindings.length).toBe(1);
   }, 30_000);
 
-  it('on-chain V10 publish emits KCCreated event with publisher address', async () => {
-    const events: Array<{ type: string; data: Record<string, unknown> }> = [];
-    for await (const event of chainA.listenForEvents({
-      eventTypes: ['KCCreated'],
-    })) {
-      events.push(event);
-      break;
+  it('on-chain V10 publish emits one KCCreated event with its asset id and publisher address', async () => {
+    const { batchId, txHash } = published.onChainResult!;
+    const events: Array<Record<string, unknown>> = [];
+    for await (const event of chainA.listenForEvents({ eventTypes: ['KCCreated'] })) {
+      // Other files publish on the same chain.
+      if (event.data.kaId === batchId.toString()) events.push(event.data);
     }
 
-    expect(events.length).toBeGreaterThanOrEqual(1);
-    const publishEvent = events[events.length - 1];
-    expect(publishEvent.data.publisherAddress).toMatch(/^0x[0-9a-fA-F]{40}$/);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ txHash });
+    expect(String(events[0].publisherAddress).toLowerCase()).toBe(nodeA.getDefaultAgentAddress()!.toLowerCase());
   }, 10_000);
 
 });
@@ -248,10 +243,8 @@ describe('E2E: Design B — multi-entity file publishes as one KA, ACKed cross-n
 
   it('bootstraps 3 agents and a context graph', async () => {
     nodeA = await createPublishProtocolAgent({ kaNumberAllocator: makeTestKaNumberAllocator(), name: 'DBMultiA', listenPort: 0, skills: [], chainAdapter: chainA, nodeRole: 'core' });
-    // Keep receiver startup catch-up out of this GossipSub/finalization canary;
-    // duplicate logical rows across VM layouts are tracked separately in #1270.
-    nodeB = await createPublishProtocolAgent({ kaNumberAllocator: makeTestKaNumberAllocator(), name: 'DBMultiB', listenPort: 0, skills: [], chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC1_OP), nodeRole: 'core', syncOnConnectEnabled: false });
-    nodeC = await createPublishProtocolAgent({ kaNumberAllocator: makeTestKaNumberAllocator(), name: 'DBMultiC', listenPort: 0, skills: [], chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC2_OP), nodeRole: 'core', syncOnConnectEnabled: false });
+    nodeB = await createPublishProtocolAgent({ kaNumberAllocator: makeTestKaNumberAllocator(), name: 'DBMultiB', listenPort: 0, skills: [], chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC1_OP), nodeRole: 'core' });
+    nodeC = await createPublishProtocolAgent({ kaNumberAllocator: makeTestKaNumberAllocator(), name: 'DBMultiC', listenPort: 0, skills: [], chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC2_OP), nodeRole: 'core' });
 
     await nodeA.start();
     await nodeB.start();
@@ -401,7 +394,18 @@ describe('E2E: Context graph publish with receiver + participant signatures', ()
     await stageRootlessAssertion(nodeA, CONTEXT_GRAPH, 'context-protocol-entity', [
       { subject: ENTITY_2, predicate: 'http://schema.org/name', object: '"Context Protocol Entity"' },
     ]);
-    await sleep(5000);
+    /** Every graph of the node's store that holds the entity's name. */
+    const heldIn = async (node: PublishProtocolAgent) => {
+      const result = await node.store.query(
+        `SELECT DISTINCT ?g WHERE { GRAPH ?g { <${ENTITY_2}> <http://schema.org/name> ?name } }`,
+      );
+      return result.type === 'bindings' ? result.bindings.map((row) => String(row['g'])) : [];
+    };
+    for (const [label, node] of [['A', nodeA], ['B', nodeB]] as const) {
+      await expect.poll(() => heldIn(node), {
+        timeout: 15_000, message: `the graphs of node ${label} that hold the shared entity`,
+      }).toContainEqual(expect.stringContaining('/_shared_memory'));
+    }
 
     const outcome = await nodeA.publishFromSharedMemory(
       CONTEXT_GRAPH,
@@ -422,22 +426,13 @@ describe('E2E: Context graph publish with receiver + participant signatures', ()
 
     expect(outcome.status).not.toBe('confirmed');
     expect(outcome.error).toContain('Legacy root-scoped Knowledge Assets are read-only');
-    const ctxDataGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/context/${contextGraphId}`;
+    // Found where it was shared (above) and in no published graph: not the
+    // context graph's own, not its data graph, not a per-asset one.
+    const published = new RegExp(`/context/|/_verifiable_memory/|^did:dkg:context-graph:${CONTEXT_GRAPH}$`);
     for (const node of [nodeA, nodeB]) {
-      const data = await node.query(
-        `SELECT ?name WHERE { GRAPH <${ctxDataGraph}> { <${ENTITY_2}> <http://schema.org/name> ?name } }`,
-      );
-      expect(data.bindings.length).toBe(0);
+      expect((await heldIn(node)).filter((graph) => published.test(graph))).toEqual([]);
     }
-  }, 40_000);
-
-  it('context graph data is NOT in contextGraph data graph', async () => {
-    const aContextGraphData = await nodeA.query(
-      `SELECT ?name WHERE { <${ENTITY_2}> <http://schema.org/name> ?name }`,
-      CONTEXT_GRAPH,
-    );
-    expect(aContextGraphData.bindings.length).toBe(0);
-  }, 5_000);
+  }, 60_000);
 });
 
 // ========================================================================
@@ -490,100 +485,4 @@ describe('E2E: Publish rejected with insufficient receiver signatures', () => {
       nodeA.publishFromFinalizedAssertion(lonelyGraph, 'lonely-data'),
     ).rejects.toThrow(/need 2 ACKs but only 1 core peers connected/);
   }, 20_000);
-});
-
-// ========================================================================
-// 4. Edge Node as Context Graph Participant
-// ========================================================================
-
-describe('E2E: Edge node participates in context graph governance', () => {
-  const chainCore = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
-  let coreNode: PublishProtocolAgent;
-  let edgeNode: PublishProtocolAgent;
-  let contextGraphId: string;
-
-  afterAll(async () => {
-    try { await coreNode?.stop(); } catch {}
-    try { await edgeNode?.stop(); } catch {}
-  });
-
-  it('edge node (identity, no stake) can sign as context graph participant', async () => {
-    const ctx = getSharedContext();
-    coreNode = await createPublishProtocolAgent({
-      kaNumberAllocator: makeTestKaNumberAllocator(),
-      name: 'CoreNode',
-      listenPort: 0,
-      skills: [],
-      chainAdapter: chainCore,
-      nodeRole: 'core',
-    });
-
-    /**
-     * Edge node: same identity structure (has identityId via createProfile)
-     * but not in the sharding table (no minimum stake).
-     * Can participate in context graph governance.
-     */
-    edgeNode = await createPublishProtocolAgent({
-      kaNumberAllocator: makeTestKaNumberAllocator(),
-      name: 'EdgeNode',
-      listenPort: 0,
-      skills: [],
-      chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC1_OP),
-      nodeRole: 'edge',
-    });
-
-    await coreNode.start();
-    await edgeNode.start();
-    await sleep(800);
-
-    const addrCore = coreNode.multiaddrs.find(a => a.includes('/tcp/') && !a.includes('/p2p-circuit'))!;
-    await edgeNode.connectTo(addrCore);
-    await sleep(2000);
-
-    await coreNode.createContextGraph({ id: CONTEXT_GRAPH, name: 'Edge Participant E2E', description: '' });
-    await sleep(1500);
-
-    // Both core and edge are participants
-    const coreIdentity = await chainCore.getIdentityId();
-    expect(coreIdentity).toBeGreaterThan(0n);
-
-    const cgResult = await coreNode.registerContextGraphOnChain({
-      accessPolicy: 0,
-      publishPolicy: 1,
-    });
-    contextGraphId = cgResult.contextGraphId;
-    await bindAndSubscribePublicContextGraph(coreNode, CONTEXT_GRAPH, contextGraphId);
-    await bindAndSubscribePublicContextGraph(edgeNode, CONTEXT_GRAPH, contextGraphId);
-    await sleep(1500);
-
-    // Core writes data
-    await stageRootlessAssertion(coreNode, CONTEXT_GRAPH, 'edge-governed-data', [
-      { subject: ENTITY_1, predicate: 'http://schema.org/name', object: '"Edge Governed Data"' },
-    ]);
-    await sleep(5000);
-
-    // The participant-signature publish into a sub context graph exists only
-    // on the root-entity path, which the agent refuses. What stays meaningful
-    // here: the refused publish leaks none of its triples into the data graph
-    // of the publishing core.
-    await expect(
-      coreNode.publishFromSharedMemory(
-        CONTEXT_GRAPH,
-        'all',
-        {
-          subContextGraphId: contextGraphId,
-          contextGraphSignatures: [
-            { identityId: BigInt(ctx.coreProfileId), r: new Uint8Array(32), vs: new Uint8Array(32) },
-            { identityId: BigInt(ctx.receiverIds[0]), r: new Uint8Array(32), vs: new Uint8Array(32) },
-          ],
-        },
-      ),
-    ).rejects.toThrow('Legacy root-scoped Knowledge Assets are read-only');
-
-    const ctxDataGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/context/${contextGraphId}`;
-    const data = await coreNode.query(
-      `SELECT ?name WHERE { GRAPH <${ctxDataGraph}> { <${ENTITY_1}> <http://schema.org/name> ?name } }`,
-    );
-    expect(data.bindings.length).toBe(0);
-  }, 40_000);
 });

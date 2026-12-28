@@ -21,7 +21,7 @@ export type AfterDurableSwmPromotionParamsV1 = BoundDurableSwmPromotionParamsV1
   });
 
 export type ConfirmedInventoryRemovalOutcomeV1 =
-  | Readonly<{ status: 'applied' | 'absent'; attempts: number; headObjectDigest: string | null }>
+  | Readonly<{ status: 'applied' | 'absent'; attempts: number; headObjectDigest: string | null; removedRows?: number }>
   | Readonly<{ status: 'inactive' }>;
 
 /** Promotion transfer retains the original workspace policy admission fence. */

@@ -215,6 +215,11 @@ export function readRfc64LegacySwmBoundaryCountV1(
     ?.entriesByContextGraph.get(contextGraphId)?.size ?? 0;
 }
 
+/** Whether a marker of this asset is outstanding. Process-local, so it can be asked for every held asset. */
+export function hasRfc64LegacySwmBoundaryMarkerV1(owner: object, contextGraphId: string, kaUal: string): boolean {
+  return rfc64LegacySwmBoundaryStatesV1.get(owner)?.entriesByContextGraph.get(contextGraphId)?.has(kaUal) === true;
+}
+
 /**
  * Resolve the exact root SWM graphs that a cold catalog bootstrap may preserve
  * as legacy read-only state. Immutable upgrade-capture entries are rechecked

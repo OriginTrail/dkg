@@ -23,12 +23,15 @@ export type AllowedContextGraphSubscriptionAuthority = Extract<ContextGraphReadA
  * the node's default agent for a node-level token. The legacy subscription
  * fallback stays off: a subscription cannot be its own authorization proof.
  * Each route maps the decision itself; a throw is the route's to handle.
+ * `connectToOwner` lets the read find and dial the graph owner's node for its
+ * signed settings: for the subscribe route alone, whose caller waits for it.
  */
 export async function readContextGraphSubscriptionAdmission(
   agent: DKGAgent,
   contextGraphId: string,
   requestAgentAddress: string | undefined,
   signal?: AbortSignal,
+  options: { readonly connectToOwner?: true } = {},
 ): Promise<{
   callerAgentAddress: string | undefined;
   authority: Awaited<ReturnType<DKGAgent['resolveContextGraphSubscriptionBootstrapAuthority']>>;
@@ -38,6 +41,7 @@ export async function readContextGraphSubscriptionAdmission(
     callerAgentAddress,
     allowSubscriptionFallback: false,
     ...(signal === undefined ? {} : { signal }),
+    ...(options.connectToOwner === true ? { connectToOwner: true } : {}),
     // This explicit admission boundary may spend a bounded cold lookup to
     // populate the chain adapter's reverse name-hash index. Ordinary
     // queries and restart rehydration retain the short fail-closed timeout.

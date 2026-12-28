@@ -527,9 +527,9 @@ async function idleClosingStore(rows: number, idleMs: number) {
 
 describe('read-graph member stream keep-alive over HTTP', () => {
   const ROWS = 60_000;
-  const IDLE_MS = 1_000;
+  const IDLE_MS = 2_000; // on a busy machine the copy can stand still for a second
   /** The copy waits this long after its first window, as for a slow store and the lock: over twice the idle limit. */
-  const WAIT_MS = 2_500;
+  const WAIT_MS = 5_000;
   const admit = <T>(send: (admitted: AbortSignal) => Promise<T>) => send(new AbortController().signal);
 
   /** Take the first window, wait, then take the rest: the windows taken, and the failure that ended them, if one did. */

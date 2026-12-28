@@ -303,7 +303,8 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
       : cause === 'content' ? 'Publication payload failed deterministic validation'
       : errorCode === 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' ? OTHER_PUBLISH_OPEN
       : code === 'workspace_unavailable' && isRegistrationOutcomeOpen(error) ? 'The context graph is being registered on chain, and the result is not known yet. '
-        + 'Nothing was published for this job. The node tries it again by itself until its tries are spent.'
+        + 'Nothing was published for this job. The node tries it again by itself until its tries are spent. '
+        + 'Registering the graph by hand shows what is missing.'
       : errorCode === 'PUBLISH_SHARE_EXPIRED' ? 'The share of this asset has expired while the job waited, so nothing was published. '
         + 'Share the asset again, then queue the publish again.'
       : staged ? `Publication validation failed (${code})`

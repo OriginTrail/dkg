@@ -18,17 +18,9 @@ Curated snapshot of bugs and observations surfaced by `pnpm test:devnet:v10-core
 
 ## Architectural notes confirmed
 
-### Edge-node publish is "tentative" by design
+### An edge-node publish confirms like any other
 
-When an edge node (`nodeRole: "edge"`, no on-chain identity registered) calls `/api/knowledge-assets/:name/vm/publish`, the daemon:
-
-1. Walks the full assertion lifecycle (create/write/finalize/promote) successfully.
-2. Computes the merkle root over the SWM selection and prepares the publish payload.
-3. Collects ACKs from peer cores via direct P2P (`[ACKCollector]`).
-4. Skips on-chain submission with the explicit log line: `Identity not set (0) — skipping on-chain publish [WARN]`.
-5. Returns `status: "tentative"`, `kaId: "0"` to the API caller.
-
-This is correct: edge nodes are app/relay servers, not validators; chain anchoring requires a wallet with `ProfileStorage` registration. The `tentative` return surface gives the calling app actionable information ("gossiped, not anchored") without crashing or pretending to chain-submit. Test 2 in this suite pins both halves of the contract.
+An edge node (`nodeRole: "edge"`, no on-chain identity) collects storage ACKs from peer cores and publishes with `attributionId = 0`, which is valid on chain. Without a quorum the publish fails, nothing becomes readable, and the same publish can be sent again. Section 2 checks both.
 
 ### Operator-fee accrual obeys RFC-26 to within rounding
 

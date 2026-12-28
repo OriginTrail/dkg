@@ -80,6 +80,18 @@ export interface CursorState {
    * remain protected by `ahead`, and replay after restart is safe.
    */
   scanOrdinal: number;
+  /**
+   * What the fair scan went past since it last started at the watermark before
+   * a request was left for it. In-memory only, like the scan itself, and absent
+   * while there is nothing to remember.
+   */
+  passedOver?: PassedOverOrdinals;
+}
+
+export interface PassedOverOrdinals {
+  readonly ordinals: ReadonlySet<number>;
+  /** An ordinal was completed in the pass that went past the first of them, or later. */
+  readonly progressed: boolean;
 }
 
 /** A reconciled ordinal plus the chain block its registration was observed at. */
@@ -94,6 +106,64 @@ export function createCursorState(watermark = 0): CursorState {
     ahead: new Map(),
     scanOrdinal: normalizedWatermark,
   };
+}
+
+/** A copy for one pass to work on. What the live cursor takes over of it is decided when the pass ends. */
+export function copyCursor(state: CursorState): CursorState {
+  return { ...state, ahead: new Map(state.ahead) };
+}
+
+/** Go on scanning where `pass` left off, though never below the watermark. */
+export function adoptScan(state: CursorState, pass: CursorState): void {
+  state.scanOrdinal = Math.max(state.watermark, pass.scanOrdinal);
+  state.passedOver = pass.passedOver;
+}
+
+/** Start the fair scan again at the watermark, with everything still missing ahead of it. */
+export function restartScan(state: CursorState): void {
+  state.scanOrdinal = state.watermark;
+  state.passedOver = undefined;
+}
+
+/** A step of the scan: on to `next`, with the ordinals that an unfinished pass has left over. */
+export interface ScanStep {
+  next: number;
+  leftOver: readonly number[];
+}
+
+/**
+ * Move the scan on, though never below the watermark. Remembers which ordinals
+ * it leaves behind incomplete, and whether passes have completed anything since.
+ * Those left over at `next` or after it are still ahead.
+ */
+export function advanceScan(state: CursorState, { next, leftOver }: ScanStep, progressed: boolean): void {
+  state.scanOrdinal = Math.max(state.watermark, next);
+  const behind = leftOver.filter((ordinal) =>
+    ordinal < state.scanOrdinal && ordinal >= state.watermark && !state.ahead.has(ordinal));
+  const { passedOver } = state;
+  if (behind.length === 0) {
+    if (passedOver && progressed) state.passedOver = { ...passedOver, progressed };
+    return;
+  }
+  // A new set: a pass's copy of the cursor shares the one it started with.
+  state.passedOver = {
+    ordinals: new Set([...passedOver?.ordinals ?? [], ...behind]),
+    progressed: progressed || passedOver?.progressed === true,
+  };
+}
+
+/**
+ * The scan has reached the head and starts again at the watermark. True when
+ * that should happen at once: ordinals it went past are still `missing`, and
+ * something was completed since. Every such start needs new progress, so
+ * ordinals that no peer has cannot repeat it.
+ */
+export function finishScan(state: CursorState, missing: readonly number[], progressed: boolean): boolean {
+  const { passedOver } = state;
+  restartScan(state);
+  return passedOver !== undefined
+    && (progressed || passedOver.progressed)
+    && missing.some((ordinal) => passedOver.ordinals.has(ordinal));
 }
 
 function isPastGate(

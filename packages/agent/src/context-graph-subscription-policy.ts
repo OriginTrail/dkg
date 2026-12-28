@@ -5,6 +5,8 @@ import type {
   ContextGraphSubscriptionStore,
   ContextGraphSyncMode,
 } from './dkg-agent-types.js';
+import { createAbortError } from './bounded-operation.js';
+import type { JoinRequestOrigin } from './requester-join-state-record.js';
 import { projectDormantContextGraphIdentities } from './context-graph-dormant-identity.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 import { normalizeContextGraphNameHash, verifyContextGraphNameCandidate } from './context-graph-name-candidate.js';
@@ -93,8 +95,8 @@ export function isContextGraphSubscriptionStoredAgain(
 
 /**
  * Whether a row that was stored again still gives graph-scoped sync work the
- * premises it started under: the same admission, lifetime, chain binding and
- * metadata state. Readiness bookkeeping (`synced`, `sharedMemorySynced`), the
+ * premises it started under: the same admission (a first hosting may have been
+ * added), lifetime, chain binding and metadata state. Readiness bookkeeping (`synced`, `sharedMemorySynced`), the
  * reconcile watermark and descriptive fields may differ: a store of verified
  * chain data reads none of them. A row that appeared or went away is never
  * the same premises. Whether the row was stored again at all, rather than
@@ -106,10 +108,29 @@ export function contextGraphSubscriptionSyncPremisesEqual(
   current: ContextGraphSub | undefined,
 ): boolean {
   if (captured === undefined || current === undefined) return false;
-  return contextGraphSubscriptionAdmissionPremisesEqual(captured, current)
+  return contextGraphSubscriptionAdmissionPremisesHold(captured, current)
     // `metaSynced === false` and an absent value are read differently.
     && captured.metaSynced === current.metaSynced
     && (captured.pendingMeta === true) === (current.pendingMeta === true);
+}
+
+/** A Core starts to host a graph it already subscribes to: the subscription goes on, nothing is taken from it. */
+export function addsHostingToSubscription(
+  previous: Pick<ContextGraphSub, 'subscribed' | 'coreHosted'>,
+  next: Pick<ContextGraphSub, 'subscribed' | 'coreHosted'>,
+): boolean {
+  return previous.subscribed === true && next.subscribed === true
+    && previous.coreHosted !== true && next.coreHosted === true;
+}
+
+/** The admission premises of work in flight: they hold when a first hosting was added, not when it was lost. */
+export function contextGraphSubscriptionAdmissionPremisesHold(
+  captured: ContextGraphSub | undefined,
+  current: ContextGraphSub | undefined,
+): boolean {
+  if (captured === undefined || current === undefined) return false;
+  return contextGraphSubscriptionAdmissionPremisesEqual(captured,
+    addsHostingToSubscription(captured, current) ? { ...current, coreHosted: captured.coreHosted } : current);
 }
 
 /** Admission and chain binding, before metadata readiness has been established. */
@@ -139,6 +160,14 @@ export function retainsInactiveContextGraphBinding(
       previous.onChainId === next.onChainId
       && (previous.onChainHash === undefined || previous.onChainHash === next.onChainHash)
     ));
+}
+
+/** Hosting a copy under its name does not transfer an existing subscription. */
+export function coexistingMember(
+  destination: Pick<ContextGraphSubscriptionRecord, 'coreHosted' | 'subscribed'>,
+  predecessor: Pick<ContextGraphSubscriptionRecord, 'subscribed'>,
+): boolean {
+  return destination.coreHosted === true && !destination.subscribed && predecessor.subscribed;
 }
 
 /** Identity-only writes cannot retire already admitted wire custody. */
@@ -178,6 +207,59 @@ export function resolveContextGraphSyncMode(input: {
     return 'always-on';
   }
   return input.requested ?? input.existing?.syncMode ?? 'always-on';
+}
+
+/** The user left the graph before the approval of a request the node sent by itself was stored. */
+export class JoinApprovalWithdrawnError extends Error {
+  constructor(contextGraphId: string) {
+    super(`Context graph "${contextGraphId}" was left before its join approval was stored`);
+    this.name = 'JoinApprovalWithdrawnError';
+  }
+}
+
+/** How one approved join subscribes its graph, from the decision until the graph is subscribed. */
+export interface ApprovedJoinSubscription {
+  /** The mode the approval was decided with, and which it stores. */
+  readonly syncMode: ContextGraphSyncMode;
+  /** The mode as of now; `withdrawn` once the user has left a graph that the node asked for. */
+  current(): ContextGraphSyncMode | 'withdrawn';
+  /** Throws once the user has chosen otherwise than `syncMode`, which the approval must not outlast. */
+  assertKept(): void;
+}
+
+/**
+ * The user asked for the join of a `manual` request, which therefore
+ * subscribes the graph for good. What the node sent by itself is for a
+ * subscription, as `readSubscription` has it at the time: the user may leave the
+ * graph, or subscribe it another way, while the approval is applied. Without a
+ * subscription there is nothing to approve any more (`withdrawn`). With one, a
+ * `manual-retry` still subscribes it for good, and an `automatic` request keeps
+ * the mode.
+ */
+export function approvedJoinSubscription(
+  contextGraphId: string,
+  origin: JoinRequestOrigin,
+  readSubscription: () => Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
+): ApprovedJoinSubscription | 'withdrawn' {
+  const current = (): ContextGraphSyncMode | 'withdrawn' => {
+    if (origin === 'manual') return 'always-on';
+    const subscription = readSubscription();
+    if (subscription?.subscribed !== true) return 'withdrawn';
+    return origin === 'manual-retry' ? 'always-on' : subscription.syncMode ?? 'always-on';
+  };
+  const syncMode = current();
+  if (syncMode === 'withdrawn') return 'withdrawn';
+  return {
+    syncMode,
+    current,
+    assertKept: () => {
+      const now = current();
+      if (now === 'withdrawn') throw new JoinApprovalWithdrawnError(contextGraphId);
+      if (now !== syncMode) {
+        throw createAbortError(new Error(`Context graph "${contextGraphId}" changed its sync mode before join persistence`));
+      }
+    },
+  };
 }
 
 export type ContextGraphSubscriptionPersistenceProjection =
@@ -220,6 +302,9 @@ export function isContextGraphSubscriptionPersistenceTargetCurrent(
   if (current !== undefined && revision !== undefined
     && [...(state.pendingRevisions ?? [])].some((pending) => pending > revision)) return true;
   if (current === captured) return true;
+  // An on-demand subscription stores nothing, so the end of the one before it is still owed to the store.
+  if (snapshot !== undefined && !isAdmittedContextGraphSubscription(snapshot)
+    && current?.subscribed === true && current.coreHosted !== true && current.syncMode === 'on-demand') return true;
   if (!snapshot || !current || state.syncScoped !== input.syncScoped
     || isAdmittedContextGraphSubscription(snapshot)
     || isAdmittedContextGraphSubscription(current)) return false;
@@ -263,14 +348,24 @@ export function projectContextGraphSubscriptionPersistence(input: {
   };
 }
 
-/** Join approval owns this exact durable snapshot, including sync scope. */
-export function projectContextGraphJoinSubscriptionRecord(
+/**
+ * What a join approval stores of the subscription it makes: the row, or null
+ * when it leaves the store alone. The canonical projection decides, for a graph
+ * in sync scope: always-on is stored whole, on-demand only as a Core's hosting
+ * obligation, if there is one, because a stored member is restored as always-on.
+ * An approval subscribes, so it deletes no row.
+ *
+ * Hosting that only the saved row knows of is added when the row is written
+ * (`readPreservedContextGraphCoreHosting`), in that write's lane.
+ */
+export function projectJoinApprovalSubscriptionRecord(
   contextGraphId: string,
   subscription: ContextGraphSub,
-): ContextGraphSubscriptionRecord {
-  return projectContextGraphSubscriptionRecord(contextGraphId, subscription, {
-    persistMemberIntent: true, syncScoped: true,
+): ContextGraphSubscriptionRecord | null {
+  const projection = projectContextGraphSubscriptionPersistence({
+    contextGraphId, subscription: { ...subscription, subscribed: true }, syncScoped: true,
   });
+  return projection.action === 'save' ? projection.record : null;
 }
 
 /** One field projection; callers own which member intent is durable. */

@@ -263,54 +263,11 @@ describe('UpdateHandler', () => {
     }
   });
 
-  // Regression test for https://github.com/OriginTrail/dkg-v9/issues/31
-  //
-  // Summary: the `update` protocol does not carry `privateMerkleRoot`
-  // through the receive-side root reconstruction. Specifically,
-  // `packages/publisher/src/update-handler.ts` computes:
-  //
-  //     const computedRoot = computeFlatKCRoot(quads, []);   // ← empty!
-  //
-  // while `packages/publisher/src/dkg-publisher.ts#update()` signs and
-  // submits:
-  //
-  //     const kcMerkleRoot = computeFlatKCRoot(allSkolemizedQuads, updatePrivateRoots);
-  //
-  // When `updatePrivateRoots` is non-empty (i.e. the update touches a KA
-  // with private quads), the two roots diverge. The on-chain tx stores
-  // the root that includes private commitments, so chain verification
-  // returns *that* root as `verifiedMerkleRoot`. The handler then
-  // compares `computedRoot` (no private) against `verifiedMerkleRoot`
-  // (with private) and silently rejects the update with
-  // `"merkle root mismatch for batchId=... (tampered payload)"`.
-  //
-  // Observable symptom: peers silently miss updates to KAs that have
-  // private commitments. The publisher succeeds, but every other node's
-  // data graph stays stale forever.
-  //
-  // This test reproduces the exact scenario the issue describes:
-  //   1. publish a KC with private quads (so privateMerkleRoot ≠ undefined)
-  //   2. update that KC with new public + new private quads
-  //   3. hand the update's gossip message to UpdateHandler on a fresh store
-  //   4. assert the update actually took effect on the receiver
-  //
-  // If the bug is still present, step 4 fails because the receiver's
-  // data graph still holds the original quads, not the updated ones.
-  // RC11 / PR1: This regression test depends on a private-data publish
-  // confirming on-chain so `original.kaId` is a real batchId the
-  // subsequent `update(original.kaId, ...)` can target. With the
-  // self-signed ACK fallback deleted and `dkg-publisher.ts:1937`
-  // intentionally skipping peer ACK collection for private-data
-  // publishes (StorageACKHandler cannot recompute private merkle roots
-  // from SWM data alone), a private-data publish in Hardhat now goes
-  // `tentative` with `kaId === 0n` and `update(0n, ...)` cannot
-  // exercise the issue #31 receive-side recomputation path. Restoring
-  // this regression coverage requires teaching the ACK collector to
-  // include `privateRoots` in `PublishIntentMsg` so cores can verify
-  // composite roots without seeing the private data itself — out of
-  // scope for PR1; PR3 / PR5 may revisit when the ACK provider gets
-  // typed errors.
-  it.skip('issue #31 — a valid update carrying privateMerkleRoot must apply on the receiver (skipped under RC11 / PR1: see comment above)', async () => {
+  // Issue #31: a receiver recomputes the root of an update from the payload it
+  // got. For an asset with private triples the root on chain also covers the
+  // private commitment, which the message carries in its manifest. A receiver
+  // that leaves it out rejects every such update and keeps the old data.
+  it('issue #31 — a valid update carrying privateMerkleRoot is applied on the receiver', async () => {
     // Step 1. Publish with private quads. The manifest will have a
     // non-undefined privateMerkleRoot, so the on-chain root factors in
     // the private commitment.
@@ -344,32 +301,20 @@ describe('UpdateHandler', () => {
       'precondition: publisher.update must retain a privateMerkleRoot in its returned manifest',
     ).toBeDefined();
 
-    // Step 3. Simulate the gossip the publisher node broadcasts (see
-    // dkg-agent.ts `update()` which serializes `result.kaManifest`
-    // including `privateMerkleRoot` and sets `newMerkleRoot` to the
-    // publisher's computed `result.merkleRoot`). We replay that exact
-    // message shape against a freshly constructed handler+store that
-    // has NO prior knowledge of the update — the only path by which
-    // this receiver learns about the update is the gossip payload, so
-    // any bug in the receive-side root recomputation is observable
-    // here as "the update never landed".
+    // Step 3. Replay the message the publisher's node broadcasts (see
+    // dkg-agent.ts `update()`) against a node that learns about the update
+    // from this message only and holds the version from before it.
     const receiverStore = new OxigraphStore();
-    const receiverEventBus = new TypedEventBus();
-    const receiverHandler = new UpdateHandler(receiverStore, chain, receiverEventBus);
-
-    // The receiver must know the original quads to detect whether the
-    // update actually replaced them or was silently dropped. In the
-    // real wire protocol the receiver would have already synced the
-    // original KC via the sync protocol before the update arrived.
-    const dataGraph = DATA_GRAPH;
+    const receiverHandler = new UpdateHandler(receiverStore, chain, new TypedEventBus());
+    const vmGraph = vmGraphFor(CONTEXT_GRAPH, original.kaId);
     await receiverStore.insert([
-      { subject: ENTITY_A, predicate: 'http://schema.org/name', object: '"Original-pub"', graph: dataGraph },
+      { subject: ENTITY_A, predicate: 'http://schema.org/name', object: '"Original-pub"', graph: vmGraph },
     ]);
 
     const message = encodeKAUpdateRequest({
       contextGraphId: CONTEXT_GRAPH,
       batchId: original.kaId,
-      nquads: quadsToNQuads(updatePublic, dataGraph),
+      nquads: quadsToNQuads(updatePublic, DATA_GRAPH),
       manifest: [{
         rootEntity: ENTITY_A,
         privateMerkleRoot: updatedPrivateRoot!,
@@ -385,27 +330,12 @@ describe('UpdateHandler', () => {
 
     await receiverHandler.handle(message, '12D3KooWPeerA');
 
-    // Step 4. The update must be visible on the receiver. If issue #31
-    // is still open, receiverStore still contains "Original-pub", not
-    // "UPDATED-pub", because the handler recomputed the root with an
-    // empty private root list and bailed out at the merkle mismatch.
+    // Step 4. The receiver holds the new name, and only that one.
     const nameResult = await receiverStore.query(
-      `SELECT ?o WHERE { GRAPH <${dataGraph}> { <${ENTITY_A}> <http://schema.org/name> ?o } }`,
+      `SELECT ?o WHERE { GRAPH <${vmGraph}> { <${ENTITY_A}> <http://schema.org/name> ?o } }`,
     );
-    expect(nameResult.type).toBe('bindings');
-    if (nameResult.type === 'bindings') {
-      expect(
-        nameResult.bindings.length,
-        'receiver should have exactly one name after update',
-      ).toBe(1);
-      expect(
-        nameResult.bindings[0]['o'],
-        'Bug https://github.com/OriginTrail/dkg-v9/issues/31: ' +
-          'update handler rejects valid updates that carry private commitments. ' +
-          'Fix in packages/publisher/src/update-handler.ts — pass the manifest private roots ' +
-          'to computeFlatKCRoot instead of `[]`.',
-      ).toBe('"UPDATED-pub"');
-    }
+    expect(nameResult.type === 'bindings' ? nameResult.bindings : nameResult.type)
+      .toEqual([{ o: '"UPDATED-pub"' }]);
   });
 
   it('rejects update when chain verification fails (wrong publisher)', async () => {

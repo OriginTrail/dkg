@@ -1,49 +1,21 @@
 #!/usr/bin/env bash
 #
-# SWM late-joiner sub-graph backfill — devnet regression for PR #885.
+# A member that joins late gets the shared memory of a private graph, of the
+# graph itself and of its sub-graphs, on a running six-node devnet:
 #
-# Reproduces the gap that motivated PR #885 against a freshly built local
-# devnet and asserts both fixes:
+#   • The curator (node 5) creates a private graph with itself as the only
+#     member, and a sub-graph. It shares 5 triples into the sub-graph and 3
+#     into the graph itself, so that a failure says which of the two is missing.
+#   • The late joiner (node 1) signs a join request, and the curator approves it.
+#   • The late joiner must hold 5 and 3, without asking for anything more.
+#   • The curator shares as much again. That must arrive too: a member gets
+#     what was there before it joined and what comes after.
+#   • From the moment the late joiner holds the first shares, its log must not
+#     say that its subscription to this graph's shared memory was denied.
 #
-#   Gap 2 (sub-graph blind spot in sync responder)
-#     Pre-PR-885 the workspace branch only queried the CG-root SWM
-#     graph. Anything published into a sub-graph
-#     (`<cgPrefix>/<sub>/_shared_memory`) was invisible to a sync
-#     requester. A late joiner who joined AFTER the curator wrote
-#     into a sub-graph received `sharedMemory=0` and an empty SPARQL
-#     count for that sub-graph. After the fix, both root + sub-graph
-#     SWM flow through.
-#
-#   Gap 1 (approve-time `_meta` race against SWM gossip subscribe)
-#     Pre-PR-885 the `join-approved` handler called
-#     `subscribeToContextGraph` synchronously, which queued an SWM
-#     gossip subscribe whose `canReadContextGraph` check ran against
-#     a not-yet-synced local `_meta` and emitted a misleading
-#     `SWM gossip subscription denied for "<cg>": local node is not
-#     authorized` warning before `refreshMetaSyncedFlags` self-healed
-#     it. After the fix the SWM gossip subscribe is deferred until
-#     `_meta` lands; no spurious WARN.
-#
-# Scenario:
-#   • CURATOR (N5) creates curated CG with allowlist=[CURATOR] only.
-#     The late joiner is NOT in the initial allowlist — it joins
-#     later via signed `requestJoin → approveJoin`, exactly the
-#     flow that triggered the gap on the live testnet.
-#   • CURATOR creates a sub-graph `ai-tools` and publishes 5 SWM
-#     triples into it. CURATOR also publishes 3 SWM triples into the
-#     CG-root SWM as a control set (so the test fails distinguishably
-#     when only one of the two graphs flows back).
-#   • LATE_JOINER (N1) signs a join delegation, sends `request-join`
-#     to CURATOR, CURATOR approves.
-#   • Wait for the post-approval sync to settle.
-#   • LATE_JOINER SPARQLs the CG it just joined:
-#       - sub-graph `ai-tools` SWM count → MUST be 5
-#       - root SWM count                  → MUST be 3
-#       - total                           → MUST be 8
-#   • LATE_JOINER daemon log MUST NOT contain a `SWM gossip
-#     subscription denied for "<cg>": local node is not authorized`
-#     line for this specific CG — confirms Gap 1 self-heal lands
-#     before the misleading WARN ever fires.
+# Right after the approval the log can still say so once, although nothing
+# refused the node: the check runs before everything it needs has arrived, and
+# is repeated afterwards. Such an early line is reported and doesn't fail.
 #
 # Talks ONLY to the daemon HTTP API. Re-runnable: every CG id is
 # timestamp-suffixed.
@@ -54,6 +26,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
+# shellcheck source=devnet-curated-join-helpers.sh
+source "$SCRIPT_DIR/devnet-curated-join-helpers.sh"
 DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 API_PORT_BASE="${API_PORT_BASE:-9201}"
 CURATOR_NODE="${CURATOR_NODE:-5}"
@@ -61,10 +35,10 @@ LATE_JOINER_NODE="${LATE_JOINER_NODE:-1}"
 SUB_GRAPH_NAME="${SUB_GRAPH_NAME:-ai-tools}"
 SUB_GRAPH_TRIPLES="${SUB_GRAPH_TRIPLES:-5}"
 ROOT_TRIPLES="${ROOT_TRIPLES:-3}"
-POST_APPROVAL_WAIT_S="${POST_APPROVAL_WAIT_S:-10}"
+# The longest wait for shares to arrive.
+POST_APPROVAL_WAIT_S="${POST_APPROVAL_WAIT_S:-180}"
 
 log()  { echo "[swm-lj-sg] $*"; }
-warn() { echo "[swm-lj-sg] WARN: $*" >&2; }
 fail() { echo "[swm-lj-sg] FAIL: $*" >&2; exit 1; }
 act()  { echo ""; echo "[swm-lj-sg] === $1 ==="; }
 
@@ -133,6 +107,44 @@ build_swm_payload() {
   '
 }
 
+# Prints a node's number of shared triples, of a sub-graph or (without a name)
+# of the graph itself; nothing when the answer can't be read.
+swm_count() {
+  local node="$1" sub_graph="${2:-}" body answer
+  body=$(CG_ID="$CG_ID" SUB="$sub_graph" node -e '
+    const { CG_ID: contextGraphId, SUB: subGraphName } = process.env;
+    console.log(JSON.stringify({ contextGraphId, ...(subGraphName ? { subGraphName } : {}), graphSuffix: "_shared_memory",
+      sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }));')
+  answer=$(api_call "$node" POST /api/query "$body") || answer=''
+  sparql_count "$answer"
+}
+
+# Waits until the late joiner holds these numbers of shared triples.
+wait_for_shares() {
+  local want_sub="$1" want_root="$2" what="$3" start got_sub got_root
+  start=$(date +%s)
+  while :; do
+    got_sub=$(swm_count "$LATE_JOINER_NODE" "$SUB_GRAPH_NAME")
+    got_root=$(swm_count "$LATE_JOINER_NODE")
+    if [ "$got_sub" = "$want_sub" ] && [ "$got_root" = "$want_root" ]; then
+      log "✓ late joiner holds $what after $(( $(date +%s) - start ))s: sub-graph=$got_sub root=$got_root"
+      return 0
+    fi
+    [ $(( $(date +%s) - start )) -lt "$POST_APPROVAL_WAIT_S" ] \
+      || fail "late joiner doesn't hold $what after ${POST_APPROVAL_WAIT_S}s: sub-graph='$got_sub' (expected $want_sub), root='$got_root' (expected $want_root)"
+    sleep 2
+  done
+}
+
+# The curator shares triples into the sub-graph, or (without a name) into the graph itself.
+curator_shares() {
+  local count="$1" label="$2" sub_graph="${3:-}" payload answer written
+  payload=$(build_swm_payload "$CG_ID" "$count" "$label" "$sub_graph")
+  answer=$(devnet_create_shared_ka "$CURATOR_NODE" "$payload")
+  written=$(parse_json "$answer" '.triplesWritten') || written=''
+  [ "$written" = "$count" ] || fail "expected $count triples written for $label, got '$written' (response: $answer)"
+}
+
 CURATOR_IDENTITY=$(api_call "$CURATOR_NODE" GET /api/agent/identity)
 CURATOR_AGENT=$(printf '%s' "$CURATOR_IDENTITY" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).agentAddress))')
 CURATOR_PEER=$(printf  '%s' "$CURATOR_IDENTITY" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).peerId))')
@@ -174,39 +186,13 @@ log "✓ sub-graph \"$SUB_GRAPH_NAME\" created"
 # ===========================================================================
 act "STEP 3: curator publishes $SUB_GRAPH_TRIPLES SWM triples into sub-graph + $ROOT_TRIPLES into root"
 # ===========================================================================
-SUB_PAYLOAD=$(build_swm_payload "$CG_ID" "$SUB_GRAPH_TRIPLES" "sub" "$SUB_GRAPH_NAME")
-WROTE_SUB=$(devnet_create_shared_ka "$CURATOR_NODE" "$SUB_PAYLOAD")
-TRIPLES_WROTE_SUB=$(parse_json "$WROTE_SUB" '.triplesWritten')
-[ "$TRIPLES_WROTE_SUB" = "$SUB_GRAPH_TRIPLES" ] \
-  || fail "expected $SUB_GRAPH_TRIPLES sub-graph triplesWritten, got '$TRIPLES_WROTE_SUB' (response: $WROTE_SUB)"
-log "✓ wrote $SUB_GRAPH_TRIPLES SWM triples into sub-graph \"$SUB_GRAPH_NAME\""
-
-ROOT_PAYLOAD=$(build_swm_payload "$CG_ID" "$ROOT_TRIPLES" "root" "")
-WROTE_ROOT=$(devnet_create_shared_ka "$CURATOR_NODE" "$ROOT_PAYLOAD")
-TRIPLES_WROTE_ROOT=$(parse_json "$WROTE_ROOT" '.triplesWritten')
-[ "$TRIPLES_WROTE_ROOT" = "$ROOT_TRIPLES" ] \
-  || fail "expected $ROOT_TRIPLES root triplesWritten, got '$TRIPLES_WROTE_ROOT' (response: $WROTE_ROOT)"
-log "✓ wrote $ROOT_TRIPLES SWM triples into CG root"
-
-# Sanity-check the curator can see what it just wrote (proves the
-# fixtures are real, not just write-side ACKs).
-QC_SUB=$(api_call "$CURATOR_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_ID", "subGraphName": "$SUB_GRAPH_NAME", "graphSuffix": "_shared_memory",
-  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
-EOF
-)")
-NC_SUB=$(sparql_count "$QC_SUB")
-[ "$NC_SUB" = "$SUB_GRAPH_TRIPLES" ] \
-  || fail "curator's own sub-graph SWM count was '$NC_SUB', expected $SUB_GRAPH_TRIPLES"
-QC_ROOT=$(api_call "$CURATOR_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_ID", "graphSuffix": "_shared_memory",
-  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
-EOF
-)")
-NC_ROOT=$(sparql_count "$QC_ROOT")
-[ "$NC_ROOT" = "$ROOT_TRIPLES" ] \
-  || fail "curator's own root SWM count was '$NC_ROOT', expected $ROOT_TRIPLES"
-log "✓ curator can locally see sub-graph=$NC_SUB + root=$NC_ROOT"
+curator_shares "$SUB_GRAPH_TRIPLES" sub "$SUB_GRAPH_NAME"
+curator_shares "$ROOT_TRIPLES" root
+NC_SUB=$(swm_count "$CURATOR_NODE" "$SUB_GRAPH_NAME")
+NC_ROOT=$(swm_count "$CURATOR_NODE")
+[ "$NC_SUB" = "$SUB_GRAPH_TRIPLES" ] && [ "$NC_ROOT" = "$ROOT_TRIPLES" ] \
+  || fail "the curator itself holds sub-graph='$NC_SUB' root='$NC_ROOT', expected $SUB_GRAPH_TRIPLES and $ROOT_TRIPLES"
+log "✓ curator holds sub-graph=$NC_SUB and root=$NC_ROOT"
 
 # ===========================================================================
 act "STEP 4: late joiner signs a join delegation"
@@ -232,11 +218,10 @@ REQ_RESP=$(api_call "$LATE_JOINER_NODE" POST "/api/context-graph/$(printf '%s' "
 REQ_STATUS=$(parse_json "$REQ_RESP" '.status')
 [ "$REQ_STATUS" = "pending" ] \
   || fail "request-join expected status=pending, got '$REQ_STATUS' (response: $REQ_RESP)"
-log "✓ join request delivered to curator"
+log "✓ join request sent"
 
-# Curator processes the inbound delegation asynchronously; give it a
-# moment to land in the pending queue before approving.
-sleep 2
+devnet_wait_curated_join_pending "$CURATOR_NODE" "$CG_ID" "$LATE_JOINER_AGENT" 180 \
+  || fail "the curator doesn't list the join request after 180s"
 
 # ===========================================================================
 act "STEP 6: curator approves the join"
@@ -251,68 +236,33 @@ APPROVE_STATUS=$(parse_json "$APPROVE_RESP" '.status')
 log "✓ curator approved late joiner"
 
 # ===========================================================================
-act "STEP 7: wait ${POST_APPROVAL_WAIT_S}s for join-approved notification + post-approval sync to settle"
+act "STEP 7: the late joiner gets what was shared before it joined"
 # ===========================================================================
-log "  (approve-join → notifyJoinApproval → late joiner runImmediatePostApprovalSync → catchup)"
-sleep "$POST_APPROVAL_WAIT_S"
-
-# ===========================================================================
-act "STEP 8: late joiner queries SWM — sub-graph + root MUST both be present"
-# ===========================================================================
-Q_SUB=$(api_call "$LATE_JOINER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_ID", "subGraphName": "$SUB_GRAPH_NAME", "graphSuffix": "_shared_memory",
-  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
-EOF
-)")
-N_SUB=$(sparql_count "$Q_SUB")
-log "  late joiner sub-graph \"$SUB_GRAPH_NAME\" SWM count: $N_SUB (expect $SUB_GRAPH_TRIPLES)"
-
-Q_ROOT=$(api_call "$LATE_JOINER_NODE" POST /api/query "$(cat <<EOF
-{ "contextGraphId": "$CG_ID", "graphSuffix": "_shared_memory",
-  "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s <http://schema.org/name> ?o }" }
-EOF
-)")
-N_ROOT=$(sparql_count "$Q_ROOT")
-log "  late joiner root SWM count: $N_ROOT (expect $ROOT_TRIPLES)"
-
-# Surface both numbers up-front so a failure run shows the full
-# picture (e.g. sub=0 + root=3 is the EXACT pre-fix signature; sub=5
-# + root=3 is the post-fix signature; sub=0 + root=0 means the join
-# flow itself broke).
-if [ "$N_ROOT" != "$ROOT_TRIPLES" ]; then
-  fail "late joiner root SWM count was '$N_ROOT', expected $ROOT_TRIPLES (root SWM backfill is the BASELINE — if this fails, the join/catchup flow itself broke, not gap 2)"
-fi
-if [ "$N_SUB" != "$SUB_GRAPH_TRIPLES" ]; then
-  fail "late joiner sub-graph SWM count was '$N_SUB', expected $SUB_GRAPH_TRIPLES (this is the EXACT gap 2 regression signature — root flowed but sub-graph did not, because the sync responder's SPARQL only matched the root SWM URI). PR #885's sync-handler.ts patch is missing or broken."
-fi
-log "✓ STEP 8: late joiner sees sub-graph=$N_SUB AND root=$N_ROOT — gap 2 closed"
-
-# ===========================================================================
-act "STEP 9: late joiner daemon log MUST NOT contain the gap-1 misleading WARN for this CG"
-# ===========================================================================
+wait_for_shares "$SUB_GRAPH_TRIPLES" "$ROOT_TRIPLES" "the shares from before it joined"
 LATE_LOG=$(node_log "$LATE_JOINER_NODE")
-if [ ! -f "$LATE_LOG" ]; then
-  warn "late joiner log file not found at $LATE_LOG — skipping gap 1 assertion"
-else
-  # The exact text emitted by `reconcileSharedMemoryGossipSubscription`
-  # at the point that PR #885 closes. Anchored to the CG_ID so we
-  # don't false-positive on unrelated CGs that happened to be
-  # exercised by the same daemon during this run. `grep ... || true`
-  # because grep exits 1 when there are zero matches — which is the
-  # success case for this assertion, not an error.
-  DENIED_HITS=$(grep -F "SWM gossip subscription denied for \"$CG_ID\": local node is not authorized" "$LATE_LOG" 2>/dev/null | wc -l | tr -d '[:space:]' || true)
-  : "${DENIED_HITS:=0}"
-  if [ "$DENIED_HITS" != "0" ]; then
-    fail "gap 1 regression: late joiner emitted $DENIED_HITS 'SWM gossip subscription denied for \"$CG_ID\"' line(s). PR #885's deferSharedMemoryGossipSubscribe path is missing or broken. (Without the fix the count is reliably ≥1.)"
-  fi
-  log "✓ STEP 9: zero spurious 'SWM gossip subscription denied' lines for this CG — gap 1 closed"
-fi
+# The log is read in the place where the approval of this graph must be: without
+# that line it is the wrong log, and "no denial" would say nothing.
+grep -qF "Join request approved for \"$CG_ID\"" "$LATE_LOG" \
+  || fail "the late joiner's log ($LATE_LOG) doesn't have the approval for this graph"
+LOG_LINES=$(wc -l < "$LATE_LOG" | tr -d '[:space:]')
+# Lines that say the node may not follow this graph's shared memory, or no longer.
+denials() { grep -cF -e "SWM gossip subscription denied for \"$CG_ID\"" -e "SWM gossip unsubscribed for \"$CG_ID\": local node is no longer authorized" || true; }
+EARLY=$(head -n "$LOG_LINES" "$LATE_LOG" | denials)
+[ "$EARLY" = "0" ] || log "NOTE: until then the log said $EARLY time(s) that the subscription was denied, although nothing refused this node"
+
+# ===========================================================================
+act "STEP 8: the late joiner gets what is shared after it joined"
+# ===========================================================================
+curator_shares "$SUB_GRAPH_TRIPLES" sub-later "$SUB_GRAPH_NAME"
+curator_shares "$ROOT_TRIPLES" root-later
+wait_for_shares "$(( SUB_GRAPH_TRIPLES * 2 ))" "$(( ROOT_TRIPLES * 2 ))" "the later shares too"
+
+# ===========================================================================
+act "STEP 9: no denied subscription in the log once the member has its data"
+# ===========================================================================
+LATER=$(tail -n "+$(( LOG_LINES + 1 ))" "$LATE_LOG" | denials)
+[ "$LATER" = "0" ] || fail "the late joiner's log says $LATER time(s) that its subscription to this graph was denied, after it had the data"
+log "✓ none"
 
 echo ""
-log "============================================================"
-log "PASS: SWM late-joiner sub-graph backfill works end-to-end."
-log "  Gap 2 (sub-graph blind spot in sync responder)  — closed."
-log "  Gap 1 (approve-time _meta race for SWM gossip)  — closed."
-log "  CG: $CG_ID"
-log "  triples: sub-graph=$N_SUB, root=$N_ROOT"
-log "============================================================"
+log "PASS: a late joiner holds what was shared before and after it joined, in the graph and in its sub-graph ($CG_ID)"

@@ -109,6 +109,21 @@ afterEach(async () => {
 
 function sleep(ms: number) { return new Promise(r => setTimeout(r, ms)); }
 
+/** Whether the agent's store holds a statement with this predicate, in any graph. */
+async function storeHolds(agent: DKGAgent, predicate: string): Promise<boolean> {
+  const result = await agent.store.query(`ASK { GRAPH ?g { ?s <${predicate}> ?o } }`);
+  if (result.type !== 'boolean') throw new Error(`expected a boolean, got ${result.type}`);
+  return result.value;
+}
+
+/** The public name has reached the agent; only then does a missing private statement say anything. */
+async function expectPublicName(agent: DKGAgent, contextGraphId: string, subject: string, name: string): Promise<void> {
+  await expect.poll(async () => {
+    const result = await agent.query(`SELECT ?name WHERE { <${subject}> <http://schema.org/name> ?name }`, contextGraphId);
+    return result.bindings.map((row) => String(row['name']));
+  }, { timeout: 15_000, interval: 250, message: `the public name of ${subject}` }).toEqual([name]);
+}
+
 // ---------------------------------------------------------------------------
 // 1. Private triples must NOT leak via GossipSub broadcast
 // ---------------------------------------------------------------------------
@@ -157,28 +172,20 @@ describe('Private triple confidentiality via GossipSub', () => {
       ],
     );
 
-    await sleep(3000);
-
     // Agent B should have the PUBLIC triples
-    const publicResult = await agentB.query(
-      'SELECT ?name WHERE { ?s <http://schema.org/name> ?name }',
-      CONTEXT_GRAPH,
-    );
-    expect(publicResult.bindings.length).toBeGreaterThanOrEqual(1);
-    expect(publicResult.bindings[0]['name']).toBe('"PublicAgent"');
+    await expectPublicName(agentB, CONTEXT_GRAPH, 'did:dkg:test:SecretAgent', PUBLIC_NAME);
+    expect(await storeHolds(agentB, 'http://schema.org/description')).toBe(true);
 
-    // Agent B should NOT have the private triples
-    const apiKeyResult = await agentB.query(
-      'SELECT ?key WHERE { ?s <http://ex.org/apiKey> ?key }',
-      CONTEXT_GRAPH,
-    );
-    expect(apiKeyResult.bindings).toHaveLength(0);
-
-    const weightsResult = await agentB.query(
-      'SELECT ?w WHERE { ?s <http://ex.org/modelWeights> ?w }',
-      CONTEXT_GRAPH,
-    );
-    expect(weightsResult.bindings).toHaveLength(0);
+    // Agent B should NOT have the private triples: no query returns them, and
+    // no graph of its store holds them. A's store does, in the same search.
+    // Look a little later, so that a message sent after the public one counts too.
+    await sleep(3000);
+    for (const predicate of ['http://ex.org/apiKey', 'http://ex.org/modelWeights']) {
+      expect(await storeHolds(agentA, predicate), `${predicate} at the publisher`).toBe(true);
+      expect(await storeHolds(agentB, predicate), `${predicate} at the receiver`).toBe(false);
+      const queried = await agentB.query(`SELECT ?o WHERE { ?s <${predicate}> ?o }`, CONTEXT_GRAPH);
+      expect(queried.bindings).toEqual([]);
+    }
   }, 25000);
 
   // "publisher A retains private triples locally while B only sees public"
@@ -237,14 +244,14 @@ describe('Remote query privacy', () => {
     });
     expect(response.status).toBe('OK');
 
-    const allPredicates = (response.ntriples ?? '')
-      .split('\n')
-      .filter(Boolean)
-      .map(line => line.match(/<([^>]+)>/g)?.[1] ?? '');
-
-    // The secret predicate must not appear in remote results
-    const hasSecret = allPredicates.some(p => p.includes('ex.org/secret'));
-    expect(hasSecret).toBe(false);
+    // A SPARQL answer carries its rows as JSON in `bindings`. The public row
+    // has to be there, or the missing private one would say nothing.
+    const rows = JSON.parse(response.bindings ?? '[]') as Array<Record<string, string>>;
+    expect(rows).toContainEqual(expect.objectContaining({
+      s: 'did:dkg:test:RQEntity', p: 'http://schema.org/name', o: '"QueryableEntity"',
+    }));
+    expect(await storeHolds(agentA, 'http://ex.org/secret'), 'A has the private statement').toBe(true);
+    expect(JSON.stringify(response)).not.toMatch(/ex\.org\/secret|hidden-value/);
   }, 20000);
 });
 
@@ -279,7 +286,7 @@ describe('Access protocol denial', () => {
     );
 
     expect(result.granted).toBe(false);
-    expect(result.rejectionReason).toBeTruthy();
+    expect(result.rejectionReason).toBe('KA not found');
   }, 15000);
 
   it('denies access when KA exists but has no private triples', async () => {
@@ -313,13 +320,22 @@ describe('Access protocol denial', () => {
       publishPolicy: 1,
     });
 
-    await publisherA.publish({
+    const published = await publisherA.publish({
       contextGraphId: 'no-priv-test',
       publishContextGraphId: cgResult.contextGraphId.toString(),
       quads: [
         { subject: 'did:dkg:test:PubOnly', predicate: 'http://schema.org/name', object: '"PubOnly"', graph: 'did:dkg:context-graph:no-priv-test' },
       ],
     });
+    expect(published.status).toBe('confirmed');
+    // The handler reads an asset's metadata only in a declared context graph. A
+    // directly constructed publisher declares none, so this test does.
+    await storeA.insert([{
+      subject: 'did:dkg:context-graph:no-priv-test',
+      predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+      object: 'https://dkg.network/ontology#ContextGraph',
+      graph: 'did:dkg:context-graph:no-priv-test/_meta',
+    }]);
 
     const accessHandler = new AccessHandler(storeA, busA);
     const routerA = new ProtocolRouter(nodeA);
@@ -331,10 +347,12 @@ describe('Access protocol denial', () => {
 
     const result = await accessClient.requestAccess(
       nodeA.peerId,
-      'did:dkg:evm:31337/0xFake/1/1',
+      `${published.ual}/${published.kaManifest[0]!.tokenId}`,
     );
 
     expect(result.granted).toBe(false);
+    // Not "KA not found": the asset is there and has nothing private.
+    expect(result.rejectionReason).toBe('No private triples available for this KA');
   }, 20000);
 });
 
@@ -614,45 +632,18 @@ describe('Private triple confidentiality via sync protocol', () => {
       ],
     );
 
-    await sleep(1000);
-
     // Now B explicitly syncs from A (the sync protocol path, not GossipSub)
     await agentB.syncFromPeer(agentA.node.peerId, [CONTEXT_GRAPH]);
-    await sleep(500);
 
     // B should have the public triple
-    const publicResult = await agentB.query(
-      'SELECT ?name WHERE { ?s <http://schema.org/name> ?name }',
-      CONTEXT_GRAPH,
-    );
-    const publicNames = publicResult.bindings.map((b: any) => b['name']);
-    expect(publicNames).toContain('"PublicViaSync"');
+    await expectPublicName(agentB, CONTEXT_GRAPH, 'did:dkg:test:SyncEntity', '"PublicViaSync"');
 
-    // B should NOT have the private triple in either the data or private graph
-    const secretResult = await agentB.query(
-      'SELECT ?s WHERE { ?s <http://ex.org/secret> ?o }',
-      CONTEXT_GRAPH,
-    );
-    expect(secretResult.bindings).toHaveLength(0);
-
-    const bPrivateGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/_private`;
-    const bPrivateResult = await agentB.store.query(
-      `SELECT ?val WHERE { GRAPH <${bPrivateGraph}> { ?s <http://ex.org/secret> ?val } }`,
-    );
-    expect(bPrivateResult.type).toBe('bindings');
-    if (bPrivateResult.type === 'bindings') {
-      expect(bPrivateResult.bindings).toHaveLength(0);
-    }
-
-    // A should still have the private triple in its private graph
-    const aPrivateGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/_private`;
-    const aPrivateResult = await agentA.store.query(
-      `SELECT ?val WHERE { GRAPH <${aPrivateGraph}> { ?s <http://ex.org/secret> ?val } }`,
-    );
-    expect(aPrivateResult.type).toBe('bindings');
-    if (aPrivateResult.type === 'bindings') {
-      expect(aPrivateResult.bindings.length).toBeGreaterThanOrEqual(1);
-    }
+    // B should NOT have the private triple in any graph of its store, and no
+    // query returns it. A keeps it, in the same search.
+    expect(await storeHolds(agentA, 'http://ex.org/secret'), 'at the publisher').toBe(true);
+    expect(await storeHolds(agentB, 'http://ex.org/secret'), 'at the receiver').toBe(false);
+    const secretResult = await agentB.query('SELECT ?s WHERE { ?s <http://ex.org/secret> ?o }', CONTEXT_GRAPH);
+    expect(secretResult.bindings).toEqual([]);
   }, 25000);
 });
 

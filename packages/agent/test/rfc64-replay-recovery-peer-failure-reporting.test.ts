@@ -29,7 +29,7 @@ import {
   type Rfc64PublicCatalogHeadAnnouncementV1,
 } from '../src/rfc64/public-catalog-transport-v1.js';
 import {
-  createRfc64RolloutAgentHarness,
+  applyOpenReplayGenesis, createRfc64RolloutAgentHarness,
   RFC64_ROLLOUT_AUTHOR as AUTHOR,
   RFC64_ROLLOUT_AUTHOR_WALLET as AUTHOR_WALLET,
   RFC64_ROLLOUT_CONTEXT_GRAPH_ID as CONTEXT_GRAPH_ID,
@@ -634,56 +634,13 @@ async function authorSeal(assertionVersion = '1'): Promise<CanonicalGraphScopedA
   return seal;
 }
 
-/** Give the edge one durable, self-consistent applied head for the rollout CG. */
-async function applyConsistentGenesisHead(edge: Awaited<ReturnType<typeof startAgent>>) {
-  const publication = await edge.publishOpenAuthorCatalogGenesisV1({
-    networkId: NETWORK_ID,
-    contextGraphId: CONTEXT_GRAPH_ID,
-    author: Object.freeze({
-      address: AUTHOR,
-      signMessage: (digest: Uint8Array) => AUTHOR_WALLET.signMessage(digest),
-    }),
-    peers: [],
-    issuedAt: GENESIS_ISSUED_AT,
-    catalogIssuerDelegationEffectiveAt: DELEGATION_EFFECTIVE_AT,
-    catalogIssuerDelegationExpiresAt: DELEGATION_EXPIRES_AT,
-  });
-  const scope = Object.freeze({
-    networkId: NETWORK_ID,
-    contextGraphId: CONTEXT_GRAPH_ID,
-    governanceChainId: null,
-    governanceContractAddress: null,
-    ownershipTransitionDigest: null,
-    subGraphName: null,
-    authorAddress: AUTHOR,
-    era: '0',
-    bucketCount: '1',
-  }) as AuthorCatalogScopeV1;
-  const catalogScopeDigest = computeAuthorCatalogScopeDigestV1(scope);
-  const persistence = (edge as any).rfc64PersistenceV1;
-  if (persistence === undefined) throw new Error('test edge has no RFC-64 persistence');
-  persistence.inventory.compareAndSwapAppliedCatalogHeadV1({
-    catalogScopeDigest,
-    authorAddress: AUTHOR,
-    expectedCurrentCatalogHeadDigest: null,
-    currentCatalogHeadDigest: publication.headObjectDigest,
-    appliedInventoryDigest: computeRfc64AppliedInventoryDigestV1({
-      catalogScopeDigest,
-      rows: [],
-    }),
-    catalogVersion: publication.announcement.catalogVersion,
-    inventoryRowCount: '0',
-  });
-  return publication;
-}
-
 /**
  * Publish a durable one-row successor with no announcement recipient,
  * reproducing the post-denial state: the replica still has only genesis.
  */
 async function publishUnannouncedSuccessor(
   edge: Awaited<ReturnType<typeof startAgent>>,
-  genesis: Awaited<ReturnType<typeof applyConsistentGenesisHead>>,
+  genesis: Awaited<ReturnType<typeof applyOpenReplayGenesis>>['publication'],
 ) {
   const successor = await edge.publishOpenAuthorCatalogSuccessorV1({
     previousHead: {
@@ -725,7 +682,7 @@ describe('RFC-64 operational status: provider failure reporting', () => {
       name: 'replay-peer-failure-parity-complete',
       activation: activation('catalog'),
     });
-    await applyConsistentGenesisHead(edge);
+    await applyOpenReplayGenesis(edge);
     const failingPeer = '12D3KooWReplayPersistentlyUnreachable';
     const healthyPeer = '12D3KooWReplayHealthyProvider';
     vi.spyOn(edge.node.libp2p, 'getPeers').mockReturnValue([
@@ -784,7 +741,7 @@ describe('RFC-64 operational status: provider failure reporting', () => {
       name: 'replay-provider-health-unknown',
       activation: activation('catalog'),
     });
-    await applyConsistentGenesisHead(edge);
+    await applyOpenReplayGenesis(edge);
     expect((await readStatus(edge)).providerHealth.unresolvedReplayPeers).toBe(0);
 
     // Receiver ownership ended, so the runtime holds no replay progress for
@@ -799,7 +756,7 @@ describe('RFC-64 operational status: provider failure reporting', () => {
       name: 'replay-peer-failure-uncorroborated',
       activation: activation('catalog'),
     });
-    await applyConsistentGenesisHead(edge);
+    await applyOpenReplayGenesis(edge);
     const failingPeer = '12D3KooWReplayOnlyProviderUnreachable';
     vi.spyOn(edge.node.libp2p, 'getPeers').mockReturnValue([
       { toString: () => failingPeer },
@@ -985,7 +942,7 @@ describe('RFC-64 operational status: provider failure reporting', () => {
     });
     const successor = await publishUnannouncedSuccessor(
       edge,
-      await applyConsistentGenesisHead(edge),
+      (await applyOpenReplayGenesis(edge)).publication,
     );
 
     const providerPeer = '12D3KooWReplayPromisedMissingRow';
@@ -1018,7 +975,7 @@ describe('RFC-64 operational status: provider failure reporting', () => {
     });
     const successor = await publishUnannouncedSuccessor(
       edge,
-      await applyConsistentGenesisHead(edge),
+      (await applyOpenReplayGenesis(edge)).publication,
     );
     const providerPeer = '12D3KooWReplayPromisedRowProvider';
     const emptyPeer = '12D3KooWReplayPromisedRowEmptyPeer';
@@ -1078,7 +1035,7 @@ describe('RFC-64 operational status: provider failure reporting', () => {
 
   it.each(['replacement', 'removal'] as const)('retains an unapplied %s head when no positive row gap remains', async (change) => {
     const edge = await startAgent({ name: `retained-head-${change}`, activation: activation('catalog') });
-    const genesis = await applyConsistentGenesisHead(edge);
+    const genesis = (await applyOpenReplayGenesis(edge)).publication;
     const asset = { assertionCoordinate: 'retained-head-row' as never, projectionBytes: PROJECTION, seal: await authorSeal() };
     const first = await edge.publishOpenAuthorCatalogExactSetSuccessorV1({
       previousHead: { objectDigest: genesis.headObjectDigest, signatureVariantDigest: genesis.signatureVariantDigest },
@@ -1135,7 +1092,7 @@ describe('RFC-64 operational status: provider failure reporting', () => {
       name: 'replay-peer-failure-parity-blocked',
       activation: activation('catalog'),
     });
-    const publication = await applyConsistentGenesisHead(edge);
+    const publication = (await applyOpenReplayGenesis(edge)).publication;
     const providerPeer = '12D3KooWReplayAheadProvider';
     vi.spyOn(edge.node.libp2p, 'getPeers').mockReturnValue([
       { toString: () => providerPeer },
@@ -1174,7 +1131,7 @@ describe('RFC-64 operational status: provider failure reporting', () => {
       name: 'replay-accepted-policy-single-read',
       activation: activation('catalog'),
     });
-    await applyConsistentGenesisHead(edge);
+    await applyOpenReplayGenesis(edge);
     const service = (edge as any).rfc64PublicCatalogServiceV1;
     const original = service.acceptedPolicySnapshot.bind(service);
     const statusRequest = new AsyncLocalStorage<boolean>();

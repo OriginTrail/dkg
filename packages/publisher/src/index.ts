@@ -390,6 +390,7 @@ export {
   type AsyncLiftRetryTuning,
   type AsyncLiftRetryTuningInput,
 } from './async-lift-retry-tuning.js';
+export { recoveryBinding, type RecoveryBinding } from './chain-proof-binding.js';
 // GH#2270 — only the READ MODEL of the failed-job policy is public (never persisted; see the
 // module header). The predicates and the action vocabulary that produce it — `classifyRetryAction`,
 // `isHeldForChainProof`, `FailedJobRetryAction` — are the publisher's internal decisions: a
@@ -401,6 +402,7 @@ export {
   type LiftJobRetryBlockerCode,
   type LiftJobRetryProjection,
   type LiftJobRetryWaitingReason,
+  inFlightRetryBlocker,
 } from './async-lift-retry-disposition.js';
 // Public option types for the narrow terminal-job administrative capability.
 export {
@@ -408,7 +410,7 @@ export {
   type PendingTransactionClearOverride,
   type TargetedLiftJobClearOptions,
 } from './terminal-job-clear.js';
-export { refuseBesideQueuedTransaction } from './queued-publish-jobs.js';
+export { readOpenQueuedTransactions, refuseBesideQueuedTransaction } from './queued-publish-jobs.js';
 export {
   AsyncLiftJobConflictError,
   LiftJobPendingChainProofError,
@@ -425,6 +427,8 @@ export {
   type AsyncLiftClaimControl,
   type ClaimSessionAsyncLiftPublisher,
   type AsyncLiftPublisherConfig,
+  type RecoveryAssessment,
+  type RecoveryProbe,
   type AsyncLiftRetryOutcome,
   type AsyncLiftRetryStateReader,
   type AsyncKnowledgeAssetVmPublishExecutionInput,
@@ -489,7 +493,7 @@ export {
   type PromoteListFilter,
   type PromoteListPageRequest,
   type PromotePostCommitRecoveryEvent,
-  type PromoteRecoverySummary,
+  type PromoteRecoverySummary, type PromoteInspectionObserver,
   type PromoteRequest,
   type BoundPromoteRequest,
   type BoundPromoteJob,
@@ -498,6 +502,9 @@ export {
   type PromoteStats,
   type PromoteTerminalJobClearer, type PromoteShareReconciler,
 } from './async-promote-queue.js';
+export {
+  isStorageShortageCode, storageShortageCode, withStorageShortage, type StorageShortageCode,
+} from './storage-shortage.js';
 export {
   createPromotePostCommitFailure,
   createPromoteRetryableFailure,
@@ -597,6 +604,7 @@ export { overlayLocallyAuthenticatedGraphKnowledgeAssetMetadataV1 } from './grap
 
 export { withMaterializationLocks } from './materialization-lock-group.js';
 export { readCurrentAssertionVersion } from './materialization-assertion-version.js';
+export { admitRootScopedMetadata, keepsRootScopedMetadata, readStoredAsset } from './root-scoped-metadata.js';
 
 export { classifyQueuedSharePreparation } from './bind-promote-recovery.js';
 export type { ACKDiagnosticSummary } from './ack-diagnostics.js';
@@ -633,7 +641,8 @@ export { isVmPublishRunning } from './vm-publish-running.js';
 export { whileVmPublishRuns } from './vm-publish-running.js';
 
 export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-export { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
+export { dropPublishedShare, newerCatalogShareVersion, type ConfirmedShareContentV1 } from './newer-catalog-share.js';
+export { SWM_SHARE_COMPLETE_PRED, keepSharedMemoryAuthorSeal, verifySharedMemoryAuthorSeal } from './shared-memory-author-seal.js';
 
 export { readShareCompletionEvidence, tryCreateShareCompletionEvidence, shareEvidenceMatchesRequest, type ShareCompletionEvidence } from './share-completion-evidence.js';
 export { validateShareReconciliationInput, type ShareReconciliationInput, type ShareReconciliationResult } from './share-reconciliation.js';

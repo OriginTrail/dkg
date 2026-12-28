@@ -146,55 +146,15 @@ Small direct fixes with parent-shell tests:
 - `v10-rc-validation.sh`: four absence observations (peer/private email,
   publisher/private email, peer WM, and subgraph/root view) no longer default
   invalid observations to zero.
-- `devnet-probe-cg-phonebook.sh`: both COUNT observations validate transport,
-  envelope, alias `n`, row cardinality and integer term. Invalid cross-peer
-  evidence can no longer become an advisory warning/pass. Valid zero retains
-  the existing advisory behavior.
+- `devnet-probe-cg-phonebook.sh`: every COUNT observation validates transport,
+  envelope, alias `n`, row cardinality and integer term. A valid zero for one
+  node's profile on another is asked again up to a limit, and then fails. On an
+  Edge it is also the starting point: the Edge then has to fetch the profile.
 - `devnet-test-invite-flow.sh`: outsider API visibility check no longer turns an
   API error into empty bindings. Its separate physical store checks remain.
 
-The inspected release-selected inventory is the union of comprehensive,
-full-sweep, and rfc38-all, plus the RC12 release validator:
-
-```
-_devnet-full-sweep.sh
-devnet-probe-ack-rejection-reasons.sh
-devnet-probe-cg-phonebook.sh
-devnet-probe-hub-rotation.sh
-devnet-probe-libp2p-tunables.sh
-devnet-probe-multi-rpc-failover.sh
-devnet-rc12-release-validation.sh
-devnet-soak-rs.sh
-devnet-swm-soak-gate.sh
-devnet-test-cli-invite.sh
-devnet-test-invite-flow.sh
-devnet-test-node-ui-smoke.sh
-devnet-test-publish.sh
-devnet-test-random-sampling.sh
-devnet-test-rc11-promote-crash-recovery.sh
-devnet-test-rc11-shutdown-mid-publish.sh
-devnet-test-reject-flow.sh
-devnet-test-rfc38-all.sh
-devnet-test-rfc38-cross-cg.sh
-devnet-test-rfc38-curator-offline-midbatch.sh
-devnet-test-rfc38-e2e.sh
-devnet-test-rfc38-late-joiner.sh
-devnet-test-rfc38-lu10.sh
-devnet-test-rfc38-lu5-public.sh
-devnet-test-rfc38-lu5.sh
-devnet-test-rfc38-lu7.sh
-devnet-test-rfc38-lu8.sh
-devnet-test-rfc38-lu9.sh
-devnet-test-rfc38-multi-member.sh
-devnet-test-rfc38-revocation.sh
-devnet-test-rfc38-scale.sh
-devnet-test-rfc38-unclean-restart.sh
-devnet-test-rfc49-catalog-sampling.sh
-devnet-test-sharing.sh
-devnet-test-swm-ownership-restart.sh
-libp2p-soak-test.sh
-v10-rc-validation.sh
-```
+The scripts that a release ran at that time (comprehensive, full sweep and rfc38-all)
+were inspected. Those of today are in `devnet/suites.json`.
 
 Follow-ups left to subsequent migrations, rather than changing their recovery
 contracts mechanically:
@@ -206,10 +166,6 @@ contracts mechanically:
 - Invite-flow has other metadata/ownership readers with missing-binding
   defaults, and a raw store COUNT helper that reads only its first row. This PR
   fixes the direct outsider API false pass, not the complete invite suite.
-- RC12 release validation has default-binding readers for VM presence and
-  peer replication; their positive thresholds currently fail on zero, but
-  transport versus invalid response is not distinguished. This release tooling
-  belongs to its owner.
 - SWM ownership/restart uses strict positive assertions but does not fully
   distinguish HTTP/API observation failure. Publish, reject, CLI invite and
   random-sampling mix endpoint-specific result/error checks; they need their
@@ -237,8 +193,25 @@ only valid suite exit zeros remains PASS.
 The EXIT finalizer first turns RUNNING into CANCELLED and PENDING into NOT_RUN.
 `comprehensive-report.mjs` derives JSON, Markdown, console totals and the selection
 exit from that one finalized snapshot and `summarizeComprehensive`; the shell no
-longer maintains a second set of totals. Both reports include all six totals,
+longer maintains a second set of totals. Both reports include all totals,
 individual suite states, overall/selection outcomes, interruption and filters.
+
+After every suite the runner asks each node for its status. One that stopped
+answering during the suite, and still doesn't after NODE_HEALTH_WAIT_SEC (60),
+is named with that suite, whose result becomes FAIL:NODE_DOWN if it had passed;
+later suites only get the note that they ran without it. REPORT.md counts and
+quotes each suite's WARN and NOT RUN lines, those of its parts' logs in
+parts/<suite> included
+(all of them are in warnings/<suite>.txt). A soak shorter than its default makes
+the run a partial one. A suite that needs another one's result is NOT_RUN, with
+the reason, when that one did not pass.
+
+A suite with `"exit3": "SKIPPED"` in `devnet/suites.json` ends with 3 when it could
+not test anything. That is recorded as SKIPPED, with the end of its log in the
+report: neither a pass nor a failure of the product. FAIL_FAST does not stop at it,
+and a run that has one is INCONCLUSIVE and exits non-zero. The table of the
+workflow shows it as not passed, too. Exit 3 of any other suite stays FAIL:3 (for
+the two aggregators it means three failed scripts).
 
 Suites run in separate Bash process groups. Cancellation sends SIGTERM to the
 active group, allows recovery/EXIT cleanup and its descendants to finish, then
@@ -258,6 +231,89 @@ selection may return legacy exit 0 for exploration, but `partial:true`, overall
 `outcome:INCONCLUSIVE` and `completeSuccess:false` prevent it from certifying a
 complete run. `selectionOutcome` describes only the selection. This is not an
 acceptance profile or release receipt system.
+
+### One list of suites
+
+`devnet/suites.json` holds the suites: `comprehensive` is what
+`scripts/devnet-comprehensive.sh` runs, in this order, and `networkExtras` are
+suites that it runs only when somebody names them; the nightly runs all of them. The runner and the workflow below
+read the same list (`devnet-suites.mjs`). A new suite needs one entry there.
+
+`ONLY_SUITES="rfc49-catalog devnet-soak-rs" ./scripts/devnet-comprehensive.sh`
+runs the named suites on the running devnet. Such a run is partial, like one with
+a skip flag.
+
+### Side by side on GitHub's machines
+
+The workflow **Network tests** (`.github/workflows/network-tests.yml`) builds once
+and then runs every suite on a fresh six-node devnet of its own, up to 15 at the
+same time. All suites took 55 minutes on 25 December 2026, with 5 for the build.
+How many suites and networks there are, and how long they take in a row by the times in
+the list, comes from `scripts/lib/qa/devnet-suites.mjs jobs` (see below). The nightly calls it on
+`testnet-canary` with the word `night` (see
+[the nightly profile](../../../docs/ci-nightly-profile.md#devnet-suites)). Start it
+by hand for a branch or tag:
+
+```bash
+gh workflow run network-tests.yml --ref main                              # every suite once
+gh workflow run network-tests.yml --ref main -f suites=comprehensive      # the suites of a release run
+gh workflow run network-tests.yml --ref main -f suites=rfc49-catalog -f times=5
+gh workflow run network-tests.yml --ref main -f suites=none -f in_a_row=true
+gh workflow run network-tests.yml --ref main -f commit=<older commit of main>
+```
+
+What such a run would start, with its networks and minutes (`SUITES` takes the same
+words as `suites` above):
+
+```bash
+SUITES=all TIMES=1 IN_A_ROW=true node scripts/lib/qa/devnet-suites.mjs jobs \
+  | jq -r 'length as $n | "\($n) networks", (.[] | "\(.minutes) min  \(.name): \(.suites | length)")'
+```
+
+- **One suite several times** (`times`, up to 10) tells a flake from a defect: the
+  table says how often it passed. One run starts at most as many networks as `MAX_JOBS`
+  in `scripts/lib/qa/devnet-suites.mjs` says: enough for all suites once and the run in
+  a row, or for the suites of a release run three times.
+- **In a row** (`in_a_row`) runs the suites of a release run and a few more on one
+  network: first `devnet-comprehensive.sh` with everything but the upgrade suite, then the extras
+  marked `inARow`, and the upgrade suite last: it replaces the network, and the extras
+  are there to meet the used one. Some defects only show on a network that has been
+  used for a while, so the side-by-side run does not replace it.
+- **Two halves of one test share a network** when the second reads what the first left behind:
+  `rc11-promote-finish` waits for the job that `rc11-promote-crash` interrupted. In
+  the list the second one carries `after`. Asked for alone, it brings the first one
+  along. With `needs` as well, it is reported as not run when the first one failed.
+- **The regression scripts share two networks**, one for the two that stop a store.
+  Most take less time than the start of a network. Asked for alone, a script brings
+  the first of its network along.
+- **The upgrade suite replaces its network** with one on the previous release. It
+  fetches that tag and builds it (about seven minutes) under `.devnet-versions/`.
+- **The network** has the settings of a release run: publisher on, the shipped RPC
+  budget, managed Oxigraph on nodes 1-2, Blazegraph on 3-4, external Oxigraph on
+  5-6. A suite can add settings of its own (`network`), which the table doesn't
+  show. The recovery harnesses start their own nodes and get no devnet; what they
+  recorded is kept with the logs, masked. A job fails when a container is missing; `devnet.sh` alone would go on with
+  another store.
+- **The result** is one table on the page of the run: suite, result, minutes,
+  version and commit, and the store of each node. The result of a suite also says
+  how many lines of its logs say NOT RUN: a pass with such lines is no full one. A suite
+  without a result counts as failed, and so does a run in which any job did not end well, whatever its rows
+  say; in the nightly, that leaves out the suites that only warn. A failure of a suite
+  with a known, not yet corrected fault (`known` in the list) says that it may be that
+  one; the log shows which check failed. When such a
+  suite passes, the table says that the note can go. "Re-run failed jobs" keeps the
+  results of the jobs that passed. The table is kept for 14 days and the logs for 7.
+- **Masked in the logs:** the values in the network's own key and token files; what
+  follows `Bearer`, or a name like private key, admin key, API key, secret, password or
+  token; agent tokens; wallet addresses that start with `0x`; IPv4 addresses, and IPv6
+  addresses in the form `/ip6/…`. An address keeps one label in all logs of a job.
+  **Not masked:** a key that a suite makes up and prints without such a name,
+  the words of a mnemonic, addresses without `0x` or inside call data, IPv6 addresses in
+  brackets, peer ids and transaction hashes. All of them belong to a network that is
+  gone when the job ends.
+
+The versions before this workflow have no list of suites, so it cannot test them.
+Its logs and files are public, like those of every run in this repository.
 
 ## Verification
 
@@ -394,12 +450,11 @@ The three red findings and both adjacent maintenance comments are addressed:
   RFC49's recovery was inspected: `devnet.sh` starts detached CLI supervisors,
   so intentional recovered nodes are outside the cancelling suite group. No
   real RFC49 recovery or product daemon was executed for this follow-up.
-- The four migrated RC readers and invite outsider assertion are callable
+- The RC reader (`rc_publisher_privacy`) and the invite outsider assertion are callable
   operations in `devnet-privacy-helpers.sh`, used by both suites and tests.
   Inputs are API URL, token, subject and context (plus the peer label for RC).
   Exact queries/projections/scopes are checked for valid empty results, visible
-  rows, HTTP/API errors, malformed replies and missing bindings. The RC
-  sub-graph reader still warns/continues on valid visible rows; RC failure
+  rows, HTTP/API errors, malformed replies and missing bindings. RC failure
   counters and invite's immediate exit retain their public semantics.
 - The generated WM query and actual owner control execute against the existing
   storage workspace's Oxigraph engine. Numeric-only and mixed numeric/legacy
@@ -424,13 +479,12 @@ Observed with Node 22.23.2 and macOS Bash 3.2.57:
 | `pnpm test:inventory` | exit 0; 2,108 test files across 22 packages/secondary systems |
 | Seven Bash syntax checks; unstaged/staged diff checks | exit 0 |
 
-The final source passed both full lanes after these four temporary mutations
+The final source passed both full lanes after these three temporary mutations
 were restored. Every selected mutation regression exited **1**:
 
 | Mutation | Selected regression | Intended failure |
 | --- | --- | --- |
 | Restore the prior immediate cancellation implementation | `interruption waits.*\(SIGTERM\)$` | runner exits before delayed recovery marker exists |
-| Restore RC's permissive missing-result/bindings reader in its callable assertion | `actual rc_private_peer_privacy assertion handles API error` | parent reports PASS/exit 0 for an HTTP-200 API error, expected 1 |
 | Restore invite's permissive missing-result/bindings reader in its callable assertion | `actual invite_outsider_privacy assertion handles API error` | parent reports PASS/exit 0 for an HTTP-200 API error, expected 1 |
 | Negate the numeric WM inclusion predicate | `generated WM query and owner control execute against numeric-only WM RDF` | selected graph set contains shared memory and omits the numeric WM seed |
 

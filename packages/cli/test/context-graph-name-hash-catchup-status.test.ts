@@ -28,7 +28,7 @@ const UNKNOWN_HASH = ethers.keccak256(ethers.toUtf8Bytes('acme-unknown-graph')).
 const MEMBER = ethers.Wallet.createRandom().address;
 /** An agent on this node that the roster does not list. */
 const OUTSIDER = ethers.Wallet.createRandom().address;
-const NO_JOB = { status: 404, text: '{"error":"No catch-up job found"}' };
+const NO_JOB = { status: 404, text: '{"code":"CATCHUP_GRAPH_JOB_NOT_FOUND","error":"No catch-up job found"}' };
 
 const cleanups: Array<() => Promise<void>> = [];
 const previousCatchupRunner = daemonState.catchupRunner;
@@ -142,7 +142,7 @@ async function startRoute(
   const catchupStatus = (contextGraphId: string) =>
     getCatchupStatus(`contextGraphId=${encodeURIComponent(contextGraphId)}`);
   const catchupStatusByJobId = (jobId: string) => getCatchupStatus(`jobId=${encodeURIComponent(jobId)}`);
-  return { subscribe, catchupStatus, catchupStatusByJobId };
+  return { subscribe, catchupStatus, catchupStatusByJobId, getCatchupStatus };
 }
 
 /**
@@ -173,10 +173,109 @@ async function nodeWithNameHashJob(options: { resolveDuringCatchup: boolean }) {
   expect(subscribed.body.subscribed).toBe(NAME_HASH);
   const jobId: string = subscribed.body.catchup.jobId;
   await vi.waitFor(() => expect(catchupTracker.jobs.get(jobId)?.finishedAt).toBeDefined(), { timeout: 10_000 });
-  return { agent, adopt, catchupTracker, jobId, operator, member, outsider };
+  return { agent, adopt, catchupTracker, jobId, operator, member, outsider, onChainId };
 }
 
 describe('catch-up status looked up by a resolved name hash', () => {
+  it('classifies eviction during the one admission read for a resolved job', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    const read = node.agent.resolveContextGraphSubscriptionBootstrapAuthority.bind(node.agent);
+    let release!: () => void;
+    let entered!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const admission = vi.spyOn(node.agent, 'resolveContextGraphSubscriptionBootstrapAuthority')
+      .mockImplementationOnce(async (...args) => {
+        const decision = await read(...args);
+        entered();
+        await pending;
+        return decision;
+      });
+    const response = node.member.catchupStatus(NAME_HASH);
+    await started;
+    node.catchupTracker.jobs.delete(node.jobId);
+    release();
+    const result = await response;
+    expect(result.status).toBe(404);
+    expect(JSON.parse(result.text).code).toBe('CATCHUP_GRAPH_JOB_EVICTED');
+    expect(admission).toHaveBeenCalledTimes(1);
+  });
+  it('distinguishes a dangling graph index from absence only for an admitted caller', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    expect(node.catchupTracker.latestByContextGraph.get(CLEARTEXT)).toBe(node.jobId);
+    node.catchupTracker.jobs.delete(node.jobId);
+    const evicted = await node.operator.catchupStatus(CLEARTEXT);
+    expect(evicted.status).toBe(404);
+    expect(JSON.parse(evicted.text)).toEqual({
+      code: 'CATCHUP_GRAPH_JOB_EVICTED', error: 'Indexed catch-up job unavailable',
+    });
+    const both = await node.operator.getCatchupStatus('jobId=unknown&contextGraphId=' + encodeURIComponent(CLEARTEXT));
+    expect(both.status).toBe(404);
+    expect(JSON.parse(both.text)).toEqual({ code: 'CATCHUP_JOB_NOT_FOUND', error: 'Catch-up job "unknown" not found' });
+    for (const id of [CLEARTEXT, NAME_HASH, '#' + node.onChainId]) {
+      const visible = await node.member.catchupStatus(id);
+      expect(visible.status).toBe(404);
+      expect(JSON.parse(visible.text).code).toBe('CATCHUP_GRAPH_JOB_EVICTED');
+      expect(await node.outsider.catchupStatus(id)).toMatchObject(NO_JOB);
+    }
+    expect(await node.operator.catchupStatus('unknown')).toMatchObject(NO_JOB);
+    expect(await node.outsider.catchupStatus(NAME_HASH)).toMatchObject(NO_JOB);
+    expect(await node.outsider.catchupStatus(CLEARTEXT)).toMatchObject(NO_JOB);
+    const pinned = await node.operator.catchupStatusByJobId(node.jobId);
+    expect(pinned.status).toBe(404);
+    expect(JSON.parse(pinned.text).code).toBe('CATCHUP_JOB_NOT_FOUND');
+  }, 60_000);
+
+  it('answers an evicted job as no job when the admission read is unavailable', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    const noJob = await node.member.catchupStatus(UNKNOWN_HASH);
+    expect(noJob).toMatchObject(NO_JOB);
+    node.catchupTracker.jobs.delete(node.jobId);
+    const admission = vi.spyOn(node.agent, 'resolveContextGraphSubscriptionBootstrapAuthority')
+      .mockResolvedValue({
+        outcome: 'unavailable',
+        source: 'registered-chain',
+        reason: 'chain-name-binding-unavailable',
+        metadataBootstrap: 'eligible',
+      });
+    for (const id of [CLEARTEXT, NAME_HASH, '#' + node.onChainId]) {
+      admission.mockClear();
+      expect(await node.member.catchupStatus(id)).toEqual(noJob);
+      expect(admission).toHaveBeenCalledTimes(1);
+    }
+
+    // The index still names the evicted job: the admitted agent is told so once the read completes.
+    admission.mockRestore();
+    expect(JSON.parse((await node.member.catchupStatus(CLEARTEXT)).text).code).toBe('CATCHUP_GRAPH_JOB_EVICTED');
+  }, 60_000);
+
+  it('does not replace an explicit job selector with the graph’s latest job', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    const original = node.catchupTracker.jobs.get(node.jobId)!;
+    const latest = { ...original, jobId: 'newer-job' };
+    node.catchupTracker.jobs.set(latest.jobId, latest);
+    node.catchupTracker.latestByContextGraph.set(CLEARTEXT, latest.jobId);
+    expect(JSON.parse((await node.member.catchupStatus(CLEARTEXT)).text).jobId).toBe(latest.jobId);
+    const pinned = (jobId: string) => node.member.getCatchupStatus(
+      new URLSearchParams({ jobId, contextGraphId: CLEARTEXT }).toString(),
+    );
+    const shown = await pinned(original.jobId);
+    expect(shown.status).toBe(200);
+    expect(JSON.parse(shown.text).jobId).toBe(original.jobId);
+    expect((await pinned('')).status).toBe(400);
+    expect((await pinned('  ')).status).toBe(400);
+  }, 60_000);
+
+  it('keeps a missing pinned job a coded 404 even when the requested graph has a job', async () => {
+    const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
+    expect((await node.operator.catchupStatus(NAME_HASH)).status).toBe(200);
+    const reply = await node.operator.getCatchupStatus(new URLSearchParams({
+      jobId: 'never-issued', contextGraphId: NAME_HASH,
+    }).toString());
+    expect(reply.status).toBe(404);
+    expect(JSON.parse(reply.text)).toMatchObject({ code: 'CATCHUP_JOB_NOT_FOUND' });
+  }, 60_000);
+
   it('shows a job that continued under the cleartext id to the operator and an admitted agent only', async () => {
     const node = await nodeWithNameHashJob({ resolveDuringCatchup: true });
     expect(node.catchupTracker.jobs.get(node.jobId)).toMatchObject({
@@ -290,6 +389,7 @@ async function unknownJobAnswer(
   const unknownJobId = 'z'.repeat(jobId.length);
   const unknown = await caller.catchupStatusByJobId(unknownJobId);
   expect(unknown.status).toBe(404);
+  expect(JSON.parse(unknown.text)).toEqual({ code: 'CATCHUP_JOB_NOT_FOUND', error: `Catch-up job "${unknownJobId}" not found` });
   return { ...unknown, text: unknown.text.replace(unknownJobId, jobId) };
 }
 

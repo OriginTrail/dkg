@@ -21,7 +21,7 @@ const expectedRows = Object.freeze([
   },
   {
     id: 'finalized-public-vm',
-    label: 'Finalized public VM',
+    label: 'Finalized public catalog',
     args: [
       '--filter',
       '@devnet/rfc64-gate2-multi-asset-completeness',

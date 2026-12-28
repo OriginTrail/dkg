@@ -20,7 +20,7 @@ import { ethers } from 'ethers';
 import { resolveActivePublicContextGraphChainProof as resolveStrictActivePublicChainProof, type ActivePublicContextGraphChainProof } from './active-public-context-graph-chain-proof.js';
 import { resolveContextGraphAgentGateAuthorityDecision } from './internal/context-graph-authority/context-graph-agent-gate-authority.js';
 import { resolveLiveOnChainAccessPolicyState as resolveLiveAccessPolicyState, type LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
-import { createContextGraphAuthorityError, createRecipientAuthorityChangedError, isContextGraphAuthorityUnavailableMarker, isRetryableContextGraphAuthorityUnavailableReason, type ContextGraphAgentGateAuthority } from './internal/context-graph-authority/context-graph-authority.js';
+import { createContextGraphAuthorityError, createRecipientAuthorityChangedError, isContextGraphAuthorityUnavailableMarker, isRetryableContextGraphAuthorityUnavailableError, isRetryableContextGraphAuthorityUnavailableReason, type ContextGraphAgentGateAuthority } from './internal/context-graph-authority/context-graph-authority.js';
 import type { RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import { resolveSwmMemberRecoveryAuthorityDecision, resolveSwmRegisteredAuthorityDecision, resolveSwmTransportAuthorityDecision, type SwmRegisteredAuthorityReadOptions, type SwmTransportAuthority } from './internal/context-graph-authority/swm-transport-authority.js';
 import { noRosterFrom } from './internal/context-graph-authority/unanswered-authority-read.js';
@@ -28,6 +28,7 @@ import { FANOUT_RESPONSE_REJECTED, FANOUT_RESPONSE_RETRYABLE } from './swm/subst
 import { ownerTieOfferGraph } from './swm/owner-tie-offer.js';
 import { coreHostedOwnerPeerTie } from './core-hosted-definition.js';
 import { refuseUnlistedWorkspaceSigner } from './internal/context-graph-authority/approved-member-metadata-pending.js';
+import { readAgainAfterMemberListChange, refreshMemberListBeforeShare } from './internal/share-member-list-refresh.js';
 import { SyncTargetSupersededError } from './sync/error-tags.js';
 import { resolveAssetUalFromKaIdentity } from './ka-identity.js';
 
@@ -1407,7 +1408,12 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     // this keeps state I/O out of the authority-fenced interval between the
     // final recipient recheck and sender-key epoch selection/creation.
     await this.loadSwmSenderKeyState();
-    return this.resolveWorkspaceAgentRecipientsForCurrentAuthority(input);
+    return readAgainAfterMemberListChange(
+      this,
+      input.contextGraphId,
+      (isRepeat) => this.resolveWorkspaceAgentRecipientsForCurrentAuthority(input, { beforeShare: !isRepeat }),
+      isRetryableContextGraphAuthorityUnavailableError,
+    );
   }
 
   /**
@@ -1425,9 +1431,14 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
    * so a finalized, name-bound PUBLIC snapshot answers it without a live RPC.
    * The PRIVATE roster is an encryption-key decision and is always read from
    * current chain state (`requireLiveRosterForPrivate`), never from the index.
+   *
+   * A graph that is not registered keeps its member list with its owner, and
+   * this node's copy ages. `beforeShare` asks the owner for the current one
+   * first (`internal/share-member-list-refresh.ts`).
    */
   async resolveWorkspaceAgentRecipientsForCurrentAuthority(this: DKGAgent,
     input: WorkspaceAgentRecipientResolverInput,
+    options: { readonly beforeShare?: boolean } = {},
   ): Promise<WorkspaceAgentRecipientResolution> {
     // The receiver decides plaintext from this same transport authority
     // (isContextGraphSwmPublic), so the two ends cannot disagree (#2827).
@@ -1440,6 +1451,14 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     );
     if (transport.kind === 'plaintext') {
       return { requiresEncryption: false, recipients: [] };
+    }
+    if (
+      options.beforeShare === true
+      && (transport.kind === 'legacy-unregistered' || transport.kind === 'approved-private-replica')
+      && await refreshMemberListBeforeShare(this, input.contextGraphId)
+    ) {
+      // The peer gate above may have changed with the list: read both again.
+      return this.resolveWorkspaceAgentRecipientsForCurrentAuthority(input);
     }
     const projection = this.contextGraphMetaProjection;
     // Legacy and approved graphs read more than keys and routes, so the

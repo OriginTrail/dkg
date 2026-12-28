@@ -21,6 +21,8 @@ export type {
   AsyncLiftPublisher,
   ClaimSessionAsyncLiftPublisher,
   AsyncLiftPublisherConfig,
+  RecoveryAssessment,
+  RecoveryProbe,
   AsyncLiftPublishExecutionInput,
   AsyncLiftChainProofLookup,
   AsyncLiftCreateChainProofLookup,

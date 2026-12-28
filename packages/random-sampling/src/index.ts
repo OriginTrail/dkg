@@ -35,6 +35,7 @@ export { type RootReadMode } from './root-read.js';
 
 export {
   extractCatalogLeavesFromStore,
+  fittingCatalogLeaves,
   CatalogLeavesMissingError,
   type ExtractCatalogLeavesInput,
 } from './catalog-extractor.js';

@@ -105,3 +105,12 @@ declare const agent: DKGAgent;
 // @ts-expect-error The agent changes it when it subscribes to a graph or leaves one, not for its callers.
 agent.configOwner.replaceSyncContextGraphs([]);
 
+import type { DurableSyncResult } from '../src/index.js';
+import { skippedDurableSync } from '../src/index.js';
+
+interface InstrumentedResult extends DurableSyncResult { elapsedMs: number }
+const skipped = skippedDurableSync('durable-disabled');
+const measured: InstrumentedResult = { ...skipped, elapsedMs: 1 };
+const skippedCount: 0 = skipped.insertedTriples;
+const skippedReason: 'durable-disabled' = skipped.notAttempted;
+void [measured, skippedCount, skippedReason];

@@ -1,7 +1,9 @@
-import { classifyDurableProgress, classifySharedMemoryFreshness,
-  type DurableProgressClassification, type SharedMemorySyncResult, type SelectedSharedMemorySyncResult,
+import { attemptedCatchupPlane, type CatchupPeerPlane } from './catchup-proof.js';
+import {
+  classifySharedMemoryFreshness, classifyDurableProgress,
+  type SharedMemorySyncResult, type SelectedSharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
-import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from './catchup-runner.js';
+import { isCatchupPlaneNotAttempted, type CatchupLegacySharedMemoryFallback, type CatchupPlaneNotAttempted } from './catchup-runner.js';
 
 /**
  * One peer's shared-memory plane, as returned across the Worker RPC.
@@ -33,10 +35,8 @@ function selectedSharedMemoryResult(
  * same payload plus an explicit completion policy, so flattening `.shared`
  * cannot silently discard an RFC-64 terminal verdict.
  */
-export interface CatchupSharedMemoryPlane {
+export interface CatchupSharedMemoryPlane extends CatchupPeerPlane {
   readonly payload: SharedMemorySyncResult;
-  readonly progress: DurableProgressClassification;
-  readonly terminalBoundaryRequired: boolean;
   readonly selectedScopeProven: boolean;
   /** A selected provider whose active lane was revoked is only an ordinary peer. */
   readonly legacyFallback: boolean;
@@ -52,36 +52,40 @@ export interface CatchupSharedMemoryPolicy {
 }
 
 export function normalizeCatchupSharedMemoryResult(
-  result: CatchupSharedMemoryRpcResult,
+  result: Exclude<CatchupSharedMemoryRpcResult, CatchupPlaneNotAttempted>,
   policy: CatchupSharedMemoryPolicy,
 ): CatchupSharedMemoryPlane {
   const selected = selectedSharedMemoryResult(result);
   const legacyFallback = 'kind' in result && result.kind === 'legacy-shared-memory-fallback'
     ? result
     : undefined;
-  const payload = selected?.shared ?? legacyFallback?.shared ?? result as SharedMemorySyncResult;
+  const payload = 'kind' in result ? result.shared : result;
   // Only an operator-pinned graph-complete provider may terminate the whole
   // selected SWM scope. Every explicitly subscribed PUBLIC CG still uses the
   // selected scheduler/continuation lane by default, but an ordinary peer's
   // terminal verdict describes only that peer's local manifest and must not
   // replace multi-peer union convergence. A complete-provider request that
   // receives an older/raw host response remains fail-closed.
+  const terminalBoundaryRequired = policy.terminalBoundaryRequired && !legacyFallback;
   const progress = policy.selectedSchedulingRequested && !legacyFallback
-    ? classifySharedMemoryFreshness(payload, {
-      complete: policy.terminalBoundaryRequired
-        ? selected?.scopeComplete === true
-        : true,
-    })
+    ? classifySharedMemoryFreshness(payload, { complete: !terminalBoundaryRequired || selected?.scopeComplete === true })
     : classifyDurableProgress(payload);
   return {
-    payload,
-    progress,
-    terminalBoundaryRequired: policy.terminalBoundaryRequired && !legacyFallback,
-    selectedScopeProven: policy.terminalBoundaryRequired && !legacyFallback
-      && selected?.scopeComplete === true
-      && progress.completedWithoutFailure,
+    payload, ...attemptedCatchupPlane(payload, progress, terminalBoundaryRequired),
+    selectedScopeProven: terminalBoundaryRequired && selected?.scopeComplete === true && progress.completedWithoutFailure,
     legacyFallback: legacyFallback !== undefined,
     deferredBackpressure: payload.deferredBackpressure,
   };
 }
 
+
+export function decodeSharedMemoryReply(result: CatchupSharedMemoryRpcResult, policy: CatchupSharedMemoryPolicy) {
+  if (isCatchupPlaneNotAttempted(result)) {
+    return { kind: 'refused', inactive: result.selectedLaneFoundInactive === true, disabled: false } as const;
+  }
+  const payload = 'kind' in result ? result.shared : result;
+  if (payload.notAttempted) {
+    return { kind: 'refused', inactive: false, disabled: payload.notAttempted === 'durable-disabled' } as const;
+  }
+  return { kind: 'answer', plane: normalizeCatchupSharedMemoryResult(result, policy) } as const;
+}

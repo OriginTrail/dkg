@@ -46,6 +46,18 @@ const PUBLISH_ONCE_SHARED =
   " Don't create the asset again and don't publish it yet: call dkg_knowledge_asset_share with the same name, "
   + 'and publish once it says that the asset is shared.';
 
+/** The share's job has failed and holds the asset's name: only its recovery runs the share again. */
+function describeHeldShare(created: string, error: string | undefined, job: unknown, url: unknown): string {
+  const follow = typeof job === 'string'
+    ? ` Its share job ${job} is inspection-required, and a share of this name is refused until that job is recovered: look at `
+      + `it with dkg ka share-job ${job}${typeof url === 'string' ? ` or GET ${url}` : ''}, remove the cause, run dkg ka `
+      + `recover-share-job ${job}, and publish once the job has succeeded. If recovery is refused, as after a partial promote, `
+      + 'check what reached Shared Working Memory before you share the content under another name.'
+    : '';
+  return `${created}, but the node could not confirm its share to Shared Working Memory${error ? ` (${error})` : ''}.`
+    + `${follow} Don't create the asset again under this name.`;
+}
+
 /**
  * The create tool's reply for a one-shot create whose asset is there and sealed
  * while its share is unfinished: the daemon refuses with 503 then, with
@@ -69,6 +81,9 @@ export function describeUnfinishedOneShotShare(
     ? ` Follow recovery job ${job} with dkg ka share-job ${job}${typeof url === 'string' ? ` or GET ${url}` : ''}.`
     : '';
   const created = `Created and sealed knowledge asset '${name}' in '${projectId}'`;
+  if (answer.recoveryState === 'inspection-required') {
+    return { running: false, text: describeHeldShare(created, String(answer.error), job, url) };
+  }
   return answer.recoveryState === 'pending'
     ? {
         running: true,
@@ -82,8 +97,28 @@ export function describeUnfinishedOneShotShare(
       };
 }
 
-/** The create tool's reply when the one-shot's share failed (207 with a `swm-share` error). */
-export function describeFailedOneShotShare(name: string, projectId: string, quadCount: number, error?: string): string {
+/**
+ * The create tool's reply when the one-shot's share failed (207 with a `swm-share` error).
+ * `recoveryState` `completed` says that the share has gone out all the same: its job finished.
+ * With `inspection-required` the job ended as failed and the share is not confirmed either way.
+ */
+export function describeFailedOneShotShare(
+  name: string,
+  projectId: string,
+  quadCount: number,
+  error?: string,
+  answer: { recoveryState?: unknown; recoveryJobId?: unknown; recoveryStatusUrl?: unknown } = {},
+): string {
+  const { recoveryState: state, recoveryJobId: job, recoveryStatusUrl: url } = answer;
+  const reason = error ? ` (${error})` : '';
+  if (state === 'completed') {
+    return `Created and sealed knowledge asset '${name}' in '${projectId}', but the share reported an error${reason}. `
+      + `The node reports the share's job${typeof job === 'string' ? ` ${job}` : ''} as completed, so the asset is in Shared `
+      + "Working Memory. Don't create the asset again; publish it with dkg_knowledge_asset_publish.";
+  }
+  if (state === 'inspection-required') {
+    return describeHeldShare(`Created and sealed knowledge asset '${name}' in '${projectId}'`, error, job, url);
+  }
   return `Created and sealed knowledge asset '${name}' in '${projectId}' (${quadCount} quad(s)), `
     + `but the opt-in Shared Working Memory share FAILED${error ? `: ${error}` : ''}. `
     + 'The asset did NOT reach Shared Working Memory and is NOT publish-ready — do not publish yet; '

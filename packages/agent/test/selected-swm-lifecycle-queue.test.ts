@@ -554,6 +554,7 @@ describe('selected RFC-64 SWM lifecycle queue and budgets', () => {
     expect(onSyncAccounting).toHaveBeenCalledWith(PEER, {
       reconcilerDisposition: 'clear',
       fresh: false,
+      partial: true,
       progress: true,
     });
   });

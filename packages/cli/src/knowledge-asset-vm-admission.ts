@@ -18,7 +18,7 @@ export type KnowledgeAssetVmAdmission =
  * Ask the same wallet-bound publishers the workers use. A single capable or
  * indeterminate signer keeps admission open. This probe never selects a worker.
  */
-export function createVmUpdateAuthorCheck<Publisher>(publishers: ReadonlyMap<string, Publisher>) {
+export function createVmUpdateAuthorCheck<Publisher>(publishers: { values(): Iterable<Publisher> }) {
   return async (probe: (publisher: Publisher) => Promise<void>): Promise<void> => {
     let refusal: unknown;
     for (const publisher of publishers.values()) {

@@ -12,6 +12,7 @@ import {
   pendingCoreHostedDefinitionHint,
   pendingCoreHostedDefinitionRefresh,
 } from '../../src/core-hosted-definition.js';
+import { expectSharedAt, writeAndShare } from './public-graph-member.js';
 import { pollUntil } from './real-chain-agent.js';
 
 const NAME = 'http://schema.org/name';
@@ -114,11 +115,11 @@ function definitionSourceLog(member: DKGAgent, contextGraphId: string): () => De
 
 /**
  * A member that reaches only the Core subscribes, obtains the definition from
- * the Core and writes into the owner's sub-graph. Where the definition came
- * from is read from the member's own log, not from its connections: once
- * subscribed, a member may dial the owner's node by itself (a catalog replay
- * towards the graph's author), which says nothing about where it took the
- * definition.
+ * the Core and writes into the owner's sub-graph, and the share reaches the
+ * owner. Where the definition came from is read from the member's own log, not
+ * from its connections: once subscribed, a member may dial the owner's node by
+ * itself (a catalog replay towards the graph's author), which says nothing
+ * about where it took the definition.
  */
 export async function memberWritesIntoReports(
   member: DKGAgent,
@@ -152,15 +153,8 @@ export async function memberWritesIntoReports(
   expect([...new Set(obtained.declarationInstalledFrom)], `the member installed the declaration from the Core ${core}, not the owner ${owner}`)
     .toEqual([core]);
 
-  const scope = { subGraphName: REPORTS };
   const name = `member-report-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  await member.assertion.create(contextGraphId, name, scope);
-  await member.assertion.write(
-    contextGraphId,
-    name,
-    [{ subject: `urn:e2e:member-report:${name}`, predicate: NAME, object: '"a report"' }],
-    scope,
-  );
-  const promoted = await member.assertion.promote(contextGraphId, name, scope);
-  expect(promoted.promotedCount).toBeGreaterThan(0);
+  const statement = { subject: `urn:e2e:member-report:${name}`, predicate: NAME, object: '"a report"' };
+  await writeAndShare(member, contextGraphId, name, [statement], REPORTS);
+  await expectSharedAt(peers.owner, 'the owner', contextGraphId, statement, REPORTS);
 }

@@ -14,6 +14,7 @@ function trackFn(defaultReturn?: unknown): TrackingFn {
   const returns: unknown[] = [];
   const fn = (async (...args: unknown[]) => {
     calls.push(args);
+    if (returns[0] instanceof Error) throw returns.shift();
     if (returns.length > 0) return returns.shift();
     return defaultReturn;
   }) as TrackingFn;
@@ -1088,6 +1089,37 @@ describe('ChatMemoryManager WM write discipline', () => {
     for (const call of mockCreateContextGraph.calls) {
       expect((call[0] as any).private).toBe(true);
     }
+  });
+
+  it('shares initialization across scoped retries, reads and concurrent first use', async () => {
+    const root = createManager();
+    const address = '0x00000000000000000000000000000000000000aa';
+    const writer = root.forAgent(address);
+    const other = root.forAgent(address.replace('aa', 'bb'));
+    const reader = other.forAgent(address.replace('aa', 'AA'));
+    expect(writer.forAgent(other.agentAddress!)).toBe(other);
+    expect(root.forAgent(address)).toBe(reader);
+    expect(reader).toBe(writer);
+    await Promise.all([writer.ensureInitialized(), reader.ensureInitialized()]);
+    await root.forAgent(address).getChatTurnPersistenceState('session', 't1');
+    expect(mockCreateAssertion.calls).toEqual([['agent-context', 'chat-turns', { agentAddress: address }]]);
+    await root.ensureInitialized();
+    expect(mockCreateAssertion.calls).toHaveLength(2);
+  });
+
+  it('retries the same agent after concurrent callers share a transient initialization failure', async () => {
+    const root = createManager();
+    const address = '0x00000000000000000000000000000000000000bb';
+    const failure = new Error('storage temporarily offline');
+    mockCreateAssertion.returns.push(failure);
+    const attempt = () => root.forAgent(address).ensureInitialized();
+    const outcomes = await Promise.allSettled([attempt(), attempt()]);
+    expect(outcomes).toEqual(Array(2).fill({ status: 'rejected', reason: failure }));
+    expect(mockCreateAssertion.calls).toHaveLength(1);
+    await root.forAgent(address).storeChatExchange('s1', 'hi', 'response');
+    expect(mockCreateAssertion.calls).toHaveLength(2);
+    expect(mockWriteAssertion.calls).toHaveLength(1);
+    expect(mockWriteAssertion.calls[0]![3]).toEqual({ agentAddress: address });
   });
 
   it('createAssertion is called once at ensureInitialized for the chat-turns assertion', async () => {

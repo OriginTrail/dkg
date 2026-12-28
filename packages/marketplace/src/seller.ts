@@ -311,9 +311,10 @@ export class Seller {
     return this.prices.pair(service, (await this.deps.chain.getEpochTimes()).epoch);
   }
 
-  /** Schedule a price without changing the current epoch. */
+  /** Schedule a price without changing the current epoch, and publish it now, whatever its offer's last run waits for. */
   async setNextPrice(serviceId: string, price: bigint, standing = true): Promise<void> {
     await this.prices.setNext(this.serviceOf(serviceId), price, standing);
+    this.offersOf(serviceId)?.publishNow(serviceId);
   }
 
   /** Read the ledger, the offers published and both price files before serving. */
@@ -780,8 +781,12 @@ export class Seller {
 
   /** A service's offer as Operate shows it, in `epoch`; `null` while the seller publishes none. */
   listingOf(serviceId: string, epoch: number): Listing | null {
-    const job = this.calls.services.has(serviceId.toLowerCase()) ? this.callOffers : this.offers;
-    return job ? job.listingOf(serviceId, epoch) : null;
+    return this.offersOf(serviceId)?.listingOf(serviceId, epoch) ?? null;
+  }
+
+  /** The job that keeps a service's offer. */
+  private offersOf(serviceId: string) {
+    return this.calls.services.has(serviceId.toLowerCase()) ? this.callOffers : this.offers;
   }
 }
 

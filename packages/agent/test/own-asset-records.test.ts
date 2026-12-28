@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /** Which rows of a synced page of metadata a node leaves out because they are about its own assets. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DKGAgentBase } from '../src/dkg-agent-base.js';
 import {
   assertionLifecycleUri, contextGraphAssertionUri, contextGraphDataUri, contextGraphMetaUri,
 } from '@origintrail-official/dkg-core';
@@ -141,5 +142,29 @@ describe('withoutOwnAssetRecords', () => {
     const page = names.flatMap(name => served(OWN, undefined, name).record);
     expect(new Set(await kept(node, page))).toEqual(new Set(served(OWN, undefined, 'report-299').record));
     expect(query).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('a synced page about root-scoped assets', () => {
+  it('is stored without access settings, and an asset with settings keeps its members', async () => {
+    const store = new OxigraphStore();
+    try {
+      const [own, other] = [`did:dkg:31337/${OWN.toLowerCase()}/1`, `did:dkg:31337/${OTHER.toLowerCase()}/2`];
+      const stored = [q(own, 'rootEntity', 'urn:member:1'), q(own, 'accessPolicy', '"ownerOnly"')];
+      await store.insert(stored);
+      const rows = (asset: string) => [q(asset, 'status', '"confirmed"'), q(asset, 'rootEntity', 'urn:member:2')];
+
+      const node = {
+        store, localAgents: new Map(), node: { peerId: 'own-peer' }, oversizeTombstoneLog: { record: vi.fn() }, invalidateListContextGraphsCache: vi.fn(),
+      };
+      await (DKGAgentBase.prototype as unknown as { insertSyncedQuadsAndInvalidateListCache(quads: Quad[]): Promise<void> })
+        .insertSyncedQuadsAndInvalidateListCache.call(node, [own, other].flatMap((asset) => (
+          [...rows(asset), q(asset, 'accessPolicy', '"public"'), q(asset, 'allowedPeer', '"other-peer"')]
+        )));
+
+      const found = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${META}> { ?s ?p ?o } }`);
+      const now = found.type === 'bindings' ? found.bindings.map(({ s, p, o }) => `${s} ${p} ${o}`) : [];
+      expect(new Set(now)).toEqual(new Set([...stored, rows(own)[0]!, ...rows(other)].map(({ subject, predicate, object }) => `${subject} ${predicate} ${object}`)));
+    } finally { await store.close(); }
   });
 });
