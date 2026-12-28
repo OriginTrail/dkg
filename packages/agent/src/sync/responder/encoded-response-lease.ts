@@ -5,7 +5,9 @@ import type { ExactAssetEncodedExportLease } from './exact-asset-export-cache.js
 /** Own validation, one-time publication, and response fencing through physical I/O. */
 export function createEncodedResponseLease(
   value: Omit<ExactAssetEncodedExportLease, 'assertCurrent' | 'release'>,
-  ownership: { assertCurrent(): Promise<void>; release(): void; publish?(): Promise<void> | void },
+  ownership: { assertCurrent(): Promise<void>; release(): void; publish?(): Promise<void> | void;
+    /** Not at this moment: the next check asks again. */
+    postponePublish?(): boolean },
   errors: { changed(): Error; invalid(): Error },
 ): ExactAssetEncodedExportLease {
   const metadataDigest = bytesToHex(sha256(value.metadata)), bodyDigest = bytesToHex(sha256(value.body));
@@ -29,7 +31,7 @@ export function createEncodedResponseLease(
       activeFences++;
       try {
         await validate();
-        if (!ownership.publish) return;
+        if (!ownership.publish || (!publicationStarted && ownership.postponePublish?.())) return;
         checkBytes();
         if (!publicationStarted) {
           publicationStarted = true;

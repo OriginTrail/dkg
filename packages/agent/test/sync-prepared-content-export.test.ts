@@ -175,7 +175,8 @@ describe('prepared assertion reuse across responder restarts', () => {
   });
 });
 
-it.each(['another asset', 'the access of the asset'] as const)('looks again when %s is written while the copy is read from disk', async kind => {
+it.each([['another asset', 'has'], ['another asset', 'lacks'], ['the access of the asset', 'has'], ['the access of the asset', 'lacks']] as const)(
+  'looks again when %s is written during the disk read, and the disk %s the copy', async (kind, disk) => {
   const f = fixture(3); let revision = 1, saved: PreparedContent | undefined;
   Object.assign(f.store, { getWriteRevision: () => ({ generation: revision, stable: true }) });
   const asked = vi.fn(async () => true), request = { ...f, checkGraphPublic: asked };
@@ -185,17 +186,42 @@ it.each(['another asset', 'the access of the asset'] as const)('looks again when
   const baseline = f.budget.stats(), warm = take(() => {
     if (kind === 'the access of the asset') f.meta.find(quad => quad.predicate === 'http://dkg.io/ontology/accessPolicy')!.object = '"private"';
     revision++;
-    return saved!;
+    return disk === 'has' ? saved! : null;
   });
   if (kind === 'another asset') {
     const copy = (await warm)!;
-    expect(copy.wholePayloadExports).toBe(0);
+    expect(copy.wholePayloadExports).toBe(disk === 'has' ? 0 : 1);
     expect(asked).toHaveBeenCalledOnce();
     copy.release();
   } else {
     await expect(warm).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
     expect(f.budget.stats()).toEqual(baseline);
   }
+});
+
+it.each([['nothing', 0], ['something', 1]])('uses kept rows after a disk read that found no copy when %s was written meanwhile', async (written, exports) => {
+  const f = fixture(3); let revision = 1;
+  Object.assign(f.store, { getWriteRevision: () => ({ generation: revision, stable: true }) });
+  const cache = createBoundedExactAssetExportCache({ store: f.store, budget: f.budget,
+    preparedContentCache: { get: async () => { if (written === 'something') revision++; return null; }, put: async () => {} } });
+  (await cache.acquire(f))!.release();
+  const copy = (await cache.acquireEncoded({ ...f, checkGraphPublic: async () => true }))!;
+  expect(copy.wholePayloadExports).toBe(exports);
+  copy.release();
+});
+
+it.each(['has', 'lacks'] as const)('keeps no copy while a write goes on that began during the disk read, and the disk %s it', async disk => {
+  const f = fixture(3), request = { ...f, checkGraphPublic: async () => true }; let stable = true, saved: PreparedContent | undefined;
+  Object.assign(f.store, { getWriteRevision: () => ({ generation: stable ? 1 : 2, stable }) });
+  const put = vi.fn(async (_key: string, content: PreparedContent) => { saved = content; });
+  const take = async (get: () => PreparedContent | null) => {
+    const cache = createBoundedExactAssetExportCache({ store: f.store, budget: f.budget, preparedContentCache: { get: async () => get(), put } });
+    const copy = (await cache.acquireEncoded(request))!; await copy.assertCurrent(); copy.release();
+    return cache.stats().encodedCacheEntries;
+  };
+  expect([await take(() => null), await take(() => saved!)]).toEqual([1, 1]);
+  expect(await take(() => { stable = false; return disk === 'has' ? saved! : null; })).toBe(0);
+  expect(put).toHaveBeenCalledOnce(); // Only the first one was saved.
 });
 
 it('owns a cancelled prepared-read reservation until the disk read settles', async () => {
