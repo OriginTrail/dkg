@@ -458,8 +458,7 @@ import {
   type PendingSenderKeyEntry,
   type ACKSignerResolution,
   type SyncRequestEnvelope,
-  type CclPublishedResultEntry,
-  type CclPublishedEvaluationRecord,
+  type CclPublishedResultEntry, type CclPublishedEvaluationRecord,
   type PublishOpts, type PublishAsyncOpts, type PublishAsyncQuadEnvelope, type PublishAsyncContent,
   type PeerHealth,
   type PeerConnectionSnapshot, type PeerDiagnostics,
@@ -472,8 +471,7 @@ import {
   type ContextGraphMembershipRecord, type ContextGraphMembershipStore,
   type DurableSyncDiagnostics, type SharedMemorySyncDiagnostics, type CatchupSyncDiagnostics,
   type DurableSyncResult, type SharedMemorySyncResult,
-  type ResolvedDKGAgentConfig,
-  type ReplicationEvent,
+  type ResolvedDKGAgentConfig, type ReplicationEvent,
 } from './dkg-agent-types.js';
 import type { SyncCheckpointStore, ChangelogCursorStore } from './sync/checkpoint/state.js';
 import { readNonNegativeNumberEnv, readPositiveSafeIntegerEnv, readNonNegativeIntegerEnv,
