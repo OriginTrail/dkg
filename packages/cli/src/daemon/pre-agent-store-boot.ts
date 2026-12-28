@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isExternalBackend } from '@origintrail-official/dkg-storage';
 import { exitOnStoreConfigErrors, type DkgConfig } from '../config.js';
+import { embeddedStoreNote } from '../embedded-store-note.js';
 import type { OxigraphServerHandle } from './oxigraph-server.js';
 import {
   chainResetWipe, formatChainResetWipeOutcome, skipChainResetWipe,
@@ -74,6 +75,8 @@ export async function runPreAgentStoreBootSteps(options: PreAgentStoreBootOption
       // someone else's data.
       await ensureStoreIdentityOrExit(options, 'startup');
     }
+    const note = embeddedStoreNote(options.runtimeStore?.backend);
+    if (note) log(`[STORE] ${note}`);
 
     const wipeResult = await chainResetWipe({
       dataDir: options.dataDir,
