@@ -29,6 +29,7 @@ function callError(code: number, message: string): Error {
 }
 
 type Tag = string | { blockHash: string };
+type Reference = 'hash' | 'number';
 interface Block { number: number; hash: string; used: bigint; nonces: bigint }
 const NEWEST = 100;
 
@@ -50,8 +51,14 @@ afterEach(async () => {
   await fixture.close();
 });
 
-/** Have the gateway read its balances there. This node's call landed at the block `landedAt`, long after another used 240. */
-async function readFrom(other: 'behind' | 'on a fork', takes: readonly ('hash' | 'number')[], landedAt: number): Promise<void> {
+/**
+ * Have the gateway read its balances there. This node's call landed at the block `landedAt`, long after another used 240.
+ * What it returns says how each balance and nonce read since its last use was asked for: by a block's hash, or by its number.
+ * Of several answers for one, the last counts, as a node that lacks a hash is also asked by number, only for whether it has a
+ * block there.
+ */
+async function readFrom(other: 'behind' | 'on a fork', takes: readonly Reference[], landedAt: number): Promise<() => Record<string, Reference>> {
+  let askedBy: Record<string, Reference> = {};
   const [{ request: { nonce } }] = await fixture.ledgerLines('call');
   const chainUpTo = (last: number, forksAt = Infinity) => Array.from({ length: last + 1 }, (_, number): Block => {
     const landed = number >= landedAt && number < forksAt;
@@ -62,11 +69,14 @@ async function readFrom(other: 'behind' | 'on a fork', takes: readonly ('hash' |
     getBlock: async (tag: string | number) => (tag === 'latest' ? ahead.at(-1) : ahead[Number(tag)] ?? null),
     send: async (method: string, [what, tag]: [string | { data: string }, Tag]) => {
       if (typeof what === 'string') return ahead[Number(what)] ?? null;
-      if (tag !== 'latest' && !takes.includes(typeof tag === 'string' ? 'number' : 'hash')) throw callError(-32602, 'invalid argument 1');
+      if (tag === 'latest') throw new Error('asked for at no block');
+      const by = typeof tag === 'string' ? 'number' : 'hash';
+      if (!takes.includes(by)) throw callError(-32602, 'invalid argument 1');
       const { name } = ABI.parseTransaction(what)!;
       const chain = name.startsWith('budget') ? balances : ahead;
-      const block = tag === 'latest' ? chain.at(-1) : typeof tag === 'string' ? chain[Number(tag)] : chain.find(({ hash }) => hash === tag.blockHash);
+      const block = typeof tag === 'string' ? chain[Number(tag)] : chain.find(({ hash }) => hash === tag.blockHash);
       if (!block) throw callError(-32000, typeof tag === 'string' ? 'header not found' : 'header for hash not found');
+      if (name.startsWith('budget') || name === 'nonceWord') askedBy[name] = by;
       const answers: Record<string, unknown> = {
         getContractAddress: SETTLEMENT, queryInferenceStorage: STORAGE, budgetLeft: 1_000n - block.used, budgetUsed: block.used, nonceWord: block.nonces,
       };
@@ -75,6 +85,11 @@ async function readFrom(other: 'behind' | 'on a fork', takes: readonly ('hash' |
   };
   Object.assign(adapter, { init: async () => {}, readTipProvider: (_label: string, read: (from: typeof provider) => unknown) => read(provider) });
   Object.assign(fixture.gatewayChain, { settlementSnapshot: (...of: Parameters<EVMChainAdapter['settlementSnapshot']>) => adapter.settlementSnapshot(...of) });
+  return () => {
+    const asked = askedBy;
+    askedBy = {};
+    return asked;
+  };
 }
 
 describe.each(['behind', 'on a fork'] as const)('at an address whose balances come from a node %s', (other) => {
@@ -84,10 +99,14 @@ describe.each(['behind', 'on a fork'] as const)('at an address whose balances co
     it.each([
       ['by hash', ['hash', 'number']], ['by number, where it takes no hash', ['number']],
     ] as const)('a budget read %s keeps back what another node used beside it', async (_how, takes) => {
-      await readFrom(other, takes, landedAt);
+      const askedBy = await readFrom(other, takes, landedAt);
+      // By number only where the address takes no hash.
+      const by = takes[0];
       // 240 and 120 are used, and 620 is over 950 beside that.
       expect(await fixture.call()).toMatchObject({ status: 402, body: { error: { code: 'soft_ceiling' }, serviceId: SERVICE, left: '590' } });
+      expect(askedBy()).toEqual({ budgetUsed: by, budgetLeft: by, nonceWord: by });
       expect((await fixture.call(upTo(590))).status).toBe(200);
+      expect(askedBy()).toEqual({ budgetUsed: by, budgetLeft: by, nonceWord: by });
     });
   });
 
