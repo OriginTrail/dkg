@@ -4,6 +4,7 @@
  * replicated data (live shared-memory writes, gossip publishes, shared-memory
  * sync).
  */
+import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TypedEventBus } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
@@ -14,10 +15,11 @@ import {
   hasSubGraphRegistration,
   type SubGraphRegistration,
 } from '../src/index.js';
-import { encodeRootlessWorkspaceRequest } from './_helpers/rootless-workspace.js';
+import { encodeRootlessWorkspaceRequest, signedWorkspaceShare } from './_helpers/rootless-workspace.js';
 
 const CG = '0x1111111111111111111111111111111111111111/sub-graph-registration';
 const META = `did:dkg:context-graph:${CG}/_meta`;
+const AUTHOR = ethers.Wallet.createRandom();
 const SUB_GRAPH = `did:dkg:context-graph:${CG}/notes`;
 
 function registration(createdBy: string, timestamp = new Date(0)): SubGraphRegistration {
@@ -97,21 +99,22 @@ describe('sub-graph registration', () => {
       sharedMemoryOwnedEntities: new Map(),
       markContextGraphMetaDirtyFromQuads: (quads) => { dirty.push(...quads); },
     });
-    const write = (subject: string, shareOperationId: string) => encodeRootlessWorkspaceRequest({
+    const write = (subject: string, shareOperationId: string) => signedWorkspaceShare(encodeRootlessWorkspaceRequest({
+      agentAddress: AUTHOR.address,
       contextGraphId: CG,
       subGraphName: 'notes',
       nquads: new TextEncoder().encode(`<${subject}> <http://schema.org/name> "${subject}" <did:dkg:context-graph:${CG}> .`),
       publisherPeerId: '12D3KooWWriter',
       shareOperationId,
       timestampMs: Date.now(),
-    });
+    }), AUTHOR);
 
-    expect((await handler.handle(write('urn:note:1', 'live-write-1'), '12D3KooWWriter')).applied).toBe(true);
+    expect((await handler.handle(await write('urn:note:1', 'live-write-1'), '12D3KooWWriter')).applied).toBe(true);
     const registered = await registrationRows(store);
     expect(registered).toContain('http://dkg.io/ontology/createdBy did:dkg:agent:12D3KooWWriter');
     expect(dirty.filter((quad) => quad.subject === SUB_GRAPH)).toHaveLength(registered.length);
 
-    expect((await handler.handle(write('urn:note:2', 'live-write-2'), '12D3KooWWriter')).applied).toBe(true);
+    expect((await handler.handle(await write('urn:note:2', 'live-write-2'), '12D3KooWWriter')).applied).toBe(true);
     expect(await registrationRows(store)).toEqual(registered);
     expect(dirty.filter((quad) => quad.subject === SUB_GRAPH)).toHaveLength(registered.length);
   });

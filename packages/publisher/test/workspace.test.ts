@@ -39,6 +39,7 @@ import { makeHardhatReceiverACKProvider } from './_helpers/acks.js';
 import { makeTestKaAllocator } from './_helpers/ka-allocator.js';
 import {
   encodeRootlessWorkspaceRequest,
+  signedWorkspaceShare,
   rootlessSharedMemoryGraphFromWire,
 } from './_helpers/rootless-workspace.js';
 import {
@@ -1582,7 +1583,9 @@ describe('SharedMemoryHandler.handle outcome (rc.9 PR-C codex R3)', () => {
     expect(legacyApplyAllowedOracle).toHaveBeenCalledWith(CONTEXT_GRAPH, null);
     await expect(store.hasGraph(rootlessSharedMemoryGraphFromWire(msg))).resolves.toBe(false);
 
+    const author = ethers.Wallet.createRandom();
     const subgraphMsg = encodeRootlessWorkspaceRequest({
+      agentAddress: author.address,
       contextGraphId: CONTEXT_GRAPH,
       subGraphName: 'research',
       nquads: new TextEncoder().encode(
@@ -1593,7 +1596,7 @@ describe('SharedMemoryHandler.handle outcome (rc.9 PR-C codex R3)', () => {
       timestampMs: Date.now(),
     });
 
-    await expect(handler.handle(subgraphMsg, '12D3KooWCatalogOwned')).resolves.toMatchObject({
+    await expect(handler.handle(await signedWorkspaceShare(subgraphMsg, author), '12D3KooWCatalogOwned')).resolves.toMatchObject({
       applied: true,
     });
     expect(legacyApplyAllowedOracle).toHaveBeenCalledWith(CONTEXT_GRAPH, 'research');
