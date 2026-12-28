@@ -190,7 +190,10 @@ describe('chain event lane: a busy store is not a failure (#3578)', () => {
   ])('keeps the error level for %s', async (_label, failure) => {
     const lane = updateLane({ head: 200, events: [update(150)], dispatch: async () => { throw failure(); } });
 
+    syncProgressUsage.reset();
     await lane.pollAt(0);
+    // Nor does the daemon's `sync_progress` line call it a busy store.
+    expect(syncProgressUsage.take().storeBusyScans).toEqual({});
     expect(lane.log.warn).not.toHaveBeenCalled();
     expect(lane.log.error).toHaveBeenCalledTimes(1);
     expect(lane.log.error.mock.calls[0][1]).toBe(`Poll lane collectionUpdates failed: ${failure().message}`);

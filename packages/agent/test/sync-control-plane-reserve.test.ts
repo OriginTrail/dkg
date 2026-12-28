@@ -24,6 +24,7 @@ import { buildAuthoritativePublicMetaQuads } from '../src/context-graph-public-m
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import * as ownedRound from '../src/durable-recovery-owned-round.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
+import { DurableRecoveryTurns } from '../src/sync/durable-recovery-turns.js';
 import { DurableRecoveryProgress } from '../src/sync/durable-recovery-progress.js';
 import * as recoveryGraph from '../src/durable-recovery-graph.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
@@ -714,7 +715,10 @@ describe('metadata refresh on a node with one sync slot and no queue (#3280)', (
       const agent = Object.assign(member.agent, {
         started: true,
         syncCheckpoints: new MemorySyncCheckpointStore(),
-        durableRecovery: new DurableRecoveryRunner({ clock, observer: member.agent.durableRecoveryProgress }),
+        durableRecovery: new DurableRecoveryRunner({
+          observer: member.agent.durableRecoveryProgress,
+          createTurns: (onPutOffAgain) => new DurableRecoveryTurns(clock, onPutOffAgain),
+        }),
         networkAdmissionCoordinator: { isProbeBackedOff: () => false },
         resolvePreferredSyncPeerId: async () => undefined,
         ensurePeerAdmittedForRecovery: async () => true,

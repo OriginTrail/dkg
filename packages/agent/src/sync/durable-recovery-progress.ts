@@ -23,12 +23,14 @@ export interface RecoveryAttempt {
   attemptEnded(outcome: DurableRecoveryExecutionOutcome | undefined): void;
 }
 
-/** Hears of each recovery attempt of a graph, and of each time that a graph waiting for a sync slot is put off again. */
+/** Hears of each recovery attempt of a graph, of each time that a graph waiting for a sync slot is put off again, and of each peer skipped. */
 export interface RecoveryAttemptObserver {
   /** The attempt starts. The runner ends each one once, with `attemptEnded`. */
   startAttempt(contextGraphId: string): RecoveryAttempt;
   /** See the constructor of `DurableRecoveryTurns` for when it does, and for the refusal that the admission counts itself. */
   putOffAgain(contextGraphId: string): void;
+  /** The peer was not asked, because its last admission probe failed a short while ago. */
+  peerSkipped(peerId: string): void;
 }
 
 /**
@@ -69,6 +71,8 @@ export class DurableRecoveryProgress implements RecoveryAttemptObserver {
   }
 
   putOffAgain(contextGraphId: string): void { syncProgressUsage.recordDurableDeferral(contextGraphId); }
+
+  peerSkipped(peerId: string): void { syncProgressUsage.recordPeerSkip(peerId); }
 
   startAttempt(contextGraphId: string): RecoveryAttempt {
     const graph = this.graphs.get(contextGraphId)

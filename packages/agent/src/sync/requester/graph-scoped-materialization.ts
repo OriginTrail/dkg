@@ -1,6 +1,6 @@
 import { prepareGraphScopedChainViewRead, validateGraphScopedChainEvidence, type GraphScopedChainEvidence, type VerifyContextGraphBinding } from './graph-scoped-chain-views.js';
 import { packKnowledgeAssetIdFromIdentity } from '../../ka-identity.js';
-import { executeGraphScopedPublication, type HeldCopyPolicy } from './graph-scoped-publication.js';
+import { executeGraphScopedPublication, type GraphScopedPublicationResult, type HeldCopyPolicy } from './graph-scoped-publication.js';
 import {
   parseDeterministicKnowledgeAssetUal,
 } from '@origintrail-official/dkg-core';
@@ -303,12 +303,10 @@ export interface GraphScopedMaterializationRequest {
   oversizeHooks?: OversizeGuardHooks;
 }
 
-/** What the recovery of one asset did to the store. */
-export interface GraphScopedRecoveryResult {
-  readonly outcome: GraphScopedMaterializationOutcome;
-  /** The write is applied, and the store did not hold this content at this version: it was added or repaired. */
-  readonly contentAdded: boolean;
-}
+/** What the recovery of one asset did to the store. Only an applied write can have added or repaired content. */
+export type GraphScopedRecoveryResult =
+  | Extract<GraphScopedPublicationResult, { readonly outcome: 'applied' }>
+  | { readonly outcome: Exclude<GraphScopedMaterializationOutcome, 'applied'>; readonly contentAdded: false };
 
 /**
  * Materialize one already-verified V2 KA as the current version-independent
@@ -349,7 +347,7 @@ async function writeVerifiedGraphScopedAsset(
       throw error;
     }
   };
-  const nothingAdded = (outcome: GraphScopedMaterializationOutcome) => ({ outcome, contentAdded: false });
+  const nothingAdded = (outcome: Exclude<GraphScopedMaterializationOutcome, 'applied'>): GraphScopedRecoveryResult => ({ outcome, contentAdded: false });
   assertCurrent();
   const filtered = filterOversizedSyncQuads([
     ...asset.dataQuads,

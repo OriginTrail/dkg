@@ -442,7 +442,7 @@ it('follows every graph of one change, also after graphs that it knows nothing o
   expect(takeLine().graphsReached).toBe(1);
 });
 
-it('looks at a write or a change of the sync scope only at its graph and those it displaces, however many the node syncs', () => {
+it('asks the sync scope only about the graph of a write or a change and those it displaces, however many the node syncs', () => {
   const graphs = numbered(5_000);
   let asked = 0;
   const { syncScope } = owner;

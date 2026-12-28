@@ -35,8 +35,7 @@ import { deleteSyncPageCheckpoint } from './requester/page-fetch.js';
 import type { DurableMetaContinuation } from './requester/durable-sync.js';
 import { DurableGraphResumePolicy } from './durable-recovery-boundary-seed.js';
 import { DurableRecoveryFetchPolicy, type DurableRecoveryAction } from './durable-recovery-fetch-policy.js';
-import { DurableRecoveryTurns, type DurableRecoveryRetry, type DurableRecoveryTurnsClock } from './durable-recovery-turns.js';
-import { syncProgressUsage } from '@origintrail-official/dkg-core';
+import { DurableRecoveryTurns, type DurableRecoveryRetry } from './durable-recovery-turns.js';
 
 /**
  * `deferred`: a slice found no free local sync slot. The round ended there, tried
@@ -199,10 +198,17 @@ export class DurableRecoveryRunner {
 
   private readonly observer: RecoveryAttemptObserver | undefined;
 
-  /** `observer` hears of each attempt of a graph and of each time that a waiting one is put off again, if someone wants to. */
-  constructor(options: { readonly clock?: Partial<DurableRecoveryTurnsClock>; readonly observer?: RecoveryAttemptObserver } = {}) {
+  /**
+   * `observer` hears of what the runner does, if someone wants to. `createTurns` makes the scheduler,
+   * for a caller with a clock of its own; it passes `onPutOffAgain` on for the observer to hear of that.
+   */
+  constructor(options: {
+    readonly observer?: RecoveryAttemptObserver;
+    readonly createTurns?: (onPutOffAgain: (contextGraphId: string) => void) => DurableRecoveryTurns;
+  } = {}) {
     this.observer = options.observer;
-    this.turns = new DurableRecoveryTurns(options.clock, (contextGraphId) => this.observer?.putOffAgain(contextGraphId));
+    const createTurns = options.createTurns ?? ((onPutOffAgain) => new DurableRecoveryTurns({}, onPutOffAgain));
+    this.turns = createTurns((contextGraphId) => this.observer?.putOffAgain(contextGraphId));
   }
 
   run(input: {
@@ -378,7 +384,7 @@ export class DurableRecoveryRunner {
       // Requested peers in probe backoff when the round starts sit it out:
       // their failed probe was logged once, and asking would only repeat a skip.
       const backedOff = new Set(requestedPeerIds.filter((peerId) => deps.isAdmissionBackedOff?.(peerId) === true));
-      for (const peerId of backedOff) syncProgressUsage.recordPeerSkip(peerId);
+      for (const peerId of backedOff) this.observer?.peerSkipped(peerId);
       for (const peerId of requestedPeerIds) {
         if (backedOff.has(peerId)) continue;
         try {
