@@ -131,7 +131,10 @@ describe('experimental exact-batch production router over libp2p Noise loopback'
   }, 15000);
 
   it('reports a peer that drops an answer, but not one that drops the stream after a refusal', async () => {
-    const f = await pair(), reported: string[] = [];
+    const f = await pair(), reported: string[] = [], handled: unknown[] = [];
+    const handle = f.b.libp2p.handle.bind(f.b.libp2p);
+    vi.spyOn(f.b.libp2p, 'handle').mockImplementation((protocol, handler, settings) => handle(protocol,
+      (stream, connection) => { const ends = handler(stream, connection); handled.push(ends); return ends; }, settings));
     let refuse = true;
     registerExperimentalExactBatchResponder(f.routerB, { ...options, onInboundFailure: ({ stage }) => { reported.push(stage); } },
       async () => ({ assetUals: UALS, context: undefined }),
@@ -140,14 +143,16 @@ describe('experimental exact-batch production router over libp2p Noise loopback'
         await session.send(frame(K.BATCH_END, 255, UALS.length));
       });
     // Like the node's own requester, this one ends with an error, and its router resets the stream then.
-    const ask = () => exchangeExperimentalExactBatch(f.routerA, f.b.peerId, start(), { ...options, assetUals: UALS },
-      async session => { throw new Error(`has read ${(await session.next())!.kind}`); });
-    await expect(ask()).rejects.toThrow(`has read ${K.REFUSE}`);
-    await expect(ask()).rejects.toThrow(`has read ${K.REFUSE}`); // By now the first reset has arrived.
-    expect(reported).toEqual([]);
+    const readAndDrop = async (kind: number) => {
+      await expect(exchangeExperimentalExactBatch(f.routerA, f.b.peerId, start(), { ...options, assetUals: UALS },
+        async session => { throw new Error(`has read ${(await session.next())!.kind}`); })).rejects.toThrow(`has read ${kind}`);
+      await handled.at(-1); // The other side has ended, too.
+      return reported.splice(0);
+    };
+    expect(await readAndDrop(K.REFUSE)).toEqual([]);
     refuse = false;
-    await expect(ask()).rejects.toThrow(`has read ${K.BATCH_END}`);
-    await vi.waitFor(() => expect(reported).toEqual(['close']));
+    expect(await readAndDrop(K.BATCH_END)).toEqual(['close']);
+    expect(handled).toHaveLength(2);
   }, 15000);
 
   it('node stop cancels a pending duplex read without ACK or request replay', async () => {
