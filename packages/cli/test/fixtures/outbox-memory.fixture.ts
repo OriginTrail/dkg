@@ -39,6 +39,7 @@ try {
   let peakArrayBuffers = before.arrayBuffers;
   let peakRss = before.rss;
   let peakClaimedBytes = 0;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
   const sample = () => {
     const memory = process.memoryUsage();
     peakArrayBuffers = Math.max(peakArrayBuffers, memory.arrayBuffers);
@@ -65,6 +66,13 @@ try {
     sample();
     assert.equal(drainer.getStats().claimedBytes, 0);
     collect();
+    // V8 frees array buffers on a thread of its own, which lags behind on a busy machine. Wait for that thread without
+    // letting this one run on: a payload that a timer would release later has to count.
+    for (let i = 0; i < 200 && process.memoryUsage().arrayBuffers > before.arrayBuffers + 64 * 1024; i++) {
+      Atomics.wait(pause, 0, 0, 5);
+      collect();
+    }
+    assert(process.memoryUsage().arrayBuffers <= before.arrayBuffers + 64 * 1024, `Payloads of page ${pass} stayed in memory`);
   }
   const metadata = store.listMetadata();
   assert.equal(metadata.filter(entry => entry.attempts === 2).length, rows);

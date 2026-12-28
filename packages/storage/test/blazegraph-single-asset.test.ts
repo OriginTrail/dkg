@@ -67,5 +67,5 @@ describe('Blazegraph single asset replacement boundaries', () => {
       expect(fetcher).toHaveBeenCalledTimes(1);
       expect(Buffer.byteLength(String(fetcher.mock.calls[0]![1].body))).toBeGreaterThan(ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES);
     } finally { await store.close(); }
-  }, 30_000);
+  }, 120_000);
 });

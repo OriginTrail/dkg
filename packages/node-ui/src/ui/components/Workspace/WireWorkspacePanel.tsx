@@ -4,8 +4,8 @@
  * Reused by both CreateProjectModal (curator side, after manifest +
  * ontology publish) and JoinProjectModal (joiner side, after subscribe
  * + catchup). Both produce the same outcome: a workspace directory
- * containing the manifest's templated files (`.cursor/`, `.dkg/`,
- * `AGENTS.md`, optional `~/.claude/settings.json`) so the operator
+ * containing the setup files the manifest names (`.cursor/`, `.dkg/`,
+ * optional `~/.claude/settings.json`) so the operator
  * can open the directory in their chosen coding tool and start
  * collaborating.
  *

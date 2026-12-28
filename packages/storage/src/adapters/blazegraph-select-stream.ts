@@ -13,7 +13,8 @@
  * do: Blazegraph 2.1.5 writes a plain literal in TSV without quotes. The body is read only as fast as the reader takes
  * rows; while the reader works, the store waits to send. A stock Blazegraph
  * closes a connection that waits longer than its idle timeout, 30 s, and the
- * read then fails as cut short, so a reader takes each batch well within that.
+ * read then fails as cut short, so a reader takes a batch well within that,
+ * also while it works: the read-graph copy takes one every second.
  *
  * The count that ends such a copy can take minutes before it answers
  * ({@link readBlazegraphLongSelect}). It gives its slot back once it is sent,

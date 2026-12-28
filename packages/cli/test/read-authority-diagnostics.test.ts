@@ -145,6 +145,12 @@ describe('read-authority attribution of a thrown marker', () => {
     });
   });
 
+  it('keeps the mark of a query without a context graph, and only a real one', () => {
+    const fields = { source: 'registered-chain', reason: 'chain-access-policy-unknown', dependency: 'chain' };
+    expect(decodeReadAuthorityAttribution({ ...fields, unscoped: true })).toEqual({ ...fields, unscoped: true });
+    expect(decodeReadAuthorityAttribution({ ...fields, unscoped: 'yes' })).toEqual(fields);
+  });
+
   it('reads a missing or non-string field as unknown and leaves out a detail code that is not a string', () => {
     expect(decodeReadAuthorityAttribution({ source: 'registered-chain', reason: 7, detailCode: { raw: true } }))
       .toEqual({ source: 'registered-chain', reason: 'unknown', dependency: 'unknown' });
@@ -154,7 +160,7 @@ describe('read-authority attribution of a thrown marker', () => {
 
   it('survives fields whose getters throw', () => {
     const hostile = { source: 'registered-chain', reason: 'registered-authority-error' };
-    for (const key of ['dependency', 'detailCode']) {
+    for (const key of ['dependency', 'detailCode', 'unscoped']) {
       Object.defineProperty(hostile, key, { get() { throw new Error('hostile getter'); } });
     }
 

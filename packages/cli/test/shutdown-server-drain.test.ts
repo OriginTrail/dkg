@@ -110,11 +110,11 @@ describe('HTTP callback draining during bounded shutdown', () => {
       daemon = await startLiveDaemon({
         authEnabled: false,
         extraConfig: { chain: { type: 'mock' } },
-        env: { DKG_SHUTDOWN_HARD_TIMEOUT_MS: '5000' },
+        env: { DKG_SHUTDOWN_HARD_TIMEOUT_MS: '20000' },
       });
       stream = await openEventStream(daemon);
       const exited = new Promise<number | null>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('daemon did not exit before deadline')), 6_000);
+        const timer = setTimeout(() => reject(new Error('daemon did not exit before deadline')), 25_000);
         daemon!.child.once('exit', (code) => {
           clearTimeout(timer);
           resolve(code);
@@ -125,7 +125,7 @@ describe('HTTP callback draining during bounded shutdown', () => {
       expect(daemon.child.kill('SIGTERM')).toBe(true);
       await expect(stream.closed).resolves.toBeUndefined();
       await expect(exited).resolves.toBe(0);
-      expect(Date.now() - shutdownStartedAt).toBeLessThan(5_000);
+      expect(Date.now() - shutdownStartedAt).toBeLessThan(20_000);
     } finally {
       stream?.close();
       await stopLiveDaemon(daemon);

@@ -63,6 +63,8 @@ export interface PriorityAdmissionQueueHooks<Payload> {
   observability?: {
     scheduler: string;
     operation: (entry: PriorityAdmissionEntry<Payload>) => string;
+    /** The pool whose slot a started entry holds, read after `claim`; absent means the general one. */
+    slotPool?: (entry: PriorityAdmissionEntry<Payload>) => string | undefined;
     inflightLimit?: (entry: PriorityAdmissionEntry<Payload>) => number | null;
     /** Static scheduler capacity. Omit only when acquire options define a shared pool. */
     capacity?: SchedulerPressureCapacity;
@@ -553,6 +555,7 @@ export class PriorityAdmissionQueue<Payload> extends ObservableScheduler {
     return {
       lane: entry.lane,
       operation: this.hooks.observability?.operation(entry) ?? entry.lane,
+      pool: entry.queuePool,
     };
   }
 
@@ -563,7 +566,7 @@ export class PriorityAdmissionQueue<Payload> extends ObservableScheduler {
 
   private observePressureStart(entry: PriorityAdmissionEntry<Payload>): void {
     const ticket = this.pressureTickets.get(entry);
-    if (ticket) this.pressureStart(ticket);
+    if (ticket) this.pressureStart(ticket, this.hooks.observability?.slotPool?.(entry));
   }
 
   private observePressureReject(entry: PriorityAdmissionEntry<Payload>, reason: string): void {

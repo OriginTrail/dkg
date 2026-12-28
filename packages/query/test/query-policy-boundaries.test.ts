@@ -146,8 +146,8 @@ describe('graph rewrite compatibility boundaries', () => {
     expect(transitionGraphScope(scope, scope.source)).toBe(scope);
     expect(() => transitionGraphScope(scope, String.raw`SELECT * WHERE { ?s ?p ?\uZZZZ }`))
       .toThrow('graph rewrite produced malformed SPARQL');
-    expect(() => requireGraphScopeRewrite({ kind: 'unsupported', reason: 'nested-union' }))
-      .toThrow('graph rewrite is unsupported: nested-union');
+    expect(() => requireGraphScopeRewrite({ kind: 'unsupported', reason: 'strategy-rejected' }))
+      .toThrow('graph rewrite is unsupported: strategy-rejected');
   });
 
   it('does not add a second graph constraint when declared prefixes already authorize every VALUES entry', () => {

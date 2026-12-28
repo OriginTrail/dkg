@@ -109,9 +109,10 @@ export class NetworkAdmissionService {
     reason: string,
     kind: NetworkAdmissionProbeBackoffKind,
     maxDelayMs?: number,
+    unreached = false,
   ): void {
     const canonicalPeerId = canonicalAdmissionServicePeerId(peerId);
-    this.probeRetry.recordFailure(canonicalPeerId, reason, kind, maxDelayMs);
+    this.probeRetry.recordFailure(canonicalPeerId, reason, kind, maxDelayMs, unreached);
   }
 
   /** Claim the short ACK-preflight lease owned by the active retry window. */

@@ -7,6 +7,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
+import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
+import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
+import {
+  buildStoreControlPath, configureStoreControlPath, getStoreControlPath, setStoreControlPathForTesting, StorePriorityScheduler,
+} from '@origintrail-official/dkg-storage';
 import { OxigraphStore, StoreSchedulerBusyError, type TripleStore } from '@origintrail-official/dkg-storage';
 import { asyncAdmissionUsage } from '@origintrail-official/dkg-core';
 import { AsyncLiftJobConflictError, TripleStoreAsyncPromoteQueue } from '@origintrail-official/dkg-publisher';
@@ -327,6 +332,227 @@ describe('async admission outcomes by route and phase', () => {
       });
       expect(await post('vm/publish-async', publishBody)).toBe(409);
       expect(await recorded()).toEqual(['publish_async/enqueue/409/-:1']);
+    });
+
+    it.each([
+      ['2147483647', 2_147_483_647],
+      ['2147483648', 10_000],
+    ] as const)('admits on an idle publisher with a store wait of %s ms', async (configured, effective) => {
+      vi.stubEnv('DKG_STORE_QUEUE_WAIT_TIMEOUT_MS', configured);
+      const store = new OxigraphStore();
+      try {
+        const path = buildStoreControlPath({ share: 0, publisher: 2 }, new StorePriorityScheduler());
+        setStoreControlPathForTesting(path);
+        const publisher = new TripleStoreAsyncLiftPublisher(store);
+        const enqueue = vi.spyOn(publisher, 'enqueueKnowledgeAssetVmPublish');
+        await start({
+          agent: {
+            resolveFinalizedAssertionVmPublishIntent: async () => kaVmPublishRequest({ name: NAME }),
+            preflightKnowledgeAssetVmPublishSnapshot: async () => {},
+          },
+          publisherControl: { enqueueKnowledgeAssetVmPublish: enqueue.bind(publisher) },
+        });
+        expect(await post('vm/publish-async', publishBody)).toBe(202);
+        expect(path.publisher?.snapshot.queueWaitTimeoutMs).toBe(effective);
+        expect(enqueue.mock.calls[0]?.[1]?.claimWait?.timeoutMs).toBe(effective);
+      } finally {
+        vi.unstubAllEnvs();
+        setStoreControlPathForTesting();
+        await store.close();
+      }
+    });
+
+    // With settings, the path comes from the node's store configuration, as the daemon sets it up. Its publisher
+    // queue bounds the wait only on an external store that has the queue.
+    it.each([
+      ['withdrawn', 40, undefined],
+      ['withdrawn', 10_000, undefined],
+      ['withdrawn', 10_000, { backend: 'oxigraph-server', configured: 'publisher:2' }],
+      ['granted', 40, undefined],
+      ['unbounded', 10_000, { backend: 'oxigraph-server', configured: 0 }],
+      ['unbounded', 10_000, { backend: 'oxigraph-worker', configured: 'publisher:2' }],
+    ] as const)('handles publisher lock contention (%s, %i ms, %j)', async (scenario, timeoutMs, settings) => {
+      const unbounded = scenario === 'unbounded';
+      const withdrawn = scenario === 'withdrawn';
+      const { intentKey: contendedKey } = kaVmPublishRequest({ name: NAME });
+      vi.stubEnv('DKG_STORE_CONTROL_RESERVED_SLOTS', undefined);
+      setStoreControlPathForTesting();
+      const store = new OxigraphStore();
+      const publisher = new TripleStoreAsyncLiftPublisher(store, { journalWrites: true });
+      function signal() {
+        let resolve!: () => void;
+        const promise = new Promise<void>((done) => { resolve = done; });
+        return { promise, resolve };
+      }
+      const entered = signal();
+      const release = signal();
+      const enqueued = signal();
+      const granted = signal();
+      const finish = signal();
+      const appending = signal();
+      const appended = signal();
+      const insert = store.insert.bind(store);
+      store.insert = async (...args) => {
+        // Hold only the granted request's own journal entry, not the owner's.
+        if (scenario === 'granted' && args[1]?.source === 'publisher.asyncLift.appendJournalEntry'
+          && JSON.stringify(args[0]).includes(contendedKey.replace('sha256:', ''))) {
+          appending.resolve();
+          await appended.promise;
+        }
+        return await insert(...args);
+      };
+      const query = store.query.bind(store);
+      let reads = 0;
+      store.query = async (...args) => {
+        const result = await query(...args);
+        if (args[1]?.source === 'publisher.asyncLift.findActiveVmPublish') {
+          if (++reads === 1) {
+            entered.resolve();
+            await release.promise;
+          } else if (scenario === 'granted') {
+            granted.resolve();
+            await finish.promise;
+          }
+        }
+        return result;
+      };
+      if (settings) {
+        expect(configureStoreControlPath(settings)).toBe(true);
+        expect(getStoreControlPath().publisher !== undefined).toBe(settings.configured !== 0);
+      } else {
+        setStoreControlPathForTesting(buildStoreControlPath(
+          { share: 0, publisher: 2 }, new StorePriorityScheduler({ queueWaitTimeoutMs: timeoutMs }),
+        ));
+      }
+      const owner = publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({
+        name: 'other', shareOperationId: 'other-op', intentKey: `sha256:${'cd'.repeat(32)}`,
+      }));
+      try {
+        await entered.promise;
+        let enqueuedOnce = false;
+        const settled = vi.fn();
+        const enqueue = vi.fn<TripleStoreAsyncLiftPublisher['enqueueKnowledgeAssetVmPublish']>((...args) => {
+          // Control just the contended call. HTTP setup and the retry use real time.
+          if (!enqueuedOnce) {
+            enqueuedOnce = true;
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+          }
+          const call = publisher.enqueueKnowledgeAssetVmPublish(...args);
+          void call.then(settled, settled);
+          enqueued.resolve();
+          return call;
+        });
+        await start({
+          agent: {
+            resolveFinalizedAssertionVmPublishIntent: async () => kaVmPublishRequest({ name: NAME }),
+            preflightKnowledgeAssetVmPublishSnapshot: async () => {},
+          },
+          publisherControl: { enqueueKnowledgeAssetVmPublish: enqueue },
+        });
+        const pending = fetch(`${baseUrl}/api/knowledge-assets/${NAME}/vm/publish-async`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(publishBody),
+        });
+        await enqueued.promise;
+        if (withdrawn) {
+          await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+          expect(settled).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(settled).toHaveBeenCalledOnce();
+          vi.useRealTimers();
+        } else if (unbounded) {
+          await vi.advanceTimersByTimeAsync(timeoutMs + 1);
+          expect(settled).not.toHaveBeenCalled();
+          vi.useRealTimers();
+          release.resolve();
+        } else {
+          await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+          release.resolve();
+          await granted.promise;
+          await vi.advanceTimersByTimeAsync(2);
+          expect(settled).not.toHaveBeenCalled();
+          vi.useRealTimers();
+          finish.resolve();
+          // Past the lock deadline, the granted call still waits for its own journal entry.
+          await appending.promise;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(settled).not.toHaveBeenCalled();
+          appended.resolve();
+        }
+        const res = await pending;
+        expect(enqueue.mock.calls[0]?.[1]?.claimWait?.timeoutMs).toBe(unbounded ? undefined : timeoutMs);
+        if (withdrawn) {
+          expect(res.status).toBe(503);
+          expect(res.headers.get('retry-after')).toBe('1');
+          expect(await res.json()).toEqual({
+            code: 'STORE_SCHEDULER_BUSY', jobCreated: false, retryable: true, error: expect.any(String),
+            outcome: 'not_started', reason: 'queue_wait_timeout', priority: 'control',
+          });
+          release.resolve();
+          // A distinct intent must pass the same lock before we inspect the
+          // result. A same-intent retry could otherwise mask late creation.
+          const barrier = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({
+            name: 'barrier', shareOperationId: 'barrier-op', intentKey: `sha256:${'ef'.repeat(32)}`,
+          }));
+          expect(reads).toBe(2);
+          expect((await publisher.list()).map(j => j.jobId).sort()).toEqual([await owner, barrier].sort());
+          const { contextGraphId, name, intentKey } = kaVmPublishRequest({ name: NAME });
+          const journal = () => publisher.readJournalByIntent({ contextGraphId, name, intentKey });
+          expect((await journal()).entries).toHaveLength(0);
+          expect(await post('vm/publish-async', publishBody)).toBe(202);
+          const entries = (await journal()).entries;
+          expect(entries).toHaveLength(1);
+          expect(await publisher.list()).toHaveLength(3);
+          expect([await owner, barrier]).not.toContain(entries[0]!.jobId);
+          return;
+        }
+        expect(res.status).toBe(202);
+        const { jobId } = await res.json() as { jobId: string };
+        expect(jobId).not.toBe(await owner);
+        expect(await publisher.list()).toContainEqual(expect.objectContaining({ jobId }));
+        if (scenario === 'granted') {
+          const { contextGraphId, name, intentKey } = kaVmPublishRequest({ name: NAME });
+          const { entries } = await publisher.readJournalByIntent({ contextGraphId, name, intentKey });
+          expect(entries.map((entry) => entry.jobId)).toEqual([jobId]);
+        }
+      } finally {
+        if (vi.isFakeTimers()) vi.useRealTimers();
+        release.resolve();
+        finish.resolve();
+        appended.resolve();
+        await owner;
+        vi.unstubAllEnvs();
+        setStoreControlPathForTesting();
+        await store.close();
+      }
+    });
+
+    it('does not attest to a missing job for a similar error from enqueue', async () => {
+      setStoreControlPathForTesting(buildStoreControlPath(
+        { share: 0, publisher: 2 }, new StorePriorityScheduler({ queueWaitTimeoutMs: 40 }),
+      ));
+      const other = new StoreSchedulerBusyError('queue_wait_timeout', 'control', 'vmPublish.admissionLock');
+      const enqueue = vi.fn<TripleStoreAsyncLiftPublisher['enqueueKnowledgeAssetVmPublish']>()
+        .mockRejectedValue(other);
+      try {
+        await start({
+          agent: {
+            resolveFinalizedAssertionVmPublishIntent: async () => intent,
+            preflightKnowledgeAssetVmPublishSnapshot: async () => {},
+          },
+          publisherControl: { enqueueKnowledgeAssetVmPublish: enqueue },
+        });
+        const res = await fetch(`${baseUrl}/api/knowledge-assets/${NAME}/vm/publish-async`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(publishBody),
+        });
+        const wait = enqueue.mock.calls[0]?.[1]?.claimWait;
+        expect(wait?.timeoutMs).toBe(40);
+        expect(wait?.refusal).toMatchObject({ reason: other.reason, priority: other.priority, operation: other.operation });
+        expect(wait?.refusal).not.toBe(other);
+        expect(res.status).toBe(503);
+        expect(await res.json()).not.toHaveProperty('jobCreated');
+      } finally {
+        setStoreControlPathForTesting();
+      }
     });
 
     it('records an accepted publish as enqueue', async () => {

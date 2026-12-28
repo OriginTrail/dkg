@@ -27,6 +27,7 @@ import {
   type LlmConfig,
   type MemoryToolContext,
 } from "@origintrail-official/dkg-node-ui";
+import { authenticatedAgentAddress, type AllowedHttpAuthentication } from "../auth.js";
 import type { MemoryGraphChangedEvent } from "./routes/context.js";
 
 /**
@@ -201,4 +202,11 @@ export function buildChatMemoryStack(input: {
     assertionName: chatMemoryIds.assertionName,
   });
   return { chatMemoryIds, toolContext, manager };
+}
+
+/** Chat writes, history and statistics use the authenticated agent only. A session ID or
+ * URL parameter cannot select someone else's working memory. */
+export function requestChatMemory(manager: ChatMemoryManager, authentication: AllowedHttpAuthentication): ChatMemoryManager {
+  const address = authenticatedAgentAddress(authentication);
+  return address ? manager.forAgent(address) : manager;
 }

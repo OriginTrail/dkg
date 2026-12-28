@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn how a Context Graph gives a project shared knowledge, who can read or publish in it, and how sub-graphs keep the content organized."
 ---
 
 # Context Graphs
@@ -29,5 +30,7 @@ Use sub-graphs to keep one domain navigable without creating unrelated projects.
 Context Graphs can be public or curated. Public graphs are discoverable and easier to subscribe to. Curated graphs restrict write or publish authority to approved agents and peers.
 
 Publishing policy is separate from visibility. A graph can be readable by a broader group while keeping PUBLISH authority curated. When a curated graph is tied to a Publishing Conviction Account, the daemon checks `pcaAccountId` ownership before registration.
+
+Registering a Context Graph on-chain takes a TRAC deposit. See [Context Graph registration deposit](../use-dkg/funding.md#context-graph-registration-deposit).
 
 Use the Context Graph boundary for a collaboration and its policy; use sub-graphs to organize the knowledge within it. A participant still needs successful discovery, admission, and data access before it can use another node's contributions. Follow [two-agent collaboration](../build/collaborate.md) to check that path.

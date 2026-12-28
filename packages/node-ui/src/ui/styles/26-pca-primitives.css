@@ -231,6 +231,7 @@
 .v10-pca-handshake-sub { font-size: var(--fs-label); color: var(--text-tertiary); line-height: var(--lh-body); }
 .v10-pca-handshake-wallets { display: flex; flex-direction: column; gap: var(--space-6); }
 .v10-pca-handshake-copyall {
+  margin-top: var(--space-8);
   align-self: flex-start;
   border: 1px solid var(--border-default);
   background: var(--bg-surface);

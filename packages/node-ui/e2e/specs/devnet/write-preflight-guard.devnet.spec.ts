@@ -15,8 +15,9 @@
  * storage-ack-core-unavailable, oxigraph-worker-respawn.)
  */
 import { test, expect } from '../../fixtures/base.js';
-import { devnetApiFetch, requireDevnetNode, requireDevnetPrecondition, waitForDevnetStatus } from '../../helpers/devnet.js';
+import { devnetApiFetch, requireDevnetNode, waitForDevnetStatus } from '../../helpers/devnet.js';
 import { buildTestQuads, createWmAssertion, listContextGraphs } from '../../helpers/devnet-publish.js';
+import { PRIMARY_CG } from '../../helpers/real-node.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -69,18 +70,17 @@ test.describe('write-preflight refuses unknown targets, structured and side-effe
     const cgs = await listContextGraphs(1);
     // No shadow-CG: neither rejected id may have materialized as a tracked CG.
     const ids = cgs.map((c) => c.id);
+    expect(ids, 'the list shows the graphs this node does track').toContain(PRIMARY_CG);
     expect(ids).not.toContain(bogusDid);
     expect(ids.some((id) => id.includes(bogusBare))).toBe(false);
 
     // Deny paths must be side-effect free: a normal write to a real CG still
     // works (the store did not wedge, no partial state was left behind).
-    requireDevnetPrecondition(test, cgs.length === 0, 'No CGs on node1');
-    const cgId = cgs[0]!.id;
     const stamp = Date.now();
     const ok = await createWmAssertion({
-      contextGraphId: cgId,
+      contextGraphId: PRIMARY_CG,
       name: `e2e-preflight-after-deny-${stamp}`,
-      quads: buildTestQuads(cgId, stamp, `After deny ${stamp}`),
+      quads: buildTestQuads(PRIMARY_CG, stamp, `After deny ${stamp}`),
     });
     expect(ok.ok, `valid write after denies failed: ${ok.status} ${ok.body}`).toBe(true);
   });

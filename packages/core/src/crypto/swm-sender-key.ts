@@ -38,6 +38,14 @@ import { ed25519Sign, ed25519Verify } from './ed25519.js';
 
 export const SWM_SENDER_KEY_CHAIN_KEY_BYTES = 32;
 export const SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT = 64;
+/**
+ * How far ahead of a recipient's position a message may be. Its key is one
+ * ratchet step per message away, and a setup package always starts at index 0,
+ * so this is also how long an epoch may be when a member first receives from it.
+ * It limits the work a member can cause with each message it signs: 10,000
+ * steps (one share a minute for a week) take about 10 ms, on the main thread.
+ */
+export const SWM_SENDER_KEY_MESSAGE_GAP_LIMIT = 10_000;
 const SWM_SENDER_KEY_EPOCH_ID_BYTES = 16;
 const SWM_SENDER_KEY_SETUP_KEY_PURPOSE = 'dkg.swm.sender-key.setup-key.v1';
 const SWM_SENDER_KEY_PAYLOAD_KEY_PURPOSE = 'dkg.swm.sender-key.payload-key.v1';
@@ -307,23 +315,15 @@ export async function encryptSwmSenderKeyMessage(
   };
 }
 
+/**
+ * `chainKey` may be a function that derives the key. It is called only after
+ * the epoch's sender is known to have signed the message, index included, so
+ * nobody else can cause the work of deriving a key.
+ */
 export async function decryptSwmSenderKeyMessage(
-  input: DecryptSwmSenderKeyMessageInput,
+  input: Omit<DecryptSwmSenderKeyMessageInput, 'chainKey'> & { chainKey: Uint8Array | (() => Uint8Array) },
 ): Promise<SwmSenderKeyMessageCryptResult & { plaintext: Uint8Array }> {
-  assertChainKey(input.chainKey);
   assertSupportedSwmSenderKeyMessage(input.message);
-
-  const expectedNonce = deriveMessageNonce(input.chainKey, {
-    contextGraphId: input.message.contextGraphId,
-    subGraphName: input.message.subGraphName,
-    senderAgentAddress: input.message.senderAgentAddress,
-    epochId: input.message.epochId,
-    membershipHash: input.message.membershipHash,
-    messageIndex: uint64ForProto(input.message.messageIndex),
-  });
-  if (!equalBytes(expectedNonce, input.message.nonce)) {
-    throw new Error('Sender Key message nonce does not match ratchet state');
-  }
 
   const aad = computeSwmSenderKeyMessageAAD(input.message);
   const aadHash = sha256Bytes(aad);
@@ -340,12 +340,26 @@ export async function decryptSwmSenderKeyMessage(
     throw new Error('Invalid Sender Key epoch signature');
   }
 
-  const payloadKey = derivePayloadKey(input.chainKey, aad);
+  const chainKey = typeof input.chainKey === 'function' ? input.chainKey() : input.chainKey;
+  assertChainKey(chainKey);
+  const expectedNonce = deriveMessageNonce(chainKey, {
+    contextGraphId: input.message.contextGraphId,
+    subGraphName: input.message.subGraphName,
+    senderAgentAddress: input.message.senderAgentAddress,
+    epochId: input.message.epochId,
+    membershipHash: input.message.membershipHash,
+    messageIndex: uint64ForProto(input.message.messageIndex),
+  });
+  if (!equalBytes(expectedNonce, input.message.nonce)) {
+    throw new Error('Sender Key message nonce does not match ratchet state');
+  }
+
+  const payloadKey = derivePayloadKey(chainKey, aad);
   const plaintext = await aesGcmDecrypt(payloadKey, input.message.ciphertext, input.message.nonce, aad);
   return {
     message: input.message,
     plaintext,
-    nextChainKey: ratchetSwmSenderChainKey(input.chainKey),
+    nextChainKey: ratchetSwmSenderChainKey(chainKey),
   };
 }
 

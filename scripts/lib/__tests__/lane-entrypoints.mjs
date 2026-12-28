@@ -207,7 +207,7 @@ export function laneExecution({
       const inside = file.slice(workspace.length + 1);
       if (/^(?:scripts|test-fixtures|test\/archive)\//.test(inside)) continue;
       // Demo apps' run.mjs entry points run by hand; the demo lane runs tests.
-      if (workspace === 'demo' && /^[^/]+\/run\.[cm]?[jt]s$/.test(inside)) continue;
+      if (workspace === 'examples/demo' && /^[^/]+\/run\.[cm]?[jt]s$/.test(inside)) continue;
       if (inside.startsWith('integration/')) {
         if (evmScopeFiles.has(file)) seedWorkspaceCode(file, [evmScopeFiles.get(file)], 'EVM_TEST_SCOPES');
       } else if (workspace === 'packages/node-ui' && inside.startsWith('e2e/')) {

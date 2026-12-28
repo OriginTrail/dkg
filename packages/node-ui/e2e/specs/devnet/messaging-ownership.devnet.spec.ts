@@ -1,5 +1,7 @@
 import { test, expect } from '../../fixtures/base.js';
-import { devnetApiFetch, waitForDevnetStatus, requireDevnetPrecondition, requireDevnetNode } from '../../helpers/devnet.js';
+import { devnetApiFetch, waitForDevnetStatus, requireDevnetNode } from '../../helpers/devnet.js';
+import { nodeAsSeenBy } from '../../helpers/devnet-publish.js';
+import { PRIMARY_CG } from '../../helpers/real-node.js';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -9,44 +11,35 @@ test.beforeAll(async () => {
 });
 
 test.describe('Inter-node messaging (devnet API)', () => {
-  test('node2 is reachable when 6-node devnet is running', async () => {
+  test('node2 answers its status', async () => {
     await requireDevnetNode(test, 2);
     await waitForDevnetStatus(2);
     const res = await devnetApiFetch('/api/status', { nodeNum: 2 });
     expect(res.ok).toBe(true);
   });
 
-  test('agents endpoint lists connected peers over prolonged polling window', async () => {
+  test('agents endpoint of node1 lists node2 as connected', async () => {
     await requireDevnetNode(test, 2);
-    let maxPeers = 0;
-    let okResponses = 0;
-    for (let i = 0; i < 6; i++) {
-      const res = await devnetApiFetch('/api/agents', { nodeNum: 1 });
-      if (res.ok) {
-        okResponses++;
-        const json = (await res.json()) as { agents: unknown[] };
-        maxPeers = Math.max(maxPeers, json.agents?.length ?? 0);
-      }
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-    expect(okResponses).toBeGreaterThan(0);
-    expect(maxPeers).toBeGreaterThan(0);
+    // The list always holds node1 itself, so only the other node says anything about the mesh.
+    await expect.poll(() => nodeAsSeenBy(1, 2), {
+      message: 'node2 in the agent list of node1', timeout: 60_000, intervals: [1000, 2000],
+    }).toBe('connected');
   });
 
   test('memory sessions endpoint responds (messaging persistence surface)', async () => {
-    // `/api/memory/sessions` is served by the UI proxy layer; daemon may 404.
     const res = await devnetApiFetch('/api/memory/sessions?limit=5');
-    expect([200, 404]).toContain(res.status);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { sessions?: unknown };
+    expect(Array.isArray(json.sessions), 'the answer has a list of sessions').toBe(true);
   });
 });
 
-test.describe('Ownership transfer UI prerequisites (devnet API)', () => {
-  test('participants list is readable for first Context Graph', async () => {
-    const cgs = await devnetApiFetch('/api/context-graphs');
-    const { contextGraphs } = (await cgs.json()) as { contextGraphs: Array<{ id: string }> };
-    requireDevnetPrecondition(test, contextGraphs.length === 0, 'No CGs');
-    const cgId = contextGraphs[0]!.id;
-    const res = await devnetApiFetch(`/api/context-graph/${encodeURIComponent(cgId)}/participants`);
-    expect(res.ok).toBe(true);
+test.describe('Participants (devnet API)', () => {
+  test('participants list of the devnet graph is readable', async () => {
+    const res = await devnetApiFetch(`/api/context-graph/${encodeURIComponent(PRIMARY_CG)}/participants`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { contextGraphId?: string; allowedAgents?: unknown };
+    expect(json.contextGraphId).toBe(PRIMARY_CG);
+    expect(Array.isArray(json.allowedAgents), 'the answer has a list of agents').toBe(true);
   });
 });

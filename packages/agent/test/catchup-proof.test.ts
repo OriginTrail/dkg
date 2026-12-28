@@ -3,6 +3,7 @@ import {
   addCatchupPlaneEvidence,
   type CatchupPlaneCompletionEvidence,
   catchupPeerPlaneEvidence,
+  catchupPeerVerdict, classifyCatchupPlane,
   catchupPlaneProvenByAuthorityHostedEmpty,
   catchupPlaneProvenByData,
   catchupPlaneProvenByUnanimousEmpty,
@@ -621,5 +622,39 @@ describe('a shared-memory peer that began to answer, delivered no row, and broke
     expect(catchupPlaneReady(standsAside, { ...round, timedOutPhases: 0 }, { isPrivate: false })).toBe(false);
     expect(catchupPlaneReady({ ...standsAside, incompleteResponders: 1 }, round, { isPrivate: false })).toBe(false);
     expect(catchupPlaneReady(standsAside, round, { isPrivate: true })).toBe(false);
+  });
+});
+
+describe('catch-up peer verdict across both planes', () => {
+  const clean = { completedPhases: 1, emptyResponses: 1 };
+  const skipped = { notAttempted: true as const };
+  const noAnswer = { denied: false, responded: false, succeeded: false };
+  const success = { denied: false, responded: true, succeeded: true };
+  const partial = { denied: false, responded: true, succeeded: false };
+
+  it('counts clean empty planes and ignores skipped durable work', () => {
+    expect(catchupPeerVerdict(classifyCatchupPlane(skipped))).toEqual(noAnswer);
+    expect(catchupPeerVerdict(classifyCatchupPlane(skipped), classifyCatchupPlane(clean))).toEqual(success);
+    expect(catchupPeerVerdict(classifyCatchupPlane(clean, true))).toEqual(success);
+    expect(catchupPeerVerdict(classifyCatchupPlane({ ...clean, deniedPhases: 1 }, true))).toEqual({ ...partial, denied: true });
+  });
+
+  it('separates a local deferral from progress followed by a deferral', () => {
+    const held = { deferredBackpressure: 1 };
+    expect(catchupPeerVerdict(classifyCatchupPlane(held))).toEqual(noAnswer);
+    expect(catchupPeerVerdict(undefined, classifyCatchupPlane({ ...held, bytesReceived: 12 }))).toEqual(partial);
+  });
+
+  it('requires clean results from both planes and respects selected terminal proof', () => {
+    for (const failed of [{ failedPeers: 1 }, { deniedPhases: 1 }, { failedPhases: 1 },
+      { rejectedKcs: 1 }, { timedOutPhases: 1 }]) {
+      expect(catchupPeerVerdict(classifyCatchupPlane(clean), classifyCatchupPlane(failed))).toEqual({ ...partial, denied: Boolean(failed.deniedPhases) });
+    }
+    expect(catchupPeerVerdict(undefined, classifyCatchupPlane({ metaOnlyResponses: 1 }))).toEqual(partial);
+    const selected = (complete: boolean) => ({ ...classifyCatchupPlane(clean, complete)!, terminalBoundaryRequired: true });
+    expect(catchupPeerVerdict(undefined, selected(false))).toEqual(partial);
+    expect(catchupPeerVerdict(undefined, selected(true))).toEqual(success);
+    expect(catchupPeerVerdict(undefined, classifyCatchupPlane(clean))).toEqual(success);
+    expect(catchupPeerVerdict(classifyCatchupPlane({ ...clean, eligibilityFailed: true }, false))).toEqual(partial);
   });
 });

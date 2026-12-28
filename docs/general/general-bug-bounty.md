@@ -1,5 +1,6 @@
 ---
 icon: file-invoice-dollar
+description: "Report a bug or security problem in OriginTrail websites and applications: what counts, how to submit a report and the TRAC rewards."
 ---
 
 # General bug bounty

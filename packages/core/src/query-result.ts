@@ -29,6 +29,12 @@ export const VIEW_NOT_READY_CODE = 'VIEW_NOT_READY';
 /** `semantics: "merged"` asked for where it does not apply: answered 400. */
 export const SEMANTICS_UNSUPPORTED_CODE = 'SEMANTICS_UNSUPPORTED';
 
+/** Why an unscoped query was not run: `UNSCOPED_QUERY_DENIED_CODE` and its sentence. */
+export interface QueryDenial {
+  code: string;
+  message: string;
+}
+
 export interface PublicQueryResponse<
   Binding extends Record<string, unknown> = Record<string, unknown>,
   Quad extends PublicQueryQuad = PublicQueryQuad,
@@ -36,5 +42,7 @@ export interface PublicQueryResponse<
   result: PublicQueryResult<Binding, Quad>;
   /** The matching a query with a context graph was answered with. */
   semantics?: ViewQuerySemantics;
+  /** Set when a query without a context graph was not run; `result` is then empty, or false for an ASK. */
+  denied?: QueryDenial;
   phases?: Record<string, number>;
 }

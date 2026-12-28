@@ -63,6 +63,24 @@ describe('knowledge asset author-errors', () => {
     expect(repeat.body).not.toHaveProperty('catalogHandoff');
   });
 
+  it('one-shot create: names a publish that Shared Memory still held back as retryable', async () => {
+    const code = 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS';
+    await startWith({
+      create: async () => 'did:dkg:assertion:held-back', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }),
+      promote: async () => ({ promotedCount: 1, sealed: true, publishReady: true, shareOperationId: 'shared' }),
+    }, { publishFromFinalizedAssertion: async () => {
+      throw Object.assign(new Error('retirement is in progress'), { code });
+    } });
+    const response = await fetch(`${harness.baseUrl}/api/knowledge-assets`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contextGraphId: CG_ID, name: ASSERTION_NAME, finalize: true, alsoShareSwm: true,
+        alsoPublishVm: true, quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] }) });
+    expect(response.status).toBe(207);
+    expect((await response.json()).errors).toEqual([{ phase: 'vm-publish', code, retryable: true,
+      error: expect.stringContaining('Send the same publish again') }]);
+  });
+
   it('wm/finalize: uses the token-canonical storage lane and author when body author differs only by case', async () => {
     const token = 'agent-token-finalize-case';
     const tokenAgentAddress = `0x${'cd'.repeat(20)}`;

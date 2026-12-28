@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Live order-stress regression for #1585. First prove the supported
-# skipSeal -> finalize(layer:swm) -> publish recovery on a real fleet, then
-# leave named-KA lifecycle residue and publish the subgraph RS suite against the
-# same running devnet. A legacy-bucket/exact-scope mismatch fails phase 1; a
+# Live order-stress regression for #1585. First prove on a real fleet that the
+# retired skipSeal and finalize(layer:swm) forms are refused without touching the
+# draft, and that the same draft then seals, shares and publishes; then leave
+# named-KA lifecycle residue and publish the subgraph RS suite against the same
+# running devnet. A legacy-bucket/exact-scope mismatch fails phase 1; a
 # family-wide named publish bundles or stomps co-resident state in phase 3.
 set -euo pipefail
 
@@ -13,10 +14,10 @@ cd "$ROOT"
   exit 1
 }
 
-echo "[#1585] phase 1/3: recover a skipSeal share through finalize(layer:swm)"
+echo "[#1585] phase 1/3: refuse the unsealed share forms, then publish the refused draft"
 ./scripts/devnet-test-seal-decouple.sh
 echo "[#1585] phase 2/3: create named-KA lifecycle residue"
 pnpm test:devnet:ka-lifecycle-cli
 echo "[#1585] phase 3/3: run subgraph publish/RS against the same residue"
 pnpm test:devnet:pr1385-subgraph-rs
-echo "[#1585] PASS: skipSeal recovery and order-stressed named publish preserved exact SWM scope"
+echo "[#1585] PASS: sealed-share refusals and order-stressed named publish preserved exact SWM scope"

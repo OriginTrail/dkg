@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DKG_ONTOLOGY, contextGraphDataUri, contextGraphMetaUri, assertionLifecycleUri } from '@origintrail-official/dkg-core';
-import { OxigraphStore, BlazegraphStore, BlazegraphNamespaceManager } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, BlazegraphStore, BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
 import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
 import { createObservedStoreMutation } from '../src/internal/observed-store-mutation.js';
 import { createProjectionMutationObserver } from '../src/internal/projection-mutation-observer.js';
@@ -17,10 +17,11 @@ const stores: Array<OxigraphStore | BlazegraphStore> = [];
 const namespaces: Array<() => Promise<void>> = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const store of stores.splice(0)) await store.close(); for (const dispose of namespaces.splice(0)) await dispose(); });
 async function open() {
-  const url = process.env.DKG_CLEANUP_BLAZEGRAPH_URL;
+  const url = process.env.BLAZEGRAPH_TEST_URL;
+  if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !url) throw new Error('Blazegraph endpoint required');
   let raw: OxigraphStore | BlazegraphStore;
   if (url) {
-    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: `${url}/namespace` });
+    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(url) });
     const handles = await manager.acquireMany([`lifecycle-${randomUUID()}`]);
     namespaces.push(() => manager.disposeAll(handles));
     raw = new BlazegraphStore(handles[0]!.sparqlUrl);

@@ -8,7 +8,8 @@
  * the offers over fake ports; the second the agent's wiring, with the key of a
  * local agent that is not the default one and with an operational wallet of
  * the chain adapter. A Core's reading of the offer is checked with the Core's
- * own checks (`core-hosted-owner-peer-tie.ts`).
+ * own checks (`core-hosted-owner-peer-tie.ts`). The third part is the Core's
+ * answer to an offer and what it logs, next to shares that only look like one.
  */
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -16,11 +17,15 @@ import {
   decodeGossipEnvelope,
   decodeWorkspacePublishRequest,
   encodeGossipEnvelope,
+  encodeWorkspacePublishRequest,
   GOSSIP_ENVELOPE_VERSION,
   GOSSIP_TYPE_WORKSPACE_PUBLISH,
+  Logger,
+  type CanonicalLogRecord,
 } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { coreHostedOwnerPeerTie, noteCoreHostedOwnerShare } from '../src/core-hosted-definition.js';
 import { ownerPeerClaimHolds, readOwnerPeerClaim, readOwnerShareHeader } from '../src/core-hosted-owner-peer-tie.js';
 import { DKGAgent, agentFromPrivateKey } from '../src/index.js';
 import type { ContextGraphSub } from '../src/dkg-agent-types.js';
@@ -30,6 +35,8 @@ import {
   ownerTieOfferRequest,
   type OwnerTieOfferPorts,
 } from '../src/swm/owner-tie-offer.js';
+import { FANOUT_RESPONSE_REJECTED } from '../src/swm/substrate-fanout.js';
+import { relayedShareRequest, type RelayedShareOptions } from './_helpers/relayed-share-fixtures.js';
 
 const OWNER = new ethers.Wallet(`0x${'41'.repeat(32)}`);
 const SELF = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6';
@@ -40,6 +47,7 @@ const NOW = Date.parse('2026-10-19T12:00:00.000Z');
 
 afterEach(() => {
   vi.restoreAllMocks();
+  Logger.setSink(null);
 });
 
 /** The envelope `wallet` signs around `request`, as the agent's gossip encoding builds it. */
@@ -418,5 +426,114 @@ describe('the agent\'s owner tie offer', () => {
       process.off('unhandledRejection', onUnhandled);
       host.started = false;
     }
+  });
+});
+
+/** A Core that hosts `GRAPH`, and what it does with a direct share: its answer and the lines it logs for it. */
+async function hostingCore() {
+  const core = await DKGAgent.create({
+    name: `owner-tie-offer-core-${Math.random().toString(36).slice(2)}`,
+    nodeRole: 'core',
+    chainAdapter: new MockChainAdapter(),
+  });
+  const host = core as unknown as OfferHost;
+  Object.defineProperty(host.node, 'peerId', { value: CORE_A, configurable: true });
+  host.messenger = { sendToPeer: async () => DELIVERED };
+  host.subscribedContextGraphs.set(GRAPH, {
+    subscribed: false, synced: false, syncMode: 'always-on', onChainId: '7', coreHosted: true,
+  });
+  const receive = async (wire: Uint8Array, fromPeerId = SELF) => {
+    const lines: CanonicalLogRecord[] = [];
+    Logger.setSink((entry) => { if (entry.operationName === 'share') lines.push(entry); });
+    try {
+      // As the node's handler of the direct share protocol does (`dkg-agent-lifecycle.ts`).
+      noteCoreHostedOwnerShare(core, wire, fromPeerId);
+      const answer = await core.handleSwmUpdate(wire, fromPeerId);
+      const logged = (level: CanonicalLogRecord['level']) => lines.filter((line) => line.level === level).map((line) => line.message);
+      return { answer, warned: logged('warn'), debugged: logged('debug') };
+    } finally {
+      Logger.setSink(null);
+    }
+  };
+  return { core, receive };
+}
+
+const OFFER_LINE = 'owner tie offer';
+const DROPPED_LINE = 'dropping share';
+
+describe('a Core that receives an owner tie offer', () => {
+  const offer = (signer = OWNER) => signed(GRAPH, signer, ownerTieOfferRequest(GRAPH, SELF, Date.now()));
+
+  it.each([
+    ['refuses as a share without a content scope', false],
+    ['declines as a share into a root the catalog owns', true],
+  ])('takes the tie of one it %s, answers as before, and warns of nothing', async (_name, catalogOwnsRoot) => {
+    const { core, receive } = await hostingCore();
+    if (catalogOwnsRoot) vi.spyOn(core, 'rfc64LegacySwmApplyAllowedForScope').mockReturnValue(false);
+    const { answer, warned, debugged } = await receive(await offer());
+    expect(coreHostedOwnerPeerTie(core, GRAPH)).toBe(SELF);
+    expect(answer).toEqual(FANOUT_RESPONSE_REJECTED);
+    expect(warned).toEqual([]);
+    const line = debugged.filter((message) => message.includes(`${OFFER_LINE} from ${SELF}`));
+    expect(line).toEqual([expect.stringContaining(GRAPH)]);
+    expect(line[0]).toContain('is tied to the graph');
+  });
+
+  it('does not say that the node is tied when the offer\'s signature is not the owner\'s', async () => {
+    const { core, receive } = await hostingCore();
+    const envelope = decodeGossipEnvelope(await offer(new ethers.Wallet(`0x${'43'.repeat(32)}`)));
+    const { answer, warned, debugged } = await receive(encodeGossipEnvelope({ ...envelope, agentAddress: OWNER.address }));
+    expect(coreHostedOwnerPeerTie(core, GRAPH)).toBeUndefined();
+    expect(answer).toEqual(FANOUT_RESPONSE_REJECTED);
+    expect(warned).toEqual([]);
+    expect(debugged).toContainEqual(expect.stringContaining('is not tied to the graph'));
+  });
+
+  it('still warns of an offer that is not the delivering node\'s, or that another wallet makes', async () => {
+    const { core, receive } = await hostingCore();
+    for (const { answer, warned, debugged } of [
+      await receive(await offer(), CORE_B),
+      await receive(await offer(new ethers.Wallet(`0x${'43'.repeat(32)}`))),
+    ]) {
+      expect(answer).toEqual(FANOUT_RESPONSE_REJECTED);
+      expect(warned).toContainEqual(expect.stringContaining(DROPPED_LINE));
+      expect(debugged.filter((message) => message.includes(`${OFFER_LINE} from`))).toEqual([]);
+    }
+    expect(coreHostedOwnerPeerTie(core, GRAPH)).toBeUndefined();
+  });
+
+  it.each<[string, RelayedShareOptions['request']]>([
+    ['content but no content scope', { contentScopeVersion: 0 }],
+    ['only private content', {
+      nquads: new Uint8Array(), publicTripleCount: 0, privateTripleCount: 1, privateMerkleRoot: new Uint8Array(31),
+    }],
+    ['no quads but a content scope', { nquads: new Uint8Array(), publicTripleCount: 0, assertionVersion: 'x' }],
+  ])('treats a share with %s that borrows an offer\'s operation id like any other: the same answer and warnings', async (_name, request) => {
+    const share = async (shareOperationId: string) => signed(GRAPH, OWNER, await relayedShareRequest({
+      contextGraphId: GRAPH, publisherPeerId: SELF, shareOperationId, request,
+    }));
+    const ordinary = await (await hostingCore()).receive(await share('op-1'));
+    const imitation = await (await hostingCore()).receive(await share(`owner-tie-${NOW}`));
+    expect(imitation).toEqual(ordinary);
+    expect(imitation.answer).toEqual(FANOUT_RESPONSE_REJECTED);
+    expect(imitation.warned).toHaveLength(2);
+    expect(imitation.warned).toContainEqual(expect.stringContaining(DROPPED_LINE));
+  });
+
+  it('applies a share with content that borrows an offer\'s operation id', async () => {
+    const { receive } = await hostingCore();
+    const { answer, debugged } = await receive(await signed(GRAPH, OWNER, await relayedShareRequest({
+      contextGraphId: GRAPH, publisherPeerId: SELF, shareOperationId: `owner-tie-${NOW}`,
+    })));
+    expect(answer).toEqual(new Uint8Array());
+    expect(debugged.filter((message) => message.includes(OFFER_LINE))).toEqual([]);
+  });
+
+  it('warns of an empty share that does not carry an offer\'s operation id', async () => {
+    const { receive } = await hostingCore();
+    const request = decodeWorkspacePublishRequest(ownerTieOfferRequest(GRAPH, SELF, NOW));
+    const { answer, warned } = await receive(await signed(GRAPH, OWNER, encodeWorkspacePublishRequest({ ...request, shareOperationId: 'op-1' })));
+    expect(answer).toEqual(FANOUT_RESPONSE_REJECTED);
+    expect(warned).toHaveLength(2);
   });
 });

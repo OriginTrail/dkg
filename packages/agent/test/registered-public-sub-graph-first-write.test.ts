@@ -240,6 +240,7 @@ function memberNode(peers: ReadonlyMap<string, PeerNode>, options: MemberOptions
     log,
     peerId: MEMBER_PEER_ID,
     writeLocks,
+    hasLocalAgent: () => false,
     localContextGraphProvenance: { hasLocalCreate: () => options.localAuthor === true },
     subscribedContextGraphs: new Map([[contextGraphId, { subscribed: options.subscribed !== false }]]),
     readAcceptedRfc64CatalogAccessSnapshotV1: () => null,
@@ -435,11 +436,11 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
     const failed = `no peer of the context graph could be asked: dial to ${OWNER_PEER_ID.slice(-8)} failed`;
 
-    await expect(member.agent.resolveSubGraphRegistration(contextGraphId, SUB_GRAPH)).resolves.toEqual({ registered: false, detail: failed });
+    await expect(member.agent.resolveSubGraphRegistration(contextGraphId, SUB_GRAPH)).resolves.toEqual({ registered: false, detail: failed, retryable: true });
     expect(String(member.log.warn.mock.calls.at(-1)?.[1])).toContain(`Could not look up sub-graph "${SUB_GRAPH}"`);
     // A write retried at once is answered without asking again.
     await expect(member.agent.resolveSubGraphRegistration(contextGraphId, SUB_GRAPH)).resolves.toEqual({
-      registered: false, detail: `asked 0 s ago: ${failed}`,
+      registered: false, detail: `asked 0 s ago: ${failed}`, retryable: true,
     });
     expect(member.fetchSyncPages).toHaveBeenCalledOnce();
 
@@ -448,6 +449,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     await expect(member.agent.resolveSubGraphRegistration(contextGraphId, SUB_GRAPH)).resolves.toEqual({
       registered: false,
       detail: `no peer of the context graph could be asked: peer ${OWNER_PEER_ID.slice(-8)} sent an incomplete answer`,
+      retryable: true,
     });
 
     owner.answer = 'complete';
@@ -474,7 +476,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     });
     const alone = memberNode(peers, { owner: undefined, connected: [] });
     await expect(alone.agent.resolveSubGraphRegistration(contextGraphId, SUB_GRAPH)).resolves.toEqual({
-      registered: false, detail: 'no peer of the context graph was there to ask',
+      registered: false, detail: 'no peer of the context graph was there to ask', retryable: true,
     });
     for (const node of [author, stranger, system, alone]) expect(node.fetchSyncPages).not.toHaveBeenCalled();
   });
@@ -597,7 +599,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     member.fetchSyncPages.mockImplementation(peers.fetch);
 
     await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 1_500 }))
-      .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time' });
+      .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time', retryable: true });
     // Asked again after each refusal while the time lasted.
     expect(member.fetchSyncPages.mock.calls.length).toBeGreaterThanOrEqual(2);
     await expect(hasSubGraphRegistration(member.store, contextGraphId, SUB_GRAPH)).resolves.toBe(false);
@@ -609,7 +611,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     member.fetchSyncPages.mockRejectedValueOnce(new Error('All multiaddr dials failed'));
 
     await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH)).resolves.toEqual({
-      registered: false, detail: 'no peer of the context graph could be asked: All multiaddr dials failed',
+      registered: false, detail: 'no peer of the context graph could be asked: All multiaddr dials failed', retryable: true,
     });
     expect(member.fetchSyncPages).toHaveBeenCalledOnce();
   });
@@ -648,7 +650,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     try {
       // The owner answers at once; only the lock keeps the registration waiting.
       await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 20 }))
-        .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time' });
+        .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time', retryable: true });
       expect(member.fetchSyncPages).toHaveBeenCalledOnce();
       await expect(hasSubGraphRegistration(member.store, contextGraphId, SUB_GRAPH)).resolves.toBe(false);
     } finally {
@@ -679,7 +681,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     });
     try {
       await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 20 }))
-        .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time' });
+        .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time', retryable: true });
       expect(registered).toBe(true);
     } finally {
       answer();
@@ -705,7 +707,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
 
     try {
       await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, 'drafts', { timeoutMs: 20 }))
-        .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time' });
+        .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time', retryable: true });
     } finally {
       answer();
     }
@@ -751,7 +753,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
 
     try {
       await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 20 }))
-        .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time' });
+        .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time', retryable: true });
       // The wait for sync capacity has the same budget, and it has ended.
       const admission = member.surface.runContextGraphSyncWithBackpressure.mock.calls[0]?.[5] as
         { operationSignal?: AbortSignal; source?: string } | undefined;

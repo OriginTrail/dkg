@@ -158,6 +158,8 @@ export type FinalizedAssertionVmPublishIntentOptions = PublishAuthorSelection & 
   entityProofs?: boolean;
   publisherNodeIdentityIdOverride?: bigint | `${bigint}`;
   publisherOverride?: DKGPublisher;
+  /** Read for an update that this node sends itself now, not for a queued job: an earlier try may have staged the share again. */
+  directUpdate?: boolean;
 };
 
 export interface QueuedKnowledgeAssetVmPublishExecutionOptions {

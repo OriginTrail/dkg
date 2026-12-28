@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: playbook
+description: "Steps for an AI agent to set up a DKG node, connect it to a runtime and prove that a new session can read a stored fact with its source."
 ---
 
 # Set up and verify a node + agent

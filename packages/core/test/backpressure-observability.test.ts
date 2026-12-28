@@ -9,7 +9,7 @@ import {
 import { metrics as otelMetrics } from '@opentelemetry/api';
 import { rebuildMetrics } from '../src/telemetry-api.js';
 
-interface RecordedMetric { metric: string; lane: string; value: number }
+interface RecordedMetric { metric: string; lane: string; pool?: unknown; value: number }
 
 /**
  * Capture emitted instruments by NAME, through a stand-in meter provider.
@@ -24,7 +24,7 @@ function captureMetrics(run: () => void): RecordedMetric[] {
   const recorded: RecordedMetric[] = [];
   const instrument = (metric: string) => ({
     record: (value: number, attributes?: Record<string, unknown>) => {
-      recorded.push({ metric, lane: String(attributes?.lane), value });
+      recorded.push({ metric, lane: String(attributes?.lane), pool: attributes?.pool, value });
     },
     add: () => {},
   });
@@ -70,6 +70,8 @@ describe('SchedulerPressureTracker', () => {
     const tracker = new SchedulerPressureTracker({ scheduler: 'store', capacity: { lanes: { read: { queueLimit: 1 } } } });
     tracker.enqueue({ lane: 'read', operation: 'read' });
     expect(tracker.snapshot().lanes[0]).not.toHaveProperty('stateReasons');
+    expect(tracker.snapshot().lanes[0]).not.toHaveProperty('poolPressure');
+    expect(tracker.snapshot()).not.toHaveProperty('pools');
   });
 
   it('tracks queue and active age without owning scheduling policy', () => {
@@ -415,6 +417,107 @@ describe('SchedulerPressureTracker', () => {
         { lane: 'normal', state: 'healthy', queued: 1, queueLimit: 4 },
       ],
     });
+  });
+});
+
+describe('pools of one scheduler (#3280)', () => {
+  // A general queue of two that both lanes own four places of, and a reserve
+  // for one kind of `slow` work. The limits beside `pools` are their sum.
+  function pooledTracker() {
+    return new SchedulerPressureTracker({
+      scheduler: 'sync-global',
+      now: () => 1_000,
+      capacity: {
+        capacityModel: 'partitioned',
+        queueLimit: 6,
+        inflightLimit: 3,
+        lanes: { fast: { queueLimit: 4 }, slow: { queueLimit: 8 } },
+        pools: [
+          { pool: 'general', queueLimit: 2, inflightLimit: 2, laneQueueLimits: { fast: 4, slow: 4 } },
+          { pool: 'reserve', queueLimit: 4, inflightLimit: 1 },
+        ],
+      },
+    });
+  }
+
+  function logged(tracker: SchedulerPressureTracker): Array<Record<string, unknown>> {
+    const registry = new BackpressureRegistry();
+    registry.register({ backpressureId: 'sync-global', getBackpressureSnapshot: () => tracker.snapshot() });
+    const records: Array<Record<string, unknown>> = [];
+    new BackpressureMonitor({
+      registry, now: () => 1_000, emit: (_level, message) => records.push(JSON.parse(message.slice('[backpressure] '.length))),
+    }).sample();
+    return records;
+  }
+
+  it('judges a lane on its own part of a pool until the pool is full, then on the pool', () => {
+    const tracker = pooledTracker();
+    const lanes = () => tracker.snapshot().lanes.map(({ lane, state, poolPressure }) => ({ lane, state, poolPressure }));
+    tracker.enqueue({ lane: 'slow', operation: 'snapshot', pool: '' });
+    expect(tracker.snapshot().state).toBe('healthy');
+    expect(lanes()).toEqual([
+      { lane: 'fast', state: 'healthy', poolPressure: undefined },
+      { lane: 'slow', state: 'healthy', poolPressure: { pool: 'general', queued: 1, queueLimit: 4 } },
+    ]);
+
+    // 2 of 6 in total, and no lane is near its own part, but nothing more fits.
+    tracker.enqueue({ lane: 'fast', operation: 'delta' });
+    expect(tracker.snapshot()).toMatchObject({ state: 'saturated', totals: { queued: 2, queueLimit: 6 } });
+    expect(lanes()).toEqual(['fast', 'slow'].map((lane) => (
+      { lane, state: 'saturated', poolPressure: { pool: 'general', queued: 2, queueLimit: 2 } }
+    )));
+  });
+
+  it('names the pools on the scheduler line, which is due when a pool is under pressure and no lane is', () => {
+    const tracker = new SchedulerPressureTracker({
+      scheduler: 'sync-global',
+      now: () => 1_000,
+      capacity: { queueLimit: 4, pools: [{ pool: 'general', queueLimit: 4, inflightLimit: 1, laneQueueLimits: { fast: 4, slow: 4 } }] },
+    });
+    for (const lane of ['fast', 'slow', 'slow']) tracker.enqueue({ lane, operation: 'sync' });
+    expect(logged(tracker)).toEqual([expect.objectContaining({
+      lane: 'all', state: 'degraded', queued: 3, queueLimit: 4, pools: tracker.snapshot().pools,
+    })]);
+  });
+
+  it('judges a lane that waits in two pools on the fuller one', () => {
+    const tracker = pooledTracker();
+    tracker.enqueue({ lane: 'slow', operation: 'snapshot' });
+    for (let i = 0; i < 4; i += 1) tracker.enqueue({ lane: 'slow', operation: 'pull', pool: 'reserve' });
+
+    expect(tracker.snapshot().lanes.find((lane) => lane.lane === 'slow')).toMatchObject({
+      state: 'saturated',
+      queued: 5,
+      pressureQueued: 5,
+      queueLimit: 8,
+      poolPressure: { pool: 'reserve', queued: 4, queueLimit: 4 },
+    });
+    // The line of one lane shows every pool: no other line may be due.
+    expect(logged(tracker)).toEqual([expect.objectContaining({
+      lane: 'slow', state: 'saturated', queued: 5, queueLimit: 8,
+      poolPressure: { pool: 'reserve', queued: 4, queueLimit: 4 }, pools: tracker.snapshot().pools,
+    })]);
+  });
+
+  it('counts work in the pool whose slot it holds, and exports each pool beside its own limits', () => {
+    const tracker = pooledTracker();
+    const [first, second] = [0, 1].map(() => tracker.enqueue({ lane: 'slow', operation: 'pull', pool: 'reserve' }));
+    tracker.enqueue({ lane: 'slow', operation: 'pull', pool: 'reserve' });
+    tracker.start(first, 'reserve');
+    tracker.start(second);
+    const snapshot = tracker.snapshot();
+    expect(snapshot.pools).toEqual([
+      { pool: 'general', queued: 0, queueLimit: 2, inflight: 1, inflightLimit: 2 },
+      { pool: 'reserve', queued: 1, queueLimit: 4, inflight: 1, inflightLimit: 1 },
+    ]);
+
+    const emitted = captureMetrics(() => recordBackpressureSnapshotMetrics(snapshot)).filter((entry) => entry.pool === 'reserve');
+    expect(emitted.map(({ metric, lane, value }) => ({ metric, lane, value }))).toEqual([
+      { metric: 'dkg.backpressure.pool_queue_depth', lane: 'undefined', value: 1 },
+      { metric: 'dkg.backpressure.pool_queue_limit', lane: 'undefined', value: 4 },
+      { metric: 'dkg.backpressure.pool_inflight', lane: 'undefined', value: 1 },
+      { metric: 'dkg.backpressure.pool_inflight_limit', lane: 'undefined', value: 1 },
+    ]);
   });
 });
 

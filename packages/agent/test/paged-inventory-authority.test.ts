@@ -1,3 +1,4 @@
+import { catalogSnapshotRowsV1 } from '../src/rfc64/swm-inventory-catalog-reconciler-v1.js';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -122,6 +123,14 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     expect(countRows(home, 'SELECT COUNT(*) AS n FROM rfc64_swm_paged_migrations')).toBe(0);
   });
 
+  it('gives the rows and the head of a stored list, whether it is in pages or in one piece', async () => {
+    const { store } = await pagedInventory([0, 1, 2]);
+    const paged = catalogSnapshotRowsV1(store.pagedInventory!.catalogEvidence(SCOPE_DIGEST, AUTHOR)!);
+    expect(paged.head.objectDigest).toBe(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR));
+    expect(paged.rows.map(({ kaUal }) => kaUal).sort()).toEqual([0, 1, 2].map((n) => row(n).kaUal).sort());
+    expect(catalogSnapshotRowsV1(paged as never)).toBe(paged);
+  });
+
   it('removes exactly the confirmed row from the pages and keeps a newer one', async () => {
     const { store } = await pagedInventory([0, 1, 2]);
     const removed = await removeLaneSwmInventoryV1(store, PRIVATE_LANE, removal(row(1)));
@@ -135,6 +144,15 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(newer));
     expect(await removeLaneSwmInventoryV1(store, PRIVATE_LANE, removal(row(2)))).toMatchObject({ status: 'absent' });
     expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, newer.kaUal)).toEqual(newer);
+
+    // The same content shared again: only the row of that very share goes.
+    const exact = (shareOperationId: SwmAuthorInventoryRowV1['shareOperationId']) => {
+      const input = removal(newer);
+      return { ...input, expectedRow: { ...input.expectedRow, shareOperationId } };
+    };
+    expect(await removeLaneSwmInventoryV1(store, PRIVATE_LANE, exact('an-earlier-share' as typeof newer.shareOperationId)))
+      .toMatchObject({ status: 'absent' });
+    expect(await removeLaneSwmInventoryV1(store, PRIVATE_LANE, exact(newer.shareOperationId))).toMatchObject({ status: 'applied' });
   });
 
   it('resumes an interrupted conversion from its checkpoint after a restart, chained to the flat head', async () => {

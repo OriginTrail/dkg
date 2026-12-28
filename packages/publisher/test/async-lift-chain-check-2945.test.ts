@@ -37,21 +37,25 @@ describe('GH#2945 a held job reports what its latest chain re-check found', () =
   });
 
   it.each([
-    ['pending-mempool', { status: 'pending-mempool' }, 'pending-mempool'],
-    ['pending-awaiting-confirmation', { status: 'pending-awaiting-confirmation' }, 'pending-awaiting-confirmation'],
-    ['unrecognized', { status: 'unrecognized' }, 'unrecognized'],
-    ['a bare inconclusive', { status: 'inconclusive' }, 'inconclusive'],
-    ['an inconclusive that says the chain RPC could not answer', { status: 'inconclusive', reason: 'rpc-unavailable' }, 'rpc-unavailable'],
-    ['an inconclusive that says the absence is unproven', { status: 'inconclusive', reason: 'absence-unproven' }, 'absence-unproven'],
-    ['an inconclusive with a reason this contract does not define', { status: 'inconclusive', reason: 'whatever-a-resolver-invents' }, 'inconclusive'],
-    ['a status this contract does not define', { status: 'banana' }, 'inconclusive'],
-  ] as const)('records %s as %s', async (_label, verdict, outcome) => {
+    ['pending-mempool', { status: 'pending-mempool' }, 'pending-mempool', undefined],
+    ['pending-awaiting-confirmation', { status: 'pending-awaiting-confirmation' }, 'pending-awaiting-confirmation', undefined],
+    ['unrecognized', { status: 'unrecognized' }, 'unrecognized', undefined],
+    ['a bare inconclusive', { status: 'inconclusive' }, 'inconclusive', undefined],
+    ['an inconclusive that says the chain RPC could not answer', { status: 'inconclusive', reason: 'rpc-unavailable' }, 'rpc-unavailable', undefined],
+    ['a missing adapter', { status: 'inconclusive', lookupUnavailable: 'wallet-adapter-missing' }, 'inconclusive', 'wallet-adapter-missing'],
+    ['a missing lookup', { status: 'inconclusive', lookupUnavailable: 'publish-lookup-unsupported' }, 'inconclusive', 'publish-lookup-unsupported'],
+    ['an inconclusive that says the absence is unproven', { status: 'inconclusive', reason: 'absence-unproven' }, 'absence-unproven', undefined],
+    ['an inconclusive with a reason this contract does not define', { status: 'inconclusive', reason: 'whatever-a-resolver-invents' }, 'inconclusive', undefined],
+    ['a status this contract does not define', { status: 'banana' }, 'inconclusive', undefined],
+    ['an arbitrary lookup diagnostic', { status: 'inconclusive', lookupUnavailable: 'secret rpc url' }, 'inconclusive', undefined],
+  ] as const)('records %s as %s', async (_label, verdict, outcome, diagnostic) => {
     const { publisher, job } = await heldJob(async () => verdict);
 
     await publisher.recover();
 
     const check = publisher.lastChainProofCheck(job);
-    expect(check).toEqual({ outcome, at: expect.any(Number) });
+    expect(check).toEqual({ outcome, at: expect.any(Number),
+      ...(diagnostic ? { lookupUnavailable: diagnostic } : {}) });
     expect(check!.at).toBeGreaterThan(0);
     // The job itself is untouched: still the same held failure.
     expect(expectFailed(await publisher.getStatus(job.jobId)).failure.code).toBe(job.failure.code);

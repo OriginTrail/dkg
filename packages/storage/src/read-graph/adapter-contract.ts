@@ -150,11 +150,24 @@ export interface ReadGraphAdapterCapabilities {
   /** The planned methods this adapter sends in one request with the data change. */
   readonly methods: readonly ReadGraphPlannedMethod[];
   /**
-   * Whether the engine runs update requests one at a time. When it does, a
-   * request whose response was lost cannot interleave with a later one; when
-   * it does not, the layer marks the read graphs of such a write dirty.
+   * Whether the engine runs update requests one at a time, in the order it
+   * takes them in. When it does, a request whose response was lost cannot
+   * interleave with a later one, and has run or never will once later ones
+   * were answered; when it does not, the layer marks the read graphs of such a
+   * write dirty.
    */
   readonly serialUpdates: boolean;
+  /**
+   * Whether every update an earlier process of the node sent has landed or
+   * been dropped before the store answers this process: the store is a
+   * process the node itself runs, which each start of the node replaces and
+   * never adopts. Only the start-up that lets builds an earlier process left
+   * go on reads it (`./startup.ts`); within one process {@link serialUpdates}
+   * still decides. Absent means it is not known. A store that applies one
+   * update at a time needs no such promise: start-up's first request waits
+   * behind whatever the earlier process sent.
+   */
+  readonly settlesEarlierProcessUpdates?: boolean;
   /**
    * Whether the adapter sends, in one request like any other delete, a planned
    * `delete` whose quads include a blank node and a planned `deleteByPattern`

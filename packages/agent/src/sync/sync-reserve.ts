@@ -1,4 +1,4 @@
-import type { SchedulerPressureCapacity } from '@origintrail-official/dkg-core';
+import { GENERAL_PRESSURE_POOL, type SchedulerPoolCapacity, type SchedulerPressureCapacity } from '@origintrail-official/dkg-core';
 
 /**
  * Sync capacity held back for one kind of work that must not wait for a
@@ -30,16 +30,27 @@ export function syncReserveOf(reserves: readonly SyncReserve[], pool: string): S
 
 /**
  * Count the reserved slots and their queues in the capacity a scheduler
- * publishes, so its pressure reads against everything it admits. Under
- * partitions only shared-memory pulls hold a reserve, and they are slow-lane
- * work.
+ * publishes, so its totals read against everything it admits, and name each
+ * pool beside them: a full general queue refuses work whatever room a reserve
+ * has, so pressure is judged on each pool alone (#3280). Under partitions only
+ * shared-memory pulls hold a reserve, and they are slow-lane work.
  */
 export function withSyncReserveCapacity(
   capacity: SchedulerPressureCapacity,
   reserves: readonly SyncReserve[],
 ): SchedulerPressureCapacity {
   if (!capacity.inflightLimit) return capacity;
-  return reserves.reduce((grown, reserve) => {
+  const lanes = Object.entries(capacity.lanes ?? {});
+  const pools: SchedulerPoolCapacity[] = [
+    {
+      pool: GENERAL_PRESSURE_POOL,
+      queueLimit: capacity.queueLimit ?? 0,
+      inflightLimit: capacity.inflightLimit,
+      laneQueueLimits: Object.fromEntries(lanes.map(([lane, limits]) => [lane, limits.queueLimit ?? 0])),
+    },
+    ...reserves.map(({ pool, queue, maxInflight }) => ({ pool, queueLimit: queue?.limit ?? 0, inflightLimit: maxInflight })),
+  ];
+  return reserves.reduce<SchedulerPressureCapacity>((grown, reserve) => {
     const grow = (limits: CapacityLimits) => ({
       ...limits,
       queueLimit: (limits.queueLimit ?? 0) + (reserve.queue?.limit ?? 0),
@@ -49,7 +60,7 @@ export function withSyncReserveCapacity(
       return { ...grown, ...grow(grown) } as SchedulerPressureCapacity;
     }
     return { ...grown, ...grow(grown), lanes: { ...grown.lanes, slow: grow(grown.lanes.slow) } };
-  }, capacity);
+  }, { ...capacity, pools });
 }
 
 /** Running count of the reserved slots of the one sync-global scheduler, per reserve. */

@@ -77,6 +77,52 @@ contributors while excluding the child, and checks that ordinary query results
 remain unchanged. The native CLI integration test runs the same HTTP scenario
 against an isolated daemon, Hardhat chain, and Oxigraph worker.
 
+## Correlated EXISTS on Blazegraph
+
+Blazegraph can ignore a comparison with an outer variable inside `EXISTS` or
+`NOT EXISTS` when a caller or a graph route puts the pattern in a subquery. For
+a store that says it is Blazegraph, the engine therefore adds a one-row `UNDEF`
+VALUES declaration to each such EXISTS group just before it sends a caller's
+query. This keeps the bindings without copying triples, reading more graphs or
+adding result variables.
+
+Only a variable that is bound where the `EXISTS` is tested gets a declaration.
+A comparison with any other variable has to fail, and a declaration could make
+it match a value from another group. When the engine can't tell, or when the
+comparison is in a `MINUS` or a subquery inside the `EXISTS`, it adds none and
+Blazegraph answers as it does without this step.
+
+An `EXISTS` nested in another one gets an outer variable only when the one
+around it mentions that variable too. So the group that tests the nested
+`EXISTS` also declares what is needed there, at every level in between, if the
+variable is bound in every solution outside. The same goes for an outer variable
+that a `BIND` inside the `EXISTS` reads. A group in an `OPTIONAL`, a `MINUS` or a
+subquery gets no such declaration.
+
+A query gets all of these declarations or none, because a test that sees only
+some of its variables can turn a right answer into a wrong one. It gets none when
+a needed variable can be unbound outside, comes from `VALUES` or `BIND`, or is
+needed in an `OPTIONAL`, a `MINUS` or a subquery. The same holds when deep nesting
+would add more than 64 KiB of variable names. The comparisons described first
+keep their declarations either way.
+
+The engine goes by the last place outside that binds the variable. If a triple
+always binds it, but a later `OPTIONAL`, `UNION`, subquery or `VALUES` mentions
+it again, the query gets none of these declarations either.
+
+Every other store gets the query as it is, because only Blazegraph needs the
+declarations. The engine does not know what runs behind a SPARQL endpoint
+configured as `sparql-http`, so it leaves those queries alone too. A Blazegraph
+configured that way does not get the fix.
+
+The live Blazegraph CI lane covers both generated and caller subqueries,
+including ambiguous relationships, nested negation, unbound comparisons and
+out-of-scope data. Run that regression with `BLAZEGRAPH_TEST_URL` set:
+
+```sh
+DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/graph-set-dedup-backend.test.ts
+```
+
 ## Internal Dependencies
 
 - `@origintrail-official/dkg-core` — configuration, logging, protocol streams

@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Keep private keys off a DKG Edge Node by sending its transactions to an external signer, such as an HSM-backed or separate signing service."
 ---
 
 # External Signer

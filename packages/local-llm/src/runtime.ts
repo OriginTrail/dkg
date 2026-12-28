@@ -679,13 +679,13 @@ export class DkgLocalLlmRuntime {
 
     for (let round = 1; round <= this.maxToolCalls + 4; round++) {
       signal?.throwIfAborted();
-      const routedTools = finalOnly
+      const routedTools = contextRecovery.withAskTool(finalOnly
         ? []
         : pinnedToolName
           ? openAiTools.filter((tool) => tool.function.name === pinnedToolName)
           : executed.length >= this.maxToolCalls
             ? []
-            : openAiTools;
+            : openAiTools);
       const toolChoice = routedTools.length ? (requireTool ? 'required' : 'auto') : undefined;
       let response: OpenAiCompatibleResponse;
       try {
@@ -703,8 +703,7 @@ export class DkgLocalLlmRuntime {
           requireTool = false;
           pinnedToolName = undefined;
         }
-        // At most two explicit pre-inference rejections can reach here. They
-        // do not spend an orchestration round or repeat any completed MCP call.
+        // At most two explicit pre-inference rejections reach here; they spend no round and repeat no MCP call.
         round--;
         continue;
       }
@@ -712,13 +711,14 @@ export class DkgLocalLlmRuntime {
       const assistant = choice?.message;
       if (!assistant) throw new Error('Local LLM endpoint returned no assistant choice.');
       const toolCalls = assistant.tool_calls ?? [];
+      const question = contextRecovery.question(toolCalls);
 
-      if (toolCalls.length === 0) {
-        if (requireTool) {
+      if (toolCalls.length === 0 || question) {
+        if (requireTool && !question) {
           await scheduleRepair('The model returned prose without the required DKG evidence call.', 'format:no-tool-call');
           continue;
         }
-        if (choice.finish_reason === 'length') {
+        if (choice.finish_reason === 'length' && !question) {
           if (truncationRetryUsed) throw new Error('The local model truncated the final answer twice. Increase maxTokens.');
           truncationRetryUsed = true;
           finalOnly = true;
@@ -740,7 +740,7 @@ export class DkgLocalLlmRuntime {
           });
           continue;
         }
-        const answer = normalizeFinalAnswer(String(assistant.content ?? ''));
+        const answer = normalizeFinalAnswer(question ?? String(assistant.content ?? ''));
         if (!answer) throw new Error('Local LLM endpoint returned an empty final answer.');
         await this.trace.write('FINAL ANSWER', answer);
         await this.rememberTurn(prompt, answer, sessionEvidence, signal);
@@ -767,7 +767,7 @@ export class DkgLocalLlmRuntime {
       }
       const tool = availableByName.get(toolCall.function.name);
       if (!tool) {
-        await scheduleRepair(`The model requested unavailable tool '${toolCall.function.name}'.`, signature);
+        await scheduleRepair(contextRecovery.refusal(toolCall.function.name), signature);
         continue;
       }
       if (isMutatingTool(tool) && (!this.allowWrite || route.profile !== 'write')) {

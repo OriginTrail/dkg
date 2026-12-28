@@ -281,4 +281,30 @@ describe('DKGPublisher.update — purges private triples for PRIOR roots (GH #84
     expect(newSecrets.length).toBeGreaterThan(0);
     expect(newSecrets.some((t) => t.predicate === PRIVATE_PRED)).toBe(true);
   });
+
+  it('leaves the private triples of another asset that names this one as its whole', async () => {
+    const store = new OxigraphStore();
+    const gm = new GraphManager(store);
+    await gm.ensureContextGraph(CG);
+    const publisher = await makePublisher(store);
+    const privateStore = new PrivateContentStore(store, gm);
+    const graph = gm.metaGraphUri(CG);
+    const ual = (number: bigint) => `did:dkg:none/${PUBLISHER_ADDR.toLowerCase()}/${number}`;
+    await store.insert([
+      { subject: ual(KA_ID), predicate: `${DKG}batchId`, object: `"${KA_ID}"^^<${XSD}integer>`, graph },
+      { subject: ual(12n), predicate: `${DKG}rootEntity`, object: PRIOR_ROOT, graph },
+      { subject: ual(12n), predicate: `${DKG}partOf`, object: ual(KA_ID), graph },
+    ]);
+    await privateStore.storePrivateTriples(CG, PRIOR_ROOT, [q(PRIOR_ROOT, PRIVATE_PRED, '"other-secret"')]);
+
+    await publisher.update(KA_ID, {
+      contextGraphId: CG,
+      quads: [q(NEW_ROOT, PUBLIC_PRED, '"updated"')],
+      privateQuads: [q(NEW_ROOT, PRIVATE_PRED, '"new-secret"')],
+    });
+
+    const objects = async (root: string) => (await privateStore.getPrivateTriples(CG, root)).map((t) => t.object);
+    expect(await objects(PRIOR_ROOT)).toEqual(['"other-secret"']);
+    expect(await objects(NEW_ROOT)).toEqual(['"new-secret"']);
+  });
 });

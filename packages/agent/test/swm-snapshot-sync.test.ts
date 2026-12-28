@@ -153,6 +153,69 @@ describe('SWM snapshot catch-up sync', () => {
     }
   });
 
+  it('stops a snapshot download at the first page beyond the declared row count', async () => {
+    const extraPages = Array.from({ length: 20 }, (_, index) => [
+      { subject: ENTITY, predicate: 'http://schema.org/extra', object: `"${index}"`, graph: '' },
+    ]);
+    const served = await syncPagedSnapshot({ toPages: (snapshot) => [snapshot, ...extraPages] });
+
+    // The first page already holds every declared row and the second breaks the
+    // count, so the other 19 must never be requested, let alone kept in memory.
+    expect(served.requestedOffsets).toEqual([0, 3]);
+    await expectSnapshotRejected(served);
+  });
+
+  it('completes a snapshot whose pages add up to exactly the declared row count', async () => {
+    const served = await syncPagedSnapshot({ toPages: (snapshot) => snapshot.map((quad) => [quad]) });
+
+    expect(served.requestedOffsets).toEqual([0, 1, 2, 3]);
+    expect(served.summary).toMatchObject({ failedPeers: 0, failedPhases: 0 });
+    expect(await served.targetSnapshots.getSnapshot(served.ref)).toHaveLength(3);
+    expect(await getSnapshotRef(served.target, served.shareOperationId)).toBe(served.ref);
+  });
+
+  it.each([
+    // The oversized claim lifts nothing: the stream ends short of it.
+    { declared: String(Number.MAX_SAFE_INTEGER), requestedOffsets: [0, 3] },
+    { declared: '2', requestedOffsets: [0] },
+    { declared: '0', requestedOffsets: [0] },
+    { declared: '-1', requestedOffsets: [0] },
+  ])('keeps nothing when the peer declares $declared rows for a 3-row snapshot', async ({ declared, requestedOffsets }) => {
+    const served = await syncPagedSnapshot({ toPages: (snapshot) => [snapshot], declaredCount: declared });
+
+    expect(served.requestedOffsets).toEqual(requestedOffsets);
+    await expectSnapshotRejected(served);
+  });
+
+  /** Sync one 3-row share whose snapshot arrives through the agent's real page loop. */
+  async function syncPagedSnapshot(options: {
+    toPages: (snapshot: Quad[]) => Quad[][];
+    declaredCount?: string;
+  }) {
+    const sourceDataDir = await tempDataDir();
+    const targetDataDir = await tempDataDir();
+    const source = await createAgent(sourceDataDir, 'SnapshotPagesA');
+    const target = await createAgent(targetDataDir, 'SnapshotPagesB');
+    const sourceSnapshots = new FileWorkspacePublicSnapshotStore(join(sourceDataDir, 'swm-public-snapshots'), undefined, TEST_SNAPSHOT_STORAGE);
+    const targetSnapshots = new FileWorkspacePublicSnapshotStore(join(targetDataDir, 'swm-public-snapshots'), undefined, TEST_SNAPSHOT_STORAGE);
+    const { shareOperationId } = await source.publisher.writeToWorkspace(CONTEXT_GRAPH, ['a', 'b', 'c'].map((name) => (
+      { subject: ENTITY, predicate: 'http://schema.org/name', object: `"${name}"`, graph: '' }
+    )), { publisherPeerId: 'peer-a' });
+    const ref = await getSnapshotRef(source, shareOperationId);
+    const pages = options.toPages((await sourceSnapshots.getSnapshot(ref))!);
+
+    installSharedMemorySyncMock(target, source, sourceSnapshots, { declaredCount: options.declaredCount });
+    const requestedOffsets = serveSnapshotPages(target, pages);
+    const summary = await target.syncSharedMemoryFromPeerDetailed(REMOTE_PEER, [CONTEXT_GRAPH]);
+    return { target, targetSnapshots, ref, shareOperationId, requestedOffsets, summary };
+  }
+
+  async function expectSnapshotRejected(served: Awaited<ReturnType<typeof syncPagedSnapshot>>): Promise<void> {
+    expect(served.summary).toMatchObject({ failedPeers: 0, failedPhases: 1, timedOutPhases: 0, insertedMetaTriples: 0 });
+    expect(await served.targetSnapshots.getSnapshot(served.ref)).toBeNull();
+    await expect(getSnapshotRef(served.target, served.shareOperationId)).rejects.toThrow('Missing snapshot ref');
+  }
+
   async function tempDataDir(): Promise<string> {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-swm-snapshot-sync-'));
     tempDirs.push(dir);
@@ -179,7 +242,7 @@ function installSharedMemorySyncMock(
   target: DKGAgent,
   source: DKGAgent,
   sourceSnapshots: FileWorkspacePublicSnapshotStore,
-  options: { omitSnapshots?: boolean } = {},
+  options: { omitSnapshots?: boolean; declaredCount?: string } = {},
 ): void {
   (target as unknown as { canUseSharedMemoryForContextGraph: () => Promise<boolean> }).canUseSharedMemoryForContextGraph = async () => true;
   (target as unknown as {
@@ -206,6 +269,12 @@ function installSharedMemorySyncMock(
           ? contextGraphWorkspaceMetaGraphUri(contextGraphId)
           : contextGraphWorkspaceGraphUri(contextGraphId)
       ));
+      const { declaredCount } = options;
+      if (declaredCount !== undefined) {
+        quads = quads.map((quad) => (quad.predicate === 'http://dkg.io/ontology/publicQuadsCount'
+          ? { ...quad, object: quad.object.replace(/^"[^"]*"/, `"${declaredCount}"`) }
+          : quad));
+      }
     }
     return {
       quads,
@@ -219,6 +288,29 @@ function installSharedMemorySyncMock(
       timedOut: false,
     };
   };
+}
+
+/**
+ * Run the snapshot phase through the agent's own page loop, answering each
+ * request with the next page and then with the empty end-of-stream response.
+ * Returns the row offsets the requester asked for.
+ */
+function serveSnapshotPages(target: DKGAgent, pages: readonly Quad[][]): number[] {
+  const requestedOffsets: number[] = [];
+  const agent = target as any;
+  const servePhase = agent.fetchSyncPages;
+  agent.fetchSyncPages = (...args: unknown[]) => (
+    args[4] === 'snapshot' ? (DKGAgent.prototype.fetchSyncPages as any).apply(target, args) : servePhase(...args)
+  );
+  agent.buildSyncRequest = async (_contextGraphId: string, offset: number) => new TextEncoder().encode(String(offset));
+  agent.messenger = {
+    sendToPeer: async (_peerId: string, _protocolId: string, request: Uint8Array) => {
+      const page = pages[requestedOffsets.length];
+      requestedOffsets.push(Number(new TextDecoder().decode(request)));
+      return new TextEncoder().encode(page ? serializeWorkspacePublicSnapshotQuads(page) : '');
+    },
+  };
+  return requestedOffsets;
 }
 
 async function selectGraphQuads(agent: DKGAgent, graph: string): Promise<Quad[]> {

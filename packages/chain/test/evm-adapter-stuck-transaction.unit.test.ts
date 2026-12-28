@@ -165,9 +165,10 @@ describe('V10 write speed-up through the adapter', () => {
       getTransactionReceipt: async (hash: string) => (hash === chain.mined
         ? { hash, blockNumber: 100, blockHash: RECEIPT_BLOCK_HASH, index: 0, status: 1, logs: [] }
         : null),
-      getTransactionCount: async () => {
+      // The original waits in the endpoint's pool, so only the count of mined transactions is still 6722.
+      getTransactionCount: async (_address: string, blockTag = 'latest') => {
         chain.nonceReads += 1;
-        return 6722;
+        return blockTag === 'pending' ? 6723 : 6722;
       },
       getBlock: async (tag: string | number) => (tag === 'latest'
         ? { number: 200, hash: `0x${'ee'.repeat(32)}`, baseFeePerGas: 4_900_000n }
@@ -265,6 +266,32 @@ describe('V10 write speed-up through the adapter', () => {
     expect(replacement.maxPriorityFeePerGas).toBe(113n);
     expect(recoveryReads.map(([label]) => label)).toEqual(['stuck transaction check', 'replacement fee pricing']);
     for (const [, deadlineMs] of recoveryReads) expect(deadlineMs).toBeTypeOf('number');
+  });
+
+  it('sends a replacement with the operator fee cap when the chain asks for more', async () => {
+    const cap = 1_500_000_000n; // below the 2 gwei floor on Gnosis, above the base fee
+    const adapter = new EVMChainAdapter(config({ receiptTimeoutMs: 1_000, maxFeePerGasWei: cap }));
+    const signer = new ethers.Wallet(PRIVATE_KEY);
+    const original = await strandedPublish(signer);
+    const { sent } = stubGnosis(adapter, []);
+
+    await (adapter as any).dispatchSerializedV10Write(
+      signer,
+      'publish',
+      undefined,
+      async () => original,
+      () => { throw new Error('null receipt'); },
+      undefined,
+      async () => {},
+    );
+
+    expect(sent.map((signedTx) => {
+      const { nonce, maxFeePerGas, maxPriorityFeePerGas } = ethers.Transaction.from(signedTx);
+      return { nonce, maxFeePerGas, maxPriorityFeePerGas };
+    })).toEqual([
+      { nonce: 6722, maxFeePerGas: 614n, maxPriorityFeePerGas: 100n },
+      { nonce: 6722, maxFeePerGas: cap, maxPriorityFeePerGas: 113n },
+    ]);
   });
 
   it('never replaces a V10 write whose caller did not opt in, and times out as before', async () => {

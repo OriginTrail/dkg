@@ -320,6 +320,29 @@ describe('a share that reached nobody', () => {
     expect(h.store.size).toBe(1);
   });
 
+  it('reports each Core that took it, and goes on with its pass when the report throws', async () => {
+    let owners: string[] = [];
+    const reported: string[] = [];
+    const h = harness({
+      owners: () => owners,
+      holders: () => [CORE_1, CORE_2, CORE_3],
+      answer: (peerId) => (peerId === CORE_2 ? 'rejected' : 'delivered'),
+    });
+    h.owe('op-1', { holder: true, owner: true, onHolderAccepted: (peerId) => {
+      reported.push(peerId);
+      throw new Error('caller failed');
+    } });
+    await h.store.tick();
+    expect(reported).toEqual([CORE_1, CORE_3]);
+    expect(h.store.snapshot()).toMatchObject([{ shareOperationId: 'op-1', holder: false, owner: true }]);
+    // The refusal of the Core between them is noted too: that peer is not asked as the owner's either.
+    owners = [CORE_2, OWNER];
+    await h.store.tick();
+    expect(h.sent.slice(3).map((sent) => sent.peerId)).toEqual([OWNER]);
+    expect(reported, 'an owner\'s peer is not reported').toEqual([CORE_1, CORE_3]);
+    expect(h.store.size).toBe(0);
+  });
+
   it('is forgotten only once both what it owed the owner and what it owed a holder are settled', async () => {
     let owners: string[] = [];
     const h = harness({ holders: () => [CORE_1], owners: () => owners });

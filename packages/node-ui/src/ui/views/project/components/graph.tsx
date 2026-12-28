@@ -315,8 +315,11 @@ export function LayerGraphPanel({
   swmAttribution,
   layerEntities,
   nodeColorsOverride,
+  unread,
 }: {
   layer: 'wm' | 'swm' | 'vm';
+  /** Shown instead of the empty graph when the triples were not read. */
+  unread?: React.ReactElement;
   triples: Triple[];
   onNodeClick?: (node: any) => void;
   contextGraphId?: string;
@@ -545,7 +548,7 @@ export function LayerGraphPanel({
   }), [graphKey, theme]);
 
   if (uniqueTriples.length === 0 && shelfItems.length === 0) {
-    return (
+    return unread ?? (
       <GraphSurface
         title={graphTitle}
         scopeLabel={resolvedScopeLabel}

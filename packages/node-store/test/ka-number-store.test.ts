@@ -63,4 +63,22 @@ describe('SqliteKaNumberStore — bigint counter (codex PR #976 F6)', () => {
     // peekNext is also exact.
     expect(store.peekNext(AUTHOR)).toBe(past + 3n);
   });
+
+  it('hands out no number whose commit failed, and gives each one out once afterwards', () => {
+    const first = store.allocate(AUTHOR);
+    // A full disk refuses the commit, after the statement has returned its row. A reference that is
+    // checked only at the commit fails at the same moment.
+    db.db.pragma('foreign_keys = ON');
+    db.db.exec(`
+      CREATE TABLE test_room (id INTEGER PRIMARY KEY);
+      CREATE TABLE test_save (room INTEGER REFERENCES test_room(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER test_refuse_commit AFTER UPDATE ON ka_numbers
+      BEGIN INSERT INTO test_save VALUES (1); END;
+    `);
+    expect(() => store.allocate(AUTHOR)).toThrow(/constraint failed/i);
+    expect(store.peekNext(AUTHOR)).toBe(first + 1n);
+
+    db.db.exec('DROP TRIGGER test_refuse_commit');
+    expect([store.allocate(AUTHOR), store.allocate(AUTHOR)]).toEqual([first + 1n, first + 2n]);
+  });
 });

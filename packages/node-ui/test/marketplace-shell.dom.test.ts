@@ -18,6 +18,8 @@ import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, mount, unmountAll } from './helpers/marketplace-render.js';
 import { json, waitUntil } from './helpers/marketplace-nodes.js';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 // The shell opens on the dashboard, which has its own suites and reads half
 // the node; a stand-in keeps this suite on the marketplace.
 vi.mock('../src/ui/views/DashboardView.js', () => ({

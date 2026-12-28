@@ -89,3 +89,39 @@ export function printClearJobFailure(err: unknown): void {
     console.error(`Clear refused: ${reason}`);
   }
 }
+
+/**
+ * Print a failed `dkg ka share` or `dkg ka create --share`. When the answer says that the node completes the share
+ * by itself (`recoveryState: "pending"`), print that, the job to follow and the command that confirms the share: the
+ * error alone reads as if nothing had been shared or, after a create, created. The MCP, OpenClaw and Hermes tools say
+ * the same (tests/fixtures/partial-outcomes.json). A create whose share the node could not confirm says so, too, with
+ * the command that shares the asset.
+ */
+export function printShareFailure(err: unknown, name: string, shareCommand: () => string): void {
+  const message = toErrorMessage(err);
+  const body = answerBody(err);
+  const created = body?.created === true && body.failedPhase === 'swm-share';
+  if (body?.recoveryState !== 'pending') {
+    if (!created) {
+      console.error(message);
+      return;
+    }
+    console.error(`Created and sealed Knowledge Asset "${name}", but the node could not confirm its share to SWM (${message}).`);
+    if (typeof body.recoveryJobId === 'string') console.error(`  Follow:  ${FOLLOW.share.command} ${body.recoveryJobId}`);
+    if (body.recoveryState === 'inspection-required' && typeof body.recoveryJobId === 'string') {
+      // The failed job holds the asset's name: another share is refused until it is recovered.
+      console.error(`  Next:    remove the cause, then dkg ka recover-share-job ${body.recoveryJobId}; publish once that job has succeeded, `
+        + 'and do not create the asset again');
+      console.error('  Note:    if recovery is refused, as after a partial promote, check what reached SWM before you share the content under another name');
+      return;
+    }
+    console.error(`  Next:    ${shareCommand()} shares it; publish after that, and do not create the asset again`);
+    return;
+  }
+  console.error(created
+    ? `Created and sealed Knowledge Asset "${name}". Its share to SWM is still running (${message}); the node completes it by itself.`
+    : `The share of Knowledge Asset "${name}" to SWM is still running (${message}); the node completes it by itself.`);
+  if (typeof body.recoveryJobId === 'string') console.error(`  Follow:  ${FOLLOW.share.command} ${body.recoveryJobId}`);
+  console.error(`  Next:    once that job has succeeded, ${shareCommand()} confirms the share; publish after that`
+    + `${created ? ', and do not create the asset again' : ''}`);
+}

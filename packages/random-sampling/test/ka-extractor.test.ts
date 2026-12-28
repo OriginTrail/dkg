@@ -287,6 +287,16 @@ describe('extractV10KCFromStore — graph-scoped rootless KAs', () => {
     expect(result.triples).toMatchObject(triples);
   });
 
+  it('reports an asset of which only a part is here as missing', async () => {
+    const store = new OxigraphStore();
+    await seedGraphScoped(store, [
+      { subject: 'urn:asset:one', predicate: 'urn:p:value', object: '"one"' },
+    ], { publicCountLiteral: `"2"^^<${XSD}integer>` });
+
+    await expect(extractV10KCFromStore(store, CG_ID, KA_ID))
+      .rejects.toBeInstanceOf(KCDataMissingError);
+  });
+
   it('supports a fully private KA with an empty public VM graph', async () => {
     const store = new OxigraphStore();
     const privateRoot = new Uint8Array(32).fill(0x33);

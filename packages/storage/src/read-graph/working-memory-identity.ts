@@ -38,6 +38,7 @@ import { markReadGraphDirty, type ReadGraphJobContext } from './rebuild.js';
 import { readGraphRecoveryGeneration, syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { holdWorkingMemoryReadGraphs } from './working-memory-hold.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
+import { logReadGraphsMarkedDirty } from './service-log.js';
 import { nextReadGraphState } from './state.js';
 
 /** The node as its working-memory identity rule sees it. Either value may be absent. */
@@ -48,6 +49,8 @@ export interface WorkingMemoryNodeIdentity {
 
 /** The record, in the node's data directory, of the identity its working-memory read graphs are kept under. */
 export const READ_GRAPH_WORKING_MEMORY_IDENTITY_FILE = 'read-graph-working-memory-identity.json';
+/** Why a change of identity marks working-memory read graphs dirty, for the node's log. */
+const OTHER_DRAFTS = "its agent owns other drafts under the node's new identity";
 
 /** What a backend's runtime knows of its identity and its record. */
 interface IdentityRecording {
@@ -295,7 +298,7 @@ async function storeMarksAndRecord(
   // A mark owed by an installation that comes meanwhile is stored here too.
   for (const readGraph of recording.owed) {
     try {
-      await markReadGraphDirty(context, readGraph);
+      await markReadGraphDirty(context, readGraph, OTHER_DRAFTS);
       recording.owed.delete(readGraph);
       // Its durability matters only to a record, which needs a data directory.
       if (records) recording.unflushed.set(readGraph, generation);
@@ -365,11 +368,13 @@ function markWorkingMemoryReadGraphsDirty(
   after: WorkingMemoryIdentityRule,
 ): { readonly marked: string[]; readonly moved: string[] } {
   const marked: string[] = [];
-  const moved: string[] = [];
-  for (const row of runtime.mirror.rows()) {
+  const rows = runtime.mirror.rows().filter((row) => {
     const key = parseReadGraphIri(row.readGraph);
-    if (key?.layer !== MemoryLayer.WorkingMemory || !ownsOtherAddresses(before, after, key.agentAddress)) continue;
-    moved.push(row.readGraph);
+    return key?.layer === MemoryLayer.WorkingMemory && ownsOtherAddresses(before, after, key.agentAddress);
+  });
+  const moved = rows.map((row) => row.readGraph);
+  logReadGraphsMarkedDirty(runtime, moved, OTHER_DRAFTS);
+  for (const row of rows) {
     if (row.state === 'dirty') continue;
     const dirty = nextReadGraphState(row, { kind: 'mark-dirty' });
     if (dirty === undefined) continue;

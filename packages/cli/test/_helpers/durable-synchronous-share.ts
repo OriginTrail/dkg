@@ -90,6 +90,7 @@ export function useInactiveCatalogAuthority(agent: Awaited<ReturnType<typeof set
     // Responsible, but its authority has not been accepted yet (a new graph, a pending roster read
     // or a restart). The receiver-lane start-up work is outside this share path.
     (agent as any).handleRfc64CatalogReceiverSelectionTransitionV1 = vi.fn();
+    (agent as any).subscribedContextGraphs = new Map([[CG, { subscribed: true, synced: true }]]);
     agent.commitRfc64CatalogResponsibilityV1(CG, 'edge-subscription');
     expect(agent.readRfc64CatalogResponsibilityV1(CG)).toMatchObject({ responsible: true, active: true, mode: 'catalog' });
   }

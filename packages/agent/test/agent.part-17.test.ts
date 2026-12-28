@@ -37,7 +37,7 @@ describe('DKGAgent config — syncContextGraphs and queryAccess warning', () => 
         // LU-2: per-CG `chain.getContextGraphParticipants` is removed; stub
         // the agent-side resolver directly so the replay test exercises
         // the seenRequestIds path without depending on the dead surface.
-        (agent as any).getPrivateContextGraphParticipants = async () => ['1'];
+        (agent as any).getPrivateContextGraphParticipants = async () => [wallet.address];
         (chain as any).verifySyncIdentity = async () => true;
         (chain as any).verifyACKIdentity = async () => true;
 

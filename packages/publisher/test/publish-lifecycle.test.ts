@@ -18,7 +18,7 @@ import {
   V10MerkleTree as MerkleTree,
   structuredKARootV10,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { EVMChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGPublisher } from '../src/dkg-publisher.js';
 import { PublishHandler } from '../src/publish-handler.js';
@@ -879,14 +879,7 @@ describe('Update flow', () => {
     }
   });
 
-  // RC11 / PR1: depends on a private-data publish confirming on-chain
-  // (yielding a real `result1.kaId`) so the subsequent `update` can
-  // target it. Private-data publishes now go `tentative` because the
-  // publisher intentionally skips peer ACK collection for them
-  // (`dkg-publisher.ts:1937`) and the self-signed ACK fallback is
-  // gone. Restoring this regression coverage requires teaching the
-  // ACK collector to carry `privateRoots` — out of scope for PR1.
-  it.skip('update removes old private triples and stores new ones (skipped under RC11 / PR1: see comment above)', async () => {
+  it('update removes the old private triples and stores the new ones', async () => {
     const store = new OxigraphStore();
     const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
     const bus = new TypedEventBus();
@@ -900,6 +893,9 @@ describe('Update flow', () => {
     });
 
     const entity = 'did:dkg:agent:QmPrivUpdate';
+    const secrets = async () => (
+      await new PrivateContentStore(store, new GraphManager(store)).getPrivateTriples(CONTEXT_GRAPH, entity)
+    ).map((quad) => [quad.predicate, quad.object]);
 
     const result1 = await pubS(publisher, {
       contextGraphId: CONTEXT_GRAPH,
@@ -907,21 +903,22 @@ describe('Update flow', () => {
       privateQuads: [q(entity, 'http://ex.org/secret', '"old-secret"')],
       publisherPeerId: '12D3KooWTestPublisher',
     });
+    expect(result1.status).toBe('confirmed');
+    expect(await secrets()).toEqual([['http://ex.org/secret', '"old-secret"']]);
 
-    await updS(publisher, result1.kaId, {
+    const result2 = await updS(publisher, result1.kaId, {
       contextGraphId: CONTEXT_GRAPH,
       quads: [q(entity, 'http://schema.org/name', '"PrivUpdateBot v2"')],
       privateQuads: [q(entity, 'http://ex.org/secret', '"new-secret"')],
     });
+    expect(result2.status).toBe('confirmed');
+    expect(await secrets()).toEqual([['http://ex.org/secret', '"new-secret"']]);
 
     const nameResult = await store.query(
-      `SELECT ?name WHERE { GRAPH <${GRAPH}> { <${entity}> <http://schema.org/name> ?name } }`,
+      `SELECT ?name WHERE { GRAPH <${verifiableMemoryGraph(result1.kaId)}> { <${entity}> <http://schema.org/name> ?name } }`,
     );
-    expect(nameResult.type).toBe('bindings');
-    if (nameResult.type === 'bindings') {
-      expect(nameResult.bindings).toHaveLength(1);
-      expect(nameResult.bindings[0]['name']).toBe('"PrivUpdateBot v2"');
-    }
+    expect(nameResult.type === 'bindings' ? nameResult.bindings : nameResult.type)
+      .toEqual([{ name: '"PrivUpdateBot v2"' }]);
   });
 
   it('update sends new merkle root to chain', async () => {

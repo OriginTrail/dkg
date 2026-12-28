@@ -4,7 +4,8 @@ import { ApiClient, type KnowledgeAssetCreateOptions } from '../api-client.js';
 import type { ActionOpts } from '../cli-helpers.js';
 import { requiredContextGraphId, subGraphName, inputFilePath, hasQuadInput, loadWritableInput, parseFinalizeAuthorOptions, addContextGraphOption, addSubGraphOption, addQuadInputOptions, addFinalizeAuthorOptions } from './knowledge-asset-options.js';
 import { printJsonOrObject, printPendingCatalogHandoff, assertOneShotShareComplete } from './knowledge-asset-render.js';
-import { runAction } from './knowledge-asset-action.js';
+import { runAction, shareCommand } from './knowledge-asset-action.js';
+import { printShareFailure } from './async-job-failure.js';
 
 export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
   addFinalizeAuthorOptions(addSubGraphOption(addQuadInputOptions(addContextGraphOption(
@@ -52,7 +53,7 @@ export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
       if (opts.share === true && result.promotedCount === 0) {
         console.log('  Note:           No new triples promoted; the KA may already be shared.');
       }
-    }));
+    }, (err) => printShareFailure(err, name, () => shareCommand(name, requiredContextGraphId(opts), opts))));
 
   addSubGraphOption(addQuadInputOptions(addContextGraphOption(
     kaCmd

@@ -25,6 +25,7 @@ import { sharedMemoryOwnershipKeyFromGraph } from '../shared-memory-graphs.js';
 import type { RecoveryExecutionAdmission } from './recovery-execution-guard.js';
 import { canonicalQuadKey } from './quad-key.js';
 import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializer.js';
+import { laterShareOfSameVersionIsHeld } from './swm-stored-head-proof.js';
 
 /**
  * WS-0.0: per-root REPLACE apply for SWM recovery.
@@ -272,6 +273,8 @@ export function createVerifiedSwmRecoveryApplyPlan(
 export interface VerifiedSwmRecoveryApplyResult {
   readonly replacedRoots: number;
   readonly replacedGraphs: number;
+  /** Assets of which the store holds a later share of the same version. */
+  readonly keptGraphs: readonly GraphScopedSwmRecoveryDescriptor[];
   readonly insertedRootQuads: number;
   readonly insertedGraphQuads: number;
   readonly insertedMetaQuads: number;
@@ -297,6 +300,8 @@ export interface VerifiedSwmRecoveryApplyPorts {
 export interface VerifiedSwmRecoveryGraphAssetApplyResult {
   readonly insertedGraphQuads: number;
   readonly withholdRows: readonly Quad[];
+  /** The store holds a later share of the same version, so nothing was replaced. */
+  readonly keptLaterShare?: true;
 }
 
 const SKOLEM_CHILD_INFIX = '/.well-known/genid/';
@@ -408,6 +413,15 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
             };
           }
         }
+      }
+
+      if (await laterShareOfSameVersionIsHeld(storedHead, descriptor,
+        () => ports.snapshotMaterializer.isNewerStoredHeadMaterialized(params.contextGraphId, descriptor))) {
+        return {
+          keptLaterShare: true,
+          insertedGraphQuads: 0,
+          withholdRows: descriptor.metadataQuads.filter((quad) => quad.subject === descriptor.headSubject),
+        };
       }
 
       if (asset.kind === 'replace') {
@@ -543,15 +557,17 @@ export async function applyVerifiedSwmRecoveryPlan(params: Readonly<{
     });
 
     let replacedGraphs = 0;
+    const keptGraphs: GraphScopedSwmRecoveryDescriptor[] = [];
     let insertedGraphQuads = 0;
     const preservedWithholdRows: Quad[] = [];
     for (const asset of plan.graphAssets) {
-      replacedGraphs += 1;
       const applied = await applyVerifiedSwmRecoveryGraphAsset({
         contextGraphId: plan.contextGraphId,
         asset,
         ports,
       });
+      if (applied.keptLaterShare) keptGraphs.push(asset.descriptor);
+      else replacedGraphs += 1;
       insertedGraphQuads += applied.insertedGraphQuads;
       preservedWithholdRows.push(...applied.withholdRows);
     }
@@ -596,6 +612,7 @@ export async function applyVerifiedSwmRecoveryPlan(params: Readonly<{
     return {
       replacedRoots: roots.replacedRoots,
       replacedGraphs,
+      keptGraphs,
       insertedRootQuads: roots.insertedQuads,
       insertedGraphQuads,
       insertedMetaQuads,

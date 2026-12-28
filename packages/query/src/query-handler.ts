@@ -414,15 +414,16 @@ export class QueryHandler {
       return errorResponse(opId, 'ERROR', 'Invalid request: missing rdfType');
     }
 
-    const sparql = `SELECT DISTINCT ?entity WHERE { ?entity a <${assertSafeIri(rdfType)}> } LIMIT ${limit}`;
+    // One more than asked for shows whether anything is left out.
+    const sparql = `SELECT DISTINCT ?entity WHERE { ?entity a <${assertSafeIri(rdfType)}> } LIMIT ${limit + 1}`;
     const result = await this.queryEngine.query(sparql, remoteLookupOptions(contextGraphId, 'verifiable-memory'));
-    const entityUris = result.bindings.map(b => b['entity']);
+    const entityUris = result.bindings.slice(0, limit).map(b => b['entity']);
 
     return {
       operationId: opId,
       status: 'OK',
       entityUris,
-      truncated: entityUris.length >= limit,
+      truncated: result.bindings.length > limit,
       resultCount: entityUris.length,
     };
   }
@@ -494,10 +495,8 @@ export class QueryHandler {
     // expensive remote query keeps consuming CPU/memory in the background
     // until it completes naturally. The result budget bounds the bytes the
     // engine materializes; `limit` below still slices the rows after that.
-    // Injecting a `LIMIT` into the user query here is NOT a safe shortcut: for scoped
-    // queries it would push the statement into the multi-graph
-    // solution-set-modifier rejection path (see #789), so it is
-    // deliberately left to the engine-level follow-up.
+    // Injecting a `LIMIT` into the user query here is deliberately left to the
+    // engine-level follow-up.
     let timer: ReturnType<typeof setTimeout> | undefined;
     let result: Awaited<ReturnType<DKGQueryEngine['query']>>;
     try {

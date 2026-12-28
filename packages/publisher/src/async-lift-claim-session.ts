@@ -4,7 +4,7 @@ import { logCommittedLiftJobFailure } from './lift-job-failure-decision.js';
 import type { AsyncLiftJournalCompletion, JournalOperation, JournalSection } from './async-lift-journal-completion.js';
 import { AsyncLiftWalletPersistence, walletLockJobIdFromRef, type WalletLockRecord, type WalletLockSnapshot } from './async-lift-wallet-persistence.js';
 import { completionTrace } from './async-lift-completion-trace.js';
-import type { ClaimLockQueue } from './async-lift-claim-lock.js';
+import type { AdmissionWait, ClaimLockQueue } from './async-lift-claim-lock.js';
 import { claimTrace, withObservedClaimLock, type ClaimLockKind, type ClaimLockTrace } from './async-lift-claim-trace.js';
 import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { asyncAdmissionUsage } from '@origintrail-official/dkg-core';
@@ -462,8 +462,13 @@ export class AsyncLiftClaimCoordinator {
   }
 
   /** Serialize a control-plane operation in canonical global-claim lock order. */
-  async runClaimTransaction<T>(owner: JournalOperation, operation: (section: JournalSection) => Promise<T>, kind: 'admission' | 'admin' = 'admin'): Promise<T> {
-    return await owner.runCanonical((section) => this.withClaimLock(() => operation(section), kind));
+  async runClaimTransaction<T>(
+    owner: JournalOperation,
+    operation: (section: JournalSection) => Promise<T>,
+    kind: 'admission' | 'admin' = 'admin',
+    claimWait?: AdmissionWait,
+  ): Promise<T> {
+    return await owner.runCanonical((section) => this.withClaimLock(() => operation(section), kind, undefined, claimWait));
   }
 
   /** Lock, re-read, and bind one job to a scope that cannot release or commit another job. */
@@ -797,8 +802,9 @@ export class AsyncLiftClaimCoordinator {
     fn: (trace: ClaimLockTrace) => Promise<T>,
     kind: ClaimLockKind = 'transition',
     walletId?: string,
+    claimWait?: AdmissionWait,
   ): Promise<T> {
-    return withObservedClaimLock(AsyncLiftClaimCoordinator.claimQueues, this.config.graphUri, fn, kind, walletId);
+    return withObservedClaimLock(AsyncLiftClaimCoordinator.claimQueues, this.config.graphUri, fn, kind, walletId, claimTrace, claimWait);
   }
 
   private async withJobTransitionLock<T>(jobId: string, fn: () => Promise<T>): Promise<T> {

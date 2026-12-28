@@ -95,17 +95,13 @@ describe('A-4: e2e — agent.publish() data lands in canonical (data) view post-
       `SELECT ?o WHERE { <${entity}> <http://schema.org/name> ?o }`,
       { contextGraphId: cgId, view: 'verifiable-memory' },
     );
-    // GH #1264 promotion: a confirmed one-shot `publish()` now stores its public
-    // data in BOTH the per-KA verifiable-memory graph (the publish write) AND the
-    // scoped RS-prover graph `<cg>/context/<cgId>` (promoteConfirmedKCToScopedGraph).
-    // The verifiable-memory read-both includes both (dkg-query-engine.ts
-    // re-includes the per-cgId data graphs for #1098), but collapses an identical
-    // full solution mapping already produced by an earlier mirror graph. The
-    // canonical triple is therefore observed once without applying DISTINCT to
-    // the caller projection (which would also erase legitimate bag multiplicity).
+    // A confirmed publish of a graph-scoped KA stores its public data once, in
+    // the per-KA verifiable-memory graph; the scoped graph `<cg>/context/<cgId>`
+    // is for root-scoped KAs (promoteConfirmedKCToScopedGraph). The view reads
+    // both places and returns the canonical triple once.
     expect(
       vmQr.bindings.length,
-      'VM view deduplicates the identical per-KA VM + scoped #1264 mirror',
+      'VM view returns the published triple once',
     ).toBe(1);
     expect(
       new Set(vmQr.bindings.map((b) => b['o'])),

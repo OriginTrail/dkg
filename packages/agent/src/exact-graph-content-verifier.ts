@@ -5,6 +5,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import {
   ExactGraphReadError,
+  isStoreResponseTooLargeError,
   readExactGraph,
   type Quad,
   type QueryOptions,
@@ -39,6 +40,11 @@ export type VerifiedExactGraphContent = Extract<
   ExactGraphContentVerification,
   { status: 'verified' }
 >;
+
+/** Whether an exact read failed because the graph is larger than it may return. */
+export function exceedsExactGraphReadLimit(error: unknown): boolean {
+  return isStoreResponseTooLargeError(error) || (error instanceof ExactGraphReadError && error.kind === 'limit');
+}
 
 /** Verify the exact public content stored in one named graph. */
 export async function verifyExactGraphContent(

@@ -110,9 +110,9 @@ export async function getPeerDiagnostics(
     const { peerIdFromString } = await import('@libp2p/peer-id');
     pid = peerIdFromString(peerId) as unknown as LibPeerId;
   } catch {
-    // Invalid peerId string — surface as a fully-empty snapshot so
-    // the route still returns 200 with an obviously-broken shape
-    // (connected=false, everything zero) rather than a route 500.
+    // Invalid peerId string — surface as a fully-empty snapshot
+    // (connected=false, everything zero) rather than throwing. The
+    // `/api/peer-info` route answers 400 before it gets here.
     return {
       peerId,
       connected: false,

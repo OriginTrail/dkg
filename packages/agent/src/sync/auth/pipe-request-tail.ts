@@ -14,6 +14,7 @@ export interface ByteBudgetPageHint {
 }
 
 export interface PipeSyncRequestTail extends ByteBudgetPageHint {
+  refusalV1?: boolean;
   responseEncoding?: typeof EXACT_SYNC_GZIP_ENCODING;
   syncSessionId?: string;
   sinceBatchId?: string;
@@ -54,6 +55,7 @@ export function normalizeByteBudgetPageHint(
  */
 export function encodePipeSyncRequestTail(tail: PipeSyncRequestTail): string {
   const parts: string[] = [];
+  if (tail.refusalV1) parts.push('refusal', 'v1');
   if (tail.responseEncoding) parts.push('response-encoding', tail.responseEncoding);
   const page = normalizeByteBudgetPageHint(tail.pageMode, tail.pageRowsHint);
   if (page.pageMode && page.pageRowsHint !== undefined) {
@@ -115,10 +117,14 @@ export function decodePipeSyncRequestTail(parts: readonly string[]): PipeSyncReq
     rawPageMode = parts[tail - 1];
     tail -= 2;
   }
-  if (tail >= 2 && parts[tail - 2] === 'response-encoding') responseEncoding = normalizeExactSyncResponseEncoding(parts[tail - 1]);
+  if (tail >= 2 && parts[tail - 2] === 'response-encoding') {
+    responseEncoding = normalizeExactSyncResponseEncoding(parts[tail - 1]);
+    tail -= 2;
+  }
 
   return {
     ...normalizeByteBudgetPageHint(rawPageMode, rawPageRowsHint),
+    ...(tail >= 5 && parts[tail - 2] === 'refusal' && parts[tail - 1] === 'v1' && { refusalV1: true }),
     responseEncoding,
     syncSessionId,
     sinceBatchId,

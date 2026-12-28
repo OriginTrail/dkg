@@ -874,20 +874,6 @@ describe('RFC-64 D26 catalog access authorization', () => {
       policyDigest: changedPolicyDigest,
       roster: { ...rederivedRoster, policyDigest: changedPolicyDigest },
     })).toThrow(/does not advance its high-water/u);
-    const changedRosterPolicy = {
-      ...rederived,
-      source: { ...rederived.source, blockHash: `0x${'aa'.repeat(32)}` as Digest32V1 },
-    };
-    const changedRosterDigest = digestFor(changedRosterPolicy);
-    expect(() => subject.acceptAuthoritativeCurrent({
-      policy: changedRosterPolicy,
-      policyDigest: changedRosterDigest,
-      roster: {
-        ...rederivedRoster,
-        policyDigest: changedRosterDigest,
-        members: rederivedRoster.members.filter(({ agentAddress }) => agentAddress !== REMOTE),
-      },
-    })).toThrow(/does not advance its high-water/u);
     expect(subject.lookup(NETWORK, CG)?.policyDigest).toBe(rederivedDigest);
   });
 
@@ -959,11 +945,13 @@ describe('RFC-64 D26 catalog access authorization', () => {
     expect(subject.lookup(NETWORK, CG)?.policyDigest).toBe(finalizedDigest);
   });
 
-  it('recovers when the event block is re-mined while the roster legitimately advances', async () => {
-    // Without this path the node wedges: the byte-identical roster check
-    // rejects the advance, `policyAdvanced` sees no era/version bump, and
-    // `rosterAdvanced` requires the unchanged digest the new block already
-    // invalidated.
+  it.each([
+    ['advances', '1'],
+    ['changes at the version it holds', '0'],
+  ])('recovers when the event block is re-mined while the roster %s', async (_case, version) => {
+    // Without this path the node wedges: `policyAdvanced` sees no era/version
+    // bump, and `rosterCurrent` requires the unchanged digest the new block
+    // already invalidated.
     const finalized = {
       ...policy(1, 1),
       // A finalized-chain policy must carry the matching governance tuple.
@@ -986,20 +974,22 @@ describe('RFC-64 D26 catalog access authorization', () => {
     const subject = registry();
 
     subject.acceptAuthoritativeCurrent({
-      policy: finalized, policyDigest: finalizedDigest, roster: roster(finalizedDigest),
+      policy: finalized, policyDigest: finalizedDigest,
+      roster: { ...roster(finalizedDigest), members: roster(finalizedDigest).members.filter(({ agentAddress }) => agentAddress !== REMOTE) },
     });
+    await expect(subject.authorize(authInput('fetch-inbound', finalizedDigest))).resolves.toBeNull();
     expect(subject.acceptAuthoritativeCurrent({
       policy: rederived,
       policyDigest: rederivedDigest,
-      roster: { ...roster(rederivedDigest), version: '1' },
+      roster: { ...roster(rederivedDigest), version },
     }).policyDigest).toBe(rederivedDigest);
     await expect(subject.authorize(authInput('fetch-inbound', rederivedDigest)))
       .resolves.toEqual({ accessPolicy: 1, policyDigest: rederivedDigest });
   });
 
   it('still refuses a roster rollback carried on a re-mined event block', () => {
-    // The widened path admits a STRICT advance only; a lower roster version
-    // under new provenance must keep failing closed.
+    // The widened path never goes back: a lower roster version under new
+    // provenance must keep failing closed.
     const finalized = {
       ...policy(1, 1),
       // A finalized-chain policy must carry the matching governance tuple.
@@ -1032,6 +1022,23 @@ describe('RFC-64 D26 catalog access authorization', () => {
       roster: { ...roster(rederivedDigest), version: '4' },
     })).toThrow(/does not advance its high-water/u);
     expect(subject.lookup(NETWORK, CG)?.policyDigest).toBe(finalizedDigest);
+  });
+
+  it('takes a roster that changes at the version it holds', async () => {
+    const privatePolicy = policy(1, 0);
+    const policyDigest = digestFor(privatePolicy);
+    const held: MemberRosterV1 = { ...roster(policyDigest), version: '2' };
+    const withoutRemote = held.members.filter(({ agentAddress }) => agentAddress !== REMOTE);
+    const subject = registry();
+    const accept = (next: MemberRosterV1) => subject.acceptAuthoritativeCurrent({ policy: privatePolicy, policyDigest, roster: next });
+
+    accept(held);
+    await expect(subject.authorize(authInput('fetch-inbound', policyDigest))).resolves.not.toBeNull();
+    expect(accept({ ...held, members: withoutRemote }).roster?.members).toEqual(withoutRemote);
+    await expect(subject.authorize(authInput('fetch-inbound', policyDigest))).resolves.toBeNull();
+    expect(accept(held).roster).toEqual(held);
+    expect(() => accept({ ...held, version: '1', members: withoutRemote })).toThrow(/does not advance its high-water/u);
+    expect(subject.lookup(NETWORK, CG)?.roster).toEqual(held);
   });
 
   it('rejects a stale unregistered roster after a newer curator generation', () => {

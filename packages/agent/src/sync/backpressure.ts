@@ -332,6 +332,7 @@ const queue = new PriorityAdmissionQueue<GlobalQueuePayload>({
     // them to a fixed operation class, paired with the bounded admission
     // source, before node-wide diagnostics/logging.
     operation: (entry) => syncAdmissionOperation(entry.payload),
+    slotPool: (entry) => (entry.payload.reserved ? entry.payload.reserve?.pool : undefined),
     inflightLimit: (entry) => entry.payload.limit,
     thresholds: {
       degradedQueueAgeMs: DEFAULT_SYNC_PRIORITY_AGING_MS / 2,

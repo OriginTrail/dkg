@@ -13,6 +13,7 @@ import {
 import { VmReconcileLocalRpcRefusalWindow } from './internal/vm-reconcile-local-rpc-refusal.js';
 import type { VmReconcileSweepAdmission } from './internal/vm-reconcile-sweep-admission.js';
 import { VmReconcileSweepPlanner } from './internal/vm-reconcile-sweep.js';
+import { VmReconcileLiveCounts } from './internal/vm-reconcile-pass-head.js';
 import {
   ContextGraphNameAbsentError,
   VmReconcileQueueClosedError,
@@ -144,8 +145,7 @@ export class VmReconcileDispatcher<T> {
 
   /** Enqueue a low-latency chain-event nudge; suppressed until a sweep after failure. */
   triggerLive(key: string): void {
-    if (this.states.get(key)?.hold === 'live-blocked') return;
-    void this.dispatch(key, 'live').catch(() => undefined);
+    void this.tryDispatchLive(key);
   }
 
   /**
@@ -546,7 +546,7 @@ class VmReconcileRuntimeDispatcher<T> extends VmReconcileDispatcher<T> {
     }));
   }
 
-  /** The runtime's nudge for a graph that waited for sync admission. */
+  /** The runtime's nudge for a caller that must know whether it was taken. */
   nudgeLive(key: string): Promise<T> | undefined {
     return this.tryDispatchLive(key);
   }
@@ -562,6 +562,8 @@ export type { LocalAdmissionWaitOptions };
  * the agent boundary.
  */
 export class VmReconcileSchedulingRuntime<T> {
+  /** Lets passes that nothing new set off take a graph's asset count from the chain index. */
+  readonly liveCounts = new VmReconcileLiveCounts();
   private readonly dispatcher: VmReconcileRuntimeDispatcher<T>;
   private readonly planner: VmReconcileSweepPlanner;
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
@@ -625,7 +627,19 @@ export class VmReconcileSchedulingRuntime<T> {
     this.sweepAdmission = sweepAdmission;
   }
 
-  triggerLive(key: string): void { this.dispatcher.triggerLive(key); }
+  /**
+   * Ask for a live pass because there may be news of the graph. True when the
+   * nudge queued or joined one; false when the graph waits for the sweep after
+   * a failed pass, or the queue is full or closed.
+   */
+  triggerLive(key: string): boolean {
+    this.liveCounts.expire(key);
+    return this.continueLive(key);
+  }
+
+  /** The same for a graph whose own pass has more to do: that is no news. */
+  continueLive(key: string): boolean { return this.dispatcher.nudgeLive(key) !== undefined; }
+
   /**
    * Local sync pressure earns a bounded retry, rather than peer backoff: the
    * graph waits in arrival order and is nudged once the node's sync admission

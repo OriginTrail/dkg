@@ -1,3 +1,7 @@
+---
+description: "Learn how a DKG node cleans up old public snapshots of shared memory to save disk space, and how to change its limits or turn it off."
+---
+
 # SWM public snapshot garbage collection
 
 The file-backed shared-memory (SWM) public snapshot store enables a
@@ -38,12 +42,28 @@ GC is enabled unless `gc.enabled` is `false`. When enabled, the store:
    could cross a watermark.
 2. Removes abandoned atomic-write `.tmp` files older than `staleTempAgeMs`.
 3. Starts snapshot eviction below `triggerFreeBytes` and deletes eligible
-   `.nq` or legacy `.json` files oldest first.
+   `.nq` or legacy `.json` files oldest first. Once the files of the pass
+   are gone, their persisted page-index rows are deleted. The first failure there
+   is logged and leaves the remaining rows to the pass described below; the
+   evictions still count.
 4. Stops when `targetFreeBytes` is available or no eligible files remain.
 5. Never age-evicts a file newer than `minAgeMs`, or a file in use by this
    process.
 6. Rejects a new snapshot with error code `SNAPSHOT_STORAGE_CAPACITY` when the
    write would consume `hardReserveBytes` and GC cannot recover enough space.
+   A share that meets this has already reached Shared Working Memory, so its
+   answer keeps the code `PROMOTE_POST_COMMIT_FAILURE` and names the refusal in
+   `causeCode`. So do `lastError` of its share job and the log event
+   `async_promote_attempt_failed`. The node finishes the share by itself once
+   there is room again. On a disk that is really full `causeCode` is `DISK_FULL`.
+
+The periodic pass also looks at up to 256 persisted page-index rows, resuming
+where the last one stopped, and removes those whose snapshot file is gone. This
+clears rows left by earlier versions or by an interrupted or failed deletion. A
+row goes only while no reader or writer holds its digest and the file is
+confirmed absent. Rows are kept while the directory holds no snapshot at all, for
+example because its volume is not mounted. The page index is derived data: a
+missing row is rebuilt from the file on the next paged read.
 
 The hard reserve protects the triple store and other node state from an
 `ENOSPC` cascade. It should be lower than the trigger; the target should be at
@@ -134,6 +154,8 @@ metadata. The background collector, on its existing five-minute interval:
    inside a sync pass still reports the progress the pass had made.
 4. Deletes the unreferenced `.nq`/legacy `.json` file, its cached validation/page
    index, and its persisted page-index row where the adapter supports deletion.
+   If the row cannot be deleted, the retirement record stays and a later pass
+   tries again.
 5. Removes the retirement record last. An interrupted deletion can finish on the
    next pass after restart. Reusing a digest with `putSnapshot` cancels retirement;
    another confirmed publication starts a new grace period.

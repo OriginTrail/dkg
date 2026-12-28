@@ -1,12 +1,14 @@
 import React, { useState, useMemo, useCallback, lazy, Suspense } from 'react';
 import { LayerGlyph, StatusGlyph } from '../components/ds/Badge.js';
 import { useFetch } from '../hooks.js';
-import { executeQuery, fetchStatus, listAssertions, promoteAssertion, publishAssertionsToVm, partialPublishWarning, outcomeUnknownPublishNote, describePromoteResult, describePromoteError, type AssertionInfo, type BatchPublishResult } from '../api.js';
+import { executeQuery, fetchStatus, listAssertions, promoteAssertion, publishAssertionsToVm, partialPublishWarning, outcomeUnknownPublishNote, describePromoteResult, type AssertionInfo, type BatchPublishResult } from '../api.js';
 import { FilePreviewModal } from '../components/Modals/FilePreviewModal.js';
 import { DiscountAppliedBadge } from '../components/Pca/index.js';
 import { useMemoryGraphEvents } from '../hooks/useNodeEvents.js';
 import { VmReceiptsProvider, useVmReceiptsResource } from '../hooks/useVmReceipts.js';
 import { truncateMiddle } from '../lib/truncate.js';
+import { succeeded, type ActionOutcome, type OutcomeTone } from '../lib/actionOutcome.js';
+import { refusedShareOutcome, shareAll } from '../lib/shareOutcome.js';
 import { useGraphPalette } from '../hooks/useGraphPalette.js';
 import { dataSlotHex } from '../graph-palette.js';
 import { graphOptions } from './memory-layer-graph-options.js';
@@ -429,7 +431,10 @@ export function MemoryLayerView({ layer, contextGraphId, externalQuery, external
 
 /* ── WM Assertion List (promote to SWM) ── */
 
-function AssertionList({ contextGraphId, onPromoted }: { contextGraphId: string; onPromoted: () => void }) {
+const PROMOTE_RESULT_CLASS: Record<OutcomeTone, string> = { success: 'success', warning: 'info ds-text-warning', pending: 'info', danger: 'error' };
+
+// Exported for component testing, as PublishPanel below.
+export function AssertionList({ contextGraphId, onPromoted }: { contextGraphId: string; onPromoted: () => void }) {
   const { data: assertions, loading, refresh } = useFetch(
     () => listAssertions(contextGraphId, 'wm'),
     [contextGraphId],
@@ -446,16 +451,8 @@ function AssertionList({ contextGraphId, onPromoted }: { contextGraphId: string;
   // copy can disambiguate which partition was promoted. Two rows
   // labeled `draft` (one root, one sub-graph) would otherwise emit
   // the same message and leave the user guessing.
-  // Issue #864 — render the unified `PromoteOutcome` so success, no-op,
-  // and ASSERTION_NOT_PERSISTED 409 responses each get their own
-  // contextual message, instead of the legacy "Promoted 0 triples"
-  // string that hid every failure mode behind a fake success.
-  const [promoteResult, setPromoteResult] = useState<{
-    message: string;
-    kind: 'success' | 'noop';
-    subGraph?: string;
-  } | null>(null);
-  const [promoteError, setPromoteError] = useState<{ message: string; kind: 'not-persisted' | 'other' } | null>(null);
+  // One outcome line for success, no-op, a share the node is still completing, and failure.
+  const [promoteResult, setPromoteResult] = useState<(ActionOutcome & { noop?: boolean }) | null>(null);
   // PR #710 Fix E — preview state carries the sub-graph slug too so
   // `FilePreviewModal` can pass it through to the daemon's
   // `/extraction-status` route. Pre-fix, clicking a sub-graph
@@ -466,7 +463,6 @@ function AssertionList({ contextGraphId, onPromoted }: { contextGraphId: string;
   const handlePromote = useCallback(async (assertion: AssertionInfo) => {
     setPromoting(assertion.graphUri);
     setPromoteResult(null);
-    setPromoteError(null);
     try {
       // PR #710 Fix A — thread `subGraph` so the daemon's
       // `(cg, name, subGraph)` lookup hits the right partition;
@@ -478,19 +474,13 @@ function AssertionList({ contextGraphId, onPromoted }: { contextGraphId: string;
       );
       const outcome = describePromoteResult(assertion.name, res);
       setPromoteResult({
-        message: outcome.message + (assertion.subGraph ? ` (in ${assertion.subGraph})` : ''),
-        kind: outcome.kind === 'success' ? 'success' : 'noop',
-        subGraph: assertion.subGraph,
+        ...succeeded(outcome.message + (assertion.subGraph ? ` (in ${assertion.subGraph})` : '')),
+        noop: outcome.kind !== 'success',
       });
       refresh();
       onPromoted();
     } catch (err: any) {
-      const typed = describePromoteError(assertion.name, err);
-      setPromoteError(
-        typed
-          ? { message: typed.message, kind: 'not-persisted' }
-          : { message: err?.message ?? 'Promote failed', kind: 'other' },
-      );
+      setPromoteResult(refusedShareOutcome(assertion.name, err));
     } finally {
       setPromoting(null);
     }
@@ -500,42 +490,10 @@ function AssertionList({ contextGraphId, onPromoted }: { contextGraphId: string;
     if (!assertions?.length) return;
     setPromoting('__all__');
     setPromoteResult(null);
-    setPromoteError(null);
-    let noopCount = 0;
-    // Issue #864 (Codex review on #874) — capture the in-flight
-    // assertion name so a mid-loop failure surfaces "<name>: …"
-    // instead of the generic "selected assertion …". Without this,
-    // bulk promote with a 409 ASSERTION_NOT_PERSISTED on one item
-    // gave the user no way to tell which draft needs re-importing.
-    let currentAssertion: string | null = null;
     try {
-      for (const a of assertions) {
-        currentAssertion = a.name;
-        // PR #710 — see comment on the single-row handler above.
-        const res = await promoteAssertion(
-          contextGraphId,
-          a.name,
-          a.subGraph ? { subGraphName: a.subGraph } : {},
-        );
-        if (res.promotedCount === 0) noopCount += 1;
-      }
-      const sharedCount = assertions.length - noopCount;
-      const tail = noopCount > 0 ? ` (${noopCount} already shared or still committing)` : '';
-      setPromoteResult({
-        message: sharedCount > 0
-          ? `Shared ${sharedCount} complete Knowledge Asset${sharedCount === 1 ? '' : 's'} to Shared Working Memory${tail}.`
-          : 'No Knowledge Assets were newly shared — all were already in Shared Working Memory or still committing.',
-        kind: sharedCount > 0 ? 'success' : 'noop',
-      });
+      setPromoteResult(await shareAll(contextGraphId, assertions));
       refresh();
       onPromoted();
-    } catch (err: any) {
-      const typed = describePromoteError(currentAssertion ?? 'selected assertion', err);
-      setPromoteError(
-        typed
-          ? { message: typed.message, kind: 'not-persisted' }
-          : { message: err?.message ?? 'Promote failed', kind: 'other' },
-      );
     } finally {
       setPromoting(null);
     }
@@ -595,13 +553,8 @@ function AssertionList({ contextGraphId, onPromoted }: { contextGraphId: string;
         ))}
       </div>
       {promoteResult && (
-        <div className={promoteResult.kind === 'success' ? 'v10-promote-result success' : 'v10-promote-result info'}>
-          {promoteResult.message}
-        </div>
-      )}
-      {promoteError && (
-        <div className="v10-promote-result error">
-          {promoteError.message}
+        <div className={`v10-promote-result ${promoteResult.noop ? 'info' : PROMOTE_RESULT_CLASS[promoteResult.tone]}`}>
+          {promoteResult.text}
         </div>
       )}
 

@@ -21,8 +21,8 @@ import {
   exactBatchTransportOptions, exactBatchStartFrame, exchangeExactBatchVerified,
   ExactBatchPartialSyncError, type ExactBatchVerifiedReceiverOptions,
 } from './exact-batch-stream.js';
-import type {
-  ExactBatchStreamOutcome, ExactBatchStreamSetback, ExactRecoveryTransportMode,
+import {
+  EXACT_BATCH_STREAM_BUSY_RETRY, type ExactBatchStreamOutcome, type ExactBatchStreamSetback, type ExactRecoveryTransportMode,
 } from './exact-recovery-transport.js';
 import type { DetailedDurableSyncResult } from './durable-sync.js';
 
@@ -33,6 +33,8 @@ export interface ExactBatchStreamDriverOptions {
   readonly transportMode: ExactRecoveryTransportMode;
   readonly streamEnabled: boolean;
   readonly fetchDeadline: number;
+  /** Further exchanges after BUSY; every configured one when absent. */
+  readonly maxBusyRetries?: number;
   readonly signal?: AbortSignal;
   readonly isCurrent?: () => boolean;
 }
@@ -70,17 +72,6 @@ export const EXACT_BATCH_STREAM_RETRY = Object.freeze({
   minRemainingMs: 5_000,
 });
 
-/**
- * How a peer that answered BUSY is asked again inside the same fetch. Kept
- * short on purpose: the fetch holds this node's sync admission while it waits,
- * and a peer that stays busy longer is asked again by the recovery pass, which
- * can use other peers in between.
- */
-export const EXACT_BATCH_STREAM_BUSY_RETRY = Object.freeze({
-  /** The pause before each further exchange; one entry per exchange allowed. */
-  backoffMs: Object.freeze([2_000, 5_000, 10_000] as const),
-});
-
 export type ExactBatchStreamDriverOutcome =
   | Readonly<{ kind: 'not-selected' }>
   | Readonly<{ kind: 'unsupported-before-start' }>
@@ -109,6 +100,16 @@ function isUnsupportedBeforeStart(error: unknown): boolean {
   const cause = error instanceof Error ? error.cause : undefined;
   return error instanceof ExperimentalExactBatchUnsupportedError
     || cause instanceof ExperimentalExactBatchUnsupportedError;
+}
+
+/**
+ * Whether the peer said, before it sent anything, that it does not have the
+ * asset. For a request of one asset that is a complete answer. In a batch it
+ * does not say which asset is missing, nor anything about the ones after it.
+ */
+function isAssetMissingAnswer(error: unknown): boolean {
+  const refusal = error instanceof ExactBatchPartialSyncError ? error.refusalObservation : undefined;
+  return refusal?.code === 'ASSET_MISSING' && refusal.startedAssets === 0 && refusal.committedAssets === 0;
 }
 
 /** Whether an exchange stopped for a reason that says nothing about the peer's data. */
@@ -293,7 +294,8 @@ async function exchangeExactBatchOnce(
  * Two ways of stopping say nothing about the peer's data, and leaving the peer
  * after either sends every outstanding asset to the peers that cannot stream.
  * So the same peer is asked again for the assets not applied yet: once after
- * the stream broke, and after each short pause while it answers BUSY. Nothing
+ * the stream broke, and after each short pause while it answers BUSY, unless
+ * the caller has another peer to ask meanwhile (`maxBusyRetries`). Nothing
  * else is retried. Any other refusal, a rejected or unstorable asset and a
  * cancellation settle as they did. When the retries run out, the outcome names
  * which of the two it was, for the caller to decide whether to come back.
@@ -309,11 +311,11 @@ export async function runExactBatchStreamDriver(
   const committed: string[] = [];
   // Set while the last exchange stopped without a verdict on the peer's data.
   let setback: ExactBatchStreamSetback | undefined;
-  const incomplete = (): ExactBatchStreamDriverOutcome => {
+  const incomplete = (exactFetchDisposition: 'incomplete' | 'clean-absent' = 'incomplete'): ExactBatchStreamDriverOutcome => {
     recordDurableSyncDiagnostics(accumulator, { failedPhases: 1 });
     markDurableTerminalBoundary(accumulator, false);
     return { kind: 'settled', detailed: {
-      result: finalizeDurableSyncCompletion(accumulator), exactFetchDisposition: 'incomplete',
+      result: finalizeDurableSyncCompletion(accumulator), exactFetchDisposition,
       committedExactAssetUals: Object.freeze([...committed]),
       ...(setback === undefined ? {} : { exactStreamOutcome: setback }),
     } };
@@ -360,6 +362,10 @@ export async function runExactBatchStreamDriver(
     }
 
     const outstandingAssets = selected.length - committed.length;
+    if (selected.length === 1 && !signal?.aborted && options.isCurrent?.() !== false && isAssetMissingAnswer(error)) {
+      setback = undefined; // A BUSY before this answer is settled by it.
+      return incomplete('clean-absent');
+    }
     setback = outstandingAssets < 1 || signal?.aborted || options.isCurrent?.() === false
       ? undefined
       : exactBatchStreamSetback(error);
@@ -370,7 +376,8 @@ export async function runExactBatchStreamDriver(
       return incomplete();
     };
     if (setback === 'responder-busy') {
-      const backoffMs = EXACT_BATCH_STREAM_BUSY_RETRY.backoffMs[busyRetries];
+      const backoffMs = busyRetries >= (options.maxBusyRetries ?? Infinity)
+        ? undefined : EXACT_BATCH_STREAM_BUSY_RETRY.backoffMs[busyRetries];
       if (backoffMs === undefined || !await pauseForBusyRetry(options, backoffMs)) return settleUnretried();
       busyRetries += 1;
       observeExactBatch(() => ports.logInfo(

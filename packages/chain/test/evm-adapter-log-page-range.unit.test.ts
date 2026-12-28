@@ -12,10 +12,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { loadAbi } from '../src/evm-adapter-abi.js';
+import { RPC_READ_STALL_TIMEOUT_MS } from '../src/evm-adapter-constants.js';
 import {
   BASE_SPAN_CAP_REFUSAL,
+  DRPC_FREE_PLAN_REFUSAL,
   baseDefaultRpcSet,
   fakeLogRpc,
+  type FakeLogRpcOptions,
   type FakeLogRpcRequest,
   type FakeRpcLog,
 } from './helpers/fake-log-rpc.js';
@@ -87,7 +90,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('queryEventLogsPage on the default Base RPC set', () => {
+describe('queryEventLogsPage on the former default Base RPC set', () => {
   it('skips the depth-limited backups after one request each and fits the page to the primary', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const set = baseDefaultRpcSet({ head: () => HEAD, logs: () => LOGS });
@@ -221,6 +224,127 @@ describe('queryEventLogsPage on the default Base RPC set', () => {
     expect((await next).provider).toBe(backup.provider);
     expect(primary.logRanges()).toEqual([]);
     expect(backup.logRanges()).toEqual([[lo, hi], [hi + 1, hi + 9_000]]);
+  });
+});
+
+describe('queryEventLogsPage on the last page of a scan', () => {
+  const lo = HEAD - 18_000;
+  const REFUSED = { httpStatus: 429, rpcError: { code: -32011, message: 'request limit reached' } } as const;
+
+  /** The newest endpoint, and one that was two blocks short of the page when the scan read the heads. */
+  function twoEndpoints({ newest = undefined, otherHead }: {
+    newest?: typeof REFUSED;
+    otherHead: number;
+  }) {
+    const first = fakeLogRpc({ url: 'https://newest.example', head: () => HEAD, logs: () => LOGS, refuse: () => newest });
+    const other = fakeLogRpc({ url: 'https://other.example', head: () => otherHead, logs: () => LOGS });
+    const adapter = makeAdapter([first.provider, other.provider]);
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, first.provider);
+    const read = () => adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [{ provider: first.provider, backendHead: HEAD }, { provider: other.provider, backendHead: HEAD - 2 }],
+      new Map(), 'test page',
+    );
+    return { first, other, read };
+  }
+
+  it('turns to an endpoint that has reached the page since the scan began, when the newest one refuses it', async () => {
+    const { first, other, read } = twoEndpoints({ newest: REFUSED, otherHead: HEAD });
+
+    const page = await read();
+
+    expect(page.provider).toBe(other.provider);
+    expect(ids(page.logs)).toEqual([7n, 8n]);
+    expect(first.logRanges()).toEqual([[lo, HEAD]]);
+    expect(other.logRanges()).toEqual([[lo, HEAD]]);
+  });
+
+  it('never asks an endpoint for blocks it does not have, and reports why the newest one refused', async () => {
+    const { other, read } = twoEndpoints({ newest: REFUSED, otherHead: HEAD - 1 });
+
+    await expect(read()).rejects.toThrow('request limit reached');
+    expect(other.requests).toEqual([{ method: 'eth_blockNumber' }]);
+  });
+
+  it('goes on to the next endpoint when one never says how far it is', async () => {
+    vi.useFakeTimers();
+    const newest = fakeLogRpc({ url: 'https://newest.example', head: () => HEAD, refuse: () => REFUSED });
+    const hung = fakeLogRpc({
+      url: 'https://hung.example', head: () => HEAD, logs: () => LOGS, delayHead: () => new Promise(() => {}),
+    });
+    const caughtUp = fakeLogRpc({ url: 'https://caught-up.example', head: () => HEAD, logs: () => LOGS });
+    const adapter = makeAdapter([newest.provider, hung.provider, caughtUp.provider]);
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, newest.provider);
+
+    const pending = adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [
+        { provider: newest.provider, backendHead: HEAD },
+        { provider: hung.provider, backendHead: HEAD - 1 },
+        { provider: caughtUp.provider, backendHead: HEAD - 2 },
+      ],
+      new Map(), 'test page',
+    );
+    await vi.advanceTimersByTimeAsync(RPC_READ_STALL_TIMEOUT_MS - 1_000);
+    expect(hung.requests).toEqual([{ method: 'eth_blockNumber' }]);
+    expect(caughtUp.requests).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(caughtUp.logRanges()).toEqual([[lo, HEAD]]);
+    const page = await pending;
+
+    expect(page.provider).toBe(caughtUp.provider);
+    expect(ids(page.logs)).toEqual([7n, 8n]);
+    expect(newest.logRanges()).toEqual([[lo, HEAD]]);
+    expect(hung.logRanges()).toEqual([]);
+  });
+
+  it.each<[string, Pick<FakeLogRpcOptions, 'delayHead' | 'refuseChainId'>]>([
+    ['never says how far it is', { delayHead: () => new Promise(() => {}) }],
+    ['fails its chain check', { refuseChainId: () => ({ httpStatus: 401, rawBody: 'Unauthorized' }) }],
+  ])('still reports blocks refused as too old when the endpoint that was behind %s', async (_case, broken) => {
+    vi.useFakeTimers();
+    const newest = fakeLogRpc({ url: 'https://newest.example', head: () => HEAD, refuse: () => DRPC_FREE_PLAN_REFUSAL });
+    const other = fakeLogRpc({ url: 'https://other.example', head: () => HEAD, logs: () => LOGS, ...broken });
+    const adapter = makeAdapter([newest.provider, other.provider], { staticNetwork: true });
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, newest.provider);
+
+    const failed = adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [{ provider: newest.provider, backendHead: HEAD }, { provider: other.provider, backendHead: HEAD - 2 }],
+      new Map(), 'test page',
+    ).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(RPC_READ_STALL_TIMEOUT_MS + 1_000);
+    const { message } = await failed as Error;
+
+    expect(message).toContain('is beyond the history, archive or plan limit at newest.example');
+    expect(message).toContain('add one with the full log history to rpcUrls');
+    expect(other.requests).toHaveLength(broken.delayHead === undefined ? 1 : 2);
+    expect(other.logRanges()).toEqual([]);
+  });
+
+  it('reports blocks refused as too old by an endpoint that has reached the page since, not the refusal before it', async () => {
+    const newest = fakeLogRpc({ url: 'https://newest.example', head: () => HEAD, refuse: () => REFUSED });
+    const other = fakeLogRpc({ url: 'https://other.example', head: () => HEAD, refuse: () => DRPC_FREE_PLAN_REFUSAL });
+    const adapter = makeAdapter([newest.provider, other.provider]);
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, newest.provider);
+
+    const { message } = await adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [{ provider: newest.provider, backendHead: HEAD }, { provider: other.provider, backendHead: HEAD - 2 }],
+      new Map(), 'test page',
+    ).catch((e: unknown) => e) as Error;
+
+    expect(message).toContain('is beyond the history, archive or plan limit at other.example');
+    expect(message).toContain('add one with the full log history to rpcUrls');
+    expect(newest.logRanges()).toEqual([[lo, HEAD]]);
+    expect(other.logRanges()).toEqual([[lo, HEAD]]);
+  });
+
+  it('leaves the others alone while the newest one serves the page', async () => {
+    const { first, other, read } = twoEndpoints({ otherHead: HEAD });
+
+    expect((await read()).provider).toBe(first.provider);
+    expect(other.requests).toEqual([]);
   });
 });
 

@@ -17,6 +17,8 @@ export type ExactRecoveryOptions = {
   signal?: AbortSignal;
   isCurrent?: () => boolean;
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
+  /** Further requests to a peer that answers BUSY, inside this fetch. */
+  maxBusyRetries?: number;
   totalTimeoutMs?: number;
 };
 
@@ -81,6 +83,8 @@ export type DurableRecoveryOptions = DurableRecoverySchedulingOptions & {
   exactAssetFetchPolicy?: ExactAssetFetchSessionPolicy;
   /** Internal transport decision; required streams never replay an enlarged selection. */
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
+  /** Further requests to a peer that answers BUSY, inside this fetch. */
+  maxBusyRetries?: number;
 };
 
 type LegacyExactAssetFetchOptions = {
@@ -142,6 +146,8 @@ export interface DurableGraphOptions extends DurableGraphCommonOptions {
   onVerifiedFullSnapshot?: (snapshot: VerifiedFullSnapshot) => Promise<void>;
   exactAssetFetchPolicy?: ExactAssetFetchSessionPolicy;
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
+  /** Further requests to a peer that answers BUSY, inside this fetch. */
+  maxBusyRetries?: number;
 }
 
 export type LegacyDurableContextGraphOptions = DurableRecoveryInput & DurableGraphOptions & LegacyExactAssetFetchOptions;

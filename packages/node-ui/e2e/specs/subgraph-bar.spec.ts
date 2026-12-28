@@ -37,9 +37,13 @@ test.describe('SubGraph bar', () => {
   });
 
   test('chips expose numeric counts', async ({ subgraphBar }) => {
-    const counts = await subgraphBar.getChipCounts();
-    expect(counts.length).toBeGreaterThanOrEqual(1);
-    expect(counts.every((c) => Number.isFinite(c))).toBe(true);
+    // The named chips paint after the synchronous "All" chip: wait for the seeded one first.
+    await expect.poll(async () => Object.keys(await subgraphBar.getChipCounts()), {
+      message: 'labels of the chips', timeout: 15_000,
+    }).toContain(NAMED_SUBGRAPH);
+    for (const [label, count] of Object.entries(await subgraphBar.getChipCounts())) {
+      expect(count, `the count on the chip "${label}"`).toMatch(/^\d+$/);
+    }
   });
 
   test('the seeded named sub-graph surfaces as a concrete scope chip', async ({ subgraphBar }) => {

@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent
 doc_type: runbook
+description: "Runbook for an AI coding agent that sets up a local llama.cpp or Ollama model, connects it to the DKG and proves that its tools work."
 ---
 
 # Local LLM Agent Runbook

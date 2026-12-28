@@ -1,8 +1,9 @@
-import type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver, WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
+import { refuseRepeatFromOtherPeer, type SharedMemoryApplyOutcome, type WorkspaceSenderKeyReceiver, type WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
   deleteByPatternWithoutCount,
   GraphManager,
+  PrivateContentStore,
   invalidateSwmMaterializationWitness,
 } from '@origintrail-official/dkg-storage';
 import type { EventBus } from '@origintrail-official/dkg-core';
@@ -33,10 +34,12 @@ import {
 import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspacePublishRequestMsg, WorkspaceCASConditionMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
+import { PrivateContentAccessRecords } from './private-content-access.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
 import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
 import {
+  hasLocalControlEntry,
   replaceLocallyTrustedKnowledgeAssetControlEnvelope,
 } from './metadata.js';
 import { ensureSubGraphRegistration } from './sub-graph-registration.js';
@@ -53,6 +56,7 @@ import { legacyApplyDeclineReason, type LegacyApplyDecision } from './legacy-app
 import { AGENT_ENVELOPE_INVALID, admitAgentSigner, retryAgentEnvelopeWithRefreshedGate } from './swm-write-gate-refresh.js';
 import type { AdmissionMetadata, AgentEnvelopeVerdict, SwmAgentGateRefreshOracle } from './swm-write-gate-refresh.js';
 import { computeFlatKCRootV10 } from './merkle.js';
+import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
 import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
@@ -220,6 +224,7 @@ function seenShareOpKey(cgId: string, shareOperationId: string): string {
 export class SharedMemoryHandler {
   private readonly store: TripleStore;
   private readonly graphManager: GraphManager;
+  private readonly privateAccess: PrivateContentAccessRecords;
   private readonly eventBus: EventBus;
   /** Per-context-graph map of rootEntity → creatorPeerId. Shared with publisher when used by agent. */
   private readonly sharedMemoryOwnedEntities: Map<string, Map<string, string>> = new Map();
@@ -467,6 +472,7 @@ export class SharedMemoryHandler {
   ) {
     this.store = store;
     this.graphManager = new GraphManager(store);
+    this.privateAccess = new PrivateContentAccessRecords(store, new PrivateContentStore(store, this.graphManager));
     this.eventBus = eventBus;
     if (options?.sharedMemoryOwnedEntities) {
       this.sharedMemoryOwnedEntities = options.sharedMemoryOwnedEntities;
@@ -836,15 +842,20 @@ export class SharedMemoryHandler {
       source: 'publisher.swm.graphScoped.owedAckCopy',
     });
     if (owed.type !== 'bindings' || owed.bindings.length === 0) return false;
-    const promoted = await this.store.query(
+    return !await this.holdsPublishedVersion(contextGraphId, head.kaUal, version, 'publisher.swm.graphScoped.owedAckCopyPromoted');
+  }
+
+  /** Whether this node holds this published version of the asset, or a later one. */
+  private async holdsPublishedVersion(contextGraphId: string, kaUal: string, atLeast: bigint, source: string): Promise<boolean> {
+    const published = await this.store.query(
       `ASK { GRAPH <${contextGraphMetaUri(contextGraphId)}> {
-        <${head.kaUal}> <http://dkg.io/ontology/status> "confirmed" ;
+        <${kaUal}> <http://dkg.io/ontology/status> "confirmed" ;
           <http://dkg.io/ontology/assertionVersion> ?version .
-        FILTER(?version >= ${version})
+        FILTER(?version >= ${atLeast})
       } }`,
-      { source: 'publisher.swm.graphScoped.owedAckCopyPromoted' },
+      { source },
     );
-    return !(promoted.type === 'boolean' && promoted.value);
+    return published.type === 'boolean' && published.value;
   }
 
   /**
@@ -1133,7 +1144,7 @@ export class SharedMemoryHandler {
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
         }
-        return await this.workspaceSenderKeyReceiver(decoded.senderKeyMessage, contextGraphId, ctx, async plaintext => {
+        return refuseRepeatFromOtherPeer(await this.workspaceSenderKeyReceiver(decoded.senderKeyMessage, contextGraphId, ctx, async plaintext => {
           let decodedRequest: WorkspacePublishRequestMsg;
           try { decodedRequest = decodeWorkspacePublishRequest(plaintext); }
           catch (error) {
@@ -1146,7 +1157,7 @@ export class SharedMemoryHandler {
           }
           applicationOutcome = await this.applyWorkspaceRequest(decodedRequest, applyContext);
           return applicationOutcome;
-        });
+        }), applyContext, reason => this.log.warn(ctx, `SWM write rejected: ${reason}`));
       }
       if (decoded.encryptedPayload) {
         // Same must-vs-may split as the Sender-Key branch above: acceptance is
@@ -1316,7 +1327,11 @@ export class SharedMemoryHandler {
               return `${error.code}: ${error.message}`;
             })()
           : `UNSUPPORTED_KA_CONTENT_SCOPE_VERSION: ${wireScopeVersion}`;
-        this.log.warn(ctx, `SWM write rejected: ${reason}`);
+        if (isOwnerTieOfferRequest(request)) {
+          this.log.debug(ctx, `SWM write skipped: an owner tie offer for context graph "${contextGraphId}" carries no content to apply`);
+        } else {
+          this.log.warn(ctx, `SWM write rejected: ${reason}`);
+        }
         return rejectOutcome(reason, false);
       }
       if ((manifest?.length ?? 0) !== 0) {
@@ -1496,10 +1511,19 @@ export class SharedMemoryHandler {
             }))
           : undefined;
         const persistLocallyTrustedControls = async (): Promise<void> => {
+          // A version whose private part is here was written by this node, and so are its controls.
+          if (
+            (privateTripleCount ?? 0) > 0
+            && await this.privateAccess.holds({ contextGraphId, scope: contentScope, subGraphName })
+          ) return;
           const merkleRoot = computeFlatKCRootV10(
             normalized.map((quad) => ({ ...quad, graph: '' })),
             privateMerkleRoot?.length ? [privateMerkleRoot] : [],
           );
+          // A received share never replaces an entry, which can be the one of this node's own publish or update.
+          if (await hasLocalControlEntry(
+            this.store, contentScope.ual, contentScope.assertionVersion, ethers.hexlify(merkleRoot),
+          )) return;
           await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
             this.store,
             contentScope.ual,
@@ -1620,6 +1644,14 @@ export class SharedMemoryHandler {
             this.log.info(ctx, `SWM share deferred: ${reason}`);
             return rejectWithinLocks('corrupt-head', reason);
           }
+        }
+        // The shares that waited for a node while it was off can arrive after the published state. An older version
+        // would then stand beside the published one until a cleanup finds it.
+        const incoming = BigInt(contentScope.assertionVersion);
+        if (await this.holdsPublishedVersion(contextGraphId, contentScope.ual, incoming + 1n, 'publisher.swm.graphScoped.overtakenShare')) {
+          const reason = `STALE_KA_ASSERTION_VERSION: incoming=${incoming}, and a later version is published`;
+          this.log.info(ctx, `SWM share not stored: ${reason}`);
+          return rejectWithinLocks('validation', reason);
         }
 
         if (casConditions && casConditions.length > 0) {

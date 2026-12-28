@@ -274,6 +274,11 @@ export interface BasePublicationOptions {
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   /** Allowed peer IDs when accessPolicy is allowList. */
   allowedPeers?: string[];
+  /**
+   * For a graph-scoped version that was shared before: who may read its private part stays as the share recorded it.
+   * `accessPolicy` and `allowedPeers` then only describe the asset in its metadata.
+   */
+  keepPrivateAccess?: boolean;
   manifest?: KAManifestEntry[];
   operationCtx?: OperationContext;
   /**

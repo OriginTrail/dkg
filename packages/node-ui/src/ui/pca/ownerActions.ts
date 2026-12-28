@@ -147,7 +147,7 @@ export function resolveOwnerActionSubmitterKind({
   primaryWallet?: string | null;
   connectedWallet?: string | null;
 }): OwnerActionSubmitterKind {
-  return submitterKindForOwnerMode(resolvePcaOwnerAccess({ owner, primaryWallet, connectedWallet }).mode);
+  return submitterKindForOwnerMode(resolvePcaOwnerAccess({ owner, walletRead: { state: 'ready', primaryWallet }, connectedWallet }).mode);
 }
 
 /**
@@ -186,7 +186,7 @@ export async function resolveSignerKindForAccount(opts: {
   if (!snapshot?.owner) return undefined;
   const access = resolvePcaOwnerAccess({
     owner: snapshot.owner,
-    primaryWallet: primaryWallet ?? null,
+    walletRead: { state: 'ready', primaryWallet },
     connectedWallet,
     walletWrongNetwork,
   });

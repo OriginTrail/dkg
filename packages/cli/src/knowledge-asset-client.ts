@@ -500,6 +500,9 @@ export class KnowledgeAssetClient {
       ...(published.blockNumber !== undefined
         ? { blockNumber: published.blockNumber }
         : {}),
+      ...(published.sharedMemoryClearError !== undefined
+        ? { sharedMemoryClearError: published.sharedMemoryClearError }
+        : {}),
     };
   }
 

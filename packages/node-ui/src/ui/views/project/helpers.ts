@@ -98,11 +98,10 @@ export function entityAuthorUri(e: MemoryEntity): string | null {
 }
 
 /**
- * Resolve who performed a specific layer transition on an entity.
- * Prefers the per-transition predicate (`:createdBy` / `:promotedBy` /
- * `:publishedBy`) and falls back to the authoritative
- * `prov:wasAttributedTo` when the transition agent isn't set — which is
- * the case for entities promoted in bulk by a seed script.
+ * Who performed a specific layer transition, as stated on the entity itself
+ * (`:createdBy` / `:promotedBy` / `:publishedBy`), or null. Only seeded data
+ * states it. The entity's author is no substitute: another agent may have
+ * promoted or published it.
  */
 export function transitionAgentUri(
   e: MemoryEntity,
@@ -116,10 +115,7 @@ export function transitionAgentUri(
   for (const c of e.connections) {
     if (c.predicate === stepPred) return c.targetUri;
   }
-  // Fallback: whoever authored the entity is the best guess for this
-  // transition's actor until the live promote/publish flow starts
-  // writing its own attribution triples.
-  return entityAuthorUri(e);
+  return null;
 }
 
 /** Parse the matching timestamp if set; otherwise return null. */
@@ -265,7 +261,9 @@ export function buildLayerGraphOptions(
   palette: GraphPalette,
   nodeColors?: Record<string, string>,
 ) {
-  const color = palette.layer[LAYER_CONFIG[layer].trustLevel];
+  // The SWM layer says where a statement lives. Only its recorded roots
+  // carry attribution. An object reference alone is not evidence of authorship.
+  const color = layer === 'swm' ? palette.neutral.node : palette.layer[LAYER_CONFIG[layer].trustLevel];
   // VM ("Verifiable Memory") is the DKG hero view — we deliberately juice it:
   // thicker & brighter edges, bigger hub/leaf spread, higher gradient so every
   // node reads as a "trust gem". WM/SWM stay quieter so VM clearly wins the
@@ -280,10 +278,9 @@ export function buildLayerGraphOptions(
       predicateColors: codePredicateColors(palette),
       classAppearance: graphClassAppearance(palette),
       namespaceColors: neutraliseBuiltinNamespaces(color),
-      // Per-URI node tints (SWM attribution uses this to paint root KAs by
-      // their proposing agent). Omitted for layers that don't use it, so
-      // the style engine keeps falling back to classColors.
-      ...(nodeColors && Object.keys(nodeColors).length > 0 ? { nodeColors } : {}),
+      // Always the complete set: an empty one takes earlier tints off a graph
+      // that stays open (empty result, error, attribution that is gone).
+      nodeColors: nodeColors ?? {},
       defaultNodeColor: color,
       defaultEdgeColor: isVM ? palette.layer.verified : palette.neutral.edge, // VM: layer-purple edges; WM/SWM neutral (C15)
       edgeWidth: isVM ? 1.8 : 1.2,

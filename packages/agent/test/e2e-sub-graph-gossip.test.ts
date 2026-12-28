@@ -20,6 +20,7 @@ import { contextGraphDataUri, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-officia
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ContextGraphReadAuthorityUnavailableError } from '../src/context-graph-read-authority.js';
 import {
   encodeRootlessWorkspaceRequest,
   rootlessSharedMemoryGraphFromWire,
@@ -41,6 +42,16 @@ const SG_CODE = 'code';
 
 function sleep(ms: number) { return new Promise(r => setTimeout(r, ms)); }
 
+/**
+ * Right after a start, a node answers a shared-memory query of a public graph
+ * with a retryable error until it has settled the graph's authority. For a poll
+ * that means "not yet"; every other error still ends it.
+ */
+function notReadyYet(error: unknown): { bindings: any[] } {
+  if (error instanceof ContextGraphReadAuthorityUnavailableError && error.retryable) return { bindings: [] };
+  throw error;
+}
+
 async function pollUntil(
   queryFn: () => Promise<{ bindings: any[] }>,
   predicate: (bindings: any[]) => boolean,
@@ -49,7 +60,7 @@ async function pollUntil(
   const deadline = Date.now() + timeoutMs;
   let lastResult: any[] = [];
   while (Date.now() < deadline) {
-    const result = await queryFn();
+    const result = await queryFn().catch(notReadyYet);
     lastResult = result.bindings;
     if (predicate(lastResult)) return lastResult;
     await sleep(500);

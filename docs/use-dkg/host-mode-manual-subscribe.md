@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: runbook
+description: "Operator runbook for asking a DKG Core Node to host a Context Graph's shared memory by hand: what the call does, its limits and its checks."
 ---
 
 # Host-Mode Manual Subscribe

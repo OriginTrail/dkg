@@ -150,8 +150,8 @@ describe('public Context Graph subscribed by on-chain name hash on devnet', () =
     expect(vmExpected.some((entry) => entry.includes(vmGraph.value))).toBe(true);
     await waitForContent(edgeA, vmGraph.id, vmGraph.subject, 'verifiable-memory', vmExpected, 'name-hash subscribe');
 
-    // The catch-up job the subscribe minted is still the latest one (the wait above
-    // only reads, so nothing has replaced it) and is reachable by its id. Which names
+    // The catch-up job the subscribe minted is still the latest one, or the daemon's
+    // own repeat of it is (the wait above only reads), and is reachable by its id. Which names
     // find it depends on how it came about, so it is classified first (see
     // expectLatestJobNamed): made under the cleartext id, or continued under it, the
     // cleartext and on-chain ids name it; settled under the hash before the hash

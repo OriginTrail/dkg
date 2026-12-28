@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http';
 import { readFileSync } from 'node:fs';
+import { RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE } from '@origintrail-official/dkg-core';
 import { httpAuthGuard } from '../src/auth.js';
 
 // ---------------------------------------------------------------------------
@@ -225,6 +226,15 @@ describe('SKILL.md file', () => {
     // unbounded growth (e.g. an accidental dump of full OpenAPI schema in-line).
     const lines = skillContent.split('\n').length;
     expect(lines).toBeLessThan(1050);
+  });
+
+  it('says which refusals of a write or a synchronous publish are sent again as they are', () => {
+    const rows = skillContent.split('\n').filter((line) => line.startsWith('| 503'));
+    // No answer of the synchronous route has a `jobCreated` field; these codes say that nothing was sent.
+    expect(rows.find((row) => row.startsWith('| 503 |'))).toMatch(new RegExp(
+      `synchronous \`vm/publish\` again .*${RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE}.*CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE.*jobCreated: false`,
+    ));
+    expect(rows.find((row) => row.startsWith('| 503 `CONTEXT_GRAPH_NOT_WRITABLE`'))).toContain('send the same write again');
   });
 });
 

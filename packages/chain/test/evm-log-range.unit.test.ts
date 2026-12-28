@@ -33,12 +33,18 @@ import { errorRetryAfterMs } from '../src/evm-adapter-errors.js';
 import {
   BASE_SPAN_CAP_REFUSAL,
   DRPC_FREE_PLAN_REFUSAL,
+  POCKET_SPAN_CAP_REFUSAL,
   PUBLICNODE_ARCHIVE_REFUSAL,
+  TENDERLY_SPAN_CAP_REFUSAL,
   fakeLogRpc,
   type FakeLogRpcRefusal,
 } from './helpers/fake-log-rpc.js';
 
 const HEAD = 51_689_638;
+
+/** What a refusal for depth ends with, and one for width does not. */
+const TOO_OLD_ADVICE = ' (if none of your endpoints serves blocks this old, '
+  + 'add one with the full log history to rpcUrls, which is chain.rpcUrls in a node\'s config.json)';
 
 /** Alchemy's result-size refusal: it states a 2K span beside a log-count cap. */
 const ALCHEMY_RESPONSE_SIZE = 'Log response size exceeded. You can make eth_getLogs requests with up to a 2K '
@@ -293,6 +299,34 @@ describe('readAdaptiveEvmLogRange', () => {
     }
   });
 
+  it.each([
+    ['beside its message', TENDERLY_SPAN_CAP_REFUSAL],
+    ['without the word blocks', POCKET_SPAN_CAP_REFUSAL],
+  ])('reads a wide range in pages of a cap stated %s', async (_where, refusal) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const rpc = fakeLogRpc({
+      url: 'https://rpc.example',
+      head: () => HEAD,
+      refuse: ({ fromBlock, toBlock }) => (toBlock - fromBlock + 1 > 10_000 ? refusal : undefined),
+    });
+    const { provider } = rpc;
+    try {
+      await readAdaptiveEvmLogRange({
+        provider,
+        read: (from, to) => provider.getLogs({ fromBlock: from, toBlock: to }),
+        fromBlock: 1,
+        toBlock: 50_000,
+      });
+    } finally {
+      provider.destroy();
+    }
+
+    expect(rpc.logRanges()).toEqual([
+      [1, 50_000],
+      [1, 10_000], [10_001, 20_000], [20_001, 30_000], [30_001, 40_000], [40_001, 50_000],
+    ]);
+  });
+
   it('never splits a depth refusal, and never narrows the provider for recent blocks', async () => {
     const provider = {};
     const { calls, read } = cappedReader({ refuseDepthBelow: 50_000 });
@@ -376,6 +410,7 @@ describe('readAdaptiveEvmLogRange', () => {
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(EvmLogRangeUnavailableError);
     expect((err as Error).message).toContain(`(budget ${EVM_LOG_RANGE_MAX_REQUESTS_PER_READ})`);
+    expect((err as Error).message).not.toContain(TOO_OLD_ADVICE);
     // Halving stopped where the remaining range no longer fit the budget —
     // eight refusals, no single-block storm.
     expect(calls).toEqual([
@@ -555,7 +590,7 @@ describe('readAdaptiveEvmLogRange', () => {
       }).catch((e: unknown) => e);
       expect((err as Error).message).toBe(
         'eth_getLogs [1, 2000] is beyond the history, archive or plan limit at base.drpc.org: '
-          + 'ranges over 10000 blocks are not supported on free plan',
+          + `ranges over 10000 blocks are not supported on free plan${TOO_OLD_ADVICE}`,
       );
     } finally {
       provider.destroy();
@@ -569,7 +604,7 @@ describe('readAdaptiveEvmLogRange', () => {
     }).catch((e: unknown) => e);
     expect((err as Error).message).toBe(
       'eth_getLogs [1, 2] is beyond the history, archive or plan limit at the provider: '
-        + 'Archive requests require a personal token',
+        + `Archive requests require a personal token${TOO_OLD_ADVICE}`,
     );
   });
 });
@@ -679,13 +714,13 @@ describe('readAdaptiveEvmLogRange keeps configured RPC URLs out of its errors an
     const drpc = await refusedRead(DRPC_FREE_PLAN_REFUSAL, 1, 2_000);
     expect((drpc.err as Error).message).toBe(
       `eth_getLogs [1, 2000] is beyond the history, archive or plan limit at ${HOST}: `
-        + 'ranges over 10000 blocks are not supported on free plan',
+        + `ranges over 10000 blocks are not supported on free plan${TOO_OLD_ADVICE}`,
     );
 
     const publicnode = await refusedRead(PUBLICNODE_ARCHIVE_REFUSAL, 1, 2_000);
     expect((publicnode.err as Error).message).toBe(
       `eth_getLogs [1, 2000] is beyond the history, archive or plan limit at ${HOST}: `
-        + 'Archive requests require a personal token. Get one at: www.allnodes.com',
+        + `Archive requests require a personal token. Get one at: www.allnodes.com${TOO_OLD_ADVICE}`,
     );
   });
 });

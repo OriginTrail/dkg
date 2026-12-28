@@ -13,6 +13,7 @@ import {
 import {
   KnowledgeAssetWorkspaceHeadCorruptError,
   computeFlatKCRootV10,
+  newerCatalogShareVersion,
   resolvePublishedKnowledgeAssetWorkspaceHead,
   swmKaWriteLockKey,
   withKeyedLocks,
@@ -27,6 +28,7 @@ import {
   type Quad,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
+import { shareSaysMoreThanPublished } from '../../published-content-in-old-share.js';
 import type { VerifiedGraphScopedAsset } from './graph-scoped-materialization.js';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import {
@@ -121,6 +123,11 @@ export function createRetireConfirmedGraphScopedSwmTwinIfOrphaned(params: {
       candidate.subGraphName,
       candidate.ual,
     );
+    // A share the signed catalog brought has no head of its own. A newer one is live too.
+    const hasNewerCatalogShare = async (): Promise<boolean> => await newerCatalogShareVersion(params.store, {
+      contextGraphId: candidate.contextGraphId, subGraphName: candidate.subGraphName,
+      scope: createGraphKnowledgeAssetScope(candidate.ual, candidate.assertionVersion),
+    }, candidate.assertionVersion, 'background') !== undefined;
     await withKeyedLocks(params.writeLocks, [lockKey], async () => {
       let currentHead: PublishedKnowledgeAssetWorkspaceHead | undefined;
       try {
@@ -144,10 +151,16 @@ export function createRetireConfirmedGraphScopedSwmTwinIfOrphaned(params: {
             + `${candidate.assertionVersion}`,
           ctx,
         );
+        if (await hasNewerCatalogShare()) return;
+        // That head vouched for a version no newer than the confirmed one, so its rows can go although they differ.
+        return params.retire(candidate, ctx);
       }
       // Any current mutable head owns the stable per-KA SWM graph. Preserve it
       // regardless of version; the verified VM copy remains independently safe.
       if (currentHead !== undefined) return;
+      if (await hasNewerCatalogShare()) return;
+      // Without a head nothing vouches for rows that the confirmed copy lacks: they can be unpublished work.
+      if (await shareSaysMoreThanPublished(params.store, candidate)) return;
       await params.retire(candidate, ctx);
     });
   };

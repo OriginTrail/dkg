@@ -86,9 +86,10 @@ describe('rootless assertionPullFrom', () => {
         privateQuads: [q(ENTITY_1, 'urn:secret', '"Private"')],
       });
       await interruptClear(publisher, store, boundary);
-      const container = process.env.DKG_PULL_RECOVERY_BLAZEGRAPH_CONTAINER;
+      // CI names the container of its Blazegraph here, to restart the store itself too.
+      const container = process.env.BLAZEGRAPH_TEST_CONTAINER;
       if (container && (boundary === 4 || boundary === sealPredicates.length * 2)) {
-        if (!process.env.DKG_PULL_RECOVERY_BLAZEGRAPH_URL) throw new Error('Restart coverage requires Blazegraph URL');
+        if (!process.env.BLAZEGRAPH_TEST_URL) throw new Error('Restart coverage requires Blazegraph URL');
         execFileSync('docker', ['restart', container], { timeout: 60_000, stdio: 'pipe' });
         const deadline = Date.now() + 30_000;
         while (true) {
@@ -110,6 +111,7 @@ describe('rootless assertionPullFrom', () => {
       expect(new Set((await restarted.assertionQueryPrivate(CG, NAME, AGENT)).map(key)))
         .toEqual(new Set(finalized.privateQuads.map(key)));
     },
+    180_000, // a restart of the store may take 60 s, and its first answer another 30 s
   );
 
   it.each(['marker', 'archive-root', 'archive-version', 'remaining-field', 'operation-digest',
@@ -497,6 +499,43 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.publicQuads.map(key)));
     expect(new Set((await publisher.assertionQueryPrivate(CG, NAME, AGENT)).map(key)))
       .toEqual(new Set(finalized.privateQuads.map(key)));
+  });
+
+  it.each([
+    ['other public content', [q(ENTITY_3, SCHEMA, '"Carol"')], undefined],
+    ['the same public content', [q(ENTITY_1, SCHEMA, '"Alice"'), q(ENTITY_2, SCHEMA, '"Bob"')], undefined],
+    ['other public content, opened again after a first try broke off', [q(ENTITY_3, SCHEMA, '"Carol"')], 'broke off'],
+    ['other public content, shared again before', [q(ENTITY_3, SCHEMA, '"Carol"')], 'shared again'],
+    ['the same public content, shared again before', [q(ENTITY_1, SCHEMA, '"Alice"'), q(ENTITY_2, SCHEMA, '"Bob"')], 'shared again'],
+    ['other public content, shared by an older release', [q(ENTITY_3, SCHEMA, '"Carol"')], 'no intent'],
+  ])('opens a share without private content beside the private part of a publish with its number (%s)', async (_what, publicQuads, before) => {
+    const { publisher, store } = await makePublisher();
+    const secret = [q(ENTITY_1, 'urn:test:secret', '"for the owner"')];
+    const published = await seedShared(publisher, store, { privateQuads: secret });
+    // While its publish waits for the chain, the author takes the private content out and shares again.
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    await publisher.assertionDiscard(CG, NAME, AGENT);
+    await seedShared(publisher, store, { publicQuads });
+    // The confirmed publish then stores its own private part, which belongs to the version number.
+    await new PrivateContentStore(store, new GraphManager(store)).replaceKnowledgeAssetPrivateTriples(
+      CG, createGraphKnowledgeAssetScope(published.kaUal, published.assertionVersion), secret,
+    );
+    if (before === 'broke off') await interruptClear(publisher, store, 4);
+    if (before === 'shared again') await publisher.assertionPromote(CG, NAME, AGENT);
+    if (before === 'no intent') {
+      // Its share is told by its content alone, and sharing it once more has nothing to do.
+      await store.deleteByPattern({
+        graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AGENT, NAME), predicate: `${DKG}promoteOperationIntent`,
+      });
+      await expect(publisher.prepareAssertionPromoteRecovery(CG, NAME, AGENT, undefined, true))
+        .resolves.toMatchObject({ completedResult: { promotedCount: 0 } });
+    }
+
+    const opened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+
+    expect(opened).toMatchObject({ seededPublic: publicQuads.length, seededPrivate: 0 });
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(publicQuads.map(key).sort());
+    expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toEqual([]);
   });
 
   it('re-opens a fully private KA without inventing a public root', async () => {

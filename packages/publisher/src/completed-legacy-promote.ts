@@ -48,7 +48,8 @@ async function verifyExactCompletedPromote(
   const source = knowledgeAssetLayerGraphUri(contextGraphId,
     isVm ? MemoryLayer.VerifiableMemory : MemoryLayer.SharedWorkingMemory, scope, subGraphName);
   const publicPayload = payload(await host.scopedQuads(source));
-  const privatePayload = payload(await host.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName));
+  const privatePayload = seal.privateTripleCount === 0 ? []
+    : payload(await host.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName));
   try {
     await validateGraphScopedPayloadAgainstSeal(seal, publicPayload, privatePayload, 'completed-memory');
   } catch (error) { await host.clearMarker(); throw error; }

@@ -3,9 +3,10 @@
 import { createHash } from 'node:crypto';
 
 /** Closed artifact ceiling, including the document's single trailing LF. */
-export const MAX_CANONICAL_DOCUMENT_BYTES = 2 * 1024 * 1024;
+export const MAX_CANONICAL_DOCUMENT_BYTES = 8 * 1024 * 1024;
 export const MAX_CANONICAL_DEPTH = 16;
-export const MAX_CANONICAL_NODES = 32_768;
+/** Room for the files of four manifests: the clean build and what each process has loaded. */
+export const MAX_CANONICAL_NODES = 131_072;
 
 const MAX_STRING_CODE_UNITS = 1_048_576;
 const DIGEST32 = /^0x[0-9a-f]{64}$/u;

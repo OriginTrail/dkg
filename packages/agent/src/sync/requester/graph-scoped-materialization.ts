@@ -4,7 +4,7 @@ import { executeGraphScopedPublication } from './graph-scoped-publication.js';
 import {
   parseDeterministicKnowledgeAssetUal,
 } from '@origintrail-official/dkg-core';
-import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { withGroupedContractReads, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   tryReplaceGraphAndSubjectAtomically,
   type AtomicAssetReplacement,
@@ -145,7 +145,8 @@ export async function authenticateHeldGraphScopedDescriptor(
     unsupported: 'A held graph-scoped asset check requires chain root, assertion-count, and context-graph views',
     wrongChain: () => `Held graph-scoped asset ${copy.ual} is not on local chain ${chain.chainId}`,
   }, options.signal);
-  const evidence = await views.read();
+  // A round checks many copies side by side: let their views share requests. What is asked about each stays the same.
+  const evidence = await withGroupedContractReads(views.read);
   return validateGraphScopedChainEvidence({ ...copy, assertionVersion: BigInt(copy.assertionVersion),
     merkleRootHex: copy.claimedRootHex }, evidence, verifyContextGraphBinding, options.signal, requiredBinding);
 }

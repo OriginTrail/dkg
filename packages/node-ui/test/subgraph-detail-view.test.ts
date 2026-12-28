@@ -9,6 +9,8 @@ import { ROOT_SLUG_SENTINEL } from '../src/ui/lib/subGraphs.js';
 import { trustColors } from '../src/ui/views/project/helpers.js';
 import { graphPalette } from '../src/ui/graph-palette.js';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 // Tests render in the default (dark) theme.
 const TRUST_COLORS = trustColors(graphPalette('dark'));
 

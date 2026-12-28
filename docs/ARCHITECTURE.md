@@ -733,7 +733,9 @@ decision to keep private-store RDF plaintext after message decryption.
   `storePrivateTriplesForOperation()` remains the async-lift staging path: it
   stores a JSON literal payload in a private staging graph keyed by
   `shareOperationId`, then the async publisher later moves those quads into
-  `_private`.
+  `_private`. Which other nodes may read the private part of an asset version is
+  recorded in the node's own settings when it shares, publishes or updates that
+  version (`PrivateContentAccessRecords`), not in the asset's metadata.
 - **Curated publish ACKs** leave no private data on the acknowledging core
   nodes (OT-RFC-49, "hosting follows access"). Curated/private publishes still ask core nodes
   that are not context-graph members to ACK storage without seeing plaintext,

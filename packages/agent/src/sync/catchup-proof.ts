@@ -1,4 +1,4 @@
-import { classifyDurableProgress, type DurableProgressSummary } from './durable-progress.js';
+import { catchupPhaseResponded, classifyDurableProgress, type DurableProgressClassification, type DurableProgressSummary } from './durable-progress.js';
 import { sharedMemoryRoundFoundNothingMissing, type SwmSnapshotCoverage } from './shared-memory-diagnostics.js';
 
 /** Progress fields shared by durable and shared-memory catch-up proof producers. */
@@ -575,4 +575,38 @@ export function catchupPlaneReady(
     || catchupPlaneProvenByHeldContent(completion)
     || catchupPlaneProvenByAuthorityHostedEmpty(completion, diagnostics, options)
     || catchupPlaneProvenByUnanimousEmpty(completion, diagnostics, options);
+}
+
+export interface CatchupPeerPlane {
+  readonly responded: boolean;
+  readonly progress: DurableProgressClassification;
+  readonly terminalBoundaryRequired: boolean;
+}
+
+export function attemptedCatchupPlane(
+  payload: CatchupPhaseProgress,
+  progress: DurableProgressClassification,
+  terminalBoundaryRequired: boolean,
+): CatchupPeerPlane {
+  return { progress, terminalBoundaryRequired, responded: catchupPhaseResponded(payload, progress) };
+}
+
+export function classifyCatchupPlane(
+  payload: (CatchupPhaseProgress & { eligibilityFailed?: true; notAttempted?: true | 'durable-disabled' | 'catalog-authoritative' }) | null | undefined,
+  complete?: boolean,
+): CatchupPeerPlane | undefined {
+  if (!payload || payload.notAttempted) return undefined;
+  return attemptedCatchupPlane(payload, classifyDurableProgress(payload, { complete: payload.eligibilityFailed ? false : complete }), payload.eligibilityFailed === true);
+}
+
+/** Shared by initial, continuation and worker-backed catch-up rounds. */
+export function catchupPeerVerdict(durable?: CatchupPeerPlane, shared?: CatchupPeerPlane) {
+  const planes = [durable, shared].filter((plane): plane is CatchupPeerPlane => plane !== undefined);
+  const responded = planes.some(plane => plane.responded);
+  const denied = planes.some(({ progress }) => progress.denied);
+  const blocked = planes.some(({ progress, terminalBoundaryRequired }) =>
+    progress.hasBlockingFailure || (terminalBoundaryRequired && !progress.completedWithoutFailure));
+  const metadataOnly = !planes.some(({ progress }) => progress.madeReadinessProgress)
+    && planes.some(({ progress }) => progress.hasMetadataEvidence);
+  return { responded, denied, succeeded: responded && !blocked && !metadataOnly };
 }

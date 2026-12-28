@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { ethers } from 'ethers';
 import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
+import { enrichEvmError, errorCode, isInsufficientFundsError } from './evm-adapter-errors.js';
 import { isTransactionNotSubmitted } from './transaction-submission.js';
 
 const DEFINITIVE_CONTEXT_GRAPH_REGISTRATION_ERROR_CODES = new Set([
@@ -71,4 +73,54 @@ export function markContextGraphRegistrationNotSubmitted(error: unknown): Error 
     new Error(failure.message, { cause: error }),
     { contextGraphRegistrationSubmitted: false as const },
   );
+}
+
+/**
+ * A registration refused for lack of funds names the wallet that was to pay for it. That is the
+ * adapter's primary signer, while the publication waiting for the registration may be paid by
+ * another wallet, whose funds this refusal says nothing about. The address is a non-enumerable
+ * property and stays out of the message.
+ *
+ * Without native gas the node or the adapter refuses the transaction, and the error is not replaced,
+ * so {@link classifyContextGraphRegistrationFailure} reads it as before. Without TRAC for the
+ * deposit the contract reverts `TooLowBalance` when the gas is estimated, before anything is signed.
+ * That becomes a refusal for funds as well, with the revert as its cause. It says that only the
+ * deposit is missing: the wallet may still have what other transactions cost. Any other error is
+ * untouched, also the same revert as the answer to a send: an earlier endpoint may have taken that
+ * registration, and paying for it can be what emptied the wallet.
+ */
+export function nameRefusedRegistrationWallet<T>(error: T, walletAddress: string): T | Error {
+  const deposit = depositShortfall(error);
+  if (deposit) {
+    return Object.defineProperties(
+      Object.assign(new Error(
+        `${CANNOT_PAY}: insufficient funds, TRAC is missing. The registration deposit is `
+        + `${ethers.formatEther(deposit.required)} TRAC, and the wallet holds ${ethers.formatEther(deposit.held)} TRAC.`,
+        { cause: error },
+      ), { code: 'INSUFFICIENT_FUNDS' as const }),
+      { refusedWalletAddress: hidden(walletAddress), refusedForDeposit: hidden(true) },
+    );
+  }
+  if (!(error instanceof Error) || !Object.isExtensible(error) || !isInsufficientFundsError(error)) return error;
+  Object.defineProperty(error, 'refusedWalletAddress', hidden(walletAddress));
+  try {
+    error.message = `${CANNOT_PAY}: ${error.message}`;
+  } catch {
+    // A read-only message stays as it is.
+  }
+  return error;
+}
+
+const CANNOT_PAY = 'The node\'s primary wallet cannot pay for registering the Context Graph';
+
+const hidden = (value: unknown): PropertyDescriptor => ({ configurable: true, enumerable: false, value });
+
+/**
+ * What the contract found in the wallet and what it wanted, from its `TooLowBalance(token, balance, expected)`.
+ * Only an estimate's revert is a `CALL_EXCEPTION` with that data; ethers gives a refused send another code.
+ */
+function depositShortfall(error: unknown): { held: bigint; required: bigint } | undefined {
+  if (errorCode(error) !== 'CALL_EXCEPTION' || enrichEvmError(error) !== 'TooLowBalance') return undefined;
+  const { args } = (error as { revert: { args: ArrayLike<unknown> } }).revert;
+  return { held: BigInt(args[1] as bigint), required: BigInt(args[2] as bigint) };
 }

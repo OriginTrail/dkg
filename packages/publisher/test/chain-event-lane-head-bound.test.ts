@@ -1,5 +1,6 @@
 import { fullHistoryCursorPolicy, liveTailCursorPolicy } from '../src/chain-event-cursor-policy.js';
 import type { ChainEventCursorPolicy } from '../src/chain-event-cursor-state.js';
+import { chainEventReplayIdentity } from '../src/chain-event-boundary.js';
 import { describe, expect, it } from 'vitest';
 import type { EventScanHorizonLease } from '@origintrail-official/dkg-chain';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
@@ -41,7 +42,7 @@ function lane(
   name: ChainEventPollerLane,
   cursorPolicy: ChainEventCursorPolicy,
   eventTypes: readonly string[] = ['ContextGraphCreated'],
-): ChainEventPollerLaneSpec {
+): Extract<ChainEventPollerLaneSpec, { dispatch: unknown }> {
   return {
     name,
     enabled: () => true,
@@ -52,8 +53,9 @@ function lane(
   };
 }
 
-const scanLease = (throughBlockNumber: number): EventScanHorizonLease => ({
+const scanLease = (throughBlockNumber: number, coveredFromBlock?: number): EventScanHorizonLease => ({
   throughBlockNumber,
+  coveredFromBlock,
   holds: async () => true,
 });
 
@@ -293,6 +295,61 @@ describe('chain event lane head bound', () => {
     expect(warnings).toEqual([]);
     expect(filters).toEqual([]);
     expect(store.saved).toEqual([]);
+  });
+
+  it.each([
+    { cursor: undefined, scans: [49_511, 50_010], from: 'a first start' },
+    { cursor: 49_938, scans: [49_939, 50_010], from: 'one block too low' },
+    { cursor: 49_939, scans: [49_940, 49_990], from: 'the first block of the log' },
+    { cursor: 50_002, replayLookbackBlocks: 64, scans: [49_939, 50_010], from: 'one block too low, looking back' },
+    { cursor: 50_003, replayLookbackBlocks: 64, scans: [], from: 'the first block of the log, looking back' },
+  ])('scans to the live head from below the log, and to its horizon from inside: $from', async ({
+    cursor,
+    replayLookbackBlocks,
+    scans,
+  }) => {
+    const { adapter, filters } = makeChain({ head: 50_010, eventScanLease: () => scanLease(49_990, 49_940) });
+    const spec = lane('contextGraphDiscovery', liveTailCursorPolicy({ legacyAggregateCursor: true }));
+    const runner = new ChainEventLaneRunner({
+      chain: adapter,
+      lanes: [replayLookbackBlocks === undefined ? spec
+        : { ...spec, replay: { lookbackBlocks: replayLookbackBlocks, identity: chainEventReplayIdentity } }],
+      maxRange: 9_000,
+      clock: () => 0,
+      log: recordingLog().log,
+      cursorPersistence: laneStore(cursor === undefined ? {} : { contextGraphDiscovery: cursor }).persistence,
+    });
+
+    await runner.poll();
+
+    expect(ranges(filters)).toEqual(scans.length === 0 ? [] : [scans]);
+  });
+
+  it('scans from below the log to its horizon while the live head cannot be read', async () => {
+    const { adapter, filters } = makeChain({
+      head: () => { throw new Error('head read failed on every endpoint'); },
+      eventScanLease: () => scanLease(49_990, 49_940),
+    });
+    const store = laneStore({ vmReconcile: 49_000 });
+    const { log, warnings } = recordingLog();
+    const runner = new ChainEventLaneRunner({
+      chain: adapter,
+      lanes: [lane(
+        'vmReconcile',
+        liveTailCursorPolicy({ legacyAggregateCursor: true }),
+        ['KnowledgeAssetRegisteredToContextGraph'],
+      )],
+      maxRange: 9_000,
+      clock: () => 0,
+      log,
+      cursorPersistence: store.persistence,
+    });
+
+    await runner.poll();
+
+    expect(warnings).toEqual([]);
+    expect(ranges(filters)).toEqual([[49_001, 49_990]]);
+    expect(store.saved).toEqual([{ lane: 'vmReconcile', block: 49_990 }]);
   });
 
   it('still bounds each scan by a known head', async () => {

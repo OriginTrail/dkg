@@ -10,7 +10,7 @@
 import { withSwmSenderKeyReceiveLock } from './internal/swm-sender-key-receive.js';
 import { acquireSwmSenderKeyEpoch, type SwmSenderKeyEpochRequest } from './swm-sender-key-epoch-setup.js';
 import { swmSenderKeySetupFailure, type SwmSenderKeyRejectingAgent } from './swm-sender-key-setup-failure.js';
-import { collectProjectedDelegatees } from './internal/workspace-projected-delegatees.js';
+import { provenDelegatees } from './private-graph-member-proof.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { hasVerifiedEncryptionCustody } from './encryption-key-enrollment.js';
 import { PROTOCOL_SWM_SENDER_KEY, encodeGossipEnvelope, computeGossipSigningPayload, GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH, redactLogEntry, createOperationContext, logKaLifecycleEvent, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE, decodeWorkspaceEncryptionKey, SWM_SENDER_KEY_PACKAGE_ACK_TYPE, SWM_SENDER_KEY_PACKAGE_ACK_RETRYABLE_REASON_CODES, SWM_SENDER_KEY_PACKAGE_VERSION, computeSwmSenderKeyPackageAAD, decodeWorkspacePublishRequest, decodeSwmSenderKeyPackage, decodeSwmSenderKeyPackageAck, decryptSwmSenderKeyPackage, encodeSwmSenderKeyMessage, encodeSwmSenderKeyPackage, encodeSwmSenderKeyPackageAck, encryptSwmSenderKeyMessage, encryptSwmSenderKeyPackage, generateEd25519Keypair, generateSwmSenderChainKey, generateSwmSenderEpochId, ratchetSwmSenderChainKey, uint64ForProto, type OperationContext, type SwmSenderKeyMessageMsg, type SwmSenderKeyPackageAckReasonCode, type SwmSenderKeyPackageMsg, type WorkspaceRecipientEncryptionKey, tryCanonicalPeerIdString } from '@origintrail-official/dkg-core';
@@ -20,23 +20,25 @@ import { ethers } from 'ethers';
 import { resolveActivePublicContextGraphChainProof as resolveStrictActivePublicChainProof, type ActivePublicContextGraphChainProof } from './active-public-context-graph-chain-proof.js';
 import { resolveContextGraphAgentGateAuthorityDecision } from './internal/context-graph-authority/context-graph-agent-gate-authority.js';
 import { resolveLiveOnChainAccessPolicyState as resolveLiveAccessPolicyState, type LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
-import { createContextGraphAuthorityError, createRecipientAuthorityChangedError, isContextGraphAuthorityUnavailableMarker, isRetryableContextGraphAuthorityUnavailableReason, type ContextGraphAgentGateAuthority } from './internal/context-graph-authority/context-graph-authority.js';
+import { createContextGraphAuthorityError, createRecipientAuthorityChangedError, isContextGraphAuthorityUnavailableMarker, isRetryableContextGraphAuthorityUnavailableError, isRetryableContextGraphAuthorityUnavailableReason, type ContextGraphAgentGateAuthority } from './internal/context-graph-authority/context-graph-authority.js';
 import type { RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import { resolveSwmMemberRecoveryAuthorityDecision, resolveSwmRegisteredAuthorityDecision, resolveSwmTransportAuthorityDecision, type SwmRegisteredAuthorityReadOptions, type SwmTransportAuthority } from './internal/context-graph-authority/swm-transport-authority.js';
 import { noRosterFrom } from './internal/context-graph-authority/unanswered-authority-read.js';
 import { FANOUT_RESPONSE_REJECTED, FANOUT_RESPONSE_RETRYABLE } from './swm/substrate-fanout.js';
+import { ownerTieOfferGraph } from './swm/owner-tie-offer.js';
+import { coreHostedOwnerPeerTie } from './core-hosted-definition.js';
 import { refuseUnlistedWorkspaceSigner } from './internal/context-graph-authority/approved-member-metadata-pending.js';
+import { readAgainAfterMemberListChange, refreshMemberListBeforeShare } from './internal/share-member-list-refresh.js';
 import { SyncTargetSupersededError } from './sync/error-tags.js';
 import { resolveAssetUalFromKaIdentity } from './ka-identity.js';
 
 import { type AgentKeyRecord } from './agent-keystore.js';
 import { externalAuthorGossipSigner, localGossipSigner, signGossipEnvelopeInTime, type WorkspaceGossipSigner } from './external-author-signing.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -607,7 +609,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     options: { signal?: AbortSignal } = {},
   ): Promise<Map<string, string[]>> {
     const meta = await this.getCgMeta(contextGraphId, { signal: options.signal });
-    return collectProjectedDelegatees(meta, 'allowedPeers', (value) => value);
+    return provenDelegatees(meta, this.chain?.deploymentId, 'delegateePeerId');
   }
 
   /**
@@ -624,7 +626,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     options: { signal?: AbortSignal } = {},
   ): Promise<Map<string, string[]>> {
     const meta = await this.getCgMeta(contextGraphId, { signal: options.signal });
-    return collectProjectedDelegatees(meta, 'allowedKeys', (value) => value.toLowerCase());
+    return provenDelegatees(meta, this.chain?.deploymentId, 'delegateeOpKey');
   }
 
   hasLocalAgentInGate(this: DKGAgent, agentGateAddresses: readonly string[]): boolean {
@@ -1406,7 +1408,12 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     // this keeps state I/O out of the authority-fenced interval between the
     // final recipient recheck and sender-key epoch selection/creation.
     await this.loadSwmSenderKeyState();
-    return this.resolveWorkspaceAgentRecipientsForCurrentAuthority(input);
+    return readAgainAfterMemberListChange(
+      this,
+      input.contextGraphId,
+      (isRepeat) => this.resolveWorkspaceAgentRecipientsForCurrentAuthority(input, { beforeShare: !isRepeat }),
+      isRetryableContextGraphAuthorityUnavailableError,
+    );
   }
 
   /**
@@ -1424,9 +1431,14 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
    * so a finalized, name-bound PUBLIC snapshot answers it without a live RPC.
    * The PRIVATE roster is an encryption-key decision and is always read from
    * current chain state (`requireLiveRosterForPrivate`), never from the index.
+   *
+   * A graph that is not registered keeps its member list with its owner, and
+   * this node's copy ages. `beforeShare` asks the owner for the current one
+   * first (`internal/share-member-list-refresh.ts`).
    */
   async resolveWorkspaceAgentRecipientsForCurrentAuthority(this: DKGAgent,
     input: WorkspaceAgentRecipientResolverInput,
+    options: { readonly beforeShare?: boolean } = {},
   ): Promise<WorkspaceAgentRecipientResolution> {
     // The receiver decides plaintext from this same transport authority
     // (isContextGraphSwmPublic), so the two ends cannot disagree (#2827).
@@ -1439,6 +1451,14 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     );
     if (transport.kind === 'plaintext') {
       return { requiresEncryption: false, recipients: [] };
+    }
+    if (
+      options.beforeShare === true
+      && (transport.kind === 'legacy-unregistered' || transport.kind === 'approved-private-replica')
+      && await refreshMemberListBeforeShare(this, input.contextGraphId)
+    ) {
+      // The peer gate above may have changed with the list: read both again.
+      return this.resolveWorkspaceAgentRecipientsForCurrentAuthority(input);
     }
     const projection = this.contextGraphMetaProjection;
     // Legacy and approved graphs read more than keys and routes, so the
@@ -2789,6 +2809,18 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     }
     // Permanent rejection: signal via the 1-byte sentinel so the
     // sender records `rejected` (not `delivered`) and stops here.
+    // An owner tie offer ends here too, by design: its tie was read before
+    // this handler ran, and it carries no share to drop. Only the log line
+    // differs; the answer is the same.
+    const offeredGraph = ownerTieOfferGraph(data, fromPeerId, Date.now());
+    if (offeredGraph !== null) {
+      const tied = coreHostedOwnerPeerTie(this, offeredGraph) === fromPeerId;
+      this.log.debug(
+        createOperationContext('share'),
+        `SWM substrate receiver got an owner tie offer from ${fromPeerId} for context graph "${offeredGraph}": it carries no share to apply, and that node ${tied ? 'is' : 'is not'} tied to the graph`,
+      );
+      return FANOUT_RESPONSE_REJECTED;
+    }
     this.log.warn(
       createOperationContext('share'),
       `SWM substrate receiver dropping share from ${fromPeerId} (permanent rejection): ${outcome.reason}`,
@@ -3059,10 +3091,10 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
   async decryptWorkspacePayloadWithSenderKey(this: DKGAgent,
     message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext,
   ): Promise<Uint8Array> {
-    let plaintext!: Uint8Array;
-    await this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, async bytes => {
-      plaintext = bytes; return { applied: true };
-    });
+    let plaintext: Uint8Array | undefined;
+    await this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, async bytes => { plaintext = bytes; return { applied: true }; });
+    // A share that was applied before is not opened again.
+    if (!plaintext) throw new Error(`Sender Key replay rejected for index ${uint64ForProto(message.messageIndex)}`);
     return plaintext;
   }
 

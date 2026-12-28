@@ -353,7 +353,9 @@ export function buildLiftJobAcceptedReset(
       acceptedAt: job.timestamps.acceptedAt,
       lastRecoveredAt: options.now,
       updatedAt: options.now,
-      ...(options.stampRetriedAt ? { lastRetriedAt: options.now } : {}),
+      // #3639 — an interruption keeps the last retry's time: it is the job's place in the claim order.
+      ...(options.stampRetriedAt ? { lastRetriedAt: options.now }
+        : job.timestamps.lastRetriedAt !== undefined ? { lastRetriedAt: job.timestamps.lastRetriedAt } : {}),
     },
     retries: job.retries,
     recovery: options.recoveredFrom

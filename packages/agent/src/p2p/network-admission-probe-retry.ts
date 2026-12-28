@@ -17,6 +17,8 @@ export interface NetworkAdmissionProbeBackoff {
   kind: NetworkAdmissionProbeBackoffKind;
   reason: string;
   retryAfterMs: number;
+  /** The peer had no connection to this node while the probe ran, so a connection is news. */
+  unreached: boolean;
 }
 
 interface PeerProbeRetryState {
@@ -27,6 +29,7 @@ interface PeerProbeRetryState {
     kind: NetworkAdmissionProbeBackoffKind;
     reason: string;
     untilMs: number;
+    unreached: boolean;
     /** Do not let concurrent ACK rounds repeat the same bypass probe. */
     preflightRetryAfterMs?: number;
   };
@@ -82,6 +85,7 @@ export class NetworkAdmissionProbeRetryState {
       kind: suppression.kind,
       reason: suppression.reason,
       retryAfterMs: Math.max(0, suppression.untilMs - now),
+      unreached: suppression.unreached,
     };
   }
 
@@ -90,6 +94,7 @@ export class NetworkAdmissionProbeRetryState {
     reason: string,
     kind: NetworkAdmissionProbeBackoffKind,
     maxDelayMs?: number,
+    unreached = false,
   ): void {
     const previous = this.peers.get(peerId);
     const consecutiveFailures = (previous?.history.consecutiveFailures ?? 0) + 1;
@@ -106,6 +111,7 @@ export class NetworkAdmissionProbeRetryState {
         kind,
         reason,
         untilMs: this.now() + delayMs,
+        unreached,
       },
     });
   }

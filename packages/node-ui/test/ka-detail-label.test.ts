@@ -76,6 +76,8 @@ describe('KADetailView navigation label', () => {
   let root: Root;
 
   beforeEach(async () => {
+    // The view reads its provenance records; there are none here.
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ result: { bindings: [] } })));
     document.body.innerHTML = '<div id="root"></div>';
     const container = query('#root');
     root = createRoot(container);
@@ -86,6 +88,7 @@ describe('KADetailView navigation label', () => {
       root.unmount();
     });
     document.body.innerHTML = '';
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 

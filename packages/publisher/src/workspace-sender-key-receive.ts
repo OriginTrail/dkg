@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { OperationContext, SwmSenderKeyMessageMsg } from '@origintrail-official/dkg-core';
 
-/** The receiver owns decryption, application and receive-state persistence in one scope. */
+/**
+ * The receiver owns decryption, application and receive-state persistence in one scope.
+ * For a message it applied before, it may answer with that share as applied, without calling `apply`.
+ */
 export type WorkspaceSenderKeyReceiver = (
   message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext,
   apply: (plaintext: Uint8Array) => Promise<SharedMemoryApplyOutcome>,
@@ -106,3 +109,25 @@ export type SharedMemoryApplyOutcome =
       shareOperationId?: string;
       publisherPeerId?: string;
     };
+
+/**
+ * A receiver that answers for a message it applied before does not call `apply`,
+ * which checks the peer that delivers it. The same checks, for that answer: only
+ * the share's publisher, still allowed in the graph, is told that it is done.
+ */
+export function refuseRepeatFromOtherPeer(
+  outcome: SharedMemoryApplyOutcome,
+  delivery: { readonly fromPeerId: string; readonly trustedReplay: boolean; readonly allowedPeers: readonly string[] | null },
+  onRefused: (reason: string) => void,
+): SharedMemoryApplyOutcome {
+  if (!outcome.applied || delivery.trustedReplay || outcome.publisherPeerId === undefined) return outcome;
+  const { fromPeerId, allowedPeers } = delivery;
+  const reason = outcome.publisherPeerId !== fromPeerId
+    ? `payload publisherPeerId "${outcome.publisherPeerId}" does not match sender "${fromPeerId}"`
+    : allowedPeers !== null && !allowedPeers.includes(fromPeerId)
+      ? `peer "${fromPeerId}" not in allowlist for context graph "${outcome.cgId}"`
+      : undefined;
+  if (reason === undefined) return outcome;
+  onRefused(reason);
+  return { applied: false, reason, retryable: false };
+}

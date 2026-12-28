@@ -50,19 +50,25 @@ export function createSessionPlanGetter<T>(
   expiredMessage: string,
   /** The session generation of the request; see {@link SessionPlanMemo.get}. */
   refreshGeneration?: string,
+  /**
+   * False when the store has moved on from what the kept plan describes. A
+   * request for page zero then gets a new plan: a requester that starts again
+   * under the same token has used no page of the old one. Later pages keep it.
+   */
+  isCurrent?: (plan: T) => boolean,
 ): (pageOffset: number, pageSignal: AbortSignal | undefined) => Promise<T> {
   let planRefreshPending = initialRefreshPending;
   return async (pageOffset, pageSignal) => {
     const refreshPlan = pageOffset === 0 && planRefreshPending;
     if (refreshPlan) planRefreshPending = false;
-    const plan = memo && cacheKey
-      ? await memo.get(cacheKey, () => loadPlan(pageSignal), {
-        refresh: refreshPlan,
-        refreshGeneration,
-        requireExisting: pageOffset > 0,
-        signal: pageSignal,
-      })
-      : await loadPlan(pageSignal);
+    const keptPlan = (refresh: boolean) => memo!.get(cacheKey!, () => loadPlan(pageSignal), {
+      refresh,
+      refreshGeneration,
+      requireExisting: pageOffset > 0,
+      signal: pageSignal,
+    });
+    let plan = memo && cacheKey ? await keptPlan(refreshPlan) : await loadPlan(pageSignal);
+    if (memo && cacheKey && plan && pageOffset === 0 && isCurrent?.(plan) === false) plan = await keptPlan(true);
     if (!plan) throw new Error(expiredMessage);
     return plan;
   };

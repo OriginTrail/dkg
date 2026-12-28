@@ -42,6 +42,8 @@ export interface ManagedOxigraphRuntimeActivityLeaseV1 {
 
 /** Runtime control plane supplied only by the daemon-owned construction path. */
 export interface ManagedOxigraphRuntimeHooksV1 {
+  /** Supplied after the daemon has replaced any earlier server on the same store. */
+  readonly settlesEarlierProcessUpdates?: true;
   readonly onClientTimeout?: (operation: StoreOperation) => void;
   /** Bound to the original process; signalling is not confirmed termination. */
   readonly requestRecovery?: (generation: number, operation: StoreOperation) => ManagedOxigraphRecoveryHandleV1 | undefined;

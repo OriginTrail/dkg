@@ -15,6 +15,7 @@
     "test/_helpers/ack-peer-selection-types.ts",
     "test/_helpers/ack-diagnostics-types.ts",
     "test/helpers/chain-event-lane-fixture.ts",
+    "test/chain-event-lane-catch-up.test.ts",
     "test/chain-event-lane-scheduler.test.ts",
     "test/chain-event-lane-cursor-persistence.test.ts",
     "test/chain-event-lane-head-bound.test.ts",

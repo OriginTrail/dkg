@@ -418,6 +418,14 @@ async function handle(command: Command): Promise<void> {
       emitOperationResult(command, accepted);
       return;
     }
+    case 'acceptedPolicyReadback': {
+      requireRole('receiver');
+      const input = plainRecord(command.input, 'acceptedPolicyReadback input');
+      emitOperationResult(command, currentAgent.readAcceptedRfc64CatalogAccessSnapshotV1(
+        requiredString(input.contextGraphId, 'acceptedPolicyReadback.contextGraphId'),
+      ));
+      return;
+    }
     case 'publishGenesis': {
       requireRole('author');
       const output = await currentAgent.publishOpenAuthorCatalogGenesisV1(

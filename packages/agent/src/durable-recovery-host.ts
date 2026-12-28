@@ -2,6 +2,7 @@
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { SyncAdmissionSource, SyncContextGraphPriorityConfig } from './sync/policy.js';
 import type { SyncOperationLane } from './sync/attempt-telemetry.js';
+import type { PageFetchLifetime } from './sync/requester/sync-page-fetch-options.js';
 import type { SyncCheckpointStore } from './sync/checkpoint/state.js';
 import type { DurableSyncContext, DurableSyncFetchRequest } from './sync/requester/durable-sync.js';
 import type { ProveHeldAssets } from './sync/requester/held-assets-contracts.js';
@@ -35,6 +36,7 @@ export interface DurableRecoveryHost {
   readonly admission: { run<T>(request: RecoveryAdmissionRequest<T>): Promise<T> };
   readonly transport: {
     fetchPages(request: DurableSyncFetchRequest, options: {
+      readonly lifetime?: PageFetchLifetime;
       readonly assetUals?: string[];
       readonly forceFreshSession: boolean;
       readonly checkpointStore?: SyncCheckpointStore;

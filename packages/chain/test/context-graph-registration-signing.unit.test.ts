@@ -95,6 +95,17 @@ async function registration(options: { refuse: (data: string) => boolean; tooLow
 }
 
 describe('a context graph registration whose transaction was never sent', () => {
+  it('names the primary wallet when the chain refuses the create for funds', async () => {
+    const { adapter, sent } = await registration({ refuse: () => false });
+    const refusal = Object.assign(new Error('insufficient funds for gas * price + value'), { code: 'INSUFFICIENT_FUNDS' });
+    sent.mockRejectedValueOnce(refusal);
+
+    const error = await adapter.createOnChainContextGraph(PARAMS).catch((err: unknown) => err);
+    expect(error).toBe(refusal);
+    expect(error).toMatchObject({ refusedWalletAddress: adapter.signer.address });
+    expect(classifyContextGraphRegistrationFailure(error)).toBe('definitive-failure');
+  });
+
   it('fails definitively when the signer refuses the create, and registers once the signer signs it', async () => {
     let refuse = true;
     const { adapter, sent, signed } = await registration({ refuse: () => refuse });

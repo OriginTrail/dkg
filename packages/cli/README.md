@@ -8,10 +8,15 @@ Command-line interface and daemon for DKG V10. This is the main entry point for 
 npm install -g @origintrail-official/dkg
 ```
 
-On supported platforms, the package performs a best-effort postinstall fetch of
-the standalone MarkItDown converter into the package `bin/` directory so PDF,
-DOCX, PPTX, XLSX, CSV, HTML, EPUB, and XML imports work without a separate
-system-level install.
+Every node can import Markdown files. PDF, DOCX, PPTX, XLSX, CSV, HTML, EPUB and
+XML files need the MarkItDown converter, which current releases don't include:
+without it, the node stores such a file but takes no text from it. To add it,
+install `markitdown` on the node's PATH, for example with this command (it needs
+Python 3.10 or newer), and restart the node:
+
+```bash
+pip install 'markitdown[pdf,docx,pptx,xlsx]'
+```
 
 **From source** (monorepo development):
 
@@ -134,6 +139,28 @@ settings an operator might change are the store control path, write preflight
 sharing, share retries and finished-job cleanup. Each is read once at daemon
 start. Their defaults, how to change them and the log line that confirms each
 are in [Async Queue Operations](../../docs/use-dkg/async-queue-operations.md).
+
+## PCA-funded publishing attribution
+
+A wallet registered as a Publishing Conviction Account (PCA) agent may
+sign for another node’s account. For example, a wallet on node 11 can
+publish with a claim of 11 and use PCA 77 designated to node 22. The wallet
+pays gas. The claim identifies the publisher in the transaction. Committed
+publishing allocation follows the account’s schedule for node 22. Adding an
+agent changes who may spend the PCA’s budget and leaves that schedule intact.
+
+For an ordinary confirmed PCA-funded publish, `dkg ka publish --json` and the
+synchronous VM publish response expose `publishAttribution` next to the
+confirmed `convictionCostCovered`. The signer wallet, signer identity and
+publisher claim can differ. Check `publisherDiffersFromPrimary` for a
+mismatch. This is advisory and does not reject sponsored publishing.
+
+IDs are decimal strings. A primary node of zero means no designation.
+`allocationNode` is null when no node is designated, historical reads are
+unavailable, or a re-designation in this epoch makes the previous recipient
+unknown. Check `allocationStatus` to distinguish these cases. Creation seeds
+the current epoch. A later primary-node change takes effect next epoch.
+Receipt recovery and older nodes can omit the diagnostic fields.
 
 ## Running a Core Node (relay operator)
 
@@ -366,6 +393,7 @@ modes auto-renewal can't recover from:
 | `dkg ka discard <name> -c <cg>` | Discard a WM draft |
 | `dkg ka query <name> -c <cg>` | Read KA WM quads |
 | `dkg ka history <name> -c <cg>` | Show KA lifecycle state/history |
+| `dkg ka list-open-private [--json]` | List the KAs on this node whose private part every node may read |
 | `dkg assertion ...` | Compatibility aliases for older assertion-oriented workflows |
 | `dkg verify <batchId>` | Propose M-of-N verification for a published batch |
 | `dkg endorse <ual>` | Endorse a published Knowledge Asset |
@@ -684,6 +712,19 @@ partial run and leave diagnostics enabled. The JSON report records interval
 throughput, write latency percentiles, per-node `store.nq`/snapshot/log/process
 samples, and appended daemon-log counters. A Markdown summary is written to
 `<output>.analysis.md` by default, or to `--analysis-output <path>`.
+
+## MCP integration registry entries
+
+For an MCP entry, `install.supportedClients` lists clients for manual setup.
+Use `cursor`, `claude-desktop` or `claude-code` when the server supports them.
+The CLI renders an `mcpServers` block and suggests config locations for the
+declared desktop clients. It leaves existing client files unchanged.
+
+The schema value `dkg-node` is intent only. The daemon does not register
+or run a server from this field. For an entry listing only `dkg-node`,
+confirm client compatibility with its author, then merge the server entry
+into Cursor or Claude Desktop manually. In this case the CLI keeps the
+local token out of the example. Only supply a token to a server you trust.
 
 ## MCP client config updates
 

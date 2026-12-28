@@ -64,6 +64,39 @@ const DEPLOYMENT = Object.freeze({
 }) as CatalogSealDeploymentProfileV1;
 
 describe('RFC-64 R1.1 signed SWM inventory to catalog target', () => {
+  it('leaves out a share without public content, and lists the others', async () => {
+    const seals = await Promise.all([1n, 2n].map((n) => authorSeal(n)));
+    const [listed, privateOnly] = seals.map((seal, i) => ({
+      ...inventoryRow(seal!, PROJECTION), assertionCoordinate: `draft-${i}`, shareOperationId: `share-${i}`,
+      ...(i === 1 ? { publicTripleCount: '0', privateTripleCount: '1' } : {}),
+    } as SwmAuthorInventoryRowV1));
+    const resolved: string[] = [];
+    const target = await prepareRfc64SwmInventoryCatalogTargetV1({
+      snapshot: await signedSnapshot([listed!, privateOnly!], AUTHOR_WALLET),
+      resolveAsset: async (row) => {
+        resolved.push(row.kaUal);
+        return { assertionCoordinate: row.assertionCoordinate, projectionBytes: PROJECTION, seal: seals[0]! };
+      },
+    });
+    expect(resolved).toEqual([listed!.kaUal]);
+    expect(target.assets.map(({ seal }) => seal.kaUal)).toEqual([listed!.kaUal]);
+  });
+
+  it('counts only shares it can list against the size of a catalog', async () => {
+    const example = inventoryRow(await authorSeal(), PROJECTION);
+    const rows = (listable: number, privateOnly: number) => Array.from({ length: listable + privateOnly }, (_, i) => ({
+      ...example, kaUal: `did:dkg:${NETWORK_ID}/${AUTHOR}/${i + 1}`, assertionCoordinate: `draft-${i}`, shareOperationId: `share-${i}`,
+      ...(i < listable ? {} : { publicTripleCount: '0', privateTripleCount: '1' }),
+    } as SwmAuthorInventoryRowV1));
+    const prepare = async (snapshot: Awaited<ReturnType<typeof signedSnapshot>>) => prepareRfc64SwmInventoryCatalogTargetV1({
+      snapshot, resolveAsset: async () => { throw new Error('asked for the first asset'); },
+    });
+    await expect(prepare(await signedSnapshot(rows(1_024, 3), AUTHOR_WALLET)))
+      .rejects.toMatchObject({ code: 'swm-catalog-reconcile-resolution' });
+    await expect(prepare(await signedSnapshot(rows(1_025, 3), AUTHOR_WALLET)))
+      .rejects.toMatchObject({ code: 'swm-catalog-reconcile-capacity', rowCount: 1_025 });
+  });
+
   it('stops dispatch and drains admitted siblings before reporting a failed repair', async () => {
     const seals = await Promise.all(Array.from({ length: 10 }, (_, i) => authorSeal(BigInt(i + 1))));
     const rows = seals.map((seal, i) => ({

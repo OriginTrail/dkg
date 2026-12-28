@@ -12,6 +12,7 @@ import { CurrentFinalizedEvmCallErrorV1 } from './current-finalized-evm-read-pro
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import {
   anchorDependentResourceLimited,
+  rateLimited,
   resourceLimited,
   revertedAtFinalizedAnchor,
   timedOut,
@@ -66,7 +67,8 @@ export async function postStrictFinalizedJsonRpcV1(
     // oversized proxy/provider bodies must remain failover-eligible transport
     // failures, not become terminal resource-limit evidence.
     await response.body?.cancel().catch(() => undefined);
-    throw unavailable(`JSON-RPC ${method} returned HTTP ${response.status}`);
+    const message = `JSON-RPC ${method} returned HTTP ${response.status}`;
+    throw response.status === 429 ? rateLimited(message) : unavailable(message);
   }
 
   const body = await readResponseBodyBounded(response, maxResponseBytes);

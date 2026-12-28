@@ -1184,7 +1184,7 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     expect(removed).toBe(6);
   });
 
-  it('countQuads without graph uses UNION COUNT pattern', async () => {
+  it('countQuads without graph counts the named graphs only', async () => {
     setFetch(async () => new Response(
       JSON.stringify({
         head: { vars: ['c'] },
@@ -1196,7 +1196,7 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     const n = await s.countQuads();
     expect(n).toBe(99);
     const body = String(fetchCalls[0][1]?.body);
-    expect(body).toContain('UNION');
+    expect(body).toBe('SELECT (COUNT(*) AS ?c) WHERE { GRAPH ?g { ?s ?p ?o } }');
   });
 
   it('hasGraph uses ASK scoped to graph IRI', async () => {
