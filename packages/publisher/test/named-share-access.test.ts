@@ -5,6 +5,7 @@ import { TypedEventBus, contextGraphMetaUri, createGraphKnowledgeAssetScope, gen
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { DKGPublisher, validatePromoteRecoveryBinding, type PromoteRecoveryBinding } from '../src/index.js';
 import type { PublisherAssertionPromoteOptions } from '../src/assertion-promote-types.js';
+import { computePrivateRootV10 } from '../src/merkle.js';
 import { PrivateContentAccessRecords } from '../src/private-content-access.js';
 import { namedAccessOfShare } from '../src/promote-recovery-binding.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
@@ -51,6 +52,28 @@ describe('the settings that a repeated share names', () => {
     expect(await recorded()).toEqual({ accessPolicy: 'allowList', allowedPeers: ['friend-a', 'friend-b'], publisherPeerId: OWNER });
   });
 
+  it('stay with their operation, also when the content gets another number before it is shared', async () => {
+    await share(FOR_FRIENDS);
+    await share({ accessPolicy: 'ownerOnly' });
+    const version = { contextGraphId: CG, scope: createGraphKnowledgeAssetScope(asset.kaUal, asset.assertionVersion) };
+    // The record goes by the number of the version.
+    await records.forget(version);
+    await share({});
+    expect(await recorded()).toEqual({ accessPolicy: 'ownerOnly', allowedPeers: [], publisherPeerId: OWNER });
+  });
+
+  it('are those that the operation was announced with while no repeated share has named any', async () => {
+    const version = { contextGraphId: CG, scope: createGraphKnowledgeAssetScope(asset.kaUal, asset.assertionVersion) };
+    const announced = { accessPolicy: 'allowList', allowedPeers: ['friend'], publisherPeerId: OWNER } as const;
+    await records.repeatShare(version, META, 'operation one', announced, null);
+    expect(await recorded()).toEqual(announced);
+    await records.repeatShare(version, META, 'operation one', { ...announced, publisherPeerId: undefined }, { accessPolicy: 'public', allowedPeers: [] });
+    expect(await recorded()).toEqual({ accessPolicy: 'public', allowedPeers: [], publisherPeerId: 'unknown' });
+    await records.forget(version);
+    await records.repeatShare(version, META, 'operation two', announced, undefined);
+    expect(await recorded()).toEqual(announced);
+  });
+
   it('are in the binding of a durable share, beside the operation as it was announced', async () => {
     const first = await prepare({ accessPolicy: 'public' });
     expect(first).toMatchObject({ accessPolicyNamed: true, intent: { accessPolicy: 'public' } });
@@ -95,5 +118,50 @@ describe('the settings that a repeated share names', () => {
     await records.record({ contextGraphId: CG, scope: createGraphKnowledgeAssetScope(asset.kaUal, '1') }, { accessPolicy: 'allowList', allowedPeers: ['friend'], publisherPeerId: OWNER });
     expect(await records.resolve({ contextGraphId: CG, ual: asset.kaUal }, META, true, {})).toEqual({
       accessPolicy, publisherPeerId: OWNER, allowedPeers: accessPolicy === 'allowList' ? ['friend'] : [] });
+  });
+
+  describe('are not those of a public version before once a share of the content has named others', () => {
+    const DKG = 'http://dkg.io/ontology/';
+    const next = () => ({ contextGraphId: CG, scope: createGraphKnowledgeAssetScope(asset.kaUal, '2') });
+    beforeEach(async () => {
+      await store.insert([['privateTripleCount', '1'], ['assertionVersion', '1'], ['publisherPeerId', OWNER]]
+        .map(([predicate, value]) => ({ graph: META, subject: asset.kaUal, predicate: `${DKG}${predicate}`, object: `"${value}"` })));
+      await records.record({ contextGraphId: CG, scope: createGraphKnowledgeAssetScope(asset.kaUal, '1') }, { accessPolicy: 'public', allowedPeers: [], publisherPeerId: OWNER });
+    });
+    it.each([
+      ['none', undefined, 'public'],
+      ['public', { accessPolicy: 'public', allowedPeers: [] }, 'public'],
+      ['ownerOnly', { accessPolicy: 'ownerOnly', allowedPeers: [] }, 'ownerOnly'],
+      ['allowList', { accessPolicy: 'allowList', allowedPeers: ['friend'] }, 'allowList'],
+    ] as const)('(%s)', async (_case, before, accessPolicy) => {
+      if (before) await records.record(next(), { ...before, allowedPeers: [...before.allowedPeers], publisherPeerId: OWNER });
+      await records.recordShare(next(), META, { publisherPeerId: OWNER });
+      expect(await records.read(next())).toMatchObject({ accessPolicy });
+      await records.recordShare(next(), META, { accessPolicy: 'public', publisherPeerId: OWNER });
+      expect(await records.read(next())).toMatchObject({ accessPolicy: 'public' });
+    });
+  });
+
+  describe('are those of the version before only if this node holds the private part that was published', () => {
+    const DKG = 'http://dkg.io/ontology/';
+    const other = `0x${'ab'.repeat(32)}`;
+    it.each([
+      ['the same', (root: string) => [root], 'allowList', 'allowList'],
+      ['the same, without 0x', (root: string) => [root.slice(2).toUpperCase()], 'allowList', 'allowList'],
+      ['another', () => [other], 'allowList', 'ownerOnly'],
+      ['another', () => [other], 'public', 'ownerOnly'],
+      ['another', () => [other], 'ownerOnly', 'ownerOnly'],
+      ['two', (root: string) => [root, other], 'allowList', 'ownerOnly'],
+      ['none that is known', () => [], 'allowList', 'allowList'],
+    ] as const)('(%s root: %s)', async (_case, rootsOf, before, accessPolicy) => {
+      const privateStore = new PrivateContentStore(store, new GraphManager(store));
+      const scope = createGraphKnowledgeAssetScope(asset.kaUal, '1');
+      const root = `0x${Buffer.from(computePrivateRootV10(await privateStore.getKnowledgeAssetPrivateTriples(CG, scope))!).toString('hex')}`;
+      await store.insert([...rootsOf(root).map((value) => ['privateMerkleRoot', value]), ['privateTripleCount', '1'], ['assertionVersion', '1'], ['publisherPeerId', OWNER]]
+        .map(([predicate, value]) => ({ graph: META, subject: asset.kaUal, predicate: `${DKG}${predicate}`, object: `"${value}"` })));
+      await records.record({ contextGraphId: CG, scope }, { accessPolicy: before, allowedPeers: before === 'allowList' ? ['friend'] : [], publisherPeerId: OWNER });
+      expect(await records.resolve({ contextGraphId: CG, ual: asset.kaUal }, META, true, {})).toEqual({
+        accessPolicy, publisherPeerId: OWNER, allowedPeers: accessPolicy === 'allowList' ? ['friend'] : [] });
+    });
   });
 });

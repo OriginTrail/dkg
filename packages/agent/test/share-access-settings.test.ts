@@ -1,6 +1,6 @@
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { MemoryLayer, TypedEventBus, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, decodeAccessResponse, ed25519Sign, encodeAccessRequest, generateEd25519Keypair, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
-import { AccessHandler, TripleStoreAsyncPromoteQueue, generateGraphKnowledgeAssetMetadata, type UpdateOptions } from '@origintrail-official/dkg-publisher';
+import { AccessHandler, TripleStoreAsyncPromoteQueue, generateGraphKnowledgeAssetMetadata, generateSubGraphRegistration, type UpdateOptions } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,7 +17,7 @@ const contract = `0x${'11'.repeat(20)}`;
 const metaGraph = contextGraphMetaUri(contextGraphId);
 
 type Named = Pick<UpdateOptions, 'accessPolicy' | 'allowedPeers'>;
-/** What a caller names, and what `friend` and `stranger` then get when they ask for the private part. */
+/** What a caller names, and what `friend` and `somebody` then get when they ask for the private part. */
 const settings = {
   none: undefined,
   ownerOnly: { accessPolicy: 'ownerOnly' },
@@ -26,7 +26,7 @@ const settings = {
 } as const satisfies Record<string, Named | undefined>;
 type Setting = keyof typeof settings;
 const everySetting = Object.keys(settings) as Setting[];
-const readers = { ownerOnly: 'nobody', allowList: 'friend', public: 'friend, stranger' } as const;
+const readers = { ownerOnly: 'nobody', allowList: 'friend', public: 'friend, somebody' } as const;
 
 class Chain extends MockChainAdapter {
   sent = 0;
@@ -96,13 +96,13 @@ describe('who may read the private part of a shared version', () => {
     return agent as DKGAgent;
   }
 
-  const identity = async (agent: DKGAgent) => {
-    const { reservedUal, kaNumber } = (await agent.assertion.history(contextGraphId, name, { agentAddress: wallet.address }))!;
+  const identity = async (agent: DKGAgent, subGraphName?: string) => {
+    const { reservedUal, kaNumber } = (await agent.assertion.history(contextGraphId, name, { agentAddress: wallet.address, subGraphName }))!;
     return { ual: reservedUal!, kaId: BigInt(wallet.address) << 96n | BigInt(kaNumber!) };
   };
-  const write = (agent: DKGAgent, label: string, withPrivatePart = true) => agent.assertion.write(contextGraphId, name, {
+  const write = (agent: DKGAgent, label: string, withPrivatePart = true, subGraphName?: string) => agent.assertion.write(contextGraphId, name, {
     public: { '@id': 'urn:asset', 'urn:label': label }, ...(withPrivatePart ? { private: { '@id': 'urn:asset', 'urn:secret': `secret ${label}` } } : {}),
-  } as never);
+  } as never, { subGraphName });
   const finalize = (agent: DKGAgent) => agent.assertion.finalize(contextGraphId, name, { authorAgentAddress: wallet.address });
   const versionOf = async (agent: DKGAgent) => (await agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name)).assertionVersion;
   const publish = (agent: DKGAgent) => expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).resolves.toMatchObject({ status: 'confirmed' });
@@ -208,12 +208,12 @@ describe('who may read the private part of a shared version', () => {
     await agent.assertion.create(contextGraphId, name);
     await write(agent, label, withPrivatePart);
   }
-  /** Version 1 is published, for its owner only. */
-  async function publishedFirst() {
+  /** Version 1 is published, for its owner only unless its share names others. */
+  async function publishedFirst(access?: Named) {
     const agent = await startNode();
     await agent.assertion.create(contextGraphId, name);
     await write(agent, 'first');
-    await ways['swm/share'](agent);
+    await ways['swm/share'](agent, access);
     chain.has(ethers.getBytes((await agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name)).sealMerkleRoot), 1n);
     await publish(agent);
     return agent;
@@ -225,15 +225,15 @@ describe('who may read the private part of a shared version', () => {
     return agent;
   }
 
-  /** Who of `friend` and `stranger` gets the private part that has this label. */
-  async function readersOf(agent: DKGAgent, label = 'new') {
-    const { ual } = await identity(agent);
+  /** Who of `friend` and `somebody` gets the private part that has this label. */
+  async function readersOf(agent: DKGAgent, label = 'new', subGraphName?: string) {
+    const { ual } = await identity(agent, subGraphName);
     await store.insert([{ graph: metaGraph, subject: `did:dkg:context-graph:${contextGraphId}`,
       predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'http://dkg.io/ontology/ContextGraph' }]);
     const { publicKey, secretKey } = await generateEd25519Keypair();
     const requesterSignature = await ed25519Sign(new TextEncoder().encode(ual), secretKey);
     const given: string[] = [];
-    for (const peerId of ['friend', 'stranger', 'owner']) {
+    for (const peerId of ['friend', 'somebody', 'owner']) {
       const answer = decodeAccessResponse(await new AccessHandler(store, new TypedEventBus()).handler(encodeAccessRequest({
         kaUal: ual, requesterPeerId: peerId, paymentProof: new Uint8Array(0), requesterPublicKey: publicKey, requesterSignature }), peerId as never));
       if (!answer.granted) continue;
@@ -257,7 +257,7 @@ describe('who may read the private part of a shared version', () => {
     'a confirmed update that names none': { run: (agent) => confirmedUpdate(agent), stops: ['before its content is shared'], version: '3', follows: 'ownerOnly', forgets: true },
     'a version of another node and a refused update that names public': {
       run: async (agent) => { await confirmedElsewhere(agent); await refusedUpdate(agent, settings.public); },
-      stops: ['before its content is shared'], version: '3', follows: 'ownerOnly' },
+      stops: ['before its content is shared'], version: '3', follows: 'ownerOnly', forgets: true },
   };
 
   describe.each(Object.keys(events))('after a share that stopped, and then %s', (event) => {
@@ -275,12 +275,31 @@ describe('who may read the private part of a shared version', () => {
           await shareUntil('nowhere', agent, again, settings[second]);
           expect(await versionOf(agent)).toBe(version);
           // An operation that was announced as public does not say whether somebody named that. Without a record that
-          // goes with the content, the version then has the settings of the one before it.
+          // goes with the content, the version then has the settings of the one before it. The other node's version 2 is
+          // for its owner only: what the refused update named here under that number was for other content.
           const last = second !== 'none' ? second : first !== 'none' && !(forgets && first === 'public') ? first : follows;
           expect(await publishedReaders(agent), `${first}, then ${second}`).toBe(readers[last]);
         }
       });
     });
+  });
+
+  it('is whom the last share names in a sub-graph as well', async () => {
+    const subGraphName = 'notes';
+    for (const first of everySetting) for (const second of everySetting) {
+      await store.close(); begin();
+      const agent = await startNode();
+      await store.insert(generateSubGraphRegistration({ contextGraphId, subGraphName, createdBy: wallet.address, timestamp: new Date(0) }));
+      await agent.assertion.create(contextGraphId, name, { subGraphName });
+      await write(agent, 'new', true, subGraphName);
+      const share = (access?: Named) => agent.assertion.promote(contextGraphId, name, { subGraphName, authorAgentAddress: wallet.address, ...access } as never);
+      const stopped = stops['before its content is shared'](agent);
+      await expect(share(settings[first])).rejects.toThrow('the store is gone');
+      stopped.mockRestore();
+      await expect(share(settings[second])).resolves.toMatchObject({ publishReady: true });
+      expect(await readersOf(agent, 'new', subGraphName), `${first}, then ${second}`)
+        .toBe(readers[second !== 'none' ? second : first !== 'none' ? first : 'ownerOnly']);
+    }
   });
 
   it.each(Object.keys(stops) as Stop[])('is whom the last share names also for a first version, before and after it is published (the share stopped %s)', async (stop) => {
@@ -294,6 +313,84 @@ describe('who may read the private part of a shared version', () => {
       const last = readers[second !== 'none' ? second : first !== 'none' ? first : 'ownerOnly'];
       expect(await readersOf(agent), `${first}, then ${second}`).toBe(last);
       expect(await publishedReaders(agent), `${first}, then ${second}`).toBe(last);
+    }
+  });
+
+  describe('after shares that stopped, the first for the friend and the second for the owner only', () => {
+    const between: Record<string, (agent: DKGAgent) => Promise<unknown>> = {
+      nothing: async () => {},
+      'a refused update': (agent) => refusedUpdate(agent, settings.public),
+      'a confirmed update': (agent) => confirmedUpdate(agent, settings.public),
+      'a version of another node': confirmedElsewhere,
+    };
+    it.each(Object.keys(between).flatMap((event) => (['swm/share', 'a durable share', 'share-async'] as const).map((way) => [event, way] as const)))(
+      'is the owner when a third share names none (after %s, by %s)', async (event, way) => {
+        const agent = await finalizedDraft();
+        await shareUntil('before its content is shared', agent, 'swm/share', settings.allowList);
+        await shareUntil('before its content is shared', agent, 'a durable share', settings.ownerOnly);
+        await between[event]!(agent);
+        await shareUntil('nowhere', agent, way);
+        expect(await publishedReaders(agent)).toBe('nobody');
+      });
+    it('is whom the third share names', async () => {
+      const agent = await finalizedDraft();
+      await shareUntil('before its content is shared', agent, 'swm/share', settings.allowList);
+      await shareUntil('before its content is shared', agent, 'swm/share', settings.ownerOnly);
+      await confirmedUpdate(agent);
+      await shareUntil('nowhere', agent, 'swm/share', settings.public);
+      expect(await publishedReaders(agent)).toBe(readers.public);
+    });
+  });
+
+  describe('after a public version, when a share for the owner only got no operation', () => {
+    const refusals: Record<string, (agent: DKGAgent) => Promise<void>> = {
+      'the store did not take it': async (agent) => {
+        const insert = store.insert.bind(store);
+        const refused = vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
+          if (quads.some(({ predicate }) => predicate.endsWith('promoteOperationIntent'))) throw new Error('the store is gone');
+          return insert(quads, ...rest);
+        });
+        await expect(ways['swm/share'](agent, settings.ownerOnly)).rejects.toThrow('the store is gone');
+        refused.mockRestore();
+      },
+      'the curator refused it': async (agent) => {
+        const curator = vi.spyOn(agent as any, 'buildCuratorAckConfirmer').mockResolvedValue(async () => ({ applied: false, rejected: true }));
+        await expect(ways['swm/share'](agent, settings.ownerOnly)).rejects.toThrow();
+        curator.mockRestore();
+      },
+    };
+    it.each(Object.keys(refusals))('is the owner while the repeated shares name none, and else whom they name (%s)', async (refusal) => {
+      for (const last of everySetting) {
+        await store.close(); begin();
+        const agent = await publishedFirst(settings.public);
+        await edit(agent, 'new');
+        await finalize(agent);
+        await refusals[refusal]!(agent);
+        await shareUntil('nowhere', agent, 'swm/share', settings[last]);
+        expect(await publishedReaders(agent), last).toBe(readers[last === 'none' ? 'ownerOnly' : last]);
+      }
+    });
+    it('is everybody when no share of the content names any, as in the version before', async () => {
+      const agent = await publishedFirst(settings.public);
+      await edit(agent, 'new');
+      await shareUntil('nowhere', agent, 'swm/share');
+      expect(await publishedReaders(agent)).toBe(readers.public);
+    });
+  });
+
+  it.each(['a share', 'a refused update'])('is not whom %s named for a version that another node published with other content', async (by) => {
+    for (const first of ['public', 'allowList'] as const) {
+      await store.close(); begin();
+      const agent = await publishedFirst();
+      if (by === 'a share') {
+        await edit(agent, 'new');
+        await shareUntil('nowhere', agent, 'swm/share', settings[first]);
+      } else await refusedUpdate(agent, settings[first]);
+      await confirmedElsewhere(agent);
+      await edit(agent, 'newer', true, by === 'a share' ? 'swm' : 'vm');
+      await shareUntil('nowhere', agent, 'swm/share');
+      expect(await versionOf(agent)).toBe('3');
+      expect(await publishedReaders(agent, 'newer'), first).toBe('nobody');
     }
   });
 
@@ -325,6 +422,33 @@ describe('who may read the private part of a shared version', () => {
     }
   });
 
+  describe('a direct update while a share job of the draft is not finished', () => {
+    const updates: Record<string, (agent: DKGAgent) => Promise<unknown>> = {
+      'with a private part': (agent) => directUpdate(agent, 'sent', settings.public),
+      'without a private part': (agent) => directUpdate(agent, 'sent', settings.public, false),
+    };
+    it.each(Object.keys(updates).flatMap((update) => [true, false].map((hasPrivatePart) => [update, hasPrivatePart] as const)))(
+      'can be repeated later, and the job can be recovered (an update %s, a draft with one: %s)', async (update, hasPrivatePart) => {
+        const agent = await publishedFirst();
+        await edit(agent, 'new', hasPrivatePart);
+        await finalize(agent);
+        const queue = queueOf(agent);
+        const stopped = stops['before its content is shared'](agent);
+        await expect(ways['share-async'](agent)).rejects.toThrow('the store is gone');
+        stopped.mockRestore();
+        const [job] = await queue.list({});
+        expect(job).toMatchObject({ state: 'failed' });
+        await expect(updates[update]!(agent)).rejects.toMatchObject({
+          code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS', retryable: true, message: expect.stringContaining(`dkg ka recover-share-job ${job!.jobId}`) });
+        expect(chain.sent).toBe(1);
+        await queue.recover(job!.jobId);
+        await expect(runNext(agent, queue)).resolves.toMatchObject({ publishReady: true });
+        expect(await versionOf(agent)).toBe('2');
+        // The same update goes through now, and replaces the share that was not published.
+        await expect(updates[update]!(agent)).resolves.toMatchObject({ status: 'confirmed' });
+      });
+  });
+
   it('is passed on to the next version, and not as the operation was announced', async () => {
     const agent = await finalizedDraft();
     await shareUntil('before its content is shared', agent, 'swm/share', settings.public);
@@ -354,17 +478,17 @@ describe('who may read the private part of a shared version', () => {
     const agent = await finalizedDraft();
     await shareUntil('nowhere', agent, way, settings.allowList);
     await expect(ways[way](agent, { accessPolicy: 'allowList' })).rejects.toThrow('allowList policy requires allowedPeers');
-    await expect(ways[way](agent, { accessPolicy: 'public', allowedPeers: ['stranger'] })).rejects.toThrow('allowedPeers requires allowList policy');
+    await expect(ways[way](agent, { accessPolicy: 'public', allowedPeers: ['somebody'] })).rejects.toThrow('allowedPeers requires allowList policy');
     await shareUntil('nowhere', agent, way);
     expect(await publishedReaders(agent)).toBe('friend');
   });
 
   it.each(['a draft', 'an update'])('is nobody whom a refused update named, when the version before has no private part (%s)', async (by) => {
-    const stranger = { accessPolicy: 'allowList', allowedPeers: ['stranger'] } as const;
+    const somebody = { accessPolicy: 'allowList', allowedPeers: ['somebody'] } as const;
     const agent = await publishedFirst();
     await edit(agent, by === 'a draft' ? 'plain' : 'new', by !== 'a draft');
     if (by === 'a draft') await finalize(agent);
-    await refusedUpdate(agent, stranger);
+    await refusedUpdate(agent, somebody);
     if (by === 'a draft') { await shareUntil('nowhere', agent, 'swm/share'); await publish(agent); } else await confirmedUpdate(agent, undefined, false);
     if (by === 'a draft') await edit(agent, 'new');
     await shareUntil('nowhere', agent, 'swm/share');

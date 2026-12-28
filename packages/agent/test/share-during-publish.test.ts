@@ -515,10 +515,10 @@ describe('content that is shared while a publish of the same asset is open', () 
       ] as const)('(%s) has them for its own version, and the draft gets its settings when it is shared', async (accessPolicy, peers, answers) => {
         const { agent, ual, kaId } = await besideDraft('that is finalized');
         await directUpdate(agent, kaId, 'sent', true, { accessPolicy, ...peers } as never);
-        expect([await readBy('friend', ual), await readBy('stranger', ual), await readBy('peer', ual)])
+        expect([await readBy('friend', ual), await readBy('somebody', ual), await readBy('peer', ual)])
           .toEqual([...answers, accessPolicy === 'allowList' ? 'refused' : 'secret sent']);
         await finalize(agent);
-        expect([await readBy('friend', ual), await readBy('stranger', ual)]).toEqual(answers);
+        expect([await readBy('friend', ual), await readBy('somebody', ual)]).toEqual(answers);
       });
 
       it('that is refused before it is sent leaves no settings to the draft that takes the number', async () => {
@@ -527,10 +527,10 @@ describe('content that is shared while a publish of the same asset is open', () 
         await expect(directUpdate(agent, kaId, 'sent', true, { accessPolicy: 'public' })).rejects.toThrow('not enough funds');
         send.mockRestore();
         await finalize(agent);
-        expect(await readBy('stranger', ual)).toBe('refused');
+        expect(await readBy('somebody', ual)).toBe('refused');
         await expectShared(agent, ual, '2');
         await agent.publishFromFinalizedAssertion(contextGraphId, name);
-        expect([await readBy('stranger', ual), await readBy('peer', ual)]).toEqual(['refused', 'secret new']);
+        expect([await readBy('somebody', ual), await readBy('peer', ual)]).toEqual(['refused', 'secret new']);
       });
 
       const settings = {
@@ -539,7 +539,7 @@ describe('content that is shared while a publish of the same asset is open', () 
         public: [{ accessPolicy: 'public' }, ['secret new', 'secret new']],
       } as const;
       const refusals = {
-        'is refused': [[{ accessPolicy: 'public' }], [{ accessPolicy: 'ownerOnly' }], [{ accessPolicy: 'allowList', allowedPeers: ['stranger'] }]],
+        'is refused': [[{ accessPolicy: 'public' }], [{ accessPolicy: 'ownerOnly' }], [{ accessPolicy: 'allowList', allowedPeers: ['somebody'] }]],
         'is refused twice': [[{ accessPolicy: 'ownerOnly' }, { accessPolicy: 'public' }], [{ accessPolicy: 'public' }, { accessPolicy: 'ownerOnly' }]],
         'is confirmed': [[{ accessPolicy: 'public' }], [{ accessPolicy: 'ownerOnly' }]],
       } as const;
@@ -564,7 +564,7 @@ describe('content that is shared while a publish of the same asset is open', () 
               send?.mockRestore();
               await expect(named()).resolves.toMatchObject({ publishReady: true });
               await agent.publishFromFinalizedAssertion(contextGraphId, name);
-              expect([await readBy('friend', ual), await readBy('stranger', ual)], JSON.stringify(updates)).toEqual(answers);
+              expect([await readBy('friend', ual), await readBy('somebody', ual)], JSON.stringify(updates)).toEqual(answers);
             }
           });
         });
@@ -582,7 +582,7 @@ describe('content that is shared while a publish of the same asset is open', () 
         await directUpdate(agent, kaId, 'sent', true, { accessPolicy, ...peers } as never);
         await expectShared(agent, ual, '3');
         await agent.publishFromFinalizedAssertion(contextGraphId, name);
-        expect([await readBy('friend', ual), await readBy('stranger', ual)]).toEqual(answers);
+        expect([await readBy('friend', ual), await readBy('somebody', ual)]).toEqual(answers);
       });
     });
   });
