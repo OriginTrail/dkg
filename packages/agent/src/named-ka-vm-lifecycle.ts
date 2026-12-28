@@ -11,6 +11,7 @@ export type PublishedNamedKaVmLifecycleWriter = (input: PublishedNamedKaVmLifecy
 /**
  * For a store that cannot do it in one step, which can fail after any row. What a retry goes by is written last: the
  * version, then the state. While the record does not name the version, or still has the asset as shared, it is written again.
+ * Between the two steps of the version it names none, but has the UAL of a published asset, so a retry can tell.
  */
 async function applyOrderedReplacements(store: TripleStore, plan: ReturnType<typeof buildNamedKaVmLifecycleMutation>): Promise<void> {
   const { first, version, state } = plan.replacements;

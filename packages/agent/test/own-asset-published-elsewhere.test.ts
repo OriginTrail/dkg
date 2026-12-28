@@ -54,6 +54,11 @@ describe('an own asset that another node publishes', () => {
       getKAContextGraphId: async () => 42n, isContextGraphActiveOnChain: async () => true, getContextGraphAccessPolicy: async () => 0,
       getMerkleRootCount: async () => BigInt(published!.assertionVersion), getLatestMerkleRoot: async () => published!.merkleRoot,
       getLatestMerkleRootAuthor: async () => AUTHOR,
+      readKnowledgeAssetVersionSnapshot: async (
+        knowledgeAssetId: bigint, _options?: { signal?: AbortSignal },
+      ): Promise<{ knowledgeAssetId: bigint; latestRoot: string; rootCount: bigint } | null> => ({
+        knowledgeAssetId, latestRoot: ethers.hexlify(published!.merkleRoot), rootCount: BigInt(published!.assertionVersion),
+      }),
     };
     const agent = stubAgent(store, AUTHOR);
     const publisher = new DKGPublisher({
@@ -125,10 +130,17 @@ describe('an own asset that another node publishes', () => {
     };
     return {
       store, agent, publisher, warnings, seal, share, look, graphOf, lifecycle, syncNew, syncHeld,
+      /** The version `number` of `asset` with the content `text`, stored here and current on the chain. No record names it yet. */
+      publishElsewhere: async (asset: Seal, number: number, text: string): Promise<Seal> => {
+        const scope = createGraphKnowledgeAssetScope(asset.kaUal, number);
+        const merkleRoot = await storeKnowledgeAssetThroughSync({ store, contextGraphId: CG, scope, triples: [REPORT(text)] });
+        published = { ...asset, assertionVersion: String(number), merkleRoot };
+        return published;
+      },
       /** What the chain has as the current version from now on. */
       publishedOnChain: (version: Pick<Seal, 'assertionVersion' | 'merkleRoot'>) => { published = { ...version } as Seal; },
       /** How often the chain is asked for that from now on. */
-      rootReads: () => vi.spyOn(chain, 'getLatestMerkleRoot'),
+      chainReads: () => vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot'),
       create: (name = NAME) => agent.assertion.create(CG, name), reopen: (layer: 'swm' | 'vm') => agent.assertion.pullFrom(CG, NAME, layer),
       history: (name = NAME) => agent.assertion.history(CG, name, { agentAddress: AUTHOR }),
       record: async (): Promise<string[]> => {
@@ -261,7 +273,7 @@ describe('an own asset that another node publishes', () => {
     if (state !== 'published') await node.reopen('swm');
     if (state === 'promoted') await node.share('third');
     const record = await node.record();
-    const reads = node.rootReads();
+    const reads = node.chainReads();
 
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
     await node.syncHeld(first);
@@ -315,29 +327,24 @@ describe('an own asset that another node publishes', () => {
 
   it('asks the chain once for each version that takes the place of another one, and again when that fails', async () => {
     const { node, first } = await shared();
-    const reads = node.rootReads();
+    const reads = node.chainReads();
     const recorded = async (version: Seal) => {
       reads.mockClear();
       await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(version));
       return { version: (await node.history()).vmCurrentAssertion, reads: reads.mock.calls };
     };
-    // Another version, that the author has gone on from with a draft, so nothing but this tells that it is the newer one.
-    const publishElsewhere = async (number: number, text: string) => {
-      const merkleRoot = await storeKnowledgeAssetThroughSync({
-        store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, number), triples: [REPORT(text)],
-      });
-      const version = { ...first, assertionVersion: String(number), merkleRoot };
-      node.publishedOnChain(version);
-      return version;
-    };
+    // The author has gone on with a draft, so nothing but the chain tells which version is the newer one.
     await node.reopen('swm');
-    const one = await publishElsewhere(1, 'elsewhere');
+    const one = await node.publishElsewhere(first, 1, 'elsewhere');
     expect(await recorded(one)).toEqual({ version: root(one), reads: [] });
 
-    const next = await publishElsewhere(2, 'elsewhere, again');
+    const next = await node.publishElsewhere(first, 2, 'elsewhere, again');
     reads.mockRejectedValueOnce(new Error('no endpoint answers'));
     expect(await recorded(next)).toMatchObject({ version: root(one) });
-    expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: no endpoint answers`]);
+    expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: no endpoint answers`]);
+    reads.mockResolvedValueOnce(null);
+    expect(await recorded(next)).toMatchObject({ version: root(one) });
+    expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: the chain did not tell which version is the current one`]);
     // An endpoint that does not answer keeps the asset locked for a limited time only.
     const limit = new AbortController();
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(limit.signal);
@@ -348,13 +355,13 @@ describe('an own asset that another node publishes', () => {
     expect(await recorded(next)).toMatchObject({ version: root(one) });
     expect(timeout.mock.calls).toEqual([[10_000]]);
     timeout.mockRestore();
-    expect(node.warnings.slice(1)).toEqual([`"${NAME}" is not recorded as published yet: no answer in time`]);
+    expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: no answer in time`]);
 
     expect(await recorded(next)).toEqual({ version: root(next), reads: [[first.reservedKaId, { signal: expect.any(AbortSignal) }]] });
     expect(await recorded(next)).toEqual({ version: root(next), reads: [] });
     // An adapter that cannot tell changes nothing.
-    const last = await publishElsewhere(3, 'elsewhere, for the last time');
-    Object.assign(node.agent.chain, { getLatestMerkleRoot: undefined });
+    const last = await node.publishElsewhere(first, 3, 'elsewhere, for the last time');
+    Object.assign(node.agent.chain, { readKnowledgeAssetVersionSnapshot: undefined });
     expect(await recorded(last)).toMatchObject({ version: root(next) });
   });
 
@@ -373,6 +380,83 @@ describe('an own asset that another node publishes', () => {
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
     await node.reopen('vm');
     expect((await node.share('fourth')).assertionVersion).toBe('4');
+  });
+
+  it('waits for a later version that has the content of the one that is still here', async () => {
+    const { node, first } = await shared();
+    await node.syncNew(first, 'first');
+    await node.reopen('vm');
+    const second = await node.share('second');
+    await applyPublishedNamedKaVmLifecycle(node.store, {
+      contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: second.kaUal, merkleRoot: root(second),
+      packedKaId: second.reservedKaId, priorAssertion: root(first),
+    });
+    await node.reopen('swm');
+    const third = { ...first, assertionVersion: '3' };
+    const record = await node.record();
+    // The last one is what a node sees when the chain has replaced the block of the version that is here.
+    for (const onChain of [third, { ...second, assertionVersion: '1' }]) {
+      node.publishedOnChain(onChain);
+      await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+      await node.syncHeld(first);
+      expect(await node.record(), 'only the first version is here').toEqual(record);
+    }
+
+    await node.syncNew(third, 'first');
+    expect(await node.history()).toMatchObject({ state: 'created', vmCurrentAssertion: root(first) });
+    expect(node.warnings).toEqual([]);
+  });
+
+  it('keeps the share of an earlier version whose content is published again, and names that version', async () => {
+    const { node, first } = await shared();
+    await node.store.dropGraph(node.graphOf(first, MemoryLayer.SharedWorkingMemory)); // So only its number tells it apart.
+    const shareRows = async () => (await node.record()).filter(row => /^(state|swmShareComplete) /.test(row));
+    const rows = await shareRows();
+    expect(rows).toHaveLength(2);
+
+    const third = { ...first, assertionVersion: '3' };
+    await node.syncNew(third, 'first');
+    await node.syncHeld(third);
+
+    expect(await node.history()).toMatchObject({ state: 'promoted', vmCurrentAssertion: root(first) });
+    expect(await shareRows()).toEqual(rows);
+    expect(node.warnings).toEqual([]);
+  });
+
+  it('does not take a version for the first one when a store without updates failed between the old root and the new one', async () => {
+    const { node, first } = await shared();
+    await node.reopen('swm');
+    const sync = (version: Seal) => node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(version));
+    const second = await node.publishElsewhere(first, 2, 'second');
+    await sync(second);
+    expect((await node.history()).vmCurrentAssertion).toBe(root(second));
+
+    const third = await node.publishElsewhere(first, 3, 'third');
+    const write = node.agent.publishedNamedKaVmLifecycleWriter;
+    node.agent.publishedNamedKaVmLifecycleWriter = (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) => (
+      applyPublishedNamedKaVmLifecycle(new Proxy(node.store, { get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (typeof value !== 'function') return value;
+        return key !== 'insert' ? value.bind(target) : async (quads: Quad[]) => {
+          if (quads.some(({ subject, predicate }) => subject === node.lifecycle && predicate === `${DKG}vmCurrentAssertion`)) throw new Error('store is busy');
+          return target.insert(quads);
+        };
+      } }), input));
+    await sync(third);
+    expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: store is busy`]);
+    expect((await node.history()).vmCurrentAssertion).toBeUndefined();
+    node.agent.publishedNamedKaVmLifecycleWriter = write;
+
+    node.publishedOnChain({ assertionVersion: '4', merkleRoot: ethers.getBytes(`0x${'44'.repeat(32)}`) });
+    const record = await node.record();
+    await sync(third);
+    await node.syncHeld(third);
+    expect(await node.record(), 'the chain has gone on, and the fourth version is not here').toEqual(record);
+
+    await sync(await node.publishElsewhere(first, 4, 'fourth'));
+    expect((await node.history()).vmCurrentAssertion).toMatch(/^[0-9a-f]{64}$/);
+    expect((await node.share('next')).assertionVersion).toBe('5');
+    expect(node.warnings).toEqual([]);
   });
 
   it.each(['', ', and a write that stopped halfway left its record as published too'])(

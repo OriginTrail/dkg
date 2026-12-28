@@ -6,7 +6,7 @@ import {
   createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, parseAssertionSealQuads, type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import {
-  SWM_SHARE_COMPLETE_PRED, assertionLifecycleWriteLockKey, isVmPublishRunning, readAssertionLifecycleRecord,
+  SWM_SHARE_COMPLETE_PRED, VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, isVmPublishRunning, readAssertionLifecycleRecord,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope, withKeyedLocks,
 } from '@origintrail-official/dkg-publisher';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
@@ -47,7 +47,7 @@ export async function finishConfirmedPublish(
  * Bring the author's record up to date with a publish that another node sent, once its version is confirmed here. An
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
- * When the record names another version already, that happens only if the chain has this one as the current one.
+ * When the record names another version already, or did, that happens only if the chain has this one as the current one.
  * A publish that runs on this node records its own result, and must not find the lock taken for this: the asset is left
  * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also
  * records its result, as long as its transaction can still be mined: it has more to do than this. When it was not that
@@ -55,7 +55,7 @@ export async function finishConfirmedPublish(
  */
 export async function recordPublishElsewhere(
   host: PublishHost & {
-    readonly publisher: object; readonly chain: Pick<ChainAdapter, 'getLatestMerkleRoot'>;
+    readonly publisher: object; readonly chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>;
     leaveToPublish(runsUnder: string): void; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
   }, asset: NamedAsset,
 ): Promise<void> {
@@ -73,24 +73,29 @@ export async function recordPublishElsewhere(
     if (!confirmed) return;
     const { publishedUal } = confirmed.version;
     if (await host.isPublishOpen(publishedUal, () => host.leaveToPublish(publishedUal))) return;
-    if ((confirmed.isNamed && !confirmed.isShare) || !await isNewest(host.chain, confirmed.version)) return;
+    if (confirmed.isNamed && !confirmed.isShare) return;
+    if (confirmed.mayBePast && !await isNewest(host.chain, confirmed.version)) return;
     if (confirmed.isShare) await markAsPublished(host, asset, confirmed.version);
     else await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
   });
 }
 
 /** Whoever wants to change the asset waits for its lock meanwhile. */
-const CURRENT_ROOT_TIMEOUT_MS = 10_000;
+const CURRENT_VERSION_TIMEOUT_MS = 10_000;
 
 /**
- * Whether no later version than this one is known. The record names the root of what is published, but not its number,
- * and the store can still have a version from before that. So the chain decides between two, and without its answer the
- * record stays as it is until the next sync.
+ * Whether the chain has this version as the current one. The record names the root of what is published, but not its
+ * number, and the store can still have a version from before that. So the chain decides between two, and without its
+ * answer the record stays as it is until the next sync. It takes the number and the root of one and the same view: a
+ * later version can have the content of an earlier one again.
  */
-async function isNewest(chain: Pick<ChainAdapter, 'getLatestMerkleRoot'>, version: ConfirmedVersion): Promise<boolean> {
-  if (version.priorAssertion === undefined) return true;
-  const current = await chain.getLatestMerkleRoot?.(version.packedKaId, { signal: AbortSignal.timeout(CURRENT_ROOT_TIMEOUT_MS) });
-  return current !== undefined && bareRoot(ethers.hexlify(current)) === bareRoot(version.merkleRoot);
+async function isNewest(
+  chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>, { packedKaId, merkleRoot, scope }: ConfirmedVersion,
+): Promise<boolean> {
+  if (!chain.readKnowledgeAssetVersionSnapshot) return false;
+  const current = await chain.readKnowledgeAssetVersionSnapshot(packedKaId, { signal: AbortSignal.timeout(CURRENT_VERSION_TIMEOUT_MS) });
+  if (!current) throw new Error('the chain did not tell which version is the current one');
+  return current.rootCount === BigInt(scope.assertionVersion) && bareRoot(current.latestRoot) === bareRoot(merkleRoot);
 }
 
 /** Not while the shared copy is there: whoever clears it away comes back to the asset. */
@@ -118,11 +123,21 @@ type ConfirmedVersion = PublishedNamedKaVmLifecycleInput & {
 async function readRecord(store: TripleStore, { contextGraphId, name, agentAddress, subGraphName }: NamedAsset) {
   const { bindings, reservedUal } = await readAssertionLifecycleRecord(store, contextGraphId, agentAddress, name, subGraphName);
   const states = new Set(bindings.filter(({ p }) => p === 'http://dkg.io/ontology/state').map(({ o }) => stripLifecycleLiteral(o)));
+  const published = bindings.filter(({ p }) => p === VM_CURRENT_ASSERTION_PRED).map(({ o }) => bareRoot(stripLifecycleLiteral(o)));
   return {
     reservedUal,
     /** The asset counts as shared, also when a store that takes the rows one by one stopped before it removed that state. */
     isShared: states.has('promoted') && [...states].every(state => state === 'promoted' || state === 'published'),
     isPublished: states.size === 1 && states.has('published'),
+    /** The root of the published version that it names, when that is just one. */
+    publishedRoot: published.length === 1 ? published[0] : undefined,
+    /**
+     * Whether it names another published version than the one with this root, or did: a store that takes the rows one by
+     * one removes the old root before it writes the new one, and can stop between the two. The UAL is there by then.
+     */
+    mayNameOther: (root: string): boolean => (
+      published.length > 0 ? published.some(named => named !== root) : bindings.some(({ p }) => p === 'http://dkg.io/ontology/publishedUal')
+    ),
     /** The value of a field that has just one. */
     only: (field: string): string | undefined => {
       const rows = bindings.filter(row => row.p === `http://dkg.io/ontology/${field}`);
@@ -141,6 +156,8 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   readonly isShare: boolean;
   /** The record names this version as published, or a later one that was sealed here. */
   readonly isNamed: boolean;
+  /** The record names another version as published, or did, and nothing here tells which of the two is the later one. */
+  readonly mayBePast: boolean;
 } | undefined> {
   const { contextGraphId, name, agentAddress, subGraphName } = asset;
   const { reservedUal } = record;
@@ -152,7 +169,7 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   const scope = createGraphKnowledgeAssetScope(reservedUal, confirmed.envelope.assertionVersion);
 
   const bare = bareRoot(root)!;
-  const before = bareRoot(record.only('vmCurrentAssertion'));
+  const before = record.publishedRoot;
   // The number is that of the version that was sealed last. For an asset that counts as published this is the published
   // one. Otherwise it can be a draft that was given up, and says nothing.
   const isPast = record.isPublished && Number(record.only('assertionVersion')) > Number(scope.assertionVersion);
@@ -163,6 +180,7 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
     },
     isShare: record.isShared && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
     isNamed: before === bare || isPast,
+    mayBePast: record.mayNameOther(bare),
   };
 }
 
