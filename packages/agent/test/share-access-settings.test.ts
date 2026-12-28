@@ -1,6 +1,6 @@
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { MemoryLayer, TypedEventBus, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, decodeAccessResponse, ed25519Sign, encodeAccessRequest, generateEd25519Keypair, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
-import { AccessHandler, TripleStoreAsyncPromoteQueue, generateGraphKnowledgeAssetMetadata, generateSubGraphRegistration, type UpdateOptions } from '@origintrail-official/dkg-publisher';
+import { AccessHandler, TripleStoreAsyncPromoteQueue, generateGraphKnowledgeAssetMetadata, generateSubGraphRegistration, type PromoteAttemptError, type UpdateOptions } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -447,6 +447,75 @@ describe('who may read the private part of a shared version', () => {
         // The same update goes through now, and replaces the share that was not published.
         await expect(updates[update]!(agent)).resolves.toMatchObject({ status: 'confirmed' });
       });
+
+    /** One attempt of the only job. Its failure is a final one unless `failure` says how the worker classifies it. */
+    async function attempt(agent: DKGAgent, queue: TripleStoreAsyncPromoteQueue, failure?: Pick<PromoteAttemptError, 'classification' | 'retryable'>) {
+      const claimed = (await queue.claimNext('worker'))!;
+      const token = claimed.lease!.claimToken;
+      const authority = queue.createExecutionAuthority(claimed.jobId, token, () => {});
+      const { job } = await agent.assertion.prepareQueuedShare(claimed, authority);
+      await queue.recordCommitMarker(job.jobId, token, 'promoteStarted');
+      const error: unknown = await agent.assertion.promote(contextGraphId, name, { agentAddress: wallet.address, authorAgentAddress: wallet.address,
+        recoveryBinding: job.request.recoveryBinding!, executionAuthority: authority }).then(() => undefined, (reason) => reason);
+      if (error) await queue.fail(job.jobId, token, { message: String(error), classification: 'fatal', retryable: false, ...failure, recordedAt: Date.now() });
+      else {
+        await queue.recordCommitMarker(job.jobId, token, 'swmInserted');
+        await queue.succeed(job.jobId, token, { promotedCount: 1 } as never);
+      }
+      return (await queue.getStatus(job.jobId))!;
+    }
+    const share = { contextGraphId, assertionName: name, entities: 'all', agentAddress: wallet.address, authorAgentAddress: wallet.address } as const;
+
+    it.each([true, false])('waits only for the usual attempts of a job whose curator does not answer (a draft with a private part: %s)', async (hasPrivatePart) => {
+      const agent = await publishedFirst();
+      await edit(agent, 'new', hasPrivatePart);
+      await finalize(agent);
+      let now = Date.now();
+      const queue = new TripleStoreAsyncPromoteQueue(store, { now: () => now });
+      Object.defineProperty(agent, 'promoteQueue', { value: queue, configurable: true });
+      const curator = vi.spyOn(agent as any, 'buildCuratorAckConfirmer').mockResolvedValue(async () => ({ applied: false }));
+      const waiting = { classification: 'transient', retryable: true } as const;
+      const jobId = await queue.enqueue(share);
+      const { maxRetries } = (await queue.getStatus(jobId))!.attempt;
+      for (let count = 1; count <= maxRetries; count++, now += 3_600_000) {
+        expect(await attempt(agent, queue, waiting)).toMatchObject({ state: 'failed_retrying', attempt: { count } });
+        if (count < maxRetries) await expect(directUpdate(agent, 'sent')).rejects.toMatchObject({ code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS', retryable: true });
+      }
+      await expect(directUpdate(agent, 'sent')).resolves.toMatchObject({ status: 'confirmed' });
+      if (hasPrivatePart) {
+        // The private part under its number is the update's now.
+        expect(await attempt(agent, queue)).toMatchObject({ state: 'failed', attempt: { lastError: { classification: 'fatal' } } });
+        const retirable = await queue.retireFailedJob(jobId);
+        if (retirable.outcome !== 'eligible') throw new Error(retirable.outcome);
+        expect(await queue.retireFailedJob(jobId, { expectedJobSha256: retirable.jobSha256, acceptUnknownEffects: true })).toMatchObject({ outcome: 'retired' });
+        curator.mockRestore();
+      } else {
+        expect(await attempt(agent, queue, waiting)).toMatchObject({ state: 'failed_retrying' });
+        now += 3_600_000;
+        curator.mockRestore();
+        expect(await attempt(agent, queue)).toMatchObject({ state: 'succeeded' });
+        // The draft is shared under the number that the update has.
+        await expect(agent.publishFromFinalizedAssertion(contextGraphId, name)).rejects.toThrow('re-open the shared content with layer "swm"');
+        await edit(agent, 'newer', false, 'swm');
+      }
+      await shareUntil('nowhere', agent, 'swm/share');
+      expect(await versionOf(agent)).toBe('3');
+      await publish(agent);
+    });
+
+    it('does not wait for a job whose share is too large', async () => {
+      const agent = await finalizedDraft();
+      const queue = queueOf(agent);
+      const jobId = await queue.enqueue(share);
+      const stopped = stops['before its content is shared'](agent);
+      expect(await attempt(agent, queue, { classification: 'cap_exceeded', retryable: false })).toMatchObject({ state: 'failed' });
+      stopped.mockRestore();
+      expect(await queue.retireFailedJob(jobId)).toEqual({ outcome: 'ineligible' });
+      await expect(directUpdate(agent, 'sent')).resolves.toMatchObject({ status: 'confirmed' });
+      await queue.recover(jobId);
+      expect(await attempt(agent, queue)).toMatchObject({ state: 'failed', attempt: { lastError: { classification: 'fatal' } } });
+      expect(await queue.retireFailedJob(jobId)).toMatchObject({ outcome: 'eligible' });
+    });
   });
 
   it('is passed on to the next version, and not as the operation was announced', async () => {
