@@ -1,29 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createOperationContext } from '@origintrail-official/dkg-core';
 import { hasOpenQueuedTransaction } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from './dkg-agent.js';
-import { bareRoot, isPublishRunning, readOtherPublishes } from './late-publish-record.js';
+import { bareRoot, publishRunsSince, readOtherPublishes } from './late-publish-record.js';
 import type { VmRefreshDue } from './vm-refresh.js';
+
+/** A publish that has run for this long hangs: each of its waits is a matter of minutes. */
+const LONGEST_PUBLISH_MS = 2 * 60 * 60_000;
 
 /**
  * How many attempts of a refresh leave a sent transaction to the lane that records it: at the retry times of the
- * queue, a quarter of an hour after the event. That lane asks about it every minute. One that it still could not
+ * queue, until 25 minutes after the first one. That lane asks about it every minute. One that it still could not
  * record by then may lack the content, and the refresh is what brings it.
  */
 const ATTEMPTS_LEFT_TO_THE_RECORD = 5;
 
+/** Whether this node publishes the asset right now, unless that publish hangs. */
+export function isOwnPublishRunning(agent: DKGAgent, kaUal: string): boolean {
+  const sinceMs = publishRunsSince(agent, kaUal);
+  return sinceMs !== undefined && Date.now() - sinceMs < LONGEST_PUBLISH_MS;
+}
+
 /**
- * Whether this node itself brings the version that a refresh is after, and has not recorded it yet.
+ * What a refresh waits for when this node itself brings the version that it is after, and has not recorded it yet.
+ * Undefined when it waits for nothing.
  *
  * The own write carries what no other copy has: the transaction, and who may read the private part. It leaves out a
  * version that is here already from a later block, so the refresh must not come first. While the update runs, that
- * holds for as long as it takes. Without a staged version there is no own update, and nothing is read.
+ * holds for up to two hours. Without a staged version there is no own update, and nothing is read.
  */
-export async function isOwnUpdateOpen(agent: DKGAgent, target: VmRefreshDue, isStaged: boolean): Promise<boolean> {
+export async function openOwnUpdate(agent: DKGAgent, target: VmRefreshDue, isStaged: boolean): Promise<string | undefined> {
   const { localCgId: contextGraphId, ual: kaUal, merkleRoot, failures } = target;
-  if (isPublishRunning(agent, kaUal)) return true;
-  if (!isStaged || failures >= ATTEMPTS_LEFT_TO_THE_RECORD) return false;
+  const sinceMs = publishRunsSince(agent, kaUal);
+  if (sinceMs !== undefined) {
+    const minutes = Math.floor((Date.now() - sinceMs) / 60_000);
+    if (isOwnPublishRunning(agent, kaUal)) return `its publish, which has run for ${minutes} min (at most ${LONGEST_PUBLISH_MS / 60_000})`;
+    agent['log'].warn(createOperationContext('system'), `VM refresh of ${kaUal} in "${contextGraphId}" no longer waits for this node's own publish, which has run for ${minutes} min`);
+    return undefined;
+  }
+  if (!isStaged || failures >= ATTEMPTS_LEFT_TO_THE_RECORD) return undefined;
   const { isRunning, sent } = await readOtherPublishes(agent, kaUal);
-  return isRunning
-    || sent.some(({ request }) => bareRoot(request.sealMerkleRoot) === bareRoot(merkleRoot))
-    || hasOpenQueuedTransaction(agent.store, { contextGraphId, kaUal, merkleRoot });
+  if (isRunning) return 'its publish, which has just begun';
+  if (sent.some(({ request }) => bareRoot(request.sealMerkleRoot) === bareRoot(merkleRoot))) return 'the record of its sent transaction';
+  return await hasOpenQueuedTransaction(agent.store, { contextGraphId, kaUal, merkleRoot }) ? 'its queued job, whose transaction is open' : undefined;
 }

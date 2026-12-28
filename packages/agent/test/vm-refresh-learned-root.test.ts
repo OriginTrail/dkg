@@ -330,7 +330,7 @@ describe('a refresh beside an update that this node publishes itself', () => {
     expect([await own.copy(), own.node.vmRefreshQueue.size, own.fetches.mock.calls.length]).toEqual([[2, TX], 0, 0]);
   });
 
-  it('leaves a sent transaction to the lane that records it for a quarter of an hour, then brings the version itself', async () => {
+  it('leaves a sent transaction to the lane that records it for 25 minutes, then brings the version itself', async () => {
     const own = await ownUpdate(async () => {}, true);
     await expect(own.send()).rejects.toMatchObject({ txHash: TX });
     await own.event(2, 101);
@@ -340,6 +340,34 @@ describe('a refresh beside an update that this node publishes itself', () => {
     }
     await own.after(961);
     expect((await own.copy())![0]).toBe(2);
+  });
+
+  it('waits two hours for a publish that hangs, says so, and then brings the version', async () => {
+    const { node, state, store, answers, sends, event, held, lines } = await startMember();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await store(1);
+    let end = () => {};
+    const hanging = runQueuedPublish(node as DKGAgent, ual, () => new Promise<void>((resolve) => { end = resolve; }));
+    answers.splice(0, 1, sends(2));
+    Object.assign(state, { onChain: 2, head: 101, viewBlock: 101 });
+    const start = Date.now();
+    const warn = vi.spyOn(node.log, 'warn');
+    await event(2, 101);
+    for (let minute = 1; minute < 120; minute += 1) {
+      vi.setSystemTime(start + minute * 60_000);
+      node.startVmRefreshWorker(CG, CG, () => true);
+      await node.vmRefreshWorkers.get(CG);
+    }
+    expect(await held()).toBe(1);
+    expect(lines('waits for its publish, which has run for')[0]).toContain('which has run for 1 min (at most 120)');
+    expect(warn).not.toHaveBeenCalled();
+    vi.setSystemTime(start + 131 * 60_000);
+    node.startVmRefreshWorker(CG, CG, () => true);
+    await node.vmRefreshWorkers.get(CG);
+    expect(await held()).toBe(2);
+    expect(warn.mock.calls.map((call: unknown[]) => call[1])).toEqual([expect.stringContaining("no longer waits for this node's own publish, which has run for 131 min")]);
+    end();
+    await hanging;
   });
 
   it('gives way when the update starts while the refresh is under way', async () => {

@@ -1201,7 +1201,7 @@ export class DKGAgentBase {
    * Delay before refreshing a copy whose workspace already stages a newer
    * version: mostly another lane promotes it within seconds, and nothing is left
    * to do. It protects nothing: this node's own update is left alone while it is
-   * open (`isOwnUpdateOpen`), and a core's StorageACK pending-update lane writes
+   * open (`openOwnUpdate`), and a core's StorageACK pending-update lane writes
    * the same chain-verified version under the same lock, whichever comes first.
    */
   static readonly VM_REFRESH_STAGED_GRACE_MS = 10_000;
