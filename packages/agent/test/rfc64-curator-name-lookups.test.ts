@@ -35,7 +35,7 @@ describe('the checks of a member around the catalog messages of a private graph 
     const { resolveLocalAgentAddress } = agent.rfc64CatalogAccessAuthorityV1() as {
       resolveLocalAgentAddress(contextGraphId: string): Promise<string | null>;
     };
-    chain.register(nameHash, NEW_OWNER);
+    chain.register(nameHash, CURATOR, [CURATOR]);
     // Until the next pass: the approved curator's node as before, and nobody else.
     for (let second = 0; second < 5; second += 1) {
       chain.pass(1);
@@ -103,12 +103,12 @@ it('asks the chain itself for the own membership outside of the messages, and fo
   chain.pass(1);
   expect(await agent.hasRfc64VerifiedPrivateMembershipV1(GRAPH)).toBe(true);
   expect(await agent.resolveRfc64VerifiedPrivateRosterV1(GRAPH)).toEqual([CURATOR, MEMBER]);
-  chain.register(nameHash, NEW_OWNER);
+  chain.register(nameHash, CURATOR, [CURATOR]);
   // The index has not seen the registration yet, so only the messages still go by the old answer.
   expect(await message()).toBe(true);
   expect(await agent.hasRfc64VerifiedPrivateMembershipV1(GRAPH)).toBe(false);
   expect(await agent.resolveRfc64CatalogLocalAgentAddressV1(GRAPH)).toBeNull();
-  expect(await agent.resolveRfc64VerifiedPrivateRosterV1(GRAPH)).toEqual([NEW_OWNER]);
+  expect(await agent.resolveRfc64VerifiedPrivateRosterV1(GRAPH)).toEqual([CURATOR]);
 
   const adopted = vi.fn((snapshot: unknown) => snapshot);
   vi.spyOn(agent as unknown as { rfc64PublicCatalogServiceV1: unknown }, 'rfc64PublicCatalogServiceV1', 'get').mockReturnValue({
@@ -119,6 +119,6 @@ it('asks the chain itself for the own membership outside of the messages, and fo
   await agent.reconcileRfc64CatalogAccessAuthorityV1(GRAPH);
   expect(roster.mock.calls).toEqual([[GRAPH]]);
   expect(adopted).toHaveBeenCalledWith(expect.objectContaining({
-    roster: expect.objectContaining({ members: [{ agentAddress: NEW_OWNER, roles: ['holder', 'provider'] }] }),
+    roster: expect.objectContaining({ members: [{ agentAddress: CURATOR, roles: ['holder', 'provider'] }] }),
   }));
 });
