@@ -57,8 +57,11 @@ export function asAbortError(reason: unknown): Error {
   return err;
 }
 
-/** With `peerMayReset` (it has read a refusal), a reset by the peer is as good an end as a close. */
-export async function closeDuplexStream(stream: Stream, signal: AbortSignal, peerMayReset = false): Promise<void> {
+/** What a handler can say about the end of its stream: the peer needs nothing more and may reset it. */
+export type DuplexStreamEnd = void | 'allow-peer-reset';
+
+/** Ends this side and waits for the peer's end. A reset by the peer is a failure unless `end` allows it. */
+export async function closeDuplexStream(stream: Stream, signal: AbortSignal, end?: DuplexStreamEnd): Promise<void> {
   // close() flushes and half-closes only the writable end. Wait for the
   // peer's half-close too: resetting immediately could discard final bytes
   // already handed to the transport but not yet consumed by the peer.
@@ -66,7 +69,7 @@ export async function closeDuplexStream(stream: Stream, signal: AbortSignal, pee
   let onAbort!: () => void;
   const settled = new Promise<void>((resolve, reject) => {
     // Only the peer itself leaves the stream 'reset'. After a failure on this side it is 'aborted'.
-    onClose = () => stream.status === 'closed' || (peerMayReset && stream.status === 'reset')
+    onClose = () => stream.status === 'closed' || (end === 'allow-peer-reset' && stream.status === 'reset')
       ? resolve() : reject(new Error('Duplex stream closed before settlement'));
     onAbort = () => reject(asAbortError(signal.reason));
     stream.addEventListener('close', onClose, { once: true });

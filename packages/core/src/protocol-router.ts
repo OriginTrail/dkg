@@ -13,7 +13,7 @@ import {
 } from './message-stream-pool.js';
 import { withSpan, getMetrics } from './telemetry-api.js';
 import { RelayOnlyPeerMemory } from './relay-only-peer-memory.js';
-import { asAbortError, boundDuplexStreamBuffers, closeDuplexStream, notifyInboundFailure, notifyInboundOpen,
+import { asAbortError, boundDuplexStreamBuffers, closeDuplexStream, notifyInboundFailure, notifyInboundOpen, type DuplexStreamEnd,
   validateDuplexStreamOptions, type InboundDuplexDiagnostics, type InboundDuplexStage } from './duplex-stream-support.js';
 
 type AbortableByteStream = Stream | (AsyncIterable<Uint8Array> & { abort(reason?: unknown): void });
@@ -780,16 +780,16 @@ export class ProtocolRouter {
   }
 
   /**
-   * Read a bounded request, then retain its continuation for duplex work. A
-   * handler that ended with a refusal says so: once the peer has read it, it
-   * may reset the stream instead of closing it, and that is no failure.
+   * Read a bounded request, then retain its continuation for duplex work. The
+   * handler can allow the peer to reset the stream at the end. By default it
+   * has to close it, and a reset is reported.
    */
   registerDuplexStream<T>(
     protocolId: string,
     readRequest: (stream: Stream, signal: AbortSignal) => Promise<DuplexStreamRequest<T>>,
     handler: (request: DuplexStreamRequest<T> & {
       peerId: string; stream: Stream; signal: AbortSignal;
-    }) => Promise<void | 'refused'>,
+    }) => Promise<DuplexStreamEnd>,
     options: DuplexStreamOptions & { maxRequestBytes: number },
   ): void {
     validateDuplexStreamOptions(options, this.maxReadBytes);
@@ -818,11 +818,11 @@ export class ProtocolRouter {
         await this.requirePeerAccepted(peerId, protocolId, 'inbound', { signal, timeoutMs: options.timeoutMs });
         if (signal.aborted) throw asAbortError(signal.reason);
         stage = 'handler';
-        const ended = await handler({ ...request, peerId, stream, signal });
+        const end = await handler({ ...request, peerId, stream, signal });
         if (signal.aborted) throw asAbortError(signal.reason);
         stage = 'close';
         stream.removeEventListener('close', onClose);
-        await closeDuplexStream(stream, signal, ended === 'refused');
+        await closeDuplexStream(stream, signal, end);
       } catch (error) {
         // Do not log authenticated request bytes, metadata, URLs or tokens.
         notifyInboundFailure(options, peerId, stage, error, signal);

@@ -169,10 +169,10 @@ describe('scoped duplex ownership', () => {
   });
 
   it.each([
-    // Once a peer has read a refusal, it has no reason to wait for the orderly end.
-    ['refused', 'reset', []], ['refused', 'closed', []], ['refused', 'aborted', ['close']], ['refused', 'unsent', ['close']],
+    ['allow-peer-reset', 'reset', []], ['allow-peer-reset', 'closed', []],
+    ['allow-peer-reset', 'aborted', ['close']], ['allow-peer-reset', 'unsent', ['close']],
     [undefined, 'closed', []], [undefined, 'reset', ['close']], [undefined, 'aborted', ['close']],
-  ] as const)('after a handler that ended as %s, reports a stream that ends %s at %j', async (ended, status, reported) => {
+  ] as const)('after a handler that returns %s, reports a stream that ends %s at %j', async (end, status, reported) => {
     const f = fixture();
     const onInboundFailure = vi.fn();
     f.stream.close = async () => {
@@ -180,7 +180,7 @@ describe('scoped duplex ownership', () => {
       setImmediate(() => { f.stream.status = status; f.stream.dispatchEvent(new Event('close')); });
     };
     f.router.registerDuplexStream(PROTOCOL,
-      async () => ({ requestData: REQUEST, continuation: undefined }), async () => ended,
+      async () => ({ requestData: REQUEST, continuation: undefined }), async () => end,
       { ...OPTIONS, maxRequestBytes: 10, onInboundFailure });
     const inbound = f.handle.mock.calls[0]![1] as (stream: Stream, connection: ReturnType<typeof f.connection>) => Promise<void>;
     await inbound(f.stream as unknown as Stream, f.connection());
