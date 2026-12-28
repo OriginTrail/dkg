@@ -4,8 +4,8 @@
 // looks a request up here before it hands the request on. A route without a
 // row is served to callers who administer the node, and to nobody else, so a
 // new route needs its row here (test/route-access.test.ts names a missing one).
-// Route plugins, which the operator installs, answer paths of their own and
-// check their callers themselves.
+// The same holds for a route plugin: it declares the routes that others than
+// the operator may call (`RoutePlugin.routes` in plugin-api.ts).
 //
 // A row is the first decision about a caller. Which graph, asset, job or
 // message a caller may see or change stays with the route itself.
@@ -438,37 +438,77 @@ export const ROUTE_ACCESS: readonly RouteAccessRow[] = Object.freeze([
   ], MARKETPLACE_CODE),
 ]);
 
+type RowOf = (method: string | undefined, path: string) => RouteAccessRow | undefined;
 interface PathPattern { readonly segments: readonly string[]; readonly open: boolean; readonly row: RouteAccessRow }
-
-const exactRows = new Map<string, RouteAccessRow>();
-const patternRows = new Map<string, PathPattern[]>();
-for (const row of ROUTE_ACCESS) {
-  for (const method of row.methods.split(' ')) {
-    if (!/[:*]/.test(row.path)) {
-      exactRows.set(`${method} ${row.path}`, row);
-      continue;
-    }
-    const open = row.path.endsWith('/*');
-    const segments = (open ? row.path.slice(0, -2) : row.path).split('/');
-    const patterns = patternRows.get(method) ?? [];
-    patterns.push({ segments, open, row });
-    patternRows.set(method, patterns);
-  }
-}
 
 function fits({ segments, open }: PathPattern, asked: readonly string[]): boolean {
   if (open ? asked.length <= segments.length : asked.length !== segments.length) return false;
   return segments.every((segment, i) => (segment.startsWith(':') ? asked[i] !== '' : segment === asked[i]));
 }
 
+/** The look-up of a table's rows, by method and path. */
+function tableOf(table: readonly RouteAccessRow[]): RowOf {
+  const exact = new Map<string, RouteAccessRow>();
+  const byMethod = new Map<string, PathPattern[]>();
+  for (const row of table) {
+    for (const method of row.methods.split(' ')) {
+      if (!/[:*]/.test(row.path)) {
+        exact.set(`${method} ${row.path}`, row);
+        continue;
+      }
+      const open = row.path.endsWith('/*');
+      const segments = (open ? row.path.slice(0, -2) : row.path).split('/');
+      byMethod.set(method, [...(byMethod.get(method) ?? []), { segments, open, row }]);
+    }
+  }
+  return (method, path) => {
+    const row = exact.get(`${method} ${path}`);
+    if (row) return row;
+    const patterns = byMethod.get(method ?? '');
+    if (!patterns) return undefined;
+    const asked = path.split('/');
+    return patterns.find((pattern) => fits(pattern, asked))?.row;
+  };
+}
+
 /** The row of a request's route, or `undefined` for a route that has none. */
-export function routeAccessRow(method: string | undefined, path: string): RouteAccessRow | undefined {
-  const exact = exactRows.get(`${method} ${path}`);
-  if (exact) return exact;
-  const patterns = patternRows.get(method ?? '');
-  if (!patterns) return undefined;
-  const asked = path.split('/');
-  return patterns.find((pattern) => fits(pattern, asked))?.row;
+export const routeAccessRow: RowOf = tableOf(ROUTE_ACCESS);
+
+/**
+ * A route that a plugin opens to callers other than the node operator. The plugin's handler makes
+ * the finer decision, as `RouteAccess` says; a path it does not declare is for the operator.
+ */
+export interface PluginRouteAccess {
+  /** One method, or several with a space between them. */
+  readonly methods: string;
+  /** `:name` stands for one segment, a `*` at the end for one or more. */
+  readonly path: string;
+  readonly access: 'token' | 'graphRead' | 'owner';
+}
+
+const PLUGIN_ACCESS: ReadonlySet<unknown> = new Set<PluginRouteAccess['access']>(['token', 'graphRead', 'owner']);
+
+/** Whether a plugin's `routes` can be read as rows; a plugin that declares anything else declares nothing. */
+export function arePluginRoutes(value: unknown): value is readonly PluginRouteAccess[] {
+  return Array.isArray(value) && value.length > 0 && value.every((row: Partial<PluginRouteAccess> | null) => (
+    typeof row?.methods === 'string' && typeof row.path === 'string' && row.path.startsWith('/') && PLUGIN_ACCESS.has(row.access)));
+}
+
+const pluginTables = new WeakMap<object, RowOf>();
+
+/** Whether a plugin answers this caller: the node operator on every path, others on the routes it declares. */
+export function pluginAnswers(
+  plugin: { readonly routes?: readonly PluginRouteAccess[] },
+  authentication: AllowedHttpAuthentication,
+  method: string | undefined,
+  path: string,
+): boolean {
+  if (canAdministerNode(authentication)) return true;
+  const { routes } = plugin;
+  if (!arePluginRoutes(routes)) return false;
+  let rowOf = pluginTables.get(routes);
+  if (!rowOf) pluginTables.set(routes, rowOf = tableOf(routes));
+  return rowOf(method, path) !== undefined;
 }
 
 /** Whether the daemon's own routes answer this caller: a route without a row is for the node operator. */

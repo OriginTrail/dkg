@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { isPublicPath, type AllowedHttpAuthentication } from '../src/auth.js';
 import { dispatchDaemonRequest } from '../src/daemon/dispatch-daemon-request.js';
 import type { HandleRequestInput } from '../src/daemon/handle-request.js';
-import { ROUTE_ACCESS, admitRoute, hasRouteFor, routeAccessRow } from '../src/daemon/route-access.js';
+import { ROUTE_ACCESS, admitRoute, arePluginRoutes, hasRouteFor, routeAccessRow, type PluginRouteAccess } from '../src/daemon/route-access.js';
 import { isMarketplaceGatewayRoute } from '../src/daemon/routes/marketplace-gateway-paths.js';
 import { routeSourceFiles, routesOf, type FoundRoute } from './_helpers/daemon-routes.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -146,7 +146,7 @@ describe('a route without a row', () => {
   // The daemon answers GET here with 405, and the table lists POST alone.
   const PATH = '/api/entities/search';
 
-  async function dispatch(authentication: AllowedHttpAuthentication, method: string, path: string, plugin?: () => void) {
+  async function dispatch(authentication: AllowedHttpAuthentication, method: string, path: string, plugin?: { handle: () => void; routes?: readonly PluginRouteAccess[] }) {
     const res = fakeRes();
     const dashDb = { getOperations: vi.fn() };
     await dispatchDaemonRequest({
@@ -154,7 +154,7 @@ describe('a route without a row', () => {
       res, authentication, dashDb,
       agent: { resolveAgentAddress: () => ADDRESS },
       memoryManager: { forAgent: () => undefined }, publisherState: {},
-      routePlugins: plugin ? [{ name: 'test', handle: (ctx: { res: typeof res }) => { plugin(); ctx.res.writeHead(200); ctx.res.end('{"plugin":true}'); } }] : [],
+      routePlugins: plugin ? [{ name: 'test', routes: plugin.routes, handle: (ctx: { res: typeof res }) => { plugin.handle(); ctx.res.writeHead(200); ctx.res.end('{"plugin":true}'); } }] : [],
     } as unknown as HandleRequestInput, { url: new URL(`http://127.0.0.1${path}`), staticDir: '/nonexistent' });
     return { status: res.statusCode, body: res.body };
   }
@@ -168,10 +168,40 @@ describe('a route without a row', () => {
     expect(await dispatch(authentication, 'GET', PATH)).toEqual({ status: 405, body: { code: 'METHOD_NOT_ALLOWED' } });
   });
 
-  it('is served to an agent by a route plugin', async () => {
-    const plugin = vi.fn();
-    expect(await dispatch(AGENT, 'GET', '/api/of-a-plugin', plugin)).toEqual({ status: 200, body: { plugin: true } });
-    expect(plugin).toHaveBeenCalledTimes(1);
+  describe('of a route plugin', () => {
+    const routes = [
+      { methods: 'GET', path: '/my-fork/items', access: 'token' },
+      { methods: 'GET PUT', path: '/my-fork/items/:id', access: 'owner' },
+    ] as const;
+    const NOT_THERE = { status: 404, body: { error: 'Not found' } };
+    const SERVED = { status: 200, body: { plugin: true } };
+
+    it.each([
+      ['no routes', undefined],
+      ['an empty list', []],
+      ['another rule than the ones there are', [{ methods: 'GET', path: '/my-fork/items', access: 'public' }]],
+      ['a path that is none', [{ methods: 'GET', path: 'my-fork/items', access: 'token' }]],
+      ['one row that cannot be read', [{ methods: 'GET', path: '/my-fork/items', access: 'token' }, null]],
+    ])('is not there for an agent when the plugin declares %s', async (_what, declared) => {
+      const handle = vi.fn();
+      const plugin = { handle, routes: declared as never };
+      expect(await dispatch(AGENT, 'GET', '/my-fork/items', plugin)).toEqual(NOT_THERE);
+      expect(handle).not.toHaveBeenCalled();
+      expect(arePluginRoutes(declared)).toBe(false);
+      for (const [, operator] of OPERATORS) expect(await dispatch(operator, 'GET', '/my-fork/items', plugin)).toEqual(SERVED);
+    });
+
+    it('is served to an agent where the plugin declares it, and there alone', async () => {
+      const plugin = { handle: vi.fn(), routes };
+      for (const [method, path] of [['GET', '/my-fork/items'], ['GET', '/my-fork/items/1'], ['PUT', '/my-fork/items/1']] as const) {
+        expect(await dispatch(AGENT, method, path, plugin)).toEqual(SERVED);
+      }
+      expect(plugin.handle).toHaveBeenCalledTimes(3);
+      for (const [method, path] of [['POST', '/my-fork/items'], ['DELETE', '/my-fork/items/1'], ['GET', '/my-fork/other']] as const) {
+        expect(await dispatch(AGENT, method, path, plugin)).toEqual(NOT_THERE);
+      }
+      expect(plugin.handle).toHaveBeenCalledTimes(3);
+    });
   });
 
   it.each(['/api/shutdown/', '/api//shutdown', '/api/knowledge-assets/a//vm/publish', '/api/knowledge-assets/a/vm/publish/more', '/api/operations/'])(
