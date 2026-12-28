@@ -2,6 +2,7 @@ import { viewSession, type ViewParam, type ViewRead, type ViewRequest } from './
 import { useMemo, useState, useEffect, useCallback, useRef } from 'react';
 import { apiTokenSurvivesReload, currentApiToken } from './lib/apiToken.js';
 import { truncateAddress } from './lib/format.js';
+import { isForbidden } from './http.js';
 
 const RELOADED_FOR_401_KEY = '__dkg_401_reloaded';
 
@@ -60,7 +61,7 @@ function useRead<T>(
   deps: unknown[] = [],
   intervalMs = 0,
   options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; view?: ViewRead<T> } = {},
-): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void } {
+): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; forbidden: boolean; refresh: () => void } {
   const { enabled = true, view } = options;
   const session = view ? viewSession() : undefined;
   const key = view?.key;
@@ -69,7 +70,7 @@ function useRead<T>(
   const retention = view ? 'scope' : options.retention ?? 'keep';
   const [data, setData] = useState<{ scope?: unknown; value: T } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<{ scope?: unknown; message: string } | null>(null);
+  const [error, setError] = useState<{ scope?: unknown; message: string; forbidden?: boolean } | null>(null);
   const startedScope = useRef(scope);
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
@@ -100,7 +101,7 @@ function useRead<T>(
           if (message) setError({ scope, message });
           return;
         }
-        setError({ scope, message: err.message });
+        setError({ scope, message: err.message, forbidden: isForbidden(err) });
       }
     } finally {
       if (inFlightRef.current === generation) inFlightRef.current = null;
@@ -152,11 +153,14 @@ function useRead<T>(
   const pending = enabled && (loading || (retention === 'scope' && startedScope.current !== scope));
   const own = retention !== 'scope' || data?.scope === scope;
   const cached = !own && pending && view ? view.cached(session) : null;
+  const ownError = retention === 'scope' && error?.scope !== scope ? null : error;
   return {
     data: own ? data?.value ?? null : cached,
     loading: pending && cached === null,
     refreshing: cached !== null,
-    error: retention === 'scope' && error?.scope !== scope ? null : error?.message ?? null,
+    error: ownError?.message ?? null,
+    /** The node refused this read for the token in use. */
+    forbidden: ownError?.forbidden ?? false,
     refresh: load,
   };
 }
