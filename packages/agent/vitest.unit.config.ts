@@ -337,6 +337,7 @@ export default defineConfig({
       "test/durable-recovery-held-copy.test.ts",
       "test/durable-progress.test.ts",
       "test/gossip-publish-handler.test.ts",
+      "test/unscoped-publish-gossip.test.ts",
       "test/discovery-subscription-boundary.test.ts",
       "test/vm-recovery-rotation-policy.test.ts",
       "test/core-fills-gap.test.ts",
