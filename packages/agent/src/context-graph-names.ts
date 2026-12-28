@@ -11,7 +11,6 @@ import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
-import { localAgentRecord } from './node-held-author.js';
 import { resolveRfc64WalletNamespaceOwnerV1 } from './rfc64/unregistered-authority-seed-store-v1.js';
 
 /**
@@ -40,10 +39,8 @@ interface ContextGraphNameState {
   readonly config?: { readonly nodeRole?: string };
 }
 
-/** The agents and wallets of this node, for the rule on ids that start with a wallet address. */
+/** The names that the calls of this node's operator carry, for the rule on ids that start with a wallet address. */
 interface WalletNamespaceAgents {
-  readonly chain?: object;
-  readonly localAgents: Parameters<typeof localAgentRecord>[0];
   readonly defaultAgentAddress?: string;
   readonly peerId: string;
 }
@@ -300,29 +297,20 @@ function isOperatorCall(agent: object, caller: string | undefined): boolean {
   return caller === undefined || caller === node.peerId || caller.toLowerCase() === node.defaultAgentAddress?.toLowerCase();
 }
 
-/** Whether an address is one of the wallets this node pays and administers with. */
-function isNodeWallet(agent: object, address: string): boolean {
-  const chain = (agent as WalletNamespaceAgents).chain as { getSignerAddresses?(): string[]; getAdminAddress?(): string | undefined } | undefined;
-  return [...chain?.getSignerAddresses?.() ?? [], chain?.getAdminAddress?.()].some(own => own?.toLowerCase() === address);
-}
-
 /**
- * Whether `caller` may start a context graph with this id. An id that starts with a wallet address
- * is for that wallet's agent, and for the node's operator when that agent is registered here or the
- * address is a wallet of the node. Any other id is for everyone.
+ * Whether `caller` may start a context graph with this id. The node's operator may use any id, also
+ * under the address of a wallet that isn't here: a member can make a copy of an owner's graph before
+ * its node follows it, and that copy says nothing about who owns the graph. A further agent of the
+ * node may use its own address, and every id without an address.
  */
 export function mayStartContextGraph(agent: object, contextGraphId: string, caller: string | undefined): boolean {
-  const node = agent as WalletNamespaceAgents;
   const owner = resolveRfc64WalletNamespaceOwnerV1(contextGraphId);
-  if (owner === null || (caller ?? node.defaultAgentAddress)?.toLowerCase() === owner) return true;
-  return isOperatorCall(agent, caller) && (localAgentRecord(node.localAgents, owner) !== undefined || isNodeWallet(agent, owner));
+  return owner === null || caller?.toLowerCase() === owner || isOperatorCall(agent, caller);
 }
 
-/** Refuse to create a context graph under the wallet address of somebody else. */
+/** Refuse a further agent of the node a context graph under the wallet address of somebody else. */
 export function assertMayStartContextGraph(agent: object, contextGraphId: string, caller: string | undefined): void {
   if (mayStartContextGraph(agent, contextGraphId, caller)) return;
-  const effective = (caller ?? (agent as WalletNamespaceAgents).defaultAgentAddress)?.toLowerCase();
-  throw new Error(`Context graph "${contextGraphId}" uses wallet namespace ${resolveRfc64WalletNamespaceOwnerV1(contextGraphId)}, but ${
-    effective === undefined ? 'no authenticated EVM caller is available' : `the authenticated caller is ${effective}`
-  }. Use the matching agent-scoped token.`);
+  throw new Error(`Context graph "${contextGraphId}" uses wallet namespace ${resolveRfc64WalletNamespaceOwnerV1(contextGraphId)}, `
+    + `but the authenticated caller is ${caller?.toLowerCase()}. Use the matching agent-scoped token.`);
 }

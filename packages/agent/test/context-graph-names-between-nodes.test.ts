@@ -182,18 +182,35 @@ describe('an id that is made while a node keeps a private graph', () => {
     return { keeper, secondAgent, create };
   }
 
-  it.each([OUTER, `${INNER}/plans`])('is refused when its names overlap with those of the kept graph: %s', async (id) => {
+  it.each([OUTER, `${INNER}/plans`])('is taken around or inside the kept graph, and shows nothing of it: %s', async (id) => {
     const { keeper, secondAgent, create } = await keeperOfNotes();
-    await expect(create(id)).rejects.toThrow();
-    expect(await keeper.agent.contextGraphExists(id)).toBe(false);
+    await create(id);
+    expect(await keeper.agent.contextGraphExists(id)).toBe(true);
     for (const options of ROUTES) {
-      expect(await textsRead(keeper.agent, { ...options, contextGraphId: OUTER, subGraphName: NOTES, callerAgentAddress: secondAgent })).toEqual([]);
+      for (const graph of [{ contextGraphId: id }, { contextGraphId: OUTER, subGraphName: NOTES }, { contextGraphId: INNER }]) {
+        expect(await textsRead(keeper.agent, { ...options, ...graph, callerAgentAddress: secondAgent })).toEqual([]);
+      }
     }
+    expect(await textsRead(keeper.agent, { contextGraphId: INNER, graphSuffix: '_shared_memory', callerAgentAddress: keeper.address }))
+      .toEqual([`"${SHARED}"`]);
+  });
+
+  it('is refused when it names a sub-graph of the kept graph', async () => {
+    const { keeper, create } = await keeperOfNotes();
+    await keeper.agent.createSubGraph(INNER, REPORTS);
+    await expect(create(`${INNER}/${REPORTS}`)).rejects.toThrow(`Context graph "${INNER}/${REPORTS}" already exists`);
+    expect(await keeper.agent.contextGraphExists(`${INNER}/${REPORTS}`)).toBe(false);
+  });
+
+  it('is refused under the wallet address of another agent', async () => {
+    const { keeper, create } = await keeperOfNotes();
+    await expect(create(`${keeper.address}/notes`)).rejects.toThrow('uses wallet namespace');
+    expect(await keeper.agent.contextGraphExists(`${keeper.address}/notes`)).toBe(false);
   });
 
   it('is taken when its names lie beside those of the kept graph', async () => {
-    const { keeper, create } = await keeperOfNotes();
-    for (const id of ['atlas-two', 'atlas/notes-two', 'atlas/reports', `${keeper.address}/notes`, `${keeper.address}/notes-two`]) {
+    const { keeper, secondAgent, create } = await keeperOfNotes();
+    for (const id of ['atlas-two', 'atlas/notes-two', 'atlas/reports', `${secondAgent}/notes`, `${secondAgent}/notes-two`]) {
       await create(id);
       expect(await keeper.agent.contextGraphExists(id)).toBe(true);
     }
@@ -214,32 +231,39 @@ describe('an id that is made while a node keeps a private graph', () => {
 describe('a node that keeps a private graph and is asked to follow a public one', () => {
   afterEach(stopNodes, 60_000);
 
-  it('follows a graph whose names lie beside those of the kept graph, and no other', async () => {
+  it('follows a graph beside or around the kept one, but none that the kept one has as a sub-graph', async () => {
     const chain = sharedChain();
     const keeper = await startNode('keeper', chain);
     const other = await startNode('other', chain);
     await connect(other.agent, keeper.agent);
     await createPrivate(keeper, INNER);
-    await publicGraph(other, OUTER);
-    await followPublicGraph(keeper, other, 'almanac', await publicGraph(other, 'almanac'));
-    expect(await askToFollow(keeper, OUTER, 'denied')).toMatchObject({ outcome: 'denied', reason: 'context-graph-not-held' });
+    await keeper.agent.createSubGraph(INNER, REPORTS);
+    for (const id of ['almanac', OUTER]) await followPublicGraph(keeper, other, id, await publicGraph(other, id));
+    await publicGraph(other, `${INNER}/${REPORTS}`);
+    expect(await askToFollow(keeper, `${INNER}/${REPORTS}`, 'denied')).toMatchObject({ outcome: 'denied', reason: 'context-graph-not-held' });
   });
 });
 
 describe('a Core that keeps a private graph', () => {
   afterEach(stopNodes, 60_000);
 
-  it('follows an announced public graph by itself, but not one whose names overlap', async () => {
+  it('follows an announced public graph by itself, also one around its own, which stays closed', async () => {
     const chain = sharedChain();
     const core = await startNode('core', chain, { nodeRole: 'core' });
     const other = await startNode('other', chain);
     await createPrivate(core, INNER);
+    await shareText(core.agent, INNER, 'note', SHARED);
     await publicGraph(other, OUTER, [NOTES]);
     await publicGraph(other, 'almanac', [NOTES]);
     await connect(other.agent, core.agent);
     const follows = (id: string) => core.agent.getSubscribedContextGraphs().get(id)?.subscribed === true;
-    await eventually(() => follows('almanac'), Boolean);
-    expect(follows('almanac')).toBe(true);
-    expect(follows(OUTER)).toBe(false);
+    await eventually(() => follows('almanac') && follows(OUTER), Boolean);
+    expect([follows('almanac'), follows(OUTER)]).toEqual([true, true]);
+    for (const phase of ['meta', 'data'] as const) {
+      expect(await askSync(other, core, INNER, { phase })).toBe(DENIED);
+      expect(await askSync(other, core, OUTER, { phase })).not.toContain(SHARED);
+    }
+    expect(await textsRead(core.agent, { contextGraphId: INNER, graphSuffix: '_shared_memory', callerAgentAddress: core.address }))
+      .toEqual([`"${SHARED}"`]);
   });
 });

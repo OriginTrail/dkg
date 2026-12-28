@@ -1202,11 +1202,6 @@ describe('EVMChainAdapter constructor / getters (no init)', () => {
     expect(addrs[0]).not.toBe(addrs[1]);
   });
 
-  it('names the admin wallet only when it holds one', () => {
-    expect(new EVMChainAdapter(minimalConfig({ adminPrivateKey: ADMIN_PK })).getAdminAddress()).toBe(new ethers.Wallet(ADMIN_PK).address);
-    expect(new EVMChainAdapter({ ...minimalConfig(), adminPrivateKey: undefined }).getAdminAddress()).toBeUndefined();
-  });
-
   it('rejects adminPrivateKey when it duplicates an operational key', () => {
     expect(() => new EVMChainAdapter(minimalConfig({ adminPrivateKey: DEPLOYER_PK })))
       .toThrow('EVM adminPrivateKey must be distinct from operational keys');

@@ -363,7 +363,15 @@ describe('context-graph write-path validation — real daemon route wiring', () 
       expect(answer.body.error).toContain(reason);
     };
     await expectRefusal(`${LOCAL_CG}/context/7`, 400, 'numbered part');
-    await expectRefusal(`0x${'5b'.repeat(20)}/notes`, 403, 'uses wallet namespace');
+
+    // An owner's graph from another node: the operator can make a copy of it here, a further agent can't.
+    const elsewhere = { id: `0x${'5b'.repeat(20)}/notes`, name: 'Notes', accessPolicy: 1 };
+    const furtherAgent = await registerAgentClient('further agent');
+    const refused = await furtherAgent.post('/api/context-graph/create', elsewhere);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect(refused.body.error).toContain('uses wallet namespace');
+    const copy = await postJson(daemon, '/api/context-graph/create', elsewhere);
+    expect(copy.status, JSON.stringify(copy.body)).toBeLessThan(300);
 
     const subGraph = await postJson(daemon, '/api/sub-graph/create', { contextGraphId: LOCAL_CG, subGraphName: 'notes' });
     expect(subGraph.status, JSON.stringify(subGraph.body)).toBeLessThan(300);

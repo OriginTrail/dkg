@@ -130,7 +130,6 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'getReadProvider',        // @deprecated bare-primary accessor; mock has no RPC provider
   'getSignerAddress',       // mock exposes `signerAddress` as a field
   'getSignerAddresses',     // pool not applicable to mock
-  'getAdminAddress',        // mock has no admin wallet
   'getAuthorizedPublisherAddress', // pool-specific signer selection; mock has one signerAddress
   'resolvePublisherPublishPlan', // EVM signer-pool planning; mock has one signerAddress
   'signMessageAs',          // pool-specific wallet-key signing; mock has no adapter-held private keys

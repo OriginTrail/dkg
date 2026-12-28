@@ -411,18 +411,16 @@ describe('the context graph that owns a stored name', () => {
         const state = node as unknown as Internals;
         for (const agentAddress of [OPERATOR, OWNER, OTHER]) state.localAgents.set(agentAddress, { agentAddress, name: agentAddress });
         state.defaultAgentAddress = OPERATOR;
-        Object.assign((node as unknown as { chain: object }).chain, { getSignerAddresses: () => [inCapitals(PAYING), PAYING], getAdminAddress: () => ADMIN });
         return node;
       }
-      const PAYING = '0x00000000000000000000000000000000000000aa';
-      const ADMIN = '0x00000000000000000000000000000000000000bb';
-      const UNKNOWN = '0x00000000000000000000000000000000000000ee';
+      const ELSEWHERE = '0x00000000000000000000000000000000000000ee';
 
       it.each([
         ['its agent', PARENT, OWNER], ['its agent, for a longer id', `${CHILD}/deeper`, OWNER],
         ['its agent, with the address in other letters', inCapitals(PARENT), OWNER],
         ['the operator, for an agent of this node', PARENT, OPERATOR], ['a call that names nobody, for an agent of this node', PARENT, undefined],
-        ['the operator, for a paying wallet of this node', `${PAYING}/library`, OPERATOR], ['the operator, for its admin wallet', `${ADMIN}/library`, undefined],
+        ['the operator, for an address of another node', `${ELSEWHERE}/library`, OPERATOR],
+        ['a call that names nobody, for a longer id of another node', `${ELSEWHERE}/library/drafts`, undefined],
         ['anyone, without an address in the id', 'library', OTHER], ['anyone, with a sub-path and no address', 'shared/library', OTHER],
       ])('is for %s', async (_who, id, caller) => {
         const node = await withAgents();
@@ -433,8 +431,7 @@ describe('the context graph that owns a stored name', () => {
       it.each([
         ['another agent', PARENT, OTHER, OTHER], ['another agent, for a longer id', `${CHILD}/deeper`, OTHER, OTHER],
         ['another agent, for the bare address', OWNER, OTHER, OTHER],
-        ['the operator, for an address that no agent here has', `${UNKNOWN}/library`, OPERATOR, OPERATOR],
-        ['another agent, for a paying wallet of this node', `${PAYING}/library`, OTHER, OTHER],
+        ['another agent, for an address of another node', `${ELSEWHERE}/library`, OTHER, OTHER],
       ])('is not for %s', async (_who, id, caller, named) => {
         const node = await withAgents();
         for (const accessPolicy of [0, 1]) {

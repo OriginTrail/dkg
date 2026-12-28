@@ -184,6 +184,7 @@ describe('exact Context Graph asset fetch', () => {
       contextGraphNameCommitment: () => NAME_HASH,
       getCgMeta: vi.fn(async () => ({ ownRegistration: { curators: [] } })),
       confirmPrivateRegistrationRoster: DKGAgent.prototype.confirmPrivateRegistrationRoster,
+      isOwnCreation: DKGAgent.prototype.isOwnCreation,
       localCgIdForWireId: DKGAgent.prototype.localCgIdForWireId,
       resolveContextGraphNameHashBindingTarget:
         DKGAgent.prototype.resolveContextGraphNameHashBindingTarget,

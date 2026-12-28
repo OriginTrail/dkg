@@ -661,13 +661,8 @@ describe('registering a graph whose name is on chain', () => {
     const members = [CURATOR, OTHER_CURATOR];
     const here = await nodeWithGraph(chain, id, accessPolicy, {
       callerAgentAddress: CURATOR, ...(accessPolicy === 1 ? { allowedAgents: members } : {}),
-      // The operator may use the address of a further agent of the node, which is gone afterwards.
-      prepare: (agent) => {
-        agent.defaultAgentAddress = CURATOR;
-        agent.localAgents.set(OTHER_CURATOR, { agentAddress: OTHER_CURATOR });
-      },
+      prepare: (agent) => { agent.defaultAgentAddress = CURATOR; },
     });
-    here.localAgents.delete(OTHER_CURATOR);
     const theirs = await registerAs(chain, chain.signerAddress, id, accessPolicy, accessPolicy === 1 ? members : []);
     return { here, theirs, registrations: vi.spyOn(chain, 'createOnChainContextGraph') };
   }
