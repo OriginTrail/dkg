@@ -217,6 +217,16 @@ export function topologyProblems({ observations, links, members, known }) {
   return problems;
 }
 
+/**
+ * Whether `problems` (topologyProblems) are links that one node lists and the other does not, and nothing else. Each
+ * side enters a new connection by itself, 20 ms apart on a node that had just restarted, so another reading tells.
+ */
+export function linksSettling({ observations, links }, problems) {
+  const lists = (from, to) => observations.get(from.number)?.connections?.some(c => c.peerId === to.peerId);
+  const oneSided = links.filter(([from, to, expect]) => expect === 'relayed' && lists(from, to) === false && lists(to, from));
+  return oneSided.length > 0 && oneSided.length === problems.length;
+}
+
 /** Where a write went, and the write as the report names it. */
 export const where = record => `${record.graph.key}${record.sub ? `/${record.sub}` : ' root'}`;
 export const describe = record => `"${record.value}" by ${record.author.label} in ${where(record)}`;

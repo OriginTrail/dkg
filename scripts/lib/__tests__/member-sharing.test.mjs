@@ -3,7 +3,7 @@ import test from 'node:test';
 import { classify } from '../qa/known-gaps.mjs';
 import {
   caseVerdicts, connectionsObservation, describe, foldRead, foldSubscription, freshSubscription, inScope, judgeHeld,
-  linkProblem, literalText, pairHeld, pairResult, sharedMemoryScope, subscriptionResults, topologyProblems,
+  linkProblem, linksSettling, literalText, pairHeld, pairResult, sharedMemoryScope, subscriptionResults, topologyProblems,
   workerEnds, workersThatLeft,
 } from '../qa/member-sharing.mjs';
 
@@ -202,6 +202,16 @@ test('the topology is judged from one reading of each node, with the diagnostics
     'the connections of node9 (member2) could not be read',
     'the connections of node9 (member2) could not be read',
   ]);
+  // A link that only one side lists may still be opening: another reading tells, unless anything else is wrong.
+  const settling = overrides => linksSettling({ observations: observe(overrides), links }, judge(overrides));
+  const early = [relayed('peer-member1'), direct('peer-core1')];
+  assert.deepEqual(judge({ 7: early }), ['node7 (owner) holds no connection to node9 (member2)']);
+  assert.equal(settling({ 7: early }), true);
+  assert.equal(settling({}), false, 'nothing is missing');
+  assert.equal(settling({ 7: early, 9: [direct('peer-core2')] }), false, 'neither side lists it');
+  for (const unread of [{ 7: null }, { 7: early, 9: null }]) assert.equal(settling(unread), false, 'one side could not be read');
+  assert.equal(settling({ 7: early, 9: [direct('peer-owner')] }), false, 'the other side reached it directly');
+  assert.equal(settling({ 7: early, 8: [relayed('peer-owner'), relayed('peer-member2')] }), false, 'the members reach each other');
   assert.deepEqual(connectionsObservation(200, { connections: 'none' }), { readable: false });
   assert.deepEqual(connectionsObservation(200, null), { readable: false });
 });

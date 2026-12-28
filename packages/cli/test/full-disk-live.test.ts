@@ -98,14 +98,21 @@ async function share(name: string): Promise<Answer> {
   if (answer.status < 300) shared.add(name);
   return answer;
 }
+const askSharedMemory = (name: string): Promise<Answer> => call('POST', '/api/query', {
+  contextGraphId: CG, view: 'shared-working-memory', sparql: `SELECT ?o WHERE { <${subjectOf(name)}> ?p ?o }`,
+});
 async function inSharedMemory(name: string): Promise<boolean> {
   // Just after a start the node may say that its shared memory is still loading, and to ask again shortly.
-  const answer = await until('the shared memory to load', 15_000, () => call('POST', '/api/query', {
-    contextGraphId: CG, view: 'shared-working-memory', sparql: `SELECT ?o WHERE { <${subjectOf(name)}> ?p ?o }`,
-  }), ({ status, body }) => !(status === 503 && body.retryable === true && body.code === 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE'));
+  const answer = await until('the shared memory to load', 15_000, () => askSharedMemory(name),
+    ({ status, body }) => !(status === 503 && body.retryable === true && body.code === 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE'));
   expect(answer.status, answer.text).toBe(200);
   return answer.text.includes(valueOf(name));
 }
+/** After a start the node loads its shared memory first. Until then it says so and may be asked again: 503, `retryable`. */
+const expectSharedMemoryLoads = () => until('the node has loaded its shared memory', 20_000, () => askSharedMemory('any'), (answer) => {
+  if (answer.status !== 200) expect([answer.status, answer.body.retryable], answer.text).toEqual([503, true]);
+  return answer.status === 200;
+});
 async function inDraft(name: string): Promise<boolean> {
   const answer = await call('GET', `/api/knowledge-assets/${name}/wm/quads?contextGraphId=${CG}`);
   return answer.status === 200 && answer.text.includes(valueOf(name));
@@ -352,6 +359,7 @@ describe.runIf(process.platform === 'linux')('a node whose disk fills up', () =>
       await expectNoNewEmptyLock();
       daemon = await startLiveDaemon({ home });
       await expectNodeAnswers();
+      await expectSharedMemoryLoads();
     }, 100_000);
 
     it('still has everything it confirmed, and the saved setting', async () => {
