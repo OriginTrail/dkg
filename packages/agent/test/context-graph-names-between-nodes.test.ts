@@ -8,7 +8,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { contextGraphDataUri } from '@origintrail-official/dkg-core';
 import {
-  NAME, askSync, followPublicGraph, graphsHolding, publicGraph, recordSubGraph, shareDigests, shareText, statement, textsRead,
+  NAME, askSync, askToFollow, followPublicGraph, startFollowing, graphsHolding, publicGraph, recordSubGraph, shareDigests, shareText, statement, textsRead,
   type RuleNode,
 } from './_helpers/graph-rule-nodes.js';
 import { connect, eventually, shareKeyWith, sharedChain, startNode, stopNodes } from './_helpers/listed-member-nodes.js';
@@ -69,7 +69,7 @@ describe.each([
     await keeper.agent.store.insert([{ ...statement(PUBLISHED), graph: contextGraphDataUri(inner) }]);
 
     const onChainId = await publicGraph(other, outer, [REPORTS, NOTES]);
-    await followPublicGraph(keeper, other, outer, onChainId);
+    await startFollowing(keeper, other, outer, onChainId);
     await recordSubGraph(keeper.agent, outer, NOTES);
     await shareText(other.agent, outer, 'report', REPORT, REPORTS);
     expect(await holds(keeper, outer, REPORT)).toHaveLength(1);
@@ -205,9 +205,24 @@ describe('an id that is made while a node keeps a private graph', () => {
     const other = await startNode('other', chain);
     await connect(other.agent, keeper.agent);
     await createPrivate(keeper, INNER);
-    await followPublicGraph(keeper, other, OUTER, await publicGraph(other, OUTER));
+    await startFollowing(keeper, other, OUTER, await publicGraph(other, OUTER));
     await expect(keeper.agent.createSubGraph(OUTER, NOTES)).rejects.toThrow();
     await expect(keeper.agent.createSubGraph(OUTER, REPORTS)).resolves.toMatchObject({ uri: contextGraphDataUri(`${OUTER}/${REPORTS}`) });
+  });
+});
+
+describe('a node that keeps a private graph and is asked to follow a public one', () => {
+  afterEach(stopNodes, 60_000);
+
+  it('follows a graph whose names lie beside those of the kept graph, and no other', async () => {
+    const chain = sharedChain();
+    const keeper = await startNode('keeper', chain);
+    const other = await startNode('other', chain);
+    await connect(other.agent, keeper.agent);
+    await createPrivate(keeper, INNER);
+    await publicGraph(other, OUTER);
+    await followPublicGraph(keeper, other, 'almanac', await publicGraph(other, 'almanac'));
+    expect(await askToFollow(keeper, OUTER, 'denied')).toMatchObject({ outcome: 'denied' });
   });
 });
 

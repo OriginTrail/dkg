@@ -101,13 +101,19 @@ export async function publicGraph(owner: RuleNode, contextGraphId: string, subGr
 
 /** Follow a public graph as the subscribe route does, until `owner` sees the node on the graph's topic. */
 export async function followPublicGraph(node: RuleNode, owner: RuleNode, contextGraphId: string, onChainId: string): Promise<void> {
-  const admission = await eventually(
-    () => node.agent.resolveContextGraphSubscriptionBootstrapAuthority(contextGraphId, {
-      callerAgentAddress: node.address.toLowerCase(), allowSubscriptionFallback: false,
-    }),
-    (decision) => decision.outcome === 'allowed',
-  );
-  expect(admission).toMatchObject({ outcome: 'allowed', reason: 'chain-public' });
+  expect(await askToFollow(node, contextGraphId, 'allowed')).toMatchObject({ outcome: 'allowed', reason: 'chain-public' });
+  await startFollowing(node, owner, contextGraphId, onChainId);
+}
+
+/** The answer of the check before a graph is followed on request, once it is `awaited` or the wait is over. */
+export async function askToFollow(node: RuleNode, contextGraphId: string, awaited: 'allowed' | 'denied') {
+  return eventually(() => node.agent.resolveContextGraphSubscriptionBootstrapAuthority(contextGraphId, {
+    callerAgentAddress: node.address.toLowerCase(), allowSubscriptionFallback: false,
+  }), (decision) => decision.outcome === awaited);
+}
+
+/** Follow a public graph without that check, as a node does that has followed it since before. */
+export async function startFollowing(node: RuleNode, owner: RuleNode, contextGraphId: string, onChainId: string): Promise<void> {
   node.agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on', onChainId });
   await node.agent.reconcileRfc64CatalogResponsibilityV1(contextGraphId);
   const definition = await eventually(
