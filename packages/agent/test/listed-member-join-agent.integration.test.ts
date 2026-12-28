@@ -287,6 +287,12 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(sent).toMatchObject({ status: 'pending', origin: 'manual-retry', leaveTracked: true });
     if (sentBy === 'an earlier version') {
       await before.agent.writeRequesterJoinRequestState(graph, before.address, { ...sent!, leaveTracked: undefined });
+      // It stored nothing of the subscription there either.
+      await before.agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
+        await (Reflect.get(before.agent, 'store') as TripleStore).deleteByPattern({
+          graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(before.agent.contextGraphWireId(graph)),
+        });
+      });
     } else if (kind === 'withdrawn') {
       before.agent.unsubscribeFromContextGraph(graph);
       // What was stored of the request comes back, and does not bring the graph back.
@@ -314,26 +320,30 @@ describe('the agent\'s side of a listed member\'s join', () => {
     const [none, asked] = [1, 2].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string];
     const store = Reflect.get(agent, 'store') as TripleStore;
     const stored = async (graph: string) => {
-      await agent.enqueueContextGraphSubscriptionPersistWrite(agent.contextGraphWireId(graph), async () => {}); // What is queued.
+      await agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {}); // What is queued.
       const result = await store.query(
         `SELECT ?left WHERE { GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { <${requesterJoinGraphSubject(agent.contextGraphWireId(graph))}> ?p ?left } }`,
       );
-      return result.type === 'bindings' ? result.bindings.length : undefined;
+      return result.type === 'bindings' ? result.bindings.map(({ left }) => left) : undefined;
     };
     const warnings = vi.spyOn(Reflect.get(agent, 'log') as { warn(...args: unknown[]): void }, 'warn');
     const said = () => warnings.mock.calls.map(([, message]) => String(message)).filter((message) => message.includes('Could not store that'));
     const generation = `0x${'1'.repeat(64)}`;
     await agent.setRequesterJoinRequestPending(asked, address, generation, 'curator');
     await startAutomatic(agent, asked, address, generation, 'curator');
-    for (const [graph, count] of [[none, 0], [asked, 1]] as const) {
+    for (const graph of [none, asked]) {
+      const row = (left: boolean) => (graph === none ? [] : [`"${left}"`]);
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
-      expect(await stored(graph)).toBe(0);
+      expect(await stored(graph)).toEqual(row(false));
       agent.unsubscribeFromContextGraph(graph);
-      expect(await stored(graph)).toBe(count);
-      expect(await stored(graph === none ? asked : none)).toBe(0); // Each graph by itself.
+      expect(await stored(graph)).toEqual(row(true));
+      expect(await stored(graph === none ? asked : none)).toEqual([]); // Each graph by itself.
       agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
-      expect(await stored(graph)).toBe(0);
+      expect(await stored(graph)).toEqual(row(false));
     }
+    // By the hash of its name the node can't tell whether there is a request.
+    agent.unsubscribeFromContextGraph(agent.contextGraphWireId(none));
+    expect(await stored(none)).toEqual(['"true"']);
     // Nothing is read for a graph without another curator, and an id that names no graph is no error.
     const reads = vi.spyOn(agent, 'enqueueContextGraphSubscriptionPersistWrite');
     agent.noteUserSubscriptionChange('a-public-graph', 'left');
@@ -347,7 +357,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       return insert(quads, ...rest);
     });
     agent.unsubscribeFromContextGraph(asked);
-    expect(await stored(asked)).toBe(0);
+    expect(await stored(asked)).toEqual(['"false"']);
     expect(said()).toEqual([expect.stringMatching(/was left: the disk is full$/u)]);
     expect(await agent.decideRequesterJoinRequest(asked, address, generation, 'approved', 'curator')).toEqual({ kind: 'withdrawn' });
   }, 60_000);
@@ -426,8 +436,8 @@ describe('the agent\'s side of a listed member\'s join', () => {
       await member.agent.stop();
       member = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
     };
-    const graphs = [1, 2, 3, 4].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string, string, string];
-    const [active, dormant, ended, byHand] = graphs;
+    const graphs = [1, 2, 3, 4, 5].map(() => `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`) as [string, string, string, string, string];
+    const [active, dormant, ended, back, byHand] = graphs;
     const generation = `0x${'1'.repeat(64)}`;
     for (const graph of graphs) {
       await member.agent.setRequesterJoinRequestPending(graph, address, generation, 'curator');
@@ -436,13 +446,13 @@ describe('the agent\'s side of a listed member\'s join', () => {
       member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
       await startAutomatic(member.agent, graph, address, generation, 'curator');
     }
-    const left = () => Promise.all([active, dormant, ended].map(async (graph) => (
+    const left = () => Promise.all([active, dormant, ended, back].map(async (graph) => (
       (await member.agent.readGraphLeft(graph, (await joinState(member.agent, graph, address))!))()
     )));
     // A restart ends the on-demand subscriptions, which doesn't say that the user left.
     await restart();
     for (const graph of graphs) expect(member.agent.subscribedContextGraphs.get(graph)?.subscribed === true).toBe(false);
-    expect(await left()).toEqual([false, false, false]);
+    expect(await left()).toEqual([false, false, false, false]);
     member.agent.subscribeToContextGraph(active, { syncMode: 'on-demand' });
     const sending = await startAutomatic(member.agent, active, address, generation, 'curator');
     if (sending.kind !== 'started') throw new Error(sending.kind);
@@ -452,8 +462,11 @@ describe('the agent\'s side of a listed member\'s join', () => {
     });
     await member.agent.clearContextGraphSubscriptions();
     for (const graph of [active, dormant]) expect(saved.subscriptions.has(graph)).toBe(false);
-    expect(await left()).toEqual([true, true, true]);
-    // The one that the node was sending does not go out, and what was stored of it comes back.
+    expect(await left()).toEqual([true, true, true, true]);
+    // The user comes back to one, right after the clear, and the node doesn't send its request again.
+    member.agent.subscribeToContextGraph(back, { syncMode: 'on-demand' });
+    // The one that the node was sending does not go out, and what was stored of it comes back, after all that the clear stored.
+    await member.agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {});
     expect(await member.agent.restoreRequesterJoinStateAfterFailedForward(active, address, generation, sending.previous)).toBe(true);
     expect(await joinState(member.agent, active, address)).toMatchObject({ leaveTracked: true });
     // The state of a request is written again, from what the node remembers of it.
@@ -461,13 +474,17 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await member.agent.restoreRequesterJoinDecisionAfterFailedApply(ended, address, generation, 'rejected')).toBe(true);
 
     await restart();
-    expect(await left()).toEqual([true, true, true]);
+    expect(member.agent.subscribedContextGraphs.get(back)?.subscribed === true).toBe(false);
+    expect(await left()).toEqual([true, true, true, false]);
     const approve = (graph: string) => member.agent.decideRequesterJoinRequest(graph, address, generation, 'approved', 'curator');
     for (const graph of [active, dormant, ended]) expect(await approve(graph)).toEqual({ kind: 'withdrawn' });
+    expect(await approve(back)).toMatchObject({ kind: 'approved', subscription: { syncMode: 'always-on' } });
     // Nobody but the user sent this one, and its approval always stands.
     expect(await approve(byHand)).toMatchObject({ kind: 'approved' });
-    member.agent.subscribeToContextGraph(ended, { syncMode: 'on-demand' });
-    expect(await approve(ended)).toMatchObject({ kind: 'approved', subscription: { syncMode: 'always-on' } });
+    // Another clear counts for a graph that they had come back to.
+    await member.agent.clearContextGraphSubscriptions();
+    await restart();
+    expect(await left()).toEqual([true, true, true, true]);
   }, 90_000);
 
   it('counts every graph as left also when that cannot be stored, until the user subscribes one again', async () => {

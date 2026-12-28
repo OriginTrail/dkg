@@ -122,7 +122,7 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
   return `urn:dkg:local:requester-join-state:${digest}`;
 }
 
-/** On a subject of its own, per graph: the user left it, and has not subscribed it since. */
+/** On a subject of its own, per graph: `true` when the user left it, `false` when they subscribed it since. */
 export const REQUESTER_JOIN_STATE_GRAPH_LEFT = 'urn:dkg:local:requester-join-state:graph-left';
 
 /**
