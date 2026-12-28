@@ -26,12 +26,6 @@ export const withRequesterJoinForwardLock = keyedLock<object>();
  * that may still go. The list of graphs and the node's own next step read without it, and look again.
  */
 export const withJoinApprovalLock = keyedLock<object>();
-/** Takes that lock for a caller that ends in many places. The returned call gives it back. */
-export function holdJoinApproval(owner: object, key: string): Promise<() => void> {
-  return new Promise((held, failed) => {
-    withJoinApprovalLock(owner, key, () => new Promise<void>((release) => { held(release); })).catch(failed);
-  });
-}
 /**
  * Keyed by context graph; held while a request of any agent is recorded, and
  * while an agent is remembered for the graph, for its request or its approval.

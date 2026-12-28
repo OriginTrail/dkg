@@ -1154,6 +1154,7 @@ describe('private CG membership bootstrap recovery', () => {
       status: 'pending',
       curatorPeerId: nextCuratorPeerId,
       origin: 'manual',
+      wantedSince: 'never',
       sentAt: expect.any(Number),
       choice: 2,
     });

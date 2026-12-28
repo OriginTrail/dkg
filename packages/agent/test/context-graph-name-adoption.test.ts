@@ -143,7 +143,7 @@ describe('adopting a verified cleartext id', () => {
     subscribeByNameHash(internals);
     await waitFor(() => store.saved.some((row) => row.id === NAME_HASH));
     expect(internals.config.syncContextGraphs).toContain(NAME_HASH);
-    const byUser = vi.spyOn(internals, 'noteUserSubscriptionChange');
+    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
 
     const target = { nameHash: NAME_HASH, onChainId: ON_CHAIN_ID };
     await expect(internals.adoptVerifiedContextGraphCleartext(target, CLEARTEXT, 'peer-protocol'))
@@ -315,7 +315,7 @@ describe('adopting a verified cleartext id', () => {
       'peer-protocol',
     );
     // e.g. `dkg subscribe <hash>` again, or a route racing the resolver.
-    const byUser = vi.spyOn(internals, 'noteUserSubscriptionChange');
+    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
     internals.startContextGraphSubscription(NAME_HASH, { syncMode: 'always-on' });
     expect(byUser).not.toHaveBeenCalled();
     const subscription = internals.subscribeToContextGraph(NAME_HASH, { syncMode: 'always-on' });
@@ -331,7 +331,7 @@ describe('adopting a verified cleartext id', () => {
     const internals = await boot({ store });
     subscribeByNameHash(internals);
     await waitFor(() => store.saved.some((row) => row.id === NAME_HASH));
-    const byUser = vi.spyOn(internals, 'noteUserSubscriptionChange');
+    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
     internals.subscribeToContextGraph(CLEARTEXT, { syncMode: 'always-on' });
     expect(byUser.mock.calls).toEqual([[CLEARTEXT, 'subscribed']]);
     await waitFor(() => store.deleted.includes(NAME_HASH));

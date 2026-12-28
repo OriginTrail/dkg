@@ -152,6 +152,8 @@ export type AutomaticJoinRequestDropped =
   | JoinRequestDecided
   /** The user sent a request of their own meanwhile, so this one is no longer the next. */
   | { readonly kind: 'superseded' }
+  /** It was the user's, and they have left the graph since. The node may have subscribed it by itself. */
+  | { readonly kind: 'left' }
   /**
    * It is not the open request over again, which cannot be signed again as it
    * was: it has expired, an earlier version stored it, or the agent's
@@ -220,7 +222,7 @@ export interface AutomaticJoinRequest {
 
 /** A request about to go out, to `curatorPeerId`. */
 export type OutgoingJoinRequest = Pick<RequesterJoinRequestState, 'requestGeneration' | 'issuedAtMs'>
-  & { readonly curatorPeerId: string; readonly sentAt: number };
+  & { readonly curatorPeerId: string; readonly sentAt: number; readonly wantedSince: string };
 
 /** What goes on record for a request. */
 export interface PendingJoinRequest {
@@ -230,13 +232,15 @@ export interface PendingJoinRequest {
 
 /**
  * The rule for a request that is about to go out, given the state it replaces and
- * all of the node's requests for the graph. `Dropped` says why it may not go on
- * record: `never` for one that always does.
+ * all of the node's requests for the graph. `hasLeft`: whether the user has left
+ * the graph since that state, as far as anybody knows. `Dropped` says why it may
+ * not go on record: `never` for one that always does.
  */
 export type JoinRequestRule<Dropped extends AutomaticJoinRequestDropped> = (
   request: OutgoingJoinRequest,
   previous: RequesterJoinRequestState | null,
   requests: readonly RequesterJoinRequestSummary[],
+  hasLeft: boolean | undefined,
 ) => PendingJoinRequest | Dropped;
 
 /** The user's own request replaces anything, and is their last choice of agent. */
@@ -248,13 +252,16 @@ export const manualJoinRequest: JoinRequestRule<never> = (request, _previous, re
  * One that the node sends by itself never replaces a decision, which may have
  * arrived while the request was prepared, nor an open request by another one,
  * and `isNext` has the last word, on what the user asked for until now. One of
- * the user's stays their choice of agent (`manual-retry`), and one that goes to
- * one more node of the curator stays with the others.
+ * the user's stays their choice of agent (`manual-retry`) from when they made it,
+ * and is not sent again once they have left the graph. One that goes to one more
+ * node of the curator stays with the others.
  */
 export function automaticJoinRequest(isNext: IsNextJoinRequest): JoinRequestRule<AutomaticJoinRequestDropped> {
-  return (request, previous, requests) => {
+  return ({ wantedSince, ...request }, previous, requests, hasLeft) => {
     if (previous !== null && previous.status !== 'pending') return { kind: 'decided', status: previous.status };
     if (!isNext(requests)) return { kind: 'superseded' };
+    const ofUser = previous !== null && previous.origin !== 'automatic';
+    if (ofUser && hasLeft) return { kind: 'left' };
     if (previous !== null && previous.requestGeneration !== request.requestGeneration) return { kind: 'unrepeatable' };
     const sentBefore = previous?.sentToPeerIds ?? (previous?.curatorPeerId === undefined ? [] : [previous.curatorPeerId]);
     const sentToPeerIds = [...new Set([...sentBefore, request.curatorPeerId])];
@@ -263,8 +270,7 @@ export function automaticJoinRequest(isNext: IsNextJoinRequest): JoinRequestRule
       state: {
         ...request,
         status: 'pending',
-        ...(previous === null || previous.origin === 'automatic'
-          ? { origin: 'automatic' } : { origin: 'manual-retry', leaveTracked: true }),
+        ...(ofUser ? { origin: 'manual-retry', wantedSince: previous.wantedSince ?? wantedSince } : { origin: 'automatic' }),
         ...(sentToPeerIds.length > 1 ? { sentToPeerIds } : {}),
         ...(previous?.choice === undefined ? {} : { choice: previous.choice }),
       },

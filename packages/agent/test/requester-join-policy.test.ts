@@ -9,14 +9,14 @@ import {
 import { requesterJoinRequestSummary, type RequesterJoinRequestState } from '../src/requester-join-state-record.js';
 
 const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
-const REQUEST = { requestGeneration: generation(1), curatorPeerId: 'b', issuedAtMs: 1_000, sentAt: 2_000 };
+const REQUEST = { requestGeneration: generation(1), curatorPeerId: 'b', issuedAtMs: 1_000, sentAt: 2_000, wantedSince: 'the last clear' };
 const open = (over: Partial<RequesterJoinRequestState> = {}): RequesterJoinRequestState => ({
   requestGeneration: generation(1), status: 'pending', origin: 'automatic', curatorPeerId: 'a', issuedAtMs: 1_000, sentAt: 1_000, ...over,
 });
 /** Another agent, which the user picked third. */
 const REQUESTS = [requesterJoinRequestSummary('0xother', open({ origin: 'manual', choice: 3 }))];
-/** From now on the node stores that the user leaves the graph. */
-const RETRY = { origin: 'manual-retry', leaveTracked: true } as const;
+/** The user's again, of an earlier version: nobody knows whether they left the graph before, so it counts as wanted now. */
+const RETRY = { origin: 'manual-retry', wantedSince: REQUEST.wantedSince } as const;
 const automatic = (isNext = true) => automaticJoinRequest(() => isNext);
 
 describe('what goes on record for a join request', () => {
@@ -27,7 +27,7 @@ describe('what goes on record for a join request', () => {
     ['a rejection of another one', open({ status: 'rejected', requestGeneration: generation(2) })],
   ])('the user\'s own replaces %s, and is their last choice', (_what, previous) => {
     // Its type says that it always goes on record.
-    const pending: PendingJoinRequest = manualJoinRequest(REQUEST, previous, REQUESTS);
+    const pending: PendingJoinRequest = manualJoinRequest(REQUEST, previous, REQUESTS, true);
     expect(pending)
       .toEqual({ kind: 'pending', state: { ...REQUEST, status: 'pending', origin: 'manual', choice: 4 } });
   });
@@ -39,25 +39,38 @@ describe('what goes on record for a join request', () => {
     ['its own at a node that had it', open({ sentToPeerIds: ['b', 'a'] }), { origin: 'automatic', sentToPeerIds: ['b', 'a'] }],
     ['the user\'s', open({ origin: 'manual', choice: 2 }), { ...RETRY, choice: 2, sentToPeerIds: ['a', 'b'] }],
     ['the user\'s once more', open({ ...RETRY, choice: 2, curatorPeerId: 'b' }), { ...RETRY, choice: 2 }],
+    ['the user\'s, from before their last clear', open({ origin: 'manual', wantedSince: 'an earlier clear', curatorPeerId: 'b' }),
+      { origin: 'manual-retry', wantedSince: 'an earlier clear' }],
     ['one that an earlier version sent again', open({ origin: 'manual-retry', curatorPeerId: 'b' }), RETRY],
     ['one of an earlier version, whose node is not known', open({ origin: 'manual', curatorPeerId: undefined }), RETRY],
   ])('the node sends %s', (_what, previous, state) => {
     const isNext = vi.fn(() => true);
-    const pending = automaticJoinRequest(isNext)(REQUEST, previous, REQUESTS);
-    expect(pending).toStrictEqual({ kind: 'pending', state: { ...REQUEST, status: 'pending', ...state } });
-    expect(isNext.mock.calls).toEqual([[REQUESTS]]);
+    const { wantedSince: _ofTheUsers, ...sent } = REQUEST;
+    for (const hasLeft of [undefined, false]) {
+      expect(automaticJoinRequest(isNext)(REQUEST, previous, REQUESTS, hasLeft))
+        .toStrictEqual({ kind: 'pending', state: { ...sent, status: 'pending', ...state } });
+    }
+    expect(isNext.mock.calls).toEqual([[REQUESTS], [REQUESTS]]);
+  });
+
+  it('the node does not send one of the user\'s again once they have left the graph, whatever it is subscribed for', () => {
+    for (const origin of ['manual', 'manual-retry'] as const) {
+      expect(automatic()(REQUEST, open({ origin }), REQUESTS, true)).toEqual({ kind: 'left' });
+      expect(automatic(false)(REQUEST, open({ origin }), REQUESTS, true)).toEqual({ kind: 'superseded' });
+    }
+    expect(automatic()(REQUEST, open(), REQUESTS, true)).toMatchObject({ kind: 'pending', state: { origin: 'automatic' } });
   });
 
   it('the node drops one that was decided, then one that no longer comes next, then one in place of an open request', () => {
     const other = generation(2);
     for (const status of ['approved', 'rejected'] as const) {
       for (const requestGeneration of [REQUEST.requestGeneration, other]) {
-        expect(automatic(false)(REQUEST, open({ status, requestGeneration }), REQUESTS)).toEqual({ kind: 'decided', status });
+        expect(automatic(false)(REQUEST, open({ status, requestGeneration }), REQUESTS, undefined)).toEqual({ kind: 'decided', status });
       }
     }
-    expect(automatic(false)(REQUEST, open({ requestGeneration: other }), REQUESTS)).toEqual({ kind: 'superseded' });
-    expect(automatic(false)(REQUEST, null, REQUESTS)).toEqual({ kind: 'superseded' });
-    expect(automatic()(REQUEST, open({ requestGeneration: other }), REQUESTS)).toEqual({ kind: 'unrepeatable' });
+    expect(automatic(false)(REQUEST, open({ requestGeneration: other }), REQUESTS, undefined)).toEqual({ kind: 'superseded' });
+    expect(automatic(false)(REQUEST, null, REQUESTS, undefined)).toEqual({ kind: 'superseded' });
+    expect(automatic()(REQUEST, open({ requestGeneration: other }), REQUESTS, undefined)).toEqual({ kind: 'unrepeatable' });
   });
 });
 

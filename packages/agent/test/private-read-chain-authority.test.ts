@@ -2044,7 +2044,7 @@ describe('private read authorization uses the on-chain participant roster', () =
     const subscribe = vi.spyOn(agent, 'startContextGraphSubscription').mockImplementation(
       () => (agent as DKGAgent).getSubscribedContextGraphs().get(contextGraphId)!,
     );
-    const byUser = vi.spyOn(agent, 'noteUserSubscriptionChange');
+    const byUser = vi.spyOn(agent, 'noteUserGraphChange');
     const persistMembership = vi.spyOn(agent, 'persistLocalNodeMembership')
       .mockImplementation(() => undefined);
     const catchUp = vi.spyOn(agent, 'runImmediatePostApprovalSync').mockResolvedValue(undefined);

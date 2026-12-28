@@ -19,7 +19,7 @@ describe("the user's subscription, across a join the node does by itself", () =>
     const changes: unknown[][] = [];
     const { agent } = await startNode('Member', sharedChain(), {
       beforeStart: (started) => {
-        vi.spyOn(started, 'noteUserSubscriptionChange').mockImplementation((...change) => { changes.push(change); });
+        vi.spyOn(started, 'noteUserGraphChange').mockImplementation((...change) => { changes.push(change); });
       },
     });
     for (const system of Object.values(SYSTEM_CONTEXT_GRAPHS)) {
@@ -191,6 +191,37 @@ describe("the user's subscription, across a join the node does by itself", () =>
     expect(await joinState(after.agent, contextGraphId, after.address)).toMatchObject({ status: 'approved' });
   }, 120_000);
 
+  it('leaves a subscription alone that the node starts by itself after the user has left the graph beside an approval', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const saved = savedRows();
+    const { agent, address } = await startNode('Member', chain, saved);
+    await connect(agent, curator.agent);
+    const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
+    expect(await agent.forwardJoinRequest(
+      contextGraphId, await agent.signJoinRequest(contextGraphId, address), undefined, curator.agent.peerId,
+    )).toMatchObject({ delivered: 1 });
+    agent.subscribeToContextGraph(contextGraphId, { syncMode: 'on-demand' });
+    expect(await agent.forwardAutomaticJoinRequest(contextGraphId, address, curator.agent.peerId, unconditionally)).toEqual({ kind: 'sent' });
+    const persist = agent.persistJoinApprovalStateStrict.bind(agent);
+    vi.spyOn(agent, 'persistJoinApprovalStateStrict').mockImplementationOnce(async (...args) => {
+      await persist(...args);
+      agent.unsubscribeFromContextGraph(contextGraphId);
+      agent.startContextGraphSubscription(contextGraphId, { syncMode: 'always-on' });
+    });
+    const sync = vi.spyOn(agent, 'runImmediatePostApprovalSync');
+    const approvals = joinMessagesOf(curator.agent);
+    await curator.agent.approveJoinRequest(contextGraphId, address, curator.address);
+    expect(await eventually(approvals, ([first]) => first?.answer !== undefined))
+      .toMatchObject([{ message: { type: 'join-approved' }, answer: { delivered: true, response: { ok: true, skipped: true } } }]);
+    // The node runs it, so it isn't recorded as ended, and nothing goes on for the user.
+    expect(agent.subscribedContextGraphs.get(contextGraphId)).toMatchObject({ subscribed: true, syncMode: 'always-on' });
+    await agent.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {}); // What is queued.
+    expect(saved.subscriptions.get(contextGraphId)).toMatchObject({ subscribed: true });
+    expect(sync).not.toHaveBeenCalled();
+    expect((await agent.readGraphWish(contextGraphId)).hasLeft({})).toBe(true);
+  }, 90_000);
+
   it('stores the approval anew when the user makes the subscription on-demand while it is stored', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
@@ -339,7 +370,7 @@ describe("the user's subscription, across a join the node does by itself", () =>
       subscribes ? expect.objectContaining({ status: 'approved' }) : sent,
     );
     // That the node applied an approval says nothing about what the user wants.
-    expect((await after.agent.readGraphLeft(contextGraphId, { leaveTracked: true }))()).toBe((last ?? steps.at(-1)) === 'leaves');
+    expect((await after.agent.readGraphWish(contextGraphId)).hasLeft({ wantedSince: 'never' })).toBe((last ?? steps.at(-1)) === 'leaves');
   }, 120_000);
 
   it.each([

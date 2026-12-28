@@ -331,7 +331,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
       expect(result).toEqual({ kind: 'sent' });
       const [asked, again] = requests().map(({ message: { delegation, requestGeneration } }) => ({ delegation, requestGeneration }));
       expect(again).toEqual(asked);
-      expect(now).toEqual({ ...first, origin: 'manual-retry', leaveTracked: true, sentAt: expect.any(Number) });
+      expect(now).toEqual({ ...first, origin: 'manual-retry', sentAt: expect.any(Number) });
       expect(now.sentAt).toBeGreaterThan(first.sentAt!);
     } else {
       expect(result).toEqual({ kind: 'unrepeatable' });

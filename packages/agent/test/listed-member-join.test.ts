@@ -499,6 +499,21 @@ describe('ListedMemberJoiner', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('stops, and tells the user nothing, when they have left the graph and only the node has subscribed it', async () => {
+    const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'pending', 1)] });
+    deps.join.mockResolvedValue({ kind: 'left' });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.join).toHaveBeenCalledTimes(1);
+    expect(deps.log.info).not.toHaveBeenCalled();
+    expect(deps.log.debug.mock.calls.map(String)).toEqual([expect.stringMatching(/its user has left it since they asked to join/u)]);
+    expect(vi.getTimerCount()).toBe(0);
+    // Until it is subscribed again.
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.join).toHaveBeenCalledTimes(2);
+  });
+
   it('says nothing of a request that was not sent because the curator decided meanwhile, and goes by the decision', async () => {
     let requests: RequesterJoinRequestSummary[] = [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: false }];
     const { deps, joiner } = setup({

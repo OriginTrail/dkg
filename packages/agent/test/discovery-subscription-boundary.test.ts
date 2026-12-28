@@ -781,7 +781,7 @@ describe('Context Graph discovery/subscription boundary', () => {
         },
       ]);
 
-      const byUser = vi.spyOn(agent, 'noteUserSubscriptionChange');
+      const byUser = vi.spyOn(agent, 'noteUserGraphChange');
       expect(await agent.discoverContextGraphsFromStore()).toBe(2);
       await new Promise((resolve) => setTimeout(resolve, 0));
 

@@ -8,6 +8,7 @@
  * they have left one that they asked to join.
  */
 
+import { randomUUID } from 'node:crypto';
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGAgentBase } from './dkg-agent-base.js';
@@ -19,49 +20,67 @@ import { nudgeJoinApprovalMetadataRecovery } from './join-approval-metadata-refe
 import { withRequesterJoinGraphLock } from './requester-join-locks.js';
 import { joinRequestOfUser, type IsNextJoinRequest } from './requester-join-policy.js';
 import {
-  requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_GRAPH_LEFT, REQUESTER_JOIN_STATE_LEAVE_TRACKED,
-  type RequesterJoinRequestState,
+  GRAPH_LEFT, NEVER_CLEARED, requesterJoinGraphSubject, REQUESTER_JOIN_ALL_GRAPHS, REQUESTER_JOIN_STATE_GRAPH,
+  REQUESTER_JOIN_STATE_LAST_CLEAR, REQUESTER_JOIN_STATE_WANTED_SINCE, type RequesterJoinRequestState,
 } from './requester-join-state-record.js';
 
 /**
- * Whether the user left a graph or subscribed it, as this process saw it last, by
- * the hash of its name (`contextGraphWireId`). It goes before what is stored.
+ * Whether the user left a graph, or wants it, as this process saw it last, by the
+ * hash of its name (`contextGraphWireId`). It goes before what is stored.
  * `others`: they left every graph that is not in here.
  */
 interface GraphsLeft { readonly byWireId: Map<string, boolean>; readonly others?: true }
 const graphsLeft = new WeakMap<DKGAgent, GraphsLeft>();
 
-/** What is stored of that: nothing or one value, or both after a write that stopped halfway, and then they left it. */
-async function readStoredLeft(store: Pick<TripleStore, 'query'>, wireId: string): Promise<readonly boolean[]> {
-  const result = await store.query(`SELECT ?left WHERE {
-    GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> { <${requesterJoinGraphSubject(wireId)}> <${REQUESTER_JOIN_STATE_GRAPH_LEFT}> ?left . }
-  }`);
-  return result.type === 'bindings' ? result.bindings.map(({ left }) => stripLiteral(left ?? '') === 'true') : [];
+/**
+ * What is stored of that. `wantedSince` holds one value or none, or several after
+ * a write that stopped halfway. After such a clear `lastClear` is an id that no
+ * request and no graph has, so they count as left.
+ */
+async function readStoredWish(store: Pick<TripleStore, 'query'>, wireId?: string): Promise<{
+  readonly clears: readonly string[]; readonly lastClear: string; readonly wantedSince: readonly string[];
+}> {
+  const result = await store.query(`SELECT ?clear ?since WHERE { GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
+    { <${REQUESTER_JOIN_ALL_GRAPHS}> <${REQUESTER_JOIN_STATE_LAST_CLEAR}> ?clear . }${wireId === undefined ? '' : `
+    UNION { <${requesterJoinGraphSubject(wireId)}> <${REQUESTER_JOIN_STATE_WANTED_SINCE}> ?since . }`}
+  } }`);
+  const valuesOf = (name: string) => (result.type === 'bindings' ? result.bindings : [])
+    .flatMap((row) => (row[name] ? [stripLiteral(row[name])] : []));
+  const clears = valuesOf('clear').sort();
+  return { clears, lastClear: clears.join(' ') || NEVER_CLEARED, wantedSince: valuesOf('since') };
+}
+
+/** What the user did last with a graph. It may be asked at any later moment, and then says what holds by then. */
+export interface GraphWish {
+  /** For a request of theirs that goes on record now ({@link RequesterJoinRequestState.wantedSince}). */
+  readonly wantedSince: () => string;
+  /** Whether they have left the graph since that request, or undefined when nobody knows. */
+  readonly hasLeft: (request: Pick<RequesterJoinRequestState, 'wantedSince'>) => boolean | undefined;
 }
 
 export class RequesterJoinIntentMethods extends DKGAgentBase {
   /** The user subscribes the graph. What the node does by itself goes through `startContextGraphSubscription`. */
   subscribeToContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphSubscribeOptions): ContextGraphSub {
     const subscription = this.startContextGraphSubscription(contextGraphId, options);
-    this.noteUserSubscriptionChange(contextGraphId, 'subscribed');
+    this.noteUserGraphChange(contextGraphId, 'subscribed');
     return subscription;
   }
 
   /** The user leaves the graph. What the node does by itself goes through `endContextGraphSubscription`. */
   unsubscribeFromContextGraph(this: DKGAgent, contextGraphId: string, options?: ContextGraphUnsubscribeOptions): void {
     this.endContextGraphSubscription(contextGraphId, options);
-    this.noteUserSubscriptionChange(contextGraphId, 'left');
+    this.noteUserGraphChange(contextGraphId, 'left');
   }
 
   /**
-   * The user has left the graph, or subscribed it. It counts at once for an
-   * approval that is being applied, and is stored for one that arrives after a
-   * restart, which ends an on-demand subscription without the user leaving. All
-   * these writes keep their order, also with those of `noteUserLeftAllGraphs`,
-   * and a stop waits for them. The id may still be the hash of the graph's name:
-   * it is the same record.
+   * The user has left the graph, or wants it: they subscribed it, or asked to join
+   * by hand. It counts at once for an approval that is being applied, and is
+   * stored for one that arrives after a restart, which ends an on-demand
+   * subscription without the user leaving. All these writes keep their order, also
+   * with those of `noteUserLeftAllGraphs`, and a stop waits for them. The id may
+   * still be the hash of the graph's name: it is the same record.
    */
-  noteUserSubscriptionChange(this: DKGAgent, contextGraphId: string, change: 'left' | 'subscribed'): void {
+  noteUserGraphChange(this: DKGAgent, contextGraphId: string, change: 'left' | 'subscribed' | 'asked for'): void {
     const left = change === 'left';
     const wireId = this.wireIdOfGraph(contextGraphId);
     if (wireId === undefined) return;
@@ -80,20 +99,20 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   /**
    * The user clears all subscriptions, and leaves every graph with that, also one
    * that they asked to join and whose on-demand subscription ended with a restart.
-   * A stored request doesn't tell its graph, so all of them lose `leaveTracked`,
-   * without which one counts as left until the user subscribes the graph. One
-   * that is written meanwhile, or later from what was read or cached before,
-   * loses it too while the user stays away, see `withoutEndedLeaveTracking`.
-   * All of it counts at once. Rejects when it could not be stored for the time
-   * after a restart: another clear then stores all of it.
+   * It is stored as a new id of the last clear: what they wanted since an earlier
+   * one, they have left (`wantedSince`). So nothing has to be found or written
+   * again, neither a request nor a write of one that is under way. All of it counts
+   * at once. Rejects when it could not be stored for the time after a restart:
+   * another clear then stores it.
    */
   async noteUserLeftAllGraphs(this: DKGAgent): Promise<void> {
     graphsLeft.set(this, { byWireId: new Map(), others: true });
+    const row = { graph: REQUESTER_JOIN_STATE_GRAPH, subject: REQUESTER_JOIN_ALL_GRAPHS, predicate: REQUESTER_JOIN_STATE_LAST_CLEAR };
     try {
       await this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
-        const graph = REQUESTER_JOIN_STATE_GRAPH;
-        await deleteByPatternWithoutCount(this.store, { graph, predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT, object: '"false"' });
-        await deleteByPatternWithoutCount(this.store, { graph, predicate: REQUESTER_JOIN_STATE_LEAVE_TRACKED });
+        const { clears } = await readStoredWish(this.store);
+        await this.store.insert([{ ...row, object: `"${randomUUID()}"` }]);
+        for (const clear of clears) await deleteByPatternWithoutCount(this.store, { ...row, object: `"${clear}"` });
         await this.store.flush?.();
       });
     } catch (error) {
@@ -117,55 +136,49 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     return contextGraphId.toLowerCase() === wireId || this.isOfAnotherCurator(contextGraphId);
   }
 
-  /** Whether the user left the graph or subscribed it while this process ran, and undefined when they did neither. */
+  /** Whether the user left the graph, or wanted it, while this process ran; undefined when they did neither. */
   knownGraphLeft(this: DKGAgent, contextGraphId: string): boolean | undefined {
     const known = graphsLeft.get(this);
     const wireId = known && this.wireIdOfGraph(contextGraphId);
     return (wireId === undefined ? undefined : known?.byWireId.get(wireId)) ?? known?.others;
   }
 
-  /**
-   * The state of a request as it may be stored now: without `leaveTracked` once
-   * the user has left the graph. A decision, or a send that failed, can write one
-   * that was read before that, and would bring back what a clear took away. That
-   * still happens when they have subscribed the graph again by then, and changes
-   * nothing: what they did last with it is stored, and goes before `leaveTracked`.
-   */
-  withoutEndedLeaveTracking(this: DKGAgent, contextGraphId: string, state: RequesterJoinRequestState): RequesterJoinRequestState {
-    return state.leaveTracked && this.knownGraphLeft(contextGraphId) ? { ...state, leaveTracked: undefined } : state;
-  }
-
   /** Whether there was something to store, and it is. Only for a write in the lane of `REQUESTER_JOIN_STATE_GRAPH`. */
   async storeGraphLeft(this: DKGAgent, contextGraphId: string, wireId: string, left: boolean): Promise<boolean> {
-    const stored = await readStoredLeft(this.store, wireId);
-    if (stored.length === 1 && stored[0] === left) return false;
+    const { lastClear, wantedSince: stored } = await readStoredWish(this.store, wireId);
+    const value = left ? GRAPH_LEFT : lastClear;
+    if (stored.length === 1 && stored[0] === value) return false;
     // Without a request no approval can come. The hash doesn't tell: requests are stored under the name.
     if (stored.length === 0 && contextGraphId.toLowerCase() !== wireId
       && (await this.readRequesterJoinRequestSummaries(contextGraphId)).length === 0) return false;
     const row = {
-      graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(wireId), predicate: REQUESTER_JOIN_STATE_GRAPH_LEFT,
+      graph: REQUESTER_JOIN_STATE_GRAPH, subject: requesterJoinGraphSubject(wireId), predicate: REQUESTER_JOIN_STATE_WANTED_SINCE,
     };
-    await this.store.insert([{ ...row, object: `"${left}"` }]);
-    await deleteByPatternWithoutCount(this.store, { ...row, object: `"${!left}"` });
+    await this.store.insert([{ ...row, object: `"${value}"` }]);
+    for (const before of stored) {
+      if (before !== value) await deleteByPatternWithoutCount(this.store, { ...row, object: `"${before}"` });
+    }
     return true;
   }
 
   /**
-   * Whether the user has left the graph since their request for it, to be asked
-   * again at any later moment. When nothing is stored of that, they stayed, but
-   * for a request without `leaveTracked` nobody knows, so it counts as left.
+   * What the user did last with the graph. They have left it when that is stored,
+   * and when they cleared all subscriptions since they wanted it. Nobody knows for
+   * a request of an earlier version, which stored nothing of this.
    */
-  async readGraphLeft(
-    this: DKGAgent, contextGraphId: string, { leaveTracked }: Pick<RequesterJoinRequestState, 'leaveTracked'>,
-  ): Promise<() => boolean> {
-    const wireId = this.contextGraphWireId(contextGraphId);
+  async readGraphWish(this: DKGAgent, contextGraphId: string): Promise<GraphWish> {
+    const { lastClear, wantedSince: ofGraph } = await readStoredWish(this.store, this.wireIdOfGraph(contextGraphId));
     const known = () => this.knownGraphLeft(contextGraphId);
-    const read = async () => {
-      const stored = await readStoredLeft(this.store, wireId);
-      return stored.length > 0 ? stored.includes(true) : leaveTracked !== true;
+    return {
+      wantedSince: () => (known() ? GRAPH_LEFT : lastClear),
+      hasLeft: ({ wantedSince }) => {
+        const now = known();
+        if (now !== undefined) return now;
+        if (ofGraph.includes(GRAPH_LEFT)) return true;
+        if (ofGraph.includes(lastClear) || wantedSince === lastClear) return false;
+        return wantedSince === undefined && lastClear === NEVER_CLEARED ? undefined : true;
+      },
     };
-    const before = known() ?? await read();
-    return () => known() ?? before;
   }
 
   /**

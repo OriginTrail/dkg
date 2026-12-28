@@ -322,7 +322,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
       .toEqual({ kind: 'decided', status: 'rejected' });
     const rejected = await state();
     expect(rejected).toEqual({
-      ...asked, status: 'rejected', origin: 'manual-retry', leaveTracked: true, sentAt: expect.any(Number),
+      ...asked, status: 'rejected', origin: 'manual-retry', sentAt: expect.any(Number),
       curatorPeerId: curator.agent.peerId, sentToPeerIds: [other.agent.peerId, curator.agent.peerId],
     });
     expect(intentsOf(agent).has(contextGraphId)).toBe(false);
@@ -339,6 +339,42 @@ describe('the requests of a join the node does by itself, and the decisions on t
     aMinuteLater();
     await subscribeAndLook(agent, contextGraphId, onChainId, { kind: 'listed', agents: [address] }, 'rejected the join request');
     expect(requests()).toHaveLength(before);
+  }, 90_000);
+
+  it.each([
+    // It may ask again, and nobody told its user of a rejection.
+    ['approved, and whose agent the curator has removed since', 'approved'],
+    ['rejected', 'rejected'],
+  ] as const)('names a request as rejected in the curator\'s answer only when it was: one that was %s', async (_what, status) => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const { agent, address } = await startNode('Member', chain);
+    await connect(agent, curator.agent);
+    const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
+    const delegation = await agent.signJoinRequest(contextGraphId, address);
+    const requests = joinMessagesOf(agent);
+    const send = () => agent.forwardJoinRequest(contextGraphId, delegation, undefined, curator.agent.peerId, { reRequest: true });
+    expect(await send()).toMatchObject({ delivered: 1 });
+    vi.spyOn(curator.agent, 'notifyJoinRejection').mockImplementation(async () => {}); // Only the answer tells.
+    if (status === 'approved') {
+      await curator.agent.approveJoinRequest(contextGraphId, address, curator.address);
+      expect(await eventually(() => joinState(agent, contextGraphId, address), isApproved)).toMatchObject({ status });
+      await curator.agent.removeAgentFromContextGraph(contextGraphId, address, curator.address);
+    } else {
+      await curator.agent.rejectJoinRequest(contextGraphId, address, curator.address);
+    }
+    const { requestGeneration } = (await joinState(agent, contextGraphId, address))!;
+    const rejections = rejectionsTold(agent);
+
+    expect(await send()).toMatchObject({ delivered: 0, refusal: expect.stringContaining(`already ${status}`) });
+    expect(requests().at(-1)).toMatchObject({ message: { requestGeneration } });
+    // As it goes over the wire, without a field that is not set.
+    expect(requests().at(-1)!.answer!.response).toStrictEqual({
+      ok: false, error: `Join request generation is already ${status}; submit a newly signed request to retry.`,
+      ...(status === 'rejected' ? { rejectedGeneration: requestGeneration } : {}),
+    });
+    expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status, requestGeneration });
+    expect(rejections()).toHaveLength(status === 'rejected' ? 1 : 0);
   }, 90_000);
 
   it.each([
@@ -692,7 +728,8 @@ describe('the requests of a join the node does by itself, and the decisions on t
       expect(again).toMatchObject({ to: curator.agent.peerId, answer: { response: { ok: true, status: 'pending' } } });
       const state = () => joinState(after.agent, contextGraphId, after.address);
       const kept = await state();
-      expect(kept).toEqual({ ...open, origin, sentAt: expect.any(Number), ...(by === 'the user' ? { leaveTracked: true } : {}) });
+      expect(kept).toEqual({ ...open, origin, sentAt: expect.any(Number) });
+      expect(kept!.wantedSince).toBe(by === 'the user' ? 'never' : undefined); // As they have never cleared their subscriptions.
       expect(kept!.sentAt).toBeGreaterThan(open.sentAt!);
       expect(await curator.agent.listPendingJoinRequests(contextGraphId)).toHaveLength(1);
       authority.mockRestore();

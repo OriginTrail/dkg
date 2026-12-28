@@ -295,6 +295,10 @@ export class ListedMemberJoiner {
             return { kind: 'retry', tell: false, reason: 'the curator rejected its request, which this node could not store' };
           case 'superseded':
             return changed;
+          case 'left':
+            // Until the user subscribes the graph again, which starts anew.
+            deps.log.debug(`Context graph "${contextGraphId}": its user has left it since they asked to join with agent ${agentAddress}`);
+            return DONE;
         }
       }
       if (!again) {

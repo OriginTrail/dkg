@@ -549,7 +549,7 @@ describe('a subscription keyed by the number, left by the pre-fix subscribe path
     subscribeTheNumber(agent);
     await vi.waitFor(() => expect(records.get('32')).toMatchObject({ subscribed: true, onChainId: '32' }));
     expect(internals(agent).wireIdToLocalCgId.get(NUMBER_HASH)).toBe('32');
-    const byUser = vi.spyOn(agent, 'noteUserSubscriptionChange');
+    const byUser = vi.spyOn(agent, 'noteUserGraphChange');
 
     await expect(agent.resolveContextGraphOnChainIdReference('32')).resolves.toEqual({
       kind: 'resolved',

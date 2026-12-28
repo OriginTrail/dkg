@@ -250,7 +250,7 @@ import {
 } from './curator-dial-address.js';
 import {
   isJoinRequestGeneration, requesterJoinRequestSummary, requesterJoinStateFromRow, requesterJoinStateKey, requesterJoinStateQuery,
-  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LEAVE_TRACKED, curatorBindingOfRequest,
+  requesterJoinStateRows, requesterJoinStateSubject, REQUESTER_JOIN_STATE_GRAPH, curatorBindingOfRequest,
   type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 import {
@@ -1211,8 +1211,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     ) {
       throw new Error('Invalid requester join-state curator authority binding');
     }
-    const kept = (written: RequesterJoinRequestState) => this.withoutEndedLeaveTracking(contextGraphId, written);
-    const rowsOf = (stored: RequesterJoinRequestState): Quad[] => requesterJoinStateRows(kept(stored))
+    const rowsOf = (stored: RequesterJoinRequestState): Quad[] => requesterJoinStateRows(stored)
       .map(([predicate, object]) => ({ graph: REQUESTER_JOIN_STATE_GRAPH, subject, predicate, object }));
     const quads = rowsOf({ ...state, curatorPeerId, curatorAgentAddress, curatorAuthorityEra });
     try {
@@ -1249,11 +1248,8 @@ export class JoinRequestMethods extends DKGAgentBase {
           throw error;
         }
       }
-      // The user left the graph while this was written.
-      const ended = quads.find(({ predicate }) => predicate === REQUESTER_JOIN_STATE_LEAVE_TRACKED && kept(state) !== state);
-      if (ended) await deleteByPatternWithoutCount(this.store, ended);
       await this.store.flush?.();
-      cache.set(key, kept(state));
+      cache.set(key, state);
     } catch (error) {
       cache.delete(key);
       throw error;
@@ -1320,9 +1316,11 @@ export class JoinRequestMethods extends DKGAgentBase {
     return withRequesterJoinStateLock(this, requesterJoinStateKey(contextGraphId, agentAddress), async () => {
       const previous = await this.readRequesterJoinRequestState(contextGraphId, agentAddress);
       const requests = await this.readRequesterJoinRequestSummaries(contextGraphId);
+      const wish = await this.readGraphWish(contextGraphId);
       const pending = rule({
-        requestGeneration, curatorPeerId: trustedCuratorPeerId, sentAt: Date.now(), ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
-      }, previous, requests);
+        requestGeneration, curatorPeerId: trustedCuratorPeerId, sentAt: Date.now(), wantedSince: wish.wantedSince(),
+        ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
+      }, previous, requests, previous === null ? undefined : wish.hasLeft(previous));
       if (pending.kind !== 'pending') return pending;
       await this.writeRequesterJoinRequestState(contextGraphId, agentAddress, pending.state);
       return { kind: 'started', requestGeneration, previous };
@@ -1373,7 +1371,10 @@ export class JoinRequestMethods extends DKGAgentBase {
       if (status === 'approved') {
         const subscription = await approvedJoinSubscription(
           contextGraphId, current.origin, () => this.subscribedContextGraphs.get(contextGraphId),
-          () => this.readGraphLeft(contextGraphId, current),
+          async () => {
+            const wish = await this.readGraphWish(contextGraphId);
+            return () => wish.hasLeft(current);
+          },
         );
         if (subscription === 'withdrawn') return { kind: 'withdrawn' };
         decided = { kind: 'approved', subscription };
@@ -3145,6 +3146,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     curatorPeerId: string,
     options: { reRequest?: boolean } = {},
   ): Promise<JoinRequestDelivery> {
+    this.noteUserGraphChange(contextGraphId, 'asked for'); // Whatever they left before.
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     return withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
       : await withJoinApprovalLock(this, key, () => (

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it } from 'vitest';
-import { holdJoinApproval, keyedLock, withJoinApprovalLock } from '../src/requester-join-locks.js';
+import { keyedLock } from '../src/requester-join-locks.js';
 
 /** A task that reports when it starts, and ends when told to. */
 function task(started: string[], name: string) {
@@ -48,26 +48,5 @@ describe('keyedLock', () => {
     expect(started).toEqual(['held', 'key', 'owner', 'lock']);
     for (const { end } of tasks) end();
     expect(await results).toEqual(['held', 'key', 'owner', 'lock', 'next']);
-  });
-});
-
-describe('holdJoinApproval', () => {
-  it('holds the lock until it is given back, for whoever is next', async () => {
-    const owner = {};
-    const started: string[] = [];
-    const reader = task(started, 'reader');
-    const release = await holdJoinApproval(owner, 'request');
-    const read = withJoinApprovalLock(owner, 'request', reader.run);
-    const next = holdJoinApproval(owner, 'request').then((releaseNext) => { started.push('next'); return releaseNext; });
-    await (await holdJoinApproval(owner, 'another request'))();
-    await settle();
-    expect(started).toEqual([]);
-    release();
-    await settle();
-    expect(started).toEqual(['reader']);
-    reader.end();
-    expect(await read).toBe('reader');
-    (await next)();
-    expect(started).toEqual(['reader', 'next']);
   });
 });

@@ -16,7 +16,7 @@ export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
  * - `manual-retry`: the node sent a pending request of the user's again, for a
  *   subscription. The agent stays the user's choice, and the approval
  *   subscribes the graph as the approval of theirs would, unless they have left
- *   it by then (`noteUserSubscriptionChange`).
+ *   it by then (`noteUserGraphChange`).
  */
 export type JoinRequestOrigin = 'manual' | 'automatic' | 'manual-retry';
 
@@ -55,13 +55,13 @@ export interface RequesterJoinRequestState {
    */
   choice?: number;
   /**
-   * On a `manual-retry`: from when it was last sent, for a subscription, the node
-   * stores that the user leaves the graph. Absent on one that an earlier version
-   * sent, which kept no record of that, and taken away when the user clears all
-   * subscriptions: for such a one, that nothing is stored doesn't say that the
-   * user stayed.
+   * On a request of the user's: their last clear of all subscriptions before they
+   * asked for the graph ({@link REQUESTER_JOIN_STATE_LAST_CLEAR}). A later clear
+   * left this graph too. The node keeps it when it sends the request again.
+   * Absent on a request of an earlier version, until the node sends it again:
+   * for such a one nobody knows whether the user has left since.
    */
-  leaveTracked?: true;
+  wantedSince?: string;
 }
 
 /** What tells one of this node's own requests for a graph from another. */
@@ -109,7 +109,18 @@ export const REQUESTER_JOIN_STATE_ORIGIN = 'urn:dkg:local:requester-join-state:o
 export const REQUESTER_JOIN_STATE_SENT_AT = 'urn:dkg:local:requester-join-state:sent-at-ms';
 export const REQUESTER_JOIN_STATE_ISSUED_AT = 'urn:dkg:local:requester-join-state:issued-at-ms';
 export const REQUESTER_JOIN_STATE_CHOICE = 'urn:dkg:local:requester-join-state:choice';
-export const REQUESTER_JOIN_STATE_LEAVE_TRACKED = 'urn:dkg:local:requester-join-state:leave-tracked';
+/**
+ * On a request {@link RequesterJoinRequestState.wantedSince}. On the subject of a
+ * graph ({@link requesterJoinGraphSubject}) the same for the user's own
+ * subscription of it, or {@link GRAPH_LEFT} once they have left it.
+ */
+export const REQUESTER_JOIN_STATE_WANTED_SINCE = 'urn:dkg:local:requester-join-state:wanted-since';
+export const GRAPH_LEFT = 'left';
+/** On {@link REQUESTER_JOIN_ALL_GRAPHS}: an id for the user's last clear of all subscriptions, a new one each time. */
+export const REQUESTER_JOIN_STATE_LAST_CLEAR = 'urn:dkg:local:requester-join-state:last-clear';
+export const REQUESTER_JOIN_ALL_GRAPHS = 'urn:dkg:local:requester-join-state:all-graphs';
+/** In place of that id when the user has never cleared them. */
+export const NEVER_CLEARED = 'never';
 
 export function requesterJoinStateKey(contextGraphId: string, agentAddress: string): string {
   return `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
@@ -121,9 +132,6 @@ export function requesterJoinStateSubject(contextGraphId: string, agentAddress: 
     .digest('hex');
   return `urn:dkg:local:requester-join-state:${digest}`;
 }
-
-/** On a subject of its own, per graph: `true` when the user left it, `false` when they subscribed it since. */
-export const REQUESTER_JOIN_STATE_GRAPH_LEFT = 'urn:dkg:local:requester-join-state:graph-left';
 
 /**
  * Not a row of a request, because it outlives what happens to one: a request
@@ -147,7 +155,7 @@ export function curatorBindingOfRequest(
 
 /** The stored states of `subjects`, each with its subject as `?request`. */
 export function requesterJoinStateQuery(subjects: readonly string[]): string {
-  return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?choice ?leaveTracked ?request WHERE {
+  return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?choice ?wantedSince ?request WHERE {
     VALUES ?request { ${subjects.map((subject) => `<${subject}>`).join(' ')} }
     GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
       ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
@@ -160,7 +168,7 @@ export function requesterJoinStateQuery(subjects: readonly string[]): string {
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_SENT_AT}> ?sentAt . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_ISSUED_AT}> ?issuedAt . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CHOICE}> ?choice . }
-      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_LEAVE_TRACKED}> ?leaveTracked . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_WANTED_SINCE}> ?wantedSince . }
     }
   }`;
 }
@@ -194,7 +202,7 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     ...(sentAt === undefined ? {} : { sentAt }),
     ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
     ...(choice === undefined ? {} : { choice }),
-    ...(value('leaveTracked') === 'true' ? { leaveTracked: true } : {}),
+    ...(value('wantedSince') ? { wantedSince: value('wantedSince') } : {}),
   };
 }
 
@@ -216,6 +224,6 @@ export function requesterJoinStateRows(state: RequesterJoinRequestState): Array<
     ...(sentAt === undefined ? [] : [[REQUESTER_JOIN_STATE_SENT_AT, `"${sentAt}"`] as const]),
     ...(issuedAtMs === undefined ? [] : [[REQUESTER_JOIN_STATE_ISSUED_AT, `"${issuedAtMs}"`] as const]),
     ...(choice === undefined ? [] : [[REQUESTER_JOIN_STATE_CHOICE, `"${choice}"`] as const]),
-    ...(state.leaveTracked === undefined ? [] : [[REQUESTER_JOIN_STATE_LEAVE_TRACKED, '"true"'] as const]),
+    ...(state.wantedSince === undefined ? [] : [[REQUESTER_JOIN_STATE_WANTED_SINCE, `"${escapeSparqlLiteral(state.wantedSince)}"`] as const]),
   ];
 }

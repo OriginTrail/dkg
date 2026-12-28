@@ -526,7 +526,7 @@ import {
 } from
   './local-context-graph-provenance.js';
 import { JoinRequestDecidedError } from './context-graph-join-admission.js';
-import { holdJoinApproval } from './requester-join-locks.js';
+import { withJoinApprovalLock } from './requester-join-locks.js';
 import { requesterJoinStateKey } from './requester-join-state-record.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
@@ -2621,7 +2621,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.messenger.register(PROTOCOL_JOIN_REQUEST, async (data, peerIdStr) => {
       const peerId = { toString: () => peerIdStr, toBytes: () => new Uint8Array() };
       let trustedDecisionInProgress = false;
-      let releaseApproval = () => {};
       try {
         if (data.byteLength > 64 * 1024) {
           return new TextEncoder().encode(JSON.stringify({
@@ -2674,7 +2673,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             }
             trustedDecisionInProgress = true;
-            releaseApproval = await holdJoinApproval(this, requesterJoinStateKey(contextGraphId, approvedAddr));
+            return await withJoinApprovalLock(this, requesterJoinStateKey(contextGraphId, approvedAddr), async () => {
             const decision = await this.decideRequesterJoinRequest(
               contextGraphId,
               approvedAddr,
@@ -2800,9 +2799,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             if (liveSyncMode === 'withdrawn') {
               // An unsubscribe writes nothing for a graph that was on demand or, after a restart, not subscribed.
               // Nobody waits for its metadata now, so the list of graphs doesn't show it for that.
-              this.setContextGraphSubscription(contextGraphId, {
-                ...(this.subscribedContextGraphs.get(contextGraphId) ?? { ...approvedSubscription, pendingMeta: false }),
-                subscribed: false, syncMode: chosen.syncMode,
+              // One that the node has started by itself meanwhile goes on, and is stored as it is.
+              const live = this.subscribedContextGraphs.get(contextGraphId);
+              this.setContextGraphSubscription(contextGraphId, live?.subscribed ? live : {
+                ...(live ?? { ...approvedSubscription, pendingMeta: false }), subscribed: false, syncMode: chosen.syncMode,
               }, { persist: true });
               return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             }
@@ -2867,6 +2867,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             this.eventBus.emit(DKGEvent.JOIN_APPROVED, {
               contextGraphId,
               agentAddress: approvedAddr,
+            });
+            return new TextEncoder().encode(JSON.stringify({ ok: true }));
             });
           }
           return new TextEncoder().encode(JSON.stringify({ ok: true }));
@@ -3108,8 +3110,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         return new TextEncoder().encode(JSON.stringify({
           ok: false, error: msg, ...(err instanceof JoinRequestDecidedError ? { rejectedGeneration: err.rejectedGeneration } : {}),
         }));
-      } finally {
-        releaseApproval();
       }
     }, {
       // ReliableEnvelope overhead sits outside the 64 KiB application body.
