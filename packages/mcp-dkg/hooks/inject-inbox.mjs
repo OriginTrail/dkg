@@ -76,8 +76,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { notSentNote, readTokenFile, savedEndpoint } from './workspace-token.mjs';
+import { startedDirectly } from './started-directly.mjs';
 import { mayReceiveFileToken } from './token-address.mjs';
 
 const LOG_FILE = process.env.DKG_INBOX_LOG ?? '/tmp/dkg-inject-inbox.log';
@@ -563,26 +563,7 @@ async function main() {
 // side effects must NOT kick off a daemon fetch when this file is
 // imported from tests (vitest imports `renderNotice` /
 // `daemonIdentityHash` to unit-test them in isolation).
-//
-// Codex PR #510 round 4 caught that `process.argv[1]` is whatever path
-// node was invoked with — `.cursor/hooks.json` runs us as
-// `node packages/mcp-dkg/hooks/inject-inbox.mjs` (relative), while
-// `fileURLToPath(import.meta.url)` is always absolute. Without
-// resolving argv[1] first, the equality check is permanently false
-// for the typical hook invocation and `main()` silently never runs —
-// the inbox notice never reaches the prompt. `path.resolve()`
-// canonicalises both sides so the comparison actually works.
-// `capture-chat.mjs` already uses this pattern.
-const isDirectEntrypoint = (() => {
-  if (!process.argv[1]) return false;
-  try {
-    return fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
-  } catch {
-    return false;
-  }
-})();
-
-if (isDirectEntrypoint) {
+if (startedDirectly(import.meta.url)) {
   main().catch((err) => {
     log(`unhandled: ${err?.stack ?? err?.message ?? err}`);
     // FAIL OPEN — always exit 0 with an empty object so the prompt
