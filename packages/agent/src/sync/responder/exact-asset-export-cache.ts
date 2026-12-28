@@ -367,7 +367,7 @@ export function createBoundedExactAssetExportCache(params: {
     captureExactExportSource(revisions, {
       graph: request.graph, metaGraph: metadata.metaGraph, checkGraphPublic: request.checkGraphPublic, signal: request.signal,
       onlyGraphSaysPublic: metadata.accessPolicy === 'absent',
-      checkMetadata: async () => { await readProfile(request, metadata.identity); }, changed,
+      checkMetadata: async () => { if (!(await readProfile(request, metadata.identity))) throw changed(); }, changed,
     })
   );
 
@@ -663,8 +663,7 @@ export function createBoundedExactAssetExportCache(params: {
             if (!source.canRetainNow()) return 'later';
             retainEncoded(key, body, plainBytes, rows.identity);
             // Disk publication must not alias the caller's mutable response buffer.
-            const pending = params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes });
-            return pending ? { pending } : 'done';
+            return params.preparedContentCache?.put(diskKey, { body: body.slice(), plainBytes }) ?? 'done';
           },
         }, { changed, invalid });
         transferred = true;

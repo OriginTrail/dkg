@@ -226,6 +226,20 @@ it.each(['has', 'lacks'] as const)('reads the content afresh and keeps no copy w
   expect(f.budget.stats()).toEqual(before); // Nothing is held for the copy that was not used.
 });
 
+it('neither looks on disk nor saves a copy there for a request that began during a write, also when that has ended', async () => {
+  const f = fixture(3), request = { ...f, checkGraphPublic: async () => true }; let stable = false;
+  Object.assign(f.store, { getWriteRevision: () => ({ generation: stable ? 2 : 1, stable }) });
+  const get = vi.fn(async () => null), put = vi.fn(async () => {});
+  const cache = createBoundedExactAssetExportCache({ store: f.store, budget: f.budget, preparedContentCache: { get, put } });
+  const take = async () => {
+    const copy = (await cache.acquireEncoded(request))!;
+    stable = true;
+    await copy.assertCurrent(); copy.release();
+    return { reads: copy.wholePayloadExports, looked: get.mock.calls.length, saved: put.mock.calls.length };
+  };
+  expect([await take(), await take()]).toEqual([{ reads: 1, looked: 0, saved: 0 }, { reads: 1, looked: 1, saved: 1 }]);
+});
+
 it.each([[true], [false]])('asks about the graph again when something is written while a copy is being saved, and it is public: %s', async stays => {
   const f = fixture(3); let revision = 1, publicGraph = true, finish!: () => void;
   Object.assign(f.store, { getWriteRevision: () => ({ generation: revision, stable: true }) });

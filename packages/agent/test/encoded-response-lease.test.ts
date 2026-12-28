@@ -18,7 +18,7 @@ function fixture(tryPublish?: () => Publication) {
 describe('encoded response finalization ownership', () => {
   it('validates before one publication and revalidates every concurrent caller after it settles', async () => {
     const disk = deferred(), started = deferred();
-    const f = fixture(() => { started.resolve(); return { pending: disk.promise }; });
+    const f = fixture(() => { started.resolve(); return disk.promise; });
     const a = f.lease.assertCurrent(), b = f.lease.assertCurrent();
     await started.promise;
     expect(f.ownership.tryPublish).toHaveBeenCalledTimes(1);
@@ -32,14 +32,14 @@ describe('encoded response finalization ownership', () => {
   });
   it.each(['body', 'metadata'] as const)('rejects %s mutation while publication is pending', async (part) => {
     const disk = deferred(), started = deferred();
-    const f = fixture(() => { started.resolve(); return { pending: disk.promise }; });
+    const f = fixture(() => { started.resolve(); return disk.promise; });
     const check = expect(f.lease.assertCurrent()).rejects.toThrow('invalid');
     await started.promise; f[part][0] ^= 1; disk.resolve(); await check;
     f.lease.release(); expect(f.ownership.release).toHaveBeenCalledTimes(1);
   });
   it('holds physical ownership through publication after early release and refuses success', async () => {
     const disk = deferred(), started = deferred();
-    const f = fixture(() => { started.resolve(); return { pending: disk.promise }; });
+    const f = fixture(() => { started.resolve(); return disk.promise; });
     const check = expect(f.lease.assertCurrent()).rejects.toThrow('changed');
     await started.promise; f.lease.release(); f.lease.release();
     expect(f.ownership.release).not.toHaveBeenCalled();
@@ -62,7 +62,7 @@ describe('encoded response finalization ownership', () => {
     expect(f.ownership.tryPublish).not.toHaveBeenCalled(); f.lease.release();
   });
   it('rejects a source change during disk publication', async () => {
-    const f = fixture(() => { f.ownership.assertCurrent.mockRejectedValue(new Error('source changed')); return { pending: Promise.resolve() }; });
+    const f = fixture(() => { f.ownership.assertCurrent.mockRejectedValue(new Error('source changed')); return Promise.resolve(); });
     await expect(f.lease.assertCurrent()).rejects.toThrow('source changed'); f.lease.release();
   });
   it('preserves one publication failure for later callers without retrying I/O', async () => {

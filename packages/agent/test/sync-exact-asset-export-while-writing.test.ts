@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { GraphWriteGenTracker } from '@origintrail-official/dkg-storage';
 import { createBoundedExactAssetExportCache } from '../src/sync/responder/exact-asset-export-cache.js';
+import { captureExactExportSource } from '../src/sync/responder/exact-export-source.js';
 
 // The pauses between two looks are written down and not waited for.
 const pauses = vi.hoisted(() => ({ ms: [] as number[], lasts: 0, during: () => {} }));
@@ -118,6 +119,16 @@ describe('a prepared copy while the node writes other things', () => {
     await copy.assertCurrent();
     expect(f.cache.stats().encodedCacheEntries).toBe(0);
     copy.release();
+  });
+
+  it('is shared by a request that began before a write once that has ended, and never by one that began during it', async () => {
+    const f = writing(30), begin = () => captureExactExportSource(f.writes, { graph: f.graph, metaGraph: f.metaGraph,
+      onlyGraphSaysPublic: false, checkGraphPublic: async () => true, checkMetadata: async () => {}, changed: () => new Error('changed') });
+    const shares = async (request: ReturnType<typeof begin>) => [request.canRetainNow(), request.rowSnapshot() !== null, await request.admitsPreparedCopy()];
+    const before = begin(), write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] }), during = begin();
+    expect([await shares(before), await shares(during)]).toEqual([[false, false, false], [false, false, false]]);
+    write.settle();
+    expect([await shares(before), await shares(during)]).toEqual([[true, true, true], [false, false, false]]);
   });
 
   it('is kept at the next check when something is being written at the first', async () => {
