@@ -123,21 +123,14 @@ type ConfirmedVersion = PublishedNamedKaVmLifecycleInput & {
 async function readRecord(store: TripleStore, { contextGraphId, name, agentAddress, subGraphName }: NamedAsset) {
   const { bindings, reservedUal } = await readAssertionLifecycleRecord(store, contextGraphId, agentAddress, name, subGraphName);
   const states = new Set(bindings.filter(({ p }) => p === 'http://dkg.io/ontology/state').map(({ o }) => stripLifecycleLiteral(o)));
-  const published = bindings.filter(({ p }) => p === VM_CURRENT_ASSERTION_PRED).map(({ o }) => bareRoot(stripLifecycleLiteral(o)));
+  const publishedRoots = bindings.filter(({ p }) => p === VM_CURRENT_ASSERTION_PRED).map(({ o }) => bareRoot(stripLifecycleLiteral(o)));
   return {
     reservedUal,
     /** The asset counts as shared, also when a store that takes the rows one by one stopped before it removed that state. */
     isShared: states.has('promoted') && [...states].every(state => state === 'promoted' || state === 'published'),
     isPublished: states.size === 1 && states.has('published'),
-    /** The root of the published version that it names, when that is just one. */
-    publishedRoot: published.length === 1 ? published[0] : undefined,
-    /**
-     * Whether it names another published version than the one with this root, or did: a store that takes the rows one by
-     * one removes the old root before it writes the new one, and can stop between the two. The UAL is there by then.
-     */
-    mayNameOther: (root: string): boolean => (
-      published.length > 0 ? published.some(named => named !== root) : bindings.some(({ p }) => p === 'http://dkg.io/ontology/publishedUal')
-    ),
+    /** What it names as published: one version, or none. */
+    publishedRoots,
     /** The value of a field that has just one. */
     only: (field: string): string | undefined => {
       const rows = bindings.filter(row => row.p === `http://dkg.io/ontology/${field}`);
@@ -156,7 +149,7 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   readonly isShare: boolean;
   /** The record names this version as published, or a later one that was sealed here. */
   readonly isNamed: boolean;
-  /** The record names another version as published, or did, and nothing here tells which of the two is the later one. */
+  /** The record names another version as published, or did, and does not tell which of the two is the later one. */
   readonly mayBePast: boolean;
 } | undefined> {
   const { contextGraphId, name, agentAddress, subGraphName } = asset;
@@ -169,7 +162,8 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   const scope = createGraphKnowledgeAssetScope(reservedUal, confirmed.envelope.assertionVersion);
 
   const bare = bareRoot(root)!;
-  const before = record.publishedRoot;
+  const { publishedRoots } = record;
+  const before = publishedRoots.length === 1 ? publishedRoots[0] : undefined;
   // The number is that of the version that was sealed last. For an asset that counts as published this is the published
   // one. Otherwise it can be a draft that was given up, and says nothing.
   const isPast = record.isPublished && Number(record.only('assertionVersion')) > Number(scope.assertionVersion);
@@ -180,7 +174,9 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
     },
     isShare: record.isShared && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
     isNamed: before === bare || isPast,
-    mayBePast: record.mayNameOther(bare),
+    // A write that replaces the old root by the new one can stop between the two, and leaves none. So only for the first
+    // version that means that there was none before.
+    mayBePast: publishedRoots.length > 0 ? publishedRoots.some(named => named !== bare) : BigInt(scope.assertionVersion) > 1n,
   };
 }
 

@@ -423,7 +423,9 @@ describe('an own asset that another node publishes', () => {
     expect(node.warnings).toEqual([]);
   });
 
-  it('does not take a version for the first one when a store without updates failed between the old root and the new one', async () => {
+  it.each([
+    ['', false], [', and its author has opened another draft since', true],
+  ])('does not take a version for the first one when a store without updates failed between the old root and the new one%s', async (_since, isReopened) => {
     const { node, first } = await shared();
     await node.reopen('swm');
     const sync = (version: Seal) => node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(version));
@@ -446,6 +448,11 @@ describe('an own asset that another node publishes', () => {
     expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: store is busy`]);
     expect((await node.history()).vmCurrentAssertion).toBeUndefined();
     node.agent.publishedNamedKaVmLifecycleWriter = write;
+    if (isReopened) {
+      await node.share('more');
+      await node.reopen('swm');
+      expect((await node.record()).filter(row => row.startsWith('publishedUal '))).toEqual([]);
+    }
 
     node.publishedOnChain({ assertionVersion: '4', merkleRoot: ethers.getBytes(`0x${'44'.repeat(32)}`) });
     const record = await node.record();
@@ -453,8 +460,9 @@ describe('an own asset that another node publishes', () => {
     await node.syncHeld(third);
     expect(await node.record(), 'the chain has gone on, and the fourth version is not here').toEqual(record);
 
-    await sync(await node.publishElsewhere(first, 4, 'fourth'));
-    expect((await node.history()).vmCurrentAssertion).toMatch(/^[0-9a-f]{64}$/);
+    const fourth = await node.publishElsewhere(first, 4, 'fourth');
+    await sync(fourth);
+    expect((await node.history()).vmCurrentAssertion).toBe(root(fourth));
     expect((await node.share('next')).assertionVersion).toBe('5');
     expect(node.warnings).toEqual([]);
   });
