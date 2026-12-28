@@ -1,6 +1,6 @@
 import { observeSnapshot, type SnapshotValidationEvidence } from './workspace-snapshot-validation.js';
 import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
-import { resolveSnapshotGarbageCollectionConfig, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
+import { resolveSnapshotGarbageCollectionConfig, SnapshotWriteCollections, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
 import { InvalidWorkspaceSnapshotError, WorkspaceSnapshotIntegrityError, parseSnapshotJson } from './workspace-snapshot-error.js';
 import { FinalizedSnapshotCollector, SNAPSHOT_RETIREMENT_PATTERN } from './finalized-snapshot-collector.js';
 import { SnapshotPageIndexSweeper } from './snapshot-page-index-sweeper.js';
@@ -186,6 +186,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
   private readonly gcTimer?: NodeJS.Timeout;
   private garbageCollectionRun?: Promise<SnapshotGarbageCollectionResult>;
   private garbageCollectionRequiredWriteBytes = 0;
+  private readonly writeCollections = new SnapshotWriteCollections();
   private readonly lifecycleGate: ReturnType<typeof snapshotLifecycleGate>;
   readonly lifecycle: WorkspaceSnapshotLifecycle;
   private readonly finalizedCollector: FinalizedSnapshotCollector;
@@ -564,11 +565,10 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       this.gcConfig,
       filesystem.totalBytes,
     );
-    const needsCollection = availableBytes < watermarks.triggerFreeBytes
-      || availableBytes - requiredWriteBytes < watermarks.hardReserveBytes;
-    const result = needsCollection
+    const result = this.writeCollections.isDue(availableBytes, requiredWriteBytes, watermarks, this.now())
       ? await this.collectGarbage({ requiredWriteBytes })
       : undefined;
+    if (result) this.writeCollections.ended(result, this.now());
     // Admission is based on a fresh filesystem reading, not projected file
     // sizes: an unlinked file held open by another process may not have
     // released its blocks yet.

@@ -131,3 +131,33 @@ function snapshotGcInteger(
   }
   return resolved;
 }
+
+/** After a pass that freed nothing, writes start no other one for this long. */
+export const SNAPSHOT_GC_WRITE_PAUSE_MS = 10_000;
+
+/**
+ * When a write starts a collection. A pass reads the whole snapshot directory. While the disk is
+ * short of space and nothing can go, such as when every file is still young or in use, the next
+ * write would only read it all again, so writes wait before they start another pass. A write that
+ * would reach into the hard reserve never waits, and neither does one after a pass that freed space.
+ */
+export class SnapshotWriteCollections {
+  private freedNothingAtMs?: number;
+
+  isDue(
+    availableBytes: number,
+    requiredWriteBytes: number,
+    watermarks: { readonly triggerFreeBytes: number; readonly hardReserveBytes: number },
+    nowMs: number,
+  ): boolean {
+    if (availableBytes - requiredWriteBytes < watermarks.hardReserveBytes) return true;
+    if (availableBytes >= watermarks.triggerFreeBytes) return false;
+    const sinceMs = this.freedNothingAtMs === undefined ? Infinity : nowMs - this.freedNothingAtMs;
+    // A clock that was set back must not prolong the pause.
+    return sinceMs < 0 || sinceMs >= SNAPSHOT_GC_WRITE_PAUSE_MS;
+  }
+
+  ended(result: { readonly deletedSnapshots: number; readonly deletedTempFiles: number }, nowMs: number): void {
+    this.freedNothingAtMs = result.deletedSnapshots + result.deletedTempFiles === 0 ? nowMs : undefined;
+  }
+}
