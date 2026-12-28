@@ -53,9 +53,13 @@ export async function listableCatalogTargetV1(input: Readonly<{
   const requestedIds = new Set(input.requested.map(({ seal }) => seal.reservedKaId));
   const kept = current.filter(({ seal }) => !requestedIds.has(seal.reservedKaId) && input.damaged.has(seal.kaUal));
 
-  const changes = input.requested.flatMap((asset) => {
+  const changes: Readonly<{ held: Asset | undefined; asset: Asset }>[] = [];
+  // An unchanged asset is the catalog's own from here on, so nothing compares its content again.
+  const requested = input.requested.map((asset) => {
     const held = heldById.get(asset.seal.reservedKaId);
-    return held !== undefined && sameRfc64SuccessorAssetV1(held, asset) ? [] : [{ held, asset }];
+    if (held !== undefined && sameRfc64SuccessorAssetV1(held, asset)) return held;
+    changes.push({ held, asset });
+    return asset;
   });
   // Every row that stays counts as it is; then the newer versions, then new assets, the oldest first.
   const limit = BigInt(RFC64_PUBLIC_CATALOG_EXACT_SET_BUNDLE_BYTES_MAX_V1);
@@ -73,7 +77,7 @@ export async function listableCatalogTargetV1(input: Readonly<{
 
   const leftOut = (asset: Asset) => refused.has(asset) || noRoom.has(asset);
   const target = () => {
-    const taken = input.requested.filter((asset) => !leftOut(asset));
+    const taken = requested.filter((asset) => !leftOut(asset));
     const names = new Set(taken.map(({ assertionCoordinate }) => assertionCoordinate));
     const stays = [...kept, ...changes.flatMap(({ held, asset }) => held !== undefined && leftOut(asset) ? [held] : [])];
     // A catalog holds a name once, and the asset that has it now is the one its author means.
