@@ -5,6 +5,12 @@ export type ExactExportReadPriority = 'normal' | 'background';
 export const EXACT_EXPORT_METADATA_OPERATION = 'sync.responder.exactAssetExport.metadata';
 export const EXACT_EXPORT_PAYLOAD_OPERATION = 'sync.responder.exactAssetExport.payload';
 
+/** Waits. When the signal ends it early, it throws the signal's own reason. */
+export async function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  try { await delay(ms, undefined, { signal }); }
+  catch (error) { signal?.throwIfAborted(); throw error; }
+}
+
 /** Retry only the named read that the scheduler proves never started.
  * Queue limits, priority and the caller's existing session deadline stay intact.
  * At most two re-admissions avoid resetting a warm stream on transient pressure;
@@ -22,8 +28,7 @@ async function retryExactReadAdmission<T>(
       if (attempt >= 2 || !isStoreSchedulerBusyError(error)
         || error.priority !== priority || error.operation !== operation) throw error;
       const started = performance.now();
-      try { await delay(250 * (attempt + 1), undefined, { signal }); }
-      catch (error) { signal?.throwIfAborted(); throw error; }
+      await pause(250 * (attempt + 1), signal);
       signal?.throwIfAborted();
       onRetry?.(performance.now() - started);
     }
