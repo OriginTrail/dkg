@@ -43,7 +43,7 @@ import {
 import type { BuyerLedger } from './buyer-ledger.js';
 import type { CallShape } from './gateway.js';
 import { RETRY_SHORTLY, epochEnding, fail, type PaidAnswer, type Refusal } from './gateway-answers.js';
-import { SOFT_CEILING_PERCENT, type OpenReceipt } from './gateway-book.js';
+import { SOFT_CEILING_PERCENT, budgetOf, type OpenReceipt } from './gateway-book.js';
 import { Room } from './gateway-room.js';
 import { availableForCall, type BudgetAtSettlement, type Known } from './gateway-settlement.js';
 import type { SellerAsk, Turns } from './gateway-turns.js';
@@ -272,8 +272,6 @@ export class Admission {
     return { route, subscriptionId: c.subscriptionId, serviceId: c.serviceId, epoch: c.times.epoch, needs: c.shape.needs, keyId: c.keyId, signal: c.signal };
   }
 }
-
-const budgetOf = (c: BudgetCall<unknown>): string => `${c.subscriptionId}:${c.budgetIndex}`;
 
 /** What a budget has left under its soft ceiling. */
 const underCeiling = ({ funded, available }: BudgetAtSettlement): bigint => (funded * SOFT_CEILING_PERCENT) / 100n - (funded - available);

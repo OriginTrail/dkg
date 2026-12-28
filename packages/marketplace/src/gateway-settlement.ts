@@ -177,7 +177,7 @@ export async function availableAtSettlement(
   budgets: readonly Budget[], enough: (read: BudgetAtSettlement[]) => boolean = () => false,
   known: readonly Known[] = budgets.map(({ value }) => new Known(value)),
 ): Promise<BudgetAtSettlement[]> {
-  const keys = budgets.map(b => `${id.toLowerCase()}:${b.index}`);
+  const keys = budgets.map(({ index }) => budgetOf({ subscriptionId: id, budgetIndex: index }));
   for (let reads = 1; ; reads++) {
     const snapshot = ledger.budgetSnapshot(epoch, keys);
     const items = budgets.map((budget, position) => ({ ...budget, view: snapshot.views[position]! }));
@@ -212,7 +212,7 @@ export async function availableForCall(
     const read = (await availableAtSettlement(chain, ledger, epoch, id, [budget], ([only]) => enough(only!), [known]))[0]!;
     if (enough(read) || !read.twice || looks === READS) return read;
     try {
-      await lookForLanded(chain, ledger, epoch, `${id.toLowerCase()}:${budget.index}`);
+      await lookForLanded(chain, ledger, epoch, budgetOf({ subscriptionId: id, budgetIndex: budget.index }));
     } catch (problem) {
       return { ...read, problem };
     }

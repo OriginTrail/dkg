@@ -85,7 +85,7 @@ import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
 import { Known, availableAtSettlement, lookForLanded } from './gateway-settlement.js';
-import { callOutcome, exposureOf, isKept, type HeldReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
+import { budgetOf, callOutcome, exposureOf, isKept, type HeldReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
 import { usedCalls } from './nonce-words.js';
@@ -291,7 +291,7 @@ export class Gateway {
 
   /** What this node's calls on a budget not seen landed may still cost. */
   heldValue(subscriptionId: string, budgetIndex: number): bigint {
-    return this.ledger.heldValue(`${subscriptionId.toLowerCase()}:${budgetIndex}`);
+    return this.ledger.heldValue(budgetOf({ subscriptionId, budgetIndex }));
   }
 
   /** Budget views are read-only. Only look/tick release holds in the ledger. */
@@ -301,7 +301,7 @@ export class Gateway {
 
   /** Split the unlanded budget exposure into checked receipts and reserved request ceilings. */
   budgetExposure(subscriptionId: string, budgetIndex: number) {
-    return this.ledger.budgetExposure(`${subscriptionId.toLowerCase()}:${budgetIndex}`);
+    return this.ledger.budgetExposure(budgetOf({ subscriptionId, budgetIndex }));
   }
 
   /**
