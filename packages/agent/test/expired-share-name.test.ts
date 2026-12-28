@@ -104,8 +104,10 @@ describe('the name of an expired share', () => {
       contextGraphId: CG, agentAddress: AUTHOR, name: NAME, subGraphName, publishedUal: seal.kaUal,
       merkleRoot: ethers.hexlify(seal.merkleRoot), packedKaId: seal.reservedKaId,
     });
-    /** The confirmed version of `seal` on a node, whoever published it. */
+    /** The confirmed version of `seal` on a node, whoever published it. It is the current one on the chain. */
     const confirm = async (seal: Seal) => {
+      Object.assign(chain, { readKnowledgeAssetVersionSnapshot: async () => (
+        { latestRoot: ethers.hexlify(seal.merkleRoot), rootCount: BigInt(seal.assertionVersion), blockNumber: 1 }) });
       const shared = layerGraph(seal, MemoryLayer.SharedWorkingMemory);
       const result = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${shared}> { ?s ?p ?o } }`);
       const vm = layerGraph(seal, MemoryLayer.VerifiableMemory);

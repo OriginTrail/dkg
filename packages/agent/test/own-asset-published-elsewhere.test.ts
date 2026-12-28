@@ -217,6 +217,7 @@ describe('an own asset that another node publishes', () => {
     await storeKnowledgeAssetThroughSync({
       store: node.store, contextGraphId: CG, scope: createGraphKnowledgeAssetScope(first.kaUal, 1), triples: [REPORT('first')],
     });
+    node.publishedOnChain(first);
 
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
 
@@ -357,7 +358,7 @@ describe('an own asset that another node publishes', () => {
     expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: '33'.repeat(32) });
   });
 
-  it('asks the chain once for each version that takes the place of another one, and again when that fails', async () => {
+  it('asks the chain once for each version that it records, and again when that fails', async () => {
     const { node, first } = await shared();
     const reads = node.chainReads();
     const recorded = async (version: Seal) => {
@@ -368,7 +369,8 @@ describe('an own asset that another node publishes', () => {
     // The author has gone on with a draft, so nothing but the chain tells which version is the newer one.
     await node.reopen('swm');
     const one = await node.publishElsewhere(first, 1, 'elsewhere');
-    expect(await recorded(one)).toEqual({ version: root(one), reads: [] });
+    const once = [[first.reservedKaId, { signal: expect.any(AbortSignal) }]];
+    expect(await recorded(one)).toEqual({ version: root(one), reads: once });
 
     const next = await node.publishElsewhere(first, 2, 'elsewhere, again');
     reads.mockRejectedValueOnce(new Error('no endpoint answers'));
@@ -389,7 +391,7 @@ describe('an own asset that another node publishes', () => {
     timeout.mockRestore();
     expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: no answer in time`]);
 
-    expect(await recorded(next)).toEqual({ version: root(next), reads: [[first.reservedKaId, { signal: expect.any(AbortSignal) }]] });
+    expect(await recorded(next)).toEqual({ version: root(next), reads: once });
     expect(await recorded(next)).toEqual({ version: root(next), reads: [] });
     // An adapter that cannot tell changes nothing.
     const last = await node.publishElsewhere(first, 3, 'elsewhere, for the last time');
@@ -455,6 +457,16 @@ describe('an own asset that another node publishes', () => {
     expect(node.warnings).toEqual([]);
   });
 
+  /** The store of `node` as one without updates that fails after it has removed the published root, before the new one. */
+  const failingBetweenRoots = ({ store, lifecycle }: Node): Node['store'] => new Proxy(store, { get(target, key) {
+    const value = Reflect.get(target, key, target);
+    if (typeof value !== 'function') return value;
+    return key !== 'insert' ? value.bind(target) : async (quads: Quad[]) => {
+      if (quads.some(({ subject, predicate }) => subject === lifecycle && predicate === `${DKG}vmCurrentAssertion`)) throw new Error('store is busy');
+      return target.insert(quads);
+    };
+  } });
+
   it.each([
     ['', false], [', and its author has opened another draft since', true],
   ])('does not take a version for the first one when a store without updates failed between the old root and the new one%s', async (_since, isReopened) => {
@@ -468,14 +480,7 @@ describe('an own asset that another node publishes', () => {
     const third = await node.publishElsewhere(first, 3, 'third');
     const write = node.agent.publishedNamedKaVmLifecycleWriter;
     node.agent.publishedNamedKaVmLifecycleWriter = (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) => (
-      applyPublishedNamedKaVmLifecycle(new Proxy(node.store, { get(target, key) {
-        const value = Reflect.get(target, key, target);
-        if (typeof value !== 'function') return value;
-        return key !== 'insert' ? value.bind(target) : async (quads: Quad[]) => {
-          if (quads.some(({ subject, predicate }) => subject === node.lifecycle && predicate === `${DKG}vmCurrentAssertion`)) throw new Error('store is busy');
-          return target.insert(quads);
-        };
-      } }), input));
+      applyPublishedNamedKaVmLifecycle(failingBetweenRoots(node), input));
     await sync(third);
     expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: store is busy`]);
     expect((await node.history()).vmCurrentAssertion).toBeUndefined();
@@ -496,6 +501,30 @@ describe('an own asset that another node publishes', () => {
     await sync(fourth);
     expect((await node.history()).vmCurrentAssertion).toBe(root(fourth));
     expect((await node.share('next')).assertionVersion).toBe('5');
+    expect(node.warnings).toEqual([]);
+  });
+
+  it.each([['the share of that version', false], ['a draft', true]])(
+    'never goes back to the first version when a write stopped between that root and the one of a later version, with %s on top', async (_own, isReopened) => {
+    const { node, first } = await shared();
+    await node.syncNew(first, 'first');
+    await node.reopen('vm');
+    const second = await node.share('second');
+    if (isReopened) await node.reopen('swm');
+    await expect(applyPublishedNamedKaVmLifecycle(failingBetweenRoots(node), {
+      contextGraphId: CG, agentAddress: AUTHOR, name: NAME, publishedUal: second.kaUal, merkleRoot: root(second),
+      packedKaId: second.reservedKaId, priorAssertion: root(first), besideNewerContent: isReopened,
+    })).rejects.toThrow('store is busy');
+    expect((await node.history()).vmCurrentAssertion).toBeUndefined();
+    node.publishedOnChain(second);
+    const record = await node.record();
+
+    await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
+    await node.syncHeld(first);
+    expect(await node.record(), 'only the first version is here').toEqual(record);
+
+    await node.syncNew(second, 'first', 'second');
+    expect(await node.history()).toMatchObject({ state: isReopened ? 'created' : 'published', vmCurrentAssertion: root(second) });
     expect(node.warnings).toEqual([]);
   });
 
@@ -586,6 +615,7 @@ describe('an own asset that another node publishes', () => {
       expect(looked.mock.calls).toEqual([[[expect.objectContaining({ name: 'monthly-report' })]]]);
       expect(await node.history('monthly-report')).toMatchObject({ state: 'published', vmCurrentAssertion: root(other) });
       expect(await node.record()).toEqual(before);
+      node.publishedOnChain(first); // This chain knows one asset at a time.
     });
 
     await node.agent.workLifetime.drain();
@@ -663,27 +693,6 @@ describe('an own asset that another node publishes', () => {
       expect(await node.record()).toEqual(before);
     });
 
-    await node.agent.workLifetime.drain();
-    expect(await node.history()).toMatchObject({ state: 'published' });
-  });
-
-  it.each([['names its author', AUTHOR], ['is of the default agent', undefined]])(
-    'is left to the recovery of a publish job, which tries only once for the lock of the asset: one that %s', async (_job, agentAddress) => {
-    const { node, first } = await shared();
-    const before = await node.record();
-    let recorded: string[] | undefined;
-    Object.assign(node.agent, {
-      defaultAgentAddress: AUTHOR,
-      namedKaRecoveryPendingLog: { deferred: () => {}, finalized: () => {} },
-      _finalizeRecoveredQueuedKnowledgeAssetVmPublish: async () => {
-        await node.look(first);
-        recorded = await node.record();
-      },
-    });
-
-    await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({ request: { contextGraphId: CG, name: NAME, agentAddress }, job: { jobId: 'job' } });
-
-    expect(recorded).toEqual(before);
     await node.agent.workLifetime.drain();
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
@@ -834,6 +843,7 @@ describe('an own asset that another node publishes', () => {
     expect(await storeKnowledgeAssetThroughSync({ store: node.store, contextGraphId: CG, scope, triples: [REPORT('first')] })).toEqual(first.merkleRoot);
     const before = await node.record();
     const looked = vi.spyOn(node.agent, 'recordPublishesElsewhere');
+    node.publishedOnChain(first);
 
     await node.agent.insertSyncedQuadsAndInvalidateListCache(node.servedBy(first));
 

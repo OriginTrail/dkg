@@ -36,7 +36,7 @@ export async function finishConfirmedPublish(
     const record = await readRecord(host.store, asset);
     if (!record.isShared) return false;
     const confirmed = await readConfirmed(host.store, asset, record);
-    if (!confirmed?.isShare || !await markAsPublished(host, asset, confirmed.version)) return false;
+    if (confirmed?.action !== 'finishShare' || !await markAsPublished(host, asset, confirmed.version)) return false;
     // The asset is marked, so this must not fail it. What stays is dropped by the timer.
     await host.forgetTransactions(confirmed.version.publishedUal, confirmed.version.merkleRoot).catch(() => undefined);
     return true;
@@ -47,7 +47,7 @@ export async function finishConfirmedPublish(
  * Bring the author's record up to date with a publish that another node sent, once its version is confirmed here. An
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
- * When the record names a version already, or did, that happens only if the chain has this one as the current one.
+ * All that happens only if the chain has this version as the current one.
  * A publish that runs on this node records its own result, and must not find the lock taken for this: the asset is left
  * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also
  * records its result, as long as its transaction can still be mined: it has more to do than this. When it was not that
@@ -71,12 +71,11 @@ export async function recordPublishElsewhere(
     const record = await readRecord(host.store, asset);
     const confirmed = await readConfirmed(host.store, asset, record);
     if (!confirmed) return;
-    const { publishedUal } = confirmed.version;
-    if (await host.isPublishOpen(publishedUal, () => host.leaveToPublish(publishedUal))) return;
-    if (confirmed.isNamed && !confirmed.isShare) return;
-    if (confirmed.mayBePast && !await isNewest(host.chain, confirmed.version)) return;
-    if (confirmed.isShare) await markAsPublished(host, asset, confirmed.version);
-    else await host.stampPublishedLifecycle({ ...confirmed.version, besideNewerContent: true });
+    const { version, action } = confirmed;
+    if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal))) return;
+    if (action === 'none' || !await isNewest(host.chain, version)) return;
+    if (action === 'finishShare') await markAsPublished(host, asset, version);
+    else await host.stampPublishedLifecycle({ ...version, besideNewerContent: true });
   });
 }
 
@@ -84,10 +83,11 @@ export async function recordPublishElsewhere(
 const CURRENT_VERSION_TIMEOUT_MS = 10_000;
 
 /**
- * Whether the chain has this version as the current one. The record names the root of what is published, but not its
- * number, and the store can still have a version from before that. So the chain decides between two, and without its
- * answer the record stays as it is until the next sync. It takes the number and the root of one and the same view: a
- * later version can have the content of an earlier one again.
+ * Whether the chain has this version as the current one. The store can still have a version from before the one that the
+ * record names, and the record names only its root, not its number. When it names none, that is no proof that there was
+ * none before: a write that replaces the old root by the new one can stop between the two. So the chain decides, and
+ * without its answer the record stays as it is until the next sync. It takes the number and the root of one and the same
+ * view: a later version can have the content of an earlier one again.
  */
 async function isNewest(
   chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>, { packedKaId, merkleRoot, scope }: ConfirmedVersion,
@@ -145,12 +145,14 @@ async function readRecord(store: TripleStore, { contextGraphId, name, agentAddre
  */
 async function readConfirmed(store: TripleStore, asset: NamedAsset, record: LifecycleRecord): Promise<{
   readonly version: ConfirmedVersion;
-  /** The asset counts as shared, and its active seal commits to this very version. */
-  readonly isShare: boolean;
-  /** The record names this version as published, or a later one that was sealed here. */
-  readonly isNamed: boolean;
-  /** The record names a version as published, or did, and does not tell whether a later one than this. */
-  readonly mayBePast: boolean;
+  /** What there is left to do for the record, if the version is the current one. */
+  readonly action:
+    /** The asset counts as shared, and its active seal commits to this very version: mark it as published. */
+    | 'finishShare'
+    /** Nothing. The record names this version as published, or a later one that was sealed here. */
+    | 'none'
+    /** Name this version, beside whatever else the author has now. */
+    | 'nameVersion';
 } | undefined> {
   const { contextGraphId, name, agentAddress, subGraphName } = asset;
   const { reservedUal } = record;
@@ -167,17 +169,14 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   // The number is that of the version that was sealed last. For an asset that counts as published this is the published
   // one. Otherwise it can be a draft that was given up, and says nothing.
   const isPast = record.isPublished && Number(record.only('assertionVersion')) > Number(scope.assertionVersion);
+  // The share goes first: its root can be on record already, after a write that stopped before the state.
+  const isShare = record.isShared && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root);
   return {
     version: {
       ...asset, scope, publishedUal: scope.ual, merkleRoot: root, packedKaId: packKnowledgeAssetIdFromIdentity(scope),
       priorAssertion: before && /^[0-9a-f]{64}$/.test(before) && before !== bare ? before : undefined,
     },
-    isShare: record.isShared && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
-    isNamed: before === bare || isPast,
-    // The very root of this version can be that of a later one with the same content. And a write that replaces the old
-    // root by the new one can stop between the two, and leaves none. So only for the first version that means that there
-    // was none before.
-    mayBePast: publishedRoots.length > 0 || BigInt(scope.assertionVersion) > 1n,
+    action: isShare ? 'finishShare' : before === bare || isPast ? 'none' : 'nameVersion',
   };
 }
 

@@ -9,7 +9,7 @@ import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
-import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, txHash } from './_helpers/late-publish.js';
+import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
 
 describe('a version that another node publishes while this node waits for its own transaction', () => {
   const late = latePublishFixture();
@@ -250,20 +250,59 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toMatchObject({ state: 'published' });
   });
 
-  it('is recorded before the recovery of its queue job, which then adds its receipt', async () => {
+  /** An asset whose publish has a confirmed transaction, and what the recovery of its job gets. */
+  async function publishJob() {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
-    // What the recovery of a job gets. A job keeps no transaction beside itself.
     const recovery = vi.spyOn(node.agent, 'finalizeRecoveredQueuedKnowledgeAssetVmPublish').mockRejectedValueOnce(new Error('stopped'));
     await settleUnconfirmedPublishes(node.agent);
-    const [input] = recovery.mock.calls[0]!;
+    // A job keeps no transaction beside itself.
     await store.deleteByPattern({ graph: RECORDS });
+    return { node, sealed, input: recovery.mock.calls[0]![0] };
+  }
+  const expectReceipt = async () =>
+    expect(await store.query(`ASK { GRAPH <${META}> { ?asset ?p "${txHash}" } }`)).toMatchObject({ value: true });
+
+  it('is recorded before the recovery of its queue job, which then adds its receipt', async () => {
+    const { node, sealed, input } = await publishJob();
     await reconcile(node, sealed);
     expect(await node.history()).toMatchObject({ state: 'published' });
 
     await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(input);
 
     await expectRecorded(node, sealed);
-    expect(await store.query(`ASK { GRAPH <${META}> { ?asset ?p "${txHash}" } }`)).toMatchObject({ value: true });
+    await expectReceipt();
   });
+
+  it.each([['names its author', wallet.address], ['is of the default agent', undefined]])(
+    'is left to the recovery of its queue job, which tries only once for the lock of the asset, for a job that %s', async (_job, agentAddress) => {
+      const { node, sealed, input } = await publishJob();
+      const { agent } = node;
+      const recover = () => agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish({ ...input, request: { ...input.request, agentAddress } });
+      // The first attempt confirms the version here, and stops before it records it. The next one says that it is confirmed.
+      vi.spyOn(agent, '_writeQueuedKnowledgeAssetVmPublishReceipt').mockRejectedValueOnce(new Error('store is busy'));
+      await expect(recover()).rejects.toThrow('store is busy');
+      const handler = agent.getOrCreateFinalizationHandler();
+      const confirm = handler.handleChainReconciledKC.bind(handler);
+      const looked = vi.spyOn(agent, 'recordPublishesElsewhere');
+      const during = vi.fn();
+      vi.spyOn(handler, 'handleChainReconciledKC').mockImplementationOnce(async (...version) => {
+        // A look that has the lock of the asset asks the chain, and gets no answer until the recovery has ended.
+        const asked = new Promise<void>(resolve => {
+          vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => { resolve(); return recovered.then(() => null); });
+        });
+        const outcome = await confirm(...version);
+        await Promise.race([asked, agent['workLifetime'].drain()]);
+        during(looked.mock.calls.length, (await node.history())!.state);
+        return outcome;
+      });
+      const recovered: Promise<unknown> = recover().catch((error: unknown) => error);
+
+      expect(await recovered).toBeUndefined();
+
+      expect(during.mock.calls).toEqual([[1, 'promoted']]);
+      expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
+      await expectReceipt();
+      await agent['workLifetime'].drain();
+    });
 });
