@@ -1,5 +1,5 @@
 name: Network tests
-run-name: "Network tests: ${{ inputs.suites }}${{ inputs.times != '1' && format(', {0} times', inputs.times) || '' }}${{ inputs.in_a_row && ', all in a row' || '' }} (${{ inputs.commit || github.ref_name }})"
+run-name: "Network tests: ${{ inputs.suites }}${{ inputs.times != '1' && format(', {0} times', inputs.times) || '' }}${{ inputs.in_a_row && ', all in a row' || '' }} (${{ github.ref_name }})"
 
 # The devnet suites of devnet/suites.json, side by side: one build, then a fresh six-node network for every suite.
 # Started by hand, on the branch or tag chosen under "Use workflow from", and by the nightly in ci.yml with `night`: all
