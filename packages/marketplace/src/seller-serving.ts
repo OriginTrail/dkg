@@ -102,9 +102,9 @@ export class ServingCalls {
       throw error;
     });
     if (second === undefined) return false;
-    // The first balance may have any receipt that was sent when it came, unless its batch is known to have failed since. It
-    // has no other, so no more is left than it leaves beside those.
-    const sent = receipts.filter((r) => r.state !== 'served' && this.ledger.stateOf(r.callId) !== 'served');
-    return this.ledger.holdBy(call, [{ left, has: new Set(sent.map((r) => r.callId)) }, second], landed);
+    // The first balance still counts, as that block may be an earlier one. It is taken to have the receipts recorded as
+    // landed when it came, and any that the block has: if that is the later one instead, its own balance tells what is left.
+    const first = { left, has: new Set([...second.has, ...receipts.filter((r) => r.state === 'landed').map((r) => r.callId)]) };
+    return this.ledger.holdBy(call, [first, second], landed);
   }
 }

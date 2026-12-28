@@ -607,8 +607,8 @@ describe('a budget that calls at once share', () => {
     describe('or are in a batch under way, which it may have already,', () => {
       it.each<[string, (before: SettlementView) => unknown, string]>([
         ['has the landing', () => {}, 'ok'],
-        // That balance has the 600,000 still, and the receipt is owed.
-        ['is of a block before it', (before) => vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => before), 'ok'],
+        // That does not tell whether the balance by itself has the receipt, or another seller's: it is owed still.
+        ['is of a block before it', (before) => vi.spyOn(chain, 'settlementSnapshot').mockImplementation(async () => before), 'BudgetExhausted'],
         // Its nonce is no proof then: it is not recorded as landed.
         ['is by its number', () => byNumber(), 'BudgetExhausted'],
         // As by the balance itself. `Unavailable` would leave this seller out at the buyer for a while.
@@ -674,6 +674,14 @@ describe('a budget that calls at once share', () => {
       it('cover no more calls at once than that one does', async () => {
         readsAt(before);
         expect(await all(250_000n, 250_000n)).toEqual(['BudgetExhausted', 'ok']);
+      });
+
+      it('leave those of a batch under way owed, as long as that block does not have them', async () => {
+        await sendUnmined(100_000n);
+        readsAt(before);
+        // 200,000 of the 300,000 is left, though for all that the seller knows its 100,000 may be in there already.
+        expect(await all(250_000n)).toEqual(['BudgetExhausted']);
+        expect(await all(200_000n)).toEqual(['ok']);
       });
 
       it.each<[string, () => Promise<() => Promise<unknown>>]>([
