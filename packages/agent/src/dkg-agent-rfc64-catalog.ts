@@ -1668,7 +1668,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
   }> | null> {
     const registeredAuthority = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, undefined,
       options.admitWhileOpen === true ? { admitWhileOpen: true } : { freshness: options.freshness });
-    if (registeredAuthority !== null) {
+    if (registeredAuthority !== null && !await this.isAnothersRegistration(
+      contextGraphId, registeredAuthority.expectedOnChainId, registeredAuthority.snapshot.owner,
+    )) {
       const { expectedNameHash, snapshot } = registeredAuthority;
       if (!snapshot.active || snapshot.nameHash !== expectedNameHash) return null;
       return Object.freeze({

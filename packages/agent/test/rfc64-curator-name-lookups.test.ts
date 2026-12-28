@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, contextGraphDataUri, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DKGAgent } from '../src/index.js';
 import {
   CURATOR, GRAPH, MEMBER, NETWORK, NEW_OWNER, OTHER_PEER, memberNode, scriptedChain, stopMemberNodes,
 } from './_helpers/scripted-chain-member.js';
@@ -13,6 +15,11 @@ import {
  */
 
 afterEach(stopMemberNodes);
+
+/** The graph's own metadata names registration 7. */
+const nameRegistration = (agent: DKGAgent) => agent.store.insert([{
+  subject: contextGraphDataUri(GRAPH), predicate: CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, object: '"7"', graph: contextGraphMetaGraphUri(GRAPH),
+}]);
 
 describe('the checks of a member around the catalog messages of a private graph that is not registered', () => {
   it('costs at most two chain requests per index pass, however many messages there are', async () => {
@@ -47,6 +54,16 @@ describe('the checks of a member around the catalog messages of a private graph 
     expect(await resolveLocalAgentAddress(GRAPH)).toBeNull();
   });
 
+  it('lets them through while the only registration belongs to neither the curator nor anybody the metadata names', async () => {
+    const chain = scriptedChain();
+    const { message, nameHash } = await memberNode(chain);
+    chain.register(nameHash, NEW_OWNER);
+    for (let second = 0; second < 12; second += 1) {
+      chain.pass(1);
+      expect([await message(), await message(OTHER_PEER)]).toEqual([true, false]);
+    }
+  });
+
   it('lets them through without a gap when the curator registers the graph', async () => {
     const chain = scriptedChain();
     const { agent, message, nameHash } = await memberNode(chain);
@@ -63,7 +80,7 @@ describe('the checks of a member around the catalog messages of a private graph 
     const chain = scriptedChain(tickMs);
     const { message, nameHash } = await memberNode(chain);
     chain.indexRuns = false;
-    chain.register(nameHash, NEW_OWNER);
+    chain.register(nameHash, CURATOR, [CURATOR]);
     chain.pass(limit);
     expect(await message()).toBe(true);
     chain.pass(1);
@@ -92,6 +109,10 @@ it.each([
   await expect(agent.readRfc64CurrentCuratorAuthorityBindingV1(GRAPH, options))
     .resolves.toEqual({ agentAddress: CURATOR, authorityEra: '0' });
   chain.register(nameHash, NEW_OWNER);
+  // It is not the curator's, so it counts only once the graph's own metadata names it.
+  await expect(agent.readRfc64CurrentCuratorAuthorityBindingV1(GRAPH, options))
+    .resolves.toEqual({ agentAddress: CURATOR, authorityEra: '0' });
+  await nameRegistration(agent);
   // The index has not seen the registration yet.
   await expect(agent.readRfc64CurrentCuratorAuthorityBindingV1(GRAPH, options))
     .resolves.toEqual({ agentAddress: NEW_OWNER, authorityEra: '0' });

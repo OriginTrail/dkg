@@ -368,6 +368,19 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
   }
 
   /**
+   * Whether a registration with the name of a private graph is not the graph's
+   * own: its metadata does not name it, and it belongs to somebody else than
+   * the graph's owner. Asks no store or chain once the metadata is in memory.
+   */
+  async isAnothersRegistration(this: DKGAgent, contextGraphId: string, onChainId: bigint, owner: string): Promise<boolean> {
+    const { accessPolicy, onChainId: named, curators } = (await this.getCgMeta(contextGraphId)).ownRegistration;
+    if (accessPolicy !== 'private' || named === onChainId.toString()) return false;
+    const elsewhere = this.localContextGraphProvenance.hasLocalCreate(contextGraphId) ? this.ownerElsewhere(contextGraphId) : undefined;
+    const owners = elsewhere !== undefined ? [elsewhere] : ownersOfOpenRegistration(curators, undefined);
+    return owners.length > 0 && !registeredByOneOf(owner, owners);
+  }
+
+  /**
    * Let a private graph take no number until its own registration is known. Of
    * a graph that was created here (`createdHere`), this node's wallet may be the
    * owner, too, unless the id names the owner.
