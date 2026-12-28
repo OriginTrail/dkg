@@ -232,6 +232,9 @@ describe('a follow that a person asks for', () => {
     await node.createContextGraph({ id: 'library/drafts', name: 'Drafts' });
     await expect(outcome(node, 'library/drafts')).resolves.toBe('allowed');
     await expect(outcome(node, 'library/other')).resolves.not.toBe('denied');
+    // The same id in other letters is another graph, in the store and here.
+    await expect(outcome(node, 'LIBRARY')).resolves.not.toBe('denied');
+    await expect(node.signJoinRequest('LIBRARY', OWNER)).rejects.toThrow('No private key');
     await expect(node.signJoinRequest('library/other', OWNER)).rejects.toThrow('No private key');
   });
 });
@@ -265,6 +268,8 @@ describe('content that arrives from a peer', () => {
     await expect(share(node, 'library/unknown')).resolves.toBe(false);
     await expect(share(node, 'library', 'notes')).resolves.toBe(true);
     await expect(share(node, 'library/drafts')).resolves.toBe(true);
+    keep(node, 'LIBRARY');
+    await expect(share(node, 'LIBRARY', 'drafts')).resolves.toBe(true);
   });
 
   it('is not published into a name of another graph', async () => {
