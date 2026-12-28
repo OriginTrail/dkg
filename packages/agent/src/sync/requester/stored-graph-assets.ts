@@ -50,6 +50,8 @@ export interface HeldAssetsCheckOptions {
   readonly verified?: VerifiedContentAccess;
   /** End within the limits above and say what is left, instead of failing with the first read that doesn't end. */
   readonly limited?: boolean;
+  /** With limits: end after the shorter one, also while assets are still being found. */
+  readonly brief?: boolean;
 }
 
 /**
@@ -80,7 +82,7 @@ export async function checkHeldGraphScopedAssets(
   request: HeldGraphScopedAssetsRequest<CommittedGraphScopedDescriptor>,
   check: HeldAssetsCheckOptions = {},
 ): Promise<HeldAssetsCheck> {
-  const { verified, limited = false } = check;
+  const { verified, limited = false, brief = false } = check;
   const startedAt = Date.now();
   const { eligible, confirmed } = limited
     ? await runBoundedOperation(signal => readMatchingMetadata(store, { ...request, signal }, check),
@@ -106,7 +108,7 @@ export async function checkHeldGraphScopedAssets(
   for (const descriptor of [...unread, ...unreadAgain]) {
     request.signal?.throwIfAborted();
     const left = Math.min(lastReadAt + HELD_CHECK_IDLE_LIMIT_MS,
-      startedAt + (missing > 0 ? HELD_CHECK_IDLE_LIMIT_MS : HELD_CHECK_LIMIT_MS)) - Date.now();
+      startedAt + (brief || missing > 0 ? HELD_CHECK_IDLE_LIMIT_MS : HELD_CHECK_LIMIT_MS)) - Date.now();
     if (limited && (left <= 0 || failures >= HELD_CHECK_MAX_FAILURES)) { unchecked.add(descriptor.ual); continue; }
     const read = (signal?: AbortSignal) => verifyExactGraphContent(store, {
       graphUri: descriptor.assertionGraph,

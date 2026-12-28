@@ -59,6 +59,12 @@ export interface DurableRecoveryRunOptions {
   readonly candidatePeerIds?: readonly string[];
   readonly restrictToCandidatePeerIds?: boolean;
   readonly candidatesAreSyncCapable?: boolean;
+  /**
+   * An operator or a catch-up job waits for the answer. When the check of what this node holds
+   * does not end soon, the graph is downloaded, instead of checking on for long or answering
+   * that the graph is left as it is. This also holds for a recovery that runs already.
+   */
+  readonly callerWaits?: boolean;
 }
 
 export interface DurableRecoveryRunnerDependencies {
@@ -177,6 +183,9 @@ export class DurableRecoveryRunner {
 
   private readonly downloadWait = new DurableDownloadWait();
 
+  /** Graphs whose running recovery has a caller that waits for its end. */
+  private readonly awaited = new Set<string>();
+
   private metaScopeSequence = 0;
 
   private readonly turns: DurableRecoveryTurns;
@@ -230,10 +239,11 @@ export class DurableRecoveryRunner {
         return deferredExecution(input.options);
       });
     }
+    if (input.options?.callerWaits) this.awaited.add(contextGraphId);
     return this.coordinator.join({
       contextGraphId,
       runOwner: owner => this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry),
-      onOwnerSettled: () => this.turns.roundEnded(contextGraphId),
+      onOwnerSettled: () => { this.awaited.delete(contextGraphId); this.turns.roundEnded(contextGraphId); },
     });
   }
 
@@ -468,7 +478,8 @@ export class DurableRecoveryRunner {
         }
         const recovery: GraphOwnedRecoveryInput = {
           meta: metaContinuation,
-          holdings: fetchPolicy.holdings(deps.executeExactSlice !== undefined, this.downloadWait.confirmedGeneration(contextGraphId)),
+          holdings: { ...fetchPolicy.holdings(deps.executeExactSlice !== undefined, this.downloadWait.confirmedGeneration(contextGraphId)),
+            callerWaits: this.awaited.has(contextGraphId) },
           boundary: seed?.kind === 'candidate' ? seed.boundary : undefined,
           confirmation,
         };
@@ -533,12 +544,15 @@ export class DurableRecoveryRunner {
           // The next round confirms the generation is held, or pulls what is still missing.
           return { diagnostics: recoveryActionDiagnostics(result), next: 'continue', accounting: 'success' };
         }
-        case 'unchecked-assets':
+        case 'unchecked-assets': {
+          // A caller that came while this slice ran gets the full download with the next one.
+          const wait = step.wait && !this.awaited.has(contextGraphId);
           // No peer is responsible for a slow store, and another peer would not make it faster.
           deps.logInfo(`Durable recovery for "${contextGraphId}" knows of no missing asset and has ${step.assets} left to check; ${
-            step.wait ? 'a full download just found the graph stored, so the next recovery checks again' : 'checking on'}`);
-          if (!step.wait) attemptedWithoutProgress.clear();
-          return { diagnostics: recoveryActionDiagnostics(result), next: step.wait ? 'wait' : 'continue', accounting: 'unchanged' };
+            wait ? 'a full download just found the graph stored, so the next recovery checks again' : 'checking on'}`);
+          if (!wait) attemptedWithoutProgress.clear();
+          return { diagnostics: recoveryActionDiagnostics(result), next: wait ? 'wait' : 'continue', accounting: 'unchanged' };
+        }
         case 'terminal':
           this.downloadWait.recordCompleted(contextGraphId, { undecided: fetchPolicy.fetchedUndecided && round.decision.strategy !== 'held',
             insertedDataTriples: progressTotals.insertedDataTriples + (result.insertedDataTriples ?? 0), generation: owner.manifestDigest });

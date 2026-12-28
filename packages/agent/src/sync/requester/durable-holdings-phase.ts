@@ -34,11 +34,11 @@ export async function prepareDurableHoldingsPhase(input: {
     unchecked: { assets, wait }, manifest, descriptors: [] });
   // A full download just found every asset of this very generation stored, and the check has no result at all.
   const nothingKnown = (continuation: FullRoundContinuation): PreparedDurableDataStrategy =>
-    holdings.confirmedByDownload === manifest.manifestDigest ? undecided(manifest.descriptors.length, true)
+    !holdings.callerWaits && holdings.confirmedByDownload === manifest.manifestDigest ? undecided(manifest.descriptors.length, true)
       : { kind: 'full', held: 0, continuation };
   let knownMissing = false;
   try {
-    const proof = await settlement.proveHoldings(manifest, context.signal);
+    const proof = await settlement.proveHoldings(manifest, context.signal, holdings.callerWaits);
     if (!proof) return nothingKnown('holdings-undecided');
     const { unfinished } = proof;
     const plan = planDurableDataFromHoldings(manifest, proof.held, holdings.ownerFetchesMissingAssets === true,
@@ -48,7 +48,8 @@ export async function prepareDurableHoldingsPhase(input: {
       // Only the round that finds every asset settles the graph and asks the chain about the held ones.
       settlement.assertCurrent();
       // Only reading every asset would find all lost rows. On such a store, one download brings them back sooner.
-      if (unfinished.lostContent) return { kind: 'full', held: 0, continuation: 'holdings-undecided' };
+      // Whoever waits for the answer does not wait for a long check either.
+      if (unfinished.lostContent || holdings.callerWaits) return { kind: 'full', held: 0, continuation: 'holdings-undecided' };
       if (plan.kind === 'fetch-missing') return { ...plan, manifest, descriptors: [] };
       const left = unfinished.assets.size;
       if (unfinished.contentReads > 0 && left < (holdings.uncheckedBefore ?? Number.POSITIVE_INFINITY)) return undecided(left, false);

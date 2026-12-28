@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
+import type { DurableRecoveryRunOptions } from '../src/sync/durable-recovery-runner.js';
 import { asset, CG, createRequesterHarness, PEER, rowsOf, servingPeer, type AssetFixture } from './_helpers/durable-recovery-store.js';
 
 // A graph this node holds, on a store that answers so slowly that one check cannot read all of it.
@@ -42,15 +43,15 @@ async function heldOnSlowStore(assets: AssetFixture[], contentReadMs: (sparql: s
   const lifetime = core.start();
   expect((await finished(lifetime.recover())).outcome).toBe('terminal');
   slow = true;
-  const recover = async () => {
+  const recover = async (options?: DurableRecoveryRunOptions) => {
     // The transfer has no earlier position to go on from, as with a peer that was connected anew.
     lifetime.checkpointStore.delete(getSyncCheckpointKey(PEER, CG, false, 'data'));
     const before = { ...peer.served }, reads = contentReads;
-    const result = await finished(lifetime.recover());
+    const result = await finished(lifetime.recover(options));
     return { outcome: result.outcome, slices: result.slices, contentReads: contentReads - reads,
       rows: peer.served.dataRows - before.dataRows, exactRows: peer.served.exactDataRows - before.exactDataRows };
   };
-  return { core, peer, recover, raw };
+  return { core, peer, recover, raw, lifetime };
 }
 
 describe('recovery of a held graph on a slow store', () => {
@@ -151,5 +152,43 @@ describe('recovery of a held graph on a slow store', () => {
     for (const { graph: uri, payload } of lost) expect(await raw.countQuads(uri)).toBe(payload.length);
     // Then the check goes on where it stopped, as always.
     expect(await recover()).toMatchObject({ outcome: 'terminal', rows: 0 });
+  });
+
+  it('answers a caller that waits as soon as before, with a full download when the check does not end', async () => {
+    const assets = graph(60);
+    const { recover, lifetime } = await heldOnSlowStore(assets, () => 1_000);
+    const complete = { outcome: 'terminal', slices: 1, rows: rowsOf(assets) };
+    for (let call = 0; call < 3; call += 1) {
+      const from = Date.now();
+      // The second and third call come during the wait after the download before.
+      expect(await recover({ callerWaits: true })).toMatchObject(complete);
+      expect(Date.now() - from).toBeLessThan(35_000);
+    }
+    // Without such a caller the check goes on, and nothing is fetched.
+    expect(await recover()).toMatchObject({ outcome: 'terminal', rows: 0 });
+    // A caller that joins a recovery in the middle of its check does not wait for all of it.
+    await vi.advanceTimersByTimeAsync(61 * MINUTE);
+    lifetime.checkpointStore.delete(getSyncCheckpointKey(PEER, CG, false, 'data'));
+    const from = Date.now(), running = lifetime.recover();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const joined = lifetime.recover({ callerWaits: true });
+    expect((await finished(joined)).outcome).toBe('terminal');
+    expect(await running).toBe(await joined);
+    expect(Date.now() - from).toBeLessThan(95_000);
+  });
+
+  it('gives a caller that joins during the wait a complete answer', async () => {
+    const assets = graph(6), unreadable = assets[2]!;
+    const { peer, recover, lifetime } = await heldOnSlowStore(assets, sparql => (sparql.includes(unreadable.graph) ? 10 * MINUTE : 100));
+    expect(await recover()).toMatchObject({ outcome: 'terminal' });
+    lifetime.checkpointStore.delete(getSyncCheckpointKey(PEER, CG, false, 'data'));
+    const before = peer.served.dataRows, running = lifetime.recover();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const joined = await finished(lifetime.recover({ callerWaits: true }));
+    expect(joined).toMatchObject({ outcome: 'terminal', result: { complete: true } });
+    expect(await running).toBe(joined);
+    expect(peer.served.dataRows - before).toBe(rowsOf(assets));
+    // The next recovery that nobody waits for leaves the graph as it is again.
+    expect(await recover()).toMatchObject({ outcome: 'no-progress', rows: 0 });
   });
 });

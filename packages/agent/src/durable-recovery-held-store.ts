@@ -16,7 +16,7 @@ export function createDurableHeldStore(
 ): DurableRecoveryHost['heldStore'] {
   if (!fence) return undefined;
   return {
-    prove: async (request, { limited } = {}) => {
+    prove: async (request, { limited, brief } = {}) => {
       const scopeOf = (descriptors: typeof request.descriptors) => ({
         graphs: [...descriptors.map(d => d.assertionGraph), LOCAL_TRUSTED_KA_CONTROLS_GRAPH],
         metadataGraph: contextGraphMetaUri(request.contextGraphId), subjects: descriptors.map(d => d.ual) });
@@ -25,7 +25,7 @@ export function createDurableHeldStore(
       try {
         request.signal?.throwIfAborted();
         const { held, unchecked, contentReads, lostContent } = await checkHeldGraphScopedAssets(store, request,
-          { confirmation: confirmation(), verified: proof.verified, limited });
+          { confirmation: confirmation(), verified: proof.verified, limited, brief });
         proof.assertCurrent(); request.signal?.throwIfAborted();
         return { held, ...(unchecked.size > 0 ? { unfinished: { assets: unchecked, contentReads, lostContent } } : {}), assertCurrent: proof.assertCurrent, close: proof.close,
           retain: uals => {

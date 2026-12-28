@@ -42,6 +42,8 @@ export interface DurableHoldingsOptions {
    * waits before the next one: a check that ends undecided leaves the graph as it is.
    */
   readonly confirmedByDownload?: string;
+  /** Someone waits for the end of this recovery: a brief check, and a full download when it does not end. */
+  readonly callerWaits?: boolean;
 }
 
 /**

@@ -323,6 +323,7 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
       candidatePeerIds: [peerA, peerB],
       restrictToCandidatePeerIds: true,
       candidatesAreSyncCapable: true,
+      callerWaits: true,
     });
     expect(syncFromPeerDetailed).not.toHaveBeenCalled();
     expect(res.statusCode).toBe(200);

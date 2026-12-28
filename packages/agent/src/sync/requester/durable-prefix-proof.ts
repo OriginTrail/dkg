@@ -17,11 +17,12 @@ export class DurableGraphSettlementGuard {
   constructor(private readonly assertNotAborted: () => void, private readonly source?: HeldAssetContentSource) {}
 
   private async prove(manifest: GraphScopedDurableManifestPlan,
-    descriptors: GraphScopedDurableManifestPlan['descriptors'], signal?: AbortSignal, limited = false): Promise<HeldAssetsProof | undefined> {
+    descriptors: GraphScopedDurableManifestPlan['descriptors'], signal?: AbortSignal,
+    options: { limited?: boolean; brief?: boolean } = {}): Promise<HeldAssetsProof | undefined> {
     if (this.current) throw new Error('Graph settlement already owns a content proof');
     if (!this.source) return undefined;
     this.source.assertOwnership(); this.assertNotAborted(); signal?.throwIfAborted();
-    const proof = await this.source.prove({ contextGraphId: manifest.contextGraphId, descriptors, signal }, { limited });
+    const proof = await this.source.prove({ contextGraphId: manifest.contextGraphId, descriptors, signal }, options);
     if (!proof) return undefined;
     try {
       // A timed-out scan can finish after DATA owns a different prefix proof.
@@ -37,9 +38,9 @@ export class DurableGraphSettlementGuard {
   }
 
   /** Planning borrows evidence; only this scope can narrow or dispose its proof. */
-  async proveHoldings(manifest: GraphScopedDurableManifestPlan, signal?: AbortSignal):
+  async proveHoldings(manifest: GraphScopedDurableManifestPlan, signal?: AbortSignal, brief = false):
     Promise<Pick<HeldAssetsProof, 'held' | 'unfinished' | 'reconcile'> | undefined> {
-    return runBoundedOperation(scanSignal => this.prove(manifest, manifest.descriptors, scanSignal, true), {
+    return runBoundedOperation(scanSignal => this.prove(manifest, manifest.descriptors, scanSignal, { limited: true, brief }), {
       signal, timeoutMs: DURABLE_HOLDINGS_SCAN_BUDGET_MS, label: 'Durable holdings preflight',
     });
   }

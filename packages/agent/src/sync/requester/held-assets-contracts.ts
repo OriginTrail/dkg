@@ -25,8 +25,8 @@ export interface HeldAssetsProof {
 
 export type ProveHeldAssets = (
   request: HeldGraphScopedAssetsRequest,
-  /** Stop in time and name what is left. Without it, the proof covers every asset or fails. */
-  options?: { readonly limited?: boolean },
+  /** `limited`: stop in time and name what is left, `brief`: soon. Without it, the proof covers every asset or fails. */
+  options?: { readonly limited?: boolean; readonly brief?: boolean },
 ) => Promise<HeldAssetsProof | undefined>;
 
 /** Physical content and operation ownership are supplied once to a graph scope. */

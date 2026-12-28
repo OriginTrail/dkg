@@ -777,7 +777,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         ? (agent as any).syncDurableRecoveryContextGraph(cgId, {
             candidatePeerIds: durableSelectedPeers,
             restrictToCandidatePeerIds: true,
-            candidatesAreSyncCapable: true,
+            candidatesAreSyncCapable: true, callerWaits: true,
           })
         : undefined;
       const directSelectedPeers = coordinatedDurablePromise
