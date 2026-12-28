@@ -1,3 +1,5 @@
+import { isEvmBlockUnavailableError } from './evm-error-text.js';
+import { receiptFoundEarly } from './receipt-wait.js';
 import { decodeV9UpdateReceiptLog, decodeV10UpdateReceiptLog, type UpdateReceiptFacts } from './update-receipt-facts.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -380,7 +382,8 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (!source.available) return { verified: false };
     try {
       const receipt = await this.getTransactionReceiptWithFailover(txHash, { signal: options.signal });
-      if (!receipt || receipt.status !== 1) return { verified: false };
+      if (!receipt) return { verified: false, receiptPending: true };
+      if (receipt.status !== 1) return { verified: false };
       const binding = await source.resolve(receipt);
       const facts = await this.firstMatchingUpdateReceiptFacts(receipt, batchId, binding);
       return facts ? await this.authenticateUpdateReceipt(receipt, facts, publisherAddress, options, binding) : { verified: false };
@@ -471,7 +474,8 @@ export class PublishMethods extends EVMChainAdapterBase {
         // A latest-state fallback can authenticate a historical receipt with
         // a different publisher/root after a later update. V10 verification
         // therefore fails closed when the receipt-block view is unavailable.
-        return { verified: false };
+        // An endpoint that has the receipt but not its block yet is only behind.
+        return isEvmBlockUnavailableError(error) ? { verified: false, receiptPending: true } : { verified: false };
       }
     }
     if (
@@ -841,9 +845,13 @@ export class PublishMethods extends EVMChainAdapterBase {
   async readPublishAttribution(result: OnChainPublishResult): Promise<PublishAttribution | undefined> {
     const { convictionCostCovered: cost, attributionInput: input, blockNumber } = result;
     if (!cost || !input) return undefined;
-    const evidence = await this.readTipProvider('publish.attribution', provider =>
-      attributionEvidence(provider, this.hubAddress, { blockNumber, blockHash: input.blockHash }, input.signerWallet, cost.accountId),
-    { deadlineMs: Date.now() + 2_000 }).catch(() => null);
+    const { identityStorage, dkgPublishingConvictionNFT: nft } = this.contracts;
+    const multicall3 = identityStorage && nft && this.backgroundReadBatching.knownMulticall3();
+    const shortcut = multicall3 && { multicall3, identityStorage: String(identityStorage.target), convictionNft: String(nft.target) };
+    // Null comes from an endpoint which is still behind the block: the next one is asked.
+    const evidence = await this.readProviderRetryingNull('publish.attribution', provider =>
+      attributionEvidence(provider, this.hubAddress, { blockNumber, blockHash: input.blockHash }, input.signerWallet, cost.accountId, shortcut),
+    { skipPreferred: true, deadlineMs: Date.now() + 2_000 }).catch(() => null);
     return publishAttribution(input.signerWallet, input.publisherNodeIdentityId, cost, evidence);
   }
 
@@ -1463,6 +1471,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       txIndex: receipt.index,
       success: receipt.status === 1,
       publisherAddress: signer.address,
+      ...receiptFoundEarly(receipt),
     };
   }
 }

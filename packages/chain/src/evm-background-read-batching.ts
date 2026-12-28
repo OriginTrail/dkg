@@ -340,6 +340,16 @@ export class BackgroundContractReadBatching {
     return await this.#multicall3Checked(checkClass) ? this.#multicall3 : undefined;
   }
 
+  /**
+   * The canonical Multicall3 when it is known to be there, without waiting. A
+   * caller that gets `undefined` reads directly this time; a check that is due
+   * starts, for the next one.
+   */
+  knownMulticall3(): Contract | undefined {
+    if (!this.#deps.isEnabled()) return undefined;
+    return this.#multicall3Present(activeRpcRequestContext().requestClass) ? this.#multicall3 : undefined;
+  }
+
   #multicall3Present(requestClass: RpcRequestClass): boolean {
     if (this.#multicall3IsPresent) return true;
     this.#startMulticall3Check(requestClass);

@@ -5201,7 +5201,7 @@ export class DKGPublisher implements Publisher {
     // legacy update fallback was archived in
     // `archive-non-v10-contracts` (issue 0004) — adapters must now
     // provide the V10 `updateKnowledgeCollectionV10` surface.
-    let txResult: { success: boolean; hash: string; blockNumber?: number; txIndex?: number; publisherAddress?: string };
+    let txResult: { success: boolean; hash: string; blockNumber?: number; txIndex?: number; publisherAddress?: string; receiptFoundEarlyAtMs?: number };
     let earlyReturn: PublishResult | undefined;
     // GH#2270 PR-3 r4 — the same one write-ahead hook the publish path consumes; the ordering
     // contract (latch, phases first, durable callback LAST) has exactly one owner now.
@@ -5509,6 +5509,7 @@ export class DKGPublisher implements Publisher {
         blockNumber: txResult.blockNumber ?? 0,
         blockTimestamp: Math.floor(Date.now() / 1000),
         publisherAddress: effectivePublisherAddress,
+        ...(txResult.receiptFoundEarlyAtMs === undefined ? {} : { receiptFoundEarlyAtMs: txResult.receiptFoundEarlyAtMs }),
       },
     };
 
