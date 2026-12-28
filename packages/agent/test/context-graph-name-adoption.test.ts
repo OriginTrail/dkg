@@ -315,7 +315,11 @@ describe('adopting a verified cleartext id', () => {
       'peer-protocol',
     );
     // e.g. `dkg subscribe <hash>` again, or a route racing the resolver.
+    const byUser = vi.spyOn(internals, 'noteUserSubscriptionChange');
+    internals.startContextGraphSubscription(NAME_HASH, { syncMode: 'always-on' });
+    expect(byUser).not.toHaveBeenCalled();
     const subscription = internals.subscribeToContextGraph(NAME_HASH, { syncMode: 'always-on' });
+    expect(byUser.mock.calls).toEqual([[NAME_HASH, 'subscribed']]);
     expect(subscription).toMatchObject({ subscribed: true, onChainHash: NAME_HASH });
     expect(internals.subscribedContextGraphs.has(NAME_HASH)).toBe(false);
     expect(internals.subscribedContextGraphs.get(CLEARTEXT)).toMatchObject({ subscribed: true });

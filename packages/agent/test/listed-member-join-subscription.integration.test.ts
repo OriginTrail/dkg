@@ -4,6 +4,7 @@
  * good, and what happens when the user leaves the graph at any step of the join
  * or after a restart.
  */
+import { SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 import type { ContextGraphSubscriptionRecord } from '../src/index.js';
 import {
@@ -14,6 +15,19 @@ import {
 stopNodesAfterEach();
 
 describe("the user's subscription, across a join the node does by itself", () => {
+  it('does not take the graphs that a start subscribes for the user\'s own choice', async () => {
+    const changes: unknown[][] = [];
+    const { agent } = await startNode('Member', sharedChain(), {
+      beforeStart: (started) => {
+        vi.spyOn(started, 'noteUserSubscriptionChange').mockImplementation((...change) => { changes.push(change); });
+      },
+    });
+    for (const system of Object.values(SYSTEM_CONTEXT_GRAPHS)) {
+      expect(agent.subscribedContextGraphs.get(system)).toMatchObject({ subscribed: true });
+    }
+    expect(changes).toEqual([]);
+  }, 60_000);
+
   it('keeps an on-demand subscription on demand, and fetches the graph again when it is subscribed after a restart', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
