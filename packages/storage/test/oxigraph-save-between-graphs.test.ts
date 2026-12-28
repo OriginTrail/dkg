@@ -138,9 +138,9 @@ describe('a save of a large embedded store', () => {
     expect(linesOf(path)).toHaveLength(3);
   });
 
-  it('starts at more than 600,000 rows, and saves all of them', async () => {
+  it('starts at more than 750,000 rows, and saves all of them', async () => {
     const path = newPath();
-    const rows = 600_000;
+    const rows = 750_000;
     writeFileSync(path, Array.from({ length: rows }, (_, i) => `<urn:s:${i}> <urn:p> "${i}" <urn:g:${i % 5}> .\n`).join(''));
     const store = new OxigraphStore(path, { flushDelayMs: 3_600_000 });
     const dump = vi.spyOn(oxigraph.Store.prototype, 'dump');
@@ -152,7 +152,7 @@ describe('a save of a large embedded store', () => {
     const lines = readFileSync(path, 'utf8').split('\n').slice(0, -1);
     expect(lines).toHaveLength(rows + 1);
     expect(new Set(lines).size).toBe(rows + 1);
-    expect(lines).toContain('<urn:s:599999> <urn:p> "599999" <urn:g:4> .');
+    expect(lines).toContain('<urn:s:749999> <urn:p> "749999" <urn:g:4> .');
     expect(lines).toContain('<urn:one-more> <urn:p> "old" <urn:g:1> .');
   }, 120_000);
 });

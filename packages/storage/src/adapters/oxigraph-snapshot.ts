@@ -9,7 +9,7 @@ const ROW_END = ' .\n';
  * Up to this many rows are read into JavaScript at once and written while the
  * store answers other calls. Beyond it that takes more and more time and memory.
  */
-const MAX_ROWS_IN_MEMORY = 600_000;
+const MAX_ROWS_IN_MEMORY = 750_000;
 /** A large store works at least this long on a save before it lets waiting reads in. */
 const MIN_WORK_MS = 50;
 

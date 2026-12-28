@@ -65,7 +65,7 @@ are in-memory stores and provide no restart durability.
 - Background flush failures are logged. Explicit `flush()` and `close()` calls
   reject on write, sync, or rename failures so their callers can report that
   recent in-memory changes may not be durable.
-- A save has all rows of one moment and no later ones. Up to 600,000 rows are
+- A save has all rows of one moment and no later ones. Up to 750,000 rows are
   read into JavaScript at once, and their text is written while the store
   answers other calls. In a larger store the engine writes the text of one
   graph after the other, straight to the temporary file. Between two graphs the

@@ -14,7 +14,7 @@ A DKG node keeps its knowledge in a triple store. The store you choose decides h
 
 New installs use a **daemon-managed local Oxigraph server** (`store.backend: "oxigraph-server"`). `dkg init`, `dkg openclaw/hermes/mcp setup` and the wizard default all write this block. The daemon fetches the pinned `oxigraph` binary on first boot and runs it on loopback. It gives concurrent reads (MVCC) and incremental RocksDB persistence.
 
-A config with **no** `store` block falls back to the embedded, in-process **`oxigraph-worker`**. It is a single-writer store that rewrites its N-Quads dump under `dataDir` on every flush. It suits development and small nodes. From 600,000 rows on, writes wait until a save has read the whole store: about four seconds with a million rows on a busy computer. Questions wait only while one graph is read.
+A config with **no** `store` block falls back to the embedded, in-process **`oxigraph-worker`**. It is a single-writer store that rewrites its N-Quads dump under `dataDir` on every flush. It suits development and small nodes. Up to 750,000 rows, the store answers nothing while a save reads all rows: about a second, and several seconds in the first save after a start. With more rows, questions wait only while one graph is read, and writes wait until the save has read the whole store: about four seconds with a million rows on a busy computer.
 
 A node on the embedded store says so in its log at the start and in `dkg status`. That is no reason to change `store.backend`:
 
