@@ -30,7 +30,7 @@ export interface OpenContextGraphRegistration {
 }
 
 /** What a call to register names itself. */
-type NamedRegistrationOptions = Partial<Pick<SentContextGraphRegistrationCall, 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId'>>;
+type NamedRegistrationOptions = Partial<Pick<SentContextGraphRegistrationCall, 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId' | 'publishers'>>;
 
 /** The answer to a call with `strictEoaCuratorMatch` when another wallet than the curator's would own the graph on chain. */
 export class StrictEoaCuratorMatchError extends Error {}
@@ -152,6 +152,13 @@ async function outdatedIn(call: SentContextGraphRegistrationCall | undefined, cl
   if (String(has) !== String(wants)) {
     differs += ` It has ${has === 0n ? 'no pcaAccountId' : `pcaAccountId ${has}`} (--pca-account-id on the command line), and this call ` +
       `${named.publishAuthorityAccountId == null ? 'names none' : `asks for ${wants}`}.`;
+  }
+  // A publisher list that the call names has to be the one the transaction registers; a call that names none takes it.
+  if (named.publishers != null && call.publishers === undefined) {
+    if (named.publishers.length > 0) differs += ' It registers no publisher list, and this call names one.';
+  } else if (named.publishers != null && call.publishers !== undefined) {
+    differs += listAgents('Publishers only in that transaction', agentsMissingFrom(named.publishers, call.publishers))
+      + listAgents('Publishers only in this call', agentsMissingFrom(call.publishers, named.publishers));
   }
   return differs;
 }

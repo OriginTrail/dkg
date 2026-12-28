@@ -29,11 +29,22 @@ export function createdContextGraphId(storage: Contract | undefined, receipt: et
   return undefined;
 }
 
-/** The arguments of `createContextGraph` in a transaction, or `undefined` when it isn't such a call. */
+/**
+ * The arguments of a registration in a transaction, or `undefined` when it isn't one: `createContextGraph`,
+ * or `createContextGraphWithPublishers` (ContextGraphs >= 10.1.0), which also names the publisher list and
+ * whose PCA id only sponsors the graph.
+ */
 function sentRegistrationCall(contextGraphs: Contract, data: string): SentContextGraphRegistrationCall | undefined {
   try {
     const [participantAgents, , accessPolicy, publishPolicy, , publishAuthorityAccountId, nameHash] = contextGraphs.interface.decodeFunctionData('createContextGraph', data);
     return { nameHash, accessPolicy: Number(accessPolicy), publishPolicy: Number(publishPolicy), publishAuthorityAccountId, participantAgents: [...participantAgents] };
+  } catch { /* not the seven-argument call */ }
+  try {
+    const [call] = contextGraphs.interface.decodeFunctionData('createContextGraphWithPublishers', data);
+    return {
+      nameHash: call.nameHash, accessPolicy: Number(call.accessPolicy), publishPolicy: Number(call.publishPolicy),
+      publishAuthorityAccountId: call.sponsorAccountId, participantAgents: [...call.participantAgents], publishers: [...call.publishers],
+    };
   } catch {
     return undefined;
   }

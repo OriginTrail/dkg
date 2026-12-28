@@ -73,6 +73,7 @@ function scriptedChain(endpointCount = 1) {
     const call = state.readable ? {
       nameHash: params.nameHash!, accessPolicy: params.accessPolicy, publishPolicy: params.publishPolicy,
       publishAuthorityAccountId: params.publishAuthorityAccountId ?? 0n, participantAgents: params.participantAgents ?? [],
+      ...(params.publishers === undefined ? {} : { publishers: params.publishers }),
     } : undefined;
     await requireCurrent?.(call);
     if (sent.nonce < state.count) throw new Error('nonce too low');
@@ -545,6 +546,26 @@ describe('a registration that is left pending', () => {
       expect(await needsAStep(undefined, named)).toContain(differs);
       expect(state.sentAgain).toHaveLength(0);
       await expect(register({ accessPolicy: 1, publishPolicy: 0 })).resolves.toMatchObject({ onChainId: '1' });
+      expect(state.sentAgain).toHaveLength(1);
+    });
+
+    it('is not sent again for a call that names another publisher list, and is for one that names the same or none', async () => {
+      const { state, needsAStep, register } = await leftOpen('no answer');
+      state.again = 'mined';
+      // ContextGraphs 10.1.0: the transaction is a createContextGraphWithPublishers with this list.
+      state.sent[0]!.params = { ...state.sent[0]!.params, publishers: [ANA] };
+      expect(await needsAStep(undefined, { publishers: [BEN] })).toContain(`Publishers only in that transaction: ${ANA}. Publishers only in this call: ${BEN}.`);
+      expect(state.sentAgain).toHaveLength(0);
+      await expect(register({ publishers: [ANA.toLowerCase()] })).resolves.toMatchObject({ onChainId: '1' });
+      expect(state.sentAgain).toHaveLength(1);
+    });
+
+    it('is not sent again for a call that names a publisher list the transaction does not register', async () => {
+      const { state, needsAStep, register } = await leftOpen('no answer');
+      state.again = 'mined';
+      expect(await needsAStep(undefined, { publishers: [ANA] })).toContain('It registers no publisher list, and this call names one.');
+      expect(state.sentAgain).toHaveLength(0);
+      await expect(register()).resolves.toMatchObject({ onChainId: '1' });
       expect(state.sentAgain).toHaveLength(1);
     });
 

@@ -32,7 +32,9 @@ export type BeforeRegistrationBroadcast = (signed: SentContextGraphRegistration)
 
 /** What a signed registration puts on chain. */
 export type SentContextGraphRegistrationCall = Readonly<Required<Pick<CreateOnChainContextGraphParams,
-  'nameHash' | 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId' | 'participantAgents'>>>;
+  'nameHash' | 'accessPolicy' | 'publishPolicy' | 'publishAuthorityAccountId' | 'participantAgents'>>
+  /** Only in a call of `createContextGraphWithPublishers`. */
+  & Pick<CreateOnChainContextGraphParams, 'publishers'>>;
 
 export interface ContextGraphNameLookupOptions extends ChainReadOptions {
   /** The lookup has no answer while the endpoints know fewer Context Graphs than this. */

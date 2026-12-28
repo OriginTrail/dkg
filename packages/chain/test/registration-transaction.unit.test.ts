@@ -70,7 +70,7 @@ describe('a registration that is sent again', () => {
   const current = async () => undefined;
 
   /** The create got an accepted answer and was then lost. `held`: the endpoint still counts it. `keeps`: how many versions can be stored. */
-  async function lost({ held = false, baseFeePerGas = 100n, keeps = Infinity } = {}) {
+  async function lost({ held = false, baseFeePerGas = 100n, keeps = Infinity, graph = GRAPH as typeof GRAPH & { publishers?: string[] } } = {}) {
     fakeClock();
     const sim = simulatedWalletChain();
     const { adapter, chain } = sim;
@@ -102,7 +102,7 @@ describe('a registration that is sent again', () => {
       if (kept.length >= keeps) throw new Error('the store is down');
       kept.push(registration);
     };
-    const { error } = await settled(adapter.createOnChainContextGraph({ ...GRAPH, beforeBroadcast: keep }));
+    const { error } = await settled(adapter.createOnChainContextGraph({ ...graph, participantAgents: [...graph.participantAgents], beforeBroadcast: keep }));
     expect(error.message).toContain('timed out');
     expect(sim.sent()).toEqual(['12 approve']);
     state.swallow = false;
@@ -280,6 +280,19 @@ describe('a registration that is sent again', () => {
     expect((await settled(Promise.all([before, last]))).error).toBeUndefined();
     expect(wanted).toHaveBeenCalled();
     expect(sent()).toEqual(['12 approve', '13 createContextGraph']);
+  });
+
+  it('reads a registration with a publisher list as well (ContextGraphs 10.1.0), for its caller to compare', async () => {
+    const LISTED = `0x${'22'.repeat(20)}`;
+    const { again, sent, endpoints: [endpoint] } = await lost({ graph: { ...GRAPH, publishers: [LISTED] } });
+    const sends = endpoint!.asked.sends;
+    const refuse = vi.fn(async () => { throw new Error('another list'); });
+    expect((await again(undefined, undefined, refuse)).error.message).toBe('another list');
+    // The PCA id is the sponsor there, and it is compared as the account the registration names.
+    expect(refuse).toHaveBeenCalledWith({ ...GRAPH, participantAgents: [WALLET], publishers: [LISTED] });
+    expect(endpoint!.asked.sends).toBe(sends);
+    expect((await again()).error).toBeUndefined();
+    expect(sent()).toEqual(['12 approve', '13 createContextGraphWithPublishers']);
   });
 
   it('is compared after the read of the fees and after it is kept, right before each send', async () => {
