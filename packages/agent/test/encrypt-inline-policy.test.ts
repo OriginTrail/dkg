@@ -148,7 +148,7 @@ function makeAgentLike(opts: {
     chain,
     onChainAccessPolicyCache: new Map<string, 0 | 1>(),
     isPrivateContextGraph: recorder(async () => opts.isPrivate ?? false),
-    isDeclaredPrivateContextGraph: recorder(async () => false),
+    staysPrivateBesideRegistration: recorder(async () => false),
   } as any;
   // `probeIsCurated` now consults the on-chain-public override first; bind
   // the real prototype method so the harness exercises production code.

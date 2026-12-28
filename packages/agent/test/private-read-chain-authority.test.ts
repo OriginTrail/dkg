@@ -1241,10 +1241,12 @@ describe('private read authorization uses the on-chain participant roster', () =
       .mockResolvedValue([NON_MEMBER]);
     vi.spyOn(agent, 'resolveRfc64PrivateReadRosterV1').mockReturnValue(undefined);
     vi.spyOn(agent, 'getCgMeta').mockResolvedValue({
+      accessPolicy: 'public',
       allowedAgents: [MEMBER],
       participantAgents: [],
       revokedAgents: [],
-    } as Awaited<ReturnType<DKGAgent['getCgMeta']>>);
+      ownRegistration: { accessPolicy: 'public', curators: [] },
+    } as unknown as Awaited<ReturnType<DKGAgent['getCgMeta']>>);
 
     await expect(agent.getContextGraphAgentGateAddresses('registered-public'))
       .resolves.toEqual([MEMBER]);

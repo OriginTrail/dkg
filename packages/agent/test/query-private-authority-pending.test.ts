@@ -747,14 +747,31 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     expect(queryExecution).toHaveBeenCalledOnce();
   });
 
-  it('reads a graph that its own metadata calls private under that policy, also with a public registration', async () => {
+  /** What a chain event says about the public registration of the private graph. */
+  const registeredBy = (agent: DKGAgent, owner: string) => agent.applyOnChainContextGraphObservation({
+    contextGraphId: '7', owner, accessPolicy: 0, publishPolicy: 0, nameHash: agent.contextGraphNameCommitment(PRIVATE_CG), observedAtBlock: 1,
+  }, { source: 'event' });
+
+  it('preserves registered-public authority over stale local private metadata', async () => {
     const { agent, registrations, queryExecution } = await fixture({ publicGraph: false });
     registrations.get(PRIVATE_CG)!.accessPolicy = 0;
+    registeredBy(agent, OWNER);
     await expect(agent.isPrivateContextGraph(PRIVATE_CG)).resolves.toBe(true);
-    await expect(agent.query(markerQuery(privatePrefix), { callerAgentAddress: OUTSIDER }))
-      .rejects.toMatchObject(AUTHORITY_UNAVAILABLE);
-    expect(queryExecution).not.toHaveBeenCalled();
+    const result = await agent.query(markerQuery(privatePrefix), { callerAgentAddress: OUTSIDER });
+    expect(result.bindings).toHaveLength(2);
+    expect(queryExecution).toHaveBeenCalledOnce();
   });
+
+  it.each([['of another wallet', OUTSIDER], ['whose owner cannot be read', null]])(
+    'reads a graph that its own metadata calls private under that policy beside a public registration %s', async (_label, owner) => {
+      const { agent, registrations, queryExecution } = await fixture({ publicGraph: false });
+      registrations.get(PRIVATE_CG)!.accessPolicy = 0;
+      if (owner !== null) registeredBy(agent, owner);
+      await expect(agent.query(markerQuery(privatePrefix), { callerAgentAddress: OUTSIDER }))
+        .rejects.toMatchObject(AUTHORITY_UNAVAILABLE);
+      expect(queryExecution).not.toHaveBeenCalled();
+    },
+  );
 
   it('asks to retry unscoped reads when another possible metadata owner is unavailable but preserves scoped public reads', async () => {
     const { agent, chain, queryExecution } = await fixture({ privateGraph: false });

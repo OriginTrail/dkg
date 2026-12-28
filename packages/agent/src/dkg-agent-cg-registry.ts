@@ -1784,9 +1784,11 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       resolveOnChainId,
     });
     let accessPolicy = cacheKey === undefined ? undefined : this.onChainAccessPolicyCache.get(cacheKey);
-    // A public registration says nothing about a graph whose own metadata says private.
+    // A public registration says nothing about a private graph, unless the graph's owner made it.
     const isPublicHere = async (): Promise<boolean> => accessPolicy === 0
-      && await this.isDeclaredPrivateContextGraph?.(contextGraphId, { signal }) !== true;
+      && await this.staysPrivateBesideRegistration?.(
+        contextGraphId, async () => this.subscribedContextGraphs.get(contextGraphId)?.onChainId ?? resolveOnChainId(), { signal },
+      ) !== true;
     // Codex review on #872 — `publishPolicy` is mutable on-chain
     // (`PublishPolicyUpdated`) but the cache is only seeded by
     // `ContextGraphCreated`. Treat entries older than

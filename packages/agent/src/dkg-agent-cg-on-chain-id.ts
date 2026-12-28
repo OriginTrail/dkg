@@ -550,33 +550,37 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
   }
 
   /**
-   * Whether the graph's own metadata calls it private, which gives a public
-   * registration of its name no authority over it. A failed read counts as
-   * private: the callers then refuse instead of sending plaintext.
+   * Whether a graph that its own metadata calls private stays private beside
+   * this public registration: always, unless the graph's owner made it. A
+   * failed read counts as private: the callers then refuse instead of sending
+   * plaintext. The number is only asked for when it decides.
    */
-  async isDeclaredPrivateContextGraph(
+  async staysPrivateBesideRegistration(
     this: DKGAgent,
     contextGraphId: string,
+    onChainId: () => Promise<string | bigint | null | undefined>,
     options: { signal?: AbortSignal } = {},
   ): Promise<boolean> {
     try {
       const meta = await this.getCgMeta(contextGraphId, options);
       const own = meta.ownRegistration.accessPolicy;
       // Without a policy anywhere, a list of members or peers says private, as in isPrivateContextGraph.
-      return own === 'private' || (own === undefined && meta.accessPolicy === undefined && (meta.hasAgentGate || meta.hasPeerGate));
+      if (own !== 'private' && !(own === undefined && meta.accessPolicy === undefined && (meta.hasAgentGate || meta.hasPeerGate))) return false;
+      const number = await onChainId();
+      return !number || await this.isRegisteredByAnotherWallet(contextGraphId, BigInt(number), meta.ownRegistration.curators, options);
     } catch {
       return true;
     }
   }
 
-  /** The authority of a public registration: none over a graph whose own metadata says private. */
+  /** The authority of a public registration: none over a private graph, unless the graph's owner made it. */
   async authorityOfPublicRegistration(
     this: DKGAgent,
     contextGraphId: string,
     onChainId: bigint,
     options: { signal?: AbortSignal } = {},
   ): Promise<RegisteredContextGraphAuthority> {
-    if (!await this.isDeclaredPrivateContextGraph(contextGraphId, options)) return { kind: 'public', onChainId };
+    if (!await this.staysPrivateBesideRegistration(contextGraphId, async () => onChainId, options)) return { kind: 'public', onChainId };
     const unavailable = (detail: string) => ({
       kind: 'unavailable', onChainId, reason: 'chain-access-policy-unavailable', detail,
     } as const);
@@ -620,7 +624,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       // On the node that created the graph, first the agents that its own list confirms too.
       confirmed = agentsConfirmedByMetadata(meta, onChainId, participantAgents, createdHere);
       if (createdHere && confirmed?.length !== participantAgents.length
-        && !await this.isRegisteredByAnotherWallet(onChainId, curators, options)) {
+        && !await this.isRegisteredByAnotherWallet(contextGraphId, onChainId, curators, options)) {
         confirmed = agentsConfirmedByMetadata(meta, onChainId, participantAgents);
         if (options.wholeRoster && confirmed !== null) confirmed = participantAgents;
       }
@@ -634,17 +638,18 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       : { kind: 'private', onChainId, participantAgents: [...confirmed] };
   }
 
-  /** Whether the registration belongs to neither a curator of the graph nor a wallet of this node, or its owner can't be read. */
+  /** Whether the registration belongs to neither a curator of the graph nor, when it was created here, a wallet of this node, or its owner can't be read. */
   private async isRegisteredByAnotherWallet(
-    this: DKGAgent, onChainId: bigint, curators: readonly string[], options: { signal?: AbortSignal },
+    this: DKGAgent, contextGraphId: string, onChainId: bigint, curators: readonly string[], options: { signal?: AbortSignal },
   ): Promise<boolean> {
     const id = onChainId.toString();
     if (!this.onChainContextGraphFacts.get(id)?.owner) await this.readContextGraphStorageIdOnDemand(id, options);
     const owner = this.onChainContextGraphFacts.get(id)?.owner;
     if (!owner) return true;
+    if (registeredByOneOf(owner, curators.map((curator) => curator.replace(/^did:dkg:agent:/u, '')))) return false;
+    if (!this.localContextGraphProvenance.hasLocalCreate(contextGraphId)) return true;
     const { getSignerAddresses } = this.chain as { getSignerAddresses?: () => string[] };
     return !registeredByOneOf(owner, [
-      ...curators.map((curator) => curator.replace(/^did:dkg:agent:/u, '')),
       await this.getRegistrationTxSignerAddress(),
       ...(getSignerAddresses?.call(this.chain) ?? []),
     ]);

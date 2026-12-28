@@ -104,7 +104,7 @@ describe('bounded-freshness authority reads', () => {
           seen.push(options);
           return { kind: 'available', accessPolicy: 0 };
         }),
-        isDeclaredPrivateContextGraph: vi.fn(async () => false),
+        authorityOfPublicRegistration: vi.fn(async () => ({ kind: 'public', onChainId: 7n })),
       };
     }
 

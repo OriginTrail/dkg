@@ -3,7 +3,7 @@ import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   DKG_ONTOLOGY, PROTOCOL_SWM_SENDER_KEY, SWM_SENDER_KEY_PACKAGE_ACK_TYPE, SWM_SENDER_KEY_PACKAGE_VERSION,
-  contextGraphDataUri, contextGraphMetaUri, encodeSwmSenderKeyPackageAck,
+  contextGraphDataUri, contextGraphMetaUri, createOperationContext, encodeSwmSenderKeyPackageAck,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
@@ -90,6 +90,33 @@ class SavedRows {
       },
     },
   };
+}
+
+/** The chain with the index of finalized registrations that EVM chains have. */
+function indexed(chain: MockChainAdapter): MockChainAdapter {
+  const snapshots = async () => {
+    const { entries } = await chain.readContextGraphStorageRange({ fromId: 1n, maxIds: 50 });
+    return Promise.all(entries.map(async ({ createdAt: _createdAt, ...entry }) => ({
+      ...entry, chainId: '20430', governanceContract: `0x${'11'.repeat(20)}`, publishAuthorityAccountId: '0',
+      participantAgents: await chain.getContextGraphParticipantAgents(BigInt(entry.contextGraphId)),
+      ownershipEra: '1', policyVersion: '1', rosterVersion: '1', sourceBlockNumber: '1', sourceBlockHash: `0x${'33'.repeat(32)}`,
+    })));
+  };
+  return Object.assign(chain, {
+    contextGraphAuthorityIndexRevisionReader: {
+      resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: async (names: readonly string[]) => new Map(
+        (await snapshots()).filter(({ nameHash }) => names.includes(nameHash!)).map((snapshot) => [snapshot.nameHash!, snapshot])),
+      readContextGraphAuthorityIndexSnapshots: async (
+        ids: readonly string[], options?: { onContextGraphAuthorityProjectionServed?: (served: object) => void },
+      ) => {
+        options?.onContextGraphAuthorityProjectionServed?.({ source: 'cache', ageMs: 0 });
+        return new Map((await snapshots()).filter(({ contextGraphId }) => ids.includes(contextGraphId))
+          .map((snapshot) => [snapshot.contextGraphId, snapshot]));
+      },
+      readContextGraphAuthorityIndexRevisions: async () => new Map(),
+      whenIdle: async () => undefined,
+    },
+  });
 }
 
 let peers = 0;
@@ -451,6 +478,52 @@ describe('a private graph whose name another wallet registered', () => {
     },
   );
 
+  it.each([
+    ['public registration of another wallet', PUBLIC, OTHER_WALLET, { kind: 'unavailable', detail: expect.stringContaining('create the graph under another id') }],
+    ['private registration of another wallet', PRIVATE, OTHER_WALLET, { kind: 'private', participantAgents: ['owner'] }],
+    ['public registration of its owner', PUBLIC, 'owner', { kind: 'public' }],
+    ['private registration of its owner', PRIVATE, 'owner', { kind: 'private', participantAgents: ['other', 'owner'] }],
+  ] as const)('follows the same rule in the index of finalized registrations, with a %s', async (_label, policy, by, expected) => {
+    const chain = indexed(new MockChainAdapter());
+    const saved = new SavedRows();
+    const first = await startNode(chain, saved);
+    const other = await startNode(chain);
+    const named: Record<string, string> = { owner: first.address, other: other.address };
+    const id = `${first.address}/payroll`;
+    await createPrivate(first, id);
+    const onChainId = await registerAs(chain, named[by] ?? by, id, policy, policy === PRIVATE ? [other.address, first.address] : []);
+    await setOwnFact(first, id, ON_CHAIN_ID, onChainId);
+    await setOwnFact(first, id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered');
+    const owner = await restart(first, chain, saved);
+    await owner.agent.rehydrateContextGraphsFromDurableState();
+    for (const authorityReadMode of ['finalized-index', 'live-current'] as const) {
+      const answer = await owner.agent.resolveRegisteredContextGraphAuthority(id, { authorityReadMode });
+      expect(answer).toMatchObject({ kind: expected.kind, onChainId: BigInt(onChainId), ...('detail' in expected && { detail: expected.detail }) });
+      if (answer.kind === 'private') {
+        const agents = 'participantAgents' in expected ? expected.participantAgents.map((name) => named[name]) : [];
+        expect([...answer.participantAgents].sort()).toEqual(agents.sort());
+      }
+    }
+  });
+
+  it('is public with the public registration of its owner, also over an older policy in its own metadata', async () => {
+    const chain = new MockChainAdapter();
+    const saved = new SavedRows();
+    const owner = await startNode(chain, saved);
+    const other = await startNode(chain);
+    const id = `${owner.address}/handbook`;
+    await createPrivate(owner, id);
+    const onChainId = await registerAs(chain, owner.address, id, PUBLIC, []);
+    await setOwnFact(owner, id, ON_CHAIN_ID, onChainId);
+    await setOwnFact(owner, id, DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, 'registered');
+    const restarted = await restart(owner, chain, saved);
+    await restarted.agent.rehydrateContextGraphsFromDurableState();
+    seeRegistration(restarted, id, onChainId, PUBLIC, owner.address);
+    await expect(restarted.agent.canReadContextGraph(id, { callerAgentAddress: other.address })).resolves.toBe(true);
+    await expect(restarted.agent.getContextGraphOnChainPolicy(id)).resolves.toMatchObject({ accessPolicy: PUBLIC });
+    await expect(restarted.agent.isContextGraphPublicOnChain(id, {})).resolves.toBe(true);
+  });
+
   it.each([['can be read', true], ['cannot be read', false]] as const)(
     'keeps to its own members after a restart with a saved number whose owner is not known and %s', async (_label, readable) => {
       const chain = new MockChainAdapter();
@@ -487,6 +560,8 @@ describe('a private graph whose name another wallet registered', () => {
       await expect(shareSecret(owner, id)).resolves.not.toContain(SECRET);
       const onChainId = await registerAs(chain, OTHER_WALLET, id, policy, policy === PRIVATE ? [other.address, owner.address] : []);
       seeRegistration(owner, id, onChainId, policy, OTHER_WALLET);
+      await expect(owner.agent.resolveActivePublicContextGraphChainProof(id, createOperationContext('init')))
+        .resolves.not.toMatchObject({ state: 'public' });
       await expect(shareSecret(owner, id).catch((error: Error) => error.message)).resolves.not.toContain(SECRET);
       expect(owner.keysSentTo).not.toContain(other.peerId);
       await expect(answersSync(owner, other, id)).resolves.toBe(false);
@@ -502,6 +577,8 @@ describe('a private graph whose name another wallet registered', () => {
     seeRegistration(owner, id, onChainId, PUBLIC, OTHER_WALLET);
     expect(owner.agent.subscribedContextGraphs.get(id)?.onChainId).toBe(onChainId);
     await expect(owner.agent.isContextGraphPublicOnChain(id, {})).resolves.toBe(true);
+    await expect(owner.agent.resolveActivePublicContextGraphChainProof(id, createOperationContext('init')))
+      .resolves.toEqual({ state: 'public' });
     await expect(shareSecret(owner, id)).resolves.toContain(SECRET);
   });
 
@@ -614,6 +691,14 @@ describe('a member of a private graph whose name another wallet registered', () 
     seeRegistration(member, id, onChainId, PRIVATE, owner.address);
     await expect(recipientsOf(member, id)).resolves.toEqual([owner.address]);
     await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: member.address })).resolves.toBe(false);
+  });
+
+  it('goes by the public registration of the curator, also over an older policy in the metadata', async () => {
+    const { chain, owner, member, other, id } = await memberOfPayroll();
+    const onChainId = await registerAs(chain, owner.address, id, PUBLIC, []);
+    seeRegistration(member, id, onChainId, PUBLIC, owner.address);
+    await expect(member.agent.canReadContextGraph(id, { callerAgentAddress: other.address })).resolves.toBe(true);
+    await expect(member.agent.isContextGraphPublicOnChain(id, {})).resolves.toBe(true);
   });
 
   it('answers with the policy of a public registration for a public graph', async () => {

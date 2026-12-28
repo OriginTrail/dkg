@@ -51,7 +51,7 @@ function makeAgentLike(opts: {
   exposeAccessPolicy?: boolean;
   cache?: Map<string, number>;
   isPrivate?: boolean;
-  isDeclaredPrivate?: boolean;
+  staysPrivate?: boolean;
   onChainIdError?: Error;
   // chain.isContextGraphActiveOnChain liveness probe — the GATE that any
   // "public ⇒ plaintext" decision now depends on. `true` (default) → the slot
@@ -136,7 +136,7 @@ function makeAgentLike(opts: {
     }),
     isPrivateContextGraph: recorder(async () => opts.isPrivate ?? false),
     // Only the graph's own metadata counts, not the allowlist heuristic above.
-    isDeclaredPrivateContextGraph: recorder(async () => opts.isDeclaredPrivate ?? false),
+    staysPrivateBesideRegistration: recorder(async () => opts.staysPrivate ?? false),
   };
   if ('localCgExists' in opts || opts.localCgExistsError) {
     agentLike.contextGraphExists = recorder(async () => {
@@ -263,8 +263,8 @@ describe('DKGAgent.isContextGraphPublicOnChain', () => {
     expect(agentLike.onChainAccessPolicyCache.get('1')).toBe(0);
   });
 
-  it('returns false for a public registration of a graph that its own metadata calls private', async () => {
-    const agentLike = makeAgentLike({ onChainId: '1', accessPolicy: 0, isPrivate: true, isDeclaredPrivate: true });
+  it('returns false for the public registration of another wallet when the own metadata of the graph says private', async () => {
+    const agentLike = makeAgentLike({ onChainId: '1', accessPolicy: 0, isPrivate: true, staysPrivate: true });
     await expect(isPublic(agentLike)).resolves.toBe(false);
   });
 
