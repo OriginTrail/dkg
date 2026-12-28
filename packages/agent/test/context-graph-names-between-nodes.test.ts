@@ -237,7 +237,7 @@ describe('a Core that keeps a private graph', () => {
     await publicGraph(other, OUTER, [NOTES]);
     await publicGraph(other, 'almanac', [NOTES]);
     await connect(other.agent, core.agent);
-    const follows = (id: string) => core.agent.subscribedContextGraphs.get(id)?.subscribed === true;
+    const follows = (id: string) => core.agent.getSubscribedContextGraphs().get(id)?.subscribed === true;
     await eventually(() => follows('almanac'), Boolean);
     expect(follows('almanac')).toBe(true);
     expect(follows(OUTER)).toBe(false);

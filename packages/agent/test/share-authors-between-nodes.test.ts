@@ -109,10 +109,15 @@ describe('a share into a sub-graph of a public graph that a node follows', () =>
     }
   });
 
-  it('is stored under its author when the author signed it', async () => {
-    const text = 'direct, signed by its author';
-    const reply = await sendShare(sender.agent, follower.agent, await signedEnvelope(await request(text), AUTHOR, { contextGraphId: id }));
-    expect([...reply]).toEqual([]);
+  it.each<[string, (value: string) => Promise<Uint8Array>]>([
+    ['the author signed it', async (value) => signedEnvelope(await request(value), AUTHOR, { contextGraphId: id })],
+    ['the author signed it, and it carries no seal', async (value) => (
+      signedEnvelope(await request(value, withoutSeal), AUTHOR, { contextGraphId: id }))],
+    ['it carries the seal of its author, and another agent sends it', async (value) => (
+      signedEnvelope(await request(value), SECOND_AUTHOR, { contextGraphId: id }))],
+  ])('is stored under its author when %s', async (what, build) => {
+    const text = `stored, ${what}`;
+    expect([...await sendShare(sender.agent, follower.agent, await build(text))]).toEqual([]);
     expect(await graphsHolding(follower.agent, id, text)).toHaveLength(1);
     expect(await recordedAuthors(follower, id, text)).toEqual([didOf(AUTHOR.address)]);
   });
