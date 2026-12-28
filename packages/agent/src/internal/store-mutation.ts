@@ -18,8 +18,8 @@ export interface StoreMutation {
   /** It may change anything (an UPDATE, a prefix delete). */
   readonly everything?: boolean;
   /**
-   * Every graph such an UPDATE may write, as its caller declares it to the store
-   * (`QueryOptions.writtenGraphs`). Absent: any graph.
+   * Every graph such a write may change: the one a prefix delete works on, or what the caller of an
+   * UPDATE declares to the store (`QueryOptions.writtenGraphs`). Absent: any graph.
    */
   readonly writtenGraphs?: readonly string[];
 }

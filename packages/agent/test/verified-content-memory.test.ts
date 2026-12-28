@@ -116,6 +116,23 @@ describe('the store content fence', () => {
     update.mockRestore();
     await store.close();
   });
+
+  it('keeps a prefix delete to its own graph, also with an unknown outcome', async () => {
+    const { raw, store, fence, known, verify } = fixture();
+    verify();
+    await store.deleteBySubjectPrefix('urn:other', 'urn:s');
+    expect(known()).toEqual(['urn:a', 'urn:b']);
+    await store.deleteBySubjectPrefix('urn:a', 'urn:s');
+    expect(known()).toEqual(['urn:b']);
+    const remove = vi.spyOn(raw, 'deleteBySubjectPrefix').mockRejectedValue(
+      Object.assign(new Error('timed out'), { code: 'STORE_OPERATION_TIMEOUT', outcome: 'indeterminate' }));
+    await expect(store.deleteBySubjectPrefix('urn:other', 'urn:s')).rejects.toThrow('timed out');
+    expect(known()).toEqual(['urn:b']);
+    await expect(store.deleteBySubjectPrefix('urn:a', 'urn:s')).rejects.toThrow('timed out');
+    expect(fence.openScope(scope)).toBeUndefined();
+    remove.mockRestore();
+    await store.close();
+  });
 });
 
 describe('the wait after a full download that changed nothing', () => {
