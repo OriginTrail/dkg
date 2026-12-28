@@ -348,7 +348,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
     }
   }, 60_000);
 
-  it.each([['approved', 'approved'], ['rejected', 'rejected'], ['approved', 'unread']] as const)(
+  it.each([['approved', 'approved'], ['rejected', 'rejected'], ['approved', 'unread'], ['approved', 'reopened']] as const)(
     'reports what one node of the curator decided when the other one answers that it has rejected the request: %s, %s', async (status, told) => {
       const { agent, address } = await startNode('Member', sharedChain());
       const [one, two] = await Promise.all(['One', 'Two'].map((name) => startNode(name, sharedChain())));
@@ -370,11 +370,15 @@ describe('the requests of a join the node does by itself, and the decisions on t
       vi.spyOn(agent, 'finalizeRequesterJoinRejection').mockImplementationOnce(async (input) => {
         const isRejected = await finalize(input);
         if (told === 'unread') vi.spyOn(agent, 'readRequesterJoinRequestState').mockRejectedValueOnce(new Error('store busy'));
+        // The approval that came first could not be applied, so the request is open again.
+        if (told === 'reopened') {
+          expect(await agent.restoreRequesterJoinDecisionAfterFailedApply(graph, address, requestGeneration, status)).toBe(true);
+        }
         return isRejected;
       });
       expect(await send(two!.agent.peerId))
         .toEqual(told === status ? { kind: 'decided', status } : { kind: 'failed', reason: 'already rejected' });
-      expect(await joinState(agent, graph, address)).toMatchObject({ status, requestGeneration, curatorPeerId: one!.agent.peerId });
+      expect(await joinState(agent, graph, address)).toMatchObject({ status: told === 'reopened' ? 'pending' : status, requestGeneration, curatorPeerId: one!.agent.peerId });
       expect(rejections()).toEqual([]);
       if (status === 'approved') expect(intentsOf(agent).get(graph)).toBe(address.toLowerCase());
     }, 60_000,
