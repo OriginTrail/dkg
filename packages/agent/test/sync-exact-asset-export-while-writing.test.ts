@@ -95,8 +95,9 @@ describe('a prepared copy while the node writes other things', () => {
     expect(await prepare(f)).toBe('read');
   });
 
-  it('is not kept when it was made during a write', async () => {
-    const f = writing(30), write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] });
+  it.each([['before', 1], ['while', 2]])('is not kept as long as a write goes on that began %s its content was read', async (_when, read) => {
+    const f = writing(30), write = { settle: () => {} };
+    afterReads(f, read, () => { if (--read === 0) Object.assign(write, f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] })); });
     expect(await prepare(f)).toBe('read');
     write.settle();
     expect([await prepare(f), await prepare(f)]).toEqual(['read', 'kept']);
