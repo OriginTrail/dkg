@@ -109,7 +109,11 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
   readonly version: ConfirmedVersion;
   /** The asset counts as shared, and its active seal commits to this very version. */
   readonly isShare: boolean;
-  /** The record names this version as published, or a later one that followed on it. */
+  /**
+   * The record has nothing to learn of this version: it names it as published, or a later one that followed on it. Or the
+   * author has since shared under a higher number, and a publish of that share may be queued against what the record
+   * names now: a direct update leaves the record as it was.
+   */
   readonly isNamed: boolean;
 } | undefined> {
   const { contextGraphId, name, agentAddress, subGraphName } = asset;
@@ -129,7 +133,8 @@ async function readConfirmed(store: TripleStore, asset: NamedAsset, record: Life
     },
     isShare: record.only('state') === 'promoted' && await isActiveSeal(store, contextGraphMetaUri(contextGraphId), subject, scope, root),
     isNamed: before === root.slice(2)
-      || (record.hasEarlierVersion(root.slice(2)) && Number(record.only('assertionVersion')) > Number(scope.assertionVersion)),
+      || (Number(record.only('assertionVersion')) > Number(scope.assertionVersion)
+        && (record.hasEarlierVersion(root.slice(2)) || (before !== undefined && record.only('state') === 'promoted'))),
   };
 }
 
