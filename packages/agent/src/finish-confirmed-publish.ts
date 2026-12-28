@@ -47,7 +47,7 @@ export async function finishConfirmedPublish(
  * Bring the author's record up to date with a publish that another node sent, once its version is confirmed here. An
  * asset that still is what was published is marked as published. If the author has gone on with a draft or another
  * share, or has discarded it, that stays, and the record only names the version, so the next one is numbered after it.
- * A record that names another version already changes only when the chain says that this one is the current one.
+ * When the record names another version already, that happens only if the chain has this one as the current one.
  * A publish that runs on this node records its own result, and must not find the lock taken for this: the asset is left
  * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also
  * records its result, as long as its transaction can still be mined: it has more to do than this. When it was not that
@@ -55,7 +55,8 @@ export async function finishConfirmedPublish(
  */
 export async function recordPublishElsewhere(
   host: PublishHost & {
-    readonly publisher: object; readonly chain: Pick<ChainAdapter, 'getLatestMerkleRoot'>; leaveToPublish(runsUnder: string): void; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
+    readonly publisher: object; readonly chain: Pick<ChainAdapter, 'getLatestMerkleRoot'>;
+    leaveToPublish(runsUnder: string): void; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
   }, asset: NamedAsset,
 ): Promise<void> {
   const key = lifecycleKey(asset);
@@ -79,15 +80,18 @@ export async function recordPublishElsewhere(
   });
 }
 
+/** Whoever wants to change the asset waits for its lock meanwhile. */
+const CURRENT_ROOT_TIMEOUT_MS = 10_000;
+
 /**
  * Whether no later version than this one is known. The record names the root of what is published, but not its number,
  * and the store can still have a version from before that. So the chain decides between two, and without its answer the
- * record stays as it is.
+ * record stays as it is until the next sync.
  */
 async function isNewest(chain: Pick<ChainAdapter, 'getLatestMerkleRoot'>, version: ConfirmedVersion): Promise<boolean> {
   if (version.priorAssertion === undefined) return true;
-  const current = await chain.getLatestMerkleRoot?.(version.packedKaId);
-  return current !== undefined && ethers.hexlify(current) === version.merkleRoot;
+  const current = await chain.getLatestMerkleRoot?.(version.packedKaId, { signal: AbortSignal.timeout(CURRENT_ROOT_TIMEOUT_MS) });
+  return current !== undefined && bareRoot(ethers.hexlify(current)) === bareRoot(version.merkleRoot);
 }
 
 /** Not while the shared copy is there: whoever clears it away comes back to the asset. */

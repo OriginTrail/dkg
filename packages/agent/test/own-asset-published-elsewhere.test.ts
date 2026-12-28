@@ -316,7 +316,19 @@ describe('an own asset that another node publishes', () => {
     reads.mockRejectedValueOnce(new Error('no endpoint answers'));
     expect(await recorded(next)).toMatchObject({ version: root(one) });
     expect(node.warnings).toEqual([`"${NAME}" is not recorded as published yet: no endpoint answers`]);
-    expect(await recorded(next)).toEqual({ version: root(next), reads: [[first.reservedKaId]] });
+    // An endpoint that does not answer keeps the asset locked for a limited time only.
+    const limit = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(limit.signal);
+    reads.mockImplementationOnce((_id, options) => new Promise((_, reject) => {
+      options!.signal!.addEventListener('abort', () => reject(options!.signal!.reason));
+      limit.abort(new Error('no answer in time'));
+    }));
+    expect(await recorded(next)).toMatchObject({ version: root(one) });
+    expect(timeout.mock.calls).toEqual([[10_000]]);
+    timeout.mockRestore();
+    expect(node.warnings.slice(1)).toEqual([`"${NAME}" is not recorded as published yet: no answer in time`]);
+
+    expect(await recorded(next)).toEqual({ version: root(next), reads: [[first.reservedKaId, { signal: expect.any(AbortSignal) }]] });
     expect(await recorded(next)).toEqual({ version: root(next), reads: [] });
     // An adapter that cannot tell changes nothing.
     const last = await publishElsewhere(3, 'elsewhere, for the last time');
