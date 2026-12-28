@@ -18,8 +18,19 @@ export function keyedLock<Owner extends object>() {
   };
 }
 
-/** Keyed by context graph and agent; held while a request is sent. Taken before the two below, in this order. */
+/** Keyed by context graph and agent; held while a request is sent. Taken before the three below, in this order. */
 export const withRequesterJoinForwardLock = keyedLock<object>();
+/**
+ * Keyed by context graph and agent; held from before an approval is recorded until all that goes with it is stored,
+ * or the approval is taken back. Whoever tells of an approval reads it under this lock, and never one that may still go.
+ */
+export const withJoinApprovalLock = keyedLock<object>();
+/** Takes that lock for a caller that ends in many places. The returned call gives it back. */
+export function holdJoinApproval(owner: object, key: string): Promise<() => void> {
+  return new Promise((held, failed) => {
+    withJoinApprovalLock(owner, key, () => new Promise<void>((release) => { held(release); })).catch(failed);
+  });
+}
 /**
  * Keyed by context graph; held while a request of any agent is recorded, and
  * while an agent is remembered for the graph, for its request or its approval.

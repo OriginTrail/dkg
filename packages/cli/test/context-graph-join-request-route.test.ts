@@ -310,12 +310,7 @@ describe('POST /api/context-graph/{id}/request-join', () => {
     });
   });
 
-  it.each([
-    ['answers a held approval whose member list is pending instead of a transport failure (#3421)',
-      { errors: [], alreadyMember: true, approvedMetadataPending: true }],
-    ['answers an approval that came before an older refusal of the same request',
-      { errors: ['nCurator: already rejected'], refusal: 'already rejected', outcome: { kind: 'decided', status: 'approved' } }],
-  ])('%s', async (_what, delivery) => {
+  it('answers a held approval whose member list is pending instead of a transport failure (#3421)', async () => {
     const contextGraphId = 'public-approved-pending-metadata';
     const curatorPeerId = '12D3KooWPendingMetadataCurator';
     const delegation = {
@@ -325,7 +320,12 @@ describe('POST /api/context-graph/{id}/request-join', () => {
       delegateePeerId: '12D3KooWPendingMetadataJoiner',
       signature: `0x${'55'.repeat(65)}`,
     };
-    const forwardJoinRequest = vi.fn().mockResolvedValue({ delivered: 0, ...delivery });
+    const forwardJoinRequest = vi.fn().mockResolvedValue({
+      delivered: 0,
+      errors: [],
+      alreadyMember: true,
+      approvedMetadataPending: true,
+    });
     const agent = {
       peerId: delegation.delegateePeerId,
       isCuratorOf: vi.fn().mockResolvedValue(false),

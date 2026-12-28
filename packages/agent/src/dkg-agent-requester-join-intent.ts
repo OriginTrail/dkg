@@ -83,7 +83,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * A stored request doesn't tell its graph, so all of them lose `leaveTracked`,
    * without which one counts as left until the user subscribes the graph. One
    * that is written meanwhile, or later from what was read or cached before,
-   * loses it too, see `withoutEndedLeaveTracking`.
+   * loses it too while the user stays away, see `withoutEndedLeaveTracking`.
    * All of it counts at once. Rejects when it could not be stored for the time
    * after a restart: another clear then stores all of it.
    */
@@ -127,7 +127,9 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   /**
    * The state of a request as it may be stored now: without `leaveTracked` once
    * the user has left the graph. A decision, or a send that failed, can write one
-   * that was read before that, and would bring back what a clear took away.
+   * that was read before that, and would bring back what a clear took away. That
+   * still happens when they have subscribed the graph again by then, and changes
+   * nothing: what they did last with it is stored, and goes before `leaveTracked`.
    */
   withoutEndedLeaveTracking(this: DKGAgent, contextGraphId: string, state: RequesterJoinRequestState): RequesterJoinRequestState {
     return state.leaveTracked && this.knownGraphLeft(contextGraphId) ? { ...state, leaveTracked: undefined } : state;

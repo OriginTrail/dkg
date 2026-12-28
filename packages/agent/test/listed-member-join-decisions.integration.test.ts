@@ -10,7 +10,7 @@ import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from '../src/index.js';
 import {
   aMinuteLater, answerOf, connect, decoded, encoded, eventually, intentsOf, isApproved, joinMessagesOf, joinState, logOf,
-  messengerOf, privateGraph, received, rejectionsTold, savedRows, share, sharedChain, startAutomatic, startNode, stopNodesAfterEach,
+  messengerOf, privateGraph, received, rejectionsTold, savedRows, share, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
   subscribeAndLook, unconditionally, withoutChain, withoutRejectedGeneration,
 } from './_helpers/listed-member-nodes.js';
 
@@ -421,6 +421,82 @@ describe('the requests of a join the node does by itself, and the decisions on t
       if (status === 'approved') expect(intentsOf(agent).get(graph)).toBe(address.toLowerCase());
     }, 60_000,
   );
+
+  it.each([
+    ['the user', 'is refused, and', 'is stored', { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true }],
+    ['the user', 'is refused, and', 'cannot be stored', { delivered: 0, errors: [expect.stringContaining('already rejected')], refusal: 'already rejected' }],
+    ['the node', 'is refused, and', 'is stored', { kind: 'decided', status: 'approved' }],
+    ['the node', 'is refused, and', 'cannot be stored', { kind: 'failed', reason: 'already rejected' }],
+    ['the user', 'has not gone out when', 'is stored', { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true }],
+    ['the user', 'has not gone out when', 'cannot be stored', { delivered: 1, errors: [] }],
+    ['the node', 'has not gone out when', 'is stored', { kind: 'sent' }],
+    ['the node', 'has not gone out when', 'cannot be stored', { kind: 'sent' }],
+  ] as const)('answers a request that %s repeats by an approval only once that is stored: it %s the approval %s', async (by, when, then, answer) => {
+    const chain = sharedChain();
+    const [{ agent, address }, curator] = [await startNode('Member', chain, savedRows()), await startNode('Curator', chain)];
+    await connect(curator.agent, agent);
+    const { peerId } = curator.agent;
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    agent.setContextGraphSubscription(graph, { subscribed: true, synced: false });
+    const delegation = await agent.signJoinRequest(graph, address);
+    const ask = () => (by === 'the user' ? agent.forwardJoinRequest(graph, delegation, undefined, peerId)
+      : agent.forwardAutomaticJoinRequest(graph, address, peerId, unconditionally));
+    const pending = { delivered: true, response: encoded({ ok: true, status: 'pending' }) };
+    const sent = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue(pending);
+    await ask();
+    const { requestGeneration } = (await joinState(agent, graph, address))!;
+    const rejections = rejectionsTold(agent);
+    const persist = agent.persistJoinApprovalStateStrict.bind(agent);
+    const decide = agent.decideRequesterJoinRequest.bind(agent);
+    const recorded = new Promise<void>((resolve) => {
+      vi.spyOn(agent, 'decideRequesterJoinRequest').mockImplementationOnce(async (...args) => {
+        const decision = await decide(...args);
+        resolve();
+        await sleep(100);
+        return decision;
+      });
+    });
+    let finish!: () => void;
+    const storing = vi.spyOn(agent, 'persistJoinApprovalStateStrict').mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      if (then === 'cannot be stored') throw new Error('the disk is full');
+      await persist(...args);
+    });
+    const approve = async () => {
+      const approval = messengerOf(curator.agent).sendReliable(agent.peerId, PROTOCOL_JOIN_REQUEST, encoded({
+        type: 'join-approved', contextGraphId: graph, agentAddress: address, requestGeneration,
+      }));
+      await recorded;
+      return { approval };
+    };
+    let approved: Awaited<ReturnType<typeof approve>> | undefined;
+    const isRefused = when === 'is refused, and';
+    if (isRefused) {
+      // The curator approves the request after its node has rejected it, and before that answer arrives.
+      sent.mockImplementationOnce(async () => {
+        approved = await approve();
+        return { delivered: true, response: encoded({ ok: false, error: 'already rejected', rejectedGeneration: requestGeneration }) };
+      });
+    } else approved = await approve();
+    const refused = vi.spyOn(agent, 'finalizeRequesterJoinRejection');
+    sent.mockClear();
+
+    const answered = vi.fn();
+    const asking = ask().finally(answered);
+    if (isRefused) expect(await answerOf(refused)).toBe(false);
+    await vi.waitFor(() => expect(storing).toHaveBeenCalled());
+    await sleep(100);
+    expect(await joinState(agent, graph, address)).toMatchObject({ status: 'approved' });
+    expect(answered).not.toHaveBeenCalled();
+    finish();
+    expect(await asking).toEqual(answer);
+    expect(sent).toHaveBeenCalledTimes(isRefused || then === 'cannot be stored' ? 1 : 0);
+    // The curator's node sends an approval again that was not taken, and the request is still open for it.
+    expect(await approved!.approval).toMatchObject({ delivered: true });
+    expect(storing).toHaveBeenCalledTimes(then === 'is stored' ? 1 : 2);
+    expect(await joinState(agent, graph, address)).toMatchObject({ status: 'approved', requestGeneration });
+    expect(rejections()).toEqual([]);
+  }, 60_000);
 
   it('sends a request again by itself when it could not store the rejection of it, and then ends it', async () => {
     const chain = sharedChain();

@@ -526,6 +526,8 @@ import {
 } from
   './local-context-graph-provenance.js';
 import { JoinRequestDecidedError } from './context-graph-join-admission.js';
+import { holdJoinApproval } from './requester-join-locks.js';
+import { requesterJoinStateKey } from './requester-join-state-record.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
   contextGraphReadAuthorityDependencyOf,
@@ -2619,6 +2621,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.messenger.register(PROTOCOL_JOIN_REQUEST, async (data, peerIdStr) => {
       const peerId = { toString: () => peerIdStr, toBytes: () => new Uint8Array() };
       let trustedDecisionInProgress = false;
+      let releaseApproval = () => {};
       try {
         if (data.byteLength > 64 * 1024) {
           return new TextEncoder().encode(JSON.stringify({
@@ -2671,6 +2674,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             }
             trustedDecisionInProgress = true;
+            releaseApproval = await holdJoinApproval(this, requesterJoinStateKey(contextGraphId, approvedAddr));
             const decision = await this.decideRequesterJoinRequest(
               contextGraphId,
               approvedAddr,
@@ -3104,6 +3108,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         return new TextEncoder().encode(JSON.stringify({
           ok: false, error: msg, ...(err instanceof JoinRequestDecidedError ? { rejectedGeneration: err.rejectedGeneration } : {}),
         }));
+      } finally {
+        releaseApproval();
       }
     }, {
       // ReliableEnvelope overhead sits outside the 64 KiB application body.

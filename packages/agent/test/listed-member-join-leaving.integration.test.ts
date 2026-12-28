@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { ContextGraphSubscribeOptions } from '../src/context-graph-subscription-writer.js';
+import type { DKGAgent } from '../src/index.js';
 import {
   requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_GRAPH_LEFT, REQUESTER_JOIN_STATE_LEAVE_TRACKED,
 } from '../src/requester-join-state-record.js';
@@ -305,6 +306,43 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
     expect(await joinState(member.agent, back, address)).toMatchObject({ leaveTracked: true });
     expect(await joinState(member.agent, graph, address)).toMatchObject({ status: isTakenBack ? 'pending' : 'approved' });
     expect(await approve()).toEqual({ kind: 'withdrawn' });
+  }, 60_000);
+
+  it.each([
+    ['stays', 'approved'], ['leaves it again', 'withdrawn'],
+  ] as const)('goes by what the user did last when they clear all subscriptions beside a write of the request, subscribe its graph again, and %s', async (_then, kind) => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    const member = await startNode('Member', chain, saved);
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    const generation = `0x${'1'.repeat(64)}`;
+    await member.agent.setRequesterJoinRequestPending(graph, member.address, generation, 'curator');
+    member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    await startAutomatic(member.agent, graph, member.address, generation, 'curator');
+    const store = Reflect.get(member.agent, 'store') as TripleStore & Required<Pick<TripleStore, 'update'>>;
+    const update = store.update.bind(store);
+    let release!: () => void;
+    const held = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      await update(...args);
+    });
+
+    const sending = startAutomatic(member.agent, graph, member.address, generation, 'curator');
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
+    await member.agent.clearContextGraphSubscriptions();
+    member.agent.subscribeToContextGraph(graph, { syncMode: 'on-demand' });
+    if (kind === 'withdrawn') member.agent.unsubscribeFromContextGraph(graph);
+    release();
+    expect(await sending).toMatchObject({ kind: 'started' });
+
+    const expectApproval = async (agent: DKGAgent) => {
+      expect((await agent.readGraphLeft(graph, (await joinState(agent, graph, member.address))!))()).toBe(kind === 'withdrawn');
+      expect(await agent.decideRequesterJoinRequest(graph, member.address, generation, 'approved', 'curator')).toMatchObject({ kind });
+    };
+    if (kind === 'withdrawn') await expectApproval(member.agent);
+    await member.agent.stop();
+    const after = await startNode('Member', chain, { wallet: member.wallet, dataDir: member.dataDir, ...saved });
+    await expectApproval(after.agent);
   }, 60_000);
 
   it.each([

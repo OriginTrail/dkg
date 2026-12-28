@@ -3,8 +3,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { joinRequestRefusal, type JoinRequestRefusal, type JoinRequestReply } from '../src/join-request-reply.js';
 import {
-  automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, type AutomaticJoinRequestResult, type JoinRequestDelivery,
-  type PendingJoinRequest,
+  automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, manualJoinRequestResult,
+  type AutomaticJoinRequestResult, type JoinRequestDelivery, type PendingJoinRequest,
 } from '../src/requester-join-policy.js';
 import { requesterJoinRequestSummary, type RequesterJoinRequestState } from '../src/requester-join-state-record.js';
 
@@ -75,6 +75,24 @@ describe('what a delivery means for a request that the node sends by itself', ()
     ['nobody said why', { delivered: 0, errors: [] }, { kind: 'failed', reason: 'no reason given' }],
   ])('%s', (_what, delivery, result) => {
     expect(automaticJoinRequestResult(delivery)).toEqual(result);
+  });
+});
+
+describe('what a delivery says of a request that the user makes', () => {
+  const refused = { delivered: 0, errors: ['b: already rejected'], refusal: 'already rejected' };
+
+  it('is the approval when that came before the refusal', () => {
+    expect(manualJoinRequestResult({ ...refused, outcome: { kind: 'decided', status: 'approved' } }))
+      .toEqual({ delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true });
+  });
+
+  it.each<[string, JoinRequestDelivery]>([
+    ['the curator\'s node has it', { delivered: 1, errors: [] }],
+    ['a refusal like any other', refused],
+    ['a rejection', { ...refused, outcome: { kind: 'decided', status: 'rejected' } }],
+    ['a rejection that could not be stored', { ...refused, outcome: { kind: 'rejection-not-stored' } }],
+  ])('is itself otherwise: %s', (_what, delivery) => {
+    expect(manualJoinRequestResult(delivery)).toBe(delivery);
   });
 });
 

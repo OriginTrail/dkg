@@ -174,6 +174,16 @@ export interface JoinRequestDelivery {
   approvedMetadataPending?: boolean;
 }
 
+/**
+ * The one reading of a delivery for a request that the user makes. An approval that came before the refusal is
+ * the answer, as when the node holds it before the request is sent.
+ */
+export function manualJoinRequestResult(delivery: JoinRequestDelivery): JoinRequestDelivery {
+  const { outcome } = delivery;
+  return outcome?.kind === 'decided' && outcome.status === 'approved'
+    ? { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true } : delivery;
+}
+
 /** What came of a request that the node wanted to send by itself. */
 export type AutomaticJoinRequestResult =
   /** Nothing is left to send: the curator's node has it, or gets it as soon as it can be reached, or approved it before. */

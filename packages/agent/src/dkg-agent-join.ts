@@ -254,14 +254,14 @@ import {
   type RequesterJoinRequestState, type RequesterJoinRequestStatus, type RequesterJoinRequestSummary,
 } from './requester-join-state-record.js';
 import {
-  automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, mayDecideJoinRequest,
+  automaticJoinRequest, automaticJoinRequestResult, manualJoinRequest, manualJoinRequestResult, mayDecideJoinRequest,
   type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type AutomaticJoinRequestResult, type JoinRequestRule,
   type JoinRequestDelivery, type JoinRequestReplyOutcome, type RequesterJoinDecision,
 } from './requester-join-policy.js';
 import { joinRequestRefusal, type JoinRequestReply, type JoinRequestVerdict } from './join-request-reply.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import {
-  withCuratorJoinRequestStoreLock, withJoinEncryptionKeyCacheLock,
+  withCuratorJoinRequestStoreLock, withJoinApprovalLock, withJoinEncryptionKeyCacheLock,
   withRequesterJoinForwardLock, withRequesterJoinGraphLock, withRequesterJoinStateLock,
 } from './requester-join-locks.js';
 import { approvedJoinSubscription } from './context-graph-subscription-policy.js';
@@ -3147,7 +3147,8 @@ export class JoinRequestMethods extends DKGAgentBase {
   ): Promise<JoinRequestDelivery> {
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     return withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
-      : await answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))
+      : await withJoinApprovalLock(this, key, () => (
+        answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))))
       ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId));
   }
 
@@ -3165,8 +3166,10 @@ export class JoinRequestMethods extends DKGAgentBase {
     curatorPeerId: string,
     automatic: AutomaticJoinRequest,
   ): Promise<AutomaticJoinRequestResult> {
-    return withRequesterJoinForwardLock(this, requesterJoinStateKey(contextGraphId, agentAddress), async () => {
-      const held = await answerJoinFromHeldApproval(this, contextGraphId, agentAddress, curatorPeerId);
+    const key = requesterJoinStateKey(contextGraphId, agentAddress);
+    return withRequesterJoinForwardLock(this, key, async () => {
+      const held = await withJoinApprovalLock(this, key, () => (
+        answerJoinFromHeldApproval(this, contextGraphId, agentAddress, curatorPeerId)));
       if (held !== undefined) return automaticJoinRequestResult(held);
       const delegation = await this.signOpenJoinRequest(contextGraphId, agentAddress);
       const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, automaticJoinRequest(automatic.isNext));
@@ -3213,7 +3216,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       );
     }
     const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, manualJoinRequest);
-    return this.deliverJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, start);
+    return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, start));
   }
 
   /**
@@ -3237,7 +3240,8 @@ export class JoinRequestMethods extends DKGAgentBase {
   /**
    * The answer to a request says that the curator rejected it, before it was sent
    * again. Resolves what is on record for the request now: another node of the
-   * curator may have decided it first. When the rejection cannot be stored, the
+   * curator may have decided it first. An approval that is being applied counts
+   * once it is stored as a whole. When the rejection cannot be stored, the
    * request stays open, and is told the same when it is sent again.
    */
   private async takeRejectionFromReply(this: DKGAgent,
@@ -3253,7 +3257,8 @@ export class JoinRequestMethods extends DKGAgentBase {
       return { kind: 'rejection-not-stored' };
     }
     // When it cannot be read, this is a refusal like any other: the next attempt reads it again.
-    const current = await this.readRequesterJoinRequestState(contextGraphId, agentAddress).catch(() => null);
+    const current = await withJoinApprovalLock(this, requesterJoinStateKey(contextGraphId, agentAddress), () => (
+      this.readRequesterJoinRequestState(contextGraphId, agentAddress))).catch(() => null);
     return current?.requestGeneration !== requestGeneration || current.status === 'pending'
       ? undefined : { kind: 'decided', status: current.status };
   }
