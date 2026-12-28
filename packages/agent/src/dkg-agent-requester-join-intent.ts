@@ -26,27 +26,32 @@ import {
 
 /** What the user did last with each graph, as this process saw it. It goes before what is stored. */
 interface GraphsLeft {
-  /** Whether they left it, or want it, by the hash of its name (`contextGraphWireId`). */
-  readonly byWireId: Map<string, boolean>;
+  /** By the hash of its name (`contextGraphWireId`). A new object each time, so a later change can be told from the same one before. */
+  readonly byWireId: Map<string, { readonly left: boolean }>;
   /** Whether they left every other graph too, because they cleared all subscriptions. */
   readonly leftOthers: boolean;
   /** Settles once that clear is stored, or could not be. Who reads the store waits for it. */
   readonly storingClear?: Promise<unknown>;
-  /** Their requests by hand that are on their way, by the same hash. Such a graph they want, whatever it says above. */
-  readonly asking: Map<string, Set<object>>;
 }
 const graphsLeft = new WeakMap<DKGAgent, GraphsLeft>();
 function graphsLeftOf(agent: DKGAgent): GraphsLeft {
-  const known = graphsLeft.get(agent) ?? { byWireId: new Map(), leftOthers: false, asking: new Map() };
+  const known = graphsLeft.get(agent) ?? { byWireId: new Map(), leftOthers: false };
   graphsLeft.set(agent, known);
   return known;
 }
 
-/** A request by hand on its way. Both calls do nothing once the user has left or subscribed the graph since. */
+/**
+ * A request by hand on its way. The user wants the graph with it, whatever they
+ * left before. Until it went out that holds for this request alone: an approval of
+ * an older one, which they had left, must not come back to life with it. It ends
+ * with whatever the user does with the graph next.
+ */
 export interface UserGraphRequest {
-  /** It went out: the user wants the graph from now on. */
+  /** Whether they still want the graph with it. */
+  readonly isWanted: () => boolean;
+  /** It went out: they want the graph from now on. */
   readonly keep: () => void;
-  /** It did not go out: what the user did with the graph before counts again. */
+  /** It did not go out, and there is nothing to keep. */
   readonly takeBack: () => void;
 }
 
@@ -70,8 +75,8 @@ async function readStoredWish(store: Pick<TripleStore, 'query'>, wireId?: string
 
 /** What the user did last with a graph. It may be asked at any later moment, and then says what holds by then. */
 export interface GraphWish {
-  /** For a request of theirs that goes on record now ({@link RequesterJoinRequestState.wantedSince}). */
-  readonly wantedSince: () => string;
+  /** For a request of theirs that goes on record now ({@link RequesterJoinRequestState.wantedSince}); `asking`: that request, when it is by hand. */
+  readonly wantedSince: (asking?: Pick<UserGraphRequest, 'isWanted'>) => string;
   /** Whether they have left the graph since that request, or undefined when nobody knows. */
   readonly hasLeft: (request: Pick<RequesterJoinRequestState, 'wantedSince'>) => boolean | undefined;
 }
@@ -102,10 +107,8 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     const left = change === 'left';
     const wireId = this.wireIdOfGraph(contextGraphId);
     if (wireId === undefined) return;
-    const known = graphsLeftOf(this);
-    known.byWireId.set(wireId, left);
-    known.asking.delete(wireId);
-    if (!this.canHaveJoinRequest(contextGraphId, wireId)) return;
+    graphsLeftOf(this).byWireId.set(wireId, { left });
+    if (!this.canRepeatJoinRequest(contextGraphId, wireId)) return;
     void this.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {
       if (await this.storeGraphLeft(contextGraphId, wireId, left)) await this.store.flush?.();
     }).catch((error: unknown) => this.log.warn(
@@ -114,23 +117,19 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     ));
   }
 
-  /**
-   * The user asks to join the graph by hand, and wants it with that, whatever they
-   * left before. It counts at once, because the approval can come before the answer
-   * to the request, but is not stored before the request went out: one that is
-   * refused must not bring back an older request, which they had left.
-   */
-  noteUserAsksForGraph(this: DKGAgent, contextGraphId: string): UserGraphRequest {
+  /** The user asks to join the graph by hand. */
+  userAsksForGraph(this: DKGAgent, contextGraphId: string): UserGraphRequest {
     const wireId = this.wireIdOfGraph(contextGraphId);
-    if (wireId === undefined) return { keep: () => {}, takeBack: () => {} };
-    const { asking } = graphsLeftOf(this);
-    const requests = asking.get(wireId) ?? new Set();
-    const request = {};
-    asking.set(wireId, requests.add(request));
-    const counts = () => graphsLeft.get(this)?.asking === asking && asking.get(wireId) === requests && requests.has(request);
+    const known = graphsLeftOf(this);
+    const lastChange = () => (wireId === undefined ? undefined : known.byWireId.get(wireId));
+    const before = lastChange();
+    let isOver = wireId === undefined;
+    // A clear of all subscriptions begins a new record of the changes.
+    const isWanted = () => !isOver && graphsLeft.get(this) === known && lastChange() === before;
     return {
-      keep: () => { if (counts()) this.noteUserGraphChange(contextGraphId, 'asked for'); },
-      takeBack: () => { if (counts() && requests.delete(request) && requests.size === 0) asking.delete(wireId); },
+      isWanted,
+      keep: () => { if (isWanted()) this.noteUserGraphChange(contextGraphId, 'asked for'); },
+      takeBack: () => { isOver = true; },
     };
   }
 
@@ -152,7 +151,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
       await this.store.flush?.();
     });
     graphsLeft.set(this, {
-      byWireId: new Map(), leftOthers: true, storingClear: clearing.catch(() => undefined), asking: new Map(),
+      byWireId: new Map(), leftOthers: true, storingClear: clearing.catch(() => undefined),
     });
     try {
       await clearing;
@@ -172,8 +171,14 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     }
   }
 
-  /** Whether this node can have asked to join the graph. An id that is only a hash doesn't tell. */
-  canHaveJoinRequest(this: DKGAgent, contextGraphId: string, wireId: string): boolean {
+  /**
+   * Whether the node can send a request for the graph again by itself
+   * (`requestListedMemberJoin`), which it doesn't for a name without another
+   * curator's wallet. Only the approval of such a request goes by whether the user
+   * has left: that of a request they sent counts in any case. An id that is only a
+   * hash doesn't tell.
+   */
+  canRepeatJoinRequest(this: DKGAgent, contextGraphId: string, wireId: string): boolean {
     return contextGraphId.toLowerCase() === wireId || this.isOfAnotherCurator(contextGraphId);
   }
 
@@ -181,8 +186,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
   knownGraphLeft(this: DKGAgent, contextGraphId: string): boolean | undefined {
     const known = graphsLeft.get(this);
     const wireId = known && this.wireIdOfGraph(contextGraphId);
-    if (wireId !== undefined && known?.asking.has(wireId)) return false;
-    return (wireId === undefined ? undefined : known?.byWireId.get(wireId)) ?? (known?.leftOthers ? true : undefined);
+    return (wireId === undefined ? undefined : known?.byWireId.get(wireId)?.left) ?? (known?.leftOthers ? true : undefined);
   }
 
   /** Whether there was something to store, and it is. Only for a write in the lane of `REQUESTER_JOIN_STATE_GRAPH`. */
@@ -213,7 +217,7 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     const { lastClear, wantedSince: ofGraph } = await readStoredWish(this.store, this.wireIdOfGraph(contextGraphId));
     const known = () => this.knownGraphLeft(contextGraphId);
     return {
-      wantedSince: () => (known() ? GRAPH_LEFT : lastClear),
+      wantedSince: (asking) => (known() && !asking?.isWanted() ? GRAPH_LEFT : lastClear),
       hasLeft: ({ wantedSince }) => {
         const now = known();
         if (now !== undefined) return now;

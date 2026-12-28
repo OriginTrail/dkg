@@ -287,7 +287,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
 
       await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, { reRequest: true }))
         .resolves.toEqual({ delivered: 1, errors: [] });
-      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, expect.any(Function));
+      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, expect.anything());
     });
 
     it('is what a request of the node\'s own comes to as well, which then counts as sent', async () => {
@@ -317,7 +317,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
       await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER))
         .resolves.toEqual({ delivered: 1, errors: [], alreadyMember: true });
 
-      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, expect.any(Function));
+      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, expect.anything());
       expect(recover).not.toHaveBeenCalled();
       await expect(readApprovedMemberMetadataPending(member, CONTEXT_GRAPH)).resolves.toBeUndefined();
     });

@@ -258,6 +258,7 @@ import {
   type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type AutomaticJoinRequestResult, type JoinRequestRule,
   type JoinRequestDelivery, type JoinRequestReplyOutcome, type RequesterJoinDecision,
 } from './requester-join-policy.js';
+import type { UserGraphRequest } from './dkg-agent-requester-join-intent.js';
 import { joinRequestRefusal, type JoinRequestReply, type JoinRequestVerdict } from './join-request-reply.js';
 export type { RequesterJoinRequestState, RequesterJoinRequestStatus } from './requester-join-state-record.js';
 import {
@@ -513,8 +514,8 @@ interface RecordedJoinRequest {
 interface StartedJoinRequest extends RecordedJoinRequest {
   /** Takes back that its agent is the one remembered for the graph (`rememberJoinIntent`). */
   readonly forgetIntent: (unlessApproved?: boolean) => Promise<void>;
-  /** Takes back that the user wants the graph, for a request by hand (`noteUserAsksForGraph`). */
-  readonly forgetWish?: () => void;
+  /** For a request by hand: that the user wants the graph with it. */
+  readonly asking?: UserGraphRequest;
 }
 
 export class JoinRequestMethods extends DKGAgentBase {
@@ -1297,7 +1298,7 @@ export class JoinRequestMethods extends DKGAgentBase {
   /**
    * Put a request on record as pending, or say why `rule` drops it. What the rule
    * goes by is read, and the state written, under the lock that records decisions. `previous` is the state it replaced: a
-   * caller goes back to it when the request does not go out.
+   * caller goes back to it when the request does not go out. `asking` is the request, when the user makes it by hand.
    */
   async setRequesterJoinRequestPending<Dropped extends AutomaticJoinRequestDropped = never>(
     this: DKGAgent,
@@ -1307,6 +1308,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     curatorPeerId: string,
     issuedAtMs?: number,
     rule: JoinRequestRule<Dropped> = manualJoinRequest,
+    asking?: Pick<UserGraphRequest, 'isWanted'>,
   ): Promise<RecordedJoinRequest | Dropped> {
     if (!isJoinRequestGeneration(requestGeneration)) {
       throw new Error('Invalid join request generation');
@@ -1320,7 +1322,7 @@ export class JoinRequestMethods extends DKGAgentBase {
       const requests = await this.readRequesterJoinRequestSummaries(contextGraphId);
       const wish = await this.readGraphWish(contextGraphId);
       const pending = rule({
-        requestGeneration, curatorPeerId: trustedCuratorPeerId, sentAt: Date.now(), wantedSince: wish.wantedSince(),
+        requestGeneration, curatorPeerId: trustedCuratorPeerId, sentAt: Date.now(), wantedSince: wish.wantedSince(asking),
         ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
       }, previous, requests, previous === null ? undefined : wish.hasLeft(previous));
       if (pending.kind !== 'pending') return pending;
@@ -1514,8 +1516,6 @@ export class JoinRequestMethods extends DKGAgentBase {
     agentAddress: string,
     failedGeneration: string,
     previous: RequesterJoinRequestState | null,
-    /** Called under the lock, before anybody can decide on the previous request. */
-    onRestored?: () => void,
   ): Promise<boolean> {
     const key = requesterJoinStateKey(contextGraphId, agentAddress);
     return withRequesterJoinStateLock(this, key, async () => {
@@ -1534,7 +1534,6 @@ export class JoinRequestMethods extends DKGAgentBase {
       } else {
         await this.clearRequesterJoinRequestState(contextGraphId, agentAddress);
       }
-      onRestored?.();
       return true;
     });
   }
@@ -3165,19 +3164,14 @@ export class JoinRequestMethods extends DKGAgentBase {
         `Ask the curator to share an updated invite code.`,
       );
     }
-    const wish = this.noteUserAsksForGraph(contextGraphId);
+    const asking = this.userAsksForGraph(contextGraphId);
     const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
-    try {
-      const delivery = await withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
-        : await withJoinApprovalLock(this, key, () => (
-          answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))))
-        ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId, wish.takeBack));
-      wish.keep(); // Unless it was taken back.
-      return delivery;
-    } catch (error) {
-      wish.takeBack();
-      throw error;
-    }
+    const delivery = await withRequesterJoinForwardLock(this, key, async () => (options.reRequest === true ? undefined
+      : await withJoinApprovalLock(this, key, () => (
+        answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))))
+      ?? this.forwardJoinRequestOnce(contextGraphId, delegation, agentName, curatorPeerId, asking));
+    asking.keep(); // Unless it was taken back.
+    return delivery;
   }
 
   /**
@@ -3228,12 +3222,10 @@ export class JoinRequestMethods extends DKGAgentBase {
     delegation: SignedAgentDelegation,
     agentName: string | undefined,
     curatorPeerId: string,
-    forgetWish?: () => void,
+    asking?: UserGraphRequest,
   ): Promise<JoinRequestDelivery> {
-    const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, manualJoinRequest);
-    return manualJoinRequestResult(await this.deliverJoinRequest(
-      contextGraphId, delegation, agentName, curatorPeerId, { ...start, forgetWish },
-    ));
+    const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, manualJoinRequest, asking);
+    return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, start));
   }
 
   /**
@@ -3242,15 +3234,15 @@ export class JoinRequestMethods extends DKGAgentBase {
    * or after the two, and no lock while the request goes out.
    */
   private startJoinRequest<Dropped extends AutomaticJoinRequestDropped>(this: DKGAgent,
-    contextGraphId: string, delegation: SignedAgentDelegation, curatorPeerId: string, rule: JoinRequestRule<Dropped>,
+    contextGraphId: string, delegation: SignedAgentDelegation, curatorPeerId: string, rule: JoinRequestRule<Dropped>, asking?: UserGraphRequest,
   ): Promise<StartedJoinRequest | Dropped> {
     const { agentAddress, issuedAtMs } = delegation;
     return withRequesterJoinGraphLock(this, contextGraphId, async () => {
       const recorded = await this.setRequesterJoinRequestPending(
-        contextGraphId, agentAddress, deriveJoinRequestGeneration(delegation), curatorPeerId, issuedAtMs, rule,
+        contextGraphId, agentAddress, deriveJoinRequestGeneration(delegation), curatorPeerId, issuedAtMs, rule, asking,
       );
       if (recorded.kind !== 'started') return recorded;
-      return { ...recorded, forgetIntent: await this.rememberJoinIntent(contextGraphId, agentAddress, recorded.previous) };
+      return { ...recorded, asking, forgetIntent: await this.rememberJoinIntent(contextGraphId, agentAddress, recorded.previous) };
     });
   }
 
@@ -3290,7 +3282,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     delegation: SignedAgentDelegation,
     agentName: string | undefined,
     curatorPeerId: string,
-    { requestGeneration, previous: previousRequesterState, forgetIntent, forgetWish }: StartedJoinRequest,
+    { requestGeneration, previous: previousRequesterState, forgetIntent, asking }: StartedJoinRequest,
     isWanted: () => boolean = () => true,
   ): Promise<JoinRequestDelivery> {
     if (
@@ -3426,8 +3418,12 @@ export class JoinRequestMethods extends DKGAgentBase {
     } finally {
       if (!acceptedForDelivery) {
         await this.restoreRequesterJoinStateAfterFailedForward(
-          contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState, forgetWish,
-        ).then((restored) => (restored ? forgetIntent() : undefined)).catch(async (error: unknown) => {
+          contextGraphId, delegation.agentAddress, requestGeneration, previousRequesterState,
+        ).then((restored) => {
+          if (!restored) return undefined;
+          asking?.takeBack();
+          return forgetIntent();
+        }).catch(async (error: unknown) => {
           await forgetIntent(true);
           throw error;
         });
