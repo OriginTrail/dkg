@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import oxigraph from 'oxigraph';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import type { Quad } from '../src/triple-store.js';
+import { authorCommitInput, seedOldState } from './rfc64-author-commit-cas-harness.js';
 
 /** With `between` set, every store counts as large, and `between` runs in each pause. */
 const save = vi.hoisted(() => ({ between: undefined as (() => Promise<void>) | undefined }));
@@ -67,6 +68,7 @@ const WRITES: Record<string, (store: OxigraphStore) => Promise<unknown>> = {
   replaceGraphAndSubject: store => store.replaceGraphAndSubject(G, [row(G, S, '"new"')], 'urn:g:2', S, [row('urn:g:2', S, '"new"')]),
   replaceSubject: store => store.replaceSubject(G, S, [row(G, S, '"new"')]),
   replaceSubjectAndInsert: store => store.replaceSubjectAndInsert(G, S, [row(G, S, '"new"')], [row(G, 'urn:new')]),
+  rfc64AuthorCommitCasV1: store => store.rfc64AuthorCommitCasV1(authorCommitInput()),
   update: store => store.update(`DELETE WHERE { GRAPH <${G}> { ?s ?p ?o } }`),
 };
 
@@ -76,7 +78,9 @@ describe('a save of a large embedded store', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const store = new OxigraphStore(path, { flushDelayMs: 3_600_000 });
     await store.insert([0, 1, 2, 3].flatMap(g => [row(`urn:g:${g}`, S), row(`urn:g:${g}`, 'urn:s:2')]));
+    await seedOldState(store); // What the commit of an author expects to find.
     const before = rowsOf(store);
+    const graphs = await store.listGraphs();
     const { paused, goOn } = holdNextSave();
     const saved = store.flush();
     await paused;
@@ -86,8 +90,8 @@ describe('a save of a large embedded store', () => {
     // A second flush, asked after the write, covers it.
     const savedAgain = store.flush();
     expect(await store.query(`ASK { GRAPH <${G}> { <${S}> <urn:p> "old" } }`)).toEqual({ type: 'boolean', value: true });
-    expect(await store.countQuads()).toBe(8);
-    expect(await store.listGraphs()).toHaveLength(4);
+    expect(await store.countQuads()).toBe(before.length);
+    expect(await store.listGraphs()).toEqual(graphs);
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(written).toBe(false);
     expect(rowsOf(store)).toEqual(before);
