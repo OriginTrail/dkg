@@ -13,7 +13,8 @@ import {
 } from './message-stream-pool.js';
 import { withSpan, getMetrics } from './telemetry-api.js';
 import { RelayOnlyPeerMemory } from './relay-only-peer-memory.js';
-import { asAbortError, boundDuplexStreamBuffers, closeDuplexStream, notifyInboundFailure, notifyInboundOpen, type DuplexStreamEnd,
+import { asAbortError } from './abort-error.js';
+import { boundDuplexStreamBuffers, closeDuplexStream, notifyInboundFailure, notifyInboundOpen, type DuplexStreamEnd,
   validateDuplexStreamOptions, type InboundDuplexDiagnostics, type InboundDuplexStage } from './duplex-stream-support.js';
 
 type AbortableByteStream = Stream | (AsyncIterable<Uint8Array> & { abort(reason?: unknown): void });

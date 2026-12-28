@@ -1,3 +1,4 @@
+import { asAbortError } from './abort-error.js';
 import { observeSafely } from './observe-safely.js';
 import type { Stream } from '@libp2p/interface';
 
@@ -42,19 +43,6 @@ export function notifyInboundFailure(options: InboundDuplexDiagnostics, peerId: 
       errorName: safeTag(error instanceof Error ? error.name : undefined) ?? 'UnknownError',
       errorCode: safeTag(error !== null && typeof error === 'object' && 'code' in error ? error.code : undefined),
       signalAborted: signal.aborted }));
-}
-
-export function asAbortError(reason: unknown): Error {
-  if (reason instanceof Error) {
-    if (reason.name === 'AbortError') return reason;
-    const err = new Error(reason.message || 'aborted');
-    (err as Error & { name: string }).name = 'AbortError';
-    (err as Error & { cause?: unknown }).cause = reason;
-    return err;
-  }
-  const err = new Error(typeof reason === 'string' ? reason : 'aborted');
-  (err as Error & { name: string }).name = 'AbortError';
-  return err;
 }
 
 /** What a handler can say about the end of its stream: the peer needs nothing more and may reset it. */
