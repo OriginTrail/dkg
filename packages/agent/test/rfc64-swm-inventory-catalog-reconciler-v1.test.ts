@@ -6,6 +6,7 @@ import {
   computeKaProjectionDigestV1,
   computeSwmAuthorInventoryHeadObjectDigestV1,
   computeSwmAuthorInventoryRowsDigestV1,
+  snapshotSwmAuthorInventoryRowsV1,
   type CanonicalGraphScopedAuthorSealV1,
   type CatalogSealDeploymentProfileV1,
   type ContextGraphIdV1,
@@ -23,6 +24,10 @@ import {
   isStoreSchedulerBusyError,
   storeLaneInflightLimit,
 } from '@origintrail-official/dkg-storage';
+import { DatabaseSync } from 'node:sqlite';
+import { PagedInventoryIndex } from '../src/rfc64/inventory-v1/paged-inventory.js';
+import { PAGED_INVENTORY_OBJECT_SQL } from '../src/rfc64/inventory-v1/paged-inventory-sql.js';
+import { pagedInventoryNamespace, signPagedInventoryHead } from '../src/rfc64/inventory-v1/paged-inventory-head.js';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -59,6 +64,39 @@ const DEPLOYMENT = Object.freeze({
 }) as CatalogSealDeploymentProfileV1;
 
 describe('RFC-64 R1.1 signed SWM inventory to catalog target', () => {
+  it('leaves out a share without public content, and lists the others', async () => {
+    const seals = await Promise.all([1n, 2n].map((n) => authorSeal(n)));
+    const [listed, privateOnly] = seals.map((seal, i) => ({
+      ...inventoryRow(seal!, PROJECTION), assertionCoordinate: `draft-${i}`, shareOperationId: `share-${i}`,
+      ...(i === 1 ? { publicTripleCount: '0', privateTripleCount: '1' } : {}),
+    } as SwmAuthorInventoryRowV1));
+    const resolved: string[] = [];
+    const target = await prepareRfc64SwmInventoryCatalogTargetV1({
+      snapshot: await signedSnapshot([listed!, privateOnly!], AUTHOR_WALLET),
+      resolveAsset: async (row) => {
+        resolved.push(row.kaUal);
+        return { assertionCoordinate: row.assertionCoordinate, projectionBytes: PROJECTION, seal: seals[0]! };
+      },
+    });
+    expect(resolved).toEqual([listed!.kaUal]);
+    expect(target.assets.map(({ seal }) => seal.kaUal)).toEqual([listed!.kaUal]);
+  });
+
+  it('counts only shares it can list against the size of a catalog', async () => {
+    const example = inventoryRow(await authorSeal(), PROJECTION);
+    const rows = (listable: number, privateOnly: number) => Array.from({ length: listable + privateOnly }, (_, i) => ({
+      ...example, kaUal: `did:dkg:${NETWORK_ID}/${AUTHOR}/${i + 1}`, assertionCoordinate: `draft-${i}`, shareOperationId: `share-${i}`,
+      ...(i < listable ? {} : { publicTripleCount: '0', privateTripleCount: '1' }),
+    } as SwmAuthorInventoryRowV1));
+    const prepare = async (snapshot: Awaited<ReturnType<typeof signedSnapshot>>) => prepareRfc64SwmInventoryCatalogTargetV1({
+      snapshot, resolveAsset: async () => { throw new Error('asked for the first asset'); },
+    });
+    await expect(prepare(await signedSnapshot(rows(1_024, 3), AUTHOR_WALLET)))
+      .rejects.toMatchObject({ code: 'swm-catalog-reconcile-resolution' });
+    await expect(prepare(await signedSnapshot(rows(1_025, 3), AUTHOR_WALLET)))
+      .rejects.toMatchObject({ code: 'swm-catalog-reconcile-capacity', rowCount: 1_025 });
+  });
+
   it('stops dispatch and drains admitted siblings before reporting a failed repair', async () => {
     const seals = await Promise.all(Array.from({ length: 10 }, (_, i) => authorSeal(BigInt(i + 1))));
     const rows = seals.map((seal, i) => ({
@@ -176,6 +214,32 @@ describe('RFC-64 R1.1 signed SWM inventory to catalog target', () => {
     expect(Object.isFrozen(target.assets[0])).toBe(true);
   });
 
+  it('projects the signed paged catalog and rejects missing or modified pages before resolving any asset', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(Object.values(PAGED_INVENTORY_OBJECT_SQL).join(';'));
+      const namespace = pagedInventoryNamespace(SCOPE);
+      const index = new PagedInventoryIndex(db, namespace);
+      const seal = await authorSeal();
+      const row = inventoryRow(seal, PROJECTION);
+      const patch = index.plan(null, { kind: 'upsert', row });
+      db.exec('BEGIN');
+      index.apply(patch);
+      db.exec('COMMIT');
+      const head = await signPagedInventoryHead({ namespace, scope: SCOPE, issuer: AUTHOR, root: patch.after,
+        previous: null, issuedAt: row.sharedAt, signer: { issuer: AUTHOR, signDigest: bytes => AUTHOR_WALLET.signMessage(bytes) } });
+      const pages = index.catalogPages(patch.after);
+      const resolveAsset = vi.fn(async () => ({ assertionCoordinate: row.assertionCoordinate, projectionBytes: PROJECTION, seal }));
+      const target = await prepareRfc64SwmInventoryCatalogTargetV1({ snapshot: { head, pages }, resolveAsset });
+      expect(target.inventoryHeadObjectDigest).toBe(head.objectDigest);
+      expect(target.assets).toHaveLength(1);
+      for (const bad of [[], [pages[0]! + ' ']]) {
+        await expect(prepareRfc64SwmInventoryCatalogTargetV1({ snapshot: { head, pages: bad }, resolveAsset })).rejects.toThrow();
+      }
+      expect(resolveAsset).toHaveBeenCalledOnce();
+    } finally { db.close(); }
+  });
+
   it('rejects a signed row whose resolver substitutes different projection bytes', async () => {
     const seal = await authorSeal();
     const row = inventoryRow(seal, PROJECTION);
@@ -204,6 +268,56 @@ describe('RFC-64 R1.1 signed SWM inventory to catalog target', () => {
       resolveAsset,
     })).rejects.toMatchObject({ code: 'swm-catalog-reconcile-signature' });
     expect(resolveAsset).not.toHaveBeenCalled();
+  });
+
+  // Persistence hands the reconciler codec-owned row sets, which it reuses by identity instead of re-encoding.
+  describe('with a codec-owned row set, as persistence supplies it', () => {
+    const owned = (snapshot: SwmAuthorInventorySnapshotV1) =>
+      Object.freeze({ head: snapshot.head, rows: snapshotSwmAuthorInventoryRowsV1(snapshot.rows) });
+
+    it('reuses the owned rows and still binds every asset to its row', async () => {
+      const seal = await authorSeal();
+      const snapshot = owned(await signedSnapshot([inventoryRow(seal, PROJECTION)], AUTHOR_WALLET));
+      const resolveAsset = vi.fn(async (resolvedRow: Readonly<SwmAuthorInventoryRowV1>) => ({
+        assertionCoordinate: resolvedRow.assertionCoordinate, projectionBytes: PROJECTION, seal,
+      }));
+      const target = await prepareRfc64SwmInventoryCatalogTargetV1({ snapshot, resolveAsset });
+      expect(resolveAsset.mock.calls[0]![0]).toBe(snapshot.rows[0]);
+      expect(target.assets).toHaveLength(1);
+    });
+
+    it('rejects owned rows paired with another head', async () => {
+      const seal = await authorSeal();
+      const signed = await signedSnapshot([inventoryRow(seal, PROJECTION)], AUTHOR_WALLET);
+      const other = owned(await signedSnapshot([inventoryRow(await authorSeal(8n), PROJECTION)], AUTHOR_WALLET));
+      const resolveAsset = vi.fn();
+      await expect(prepareRfc64SwmInventoryCatalogTargetV1({
+        snapshot: Object.freeze({ head: signed.head, rows: other.rows }), resolveAsset,
+      })).rejects.toMatchObject({ code: 'swm-catalog-reconcile-input' });
+      expect(resolveAsset).not.toHaveBeenCalled();
+    });
+
+    it('rejects owned rows under a head signed by another key', async () => {
+      const seal = await authorSeal();
+      const snapshot = owned(await signedSnapshot([inventoryRow(seal, PROJECTION)], OTHER_WALLET));
+      const resolveAsset = vi.fn();
+      await expect(prepareRfc64SwmInventoryCatalogTargetV1({ snapshot, resolveAsset }))
+        .rejects.toMatchObject({ code: 'swm-catalog-reconcile-signature' });
+      expect(resolveAsset).not.toHaveBeenCalled();
+    });
+
+    it('rejects an owned row whose resolver substitutes different projection bytes', async () => {
+      const seal = await authorSeal();
+      const snapshot = owned(await signedSnapshot([inventoryRow(seal, PROJECTION)], AUTHOR_WALLET));
+      await expect(prepareRfc64SwmInventoryCatalogTargetV1({
+        snapshot,
+        resolveAsset: async (resolvedRow: Readonly<SwmAuthorInventoryRowV1>) => ({
+          assertionCoordinate: resolvedRow.assertionCoordinate,
+          projectionBytes: new TextEncoder().encode('<https://example.org/r1> <https://schema.org/name> "substituted" .\n'),
+          seal,
+        }),
+      })).rejects.toMatchObject({ code: 'swm-catalog-reconcile-binding' });
+    });
   });
 });
 

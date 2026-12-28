@@ -1,6 +1,6 @@
 import { unsigned, verifyInventoryCommitment, verifyCatalogCommitment } from './inventory-commitments.mjs';
 import { pathToFileURL } from 'node:url';
-import { computeAuthorCatalogHeadObjectDigestV1, computeSwmAuthorInventoryHeadObjectDigestV1, computeSwmAuthorInventoryScopeDigestV1,
+import { computeAuthorCatalogHeadObjectDigestV1, computeLocalSwmInventoryHeadDigest, computeSwmAuthorInventoryScopeDigestV1,
   snapshotAuthorLaneScopeV1 } from '../../packages/core/dist/index.js';
 
 export const encodeInventory = value => JSON.parse(JSON.stringify(value,
@@ -46,7 +46,7 @@ export function verifyInventoryScope(campaign, capture, catalogs, status) {
       const head = entry.head, envelope = JSON.parse(Buffer.from(head.signed_head_envelope.slice(2), 'hex'));
       const actualScope = snapshotAuthorLaneScopeV1(envelope.payload), scopeDigest = computeSwmAuthorInventoryScopeDigestV1(actualScope);
       if (actualScope.contextGraphId !== campaign.contextGraphId || scopeDigest !== head.inventory_scope_digest
-        || actualScope.authorAddress !== head.author_address || computeSwmAuthorInventoryHeadObjectDigestV1(unsigned(envelope)) !== head.current_head_digest
+        || actualScope.authorAddress !== head.author_address || computeLocalSwmInventoryHeadDigest(unsigned(envelope)) !== head.current_head_digest
         || !/^0x[0-9a-f]{16}$/.test(head.inventory_version_u64be) || BigInt(head.inventory_version_u64be) !== BigInt(envelope.payload.version)
         || head.rows_digest !== envelope.payload.rowsDigest
         || BigInt(head.total_rows_u64be) !== BigInt(entry.swm.length) || BigInt(envelope.payload.totalRows) !== BigInt(entry.swm.length)

@@ -79,7 +79,7 @@ export const CONTEXT_GRAPH_AUTHORITY_RPC_SITES = Object.freeze({
   hostCatchUp: 'cgAuth.hostCatchup',
   /** SWM catch-up signer resolution. */
   catchUpSigner: 'cgAuth.catchupSigner',
-  /** `resolveVmReconcileTarget` — every VM reconcile dispatch. */
+  /** `resolveVmReconcileTarget` — a VM reconcile dispatch the chain index does not allow by itself. */
   vmReconcile: 'cgAuth.vmReconcile',
   /** Exact-asset VM recovery fetch. */
   exactAssetFetch: 'cgAuth.exactAsset',
@@ -119,6 +119,8 @@ export const CONTEXT_GRAPH_AUTHORITY_RPC_SITES = Object.freeze({
   joinPolicyRoster: 'cgAuth.joinPolicyRoster',
   /** Join admission active-member capacity census. */
   joinAdmissionRoster: 'cgAuth.joinAdmission',
+  /** Member list of a subscribed private graph, before its member joins by itself. */
+  listedMemberJoin: 'cgAuth.listedJoin',
   /** Registered participant-add mutation preflight. */
   memberAdd: 'cgAuth.memberAdd',
   /** Registered participant-remove mutation preflight. */

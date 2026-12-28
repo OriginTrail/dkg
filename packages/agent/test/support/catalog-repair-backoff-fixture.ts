@@ -1,3 +1,4 @@
+import { admittedPlacement } from './admitted-placement.js';
 import { afterEach, beforeEach, vi } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1, type EvmAddressV1 } from '@origintrail-official/dkg-core';
 import { Rfc64SwmCatalogProjectionOwnerV1 } from '../../src/dkg-agent-rfc64-swm-catalog-projection-supervisor.js';
@@ -40,12 +41,12 @@ export function fixture(retryIntervalMs = 5_000, overrides: Partial<ConstructorP
     listLocalAuthorAddresses: () => [AUTHOR],
     acceptsPublicRootLane: () => available,
     readFinalizedPlacementAuthority: readAuthority,
-    readRepairRevision: readRevision,
+    readRepairObservation: () => { const revision = readRevision(); return revision === null ? { kind: 'inactive' } : { kind: 'active', revision }; },
     readPrivateFailure: () => null,
     writePrivateFailures: () => {},
     listFinalizedPrivateRepairs: listPrivateRepairs,
     listFinalizedPrivateRepairsAsync: async () => listPrivateRepairs(),
-    repairFinalizedPrivatePlacement: repairPrivate,
+    repairFinalizedPrivatePlacement: admittedPlacement(repairPrivate),
     reconcile,
     warn,
     ...overrides,

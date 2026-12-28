@@ -123,7 +123,7 @@ function recoveryMaterializer() {
     recoverVerifiedEvidence: async () => undefined,
     replayVerified: async () => 'promoted' as const,
     invalidateVerified: async () => 'invalidated' as const,
-    findExactVerifiedMemoryCopy: async () => undefined,
+    resolveVerifiedMemoryCopy: async () => ({ kind: 'unmatched' }),
     isRetryableError: (error: unknown) => error instanceof StoreSchedulerBusyError,
   };
 }
@@ -280,6 +280,57 @@ describe('graph-scoped finalization recovery admission', () => {
     expect(warn).toHaveBeenCalledWith(
       `Finalization recovery inbox refused publisher authority for ${UAL}`,
     );
+  });
+
+  it('warns when the inbox refuses to settle an entry without verified evidence', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-settle-refusal-'));
+    let store: Awaited<ReturnType<typeof openSqliteFinalizationRecoveryStore>> | undefined;
+    try {
+      store = await openSqliteFinalizationRecoveryStore(directory);
+      const warn = vi.fn();
+      const recovery = new FinalizationRecovery(
+        store,
+        recoveryChain(),
+        { info: () => {}, warn },
+        recoveryMaterializer(),
+      );
+      await recovery.receive({
+        rawMessage: encodeFinalizationMessage(message()),
+        contextGraphId: CONTEXT_GRAPH,
+        sourcePeerId: '12D3KooWPublisher',
+        candidate: parsedMessage(),
+      });
+      const [entry] = await store.list();
+      expect(entry).toMatchObject({ state: 'RECEIVED' });
+      expect(entry.verifiedEvidence).toBeUndefined();
+
+      await expect(recovery.settleEntry(entry, 'applied')).resolves.toBe(false);
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining(`refused to settle ${entry.ual}`),
+      );
+    } finally {
+      await store?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['advanced', 'closed'] as const)('does not diagnose missing evidence after %s settlement refusal', async mode => {
+    const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-settle-race-'));
+    const store = await openSqliteFinalizationRecoveryStore(directory);
+    try {
+      const warn = vi.fn();
+      const recovery = new FinalizationRecovery(store, recoveryChain(), { info: () => {}, warn }, recoveryMaterializer());
+      await recovery.receive({ rawMessage: encodeFinalizationMessage(message()),
+        contextGraphId: CONTEXT_GRAPH, sourcePeerId: '12D3KooWPublisher', candidate: parsedMessage() });
+      const [entry] = await store.list();
+      if (mode === 'closed') await store.close();
+      else {
+        // A newer generation owns the durable entry; this stale caller cannot settle it.
+        await expect(store.markReorged(entry.key, entry.generation, 'new canonical generation')).resolves.toBe(true);
+      }
+      await expect(recovery.settleEntry(entry, 'applied')).resolves.toBe(false);
+      expect(warn).not.toHaveBeenCalled();
+    } finally { await store.close(); await rm(directory, { recursive: true, force: true }); }
   });
 
   it('preserves publisher authority when a trusted duplicate arrives while deferred', async () => {
@@ -2651,6 +2702,46 @@ describe('graph-scoped finalization recovery admission', () => {
         state: 'SETTLED',
         attemptCount: 2,
       }]);
+    } finally {
+      await store?.close().catch(() => {});
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('starts the count of missing receipts anew when a repeated message finds the receipt again', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-settled-live-found-'));
+    let store: Awaited<ReturnType<typeof openSqliteFinalizationRecoveryStore>> | undefined;
+    try {
+      let now = 1_000;
+      let missing = false;
+      store = await openSqliteFinalizationRecoveryStore(directory, { now: () => now });
+      const recovery = new FinalizationRecovery(
+        store,
+        recoveryChain({
+          resolveCanonicalFinalizationReceipt: async () => missing
+            ? { status: 'not-found' as const }
+            : { status: 'confirmed' as const, receipt: confirmedReceipt() },
+        }),
+        { info: () => {}, warn: () => {} },
+        recoveryMaterializer(),
+      );
+      const liveInput = {
+        rawMessage: encodeFinalizationMessage(message()),
+        contextGraphId: CONTEXT_GRAPH,
+        sourcePeerId: '12D3KooWPublisher',
+        candidate: parsedMessage(),
+      };
+      await recovery.processLive(liveInput);
+      missing = true;
+      await recovery.processLive(liveInput);
+      const [deferred] = await store.list();
+      expect(deferred).toMatchObject({ state: 'SETTLED', attemptCount: 1 });
+
+      now = deferred.nextAttemptAt!;
+      missing = false;
+      await recovery.processLive(liveInput);
+
+      expect(await store.list()).toMatchObject([{ state: 'SETTLED', attemptCount: 0 }]);
     } finally {
       await store?.close().catch(() => {});
       await rm(directory, { recursive: true, force: true });

@@ -271,7 +271,7 @@ describe('idempotent creation distinguishes duplicates from transport failures',
     },
   );
   it.each(['subgraph', 'assertion'] as const)(
-    'accepts a legacy duplicate %s response but propagates other failures',
+    'accepts the 409 an older daemon gives for a duplicate %s, and passes other failures on',
     async (kind) => {
       const { client, fetcher } = harness();
       const run = () =>
@@ -368,6 +368,7 @@ describe('query compatibility and explicit lifecycle options', () => {
       verifiedGraph: '',
       assertionName: name,
       minTrust: 0 as const,
+      semantics: 'per-asset' as const,
     };
     await client.query(args);
     expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual(args);

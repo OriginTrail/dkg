@@ -246,6 +246,7 @@ Rfc64CatalogAuthorityRevisionSourceV1 = Object.freeze({
 class Rfc64CatalogAuthorityRefreshLaneV1 {
   readonly #task: CoalescingRecurringTask;
   #acceptedRevision: string | undefined;
+  #failureRetry: { attempts: number; timer: ReturnType<typeof setTimeout> | null } | undefined;
   #target: Readonly<{
     revision: string | null;
     force: boolean;
@@ -262,10 +263,12 @@ class Rfc64CatalogAuthorityRefreshLaneV1 {
     ) => Promise<Rfc64CatalogAuthorityRefreshResultV1>,
     admission: Rfc64CatalogAuthorityRefreshAdmissionV1,
     onFailure: (contextGraphId: string, error: unknown) => void,
-    onSettled: (
-      contextGraphId: string,
-      result: Rfc64CatalogAuthorityRefreshResultV1,
-    ) => void,
+    private readonly retry: {
+      scheduler: Rfc64CatalogAuthorityRefreshSchedulerV1;
+      isActive(): boolean;
+      request(contextGraphId: string): void;
+      clear(contextGraphId: string): void;
+    },
   ) {
     this.#task = new CoalescingRecurringTask({
       requestWhileRunning: 'coalesce',
@@ -281,15 +284,17 @@ class Rfc64CatalogAuthorityRefreshLaneV1 {
           if (signal.aborted) return;
           if (result === 'superseded') {
             if (target.force) this.#acceptedRevision = undefined;
-            onSettled(this.contextGraphId, result);
+            this.armFailureRetry();
             return;
           }
           if (target.revision !== null) this.#acceptedRevision = target.revision;
-          onSettled(this.contextGraphId, result);
+          this.#clearFailureRetry();
         } catch (error) {
           if (signal.aborted) return;
           if (target.force) this.#acceptedRevision = undefined;
           onFailure(this.contextGraphId, error);
+          if (this.retry.isActive()) this.#failureRetry ??= { attempts: 0, timer: null };
+          this.armFailureRetry();
         }
       },
       // Per-context-graph failures are reported by the lane body.
@@ -326,7 +331,28 @@ class Rfc64CatalogAuthorityRefreshLaneV1 {
     return this.#task.whenIdle();
   }
 
+  /** Re-arm an unresolved failure even when a pass ended before it could request this lane. */
+  armFailureRetry(): void {
+    const retry = this.#failureRetry;
+    if (retry === undefined || retry.timer !== null || this.closed || !this.retry.isActive()) return;
+    const delayMs = RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.failureRetryDelaysMs[retry.attempts];
+    if (delayMs === undefined) return;
+    retry.attempts += 1;
+    retry.timer = this.retry.scheduler.setTimeout(() => {
+      retry.timer = null;
+      if (this.closed || !this.retry.isActive() || this.#failureRetry !== retry) return;
+      this.retry.request(this.contextGraphId);
+    }, delayMs);
+  }
+
+  #clearFailureRetry(): void {
+    if (this.#failureRetry?.timer != null) this.retry.scheduler.clearTimeout(this.#failureRetry.timer);
+    this.#failureRetry = undefined;
+    this.retry.clear(this.contextGraphId);
+  }
+
   close(): Promise<void> {
+    this.#clearFailureRetry();
     return this.#task.close();
   }
 }
@@ -339,11 +365,6 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
   readonly #lanes = new Map<string, Rfc64CatalogAuthorityRefreshLaneV1>();
   readonly #refreshAdmission = new Rfc64CatalogAuthorityRefreshAdmissionV1();
   readonly #retirements = new Set<Promise<void>>();
-  /** Graphs whose last refresh failed, with the retries they have used. */
-  readonly #failureRetries = new Map<string, {
-    attempts: number;
-    timer: ReturnType<typeof setTimeout> | null;
-  }>();
   readonly #dueRetryContextGraphIds = new Set<string>();
   #passOwner: CoalescingRecurringTask | null = null;
   #passActivityRevision = 0;
@@ -378,52 +399,18 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
       contextGraphId,
       this.options.refreshContextGraph,
       this.#refreshAdmission,
-      (failedContextGraphId, error) => {
-        this.options.onRefreshFailure(failedContextGraphId, error);
-        if (this.#started && !this.#failureRetries.has(failedContextGraphId)) {
-          this.#failureRetries.set(failedContextGraphId, { attempts: 0, timer: null });
-        }
-        this.#armFailureRetry(failedContextGraphId);
-      },
-      (settledContextGraphId, result) => {
-        // A superseded refresh leaves the outcome to another composition or
-        // to the next pass; a graph that is retrying a failure keeps retrying.
-        if (result === 'committed') this.#clearFailureRetry(settledContextGraphId);
-        else this.#armFailureRetry(settledContextGraphId);
+      (contextGraphId, error) => this.options.onRefreshFailure(contextGraphId, error),
+      {
+        scheduler: this.#scheduler,
+        isActive: () => this.#started,
+        request: retryContextGraphId => {
+          this.#dueRetryContextGraphIds.add(retryContextGraphId);
+          this.#passActivityRevision += 1;
+          this.#passOwner?.request();
+        },
+        clear: retryContextGraphId => { this.#dueRetryContextGraphIds.delete(retryContextGraphId); },
       },
     );
-  }
-
-  /**
-   * Arm the next retry of a graph whose last refresh failed. A failed graph
-   * has no usable authority (`blocked`, or `resolving` without the accepted
-   * policy on a replica), and nothing else promises another pass soon: the
-   * lifecycle nudges that trigger passes can wait behind a large sync
-   * transfer, and the interval is minutes. The retry runs on this loop's own
-   * timer and asks for that graph only.
-   */
-  #armFailureRetry(contextGraphId: string): void {
-    const retry = this.#failureRetries.get(contextGraphId);
-    if (retry === undefined || retry.timer !== null || !this.#started) return;
-    const delayMs = RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1
-      .failureRetryDelaysMs[retry.attempts];
-    if (delayMs === undefined) return;
-    retry.attempts += 1;
-    retry.timer = this.#scheduler.setTimeout(() => {
-      retry.timer = null;
-      if (!this.#started || this.#failureRetries.get(contextGraphId) !== retry) return;
-      this.#dueRetryContextGraphIds.add(contextGraphId);
-      this.#passActivityRevision += 1;
-      this.#passOwner?.request();
-    }, delayMs);
-  }
-
-  #clearFailureRetry(contextGraphId: string): void {
-    const retry = this.#failureRetries.get(contextGraphId);
-    if (retry === undefined) return;
-    if (retry.timer !== null) this.#scheduler.clearTimeout(retry.timer);
-    this.#failureRetries.delete(contextGraphId);
-    this.#dueRetryContextGraphIds.delete(contextGraphId);
   }
 
   #retireLane(
@@ -432,7 +419,6 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
   ): void {
     if (this.#lanes.get(contextGraphId) !== lane) return;
     this.#lanes.delete(contextGraphId);
-    this.#clearFailureRetry(contextGraphId);
     const retirement = lane.close();
     this.#retirements.add(retirement);
     void retirement.then(
@@ -482,7 +468,7 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
       // shared read, a busy lane) keeps that graph's retries going.
       for (const contextGraphId of dueRetryContextGraphIds) {
         if (!requestedContextGraphIds.has(contextGraphId)) {
-          this.#armFailureRetry(contextGraphId);
+          this.#lanes.get(contextGraphId)?.armFailureRetry();
         }
       }
     }
@@ -642,18 +628,15 @@ implements Rfc64CatalogRefreshableWorkloadOwnerV1 {
       this.#scheduler.clearInterval(this.#timer);
       this.#timer = null;
     }
-    for (const retry of this.#failureRetries.values()) {
-      if (retry.timer !== null) this.#scheduler.clearTimeout(retry.timer);
-    }
-    this.#failureRetries.clear();
     this.#dueRetryContextGraphIds.clear();
     this.#fullPassRequested = false;
     const passOwner = this.#passOwner;
     const closing = (async () => {
-      await passOwner?.close();
+      const passClosed = passOwner?.close();
       const lanes = [...this.#lanes.values()];
       const retirements = [...this.#retirements];
       await Promise.all([
+        passClosed,
         this.#authorityRevisionSource.whenIdle(),
         ...lanes.map((lane) => lane.close()),
         ...retirements,

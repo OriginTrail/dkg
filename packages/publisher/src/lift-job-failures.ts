@@ -1,4 +1,3 @@
-import { Logger, createOperationContext } from '@origintrail-official/dkg-core';
 import { jobFailureText } from './job-failure-reason.js';
 import type { LiftValidationDiagnostic } from './lift-validation-error.js';
 import type { LiftJobActiveState } from './lift-job-states.js';
@@ -289,8 +288,6 @@ export function getLiftJobFailurePolicy(code: LiftJobFailureCode): BuiltInLiftJo
   return LIFT_JOB_FAILURE_POLICIES[code];
 }
 
-const failureLog = new Logger('AsyncLiftPublisher');
-
 export function createLiftJobFailureMetadata(
   params: Omit<LiftJobFailureMetadata, 'phase' | 'mode' | 'retryable' | 'resolution'>,
 ): LiftJobFailureMetadata {
@@ -323,11 +320,8 @@ export function createLiftJobFailureMetadata(
   // request URL (ethers embeds it, and a configured URL can carry an API key), the transaction and the
   // JSON-RPC payload, and the failure record is echoed by the job routes. Callers classify on the raw
   // text and pass it here; the reduction lives at the one writer. When the reason had to be cut, the
-  // rest of the text, reduced the same way, goes to the node's own log and nowhere else.
-  const { reason, detail } = jobFailureText(params.message);
-  if (reason !== detail) {
-    failureLog.warn(createOperationContext('publish'), `${params.errorPayloadRef} failed (${params.code}): ${detail}`);
-  }
+  // rest of the reduced text is carried separately by the recording boundary, never by this record.
+  const { reason } = jobFailureText(params.message);
   return {
     ...params,
     message: reason,

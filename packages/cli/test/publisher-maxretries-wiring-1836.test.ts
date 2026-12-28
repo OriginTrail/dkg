@@ -131,39 +131,6 @@ describe('runDaemonInner publisher admission-config wiring (#1836, #2270)', () =
     tempHome = undefined;
   });
 
-  // agentCreate rejects → runDaemonInner throws right after DKGAgent.create, so we
-  // capture the exact create arg (the DKGAgent.create forwarding).
-  async function captureCreateArg(configOverrides: Record<string, unknown> = {}): Promise<any> {
-    mocks.agentCreate.mockRejectedValue(new Error('after-agent-create'));
-    await expect(runDaemonInner(true, {
-      name: 'maxretries-wiring-core-test',
-      networkConfig: 'mainnet-gnosis',
-      listenPort: 0,
-      nodeRole: 'core',
-      chain: {
-        type: 'evm',
-        rpcUrl: 'https://private-rpc.example',
-        hubAddress: '0x1234567890123456789012345678901234567890',
-        chainId: 'evm:100',
-      },
-      ...configOverrides,
-    } as any, Date.now(), resolveShutdownPolicy(undefined))).rejects.toThrow('after-agent-create');
-    expect(mocks.agentCreate).toHaveBeenCalledTimes(1);
-    const createArg = mocks.agentCreate.mock.calls[0]?.[0] as any;
-    closeDashboardDbFromAgentCreateArg(createArg);
-    return createArg;
-  }
-
-  it('forwards config.publisher.maxRetries (incl. 0) into DKGAgent.create as publisherMaxRetries', async () => {
-    const createArg = await captureCreateArg({ publisher: { enabled: true, maxRetries: 0 } });
-    expect(createArg.publisherMaxRetries).toBe(0);
-  });
-
-  it('leaves publisherMaxRetries undefined when unconfigured (publisher default preserved)', async () => {
-    const createArg = await captureCreateArg();
-    expect(createArg.publisherMaxRetries).toBeUndefined();
-  });
-
   /**
    * Boot far enough to capture the admission-construction call, then stop right there so
    * the rest of daemon startup needs no faking. Shared by the #1836 budget row and the
@@ -200,7 +167,11 @@ describe('runDaemonInner publisher admission-config wiring (#1836, #2270)', () =
       listContextGraphs: vi.fn(async () => []),
       drainRpcUsage: vi.fn(() => ({ calls: 0, errors: 0, throttledMs: 0, byEndpoint: {} })),
     };
-    mocks.agentCreate.mockResolvedValue(fakeAgent);
+    mocks.agentCreate.mockImplementation(async () => {
+      // Change the live config across the startup await to catch a second budget read.
+      publisher.maxRetries = 99;
+      return fakeAgent;
+    });
     mocks.createPublisherControlFromStore.mockImplementation(() => {
       throw new Error('after-publisher-control');
     });
@@ -232,7 +203,7 @@ describe('runDaemonInner publisher admission-config wiring (#1836, #2270)', () =
       {
         maxRetries?: number;
         retryTuning?: Record<string, unknown>;
-        chainProofCapableForWallet?: (w: string, k: 'create' | 'update' | undefined) => boolean;
+        recoveryProbe?: import('@origintrail-official/dkg-publisher').RecoveryProbe;
       },
     ];
     return { store, options, agentStore: fakeAgent.store };
@@ -245,16 +216,16 @@ describe('runDaemonInner publisher admission-config wiring (#1836, #2270)', () =
   // every other row green while production went back to reporting `retryable: false`.
   it('installs the runtime capability probe on the admission control (#2270)', async () => {
     const { options } = await captureAdmissionControlCall({ enabled: true, maxRetries: 3 });
-    expect(typeof options.chainProofCapableForWallet).toBe('function');
-    // Before a runtime exists the answer is false rather than a crash — the daemon builds this
-    // instance first and starts the runtime afterwards.
-    expect(options.chainProofCapableForWallet?.('0xabc', 'create')).toBe(false);
+    expect(typeof options.recoveryProbe).toBe('function');
+    // The daemon installs this probe before starting the publisher runtime.
+    expect(options.recoveryProbe?.('0xabc', 'create')).toEqual({ available: false });
   });
 
-  it('forwards config.publisher.maxRetries into createPublisherControlFromStore (daemon HTTP admission)', async () => {
-    const { store, options, agentStore } = await captureAdmissionControlCall({ enabled: true, maxRetries: 0 });
+  it.each([0, 4, undefined])('passes one retry budget (%s) to agent and HTTP admission', async maxRetries => {
+    const { store, options, agentStore } = await captureAdmissionControlCall({ enabled: true, maxRetries });
     expect(store).toBe(agentStore);
-    expect(options.maxRetries).toBe(0);
+    expect(mocks.agentCreate.mock.calls[0][0].publisherMaxRetries).toBe(maxRetries);
+    expect(options.maxRetries).toBe(maxRetries);
   });
 
   // GH#2270 — the admission instance also DERIVES the `retryState` the job-detail routes

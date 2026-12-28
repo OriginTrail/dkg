@@ -6,6 +6,7 @@ import { tryReplaceGraphWithDurableRootCompanionAtomically, type DurableRootAtom
 import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
 import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { generateKnowledgeAssetShareMetadata } from './metadata.js';
+import { assertWritableQuadTerms } from './validation.js';
 import { storageAckOperationId, storageAckOwedCopiesByScopeQuery, STORAGE_ACK_LEDGER_PREDICATES, STORAGE_ACK_LEDGER_GRAPH, xsdDateTimeLiteral, storageAckLedgerRecordUpdate, storageAckLedgerEntryQuads, type StorageAckLedgerEntry } from './storage-ack-ledger.js';
 import { planStorageAckHeadPersistence, type StorageAckRequestContext } from './storage-ack-head-policy.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
@@ -53,6 +54,8 @@ export interface StorageAckPriorVersionRequest {
   readonly kaUal: string;
   readonly assertionVersion: string;
   readonly subGraphName?: string;
+  /** The peer that asked for the signature. The one that publishes the asset has the version this core waits for. */
+  readonly requestingPeerId?: string;
 }
 
 export interface GraphScopedACKPersistenceDependencies {
@@ -85,7 +88,13 @@ function graphACKStoreOptions(source: string, signal?: AbortSignal): QueryOption
   return { priority: 'ack', source, ...(signal ? { signal } : {}) };
 }
 
+/**
+ * A malformed term is a bad request, not a store outage: the ACK handlers run
+ * this before the store wrapper, so the request is refused (stream reset), not
+ * declined as a transient failure.
+ */
 export function assertPersistQuadTermsSafe(quads: Quad[]): void {
+  assertWritableQuadTerms(quads);
   for (const q of quads) {
     assertSafeIri(q.subject);
     assertSafeIri(q.predicate);
@@ -558,6 +567,7 @@ export class GraphScopedACKPersistence {
       kaUal: input.scope.ual,
       assertionVersion: currentVersion.toString(),
       ...(input.subGraphName ? { subGraphName: input.subGraphName } : {}),
+      ...(input.context.kind === 'remote' ? { requestingPeerId: input.publisherPeerId } : {}),
     });
     return {
       kind: 'decline',
@@ -599,6 +609,7 @@ export class GraphScopedACKPersistence {
           // graph-set index current with one bounded probe; an undeclared
           // update makes the next graph listing rescan the whole store.
           touchedGraphs: [STORAGE_ACK_LEDGER_GRAPH],
+          writtenGraphs: [STORAGE_ACK_LEDGER_GRAPH],
         },
       );
       return;

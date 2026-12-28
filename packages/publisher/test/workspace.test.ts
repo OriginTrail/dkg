@@ -261,6 +261,7 @@ describe('Workspace: share', () => {
 
     expect(first.gossipPayload).toEqual({
       message: expect.any(Uint8Array),
+      scope: { kind: 'known', subGraphName: null },
       fanout: {
         kind: 'captured',
         snapshot: {
@@ -272,6 +273,7 @@ describe('Workspace: share', () => {
     });
     expect(second.gossipPayload).toEqual({
       message: expect.any(Uint8Array),
+      scope: { kind: 'known', subGraphName: null },
       fanout: {
         kind: 'captured',
         snapshot: {
@@ -390,6 +392,7 @@ describe('Workspace: share', () => {
     );
     expect(recovered.gossipPayload).toEqual({
       message: expect.any(Uint8Array),
+      scope: { kind: 'known', subGraphName: null },
       fanout: {
         kind: 'captured',
         snapshot: {

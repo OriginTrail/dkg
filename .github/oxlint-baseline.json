@@ -74,7 +74,7 @@
       "packages/node-ui/src/ui/components/Modals/cgNameValidation.ts": {
         "{\"message\":\"Unexpected control characters\",\"evidence\":[{\"label\":\"'U+0000' is a control character.\",\"source\":\"\\\\u0000\"},{\"label\":\"'U+0008' is a control character.\",\"source\":\"\\\\u0008\"},{\"label\":\"'U+000B' is a control character.\",\"source\":\"\\\\u000B\"},{\"label\":\"'U+000C' is a control character.\",\"source\":\"\\\\u000C\"},{\"label\":\"'U+000E' is a control character.\",\"source\":\"\\\\u000E\"},{\"label\":\"'U+001F' is a control character.\",\"source\":\"\\\\u001F\"}]}": 1
       },
-      "packages/node-ui/src/ui/components/Shell/PanelRight/format.ts": {
+      "packages/node-ui/src/ui/conversations/format.ts": {
         "{\"message\":\"Unexpected control characters\",\"evidence\":[{\"label\":\"'U+0000' is a control character.\",\"source\":\"\\\\u0000\"},{\"label\":\"'U+001F' is a control character.\",\"source\":\"\\\\u001F\"}]}": 1
       },
       "packages/node-ui/test/ontology-install.test.ts": {
@@ -297,24 +297,24 @@
       "bench/publish-async-get.bench.ts": {
         "{\"message\":\"Variable 'payload' is declared but never used. Unused variables should start with a '_'.\",\"evidence\":[{\"label\":\"'payload' is declared here\",\"source\":\"payload\"}]}": 1
       },
-      "demo/agent-a.mjs": {
+      "examples/demo/agent-a.mjs": {
         "{\"message\":\"Variable 'gotCircuit' is assigned a value but never used. Unused variables should start with a '_'.\",\"evidence\":[{\"label\":\"'gotCircuit' is declared here\",\"source\":\"gotCircuit\"},{\"label\":\"it was last assigned here\",\"source\":\"gotCircuit\"}]}": 1
       },
-      "demo/epcis-bike/lib/epc-mapping.mjs": {
+      "examples/demo/epcis-bike/lib/epc-mapping.mjs": {
         "{\"message\":\"Parameter 'unitName' is declared but never used. Unused parameters should start with a '_'.\",\"evidence\":[{\"label\":\"'unitName' is declared here\",\"source\":\"unitName\"}]}": 1
       },
-      "demo/epcis-bike/run.mjs": {
+      "examples/demo/epcis-bike/run.mjs": {
         "{\"message\":\"Function 'header' is declared but never used.\",\"evidence\":[{\"label\":\"'header' is declared here\",\"source\":\"header\"}]}": 1,
         "{\"message\":\"Function 'isTerminalState' is declared but never used.\",\"evidence\":[{\"label\":\"'isTerminalState' is declared here\",\"source\":\"isTerminalState\"}]}": 1
       },
-      "demo/epcis-bike/test/etl-mixed-bucket.test.mjs": {
+      "examples/demo/epcis-bike/test/etl-mixed-bucket.test.mjs": {
         "{\"message\":\"Identifier 'readFile' is imported but never used.\",\"evidence\":[{\"label\":\"'readFile' is imported here\",\"source\":\"readFile\"}]}": 1,
         "{\"message\":\"Variable 'dir' is declared but never used. Unused variables should start with a '_'.\",\"evidence\":[{\"label\":\"'dir' is declared here\",\"source\":\"dir\"}]}": 1
       },
-      "demo/node-b-querier.mjs": {
+      "examples/demo/node-b-querier.mjs": {
         "{\"message\":\"Variable 'quads' is declared but never used. Unused variables should start with a '_'.\",\"evidence\":[{\"label\":\"'quads' is declared here\",\"source\":\"quads\"}]}": 1
       },
-      "demo/relay-server.mjs": {
+      "examples/demo/relay-server.mjs": {
         "{\"message\":\"Variable 'info' is declared but never used. Unused variables should start with a '_'.\",\"evidence\":[{\"label\":\"'info' is declared here\",\"source\":\"info\"}]}": 1
       },
       "devnet/_bootstrap/verify-1107.cjs": {
@@ -17256,7 +17256,7 @@
       }
     },
     "unicorn(no-useless-fallback-in-spread)": {
-      "demo/epcis-bike/run.mjs": {
+      "examples/demo/epcis-bike/run.mjs": {
         "{\"message\":\"Empty fallbacks in spreads are unnecessary\",\"evidence\":[{\"label\":\"\",\"source\":\"...(parsed ?? {})\"}]}": 1
       },
       "devnet/public-cg-sync-proof/proof.mjs": {
@@ -17458,7 +17458,7 @@
       }
     },
     "unicorn(prefer-string-starts-ends-with)": {
-      "demo/epcis-bike/lib/epc-mapping.mjs": {
+      "examples/demo/epcis-bike/lib/epc-mapping.mjs": {
         "{\"message\":\"Prefer String#endsWith over a regex with a dollar sign.\",\"evidence\":[{\"label\":\"\",\"source\":\"/Z$/.test\"}]}": 1
       },
       "packages/adapter-hermes/test/hermes-adapter.part-08.test.ts": {

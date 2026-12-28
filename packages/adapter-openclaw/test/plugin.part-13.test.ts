@@ -50,7 +50,7 @@ describe("DkgNodePlugin", () => {
     // T31 — Resolver returns `nodeAgentAddress` (eth) instead of `nodePeerId`.
     (plugin as any).nodeAgentAddress = '0xabcabcabcabcabcabcabcabcabcabcabcabcabcd';
 
-    const event = { messages: [{ role: 'user', content: 'find something interesting' }] };
+    const event = { prompt: 'find something interesting', messages: [] };
     const ctx = { sessionKey: 'test-session-1' };
 
     // Turn 1: hangs in searchNarrow, returns undefined after 250ms timeout.
@@ -129,7 +129,7 @@ describe("DkgNodePlugin", () => {
       listAvailableContextGraphs: () => [],
     };
 
-    const event = { messages: [{ role: 'user', content: 'find x' }] };
+    const event = { prompt: 'find x', messages: [] };
     const ctx = { channelId: 'tg', accountId: 'a', conversationId: 'c', sessionKey: 'sk' };
 
     // Turn 1: project A — recall hangs.
@@ -402,7 +402,7 @@ describe("DkgNodePlugin", () => {
     // T31 — Resolver returns `nodeAgentAddress` (eth) instead of `nodePeerId`.
     (plugin as any).nodeAgentAddress = '0xabcabcabcabcabcabcabcabcabcabcabcabcabcd';
 
-    const event = { messages: [{ role: 'user', content: 'find something' }] };
+    const event = { prompt: 'find something', messages: [] };
     // Two ctx values share the SAME sessionKey but differ on
     // conversationId — exactly the scenario T14 flags.
     const ctxA = { channelId: 'tg', accountId: 'bot', conversationId: 'chat-A', sessionKey: 'shared-sk' };

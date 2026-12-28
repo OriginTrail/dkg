@@ -9,8 +9,9 @@ import {
   encodePublishRequest,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
-import { DKGAgent } from '../src/index.js';
+import { DKGAgent, agentFromPrivateKey } from '../src/index.js';
 import { signAgentDelegation } from '../src/auth/agent-delegation.js';
+import { joinDelegationScope } from '../src/dkg-agent-helpers.js';
 import { buildAgentProfile } from '../src/profile.js';
 
 /**
@@ -36,6 +37,7 @@ interface Internals {
   getCgMeta(id: string): Promise<{ allowedAgents: string[]; allowedPeers: string[]; revokedAgents: string[] }>;
   getContextGraphParticipantAgentAddresses(id: string): Promise<string[]>;
   isPrivateContextGraph(id: string): Promise<boolean>;
+  persistAgentToStore(record: ReturnType<typeof agentFromPrivateKey>): Promise<void>;
 }
 
 type Row = Pick<Quad, 'subject' | 'predicate' | 'object'>;
@@ -449,6 +451,7 @@ describe('a context graph access list comes from its own metadata', () => {
 
       expect(await authorized(node, ethers.Wallet.createRandom(), id)).toBe(false);
       const member = ethers.Wallet.createRandom();
+      await node.persistAgentToStore(agentFromPrivateKey(member.privateKey, 'peer-list-member'));
       await agent.inviteAgentToContextGraph(id, member.address);
       expect(await authorized(node, member, id)).toBe(true);
     }, 60_000);
@@ -548,6 +551,7 @@ describe('a context graph access list comes from its own metadata', () => {
       const member = ethers.Wallet.createRandom();
       expect(await authorized(node, member, id)).toBe(false);
 
+      await node.persistAgentToStore(agentFromPrivateKey(member.privateKey, 'late-member'));
       await agent.inviteAgentToContextGraph(id, member.address);
 
       expect(await chainAdapter.getContextGraphParticipantAgents(onChainId)).toContain(member.address);
@@ -596,11 +600,12 @@ describe('a context graph access list comes from its own metadata', () => {
       const delegation = await signAgentDelegation({
         agentAddress: member.address,
         agentPrivateKey: member.privateKey,
-        scope: `context-graph-join:${id}`,
+        scope: joinDelegationScope((agent as unknown as { chain: MockChainAdapter }).chain.deploymentId, id),
         issuedAtMs: Date.now(),
         delegateeOpKey: opKey.address,
       });
 
+      await node.persistAgentToStore(agentFromPrivateKey(member.privateKey, 'delegated-member'));
       await agent.inviteAgentToContextGraph(id, member.address, undefined, delegation);
 
       expect(await authorized(node, opKey, id, { identityId: 41n, claimedAgent: member.address })).toBe(true);
@@ -624,7 +629,7 @@ describe('a context graph access list comes from its own metadata', () => {
       expect(await authorized(node, opKey, id, { identityId: 42n, claimedAgent: claimed })).toBe(false);
     }, 60_000);
 
-    it('admits an identity-id participant its own metadata lists', async () => {
+    it('does not admit an identity-id participant its own metadata lists', async () => {
       const id = 'roster-identity-participant';
       const { agent, node, store } = await registeredGraph(id);
       const opKey = ethers.Wallet.createRandom();
@@ -634,7 +639,7 @@ describe('a context graph access list comes from its own metadata', () => {
 
       await store.insert([accessRow(id, DKG_ONTOLOGY.DKG_PARTICIPANT_IDENTITY_ID, '77', contextGraphMetaGraphUri(id))]);
 
-      expect(await authorized(node, opKey, id, { identityId: 77n, claimedAgent: opKey.address })).toBe(true);
+      expect(await authorized(node, opKey, id, { identityId: 77n, claimedAgent: opKey.address })).toBe(false);
     }, 60_000);
 
     it.each([

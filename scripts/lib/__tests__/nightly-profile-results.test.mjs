@@ -116,6 +116,18 @@ for (const title of LIFECYCLE_TESTS) {
   });
 }
 
+test('every dashboard spec that only the nightly runs has to run, without a skipped test', () => {
+  const localSpecs = ['messages.devnet.spec.ts', LIFECYCLE_FILE.split('/')[1]];
+  const messages = { title: 'a message', identity: 'a message', file: `devnet-local/${localSpecs[0]}`, project: 'real-node', expectedStatus: 'passed' };
+  const verdict = (tests) => {
+    const input = packet(); input.browsers[4].tests.push(...tests);
+    return summarizeNightlyProfile({ ...input, localSpecs });
+  };
+  assert.equal(verdict([{ ...messages, attempts: [{ status: 'failed' }, { status: 'passed' }] }]).status, 'passed');
+  assert.deepEqual(verdict([]).errors, [`No shard ran devnet-local/${localSpecs[0]}`]);
+  assert.deepEqual(verdict([{ ...messages, attempts: [{ status: 'skipped' }] }]).errors, [`Skipped in devnet-local/${localSpecs[0]}: a message`]);
+});
+
 test('a failed property remains visible alongside missing browser evidence', () => {
   const input = packet(); input.browsers = []; input.campaigns[0].status = 'failed';
   input.needs['tornado-publisher'].result = 'failure';
@@ -165,7 +177,9 @@ test('profile setup reaches only execution and coverage consumers; checkout iden
   }
   const steps = workflow.jobs.changes.steps;
   assert.ok(steps.findIndex(s => s.id === 'profile') > steps.findIndex(s => s.id === 'plan'));
-  assert.equal(workflow.concurrency['cancel-in-progress'], true);
+  // Pull requests and manual runs are superseded; a protected-branch push runs to completion.
+  const cancels = (event) => Function('github', `return (${/^\$\{\{(.*)\}\}$/.exec(workflow.concurrency['cancel-in-progress'])[1]})`)({ event_name: event });
+  assert.deepEqual(['pull_request', 'workflow_dispatch', 'merge_group', 'push'].map(cancels), [true, true, true, false]);
   // Evaluate the actual workflow's group expression over representative events.
   function group(event, profile = '') {
     const github = { workflow: 'CI', ref: 'refs/heads/candidate', event_name: event, event: { pull_request: {} } };
@@ -175,4 +189,31 @@ test('profile setup reaches only execution and coverage consumers; checkout iden
   assert.equal(group('schedule'), group('workflow_dispatch', 'nightly-equivalent'));
   assert.notEqual(group('push'), group('schedule'));
   assert.equal(group('push'), group('workflow_dispatch', 'standard'));
+});
+
+test('a lapsed test-exception review warns in CI lint and fails only the nightly gate', () => {
+  // Producer: the build job's lint step runs the audit in warn mode, and the
+  // count the audit writes reaches the job's outputs.
+  const scripts = JSON.parse(fs.readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).scripts;
+  assert.match(scripts.lint, /pnpm run lint:tests/);
+  assert.match(scripts['lint:tests'], /node scripts\/ci\/check-disabled-tests\.mjs/);
+  assert.match(fs.readFileSync(new URL('../../ci/check-disabled-tests.mjs', import.meta.url), 'utf8'), /expired_test_exceptions=\$\{expired\}/);
+  const lint = workflow.jobs.build.steps.find((step) => step.name === 'Lint source and repository tooling');
+  assert.equal(lint.id, 'lint');
+  assert.equal(lint.run, 'pnpm lint');
+  assert.equal(lint.env.DKG_TEST_EXCEPTION_EXPIRY, 'warn');
+  assert.equal(workflow.jobs.build.outputs.expired_test_exceptions, '${{ steps.lint.outputs.expired_test_exceptions }}');
+
+  // Consumer: the gate reads that output, only under the nightly profile.
+  const gate = workflow.jobs['ci-gate'];
+  assert.ok(gate.needs.includes('build') && gate.needs.includes('changes'));
+  const step = gate.steps.find((candidate) => candidate.name === 'Require renewed test exceptions on the nightly profile');
+  assert.equal(step.if, "always() && needs.changes.outputs.profile == 'nightly-equivalent'");
+  assert.equal(step.env.EXPIRED_TEST_EXCEPTIONS, '${{ needs.build.outputs.expired_test_exceptions }}');
+  assert.equal(resolveCiProfile({ eventName: 'schedule', runNumber: '1' }).profile, 'nightly-equivalent');
+  for (const [count, status] of [['0', 0], ['', 0], ['1', 1], ['5', 1]]) {
+    const result = spawnSync('bash', ['-e', '-c', step.run], { env: { ...process.env, EXPIRED_TEST_EXCEPTIONS: count }, encoding: 'utf8' });
+    assert.equal(result.status, status, `${JSON.stringify(count)}: ${result.stdout}${result.stderr}`);
+    if (status) assert.match(result.stdout, new RegExp(`::error::${count} test exception\\(s\\) are past their review deadline`));
+  }
 });

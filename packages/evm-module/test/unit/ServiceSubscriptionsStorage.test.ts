@@ -2,11 +2,12 @@
 // Account service spending (OT-RFC-27).
 //
 // Covers:
-//   - the gates: every mutator is onlyContracts (a Hub-registered contract or
-//     the Hub owner), every parameter setter is onlyHub (the Hub, through
-//     forwardCall, or the Hub owner), and the two never admit each other's
-//     callers;
-//   - the parameters: defaults and bounds;
+//   - the gates: every state-changing function is a mutator, onlyContracts (a
+//     Hub-registered contract or the Hub owner);
+//   - the budget bound, which is ParametersStorage's since 1.3.0:
+//     maxBudgetsPerSubscription() answers what the Hub's ParametersStorage
+//     holds, read at each call, and no setting field, setter, event or
+//     initialize() of its own is left;
 //   - the mutators' semantics: the opt-in and the owner who made it,
 //     grant listing and usage reset, the end a replaced grant
 //     keeps, limit updates that keep everything but the two limits, the subscription
@@ -16,9 +17,9 @@
 //     trips of each, with the other fields left as they were, and the rules
 //     of the subscription records kept (no record created, none left reading as
 //     absent, and budgets only for a recorded subscription);
-//   - the compiler's storage layout against the documented one: the mapping
-//     slots of 1.1.0, with the label slots held empty, and the ends of
-//     replaced grants last;
+//   - the compiler's storage layout against the documented one: the hub alone
+//     in slot 0, the mapping slots of 1.1.0, with the label slots held empty,
+//     and the ends of replaced grants last;
 //   - no label state, label view or schedule cut-over is left (1.2.0).
 
 import { SignerWithAddress } from '@nomicfoundation/hardhat-ethers/signers';
@@ -27,7 +28,7 @@ import { expect } from 'chai';
 import { ethers } from 'ethers';
 import hre from 'hardhat';
 
-import { ServiceSubscriptionsStorage, Hub } from '../../typechain';
+import { ParametersStorage, ServiceSubscriptionsStorage, Hub } from '../../typechain';
 
 const DAY = 86_400n;
 const TRAC = 10n ** 18n;
@@ -36,6 +37,7 @@ const MAX_UINT96 = (1n << 96n) - 1n;
 type Fixture = {
   accounts: SignerWithAddress[];
   Hub: Hub;
+  PS: ParametersStorage;
   SSS: ServiceSubscriptionsStorage;
   owner: SignerWithAddress;
   logic: SignerWithAddress;
@@ -43,9 +45,11 @@ type Fixture = {
 };
 
 async function deployFixture(): Promise<Fixture> {
-  await hre.deployments.fixture(['Hub']);
+  // The storage answers the budget bound from the Hub's ParametersStorage.
+  await hre.deployments.fixture(['Hub', 'ParametersStorage']);
   const accounts = await hre.ethers.getSigners();
   const Hub = await hre.ethers.getContract<Hub>('Hub');
+  const PS = await hre.ethers.getContract<ParametersStorage>('ParametersStorage');
 
   const Factory = await hre.ethers.getContractFactory('ServiceSubscriptionsStorage');
   const SSS = (await Factory.deploy(await Hub.getAddress())) as unknown as ServiceSubscriptionsStorage;
@@ -54,9 +58,8 @@ async function deployFixture(): Promise<Fixture> {
   // A Hub-registered contract stands in for the logic contracts: the Hub's
   // contract set is all `onlyContracts` checks.
   await Hub.setContractAddress('ServiceLogicStandIn', accounts[1].address);
-  await Hub.forwardCall(await SSS.getAddress(), SSS.interface.encodeFunctionData('initialize'));
 
-  return { accounts, Hub, SSS, owner: accounts[0], logic: accounts[1], stranger: accounts[2] };
+  return { accounts, Hub, PS, SSS, owner: accounts[0], logic: accounts[1], stranger: accounts[2] };
 }
 
 const ACCOUNT_OWNER = ethers.getAddress('0x00000000000000000000000000000000000000c3');
@@ -120,6 +123,7 @@ const plain = (r: unknown) => (r as ethers.Result).toObject();
 
 describe('@unit ServiceSubscriptionsStorage', () => {
   let Hub: Hub;
+  let PS: ParametersStorage;
   let SSS: ServiceSubscriptionsStorage;
   let owner: SignerWithAddress;
   let logic: SignerWithAddress;
@@ -128,20 +132,56 @@ describe('@unit ServiceSubscriptionsStorage', () => {
 
   beforeEach(async () => {
     hre.helpers.resetDeploymentsJson();
-    ({ accounts, Hub, SSS, owner, logic, stranger } = await loadFixture(deployFixture));
+    ({ accounts, Hub, PS, SSS, owner, logic, stranger } = await loadFixture(deployFixture));
   });
 
-  describe('metadata and initialization', () => {
-    it('is named ServiceSubscriptionsStorage, version 1.2.0, with the two service classes', async () => {
+  describe('metadata, and the budget bound it reads from ParametersStorage', () => {
+    it('is named ServiceSubscriptionsStorage, version 1.3.0, with the two service classes', async () => {
       expect(await SSS.name()).to.equal('ServiceSubscriptionsStorage');
-      expect(await SSS.version()).to.equal('1.2.0');
+      expect(await SSS.version()).to.equal('1.3.0');
       expect(await SSS.CLASS_INFERENCE()).to.equal(1n);
       expect(await SSS.CLASS_QUERY()).to.equal(2n);
       expect(await SSS.hub()).to.equal(await Hub.getAddress());
     });
 
-    it('initialize seeds the default', async () => {
+    it("maxBudgetsPerSubscription() is a view of ParametersStorage's, 16 as deployed", async () => {
+      expect(SSS.interface.getFunction('maxBudgetsPerSubscription')!.stateMutability).to.equal('view');
+      expect(await PS.maxBudgetsPerSubscription()).to.equal(16n);
       expect(await SSS.maxBudgetsPerSubscription()).to.equal(16n);
+    });
+
+    it('maxBudgetsPerSubscription() follows a change in ParametersStorage, from the Hub owner and through Hub.forwardCall, and a value refused there never reaches it', async () => {
+      await PS.setMaxBudgetsPerSubscription(7n);
+      expect(await SSS.maxBudgetsPerSubscription()).to.equal(7n);
+      await Hub.forwardCall(await PS.getAddress(), PS.interface.encodeFunctionData('setMaxBudgetsPerSubscription', [32n]));
+      expect(await SSS.maxBudgetsPerSubscription()).to.equal(32n);
+      await expect(PS.setMaxBudgetsPerSubscription(33n))
+        .to.be.revertedWithCustomError(PS, 'InvalidParameter')
+        .withArgs('maxBudgetsPerSubscription');
+      expect(await SSS.maxBudgetsPerSubscription()).to.equal(32n);
+    });
+
+    it("maxBudgetsPerSubscription() reads the Hub's ParametersStorage at each call: another one the Hub names answers at once, and with none it reverts rather than answer 0", async () => {
+      const Factory = await hre.ethers.getContractFactory('ParametersStorage');
+      const next = (await Factory.deploy(await Hub.getAddress(), 1n)) as unknown as ParametersStorage;
+      await next.waitForDeployment();
+      await next.setMaxBudgetsPerSubscription(3n);
+      await Hub.setContractAddress('ParametersStorage', await next.getAddress());
+      expect(await SSS.maxBudgetsPerSubscription()).to.equal(3n);
+
+      await Hub.removeContractByName('ParametersStorage');
+      await expect(SSS.maxBudgetsPerSubscription()).to.be.reverted;
+    });
+
+    it('keeps no setting of its own: no setter, event or bound error, no initialize(), and no event at all (1.3.0)', () => {
+      for (const gone of ['setMaxBudgetsPerSubscription', 'initialize']) {
+        expect(SSS.interface.getFunction(gone), gone).to.equal(null);
+      }
+      expect(SSS.interface.getEvent('MaxBudgetsPerSubscriptionSet')).to.equal(null);
+      expect(SSS.interface.getError('InvalidParameter')).to.equal(null);
+      let events = 0;
+      SSS.interface.forEachEvent(() => events++);
+      expect(events).to.equal(0);
     });
 
     it('holds no label state, no label view and no schedule cut-over', () => {
@@ -166,69 +206,6 @@ describe('@unit ServiceSubscriptionsStorage', () => {
       for (const gone of ['ExactScheduleFromSet']) expect(SSS.interface.getEvent(gone), gone).to.equal(null);
       for (const gone of ['ExactScheduleFromAlreadySet']) expect(SSS.interface.getError(gone), gone).to.equal(null);
     });
-
-    it('initialize is idempotent: a tuned parameter survives a re-initialization', async () => {
-      await SSS.setMaxBudgetsPerSubscription(7n);
-      await Hub.forwardCall(await SSS.getAddress(), SSS.interface.encodeFunctionData('initialize'));
-      expect(await SSS.maxBudgetsPerSubscription()).to.equal(7n);
-    });
-
-    it('initialize is onlyHub: a Hub contract and a stranger are refused', async () => {
-      for (const caller of [logic, stranger]) {
-        await expect(SSS.connect(caller).initialize())
-          .to.be.revertedWithCustomError(SSS, 'UnauthorizedAccess')
-          .withArgs('Only Hub');
-      }
-    });
-  });
-
-  describe('parameter setters (onlyHub)', () => {
-    const setters: Array<[string, unknown[]]> = [['setMaxBudgetsPerSubscription', [8n]]];
-
-    for (const [setter, args] of setters) {
-      it(`${setter} refuses a Hub contract and a stranger, and admits the Hub owner and Hub.forwardCall`, async () => {
-        for (const caller of [logic, stranger]) {
-          await expect(
-            (SSS.connect(caller) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[setter](...args),
-          )
-            .to.be.revertedWithCustomError(SSS, 'UnauthorizedAccess')
-            .withArgs('Only Hub');
-        }
-        // The Hub owner may call directly; the Hub reaches it through forwardCall.
-        await (SSS.connect(owner) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[setter](
-          ...args,
-        );
-        await Hub.forwardCall(await SSS.getAddress(), SSS.interface.encodeFunctionData(setter, args));
-      });
-    }
-
-    it('Hub.forwardCall reaches the setters only once the storage is registered in the Hub', async () => {
-      const Factory = await hre.ethers.getContractFactory('ServiceSubscriptionsStorage');
-      const unregistered = await Factory.deploy(await Hub.getAddress());
-      await unregistered.waitForDeployment();
-      const data = SSS.interface.encodeFunctionData('setMaxBudgetsPerSubscription', [4n]);
-
-      await expect(Hub.forwardCall(await unregistered.getAddress(), data))
-        .to.be.revertedWithCustomError(Hub, 'InvalidTargetContract')
-        .withArgs(await unregistered.getAddress());
-
-      await expect(Hub.forwardCall(await SSS.getAddress(), data))
-        .to.emit(SSS, 'MaxBudgetsPerSubscriptionSet')
-        .withArgs(16n, 4n);
-      expect(await SSS.maxBudgetsPerSubscription()).to.equal(4n);
-    });
-
-    it('setMaxBudgetsPerSubscription accepts 1 to 32 and emits the old and new values', async () => {
-      for (const bad of [0n, 33n]) {
-        await expect(SSS.setMaxBudgetsPerSubscription(bad))
-          .to.be.revertedWithCustomError(SSS, 'InvalidParameter')
-          .withArgs('maxBudgetsPerSubscription');
-      }
-      await expect(SSS.setMaxBudgetsPerSubscription(1n)).to.emit(SSS, 'MaxBudgetsPerSubscriptionSet').withArgs(16n, 1n);
-      await expect(SSS.setMaxBudgetsPerSubscription(32n)).to.emit(SSS, 'MaxBudgetsPerSubscriptionSet').withArgs(1n, 32n);
-      expect(await SSS.maxBudgetsPerSubscription()).to.equal(32n);
-    });
-
   });
 
   describe('mutator gates (onlyContracts)', () => {
@@ -294,11 +271,10 @@ describe('@unit ServiceSubscriptionsStorage', () => {
       ],
     ];
 
-    it('the list below covers every state-changing function except initialize and the parameter setters', () => {
-      const parameterFunctions = ['initialize', 'setMaxBudgetsPerSubscription'];
+    it('the list below covers every state-changing function: since 1.3.0 there is no parameter setter or initialize() beside the mutators', () => {
       const stateChanging: string[] = [];
       SSS.interface.forEachFunction((f) => {
-        if (f.stateMutability === 'nonpayable' && !parameterFunctions.includes(f.name)) stateChanging.push(f.name);
+        if (f.stateMutability === 'nonpayable') stateChanging.push(f.name);
       });
       expect(stateChanging.sort()).to.deep.equal(mutators.map(([n]) => n).sort());
     });
@@ -796,7 +772,7 @@ describe('@unit ServiceSubscriptionsStorage', () => {
     type LayoutType = { label: string; numberOfBytes: string; members?: LayoutEntry[] };
     type StorageLayout = { storage: LayoutEntry[]; types: Record<string, LayoutType> };
 
-    it('matches the documented layout: slot 0 packs the hub with the budget bound, the mappings keep slots 1 to 6 and 13 to 15, and slot 16 the ends of replaced grants', async () => {
+    it('matches the documented layout: slot 0 holds the hub alone, the mappings keep slots 1 to 6 and 13 to 15, and slot 16 the ends of replaced grants', async () => {
       const sourceName = 'contracts/storage/ServiceSubscriptionsStorage.sol';
       const buildInfo = await hre.artifacts.getBuildInfo(`${sourceName}:ServiceSubscriptionsStorage`);
       const output = buildInfo?.output.contracts[sourceName]?.ServiceSubscriptionsStorage as
@@ -811,7 +787,6 @@ describe('@unit ServiceSubscriptionsStorage', () => {
       const rows = layout!.storage.map((s) => [s.slot, s.offset, s.label, layout!.types[s.type].label]);
       expect(rows).to.deep.equal([
         ['0', 0, 'hub', 'contract Hub'],
-        ['0', 20, 'maxBudgetsPerSubscription', 'uint8'],
         ['1', 0, '_serviceSpending', 'mapping(uint256 => struct ServiceSubscriptionsStorage.ServiceSpending)'],
         ['2', 0, 'grantNonce', 'mapping(uint256 => uint64)'],
         [
@@ -847,9 +822,11 @@ describe('@unit ServiceSubscriptionsStorage', () => {
       expect([member('grantNonce').slot, member('grantNonce').offset]).to.deep.equal(['1', 20]);
       expect(member('sessionKey').slot).to.equal('2');
 
-      // Slot 0 uses 21 of its 32 bytes, and the retired slots are 6 words.
-      const maxBudgets = layout!.storage.find((s) => s.label === 'maxBudgetsPerSubscription')!;
-      expect(maxBudgets.offset + Number(layout!.types[maxBudgets.type].numberOfBytes)).to.equal(21);
+      // Slot 0 holds the hub alone, in 20 of its 32 bytes, and the retired
+      // slots are 6 words.
+      expect(layout!.storage.filter((s) => s.slot === '0').map((s) => s.label)).to.deep.equal(['hub']);
+      const hubEntry = layout!.storage.find((s) => s.label === 'hub')!;
+      expect(hubEntry.offset + Number(layout!.types[hubEntry.type].numberOfBytes)).to.equal(20);
       const retired = layout!.storage.find((s) => s.label === '_retiredLabelSlots')!;
       expect(layout!.types[retired.type].numberOfBytes).to.equal(String(6 * 32));
 

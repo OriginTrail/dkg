@@ -3,7 +3,7 @@ on:
   pull_request:
     paths:
       - 'docs/**'
-      - 'examples/docs/**'
+      - 'examples/**'
       - 'scripts/docs/**'
       - 'packages/cli/skills/dkg-node/SKILL.md'
       - '.github/workflows/docs.yml'
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   static:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0

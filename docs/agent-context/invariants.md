@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: invariant
+description: "The rules that an AI agent must always follow with a DKG node, covering memory layers, permissions, on-chain publishing and evidence."
 ---
 
 # Invariants

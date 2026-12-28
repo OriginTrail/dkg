@@ -869,6 +869,11 @@
             "internalType": "uint16",
             "name": "discountBps",
             "type": "uint16"
+          },
+          {
+            "internalType": "uint96",
+            "name": "feeBasis",
+            "type": "uint96"
           }
         ],
         "internalType": "struct PublishingConviction.ServiceSpend",
@@ -1168,6 +1173,25 @@
     "name": "scheduleInFull",
     "outputs": [],
     "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "accountId",
+        "type": "uint256"
+      }
+    ],
+    "name": "serviceBaseRemaining",
+    "outputs": [
+      {
+        "internalType": "uint96",
+        "name": "",
+        "type": "uint96"
+      }
+    ],
+    "stateMutability": "view",
     "type": "function"
   },
   {

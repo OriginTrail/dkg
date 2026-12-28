@@ -1,7 +1,11 @@
+import { contextGraphJobConditions, readLiftJobPage, readLiftJobStats } from './lift-job-listing-selectors.js';
+import type { LiftJobPageRequest, LiftJobPage } from './lift-job-page.js';
 import { controlStoreOptions, type QueryOptions, type QueryResult, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { LiftJobAccepted, LiftJobState, PersistedLiftJob } from './lift-job.js';
 import {
   CONTROL_ACCEPTED_AT,
+  CONTROL_CONTEXT_GRAPH_ID,
+  CONTROL_HAS_REQUEST,
   CONTROL_LIFECYCLE_KEY,
   CONTROL_NEXT_RETRY_AT,
   CONTROL_PAYLOAD,
@@ -17,7 +21,7 @@ import {
   isKnowledgeAssetVmPublishJobRequest,
   projectListedLiftJobs,
 } from './async-lift-publisher-utils.js';
-import { decodeLiftJobPayload, decodedLiftJobOrThrow } from './lift-job-payload-codec.js';
+import { decodeLiftJobPayload, parseInventoryPayload, decodedLiftJobOrThrow } from './lift-job-payload-codec.js';
 import { LiftJobPayloadUnreadableError } from './lift-job-payload-unreadable.js';
 import { LiftLegacyScanMemo } from './lift-legacy-scan-memo.js';
 
@@ -51,23 +55,63 @@ export function lifecycleKeyOfJob(job: PersistedLiftJob): string | null {
  * OT-RFC-73 S1: a read that runs under the global claim lock (the admission duplicate check, claim candidate
  * selection, and a bulk retry's list when its caller passes the control options) is tagged for the publisher's
  * control path. The unlocked reads (`list()`, `reconciliationInventory`, the boot backfill, and the bounded page and
- * COUNT reads of `LiftJobListingSelectors`) keep the caller's lane.
+ * COUNT reads of `LiftJobStoreSelectors`) keep the caller's lane.
  */
+export { parseInventoryPayload } from './lift-job-payload-codec.js';
+
 export class LiftJobStoreSelectors {
   constructor(
-    protected readonly store: Pick<TripleStore, 'query'>,
-    protected readonly graphUri: string,
-    protected readonly project: (job: PersistedLiftJob) => PersistedLiftJob,
+    private readonly store: Pick<TripleStore, 'query'>,
+    private readonly graphUri: string,
+    private readonly project: (job: PersistedLiftJob) => PersistedLiftJob,
     private readonly legacyScan = new LiftLegacyScanMemo(store, graphUri),
   ) {}
 
+  page(request: LiftJobPageRequest = {}): Promise<LiftJobPage> {
+    return readLiftJobPage(this.store, this.graphUri, this.project, request);
+  }
+
+  stats(): Promise<Record<LiftJobState, number>> {
+    return readLiftJobStats(this.store, this.graphUri);
+  }
+
+  /** Raw lifecycle-key terms for a safe job id; callers retain admission and lane policy. */
+  async readStoredLifecycleKeys(jobId: string, options: QueryOptions): Promise<Set<string>> {
+    const query = `SELECT ?key WHERE { GRAPH <${this.graphUri}> { <${jobSubject(jobId)}> <${CONTROL_LIFECYCLE_KEY}> ?key } }`;
+    return new Set(expectBindings(await this.store.query(query, options)).flatMap(row => row['key'] === undefined ? [] : [row['key']]));
+  }
+
+  /** Startup needs one status witness, never the job bodies. The normal
+   * read lane and the full reconciliation inventory are independent. */
+  async hasIncludedJobs(): Promise<boolean> {
+    const result = await this.store.query(
+      `SELECT ?job WHERE { GRAPH <${this.graphUri}> { ?job <${CONTROL_STATUS}> ${literal('included')} } } LIMIT 1`,
+      { source: 'publisher.asyncLift.hasIncludedJobs' },
+    );
+    return expectBindings(result).length > 0;
+  }
+
+  /**
+   * Every job that matches. A graph filter selects in the store, by the page's own conditions, so the payloads of other
+   * graphs never transfer; `projectInventory` still decides on the decoded payload. The second branch keeps a job whose
+   * request triples name no graph, because only its payload can tell. A request that names another graph than its payload
+   * is not found; no writer stores one. The second branch is an OPTIONAL because Oxigraph compares every pair of jobs for
+   * a NOT EXISTS over two patterns. DISTINCT keeps one row per job, payload and status, as without a graph filter, when a
+   * job has several request links to the graph.
+   */
   async list(
     filter: { status?: LiftJobState; contextGraphId?: string } = {},
     options: QueryOptions = { source: 'publisher.asyncLift.list' },
   ): Promise<PersistedLiftJob[]> {
     const statusFilter = filter.status ? `FILTER (?status = ${literal(filter.status)})` : '';
+    const jobs = `?job <${CONTROL_STATUS}> ?status ; <${CONTROL_PAYLOAD}> ?payload . ${statusFilter}`;
+    const selected = filter.contextGraphId === undefined ? jobs : `{
+          ${jobs} ${contextGraphJobConditions(filter.contextGraphId).join(' ')}
+        } UNION {
+          ${jobs} OPTIONAL { ?job <${CONTROL_HAS_REQUEST}> ?anyRequest . ?anyRequest <${CONTROL_CONTEXT_GRAPH_ID}> ?anyGraph } FILTER (!BOUND(?anyGraph))
+        }`;
     const result = await this.store.query(
-      `SELECT ?payload ?status WHERE { GRAPH <${this.graphUri}> { ?job <${CONTROL_STATUS}> ?status ; <${CONTROL_PAYLOAD}> ?payload . ${statusFilter} } }`,
+      `SELECT ${filter.contextGraphId === undefined ? '' : 'DISTINCT ?job '}?payload ?status WHERE { GRAPH <${this.graphUri}> { ${selected} } }`,
       options,
     );
     return this.projectInventory(result, filter.contextGraphId);
@@ -181,7 +225,7 @@ export class LiftJobStoreSelectors {
     return this.projectInventory(result).filter((job) => isKnowledgeAssetVmPublishJobRequest(job.request));
   }
 
-  /** Select the oldest accepted payload, skipping malformed rows without starving later work. */
+  /** Select the next accepted payload ({@link selectAccepted}), skipping malformed rows without starving later work. */
   async nextAccepted(): Promise<LiftJobAccepted | undefined> {
     const result = await this.store.query(
       `SELECT ?payload WHERE { GRAPH <${this.graphUri}> { ?job <${CONTROL_STATUS}> ${literal('accepted')} ; <${CONTROL_ACCEPTED_AT}> ?acceptedAt ; <${CONTROL_PAYLOAD}> ?payload } }`,
@@ -247,14 +291,21 @@ function refuseTwoRecordsOfOneJob(rows: ReadonlyArray<Record<string, string>>): 
   }
 }
 
-export function parseInventoryPayload(binding?: string): PersistedLiftJob | null {
-  const decoded = decodeLiftJobPayload(binding);
-  return decoded.kind === 'canonical' || decoded.kind === 'compatibility' ? decoded.job : null;
-}
-
+/**
+ * The job the next claim takes: the one waiting longest. #3639 — a job refused for funds goes to the
+ * back of the line at each retry. A short wallet makes one attempt an hour, and without this the oldest
+ * job would take every one, ahead of a cheaper job the wallet could pay for. It keeps that place, so a
+ * steady flow of new work cannot hold it back after a top-up. This is the claim order only:
+ * `compareAcceptedJobs` stays the order of a lifecycle and of retention.
+ */
 function selectAccepted(rows: Array<Record<string, string>>): LiftJobAccepted | undefined {
   return rows.map((row) => parseInventoryPayload(row['payload']))
     .filter((job): job is LiftJobAccepted => job?.status === 'accepted')
-    .sort(compareAcceptedJobs)
+    .sort((a, b) => inLineSince(a) - inLineSince(b) || compareAcceptedJobs(a, b))
     .at(0);
+}
+
+function inLineSince(job: LiftJobAccepted): number {
+  const refusedForFunds = job.retries.lastRetryReason === 'insufficient_funds';
+  return (refusedForFunds ? job.timestamps.lastRetriedAt : undefined) ?? job.timestamps.acceptedAt;
 }

@@ -1,4 +1,4 @@
-import { resolvePrivateRootLegacyLaneAdmission, type PrivateRootLegacyLaneAdmission } from './swm-read-admission.js';
+import { resolvePrivateRootLegacyApply, resolvePrivateRootLegacyLaneAdmission, type PrivateRootLegacyLaneAdmission } from './swm-read-admission.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -71,8 +71,7 @@ import {
   ratchetSwmSenderChainKey,
   uint64ForProto,
   SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT,
-  type DKGNodeConfig, type OperationContext, type GetView, type AssertionDescriptor, type AssertionEvent, type AssertionState,
-  type SwmSenderKeyMessageMsg,
+  type DKGNodeConfig, type GetView, type AssertionDescriptor, type AssertionEvent, type AssertionState,
   type SwmSenderKeyPackageAckReasonCode,
   type SwmSenderKeyPackageMsg,
   type WorkspaceRecipientEncryptionKey,
@@ -245,17 +244,16 @@ import { GossipPublishHandler } from './gossip-publish-handler.js';
 import { FinalizationHandler } from './finalization-handler.js';
 import {
   createRetireConfirmedGraphScopedSwmTwinIfOrphaned,
-  reconcileFinalizedSwmTwinFromCatalogProjection,
+  reconcileFinalizedSwmTwinFromProjection,
 } from
   './sync/requester/finalized-swm-twin-reconciliation.js';
 import { reconcileContextGraph, RecentUalSet, type ChainReconcilerDeps, type OrdinalOutcome } from './chain-reconciler.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
-// (durable, SQLite-backed) replaces it. We keep a minimal local
-// type alias so listPendingJoinApprovalRetries() retains its old
-// public shape while it stubs out to []. PR-12 rebuilds the operator
-// diagnostic surface on top of the substrate outbox and will return
-// real entries with substrate-shaped metadata.
+// (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
+// the approvals that still wait there, for listPendingJoinApprovalRetries(),
+// and exports the type of its entries. This local copy of that type is
+// not used.
 type JoinApprovalRetryEntry = {
   contextGraphId: string;
   agentAddress: string;
@@ -404,6 +402,7 @@ import { rfc64ExecutionPlanAllowsLegacySyncV1 } from
   './rfc64/public-catalog-activation-config-v1.js';
 import { projectRfc64CatalogTransportStateV1 } from
   './rfc64/catalog-rollout-authority-v1.js';
+import { rfc64CatalogAuthorityRetainedDuringRefreshV1 } from './dkg-agent-rfc64-catalog.js';
 
 import type { ContextGraphSubscribeOptions, ContextGraphUnsubscribeOptions } from './context-graph-subscription-writer.js';
 export type { ContextGraphSubscribeOptions } from './context-graph-subscription-writer.js';
@@ -420,7 +419,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     const subscription = this.installContextGraphSubscription(contextGraphId, options);
     this.contextGraphSubscriptionActivations.replaceLiveIntent(contextGraphId, subscription);
     // An explicit subscribe, not a start-up restore: the graph is in use here (#3251).
-    if (options?.persist !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
+    if (options?.activity !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
     return subscription;
   }
 
@@ -464,6 +463,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     // holders: ask for one bounded fetch. Startup rehydration subscribes
     // through here too. The request is O(1) and does its checks detached.
     this.requestOnDemandAgentsPhonebook(contextGraphId, 'subscribe');
+    this.requestListedMemberJoin(contextGraphId); // A member added by wallet address joins by itself (#2862).
     return subscription;
   }
 
@@ -684,6 +684,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   queueSharedMemoryGossipSubscription(this: DKGAgent, contextGraphId: string): void {
+    if (this.graphScopedStoreClosed) return;
     void this.reconcileSharedMemoryGossipSubscription(contextGraphId).catch((err) => {
       this.log.warn(
         createOperationContext('system'),
@@ -802,11 +803,11 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   async resolvePrivateRootSwmLegacyLaneV1(this: DKGAgent, contextGraphId: string,
-    options: { signal?: AbortSignal } = {}): Promise<PrivateRootLegacyLaneAdmission> {
+    options: { signal?: AbortSignal } = {}, orHeldByRefresh = false): Promise<PrivateRootLegacyLaneAdmission> {
     const localAgents = [this.defaultAgentAddress, ...this.listLocalAgents().map(({ agentAddress }) => agentAddress)];
     return resolvePrivateRootLegacyLaneAdmission({
       signal: options.signal,
-      authorityId: () => this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId),
+      authorityId: () => this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId, orHeldByRefresh),
       mergedMembership: async id => isLocalPrivateMember(await this.getCgMeta(id, options), localAgents),
       ownMembership: async id => isLocalPrivateMember(await this.getOwnCgMetaFacts(id, options), localAgents),
     });
@@ -816,10 +817,12 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    * The RFC-64 half of {@link rfc64PrivateRootSwmOnLegacyLaneV1}: the graph's
    * authority id when RFC-64 cannot deliver its private root SWM on this node,
    * otherwise `null`. Synchronous, so the caller can repeat it after an await.
+   * With `orHeldByRefresh`: the id also while just an authority kept through an unfinished refresh closes it.
    */
   protected rfc64PrivateRootLegacyLaneAuthorityIdV1(
     this: DKGAgent,
     contextGraphId: string,
+    orHeldByRefresh = false,
   ): string | null {
     if (this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)) return null;
     const authorityContextGraphId = this.rfc64AuthorityContextGraphIdV1(contextGraphId);
@@ -839,14 +842,14 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       this.resolveRfc64CatalogReceiverAuthorityV1(authorityContextGraphId),
     );
     if (transport === 'legacy') return null;
-    if (
-      transport === 'catalog-active'
-      && this.config.rfc64CatalogAccessPolicyAuthority !== undefined
-    ) return null;
-    return authorityContextGraphId;
+    const closedByCatalog = transport === 'catalog-active'
+      && this.config.rfc64CatalogAccessPolicyAuthority !== undefined;
+    return !closedByCatalog || (orHeldByRefresh && rfc64CatalogAuthorityRetainedDuringRefreshV1(this, authorityContextGraphId))
+      ? authorityContextGraphId : null;
   }
 
   async reconcileSharedMemoryGossipSubscription(this: DKGAgent, contextGraphId: string): Promise<void> {
+    if (this.graphScopedStoreClosed) return;
     const session = this.gossipSession;
     const live = session.live();
     if (live === null) return;
@@ -901,7 +904,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       () => this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true,
     );
     const canUseSharedMemory = await authorityRead.run(() => this.canUseSharedMemoryForContextGraph(contextGraphId, { onAuthorityWait: authorityRead.onAuthorityWait }));
-    if (!session.active || this.gossipSession !== session) return;
+    if (this.graphScopedStoreClosed || !session.active || this.gossipSession !== session) return;
     if (authorityRead.deferIfUnanswered({
       session, canUseSharedMemory, isRegistered, log: this.log, ctx,
       askAgain: () => this.queueSharedMemoryGossipSubscription(contextGraphId),
@@ -911,6 +914,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       if (!isRegistered) await this.reconcileSwmHostModeSubscription(contextGraphId);
       return;
     }
+    if (authorityRead.subscriptionWithdrawn()) return;
     authorityRead.logAnswer({ session, canUseSharedMemory, isRegistered, log: this.log, ctx });
     if (!canUseSharedMemory) {
       if (isRegistered) {
@@ -1264,7 +1268,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           classifyOnChainSlot: (onChainId) => this.classifyOntologyBindingSlot(onChainId),
           persistContextGraphSubscription: (id) => this.persistContextGraphSubscriptionState(id),
         },
-        { requireContextGraphSubscriptionSetter: true },
+        { requireContextGraphSubscriptionSetter: true, writeLocks: this.writeLocks },
       );
     }
     return this.gossipPublishHandler;
@@ -1327,10 +1331,14 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // delivery so a partial ambient generation cannot race ahead of an
         // authenticated exact catalog head and make cold bootstrap fail closed.
         // A private graph's root scope keeps the legacy member lane while its
-        // RFC-64 authority is not active (#2858).
+        // RFC-64 authority is not active (#2858). A member's root write that only
+        // an unfinished authority refresh keeps out is declined for now (`null`).
         legacyApplyAllowedOracle: async (cgId: string, subGraphName: string | null) => (
           this.rfc64LegacySwmApplyAllowedForScope(cgId, subGraphName)
-          || (subGraphName === null && await this.rfc64PrivateRootSwmOnLegacyLaneV1(cgId))
+          || (subGraphName === null && await resolvePrivateRootLegacyApply(
+            () => this.resolvePrivateRootSwmLegacyLaneV1(cgId, {}, true),
+            (orHeldByRefresh) => this.rfc64PrivateRootLegacyLaneAuthorityIdV1(cgId, orHeldByRefresh) !== null,
+          ))
         ),
         resolveDurableRootAtomicCompanion: (input) => {
           if (this.config.dataDir === undefined) return;
@@ -1362,8 +1370,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // safe. See `resolveBeaconPinnedCuratorEoa`.
         beaconCuratorOracle: (cgId: string) => this.resolveBeaconPinnedCuratorEoa(cgId),
         workspaceRecipientPrivateKeys: () => this.getLocalWorkspaceRecipientPrivateKeys(),
-        workspaceSenderKeyDecryptor: (message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext) =>
-          this.decryptWorkspacePayloadWithSenderKey(message, contextGraphId, ctx),
+        workspaceSenderKeyReceiver: (message, contextGraphId, ctx, apply) =>
+          this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, apply),
         lifecycleLogOptions: {
           localPeerId: () => this.peerId,
           localNodeIdentityId: () => this.identityId.toString(),
@@ -1464,8 +1472,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       // up by the fan-out at once; every later `sendReliable` then
       // fails as recoverable and is queued again, each retry eating
       // the next circuit (`swm-update: d=0 q=2031` in the 2026-05-18
-      // soak, both peers behind NAT). A relayed connection with enough
-      // allowance left, as Core nodes grant, does carry the fan-out:
+      // soak, both peers behind NAT). A relayed connection that was granted
+      // enough, as Core nodes grant, does carry the fan-out:
       // see `swm/relayed-connection-allowance.ts`.
       const conns = this.node.libp2p.getConnections(pid);
       if (conns.length > 0) {
@@ -1630,9 +1638,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    *     top-up never moves the peer into `acked` and the
    *     share stays `pending` until `deadlineHardMs` even
    *     after the actual delivery succeeded.
-   *   - `retryable` (0x02 sentinel) → no-op; next watchdog
-   *     tick fires another top-up, giving upstream state more
-   *     time to converge.
+   *   - `retryable` (0x02 sentinel) → noted as declined for now; the next tick sends again.
    *   - `rejected` (0x01 sentinel) → no-op; receiver
    *     permanently rejected the share, retrying won't help.
    *     (Pre-PR-D receivers that fell back to the throw path
@@ -1650,6 +1656,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     missingPeers: readonly string[];
   }): Promise<void> {
     const ctx = createOperationContext('share', shareOperationId);
+    const noteDeclinedForNow = this.swmAckQuorum?.declinedForNowNoter(shareOperationId);
     // PR-J round 2: ackQuorum's `expectedMembers` is now the FULL
     // enumerated set (gossip-eligible) per codex RED #3 on #584.
     // `missingPeers` therefore includes peers ackQuorum tracks but
@@ -1742,8 +1749,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     //     another chance, bounded by `deadlineHardMs`. Open
     //     follow-up: full outbox→quorum wiring (markDelivered
     //     observer surfacing response sentinels back to the
-    //     publisher) would tighten this further; out of scope
-    //     for this PR — see PR #582 comments / follow-up issue.
+    //     publisher) would tighten this further; out of scope for this PR — see PR #582 comments / follow-up issue.
     let rearmCount = 0;
     await Promise.allSettled(topUpPeers.map(async (peerId: string) => {
       try {
@@ -1761,11 +1767,13 @@ export class SwmSubstrateMethods extends DKGAgentBase {
             break;
           case 'rejected':
           case 'failed':
+            if (classified.outcome === 'rejected') this.swmAckQuorum?.noteRefused(shareOperationId, peerId);
             this.swmAckQuorum?.dropPeer(shareOperationId, peerId);
             break;
           case 'retryable':
           case 'queued':
           case 'inFlight':
+            if (classified.outcome === 'retryable') noteDeclinedForNow?.(peerId);
             rearmCount += 1;
             break;
         }
@@ -2030,23 +2038,23 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   /**
-   * Snapshot of the SwmAckQuorum counters for /api/slo (rc.9
-   * PR-D). Returns pristine zeroes when the quorum tracker hasn't
-   * been lazy-constructed yet (no shares have been published, or
-   * none of them met the tracking preconditions in
-   * `publishWorkspaceGossip`). Safe to call from a fresh daemon.
+   * Snapshot of the SwmAckQuorum counters for /api/slo (rc.9 PR-D).
+   * Returns pristine zeroes when the quorum tracker hasn't been
+   * lazy-constructed yet (no shares have been published, or none of them
+   * met the tracking preconditions in `publishWorkspaceGossip`).
    *
    * Counter semantics (cumulative since process start, except
    * `pending` which is an instantaneous gauge):
-   *   - tracked          — every successful `track()` call
+   *   - tracked          — every successful `track()` call. It can be
+   *                        larger than completed + deadlineExpired +
+   *                        pending: a share that all its expected peers
+   *                        refused, as carried by the catalog, ends as none of these
    *   - completed        — records that reached quorumThreshold
-   *   - watchdogFired    — records where the watchdog fired
-   *                        substrate top-up (at most once per
-   *                        record)
+   *   - watchdogFired    — records where the watchdog fired substrate
+   *                        top-up (at most once per record)
    *   - deadlineExpired  — records reaped at deadlineHardMs
    *                        without reaching quorum
-   *   - pending          — currently tracked (not yet completed
-   *                        or expired)
+   *   - pending          — currently tracked, not yet completed or expired
    *
    * A healthy soak surfaces: `completed >> watchdogFired >>
    * deadlineExpired`. A spike in `deadlineExpired` is the
@@ -2073,6 +2081,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (!this.updateHandler) {
       this.updateHandler = new UpdateHandler(this.store, this.chain, this.eventBus, {
         knownBatchContextGraphs: this.publisher.knownBatchContextGraphs,
+        writeLocks: this.writeLocks,
         // GH #842: let the receiver promote applied updates into the per-cgId
         // partition the RS prover reads, so updated KAs are provable on all
         // nodes, not just the publisher.
@@ -2125,7 +2134,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
             };
           })(),
           reconcileConfirmedGraphScopedSwmTwin: async (evidence, ctx) => {
-            const retirement = await reconcileFinalizedSwmTwinFromCatalogProjection({
+            const retirement = await reconcileFinalizedSwmTwinFromProjection({
               store: this.store,
               writeLocks: this.writeLocks,
               evidence,

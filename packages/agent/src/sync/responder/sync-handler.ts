@@ -56,6 +56,10 @@ import {
 } from '../priority-admission-queue.js';
 import { resolveSyncResponderRequestProfile } from './page-framing-policy.js';
 import { createBoundedExactAssetExportCache, type ExactAssetExportLease, type ExactAssetExportCache } from './exact-asset-export-cache.js';
+import { createResponderDurableMetaPlanMemo } from './durable-meta-plan.js';
+import { encodeSyncRefusal, formatSyncNotServable } from '../not-servable.js';
+import { createSyncResponderCooling, SyncCoolingFailure } from './serve-cooling.js';
+import { raceAgainstAbort, throwIfAborted } from './responder-row-page.js';
 import { encodeResolvedExactSyncResponse } from '../wire-compression.js';
 
 const MAX_SYNC_SESSION_TOKENS = 256;
@@ -299,7 +303,7 @@ function createSyncResponderLimiter() {
       activePeerPlanes.size < SYNC_RESPONDER_GLOBAL_CONCURRENCY
       && !activePeerPlanes.has(peerPlaneKey(entry.payload.peerId, entry.payload.plane))
     ),
-    onStart: (entry) => {
+    claim: (entry) => {
       const { peerId, plane } = entry.payload;
       const planeKey = peerPlaneKey(peerId, plane);
       activePeerPlanes.add(planeKey);
@@ -420,26 +424,6 @@ function createSyncResponderLimiter() {
   };
 }
 
-function asAbortError(reason: unknown): Error {
-  return reason instanceof Error ? reason : new Error(String(reason ?? 'aborted'));
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw asAbortError(signal.reason);
-}
-
-function raceAgainstAbort<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return work;
-  throwIfAborted(signal);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(asAbortError(signal.reason));
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(resolve, reject).finally(() => {
-      signal.removeEventListener('abort', onAbort);
-    });
-  });
-}
-
 export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeAndDrain(): Promise<void> } {
   const {
     register,
@@ -480,6 +464,9 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     SYNC_RESPONDER_SHARED_MEMORY_SNAPSHOT_LIMIT,
     { phase: 'shared_memory', budget: responderSnapshotBudget },
   );
+  const durableMetaPlanMemo = createResponderDurableMetaPlanMemo(
+    DURABLE_DATA_SYNC_SESSION_TTL_MS, SYNC_RESPONDER_DURABLE_META_SNAPSHOT_LIMIT, responderSnapshotBudget,
+  );
   const freshSwmDataGraphPlanMemo = createResponderFreshSwmDataGraphPlanMemo(
     DURABLE_DATA_SYNC_SESSION_TTL_MS,
     SYNC_RESPONDER_SHARED_MEMORY_SNAPSHOT_LIMIT,
@@ -517,6 +504,9 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
   const subGraphRegistrationMemo = createResponderSubGraphRegistrationMemo(store);
   const swmAdmissionMemo = createResponderSwmAdmissionMemo(store);
   const limiter = createSyncResponderLimiter();
+  const cooling = createSyncResponderCooling({
+    logWarn: (message) => logWarn(createOperationContext('sync'), message),
+  });
   // Preserve the original one-admission auth+serve path unless an operator
   // actually configures a non-zero priority. An empty/all-zero map is a true
   // compatibility no-op for responder scheduling.
@@ -621,20 +611,11 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     span.setAttribute('dkg.protocol_id', protocolSync);
     const signal = options?.signal;
     const handlerStartedAt = Date.now();
-    // Outer guard over ALL pre-limiter work (parse + validation + abort). A
-    // synchronous throw here — e.g. parseSyncRequest on malformed peer bytes —
-    // escapes BEFORE the limiter promise's ok/error recording, so without this
-    // it would be invisible in dkg.sync.response.total. The returned limiter
-    // promise is NOT awaited inside this try, so its async outcomes are still
-    // recorded by its own .then/.catch (no double counting).
+    // The outer guard counts synchronous failures before admission.
     try {
     const request = parseSyncRequest(data);
     const exactExportLeases: ExactAssetExportLease[] = [];
-    // A durable rootless snapshot can legitimately contain millions of rows.
-    // Never clamp a valid cursor: doing so silently replays the row slice at
-    // the clamp boundary forever while the requester keeps advancing its local
-    // offset. That produces duplicates and makes an otherwise valid manifest
-    // fail integrity verification once the snapshot crosses the old 1M cap.
+    // Never clamp a valid cursor: that replays rows and breaks manifest integrity.
     // Exact-graph paging already rejects offsets beyond the plan with an empty
     // page, so accepting every non-negative safe integer remains bounded.
     const requestedOffset = Number(request.offset);
@@ -726,7 +707,9 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
       return { kind: 'authorized', authDurationMs };
     };
 
-    const serveAuthorizedStage = async (authDurationMs: number): Promise<Uint8Array> => {
+    const serveAuthorizedStage = async (
+      authDurationMs: number, reportDetachedFailure?: (error: unknown) => void,
+    ): Promise<Uint8Array> => {
       throwIfAborted(signal);
 
       if (store.queryCancellation === 'pre-dispatch' && !warnedPreDispatchCancellation) {
@@ -887,6 +870,8 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
             rowListCacheKey: session?.rowListCacheKey,
             refreshRowList: session?.refreshRowList,
             refreshGeneration: session?.refreshGeneration,
+            metaPlanMemo: durableMetaPlanMemo,
+            onSessionPlanFailure: reportDetachedFailure,
             assetUals,
             maxResponseBytes: pageFraming.maxPageBytes,
             // NON-NEGOTIATED legacy requesters (no wire `pageMode`) must fail
@@ -988,6 +973,11 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     };
 
     const plane: SyncResponderPlane = isWorkspace ? 'shared-memory' : 'durable';
+    const serveCooled = (authDurationMs: number) => cooling.run({
+      contextGraphId, plane, phase,
+      selection: assetUals !== undefined ? `exact:${assetSelectionKey}` : sinceBatchId == null ? 'full' : 'delta',
+      stage: offset > 0 && request.syncSessionId ? 'continuation' : 'start',
+    }, (reportDetachedFailure) => serveAuthorizedStage(authDurationMs, reportDetachedFailure));
     const preAuthorizationScheduling: SyncResponderScheduling = {
       plane,
       lane: 'pre_authorization',
@@ -1011,7 +1001,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
                 priority,
                 priorityClass: syncPriorityClass(priority),
               },
-              work: () => serveAuthorizedStage(prepared.authDurationMs),
+              work: () => serveCooled(prepared.authDurationMs),
             };
           },
         ).then((result) => {
@@ -1027,7 +1017,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
             const prepared = await prepareResponderStage();
             return prepared.kind === 'respond'
               ? prepared.bytes
-              : serveAuthorizedStage(prepared.authDurationMs);
+              : serveCooled(prepared.authDurationMs);
           },
         );
 
@@ -1044,34 +1034,40 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
       const guarded = guardSyncResponseBytes(res);
       getMetrics().syncResponseTotal.add(1, { outcome: 'ok' });
       return guarded;
-    }).catch((err) => {
+    }).catch((failure) => {
+      const cooling = failure instanceof SyncCoolingFailure ? failure : undefined;
+      const err = cooling?.kind === 'cooling'
+        ? new SyncResponderBusyError(formatSyncNotServable(cooling.refusal.reason, cooling.refusal.retryAfterMs!))
+        : cooling ? cooling.cause : failure;
+      const outcome = err instanceof SyncResponderBusyError ? 'busy'
+        : err instanceof SyncRowSnapshotLimitError || err instanceof SyncRowSnapshotBudgetError ? 'limit' : 'error';
+      getMetrics().syncResponseTotal.add(1, { outcome });
+      span.setAttribute('dkg.sync_response_outcome', outcome);
+      const deliver = (legacy: unknown): Uint8Array => {
+        if (request.refusalV1 === true && cooling) return encodeSyncRefusal(cooling.refusal);
+        throw legacy;
+      };
       if (err instanceof SyncResponderBusyError) {
-        getMetrics().syncResponseTotal.add(1, { outcome: 'busy' });
-        span.setAttribute('dkg.sync_response_outcome', 'busy');
         logDebug(createOperationContext('sync'), `Sync responder busy for "${contextGraphId}" from peer ${peerId} (phase=${phase}): ${err.message}`);
-        throw new QuietRetryableHandlerError(err.message);
+        return deliver(new QuietRetryableHandlerError(err.message));
       }
       if (err instanceof SyncRowSnapshotLimitError) {
-        getMetrics().syncResponseTotal.add(1, { outcome: 'limit' });
-        span.setAttribute('dkg.sync_response_outcome', 'limit');
         logWarn(
           createOperationContext('sync'),
           `Sync responder snapshot limit for "${contextGraphId}" from peer ${peerId} (phase=${phase}, workspace=${isWorkspace}): active=${err.activeEntries}/${err.maxEntries} cached=${err.cachedEntries} inflight=${err.inflightEntries} key=${err.key}`,
         );
-        throw new QuietRetryableHandlerError(
+        return deliver(new QuietRetryableHandlerError(
           `sync responder snapshot limit exceeded (active=${err.activeEntries}/${err.maxEntries})`,
-        );
+        ));
       }
       if (err instanceof SyncRowSnapshotBudgetError) {
-        getMetrics().syncResponseTotal.add(1, { outcome: 'limit' });
-        span.setAttribute('dkg.sync_response_outcome', 'limit');
         logWarn(
           createOperationContext('sync'),
           `Sync responder snapshot memory budget for "${contextGraphId}" from peer ${peerId} ` +
           `(phase=${phase}, workspace=${isWorkspace}, reason=${err.reason}, rows=${err.rows}, ` +
           `bytesEstimate=${err.bytesEstimate}, key=${err.key})`,
         );
-        throw new QuietRetryableHandlerError(err.message);
+        return deliver(new QuietRetryableHandlerError(err.message));
       }
       if (err instanceof DurableMetaPageFrameError) {
         // Loud, non-retryable failure (#1788/#1916): an oversized `_meta` subject
@@ -1079,17 +1075,14 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
         // byte-fitting it would be a silent short=EOF metadata loss. Retrying
         // cannot help — surface it as a hard error so the round fails visibly
         // rather than completing with partial metadata. Root fix: #1921.
-        getMetrics().syncResponseTotal.add(1, { outcome: 'error' });
-        span.setAttribute('dkg.sync_response_outcome', 'error');
         logWarn(
           createOperationContext('sync'),
           `Sync responder cannot serve durable meta frame-safe to a non-negotiated (legacy) `
           + `requester for "${contextGraphId}" from peer ${peerId}: ${err.message}`,
         );
-        throw err;
+        return deliver(err);
       }
-      getMetrics().syncResponseTotal.add(1, { outcome: 'error' });
-      throw err;
+      return deliver(err);
     }).finally(() => {
       for (const lease of exactExportLeases) lease.release();
     });

@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -160,9 +160,29 @@ describe('the wire, with tools', () => {
 describe('access keys', () => {
   const SCOPES = { label: 'agent', budget: 100n, services: null, rps: 5, expiresAt: null };
 
+  it('made at once, with secrets that begin alike, get ids of their own: each kept with its scopes, and each a key after a reload', async () => {
+    // The first two secrets share their first 8 bytes, so their ids would be one; the third draw is another.
+    const alike = (tail: number) => Buffer.concat([Buffer.alloc(8, 0xaa), Buffer.alloc(16, tail)]);
+    const draws = [alike(1), alike(2), Buffer.alloc(24, 0xbb)];
+    const keys = new AccessKeys(dir, () => draws.shift()!);
+    const [a, b] = await Promise.all([
+      keys.make({ ...SCOPES, label: 'agent-a', budget: 100n }, 0),
+      keys.make({ ...SCOPES, label: 'agent-b', budget: 200n }, 0),
+    ]);
+    expect(new Set([a.key.keyId, b.key.keyId])).toEqual(new Set([`dkgmk_${'aa'.repeat(8)}`, `dkgmk_${'bb'.repeat(8)}`]));
+    expect(a.key).toMatchObject({ label: 'agent-a', budget: '100' });
+    expect(b.key).toMatchObject({ label: 'agent-b', budget: '200' });
+    for (const made of [a, b]) expect(await keys.check(made.secret, 1)).toMatchObject({ ok: true, key: { keyId: made.key.keyId } });
+    const reloaded = new AccessKeys(dir);
+    expect(await reloaded.list()).toHaveLength(2);
+    for (const made of [a, b]) {
+      expect(await reloaded.check(made.secret, 1)).toMatchObject({ ok: true, key: { keyId: made.key.keyId, label: made.key.label, budget: made.key.budget } });
+    }
+  });
+
   it('have 64-bit ids, and a key whose id is taken is made again', async () => {
     const draws = [Buffer.alloc(24, 1), Buffer.alloc(24, 1), Buffer.alloc(24, 2)];
-    const keys = new AccessKeys(dir, undefined, () => draws.shift()!);
+    const keys = new AccessKeys(dir, () => draws.shift()!);
     const first = await keys.make(SCOPES, 0);
     expect(first.key.keyId).toBe(`dkgmk_${'01'.repeat(8)}`);
     const second = await keys.make(SCOPES, 0);
@@ -170,7 +190,7 @@ describe('access keys', () => {
     expect(await keys.check(first.secret, 1)).toMatchObject({ ok: true, key: { keyId: first.key.keyId } });
     expect(await keys.check(second.secret, 1)).toMatchObject({ ok: true, key: { keyId: second.key.keyId } });
     // A source that never gives another id gives up, and makes nothing.
-    const stuck = new AccessKeys(dir, undefined, () => Buffer.alloc(24, 1));
+    const stuck = new AccessKeys(dir, () => Buffer.alloc(24, 1));
     await expect(stuck.make(SCOPES, 0)).rejects.toThrow(/no key id of its own/);
     expect(await stuck.list()).toHaveLength(2);
   });
@@ -187,6 +207,9 @@ describe('access keys', () => {
     expect((await keys.make(SCOPES, 2)).key.keyId).toMatch(/^dkgmk_[0-9a-f]{16}$/);
     expect(await keys.revoke('dkgmk_abababab', 3)).toMatchObject({ keyId: 'dkgmk_abababab', revoked: true });
     expect(await keys.check(secret, 4)).toMatchObject({ ok: false, code: 'revoked_key' });
+    // Read once into the buyer's ledger: the old journal is left as it was, and a restart reads the revocation from the ledger.
+    expect(await readFile(join(dir, 'access-keys.jsonl'), 'utf8')).toBe(`${JSON.stringify(make)}\n`);
+    expect(await new AccessKeys(dir).check(secret, 5)).toMatchObject({ ok: false, code: 'revoked_key' });
   });
 });
 
@@ -213,14 +236,21 @@ describe('the OpenAI-compatible backend, with tools', () => {
   });
   afterEach(async () => { await new Promise((resolve) => server.close(resolve)); });
 
-  it('sends the tools, tool_choice and parallel_tool_calls, and reads the tool calls back', async () => {
+  it('sends the tools, tool_choice and parallel_tool_calls, a false one too, and reads the tool calls back', async () => {
     const backend = connectorOf({ kind: 'openai', baseUrl: base, model: 'test-model' });
-    const body = inferenceBodyFromWire({ messages: TURN, max_tokens: 7, tools: TOOLS, tool_choice: 'auto', parallel_tool_calls: false });
-    expect(await backend.complete({ messages: body.messages, maxTokens: 7, tools: body.tools, toolChoice: 'auto', parallelToolCalls: false }))
-      .toEqual({ content: null, tool_calls: CALLS, promptTokens: 40, completionTokens: 9 });
+    // The call's body as the wire decoded it, its output limit as `maxTokens`: what the seller asks a backend.
+    const { max_tokens: _limit, ...body } = inferenceBodyFromWire({ messages: TURN, max_tokens: 7, tools: TOOLS, tool_choice: 'auto', parallel_tool_calls: false });
+    expect(await backend.complete({ ...body, maxTokens: 7 })).toEqual({ content: null, tool_calls: CALLS, promptTokens: 40, completionTokens: 9 });
     expect(seen).toEqual({
       model: 'test-model', messages: TURN, max_tokens: 7, temperature: 0, stream: false, tools: TOOLS, tool_choice: 'auto', parallel_tool_calls: false,
     });
+  });
+
+  it('sends no tool options with no tools, whoever asks it', async () => {
+    reply = { choices: [{ message: { role: 'assistant', content: 'text' } }], usage: { prompt_tokens: 3, completion_tokens: 2 } };
+    const backend = connectorOf({ kind: 'openai', baseUrl: base, model: 'test-model' });
+    await backend.complete({ messages: [{ role: 'user', content: 'q' }], maxTokens: 7, tool_choice: 'auto', parallel_tool_calls: false });
+    expect(Object.keys(seen!)).toEqual(['model', 'messages', 'max_tokens', 'temperature', 'stream']);
   });
 
   it('sends a call without tools as before, and says when the backend stopped at the length', async () => {
@@ -257,13 +287,13 @@ describe('a call with tools through the gateway', () => {
   const call = (chat: unknown = CHAT) => gateway.chatCompletion(caller, chat);
 
   /** The seller, on its directory: a second one there is the first restarted. */
-  const sellerOf = (tools: boolean) => new Seller({
+  const sellerOf = (tools: boolean, connector = backend) => new Seller({
     chain, dir: join(dir, 'seller'), signer: NODE.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
-    services: [{ model: MODEL, serviceId: SERVICE, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: backend, tools }],
+    services: [{ model: MODEL, serviceId: SERVICE, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector, tools }],
   });
 
   /** Buyer and seller on one mock chain, as gateway.test.ts sets them up; `tools` is whether the seller's service takes them. */
-  async function setUp(tools: boolean): Promise<void> {
+  async function setUp(tools: boolean, connector = backend): Promise<void> {
     mock = new MockChainAdapter('mock:31337', NODE.address);
     mock.setMockACKSigner(NODE);
     chain = marketplaceChainOf(mock)!;
@@ -271,7 +301,7 @@ describe('a call with tools through the gateway', () => {
     const buyer = new Buyer({ chain, store: new BuyerStore(join(dir, 'buyer')), config: { enabled: true, buyerWallet: NODE.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
     const { epoch } = await chain.getEpochTimes();
     await buyer.fund({ epoch, source: { kind: 'wallet' }, services: [{ serviceId: SERVICE, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }] });
-    seller = sellerOf(tools);
+    seller = sellerOf(tools, connector);
     await seller.load();
     await seller.tick();
     const domain = (await chain.getMarketplaceContracts()).requestDomain;
@@ -290,7 +320,7 @@ describe('a call with tools through the gateway', () => {
     });
     keys = new AccessKeys(join(dir, 'buyer'));
     gateway = new Gateway({
-      chain, buyerWallet: NODE.address, store: buyer.store, router, keys, dir: join(dir, 'buyer'),
+      chain, buyerWallet: NODE.address, store: buyer.store, router, keys,
       send: async (_peer, payload) => {
         payloads.push(new TextDecoder().decode(payload));
         const answer = await seller.serve(decodeMessage(payload), 'buyer-peer');
@@ -318,7 +348,7 @@ describe('a call with tools through the gateway', () => {
     expect(answer.status).toBe(200);
     expect(body(answer).choices).toEqual([{ index: 0, message: { role: 'assistant', content: null, tool_calls: CALLS }, finish_reason: 'tool_calls' }]);
     expect(body(answer).usage).toEqual({ prompt_tokens: 40, completion_tokens: 9, total_tokens: 49 });
-    expect(seen[0]).toMatchObject({ tools: TOOLS, toolChoice: 'auto', parallelToolCalls: false });
+    expect(seen[0]).toEqual({ messages: [QUESTION], maxTokens: 20, tools: TOOLS, tool_choice: 'auto', parallel_tool_calls: false });
     // The seller's ledger keeps the calls and the split, which a repeat of the call is answered with.
     const ledger = await readFile(join(dir, 'seller', 'seller-ledger.jsonl'), 'utf8');
     expect(ledger).toContain('"tool_calls":[{"id":"call_1"');
@@ -376,6 +406,39 @@ describe('a call with tools through the gateway', () => {
     const changed = await call({ ...CHAT, tools: TOOLS });
     expect(changed.status).toBe(502);
     expect(body(changed)).toMatchObject({ error: { code: 'bad_receipt' }, problem: 'result_mismatch' });
+  });
+
+  it.each([
+    ['max_output_tokens', 'length', ''],
+    ['content_filter', 'content_filter', 'filtered'],
+  ])('meters Responses stopped at %s and routes the next call to the same seller', async (reason, finish, content) => {
+    await setUp(true, connectorOf({
+      kind: 'openai', api: 'responses', baseUrl: 'https://example.invalid/v1', model: 'reasoner', reasoningEffortWithTools: 'medium',
+    }));
+    const message = (text: string) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+    const first = { type: 'function_call', name: 'list_deployments', call_id: 'c1', arguments: '{}', status: 'completed' };
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({
+        status: 'incomplete', incomplete_details: { reason },
+        output: [...(content ? [message(content)] : []), first, { ...first, status: 'incomplete', call_id: 'c2', arguments: '{"id":' }],
+        usage: { input_tokens: 40, output_tokens: 20, output_tokens_details: { reasoning_tokens: 10 } },
+      }))
+      .mockResolvedValueOnce(Response.json({
+        status: 'completed', output: [message('done')], usage: { input_tokens: 12, output_tokens: 1 },
+      }));
+    try {
+      const cut = await call({ ...CHAT, tools: TOOLS });
+      expect(cut.status).toBe(200);
+      expect(body(cut).choices).toEqual([{ index: 0, message: { role: 'assistant', content }, finish_reason: finish }]);
+      expect(body(cut).usage).toEqual({ prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 });
+      expect(answers[0]).toMatchObject({ ok: true, receipt: { units: '60' } });
+      const next = await call({ ...CHAT, tools: TOOLS });
+      expect(next.status).toBe(200);
+      expect(body(next).choices[0].message.content).toBe('done');
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      fetch.mockRestore();
+    }
   });
 
   it('answers with text alone when the backend stopped before the end, keeping its reason: its calls may be cut short', async () => {

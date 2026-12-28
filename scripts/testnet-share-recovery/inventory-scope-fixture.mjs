@@ -1,4 +1,4 @@
-import { computeControlObjectDigestHex, computeSwmAuthorInventoryScopeDigestV1, computeSwmAuthorInventoryRowsDigestV1,
+import { computeControlObjectDigestHex, computeSwmAuthorInventoryScopeDigestV1, localSwmInventoryCommitment,
   compareSwmAuthorInventoryRowsV1, computeAuthorCatalogScopeDigestV1, computeAuthorCatalogBucketObjectDigestV1,
   computeAuthorCatalogDirectoryNodeObjectDigestV1, canonicalizeAuthorCatalogBucketPayloadBytesV1 } from '../../packages/core/dist/index.js';
 import { inventoryRow } from './inventory-commitments.mjs';
@@ -13,8 +13,10 @@ export function inventoryScopeFixture(campaign, inventoryRows, catalogRows, era 
     assertion_version_u64be: hex64(1), share_operation_id: `operation-${r.assertion_coordinate}`, projection_digest: digest('00'),
     public_triple_count_u64be: hex64(8), private_triple_count_u64be: hex64(0), seal_digest: digest('44'),
     shared_at_u64be: hex64(0), expires_at_u64be: null, ...r, inventory_scope_digest: scopeDigest, author_address: scope.authorAddress }));
-  const envelope = wrap('SwmAuthorInventoryHeadV1', { ...scope, totalRows: String(swm.length), version: '0', previousHeadDigest: null,
-    rowsDigest: computeSwmAuthorInventoryRowsDigestV1(swm.map(inventoryRow).sort(compareSwmAuthorInventoryRowsV1)), issuedAt: '0' });
+  // A set above the 8 MiB wire limit gets the node's local head type, as the node signs it.
+  const commitment = localSwmInventoryCommitment(swm.map(inventoryRow).sort(compareSwmAuthorInventoryRowsV1));
+  const envelope = wrap(commitment.objectType, { ...scope, totalRows: String(swm.length), version: '0', previousHeadDigest: null,
+    rowsDigest: commitment.digest, issuedAt: '0' });
   // Codec-valid synthetic signature for a fixture, not a claim of cryptographic issuer verification.
   const signed = { ...envelope, objectDigest: computeControlObjectDigestHex(envelope), signature: '0x' + '11'.repeat(65) };
   const head = { inventory_scope_digest: scopeDigest, author_address: scope.authorAddress, current_head_digest: signed.objectDigest,

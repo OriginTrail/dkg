@@ -6,9 +6,25 @@ export class ContextGraphAuthorityIndexRetryableError extends Error {
 
   constructor(
     message: string,
-    readonly reason?: 'cursor-ahead',
+    /**
+     * `cursor-ahead`: the anchor is below the durable cursor; a newer anchor
+     * can serve. `log-uncovered`: the chain event log does not hold the range
+     * a scan needs; a live scan of the chain can read it.
+     */
+    readonly reason?: 'cursor-ahead' | 'log-uncovered',
   ) {
     super(message);
+  }
+}
+
+/**
+ * The index started over while a read was under way: the Hub names another
+ * contract, or the chain settings changed. No endpoint failed. The name and the
+ * code are those of any cancelled read.
+ */
+export class ContextGraphAuthorityIndexClearedError extends DOMException {
+  constructor() {
+    super('Context Graph authority index lifecycle cleared', 'AbortError');
   }
 }
 

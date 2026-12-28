@@ -322,6 +322,19 @@
     "type": "function"
   },
   {
+    "inputs": [],
+    "name": "serviceSpendingStorage",
+    "outputs": [
+      {
+        "internalType": "contract ServiceSpendingStorage",
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
     "inputs": [
       {
         "internalType": "bool",

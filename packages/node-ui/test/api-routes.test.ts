@@ -1,60 +1,9 @@
 import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve, sep, isAbsolute } from 'node:path';
-import { handleNodeUIRequest } from '../src/api.js';
+import { join } from 'node:path';
 import { DashboardDB } from '../src/db.js';
-
-/**
- * Boots a real Node `http.Server` whose request handler delegates to
- * `handleNodeUIRequest`. Tests then make real `fetch` calls into it — no
- * fake req/res objects, no mocks of node:http.
- *
- * The handler arguments after the request triple are configured per request
- * via the `configure` callback so each test can supply its own `memoryManager`,
- * `dataDir`, `corsOrigin`, etc.
- */
-function makeHarness() {
-  type HandlerArgs = Parameters<typeof handleNodeUIRequest>;
-  type Tail = [
-    HandlerArgs[3], // db
-    HandlerArgs[4], // staticRoot
-    HandlerArgs[5], HandlerArgs[6], HandlerArgs[7], HandlerArgs[8], HandlerArgs[9],
-    HandlerArgs[10]?, HandlerArgs[11]?, HandlerArgs[12]?, HandlerArgs[13]?, HandlerArgs[14]?,
-  ];
-  let nextArgs: Tail = [
-    {} as any, '.', undefined, undefined, undefined, undefined, undefined,
-  ] as Tail;
-
-  const server: Server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    handleNodeUIRequest(req, res, url, ...nextArgs).then((handled) => {
-      if (!handled && !res.headersSent) {
-        res.statusCode = 404;
-        res.end('Not Found');
-      }
-    }).catch((err) => {
-      if (!res.headersSent) {
-        res.statusCode = 500;
-        res.end(String(err));
-      }
-    });
-  });
-
-  return {
-    server,
-    listen: (): Promise<number> => new Promise((resolve) => {
-      server.listen(0, '127.0.0.1', () => {
-        const addr = server.address() as AddressInfo;
-        resolve(addr.port);
-      });
-    }),
-    close: (): Promise<void> => new Promise((resolve) => server.close(() => resolve())),
-    setArgs: (tail: Tail) => { nextArgs = tail; },
-  };
-}
+import { makeHarness } from './node-ui-http-harness.js';
 
 let harness: ReturnType<typeof makeHarness>;
 let baseUrl: string;
@@ -460,7 +409,7 @@ describe('handleNodeUIRequest node-admin scope', () => {
       searchLogs: () => { calls.push('searchLogs'); return { total: 0, logs: [] }; },
       getRetentionDays: () => retentionDays,
       setRetentionDays: (days: number) => { calls.push(`setRetentionDays:${days}`); retentionDays = days; },
-      prune: () => { calls.push('prune'); },
+      prune: async () => { calls.push('prune'); },
     };
     return { db, calls };
   }
@@ -521,6 +470,43 @@ describe('handleNodeUIRequest node-admin scope', () => {
     expect(await res.json()).toEqual({ retentionDays: 7 });
   });
 
+  it('replies to a retention change before the prune ends, and a failed prune is no unhandled rejection', async () => {
+    const { db, calls } = recordingDb();
+    let failPrune: (error: Error) => void = () => {};
+    db.prune = () => {
+      calls.push('prune');
+      return new Promise<void>((_resolve, reject) => { failPrune = reject; });
+    };
+    harness.setArgs(scopedArgs({ admin: true, db }));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    let waited: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const reply = await Promise.race([
+        put('/api/settings/retention', { retentionDays: 30 }),
+        new Promise<'no reply while the prune runs'>((resolve) => {
+          waited = setTimeout(() => resolve('no reply while the prune runs'), 2_000);
+        }),
+      ]);
+      expect(reply).toBeInstanceOf(Response);
+      const res = reply as Response;
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, retentionDays: 30 });
+      expect(calls).toEqual(['setRetentionDays:30', 'prune']);
+
+      failPrune(new Error('disk I/O error'));
+      // Node reports an unhandled rejection after the turn it happened in.
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      clearTimeout(waited);
+      failPrune(new Error('test ended'));
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   it('serves node-admin callers as before', async () => {
     const { db, calls } = recordingDb();
     harness.setArgs(scopedArgs({
@@ -543,178 +529,6 @@ describe('handleNodeUIRequest node-admin scope', () => {
       'setTelemetryEnabled:true',
       'setLlm',
     ]);
-  });
-});
-
-// --- Dashboard shell token injection ---
-
-describe('serveStatic token injection', () => {
-  let staticDir: string;
-
-  afterEach(() => {
-    if (staticDir) rmSync(staticDir, { recursive: true, force: true });
-  });
-
-  function setup(): void {
-    staticDir = mkdtempSync(join(tmpdir(), 'dkg-shell-'));
-    writeFileSync(join(staticDir, 'index.html'), '<html><head><title>DKG</title></head><body></body></html>');
-  }
-
-  function shellArgs(authToken: string | undefined, corsOrigin?: string) {
-    return [
-      { dataDir: staticDir }, staticDir, undefined, undefined, authToken, undefined, undefined,
-      undefined, corsOrigin,
-    ] as any;
-  }
-
-  it('embeds the token the caller passes', async () => {
-    setup();
-    harness.setArgs(shellArgs('shell-token-1'));
-
-    const res = await fetch(`${baseUrl}/ui`);
-    expect(res.status).toBe(200);
-    expect(await res.text()).toContain('<script>window.__DKG_TOKEN__="shell-token-1"</script></head>');
-  });
-
-  it('serves the same shell without a token when the caller passes none', async () => {
-    setup();
-    harness.setArgs(shellArgs(undefined));
-
-    for (const path of ['/ui', '/ui/', '/ui/some/client/route']) {
-      const res = await fetch(`${baseUrl}${path}`);
-      expect(res.status, path).toBe(200);
-      const body = await res.text();
-      expect(body, path).toContain('<title>DKG</title>');
-      expect(body, path).not.toContain('__DKG_TOKEN__');
-    }
-  });
-
-  it('never marks the shell readable cross-origin', async () => {
-    setup();
-    harness.setArgs(shellArgs('shell-token-2', 'http://127.0.0.1:9200'));
-
-    const res = await fetch(`${baseUrl}/ui`);
-    expect(res.status).toBe(200);
-    expect(res.headers.get('access-control-allow-origin')).toBeNull();
-  });
-});
-
-describe('serveStatic path traversal prevention', () => {
-  let staticDir: string;
-
-  function fakeDb(dir: string) { return { dataDir: dir } as any; }
-
-  afterEach(() => {
-    if (staticDir) rmSync(staticDir, { recursive: true, force: true });
-  });
-
-  function setup(): void {
-    staticDir = mkdtempSync(join(tmpdir(), 'dkg-static-'));
-    writeFileSync(join(staticDir, 'index.html'), '<html></html>');
-    mkdirSync(join(staticDir, 'assets'), { recursive: true });
-    writeFileSync(join(staticDir, 'assets', 'app.js'), 'console.log("ok")');
-  }
-
-  it('URL normalization prevents ../ traversal at the HTTP layer', async () => {
-    setup();
-    harness.setArgs([
-      fakeDb(staticDir), staticDir, undefined, undefined, undefined, undefined, undefined,
-    ] as any);
-
-    // Real HTTP normalizes /ui/../../etc/passwd → /etc/passwd before it
-    // reaches our handler, so the handler returns false (not its route)
-    // and our harness emits a 404. That matches the original test's
-    // assertion that `handled === false`.
-    const res = await fetch(`${baseUrl}/ui/../../etc/passwd`);
-    expect(res.status).toBe(404);
-  });
-
-  // The next two tests directly call handleNodeUIRequest with a hand-crafted
-  // URL whose pathname bypasses normalization (defense-in-depth check). Since
-  // we cannot send such a path through real HTTP without a custom client, we
-  // exercise the handler directly here while still avoiding any req/res mocks
-  // — we use a real http server, route the request through it, and let the
-  // handler swap in the malicious URL via a small request middleware.
-  it('rejects ../ traversal if URL bypasses normalization (defense-in-depth)', async () => {
-    setup();
-    const port = await new Promise<number>((resolve) => {
-      const s = createServer((req, res) => {
-        const rawUrl = { pathname: '/ui/../../etc/passwd', searchParams: new URLSearchParams() } as unknown as URL;
-        handleNodeUIRequest(
-          req, res, rawUrl, fakeDb(staticDir), staticDir,
-          undefined, undefined, undefined, undefined, undefined,
-        );
-      });
-      s.listen(0, '127.0.0.1', () => {
-        const a = s.address() as AddressInfo;
-        // Capture the server reference so we can close it after the request.
-        (s as any).__port = a.port;
-        resolve(a.port);
-      });
-      (globalThis as any).__lastTestServer = s;
-    });
-
-    const res = await fetch(`http://127.0.0.1:${port}/ui/x`);
-    expect(res.status).toBe(403);
-    const body = await res.text();
-    expect(body).toContain('Forbidden');
-    await new Promise<void>((r) => (globalThis as any).__lastTestServer.close(() => r()));
-  });
-
-  it('rejects deeply nested traversal if URL bypasses normalization', async () => {
-    setup();
-    const port = await new Promise<number>((resolve) => {
-      const s = createServer((req, res) => {
-        const rawUrl = { pathname: '/ui/assets/../../../etc/passwd', searchParams: new URLSearchParams() } as unknown as URL;
-        handleNodeUIRequest(
-          req, res, rawUrl, fakeDb(staticDir), staticDir,
-          undefined, undefined, undefined, undefined, undefined,
-        );
-      });
-      s.listen(0, '127.0.0.1', () => {
-        const a = s.address() as AddressInfo;
-        resolve(a.port);
-      });
-      (globalThis as any).__lastTestServer = s;
-    });
-
-    const res = await fetch(`http://127.0.0.1:${port}/ui/x`);
-    expect(res.status).toBe(403);
-    const body = await res.text();
-    expect(body).toContain('Forbidden');
-    await new Promise<void>((r) => (globalThis as any).__lastTestServer.close(() => r()));
-  });
-
-  it('serves valid /ui/index.html normally', async () => {
-    setup();
-    harness.setArgs([
-      fakeDb(staticDir), staticDir, undefined, undefined, undefined, undefined, undefined,
-    ] as any);
-
-    const res = await fetch(`${baseUrl}/ui/index.html`);
-    expect(res.status).toBe(200);
-    const body = await res.text();
-    expect(body).toContain('<html>');
-  });
-
-  it('allows filenames starting with .. that are not traversals', () => {
-    const base = '/srv/static';
-    const file = resolve(base, '..page.html');
-    const r = relative(base, file);
-    expect(r).toBe('..page.html');
-    expect(r === '..' || r.startsWith(`..${sep}`) || isAbsolute(r)).toBe(false);
-  });
-
-  it('serves valid /ui/ root normally', async () => {
-    setup();
-    harness.setArgs([
-      fakeDb(staticDir), staticDir, undefined, undefined, undefined, undefined, undefined,
-    ] as any);
-
-    const res = await fetch(`${baseUrl}/ui/`);
-    expect(res.status).toBe(200);
-    const body = await res.text();
-    expect(body).toContain('<html>');
   });
 });
 

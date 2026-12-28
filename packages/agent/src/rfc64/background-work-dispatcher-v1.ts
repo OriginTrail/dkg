@@ -117,11 +117,15 @@ export class Rfc64BackgroundWorkDispatcherV1 {
     }
   }
 
-  async closeAndDrain(): Promise<void> {
+  close(): void {
     this.#closed = true;
     if (!this.#lifecycle.signal.aborted) {
       this.#lifecycle.abort(abortError('RFC-64 background dispatcher is closing'));
     }
+  }
+
+  async closeAndDrain(): Promise<void> {
+    this.close();
     await this.whenIdle();
     this.#keyed.clear();
   }

@@ -3,9 +3,7 @@ status: historical
 version: v9-v10
 audience: human
 doc_type: historical
-description: >-
-  Multi-Agent Memory  ·  DePIN  ·  Truth-Seeking Algorithms  ·  Conviction
-  Mechanisms
+description: "Historical roadmap from before the DKG V10 launch, covering multi-agent memory, conviction and staking plans. Not current guidance."
 ---
 
 # Roadmap

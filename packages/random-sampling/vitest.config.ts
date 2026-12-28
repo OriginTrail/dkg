@@ -16,6 +16,7 @@ export default defineConfig({
     // off-chain tests (mock-chain, prover, wal etc.) all complete
     // in <1s so they're unaffected.
     testTimeout: 120_000,
+    hookTimeout: 120_000,
     globalSetup: ['../chain/test/hardhat-global-setup.ts'],
     maxWorkers: 1,
     env: hardhatEnv,

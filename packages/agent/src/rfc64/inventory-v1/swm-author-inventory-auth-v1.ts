@@ -1,12 +1,12 @@
 import {
   assertCanonicalDigest,
-  assertSwmAuthorInventorySnapshotBindingV1,
-  canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1,
+  assertLocalSwmInventoryBinding,
+  encodeSignedLocalSwmInventoryHead,
   computeControlSignatureVariantDigestHex,
-  parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1,
-  snapshotSwmAuthorInventoryRowsV1,
+  parseSignedLocalSwmInventoryHead,
+  snapshotLocalSwmInventoryRows,
   type Digest32V1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
 } from '@origintrail-official/dkg-core';
 import {
   assertVerifiedControlEnvelopeIssuerSignatureV1,
@@ -34,15 +34,15 @@ import { snapshotSwmAuthorInventoryMutationV1 } from './swm-author-inventory-mut
  * the EIP-191/EIP-1271 admission invariant explicit before SQL planning begins.
  */
 export interface VerifiedSwmAuthorInventoryCommitInputV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
   readonly mutation: SwmAuthorInventoryMutationV1;
   readonly issuerSignature: VerifiedControlEnvelopeIssuerSignatureV1;
   readonly expectedCurrentHeadDigest: Digest32V1 | null;
 }
 
 export interface VerifiedMergeSwmAuthorInventoryCommitInputV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
-  readonly mergeRows: SwmAuthorInventorySnapshotV1['rows'];
+  readonly snapshot: LocalSwmInventorySnapshot;
+  readonly mergeRows: LocalSwmInventorySnapshot['rows'];
   readonly issuerSignature: VerifiedControlEnvelopeIssuerSignatureV1;
   readonly expectedCurrentHeadDigest: Digest32V1 | null;
 }
@@ -70,12 +70,12 @@ export function prepareVerifiedSwmAuthorInventoryCommitInputV1(
       ['head', 'rows'],
       'SWM author inventory snapshot',
     );
-    const head = parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1(
-      canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(candidateSnapshot.head),
+    const head = parseSignedLocalSwmInventoryHead(
+      encodeSignedLocalSwmInventoryHead(candidateSnapshot.head),
     );
-    const rows = snapshotSwmAuthorInventoryRowsV1(candidateSnapshot.rows);
+    const rows = snapshotLocalSwmInventoryRows(candidateSnapshot.rows);
     const snapshot = Object.freeze({ head, rows });
-    assertSwmAuthorInventorySnapshotBindingV1(snapshot);
+    assertLocalSwmInventoryBinding(snapshot);
 
     let issuerSignature: VerifiedControlEnvelopeIssuerSignatureV1;
     if (hasIssuerSignature) {
@@ -145,16 +145,16 @@ export function prepareVerifiedMergeSwmAuthorInventoryCommitInputV1(
       ['head', 'rows'],
       'SWM author inventory snapshot',
     );
-    const head = parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1(
-      canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(candidateSnapshot.head),
+    const head = parseSignedLocalSwmInventoryHead(
+      encodeSignedLocalSwmInventoryHead(candidateSnapshot.head),
     );
-    const rows = snapshotSwmAuthorInventoryRowsV1(candidateSnapshot.rows);
-    const mergeRows = snapshotSwmAuthorInventoryRowsV1(candidate.mergeRows);
+    const rows = snapshotLocalSwmInventoryRows(candidateSnapshot.rows);
+    const mergeRows = snapshotLocalSwmInventoryRows(candidate.mergeRows);
     if (mergeRows.length === 0) {
       throw new Error('SWM author inventory exact merge requires at least one row');
     }
     const snapshot = Object.freeze({ head, rows });
-    assertSwmAuthorInventorySnapshotBindingV1(snapshot);
+    assertLocalSwmInventoryBinding(snapshot);
 
     let issuerSignature: VerifiedControlEnvelopeIssuerSignatureV1;
     if (hasIssuerSignature) {

@@ -125,7 +125,7 @@ export async function setAside(file: string, how: 'move' | 'copy' = 'move'): Pro
 }
 
 /** The rename in `dir` on disk too, where the platform opens a directory. */
-async function syncDirectory(dir: string): Promise<void> {
+export async function syncDirectory(dir: string): Promise<void> {
   try {
     const handle = await open(dir, 'r');
     try {

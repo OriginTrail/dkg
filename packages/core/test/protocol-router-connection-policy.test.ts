@@ -235,3 +235,46 @@ describe('scoped duplex ownership', () => {
     expect(f.stream.abort).toHaveBeenCalledOnce();
   });
 });
+
+describe('telling the caller its payload is on a stream to the peer', () => {
+  const singleUse = (onPayloadSubmitted: () => void) => ({
+    timeoutMs: OPTIONS.timeoutMs, payloadReuse: 'single-use' as const, onPayloadSubmitted,
+  });
+
+  it('tells nothing while admission or the dial is pending, tells as the payload is written, and ignores a throwing hook', async () => {
+    const f = fixture();
+    const events: string[] = [];
+    let admit!: (accepted: boolean) => void;
+    f.admission.mockImplementation(() => new Promise<boolean>((resolve) => { admit = resolve; }));
+    let finishDial!: () => void;
+    f.dial.mockImplementation(() => new Promise<Stream>((resolve) => {
+      finishDial = () => resolve(f.stream as unknown as Stream);
+    }));
+    const write = f.stream.send.bind(f.stream);
+    f.stream.send = (data: Uint8Array) => { events.push('write'); return write(data); };
+
+    const response = f.router.send(PEER, PROTOCOL, REQUEST, singleUse(() => {
+      events.push('submitted');
+      throw new Error('a failing hook');
+    }));
+    await vi.waitFor(() => expect(f.admission).toHaveBeenCalledOnce());
+    expect(events).toEqual([]);
+    admit(true);
+    await vi.waitFor(() => expect(f.dial).toHaveBeenCalledOnce());
+    expect(events).toEqual([]);
+    finishDial();
+
+    await expect(response).resolves.toEqual(RESPONSE);
+    expect(events).toEqual(['write', 'submitted']);
+  });
+
+  it('tells nothing when the send fails before it writes the payload', async () => {
+    const f = fixture();
+    f.dial.mockRejectedValue(new Error('dial failed'));
+    const told = vi.fn();
+
+    await expect(f.router.send(PEER, PROTOCOL, REQUEST, singleUse(told))).rejects.toThrow();
+    expect(f.dial).toHaveBeenCalled();
+    expect(told).not.toHaveBeenCalled();
+  });
+});

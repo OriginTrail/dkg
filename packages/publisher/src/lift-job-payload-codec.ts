@@ -700,3 +700,8 @@ function expectEnum<const T extends readonly string[]>(value: unknown, allowed: 
   }
   return value as T[number];
 }
+
+export function parseInventoryPayload(binding?: string): PersistedLiftJob | null {
+  const decoded = decodeLiftJobPayload(binding);
+  return decoded.kind === 'canonical' || decoded.kind === 'compatibility' ? decoded.job : null;
+}

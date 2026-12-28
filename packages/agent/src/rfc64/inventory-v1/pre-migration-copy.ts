@@ -16,12 +16,13 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import {
   applyRfc64OwnerOnlyPermissionsSyncV1,
-  fsyncRfc64DirectorySyncV1,
   rfc64RegularFileFsyncOpenFlagsV1,
 } from '../secure-filesystem-policy-v1.js';
 import { InventoryV1OpenError } from './open-error.js';
+import { readSchemaObjects, schemaMatches } from './database-identity.js';
+import { fsyncDirectory } from './owned-files.js';
 import { INVENTORY_SCHEMA_MIGRATIONS_V1 } from './schema-migrations.js';
-import { INVENTORY_V1_FILE_MODE, INVENTORY_V1_USER_VERSION, normalizeInventoryV1SchemaSql } from './sql.js';
+import { INVENTORY_V1_FILE_MODE, INVENTORY_V1_USER_VERSION } from './sql.js';
 
 /** Free space a copy must leave on the volume, so keeping it cannot fill the disk. */
 export const INVENTORY_V1_PRE_MIGRATION_COPY_RESERVE_BYTES = 64 * 1024 * 1024;
@@ -35,18 +36,6 @@ export const INVENTORY_V1_OBJECTS_BY_USER_VERSION: ReadonlyMap<number, Readonly<
     [migration.toVersion, migration.toObjects] as const,
   ]),
 );
-
-/** The database's objects, outside SQLite's own, are exactly `expected`. */
-function hasExactInventoryV1Objects(
-  database: DatabaseSync,
-  expected: Readonly<Record<string, string>>,
-): boolean {
-  const objects = database.prepare(
-    `SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'`,
-  ).all() as Array<{ name: string; sql: string | null }>;
-  return objects.length === Object.keys(expected).length && objects.every((object) =>
-    object.sql !== null && expected[object.name] === normalizeInventoryV1SchemaSql(object.sql));
-}
 
 function databaseStem(databasePath: string): string {
   return basename(databasePath).replace(/\.sqlite3$/, '');
@@ -108,7 +97,7 @@ export function keepInventoryV1PreMigrationCopy(database: DatabaseSync, database
   const userVersion = Number(database.prepare('PRAGMA user_version').get()?.user_version);
   const migration = INVENTORY_SCHEMA_MIGRATIONS_V1.find((candidate) => candidate.fromVersion === userVersion);
   // A database that is not exactly its version's schema is quarantined, not migrated.
-  if (migration === undefined || !hasExactInventoryV1Objects(database, migration.fromObjects)) return;
+  if (migration === undefined || !schemaMatches(readSchemaObjects(database), migration.fromObjects)) return;
   // A migration that stopped between its steps keeps the copy it took first,
   // of the release that ran before it, rather than one of a middle schema.
   if (listInventoryV1PreMigrationCopies(databasePath).some((copy) =>
@@ -153,7 +142,7 @@ export function keepInventoryV1PreMigrationCopy(database: DatabaseSync, database
       { cause },
     );
   }
-  fsyncRfc64DirectorySyncV1(directory);
+  fsyncDirectory(directory);
 }
 
 /**
@@ -167,7 +156,7 @@ export function finishInventoryV1PreMigrationCopy(databasePath: string): void {
     for (const copy of pending) {
       renameSync(copy.path, inventoryV1PreMigrationCopyPath(databasePath, copy.fromVersion, copy.toVersion));
     }
-    fsyncRfc64DirectorySyncV1(dirname(databasePath));
+    fsyncDirectory(dirname(databasePath));
   } catch (cause) {
     throw new InventoryV1OpenError('database-io', 'failed to mark the inventory pre-migration copy finished', { cause });
   }

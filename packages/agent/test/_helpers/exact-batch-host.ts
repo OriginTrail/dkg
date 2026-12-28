@@ -93,9 +93,9 @@ export function createExactBatchHostFixture(cleanups: Array<() => Promise<void>>
   const selection = createUalOnlyExactAssetSelection(items.map(item => item.ual));
   const atomicStarted = vi.fn();
   const run = (exactAssetSelection = selection as typeof selection | ReturnType<typeof createChallengePinnedExactAssetSelection>, exactRecoveryTransportMode: ExactRecoveryTransportMode = 'stream-preferred',
-    handedOver: { registeredPublicEvidence?: VmRecoveryRegisteredPublicEvidence; operationFetchDeadline?: number; signal?: AbortSignal } = {}) => (
+    handedOver: { registeredPublicEvidence?: VmRecoveryRegisteredPublicEvidence; operationFetchDeadline?: number; signal?: AbortSignal; maxBusyRetries?: number } = {}) => (
     LifecycleSyncMethods.prototype.runLegacyDurableSyncForContextGraphDetailed.call(host, ctx, 'fixture-source', CG, 1,
-      { exactAssetSelection, exactRecoveryTransportMode, fetchTimeoutMs: 120_000, authenticationTimeoutMs: 30_000, onAtomicCommitStarted: atomicStarted, operationFetchDeadline: handedOver.operationFetchDeadline, signal: handedOver.signal, registeredPublicEvidence: handedOver.registeredPublicEvidence })
+      { exactAssetSelection, exactRecoveryTransportMode, fetchTimeoutMs: 120_000, authenticationTimeoutMs: 30_000, onAtomicCommitStarted: atomicStarted, operationFetchDeadline: handedOver.operationFetchDeadline, signal: handedOver.signal, maxBusyRetries: handedOver.maxBusyRetries, registeredPublicEvidence: handedOver.registeredPublicEvidence })
   );
   const frames: ExactBatchFrame[] = items.flatMap((item, assetIndex) => [
     { kind: K.META, assetIndex, sequence: 0, payload: new TextEncoder().encode(item.meta.map(quadToNQuad).join('\n') + '\n') },

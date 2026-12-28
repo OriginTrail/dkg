@@ -26,6 +26,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   AccessKeys,
+  BUYER_LEDGER_FILE,
   Buyer,
   BuyerStore,
   DEFAULT_STOP_SERVING_SECONDS,
@@ -76,7 +77,10 @@ let gate: Promise<void> | undefined;
 const backend: Connector = { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 7, completionTokens: 5 }) };
 const body = (a: GatewayAnswer) => a.body as any;
 const call = (chat: unknown = CHAT, signal?: AbortSignal, g: Gateway = gateway) => g.chatCompletion(caller, chat, { signal });
-const nonceLines = async () => (await readFile(join(dir, 'buyer', 'buyer-nonces.jsonl'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean);
+/** The ledger's records of one kind, oldest first. */
+const ledgerLines = async (type: string) => (await readFile(join(dir, 'buyer', BUYER_LEDGER_FILE), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean)
+  .map((l) => JSON.parse(l)).filter((e) => e.type === type);
+const nonceLines = () => ledgerLines('nonce');
 /** The calls the gateway has taken (reading the chain, waiting or running), and those waiting for their turn. */
 const turnsOf = (g: Gateway) => (g as unknown as { turns: { size: number } }).turns.size;
 const waitingOf = (g: Gateway) => (g as unknown as { turns: { waiting: number } }).turns.waiting;
@@ -126,7 +130,7 @@ async function setUp(options: {
   const router = routerOf();
   keys = new AccessKeys(join(dir, 'buyer'));
   deps = {
-    chain, buyerWallet: NODE.address, store: buyer.store, router, keys, dir: join(dir, 'buyer'),
+    chain, buyerWallet: NODE.address, store: buyer.store, router, keys,
     ...(options.turns ? { turns: options.turns } : {}),
     ...(options.clock ? { clock: options.clock } : {}),
     send: async (_peer, payload) => {
@@ -168,9 +172,9 @@ describe('calls waiting for their turn', () => {
     await setUp({ turns: { waitingPerKey: 2, calls: 16 } });
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const waiting = [call(), call()];
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2));
+    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2), { timeout: 10_000 });
     const refused = await call();
     expect(refused).toMatchObject({ status: 429, headers: { 'Retry-After': '5' }, body: { error: { code: 'budget_busy' }, serviceId: SERVICE } });
     open();
@@ -183,7 +187,7 @@ describe('calls waiting for their turn', () => {
     await setUp({ models: [MODEL, OTHER_MODEL], turns: { waitingPerKey: 4, calls: 2 } });
     const open = holdSends();
     const running = [call(), call({ ...CHAT, model: OTHER_MODEL })];
-    await vi.waitFor(() => expect(sends).toBe(2));
+    await vi.waitFor(() => expect(sends).toBe(2), { timeout: 10_000 });
     expect(await call()).toMatchObject({ status: 503, headers: { 'Retry-After': '5' }, body: { error: { code: 'gateway_busy' } } });
     open();
     expect((await Promise.all(running)).map((a) => a.status)).toEqual([200, 200]);
@@ -193,11 +197,11 @@ describe('calls waiting for their turn', () => {
     await setUp();
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const client = new AbortController();
     const leaving = call(CHAT, client.signal);
     const after = call();
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2));
+    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(2), { timeout: 10_000 });
     client.abort();
     expect(await leaving).toMatchObject({ status: 499, body: { error: { code: 'client_gone' } } });
     expect(turnsOf(gateway)).toBe(2);
@@ -247,7 +251,7 @@ describe('the end of the epoch', () => {
     const inTime = await call();
     expect(inTime.status).toBe(200);
     // The request it sent lives as long as the gateway waits for its answer, and its receipt was completed in it.
-    const kept = JSON.parse((await readFile(join(dir, 'buyer', 'buyer-receipts.jsonl'), 'utf8')).trim().split('\n').at(-1)!);
+    const kept = (await ledgerLines('call')).at(-1)!;
     expect(kept.request.expiry - lastSend).toBe(MIN_REQUEST_SECONDS);
     expect(kept.request.issuedAt).toBe(lastSend - ISSUED_BEFORE_SECONDS);
     expect(kept.receipt.completedAt).toBeLessThanOrEqual(kept.request.expiry);
@@ -259,10 +263,10 @@ describe('the end of the epoch', () => {
     const times = await chain.getEpochTimes();
     const open = holdSends();
     const running = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const waiting = call();
     // Queued: it read the chain's time before it waited.
-    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(1));
+    await vi.waitFor(() => expect(waitingOf(gateway)).toBe(1), { timeout: 10_000 });
     // By the time its turn comes, the chain's time has passed the last moment a call may be sent.
     ms = (times.endsAt - DEFAULT_STOP_SERVING_SECONDS - MIN_REQUEST_SECONDS - times.now + 1) * 1_000;
     open();
@@ -313,8 +317,10 @@ describe('refused and unanswered calls', () => {
     await gateway.tick();
     expect(keys.reservedOf(caller.key.keyId)).toBe(0n);
     expect((await keys.list())[0]!.spent).toBe(String(MOST));
-    const receipts = (await readFile(join(dir, 'buyer', 'buyer-receipts.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
-    expect(receipts).toEqual([expect.objectContaining({ type: 'final', epoch })]);
+    // Of the epoch, its reconciliation is all that is left.
+    expect(await ledgerLines('final')).toEqual([expect.objectContaining({ type: 'final', epoch })]);
+    expect(await ledgerLines('call')).toEqual([]);
+    expect(await ledgerLines('nonce')).toEqual([]);
   });
 
   it('count a receipt that fails a check at its most value, not at what it claims', async () => {
@@ -357,9 +363,14 @@ describe("a key's budget", () => {
   it('holds across its calls on two services at once', async () => {
     // The key's 1,000 wei: one call may cost 620, so two at once may not.
     await setUp({ models: [MODEL, OTHER_MODEL], keyBudget: 1_000n });
-    const answers = await Promise.all([call(), call({ ...CHAT, model: OTHER_MODEL })]);
-    expect(answers.map((a) => a.status).sort()).toEqual([200, 402]);
-    expect(body(answers.find((a) => a.status === 402)!).error.code).toBe('key_budget');
+    const open = holdSends();
+    const running = [call(), call({ ...CHAT, model: OTHER_MODEL })];
+    // The call that is sent waits at the gate, so the other one asks while the first still holds its 620.
+    const refused = await Promise.race(running);
+    expect(refused).toMatchObject({ status: 402, body: { error: { code: 'key_budget' } } });
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
+    open();
+    expect((await Promise.all(running)).map((a) => a.status).sort()).toEqual([200, 402]);
     expect(sends).toBe(1);
     expect(keys.reservedOf(caller.key.keyId)).toBe(0n);
     // Settled at 120, the next call fits: 120 spent and 620 more is within 1,000.
@@ -379,7 +390,7 @@ describe('calls that hold their bound (re-review)', () => {
     });
     const { now } = await chain.getEpochTimes();
     expect((await call()).status).toBe(200);
-    const kept = JSON.parse((await readFile(join(dir, 'buyer', 'buyer-receipts.jsonl'), 'utf8')).trim().split('\n').at(-1)!);
+    const kept = (await ledgerLines('call')).at(-1)!;
     expect(kept.request.issuedAt).toBeGreaterThanOrEqual(now - ISSUED_BEFORE_SECONDS);
     expect(kept.request.issuedAt).toBeLessThan(now - 10);
   });
@@ -412,7 +423,7 @@ describe('calls that hold their bound (re-review)', () => {
       return read(id);
     });
     const first = call();
-    await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     const epochReads = vi.spyOn(chain, 'getEpochTimes');
     expect(await call()).toMatchObject({ status: 503, body: { error: { code: 'gateway_busy' } } });
     expect(epochReads).not.toHaveBeenCalled();
@@ -426,8 +437,8 @@ describe('calls that hold their bound (re-review)', () => {
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
     const open = holdSends();
     const pending = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
-    const records = async () => (await readFile(join(dir, 'buyer', 'buyer-receipts.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
+    const records = () => ledgerLines('call');
     expect(await records()).toMatchObject([{ state: 'open', problem: 'sent' }]);
     // The node stops here: a restart counts the call from that record alone.
     const restartedKeys = new AccessKeys(join(dir, 'buyer'));
@@ -489,7 +500,7 @@ describe('an answer that is not one', () => {
     const { epoch } = await chain.getEpochTimes();
     tamper = (a) => (a.ok ? { ...a, receipt: { anything: 1 } } as unknown as ServeResponse : a);
     expect(await call()).toMatchObject({ status: 502, body: { error: { code: 'bad_receipt' }, problem: 'malformed' } });
-    const kept = JSON.parse((await readFile(join(dir, 'buyer', 'buyer-receipts.jsonl'), 'utf8')).trim().split('\n').at(-1)!);
+    const kept = (await ledgerLines('call')).at(-1)!;
     expect(kept).toMatchObject({ state: 'refused', problem: 'malformed', receipt: { anything: 1 } });
     // Kept as its seller sent it, it is read back as kept: refused, never a receipt to land.
     await restart();

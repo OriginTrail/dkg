@@ -450,10 +450,13 @@ describe('RFC-64 Context Graph authority snapshots', () => {
       makeEvmAuthorityAdapter();
     const raw = adapter as any;
     delete raw.resolveContractDeployBlock;
-    raw.ensureConfiguredStaticChainIdValidated = async () => 31337n;
     let headProbes = 0;
     raw.providers = [{
       ...provider,
+      send: async (method: string) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        throw new Error(`Unexpected RPC method: ${method}`);
+      },
       getBlockNumber: async () => { headProbes += 1; return 30; },
       getCode: async (_address: string, block?: number) => (
         block === undefined || block >= 7 ? '0x6000' : '0x'

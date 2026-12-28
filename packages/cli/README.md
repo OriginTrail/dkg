@@ -8,10 +8,15 @@ Command-line interface and daemon for DKG V10. This is the main entry point for 
 npm install -g @origintrail-official/dkg
 ```
 
-On supported platforms, the package performs a best-effort postinstall fetch of
-the standalone MarkItDown converter into the package `bin/` directory so PDF,
-DOCX, PPTX, XLSX, CSV, HTML, EPUB, and XML imports work without a separate
-system-level install.
+Every node can import Markdown files. PDF, DOCX, PPTX, XLSX, CSV, HTML, EPUB and
+XML files need the MarkItDown converter, which current releases don't include:
+without it, the node stores such a file but takes no text from it. To add it,
+install `markitdown` on the node's PATH, for example with this command (it needs
+Python 3.10 or newer), and restart the node:
+
+```bash
+pip install 'markitdown[pdf,docx,pptx,xlsx]'
+```
 
 **From source** (monorepo development):
 
@@ -64,6 +69,52 @@ the effective lane once at boot. A background query that is shed before
 execution returns HTTP 503 with `Retry-After: 1` and
 `code: "STORE_SCHEDULER_BUSY"`.
 
+## Rust/Wasm semantic runtime (Phase 0)
+
+The semantic runtime is an experimental, default-off Phase 0 gate. When
+explicitly enabled, the daemon verifies the packaged Wasm hash and ABI, starts
+it in a bounded Worker Thread, and requires a successful restore handshake
+before continuing graph activation:
+
+```json
+{
+  "semanticRuntime": {
+    "enabled": true,
+    "watchdogMs": 100
+  }
+}
+```
+
+For direct Program invocation, the operator must also select one DKG-published execution policy. Tenant-approved `programBindings` use their local binding as authority and do not require a published policy or tool offer; see [tenant Program bindings](../../docs/architecture/tenant-program-bindings.md). For direct invocation:
+
+```json
+{
+  "semanticRuntime": {
+    "enabled": true,
+    "watchdogMs": 100,
+    "operatorPolicyIri": "urn:sr:policy:operator-codex"
+  }
+}
+```
+
+`GET /api/semantic-runtime/resolve?contextGraphId=...&programIri=...&programLayer=vm` exposes the
+effective authority used by the native Program panel: Program requirements,
+operator Tool offers, the selected policy, and locally installed and enabled
+adapters. `POST /api/programs/execute` requires
+`{ "contextGraphId": "...", "programIri": "...", "invocationId": "<UUID>",
+"programLayer": "wm|swm|vm", "executionLayer": "wm|swm|vm" }`.
+It loads the Program from the explicitly selected memory layer and executes its
+admitted plan in the packaged Wasm runtime. The current closed adapter registry supports
+`agent/investigate@1` through Codex or the configured OpenAI-compatible LLM;
+undeclared or unavailable effects fail closed.
+
+A successful response is returned only after the exact LLM output and its
+SHA-256 hash have been stored as an `sr:Execution` Knowledge Asset in the
+selected layer of the same Context Graph. The response contains `executionIri`,
+`executionLayer`, and `persisted: true`; `executionUal` is present only for VM.
+Reusing the same invocation UUID resumes the durable effect journal and does
+not repeat an already completed LLM call. A retry cannot change either layer.
+
 ## RDF file input
 
 Commands with `--file` accept N-Quads (`.nq`), N-Triples (`.nt`), Turtle (`.ttl`),
@@ -89,12 +140,45 @@ sharing, share retries and finished-job cleanup. Each is read once at daemon
 start. Their defaults, how to change them and the log line that confirms each
 are in [Async Queue Operations](../../docs/use-dkg/async-queue-operations.md).
 
+## PCA-funded publishing attribution
+
+A wallet registered as a Publishing Conviction Account (PCA) agent may
+sign for another node’s account. For example, a wallet on node 11 can
+publish with a claim of 11 and use PCA 77 designated to node 22. The wallet
+pays gas. The claim identifies the publisher in the transaction. Committed
+publishing allocation follows the account’s schedule for node 22. Adding an
+agent changes who may spend the PCA’s budget and leaves that schedule intact.
+
+For an ordinary confirmed PCA-funded publish, `dkg ka publish --json` and the
+synchronous VM publish response expose `publishAttribution` next to the
+confirmed `convictionCostCovered`. The signer wallet, signer identity and
+publisher claim can differ. Check `publisherDiffersFromPrimary` for a
+mismatch. This is advisory and does not reject sponsored publishing.
+
+IDs are decimal strings. A primary node of zero means no designation.
+`allocationNode` is null when no node is designated, historical reads are
+unavailable, or a re-designation in this epoch makes the previous recipient
+unknown. Check `allocationStatus` to distinguish these cases. Creation seeds
+the current epoch. A later primary-node change takes effect next epoch.
+Receipt recovery and older nodes can omit the diagnostic fields.
+
 ## Running a Core Node (relay operator)
 
-A Core Node is a publicly-reachable host that runs a libp2p circuit-relay v2
-server, providing NAT traversal for the (much larger) population of edge
-agents. Edge nodes don't need any of the configuration in this section — only
-operators of relay-serving Core Nodes do.
+Set `enableRelayServer` in `config.json` and restart the daemon to choose
+whether this node accepts circuit relay v2 reservations. Set it to `false`
+to run a Core without serving relay traffic, or `true` to serve explicitly
+on a publicly reachable host. Use JSON booleans. When omitted or `null`, Core
+serves and Edge does not. Any other value logs a warning at startup and keeps
+that role default. This preserves the existing relay fleet for peers behind NAT.
+Serving consumes connection slots and bandwidth. Capacity limits bound
+reservations but do not provide a peer allowlist.
+
+The `relay` setting chooses upstream relays. Setting it to `"none"` does
+not disable the local server. A profile's `relayAddress` describes an upstream
+route. The separate `relayCapable` setting controls the on-chain hint. Set
+it to `false` when retiring an advertised relay to withdraw that hint.
+Omitting it leaves the chain untouched. An explicit server opt-out together
+with `relayCapable: true` is rejected at startup.
 
 ### Capacity tuning
 
@@ -107,7 +191,8 @@ for resource-constrained hosts (a Raspberry Pi runs comfortably at 256-512).
 
 ```jsonc
 {
-  "nodeRole": "core",            // enables the relay server
+  "nodeRole": "core",
+  "enableRelayServer": true,
   "relayServerCapacity": 1024,   // default; bump or shrink as needed
   // ...
 }
@@ -308,6 +393,7 @@ modes auto-renewal can't recover from:
 | `dkg ka discard <name> -c <cg>` | Discard a WM draft |
 | `dkg ka query <name> -c <cg>` | Read KA WM quads |
 | `dkg ka history <name> -c <cg>` | Show KA lifecycle state/history |
+| `dkg ka list-open-private [--json]` | List the KAs on this node whose private part every node may read |
 | `dkg assertion ...` | Compatibility aliases for older assertion-oriented workflows |
 | `dkg verify <batchId>` | Propose M-of-N verification for a published batch |
 | `dkg endorse <ual>` | Endorse a published Knowledge Asset |
@@ -627,6 +713,19 @@ throughput, write latency percentiles, per-node `store.nq`/snapshot/log/process
 samples, and appended daemon-log counters. A Markdown summary is written to
 `<output>.analysis.md` by default, or to `--analysis-output <path>`.
 
+## MCP integration registry entries
+
+For an MCP entry, `install.supportedClients` lists clients for manual setup.
+Use `cursor`, `claude-desktop` or `claude-code` when the server supports them.
+The CLI renders an `mcpServers` block and suggests config locations for the
+declared desktop clients. It leaves existing client files unchanged.
+
+The schema value `dkg-node` is intent only. The daemon does not register
+or run a server from this field. For an entry listing only `dkg-node`,
+confirm client compatibility with its author, then merge the server entry
+into Cursor or Claude Desktop manually. In this case the CLI keeps the
+local token out of the example. Only supply a token to a server you trust.
+
 ## MCP client config updates
 
 `dkg mcp setup` and `dkg mcp uninstall` preserve existing config permissions,
@@ -764,3 +863,5 @@ for the design rationale, threat model, and stability guarantees.
 - `@origintrail-official/dkg-chain` — blockchain abstraction
 - `@origintrail-official/dkg-node-store` — durable protocol state (outbox, sync checkpoints, cursors, KA numbers, chain log) the daemon composes
 - `@origintrail-official/dkg-node-ui` — web dashboard serving
+
+Tenant-configured invoke-only operations can load a pinned Program from a separate Context Graph while keeping the data graph private. See [tenant Program bindings](../../docs/architecture/tenant-program-bindings.md) for setup, API calls, activation and revocation.

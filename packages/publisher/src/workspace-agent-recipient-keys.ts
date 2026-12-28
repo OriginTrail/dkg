@@ -4,11 +4,12 @@ import {
 } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import type { WorkspaceAgentRecipient } from './workspace-agent-recipients.js';
+import { verifyAgentEncryptionKeyProof } from './workspace-recipient-key-verification.js';
 import { WorkspaceAgentEncryptionKeyMissingError } from './workspace-recipient-key-errors.js';
 import { createWorkspaceAgentKeySource } from './workspace-recipient-key-collect.js';
 import { RECIPIENT_KEY_CANDIDATE_LIMIT as STRICT_RECIPIENT_KEY_CANDIDATE_LIMIT } from './workspace-recipient-key-policy.js';
 
-import { decodePublicKeyCandidate, candidateHasProof, projectPublicKeyRoutes,
+import { decodePublicKeyCandidate, projectPublicKeyRoutes,
   type PublicKeyCandidate } from './workspace-recipient-key-candidates.js';
 
 /**
@@ -127,7 +128,7 @@ export async function resolveWorkspaceAgentRecipientKeys(
       }
       for (const candidate of activeKeyCandidates.values()) {
         if (verifiedProofKeyIds.has(candidate.recipientKeyId)) continue;
-        if (candidateHasProof(candidate, checksum, proof)) {
+        if (verifyAgentEncryptionKeyProof(checksum, candidate.publicKeyBytes, proof)) {
           verifiedProofKeyIds.add(candidate.recipientKeyId);
           break;
         }

@@ -1,3 +1,13 @@
+import {
+  backpressureRegistry,
+  getMetrics,
+  SCHEDULER_QUEUE_WAIT_BUCKET_UPPER_MS as STORE_QUEUE_WAIT_BUCKET_UPPER_MS,
+  type SchedulerIntervalStats,
+  type SchedulerLaneWait as StoreSchedulerLaneWait,
+  type SchedulerRejectionTotal as StoreSchedulerRejectionTotal,
+  type SchedulerIntervalStatsReport as StoreSchedulerStatsReport,
+} from '@origintrail-official/dkg-core';
+
 /**
  * In-process figures a store scheduler keeps beside its OTel metrics. OTel is
  * opt-in and write-only, so the periodic admission log line reads these
@@ -28,23 +38,8 @@ export function storeOperationFamily(operation: string): string {
   return metricOperation(String(operation ?? '')).split('.', 2).join('.');
 }
 
-/**
- * Inclusive upper bounds (ms) of the queue-wait buckets; one more bucket counts anything longer.
- *
- * They grow by about 10 % per step: `round(1.1 ** k)` for k = 0, 1, 2 ... with duplicates dropped, up to 9412,
- * then 10000 (the default queue-wait timeout). From 7 ms up a step is at most 15 %, so a bucket upper bound
- * overstates the true value by that much at most, and "not worse than 25 %" can be judged on two of them;
- * below 7 ms the whole-millisecond steps are coarser, which is within clock noise there.
- *
- * Do not change the list once a release ships it: the testnet test and the mainnet monitoring compare figures
- * from different builds, which only works when both count in the same buckets.
- */
-export const STORE_QUEUE_WAIT_BUCKET_UPPER_MS: readonly number[] = [
-  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 26, 28, 31, 34, 37, 41, 45,
-  50, 55, 60, 66, 73, 80, 88, 97, 107, 117, 129, 142, 156, 172, 189, 208, 229, 252, 277, 304, 335, 368,
-  405, 446, 490, 539, 593, 653, 718, 790, 869, 956, 1051, 1156, 1272, 1399, 1539, 1693, 1862, 2048, 2253,
-  2479, 2726, 2999, 3299, 3629, 3992, 4391, 4830, 5313, 5844, 6429, 7072, 7779, 8557, 9412, 10000,
-];
+/** Compatibility name for the canonical interval histogram schema in core. */
+export { STORE_QUEUE_WAIT_BUCKET_UPPER_MS };
 
 /** Index of the bucket a wait falls in: the first whose upper bound it does not exceed, else the overflow bucket. */
 function queueWaitBucketIndex(waitMs: number): number {
@@ -77,25 +72,12 @@ export function estimateQueueWaitPercentileMs(buckets: readonly number[], percen
   return overflowMs;
 }
 
-export interface StoreSchedulerLaneWait {
-  lane: string;
-  maxQueueWaitMs: number;
-  /** Waits that ended in the interval (the sum of `queueWaitBuckets`). */
-  queueWaitCount: number;
-  /** Waits per bucket: `STORE_QUEUE_WAIT_BUCKET_UPPER_MS` in order, then the overflow bucket. */
-  queueWaitBuckets: number[];
-}
-
-export interface StoreSchedulerRejectionTotal {
-  lane: string;
-  family: string;
-  reason: string;
-  count: number;
-}
+/** Existing storage names alias the canonical interval boundary in core. */
+export type { StoreSchedulerLaneWait, StoreSchedulerRejectionTotal, StoreSchedulerStatsReport };
 
 const emptyLaneWaits = () => ({ maxMs: 0, buckets: Array.from({ length: STORE_QUEUE_WAIT_BUCKET_UPPER_MS.length + 1 }, () => 0) });
 
-export class StoreSchedulerStats {
+export class StoreSchedulerStats implements SchedulerIntervalStats {
   private readonly laneWaits = new Map<string, ReturnType<typeof emptyLaneWaits>>();
   private readonly rejections = new Map<string, StoreSchedulerRejectionTotal>();
   private readonly families = new Set<string>();
@@ -163,25 +145,18 @@ export interface StoreSchedulerStatsSource {
   readonly stats: StoreSchedulerStats;
 }
 
-export interface StoreSchedulerStatsReport {
-  scheduler: string;
-  queueWaits: StoreSchedulerLaneWait[];
-  rejections: StoreSchedulerRejectionTotal[];
+/** Storage owns both the bounded family and the metric emitted for its rejection. */
+export class StoreSchedulerObserver extends StoreSchedulerStats {
+  override recordRejection(lane: string, operation: string, reason: string, waitMs?: number): string {
+    const family = super.recordRejection(lane, operation, reason, waitMs);
+    getMetrics().storeSchedulerRejectionsTotal.add(1, { priority: lane, reason, operation_family: family });
+    return family;
+  }
 }
 
-const sources = new Map<string, StoreSchedulerStatsSource>();
-
-/** Make a scheduler's figures visible to `takeStoreSchedulerStatsReports`. */
+/** Compatibility entry point; both diagnostics now share the canonical registration. */
 export function registerStoreSchedulerStats(source: StoreSchedulerStatsSource): () => void {
-  const id = source.backpressureId;
-  const existing = sources.get(id);
-  if (existing && existing !== source) {
-    throw new Error(`Store scheduler stats "${id}" are already registered`);
-  }
-  sources.set(id, source);
-  return () => {
-    if (sources.get(id) === source) sources.delete(id);
-  };
+  return backpressureRegistry.register(source);
 }
 
 /**
@@ -189,11 +164,5 @@ export function registerStoreSchedulerStats(source: StoreSchedulerStatsSource): 
  * interval of its queue waits (the max and the bucket counts), so call it from one place only (the periodic line).
  */
 export function takeStoreSchedulerStatsReports(): StoreSchedulerStatsReport[] {
-  return [...sources.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([scheduler, { stats }]) => ({
-      scheduler,
-      queueWaits: stats.takeIntervalQueueWaits(),
-      rejections: stats.rejectionTotals(),
-    }));
+  return backpressureRegistry.takeIntervalStatsReports();
 }

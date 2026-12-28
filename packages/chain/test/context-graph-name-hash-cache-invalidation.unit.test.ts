@@ -145,6 +145,28 @@ describe('Context Graph name-hash cache and index invalidation', () => {
     expect(callsForMethod(readContractWithOptions, 'getNameHash')).toHaveLength(5);
   });
 
+  it('keeps no names when a reorg comes just before the anchor of the next refresh', async () => {
+    const { adapter, hashes, readContractWithOptions, setAnchorHash, setLatestId } = fixture([OTHER_HASH]);
+    await expect(adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).resolves.toEqual(new Map([[NAME_HASH, null]]));
+
+    hashes.set(2n, `0x${'ef'.repeat(32)}`);
+    setLatestId(2n);
+    adapter.readTipProvider.mockClear();
+    adapter.readProviderRetryingNull.mockClear();
+    readContractWithOptions.mockClear();
+    adapter.readTipProvider.mockImplementationOnce(async () => {
+      hashes.set(1n, NAME_HASH);
+      setAnchorHash(`0x${'22'.repeat(32)}`);
+      return { number: 101, hash: `0x${'22'.repeat(32)}` };
+    });
+
+    await expect(adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).resolves.toEqual(new Map([[NAME_HASH, 1n]]));
+    expect(callsForMethod(readContractWithOptions, 'getNameHash').map((call) => BigInt(call[3][0]))).toEqual([1n, 2n, 1n]);
+    // The old anchor once, the new one twice: no more reads than without a reorg.
+    expect(adapter.readTipProvider).toHaveBeenCalledTimes(1);
+    expect(adapter.readProviderRetryingNull).toHaveBeenCalledTimes(3);
+  });
+
   it('scans only appended slots after the high-water mark advances', async () => {
     const { adapter, hashes, readContractWithOptions, setLatestId } = fixture([NAME_HASH]);
     await expect(adapter.resolveContextGraphIdByNameHash(NAME_HASH)).resolves.toBe(1n);

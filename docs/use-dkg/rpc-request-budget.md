@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Work out how many blockchain RPC requests your DKG node needs, set its request budget to match your provider, and find out what uses it up."
 ---
 
 # Size and diagnose the RPC request budget
@@ -121,3 +122,11 @@ time out. Enclosing operation deadlines and caller cancellation remain binding.
 The local-capacity code does not prove an enclosing publish never sent an earlier
 transaction: the publisher's persisted hash/write-ahead gates still determine
 whether retry is safe. See [Held jobs](async-publisher-wallets.md#held-jobs).
+
+A read or receipt lookup can also be admitted just before its attempt deadline
+and time out because the endpoint had almost no time left to answer. If waiting
+for permits took more than three quarters of the attempt, the next endpoint is
+tried as usual, but the timeout is not held against this one: it is not
+de-preferred, and the failover counters in `/api/status` do not include it. An
+endpoint that then returns the receipt still moves ahead of it, because it is
+known to have the transaction's block.

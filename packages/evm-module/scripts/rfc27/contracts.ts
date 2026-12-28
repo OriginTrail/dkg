@@ -33,6 +33,12 @@ import type {
   Token,
 } from '../../typechain';
 import type { TypedContractEvent, TypedLogDescription } from '../../typechain/common';
+import {
+  SERVICE_PAIR_BASE,
+  SERVICE_SPENDING_READ_FROM,
+  SERVICE_SPENDING_RECORDED_FROM,
+  servicePairGaps,
+} from '../../utils/marketplace-versions';
 
 /** The contracts that exist before the OT-RFC-27 deploy, as the Hub holds them. */
 export type BaseContracts = {
@@ -79,19 +85,94 @@ export const NEW_CONTRACTS: readonly string[] = [
   'ConvictionWithdrawalStorage',
 ];
 
-/** The version of each contract after the deploy. */
-export const EXPECTED_VERSIONS: Readonly<Record<string, string>> = {
+/**
+ * The lowest version of each contract the scripts accept after the deploy: what
+ * the testnet holds, the oldest `ServiceSubscriptions` and
+ * `PublishingConviction` that work as a pair among them
+ * (`SERVICE_PAIR_BASE`, which the deploy holds to as well), and
+ * `ParametersStorage` 10.1.0, which holds the marketplace settings the scripts
+ * read. A later build passes too, so a checkout ahead of the testnet, such as
+ * `PublishingConviction` 10.5.0 with `ServiceSubscriptions` 1.6.0 and
+ * `StakingV10` and `StakingKPI` 10.2.0, still runs against it.
+ */
+export const MINIMUM_VERSIONS: Readonly<Record<string, string>> = {
   ServiceSubscriptionsStorage: '1.2.0',
-  ServiceSubscriptions: '1.2.0',
+  ServiceSubscriptions: SERVICE_PAIR_BASE.subscriptions,
   ServiceSubscriptionsWallet: '1.0.0',
   QueryInferenceStorage: '1.0.0',
   QueryInferenceSettlement: '1.0.0',
   StakingV10Ledger: '1.0.0',
   ConvictionWithdrawalStorage: '1.0.0',
-  PublishingConviction: '10.2.0',
+  PublishingConviction: SERVICE_PAIR_BASE.publishing,
   StakingV10: '10.1.0',
   StakingKPI: '10.1.0',
+  ParametersStorage: '10.1.0',
 };
+
+/**
+ * Whether `version` is `minimum` or later, both `major.minor.patch` and
+ * compared part by part as numbers (10.10.0 is later than 10.3.0). A version
+ * in any other form is not.
+ */
+export function atLeastVersion(version: string, minimum: string): boolean {
+  const parse = (v: string) => (/^(\d+)\.(\d+)\.(\d+)$/.exec(v) ?? []).slice(1).map(Number);
+  const [have, want] = [parse(version), parse(minimum)];
+  if (have.length !== 3 || want.length !== 3) return false;
+  for (let i = 0; i < 3; i++) if (have[i] !== want[i]) return have[i] > want[i];
+  return true;
+}
+
+/**
+ * Whether `ServiceSubscriptions` and `PublishingConviction` at these versions
+ * work together, by the rule step 000 of the deploy holds to
+ * (`SERVICE_PAIR_TIERS`): `ServiceSubscriptions` 1.4.0 or later reads
+ * `PublishingConviction.serviceBaseRemaining`, which 10.4.0 added, and lets an
+ * account scheduled in full opt in, whose fundings an older
+ * `PublishingConviction` refuses; `PublishingConviction` 10.4.0 or later lets
+ * such an account pay from its base, which only `ServiceSubscriptions` 1.4.0 or
+ * later reports. `ServiceSubscriptions` 1.5.0 or later takes the treasury fee
+ * and needs `PublishingConviction` 10.5.0 or later, which runs a service spend
+ * while a treasury is set; 10.5.0 or later leaves the fee to it, so needs 1.5.0
+ * or later. Older builds of both go together. 1.3.0 and 10.3.0 were never
+ * released; the deploy still keeps a 1.3.0 to a 10.3.0 or later, and so does
+ * this.
+ */
+export function servicePairWorks(subscriptions: string, publishing: string): boolean {
+  return servicePairCheck(subscriptions, publishing).ok;
+}
+
+/**
+ * `servicePairWorks`, with a detail for a check: the pair, and what each side
+ * needs of the other where it does not work.
+ */
+export function servicePairCheck(subscriptions: string, publishing: string): { ok: boolean; detail: string } {
+  const gaps = servicePairGaps(subscriptions, publishing, atLeastVersion);
+  const lacks = [
+    ...(gaps.publishing ? [`ServiceSubscriptions ${subscriptions} needs PublishingConviction ${gaps.publishing.needs} or later`] : []),
+    ...(gaps.subscriptions ? [`PublishingConviction ${publishing} needs ServiceSubscriptions ${gaps.subscriptions.needs} or later`] : []),
+  ];
+  return { ok: lacks.length === 0, detail: `${subscriptions} beside ${publishing}${lacks.length > 0 ? `: ${lacks.join('; ')}` : ''}` };
+}
+
+/**
+ * Whether the readers of `ServiceSpendingStorage` go with what the Hub
+ * holds, as step 000 of the deploy requires: a `PublishingConviction` from
+ * 10.4.0 on records base service spends there, so it needs the storage in the
+ * Hub and a `StakingV10` and a `StakingKPI` from 10.2.0 on, which read each
+ * epoch's publishing pool net of it; and once the Hub names the storage, no
+ * `StakingV10` or `StakingKPI` older than 10.2.0 is beside it, whatever
+ * `PublishingConviction` it holds, or a claim would pay those spends twice
+ * (`SERVICE_SPENDING_RECORDED_FROM`, `SERVICE_SPENDING_READ_FROM`).
+ */
+export function serviceSpendingWorks(
+  versions: { PublishingConviction: string; StakingV10: string; StakingKPI: string },
+  storageInHub: boolean,
+): boolean {
+  const readers =
+    atLeastVersion(versions.StakingV10, SERVICE_SPENDING_READ_FROM) && atLeastVersion(versions.StakingKPI, SERVICE_SPENDING_READ_FROM);
+  if (atLeastVersion(versions.PublishingConviction, SERVICE_SPENDING_RECORDED_FROM)) return storageInHub && readers;
+  return !storageInHub || readers;
+}
 
 /**
  * The artifact each contract comes from, and the type that artifact's ABI gives

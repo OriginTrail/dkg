@@ -215,7 +215,13 @@ export type StoreIdentityTagResult =
   | { ok: true; action: 'matched'; nodeName: string }
   | { ok: true; action: 'tagged'; nodeName: string }
   | { ok: false; action: 'mismatch'; existingNodeName: string; expectedNodeName: string; error: string }
-  | { ok: false; action: 'transport-error'; error: string };
+  | {
+      ok: false;
+      action: 'transport-error';
+      error: string;
+      /** The SELECT got no answer in time. Nothing was written, so it can be asked again. */
+      timedOut?: boolean;
+    };
 
 /**
  * Read the existing identity tag (if any) and either accept it, write
@@ -274,16 +280,19 @@ export async function checkOrSetStoreIdentity(
         error: `identity SELECT returned HTTP ${res.status} ${res.statusText}`,
       };
     }
-    const body = await res.json().catch(() => null) as
-      | { results?: { bindings?: Array<{ name?: { value?: string } }> } }
-      | null;
-    const binding = body?.results?.bindings?.[0]?.name?.value;
-    existing = typeof binding === 'string' && binding.length > 0 ? binding : null;
+    const body = await res.json() as { results?: { bindings?: Array<{ name?: { value?: unknown } } | null> } } | null;
+    const bindings = body?.results?.bindings;
+    const binding = Array.isArray(bindings) && bindings.length > 0 ? bindings[0]?.name?.value : '';
+    // Only an empty result says that there is no tag. Taking any other answer for that would put this node's tag,
+    // and after it the chain-reset wipe, on a store that may belong to another node.
+    if (!Array.isArray(bindings) || typeof binding !== 'string') throw new Error('the answer is not a SPARQL result');
+    existing = binding.length > 0 ? binding : null;
   } catch (err) {
     return {
       ok: false,
       action: 'transport-error',
       error: `identity SELECT failed: ${(err as Error).message}`,
+      timedOut: selectController.signal.aborted,
     };
   } finally {
     clearTimeout(selectTimer);

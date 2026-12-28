@@ -25,7 +25,7 @@ describe('share retention and the recipient key/route fence', () => {
    * Eight-day-old terminal jobs, written through the real queue with its clock in the past: succeeded and operator-cancelled. The queue is built over `through`
    * (the production wrapper), the store object a sweep must then be built over: its admission coordinator belongs to that object.
    */
-  async function seed(store: OxigraphStore, through: TripleStore, succeeded: number, cancelled: number): Promise<string[]> {
+  async function seed(store: OxigraphStore, through: TripleStore, succeeded: number, cancelled: number) {
     stores.push(store);
     let n = 0;
     const queue = new TripleStoreAsyncPromoteQueue(through, { now: () => THEN, idGenerator: () => `job-${++n}`, claimTokenGenerator: () => `token-${n}` });
@@ -41,10 +41,10 @@ describe('share retention and the recipient key/route fence', () => {
       await queue.cancel(id);
       ids.push(id);
     }
-    return ids;
+    return { ids, queue };
   }
-  const retention = (store: Parameters<typeof createShareRetention>[0]['store'], mode: 'report' | 'delete'): ShareRetention =>
-    createShareRetention({ store, mode, intervalMs: 60_000, now: () => NOW, logger: silent, batchSize: 5, sliceSize: 3 });
+  const retention = (queue: TripleStoreAsyncPromoteQueue, mode: 'report' | 'delete'): ShareRetention =>
+    queue.createRetention({ mode, intervalMs: 60_000, now: () => NOW, logger: silent, batchSize: 5, sliceSize: 3 });
   const countJobs = async (store: OxigraphStore) => {
     const result = await store.query(`SELECT (COUNT(DISTINCT ?job) AS ?n) WHERE { GRAPH <${CONTROL_GRAPH}> { ?job <urn:dkg:promote-queue:state> ?s } }`);
     return result.type === 'bindings' ? Number(/\d+/.exec(result.bindings[0]!['n']!)![0]) : -1;
@@ -56,11 +56,11 @@ describe('share retention and the recipient key/route fence', () => {
 
   it('deletes the old jobs through the production wrapper (the default 7-day window) and leaves the fence revision and every key fact as they were', async () => {
     const { store, wrapper, fence } = await stack();
-    await seed(store, wrapper, 7, 3);
+    const { queue } = await seed(store, wrapper, 7, 3);
     expect(await countJobs(store)).toBe(10);
     const keysBefore = await keyFacts(store);
     const revisionBefore = fence.revision;
-    const sweep = retention(wrapper, 'delete');
+    const sweep = retention(queue, 'delete');
     let deleted = 0;
     for (let i = 0; i < 6; i++) deleted += (await sweep.runBatch()).deleted;
     expect(deleted).toBe(10);
@@ -71,18 +71,18 @@ describe('share retention and the recipient key/route fence', () => {
     expect(keysBefore.some((line) => line.includes(AGENT) && line.includes(DKG_ONTOLOGY.DKG_PEER_ID))).toBe(true);
   });
 
-  it('refuses to be built over a store object other than the one the queue was built with (the raw store, not the production wrapper): nothing is deleted', async () => {
+  it('a low-level sweep without explicit admission ownership refuses to run, while the queue-bound sweep is available', async () => {
     const { store, wrapper } = await stack();
-    await seed(store, wrapper, 3, 1);
-    expect(() => retention(store, 'delete')).toThrow(ShareRetentionAdmissionUnavailableError);
-    expect(() => retention(store, 'report')).toThrow(ShareRetentionAdmissionUnavailableError);
+    const { queue } = await seed(store, wrapper, 3, 1);
+    expect(() => createShareRetention({ store, mode: 'delete', intervalMs: 60000 })).toThrow(ShareRetentionAdmissionUnavailableError);
+    expect(() => createShareRetention({ store, mode: 'report', intervalMs: 60000 })).toThrow(ShareRetentionAdmissionUnavailableError);
     expect(await countJobs(store)).toBe(4);
-    expect(() => retention(wrapper, 'delete')).not.toThrow();
+    expect(() => retention(queue, 'delete')).not.toThrow();
   });
 
   it('whereas the bulk update form the prototype used moves it: this is what the per-subject deletes avoid', async () => {
     const { store, wrapper, fence } = await stack();
-    const ids = await seed(store, wrapper, 4, 0);
+    const { ids } = await seed(store, wrapper, 4, 0);
     const before = fence.revision;
     await wrapper.update!(`DELETE { GRAPH <${CONTROL_GRAPH}> { ?job ?p ?o } } WHERE { GRAPH <${CONTROL_GRAPH}> { VALUES ?job { <urn:dkg:promote-queue:job:${ids[0]}> } ?job ?p ?o } }`);
     expect(fence.revision).toBeGreaterThan(before);
@@ -90,10 +90,10 @@ describe('share retention and the recipient key/route fence', () => {
 
   it('report mode writes nothing: no revision moves, node-wide or key/route, and every job is still there', async () => {
     const { store, wrapper, fence, projection } = await stack();
-    await seed(store, wrapper, 5, 2);
+    const { queue } = await seed(store, wrapper, 5, 2);
     const fenceBefore = fence.revision;
     const nodeWideBefore = projection.readAuthorityFactsRevision;
-    const sweep = retention(wrapper, 'report');
+    const sweep = retention(queue, 'report');
     let wouldDelete = 0;
     for (let i = 0; i < 6; i++) wouldDelete += (await sweep.runBatch()).wouldDelete;
     expect(wouldDelete).toBe(7);

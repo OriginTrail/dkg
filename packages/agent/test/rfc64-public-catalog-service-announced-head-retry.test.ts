@@ -822,6 +822,8 @@ class GatedDiscoveryRouter extends RecordingRouter {
     };
   }
 
+  pending(peerId: string): number { return this.#pending.get(peerId)?.length ?? 0; }
+
   hold(...peerIds: readonly string[]): void {
     for (const peerId of peerIds) this.#held.add(peerId);
   }
@@ -846,6 +848,7 @@ interface HeldPassFixtureV1 {
 
 function heldPassService(options: Readonly<{
   maxAttempts: number;
+  isHeadDurablySatisfied?: (head: Rfc64PublicCatalogHeadAnnouncementV1) => Promise<boolean>;
   resolveContextGraphAuthority?: Rfc64PublicCatalogServiceOptionsV1['resolveContextGraphAuthority'];
 }>): HeldPassFixtureV1 {
   const router = new GatedDiscoveryRouter();
@@ -862,6 +865,7 @@ function heldPassService(options: Readonly<{
       readKaBundleByDigest: async () => null,
       createReconciler: () => ({
         isHeadSatisfied: async () => false,
+        ...(options.isHeadDurablySatisfied ? { isHeadDurablySatisfied: options.isHeadDurablySatisfied } : {}),
         reconcileHead: async () => 'not-found',
       }),
     },
@@ -1284,6 +1288,27 @@ describe('RFC-64 announced head that no provider serves (T6)', () => {
     expect(f.failures[1]!.at - first!.at).toBeGreaterThanOrEqual(UNSERVED_INTERVAL_MS - 5);
     expect(f.replays).toHaveLength(2);
   }, 60_000);
+});
+
+describe('RFC-64 durable announced head with late cleanup markers', () => {
+  it('settles the acceleration and graph wait once durable content satisfies the hint', async () => {
+    let durable = false;
+    const { router, service, onAccelerationFailed } = heldPassService({
+      maxAttempts: 3, isHeadDurablySatisfied: async () => durable,
+    });
+    const policy = acceptPolicy(service); service.start();
+    const head = announcement({ contextGraphId: CONTEXT_GRAPH_ID, authorAddress: AUTHOR,
+      catalogVersion: '0', policyDigest: policy.policyDigest });
+    router.hold('peer-a'); await deliverHint(router, head, 'peer-a');
+    await vi.waitFor(() => expect(router.pending('peer-a')).toBe(1));
+    durable = true;
+    await expect(Promise.race([service.whenReceiverIdleForContextGraph(CONTEXT_GRAPH_ID).then(() => 'durable'),
+      new Promise(resolve => setTimeout(() => resolve('still-waiting-for-discovery'), 1000))])).resolves.toBe('durable');
+    expect(router.pending('peer-a')).toBe(1);
+    router.release('peer-a'); await service.whenReceiverIdle();
+    expect(onAccelerationFailed).not.toHaveBeenCalled();
+    expect(service.stats()).toMatchObject({ announcedCurrentHeadPendingScopes: 0, announcedCurrentHeadRetryArmed: false });
+  });
 });
 
 describe('RFC-64 announced-head acceleration: a hint repeated during the pass (T7)', () => {

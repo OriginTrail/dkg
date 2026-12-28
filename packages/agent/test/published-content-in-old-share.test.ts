@@ -1,0 +1,363 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  MemoryLayer,
+  contextGraphDataUri,
+  contextGraphLayerUri,
+  contextGraphMetaUri,
+  contextGraphWorkspaceMetaGraphUri,
+  createOperationContext,
+} from '@origintrail-official/dkg-core';
+import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import { extractV10KCFromStore } from '@origintrail-official/dkg-random-sampling';
+import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
+import { reconcileContextGraph } from '../src/chain-reconciler.js';
+import { FinalizationHandler } from '../src/finalization-handler.js';
+import { createCursorState } from '../src/reconcile-cursor.js';
+import { createRetireConfirmedGraphScopedSwmTwinIfOrphaned } from '../src/sync/requester/finalized-swm-twin-reconciliation.js';
+
+/**
+ * A share from before shares had a record of their own: an operation that names
+ * its entities, and the rows in the asset's shared-memory graph. When the chain
+ * has exactly this content, the node stores its published copy from it.
+ */
+
+const CG = 'old-shares';
+const ON_CHAIN_CG = 42n;
+const AUTHOR = ethers.getAddress(`0x${'ab'.repeat(20)}`);
+const NUMBER = 187n;
+const KA_ID = (BigInt(AUTHOR) << 96n) | NUMBER;
+const UAL = `did:dkg:otp:20430/${AUTHOR.toLowerCase()}/${NUMBER}`;
+const DKG = 'http://dkg.io/ontology/';
+const LOWER_CASE_SHARE = contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER);
+const CHECKSUM_SHARE = `did:dkg:context-graph:${CG}/_shared_memory/${AUTHOR}/${NUMBER}`;
+const PUBLISHED = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER);
+
+const ROWS: Quad[] = ['one', 'two', 'three'].map(name => ({
+  subject: `urn:asset:${name}`, predicate: 'urn:predicate:value', object: `"${name}"`, graph: '',
+}));
+const EXTRA: Quad = { subject: 'urn:asset:one', predicate: 'urn:predicate:value', object: '"an earlier value"', graph: '' };
+
+let store: OxigraphStore;
+let chain: {
+  accessPolicy: number;
+  leafCount: () => Promise<number>;
+  versions: bigint;
+  root: Uint8Array;
+  latestRoot: () => Promise<Uint8Array>;
+};
+
+beforeEach(() => {
+  store = new OxigraphStore();
+  chain = {
+    accessPolicy: 0, leafCount: async () => ROWS.length, versions: 1n,
+    root: computeFlatKCRootV10(ROWS, []), latestRoot: async () => chain.root,
+  };
+});
+afterEach(() => vi.restoreAllMocks());
+
+function handler(options: ConstructorParameters<typeof FinalizationHandler>[2] = {}): FinalizationHandler {
+  return new FinalizationHandler(store, {
+    chainId: 'otp:20430',
+    getKAContextGraphId: async () => ON_CHAIN_CG,
+    getMerkleLeafCount: () => chain.leafCount(),
+    getMerkleRootCount: async () => chain.versions,
+    getLatestMerkleRoot: () => chain.latestRoot(),
+    getLatestMerkleRootAuthor: async () => AUTHOR,
+    isContextGraphActiveOnChain: async () => true,
+    getContextGraphAccessPolicy: async () => chain.accessPolicy,
+  } as unknown as ChainAdapter, options);
+}
+
+async function insert(graph: string, rows: readonly Quad[]): Promise<void> {
+  await store.insert(rows.map(row => ({ ...row, graph })));
+}
+
+/** The rows in the asset's share graph, and the operation that names the entities only. */
+async function seedOldShare(rows: readonly Quad[], graph = CHECKSUM_SHARE): Promise<void> {
+  await insert(graph, rows);
+  await store.insert(rows.map(row => ({
+    subject: 'urn:dkg:share:old', predicate: `${DKG}rootEntity`, object: row.subject, graph: contextGraphWorkspaceMetaGraphUri(CG),
+  })));
+}
+
+/** The older layout's record that the asset is published. */
+async function listInOlderLayout(): Promise<void> {
+  await store.insert([{
+    subject: UAL, predicate: `${DKG}status`, object: '"confirmed"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()),
+  }]);
+}
+
+const asset = { contextGraphId: CG, onChainCgId: ON_CHAIN_CG.toString(), ual: UAL, kaId: KA_ID, batchId: KA_ID };
+const classify = (target: FinalizationHandler) =>
+  target.classifyChainReconcileLocalCandidate(asset, createOperationContext('system'));
+const reconcile = (target: FinalizationHandler) => target.handleChainReconciledKC({
+  ...asset, merkleRoot: chain.root, publisherAddress: AUTHOR, versionBlock: 123,
+}, createOperationContext('system'));
+
+describe('a published asset held only as an old share', () => {
+  it.each([
+    ['in checksum spelling', CHECKSUM_SHARE],
+    ['in lower case', LOWER_CASE_SHARE],
+  ])('gets its published copy from a share graph %s, and the write itself leaves the share', async (_name, graph) => {
+    await seedOldShare(ROWS, graph);
+    const retire = vi.fn(async () => {});
+    const target = handler({ reconcileConfirmedGraphScopedSwmTwin: retire });
+
+    await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(target)).resolves.toBe('promoted');
+
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+    await expect(store.countQuads(graph)).resolves.toBe(ROWS.length);
+    expect(retire).not.toHaveBeenCalled();
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'graph-scoped' });
+  });
+
+  /** As in the agent: what lies in the share graphs of the asset goes, unless it has a record of its own. */
+  const givesUpShares = (retire = async () => { await store.dropGraph(CHECKSUM_SHARE); await store.dropGraph(LOWER_CASE_SHARE); }) => handler({
+    retireConfirmedGraphScopedSwmTwinIfOrphaned: createRetireConfirmedGraphScopedSwmTwinIfOrphaned({ store, writeLocks: new Map(), retire }),
+  });
+  /** Passes of the reconciler over a Context Graph with this one asset. */
+  const passes = (target: FinalizationHandler) => {
+    const visits: string[] = [];
+    const cursor = createCursorState();
+    return { visits, pass: () => reconcileContextGraph({
+      getKCCount: async () => 1, getHeadBlock: async () => 200, confirmationDepth: 5, persistWatermark: () => undefined, log: () => undefined,
+      reconcileOrdinal: async () => {
+        const outcome = await reconcile(target);
+        visits.push(outcome);
+        return outcome === 'promoted' || outcome === 'already-confirmed' ? { status: 'reconciled', blockNumber: 123 } : { status: 'pending' };
+      },
+    }, cursor, CG, ON_CHAIN_CG) };
+  };
+
+  it('gives up its share in the visit that stores the published copy, as the pass does not come back', async () => {
+    await seedOldShare(ROWS);
+    const target = givesUpShares();
+    const { visits, pass } = passes(target);
+    await pass();
+    await pass();
+
+    expect(visits).toEqual(['promoted']);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(0);
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'graph-scoped' });
+  });
+
+  it('keeps its share while the stored copy cannot be read back whole, and is visited again', async () => {
+    await seedOldShare(ROWS);
+    const query = store.query.bind(store);
+    // A row of the published copy is lost before it is read back, once.
+    let lost = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (!lost && await store.countQuads(PUBLISHED) === ROWS.length) {
+        lost = true;
+        await store.delete([{ ...ROWS[0]!, graph: PUBLISHED }]);
+      }
+      return query(sparql, options);
+    });
+    const { visits, pass } = passes(givesUpShares());
+    await pass();
+
+    expect(lost).toBe(true);
+    expect(visits).toEqual(['unverified']);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
+    await pass();
+    expect(visits).toHaveLength(2);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
+  });
+
+  it('is visited again when its share cannot be removed', async () => {
+    await seedOldShare(ROWS);
+    const drop = vi.fn(async () => { await store.dropGraph(CHECKSUM_SHARE); }).mockRejectedValueOnce(new Error('store is busy'));
+    const { visits, pass } = passes(givesUpShares(drop));
+    for (let count = 0; count < 3; count += 1) await pass();
+
+    expect(visits).toEqual(['unverified', 'already-confirmed']);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(0);
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+  });
+
+  it.each([
+    ['its other spelling', LOWER_CASE_SHARE, false],
+    ['the graph that the copy was stored from, after the write', CHECKSUM_SHARE, true],
+  ])('keeps its shares in every visit when there is a row in %s that the published copy lacks', async (_name, graph, late) => {
+    await seedOldShare(ROWS);
+    if (!late) await seedOldShare([EXTRA], graph);
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (late && await store.countQuads(PUBLISHED) > 0) await insert(graph, [EXTRA]);
+      return query(sparql, options);
+    });
+    const target = givesUpShares();
+    await expect(reconcile(target)).resolves.toBe('promoted');
+    // A restart forgets that the asset is settled, and the local check sends it to the chain path again.
+    await expect(classify(target)).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length + (late ? 1 : 0));
+    await expect(store.countQuads(LOWER_CASE_SHARE)).resolves.toBe(late ? 0 : 1);
+  });
+
+  it('keeps its shares when the question for more rows fails once', async () => {
+    await seedOldShare(ROWS);
+    await seedOldShare([EXTRA], LOWER_CASE_SHARE);
+    const query = store.query.bind(store);
+    let failed = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (!failed && options?.source === 'agent.finalization.oldShare.more') {
+        failed = true;
+        throw new Error('store is busy');
+      }
+      return query(sparql, options);
+    });
+    const { visits, pass } = passes(givesUpShares());
+    for (let count = 0; count < 3; count += 1) await pass();
+
+    expect(visits).toEqual(['unverified', 'already-confirmed']);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(ROWS.length);
+    await expect(store.countQuads(LOWER_CASE_SHARE)).resolves.toBe(1);
+  });
+
+  it('can be proved from the stored copy, at the version the chain has', async () => {
+    await seedOldShare(ROWS);
+    await store.insert([{
+      subject: contextGraphDataUri(CG), predicate: 'https://dkg.network/ontology#ContextGraphOnChainId',
+      object: `"${ON_CHAIN_CG}"`, graph: contextGraphDataUri('ontology'),
+    }]);
+    chain.versions = 2n;
+    await expect(extractV10KCFromStore(store, ON_CHAIN_CG, KA_ID)).rejects.toThrow();
+
+    await expect(reconcile(handler())).resolves.toBe('promoted');
+
+    await expect(extractV10KCFromStore(store, ON_CHAIN_CG, KA_ID)).resolves.toMatchObject({ ual: UAL });
+    await expect(store.query(`ASK { GRAPH <${contextGraphMetaUri(CG)}> { <${UAL}> <${DKG}assertionVersion> ?v FILTER(STR(?v) = "2") } }`))
+      .resolves.toEqual({ type: 'boolean', value: true });
+  });
+
+  it('gets its published copy although the older layout lists it, when the data is not there', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS.slice(1));
+    await seedOldShare(ROWS);
+
+    await expect(classify(handler())).resolves.toEqual({ kind: 'present' });
+    await expect(reconcile(handler())).resolves.toBe('promoted');
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+  });
+
+  it('is left alone when the older layout holds all of it', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS.slice(1));
+    await seedOldShare(ROWS);
+    const leafCount = vi.spyOn(chain, 'leafCount');
+
+    await expect(reconcile(handler())).resolves.toBe('already-confirmed');
+    expect(leafCount).not.toHaveBeenCalled();
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
+  });
+
+  it.each<[string, Quad[]]>([
+    ['more rows', [...ROWS, EXTRA]],
+    ['fewer rows', ROWS.slice(1)],
+    ['as many but other rows', [...ROWS.slice(1), EXTRA]],
+  ])('is still fetched from peers when the share has %s than the chain', async (_name, rows) => {
+    await seedOldShare(rows);
+
+    await expect(reconcile(handler())).resolves.toBe('no-swm');
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
+    await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(rows.length);
+
+    // Listed in the older layout, it stays settled.
+    await listInOlderLayout();
+    await expect(reconcile(handler())).resolves.toBe('already-confirmed');
+  });
+
+  it('waits for the next pass when the chain gives no answer, listed or not', async () => {
+    await seedOldShare(ROWS);
+    await listInOlderLayout();
+    vi.spyOn(chain, 'leafCount').mockRejectedValueOnce(new Error('no endpoint answers'));
+
+    await expect(reconcile(handler())).resolves.toBe('unverified');
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
+    await expect(reconcile(handler())).resolves.toBe('promoted');
+  });
+
+  it.each(['listed', 'not listed'])('waits for the next pass when the chain fails just before the copy is stored (%s)', async (layout) => {
+    await seedOldShare(ROWS);
+    if (layout === 'listed') await listInOlderLayout();
+    vi.spyOn(chain, 'latestRoot').mockRejectedValueOnce(new Error('no endpoint answers'));
+    const target = handler();
+
+    await expect(reconcile(target)).resolves.toBe('unverified');
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
+    await expect(reconcile(target)).resolves.toBe('promoted');
+  });
+
+  it('waits for the next pass when the store fails to read the share', async () => {
+    await seedOldShare(ROWS);
+    const query = store.query.bind(store);
+    let fails = true;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (fails && options?.source?.startsWith('agent.finalization.oldShare')) throw new Error('the store gives no answer');
+      return query(sparql, options);
+    });
+    const target = handler();
+
+    await expect(reconcile(target)).resolves.toBe('unverified');
+    fails = false;
+    await expect(reconcile(target)).resolves.toBe('promoted');
+  });
+
+  it('is compared once with a share that does not match, until the share or the root changes', async () => {
+    await seedOldShare(ROWS.slice(1));
+    const leafCount = vi.spyOn(chain, 'leafCount');
+    const query = vi.spyOn(store, 'query');
+    const rowReads = () => query.mock.calls.filter(([sparql, options]) =>
+      options?.source?.startsWith('agent.finalization.oldShare') && !sparql.startsWith('ASK')).length;
+    const target = handler();
+
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    const once = rowReads();
+    expect(once).toBeGreaterThan(0);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    expect(rowReads()).toBe(once);
+    expect(leafCount).toHaveBeenCalledTimes(1);
+
+    const published = chain.root;
+    chain.root = computeFlatKCRootV10([...ROWS, EXTRA], []);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    expect(rowReads()).toBeGreaterThan(once);
+    expect(leafCount).toHaveBeenCalledTimes(2);
+
+    chain.root = published;
+    await insert(CHECKSUM_SHARE, ROWS.slice(0, 1));
+    await expect(reconcile(target)).resolves.toBe('promoted');
+  });
+
+  it('is compared again after half a day, as an endpoint can lag behind the root it gave', async () => {
+    await seedOldShare(ROWS);
+    const leafCount = vi.spyOn(chain, 'leafCount').mockResolvedValueOnce(ROWS.length - 1);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const target = handler();
+
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    clock.mockReturnValue(now + 11 * 60 * 60 * 1_000);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    expect(leafCount).toHaveBeenCalledTimes(1);
+
+    clock.mockReturnValue(now + 12 * 60 * 60 * 1_000);
+    await expect(reconcile(target)).resolves.toBe('promoted');
+  });
+
+  it('is not stored without a receipt when its Context Graph is private', async () => {
+    chain.accessPolicy = 1;
+    await seedOldShare(ROWS);
+
+    await expect(reconcile(handler())).resolves.toBe('no-swm');
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
+  });
+});

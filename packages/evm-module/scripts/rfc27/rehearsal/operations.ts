@@ -85,7 +85,12 @@ export async function publishAs(ctx: Ctx, pc: PublishingConviction, accountId: b
 /** FORK-ONLY: TRAC from the Hub owner's balance. */
 export async function fundTrac(ctx: Ctx, hubOwner: Signer, to: string, amount: bigint, label: string): Promise<Sent> {
   const { token } = ctx.base;
-  return send(ctx, label, hubOwner, await token.getAddress(), token.interface.encodeFunctionData('transfer', [to, amount]));
+  let from: Signer = hubOwner;
+  // On a mainnet fork the Hub owner holds no TRAC; StakingStorage holds the stake, so it pays instead.
+  if (process.env.RFC27_FORK_OF_MAINNET === '1' && (await token.balanceOf(await hubOwner.getAddress())) < amount) {
+    from = await impersonate(ctx, await ctx.stack.addr('StakingStorage'));
+  }
+  return send(ctx, label, from, await token.getAddress(), token.interface.encodeFunctionData('transfer', [to, amount]));
 }
 
 export async function approve(ctx: Ctx, label: string, holder: Signer, spender: string, amount: bigint): Promise<Sent> {

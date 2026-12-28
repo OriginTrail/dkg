@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
+import { compareCodePoint } from './code-point-order.js';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import type { GraphScopedDurableManifestPlan } from './durable-integrity.js';
+
+/** Canonical streaming partition invariant, independent of fetch budgets and page boundaries. */
+export function createDurableGraphOrderObserver() {
+  let lastGraph: string | undefined;
+  let valid = true;
+  return {
+    get valid() { return valid; },
+    observe(quads: readonly Pick<Quad, 'graph'>[]): boolean {
+      for (const { graph } of quads) {
+        if (lastGraph !== undefined && compareCodePoint(graph, lastGraph) < 0) valid = false;
+        lastGraph = graph;
+      }
+      return valid;
+    },
+  };
+}
 
 /** Positive-width graphs after a verified manifest boundary. */
 export function manifestGraphsAfter(manifest: GraphScopedDurableManifestPlan, offset: number) {
@@ -31,12 +48,14 @@ export function createGraphScopedDurablePrefix(manifest: GraphScopedDurableManif
   }
   let valid = validBoundary && Number.isSafeInteger(boundary) && Number.isSafeInteger(resumedFromOffset)
     && resumedFromOffset >= 0 && (resumedFromOffset === 0 || graphs.length > 0);
+  const order = createDurableGraphOrderObserver();
   let completeCount = 0;
   let completeOffset = resumedFromOffset;
   return {
     graphs,
     manifestRowCount: boundary,
     observe(quads: readonly Pick<Quad, 'graph'>[]): void {
+      if (!order.observe(quads)) valid = false;
       for (const { graph } of quads) {
         const index = indexByGraph.get(graph);
         if (index === undefined) { valid = false; continue; }

@@ -1,20 +1,14 @@
 import { type Page, type Locator } from '@playwright/test';
 import { sel } from '../helpers/selectors.js';
+import { fetchApiInPage } from '../helpers/page-api.js';
 
 /**
- * Page object for the GREENFIELD Publisher Conviction (PCA) tab
- * (pages/PublishingConviction.tsx). Opens as a closable center tab from the
- * header "Publisher Conviction" button (Header.tsx -> openTab id:'conviction').
+ * Page object for the Publisher Conviction (PCA) tab (pages/PublishingConviction.tsx).
+ * Opens as a closable center tab from the header "Publisher Conviction" button
+ * (Header.tsx -> openTab id:'conviction'). Selectors: sel.conviction.
  *
- * SCAFFOLD — the tab is not built yet (P0, Batch B). This PO encodes the e2e
- * selector contract (see sel.conviction) so the driving spec
- * (publishing-conviction.spec.ts) is ready the moment Frontend lands S1. Every
- * anchor is a data-testid Frontend must add; QA owns this map.
- *
- * SAFETY: helpers stop at non-mutating boundaries. On the LIVE testnet the
- * create/topUp/register flows COMMIT and STAKE real TRAC — those steps are
- * gated behind explicit driver calls used only in the directed P0 validation
- * phase, never in the read-only conformance pass.
+ * SAFETY: no helper here sends a transaction. Creating, topping up and approving COMMIT TRAC,
+ * so those clicks stay in the specs, in tests that say `@mutating`.
  */
 export class PublishingConvictionPage {
   readonly page: Page;
@@ -23,9 +17,8 @@ export class PublishingConvictionPage {
   readonly unavailable: Locator;
   readonly recheckBtn: Locator;
   readonly landing: Locator;
-  readonly trackToggle: Locator;
-  readonly trackInput: Locator;
-  readonly trackSubmit: Locator;
+  readonly checkInput: Locator;
+  readonly checkSubmit: Locator;
   readonly accountCard: Locator;
   readonly healthChip: Locator;
   readonly tierLadder: Locator;
@@ -47,9 +40,9 @@ export class PublishingConvictionPage {
   readonly approveAddressInput: Locator;
   readonly approveSubmit: Locator;
   readonly publishEligibility: Locator;
-  readonly eligibilityVerdict: Locator;
   readonly eligibilityChip: Locator;
-  readonly discountBadge: Locator;
+  /** The chip's text, which carries its live-region role: alert for the two loud verdicts, else status. */
+  readonly eligibilityRole: Locator;
   readonly getSponsoredPanel: Locator;
   readonly bellAlert: Locator;
 
@@ -60,9 +53,8 @@ export class PublishingConvictionPage {
     this.unavailable = page.locator(sel.conviction.unavailable);
     this.recheckBtn = page.locator(sel.conviction.recheckBtn);
     this.landing = page.locator(sel.conviction.landing);
-    this.trackToggle = page.locator(sel.conviction.trackToggle);
-    this.trackInput = page.locator(sel.conviction.trackInput);
-    this.trackSubmit = page.locator(sel.conviction.trackSubmit);
+    this.checkInput = page.locator(sel.conviction.checkInput);
+    this.checkSubmit = page.locator(sel.conviction.checkSubmit);
     this.accountCard = page.locator(sel.conviction.accountCard);
     this.healthChip = page.locator(sel.conviction.healthChip);
     this.tierLadder = page.locator(sel.conviction.tierLadder);
@@ -84,9 +76,8 @@ export class PublishingConvictionPage {
     this.approveAddressInput = page.locator(sel.conviction.approveAddressInput);
     this.approveSubmit = page.locator(sel.conviction.approveSubmit);
     this.publishEligibility = page.locator(sel.conviction.publishEligibility);
-    this.eligibilityVerdict = page.locator(sel.conviction.eligibilityVerdict);
     this.eligibilityChip = page.locator(sel.conviction.eligibilityChip);
-    this.discountBadge = page.locator(sel.conviction.discountBadge);
+    this.eligibilityRole = this.eligibilityChip.locator('[role]');
     this.getSponsoredPanel = page.locator(sel.conviction.getSponsoredPanel);
     this.bellAlert = page.locator(sel.conviction.bellAlert);
   }
@@ -106,22 +97,45 @@ export class PublishingConvictionPage {
     return this.unavailable.isVisible().catch(() => false);
   }
 
-  /** Track a known PCA by accountId (S1 pre-discovery manual path, P0). The
-   *  track-by-id input lives in a collapsed disclosure — expand it first. */
+  /** The list row of one PCA, whatever its state. */
+  accountRow(accountId: string): Locator {
+    return this.page.locator(`${sel.conviction.accountCard}[data-account="${accountId}"]`);
+  }
+
+  /** Add a known PCA to the list by accountId, the way a user does: type it beside
+   *  "Already have a PCA?", press Check, and in Get added either let an approved
+   *  wallet add it automatically or press "Add PCA #N to your list". */
   async trackAccount(accountId: string) {
-    if (!(await this.trackInput.isVisible().catch(() => false))) {
-      await this.trackToggle.first().click();
-    }
-    await this.trackInput.fill(accountId);
-    await this.trackSubmit.click();
+    await this.checkInput.first().fill(accountId);
+    await this.checkSubmit.first().click();
+    const dialog = this.page.getByTestId('pca-get-sponsored');
+    await dialog.waitFor({ state: 'visible' });
+    const add = dialog.getByTestId('pca-sponsor-track');
+    // The check is done when there's a result, an Add offer, or the PCA is already in the list.
+    await dialog
+      .locator('[data-testid="pca-sponsor-track"], [data-testid="pca-sponsor-tracked"], .v10-pca-approve-results')
+      .first()
+      .waitFor({ state: 'visible', timeout: 15_000 });
+    if (await add.isVisible()) await add.click();
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
     await this.accountCard.first().waitFor({ state: 'visible', timeout: 15_000 });
   }
 
   /**
-   * The S5 verdict's accessible role. Invariant 6: amber/danger verdicts must be
-   * an assertive live region (role=alert); a benign verdict is polite.
+   * Put PCA IDs in this browser's tracked list directly, without checking them on chain,
+   * then reload so the app reads them. For tests that only need "a PCA is tracked" (the
+   * chip's mount gate) and mustn't depend on another test having minted one. The key
+   * matches stores/pca.ts: `dkg-pca:` + pcaStorageScopeForContracts(contracts).
    */
-  async verdictRole(): Promise<string | null> {
-    return this.eligibilityVerdict.first().getAttribute('role');
+  async seedTrackedIds(ids: string[]) {
+    const res = await fetchApiInPage<{ chainId: string | number; nft: string; token: string }>(this.page, '/api/pca/contracts');
+    if (!res.ok || !res.json) throw new Error(`seedTrackedIds: /api/pca/contracts returned ${res.status}`);
+    const { chainId, nft, token } = res.json;
+    const key = `dkg-pca:${[String(chainId), nft, token].map((p) => p.toLowerCase()).join(':')}`;
+    await this.page.evaluate(
+      ({ key, ids }) => localStorage.setItem(key, JSON.stringify({ trackedIds: ids, createPending: null, topUpPending: {} })),
+      { key, ids },
+    );
+    await this.page.reload();
   }
 }

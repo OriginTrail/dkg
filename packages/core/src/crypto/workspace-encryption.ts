@@ -90,7 +90,7 @@ export function generateWorkspaceRecipientEncryptionKey(
     recipientId,
     recipientKeyId,
     encryptionKeyAlgorithm: WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
-    publicKeyBytes: x25519PublicFromPrivate(privateKeyBytes),
+    publicKeyBytes: deriveWorkspaceEncryptionPublicKey(privateKeyBytes),
     privateKeyBytes,
   };
 }
@@ -106,7 +106,7 @@ export async function encryptWorkspacePayload(
 
   const randomBytes = input.randomBytes ?? secureRandomBytes;
   const ephemeralPrivateKey = checkedRandomBytes(WORKSPACE_X25519_KEY_BYTES, randomBytes);
-  const ephemeralPublicKey = x25519PublicFromPrivate(ephemeralPrivateKey);
+  const ephemeralPublicKey = deriveWorkspaceEncryptionPublicKey(ephemeralPrivateKey);
   const metadata = workspaceMetadata({
     ...input,
     keyAgreementAlgorithm: ENCRYPTED_WORKSPACE_KEY_AGREEMENT_ALGORITHM,
@@ -493,7 +493,9 @@ function x25519SharedSecret(privateKeyBytes: Uint8Array, publicKeyBytes: Uint8Ar
   }));
 }
 
-function x25519PublicFromPrivate(privateKeyBytes: Uint8Array): Uint8Array {
+/** Derive the public half of an existing, checked X25519 private key. */
+export function deriveWorkspaceEncryptionPublicKey(privateKeyBytes: Uint8Array): Uint8Array {
+  assertX25519KeyBytes('privateEncryptionKey', privateKeyBytes);
   const spki = createPublicKey(x25519PrivateKeyObject(privateKeyBytes))
     .export({ format: 'der', type: 'spki' });
   return new Uint8Array(spki.subarray(spki.length - WORKSPACE_X25519_KEY_BYTES));

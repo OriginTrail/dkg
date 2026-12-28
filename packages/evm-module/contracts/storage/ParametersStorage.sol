@@ -16,12 +16,23 @@ contract ParametersStorage is INamed, IVersioned, HubDependent {
     event ProtocolTreasurySet(address indexed treasury);
 
     error ZeroShardingTableSizeLimit();
+    /// @notice A setter refused `name`'s value: it is outside the bounds the
+    ///         setter's NatSpec gives.
+    error InvalidParameter(string name);
 
     string private constant _NAME = "ParametersStorage";
-    // protocol treasury fee (`protocolTreasuryFee`, `protocolTreasury`,
-    // `MAX_PROTOCOL_TREASURY_FEE`) skimmed from the staker-bound TRAC on
-    // every paid publish / update / lifetime-extension.
-    string private constant _VERSION = "10.0.4";
+    // Version history (recent):
+    //   10.0.4 — protocol treasury fee (`protocolTreasuryFee`,
+    //            `protocolTreasury`, `MAX_PROTOCOL_TREASURY_FEE`) skimmed from
+    //            the staker-bound TRAC on every paid publish / update /
+    //            lifetime-extension.
+    //   10.1.0 — the marketplace settings (OT-RFC-27): λ, the receipt batch
+    //            bounds, the budgets per subscription, the subscription lead
+    //            and the base-service cap per billing window, which
+    //            `QueryInferenceStorage`, `ServiceSubscriptionsStorage` and
+    //            `ServiceSpendingStorage` kept before. `minimumRequiredSignatures`
+    //            defaults to 2.
+    string private constant _VERSION = "10.1.0";
 
     uint96 public minimumStake;
     uint96 public maximumStake;
@@ -99,6 +110,47 @@ contract ParametersStorage is INamed, IVersioned, HubDependent {
     ///         (not inserting) keeps every prior storage slot unchanged.
     uint96 public minPcaCommitmentForCgWaiver;
 
+    // ------------------------------------------------------------------
+    // The marketplace (OT-RFC-27), since 10.1.0. Appended after every earlier
+    // field. The contracts that apply them read them at each use and keep no
+    // copy, except λ, which each epoch takes once, when its first value counts.
+    // ------------------------------------------------------------------
+
+    /// @notice λ, in basis points (10,000 is λ = 1): how an epoch's
+    ///         query/inference pool is split between the nodes' served value
+    ///         and their stake-weighted value. `QueryInferenceStorage` copies
+    ///         it into an epoch's totals when the epoch's first value counts,
+    ///         and the epoch keeps that copy, so a change applies to every
+    ///         epoch in which no value has counted yet. Default 5,000.
+    uint16 public lambdaBps;
+    /// @notice The most receipt items one batch may carry. Default 256.
+    uint16 public maxItemsPerBatch;
+    /// @notice The most receipt groups one batch may carry. Default 32.
+    uint8 public maxGroupsPerBatch;
+    /// @notice The most budgets one funded subscription may carry, its top-ups
+    ///         included. Default 16.
+    uint8 public maxBudgetsPerSubscription;
+    /// @notice How many epochs past the current one a subscription may be
+    ///         funded for: 1, the default, allows the current epoch and the
+    ///         next one.
+    uint8 public subscriptionLeadEpochs;
+    /// @notice The most a Conviction Account that `PublishingConviction`
+    ///         10.0.8 or 10.1.0 scheduled in full may spend on services from one
+    ///         billing window's base. `ServiceSpendingStorage` applies it only
+    ///         while the Hub's `StakingV10` reads that storage, and 0 otherwise.
+    ///         Default 0: such an account pays for services from its top-up
+    ///         buffer alone.
+    uint96 public baseServiceCapPerWindow;
+
+    /// @notice Upper bound on `lambdaBps`: λ = 1.
+    uint16 public constant MAX_LAMBDA_BPS = 10_000;
+    /// @notice Upper bound on `maxItemsPerBatch`: a batch's checks loop over
+    ///         its items, so this bounds a batch's gas.
+    uint16 public constant MAX_ITEMS_PER_BATCH = 1_024;
+    /// @notice Upper bound on `maxBudgetsPerSubscription`: a funding and a
+    ///         top-up loop over the budgets, so this bounds their gas.
+    uint8 public constant MAX_BUDGETS_PER_SUBSCRIPTION = 32;
+
     // @dev Only transactions by HubController owner or one of the owners of the MultiSig Wallet
     modifier onlyOwnerOrMultiSigOwner() {
         _checkOwnerOrMultiSigOwner();
@@ -116,7 +168,7 @@ contract ParametersStorage is INamed, IVersioned, HubDependent {
         opWalletsLimitOnProfileCreation = 50;
         shardingTableSizeLimit = 500;
 
-        minimumRequiredSignatures = 3;
+        minimumRequiredSignatures = 2;
 
         askUpperBoundFactor = 1467000000000000000;
         askLowerBoundFactor = 533000000000000000;
@@ -145,6 +197,13 @@ contract ParametersStorage is INamed, IVersioned, HubDependent {
         // waiver is never accidentally floor-less. It is moot until the deposit
         // is activated (the waiver path is gated on deposit > 0). Governance-tunable.
         minPcaCommitmentForCgWaiver = 25_000 ether;
+
+        // The marketplace (10.1.0). The base-service cap stays 0.
+        lambdaBps = 5_000;
+        maxItemsPerBatch = 256;
+        maxGroupsPerBatch = 32;
+        maxBudgetsPerSubscription = 16;
+        subscriptionLeadEpochs = 1;
     }
 
     function name() external pure virtual override returns (string memory) {
@@ -273,6 +332,66 @@ contract ParametersStorage is INamed, IVersioned, HubDependent {
         protocolTreasury = protocolTreasury_;
 
         emit ProtocolTreasurySet(protocolTreasury_);
+    }
+
+    /// @notice Set λ, from 0 to 10,000 basis points. It applies to every epoch
+    ///         in which no value has counted yet, the current one included.
+    function setLambdaBps(uint16 lambdaBps_) external onlyOwnerOrMultiSigOwner {
+        if (lambdaBps_ > MAX_LAMBDA_BPS) revert InvalidParameter("lambdaBps");
+        lambdaBps = lambdaBps_;
+
+        emit ParameterChanged("lambdaBps", lambdaBps_);
+    }
+
+    /// @notice Set the most items per receipt batch, from 1 to 1,024.
+    function setMaxItemsPerBatch(uint16 maxItemsPerBatch_) external onlyOwnerOrMultiSigOwner {
+        if (maxItemsPerBatch_ == 0 || maxItemsPerBatch_ > MAX_ITEMS_PER_BATCH) {
+            revert InvalidParameter("maxItemsPerBatch");
+        }
+        maxItemsPerBatch = maxItemsPerBatch_;
+
+        emit ParameterChanged("maxItemsPerBatch", maxItemsPerBatch_);
+    }
+
+    /// @notice Set the most groups per receipt batch, from 1 to 255.
+    function setMaxGroupsPerBatch(uint8 maxGroupsPerBatch_) external onlyOwnerOrMultiSigOwner {
+        if (maxGroupsPerBatch_ == 0) revert InvalidParameter("maxGroupsPerBatch");
+        maxGroupsPerBatch = maxGroupsPerBatch_;
+
+        emit ParameterChanged("maxGroupsPerBatch", maxGroupsPerBatch_);
+    }
+
+    /// @notice Set the most budgets per subscription, from 1 to 32. A lower
+    ///         value leaves the subscriptions already funded as they are, but
+    ///         refuses a top-up of one whose budgets, with those it adds, are
+    ///         more.
+    function setMaxBudgetsPerSubscription(uint8 maxBudgetsPerSubscription_) external onlyOwnerOrMultiSigOwner {
+        if (maxBudgetsPerSubscription_ == 0 || maxBudgetsPerSubscription_ > MAX_BUDGETS_PER_SUBSCRIPTION) {
+            revert InvalidParameter("maxBudgetsPerSubscription");
+        }
+        maxBudgetsPerSubscription = maxBudgetsPerSubscription_;
+
+        emit ParameterChanged("maxBudgetsPerSubscription", maxBudgetsPerSubscription_);
+    }
+
+    /// @notice Set how many epochs past the current one a subscription may be
+    ///         funded for, from 1 to 255. 1 allows the current epoch and the
+    ///         next one.
+    function setSubscriptionLeadEpochs(uint8 subscriptionLeadEpochs_) external onlyOwnerOrMultiSigOwner {
+        if (subscriptionLeadEpochs_ == 0) revert InvalidParameter("subscriptionLeadEpochs");
+        subscriptionLeadEpochs = subscriptionLeadEpochs_;
+
+        emit ParameterChanged("subscriptionLeadEpochs", subscriptionLeadEpochs_);
+    }
+
+    /// @notice Set the base-service cap per billing window. 0 switches
+    ///         spending from the base off for every account scheduled in full;
+    ///         what was recorded stays. `ServiceSpendingStorage` applies a cap
+    ///         above 0 only while the Hub's `StakingV10` reads that storage.
+    function setBaseServiceCapPerWindow(uint96 baseServiceCapPerWindow_) external onlyOwnerOrMultiSigOwner {
+        baseServiceCapPerWindow = baseServiceCapPerWindow_;
+
+        emit ParameterChanged("baseServiceCapPerWindow", baseServiceCapPerWindow_);
     }
 
     function _isMultiSigOwner(address multiSigAddress) internal view returns (bool) {

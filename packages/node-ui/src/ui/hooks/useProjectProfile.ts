@@ -66,6 +66,8 @@ export interface EntityTypeBinding {
   label?: string;
   icon?: string;
   color?: string;
+  /** True for the synthesised binding of a type the profile doesn't define. */
+  isFallback?: true;
   detailHint?: string;
   /**
    * Domain-aware copy for the Verify-on-DKG CTA. When all four are unset
@@ -148,6 +150,8 @@ export interface ProjectProfile {
   filterChips: FilterChip[];
   queryCatalogs: QueryCatalog[];
   savedQueries: SavedQuery[];
+  /** Absent until the query for the selected graph's profile has answered, and when it failed. */
+  hasProfileRoot?: boolean;
   loading: boolean;
   error?: string;
   forSubGraph: (slug: string) => SubGraphBinding | undefined;
@@ -160,15 +164,19 @@ export interface ProjectProfile {
 
 const DEFAULT_PROFILE_SEED = {
   displayName: 'Project',
-  primaryColor: '#a855f7',
-  accentColor: '#22c55e',
+  // Neutral unless the context graph's profile sets a colour: violet and
+  // green now mean VM and success, so they can't be a default identity.
+  primaryColor: 'var(--text-tertiary)',
+  accentColor: 'var(--text-tertiary)',
 };
 
+// Fallbacks carry no colour: profile data stays theme-free, and each
+// consumer applies its own neutral (a CSS token in the DOM, the GraphPalette
+// on canvas), as for ROOT_SUBGRAPH_BINDING below.
 const DEFAULT_SUBGRAPH_FALLBACK = (slug: string): SubGraphBinding => ({
   slug,
   displayName: slug,
   icon: '•',
-  color: '#64748b',
   rank: 99,
 });
 
@@ -183,7 +191,7 @@ const DEFAULT_SUBGRAPH_FALLBACK = (slug: string): SubGraphBinding => ({
 const ROOT_SUBGRAPH_BINDING: SubGraphBinding = {
   slug: ROOT_SLUG_SENTINEL,
   displayName: 'Root',
-  description: 'Entities not in any subgraph (Context Graph root)',
+  description: 'Entities not in any subgraph (context graph root)',
   icon: '⊘',
   // color is left unset so consumers fall through to their own
   // neutral default (CSS var --text-tertiary on the chip / detail
@@ -194,7 +202,7 @@ const ROOT_SUBGRAPH_BINDING: SubGraphBinding = {
 const DEFAULT_TYPE_FALLBACK = (typeIri: string): EntityTypeBinding => ({
   typeIri,
   label: typeIri.split(/[/#]/).pop() || typeIri,
-  color: '#64748b',
+  isFallback: true,
 });
 
 // ── SPARQL helpers ────────────────────────────────────────────
@@ -426,6 +434,7 @@ function stripIri(value: unknown): string {
 }
 
 export function useProjectProfile(contextGraphId: string | undefined): ProjectProfile {
+  const [hasProfileRoot, setHasProfileRoot] = useState<boolean>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | undefined>();
   const [displayName, setDisplayName] = useState<string>(DEFAULT_PROFILE_SEED.displayName);
@@ -444,7 +453,7 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
   const chipsBySgRef = useRef<Map<string, FilterChip[]>>(new Map());
   const queryCatalogsBySgRef = useRef<Map<string, QueryCatalog[]>>(new Map());
   const queriesBySgRef = useRef<Map<string, SavedQuery[]>>(new Map());
-  const loadedContextGraphIdRef = useRef<string | undefined>();
+  const loadedContextGraphIdRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     // Invalidate the prior snapshot before any asynchronous request starts.
@@ -479,7 +488,7 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
       setLoading(true);
       try {
         const [rootRows, sgRows, typeRows, viewRows, chipRows, queryCatalogOutcome] = await Promise.all([
-          runProjectQuery(buildProfileRootQuery(contextGraphId), contextGraphId).catch(() => []),
+          runProjectQuery(buildProfileRootQuery(contextGraphId), contextGraphId).catch(() => undefined),
           runProjectQuery(buildSubGraphBindingsQuery(contextGraphId), contextGraphId).catch(() => []),
           runProjectQuery(buildTypeBindingsQuery(contextGraphId), contextGraphId).catch(() => []),
           runProjectQuery(buildViewConfigsQuery(contextGraphId), contextGraphId).catch(() => []),
@@ -501,7 +510,8 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
         // profile root (or a partial one) would leak the previous project's
         // display name / description / colors into the header.
         const defaultName = contextGraphId;
-        if (rootRows[0]) {
+        setHasProfileRoot(rootRows && rootRows.length > 0);
+        if (rootRows?.[0]) {
           const r = rootRows[0];
           setDisplayName(stripLiteral(r.name) || defaultName);
           setDescription(stripLiteral(r.description) || undefined);
@@ -661,6 +671,7 @@ export function useProjectProfile(contextGraphId: string | undefined): ProjectPr
     filterChips,
     queryCatalogs,
     savedQueries,
+    hasProfileRoot: loadedContextGraphIdRef.current === contextGraphId && !loading ? hasProfileRoot : undefined,
     loading,
     error,
     forSubGraph,

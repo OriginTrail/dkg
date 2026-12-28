@@ -218,7 +218,10 @@ export function registerSetupTools(
           return ok(`Context graph '${cgId}' is already registered on-chain.`);
         }
         return ok(
-          `Registered context graph '${result.registered}' on-chain.` +
+          (result.alreadyOnChain
+            ? `Context graph '${result.registered}' was on chain already. This node now uses its owner's ` +
+              'earlier registration, with the settings it has on chain. No transaction was sent.'
+            : `Registered context graph '${result.registered}' on-chain.`) +
             (result.onChainId ? `\nOn-chain ID: ${result.onChainId}` : '') +
             (result.txHash ? `\nTransaction: ${result.txHash}` : ''),
         );
@@ -267,21 +270,16 @@ export function registerSetupTools(
   );
 
   // ── dkg_sub_graph_create ────────────────────────────────────────
-  // Idempotent semantics — final lock per parity-analyst matrix v0.8
-  // §4.18 (2026-05-04). Routes through `client.ensureSubGraph` which
-  // catches the daemon's 409 on duplicate-name and returns silent
-  // success.
+  // Idempotent, like the other `*_create` tools. The daemon answers 200 for a
+  // sub-graph that is there already; `client.ensureSubGraph` also accepts the
+  // "already exists" refusal an older daemon gives for it.
   //
-  // Rationale (the create-family-wide view): the three `*_create`
-  // tools have asymmetric daemon-side idempotency:
+  // The create family on the daemon's side:
   //   - dkg_knowledge_asset_create → daemon-idempotent (`alreadyExists: true`)
   //   - dkg_context_graph_create → daemon-idempotent (returns existing CG)
-  //   - dkg_sub_graph_create   → daemon-strict (409 on duplicate)
+  //   - dkg_sub_graph_create   → daemon-idempotent (200 again)
   //
-  // Wrapping the strict one at the client level via `ensureSubGraph`
-  // gives agents a uniform "all *_create tools are safe to retry"
-  // mental model. Adapter parity loses to UX consistency on this one;
-  // matrix v0.8 §4.18 documents the divergence as deliberate.
+  // So agents can count on "all *_create tools are safe to retry".
   server.registerTool(
     'dkg_sub_graph_create',
     {

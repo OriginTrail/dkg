@@ -142,6 +142,117 @@ describe('Hermes profile setup helpers', () => {
     expect(existsSync(join(hermesHome, '.env'))).toBe(false);
   });
 
+  // Hermes' api_server has to listen where the node calls it: the gateway URL.
+  function setupWithEnv(gatewayUrl: string | undefined, existingEnv?: string) {
+    const hermesHome = mkdtempSync(join(tmpdir(), 'hermes-profile-'));
+    const envPath = join(hermesHome, '.env');
+    if (existingEnv !== undefined) writeFileSync(envPath, existingEnv);
+    const plan = setupHermesProfile({ hermesHome, ...(gatewayUrl ? { gatewayUrl } : {}) });
+    return { plan, envPath, env: readFileSync(envPath, 'utf-8') };
+  }
+  const countKey = (env: string, key: string) => (env.match(new RegExp(`^(?:export\\s+)?${key}=`, 'gm')) ?? []).length;
+
+  it('writes API_SERVER_HOST and API_SERVER_PORT from a loopback gateway URL on another port', () => {
+    const { plan, env } = setupWithEnv('http://127.0.0.1:8652');
+
+    expect(env).toMatch(/^API_SERVER_KEY=.+$/m);
+    expect(env).toMatch(/^API_SERVER_HOST=127\.0\.0\.1$/m);
+    expect(env).toMatch(/^API_SERVER_PORT=8652$/m);
+    expect(plan.warnings).toEqual([]);
+  });
+
+  it.each([
+    ['http://[::1]:8642', '::1', '8642'],
+    ['http://localhost:8652', 'localhost', '8652'],
+  ])('writes the listen address of %s without URL brackets', (gatewayUrl, host, port) => {
+    const { env } = setupWithEnv(gatewayUrl);
+
+    expect(env).toContain(`\nAPI_SERVER_HOST=${host}\nAPI_SERVER_PORT=${port}\n`);
+  });
+
+  it.each([undefined, 'http://127.0.0.1:8642'])('adds no listen address for Hermes\' default gateway URL (%s)', (gatewayUrl) => {
+    const { plan, env } = setupWithEnv(gatewayUrl);
+
+    expect(env).toMatch(/^API_SERVER_ENABLED=true$/m);
+    expect(env).not.toMatch(/^API_SERVER_(HOST|PORT)=/m);
+    expect(plan.warnings).toEqual([]);
+  });
+
+  it.each([
+    ['http://127.0.0.1:8652', 'export API_SERVER_HOST=127.0.0.1\nAPI_SERVER_PORT=8652 # chat gateway\n'],
+    ['http://[::1]:8652', "API_SERVER_HOST='::1'\nAPI_SERVER_PORT=8652\n"],
+  ])('leaves a listen address that already matches %s alone', (gatewayUrl, existingEnv) => {
+    const { plan, env } = setupWithEnv(gatewayUrl, existingEnv);
+
+    expect(env.startsWith(existingEnv)).toBe(true);
+    expect(countKey(env, 'API_SERVER_HOST')).toBe(1);
+    expect(countKey(env, 'API_SERVER_PORT')).toBe(1);
+    expect(plan.warnings).toEqual([]);
+  });
+
+  it('keeps a listen address that differs from the gateway URL and warns about each value', () => {
+    const existingEnv = 'API_SERVER_HOST=192.0.2.10\nAPI_SERVER_PORT=8642\n';
+    const { plan, env, envPath } = setupWithEnv('http://127.0.0.1:8652', existingEnv);
+
+    expect(env.startsWith(existingEnv)).toBe(true);
+    expect(countKey(env, 'API_SERVER_HOST')).toBe(1);
+    expect(countKey(env, 'API_SERVER_PORT')).toBe(1);
+    expect(plan.state.apiServerKeyConfigured).toBe(true);
+    expect(plan.warnings).toEqual([
+      expect.stringContaining(`${envPath} has API_SERVER_HOST=192.0.2.10, but the gateway URL http://127.0.0.1:8652 needs API_SERVER_HOST=127.0.0.1.`),
+      expect.stringContaining(`${envPath} has API_SERVER_PORT=8642, but the gateway URL http://127.0.0.1:8652 needs API_SERVER_PORT=8652.`),
+    ]);
+  });
+
+  it('adds no missing listen value when the other one already contradicts the gateway URL', () => {
+    // e.g. Hermes in a container: 0.0.0.0 inside, the host's 8652 mapped to its default 8642.
+    const existingEnv = 'API_SERVER_HOST=0.0.0.0\n';
+    const { plan, env, envPath } = setupWithEnv('http://127.0.0.1:8652', existingEnv);
+
+    expect(env.startsWith(existingEnv)).toBe(true);
+    expect(env).not.toMatch(/^API_SERVER_PORT=/m);
+    expect(plan.warnings).toEqual([
+      `${envPath} has API_SERVER_HOST=0.0.0.0, but the gateway URL http://127.0.0.1:8652 needs API_SERVER_HOST=127.0.0.1. `
+        + 'Setup kept the existing value and did not add API_SERVER_PORT=8652; if the node cannot reach Hermes, '
+        + 'make them match and restart "hermes gateway run --replace -v".',
+    ]);
+  });
+
+  it('warns when the default gateway URL meets a port an earlier setup left in .env', () => {
+    const { plan, env, envPath } = setupWithEnv(undefined, 'API_SERVER_PORT=8652\n');
+
+    expect(env).toMatch(/^API_SERVER_PORT=8652$/m);
+    expect(env).not.toMatch(/^API_SERVER_HOST=/m);
+    expect(plan.warnings).toEqual([
+      expect.stringContaining(`${envPath} has API_SERVER_PORT=8652, but the gateway URL http://127.0.0.1:8642 needs API_SERVER_PORT=8642.`),
+    ]);
+  });
+
+  it.each(['https://hermes.example.com:8642', 'http://192.0.2.10:8652'])('leaves an existing .env untouched for the remote gateway %s', (gatewayUrl) => {
+    const existingEnv = 'FOO=bar\nAPI_SERVER_PORT=9000\n';
+    const { plan, env } = setupWithEnv(gatewayUrl, existingEnv);
+
+    expect(env).toBe(existingEnv);
+    expect(plan.warnings).toEqual([]);
+    expect(plan.state.apiServerKeyConfigured).toBeUndefined();
+  });
+
+  it.each([
+    'http://127.0.0.1',
+    'https://127.0.0.1:8652',
+    'http://127.0.0.1:8652/hermes',
+    'http://127.0.0.1:8652?via=proxy',
+  ])('leaves the listen address to the user when %s points at a proxy in front of Hermes', (gatewayUrl) => {
+    const { plan, env } = setupWithEnv(gatewayUrl, 'API_SERVER_PORT=8642\n');
+
+    expect(env).toMatch(/^API_SERVER_KEY=.+$/m);
+    expect(env).toMatch(/^API_SERVER_ENABLED=true$/m);
+    expect(env).not.toMatch(/^API_SERVER_HOST=/m);
+    expect(countKey(env, 'API_SERVER_PORT')).toBe(1);
+    expect(env).toMatch(/^API_SERVER_PORT=8642$/m);
+    expect(plan.warnings).toEqual([]);
+  });
+
   it('loads the installed provider from Hermes user plugin discovery path', () => {
     const hermesHome = mkdtempSync(join(tmpdir(), 'hermes-profile-'));
     setupHermesProfile({

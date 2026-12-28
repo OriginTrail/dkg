@@ -1,10 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   codePointLowerBound,
+  compareCodePoint,
   createSortedUniqueStringCatalog,
   insertSortedUniqueStringCatalog,
   removeSortedUniqueStringCatalog,
 } from '../src/code-point-order.js';
+
+describe('compareCodePoint', () => {
+  it('preserves code-point order after equal and repeated IRI prefixes', () => {
+    const prefix = 'urn:graph:\u{1F310}:'.repeat(32);
+    const equal = Array.from(prefix).join('');
+    expect(compareCodePoint(prefix, equal)).toBe(0);
+    expect(compareCodePoint(prefix, equal + 'a')).toBeLessThan(0);
+    expect(compareCodePoint(prefix + '\u{10000}', equal + '\uE000')).toBeGreaterThan(0);
+    expect(compareCodePoint(prefix + 'e\u0301', equal + '\u00E9')).toBeLessThan(0);
+  });
+});
 
 describe('sorted unique string catalog mutation', () => {
   it('shares one canonical lower-bound lookup across catalog consumers', () => {

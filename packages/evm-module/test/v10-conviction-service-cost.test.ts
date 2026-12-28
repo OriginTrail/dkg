@@ -1,4 +1,4 @@
-// PublishingConviction 10.2.0 — coverServiceCost, the allowance spend behind
+// PublishingConviction 10.5.0 — coverServiceCost, the allowance spend behind
 // Conviction Account service spending (OT-RFC-27).
 //
 // Every call goes through MockServiceSubscriptions, a stub registered in the
@@ -8,16 +8,21 @@
 // Covered:
 //   - the gate: only the contract the Hub names ServiceSubscriptions, looked up
 //     on every call;
-//   - the refusals and their order: a zero value, a wired treasury, an unknown
-//     or expired account, an account that 10.0.8 or 10.1.0 scheduled, and an
-//     allowance short of the cost, with no partial effect;
+//   - the refusals and their order: a zero value, an unknown or expired
+//     account, and an allowance short of the cost, the top-up buffer alone for
+//     an account that 10.0.8 or 10.1.0 scheduled, with no partial effect; a
+//     wired treasury no longer refuses it (10.5.0);
 //   - the spend, exactly as publishing spends: every discount tier, the 1-wei
 //     floor, the window allowance first and then the top-up buffer, a window
 //     shared with publishing, and a later window's own allowance;
+//   - an account that 10.0.8 or 10.1.0 scheduled spends from its top-up buffer
+//     alone while the cap is 0, at its discount tier, and its window is not
+//     written;
 //   - nothing is booked to the staker pool and no TRAC moves, whether the spend
 //     comes from the window or the top-up buffer: the whole cost is returned
 //     for ServiceSubscriptions to book, while a publish of the same cost books
-//     it over the Knowledge Asset's epochs;
+//     it over the Knowledge Asset's epochs, with the whole cost as what the
+//     treasury fee is taken on (`feeBasis`, 10.5.0);
 //   - the closed windows of an account that a build older than 10.0.8
 //     created are booked before the spend, and no window more.
 
@@ -66,7 +71,7 @@ async function deployFixture() {
   return { ...stack, EpochStorage, ParametersStorage, ConvictionStakingStorage, PublishingConviction, Stub };
 }
 
-describe('@integration PublishingConviction 10.2.0 coverServiceCost', function () {
+describe('@integration PublishingConviction 10.5.0 coverServiceCost', function () {
   let accounts: SignerWithAddress[];
   let HubContract: Hub;
   let Token: Token;
@@ -222,18 +227,21 @@ describe('@integration PublishingConviction 10.2.0 coverServiceCost', function (
       await expect(coverCall(424242n, 0n)).to.be.revertedWithCustomError(Logic, 'ZeroServiceValue');
     });
 
-    it('a wired treasury pauses it with ServiceFundingPausedTreasuryWired, before the account is read', async () => {
+    it('a wired treasury no longer stops it (10.5.0): the whole cost is spent and returned, no TRAC moves, and the fee is the caller\'s', async () => {
       const { accountId } = await createAccountFor(owner);
       const treasury = accounts[12].address;
       await Params.setProtocolTreasury(treasury);
-      for (const id of [accountId, 424242n]) {
-        await expect(coverCall(id, TRAC))
-          .to.be.revertedWithCustomError(Logic, 'ServiceFundingPausedTreasuryWired')
-          .withArgs(treasury);
-      }
-      // Unwiring the treasury lifts the pause.
-      await Params.setProtocolTreasury(ethers.ZeroAddress);
-      await expect(coverCall(accountId, TRAC)).to.emit(Logic, 'ServiceCostCovered');
+      const vaultBefore = await Token.balanceOf(await Vault.getAddress());
+      const treasuryBefore = await Token.balanceOf(treasury);
+      const { spend, receipt } = await cover(accountId, 10n * TRAC);
+      expect(spend.cost).to.equal(costOf(10n * TRAC, 2_000n));
+      expect(spend.spentFromWindow + spend.spentFromTopUp).to.equal(spend.cost);
+      expect(await Token.balanceOf(treasury)).to.equal(treasuryBefore);
+      expect(await Token.balanceOf(await Vault.getAddress())).to.equal(vaultBefore);
+      const token = (Token.target as string).toLowerCase();
+      expect(receipt.logs.filter((l) => l.address.toLowerCase() === token)).to.have.length(0);
+      // The account is read, as with no treasury.
+      await expect(coverCall(424242n, TRAC)).to.be.revertedWithCustomError(PCS, 'UnknownAccount').withArgs(424242n);
     });
 
     it('an unknown account reverts UnknownAccount', async () => {
@@ -251,20 +259,31 @@ describe('@integration PublishingConviction 10.2.0 coverServiceCost', function (
         .withArgs(accountId, acct.expiresAtEpoch);
     });
 
-    it('an account that 10.0.8 or 10.1.0 scheduled reverts EmissionAlreadyScheduled, after the expiry check, with no partial effect', async () => {
+    it('an account that 10.0.8 or 10.1.0 scheduled has only its top-up buffer to spend: a cost its base would cover but its buffer not reverts InsufficientAllowance, with no partial effect', async () => {
       const harness = await deployScheduleHarness(HubContract);
       const { accountId } = await createAccountFor(owner);
       await harness.scheduleInFull(accountId);
       expect((await PCS.getAccount(accountId)).lastSettledWindow).to.equal(lock);
-      await topUp(owner, accountId, 100n * TRAC);
+      const B = COMMITTED_TRAC / lock;
+      const epoch = await ChronosContract.getCurrentEpoch();
 
-      await expect(coverCall(accountId, TRAC))
-        .to.be.revertedWithCustomError(Logic, 'EmissionAlreadyScheduled')
-        .withArgs(accountId);
+      // No buffer: not even 1 wei, with the window's base untouched.
+      await expect(coverCall(accountId, 1n))
+        .to.be.revertedWithCustomError(Logic, 'InsufficientAllowance')
+        .withArgs(accountId, epoch, 1n, 0n);
+
+      const buffer = 100n * TRAC;
+      await topUp(owner, accountId, buffer);
+      const value = valueFor(buffer + 1n);
+      expect(costOf(value, 2_000n)).to.equal(buffer + 1n);
+      expect(buffer + 1n).to.be.lessThan(B);
+      await expect(coverCall(accountId, value))
+        .to.be.revertedWithCustomError(Logic, 'InsufficientAllowance')
+        .withArgs(accountId, epoch, buffer + 1n, buffer);
       expect(await PCS.windowSpent(accountId, 0n)).to.equal(0n);
-      expect(await PCS.topUpBalance(accountId)).to.equal(100n * TRAC);
+      expect(await PCS.topUpBalance(accountId)).to.equal(buffer);
 
-      // The zero value and the treasury come first; an expired account reports its expiry.
+      // The zero value comes first; an expired account reports its expiry.
       await expect(coverCall(accountId, 0n)).to.be.revertedWithCustomError(Logic, 'ZeroServiceValue');
       const acct = await PCS.getAccount(accountId);
       await time.increaseTo(acct.expiresAtTimestamp);
@@ -336,6 +355,8 @@ describe('@integration PublishingConviction 10.2.0 coverServiceCost', function (
         expect(spend.window).to.equal(0n);
         expect(spend.epoch).to.equal(epoch);
         expect(spend.discountBps).to.equal(bps);
+        // An account paying at use time pays the treasury fee on the whole cost (10.5.0).
+        expect(spend.feeBasis).to.equal(cost);
 
         await expect(receipt)
           .to.emit(Logic, 'ServiceCostCovered')
@@ -413,6 +434,7 @@ describe('@integration PublishingConviction 10.2.0 coverServiceCost', function (
       expect(spend.spentFromWindow).to.equal(B);
       expect(spend.spentFromTopUp).to.equal(overflow);
       expect(spend.spentFromWindow + spend.spentFromTopUp).to.equal(spend.cost);
+      expect(spend.feeBasis).to.equal(spend.cost);
       expect(spend.epoch).to.equal(e0);
       await expect(receipt)
         .to.emit(Logic, 'ServiceCostCovered')
@@ -436,6 +458,48 @@ describe('@integration PublishingConviction 10.2.0 coverServiceCost', function (
       expect(next.spend.cost).to.equal(80n * TRAC);
       expect(await creditedRanges(next.receipt)).to.deep.equal([]);
       expect(await PCS.topUpBalance(accountId)).to.equal(buffer - overflow - 80n * TRAC);
+    });
+
+    it('an account that 10.0.8 or 10.1.0 scheduled spends from its top-up buffer alone while the cap is 0, at its discount tier: its window is not written, and nothing is booked or moved', async () => {
+      const harness = await deployScheduleHarness(HubContract);
+      const vaultAddress = await Vault.getAddress();
+      const buffer = 20n * TRAC;
+      const value = 17n * TRAC;
+      for (const [committedTrac, bps] of [
+        [50_000n, 2_000n],
+        [1_000_000n, 7_500n],
+      ] as Array<[bigint, bigint]>) {
+        const { accountId } = await createAccountFor(owner, committedTrac * TRAC);
+        await harness.scheduleInFull(accountId);
+        await topUp(owner, accountId, buffer);
+        expect((await PCS.getAccount(accountId)).discountBps).to.equal(bps);
+        const cost = costOf(value, bps);
+        const epoch = await ChronosContract.getCurrentEpoch();
+        const vaultBefore = await Token.balanceOf(vaultAddress);
+        const carryBefore = await ES.accumulatedRemainder(STAKER_SHARD_ID);
+
+        const { receipt, spend } = await cover(accountId, value);
+
+        expect(spend.cost, `cost at ${bps} bps`).to.equal(cost);
+        expect(spend.discountBps).to.equal(bps);
+        expect(spend.spentFromWindow).to.equal(0n);
+        expect(spend.spentFromTopUp).to.equal(cost);
+        expect(spend.window).to.equal(0n);
+        expect(spend.epoch).to.equal(epoch);
+        await expect(receipt)
+          .to.emit(Logic, 'ServiceCostCovered')
+          .withArgs(accountId, buyer.address, SUBSCRIPTION_ID, value, cost, epoch, 0n, 0n, cost);
+
+        expect(await PCS.windowSpent(accountId, 0n)).to.equal(0n);
+        expect(await PCS.topUpBalance(accountId)).to.equal(buffer - cost);
+        expect((await PCS.getAccount(accountId)).lastSettledWindow).to.equal(lock);
+        expect(await creditedRanges(receipt)).to.deep.equal([]);
+        expect(await ES.accumulatedRemainder(STAKER_SHARD_ID)).to.equal(carryBefore);
+        expect(await tokenLogCount(receipt)).to.equal(0);
+        expect(await Token.balanceOf(vaultAddress)).to.equal(vaultBefore);
+      }
+      // At the 7,500 bps tier 17 TRAC costs 4.25 TRAC.
+      expect(costOf(value, 7_500n)).to.equal((425n * TRAC) / 100n);
     });
 
     it('in one block, a service spend and a publish of the same cost spend the same split; only the publish books it, over the Knowledge Asset epochs', async () => {

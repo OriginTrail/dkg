@@ -45,6 +45,26 @@ export class Fork {
     await rpc(this.hre, 'anvil_dealERC20', [address, token, ethers.toQuantity(wei)]);
   }
 
+  /**
+   * Clear the code of each of `accounts` that delegates under EIP-7702 (its
+   * code is 0xef0100 and the delegate's address), and return those cleared.
+   * anvil's development keys are public, so on a fork of a live chain their
+   * accounts may carry a delegation someone set, and a contract that asks an
+   * account with code for ERC-1271 would ask that code, not the key. Cleared,
+   * each is a plain account of its key, on the fork only.
+   */
+  async clearDelegations(accounts: string[]): Promise<string[]> {
+    this.only('anvil_setCode');
+    const cleared: string[] = [];
+    for (const account of accounts) {
+      const code = String(await rpc(this.hre, 'eth_getCode', [account, 'latest']));
+      if (!code.toLowerCase().startsWith('0xef0100')) continue;
+      await rpc(this.hre, 'anvil_setCode', [account, '0x']);
+      cleared.push(account);
+    }
+    return cleared;
+  }
+
   /** Move the fork's clock to `ts` with evm_increaseTime and evm_mine. */
   async warpTo(ts: bigint): Promise<void> {
     this.only('time travel');

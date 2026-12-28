@@ -9,36 +9,26 @@ test.describe('Bottom Panel', () => {
     expect(await bottomPanel.isCollapsed()).toBe(true);
   });
 
-  test('has two tabs: Node Log, Transactions', async ({ bottomPanel }) => {
+  test('has two tabs: Node log, Transactions', async ({ bottomPanel }) => {
     // The PanelBottom component ships exactly two tabs. The legacy
     // `Agent Runs` + `SPARQL` placeholders were removed once those flows
     // moved into the Operations and Memory views, and the `Gossip` tab was
-    // retired (libp2p/GossipSub traffic stays in the Node Log). The
+    // retired (libp2p/GossipSub traffic stays in the Node log). The
     // assertion is intentionally exact-match so that re-adding tabs
     // without updating the spec is caught as a regression.
     const names = (await bottomPanel.getTabNames()).map((n) => n.trim());
-    expect(names).toEqual(['Node Log', 'Transactions']);
+    expect(names).toEqual(['Node log', 'Transactions']);
   });
 
-  test('Node Log is the default active tab', async ({ bottomPanel }) => {
+  test('Node log is the default active tab', async ({ bottomPanel }) => {
     const active = await bottomPanel.getActiveTabName();
-    expect(active?.trim()).toBe('Node Log');
+    expect(active?.trim()).toBe('Node log');
   });
 
-  test('expanding shows Node Log content with filter input', async ({ bottomPanel, page }) => {
+  test('expanding shows Node log content with filter input', async ({ bottomPanel, page }) => {
     await bottomPanel.toggle();
     const filter = page.locator('input[placeholder="Filter logs..."]');
     await expect(filter).toBeVisible();
-  });
-
-  test('Node Log shows at least one log line once expanded', async ({ bottomPanel, page }) => {
-    await bottomPanel.toggle();
-    // Against a live devnet the daemon emits dozens of lines per second,
-    // but a single line is enough to prove the tail pipeline is wired.
-    // The wide timeout absorbs slow first-flush on cold-cache CI runs.
-    await page.locator('.v10-log-line').first().waitFor({ state: 'visible', timeout: 15_000 });
-    const count = await bottomPanel.getLogLineCount();
-    expect(count).toBeGreaterThan(0);
   });
 
   test('log lines contain timestamps OR log-level markers', async ({ bottomPanel, page }) => {
@@ -58,19 +48,15 @@ test.describe('Bottom Panel', () => {
     expect(hasTimestamp || hasLevel).toBe(true);
   });
 
-  test('Transactions tab renders chain-phase operations (or empty state)', async ({ bottomPanel, page }) => {
-    // The Transactions tab is no longer a "coming soon" placeholder — it
-    // ships a live view of operations that reached the `chain` phase.
-    // On a fresh devnet that view starts empty (no on-chain TXs yet), in
-    // which case the component shows a deliberate empty-state message.
-    // Either the table OR the empty-state banner is acceptable proof
-    // the tab is wired up; assert the union, not one specific shape.
+  test('Transactions tab lists the publish the setup made', async ({ bottomPanel, page }) => {
+    // global-setup publishes one entity through this node, so the panel's window of the last
+    // six hours is never empty here.
     await bottomPanel.toggle();
     await bottomPanel.switchTab('Transactions');
-    const body = page.locator('.v10-bottom-content');
-    const table = body.locator('table');
-    const emptyState = body.getByText(/No publish, update, or verify activity/i);
-    await expect(table.or(emptyState).first()).toBeVisible();
+    const publish = page.locator('.v10-bottom-content table.v10-bottom-table tr.v10-bottom-op-row')
+      .filter({ has: page.locator('.v10-bottom-td-op', { hasText: /^publish/ }) });
+    // The panel reads again every 10 s.
+    await expect(publish.first()).toBeVisible({ timeout: 25_000 });
   });
 
   test('switching tabs updates active state', async ({ bottomPanel }) => {
@@ -88,7 +74,7 @@ test.describe('Bottom Panel', () => {
   });
 
   test('log filter input filters the displayed log lines (server-side q)', async ({ bottomPanel, page }) => {
-    // The Node Log filter is applied SERVER-SIDE: typing re-fetches
+    // The Node log filter is applied SERVER-SIDE: typing re-fetches
     // `/api/node-log?q=<filter>` and the daemon returns only matching lines
     // (see NodeLogContent.load). The old "BUG: filter doesn't filter" note was
     // a mock-era artifact — the stub ignored `q`. Against the real daemon the
@@ -112,19 +98,19 @@ test.describe('Bottom Panel', () => {
     await expect(page.getByText('No log output', { exact: true })).toBeHidden({ timeout: 10_000 });
   });
 
-  test('log lines come from the real daemon (non-empty + tail keeps appending)', async ({ bottomPanel, page }) => {
-    // The earlier `contains "Node started"` assertion was fixture-specific
-    // (relied on demo seed data). Against a real devnet daemon the
-    // greeting line varies. The durable invariant is: the tail keeps
-    // arriving — sample twice with a delay and assert the count grew or
-    // at least stayed populated.
+  test('the Node log keeps reading: a line written later replaces the first answer', async ({ bottomPanel, page }) => {
+    // A quiet daemon may write nothing for a while, so the answers are prepared: one new line
+    // per read. The other tests here read the daemon's own log.
+    let reads = 0;
+    await page.route(/\/api\/node-log(\?|$)/, (route) => {
+      reads += 1;
+      const lines = Array.from({ length: reads }, (_, i) => `2030-01-01 00:00:0${i % 10} INFO prepared line ${i + 1}`);
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ lines, totalSize: 1 }) });
+    });
     await bottomPanel.toggle();
-    await page.locator('.v10-log-line').first().waitFor({ state: 'visible', timeout: 15_000 });
-    const before = await bottomPanel.getLogLineCount();
-    expect(before).toBeGreaterThan(0);
-    await page.waitForTimeout(2000);
-    const after = await bottomPanel.getLogLineCount();
-    expect(after).toBeGreaterThanOrEqual(before);
+    // The panel reads every 3 s.
+    await expect(page.locator('.v10-log-line').filter({ hasText: /prepared line 1$/ })).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('.v10-log-line').filter({ hasText: /prepared line 3$/ })).toBeVisible({ timeout: 20_000 });
   });
 
   test('multiple distinct log lines appear (real daemon emits varied output)', async ({ bottomPanel, page }) => {

@@ -279,6 +279,50 @@ describe('MessageStreamPool', () => {
     await pool.close();
   });
 
+  it('tells a request submitted as its frame is written: not while its stream opens, nor behind an earlier request, and ignores a throwing hook', async () => {
+    let finishDial!: () => void;
+    const dialHeld = new Promise<void>((resolve) => { finishDial = resolve; });
+    const node = makeFakeNode({
+      onDial: async () => {
+        await dialHeld;
+        return new FakeStream();
+      },
+    });
+    const pool = new MessageStreamPool(node, {
+      peerIdFromString: stubPeerIdFromString,
+      keepaliveIntervalMs: 0,
+      idleTimeoutMs: 0,
+    });
+    const told: string[] = [];
+    const tell = (name: string) => () => {
+      told.push(name);
+      throw new Error('a failing hook');
+    };
+
+    const a = pool.send(PEER_A, new TextEncoder().encode('a'), { onSubmitted: tell('a') });
+    const b = pool.send(PEER_A, new TextEncoder().encode('b'), { onSubmitted: tell('b') });
+    await flush();
+    await flush();
+    expect(node.state.dials.get(PEER_A)).toBe(1);
+    expect(told).toEqual([]);
+
+    finishDial();
+    await flush();
+    await flush();
+    expect(told).toEqual(['a']);
+    const s = node.state.streams.get(PEER_A)!;
+    s.feed(encodeFrame(FrameType.RESPONSE, new TextEncoder().encode('A')));
+    expect(new TextDecoder().decode(await a)).toBe('A');
+
+    await flush();
+    await flush();
+    expect(told).toEqual(['a', 'b']);
+    s.feed(encodeFrame(FrameType.RESPONSE, new TextEncoder().encode('B')));
+    expect(new TextDecoder().decode(await b)).toBe('B');
+
+    await pool.close();
+  });
+
   it('opens separate streams per peer (no cross-contamination)', async () => {
     const node = makeFakeNode();
     const pool = new MessageStreamPool(node, {

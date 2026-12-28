@@ -97,7 +97,7 @@ describe('ACK digest uint256 boundaries', () => {
       0n,
       [],
       1n,
-    )).toThrow('tokenAmount must fit in uint256');
+    )).toThrow('value must fit in uint256');
   });
 
   it.each(OUT_OF_RANGE)('update ACK digest rejects a %s burnTokenId', (_label, value) => {

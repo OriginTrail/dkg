@@ -1,8 +1,9 @@
+import { captureObservedRpcRequest, type ObservedRpcRequest } from './helpers/observed-rpc-request.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { HubBindingNotFoundError, HubContractNotFoundError, HubAssetStorageNotFoundError } from '../src/hub-contract-not-found-error.js';
 import { ZeroAddress } from 'ethers';
-import { activeRpcRequestContext, withRpcRequestContext, type RpcRequestContext } from '../src/rpc-request-transport.js';
+import { withRpcRequestContext } from '../src/rpc-request-transport.js';
 
 const ADDRESS = '0x0000000000000000000000000000000000000001';
 const PRIVATE_KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
@@ -143,11 +144,11 @@ describe('optional contract initialization preserves local refusal', () => {
     allow();
     vi.mocked(adapter.startChainIndexRuntime).mockRestore();
     vi.mocked(adapter.startHubRotationListener).mockRestore();
-    const contexts: RpcRequestContext[] = [];
+    const contexts: ObservedRpcRequest[] = [];
     const continuations: Promise<void>[] = [];
     const capture = () => {
-      contexts.push(activeRpcRequestContext());
-      continuations.push(Promise.resolve().then(() => { contexts.push(activeRpcRequestContext()); }));
+      contexts.push(captureObservedRpcRequest());
+      continuations.push(Promise.resolve().then(() => { contexts.push(captureObservedRpcRequest()); }));
     };
     vi.spyOn(adapter.chainIndexOwner, 'start').mockImplementation(capture);
     vi.spyOn(adapter.hubRotationPoller, 'start').mockImplementation(capture);
@@ -170,11 +171,11 @@ describe('optional contract initialization preserves local refusal', () => {
     allow();
     vi.mocked(adapter.startChainIndexRuntime).mockRestore();
     vi.mocked(adapter.startHubRotationListener).mockRestore();
-    const contexts: RpcRequestContext[] = [];
+    const contexts: ObservedRpcRequest[] = [];
     const continuations: Promise<void>[] = [];
     const capture = () => {
-      contexts.push(activeRpcRequestContext());
-      continuations.push(Promise.resolve().then(() => { contexts.push(activeRpcRequestContext()); }));
+      contexts.push(captureObservedRpcRequest());
+      continuations.push(Promise.resolve().then(() => { contexts.push(captureObservedRpcRequest()); }));
     };
     vi.spyOn(adapter.chainIndexOwner, 'start').mockImplementation(capture);
     vi.spyOn(adapter.hubRotationPoller, 'start').mockImplementation(capture);

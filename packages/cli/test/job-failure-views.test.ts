@@ -12,14 +12,14 @@ import { promoteFailureReason } from '../src/daemon/worker/async-promote-attempt
 const PAYLOAD = `0x02f8${'cd'.repeat(400)}`;
 const LONG_TEXT = `send failed at https://rpc.example/v2/SECRET-API-KEY: ${'refused; '.repeat(80)}raw ${PAYLOAD}`;
 
-function promoteJob(message: string): PromoteJob {
+function promoteJob(message: string, causeCode?: 'DISK_FULL' | 'SNAPSHOT_STORAGE_CAPACITY'): PromoteJob {
   return {
     jobId: 'share-1',
     request: { contextGraphId: 'cg', assertionName: 'a', entities: 'all' },
     state: 'failed',
     enqueuedAt: 1_000,
     updatedAt: 2_000,
-    attempt: { count: 1, maxRetries: 5, lastError: { message, retryable: false, classification: 'fatal', recordedAt: 2_000 } },
+    attempt: { count: 1, maxRetries: 5, lastError: { message, retryable: false, classification: 'fatal', recordedAt: 2_000, ...(causeCode ? { causeCode } : {}) } },
   };
 }
 
@@ -43,6 +43,21 @@ describe('share job view', () => {
 
   it('shows a short attempt error as it is', () => {
     expect(promoteJobToView(promoteJob('transient blip')).lastError!.message).toBe('transient blip');
+  });
+
+  it.each([
+    ['DISK_FULL', ": the node's disk is full"],
+    ['SNAPSHOT_STORAGE_CAPACITY', ': the node has less free disk space than it keeps in reserve'],
+  ] as const)('keeps the words for %s when a long reason is cut', (causeCode, words) => {
+    const { lastError } = promoteJobToView(promoteJob(LONG_TEXT, causeCode));
+    expectShortReason(lastError!.message);
+    expect(lastError).toMatchObject({ causeCode, message: expect.stringMatching(new RegExp(`…${words}$`)) });
+    expect(promoteJobToView(promoteJob('transient blip', causeCode)).lastError!.message).toBe(`transient blip${words}`);
+    // One character too many, and a pair of code units at the cut.
+    const room = 512 - words.length;
+    expect(promoteJobToView(promoteJob('x'.repeat(room), causeCode)).lastError!.message).toBe(`${'x'.repeat(room)}${words}`);
+    expect(promoteJobToView(promoteJob(`${'x'.repeat(room - 2)}😀x`, causeCode)).lastError!.message)
+      .toBe(`${'x'.repeat(room - 2)}…${words}`);
   });
 });
 

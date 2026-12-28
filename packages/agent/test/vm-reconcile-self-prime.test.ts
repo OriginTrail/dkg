@@ -915,8 +915,8 @@ describe('GH #1098 — VM reconcile sweep self-primes onChainId for a pre-subscr
 
     const resolveOnChainId = vi.spyOn(chain, 'resolveContextGraphIdByNameHash')
       .mockResolvedValue(298n);
+    // The mock reports no block height, so the watermark moves in the same pass.
     chain.getContextGraphKCCount = vi.fn(async () => 1n);
-    Object.assign(chain, { getBlockNumber: vi.fn(async () => 100) });
     const reconcileOrdinal = vi.fn(async (
       _localCgId: string,
       _onChainCgId: bigint,
@@ -1671,6 +1671,25 @@ describe('GH #1098 — VM reconcile sweep self-primes onChainId for a pre-subscr
     await internals.vmReconcileScheduling.waitForIdle();
     expect(reconciled).toBe(CG_BOUND);
     expect(triggered).toEqual([`live:${CG_BOUND}`]);
+  });
+
+  it('live KACG nudge handler: reconciles every name this node hosts for the on-chain graph', async () => {
+    agent = await DKGAgent.create({ name: 'KacgNudgeHosted', chainAdapter: new MockChainAdapter() });
+    stubNode(agent);
+    const internals = agent as unknown as AgentInternals;
+    internals.subscribedContextGraphs.set('nudge-first-name', { subscribed: true, onChainId: '8080' });
+    internals.subscribedContextGraphs.set('nudge-other-graph', { subscribed: true, onChainId: '9090' });
+    internals.subscribedContextGraphs.set('nudge-second-name', { subscribed: false, coreHosted: true, onChainId: '8080' });
+    const triggered: string[] = [];
+    installVmReconcileScheduling(internals, new VmReconcileSchedulingRuntime(async (cg, source) => {
+      triggered.push(`${source}:${cg}`);
+      return true;
+    }, () => undefined));
+
+    await internals.handleKARegisteredNudge('8080', 1n, createOperationContext('system'));
+    await internals.vmReconcileScheduling.waitForIdle();
+
+    expect(triggered.sort()).toEqual(['live:nudge-first-name', 'live:nudge-second-name']);
   });
 
   it('releases an unbound discovery failure when a binding lands before the next periodic sweep', async () => {

@@ -2,9 +2,8 @@
  * Build the `relay` block of the `/api/status` response.
  *
  * Extracted to its own pure function so the response shape can be unit-tested
- * without standing up a full daemon. Same shape for edge and core: consumers
- * (Datadog, Prometheus, the node-ui dashboard) parse one schema and switch on
- * `isCore` rather than on the presence/absence of fields.
+ * without standing up a full daemon. Consumers can read the node role from
+ * `isCore` and check `reservationCapacity` for live stats on either role.
  *
  * Inputs are deliberately structural rather than `agent`/`config` references
  * so the function has no transitive imports — the test file pulls in nothing
@@ -21,13 +20,9 @@ export interface RelayStatsSubset {
 }
 
 export interface BuildRelayStatusBlockOpts {
-  /** `nodeRole === 'core'`. Determines whether `relayStats` is non-null + which fields populate. */
+  /** The configured node role, independent of any relay override. */
   isCore: boolean;
-  /**
-   * Result of `agent.node.getRelayStats()`. Null on edge nodes (no relay
-   * server running) and also null if the relay server hasn't fully
-   * initialised yet (race during the first few hundred ms of boot).
-   */
+  /** Null when the relay server is disabled or still starting. */
   relayStats: RelayStatsSubset | null;
   /**
    * Best-known NAT status from `daemonState.natStatus`. Defaults to
@@ -56,27 +51,19 @@ export interface BuildRelayStatusBlockOpts {
  * directly rather than redeclaring it on the client side.
  */
 export interface RelayStatusBlock {
+  /** True for a Core node, even when its relay server is disabled. */
   isCore: boolean;
-  /**
-   * Reservations currently held by this Core's relay server. Edge nodes
-   * don't run a relay server → always `0`. Cap is `reservationCapacity`.
-   */
+  /** Reservations currently held, or zero when stats are unavailable. */
   reservationsHeld: number;
-  /**
-   * Operator-configured `maxReservations`. Null on edge. Alert when
-   * `reservationsHeld === reservationCapacity` (Core at saturation).
-   */
+  /** Operator-configured `maxReservations`, or null when stats are unavailable. */
   reservationCapacity: number | null;
-  /**
-   * Currently-active forwarded circuits (one per open STOP stream). Null on
-   * edge. Counts circuits in flight RIGHT NOW; not a lifetime total.
-   */
+  /** Currently active forwarded circuits, or null when stats are unavailable. */
   activeCircuits: number | null;
   /**
    * Total bytes received on HOP+STOP relay-server streams since the relay
    * started. Stringified BigInt — `JSON.stringify` throws on raw bigint and
    * `Number(b)` silently truncates past 2^53, which a busy long-uptime
-   * Core can reach in a few weeks. Null on edge.
+   * relay can reach in a few weeks. Null when stats are unavailable.
    */
   bytesIn: string | null;
   /** Counterpart to `bytesIn` for departing bytes. */

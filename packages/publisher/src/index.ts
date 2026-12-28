@@ -1,6 +1,8 @@
 export { journalEntriesContextGraphId } from './async-lift-control-plane.js';
+export { validateSealedKnowledgeAssetPayload } from './assertion-seal-recovery.js';
 export { parseExactPullSource } from './assertion-draft-recovery.js';
 export type { ExactPullSource, AssertionPullFromOptions, AssertionPullFromResult, AssertionDraftEvidence } from './assertion-draft-recovery.js';
+export type { ReopenEmptyResult } from './assertion-reopen-empty.js';
 export {
   decodeEntityShareMetadata,
   ENTITY_SHARE_METADATA_PREDICATES,
@@ -19,6 +21,7 @@ export { pickPublishLifecycleHooks } from './publish-lifecycle-hooks.js';
 export type { LiftJobTailStep, LiftJobTailStepObserver } from './lift-job-tail-steps.js';
 export { skolemize, isBlankNode, isSkolemizedUri, rootEntityFromSkolemized } from './skolemize.js';
 export { RESERVED_SUBJECT_PREFIXES, findReservedSubjectPrefix, isReservedSubject } from './reserved-subjects.js';
+export { assertNoReceivedProtocolMetadata, rejectReservedSubjectPrefixes, rejectUserAuthoredProtocolMetadata } from './protocol-metadata.js';
 export {
   KNOWLEDGE_ASSET_SKOLEM_PREFIX,
   KNOWLEDGE_ASSET_PRIVATE_SKOLEM_PREFIX,
@@ -37,6 +40,15 @@ export {
   listAssertionScopedGraphUris,
   listGraphsByPrefix,
   type AssertionScopedGraphRootMode,
+  readAssertionScopedQuads,
+  assertionScopedHasQuads,
+  deleteAssertionScopedQuads,
+  dropAssertionScopedGraphs,
+  snapshotAssertionScopedGraphs,
+  restoreAssertionScopedGraphSnapshot,
+  createAssertionScopedGraphReplacement,
+  type AssertionScopedGraphSnapshot,
+  type AssertionScopedGraphReplacement,
 } from './assertion-scoped-graphs.js';
 export {
   canonicalPublishPayload,
@@ -114,13 +126,16 @@ export {
 export {
   validatePublishRequest,
   validateCanonicalGraphScopedKnowledgeAssetPayload,
+  assertWritableQuadTerms,
+  findMalformedQuadTerm,
+  type MalformedQuadTerm,
   type ValidationResult,
   type ValidationOptions,
 } from './validation.js';
 export { GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES, generateKCMetadata, generateTentativeMetadata, generateConfirmedFullMetadata, generateGraphKnowledgeAssetMetadata, normalizeGraphKnowledgeAssetConfirmationKindV1, readGraphKnowledgeAssetConfirmationKindV1, readGraphKnowledgeAssetReceiptProvenanceV1, preserveGraphKnowledgeAssetReceiptProvenanceV1, mergeSameVersionGraphKnowledgeAssetMetadataV1, GRAPH_KNOWLEDGE_ASSET_CONFIRMATION_KIND_PREDICATE, replaceLocallyTrustedKnowledgeAssetControls, replaceLocallyTrustedKnowledgeAssetControlEnvelope, readLocallyTrustedKnowledgeAssetControls, overlayLocallyTrustedKnowledgeAssetControls, readLocallyTrustedKnowledgeAssetControlEnvelope, readConfirmedGraphKnowledgeAssetMetadataEnvelope, readGraphKnowledgeAssetMetadataEnvelope, parseConfirmedGraphKnowledgeAssetMetadataEnvelope, parseGraphKnowledgeAssetMetadataEnvelope, type GraphKnowledgeAssetMetadataRead, buildDeterministicTokenRows, compareRootIris, getTentativeStatusQuad, getConfirmedStatusQuad, generateOwnershipQuads, generateShareMetadata, generateWorkspaceMetadata, generateKnowledgeAssetShareMetadata, generateSubGraphRegistration, subGraphDeregistrationSparql, subGraphDiscoverySparql, subGraphWritersSparql, toHex, resolveUalByBatchId, updateMetaMerkleRoot, promoteUpdatedKaToPerCgId, restateKaPartition, restateLabelGraphForUpdate, readMaterializedVersion, shouldApplyMaterialization, writeMaterializedVersion, materializedVersionQuad, withMaterializationLock, compareMaterializedVersion, type MaterializedVersion, generateAssertionCreatedMetadata, generateAssertionWrittenMetadata, generateAssertionPromotedMetadata, generateAssertionUpdatedMetadata, generateAssertionDiscardedMetadata, assertionStateQuad, assertionLayerQuad, deriveStatus, assertionLayerPointerQuad, stampLayerPointerSparql, type LifecycleMetadataOptions, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED, KA_ID_PRED, RESERVED_UAL_PRED, PROV_WAS_REVISION_OF, type KaStatus, type StatusPointers, type KCMetadata, type KAMetadata, type GraphKnowledgeAssetMetadata, type GraphKnowledgeAssetConfirmation, type GraphKnowledgeAssetConfirmationKind, type GraphKnowledgeAssetMetadataState, type GraphKnowledgeAssetReceiptProvenanceV1, type ConfirmedGraphKnowledgeAssetMetadataEnvelope, type ConfirmedGraphKnowledgeAssetMetadataRead, type LocallyTrustedKnowledgeAssetControlAnchor, type LocallyTrustedKnowledgeAssetControlEnvelope, type OnChainProvenance, type ShareMetadata, type WorkspaceMetadata, type KnowledgeAssetShareMetadata, type SubGraphRegistration, type AssertionCreatedMeta, type AssertionWrittenMeta, type AssertionPromotedMeta, type AssertionUpdatedMeta, type AssertionDiscardedMeta } from './metadata.js';
-export { ensureSubGraphRegistration, hasSubGraphRegistration, requireSubGraphRegistration, SubGraphNotFoundError, SUB_GRAPH_NOT_FOUND_CODE, type SubGraphRegistrationOutcome, type SubGraphRegistrationReadOptions, type UnregisteredSubGraphResolution, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
+export { ensureSubGraphRegistration, hasSubGraphRegistration, requireSubGraphRegistration, subGraphRefusal, SubGraphLookupUnavailableError, SubGraphNotFoundError, SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE, SUB_GRAPH_NOT_FOUND_CODE, type SubGraphRegistrationOutcome, type SubGraphRegistrationReadOptions, type UnregisteredSubGraphResolution, type UnregisteredSubGraphResolver } from './sub-graph-registration.js';
 export { pruneSupersededAgentRegistryMeta, insertBoundedAgentRegistryMeta } from './agent-registry-meta-retention.js';
-export { PROMOTE_STEP_NAMES, isPromoteStepName, type PromoteStepName } from './promote-step-tag.js';
+export { PROMOTE_STEP_NAMES, isPromoteStepName, getPromoteStep, tagPromoteError, type PromoteStepName } from './promote-step-tag.js';
 export {
   DKGPublisher,
   StaleWriteError,
@@ -154,8 +169,10 @@ export {
   parseEncodedWorkspaceGossipPayload,
   type ConfirmWorkspaceGossipBeforeCommit,
   type EncodedWorkspaceGossipPayload,
+  type WorkspaceGossipScope,
   type PrepareWorkspaceGossip,
 } from './workspace-gossip-payload.js';
+export { isOwnerTieOfferRequest, OWNER_TIE_OFFER_OPERATION_PREFIX } from './owner-tie-offer-request.js';
 export {
   isWorkspaceAgentEncryptionKeyMissingError,
   resolveWorkspaceAgentRecipients,
@@ -253,10 +270,11 @@ export {
   type CollectedApproval,
   type VerifyCollectionResult,
 } from './verify-collector.js';
-export { VerifyProposalHandler, type VerifyProposalHandlerDeps } from './verify-proposal-handler.js';
+export { VerifyProposalHandler, type VerifyProposalHandlerDeps, type VerifyApprovalSigningDomain } from './verify-proposal-handler.js';
 export { buildVerificationMetadata } from './verification-metadata.js';
+export { removeCopyOfReplacedVersion, listOldVersionCopies, removeOldVersionCopy, type OldVersionCopy, type OldVersionCopyResult } from './replaced-version-copy.js';
 export { PublishHandler, parseSimpleNQuads } from './publish-handler.js';
-export { PublishJournal, type JournalEntry } from './publish-journal.js';
+export { PublishJournal, type JournalEntry, type PublishJournalStore } from './publish-journal.js';
 export {
   LIFT_JOB_STATES,
   LIFT_TRANSITION_TYPES,
@@ -372,6 +390,7 @@ export {
   type AsyncLiftRetryTuning,
   type AsyncLiftRetryTuningInput,
 } from './async-lift-retry-tuning.js';
+export { recoveryBinding, type RecoveryBinding } from './chain-proof-binding.js';
 // GH#2270 — only the READ MODEL of the failed-job policy is public (never persisted; see the
 // module header). The predicates and the action vocabulary that produce it — `classifyRetryAction`,
 // `isHeldForChainProof`, `FailedJobRetryAction` — are the publisher's internal decisions: a
@@ -383,6 +402,7 @@ export {
   type LiftJobRetryBlockerCode,
   type LiftJobRetryProjection,
   type LiftJobRetryWaitingReason,
+  inFlightRetryBlocker,
 } from './async-lift-retry-disposition.js';
 // Public option types for the narrow terminal-job administrative capability.
 export {
@@ -390,6 +410,7 @@ export {
   type PendingTransactionClearOverride,
   type TargetedLiftJobClearOptions,
 } from './terminal-job-clear.js';
+export { readOpenQueuedTransactions, refuseBesideQueuedTransaction } from './queued-publish-jobs.js';
 export {
   AsyncLiftJobConflictError,
   LiftJobPendingChainProofError,
@@ -406,6 +427,8 @@ export {
   type AsyncLiftClaimControl,
   type ClaimSessionAsyncLiftPublisher,
   type AsyncLiftPublisherConfig,
+  type RecoveryAssessment,
+  type RecoveryProbe,
   type AsyncLiftRetryOutcome,
   type AsyncLiftRetryStateReader,
   type AsyncKnowledgeAssetVmPublishExecutionInput,
@@ -470,7 +493,7 @@ export {
   type PromoteListFilter,
   type PromoteListPageRequest,
   type PromotePostCommitRecoveryEvent,
-  type PromoteRecoverySummary,
+  type PromoteRecoverySummary, type PromoteInspectionObserver,
   type PromoteRequest,
   type BoundPromoteRequest,
   type BoundPromoteJob,
@@ -479,6 +502,9 @@ export {
   type PromoteStats,
   type PromoteTerminalJobClearer, type PromoteShareReconciler,
 } from './async-promote-queue.js';
+export {
+  isStorageShortageCode, storageShortageCode, withStorageShortage, type StorageShortageCode,
+} from './storage-shortage.js';
 export {
   createPromotePostCommitFailure,
   createPromoteRetryableFailure,
@@ -489,6 +515,7 @@ export {
   type PromoteFailureDisposition,
   type PromoteReplaySafeErrorDiagnostic,
 } from './promote-replay-safety.js';
+export { getPromoteSwmCommit } from './promote-swm-commit-evidence.js';
 export { type LegacyWmMigrationResult } from './legacy-wm-migration.js';
 export {
   AsyncLiftRunner,
@@ -512,6 +539,7 @@ export {
   subtractFinalizedExactQuads,
   type ExactQuadSubtractionResult,
 } from './async-lift-subtraction.js';
+export { isDefinitivePreAcceptanceSendFailure } from './async-lift-pre-acceptance.js';
 export {
   mapPublishResultToLiftJobSuccess,
   mapPublishExceptionToLiftJobFailure,
@@ -527,6 +555,7 @@ export {
   createKnowledgeAssetVmPublishSnapshotRequest,
 } from './async-lift-publisher-utils.js';
 export { SharedMemoryHandler, WorkspaceHandler } from './workspace-handler.js';
+export type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver } from './workspace-sender-key-receive.js';
 export type { SwmAgentGateRefreshOracle, SwmAgentGateRefreshResult } from './swm-write-gate-refresh.js';
 export {
   FileWorkspacePublicSnapshotStore,
@@ -547,10 +576,16 @@ export { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 export { UpdateHandler } from './update-handler.js';
 export { ChainEventPoller, type ChainEventPollerConfig, type CursorPersistence, type OnContextGraphCreated } from './chain-event-poller.js';
 export { AccessHandler, type AccessPolicy } from './access-handler.js';
+export {
+  listPrivateContentOpenToAll,
+  type PrivateContentOpenToAll,
+  type PrivateContentOpenToAllPage,
+} from './private-content-open-to-all.js';
 export { accessError, isAccessError, ACCESS_ERROR_CODES, type AccessError, type AccessErrorCode } from './access-errors.js';
 export { AccessClient, RequestOwnedAccessClient, type AccessResult, type RequestOwnedAccessResult, type AccessClientRequestOptions, type RequestOwnedAccessSendSurface } from './access-client.js';
 export * from './share-batching.js';
 export { withKeyedLocks, tryWithKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
+export { deletePublishedRootData } from './published-root-cleanup.js';
 
 export { withSnapshotScope, snapshotOperation, WorkspaceSnapshotScope, snapshotReferenceCheck, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
 
@@ -564,10 +599,12 @@ export { DEFAULT_PROMOTE_RETRY_TUNING, createDefaultPromoteBackoff, resolvePromo
 
 export { PromoteStaleAdmissionError, validatePromoteRecoveryBinding, type PromoteRecoveryBinding } from './promote-recovery-binding.js';
 export { UnfinishedBoundShareError } from './bound-share-mutation-guard.js';
+export { PROMOTE_RECOVERY_REASONS, isPromoteRecoveryReason, type PromoteRecoveryReason } from './promote-recovery-reason.js';
 export { overlayLocallyAuthenticatedGraphKnowledgeAssetMetadataV1 } from './graph-knowledge-asset-metadata.js';
 
 export { withMaterializationLocks } from './materialization-lock-group.js';
 export { readCurrentAssertionVersion } from './materialization-assertion-version.js';
+export { admitRootScopedMetadata, keepsRootScopedMetadata, readStoredAsset } from './root-scoped-metadata.js';
 
 export { classifyQueuedSharePreparation } from './bind-promote-recovery.js';
 export type { ACKDiagnosticSummary } from './ack-diagnostics.js';
@@ -582,7 +619,7 @@ export { PromoteAdmissionError, type PromoteAdmissionPhase, type PromoteAdmissio
 // Share-queue retention core (OT-RFC-73 P10a). Passive: the mode, the timer and the config that drive it are the daemon's (P10b); the mode defaults to off.
 export {
   createShareRetention, ShareRetentionAdmissionUnavailableError, SHARE_RETENTION_DEFAULTS, SHARE_RETENTION_MODES, SHARE_RETENTION_WINDOW_MS,
-  type ShareRetention, type ShareRetentionBatchResult, type ShareRetentionConfig, type ShareRetentionCounters, type ShareRetentionJob,
+  type PromoteRetentionOwner, type ShareRetentionOptions, type ShareRetention, type ShareRetentionBatchResult, type ShareRetentionConfig, type ShareRetentionCounters, type ShareRetentionJob,
   type ShareRetentionLogger, type ShareRetentionMode, type ShareRetentionPassSummary, type ShareRetentionSkip,
 } from './async-promote-retention.js';
 export { PROMOTE_RETENTION_JOB_CLASSES, PROMOTE_RETENTION_KEEP_REASONS, type PromoteRetentionJobClass, type PromoteRetentionKeepReason } from './async-promote-retention-policy.js';
@@ -599,8 +636,13 @@ export {
 export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionAccess } from './async-lift-retention-access.js';
 
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
+export { remainsOfShare, type GoneShareInput } from './expired-share.js';
+export { isVmPublishRunning } from './vm-publish-running.js';
+export { whileVmPublishRuns } from './vm-publish-running.js';
 
-export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates } from './assertion-lifecycle-record.js';
+export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+export { dropPublishedShare, newerCatalogShareVersion, type ConfirmedShareContentV1 } from './newer-catalog-share.js';
+export { SWM_SHARE_COMPLETE_PRED, keepSharedMemoryAuthorSeal, verifySharedMemoryAuthorSeal } from './shared-memory-author-seal.js';
 
 export { readShareCompletionEvidence, tryCreateShareCompletionEvidence, shareEvidenceMatchesRequest, type ShareCompletionEvidence } from './share-completion-evidence.js';
 export { validateShareReconciliationInput, type ShareReconciliationInput, type ShareReconciliationResult } from './share-reconciliation.js';
@@ -625,3 +667,7 @@ export {
 
 export { decodeWorkspaceOperationTimestamp, earliestWorkspaceOperationTimestamp, isResolverWorkspaceOperationTimestamp } from './workspace-operation-timestamp.js';
 export { GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES, GRAPH_KNOWLEDGE_ASSET_REPLAY_CONTROL_PREDICATES, projectGraphKnowledgeAssetReplayControls } from './graph-knowledge-asset-controls.js';
+
+export { isPromoteRetirementApproval, type PromoteJobRetirer, type PromoteRetirementApproval, type PromoteRetirementResult } from './promote-job-retirement.js';
+
+export { readOrdinarySwmObservationIntent, type PreparedSwmObservation } from './ordinary-swm-observation.js';

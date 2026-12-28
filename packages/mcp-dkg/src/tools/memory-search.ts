@@ -1,3 +1,4 @@
+import { validateSubGraphName } from '@origintrail-official/dkg-core';
 /**
  * `dkg_memory_search` — trust-weighted, multi-tier, multi-CG-fan-out
  * recall over agent-context WM/SWM/VM (and the project CG's matching
@@ -28,7 +29,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { DkgClient } from '../client.js';
 import type { DkgConfig } from '../config.js';
+import { isNotReady } from '../http-error.js';
 import { bindingValue, escapeSparqlLiteral } from '../sparql.js';
+import { concreteContextGraphId } from './context-graph-scope.js';
 
 type ToolResult = {
   content: Array<{ type: 'text'; text: string }>;
@@ -95,6 +98,7 @@ function unwrapAgentAddress(agentAddress: string): string {
 }
 
 interface LayerPlan {
+  subGraphName?: string;
   layer: MemoryLayer;
   contextGraphId: string;
   view: 'working-memory' | 'shared-working-memory' | 'verifiable-memory';
@@ -193,6 +197,7 @@ export function registerMemorySearchTool(
           .optional()
           .default(20)
           .describe('Maximum hits to return after ranking + dedup'),
+        subGraphName: z.string().optional().describe('Restrict project layers to this subgraph; agent-context recall keeps its scope.'),
         projectId: z
           .string()
           .optional()
@@ -202,7 +207,11 @@ export function registerMemorySearchTool(
           ),
       },
     },
-    async ({ query, limit, projectId }): Promise<ToolResult> => {
+    async ({ query, limit, projectId, subGraphName }): Promise<ToolResult> => {
+      const scopedProject = concreteContextGraphId(projectId);
+      if (subGraphName !== undefined && (!validateSubGraphName(subGraphName).valid || !scopedProject || scopedProject === AGENT_CONTEXT_GRAPH)) {
+        return errResult('A valid subGraphName requires a projectId distinct from agent-context, not "all" or an empty id.');
+      }
       const trimmed = query.trim();
       if (trimmed.length < 2) {
         return errResult('"query" is required (non-empty string, ≥2 chars).');
@@ -257,42 +266,42 @@ export function registerMemorySearchTool(
 }
 LIMIT ${cap}`;
 
-      const plans: LayerPlan[] = [
-        { layer: 'agent-context-wm', contextGraphId: AGENT_CONTEXT_GRAPH, view: 'working-memory' },
-        { layer: 'agent-context-swm', contextGraphId: AGENT_CONTEXT_GRAPH, view: 'shared-working-memory' },
-        { layer: 'agent-context-vm', contextGraphId: AGENT_CONTEXT_GRAPH, view: 'verifiable-memory' },
+      const scopes: Array<{ prefix: 'agent-context' | 'project'; contextGraphId: string; subGraphName?: string }> = [
+        { prefix: 'agent-context', contextGraphId: AGENT_CONTEXT_GRAPH },
       ];
-      if (projectId) {
-        plans.push(
-          { layer: 'project-wm', contextGraphId: projectId, view: 'working-memory' },
-          { layer: 'project-swm', contextGraphId: projectId, view: 'shared-working-memory' },
-          { layer: 'project-vm', contextGraphId: projectId, view: 'verifiable-memory' },
-        );
-      }
-      const searchedLayers: MemoryLayer[] = plans.map((p) => p.layer);
+      if (projectId) scopes.push({ prefix: 'project', contextGraphId: projectId, subGraphName });
+      const views = [ ['wm', 'working-memory'], ['swm', 'shared-working-memory'], ['vm', 'verifiable-memory'] ] as const;
+      const plans: LayerPlan[] = scopes.flatMap(scope => views.map(([suffix, view]) => ({
+        layer: `${scope.prefix}-${suffix}` as const, contextGraphId: scope.contextGraphId, view, subGraphName: scope.subGraphName,
+      })));
 
       // Per-layer fan-out. A single layer's failure must NOT propagate —
       // surface the error to stderr (callers tail daemon logs anyway) and
-      // continue with the surviving layers. Mirrors the partial-success
-      // semantics in `DkgMemoryPlugin.ts:336-352`.
+      // continue with the surviving layers; the answer names those left out.
+      // Mirrors the partial-success semantics in `DkgMemoryPlugin.ts:336-352`.
       const settled = await Promise.all(
         plans.map((plan) =>
           client
             .query({
               sparql,
               contextGraphId: plan.contextGraphId,
+              ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
               view: plan.view,
               agentAddress,
+              // The other layers answer without it, and the answer names it as left out.
+              notReadyIsFinal: plan.view === 'shared-working-memory',
             })
-            .then((r) => ({ plan, bindings: r.bindings ?? [] }))
+            .then((r) => ({ plan, bindings: r.bindings ?? [], succeeded: true, notReady: false, error: '' }))
             .catch((err) => {
               process.stderr.write(
                 `[dkg-mcp] memory-search ${plan.layer} failed (cg=${plan.contextGraphId}, view=${plan.view}): ${formatError(err)}\n`,
               );
-              return { plan, bindings: [] as Array<Record<string, unknown>> };
+              return { plan, bindings: [] as Array<Record<string, unknown>>, succeeded: false, notReady: isNotReady(err), error: formatError(err) };
             }),
         ),
       );
+
+      if (!settled.some(result => result.succeeded)) return errResult(`All memory query layers failed; recall is unavailable. ${settled[0].plan.layer}: ${settled[0].error}`);
 
       // Dedup by (contextGraphId, uri-or-text-hash). Keep the highest-
       // trust hit; tie-break on raw score. Source: `DkgMemoryPlugin.ts:381-433`.
@@ -348,7 +357,9 @@ LIMIT ${cap}`;
       const top: Hit[] = ranked.slice(0, cap).map(({ rank: _rank, ...rest }) => rest);
 
       const totalRaw = settled.reduce((n, s) => n + s.bindings.length, 0);
-      const breakdown = settled.map((s) => `${s.plan.layer}:${s.bindings.length}`).join(', ');
+      const answered = settled.filter((s) => s.succeeded);
+      const unread = settled.filter((s) => !s.succeeded);
+      const breakdown = answered.map((s) => `${s.plan.layer}:${s.bindings.length}`).join(', ');
 
       // Info-level observability log per `dkg_memory_search` invocation.
       // Mirrors `packages/adapter-openclaw/src/DkgMemoryPlugin.ts:370-379` —
@@ -360,12 +371,15 @@ LIMIT ${cap}`;
       process.stderr.write(
         `[dkg-mcp] memory-search fired ` +
           `(limit=${cap}): project=${projectId ?? '∅'}, ` +
-          `layers=${plans.length}, raw_hits=${totalRaw} (${breakdown})\n`,
+          `layers=${plans.length}, raw_hits=${totalRaw} (${breakdown}), not_read=${unread.length}\n`,
       );
       const header =
-        `Memory search "${trimmed}" — ${top.length} hit(s) (${totalRaw} raw across ${plans.length} layers).\n` +
-        `searchedLayers: ${searchedLayers.join(', ')}\n` +
-        `breakdown: ${breakdown}`;
+        `Memory search "${trimmed}" — ${top.length} hit(s) (${totalRaw} raw across ${answered.length} layers).\n` +
+        `searchedLayers: ${answered.map((s) => s.plan.layer).join(', ')}\n` +
+        `breakdown: ${breakdown}` +
+        (unread.length === 0 ? '' :
+          `\nnotSearched: ${unread.map((s) => s.plan.layer).join(', ')}. These could not be read, so hits may be missing.` +
+          (unread.every((s) => s.notReady) ? ' They are not ready yet: ask again in a moment.' : ''));
 
       if (top.length === 0) return ok(header);
 

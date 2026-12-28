@@ -71,7 +71,7 @@ describe('KeyedPersistScheduler', () => {
     // a join approval awaits a subscription write from inside a membership
     // write, and a shared key would make that nesting wait on itself.
     const scheduler = build();
-    const nested = scheduler.enqueue('same', () => scheduler.enqueue('same', async () => undefined));
+    const nested = scheduler.enqueue('same', async () => { await scheduler.enqueue('same', async () => undefined); });
     expect(await settledWithin(nested)).toBe('pending');
   });
 
@@ -81,7 +81,7 @@ describe('KeyedPersistScheduler', () => {
     const failing = scheduler.enqueue('k', async () => { throw boom; }, { strict: true });
     const next = scheduler.enqueue('k', async () => undefined, { strict: true });
     await expect(failing).rejects.toBe(boom);
-    await expect(next).resolves.toBeUndefined();
+    await expect(next).resolves.toBe('applied');
     expect(scheduler.status()).toEqual({ closed: false, lanes: 0, active: 0, pending: 0 });
   });
 
@@ -91,7 +91,7 @@ describe('KeyedPersistScheduler', () => {
     const failing = scheduler.enqueue('k', () => { throw boom; }, { strict: true });
     const next = scheduler.enqueue('k', async () => undefined, { strict: true });
     await expect(failing).rejects.toBe(boom);
-    await expect(next).resolves.toBeUndefined();
+    await expect(next).resolves.toBe('applied');
   });
 
   it('reports lane, active and pending counts and clears hasLane when idle', async () => {
@@ -131,7 +131,7 @@ describe('KeyedPersistScheduler', () => {
     await active;
     await scheduler.closeAndDrain();
     scheduler.reopen();
-    await expect(scheduler.enqueue('again', async () => undefined)).resolves.toBeUndefined();
+    await expect(scheduler.enqueue('again', async () => undefined)).resolves.toBe('applied');
   });
 
   it('rejects past the lane and per-key pending bounds with the full error', async () => {

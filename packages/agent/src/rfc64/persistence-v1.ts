@@ -5,6 +5,7 @@ import {
   type Rfc64InventoryV1Foundation,
   type Rfc64InventoryV1OperationsV1,
   type Rfc64SwmAuthorInventoryOperationsV1,
+  type Rfc64SwmInventorySummaryOperationsV1,
 } from './inventory-v1/index.js';
 import {
   type Rfc64ControlObjectOperationsV1,
@@ -46,6 +47,8 @@ export interface Rfc64PersistenceV1 {
   readonly inventory: Rfc64InventoryV1OperationsV1;
   /** Feature-owned SWM-only live-set persistence capability. */
   readonly swmAuthorInventory: Rfc64SwmAuthorInventoryOperationsV1;
+  /** How full each signed share inventory is, read from its head alone. */
+  readonly swmInventorySummaries: Rfc64SwmInventorySummaryOperationsV1;
   /** Durable post-confirmation work that must survive catalog delivery failures. */
   readonly finalizedPrivatePlacementRepairs: Rfc64FinalizedPrivatePlacementRepairStoreV1;
   /** Signed inventory rows that committed shares admitted behind a closed authoring lane owe. */
@@ -70,6 +73,7 @@ class OwnedRfc64PersistenceV1 implements Rfc64PersistenceV1 {
   readonly #ownedOwedShareInventories: Rfc64OwedShareInventoryStoreV1;
   readonly inventory: Rfc64InventoryV1OperationsV1;
   readonly swmAuthorInventory: Rfc64SwmAuthorInventoryOperationsV1;
+  readonly swmInventorySummaries: Rfc64SwmInventorySummaryOperationsV1;
   readonly finalizedPrivatePlacementRepairs: Rfc64FinalizedPrivatePlacementRepairStoreV1;
   readonly owedShareInventories: Omit<Rfc64OwedShareInventoryStoreV1, 'close'>;
   readonly unregisteredAuthoritySeeds: Rfc64UnregisteredAuthoritySeedStoreV1;
@@ -97,6 +101,12 @@ class OwnedRfc64PersistenceV1 implements Rfc64PersistenceV1 {
       ownedInventory,
       () => this.requireOpen(),
     );
+    this.swmInventorySummaries = Object.freeze({
+      listSwmAuthorInventorySummariesV1: () => {
+        this.requireOpen();
+        return ownedInventory.listSwmAuthorInventorySummariesV1();
+      },
+    });
     this.finalizedPrivatePlacementRepairs = Object.freeze({
       readFailure: (repair: Rfc64FinalizedPrivatePlacementRepairV1) => {
         this.requireOpen();

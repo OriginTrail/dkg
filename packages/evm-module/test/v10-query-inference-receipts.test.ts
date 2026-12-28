@@ -195,7 +195,7 @@ describe('@integration Receipt batches of the query/inference pool', function ()
       expect(plain(await f.QIS.getEpochTotals(epoch))).to.deep.equal({
         totalServed: r,
         totalWeighted: score,
-        lambdaBps: await f.QIS.lambdaBps(),
+        lambdaBps: await f.Params.lambdaBps(),
       });
       expect(await f.QIS.budgetUsed(a, 0n)).to.equal(values[0]);
       expect(await f.QIS.budgetUsed(a, 1n)).to.equal(values[1]);
@@ -870,9 +870,12 @@ describe('@integration Receipt batches of the query/inference pool', function ()
         .withArgs(0n, 2n, Fault.DuplicateNonce);
     });
 
-    it('takes 1 to maxGroupsPerBatch groups and 1 to maxItemsPerBatch items, from QueryInferenceStorage', async () => {
-      await forward(f.QIS, 'setMaxGroupsPerBatch', [2n]);
-      await forward(f.QIS, 'setMaxItemsPerBatch', [4n]);
+    it('takes 1 to maxGroupsPerBatch groups and 1 to maxItemsPerBatch items, from ParametersStorage', async () => {
+      await forward(f.Params, 'setMaxGroupsPerBatch', [2n]);
+      await forward(f.Params, 'setMaxItemsPerBatch', [4n]);
+      // QueryInferenceStorage.batchState reports them too.
+      const [, , maxGroups, maxItems] = await f.QIS.batchState();
+      expect([maxGroups, maxItems]).to.deep.equal([2n, 4n]);
       const g = await items(a, 0, s1, 5);
       const group = (from: number, to: number): ReceiptGroup => ({
         subscriptionId: a,
@@ -913,7 +916,6 @@ describe('@integration Receipt batches of the query/inference pool', function ()
       ).deploy(await f.Hub.getAddress())) as unknown as QueryInferenceStorage;
       await fresh.waitForDeployment();
       await f.Hub.setContractAddress('QueryInferenceStorage', await fresh.getAddress());
-      await forward(fresh, 'initialize');
       await forward(f.QS, 'initialize');
       const now = await h.epochNow();
       await expect(h.submit(s1, [{ subscriptionId: a, budgetIndex: 0n, minCounted: 0n, items: g.items }]))

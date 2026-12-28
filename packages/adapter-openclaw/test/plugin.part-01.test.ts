@@ -163,8 +163,10 @@ describe("DkgNodePlugin", () => {
       // from the OUTCOME (parity with MCP) — not the requested flag — or it would send the
       // agent to publish an asset that never reached SWM.
       const { byName } = setupPluginWithFetch({
+        created: true,
         status: 'wm-sealed',
         sealed: true,
+        publishReady: false,
         errors: [{ phase: 'swm-share', error: 'shared memory write rejected' }],
       });
       const res = await byName.get('dkg_knowledge_asset_create')!.execute('tc', {
@@ -398,7 +400,7 @@ describe("DkgNodePlugin", () => {
     it('dkg_knowledge_asset_publish surfaces 409 VM_PUBLISH_PRECONDITION verbatim (finalize + share first)', async () => {
       const fetchMock = vi.fn(async () =>
         new Response(
-          JSON.stringify({ error: 'VM_PUBLISH_PRECONDITION', message: 'assertion is not finalized' }),
+          JSON.stringify({ code: 'VM_PUBLISH_PRECONDITION', error: 'assertion is not finalized' }),
           { status: 409, headers: { 'Content-Type': 'application/json' } },
         ),
       );
@@ -414,6 +416,7 @@ describe("DkgNodePlugin", () => {
       });
       expect(res.details?.error).toContain('409');
       expect(res.details?.error).toContain('VM_PUBLISH_PRECONDITION');
+      expect(res.details?.error).toContain('assertion is not finalized');
     });
 
 
@@ -515,7 +518,7 @@ describe("DkgNodePlugin", () => {
 
     it('dkg_knowledge_asset_publish treats "already registered" as success and still publishes', async () => {
       const { byName, calls } = setupPublishWithRoutedFetch({
-        register: () => new Response(JSON.stringify({ error: 'context graph already registered' }), { status: 400, headers: { 'Content-Type': 'application/json' } }),
+        register: () => new Response(JSON.stringify({ error: 'Context graph "ctx" is already registered on-chain (42)' }), { status: 409, headers: { 'Content-Type': 'application/json' } }),
       });
       const res = await byName.get('dkg_knowledge_asset_publish')!.execute('tc', {
         context_graph_id: 'ctx',
@@ -600,7 +603,7 @@ describe("DkgNodePlugin", () => {
     it('dkg_knowledge_asset_pull_from surfaces 409 WM_DRAFT_CONFLICT verbatim (dirty draft)', async () => {
       const fetchMock = vi.fn(async () =>
         new Response(
-          JSON.stringify({ error: 'WM_DRAFT_CONFLICT', message: 'an open draft already exists' }),
+          JSON.stringify({ code: 'WM_DRAFT_CONFLICT', error: 'A WM draft already exists for "notes"' }),
           { status: 409, headers: { 'Content-Type': 'application/json' } },
         ),
       );
@@ -617,6 +620,7 @@ describe("DkgNodePlugin", () => {
       });
       expect(res.details?.error).toContain('409');
       expect(res.details?.error).toContain('WM_DRAFT_CONFLICT');
+      expect(res.details?.error).toContain('A WM draft already exists');
     });
 
 

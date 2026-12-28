@@ -22,10 +22,13 @@ export interface KeyedPersistSchedulerOptions {
   readonly queueClosedError: () => Error;
 }
 
+/** Only `applied` confirms that this write physically completed. */
+export type PersistWriteOutcome = 'applied' | 'superseded';
+
 interface PendingWrite {
   strict: boolean;
   write: () => Promise<void>;
-  resolve: () => void;
+  resolve: (outcome: PersistWriteOutcome) => void;
   reject: (error: unknown) => void;
 }
 
@@ -56,8 +59,8 @@ function capitalize(text: string): string {
  *
  * Strict operations preserve FIFO order and receive explicit backpressure.
  * Adjacent background mutations coalesce to their latest write while the
- * displaced caller settles successfully: those callers are deliberately
- * best-effort, and only the final persisted state is meaningful.
+ * displaced caller receives `superseded`. Only `applied` confirms that the
+ * supplied write physically completed; strict writes can only return `applied`.
  *
  * A write that rejects settles only its own caller. The lane keeps draining,
  * so one failed write never stalls or poisons the next one for that key.
@@ -89,11 +92,13 @@ export class KeyedPersistScheduler {
     }
   }
 
+  enqueue(key: string, write: () => Promise<void>, options: { strict: true }): Promise<'applied'>;
+  enqueue(key: string, write: () => Promise<void>, options?: { strict?: boolean }): Promise<PersistWriteOutcome>;
   enqueue(
     key: string,
     write: () => Promise<void>,
     options: { strict?: boolean } = {},
-  ): Promise<void> {
+  ): Promise<PersistWriteOutcome> {
     if (this.closed) {
       return Promise.reject(this.queueClosedError());
     }
@@ -112,10 +117,10 @@ export class KeyedPersistScheduler {
     }
 
     const strict = options.strict === true;
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<PersistWriteOutcome>((resolve, reject) => {
       const tail = lane!.pending.at(-1);
       if (!strict && tail && !tail.strict) {
-        tail.resolve();
+        tail.resolve('superseded');
         lane!.pending[lane!.pending.length - 1] = { strict, write, resolve, reject };
       } else {
         if (lane!.pending.length >= this.maxPendingPerLane) {
@@ -166,7 +171,7 @@ export class KeyedPersistScheduler {
       const operation = lane.pending.shift()!;
       try {
         await operation.write();
-        operation.resolve();
+        operation.resolve('applied');
       } catch (error) {
         operation.reject(error);
       }

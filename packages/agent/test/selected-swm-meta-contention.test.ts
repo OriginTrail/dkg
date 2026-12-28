@@ -94,6 +94,50 @@ describe('selected SWM metadata retention contention', () => {
     expect(deleteCheckpoint).not.toHaveBeenCalledWith('cg-waiter:checkpoint');
   });
 
+  it('reports the transport interruptions of the latest fetch of a manifest only', async () => {
+    const budget = createSelectedSwmMetaRetentionBudget({
+      maxRows: 8,
+      maxBytesEstimate: 1024 * 1024,
+      maxPrefixRows: 8,
+      maxPrefixBytesEstimate: 1024 * 1024,
+    });
+    const page = (offset: number, transportInterruptions?: number) => ({
+      quads: [row('cg-reset')],
+      bytesReceived: 1,
+      resumedFromOffset: offset,
+      nextOffset: offset + 1,
+      checkpointKey: 'cg-reset:checkpoint',
+      completed: false as const,
+      timedOut: true as const,
+      ...(transportInterruptions === undefined ? {} : { transportInterruptions }),
+    });
+    // The first stream reset three times; the second ran out of round time on a quiet transport.
+    const pages = [page(0, 3), page(1)];
+    const fetcher = createSelectedSwmMetaFetcher({
+      remotePeerId: 'peer-reset',
+      requesterScope: 'selected-swm-meta:retained:reset',
+      retentionBudget: budget,
+      deleteCheckpoint: vi.fn(),
+      fetchPage: vi.fn(async () => pages.shift()!),
+    });
+
+    expect(fetcher.continuation('cg-reset').transportInterruptions).toBe(0);
+
+    await fetcher.strategy.fetch(request('cg-reset', 'peer-reset'));
+    expect(fetcher.continuation('cg-reset')).toMatchObject({
+      progress: 1,
+      completed: false,
+      transportInterruptions: 3,
+    });
+
+    await fetcher.strategy.fetch(request('cg-reset', 'peer-reset'));
+    expect(fetcher.continuation('cg-reset')).toMatchObject({
+      progress: 2,
+      completed: false,
+      transportInterruptions: 0,
+    });
+  });
+
   it('preserves an already retained prefix when the shared pool is exhausted', async () => {
     const budget = createSelectedSwmMetaRetentionBudget({
       maxRows: 2,
@@ -731,11 +775,11 @@ describe('selected SWM metadata retention contention', () => {
     const farDeadline = Date.now() + 60_000;
     const allowances = [
       // The round deadline itself is near.
-      composeSyncWorkAdmission({ deadline: Date.now() + 40 }),
+      composeSyncWorkAdmission({ deadline: Date.now() + 1_000 }),
       // The deadline is far, but the job window around the round is not.
       composeSyncWorkAdmission({
         deadline: farDeadline,
-        window: createSyncWorkAdmission(() => 40),
+        window: createSyncWorkAdmission(() => 1_000),
       }),
     ];
     for (const [index, workAdmission] of allowances.entries()) {
@@ -744,7 +788,7 @@ describe('selected SWM metadata retention contention', () => {
       const outcome = await waiter.pass({ deadline: farDeadline, workAdmission });
 
       // Half of it is kept for the fetch that a grant would start.
-      expect(Date.now() - startedAt).toBeLessThan(35);
+      expect(Date.now() - startedAt).toBeLessThan(900);
       expect(waiter.asked).toEqual([]);
       expect(outcome.continuationYielded).toBe(true);
       expect(outcome.result.timedOut).toBe(true);

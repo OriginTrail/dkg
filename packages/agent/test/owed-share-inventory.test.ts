@@ -192,6 +192,7 @@ describe('one attempt at an owed row', () => {
     [{ status: 'dormant', dormantReason: 'authority-transition' }, 'waiting'],
     [{ status: 'superseded', reason: 'missing-seal' }, 'superseded'],
     [{ status: 'superseded', reason: 'workspace-mismatch' }, 'superseded'],
+    [{ status: 'uncommitted' }, 'superseded'],
   ])('maps %j to %s', async (result, outcome) => {
     const { agent } = fakeAgent();
     agent.tryCommitRfc64SwmAuthorInventoryV1.mockResolvedValue(result);
@@ -417,7 +418,7 @@ describe('owed share inventory on a started agent', () => {
     } finally { release(); await owner.close(); vi.useRealTimers(); }
   }, 30_000);
 
-  it('recovers the exact shared version after reopening for editing and restarting behind a fence', async () => {
+  it.each([1, 2] as const)('recovers the exact shared version after reopening and restarting behind a fence (marker v%s)', async version => {
     const dataDir = await mkdtemp(join(tmpdir(), 'dkg-owed-share-inventory-'));
     tempDirs.push(dataDir);
     const author = await startAuthor('owed-share-author', dataDir, true);
@@ -435,7 +436,13 @@ describe('owed share inventory on a started agent', () => {
     // Only the durable owner is scheduled for this share.
     await author.awaitInFlightRfc64SwmInventoryObserversV1();
     expect(author.readRfc64SwmAuthorInventorySnapshotV1(scope)).toBeNull();
-    const owed = { version: 1, contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR,
+    if (version === 2) {
+      const queue = (author as any).rfc64PersistenceV1.owedShareInventories;
+      const [original] = queue.list();
+      await queue.put({ ...original, version: 2 });
+      await queue.delete(original);
+    }
+    const owed = { version, contextGraphId: CONTEXT_GRAPH_ID, subGraphName: null, authorAddress: AUTHOR,
       assertionCoordinate: seeded.assertionCoordinate, sealDigest, shareOperationId: seeded.shareOperationId };
     expect(markers(author)).toEqual([owed]);
     const sharedGraph = knowledgeAssetLayerGraphUri(CONTEXT_GRAPH_ID, MemoryLayer.SharedWorkingMemory,
@@ -600,25 +607,25 @@ describe('owed share inventory on a started agent', () => {
       });
     }, 60_000);
 
-  it('drops markers whose share has moved on without writing a row', async () => {
+  it.each([1, 2] as const)('drops stale markers without writing a row (v%s)', async version => {
     const dataDir = await mkdtemp(join(tmpdir(), 'dkg-owed-superseded-'));
     tempDirs.push(dataDir);
     const author = await startAuthor('owed-share-superseded', dataDir, false);
     const seeded = await seedDurableWorkspaceAssetV1(author, 'moved-on', 102n);
     const store = (author as any).rfc64PersistenceV1.owedShareInventories;
-    const replaced = { ...MARKER, assertionCoordinate: seeded.assertionCoordinate, shareOperationId: 'replaced-share',
+    const replaced = { ...MARKER, version, assertionCoordinate: seeded.assertionCoordinate, shareOperationId: 'replaced-share',
       sealDigest: computeCanonicalGraphScopedAuthorSealDigestV1(canonicalGraphScopedAuthorSealFromAssertionSealV1(seeded.seal)) };
-    const unsealed = { ...MARKER, assertionCoordinate: 'never-sealed', shareOperationId: 'unsealed-share' };
+    const unsealed = { ...MARKER, version, assertionCoordinate: 'never-sealed', shareOperationId: 'unsealed-share' };
     await store.put(replaced);
     await store.put(unsealed);
     const writer = vi.spyOn(author, 'tryCommitRfc64SwmAuthorInventoryV1');
     author.requestRfc64OwedShareInventoryDrainV1();
     await vi.waitFor(() => expect(markers(author)).toEqual([]), { timeout: 10_000 });
-    expect(writer).toHaveBeenCalledTimes(2);
+    expect(writer).toHaveBeenCalledTimes(version === 2 ? 3 : 2);
     const outcomes = await Promise.all(writer.mock.results.map(result => result.value));
     expect(outcomes).toEqual(expect.arrayContaining([
       { status: 'superseded', reason: 'missing-seal' },
-      { status: 'superseded', reason: 'workspace-mismatch' },
+      { status: 'uncommitted' },
     ]));
     for (const marker of [replaced, unsealed]) {
       await expect(author.commitRfc64SwmAuthorInventoryV1({ ...marker, lifecycleAgentAddress: AUTHOR }))

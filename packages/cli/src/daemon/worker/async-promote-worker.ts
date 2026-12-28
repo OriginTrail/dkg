@@ -1,10 +1,9 @@
-import { createPromoteExecutionAuthority } from './promote-execution-authority.js';
+import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
 import { executePromoteRequest } from './execute-promote-request.js';
 /**
  * Durable queue worker: claim, prepare immutable recovery, execute, persist outcome.
  * Shutdown leaves running leases for recovery; ambiguous legacy attempts stay parked.
  */
-
 import type {
   DKGAgent,
 } from '@origintrail-official/dkg-agent';
@@ -13,8 +12,8 @@ import {
   StoreSchedulerBusyError,
 } from '@origintrail-official/dkg-storage';
 import {
-  PromoteJobLeaseError, PromoteAdmissionUncertainError, jobFailureText,
-  type AsyncPromoteQueue,
+  PromoteJobLeaseError, PromoteAdmissionUncertainError, jobFailureText, storageShortageCode,
+  type AsyncPromoteQueue, type PromoteInspectionObserver,
   type PromoteAttemptError,
   type PromoteJob,
   type PromoteRequest, type PromoteExecutionAuthority,
@@ -342,7 +341,8 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
   async function recordPromotionFailure(err: unknown, promoteStarted: boolean): Promise<PromoteJobRunResult<T>> {
     throwIfShutdownInterrupted();
     const classified = classifyPromoteError(err, { boundRecovery: job.request.recoveryBinding !== undefined });
-    const message = err instanceof Error ? err.message : String(err);
+    const message = formatPromoteMessage(err);
+    const causeCode = storageShortageCode(err);
     logPromoteAttemptFailure({ job, err, message, classified, promoteStarted, log });
     // Persist the producer-owned diagnostic code (closed set) so the
     // post-commit recovery sweep can key on it without parsing prose.
@@ -355,6 +355,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
       ...('noEffectProof' in classified ? {noEffectProof: classified.noEffectProof} : {}),
       // Which authority prerequisite a retryable attempt waited for, shown by the job view.
       ...promoteAttemptAuthorityReason(err, classified),
+      ...(causeCode === undefined ? {} : { causeCode }),
     };
     try {
       const bookkeepingDeadlineAt = now() + Math.max(0, bookkeepingRetryBudgetMs);
@@ -378,7 +379,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
     let completedResult: T | undefined;
     if (args.prepareJob) {
       try {
-        const prepared = await args.prepareJob(job, createPromoteExecutionAuthority(queue, job.jobId, claimToken, now, throwIfShutdownInterrupted));
+        const prepared = await args.prepareJob(job, queue.createExecutionAuthority(job.jobId, claimToken, throwIfShutdownInterrupted));
         job = prepared.job;
         completedResult = prepared.completedResult;
         throwIfShutdownInterrupted();
@@ -408,7 +409,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
     let result: T;
     try {
       result = completedResult ?? await runPromote(job.request, job.request.recoveryBinding
-        ? createPromoteExecutionAuthority(queue, job.jobId, claimToken, now, throwIfShutdownInterrupted) : undefined);
+        ? queue.createExecutionAuthority(job.jobId, claimToken, throwIfShutdownInterrupted) : undefined);
     } catch (err: unknown) {
       return await recordPromotionFailure(err, true);
     }
@@ -417,16 +418,17 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
     // an uncertain outer marker write. Bound jobs retain their immutable owner.
     const bookkeepingDeadlineAt = now() + Math.max(0, bookkeepingRetryBudgetMs);
     try {
-      await persistWithRecovery('record swmInserted', bookkeepingDeadlineAt, () =>
-        queue.recordCommitMarker(job.jobId, claimToken, 'swmInserted'),
-      );
-      await persistWithRecovery('record success', bookkeepingDeadlineAt, () =>
-        queue.succeed(job.jobId, claimToken, {
-          promotedCount: result.promotedCount,
-          succeededAt: now(),
-          ...(job.request.agentAddress && result.shareEvidence ? { shareEvidence: result.shareEvidence } : {}),
-        }),
-      );
+      const proof = job.request.agentAddress ? result.shareEvidence : undefined;
+      if (job.request.recoveryBinding && proof && queue.succeedWithShareEvidence) {
+        const complete = queue.succeedWithShareEvidence.bind(queue);
+        await persistWithRecovery('record proven share success', bookkeepingDeadlineAt, () =>
+          complete(job.jobId, claimToken, { promotedCount: result.promotedCount, succeededAt: now(), shareEvidence: proof }));
+      } else {
+        await persistWithRecovery('record swmInserted', bookkeepingDeadlineAt, () =>
+          queue.recordCommitMarker(job.jobId, claimToken, 'swmInserted'));
+        await persistWithRecovery('record success', bookkeepingDeadlineAt, () =>
+          queue.succeed(job.jobId, claimToken, { promotedCount: result.promotedCount, succeededAt: now(), ...(proof && { shareEvidence: proof }) }));
+      }
     } catch (bookkeepingErr: unknown) {
       if (bookkeepingErr instanceof PromoteWorkerShutdownError) throw bookkeepingErr;
       const message =
@@ -437,9 +439,8 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
         `PARTIAL-PROMOTE-AMBIGUITY: jobId=${job.jobId} ` +
           `assertion.promote() returned successfully (promotedCount=${result.promotedCount}) ` +
           `but post-promote bookkeeping failed: ${message}. ` +
-          `Leaving job in 'running' state; recoverOnStartup() will pick this up ` +
-          `on next boot as abandoned partial promote. ` +
-          `Operator action: inspect SWM/VM for the assertion before any /recover.`,
+          `Inspect the durable job and SWM evidence before any /recover. ` +
+          `A lost acknowledgment can leave a committed success; a still-running job retains its lease recovery path.`,
       );
       return {
         outcome: 'partial_promote_ambiguity', result, cause: bookkeepingErr,
@@ -502,6 +503,10 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   const postCommitRecoveryIntervalMs = Math.max(0, config.postCommitRecoveryIntervalMs ?? 30_000);
   const now = config.now ?? (() => Date.now());
   const log = normalizePromoteWorkerLogger(config.log);
+  // The tracker isolates sink failures and retries undelivered alerts on the next scan.
+  const inspectionSink = config.log ?? defaultPromoteWorkerLogger;
+  const inspect: PromoteInspectionObserver = (record, source) =>
+    inspectionSink(`${source}: manual inspection required ${JSON.stringify(record)}`);
   const workerIdPrefix = config.workerIdPrefix ?? `daemon-${process.pid}`;
   const slots: WorkerSlot[] = Array.from({ length: concurrency }, (_, i) => ({
     workerId: `${workerIdPrefix}-slot-${i}`,
@@ -555,7 +560,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     const run = (async () => {
       if (shuttingDown) return;
       try {
-        const events = await config.agent.promoteQueue.recoverPostCommitFailures();
+        const events = await config.agent.promoteQueue.recoverPostCommitFailures(inspect);
         for (const event of events) {
           if (event.action === 'requeued') counters.postCommitRequeued += 1;
           else counters.postCommitExhausted += 1;
@@ -605,7 +610,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     if (!claimFailureBackoff.isDue()) return false;
     let claimed: PromoteJob | null;
     try {
-      claimed = await asyncAdmissionUsage.timeShareClaim(() => config.agent.promoteQueue.claimNext(slot.workerId));
+      claimed = await asyncAdmissionUsage.timeShareClaim(() => config.agent.promoteQueue.claimNext(slot.workerId, inspect));
       claimFailureBackoff.reset();
       clearClaimRetryTimer();
     } catch (err: unknown) {
@@ -772,12 +777,10 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
       claimFailureBackoff.reset();
       let recovering = true;
       try {
-        const summary = await config.agent.promoteQueue.recoverOnStartup();
+        const summary = await config.agent.promoteQueue.recoverOnStartup(inspect);
         recovering = false;
         if (summary.reclaimed > 0 || summary.abandoned > 0) {
-          log(
-            `recoverOnStartup: reclaimed=${summary.reclaimed} abandoned=${summary.abandoned}`,
-          );
+          log(`recoverOnStartup: reclaimed=${summary.reclaimed} abandoned=${summary.abandoned}`);
         }
         await runPostCommitRecoverySweep('startup');
         if (shuttingDown) {

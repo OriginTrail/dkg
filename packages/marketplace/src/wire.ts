@@ -225,6 +225,8 @@ export const SERVE_ERRORS = {
   UpstreamError: true,
   /** The seller could not check or serve the call now: a chain read or its ledger failed. */
   Unavailable: true,
+  /** A call service's output is over the limits its offer states: nothing was served. Sent only for a call service's calls. */
+  ResultTooLarge: false,
 } as const satisfies Record<string, boolean>;
 
 export type ServeErrorCode = keyof typeof SERVE_ERRORS;
@@ -521,6 +523,20 @@ export function serveResultFromWire(raw: unknown): ServeResult {
   return { ...answer, ...(finish ? { finish_reason: finish } : {}) };
 }
 
+/**
+ * A seller's answer to `serve`, as far as every kind of call reads it: an object that says whether it is ok, and, when
+ * not, a refusal with a code of `SERVE_ERRORS`, returned. `undefined` for an answer that says it is ok.
+ */
+export function refusalFromWire(raw: unknown): ServeRefusal | undefined {
+  if (!isRecord(raw) || typeof raw.ok !== 'boolean') throw new WireError('an answer must be an object that says whether it is ok');
+  if (raw.ok) return undefined;
+  if (typeof raw.code !== 'string' || !Object.hasOwn(SERVE_ERRORS, raw.code) || typeof raw.retry !== 'boolean') {
+    throw new WireError('a refusal must have a known code and say whether to retry');
+  }
+  if (raw.message !== undefined && typeof raw.message !== 'string') throw new WireError('a refusal message must be text');
+  return { ok: false, code: raw.code as ServeErrorCode, retry: raw.retry, ...(raw.message === undefined ? {} : { message: raw.message }) };
+}
+
 /** A served call's usage, or `undefined` when it has none that reads as one: it is not signed. */
 export function serveUsageFromWire(raw: unknown): ServeUsage | undefined {
   if (!isRecord(raw)) return undefined;
@@ -536,12 +552,18 @@ export function quoteRequestFromWire(raw: unknown): QuoteRequest {
   return { services: raw.services.map((s, i) => bytes32(s, `services[${i}]`)) };
 }
 
-export function serveRequestFromWire(raw: unknown): { request: ServiceRequest; signature: string; body: InferenceBody } {
+/** A `serve` message's request and signature, decoded, and its body as it came: its service's kind reads it. */
+export function serveEnvelopeFromWire(raw: unknown): { request: ServiceRequest; signature: string; body: unknown } {
   if (!isRecord(raw)) throw new WireError('serve must be an object');
   if (typeof raw.signature !== 'string' || !ethers.isHexString(raw.signature, 64)) {
     throw new WireError('signature must be 64 bytes of hex (EIP-2098)');
   }
-  return { request: requestFromWire(raw.request), signature: raw.signature.toLowerCase(), body: inferenceBodyFromWire(raw.body) };
+  return { request: requestFromWire(raw.request), signature: raw.signature.toLowerCase(), body: raw.body };
+}
+
+export function serveRequestFromWire(raw: unknown): { request: ServiceRequest; signature: string; body: InferenceBody } {
+  const envelope = serveEnvelopeFromWire(raw);
+  return { ...envelope, body: inferenceBodyFromWire(envelope.body) };
 }
 
 /** A seller's answer to `quote`: its identity, the epoch, and at most `quoteServices` offers, each whole. */
@@ -573,19 +595,37 @@ export function quoteResponseFromWire(raw: unknown): QuoteResponse {
  * buyer's checks of it.
  */
 export function serveResponseFromWire(raw: unknown): ServeResponseReceived {
-  if (!isRecord(raw) || typeof raw.ok !== 'boolean') throw new WireError('an answer must be an object that says whether it is ok');
-  if (!raw.ok) {
-    if (typeof raw.code !== 'string' || !Object.hasOwn(SERVE_ERRORS, raw.code) || typeof raw.retry !== 'boolean') {
-      throw new WireError('a refusal must have a known code and say whether to retry');
-    }
-    if (raw.message !== undefined && typeof raw.message !== 'string') throw new WireError('a refusal message must be text');
-    return { ok: false, code: raw.code as ServeErrorCode, retry: raw.retry, ...(raw.message === undefined ? {} : { message: raw.message }) };
-  }
-  const result = serveResultFromWire(raw.result);
-  if (typeof raw.receiptSignature !== 'string') throw new WireError('receiptSignature must be text');
-  const usage = serveUsageFromWire(raw.usage);
+  const refused = refusalFromWire(raw);
+  if (refused) return refused;
+  const r = raw as Record<string, unknown>;
+  const result = serveResultFromWire(r.result);
+  if (typeof r.receiptSignature !== 'string') throw new WireError('receiptSignature must be text');
+  const usage = serveUsageFromWire(r.usage);
   return {
-    ok: true, result, receipt: raw.receipt, receiptSignature: raw.receiptSignature, budgetIndex: count(raw.budgetIndex, 'budgetIndex'),
+    ok: true, result, receipt: r.receipt, receiptSignature: r.receiptSignature, budgetIndex: count(r.budgetIndex, 'budgetIndex'),
     ...(usage ? { usage } : {}),
   };
+}
+
+/**
+ * A seller's answer to a call to a call service: a refusal (`refusalFromWire`), or its result, `{ kind: "call",
+ * output }`, a receipt signature and the budget's index, with the receipt left as it came, for the buyer's checks.
+ * The output's own checks are its kind's (calls.ts).
+ */
+export function callResponseFromWire(raw: unknown): ServeRefusal | (Omit<ServeAnswerReceived, 'result' | 'usage'> & { result: { kind: 'call'; output: unknown } }) {
+  const refused = refusalFromWire(raw);
+  if (refused) return refused;
+  const r = raw as Record<string, unknown>;
+  if (!isRecord(r.result) || r.result.kind !== 'call' || !Object.hasOwn(r.result, 'output')) throw new WireError('result must be a call\'s output');
+  if (typeof r.receiptSignature !== 'string') throw new WireError('receiptSignature must be text');
+  return {
+    ok: true, result: { kind: 'call', output: r.result.output }, receipt: r.receipt, receiptSignature: r.receiptSignature,
+    budgetIndex: count(r.budgetIndex, 'budgetIndex'),
+  };
+}
+
+/** A call to a call service, as its `serve` body carries it: its inputs, which its kind checks (calls.ts). */
+export function callBodyFromWire(raw: unknown): { inputs: unknown } {
+  if (!isRecord(raw)) throw new WireError('a call\'s body must be an object with its inputs');
+  return { inputs: raw.inputs };
 }

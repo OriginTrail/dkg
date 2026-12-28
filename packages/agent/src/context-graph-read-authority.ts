@@ -20,6 +20,7 @@ import type {
   ContextGraphFinalizedAbsenceDetailCode,
   RegisteredContextGraphAuthority,
 } from './registered-context-graph-authority.js';
+import type { OwnerSearchMiss } from './rfc64-seed-owner-search.js';
 
 export {
   contextGraphReadAuthorityDependencyOf,
@@ -60,6 +61,8 @@ export interface UnavailableContextGraphReadAuthorityDecision extends ContextGra
   dependency: ContextGraphReadAuthorityDependency;
   /** The registered authority's classified detail, where it names one; for diagnostics only. */
   detailCode?: ContextGraphFinalizedAbsenceDetailCode;
+  /** What came of looking for the node of the graph's owner, when a subscribe did so. */
+  ownerSearch?: OwnerSearchMiss;
 }
 
 export type ContextGraphReadAuthorityDecision =

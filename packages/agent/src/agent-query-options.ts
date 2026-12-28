@@ -3,12 +3,13 @@ import type {
   GetView,
   TrustLevel,
   OperationContext,
+  ViewQuerySemantics,
 } from "@origintrail-official/dkg-core";
 import type { PublicSnapshotMode } from "./public-snapshot-evidence.js";
 export interface AgentQueryOptions {
   contextGraphId?: string;
   accessDenied?: "empty" | "error";
-  /** Require routing to preserve every selected graph. */
+  /** @deprecated No effect: a query always reads every graph selected for it, or is refused. */
   requireCompleteGraphScope?: boolean;
   redactQuery?: boolean;
   maxResponseBytes?: number;
@@ -32,9 +33,10 @@ export interface AgentQueryOptions {
    * Opt-in: allow the scoped query to reference the context graph's own
    * `_private` partition (excluded from the scope guard's allow-set by
    * default). Used by the EPCIS events query, whose SPARQL always names
-   * `<cg>/_private`. Does not widen access for other callers.
+   * `<cg>/_private`. Does not widen access for other callers. `'root-graph'`
+   * leaves out the private graphs of single assets.
    */
-  includePrivate?: boolean;
+  includePrivate?: boolean | 'root-graph';
   /** Cancel the underlying store request when the outer caller disconnects. */
   signal?: AbortSignal;
   /** Store admission lane used by the query engine. */
@@ -43,6 +45,8 @@ export interface AgentQueryOptions {
   source?: string;
   operationCtx?: OperationContext;
   view?: GetView;
+  /** How a view query matches its patterns; the node's default for the context graph when absent. */
+  semantics?: ViewQuerySemantics;
   agentAddress?: string;
   verifiedGraph?: string;
   assertionName?: string;

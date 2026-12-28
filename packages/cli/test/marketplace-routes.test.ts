@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
-import { ChainRpcTransportError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { ChainRpcTransportError, HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { AccessKeys, Buyer, BuyerStore, Gateway, Router, Seller, parsePlan, signServiceOffer } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
@@ -88,7 +88,7 @@ describe('the gateway routes', () => {
 
   beforeEach(async () => {
     gateway = new Gateway({
-      chain, buyerWallet: SIGNER.address, store: buyer!.store, keys: new AccessKeys(dir), dir,
+      chain, buyerWallet: SIGNER.address, store: buyer!.store, keys: new AccessKeys(dir),
       router: new Router({ chain, offers: async () => [], quote: async () => { throw new Error('no sellers'); } }),
       send: async () => { throw new Error('no sellers'); },
     });
@@ -169,7 +169,7 @@ describe('the catalog routes', () => {
       peerId: 'seller-peer', pricePerUnit: 10n, priceEpoch: epoch, validUntilEpoch: epoch + 12, withdrawn: false, signedAt: 1,
     })];
     gateway = new Gateway({
-      chain, buyerWallet: SIGNER.address, store: buyer!.store, keys: new AccessKeys(dir), dir,
+      chain, buyerWallet: SIGNER.address, store: buyer!.store, keys: new AccessKeys(dir),
       router: new Router({ chain, offers: async () => offers, quote: async () => { throw new Error('no sellers'); } }),
       send: async () => { throw new Error('no sellers'); },
     });
@@ -206,8 +206,8 @@ describe('the catalog routes', () => {
       epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
       budgets: [{ serviceId: A, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }],
     });
-    vi.spyOn(gateway!, 'heldValue').mockReturnValue(7n);
-    expect((await api('GET', '/api/marketplace/subscriptions?epoch=current')).body.subscriptions[0].budgets[0]).toMatchObject({ held: '7', left: String(10n ** 6n) });
+    vi.spyOn(gateway!, 'budgetExposure').mockReturnValue({ held: 7n, reserved: 3n });
+    expect((await api('GET', '/api/marketplace/subscriptions?epoch=current')).body.subscriptions[0].budgets[0]).toMatchObject({ held: '7', heldReserved: '3', heldReservedTrac: '0.000000000000000003', left: String(10n ** 6n) });
     gateway = undefined;
     expect((await api('GET', '/api/marketplace/subscriptions?epoch=current')).body.subscriptions[0].budgets[0]).toMatchObject({ held: '0' });
   });
@@ -222,6 +222,38 @@ describe('the catalog routes', () => {
     expect(refused.fx).toEqual({ tracUsd: null, source: 'none', asOf: null });
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/tracUsd .*no USD/));
     await refused.stop();
+  });
+
+  it("give the buyer's automatic top-ups the gateway's calls once the gateway has looked which landed", async () => {
+    const { epoch } = await chain.getEpochTimes();
+    await chain.approveServiceSubscriptionsWallet(10n ** 24n);
+    await chain.fundFromWallet({
+      epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
+      budgets: [{ serviceId: A, serviceClass: 1, value: 10n * TRAC, maxPricePerUnit: 1000n }],
+    });
+    expect((await api('PUT', '/api/marketplace/plan', plan)).status).toBe(200);
+    // Without the node's calls, the buyer cannot tell when a budget runs low: the plan shows no top-ups.
+    expect((await api('GET', '/api/marketplace/plan')).body).not.toHaveProperty('topUps');
+    const agentStub = { sendMarketplaceMessage: vi.fn(), subscribeToContextGraph: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
+    // The gateway's first tick waits: until it has looked which calls landed, the buyer has none of them.
+    let release!: () => void;
+    const first = vi.spyOn(Gateway.prototype, 'tick').mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    const started = await startMarketplaceGateway({ config: { marketplace: {} }, agent: agentStub, buyer: buyer!, dataDir: dir, log: vi.fn() });
+    expect(first).toHaveBeenCalledTimes(1);
+    expect((await api('GET', '/api/marketplace/plan')).body).not.toHaveProperty('topUps');
+    first.mockRestore();
+    release();
+    await started.tick();
+    await started.looked;
+    expect((await api('GET', '/api/marketplace/plan')).body).toMatchObject({
+      topUps: { epoch, services: [{ serviceId: A, own: String(10n * TRAC), toppedUp: '0', limit: String(10n * TRAC) }] },
+    });
+    // Before it decides a top-up, the buyer has the gateway look again which calls landed.
+    const look = vi.spyOn(Gateway.prototype, 'look');
+    await buyer!.tick();
+    expect(look).toHaveBeenCalledTimes(1);
+    look.mockRestore();
+    await started.stop();
   });
 });
 
@@ -255,10 +287,22 @@ describe('the seller routes', () => {
     expect(await api('POST', '/api/marketplace/seller/land', {})).toMatchObject({ status: 200, body: { batches: [], stopped: 'nothing-ready' } });
     const price = `/api/marketplace/seller/offerings/${SERVICE}/price`;
     expect(await api('PUT', price, { price: '25' }, agent)).toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
-    expect(await api('PUT', price, { price: '25' })).toMatchObject({ status: 200, body: { serviceId: SERVICE, price: '10', nextPrice: '25' } });
-    for (const bad of [{ price: '0' }, { price: 25 }, {}]) expect(await api('PUT', price, bad)).toMatchObject({ status: 400, body: { code: 'InvalidRequest' } });
+    expect(await api('PUT', price, { price: '25' })).toMatchObject({ status: 200, body: { serviceId: SERVICE, price: '10', nextPrice: '25', standing: true } });
+    for (const bad of [{ price: '0' }, { price: 25 }, { price: '25', standing: 'false' }, {}]) expect(await api('PUT', price, bad)).toMatchObject({ status: 400, body: { code: 'InvalidRequest' } });
     expect(await api('PUT', `/api/marketplace/seller/offerings/0x${'99'.repeat(32)}/price`, { price: '5' })).toMatchObject({ status: 404, body: { code: 'ServiceNotFound' } });
     expect((await api('GET', '/api/marketplace/seller/elsewhere')).status).toBe(404);
+  });
+
+  it('keeps an explicit one-epoch price separate from the standing price', async () => {
+    const price = `/api/marketplace/seller/offerings/${SERVICE}/price`;
+    await api('PUT', price, { price: '25', standing: true });
+    mock.__advanceEpoch();
+    expect(await api('PUT', price, { price: '30', standing: false })).toMatchObject({
+      status: 200, body: { price: '25', nextPrice: '30', nextPriceSource: 'set', standing: false },
+    });
+    expect((await api('GET', '/api/marketplace/seller')).body.offerings).toMatchObject([{ nextPrice: '30', standing: false }]);
+    mock.__advanceEpoch();
+    expect((await api('GET', '/api/marketplace/seller')).body.offerings).toMatchObject([{ price: '30', nextPrice: '25', standing: true }]);
   });
 
   it('refuse a next price with 409 once its epoch has started, and keep the price that epoch froze', async () => {
@@ -302,8 +346,11 @@ describe('the marketplace routes', () => {
 
   it('keep the standing plan', async () => {
     expect(await api('GET', '/api/marketplace/plan')).toMatchObject({ status: 404, body: { code: 'PlanNotFound', retryable: false } });
+    // Saved as one plan decision, after any change or tick under way.
+    const decisions = vi.spyOn(buyer!, 'planDecision');
     const put = await api('PUT', '/api/marketplace/plan', plan);
     expect(put).toMatchObject({ status: 200, body: { renew: true, renewUntilEpoch: 3, next: { epoch: 1 } } });
+    expect(decisions).toHaveBeenCalledTimes(1);
     // The same plan; the next renewal's time is the chain's now, read again.
     expect({ ...(await api('GET', '/api/marketplace/plan')).body, next: undefined }).toEqual({ ...put.body, next: undefined });
     expect(await api('PUT', '/api/marketplace/plan', { ...plan, renewUntilEpoch: undefined }))
@@ -390,7 +437,7 @@ describe('the marketplace routes', () => {
     const times = vi.spyOn(chain, 'getEpochTimes');
     times.mockRejectedValueOnce(new ChainRpcTransportError('RPC_TIMEOUT', 'timed out after 30000ms'));
     expect(await api('GET', '/api/marketplace/subscriptions')).toMatchObject({ status: 504, body: { code: 'TIMEOUT', retryable: true } });
-    times.mockRejectedValueOnce(Object.assign(new Error('Contract "Chronos" not found in Hub'), { name: 'HubContractNotFoundError' }));
+    times.mockRejectedValueOnce(new HubContractNotFoundError('Chronos', '0x0000000000000000000000000000000000000001'));
     expect(await api('GET', '/api/marketplace/subscriptions')).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
     times.mockRejectedValueOnce(new Error('call failed at https://rpc.example/key'));
     const failed = await api('GET', '/api/marketplace/subscriptions');
@@ -442,6 +489,23 @@ describe('the marketplace routes', () => {
       chain.listBuyerAccounts = listBuyerAccounts;
     }
   });
+
+  it.each([
+    ['a plain error', (message: string) => new Error(message)],
+    ['the chain client\'s own error', (message: string) => new ChainRpcTransportError('RPC_ENDPOINTS_EXHAUSTED', message)],
+  ])('answer an account-list read that fails at once in the same way, instead of failing: %s', async (_name, error) => {
+    const listBuyerAccounts = chain.listBuyerAccounts.bind(chain);
+    chain.listBuyerAccounts = () => Promise.reject(error('RPC_ENDPOINTS_EXHAUSTED: every endpoint failed (https://rpc.example/v2/PRIVATE_KEY_123)'));
+    try {
+      for (const path of ['/api/marketplace/funding', '/api/marketplace/accounts']) {
+        const { status, body } = await api('GET', path);
+        expect(status).toBe(200);
+        expect(body).toMatchObject({ accounts: [], accountsPending: true, accountsError: 'RPC_ENDPOINTS_EXHAUSTED: every endpoint failed ([rpc])' });
+      }
+    } finally {
+      chain.listBuyerAccounts = listBuyerAccounts;
+    }
+  });
 });
 
 describe("the daemon's buyer at boot", () => {
@@ -475,14 +539,17 @@ describe("the daemon's buyer at boot", () => {
 });
 
 describe('the Marketplace Context Graph at boot', () => {
+  type SavedRow = { subscribed: boolean; onChainId?: string };
   /** A node whose admission reads answer `answers` in turn, as the subscribe route reads them. */
   const nodeAnswering = (...answers: Array<{ outcome: string; onChainId?: bigint }>) => ({
     findLocalAgentForContextGraph: async () => undefined,
     listLocalAgents: () => [],
     getDefaultAgentAddress: () => OTHER,
     resolveContextGraphSubscriptionBootstrapAuthority: vi.fn(async () => answers.shift() ?? { outcome: 'unavailable' }),
-    subscribeToContextGraph: vi.fn(),
+    getSubscribedContextGraphs: vi.fn(() => new Map<string, SavedRow>()),
+    subscribeToContextGraph: vi.fn((_graph: string, _options: { onChainId?: string }): void => undefined),
     reconcileRfc64CatalogResponsibilityV1: vi.fn(async () => undefined),
+    requestVmReconcilePassAfterSubscribe: vi.fn((_graph: string) => true),
   });
   afterEach(() => { vi.useRealTimers(); });
 
@@ -504,6 +571,51 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(onAdmitted).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(3_600_000);
     expect(node.resolveContextGraphSubscriptionBootstrapAuthority).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    { name: 'a new subscription', saved: [] },
+    { name: 'a saved one that was not active', saved: [['graph', { subscribed: false }]] as const },
+  ])('asks once for the offers already published, after $name, and not for one the node held before', async ({ saved }) => {
+    vi.useFakeTimers();
+    const admitted = { outcome: 'allowed', onChainId: 7n };
+    const held = new Map<string, SavedRow>(saved);
+    const node = nodeAnswering(admitted, admitted, admitted);
+    node.getSubscribedContextGraphs.mockReturnValue(held);
+    node.subscribeToContextGraph.mockImplementation((graph, { onChainId }) => { held.set(graph, { subscribed: true, onChainId }); });
+    const asked: Array<[string, SavedRow | undefined]> = [];
+    node.requestVmReconcilePassAfterSubscribe.mockImplementation((graph) => { asked.push([graph, held.get(graph)]); return true; });
+    // The first attempt ends after it subscribed; the next one completes it, once its catalog refresh ends.
+    let endRefresh!: () => void;
+    node.reconcileRfc64CatalogResponsibilityV1
+      .mockRejectedValueOnce(new Error('the store is busy'))
+      .mockImplementationOnce(() => new Promise<undefined>((resolve) => { endRefresh = () => resolve(undefined); }));
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(node.subscribeToContextGraph).toHaveBeenCalledTimes(1);
+    expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(node.reconcileRfc64CatalogResponsibilityV1).toHaveBeenCalledTimes(2);
+    expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
+    endRefresh();
+    await vi.advanceTimersByTimeAsync(0);
+    // The pass reads the graph's assets by its number on the chain, so the retry must have kept it.
+    expect(asked).toEqual([['graph', { subscribed: true, onChainId: '7' }]]);
+
+    // The node's next start: the subscription is restored before the marketplace runs.
+    const onAdmitted = vi.fn();
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph', { onAdmitted });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onAdmitted).toHaveBeenCalledTimes(1);
+    expect(node.requestVmReconcilePassAfterSubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for them at once when its first attempt succeeds', async () => {
+    vi.useFakeTimers();
+    const node = nodeAnswering({ outcome: 'allowed', onChainId: 7n });
+    subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(node.requestVmReconcilePassAfterSubscribe.mock.calls).toEqual([['graph']]);
   });
 
   it('subscribes to no graph that refuses the node, and asks no more once stopped', async () => {
@@ -528,13 +640,19 @@ describe('the Marketplace Context Graph at boot', () => {
     const quads = [{ subject: 'urn:test:offer', predicate: 'urn:test:p', object: '"1"', graph: '' }];
     const steps: string[] = [];
     let state: string | undefined;
+    let expired = false;
     let status = 'confirmed';
+    let confirmedBefore = false;
+    let vmCurrentAssertion: string | undefined;
     const step = (name: string) => vi.fn(async (...args: unknown[]) => { steps.push(`${name}${args[2] === 'swm' || args[2] === 'vm' ? `:${args[2]}` : ''}`); });
     const node = {
       assertion: {
-        history: vi.fn(async () => (state === undefined ? null : { state })),
-        pullFrom: step('pullFrom'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
+        history: vi.fn(async () => (state === undefined ? null : { state, reservedUal: 'did:dkg:test/offer-a', vmCurrentAssertion })),
+        releaseExpiredShare: vi.fn(async () => { if (expired) state = 'discarded'; return expired; }),
+        pullFrom: step('pullFrom'), reopenEmpty: step('reopenEmpty'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
       },
+      finishConfirmedPublish: vi.fn(async () => confirmedBefore),
+      settleOpenPublish: vi.fn(async () => false),
       publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };
@@ -554,12 +672,38 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(published).toEqual({
       undefined: ['create', 'write', 'promote'],
       promoted: ['pullFrom:swm', 'discard', 'create', 'write', 'promote'],
-      published: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
-      finalized: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
+      published: ['reopenEmpty', 'discard', 'create', 'write', 'promote'],
+      finalized: ['reopenEmpty', 'discard', 'create', 'write', 'promote'],
       created: ['discard', 'create', 'write', 'promote'],
       discarded: ['create', 'write', 'promote'],
     });
+    // Shared, but the chain confirmed that version: reopened like a published one.
+    [state, confirmedBefore, steps.length] = ['promoted', true, 0];
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
+    expect(node.finishConfirmedPublish).toHaveBeenLastCalledWith('graph', 'offer-a');
+    // Shared, and its open transaction is recorded now: the asset is read again, and reopened like a published one.
+    [confirmedBefore, steps.length] = [false, 0];
+    node.settleOpenPublish.mockImplementationOnce(async () => { state = 'published'; return true; });
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
+    expect(node.settleOpenPublish).toHaveBeenLastCalledWith('did:dkg:test/offer-a');
+    // Still open: the offer keeps its content, also when that is a renewal of a published version.
+    steps.length = 0;
+    node.settleOpenPublish.mockRejectedValue(Object.assign(new Error('not confirmed yet'), { code: 'RPC_TIMEOUT' }));
+    for (vmCurrentAssertion of [undefined, 'ab'.repeat(32)]) {
+      state = 'promoted';
+      await expect(assets.publish('offer-a', quads)).rejects.toMatchObject({ code: 'RPC_TIMEOUT' });
+    }
+    expect(steps).toEqual([]);
+    node.settleOpenPublish.mockResolvedValue(false);
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
+    // An offer whose share has expired is written like one that was never shared.
+    [state, expired] = ['promoted', true];
+    steps.length = 0;
+    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+    expect(steps).toEqual(['create', 'write', 'promote']);
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
     await assets.recover({ version: 1 });
@@ -580,7 +724,7 @@ describe('the Marketplace Context Graph at boot', () => {
     });
     const node = {
       assertion: {
-        history: vi.fn(async () => ({ state })),
+        history: vi.fn(async () => ({ state })), releaseExpiredShare: vi.fn(async () => false),
         pullFrom: mutation('pullFrom'), discard: mutation('discard'), create: mutation('create'), write: mutation('write'),
         promote: vi.fn(async () => {
           steps.push(unfinished ? 'promote, finishing the one left' : 'promote');
@@ -588,6 +732,7 @@ describe('the Marketplace Context Graph at boot', () => {
           state = 'promoted';
         }),
       },
+      finishConfirmedPublish: vi.fn(async () => false),
       publishFromFinalizedAssertion: vi.fn(async () => ({ status: 'confirmed', kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };
@@ -626,6 +771,7 @@ describe('dkg marketplace', () => {
     await run('reconciliation', '--epoch', '41');
     await run('reconciliation');
     await run('catalog');
+    await run('agents');
     await run('service', A);
     await run('storefront', '7');
     await run('activity', '--epoch', '4', '--key', 'dkgmk_0011aabb');
@@ -650,6 +796,7 @@ describe('dkg marketplace', () => {
       ['GET', '/reconciliation?epoch=41', undefined],
       ['GET', '/reconciliation', undefined],
       ['GET', '/catalog', undefined],
+      ['GET', '/agent', undefined],
       ['GET', `/services/${A}`, undefined],
       ['GET', '/sellers/7', undefined],
       ['GET', '/activity?epoch=4&key=dkgmk_0011aabb', undefined],

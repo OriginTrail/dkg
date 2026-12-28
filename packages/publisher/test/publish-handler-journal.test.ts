@@ -1,7 +1,7 @@
 /**
  * PublishHandler journal restore / expiry paths (tentative publish persistence).
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { PublishHandler } from '../src/publish-handler.js';
 import type { JournalEntry } from '../src/publish-journal.js';
@@ -51,7 +51,7 @@ describe('PublishHandler.restorePendingPublishes', () => {
       load: async () => { throw new Error('disk'); },
       save: async () => {},
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
+    const h = new PublishHandler(store as any, bus, { journal: journal });
     expect(await h.restorePendingPublishes()).toBe(0);
   });
 
@@ -60,7 +60,7 @@ describe('PublishHandler.restorePendingPublishes', () => {
       load: async () => [baseEntry()],
       save: async () => {},
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
+    const h = new PublishHandler(store as any, bus, { journal: journal });
     const n = await h.restorePendingPublishes();
     expect(n).toBe(1);
     expect(h.hasPendingPublishes).toBe(true);
@@ -72,13 +72,14 @@ describe('PublishHandler.restorePendingPublishes', () => {
       load: async () => [entry],
       save: async () => {},
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
+    const h = new PublishHandler(store as any, bus, { journal: journal });
     expect(await h.restorePendingPublishes()).toBe(1);
     expect(await h.restorePendingPublishes()).toBe(0);
     expect(h.hasPendingPublishes).toBe(true);
   });
 
-  it('skips expired journal entries and re-persists journal', async () => {
+  it('restores overdue journal entries for cleanup and re-persists afterward', async () => {
+    vi.useFakeTimers();
     let saveCalled = false;
     const journal = {
       load: async () => [
@@ -86,12 +87,15 @@ describe('PublishHandler.restorePendingPublishes', () => {
       ],
       save: async () => { saveCalled = true; },
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
-    expect(await h.restorePendingPublishes()).toBe(0);
-    expect(h.hasPendingPublishes).toBe(false);
-    // Give async save a tick to complete
-    await new Promise(r => setTimeout(r, 50));
-    expect(saveCalled).toBe(true);
+    const h = new PublishHandler(store as any, bus, { journal: journal });
+    try {
+      expect(await h.restorePendingPublishes()).toBe(1);
+      expect(h.hasPendingPublishes).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      await h.pausePendingExpiry();
+      expect(h.hasPendingPublishes).toBe(false);
+      expect(saveCalled).toBe(true);
+    } finally { await h.pausePendingExpiry(); vi.useRealTimers(); }
   });
 
   it('skips malformed merkle / id fields and re-persists journal', async () => {
@@ -102,7 +106,7 @@ describe('PublishHandler.restorePendingPublishes', () => {
       ],
       save: async () => { saveCalled = true; },
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
+    const h = new PublishHandler(store as any, bus, { journal: journal });
     expect(await h.restorePendingPublishes()).toBe(0);
     expect(h.hasPendingPublishes).toBe(false);
     await new Promise(r => setTimeout(r, 50));

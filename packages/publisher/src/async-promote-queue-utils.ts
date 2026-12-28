@@ -1,3 +1,4 @@
+import { hasImmutablePromoteRecoveryFormat } from './async-promote-format.js';
 import { isBoundPromoteRequest } from './bound-promote-request.js';
 /**
  * Async Promote Queue — utils.
@@ -332,7 +333,7 @@ export function classifyJobPayload(binding: string | undefined): PromoteJobParse
     // state), so — like every other malformed field — it is `malformed`, never `unknown`.
     if (typeof parsed['state'] !== 'string' || parsed['state'].length === 0) return { kind: 'malformed' };
     if (!isPromoteRequest(parsed['request'])) return { kind: 'malformed' };
-    if (parsed['request'].recoveryBinding !== undefined && parsed['formatVersion'] !== 4) return { kind: 'malformed' };
+    if (parsed['request'].recoveryBinding !== undefined && !hasImmutablePromoteRecoveryFormat(parsed['formatVersion'])) return { kind: 'malformed' };
     if (!isFiniteNumber(parsed['enqueuedAt']) || !isFiniteNumber(parsed['updatedAt'])) return { kind: 'malformed' };
     if (!isRecord(parsed['attempt'])) return { kind: 'malformed' };
     if (!isFiniteNumber(parsed['attempt']['count']) || !isFiniteNumber(parsed['attempt']['maxRetries'])) {
@@ -359,7 +360,10 @@ export function classifyJobPayload(binding: string | undefined): PromoteJobParse
  * skip such rows rather than crashing.
  */
 export function parseJobPayload(binding: string | undefined): PromoteJob | null {
-  const result = classifyJobPayload(binding);
+  return knownPromoteJob(classifyJobPayload(binding));
+}
+
+export function knownPromoteJob(result: PromoteJobParseResult): PromoteJob | null {
   if (result.kind !== 'job') return null;
   // Re-apply the enum drop classifyJobPayload defers: a well-formed job whose state string is
   // not a recognized value is skipped by the list/read/conflict paths. The cast is honest only

@@ -52,6 +52,16 @@ describe('dkg_query — two-axis schema migration (post-#17 rename + split)', ()
       includeContextGraphPartitions: true, includeSharedMemoryMeta: true });
   });
 
+  it('passes semantics through the public tool schema, and refuses other values', async () => {
+    const result = await server.call('dkg_query', {
+      sparql: 'SELECT ?s WHERE { ?s ?p ?o }', projectId: 'parent', view: 'verifiable-memory', semantics: 'merged',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(client.queryCalls.at(-1)).toMatchObject({ contextGraphId: 'parent', view: 'verifiable-memory', semantics: 'merged' });
+    await expect(server.call('dkg_query', { sparql: 'SELECT ?s WHERE { ?s ?p ?o }', projectId: 'parent', semantics: 'joined' }))
+      .rejects.toThrow();
+  });
+
   it('renders CONSTRUCT quads instead of dropping graph-shaped results', async () => {
     client = new FakeClient({
       query: async () => ({
@@ -93,6 +103,21 @@ CONSTRUCT { ?s rdfs:label ?label } WHERE { ?s rdfs:label ?label }`,
 
     expect(result.isError).toBeFalsy();
     expect(result.content[0].text).toBe(String(value));
+  });
+
+  it.each([
+    ['SELECT', { type: 'bindings', bindings: [] }],
+    ['ASK', { type: 'boolean', value: false }],
+    ['CONSTRUCT', { type: 'quads', quads: [] }],
+  ])('says why an unscoped %s was not run instead of rendering its empty result', async (_form, result) => {
+    const denied = { code: 'UNSCOPED_QUERY_DENIED', message: 'The query was not run. Name one context graph to query it.' };
+    client = new FakeClient({ query: async () => ({ ...result, denied }) });
+    server = new FakeServer();
+    registerReadTools(server.asMcpServer(), client.asDkgClient(), makeConfig());
+
+    const answer = await server.call('dkg_query', { sparql: 'SELECT ?s WHERE { ?s ?p ?o }', projectId: 'all' });
+    expect(answer.isError).toBeFalsy();
+    expect(answer.content[0].text).toBe(denied.message);
   });
 
   it.each(['working-memory', 'shared-working-memory', 'verifiable-memory'])(

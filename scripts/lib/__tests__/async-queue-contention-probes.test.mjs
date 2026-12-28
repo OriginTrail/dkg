@@ -224,8 +224,11 @@ function storeRejectingHealth(rejections = Infinity) {
   };
 }
 
-/** A metrics-only probe load (every 25 ms) over `store`, run for `ms` and drained; returns the metrics events. */
-async function metricsEventsOf(store, ms) {
+/**
+ * A metrics-only probe load (every 25 ms) over `store`, run for `ms` and drained; returns the metrics events, first
+ * started first. With `behindMs` the machine is busy for that long at first, so several samples start at once.
+ */
+async function metricsEventsOf(store, ms, behindMs) {
   const world = await epochOn(store);
   const load = await startProbeLoad(world, deps, {
     statusMs: 0,
@@ -234,23 +237,22 @@ async function metricsEventsOf(store, ms) {
     countMs: 0,
     horizonMs: 5000,
   });
+  for (const until = performance.now() + behindMs; performance.now() < until; );
   await sleep(ms);
   load.stop();
   await load.drain(2000);
+  load.state.events.sort((a, b) => a.t - b.t);
   return load.state;
 }
 
-test('a store that keeps rejecting the health query yields no successful metrics sample', async () => {
-  const state = await metricsEventsOf(storeRejectingHealth().store, 300);
+for (const behindMs of [0, 100]) test(`a store that keeps rejecting the health query yields no successful metrics sample (machine behind by ${behindMs} ms)`, async () => {
+  const state = await metricsEventsOf(storeRejectingHealth().store, 300, behindMs);
   const results = state.events.map((e) => e.result);
   assert.ok(results.length >= 6, `${results.length} metrics probes`);
   // a failed health query drops the product's snapshot, so the next read reconciles (answered locally): busy, local,
-  // busy, local, ... and never an answer of the store
-  assert.deepEqual(
-    results,
-    results.map((_, i) => (i % 2 === 0 ? 'busy' : 'reconciled')),
-  );
-  assert.equal(results.includes('ok'), false, 'no synthetic successful sample');
+  // busy, local, ... and never an answer of the store; samples that start at once get the same of the two
+  assert.equal(results[0], 'busy');
+  assert.deepEqual([...new Set(results)], ['busy', 'reconciled'], 'no synthetic successful sample');
   const summary = probeAckSummary({ probeState: state, from: 0, to: 1e9 });
   const busy = results.filter((r) => r === 'busy').length;
   assert.deepEqual(
@@ -261,21 +263,22 @@ test('a store that keeps rejecting the health query yields no successful metrics
   assert.equal(summary.probes.metricsLatencyMs.n, busy, 'the local answers are in no latency');
 });
 
-test('a metrics sample is the store\'s answer once it queried the store, whatever came before', async () => {
+for (const behindMs of [0, 100]) test(`a metrics sample is the store's answer once it queried the store, whatever came before (machine behind by ${behindMs} ms)`, async () => {
   const { store, seen } = storeRejectingHealth(1);
-  const state = await metricsEventsOf(store, 300);
+  const state = await metricsEventsOf(store, 300, behindMs);
   const results = state.events.map((e) => e.result);
   assert.ok(results.length >= 5);
-  assert.deepEqual(
-    results.slice(0, 3),
-    ['busy', 'reconciled', 'ok'],
-    'rejected, then the local reconcile, then a real answer',
-  );
-  assert.ok(results.slice(2).every((r) => r === 'ok'));
-  assert.equal(seen.health, results.length - 1, 'every sample but the local one asked the store');
+  // rejected, then the local reconcile, then real answers; samples that started together with the first one were answered
+  // before the rejection was known
+  const local = results.filter((r) => r === 'reconciled').length;
+  assert.equal(results[0], 'busy');
+  assert.ok(local >= 1, 'the snapshot is reconciled after the rejection');
+  assert.equal(results.filter((r) => r === 'ok').length, results.length - 1 - local, 'one rejection, and real answers');
+  assert.equal(results.at(-1), 'ok');
+  assert.equal(seen.health, results.length - local, 'every sample but the local ones asked the store');
   const summary = probeAckSummary({ probeState: state, from: 0, to: 1e9 });
-  assert.equal(summary.probes.nMetricsReconciled, 1);
-  assert.equal(summary.probes.metricsLatencyMs.n, results.length - 1);
+  assert.equal(summary.probes.nMetricsReconciled, local);
+  assert.equal(summary.probes.metricsLatencyMs.n, results.length - local);
 });
 
 /**
@@ -927,7 +930,9 @@ test('an ACK still running when the drain gives up is in the results, censored a
     ],
     'the operation it was in is censored too',
   );
-  assert.ok(opEvents.at(-1).ms >= 100);
+  const stuckOp = opEvents.at(-1);
+  assert.ok(stuckOp.ms >= 100, `it lasted at least the drain (${Math.round(stuckOp.ms)} ms)`);
+  assert.ok(Math.abs(stuckOp.t + stuckOp.ms - cutAt) < 15, 'its duration is censored at the moment the drain gave up');
 
   const s = probeAckSummary({ ackState: load.state, from: 0, to: 1e9 });
   assert.deepEqual(
@@ -946,6 +951,20 @@ test('an ACK still running when the drain gives up is in the results, censored a
   await sleep(60);
   assert.deepEqual([load.state.events.length, load.state.opEvents.length], [2, 11]);
   assert.equal(probeAckSummary({ ackState: load.state, from: 0, to: 1e9 }).ack.acksUnfinished, 1);
+});
+
+test('the ACK drain waits out its cap when a timer fires short of its delay', async (t) => {
+  // On performance.now() a timer can fire a little before its delay, and the blocked operation can have begun only just
+  // before the drain did. Here every long timer fires 30 ms short, so a single wait would censor it well under the cap.
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => realSetTimeout(fn, ms > 50 ? ms - 30 : ms, ...args));
+  const { load, left } = await runWithOneBlockedAck(ackStoreBlockingAt(3), 100);
+  assert.equal(left, 1);
+  const stuck = load.state.events.at(-1);
+  const stuckOp = load.state.opEvents.at(-1);
+  assert.deepEqual([stuck.unfinished, stuckOp.unfinished], [true, true]);
+  assert.ok(stuck.ms >= 100, `the ACK ran for at least the cap (${stuck.ms} ms)`);
+  assert.ok(stuckOp.ms >= 100, `the operation ran for at least the cap (${stuckOp.ms} ms)`);
 });
 
 test('an unfinished ACK is counted run-wide even when it began before the window, its operation by its own start', async () => {

@@ -1,4 +1,5 @@
-import { RemoteSignerError } from '@origintrail-official/dkg-chain';
+import { activeDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
+import { activeRpcRequestContext, RemoteSignerError } from '@origintrail-official/dkg-chain';
 import { Rfc64ControlEnvelopeSigningErrorV1 } from '../src/rfc64/control-envelope-signer-v1.js';
 import { AUTHOR, AUTHOR_WALLET, CONTEXT_GRAPH_ID, NETWORK_ID, seedDurableWorkspaceAssetV1, startRepairAgentV1 } from './support/rfc64-local-catalog-repair-fixture.js';
 import { Rfc64SwmAuthorInventoryProducerErrorV1 } from '../src/rfc64/swm-author-inventory-producer-v1.js';
@@ -185,6 +186,8 @@ describe('responsibility pass on a started agent', () => {
       // An exclusive section starts its callback synchronously, before it is tracked; one macrotask later a pass
       // running inside the lane lock would see the write.
       await new Promise(resolve => setImmediate(resolve));
+      expect(activeRpcRequestContext().requestClass).toBe('background');
+      expect(activeDefaultStoreWorkPriority()).toBe('background');
       lockedDuringPass.push(rfc64SwmInventoryShadowRuntimeV1(agent).hasInventoryWrites({ contextGraphId: CONTEXT_GRAPH_ID, authorAddress: AUTHOR }));
       return pass(contextGraphId);
     });
@@ -241,4 +244,45 @@ describe('throwing confirmed inventory removal and observation', () => {
       assertionUri: 'urn:confirmed', ctx: createOperationContext('publish'), publicationLabel: 'queued publish' })).rejects.toMatchObject({ phase: 'inventory-maintenance', cause });
     expect(agent.rfc64SwmAuthorInventoryShadowStatusV1()).toMatchObject({ attemptedRemovals: 1, failed: 1 });
   });
+});
+
+
+it('beginShutdown aborts a responsibility pass before HTTP drain starts', async () => {
+  const agent = await startRepairAgentV1({ name: 'handoff-shutdown-pass' });
+  let entered!: () => void;
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const pending = agent.rfc64BackgroundWorkDispatcherV1.runAwaited(signal => new Promise<void>((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    entered();
+  }));
+  const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  await ready;
+  agent.beginShutdown();
+  await rejected;
+  await agent.rfc64BackgroundWorkDispatcherV1.whenIdle();
+});
+
+
+it('bounds the in-request responsibility repair without completing the durable obligation', async () => {
+  vi.useFakeTimers();
+  let entered!: () => void;
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  let signal: AbortSignal | undefined;
+  const agent = { commitRfc64SwmAuthorInventoryV1: vi.fn(async () => ({ status: 'dormant', dormantReason: 'inactive-lane' })),
+    rfc64CatalogAuthorityRefreshFailureReasonV1: () => null,
+    reconcileRfc64CatalogResponsibilityV1: () => new Promise((_resolve, reject) => {
+      signal = activeRpcRequestContext().signal!;
+      signal.addEventListener('abort', () => reject(signal!.reason), { once: true });
+      entered();
+    }),
+  };
+  try {
+    const failure = commitDurableShareInventory(agent as any, params).catch(error => error);
+    await ready;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await failure).toMatchObject({ code: 'PROMOTE_RETRYABLE_FAILURE',
+      cause: { reason: 'inactive-lane' } });
+    expect(signal?.aborted).toBe(true);
+    expect(agent.commitRfc64SwmAuthorInventoryV1).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
 });

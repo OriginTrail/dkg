@@ -1,3 +1,4 @@
+import { hasImmutablePromoteRecoveryFormat } from './async-promote-format.js';
 import type { PromoteRecoveryBinding } from './promote-recovery-binding.js';
 import type { PromoteJob } from './async-promote-queue-types.js';
 
@@ -23,7 +24,7 @@ export function canRetireBoundRejection(job: Omit<PromoteJob, 'state'> & {state:
   proof: PromoteNoEffectProof | undefined): boolean {
   const binding = job.request.recoveryBinding;
   const prepared = job.preparationAttempts ?? 0;
-  return job.formatVersion === 4 && binding !== undefined
+  return hasImmutablePromoteRecoveryFormat(job.formatVersion) && binding !== undefined
     && Number.isSafeInteger(prepared) && prepared >= 0 && job.attempt.count === prepared + 1
     && job.commitMarker?.swmInserted === false && job.reason === undefined
     && proof?.sealDigest === binding.sealDigest && proof?.operationId === binding.intent.operationId;
@@ -38,7 +39,7 @@ export function isRetiredBoundRejection(job: Omit<PromoteJob, 'state'> & {state:
 /** A contiguous prefix only: missing/crashed execution evidence must not be discounted. */
 export function recordUnstartedPromoteAttempt(job: PromoteJob): PromoteJob {
   const prepared = job.preparationAttempts ?? 0;
-  if (job.formatVersion === 4 && !job.request.recoveryBinding
+  if (hasImmutablePromoteRecoveryFormat(job.formatVersion) && !job.request.recoveryBinding
     && job.commitMarker?.promoteStarted === false && job.commitMarker.swmInserted === false
     && Number.isSafeInteger(prepared) && prepared >= 0 && job.attempt.count === prepared + 1) {
     return { ...job, preparationAttempts: job.attempt.count };

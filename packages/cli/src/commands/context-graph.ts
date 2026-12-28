@@ -31,6 +31,7 @@ import {
 } from '../config.js';
 import { ApiClient } from '../api-client.js';
 import { formatContextGraphInfo, formatContextGraphListTable } from '../context-graph-list-format.js';
+import { peerName } from '../peer-text.js';
 import { parsePositiveIntegerOption, parsePositiveMsOption } from '../cli-option-parsers.js';
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
@@ -127,7 +128,7 @@ contextGraphCmd
   .option('-d, --description <desc>', 'Description of the context graph')
   .option('--access-policy <n>', 'Access policy: 0 = open (default), 1 = curated/private', parseInt)
   .option(
-    '--allowed-agent <address>',
+    '--allowed-agent, --agent <address>',
     'Agent address to add to allowlist (repeatable, implies --access-policy 1)',
     (value: string, previous: string[] = []) => [...previous, value],
     [] as string[],
@@ -146,7 +147,7 @@ contextGraphCmd
         id = `${identity.agentAddress}/${id}`;
       }
 
-      const allowedAgents = (opts.allowedAgent as string[] | undefined) ?? [];
+      const allowedAgents = (opts.agent as string[] | undefined) ?? [];
       // pcaAccountId is intentionally NOT a flag on `create` —
       // `createContextGraph` no longer persists the id, so a
       // create-time flag would silently drop the PCA configuration
@@ -210,10 +211,10 @@ contextGraphCmd
         publishPolicy: opts.publishPolicy != null ? Number(opts.publishPolicy) : undefined,
         pcaAccountId,
       });
-      console.log(`Context graph registered on-chain:`);
+      console.log(result.alreadyOnChain ? 'Context graph was on chain already:' : 'Context graph registered on-chain:');
       console.log(`  ID:         ${id}`);
       console.log(`  On-chain:   ${result.onChainId}`);
-      if (pcaAccountId) {
+      if (pcaAccountId && !result.alreadyOnChain) {
         console.log(`  PCA account id: ${pcaAccountId}`);
       }
       console.log(`  ${result.hint ?? 'You can now publish SWM to Verifiable Memory.'}`);
@@ -244,7 +245,7 @@ contextGraphCmd
 contextGraphCmd
   .command('add-agent <contextGraphId>')
   .description('Add an agent to a curated context graph allowlist')
-  .requiredOption('--agent <address>', 'Agent Ethereum address (0x...)')
+  .requiredOption('--allowed-agent, --agent <address>', 'Agent Ethereum address (0x...)')
   .action(async (contextGraphId: string, opts: ActionOpts) => {
     try {
       const client = await ApiClient.connect();
@@ -442,8 +443,10 @@ contextGraphCmd
       }
       console.log(`Join requests for "${contextGraphId}":`);
       for (const req of result.requests) {
-        const name = req.agentName ? ` (${req.agentName})` : '';
-        const ts = req.timestamp ? ` — ${req.timestamp}` : '';
+        const name = req.name ? ` (${peerName(req.name)})` : '';
+        // The requester signed this time, so it can be a number that is no date.
+        const date = new Date(req.timestamp || NaN);
+        const ts = Number.isNaN(date.getTime()) ? '' : ` — ${date.toISOString()}`;
         console.log(`  [${req.status}] ${req.agentAddress}${name}${ts}`);
       }
     } catch (err) {

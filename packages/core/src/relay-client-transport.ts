@@ -20,13 +20,11 @@
  * reservation store's `addRelay`. Refusing there keeps the slot free for an
  * allowed relay.
  *
- * A free slot keeps libp2p's relay search running: the peer-store pass, then
- * a walk over the DHT that dials the peers it finds. That is unchanged, and it
- * is what a node without other relay-capable peers around has always done
- * while short of relays. With the guard the search no longer ends on a relay
- * the node cannot use, so it lasts until an allowed relay takes the slot. The
- * allowed relay does not come from the search: the node re-establishes its
- * connection itself, and libp2p reserves when the relay identifies.
+ * A vacant slot would also keep a DHT random walk open for as long as
+ * the listed relays are unavailable. Only the allowlisted transport gets
+ * an empty walk. It still checks the peer store and sees identify and
+ * discovery events. The node dials its listed relays at startup and the
+ * watchdog reconnects them. Other services retain the node's real walk.
  */
 import { circuitRelayTransport } from '@libp2p/circuit-relay-v2';
 import { createBoundedDenialLogger } from './bounded-denial-logger.js';
@@ -152,7 +150,12 @@ export function buildRelayClientTransport(
   const allowed = options.networkPolicy?.allowedRelayPeerIds;
   if (!allowed || allowed.size === 0) return factory;
   return (components) => {
-    const transport = factory(components);
+    // libp2p resolves services lazily. Inherit those lookups without
+    // enumerating the registry or replacing the shared randomWalk.
+    const randomWalk: typeof components.randomWalk = {
+      async *walk() { yield* []; },
+    };
+    const transport = factory(Object.create(components, { randomWalk: { value: randomWalk } }));
     restrictRelayReservations(transport, {
       allowsRelay: (peerId) => allowed.has(peerId),
       log: options.log,

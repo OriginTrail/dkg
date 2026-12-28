@@ -10,6 +10,7 @@ import {
 
 const runtime = (wallets: unknown[]): PublisherRuntime => ({
   wallets,
+  checkVmUpdateAuthor: async () => {},
   walletIds: wallets.map((_, index) => String(index)),
 } as unknown as PublisherRuntime);
 

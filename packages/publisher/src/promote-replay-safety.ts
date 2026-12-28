@@ -4,6 +4,7 @@ import {
   isStoreSchedulerBusyError,
   type StoreOperationTimeoutErrorLike,
 } from '@origintrail-official/dkg-storage';
+import { recordPromoteSwmCommit } from './promote-swm-commit-evidence.js';
 
 const PROMOTE_REPLAY_SAFE_ERROR_CODE = 'PROMOTE_REPLAY_SAFE_FAILURE';
 const promoteReplaySafeBrand: unique symbol = Symbol('promote-replay-safe');
@@ -133,8 +134,9 @@ export async function runPromoteCommittedFinalization<T>(
   try {
     return await finalize();
   } catch (error) {
+    // Rethrown as it is, so it carries no commit record: other callers may hold the same object.
     if (isStoreOperationProvenNotStarted(error)) throw error;
-    throw createPromotePostCommitFailure(error);
+    throw recordPromoteSwmCommit(createPromotePostCommitFailure(error), 'committed');
   }
 }
 
@@ -156,10 +158,15 @@ export function classifyPromoteCompanionSettlementFailure(
   companionCommitted: boolean | undefined,
 ): unknown {
   if (companionCommitted === false) return error;
-  if (companionCommitted === undefined && isStoreOperationProvenNotStarted(error)) {
-    return createPromoteRetryableFailure(error);
+  if (companionCommitted === undefined) {
+    return recordPromoteSwmCommit(
+      isStoreOperationProvenNotStarted(error)
+        ? createPromoteRetryableFailure(error)
+        : createPromotePostCommitFailure(error),
+      'unproven',
+    );
   }
-  return createPromotePostCommitFailure(error);
+  return recordPromoteSwmCommit(createPromotePostCommitFailure(error), 'committed');
 }
 
 /** Structural so the disposition survives durable/bundle boundaries. */

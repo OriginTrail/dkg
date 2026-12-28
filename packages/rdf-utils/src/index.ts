@@ -1,3 +1,4 @@
+import { isRdfTerm } from './object-normalization.generated.js';
 import { isAbsoluteRfc3987IriV1 } from './absolute-rfc3987-iri.js';
 import { isRdfBlankNodeLabel } from './blank-node-label.js';
 import { escapeRdfLiteral } from './rdf-literal-escape.js';
@@ -473,14 +474,7 @@ export function parseWritableRdfTerm(term: string): WritableRdfTerm | null {
   return isAbsoluteRfc3987IriV1(iri) ? { kind: 'iri', value: iri } : null;
 }
 
-/** Return whether a string already represents an RDF term accepted by DKG publishers. */
-export function isRdfTerm(value: string): boolean {
-  return (
-    /^(?:https?:\/\/|urn:|did:)/i.test(value) ||
-    value.startsWith('_:') ||
-    value.startsWith('"')
-  );
-}
+export { isRdfTerm } from './object-normalization.generated.js';
 
 /** Preserve RDF terms and quote/escape every other value as a plain literal. */
 export function normalizeRdfObject(value: unknown): string {

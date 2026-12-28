@@ -1,3 +1,5 @@
+import { liveTailCursorPolicy } from '../src/chain-event-cursor-policy.js';
+import { chainEventReplayIdentity } from '../src/chain-event-boundary.js';
 import { describe, expect, it } from 'vitest';
 import {
   activeRpcRequestContext,
@@ -27,7 +29,7 @@ describe('ChainEventPoller scheduler', () => {
     const saved: number[] = [];
     const spec: ChainEventPollerLaneSpec = {
       name: 'allowListUpdates', enabled: () => true, eventTypes: () => ['AllowListUpdated'],
-      cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }), cadenceMs: 20,
+      cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }), cadenceMs: 20,
       async dispatch(incoming) { receivers.push(this); seen.push(incoming); },
     };
     const runner = new ChainEventLaneRunner({ chain: adapter, lanes: [spec], maxRange: 9_000,
@@ -51,7 +53,7 @@ describe('ChainEventPoller scheduler', () => {
     const runner = new ChainEventLaneRunner({
       chain: adapter,
       lanes: [{ name: 'allowListUpdates', enabled: () => true, eventTypes: () => [type],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }), cadenceMs: 20,
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }), cadenceMs: 20,
         dispatch: async (incoming) => { seen.push(incoming); } }],
       maxRange: 9_000, clock: () => 0,
       log: { info() {}, warn() {}, error() {} } as any,
@@ -72,8 +74,8 @@ describe('ChainEventPoller scheduler', () => {
     const seen: ChainEvent[] = [];
     const runner = new ChainEventLaneRunner({ chain: adapter,
       lanes: [{ name: 'allowListUpdates', enabled: () => true, eventTypes: () => ['AllowListUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }), cadenceMs: 20,
-        replayLookbackBlocks: 64, dispatch: async (event) => { seen.push(event); } }],
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }), cadenceMs: 20,
+        replay: { lookbackBlocks: 64, identity: chainEventReplayIdentity }, dispatch: async (event) => { seen.push(event); } }],
       maxRange: 9_000, clock: () => now, log: { info() {}, warn() {}, error() {} } as any });
     await runner.poll();
     expect(seen).toEqual(events);
@@ -256,7 +258,7 @@ describe('ChainEventPoller scheduler', () => {
         name: 'allowListUpdates',
         enabled: () => true,
         eventTypes: () => ['AllowListUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: 20,
         dispatch: async () => { /* sink */ },
       }],
@@ -291,7 +293,7 @@ describe('ChainEventPoller scheduler', () => {
         name: 'contextGraphDiscovery',
         enabled: () => true,
         eventTypes: () => ['ContextGraphCreated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: 20,
         dispatch: async () => { /* sink */ },
       };
@@ -372,7 +374,7 @@ describe('ChainEventPoller scheduler', () => {
         name: 'contextGraphDiscovery',
         enabled: () => true,
         eventTypes: () => ['ContextGraphCreated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: 20,
         dispatch: async () => { /* sink */ },
       },
@@ -380,7 +382,7 @@ describe('ChainEventPoller scheduler', () => {
         name: 'vmReconcile',
         enabled: () => true,
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: 20,
         dispatch: async () => { /* sink */ },
       },
@@ -437,7 +439,7 @@ describe('ChainEventPoller scheduler', () => {
         name: 'vmReconcile',
         enabled: () => true,
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: 20,
         dispatch: async (event) => { seen.push(event.blockNumber); },
       }],
@@ -494,7 +496,7 @@ describe('ChainEventPoller scheduler', () => {
         name: 'vmReconcile',
         enabled: () => true,
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: 20,
         dispatch: async (event) => {
           const observed = `${String(event.data['generation'])}:${String(event.data['row'])}`;
@@ -535,7 +537,7 @@ describe('ChainEventPoller scheduler', () => {
     expect(saved).toEqual([100]);
   });
 
-  it('rechecks each lease at its own cursor save after another lane blocks validation', async () => {
+  it('persists a finished lane before another lane can block validation', async () => {
     let laneOneCurrent = true;
     let laneOneHolds = 0;
     let laneTwoHolds = 0;
@@ -573,7 +575,7 @@ describe('ChainEventPoller scheduler', () => {
         name: 'contextGraphDiscovery',
         enabled: () => true,
         eventTypes: () => ['ContextGraphCreated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: 20,
         dispatch: async () => { /* no rows */ },
       },
@@ -581,7 +583,7 @@ describe('ChainEventPoller scheduler', () => {
         name: 'vmReconcile',
         enabled: () => true,
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: 20,
         dispatch: async () => { /* no rows */ },
       },
@@ -600,14 +602,18 @@ describe('ChainEventPoller scheduler', () => {
 
     const poll = runner.poll();
     await laneTwoValidationStarted;
-    expect(laneOneHolds).toBe(2);
-    laneOneCurrent = false;
-    releaseLaneTwoValidation();
-    await poll;
+    try {
+      expect(laneOneHolds).toBe(2);
+      expect(saved).toEqual(['contextGraphDiscovery']);
+    } finally {
+      laneOneCurrent = false;
+      releaseLaneTwoValidation();
+      await poll;
+    }
 
-    expect(laneOneHolds).toBe(3);
-    expect(laneTwoHolds).toBe(3);
-    expect(saved).toEqual(['vmReconcile']);
+    expect(laneOneHolds).toBe(2);
+    expect(laneTwoHolds).toBe(2);
+    expect(saved).toEqual(['contextGraphDiscovery', 'vmReconcile']);
   });
 
   describe('legacy aggregate cursor opt-out', () => {
@@ -633,7 +639,7 @@ describe('ChainEventPoller scheduler', () => {
       name,
       enabled: () => true,
       eventTypes: () => [eventType],
-      cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor }),
+      cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor }),
       cadenceMs: 20,
       dispatch: async () => { /* sink */ },
     });
@@ -689,14 +695,14 @@ describe('ChainEventPoller scheduler', () => {
     });
   });
 
-  it('rechecks a lease at the legacy aggregate save boundary', async () => {
+  it.each(['legacy', 'lane'] as const)('rechecks a lease at the %s save boundary', async kind => {
     let holds = 0;
     const saved: number[] = [];
     const adapter = {
       chainId: 'mock:0',
       acquireEventScanHorizonLease: async () => scanLease(100, async () => {
         holds += 1;
-        return holds < 3;
+        return holds < (kind === 'legacy' ? 3 : 2);
       }),
       listenForEvents: async function* (): AsyncIterable<ChainEvent> {
         // no rows
@@ -708,22 +714,25 @@ describe('ChainEventPoller scheduler', () => {
         name: 'vmReconcile',
         enabled: () => true,
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: 20,
         dispatch: async () => { /* no rows */ },
       }],
       maxRange: 9_000,
       clock: () => 0,
       log: { info() {}, warn() {}, error() {} } as any,
-      cursorPersistence: {
+      cursorPersistence: kind === 'legacy' ? {
         async load() { return undefined; },
         async save(block) { saved.push(block); },
+      } : {
+        async loadLane() { return undefined; },
+        async saveLane(_lane, block) { saved.push(block); },
       },
     });
 
     await runner.poll();
 
-    expect(holds).toBe(3);
+    expect(holds).toBe(kind === 'legacy' ? 3 : 2);
     expect(saved).toEqual([]);
   });
 
@@ -844,7 +853,7 @@ describe('ChainEventPoller scheduler', () => {
       name: 'contextGraphDiscovery',
       enabled: () => true,
       eventTypes: () => ['ContextGraphCreated'],
-      cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+      cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
       cadenceMs: 20,
       dispatch: async () => { /* sink */ },
     };

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  encodeFinalizationMessage,
+  encodeFinalizationMessage, createGraphKnowledgeAssetScope,
   GRAPH_KA_CONTENT_SCOPE_VERSION,
   type FinalizationMessageMsg,
 } from '@origintrail-official/dkg-core';
@@ -20,9 +20,10 @@ import type {
   FinalizationRecoveryFailureCode,
 } from '../src/finalization-recovery-store.js';
 import {
+  replayVerifiedMemoryReader,
+  type ResolvedVerifiedMemoryCopy,
   VERIFIED_MEMORY_SUPERSESSION_REASON,
   supersedeEntryHeldInVerifiedMemory,
-  type ExactVerifiedMemoryCopy,
   type ExactVerifiedMemoryCopyQuery,
 } from '../src/finalization-recovery-verified-memory.js';
 
@@ -115,7 +116,7 @@ const PREPARED: Prepared = {
  * `prepared` stands for a node that holds it.
  */
 function materializer(
-  found: (query: ExactVerifiedMemoryCopyQuery) => Promise<ExactVerifiedMemoryCopy | undefined>,
+  found: (query: ExactVerifiedMemoryCopyQuery) => Promise<ResolvedVerifiedMemoryCopy>,
   options: { prepared?: Prepared; apply?: 'applied' | 'deferred' } = {},
 ) {
   return {
@@ -124,7 +125,7 @@ function materializer(
     recoverVerifiedEvidence: async () => undefined,
     replayVerified: async () => 'promoted' as const,
     invalidateVerified: async () => 'invalidated' as const,
-    findExactVerifiedMemoryCopy: vi.fn(found),
+    resolveVerifiedMemoryCopy: vi.fn(found),
     isRetryableError: (error: unknown) => error instanceof StoreSchedulerBusyError,
   };
 }
@@ -173,7 +174,7 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
     await withInbox(async (open) => {
       const store = await open();
       const { info, log } = capturingLog();
-      const fake = materializer(async () => 'receiptless' as const);
+      const fake = materializer(async () => ({ kind: 'receiptless' }));
       const recovery = new FinalizationRecovery(store, chain(), log, fake);
       await recovery.receive(liveInput());
       expect(await store.health()).toMatchObject({
@@ -188,8 +189,8 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
         lastError: VERIFIED_MEMORY_SUPERSESSION_REASON,
         failureStreak: 0,
       }]);
-      expect(fake.findExactVerifiedMemoryCopy).toHaveBeenCalledOnce();
-      const [query] = fake.findExactVerifiedMemoryCopy.mock.calls[0]!;
+      expect(fake.resolveVerifiedMemoryCopy).toHaveBeenCalledOnce();
+      const [query] = fake.resolveVerifiedMemoryCopy.mock.calls[0]!;
       expect(query.contextGraphId).toBe(CONTEXT_GRAPH);
       expect(query.candidate.scope.ual).toBe(UAL);
       expect(query.merkleRoot).toEqual(ROOT);
@@ -211,7 +212,7 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
       await expect(restarted.processLiveOutcome(liveInput())).resolves.toEqual({ status: 'handled' });
       await expect(restarted.processDueBatch(16)).resolves.toBe(0);
       expect(await reopened.list()).toMatchObject([{ state: 'SUPERSEDED' }]);
-      expect(fake.findExactVerifiedMemoryCopy).toHaveBeenCalledOnce();
+      expect(fake.resolveVerifiedMemoryCopy).toHaveBeenCalledOnce();
       expect(fake.prepare).toHaveBeenCalledOnce();
     });
   });
@@ -223,7 +224,7 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
         store,
         chain(),
         capturingLog().log,
-        materializer(async () => 'receiptless' as const),
+        materializer(async () => ({ kind: 'receiptless' })),
       );
       await recovery.receive(liveInput());
 
@@ -232,10 +233,14 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
     });
   });
 
-  it.each([
-    ['does not hold the assertion', undefined],
+  it.each<[string, ResolvedVerifiedMemoryCopy]>([
+    ['does not hold the assertion', { kind: 'unmatched' }],
     // Evidence recovery owns that copy: it retries until the receipt recovers.
-    ['holds it with a receipt of its own', 'receipt-backed' as const],
+    ['holds it with a receipt of its own', { kind: 'receipt-backed', resolution: {
+      status: 'verified', scope: createGraphKnowledgeAssetScope(UAL, '1'), quads: [], publicQuadsDigest: 'fixture',
+      envelope: { assertionVersion: '1', publicTripleCount: 1, privateTripleCount: 0, assertionGraph: 'urn:fixture',
+        merkleRoot: ROOT, batchId: PACKED_KA_ID, transactionHash: message().txHash },
+    } }],
   ])('keeps the entry owed when Verified Memory %s', async (_label, copy) => {
     await withInbox(async (open) => {
       const store = await open();
@@ -253,7 +258,7 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
         lastError: 'workspace preparation is unavailable',
       });
       expect(entry!.nextAttemptAt).toBeDefined();
-      expect(fake.findExactVerifiedMemoryCopy).toHaveBeenCalledOnce();
+      expect(fake.resolveVerifiedMemoryCopy).toHaveBeenCalledOnce();
       expect(await store.health()).toMatchObject({
         ready: true,
         fullQuotas: { sourcePeers: 1, contextGraphs: 0 },
@@ -311,14 +316,14 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
   ) => {
     await withInbox(async (open) => {
       const store = await open();
-      const fake = materializer(async () => 'receiptless' as const, { prepared: PREPARED, apply });
+      const fake = materializer(async () => ({ kind: 'receiptless' }), { prepared: PREPARED, apply });
       const recovery = new FinalizationRecovery(store, replayChain, capturingLog().log, fake);
       await recovery.receive(liveInput());
 
       await expect(recovery.processDueBatch(16)).resolves.toBe(1);
       expect(await store.list()).toMatchObject([expected]);
       expect(fake.prepare).toHaveBeenCalledOnce();
-      expect(fake.findExactVerifiedMemoryCopy).not.toHaveBeenCalled();
+      expect(fake.resolveVerifiedMemoryCopy).not.toHaveBeenCalled();
     });
   });
 });
@@ -351,12 +356,8 @@ describe('supersedeEntryHeldInVerifiedMemory', () => {
   function input(overrides: Partial<Parameters<typeof supersedeEntryHeldInVerifiedMemory>[0]> = {}) {
     return {
       entry: entry(),
-      candidate: liveInput().candidate,
-      merkleRoot: ROOT_HEX,
       failureCode: 'workspace-unavailable' as FinalizationRecoveryFailureCode | undefined,
-      materializer: {
-        findExactVerifiedMemoryCopy: vi.fn(async (): Promise<ExactVerifiedMemoryCopy | undefined> => 'receiptless'),
-      },
+      verifiedMemory: vi.fn(async (): Promise<ResolvedVerifiedMemoryCopy> => ({ kind: 'receiptless' })),
       supersede: vi.fn(async () => true),
       log: capturingLog().log,
       ...overrides,
@@ -369,7 +370,7 @@ describe('supersedeEntryHeldInVerifiedMemory', () => {
   ])('keeps a REORGED entry owed, since %s is still to be applied', async (_label, overrides) => {
     const call = input({ entry: entry(overrides) });
     await expect(supersedeEntryHeldInVerifiedMemory(call)).resolves.toBe(false);
-    expect(call.materializer.findExactVerifiedMemoryCopy).not.toHaveBeenCalled();
+    expect(call.verifiedMemory).not.toHaveBeenCalled();
     expect(call.supersede).not.toHaveBeenCalled();
   });
 
@@ -379,7 +380,7 @@ describe('supersedeEntryHeldInVerifiedMemory', () => {
   ])('leaves %s alone', async (_label, failureCode) => {
     const call = input({ failureCode });
     await expect(supersedeEntryHeldInVerifiedMemory(call)).resolves.toBe(false);
-    expect(call.materializer.findExactVerifiedMemoryCopy).not.toHaveBeenCalled();
+    expect(call.verifiedMemory).not.toHaveBeenCalled();
   });
 
   it('reports no closure when the entry moved on before the compare-and-set', async () => {
@@ -393,7 +394,7 @@ describe('supersedeEntryHeldInVerifiedMemory', () => {
   it('reports a non-Error Verified Memory failure and keeps the entry', async () => {
     const { info, log } = capturingLog();
     const call = input({
-      materializer: { findExactVerifiedMemoryCopy: vi.fn(async () => { throw 'unreadable'; }) },
+      verifiedMemory: vi.fn(async () => { throw 'unreadable'; }),
       log,
     });
     await expect(supersedeEntryHeldInVerifiedMemory(call)).resolves.toBe(false);
@@ -401,5 +402,29 @@ describe('supersedeEntryHeldInVerifiedMemory', () => {
     expect(info).toEqual([
       `Finalization recovery could not read Verified Memory for ${UAL}; keeping the entry: unreadable`,
     ]);
+  });
+});
+
+
+describe('one verified-memory observation per replay', () => {
+  it('shares concurrent phases and starts fresh for the next replay', async () => {
+    const read = vi.fn(async (): Promise<ResolvedVerifiedMemoryCopy> => ({ kind: 'receiptless' }));
+    const first = replayVerifiedMemoryReader(read);
+    expect(read).not.toHaveBeenCalled();
+    expect(await Promise.all([first(), first(), first()])).toEqual([
+      { kind: 'receiptless' }, { kind: 'receiptless' }, { kind: 'receiptless' },
+    ]);
+    expect(read).toHaveBeenCalledOnce();
+    await replayVerifiedMemoryReader(read)();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a failed read between replay phases', async () => {
+    const failure = new Error('store offline');
+    const read = vi.fn(async () => { throw failure; });
+    const lookup = replayVerifiedMemoryReader(read);
+    await expect(lookup()).rejects.toBe(failure);
+    await expect(lookup()).rejects.toBe(failure);
+    expect(read).toHaveBeenCalledOnce();
   });
 });

@@ -172,6 +172,17 @@ describe('shared-memory gossip and sync of a graph whose RFC-64 authority is not
     internals.subscribedContextGraphs.delete(CG);
   });
 
+  it('preserves pending catalog evidence without requiring an observation callback', async () => {
+    await expect(agent.resolveSharedMemoryReadAdmission(CG)).resolves.toEqual({
+      outcome: 'pending', source: 'catalog-authority',
+    });
+    await expect(internals.canUseSharedMemoryForContextGraph(CG)).resolves.toBe(false);
+    acceptPublicPolicy();
+    await expect(agent.resolveSharedMemoryReadAdmission(CG)).resolves.toEqual({ outcome: 'allowed' });
+    rfc64.accepted = 'private-without-this-node';
+    await expect(agent.resolveSharedMemoryReadAdmission(CG)).resolves.toEqual({ outcome: 'denied' });
+  });
+
   it('says what the subscription waits for, and once that it is made when the policy is accepted', async () => {
     await reconcile();
     expect(subscribed()).toBe(false);
@@ -211,6 +222,16 @@ describe('shared-memory gossip and sync of a graph whose RFC-64 authority is not
       waits('last refresh: unregistered-owner-unresolved', 'not subscribed yet'),
     );
     expect(gossipLines('warn')).toEqual([]);
+  });
+
+  it('preserves pending, allowed and denied decisions in the canonical authority resolver', () => {
+    expect(agent.resolveAcceptedRfc64SharedMemoryAuthorityV1(CG)).toBe('pending');
+    rfc64.transport = 'catalog-active';
+    expect(agent.resolveAcceptedRfc64SharedMemoryAuthorityV1(CG)).toBe('pending');
+    acceptPublicPolicy();
+    expect(agent.resolveAcceptedRfc64SharedMemoryAuthorityV1(CG)).toBe('allowed');
+    rfc64.accepted = 'private-without-this-node';
+    expect(agent.resolveAcceptedRfc64SharedMemoryAuthorityV1(CG)).toBe('denied');
   });
 
   it('waits the same way when the transport is governed but no policy is accepted yet', async () => {

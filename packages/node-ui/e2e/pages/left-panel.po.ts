@@ -9,25 +9,58 @@ export class LeftPanelPage {
   readonly root: Locator;
   readonly newProjectBtn: Locator;
   readonly joinProjectBtn: Locator;
-  readonly oraclePlaceholder: Locator;
+  /** The sidebar's "Node" group: Observability, Publisher Conviction, Settings. */
+  readonly nodePlaces: Locator;
 
   constructor(page: Page) {
     this.page = page;
     this.root = page.locator(sel.leftPanel.root).first();
-    this.newProjectBtn = this.root.locator(sel.leftPanel.newProjectBtn).filter({ hasText: /^New$/i });
+    // Both sidebar states share the accessible name: the first-run card shows "New" with an
+    // aria-label, the group's button shows "New context graph" as its text.
+    this.newProjectBtn = this.root.locator(sel.leftPanel.newProjectBtn).and(
+      page.getByRole('button', { name: 'New context graph', exact: true }),
+    );
     this.joinProjectBtn = this.root.locator(sel.leftPanel.newProjectBtn).filter({ hasText: /^Join$/i });
     this.oraclePlaceholder = page.locator(sel.leftPanel.oraclePlaceholder);
+    this.nodePlaces = page.getByRole('navigation', { name: 'Node' });
+  }
+
+  /** A node-level place in the sidebar, by its visible name. */
+  place(name: 'Observability' | 'Publisher Conviction' | 'Settings') {
+    return this.nodePlaces.getByRole('button', { name, exact: true });
+  }
+
+  async openObservability() {
+    await this.place('Observability').click();
+    // The Observability view is a lazy-loaded centre tab: its <h1> only paints
+    // once the dynamic chunk + initial render settle. Under heavy parallel load
+    // (shared Vite dev server + shared node) that can exceed the default 5s
+    // `expect` budget callers assert with, and a click fired right after
+    // `shell.goto()` can also be missed while the shell is still hydrating.
+    // Confirm the view actually opened, retrying the click once — same missed-
+    // click guard used in clickNewProject — so every caller starts loaded.
+    const heading = this.page.getByRole('heading', { name: 'Observability', level: 1 });
+    try {
+      await heading.waitFor({ state: 'visible', timeout: 8_000 });
+    } catch {
+      await this.place('Observability').click();
+      await heading.waitFor({ state: 'visible', timeout: 20_000 });
+    }
+  }
+
+  async openSettings() {
+    await this.place('Settings').click();
   }
 
   private myCgSections() {
-    return this.section('My Context Graphs')
+    return this.section('My context graphs')
       .locator(sel.myContextGraphs.peerGroupBody)
       .locator(sel.leftPanel.section);
   }
 
   /**
    * A collapsible sidebar section by its label (Marketplace, My Context
-   * Graphs, Public Graphs, Integrations): its header, with the count where it
+   * Graphs, Public graphs, Integrations): its header, with the count where it
    * has one, and, while expanded, its body.
    */
   section(label: string) {
@@ -53,13 +86,13 @@ export class LeftPanelPage {
     await expect(header).toHaveAttribute('aria-expanded', 'true');
   }
 
-  /** The Public Graphs section alone: its header (with the count) and, while expanded, its body. */
+  /** The Public graphs section alone: its header (with the count) and, while expanded, its body. */
   publicGraphsSection() {
-    return this.section('Public Graphs');
+    return this.section('Public graphs');
   }
 
   private memoryStackControl() {
-    return this.root.locator(sel.leftPanel.dashboard).filter({ hasText: 'Memory Stack' });
+    return this.root.locator(sel.leftPanel.dashboard).filter({ hasText: 'Memory stack' });
   }
 
   async isVisible() {
@@ -76,7 +109,7 @@ export class LeftPanelPage {
       await sidebar.click();
       return;
     }
-    throw new Error('Memory Stack navigation control not found in the structured sidebar');
+    throw new Error('Memory stack navigation control not found in the structured sidebar');
   }
 
   async isMemoryStackVisible() {
@@ -147,7 +180,8 @@ export class LeftPanelPage {
     // failure worth surfacing).
     await this.page
       .locator('.v10-center-content .v10-memory-explorer')
-      .filter({ has: this.page.getByRole('button', { name }) })
+      // The title is plain text (a button only while a subgraph is open), so match its element.
+      .filter({ has: this.page.locator('.v10-project-strip-name', { hasText: name }) })
       .first()
       .waitFor({ state: 'visible', timeout: 30_000 });
   }
@@ -170,7 +204,7 @@ export class LeftPanelPage {
    */
   async hideProject(name: string) {
     const section = this.root.locator(sel.leftPanel.section).filter({ hasText: name }).first();
-    await section.locator(sel.leftPanel.sectionHeader).first().getByRole('button', { name: '×' }).click();
+    await section.locator(sel.leftPanel.sectionHeader).first().getByRole('button', { name: /^Hide .+ from the sidebar$/ }).click();
   }
 
   /** The "↺ Show N hidden context graphs" restore button (only present while ≥1 is hidden). */
@@ -189,7 +223,7 @@ export class LeftPanelPage {
     await tab.click();
     await tab.waitFor({ state: 'visible' });
     const root = this.page.locator('.v10-center-content .v10-memory-explorer').filter({
-      has: this.page.getByRole('button', { name: projectName }),
+      has: this.page.locator('.v10-project-strip-name', { hasText: projectName }),
     });
     // ProjectView renders "Loading context graph..." (a `.v10-view-placeholder`,
     // NOT the explorer) until its async `fetchContextGraphs` resolves and the CG

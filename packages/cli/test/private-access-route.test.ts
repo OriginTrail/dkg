@@ -130,6 +130,63 @@ describe('operator-owned private access HTTP route', () => {
     expect(messenger.getOutboxStats()?.queuedEntries).toBe(0);
   });
 
+  describe('GET /api/access/open-private', () => {
+    const page = { assets: [{ ual: UAL, contextGraphId: 'cg', state: 'published', assertionVersion: '1', privateTripleCount: 2 }],
+      unchecked: [], nextCursor: UAL };
+    function listFixture(query = '', authentication = OPERATOR) {
+      const f = fixture(authentication);
+      const url = new URL(`http://127.0.0.1/api/access/open-private${query}`);
+      f.req.method = 'GET';
+      const listPrivateContentOpenToAll = vi.fn(async (_page: { signal: AbortSignal }): Promise<unknown> => page);
+      Object.assign(f.ctx, { path: url.pathname, url, agent: { listPrivateContentOpenToAll } });
+      return { ...f, url, listPrivateContentOpenToAll };
+    }
+
+    it.each([[AGENT, 403], [OPERATOR, 200]])('answers only a node operator through the daemon: %j', async (authentication, status) => {
+      const f = listFixture('', authentication);
+      Object.assign(f.req, { url: f.url.pathname, headers: { host: '127.0.0.1' } });
+      await handleRequest({
+        req: f.req, res: f.res, authentication,
+        agent: { resolveAgentAddress: () => 'local-operator', listPrivateContentOpenToAll: f.listPrivateContentOpenToAll },
+      } as unknown as HandleRequestInput);
+      expect(f.res.statusCode).toBe(status);
+      expect(f.listPrivateContentOpenToAll).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+      if (status === 200) expect(JSON.parse(f.res.body)).toEqual(page);
+    });
+    it.each([
+      ['', { pageSize: 200, cursor: undefined }],
+      [`?pageSize=1000&cursor=${encodeURIComponent(UAL)}`, { pageSize: 1000, cursor: UAL }],
+    ])('asks for the page that the caller names: %j', async (query, expected) => {
+      const f = listFixture(query);
+      await handlePrivateAccessRoutes(f.ctx);
+      expect(f.res.statusCode).toBe(200);
+      expect(f.listPrivateContentOpenToAll).toHaveBeenCalledExactlyOnceWith({ ...expected, signal: expect.any(AbortSignal) });
+      expect(f.res.listenerCount('close')).toBe(0);
+    });
+    it.each(['?pageSize=0', '?pageSize=1001', '?pageSize=1.5', '?pageSize=', '?pageSize=many', '?cursor=', '?cursor=a%22b'])
+      ('refuses %s', async query => {
+        const f = listFixture(query);
+        await handlePrivateAccessRoutes(f.ctx);
+        expect(f.res.statusCode).toBe(400);
+        expect(JSON.parse(f.res.body)).toMatchObject({ code: 'ACCESS_INVALID_REQUEST' });
+        expect(f.listPrivateContentOpenToAll).not.toHaveBeenCalled();
+      });
+    it('stops when the caller disconnects, and leaves other failures to the daemon', async () => {
+      const gone = listFixture();
+      gone.listPrivateContentOpenToAll.mockImplementation(async ({ signal }) => {
+        gone.res.emit('close');
+        throw signal.reason;
+      });
+      await handlePrivateAccessRoutes(gone.ctx);
+      expect(gone.res.writableEnded).toBe(false);
+
+      const failing = listFixture();
+      failing.listPrivateContentOpenToAll.mockRejectedValue(new Error('store is busy'));
+      await expect(handlePrivateAccessRoutes(failing.ctx)).rejects.toThrow('store is busy');
+      expect(failing.res.listenerCount('close')).toBe(0);
+    });
+  });
+
   it('caps JSON output independently of the wire response', async () => {
     const f = fixture();
     f.requestPrivateAccess.mockResolvedValue({ ...success, quads: [{ subject: 'a', predicate: 'b', object: 'x'.repeat(2 * 1024 * 1024), graph: '' }] });

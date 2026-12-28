@@ -1,4 +1,4 @@
-import type { RequestContext } from './context.js';
+import { actorFromRequestContext, type RequestContext } from './context.js';
 import {
   jsonResponse,
   readBody,
@@ -7,12 +7,10 @@ import {
   SMALL_BODY_BYTES,
 } from '../http-utils.js';
 import { daemonState } from '../state.js';
-import {
-  hasConfiguredLocalAgentChat,
-} from '../local-agents.js';
+import { hasConfiguredLocalAgentChat } from '../local-agents.js';
+import { requireNodeAdmin } from '../node-admin-guard.js';
 import type { OpenClawAttachmentRef } from '../openclaw.js';
 import {
-  HERMES_CHANNEL_RESPONSE_TIMEOUT_MS,
   buildStableHermesTurnId,
   buildHermesChannelHeaders,
   ensureHermesBridgeAvailable,
@@ -29,15 +27,15 @@ import {
   verifyHermesAttachmentImportResultsProvenance,
   type HermesChatPayload,
 } from '../hermes.js';
-import {
-  buildOpenClawAttachmentImportContextEntries,
-} from '../openclaw.js';
+import { buildOpenClawAttachmentImportContextEntries } from '../openclaw.js';
 import { persistDurableChatTurn } from '../chat-turn-persistence.js';
 import { durableChatTurnResponseBody } from './durable-chat-turn-response.js';
+import { startLocalAgentSseKeepalive, writeLocalAgentSseHead } from '../local-agent-sse.js';
 import {
   isUndiciResponseTimeoutError,
   localAgentChannelFetchInit,
 } from '../local-agent-channel-fetch.js';
+import { resolveHermesChannelResponseTimeoutMs } from '../hermes-response-timeout.js';
 
 type HermesPersistRouteResult = {
   statusCode: number;
@@ -61,6 +59,7 @@ function formatTimeoutMs(timeoutMs: number): string {
 function buildHermesChannelTimeoutBody(
   correlationId: string,
   target: { name?: string } | undefined,
+  timeoutMs: number,
   details?: string,
 ): Record<string, unknown> {
   const targetName = target?.name === 'gateway' ? 'gateway' : 'bridge';
@@ -72,9 +71,9 @@ function buildHermesChannelTimeoutBody(
       : 'HERMES_BRIDGE_RESPONSE_TIMEOUT',
     source: 'hermes-channel',
     target: targetName,
-    details: details || `${targetLabel} did not produce an agent response within ${formatTimeoutMs(HERMES_CHANNEL_RESPONSE_TIMEOUT_MS)}`,
+    details: details || `${targetLabel} did not produce an agent response within ${formatTimeoutMs(timeoutMs)}`,
     correlationId,
-    timeoutMs: HERMES_CHANNEL_RESPONSE_TIMEOUT_MS,
+    timeoutMs,
   };
 }
 
@@ -189,6 +188,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
   } = ctx;
 
   if (req.method === 'POST' && path === '/api/hermes-channel/send') {
+    if (!requireNodeAdmin(actorFromRequestContext(ctx).authentication, res, 'POST /api/hermes-channel/send', 'send messages to the operator\'s local agents')) return;
     if (!ensureHermesIntegrationEnabled(config, res)) return;
 
     const body = await readBody(req, SMALL_BODY_BYTES);
@@ -222,6 +222,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
 
     const targets = getHermesChannelTargets(config);
     const apiServerKey = resolveHermesApiServerKey(config);
+    const responseTimeoutMs = resolveHermesChannelResponseTimeoutMs(config.localAgentIntegrations?.hermes?.responseTimeoutMs);
     let lastFailure: { status?: number; details?: string; offline?: boolean } | null = null;
 
     for (const target of targets) {
@@ -241,7 +242,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
             'Content-Type': 'application/json',
           }, target.inboundUrl, apiServerKey),
           body: JSON.stringify(forwardBody),
-          ...localAgentChannelFetchInit(HERMES_CHANNEL_RESPONSE_TIMEOUT_MS),
+          ...localAgentChannelFetchInit(responseTimeoutMs),
         });
         if (!forwardRes.ok) {
           const details = await forwardRes.text().catch(() => '');
@@ -252,12 +253,13 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
             return jsonResponse(res, 504, buildHermesStructuredChannelTimeoutBody(
               payload.correlationId,
               details,
-            ) ?? buildHermesChannelTimeoutBody(payload.correlationId, target));
+            ) ?? buildHermesChannelTimeoutBody(payload.correlationId, target, responseTimeoutMs));
           }
           if (forwardRes.status === 504) {
             return jsonResponse(res, 504, buildHermesChannelTimeoutBody(
               payload.correlationId,
               target,
+              responseTimeoutMs,
               details || `${target.name} response timeout`,
             ));
           }
@@ -307,7 +309,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
         return jsonResponse(res, 200, reply);
       } catch (err: any) {
         if (isHermesBridgeTimeoutError(err)) {
-          return jsonResponse(res, 504, buildHermesChannelTimeoutBody(payload.correlationId, target));
+          return jsonResponse(res, 504, buildHermesChannelTimeoutBody(payload.correlationId, target, responseTimeoutMs));
         }
         lastFailure = { details: err.message, offline: true };
       }
@@ -321,6 +323,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
   }
 
   if (req.method === 'POST' && path === '/api/hermes-channel/stream') {
+    if (!requireNodeAdmin(actorFromRequestContext(ctx).authentication, res, 'POST /api/hermes-channel/stream', 'send messages to the operator\'s local agents')) return;
     if (!ensureHermesIntegrationEnabled(config, res)) return;
 
     const body = await readBody(req, SMALL_BODY_BYTES);
@@ -354,6 +357,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
 
     const targets = getHermesChannelTargets(config);
     const apiServerKey = resolveHermesApiServerKey(config);
+    const responseTimeoutMs = resolveHermesChannelResponseTimeoutMs(config.localAgentIntegrations?.hermes?.responseTimeoutMs);
     let lastFailure: { status?: number; details?: string; offline?: boolean } | null = null;
 
     for (const target of targets) {
@@ -375,7 +379,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
             Accept: 'text/event-stream',
           }, streamUrl, apiServerKey),
           body: JSON.stringify(forwardBody),
-          ...localAgentChannelFetchInit(HERMES_CHANNEL_RESPONSE_TIMEOUT_MS),
+          ...localAgentChannelFetchInit(responseTimeoutMs),
         });
 
         if (!transportRes.ok) {
@@ -387,12 +391,13 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
             return jsonResponse(res, 504, buildHermesStructuredChannelTimeoutBody(
               payload.correlationId,
               details,
-            ) ?? buildHermesChannelTimeoutBody(payload.correlationId, target));
+            ) ?? buildHermesChannelTimeoutBody(payload.correlationId, target, responseTimeoutMs));
           }
           if (transportRes.status === 504) {
             return jsonResponse(res, 504, buildHermesChannelTimeoutBody(
               payload.correlationId,
               target,
+              responseTimeoutMs,
               details || `${target.name} response timeout`,
             ));
           }
@@ -420,12 +425,10 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
 
         const contentType = (transportRes.headers.get('content-type') ?? '').toLowerCase();
         if (contentType.includes('text/event-stream') && transportRes.body) {
-          res.writeHead(200, {
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache',
-            Connection: 'keep-alive',
-            ...corsHeaders(resolveCorsOrigin(req, daemonState.moduleCorsAllowed)),
-          });
+          writeLocalAgentSseHead(res, corsHeaders(resolveCorsOrigin(req, daemonState.moduleCorsAllowed)));
+          // The channel pump keeps itself alive. The OpenAI relay drops Hermes's
+          // comment frames and persists before `final`, so it needs its own (#3886).
+          const stopKeepalive = target.protocol === 'hermes-openai' ? startLocalAgentSseKeepalive(res) : undefined;
           try {
             if (target.protocol === 'hermes-openai') {
               const streamed = await pipeHermesOpenAiStream(
@@ -468,10 +471,12 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
           } catch (err: any) {
             if (!res.writableEnded) {
               const event = isHermesBridgeTimeoutError(err)
-                ? { type: 'error', ...buildHermesChannelTimeoutBody(payload.correlationId, target) }
+                ? { type: 'error', ...buildHermesChannelTimeoutBody(payload.correlationId, target, responseTimeoutMs) }
                 : { type: 'error', error: err.message };
               res.write(`data: ${JSON.stringify(event)}\n\n`);
             }
+          } finally {
+            stopKeepalive?.();
           }
           if (!res.writableEnded) res.end();
           return;
@@ -488,12 +493,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
             return jsonResponse(res, 500, buildHermesUiPersistenceErrorBody(err));
           }
         }
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache',
-          Connection: 'keep-alive',
-          ...corsHeaders(resolveCorsOrigin(req, daemonState.moduleCorsAllowed)),
-        });
+        writeLocalAgentSseHead(res, corsHeaders(resolveCorsOrigin(req, daemonState.moduleCorsAllowed)));
         res.write(`data: ${JSON.stringify({
           type: 'final',
           text: reply.text ?? '',
@@ -507,7 +507,7 @@ export async function handleHermesRoutes(ctx: RequestContext): Promise<void> {
         return;
       } catch (err: any) {
         if (isHermesBridgeTimeoutError(err)) {
-          return jsonResponse(res, 504, buildHermesChannelTimeoutBody(payload.correlationId, target));
+          return jsonResponse(res, 504, buildHermesChannelTimeoutBody(payload.correlationId, target, responseTimeoutMs));
         }
         lastFailure = { details: err.message, offline: true };
       }

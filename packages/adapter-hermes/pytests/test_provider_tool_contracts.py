@@ -109,9 +109,60 @@ def test_status_distinguishes_offline_queue_from_connected_identity(provider_fac
     online = json.loads(provider.handle_tool_call("dkg_status", {}))
     assert online == {"status": "connected", "daemon_url": "http://127.0.0.1:9200", "node": {"peerId": "peer-local"}, "context_graphs": {"peerId": "peer-local"}, "assertion_id": "memory", "agent_name": "hermes", "session_id": provider._session_id, "turn_count": 0}
     provider._offline = True
+    provider_factory.health.return_value = False
     provider.on_memory_write("add", "memory", "fact")
     offline = json.loads(provider.handle_tool_call("dkg_status", {}))
     assert offline == {"status": "offline", "daemon_url": "http://127.0.0.1:9200", "cached_memory_entries": 1, "cached_user_entries": 0, "queued_writes": 1}
+
+
+def test_status_is_offline_when_the_node_stops_during_the_session(provider_factory):
+    provider = provider_factory()
+    connected = json.loads(provider.handle_tool_call("dkg_status", {}))
+    refused = {"success": False, "error": "Connection refused"}
+    provider_factory.get.return_value = refused
+    stopped = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert stopped == {**connected, "status": "offline", "node": refused, "context_graphs": refused}
+    # The other tools still ask the node, so they work again as soon as it is back.
+    provider_factory.get.return_value = {"rows": []}
+    assert json.loads(provider.handle_tool_call("dkg_wallet_balances", {})) == {"rows": []}
+    provider_factory.get.return_value = {"peerId": "peer-local"}
+    assert json.loads(provider.handle_tool_call("dkg_status", {})) == connected
+
+
+@pytest.mark.parametrize("number", [401, 403, 429, 500, 503])
+def test_status_tells_a_node_that_refuses_from_one_that_does_not_answer(provider_factory, number):
+    provider = provider_factory()
+    refusal = {"success": False, "status": number, "error": "Not now"}
+    provider_factory.get.return_value = refusal
+    result = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert result["status"] == "refused" and result["node"] == refusal
+
+
+@pytest.mark.parametrize("answer", [None, [], {}, "starting", {"rows": []}, {"peerId": ""}])
+def test_status_is_not_connected_when_the_answer_is_not_a_node_status(provider_factory, answer):
+    provider = provider_factory()
+    provider_factory.get.return_value = answer
+    result = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert result["status"] == "unexpected" and result["node"] == answer
+    assert "daemon_url" in result["next_step"]
+    provider_factory.get.return_value = {"peerId": "peer-local"}
+    recovered = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert recovered["status"] == "connected" and "next_step" not in recovered
+
+
+def test_status_says_to_restart_when_the_node_came_up_after_the_session(provider_factory):
+    provider_factory.health.return_value = False
+    provider = provider_factory()
+    offline = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert offline["status"] == "offline" and "next_step" not in offline
+
+    provider_factory.health.return_value = True
+    answering = json.loads(provider.handle_tool_call("dkg_status", {}))
+    assert "Restart Hermes" in answering.pop("next_step")
+    assert answering == offline
+    # The session itself stays offline, and nothing is sent.
+    provider_factory.post.assert_not_called()
+    assert "offline" in json.loads(provider.handle_tool_call("dkg_wallet_balances", {}))["error"]
 
 
 @pytest.mark.parametrize("quads", [None, "invalid", [42], [{"subject": "urn:s"}], []])

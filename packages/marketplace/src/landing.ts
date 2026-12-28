@@ -175,6 +175,8 @@ export class Lander {
     chain: MarketplaceChainAdapter;
     ledger: SellerLedger;
     settings: LandingSettings;
+    /** A chain refusal can invalidate the session key or budgets read before a reorg. */
+    invalidateSubscription?: (id: string) => void;
     log?: (message: string) => void;
   }) {}
 
@@ -271,8 +273,16 @@ export class Lander {
         }
       }
       if ('landed' in outcome) await this.landed(batch, outcome.landed);
-      else await ledger.recordReverted(batch.batchId);
+      else await this.reverted(batch);
     }
+  }
+
+  private async reverted(batch: BatchRecord): Promise<void> {
+    for (const digest of batch.digests) {
+      const call = this.deps.ledger.served(digest);
+      if (call) this.deps.invalidateSubscription?.(call.subscriptionId);
+    }
+    await this.deps.ledger.recordReverted(batch.batchId);
   }
 
   private async rebroadcast(signedTx: string): Promise<void> {
@@ -363,7 +373,7 @@ export class Lander {
       } catch (err) {
         if (broadcast) {
           // Mined and reverted: back to `served`. Not known yet: it stays `sent`, for the next tick to resolve.
-          if ((err as { receipt?: { status?: number } }).receipt?.status === 0) await ledger.recordReverted(batchId);
+          if ((err as { receipt?: { status?: number } }).receipt?.status === 0) await this.reverted(ledger.batch(batchId)!);
           else report.waiting = true;
           return 'stop';
         }
@@ -376,6 +386,8 @@ export class Lander {
           }
           return 'stop';
         }
+        // Invalidate even if this tick has already used up its fault allowance.
+        this.deps.invalidateSubscription?.(group.subscriptionId);
         const key = groupKey(group);
         const drops = faults.drops.get(key) ?? 0;
         if (drops >= s.maxFaultDrops) {
@@ -410,7 +422,9 @@ export class Lander {
         left -= part;
       }
     }
-    await this.deps.ledger.recordLanded(batch.batchId, { hash: landed.hash, blockNumber: landed.blockNumber, gasUsed: landed.gasUsed }, batch.digests, counted);
+    await this.deps.ledger.recordLanded(batch.batchId, {
+      hash: landed.hash, blockNumber: landed.blockNumber, gasUsed: landed.gasUsed, ...(landed.gasPrice === undefined ? {} : { gasPrice: landed.gasPrice }),
+    }, batch.digests, counted);
   }
 
   /** A batch none of whose transactions is mined, though its wallet's nonce has passed it. */

@@ -19,6 +19,12 @@ export interface CatalogRepairRevisionHintV1 {
   readonly headRevision: string | null;
 }
 
+/** A hint read is not authority: unavailability cannot masquerade as a lane transition. */
+export type CatalogRepairObservationV1 =
+  | { readonly kind: 'active'; readonly revision: CatalogRepairRevisionHintV1 }
+  | { readonly kind: 'inactive' }
+  | { readonly kind: 'unavailable' };
+
 /** Constant-size scheduling hint; canonical reconciliation remains authoritative. */
 export class CatalogRepairRetryV1 {
   #revision: CatalogRepairRevisionHintV1 | null | undefined;
@@ -28,9 +34,10 @@ export class CatalogRepairRetryV1 {
   consecutiveFailures = 0;
   nextAttemptAtMs: number | null = null;
 
-  observe(revision: CatalogRepairRevisionHintV1 | null | undefined): boolean {
+  observe(observation: CatalogRepairObservationV1): boolean {
     // A failed local hint read is neither a mutation nor a lane transition.
-    if (revision === undefined) return false;
+    if (observation.kind === 'unavailable') return false;
+    const revision = observation.kind === 'inactive' ? null : observation.revision;
     const previous = this.#revision;
     const changed = previous !== undefined && (previous === null || revision === null
       ? previous !== revision

@@ -27,7 +27,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import type { ActiveLiftJobClaim } from '../src/index.js';
-import { executionFailureEvidence } from '../src/async-lift-publisher-impl.js';
+import { executePublishWithWriteAhead } from '../src/async-lift-write-ahead.js';
 import { TX_HASH, confirmedPublishResult, createAsyncLift2270Harness, expectFailed, scheduledDelay } from './_helpers/async-lift-2270-harness.js';
 import { seedLegacyRawLiftTestJob } from './_helpers/legacy-raw-lift.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
@@ -510,19 +510,19 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
     });
   });
 
-  describe('C. the recorder outcome maps to the caller proof', () => {
-    // The persisted-status barrier masks a wrong mapping in every natural flow (a recorded
-    // write-ahead leaves the record at 'broadcast'), so the mapping is pinned on its own.
-    const recorder = (outcome: 'not-reached' | 'recorded-durable' | 'rolled-back-pre-send') => ({
-      onBeforeBroadcast: async () => undefined,
-      outcome,
-    });
-
-    it('proves nothing dispatched only when no hash was durably recorded', () => {
-      expect(executionFailureEvidence(recorder('not-reached'))).toEqual({ neverDispatched: true });
-      expect(executionFailureEvidence(recorder('rolled-back-pre-send'))).toEqual({ neverDispatched: true });
-      expect(executionFailureEvidence(recorder('recorded-durable'))).toEqual({ neverDispatched: false });
-    });
+  describe('C. the execution outcome carries the caller proof', () => {
+    it.each(['not-reached', 'rolled-back-pre-send', 'recorded-durable'] as const)(
+      'proves no dispatch only without a durable write-ahead (%s)', async stage => {
+        const result = await executePublishWithWriteAhead({
+          recordBeforeSend: async () => { if (stage === 'rolled-back-pre-send') throw new Error('flush failed'); },
+          execute: async onBeforeBroadcast => {
+            if (stage !== 'not-reached') await onBeforeBroadcast({ txHash: '0x1234' });
+            throw new Error('execution stopped');
+          },
+        });
+        expect(result).toMatchObject({ kind: 'failed', evidence: { neverDispatched: stage !== 'recorded-durable' } });
+      },
+    );
   });
 
   // ---------------------------------------------------------------------------------------------

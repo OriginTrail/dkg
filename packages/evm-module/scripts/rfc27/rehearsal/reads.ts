@@ -184,10 +184,10 @@ export const sameRanges = (a: Range[], b: Range[]): boolean =>
 export type ExpectedReward = { total: bigint; per: Record<string, bigint> };
 
 /**
- * The reward `_claim` pays position `p` for epochs `from..to`, from views, for
- * a position whose boost has expired: the shared claim preview, with `nets`
- * by `<node>:<epoch>` (an epoch without one nets 0), at the raw stake the
- * position holds now. `per` holds each epoch the node scored in.
+ * The reward `_claim` pays position `p` for epochs `from..to`, from views: the
+ * shared claim preview, with `nets` by `<node>:<epoch>` (an epoch without one
+ * nets 0), at the raw stake and the boost the position holds now, a lock's
+ * multiplier until it expires. `per` holds each epoch the node scored in.
  */
 export async function expectedReward(c: Contracts, p: Position, from: bigint, to: bigint, nets: Record<string, bigint>): Promise<ExpectedReward> {
   const byEpoch = new Map<bigint, bigint>();

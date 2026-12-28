@@ -7,6 +7,7 @@
   },
   "include": [
     "src",
+    "test/_helpers/subject-atomic-write-types.ts",
     "test/_helpers/graph-metadata-parser-types.ts",
     "test/_helpers/store-read-transport-types.ts",
     "test/_helpers/promote-failure-transition-types.ts",
@@ -14,6 +15,7 @@
     "test/_helpers/ack-peer-selection-types.ts",
     "test/_helpers/ack-diagnostics-types.ts",
     "test/helpers/chain-event-lane-fixture.ts",
+    "test/chain-event-lane-catch-up.test.ts",
     "test/chain-event-lane-scheduler.test.ts",
     "test/chain-event-lane-cursor-persistence.test.ts",
     "test/chain-event-lane-head-bound.test.ts",
@@ -32,7 +34,12 @@
     "test/_helpers/collection-update-callback-types.ts",
     "test/_helpers/async-lift-execution-result-types.ts",
     "test/_helpers/promote-admission-types.ts",
-    "test/_helpers/assertion-draft-recovery-types.ts"
+    "test/_helpers/assertion-draft-recovery-types.ts",
+    "test/publish-confirmation-bound.test.ts",
+    "test/pending-publish-expiry.test.ts",
+    "test/publish-handler-journal.test.ts",
+    "test/ka-graph-publish-handler.test.ts",
+    "test/publish-confirmation-reorg.test.ts"
   ],
   "references": [
     {

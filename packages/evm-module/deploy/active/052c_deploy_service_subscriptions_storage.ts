@@ -1,39 +1,44 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
+import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/conviction-service-deploy';
+
 /**
- * V10 — deploys `ServiceSubscriptionsStorage` 1.2.0, the state store for
+ * V10 — deploys `ServiceSubscriptionsStorage` 1.3.0, the state store for
  * service subscriptions (OT-RFC-27): the opt-in switch per account, the buyer
  * grants and their usage, and the funded subscriptions of one epoch, from an
  * account or a wallet, with their budgets and top-ups. The money a subscription
  * brings is booked in `QueryInferenceStorage` (052e), not here.
  *
+ * It keeps no setting: the most budgets per subscription is
+ * `ParametersStorage`'s (003) since 1.3.0, and its `maxBudgetsPerSubscription`
+ * view reads it from the Hub. So it has no `initialize()` and no entry in
+ * `deployments/parameters.json`.
+ *
  * It is registered in the Hub's contract set, never as an asset storage: its
  * mutators are `onlyContracts`, which reads the contract set. On a live network
- * `998_initialize_contracts.ts` registers it, runs its `initialize()` (which
- * seeds `maxBudgetsPerSubscription` where unset) and then forwards the
- * parameters of `deployments/parameters.json`, all in one
- * `Hub.setAndReinitializeContracts`.
+ * `998_initialize_contracts.ts` registers it in the one
+ * `Hub.setAndReinitializeContracts` of the run.
  *
- * On a mainnet network the step is skipped, as are 052d and 052e: service
- * spending reaches mainnet only as its own, deliberate release, so an ordinary
- * mainnet deploy never registers these contracts.
+ * Of the mainnet networks, only Base and Gnosis run it. On any other, NeuroWeb
+ * mainnet among them, the step is skipped, as are 052d to 052f, so a deploy
+ * there never registers these contracts (`skipsServiceSpending`).
  */
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
-  if (hre.network.config.environment === 'mainnet') {
+  if (skipsServiceSpending(hre)) {
     console.log(
       `[ServiceSubscriptionsStorage] ${hre.network.name}: Conviction Account service spending is not ` +
-        'deployed on mainnet yet, so this step is skipped.',
+        `deployed on this mainnet network (only on ${SERVICE_SPENDING_MAINNETS.join(' and ')}), so this step ` +
+        'is skipped.',
     );
     return;
   }
 
-  const ServiceSubscriptionsStorage = await hre.helpers.deploy({
+  await hre.helpers.deploy({
     newContractName: 'ServiceSubscriptionsStorage',
   });
-  await hre.helpers.updateContractParameters('ServiceSubscriptionsStorage', ServiceSubscriptionsStorage);
 };
 
 export default func;
 func.tags = ['ServiceSubscriptionsStorage', 'v10'];
-func.dependencies = ['Hub'];
+func.dependencies = ['ServiceSpendingBuilds', 'Hub', 'ParametersStorage'];

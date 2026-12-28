@@ -1,65 +1,48 @@
 #!/usr/bin/env bash
 #
-# rc.11 — SIGTERM-during-publish devnet scenario.
+# A core node is told to stop (SIGTERM) while it is signing storage
+# acknowledgements for somebody else's publishes.
 #
-# Exercises the interaction between PR-1 (#655 — hard 15s timeout in
-# `shutdown()`) and PR-6 (#669 — `AbortSignal` plumbed through
-# `DKGNode.stop()` into protocol-router reads). PR-1 is the safety
-# net that guarantees the daemon ALWAYS terminates within 15s; PR-6
-# is the root-cause fix that should make PR-1's hard timer never
-# fire in practice because libp2p reads abort within milliseconds.
-#
-# The deadlock shape these PRs were written for came from
-# `beacon-01` taking a mid-deploy SIGTERM while in the middle of a
-# `streamReadString()` in the StorageACK responder — the await never
-# completed, `agent.stop()` never returned, the shutdown wedged
-# forever, and the next operator action was a `kill -9`.
-#
-# Devnet can't reproduce that exact NUMA stall, but it CAN reproduce
-# the shape: while a core node is actively handling StorageACK reads
-# on behalf of a publishing edge, SIGTERM the core. If PR-6 is
-# wired correctly, shutdown completes in well under 15s with no
-# `[shutdown-timeout]` line. If PR-6 has a gap, PR-1 still wins (15s
-# cap + forced exit code) but we want to know which side fired.
+# The daemon guarantees that it ends within 15 s of a SIGTERM: it aborts its
+# open protocol reads and closes its stores, and a hard timer forces the exit
+# if that hangs. The shape comes from a core that got its SIGTERM during a read
+# in the StorageACK responder: the read never ended, the shutdown never
+# finished, and only `kill -9` helped.
 #
 # Flow:
-#   1. Edge node 5 launches N concurrent publishes against a context
-#      graph. Each publish round-trips StorageACK reads to core
-#      nodes 1-4, generating sustained libp2p read pressure.
-#   2. After ~2s of warm-up, SIGTERM core node 2.
-#   3. Measure shutdown wall-clock time (when the daemon pid actually
-#      disappears).
-#   4. Grep node 2's daemon log for `[shutdown-timeout]`. Pass: no
-#      hits + shutdown completed in < 15s. Soft-pass: shutdown <
-#      15.5s and exactly one `[shutdown-timeout]` line (means PR-1
-#      caught a real PR-6 gap — defense in depth working as
-#      designed, but file a follow-up).
-#   5. Restart node 2 and confirm /api/status responds healthy
-#      within 60s.
-#   6. Reap the background publish PIDs (their fate is incidental;
-#      what matters is the daemon's shutdown behaviour, not whether
-#      individual mid-flight publishes happened to complete).
+#   1. Edge node 5 publishes 15 assets, five at a time. Every publish asks
+#      cores 1-4 for acknowledgements and needs three.
+#   2. Wait until core 2 has signed at least once and is being asked again:
+#      node 5's log shows an open acknowledgement round that core 2 has not
+#      answered yet. Then SIGTERM core 2's worker (`daemon.pid`). Its detached
+#      supervisor (`devnet.pid`) has no signal handler; a signal there would
+#      leave the node running.
+#   3. The worker, its supervisor and the API port must all be gone, the worker
+#      within 15 s, and the supervisor must have recorded exit code 0. An exit
+#      forced by the timer has another code and fails the suite.
+#   4. While core 2 is down the three others still make a quorum, so publishes
+#      must go on being confirmed, without any acknowledgement from core 2. A
+#      publish that was refused in between must leave its asset publishable:
+#      the same request, sent again once core 2 is back, has to confirm.
+#   5. Restart core 2: exactly one supervisor and one worker of it may run.
 #
-# Exit 0 on clean shutdown (PR-6 win) OR soft-pass (PR-1 catch).
-# Exit non-zero only on (a) shutdown > 15.5s (PR-1 broken too) or
-# (b) restart never becomes responsive.
+# Exit 0 only if all of that holds.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
 # shellcheck source=devnet-publish-helpers.sh
 source "$SCRIPT_DIR/devnet-publish-helpers.sh"
-DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
-API_PORT_BASE=9201
+API_PORT_BASE="${API_PORT_BASE:-9201}"
 
-# Edge node that drives load via concurrent publishes.
-LOAD_NODE=5
-# Core node we SIGTERM.
-TARGET_NODE=2
-# Concurrent publishes — enough to keep StorageACK on the target node
-# busy through the SIGTERM window without overwhelming the network.
-CONCURRENCY=5
+LOAD_NODE=5            # edge node that publishes
+TARGET_NODE=2          # core node that is stopped
+PIPELINES=5
+ASSETS_PER_PIPELINE=3
+TOTAL=$((PIPELINES * ASSETS_PER_PIPELINE))
+SHUTDOWN_LIMIT_MS=15000
 
 log()  { echo "[rc11-shutdown] $*"; }
 warn() { echo "[rc11-shutdown] WARN: $*" >&2; }
@@ -68,224 +51,249 @@ fail() { echo "[rc11-shutdown] FAIL: $*" >&2; exit 1; }
 node_dir()    { echo "$DEVNET_DIR/node$1"; }
 node_token()  { tail -1 "$(node_dir "$1")/auth.token" 2>/dev/null | tr -d '\r\n'; }
 node_port()   { echo $((API_PORT_BASE + $1 - 1)); }
-node_pidfile(){ echo "$(node_dir "$1")/devnet.pid"; }
 node_log()    { echo "$(node_dir "$1")/daemon.log"; }
+line_count()  { wc -l < "$1" | tr -d ' '; }
 
 api_call() {
   local node="$1" method="$2" path="$3" data="${4:-}"
   local port; port=$(node_port "$node")
   local token; token=$(node_token "$node")
-  local -a curl_args=(-sS --max-time 60 -X "$method" -H "Authorization: Bearer $token" -H 'Content-Type: application/json')
+  local -a curl_args=(-sS --max-time 300 -X "$method" -H "Authorization: Bearer $token" -H 'Content-Type: application/json')
   [ -n "$data" ] && curl_args+=(-d "$data")
   curl_args+=("http://127.0.0.1:${port}${path}")
   curl "${curl_args[@]}"
 }
 
-parse_json() {
-  printf '%s' "$1" | node -e "
-    let d=''; process.stdin.on('data',c=>d+=c);
-    process.stdin.on('end',()=>{
-      try { const j=JSON.parse(d); const v=j$2; console.log(v == null ? '' : v); }
-      catch (e) { process.exit(1); }
-    })
-  "
+# `date +%s%N` is a GNU coreutils extension; BSD `date` (macOS) emits
+# `1779776638N` literally. Use node for portable millisecond clocks.
+now_ms() { node -e 'process.stdout.write(String(Date.now()))'; }
+
+# Nothing listens on the port: curl's exit code 7 (could not connect). Any
+# other outcome, a timeout included, means that something still holds it.
+port_closed() {
+  local rc=0
+  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$(node_port "$1")/api/status" || rc=$?
+  [ "$rc" -eq 7 ]
 }
 
-# `date +%s%N` is a GNU coreutils extension; BSD `date` (macOS) emits
-# `1779776638N` literally. Use node for portable millisecond clocks so
-# this script runs identically on macOS dev boxes and Linux CI.
-now_ms() { node -e 'process.stdout.write(String(Date.now()))'; }
+# "<supervisors> <workers>" of node $1 that are running, whatever the PID files
+# say: devnet.sh's own process discovery, which goes by each process's DKG_HOME.
+node_daemons() {
+  local pids pid supervisors=0 workers=0
+  pids=$(node --experimental-strip-types "$SCRIPT_DIR/devnet-node-process-control.mjs" \
+    collect "$REPO_ROOT" "$DEVNET_DIR" "$1" 2>/dev/null) || return 1
+  for pid in $pids; do
+    case "$(ps -p "$pid" -o command= 2>/dev/null || true)" in
+      *" daemon-supervisor"*) supervisors=$((supervisors + 1)) ;;
+      *" daemon-worker"*|*" daemon-foreground-worker"*) workers=$((workers + 1)) ;;
+    esac
+  done
+  echo "$supervisors $workers"
+}
+
+publish_asset() { # <asset name>; the answer goes to stdout
+  api_call "$LOAD_NODE" POST "/api/knowledge-assets/$1/vm/publish" \
+    "{\"contextGraphId\":\"$CG_ID\",\"options\":{\"clearAfter\":false}}"
+}
+
+confirmed_count() {
+  local file count=0
+  for file in "$TMP_OUT_DIR"/publish-*.json; do
+    [ -f "$file" ] || continue
+    [ "$(devnet_json_field "$(cat "$file")" '.status' 2>/dev/null)" = "confirmed" ] && count=$((count + 1))
+  done
+  echo "$count"
+}
 
 STAMP=$(date +%s)
 CG_ID="devnet-test"  # already registered by devnet.sh
-
-# ---------------------------------------------------------------------------
-# Stage 0: Capture target node's shutdown-marker baseline. New
-# `[shutdown-timeout]` lines added in this run are what matters.
-# ---------------------------------------------------------------------------
-
 TARGET_LOG=$(node_log "$TARGET_NODE")
+LOAD_LOG=$(node_log "$LOAD_NODE")
 [ -f "$TARGET_LOG" ] || fail "target node log not found: $TARGET_LOG"
-# `grep -c` prints "0" AND exits 1 when there are zero matches —
-# `grep -c X file || echo 0` would print "0\n0" in the no-match case.
-# Pipe through `wc -l` against the match-only output instead so we
-# get exactly one integer for any input, and run under `set +e` to
-# survive grep's no-match exit code.
-count_shutdown_timeout() {
-  local log_file="$1"
-  if [ ! -f "$log_file" ]; then
-    echo 0; return
-  fi
-  local n
-  set +e
-  n=$(grep -c '\[shutdown-timeout\]' "$log_file" 2>/dev/null)
-  set -e
-  echo "${n:-0}"
-}
-PRE_TIMEOUT_HITS=$(count_shutdown_timeout "$TARGET_LOG")
-log "Target node $TARGET_NODE current [shutdown-timeout] hit count: $PRE_TIMEOUT_HITS (baseline)"
+[ -f "$LOAD_LOG" ] || fail "load node log not found: $LOAD_LOG"
 
-# ---------------------------------------------------------------------------
-# Stage 1: Launch concurrent publishes from the load node. Each publish
-# enqueues SWM triples, calls /api/knowledge-assets/<name>/vm/publish (which drives
-# StorageACK reads against cores 1-4), and returns when ACK collection
-# settles or fails.
-# ---------------------------------------------------------------------------
-
-log ""
-log "Launching $CONCURRENCY concurrent publishes from node $LOAD_NODE..."
+TMP_OUT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/rc11-shutdown.XXXXXX")
+RESTART_OWED=0
 PUBLISH_PIDS=()
-TMP_OUT_DIR=$(mktemp -d)
-trap "rm -rf '$TMP_OUT_DIR'" EXIT
+cleanup() {
+  local result=$? pid
+  trap - EXIT
+  for pid in ${PUBLISH_PIDS[@]+"${PUBLISH_PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  if [ "$RESTART_OWED" -eq 1 ]; then
+    warn "restarting node $TARGET_NODE for the suites after this one"
+    "$SCRIPT_DIR/devnet.sh" restart-node "$TARGET_NODE" >/dev/null 2>&1 || warn "node $TARGET_NODE did not restart"
+  fi
+  rm -rf "$TMP_OUT_DIR"
+  exit "$result"
+}
+trap cleanup EXIT
 
-for i in $(seq 1 $CONCURRENCY); do
-  # Each publish writes 8 fresh SWM triples and asks the daemon to
-  # publish them. Run in the background, capture stdout for later
-  # post-mortem (we don't gate the shutdown test on publish success).
+# ---------------------------------------------------------------------------
+# Stage 0: the node that will be stopped, and proof that we can count it.
+# ---------------------------------------------------------------------------
+
+TARGET_PEER=$(devnet_json_field "$(api_call "$TARGET_NODE" GET /api/status)" '.peerId')
+[ -n "$TARGET_PEER" ] || fail "node $TARGET_NODE does not report its peer id"
+TARGET_SHORT="${TARGET_PEER: -8}"   # how the publisher's log names a peer
+SUPERVISOR_PID=$(cat "$(node_dir "$TARGET_NODE")/devnet.pid" 2>/dev/null) || fail "node $TARGET_NODE has no devnet.pid"
+WORKER_PID=$(cat "$(node_dir "$TARGET_NODE")/daemon.pid" 2>/dev/null) || fail "node $TARGET_NODE has no daemon.pid"
+kill -0 "$WORKER_PID" 2>/dev/null || fail "worker pid $WORKER_PID is not running"
+DAEMONS=$(node_daemons "$TARGET_NODE") || fail "cannot list the processes of node $TARGET_NODE"
+[ "$DAEMONS" = "1 1" ] || fail "expected one supervisor and one worker of node $TARGET_NODE, found: $DAEMONS"
+log "Target: core node $TARGET_NODE, peer …$TARGET_SHORT, worker pid=$WORKER_PID, supervisor pid=$SUPERVISOR_PID"
+
+# ---------------------------------------------------------------------------
+# Stage 1: publishes from the load node.
+# ---------------------------------------------------------------------------
+
+LOAD_BASE=$(line_count "$LOAD_LOG")
+log "Launching $PIPELINES pipelines of $ASSETS_PER_PIPELINE publishes from node $LOAD_NODE..."
+for i in $(seq 1 $PIPELINES); do
   (
     export DEVNET_PUBLISH_STATE_FILE="$TMP_OUT_DIR/state-$i.json"
-    QUADS=$(node -e "
-      const triples = [];
-      for (let j = 0; j < 8; j++) {
-        triples.push({
-          subject: 'urn:rc11-shutdown/${STAMP}/pub${i}/item' + j,
-          predicate: 'http://schema.org/name',
-          object: '\"Pub${i}Item' + j + '\"',
-          graph: ''
-        });
-      }
-      console.log(JSON.stringify({
-        contextGraphId: '$CG_ID',
-        quads: triples,
-      }));
-    ")
-    devnet_create_shared_ka "$LOAD_NODE" "$QUADS" \
-      > "$TMP_OUT_DIR/write-$i.json" 2>&1 || true
-    # Codex (#673#discussion_r3302023873): `/api/knowledge-assets/<name>/vm/publish`
-    # accepts `selection: "all"` or a root-entity string array — NOT a
-    # SPARQL-shaped object. Pass the 8 generated root entities directly so
-    # each background pipeline drives a real StorageACK round trip.
-    ROOT_ENTITIES=$(node -e "
-      const roots = [];
-      for (let j = 0; j < 8; j++) {
-        roots.push('urn:rc11-shutdown/${STAMP}/pub${i}/item' + j);
-      }
-      console.log(JSON.stringify({
-        contextGraphId: '$CG_ID',
-        selection: roots,
-      }));
-    ")
-    PUBLISH_OUT=$(devnet_publish_swm_all_roots "$LOAD_NODE" "$CG_ID" false 2>&1) || PUBLISH_RC=$? && PUBLISH_RC=${PUBLISH_RC:-0}
-    echo "$PUBLISH_OUT" > "$TMP_OUT_DIR/publish-$i.json"
-    if [ "$PUBLISH_RC" -ne 0 ]; then
-      echo "[publish-$i] api_call exit=$PUBLISH_RC" >> "$TMP_OUT_DIR/publish-$i.json"
-    fi
+    QUADS=$(CG_ID="$CG_ID" STAMP="$STAMP" PIPE="$i" COUNT="$ASSETS_PER_PIPELINE" node -e '
+      const { CG_ID, STAMP, PIPE, COUNT } = process.env;
+      console.log(JSON.stringify({ contextGraphId: CG_ID,
+        quads: Array.from({ length: Number(COUNT) }, (_, j) => ({
+          subject: `urn:rc11-shutdown/${STAMP}/pub${PIPE}/item${j}`,
+          predicate: "http://schema.org/name", object: `"Pub${PIPE}Item${j}"`, graph: "" })) }));
+    ')
+    SHARED=$(devnet_create_shared_ka "$LOAD_NODE" "$QUADS" "rc11-shutdown-$i") || exit 1
+    for name in $(devnet_json_field "$SHARED" '.names.join(" ")'); do
+      publish_asset "$name" > "$TMP_OUT_DIR/answer-$name" 2>&1 || true
+      mv "$TMP_OUT_DIR/answer-$name" "$TMP_OUT_DIR/publish-$name.json"
+    done
   ) &
   PUBLISH_PIDS+=($!)
 done
-log "✓ launched ${#PUBLISH_PIDS[@]} background publish pipelines"
 
-# Warm-up window so the StorageACK protocol traffic is actually
-# in-flight when SIGTERM lands.
-log "Warm-up: 2s..."
-sleep 2
+# "<signed> <being asked>": the acknowledgements of the target in node 5's log
+# since the start, and 1 while a round is open that it has not answered yet.
+ack_state() {
+  tail -n "+$((LOAD_BASE + 1))" "$LOAD_LOG" | awk -v ack="Valid ACK from $TARGET_SHORT " '
+    index($0, "[ACKCollector] Requesting ACKs from ") { open = 1; answered = 0 }
+    index($0, "[ACKCollector] Collected ")            { open = 0 }
+    index($0, ack)                                    { signed++; answered = 1 }
+    END { print signed + 0, (open && !answered) ? 1 : 0 }'
+}
+
+log "Waiting until node $TARGET_NODE has signed and is being asked again (max 180s)..."
+ACK_DEADLINE=$(( $(date +%s) + 180 ))
+while :; do
+  STATE=$(ack_state)
+  case "$STATE" in "0 "*|*" 0") ;; *) break ;; esac
+  [ "$(date +%s)" -lt "$ACK_DEADLINE" ] \
+    || fail "no publish was waiting for node $TARGET_NODE within 180s (signed, being asked: $STATE), so there is nothing to interrupt"
+  sleep 0.1
+done
 
 # ---------------------------------------------------------------------------
-# Stage 2: SIGTERM the target node + time the shutdown.
+# Stage 2: SIGTERM the worker and time the shutdown.
 # ---------------------------------------------------------------------------
 
-PIDFILE=$(node_pidfile "$TARGET_NODE")
-[ -f "$PIDFILE" ] || fail "expected pidfile at $PIDFILE — node $TARGET_NODE not running"
-TARGET_PID=$(cat "$PIDFILE")
-kill -0 "$TARGET_PID" 2>/dev/null || fail "target pid $TARGET_PID already dead pre-test"
-
-log ""
-log "SIGTERM core node $TARGET_NODE (pid=$TARGET_PID)..."
+TARGET_BASE=$(line_count "$TARGET_LOG")
+RESTART_OWED=1
 SHUTDOWN_START=$(now_ms)
-kill -TERM "$TARGET_PID"
+kill -TERM "$WORKER_PID"
+log "SIGTERM to worker pid=$WORKER_PID; signed so far: ${STATE% *}, one more acknowledgement being asked for"
 
-SHUTDOWN_DEADLINE_MS=20000   # generous; PR-1 caps real shutdown at 15s
-while true; do
-  if ! kill -0 "$TARGET_PID" 2>/dev/null; then
-    break
-  fi
+WORKER_MS=""
+while :; do
   ELAPSED_MS=$(( $(now_ms) - SHUTDOWN_START ))
-  if [ "$ELAPSED_MS" -gt "$SHUTDOWN_DEADLINE_MS" ]; then
-    fail "daemon pid $TARGET_PID still alive ${ELAPSED_MS}ms after SIGTERM (deadline ${SHUTDOWN_DEADLINE_MS}ms). Both PR-1 (#655) and PR-6 (#669) failed."
+  if [ -z "$WORKER_MS" ] && ! kill -0 "$WORKER_PID" 2>/dev/null; then WORKER_MS=$ELAPSED_MS; fi
+  if [ -n "$WORKER_MS" ] && ! kill -0 "$SUPERVISOR_PID" 2>/dev/null && port_closed "$TARGET_NODE"; then break; fi
+  if [ "$ELAPSED_MS" -gt 25000 ]; then
+    port_closed "$TARGET_NODE" && PORT_STATE=closed || PORT_STATE=open
+    kill -0 "$SUPERVISOR_PID" 2>/dev/null && SUPERVISOR_STATE=running || SUPERVISOR_STATE=gone
+    [ -n "$WORKER_MS" ] && WORKER_STATE="gone after ${WORKER_MS}ms" || WORKER_STATE="still running"
+    fail "25s after SIGTERM: worker ${WORKER_STATE}, supervisor $SUPERVISOR_STATE, API port $PORT_STATE"
   fi
   sleep 0.05
 done
+LOAD_GONE_BASE=$(line_count "$LOAD_LOG")
+CONFIRMED_AT_STOP=$(confirmed_count)
+log "✓ worker gone after ${WORKER_MS}ms, supervisor gone, API port closed ($CONFIRMED_AT_STOP/$TOTAL publishes confirmed by then)"
+[ "$WORKER_MS" -le "$SHUTDOWN_LIMIT_MS" ] || fail "the worker needed ${WORKER_MS}ms (limit ${SHUTDOWN_LIMIT_MS}ms)"
 
-SHUTDOWN_END=$(now_ms)
-SHUTDOWN_MS=$(( SHUTDOWN_END - SHUTDOWN_START ))
-log "✓ daemon dead in ${SHUTDOWN_MS}ms"
+TARGET_NEW=$(tail -n "+$((TARGET_BASE + 1))" "$TARGET_LOG")
+ENDED=$(grep -F "[supervisor] worker $WORKER_PID ended with" <<<"$TARGET_NEW" | tail -1) || ENDED=""
+case "$ENDED" in
+  *"ended with exit code 0;"*) log "✓ $ENDED" ;;
+  *) grep -F '[shutdown-timeout]' <<<"$TARGET_NEW" >&2 || true
+     fail "the worker did not stop cleanly: ${ENDED:-no line about its end in the log}" ;;
+esac
 
 # ---------------------------------------------------------------------------
-# Stage 3: Classify outcome.
+# Stage 3: the publishes go on without it.
 # ---------------------------------------------------------------------------
 
-POST_TIMEOUT_HITS=$(count_shutdown_timeout "$TARGET_LOG")
-NEW_TIMEOUT_HITS=$(( POST_TIMEOUT_HITS - PRE_TIMEOUT_HITS ))
-log "  baseline [shutdown-timeout] hits: $PRE_TIMEOUT_HITS"
-log "  post-shutdown [shutdown-timeout] hits: $POST_TIMEOUT_HITS"
-log "  new hits this run: $NEW_TIMEOUT_HITS"
-
-CLASSIFICATION=""
-if [ "$NEW_TIMEOUT_HITS" -eq 0 ] && [ "$SHUTDOWN_MS" -lt 15000 ]; then
-  CLASSIFICATION="GREEN (PR-6 #669 abort-signal drained reads in time; PR-1 #655 stayed passive)"
-elif [ "$NEW_TIMEOUT_HITS" -ge 1 ] && [ "$SHUTDOWN_MS" -lt 16000 ]; then
-  CLASSIFICATION="SOFT-PASS (PR-1 #655 caught a real PR-6 #669 gap — defense-in-depth working as designed; file a follow-up to identify the unaborted await site)"
-elif [ "$SHUTDOWN_MS" -lt 16000 ]; then
-  CLASSIFICATION="GREEN (under-15s shutdown without PR-1 trigger; clean)"
-else
-  fail "shutdown took ${SHUTDOWN_MS}ms (> 15.5s) — PR-1 #655 itself may be broken"
-fi
-
-# Soak up background publishers. Some will have errored mid-flight
-# because their target ACKing core just died. That's expected — not
-# what this test is measuring.
-log ""
-log "Reaping ${#PUBLISH_PIDS[@]} background publish pipelines..."
-SUCCESS_COUNT=0
+log "Waiting for the publish pipelines..."
+FAILED_PIPELINES=0
 for pid in "${PUBLISH_PIDS[@]}"; do
-  wait "$pid" 2>/dev/null && SUCCESS_COUNT=$(( SUCCESS_COUNT + 1 )) || true
+  wait "$pid" || FAILED_PIPELINES=$((FAILED_PIPELINES + 1))
 done
-log "  publisher exit summary: $SUCCESS_COUNT/$CONCURRENCY exited 0 (the rest aborted mid-flight, which is expected)"
+PUBLISH_PIDS=()
+[ "$FAILED_PIPELINES" -eq 0 ] || fail "$FAILED_PIPELINES pipeline(s) could not create and share their assets"
+CONFIRMED_WITHOUT=$(confirmed_count)
+[ "$CONFIRMED_WITHOUT" -gt "$CONFIRMED_AT_STOP" ] \
+  || fail "no publish was confirmed while node $TARGET_NODE was down, although three cores are a quorum"
+# Acknowledgement rounds that began after the node was gone: how many got their
+# quorum, and how many acknowledgements came from the node that is gone.
+ROUNDS_WITHOUT=$(tail -n "+$((LOAD_GONE_BASE + 1))" "$LOAD_LOG" | awk -v ack="Valid ACK from $TARGET_SHORT " '
+  index($0, "[ACKCollector] Requesting ACKs from ")      { begun = 1 }
+  begun && index($0, "[ACKCollector] Collected ")        { quorum++ }
+  begun && index($0, ack)                                { ghost++ }
+  END { print quorum + 0, ghost + 0 }')
+[ "${ROUNDS_WITHOUT#* }" = "0" ] \
+  || fail "node $TARGET_NODE went on signing after its shutdown: ${ROUNDS_WITHOUT#* } acknowledgement(s)"
+[ "${ROUNDS_WITHOUT% *}" -ge 1 ] || fail "no acknowledgement round that began without node $TARGET_NODE got its quorum"
+ANSWERS=$(find "$TMP_OUT_DIR" -name 'publish-*.json' | wc -l | tr -d ' ')
+[ "$ANSWERS" -eq "$TOTAL" ] || fail "expected $TOTAL publish answers, got $ANSWERS"
+log "✓ $CONFIRMED_WITHOUT/$TOTAL confirmed, $((CONFIRMED_WITHOUT - CONFIRMED_AT_STOP)) of them while node $TARGET_NODE was down; ${ROUNDS_WITHOUT% *} quorums without it"
 
 # ---------------------------------------------------------------------------
-# Stage 4: Restart the target node and confirm it comes back healthy.
+# Stage 4: one node comes back, and refused publishes can be repeated.
 # ---------------------------------------------------------------------------
 
-log ""
+DAEMONS=$(node_daemons "$TARGET_NODE") || fail "cannot list the processes of node $TARGET_NODE"
+[ "$DAEMONS" = "0 0" ] || fail "node $TARGET_NODE still has processes before its restart (supervisors, workers: $DAEMONS)"
+port_closed "$TARGET_NODE" || fail "something answers on node $TARGET_NODE's API port before its restart"
 log "Restarting node $TARGET_NODE..."
-"$REPO_ROOT/scripts/devnet.sh" restart-node "$TARGET_NODE" 2>&1 | sed 's/^/[devnet]   /'
-
-PORT=$(node_port "$TARGET_NODE")
+"$SCRIPT_DIR/devnet.sh" restart-node "$TARGET_NODE" 2>&1 | sed 's/^/[devnet]   /'
 READY_DEADLINE=$(( $(date +%s) + 60 ))
-while [ "$(date +%s)" -lt "$READY_DEADLINE" ]; do
-  if curl -sS --max-time 2 "http://127.0.0.1:${PORT}/api/status" \
-       -H "Authorization: Bearer $(node_token "$TARGET_NODE")" >/dev/null 2>&1; then
-    break
-  fi
+until POST_RESTART_STATUS=$(api_call "$TARGET_NODE" GET /api/status 2>/dev/null) \
+  && [ "$(devnet_json_field "$POST_RESTART_STATUS" '.peerId' 2>/dev/null)" = "$TARGET_PEER" ]; do
+  [ "$(date +%s)" -lt "$READY_DEADLINE" ] || fail "node $TARGET_NODE did not answer within 60s after its restart"
   sleep 0.5
 done
-if [ "$(date +%s)" -ge "$READY_DEADLINE" ]; then
-  fail "node $TARGET_NODE did not become responsive within 60s after restart"
-fi
+DAEMONS=$(node_daemons "$TARGET_NODE") || fail "cannot list the processes of node $TARGET_NODE"
+[ "$DAEMONS" = "1 1" ] || fail "expected one supervisor and one worker of node $TARGET_NODE after its restart, found: $DAEMONS"
+RESTART_OWED=0
+CONN_PEERS=$(devnet_json_field "$POST_RESTART_STATUS" '.connectedPeers')
+log "✓ node $TARGET_NODE is back, one supervisor and one worker (connectedPeers=$CONN_PEERS)"
 
-POST_RESTART_STATUS=$(api_call "$TARGET_NODE" GET /api/status)
-RELAY_PRESENT=$(parse_json "$POST_RESTART_STATUS" '.relay ? "yes" : "no"')
-CONN_PEERS=$(parse_json "$POST_RESTART_STATUS" '.connectedPeers')
-log "✓ node $TARGET_NODE healthy (relay=$RELAY_PRESENT connectedPeers=$CONN_PEERS)"
+REPEATED=0
+for file in "$TMP_OUT_DIR"/publish-*.json; do
+  ANSWER=$(cat "$file")
+  STATUS=$(devnet_json_field "$ANSWER" '.status' 2>/dev/null) || fail "a publish got no usable answer: ${ANSWER:0:300}"
+  [ "$STATUS" = "confirmed" ] && continue
+  NAME=$(basename "$file" .json); NAME="${NAME#publish-}"
+  log "  $NAME was refused: ${ANSWER:0:300}"
+  for attempt in 1 2 3; do
+    ANSWER=$(publish_asset "$NAME") || ANSWER='{}'
+    STATUS=$(devnet_json_field "$ANSWER" '.status' 2>/dev/null) || STATUS=""
+    [ "$STATUS" = "confirmed" ] && break
+    sleep 10
+  done
+  [ "$STATUS" = "confirmed" ] || fail "$NAME was refused during the shutdown and cannot be published since: ${ANSWER:0:300}"
+  REPEATED=$((REPEATED + 1))
+done
 
 log ""
 log "================================================================"
 log "  rc.11 shutdown-mid-publish: PASS"
 log "================================================================"
-log "  Target node:           $TARGET_NODE (core)"
-log "  Load node:             $LOAD_NODE (edge) — $CONCURRENCY concurrent publishes"
-log "  Shutdown time:         ${SHUTDOWN_MS}ms (15000ms = PR-1 hard cap)"
-log "  New [shutdown-timeout] log lines: $NEW_TIMEOUT_HITS"
-log "  Classification:        $CLASSIFICATION"
-log "  Post-restart healthy:  relay=$RELAY_PRESENT connectedPeers=$CONN_PEERS"
+log "  Core $TARGET_NODE stopped while it was asked for an acknowledgement: ${WORKER_MS}ms, exit code 0"
+log "  Publishes from node $LOAD_NODE: $TOTAL confirmed, $REPEATED of them on a repeated request"
+log "  After the restart: one supervisor, one worker, connectedPeers=$CONN_PEERS"
 log "================================================================"

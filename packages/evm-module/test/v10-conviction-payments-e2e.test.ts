@@ -1,7 +1,7 @@
 // End to end (OT-RFC-27): one epoch of the marketplace, with exact numbers, on
 // the development deploy of the account, staking and subscription stacks, with
-// RandomSampling scoring the nodes. PublishingConviction 10.2.0,
-// ServiceSubscriptions 1.2.0, QueryInferenceSettlement and StakingV10 10.1.0.
+// RandomSampling scoring the nodes. PublishingConviction 10.4.0,
+// ServiceSubscriptions 1.4.0, QueryInferenceSettlement and StakingV10 10.2.0.
 //
 // Epoch e is one chain epoch. Nodes A and B each have one staker, of the same
 // stake, and an operator fee of 10%, and λ is 0. Buyer 1 funds 100 TRAC from a
@@ -75,7 +75,7 @@ describe('@integration A Conviction Account subscription reaches the query/infer
     const vault = await h.vault();
 
     // λ applies at once to an epoch with no value yet.
-    await h.forward(f.QIS, 'setLambdaBps', [0n]);
+    await h.forward(f.Params, 'setLambdaBps', [0n]);
 
     // 1. The account, opted in with Buyer 2 added: no discount, and 1,000 per
     //    window.

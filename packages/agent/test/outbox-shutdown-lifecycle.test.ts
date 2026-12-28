@@ -1,3 +1,4 @@
+import { backgroundWorkRetirementOf } from '../src/background-work-retirement.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { RandomSamplingRuntime } from '../src/random-sampling-runtime.js';
 import { PeerSyncSession } from '../src/sync/peer-sync-session.js';
@@ -364,7 +365,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
       await expect(agent.start()).rejects.toBeInstanceOf(VmReconcileShutdownTimeoutError);
 
       release();
-      await agent.vmReconcileRetirement;
+      await backgroundWorkRetirementOf(agent).pending('graph');
       await expect(agent.start()).rejects.toBeInstanceOf(VmReconcileShutdownTimeoutError);
       await expect(agent.stop()).resolves.toBeUndefined();
       expect(stopNode).toHaveBeenCalledOnce();
@@ -475,7 +476,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
       expect(closeStore).not.toHaveBeenCalled();
 
       release();
-      await agent.vmReconcileRetirement;
+      await backgroundWorkRetirementOf(agent).pending('graph');
       await agent.stop();
       expect(stopNode).toHaveBeenCalledOnce();
       expect(closeStore).toHaveBeenCalledOnce();
@@ -558,7 +559,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
       expect(closeStore).not.toHaveBeenCalled();
 
       release();
-      await agent.vmReconcileRetirement;
+      await backgroundWorkRetirementOf(agent).pending('graph');
       expect(agent.chainPoller).toBeNull();
       await agent.stop();
       expect(stopNode).toHaveBeenCalledOnce();

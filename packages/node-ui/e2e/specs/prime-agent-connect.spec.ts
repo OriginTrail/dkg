@@ -28,7 +28,7 @@ test.describe('Prime Agent connect surface (real node)', () => {
     // Same rationale as hermes-connect: on a reused devnet another agent may
     // already be connected and own the default tab, so select the "+" add-agent
     // tab explicitly.
-    const addTab = page.getByRole('tab', { name: 'Add another integrated agent' });
+    const addTab = page.getByRole('button', { name: 'Add another integrated agent' });
     await addTab.click({ timeout: 15_000 });
   });
 
@@ -54,6 +54,6 @@ test.describe('Prime Agent connect surface (real node)', () => {
     await expect(sessions).toBeVisible();
     // With no Prime Agent process on the CI host there are no descriptors, so
     // the copy must be the benign idle line — not a failure.
-    await expect(sessions).toContainText(/No live session|live session/i);
+    await expect(sessions).toContainText(/No live session/i);
   });
 });

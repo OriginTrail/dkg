@@ -1,16 +1,15 @@
-import { oxigraphGraphEnumerationVisibility } from '../graph-enumeration-visibility.js';
+import { storeGraphEnumerationVisibility } from '../graph-enumeration-visibility.js';
 import { assertJsonResponseWithinLimit, mapBoundedSelectResult, mapBoundedConstructResult } from './bounded-query-result.js';
 import type { QueryOptions } from '../triple-store.js';
 import { buildAtomicAssetGroupUpdate, type AtomicAssetReplacement } from '../atomic-asset-group.js';
 import oxigraph from 'oxigraph';
 import { NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY } from './graph-enumeration-query.js';
-import { assertGraphCatalogWithinResponseLimit } from '../graph-catalog-response-limit.js';
+import { assertGraphCatalogWithinInternalLimit } from '../graph-catalog-internal-limit.js';
 import { withheldGraphQueryDataset } from './withheld-graph-dataset.js';
 import { existsSync, renameSync } from 'node:fs';
-import { mkdir, open, rename } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { OxigraphSnapshotWriter } from './oxigraph-snapshot-writer.js';
 import { guardEngineForEmbeddedStore } from './oxigraph-engine-guard.js';
-import { loadOxigraphSnapshot, OxigraphSnapshotReadError, serializeOxigraphSnapshot } from './oxigraph-snapshot.js';
+import { loadOxigraphSnapshot, OxigraphSnapshotReadError } from './oxigraph-snapshot.js';
 import { OxigraphStoreReadOnlyError, type OxigraphStoreOptions } from './oxigraph-read-only.js';
 import type {
   TripleStore,
@@ -44,6 +43,8 @@ import {
 } from '../rfc64-author-commit-cas.js';
 import { quadsToNQuads } from '../bounded-rdf.js';
 import { sparqlStatements } from './sparql-statements.js';
+import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate, withReadGraphs } from './read-graph-request.js';
+import { deleteMatching, deleteQuads, OXIGRAPH_READ_GRAPH_CAPABILITIES, quadsRemoved, type ReadGraphCapableAdapter } from './oxigraph-read-graph-writes.js';
 import {
   assertQuadLiteralsMutf8Safe,
   classifySparqlOperation,
@@ -70,16 +71,38 @@ type OxStore = InstanceType<typeof oxigraph.Store>;
 type OxTerm = oxigraph.Term;
 type OxQuad = oxigraph.Quad;
 
-export class OxigraphStore implements TripleStore {
+// A snapshot batch can produce 2,048 rows of four WASM term wrappers.
+// Disposing them here spreads the work across reads instead of leaving
+// bursts of finalizers on the worker that also serves interactive queries.
+// Oxigraph's RDF/JS declarations omit the optional wasm-bindgen hook.
+function releaseSelectTerms(rows: readonly Map<string, OxTerm>[]): void {
+  const owned = new Set<OxTerm & Partial<Disposable>>();
+  let remaining = 8192;
+  for (const row of rows) {
+    // Count empty rows too so even a SELECT with no bound variables is bounded.
+    remaining -= Math.max(1, row.size);
+    if (remaining < 0) break;
+    for (const term of row.values()) owned.add(term);
+  }
+  // A term may occur in several bindings. Only release it once, after
+  // every row is normalized. Larger results keep normal GC for the rest.
+  for (const term of owned) term[Symbol.dispose]?.();
+}
+
+export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
+  readonly atomicSparqlModify = true as const;
   readonly writeRevisionCoverage = 'all-writers' as const;
-  readonly graphEnumerationVisibility = oxigraphGraphEnumerationVisibility;
+  readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly sparqlEngine = 'oxigraph' as const;
+  readonly restrictsQueryDataset = true as const;
   readonly queryCancellation = 'pre-dispatch' as const;
   readonly rfc64ExactBindingsReadCertifiedV1 = true as const;
   readonly rfc64SemanticReadCertifiedV1 = true as const;
+  readonly readGraphCapabilities = OXIGRAPH_READ_GRAPH_CAPABILITIES;
   private store: OxStore;
   private persistPath: string | undefined;
   private readonly readOnly: boolean;
+  private readonly snapshots?: OxigraphSnapshotWriter;
   // #1609: per-graph write generations, bumped on every local mutation (the
   // same choke points the sparql-http adapter pairs with its listGraphs-cache
   // invalidation). Feeds the chain-reconcile negative memo via
@@ -101,6 +124,7 @@ export class OxigraphStore implements TripleStore {
     this.readOnly = options.readOnly === true;
     if (persistPath) {
       this.hydrateSync(persistPath);
+      if (!this.readOnly) this.snapshots = new OxigraphSnapshotWriter(persistPath, () => this.store.match(), options.flushDelayMs);
     }
   }
 
@@ -164,9 +188,6 @@ export class OxigraphStore implements TripleStore {
     }
   }
 
-  private flushTimer: ReturnType<typeof setTimeout> | null = null;
-  private flushing = false;
-
   /** The native store for a write. A read-only store refuses before anything changes. */
   private get writable(): OxStore {
     if (this.readOnly) throw new OxigraphStoreReadOnlyError(this.persistPath);
@@ -174,109 +195,10 @@ export class OxigraphStore implements TripleStore {
   }
 
   private scheduleFlush(): void {
-    if (!this.persistPath || this.flushTimer || this.readOnly) return;
-    this.flushTimer = setTimeout(() => {
-      this.flushTimer = null;
-      // Background flush has no caller to receive errors; log them.
-      // Explicit `flush()`/`close()` callers DO `await` flushNow() and
-      // get the original throw, which is what we want for shutdown
-      // durability — see flushNow()'s docstring.
-      this.flushNow().catch((err) => {
-        // eslint-disable-next-line no-console
-        console.error(
-          `[OxigraphStore] background flush failed for ${this.persistPath}: ${(err as Error).message}. ` +
-            `Next flush will retry; explicit flush() / close() will surface the error.`,
-        );
-      });
-    }, 50);
+    this.snapshots?.schedule();
   }
 
-  /**
-   * Dump the in-memory store to disk atomically + durably.
-   *
-   * Sequence:
-   *   1. Write the full N-Quads dump to a sibling tmp file.
-   *   2. fsync the tmp file so the bytes are on stable storage.
-   *   3. Atomic rename(tmp -> persistPath) — POSIX guarantees atomicity, so
-   *      a crash mid-step leaves the old persistPath intact.
-   *   4. fsync the containing directory so the rename itself is durable.
-   *
-   * Previously a single `writeFile(persistPath, dump)` left the store
-   * vulnerable to torn writes on SIGKILL (the file would be partially
-   * rewritten, then hydrateSync would fail-then-swallow on next start).
-   * This is the proximate fix for the catastrophic data-loss mode. See the
-   * current contract in packages/storage/README.md#oxigraph-persistence-contract.
-   *
-   * Error model: this method THROWS on any write/fsync/rename failure
-   * (ENOSPC, EACCES, EROFS, EXDEV, …). The background debounced flush
-   * (via `scheduleFlush`) catches and logs — there's no caller to
-   * propagate to. Explicit `flush()` and `close()` `await` this method
-   * directly, so their callers (e.g. `DKGAgent.stop()`) receive the
-   * error and can fail the shutdown loudly instead of reporting
-   * success while data was lost on disk.
-   *
-   * A read-only store never writes: what it loaded may be older than the file.
-   */
-  private async flushNow(): Promise<void> {
-    if (!this.persistPath || this.flushing || this.readOnly) return;
-    this.flushing = true;
-    const dir = dirname(this.persistPath);
-    const tmpPath = `${this.persistPath}.tmp`;
-    try {
-      await mkdir(dir, { recursive: true });
-      // Capture once before any awaited writes: concurrent mutations cannot mix
-      // two graph/seal generations in this snapshot. The native API returns an
-      // array; it avoids a complete-store string but still uses memory per quad.
-      const quads = this.store.match();
-
-      // 1+2: write to tmp, fsync to commit bytes.
-      const fh = await open(tmpPath, 'w');
-      try {
-        for (const chunk of serializeOxigraphSnapshot(quads)) {
-          await fh.writeFile(chunk, 'utf-8');
-        }
-        await fh.sync();
-      } finally {
-        await fh.close();
-      }
-
-      // 3: atomic rename — POSIX-atomic on the same filesystem.
-      await rename(tmpPath, this.persistPath);
-
-      // 4: fsync the directory so the rename itself survives a power loss.
-      // Best-effort: some filesystems / Node versions don't expose dir-fd
-      // sync; swallow ENOENT/EPERM since the rename itself already
-      // succeeded and the cache will eventually flush. The rename itself
-      // landed bytes on disk; only the directory entry's durability
-      // depends on this step.
-      try {
-        const dirFh = await open(dir, 'r');
-        try {
-          await dirFh.sync();
-        } finally {
-          await dirFh.close();
-        }
-      } catch {
-        // Best-effort dir fsync — see comment above.
-      }
-    } catch (err) {
-      // Log here so we see the failure regardless of the caller — but
-      // re-throw so explicit callers fail loudly. (Background callers
-      // catch + log themselves in scheduleFlush.)
-      // eslint-disable-next-line no-console
-      console.error(
-        `[OxigraphStore] flushNow failed for ${this.persistPath}: ${(err as Error).message}. ` +
-          `Tmp file (${tmpPath}) may need cleanup.`,
-      );
-      throw err instanceof Error
-        ? err
-        : new Error(`OxigraphStore flush failed: ${String(err)}`);
-    } finally {
-      this.flushing = false;
-    }
-  }
-
-  async insert(quads: DKGQuad[]): Promise<void> {
+  async insert(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
     if (quads.length === 0) return;
     // Oversize parity with the Blazegraph adapter (OT-RFC-56 §4.6): Oxigraph
     // itself has no literal-size limit, which made oxigraph-backed nodes
@@ -297,49 +219,44 @@ export class OxigraphStore implements TripleStore {
         label: 'OxigraphStore.insert',
       });
     }
-    // The N-Quads load bypasses the SPARQL builders; it rejects a relative or
-    // RFC 3987-invalid IRI, failing the whole batch.
+    // The N-Quads load bypasses the SPARQL builders: every term is checked
+    // first, so a malformed one fails the whole batch before anything loads.
     statements.checkIris.insert(quads);
-    const nquads = `${quadsToNQuads(quads)}\n`;
-    this.writable.load(nquads, { format: 'application/n-quads' });
+    if (operationsOf(options)) this.writable.update(withReadGraphOperations(statements.insertData(quads).update!, options));
+    else this.writable.load(`${quadsToNQuads(quads)}\n`, { format: 'application/n-quads' });
     this.scheduleFlush();
-    this.writeGen.recordWrite({
+    this.writeGen.recordWrite(withReadGraphs({
       kind: 'graphs',
       graphs: [...new Set(quads.map((q) => q.graph || ''))],
-    });
+    }, options));
   }
 
-  async delete(quads: DKGQuad[]): Promise<void> {
-    for (const q of quads) {
-      const oxQuad = toOxQuad(q);
-      if (oxQuad) this.writable.delete(oxQuad);
-    }
+  async delete(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
+    deleteQuads(() => this.writable, quads, options, toOxQuad);
     this.scheduleFlush();
-    this.writeGen.recordWrite({
+    this.writeGen.recordWrite(withReadGraphs({
       kind: 'graphs',
       graphs: [...new Set(quads.map((q) => q.graph || ''))],
-    });
+    }, options));
   }
 
-  async deleteByPattern(pattern: Partial<DKGQuad>): Promise<number> {
-    const matches = this.store.match(
+  async deleteByPattern(pattern: Partial<DKGQuad>, options?: QueryOptions): Promise<number> {
+    const terms = [
       pattern.subject ? oxigraph.namedNode(pattern.subject) : null,
       pattern.predicate ? oxigraph.namedNode(pattern.predicate) : null,
       pattern.object ? parseTerm(pattern.object) : null,
       pattern.graph ? oxigraph.namedNode(pattern.graph) : null,
-    );
-    for (const q of matches) {
-      this.writable.delete(q);
-    }
-    if (matches.length > 0) this.scheduleFlush();
-    this.writeGen.recordWrite(pattern.graph
+    ] as const;
+    const matches = this.store.match(...terms);
+    if (deleteMatching(() => this.writable, terms, matches, options)) this.scheduleFlush();
+    this.writeGen.recordWrite(withReadGraphs(pattern.graph
       ? { kind: 'graphs', graphs: [pattern.graph] }
-      : { kind: 'all' });
+      : { kind: 'all' }, options));
     return matches.length;
   }
 
-  async deleteByPatternWithoutCount(pattern: Partial<DKGQuad>): Promise<void> {
-    await this.deleteByPattern(pattern);
+  async deleteByPatternWithoutCount(pattern: Partial<DKGQuad>, options?: QueryOptions): Promise<void> {
+    await this.deleteByPattern(pattern, options);
   }
 
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
@@ -351,7 +268,7 @@ export class OxigraphStore implements TripleStore {
     // cannot interrupt this native call mid-flight. Use oxigraph-worker or an
     // HTTP backend when long sync queries need prompt cancellation.
     const withheld = options?.withheldGraphRoots;
-    const result = withheld?.length
+    const result = withheld
       ? this.store.query(sparql, withheldGraphQueryDataset(this.store, withheld, this.graphEnumerationVisibility))
       : this.store.query(sparql);
     throwIfAborted(options?.signal);
@@ -385,17 +302,14 @@ export class OxigraphStore implements TripleStore {
 
     const first = result[0];
     if (first instanceof Map) {
-      return mapBoundedSelectResult(
-        result as Map<string, OxTerm>[],
-        (row) => {
-          const obj: Record<string, string> = {};
-          for (const [key, term] of row.entries()) {
-            obj[key] = termToString(term);
-          }
-          return obj;
-        },
+      const rows = result as Map<string, OxTerm>[];
+      const normalized = mapBoundedSelectResult(
+        rows,
+        (row) => Object.fromEntries(Array.from(row, ([key, term]) => [key, termToString(term)])),
         options?.maxResponseBytes,
       );
+      releaseSelectTerms(rows);
+      return normalized;
     }
 
     return mapBoundedConstructResult(
@@ -430,14 +344,14 @@ export class OxigraphStore implements TripleStore {
     return this.writeGen.getWriteRevision(graphPrefix);
   }
 
-  async dropGraph(graphUri: string): Promise<void> {
+  async dropGraph(graphUri: string, options?: QueryOptions): Promise<void> {
     const plan = statements.dropGraph(graphUri);
-    this.writable.update(plan.update);
+    this.writable.update(withReadGraphOperations(plan.update, options));
     this.scheduleFlush();
-    this.writeGen.recordWrite(plan.scope);
+    this.writeGen.recordWrite(withReadGraphs(plan.scope, options));
   }
 
-  async replaceGraph(graphUri: string, quads: DKGQuad[]): Promise<void> {
+  async replaceGraph(graphUri: string, quads: DKGQuad[], options?: QueryOptions): Promise<void> {
     const guarded = quads.filter(
       (q) => !(q.graph && SHARED_MEMORY_DATA_SEGMENT_RE.test(q.graph)),
     );
@@ -450,7 +364,7 @@ export class OxigraphStore implements TripleStore {
     const plan = buildAtomicGraphReplaceUpdate(graphUri, quads);
     statements.checkIris.replaceGraph(graphUri, quads);
     try {
-      this.writable.update(plan.update);
+      this.writable.update(withReadGraphOperations(plan.update, options));
     } catch (error) {
       if (plan.cleanup) {
         try {
@@ -464,16 +378,16 @@ export class OxigraphStore implements TripleStore {
       throw error;
     }
     this.scheduleFlush();
-    this.writeGen.recordWrite({ kind: 'graphs', graphs: [graphUri] });
+    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options));
   }
 
   async replaceAssetGroup(assets: readonly AtomicAssetReplacement[], options?: QueryOptions): Promise<void> {
     const plan = buildAtomicAssetGroupUpdate(assets);
     statements.checkIris.replaceAssetGroup(assets);
     options?.signal?.throwIfAborted();
-    this.writable.update(plan.update);
+    this.writable.update(withReadGraphOperations(plan.update, options));
     this.scheduleFlush();
-    this.writeGen.recordWrite({ kind: 'graphs', graphs: plan.graphs });
+    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: plan.graphs }, options));
   }
 
   async replaceGraphAndSubject(
@@ -482,6 +396,7 @@ export class OxigraphStore implements TripleStore {
     metaGraphUri: string,
     metadataSubject: string,
     metadataQuads: DKGQuad[],
+    options?: QueryOptions,
   ): Promise<void> {
     assertQuadLiteralsMutf8Safe([...graphQuads, ...metadataQuads], {
       maxBytes: JAVA_WRITE_UTF_MAX_BYTES,
@@ -502,7 +417,7 @@ export class OxigraphStore implements TripleStore {
       metadataQuads,
     );
     try {
-      this.writable.update(plan.update);
+      this.writable.update(withReadGraphOperations(plan.update, options));
     } catch (error) {
       try {
         this.writable.update(plan.cleanup);
@@ -513,10 +428,10 @@ export class OxigraphStore implements TripleStore {
       throw error;
     }
     this.scheduleFlush();
-    this.writeGen.recordWrite({ kind: 'graphs', graphs: [graphUri, metaGraphUri] });
+    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [graphUri, metaGraphUri] }, options));
   }
 
-  async replaceSubject(graphUri: string, subject: string, quads: DKGQuad[]): Promise<void> {
+  async replaceSubject(graphUri: string, subject: string, quads: DKGQuad[], options?: QueryOptions): Promise<void> {
     const guarded = quads.filter(
       (q) => !(q.graph && SHARED_MEMORY_DATA_SEGMENT_RE.test(q.graph)),
     );
@@ -532,9 +447,9 @@ export class OxigraphStore implements TripleStore {
     // rolls the whole thing back.
     const update = buildAtomicSubjectReplaceUpdate(graphUri, subject, quads);
     statements.checkIris.replaceSubject(graphUri, subject, quads);
-    this.writable.update(update);
+    this.writable.update(withReadGraphOperations(update, options));
     this.scheduleFlush();
-    this.writeGen.recordWrite({ kind: 'graphs', graphs: [graphUri] });
+    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options));
   }
 
   async replaceSubjectAndInsert(
@@ -552,9 +467,9 @@ export class OxigraphStore implements TripleStore {
     }
     const update = buildAtomicSubjectAndInsertUpdate(graphUri, subject, replacementQuads, insertQuads);
     statements.checkIris.replaceSubjectAndInsert(graphUri, subject, quads);
-    this.writable.update(update);
+    this.writable.update(withReadGraphOperations(update, options));
     this.scheduleFlush();
-    this.writeGen.recordWrite({ kind: 'graphs', graphs: [graphUri] });
+    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options));
   }
 
   async rfc64AuthorCommitCasV1(
@@ -563,21 +478,21 @@ export class OxigraphStore implements TripleStore {
   ): Promise<Rfc64AuthorCommitCasResultV1> {
     throwIfAborted(options?.signal);
     return this.executeRfc64AuthorCommitCasPlanV1(
-      buildRfc64AuthorCommitCasUpdateV1(input),
+      buildRfc64AuthorCommitCasUpdateV1(input), options,
     );
   }
 
   /** Worker-only transport boundary for the structured-cloned internal plan. */
   async rfc64AuthorCommitCasNormalizedV1(
-    input: unknown,
+    input: unknown, options?: QueryOptions,
   ): Promise<Rfc64AuthorCommitCasResultV1> {
     return this.executeRfc64AuthorCommitCasPlanV1(
-      buildRfc64AuthorCommitCasUpdateFromNormalizedV1(input),
+      buildRfc64AuthorCommitCasUpdateFromNormalizedV1(input), options,
     );
   }
 
   private async executeRfc64AuthorCommitCasPlanV1(
-    plan: Rfc64AuthorCommitCasUpdateV1,
+    plan: Rfc64AuthorCommitCasUpdateV1, options?: QueryOptions,
   ): Promise<Rfc64AuthorCommitCasResultV1> {
     const guarded = plan.semanticQuads.filter(
       (quad) => !(quad.graph && SHARED_MEMORY_DATA_SEGMENT_RE.test(quad.graph)),
@@ -590,7 +505,7 @@ export class OxigraphStore implements TripleStore {
     }
     statements.checkIris.rfc64AuthorCommitCasV1(plan);
     return executeRfc64AuthorCommitCasV1({
-      executeUpdate: () => this.writable.update(plan.update),
+      executeUpdate: () => this.writable.update(withReadGraphOperations(plan.update, options)),
       readReceipt: () => this.store.query(plan.receiptAsk),
       cleanup: () => {
         try {
@@ -600,7 +515,7 @@ export class OxigraphStore implements TripleStore {
         }
       },
       onCommitted: () => {
-        this.writeGen.recordWrite({ kind: 'graphs', graphs: [...plan.touchedGraphs] });
+        this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [...plan.touchedGraphs] }, options));
       },
     });
   }
@@ -611,10 +526,7 @@ export class OxigraphStore implements TripleStore {
     // NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY.
     const result = this.store.query(NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY);
     throwIfAborted(options?.signal);
-    if (typeof result === 'boolean' || typeof result === 'string' || !Array.isArray(result)) {
-      assertGraphCatalogWithinResponseLimit([], options?.maxResponseBytes);
-      return [];
-    }
+    if (typeof result === 'boolean' || typeof result === 'string' || !Array.isArray(result)) return [];
     const graphs = (result as Map<string, OxTerm>[])
       .filter((row): row is Map<string, OxTerm> => row instanceof Map)
       .map((row) => {
@@ -622,20 +534,17 @@ export class OxigraphStore implements TripleStore {
         return g ? g.value : '';
       })
       .filter(this.graphEnumerationVisibility);
-    assertGraphCatalogWithinResponseLimit(graphs, options?.maxResponseBytes);
+    // The complete list is node state: the internal catalog ceiling bounds it, not a caller's limit.
+    assertGraphCatalogWithinInternalLimit(graphs);
     return graphs;
   }
 
-  async deleteBySubjectPrefix(
-    graphUri: string,
-    prefix: string,
-  ): Promise<number> {
+  async deleteBySubjectPrefix(graphUri: string, prefix: string, options?: QueryOptions): Promise<number> {
     const plan = statements.deleteBySubjectPrefix(graphUri, prefix);
-    const before = this.store.size;
-    this.writable.update(plan.update);
-    const removed = before - this.store.size;
+    const update = withReadGraphOperations(plan.update, options);
+    const removed = quadsRemoved(this.store, graphUri, options, () => this.writable.update(update));
     if (removed > 0) this.scheduleFlush();
-    this.writeGen.recordWrite(plan.scope);
+    this.writeGen.recordWrite(withReadGraphs(plan.scope, options));
     return removed;
   }
 
@@ -644,12 +553,11 @@ export class OxigraphStore implements TripleStore {
    * graph-to-graph `INSERT…WHERE` copies keep terms byte-identical (no JS
    * termToString→parseTerm round-trip). See {@link TripleStore.update}.
    */
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async update(sparql: string, _options?: UpdateOptions): Promise<void> {
+  async update(sparql: string, options?: UpdateOptions): Promise<void> {
     // In-process oxigraph is never wrapped by a graph-set index, so the
     // `touchedGraphs` hint is inapplicable here — accepted for a uniform
     // update contract, ignored.
-    this.writable.update(sparql);
+    this.writable.update(withReadGraphOperationsAroundCallerUpdate(sparql, options));
     this.scheduleFlush();
     // A raw UPDATE's write scope is not derivable at the call site
     // (`touchedGraphs` hints only membership changes) — unscoped bump.
@@ -671,11 +579,11 @@ export class OxigraphStore implements TripleStore {
   /**
    * Force pending writes to disk before resolving. Callers that need a
    * specific insert to survive an immediate process restart must `await`
-   * this after the insert — otherwise only the 50ms debounced flush runs,
+   * this after the insert — otherwise only the adaptive background flush runs,
    * and it can be lost if the daemon dies in that window.
    *
-   * Cancels any pending debounced flush (we'll cover its work) and waits
-   * out any in-flight flushNow() before dumping the current snapshot, so
+   * Cancels any pending background timer and waits
+   * out any in-flight save before dumping the current snapshot, so
    * triples inserted while the previous flush was running aren't dropped.
    *
    * THROWS if the underlying write/fsync/rename fails (ENOSPC, EACCES,
@@ -684,24 +592,12 @@ export class OxigraphStore implements TripleStore {
    * returned success even when the data never landed.
    */
   async flush(): Promise<void> {
-    if (!this.persistPath) return;
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
-    while (this.flushing) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    }
-    await this.flushNow();
+    await this.snapshots?.flush();
   }
 
   /**
-   * Final flush + cleanup. Must drain any in-flight flush BEFORE running
-   * its own — otherwise `flushNow()` short-circuits on `this.flushing`
-   * and silently drops any inserts that landed between the in-flight
-   * dump and the close call. (That's the "lost the last few assertions"
-   * mode closed by the contract in
-   * packages/storage/README.md#oxigraph-persistence-contract.)
+   * Final durability barrier, including writes after an in-flight capture.
+   * See packages/storage/README.md#oxigraph-persistence-contract.
    *
    * THROWS if the final flush fails — see `flush()` for the same error
    * contract. The agent's `stop()` path catches this and logs but does
@@ -710,14 +606,7 @@ export class OxigraphStore implements TripleStore {
    * and the daemon would report a clean exit.
    */
   async close(): Promise<void> {
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
-    while (this.flushing) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    }
-    await this.flushNow();
+    await this.flush();
   }
 }
 

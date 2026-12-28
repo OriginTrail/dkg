@@ -1838,7 +1838,7 @@ describe('DKGPublisher: no random publisher wallet without explicit key', () => 
     });
   });
 
-  it('keeps explicit publishEpochs when the publisher is also a PCA agent', async () => {
+  it.each([5, 24, 25])('keeps explicit publishEpochs=%i for a PCA agent with a 24 epoch lock', async (epochs) => {
     const wallet = new ethers.Wallet(TEST_KEY);
     const chain = new EpochCapturingChain(wallet);
     chain.pcaLockDurationEpochs = 24;
@@ -1850,15 +1850,15 @@ describe('DKGPublisher: no random publisher wallet without explicit key', () => 
     const result = await publisher.publish({
       contextGraphId: '1',
       quads: epochTestQuads('pca-explicit-publish-epochs'),
-      publishEpochs: 5,
+      publishEpochs: epochs,
       v10ACKProvider: captureACKInputs(ack),
     });
 
     expect(result.status).toBe('confirmed');
-    expect(ack.epochs).toBe(5);
-    expect(ack.tokenAmount).toBe(5n);
-    expect(chain.capturedCreateParams?.epochs).toBe(5);
-    expect(chain.capturedCreateParams?.tokenAmount).toBe(5n);
+    expect(ack.epochs).toBe(epochs);
+    expect(ack.tokenAmount).toBe(BigInt(epochs));
+    expect(chain.capturedCreateParams?.epochs).toBe(epochs);
+    expect(chain.capturedCreateParams?.tokenAmount).toBe(BigInt(epochs));
   });
 
   it('does NOT coerce the lifetime when the signer is registered against an unfundable PCA (consent-free squat)', async () => {
@@ -1986,17 +1986,6 @@ describe('DKGPublisher: no random publisher wallet without explicit key', () => 
     expect(result.status).toBe('confirmed');
     expect(chain.capturedPublisherAddress?.toLowerCase()).toBe(wallet.address.toLowerCase());
   });
-
-  // RC11 / PR1 deleted the self-signed ACK fallback; "self-ACK" no
-  // longer exists as a publisher codepath, and the
-  // `RejectingAdapterSignerChain` regression it pinned (an adapter
-  // that fails to sign during self-ACK) is therefore unreachable.
-  // The honest replacement is the throw-on-no-ACKs assertion in
-  // `signature-collection.test.ts` ("publish() throws when no
-  // v10ACKProvider is wired"), so deleting this test does not lose
-  // coverage. Skipped (not removed) to preserve the historical
-  // context for anyone bisecting this file.
-  it.skip('continues tentatively when adapter signer fails during self-ACK', async () => {});
 
   it('binds context-graph-aware adapter signer resolution to the V10 tx publisher address', async () => {
     const keypair = await generateEd25519Keypair();

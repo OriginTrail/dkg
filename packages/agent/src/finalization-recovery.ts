@@ -1,3 +1,4 @@
+import { transitionFinalizationRecoveryEntry } from './finalization-recovery-transition.js';
 import type { CanonicalFinalizationReceipt, CanonicalFinalizationReceiptResolution, ChainAdapter, EventFilter } from '@origintrail-official/dkg-chain';
 import { decodeFinalizationMessage, getMetrics, GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
@@ -19,7 +20,7 @@ import {
   type FinalizationRecoveryStore,
 } from './finalization-recovery-store.js';
 import { FinalizationPublisherAuthorityObserver, type FinalizationPublisherAuthorityLiveEntry } from './finalization-publisher-authority-observer.js';
-import { supersedeEntryHeldInVerifiedMemory, type ExactVerifiedMemoryCopy, type ExactVerifiedMemoryCopyQuery } from './finalization-recovery-verified-memory.js';
+import { replayVerifiedMemoryReader, supersedeEntryHeldInVerifiedMemory, type ResolvedVerifiedMemoryCopy, type VerifiedMemoryCopyReader, type ExactVerifiedMemoryCopyQuery } from './finalization-recovery-verified-memory.js';
 
 export type FinalizationRecoveryApplyOutcome =
   | 'applied'
@@ -39,6 +40,7 @@ export interface FinalizationRecoveryLiveInput {
   contextGraphId: string;
   sourcePeerId?: string;
   candidate: ParsedGraphScopedFinalization;
+  verifiedMemory?: VerifiedMemoryCopyReader;
 }
 
 export type FinalizationRecoveryLiveProcessResult =
@@ -188,6 +190,7 @@ export interface FinalizationRecoveryMaterializer<
     evidence: VerifiedGraphScopedFinalizationEvidence;
   }): Promise<FinalizationRecoveryReplayMaterializationOutcome>;
   recoverVerifiedEvidence(input: {
+    verifiedMemory: VerifiedMemoryCopyReader;
     replay: FinalizationRecoveryReplayInput;
     entry: FinalizationRecoveryEntry;
     candidate: ParsedGraphScopedFinalization;
@@ -199,7 +202,7 @@ export interface FinalizationRecoveryMaterializer<
     reason: string;
   }): Promise<FinalizationRecoveryInvalidationOutcome>;
   /** How Verified Memory holds this exact assertion, verified against `merkleRoot`, if it does. */
-  findExactVerifiedMemoryCopy(query: ExactVerifiedMemoryCopyQuery): Promise<ExactVerifiedMemoryCopy | undefined>;
+  resolveVerifiedMemoryCopy(query: ExactVerifiedMemoryCopyQuery): Promise<ResolvedVerifiedMemoryCopy>;
   isRetryableError(error: unknown): boolean;
 }
 
@@ -887,7 +890,7 @@ export class FinalizationRecovery<
         ? {
             kind: 'persisted',
             evidence: entry.verifiedEvidence,
-            placement: entry.state === 'REORGED' ? 'canonical-moved' : 'original',
+            placement: 'original',
           }
         : entry.state === 'REORGED'
           ? { kind: 'reorg-recovery' }
@@ -1690,17 +1693,7 @@ export class FinalizationRecovery<
     state: 'SETTLED' | 'SUPERSEDED' | 'REJECTED' | 'UNSUPPORTED',
     reason?: string,
   ): Promise<boolean> {
-    const store = this.getStore();
-    if (!store) return false;
-    try {
-      return await store.transition(entry.key, entry.generation, state, reason);
-    } catch (error) {
-      this.log.warn(
-        `Finalization recovery transition to ${state} failed for ${entry.ual}: `
-          + `${error instanceof Error ? error.message : String(error)}`,
-      );
-      return false;
-    }
+    return transitionFinalizationRecoveryEntry(this.getStore(), entry, state, reason, this.log);
   }
 
   private async replaySettled(
@@ -1938,7 +1931,12 @@ export class FinalizationRecovery<
     if (!entry || (!this.isLiveEntry(entry) && entry.state !== 'SETTLED')) {
       return 'none';
     }
-    let activeEntry = entry;
+    // `isLiveEntry` is a type predicate, so `entry` is narrowed to the live
+    // states here. `activeEntry` is later reassigned from
+    // `ensureVerifiedReplayEntry`, which returns the broad union, and it is
+    // only ever read for `.ual` and handed to `recordDeferred`, which accepts
+    // the broad union too.
+    let activeEntry: FinalizationRecoveryEntry = entry;
     try {
       // Only autonomous replay observes its persisted deadline. Chain
       // reconciliation remains an immediate, authoritative recovery trigger.
@@ -1958,7 +1956,9 @@ export class FinalizationRecovery<
         );
       }
 
-      const ensured = await this.ensureVerifiedReplayEntry(entry, candidate, input);
+      const verifiedMemory = replayVerifiedMemoryReader(() => this.materializer.resolveVerifiedMemoryCopy({
+        contextGraphId: entry.contextGraphId, candidate, merkleRoot: ethers.getBytes(input.merkleRoot) }));
+      const ensured = await this.ensureVerifiedReplayEntry(entry, candidate, input, verifiedMemory);
       if (ensured.status === 'invalid') return 'none' as const;
       const replayEntry = ensured.entry;
       activeEntry = replayEntry;
@@ -2028,7 +2028,7 @@ export class FinalizationRecovery<
           ?? replayEntry.sourcePeerId;
         result = await this.materialize(
           {
-            rawMessage: replayEntry.rawMessage,
+            verifiedMemory, rawMessage: replayEntry.rawMessage,
             contextGraphId: replayEntry.contextGraphId,
             ...(recoverySourcePeerId ? { sourcePeerId: recoverySourcePeerId } : {}),
             candidate,
@@ -2036,9 +2036,9 @@ export class FinalizationRecovery<
           { kind: 'recovery', entry: replayEntry },
         );
         if (await supersedeEntryHeldInVerifiedMemory({
-          entry: replayEntry, candidate, merkleRoot: input.merkleRoot,
+          entry: replayEntry,
           failureCode: result.outcome === 'deferred' ? result.failureCode : undefined,
-          materializer: this.materializer, log: this.log,
+          verifiedMemory, log: this.log,
           supersede: (reason) => this.transition(replayEntry, 'SUPERSEDED', reason),
         })) return deferredRetryDelay === undefined ? 'none' as const : 'recovered' as const;
       }
@@ -2084,11 +2084,13 @@ export class FinalizationRecovery<
     entry: FinalizationRecoveryEntry,
     candidate: ParsedGraphScopedFinalization,
     replay: FinalizationRecoveryReplayInput,
+    verifiedMemory: VerifiedMemoryCopyReader,
   ): Promise<EnsuredVerifiedReplayEntry> {
     const persistedEvidence = entry.state === 'VERIFIED';
     const evidence = persistedEvidence
       ? entry.verifiedEvidence
       : await this.materializer.recoverVerifiedEvidence({
+          verifiedMemory,
           replay,
           entry,
           candidate,

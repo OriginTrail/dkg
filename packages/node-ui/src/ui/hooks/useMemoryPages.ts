@@ -3,7 +3,7 @@ import { CoalescingRecurringTask } from '@origintrail-official/dkg-core/dist/coa
 import { invalidateQueryCache } from '../api.js';
 import { useMemoryGraphEvents } from './useNodeEvents.js';
 import { memoryQueryDefinitions, type MemoryQueryDefinition } from './memory-query-definition.js';
-import { MEMORY_LIMIT_MESSAGE, readMemoryGraphPage, type MemoryGraphPage, type MemoryReadFailureReason } from './memory-graph-query.js';
+import { MEMORY_LIMIT_MESSAGE, MEMORY_RETRY_MESSAGE, readMemoryGraphPage, type MemoryGraphPage, type MemoryReadFailureReason } from './memory-graph-query.js';
 import type { LayeredMemoryTriple, MemoryLayerStatus, TrustLevel } from './useMemoryEntities.js';
 
 interface MemorySource {
@@ -21,7 +21,6 @@ interface MemoryPages {
 }
 
 type ReadMode = 'refresh' | 'append';
-const RETRY_PAGE = 'Could not load more graph data. Retry to continue from the last loaded page.';
 const emptySource = (definition: MemoryQueryDefinition): MemorySource => ({ definition, pages: [], read: { kind: 'loading' } });
 
 function sourceActions(source: MemorySource) {
@@ -37,7 +36,7 @@ const canContinue = (source: MemorySource) => sourceActions(source).canContinue;
 
 function pageFailureMessage(source: MemorySource): string | null {
   if (source.read.kind !== 'failed' || source.read.mode !== 'append' || source.read.reason === 'cancelled') return null;
-  return source.read.reason === 'response-limit' ? MEMORY_LIMIT_MESSAGE : RETRY_PAGE;
+  return source.read.reason === 'response-limit' ? MEMORY_LIMIT_MESSAGE : MEMORY_RETRY_MESSAGE;
 }
 
 /** Refresh and continuation both accept complete pages through this transition. */
@@ -130,8 +129,9 @@ export function useMemoryPages(contextGraphId: string, includeQueryCatalog: bool
   const status = (layer: TrustLevel): MemoryLayerStatus => {
     const sources = current ? state.sources.filter(source => source.definition.layer === layer) : [];
     if (!sources.length) return contextGraphId ? 'loading' : 'ok';
+    // A later pass keeps what was read, so it doesn't put the layer back to 'loading'.
     return sources.some(source => source.read.kind === 'failed') ? 'error'
-      : state.loading ? 'loading' : 'ok';
+      : state.loading && sources.some(source => !source.pages.length) ? 'loading' : 'ok';
   };
   const layerStatus = { wm: status('working'), swm: status('shared'), vm: status('verified') };
   const sources = current ? state.sources : [];
@@ -146,7 +146,7 @@ export function useMemoryPages(contextGraphId: string, includeQueryCatalog: bool
   return {
     triples, layerStatus, hasMore, canRetry, loading: !current || state.loading,
     partial: hasMore || incomplete || failed > 0,
-    error: failed === 3 ? 'Failed to load memory data' : null,
+    error: failed === 3 ? 'Couldn’t load memory data.' : null,
     pageError: sources.map(pageFailureMessage).find(Boolean) ?? null,
     limitMessage: incomplete ? MEMORY_LIMIT_MESSAGE : null,
     refresh, loadMore,

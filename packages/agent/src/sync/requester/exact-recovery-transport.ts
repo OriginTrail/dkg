@@ -18,5 +18,16 @@ export type ExactRecoveryTransportMode = 'legacy' | 'stream-preferred' | 'stream
  */
 export type ExactBatchStreamOutcome = 'complete' | 'responder-busy' | 'stream-interrupted';
 
+/**
+ * How a peer that answered BUSY is asked again inside the same fetch. Kept
+ * short on purpose: the fetch holds this node's sync admission while it waits,
+ * and a peer that stays busy longer is asked again by the recovery pass, which
+ * can use other peers in between.
+ */
+export const EXACT_BATCH_STREAM_BUSY_RETRY = Object.freeze({
+  /** The pause before each further exchange; one entry per exchange allowed. */
+  backoffMs: Object.freeze([2_000, 5_000, 10_000] as const),
+});
+
 /** The two outcomes that leave the peer worth asking again. */
 export type ExactBatchStreamSetback = Exclude<ExactBatchStreamOutcome, 'complete'>;

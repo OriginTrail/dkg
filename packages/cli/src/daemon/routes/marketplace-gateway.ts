@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The marketplace gateway (OT-RFC-27): `GET /api/marketplace/v1/models` and
-// `POST /api/marketplace/v1/chat/completions`, OpenAI-compatible. They pass the
-// daemon's token guard and check their caller here, before the body is read:
+// `POST /api/marketplace/v1/chat/completions`, OpenAI-compatible, and the call
+// services: `GET /api/marketplace/v1/calls` and `POST /api/marketplace/v1/calls/run`.
+// They pass the daemon's token guard and check their caller here, before the body is read:
 // an access key of this node. Anyone else gets 401, loopback included; a node
 // or agent token is not a key. Keys are made under /api/marketplace/keys,
 // with the node-admin token, the UI's playground's included.
@@ -13,8 +14,8 @@
 
 import type { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { PEER_LIMITS } from '@origintrail-official/dkg-marketplace';
-import { jsonResponse, readBody } from '../http-utils.js';
+import { type GatewayChatAnswer, PEER_LIMITS, callServicesView, runCall } from '@origintrail-official/dkg-marketplace';
+import { jsonResponse, readBody, serializeJsonResponse, sendSerializedJsonResponse } from '../http-utils.js';
 import { MARKETPLACE_GATEWAY_ROUTES, isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
 import type { RequestContext } from './context.js';
 
@@ -27,7 +28,7 @@ const refuse = (code: string, message: string) => ({ error: { code, message, typ
  * A signal aborted when the client goes away before the answer is written, and the listeners to remove after. A
  * request or response that takes no listeners (a stand-in for one) is never seen going away.
  */
-function clientSignal(req: IncomingMessage, res: ServerResponse): { signal: AbortSignal; dispose(): void } {
+export function clientSignal(req: IncomingMessage, res: ServerResponse): { signal: AbortSignal; dispose(): void } {
   const controller = new AbortController();
   const left = () => {
     if (!res.writableEnded) controller.abort();
@@ -44,7 +45,7 @@ function clientSignal(req: IncomingMessage, res: ServerResponse): { signal: Abor
   };
 }
 
-/** Answer the gateway's two routes; any other request is left to the other routes. */
+/** Answer the gateway's routes; any other request is left to the other routes. */
 export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promise<void> {
   const { req, res, path } = ctx;
   if (!isMarketplaceGatewayRoute(req.method, path)) return;
@@ -52,8 +53,8 @@ export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promi
   if (!gateway) return jsonResponse(res, 503, refuse('MarketplaceOff', 'The marketplace is off on this node'));
   const checked = await gateway.callerOf(ctx.actor.authentication.presentedToken);
   if ('answer' in checked) return jsonResponse(res, checked.answer.status, checked.answer.body);
-  if (path === MARKETPLACE_GATEWAY_ROUTES.models.path) {
-    const answer = await gateway.models();
+  if (path === MARKETPLACE_GATEWAY_ROUTES.models.path || path === MARKETPLACE_GATEWAY_ROUTES.calls.path) {
+    const answer = path === MARKETPLACE_GATEWAY_ROUTES.models.path ? await gateway.models() : await callServicesView(gateway);
     return jsonResponse(res, answer.status, answer.body);
   }
   let body: unknown;
@@ -64,11 +65,39 @@ export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promi
   }
   const client = clientSignal(req, res);
   try {
+    if (path === MARKETPLACE_GATEWAY_ROUTES.runCall.path) {
+      const answer = await runCall(gateway, checked.caller, body, { signal: client.signal });
+      if (client.signal.aborted || res.destroyed) return;
+      return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
+    }
     const answer = await gateway.chatCompletion(checked.caller, body, { signal: client.signal });
-    // Nobody is left to read it.
     if (client.signal.aborted || res.destroyed) return;
-    return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
+    return sendChatAnswer(res, answer);
   } finally {
     client.dispose();
   }
+}
+
+/** Wait for the paid answer before committing headers. Refusals, including 429,
+ * retain their JSON envelope and status. Only the final HTTP encoding changes. */
+export function sendChatAnswer(res: ServerResponse, answer: GatewayChatAnswer): void {
+  if (answer.kind !== 'completion' || !answer.stream) {
+    return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
+  }
+  const { id, created, model, choices, usage, marketplace } = answer.body;
+  const { index, message, finish_reason } = choices[0]!;
+  const delta = {
+    ...message,
+    tool_calls: message.tool_calls?.map((call, index) => ({ ...call, index })),
+  };
+  const chunk = (fields: object) => 'data: ' + serializeJsonResponse(200, {
+    id, object: 'chat.completion.chunk', created, model, ...fields,
+  }) + '\n\n';
+  const frames = chunk({ choices: [{ index, delta, finish_reason: null }] })
+    + chunk({ choices: [{ index, delta: {}, finish_reason }] })
+    + chunk({ choices: [], usage, marketplace })
+    + 'data: [DONE]\n\n';
+  sendSerializedJsonResponse(res, 200, frames, undefined, {
+    ...answer.headers, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
+  });
 }

@@ -7,7 +7,6 @@ import {
   TypedEventBus,
   createOperationContext,
   encodeWorkspacePublishRequest,
-  generateEd25519Keypair,
   DKG_ENTITY,
   DKG_ROOT_ENTITY_LEGACY,
 } from '@origintrail-official/dkg-core';
@@ -18,31 +17,18 @@ import {
   generatedPrivateCatalogFloorQuads,
   generatedPrivateCatalogTripleKeys,
 } from '../src/index.js';
+import {
+  CONTEXT_GRAPH, SWM_GRAPH, SWM_META_GRAPH, WORKSPACE_OWNER_PREDICATE,
+  makeRealPublisher, q, recorder,
+} from './_helpers/shared-memory-publish.js';
 import type { PublishResult } from '../src/publisher.js';
 
-const CONTEXT_GRAPH = 'publish-boundary';
 const CONTEXT_GRAPH_URI = `did:dkg:context-graph:${CONTEXT_GRAPH}`;
-const SWM_GRAPH = `did:dkg:context-graph:${CONTEXT_GRAPH}/_shared_memory`;
-const SWM_META_GRAPH = `did:dkg:context-graph:${CONTEXT_GRAPH}/_shared_memory_meta`;
 const PER_KA_SWM_GRAPH = `${SWM_GRAPH}/0x1111111111111111111111111111111111111111/1`;
 const SAME_AUTHOR_SIBLING_SWM_GRAPH = `${SWM_GRAPH}/0x1111111111111111111111111111111111111111/2`;
 const FOREIGN_PER_KA_SWM_GRAPH = `${SWM_GRAPH}/0x2222222222222222222222222222222222222222/9`;
 const ONTOLOGY_GRAPH = 'did:dkg:context-graph:ontology';
 const ON_CHAIN_ID_PREDICATE = 'https://dkg.network/ontology#ContextGraphOnChainId';
-const WORKSPACE_OWNER_PREDICATE = 'http://dkg.io/ontology/workspaceOwner';
-
-function recorder<A extends unknown[], R>(impl: (...args: A) => R) {
-  const calls: A[] = [];
-  const fn = (...args: A): R => {
-    calls.push(args);
-    return impl(...args);
-  };
-  return Object.assign(fn, { calls });
-}
-
-function q(subject: string, predicate = 'http://schema.org/name', object = '"value"', graph = SWM_GRAPH): Quad {
-  return { subject, predicate, object, graph };
-}
 
 function onChainIdQuad(id = '1'): Quad {
   return { subject: CONTEXT_GRAPH_URI, predicate: ON_CHAIN_ID_PREDICATE, object: `"${id}"`, graph: ONTOLOGY_GRAPH };
@@ -57,17 +43,6 @@ function privatePolicyChain(options: { nameHash?: string | null } = {}) {
     chain.getContextGraphNameHash = async () => options.nameHash ?? null;
   }
   return chain;
-}
-
-async function makeRealPublisher(chain = new NoChainAdapter()) {
-  const store = new OxigraphStore();
-  const publisher = new DKGPublisher({
-    store,
-    chain,
-    eventBus: new TypedEventBus(),
-    keypair: await generateEd25519Keypair(),
-  });
-  return { publisher, store };
 }
 
 async function makePublisher(chain = new NoChainAdapter(), status: PublishResult['status'] = 'tentative') {

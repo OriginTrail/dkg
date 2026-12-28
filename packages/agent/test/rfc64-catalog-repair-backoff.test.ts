@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   type EvmAddressV1,
 } from '@origintrail-official/dkg-core';
-import { CatalogRepairRetryV1, type CatalogRepairRevisionHintV1 } from '../src/rfc64/catalog-repair-retry-v1.js';
+import { CatalogRepairRetryV1, type CatalogRepairRevisionHintV1, type CatalogRepairObservationV1 } from '../src/rfc64/catalog-repair-retry-v1.js';
 import { CatalogRepairIntegrityErrorV1 } from '../src/rfc64/catalog-repair-diagnostics-v1.js';
 import { StoreSchedulerBusyError, StoreOperationTimeoutError, activeDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from '../src/rfc64/finalized-private-placement-repair-store-v1.js';
@@ -103,10 +103,10 @@ describe('RFC-64 unchanged repair backoff', () => {
 
   it('does not impose a stale integrity cooldown after a lane transition', () => {
     const retry = new CatalogRepairRetryV1();
-    retry.observe({ scopeIdentity: 'scope-1', headRevision: 'head-1' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-1' } });
     const generation = retry.generation;
-    retry.observe(null);
-    retry.observe({ scopeIdentity: 'scope-1', headRevision: 'head-2' });
+    retry.observe({ kind: 'inactive' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-2' } });
     expect(retry.fail(generation, 0, 5_000, 'integrity')).toBe(false);
     expect(retry.nextAttemptAtMs).toBeNull();
   });
@@ -221,9 +221,9 @@ describe('RFC-64 unchanged repair backoff', () => {
 
   it('retains cooldown for production head hints within the same authoring scope', () => {
     const retry = new CatalogRepairRetryV1();
-    retry.observe({ scopeIdentity: 'scope-1', headRevision: 'head-1' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-1' } });
     retry.fail(retry.generation, 0, 0, 'integrity');
-    retry.observe({ scopeIdentity: 'scope-1', headRevision: 'head-2' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-2' } });
     expect(retry.nextAttemptAtMs).toBe(5_000);
     expect(retry.consecutiveFailures).toBe(1);
   });
@@ -344,6 +344,29 @@ describe('RFC-64 unchanged repair backoff', () => {
     await f.advance(4_999);
     expect(f.reconcile).toHaveBeenCalledTimes(1);
     f.readRevision.mockImplementation(() => ({ scopeIdentity: 'scope-1', headRevision: 'head-2' }));
+    await f.advance(1);
+    expect(f.reconcile).toHaveBeenCalledTimes(2);
+    await f.advance(60_000);
+    expect(f.reconcile).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retains an explicit mutation through an unavailable observation until its existing deadline', async () => {
+    const readRepairObservation = vi.fn<() => CatalogRepairObservationV1>(() => ({ kind: 'active',
+      revision: { scopeIdentity: 'scope-1', headRevision: 'head-1' } } as const));
+    const f = fixture(0, { readRepairObservation });
+    f.request();
+    await f.owner.whenIdle();
+    expect(f.owner.status()?.repairs[0]).toMatchObject({ consecutiveFailures: 1, nextAttemptAtMs: 5_000 });
+    await f.advance(1_000);
+    readRepairObservation.mockReturnValue({ kind: 'unavailable' });
+    for (let i = 0; i < 3; i++) expect(f.request()).toBe(true);
+    await f.owner.whenIdle();
+    expect(f.reconcile).toHaveBeenCalledTimes(1);
+    expect(f.owner.status()?.repairs[0]).toMatchObject({ consecutiveFailures: 1, nextAttemptAtMs: 5_000 });
+    f.reconcile.mockResolvedValue(null);
+    await f.advance(3_999);
+    expect(f.reconcile).toHaveBeenCalledTimes(1);
     await f.advance(1);
     expect(f.reconcile).toHaveBeenCalledTimes(2);
     await f.advance(60_000);
@@ -808,4 +831,17 @@ it.each(['unknown', 'catalog_full'] as const)('durable lane reset fences an in-f
   } finally {
     rejectOld(); releaseFollowup(); await request.whenAttempted; await f.owner.whenIdle();
   }
+});
+
+
+it('an unavailable scheduling observation retains the prior lane and cooldown', () => {
+  const retry = new CatalogRepairRetryV1();
+  retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope', headRevision: 'head' } });
+  retry.fail(retry.generation, 0, 5_000);
+  const generation = retry.generation;
+  expect(retry.observe({ kind: 'unavailable' })).toBe(false);
+  expect(retry.generation).toBe(generation);
+  expect(retry.nextAttemptAtMs).toBe(5_000);
+  expect(retry.observe({ kind: 'inactive' })).toBe(true);
+  expect(retry.nextAttemptAtMs).toBeNull();
 });

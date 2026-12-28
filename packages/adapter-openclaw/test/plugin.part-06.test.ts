@@ -325,6 +325,10 @@ describe("DkgNodePlugin", () => {
     expect(toolNames).not.toContain('dkg_contextGraph_create');
     // memory_search added by this feature branch (W2 — agent-callable recall button).
     expect(toolNames).toContain('memory_search');
+    // The marketplace tools, over the node's agent routes.
+    for (const name of ['dkg_marketplace_services', 'dkg_marketplace_buy', 'dkg_marketplace_call', 'dkg_marketplace_budget']) {
+      expect(toolNames).toContain(name);
+    }
     // Keep this resilient as main adds new exported tools; this test already
     // asserts presence of the critical tool set above. The #1087 cleanup removed
     // 3 tools (dkg_publish / dkg_shared_memory_publish / dkg_share) and added none

@@ -146,6 +146,13 @@ describe('network admission integration', () => {
       await foreign.start();
       const foreignAddr = foreign.multiaddrs.find((addr) => addr.includes('/tcp/') && !addr.includes('/p2p-circuit'));
       expect(foreignAddr).toBeDefined();
+
+      // Exercise local's signed-mismatch verdict in one direction, as the test
+      // above does. Foreign's own probe of local could otherwise reject local
+      // and close the connection while foreign is still signing its answer to
+      // local's probe. Local's probe would then end without a response: a
+      // retryable probe error, not a rejection.
+      foreign.networkAdmission.markVerifiedSameNetwork(local.peerId);
       const denyDial = vi.spyOn(local.node, 'denyPeerAfterNetworkMismatch');
 
       await expect(local.connectTo(foreignAddr!))

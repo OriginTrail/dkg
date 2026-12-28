@@ -1024,6 +1024,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
         OPTIONAL { <${assertSafeIri(subject)}> <${DKG}publisherPeerId> ?publisherPeerId }
       }
     } LIMIT 1`,
+    { source: 'publisher.workspaceSnapshot.read' },
   );
   if (result.type !== 'bindings') {
     throw new Error(

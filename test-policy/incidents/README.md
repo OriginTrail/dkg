@@ -48,6 +48,10 @@ the summaries as `red-report.json` and `green-report.json`, with only checkout
 paths normalized and JSON formatted. Each summary records both the original
 report hash and the retained report's path, hash and normalization.
 
+GH-3475 was refreshed again against `d5e7525f52` after the shared-memory authority
+state change. The selected guard mutation still fails its assertion and the
+restored source passes it on Node 22.23.4 / pnpm 10.28.1.
+
 To refresh a mutation proof, use an isolated checkout with dependencies built,
 apply exactly the receipt's single substitution, and run the recorded command
 with a new report path. Require exactly the named assertion to fail with an
@@ -83,3 +87,9 @@ The five pure devnet manifest/parser files run in the required build gate via
 The reusable Windows gate scopes concurrency to the caller run and attempt.
 The parent CI workflow still cancels superseded branch/PR runs, while ordinary
 CI can no longer cancel an independent nightly's Windows evidence.
+
+The receipt of GH-3475 names the commit and the tool versions of its last run and
+keeps both reports with their hashes: the guard mutation fails the named
+assertion, and the restored source passes it. The receipt binds the source of
+`packages/agent/src/dkg-agent-lifecycle.ts`, so the run is repeated whenever that
+file changes.

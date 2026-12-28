@@ -127,7 +127,12 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('openclaw.plugin.json manifest', () => {
-
+  it('describes every config key that the README documents', () => {
+    const { configSchema } = JSON.parse(readFileSync(join(__dirname, '..', 'openclaw.plugin.json'), 'utf-8'));
+    for (const key of ['daemonUrl', 'dkgHome', 'stateDir', 'memory.enabled', 'channel.enabled', 'channel.port']) {
+      expect(key.split('.').reduce((schema, part) => schema?.properties?.[part], configSchema), key).toBeDefined();
+    }
+  });
 
   it('declares kind: "memory" so the adapter is eligible for memory-slot election', () => {
     const manifestPath = join(__dirname, '..', 'openclaw.plugin.json');

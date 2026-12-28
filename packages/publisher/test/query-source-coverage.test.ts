@@ -56,71 +56,28 @@ function propertyCarriesSource(property: ts.ObjectLiteralElementLike): boolean {
     && name.expression.text === 'source';
 }
 
-function missingSourceAttribution(sourceText: string, fileName: string): string[] {
-  const sourceFile = ts.createSourceFile(
-    fileName,
-    sourceText,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
-  const missing: string[] = [];
-
-  const visit = (node: ts.Node): void => {
-    if (
-      ts.isCallExpression(node)
-      && ts.isPropertyAccessExpression(node.expression)
-      && node.expression.name.text === 'query'
-    ) {
-      const receiver = node.expression.expression.getText(sourceFile);
-      if (/(?:^|\.)store\??$/.test(receiver)) {
-        const options = node.arguments[1];
-        const literalMissingSource = options !== undefined
-          && ts.isObjectLiteralExpression(options)
-          && !options.properties.some(propertyCarriesSource);
-        if (options === undefined || literalMissingSource) {
-          const position = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
-          missing.push(`${fileName}:${position.line + 1}`);
-        }
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sourceFile);
-  return missing;
-}
-
-/**
- * True only for an argument we can PROVE carries no source: it is absent, or an object literal
- * with no `source` property. A string literal (the helper's string form), a prepared options
- * identifier or a spread stay permissive, like the query check above.
- */
+/** Prepared options and spreads stay permissive; reject only provably source-less arguments. */
 function lacksSource(options: ts.Expression | undefined): boolean {
   if (options === undefined) return true;
   return ts.isObjectLiteralExpression(options) && !options.properties.some(propertyCarriesSource);
 }
 
-function missingMutationSource(sourceText: string, fileName: string): string[] {
-  const sourceFile = ts.createSourceFile(
-    fileName,
-    sourceText,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
+function missingSourceAttribution(
+  sourceText: string,
+  fileName: string,
+  methodOptionsIndex: Readonly<Record<string, number>>,
+  helperOptionsIndex: Readonly<Record<string, number>> = {},
+): string[] {
+  const sourceFile = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const missing: string[] = [];
-
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
       let optionsIndex: number | undefined;
       if (ts.isPropertyAccessExpression(node.expression)) {
         const receiver = node.expression.expression.getText(sourceFile);
-        if (/(?:^|\.)store\??$/.test(receiver)) {
-          optionsIndex = MUTATION_METHOD_OPTIONS_INDEX[node.expression.name.text];
-        }
+        if (/(?:^|\.)store\??$/.test(receiver)) optionsIndex = methodOptionsIndex[node.expression.name.text];
       } else if (ts.isIdentifier(node.expression)) {
-        optionsIndex = MUTATION_HELPER_OPTIONS_INDEX[node.expression.text];
+        optionsIndex = helperOptionsIndex[node.expression.text];
       }
       if (optionsIndex !== undefined && lacksSource(node.arguments[optionsIndex])) {
         const position = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
@@ -129,7 +86,6 @@ function missingMutationSource(sourceText: string, fileName: string): string[] {
     }
     ts.forEachChild(node, visit);
   };
-
   visit(sourceFile);
   return missing;
 }
@@ -143,7 +99,7 @@ describe('publisher control-plane query source coverage', () => {
     for (const relativePath of TARGETS) {
       const path = fileURLToPath(new URL(relativePath, import.meta.url));
       const sourceText = readFileSync(path, 'utf8');
-      missingAttribution.push(...missingSourceAttribution(sourceText, relativePath));
+      missingAttribution.push(...missingSourceAttribution(sourceText, relativePath, { query: 1 }));
     }
 
     expect(missingAttribution).toEqual([]);
@@ -160,7 +116,7 @@ describe('publisher control-plane query source coverage', () => {
       "store.query('spread-options', { ...queryOptions });",
     ].join('\n');
 
-    expect(missingSourceAttribution(sourceText, 'fixture.ts')).toEqual([
+    expect(missingSourceAttribution(sourceText, 'fixture.ts', { query: 1 })).toEqual([
       'fixture.ts:1',
       'fixture.ts:2',
       'fixture.ts:3',
@@ -175,13 +131,13 @@ describe('publisher control-plane mutation source coverage', () => {
     for (const relativePath of MUTATION_TARGETS) {
       const path = fileURLToPath(new URL(relativePath, import.meta.url));
       const sourceText = readFileSync(path, 'utf8');
-      missingAttribution.push(...missingMutationSource(sourceText, relativePath));
+      missingAttribution.push(...missingSourceAttribution(sourceText, relativePath, MUTATION_METHOD_OPTIONS_INDEX, MUTATION_HELPER_OPTIONS_INDEX));
     }
 
     expect(missingAttribution).toEqual([]);
   });
 
-  it('rejects source-less mutation literals without blocking prepared, spread or string options', () => {
+  it('rejects source-less mutation literals without blocking prepared or spread options', () => {
     const sourceText = [
       "store.insert(quads);",
       "this.store.insert(quads, {});",
@@ -206,7 +162,7 @@ describe('publisher control-plane mutation source coverage', () => {
       "store.replaceSubjectAndInsert(graph, subject, quads, extra, { source: 'a' });",
       "store.deleteBySubjectPrefix(graph, prefix, { source: 'a' });",
       "deleteByPatternWithoutCount(store, pattern, { source: 'a' });",
-      "replaceSubjectAtomicallyOrFallback(store, graph, subject, quads, 'a');",
+      "replaceSubjectAtomicallyOrFallback(store, graph, subject, quads, { source: 'a' });",
       "replaceSubjectAtomicallyOrFallback(store, graph, subject, quads, queryOptions);",
       // Exempt: no scheduler reach, and non-store receivers are not the queue store.
       "store.createGraph(graph);",
@@ -215,7 +171,7 @@ describe('publisher control-plane mutation source coverage', () => {
       "someOther(store, pattern);",
     ].join('\n');
 
-    expect(missingMutationSource(sourceText, 'fixture.ts')).toEqual(
+    expect(missingSourceAttribution(sourceText, 'fixture.ts', MUTATION_METHOD_OPTIONS_INDEX, MUTATION_HELPER_OPTIONS_INDEX)).toEqual(
       Array.from({ length: 14 }, (_, i) => `fixture.ts:${i + 1}`),
     );
   });

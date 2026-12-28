@@ -1,4 +1,5 @@
 import { quarantineUnusableSwmHistory } from './swm-history-admission.js';
+import { planSwmAggregateData } from './public-swm-data-phase.js';
 import { snapshotOperation, type WorkspaceSnapshotScope } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import {
@@ -439,10 +440,7 @@ async function recoverContextGraphSwmUnlocked(
   const metadataOnlyProcessed = await boundary.read(() => deps.processSharedMemoryBatch(
     [], metaQuads, deps.contextGraphId, recoveryRegistered, excluded,
   ));
-  const hasLegacyRoots = metadataOnlyProcessed.entityCreators.length > 0;
-  const hasGraphBackedSnapshots = graphScopedDescriptors.some(
-    (descriptor) => descriptor.snapshotSource.locator.kind === 'graph',
-  );
+  const aggregateData = planSwmAggregateData(metadataOnlyProcessed.entityCreators.length > 0, graphScopedDescriptors);
   let snapshotProgress: Pick<RecoverContextGraphSwmResult, 'readySnapshots' | 'totalSnapshots' | 'cumulativeResolvedSnapshots'> = {
     readySnapshots: 0, totalSnapshots: 0,
   };
@@ -520,12 +518,12 @@ async function recoverContextGraphSwmUnlocked(
       // Admit the retry-safe graph+metadata sequence once. A lease revoked
       // before admission prevents every mutation; one revoked after graph
       // replacement starts cannot interrupt the related witness/meta writes.
-      await boundary.admitAsyncMutation(async () => {
+      const written = await boundary.admitAsyncMutation(async () => {
         if (!contextGraphEnsured) {
           await deps.ensureContextGraph(deps.contextGraphId);
           contextGraphEnsured = true;
         }
-        await applyVerifiedSwmRecoveryGraphAsset({
+        const { withholdRows } = await applyVerifiedSwmRecoveryGraphAsset({
           contextGraphId: deps.contextGraphId,
           asset: {
             kind: 'replace',
@@ -541,11 +539,15 @@ async function recoverContextGraphSwmUnlocked(
               : { resolveRootAtomicCompanion: deps.resolveRootAtomicCompanion }),
           },
         });
+        // The store has a newer share. Its head must not name this one as well.
+        if (withholdRows.length > 0) return false;
         if (verifiedAssetMeta.length > 0) {
           await deps.store.insert([...verifiedAssetMeta]);
         }
+        return true;
       });
       incrementallyReadyGraphs.add(graphKey);
+      if (!written) continue;
       rewrittenGraphKeys.add(graphKey);
       incrementallyReplacedGraphs += 1;
       incrementallyInsertedDataQuads += asset.quads.length;
@@ -660,7 +662,7 @@ async function recoverContextGraphSwmUnlocked(
   // Only legacy roots and old graph-backed snapshot rows require the aggregate
   // data phase. New rootless KAs use immutable snapshot refs and never enter
   // this path.
-  const needsAggregateData = hasLegacyRoots || hasGraphBackedSnapshots;
+  const needsAggregateData = aggregateData.fetch;
   const data = needsAggregateData
     ? await fetchPhaseFully(deps, boundary, 'data', wsGraph)
     : { quads: [] as Quad[], outcome: 'completed' as const };
@@ -695,15 +697,8 @@ async function recoverContextGraphSwmUnlocked(
   // Rootless exact graphs and graph-backed immutable snapshots are verified
   // per KA below. Keep them out of the legacy rootEntity worker path so they
   // are not counted as invalid root subjects or inserted by union.
-  const graphScopedTransportGraphs = new Set<string>();
-  for (const descriptor of graphScopedDescriptors) {
-    graphScopedTransportGraphs.add(descriptor.assertionGraph);
-    if (descriptor.snapshotSource.locator.kind === 'graph') {
-      graphScopedTransportGraphs.add(descriptor.snapshotSource.locator.graph);
-    }
-  }
   const legacyDataQuads = dataQuads.filter(
-    (quad) => !graphScopedTransportGraphs.has(quad.graph),
+    (quad) => !aggregateData.transportGraphs.has(quad.graph),
   );
 
   const processed = needsAggregateData
@@ -769,6 +764,7 @@ async function recoverContextGraphSwmUnlocked(
   // The admitted mutation sequence must drain after revocation, but a stale
   // invocation must never be accounted as a completed recovery target.
   boundary.assertCurrent();
+  for (const { metaGraph, assertionGraph } of applied.keptGraphs) heldGraphKeys.add(`${metaGraph}\u0000${assertionGraph}`);
 
   if (processed.droppedDataTriples > 0) {
     deps.logWarn?.(deps.ctx, `SWM recovery for "${deps.contextGraphId}" dropped ${processed.droppedDataTriples} triples with invalid subjects`);

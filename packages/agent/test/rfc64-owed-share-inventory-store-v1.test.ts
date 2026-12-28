@@ -32,6 +32,7 @@ const MARKER: Readonly<Rfc64OwedShareInventoryV1> = snapshotRfc64OwedShareInvent
   shareOperationId: 'swm-share-op-1',
 });
 
+const MARKER_BASE = MARKER;
 const roots: string[] = [];
 const opened: Rfc64PersistenceV1[] = [];
 
@@ -66,7 +67,8 @@ describe('RFC-64 owed share inventory store', () => {
     },
   );
 
-  it('keeps a marker across a restart until it is deleted', async () => {
+  it.each([1, 2] as const)('keeps a version %s marker across restart until deletion', async version => {
+    const MARKER = snapshotRfc64OwedShareInventoryV1({ ...MARKER_BASE, version });
     const dir = await dataDir();
     const first = await open(dir);
     expect(first.owedShareInventories.list()).toEqual([]);
@@ -134,7 +136,7 @@ describe('RFC-64 owed share inventory store', () => {
   it('refuses invalid markers before touching the disk', async () => {
     const dir = await dataDir();
     const persistence = await open(dir);
-    await expect(persistence.owedShareInventories.put({ ...MARKER, version: 2 as 1 }))
+    await expect(persistence.owedShareInventories.put({ ...MARKER, version: 3 as 1 }))
       .rejects.toThrow('version is invalid');
     await expect(persistence.owedShareInventories.put({ ...MARKER, authorAddress: AUTHOR.toUpperCase() as typeof AUTHOR }))
       .rejects.toThrow('authorAddress');

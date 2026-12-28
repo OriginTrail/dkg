@@ -22,6 +22,11 @@ import { withRpcRequestTimeout } from './rpc-request-transport.js';
 type ParsedLogLike = { topics: readonly string[]; data: string; blockNumber: number; blockHash: string; transactionHash: string; logIndex: number };
 
 export class EventsMethods extends EVMChainAdapterBase {
+  getEventScanSourceId(): string | undefined {
+    return this.initialized && this.chainEventLogBinding === undefined
+      ? String(this.hubBindingGeneration) : undefined;
+  }
+
   /**
    * Rows for `[fromBlock, toBlock]` out of the one log, or `undefined` when
    * this reader must keep its own `eth_getLogs`.
@@ -103,7 +108,8 @@ export class EventsMethods extends EVMChainAdapterBase {
    * runner would still persist `lastBlock = head`, and the events in
    * `(backendTip, head]` would be skipped forever. Scanning canonical-order keeps
    * the scan's tip coverage aligned with the head that advances the cursor
-   * (mirrors the hub-rotation poller's `skipPreferred` wide-log carve-out).
+   * (mirrors the hub-rotation poller's `skipPreferred` wide-log carve-out, now
+   * owned by `readTip in rpc-tip-read.ts`).
    */
   private queryFilterWithFailover(
     contract: ethers.Contract,

@@ -30,6 +30,21 @@ export class SparqlTsvResultsShapeError extends SparqlResultsShapeError {
 
 export interface SparqlTsvResponseOptions {
   maxResponseBytes?: number;
+  /**
+   * Let the rest of the process run after each chunk of the body, so that a
+   * long answer, such as a store's complete graph list, is decoded in bounded
+   * steps instead of in one run. Off by default.
+   */
+  yieldBetweenChunks?: boolean;
+}
+
+/**
+ * One full turn of the event loop. A single `setImmediate` taken in an I/O
+ * callback continues in the same loop iteration, before any due timer; the
+ * second one lets timers run.
+ */
+function nextEventLoopTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
 }
 
 /**
@@ -48,9 +63,13 @@ export async function decodeSparqlTsvSelectResponse(
     parser.consumeLine(line);
   });
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  await consumeStoreResponseBodyChunks(response, options.maxResponseBytes, chunk => {
-    lines.feed(decodeTsvUtf8(decoder, chunk));
-  });
+  const feed = (chunk: Uint8Array) => lines.feed(decodeTsvUtf8(decoder, chunk));
+  await consumeStoreResponseBodyChunks(response, options.maxResponseBytes, options.yieldBetweenChunks
+    ? async (chunk) => {
+      feed(chunk);
+      await nextEventLoopTurn();
+    }
+    : feed);
   lines.feed(decodeTsvUtf8(decoder));
   lines.finish();
   return parser.finish();
@@ -235,6 +254,15 @@ function formatTsvTerm(
   column: number,
   normalizer: TsvResultNormalizer,
 ): string {
+  // IRIs dominate graph reads and cannot match the literal or numeric forms below.
+  if (cell.startsWith('<') && cell.endsWith('>')) {
+    const encoded = cell.slice(1, -1);
+    const value = encoded.includes('\\')
+      ? decodeNTriplesIriEscapesStrict(encoded)
+      : encoded;
+    if (value === null) malformed('is not a valid RDF term');
+    return normalizer.formatIri(value, column);
+  }
   // Canonical plain literals need no normalization or additional allocation.
   if (CANONICAL_PLAIN_LITERAL.test(cell)) return cell;
   if (cell === 'true' || cell === 'false') {
@@ -255,14 +283,6 @@ function formatTsvTerm(
       { kind: 'typed', value: cell, datatype: `${XSD_NAMESPACE}${numericDatatype}` },
       column,
     );
-  }
-  if (cell.startsWith('<') && cell.endsWith('>')) {
-    const encoded = cell.slice(1, -1);
-    const value = encoded.includes('\\')
-      ? decodeNTriplesIriEscapesStrict(encoded)
-      : encoded;
-    if (value === null) malformed('is not a valid RDF term');
-    return normalizer.formatIri(value, column);
   }
   if (cell.startsWith('_:')) {
     const labelValue = cell.slice(2);

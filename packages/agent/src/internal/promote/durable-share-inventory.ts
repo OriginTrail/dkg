@@ -1,3 +1,5 @@
+import { withRpcRequestContext, withRpcRequestTimeout } from '@origintrail-official/dkg-chain';
+import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 import { inventoryHandoffPendingFailure, inventoryHandoffPendingReason, throwInventoryRecoveryFailure } from './inventory-recovery-failure.js';
 import { rfc64SwmInventorySettlementCanConvergeV1 } from '../../rfc64/swm-inventory-settlement-outlook-v1.js';
 import { commitConfirmedDurableShareInventory } from './durable-vm-share-inventory.js';
@@ -36,7 +38,10 @@ async function reopenedLaneAfterAdmission(agent: DKGAgent, contextGraphId: strin
   if (reason !== 'inactive-lane' && reason !== 'authority-transition') return false;
   try {
     if (!rfc64SwmInventorySettlementCanConvergeV1(agent.rfc64CatalogAuthorityRefreshFailureReasonV1(contextGraphId))) return false;
-    const selection = await agent.reconcileRfc64CatalogResponsibilityV1(contextGraphId);
+    // This is a best-effort repair of a committed share, with its durable job still owning retries.
+    const selection = await withDefaultStoreWorkPriority('background', () => withRpcRequestContext(
+      { requestClass: 'background' }, () => withRpcRequestTimeout(5_000, 'Committed share responsibility repair',
+        () => agent.reconcileRfc64CatalogResponsibilityV1(contextGraphId))));
     return selection.active && selection.mode !== 'legacy';
   } catch { return false; }
 }
@@ -74,7 +79,7 @@ export async function finishDurableShare(
   agent: DKGAgent, params: AfterDurableSwmPromotionParamsV1,
   stamp: () => Promise<void>, schedule: (observation: ObserveRfc64DurableSwmPromotionParamsV1) => void,
 ): Promise<void> {
-  let durableOwner = false;
+  let durableOwner = !params.recoveryBinding && params.swmObservationOwner === 'durable';
   try {
     await runPromoteCommittedFinalization(stamp);
     if (params.recoveryBinding && !params.recoveryBinding.inventoryRequired) {
@@ -84,6 +89,8 @@ export async function finishDurableShare(
       });
     }
   } finally {
+    // Wake the retained ordinary owner promptly after commit, even if pointer stamping failed.
+    if (durableOwner && !params.recoveryBinding) agent.requestRfc64OwedShareInventoryDrainV1();
     const shareOperationId = params.recoveryBinding ? params.recoveryBinding.intent.operationId : params.shareOperationId;
     // Preserve best-effort recovery when stamping/recording failed or persistence is unavailable.
     if (!durableOwner && shareOperationId !== null && !params.recoveryBinding?.inventoryRequired) schedule({ ...params, shareOperationId });

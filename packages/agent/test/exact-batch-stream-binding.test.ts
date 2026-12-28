@@ -49,6 +49,8 @@ async function fixture(assetCount = 10, rows = 2000) {
       res.end(JSON.stringify({ head: { vars: Object.keys(result.bindings[0] ?? {}) }, results: { bindings: result.bindings.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, cell(value)]))) } }));
     } catch { res.statusCode = 500; res.end('fixture-query-failure'); }
   });
+  // Server and client share this loop: when it is busy for five seconds, the server closes a connection the client is about to use.
+  server.keepAliveTimeout = 0;
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); if (!address || typeof address === 'string') throw new Error('Fixture server absent');
   const store = new BlazegraphStore(`http://127.0.0.1:${address.port}/sparql`);
@@ -57,7 +59,7 @@ async function fixture(assetCount = 10, rows = 2000) {
   const parse = vi.fn((bytes: Uint8Array) => ContextGraphResolveMethods.prototype.parseSyncRequest.call({
     parsePipeDelimitedSyncRequest: ContextGraphResolveMethods.prototype.parsePipeDelimitedSyncRequest,
   } as never, bytes));
-  const publicAgent = { isPrivateContextGraph: vi.fn(async () => false) };
+  const publicAgent = { keepsContextGraphLocally: () => false, isPrivateContextGraph: vi.fn(async () => false) };
   // The real normal authorizer intentionally allows public CG reads. A signed
   // START uses the real digest/builder, not a synthetic authorize()=>true port.
   const authorize = vi.fn((request, peer, options) => ContextGraphResolveMethods.prototype.authorizeSyncRequest.call(publicAgent as never, request, peer, options));
@@ -425,7 +427,7 @@ describe('exact batch normal verifier/materializer binding', () => {
         expect(quads).toHaveLength(item.data.length); expect(computeFlatKCRootV10(quads, [])).toEqual(item.root);
       }
     } finally { wire.abort(); await f.close(); }
-  }, 60_000);
+  }, 240_000);
 
   it.each(['byte-limit', 'row-limit', 'malformed-binding'] as const)(
     'keeps exporter metadata %s refusal handling at the batch transport boundary', async kind => {

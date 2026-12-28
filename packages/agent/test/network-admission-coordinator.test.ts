@@ -112,6 +112,7 @@ function buildCoordinator(input: {
   onPeerRejected?: (peerId: string, quarantineMs: number) => void;
   onPeerVerified?: (peerId: string) => void;
   log?: NetworkAdmissionCoordinatorOptions['log'];
+  getConnections?: NetworkAdmissionCoordinatorOptions['getConnections'];
 }) {
   const admission = new NetworkAdmissionService({
     networkId: input.identity?.networkId,
@@ -133,11 +134,11 @@ function buildCoordinator(input: {
     selfPeerId: SELF_PEER_ID,
     sign: async () => new Uint8Array(),
     sendIdentityProbe: input.sendIdentityProbe,
-    getConnections: () => [{
+    getConnections: input.getConnections ?? (() => [{
       remotePeer: { toString: () => REMOTE_PEER_ID },
       close,
       abort,
-    }],
+    }]),
     deletePeerFromPeerStore,
     cleanupRejectedPeerState,
     ...(input.onPeerRejected !== undefined ? { onPeerRejected: input.onPeerRejected } : {}),
@@ -251,6 +252,37 @@ describe('NetworkAdmissionCoordinator', () => {
     expect(log.warn).toHaveBeenCalledTimes(1);
   });
 
+  it('samples repeated failed probes independently of admission backoff and reason', async () => {
+    let now = 1_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const log = { info: vi.fn(), warn: vi.fn() };
+      const sendIdentityProbe = vi.fn(async (): Promise<Uint8Array> => { throw new Error('stream timeout'); });
+      const { coordinator } = buildCoordinator({
+        identity, sendIdentityProbe, log, now: () => now,
+        probeBackoff: { transientBaseMs: 100, transientMaxMs: 100, unreadableResponseMs: 250 },
+      });
+      const probe = () => expect(coordinator.ensureAdmitted(REMOTE_PEER_ID, createOperationContext('connect')))
+        .rejects.toBeInstanceOf(NetworkAdmissionProbeError);
+      await probe();
+      now += 500;
+      await probe();
+      expect(log.warn).toHaveBeenCalledTimes(1);
+      now += 500;
+      sendIdentityProbe.mockResolvedValueOnce(new TextEncoder().encode('NOT_JSON'));
+      await probe();
+      expect(log.warn.mock.calls[1][1]).toContain('unreadable response');
+      now += 60_000;
+      await probe();
+      expect(sendIdentityProbe).toHaveBeenCalledTimes(4);
+      expect(log.warn).toHaveBeenCalledTimes(3);
+      expect(log.warn.mock.calls[2][1]).toContain('suppressed=1');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+
   it('keeps active retryable probe backoff on the retryable error path', async () => {
     let now = 1_000;
     const sendIdentityProbe = vi.fn(async () => {
@@ -336,6 +368,53 @@ describe('NetworkAdmissionCoordinator', () => {
     const disabled = buildCoordinator({ sendIdentityProbe, now: () => now });
     disabled.admission.rememberRetryableProbeFailure(REMOTE_PEER_ID, 'stream reset', 'transient');
     expect(disabled.coordinator.isProbeBackedOff(REMOTE_PEER_ID)).toBe(false);
+  });
+
+  it('ends a pause when a peer that no probe had reached connects, and once only while its connection comes and goes', async () => {
+    let now = 1_000;
+    let connected = false;
+    let reachable = false;
+    const sendIdentityProbe = vi.fn(async (_peerId: string, data: Uint8Array): Promise<Uint8Array> => {
+      if (!connected) throw new Error('failed to connect via relay with status NO_RESERVATION');
+      if (!reachable) {
+        connected = false;
+        throw new Error('stream reset');
+      }
+      const response = await signNetworkIdentityResponse({
+        request: JSON.parse(new TextDecoder().decode(data)), identity, responderPeerId: REMOTE_PEER_ID,
+        sign: (payload) => ed25519Sign(payload, REMOTE_PRIVATE_KEY_SEED),
+      });
+      return new TextEncoder().encode(JSON.stringify(response));
+    });
+    const { coordinator } = buildCoordinator({
+      identity, sendIdentityProbe, now: () => now,
+      getConnections: () => (connected ? [{ remotePeer: { toString: () => REMOTE_PEER_ID }, close: async () => undefined }] : []),
+    });
+    const ctx = createOperationContext('connect');
+    const attempt = () => coordinator.ensureAdmitted(REMOTE_PEER_ID, ctx).catch((error: unknown) => error);
+
+    expect(await attempt()).toBeInstanceOf(NetworkAdmissionProbeError);
+    now += 1_000;
+    expect(await attempt()).toBeInstanceOf(NetworkAdmissionProbeBackoffError);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(1);
+
+    // It connects, and drops the connection before it answers. Ten more times: no new probe.
+    for (let flap = 0; flap < 10; flap += 1) {
+      connected = true;
+      expect(coordinator.isProbeBackedOff(REMOTE_PEER_ID)).toBe(flap > 0);
+      expect(await attempt()).toBeInstanceOf(NetworkAdmissionProbeError);
+      connected = false;
+      now += 1_000;
+    }
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(2);
+
+    // Out of reach again after that pause, and then it comes back for good.
+    now += 60_000;
+    expect(await attempt()).not.toBeInstanceOf(NetworkAdmissionProbeBackoffError);
+    connected = true;
+    reachable = true;
+    expect(await attempt()).toBe(true);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(4);
   });
 
   it('preflight retries after a short lease and admits before automatic backoff expires', async () => {

@@ -58,6 +58,8 @@ export type Rfc64CatalogAuthorityPolicyV1 =
   }>)
   | (Rfc64CatalogAuthorityPolicyCommonV1 & Readonly<{
     reconciliationLane: 'disabled';
+    /** A temporary authority fence; absence means the receiver is deliberately inactive. */
+    suspensionReason?: 'authority-refresh';
     mode: Rfc64CatalogRolloutModeV1;
     legacySyncAllowed: boolean;
     track2Enabled: false;
@@ -116,6 +118,7 @@ export interface Rfc64CatalogReceiverActivityV1 {
    * Core nodes and configured serving/authoring resolution omit it.
    */
   readonly active: boolean;
+  readonly suspensionReason?: 'authority-refresh';
 }
 
 export type Rfc64CatalogReconciliationLaneV1 =
@@ -553,6 +556,7 @@ export function projectRfc64CatalogReceiverAuthorityV1(
     track2Enabled: false,
     authoringAllowed: false,
     reconciliationLane: 'disabled',
+    ...(activity.suspensionReason ? { suspensionReason: activity.suspensionReason } : {}),
   });
 }
 

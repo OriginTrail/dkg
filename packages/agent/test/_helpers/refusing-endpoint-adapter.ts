@@ -53,7 +53,6 @@ export function adapterOverRefusingEndpoint(): {
   let latestReads = 0;
   adapter.initialized = true;
   adapter.init = async () => {};
-  adapter.ensureConfiguredStaticChainIdValidated = async () => 31337n;
   adapter.contracts = { knowledgeAssetStorage: { target: `0x${'33'.repeat(20)}` } };
   adapter.providers = [{
     async getNetwork() { return { chainId: 31337n }; },

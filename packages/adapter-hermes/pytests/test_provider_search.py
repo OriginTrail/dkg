@@ -12,8 +12,8 @@ def tool(provider, name, args):
     *[({"sparql": "ASK {}", key: "x"}, "not a supported parameter") for key in ("contextGraph_id", "contextGraphId", "context_graph")],
     *[({"sparql": "ASK {}", key: True}, "no longer supported") for key in ("include_shared_memory", "includeSharedMemory")],
     ({"sparql": "ASK {}", "view": "invalid"}, "must be one of"),
+    ({"sparql": "ASK {}", "semantics": "joined"}, "must be merged or per-asset"),
     ({"sparql": "ASK {}", "view": "working-memory"}, "requires"),
-    ({"sparql": "ASK {}", "view": "working-memory", "context_graph_id": "team", "sub_graph_name": "sub"}, "cannot be combined"),
     ({"sparql": "ASK {}", "agent_address": 42}, "must be a string"),
     ({"sparql": "ASK {}", "agent_address": " "}, "non-empty"),
 ])
@@ -43,8 +43,14 @@ def test_working_memory_resolves_identity_checksums_it_and_retries_if_unavailabl
 
 def test_query_forwards_legacy_scope_without_losing_zero_trust(provider_factory):
     provider = provider_factory()
-    tool(provider, "dkg_query", {"sparql": "SELECT * {}", "assertion_name": "asset", "sub_graph_name": "sub", "verified_graph": "urn:g", "graph_suffix": "suffix", "min_trust": 0})
-    provider_factory.post.assert_called_with("/api/query", {"sparql": "SELECT * {}", "contextGraphId": "agent-context", "assertionName": "asset", "subGraphName": "sub", "verifiedGraph": "urn:g", "graphSuffix": "suffix", "minTrust": 0})
+    tool(provider, "dkg_query", {"sparql": "SELECT * {}", "sub_graph_name": "sub", "verified_graph": "urn:g", "graph_suffix": "suffix", "min_trust": 0})
+    provider_factory.post.assert_called_with("/api/query", {"sparql": "SELECT * {}", "contextGraphId": "agent-context", "subGraphName": "sub", "verifiedGraph": "urn:g", "graphSuffix": "suffix", "minTrust": 0})
+
+
+def test_query_forwards_semantics_with_a_view(provider_factory):
+    provider = provider_factory()
+    tool(provider, "dkg_query", {"sparql": "ASK {}", "context_graph_id": "team", "view": "verifiable-memory", "semantics": "merged"})
+    provider_factory.post.assert_called_with("/api/query", {"sparql": "ASK {}", "contextGraphId": "team", "view": "verifiable-memory", "semantics": "merged"})
 
 
 def test_memory_search_queries_all_layers_and_ranks_before_limiting(provider_factory):
@@ -75,12 +81,13 @@ def test_memory_search_queries_all_layers_and_ranks_before_limiting(provider_fac
     assert all(hit["predicate"] == "urn:p" for hit in result["hits"])
 
 
-def test_search_no_identity_skips_working_memory_and_does_not_duplicate_default_graph(provider_factory):
+def test_search_no_identity_names_working_memory_as_left_out_and_does_not_duplicate_default_graph(provider_factory):
     provider = provider_factory()
     provider_factory.get.return_value = {}
     provider_factory.post.reset_mock()
     provider_factory.post.return_value = {"bindings": []}
-    assert tool(provider, "memory_search", {"query": "tea", "limit": 999}) == {"query": "tea", "count": 0, "scope": None, "hits": []}
+    left_out = {"not_searched": ["agent-context-wm"], "note": "Some memory layers could not be read, so hits may be missing."}
+    assert tool(provider, "memory_search", {"query": "tea", "limit": 999}) == {"query": "tea", "count": 0, "scope": None, "hits": [], **left_out}
     assert provider_factory.post.call_count == 2
     assert {c.args[1]["view"] for c in provider_factory.post.call_args_list} == {"shared-working-memory", "verifiable-memory"}
     assert all(c.args[1]["sparql"].endswith("LIMIT 100") for c in provider_factory.post.call_args_list)
@@ -89,14 +96,64 @@ def test_search_no_identity_skips_working_memory_and_does_not_duplicate_default_
 def test_search_distinguishes_failed_queries_from_successful_empty_results(provider_factory):
     provider = provider_factory({"context_graph": "team"})
     provider._cache = {"memory": [None, {"content": "tea"}, {"content": "other"}], "user": [{"content": "tea leaves"}]}
-    provider_factory.get.return_value = {}
-    provider_factory.post.return_value = {"success": False}
+    # No answer at all, to the searches or to the status request.
+    provider_factory.get.side_effect = lambda path: (
+        {"success": False, "error": "connection refused"} if path == "/api/status"
+        else {"agentAddress": "0x" + "1" * 40}
+    )
+    provider_factory.post.return_value = {"success": False, "error": "connection refused"}
     fallback = tool(provider, "memory_search", {"query": "tea leaves", "limit": "invalid"})
     assert fallback["offline"] is True and fallback["scope"] == "team"
     assert [hit["source"] for hit in fallback["hits"]] == ["user", "memory"]
     assert [hit["score"] for hit in fallback["hits"]] == [1.0, 0.5]
+    assert "not_searched" not in fallback
     provider_factory.post.return_value = {"bindings": []}
     assert tool(provider, "memory_search", {"query": "tea"}) == {"query": "tea", "count": 0, "scope": "team", "hits": []}
+
+
+NOT_READY = {"success": False, "error": "ask again", "code": "CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE"}
+
+
+@pytest.mark.parametrize("text", ["Tea", None])
+@pytest.mark.parametrize("identity,refusal,again", [
+    ({"agentAddress": "0x" + "1" * 40}, NOT_READY, True),
+    ({"agentAddress": "0x" + "1" * 40}, {"success": False, "error": "store is down"}, False),
+    ({"success": False, "error": "starting"}, NOT_READY, False),
+])
+def test_search_names_the_layers_it_could_not_read(provider_factory, text, identity, refusal, again):
+    provider = provider_factory({"context_graph": "team"})
+    provider_factory.get.return_value = identity
+    def query(path, payload):
+        if payload["view"] == "shared-working-memory":
+            return refusal
+        if payload["contextGraphId"] == "team":
+            return NOT_READY
+        return {"bindings": [{"s": "urn:tea", "o": text}] if text and payload["view"] == "verifiable-memory" else []}
+    provider_factory.post.side_effect = query
+    result = tool(provider, "memory_search", {"query": "tea"})
+    assert result["count"] == (1 if text else 0)
+    drafts = [] if "agentAddress" in identity else ["agent-context-wm"]
+    assert result["not_searched"] == [*drafts, "agent-context-swm", "project-wm", "project-swm", "project-vm"]
+    assert "hits may be missing" in result["note"]
+    assert ("search again in a moment" in result["note"]) is again
+
+
+@pytest.mark.parametrize("status", [
+    {"peerId": "peer"},
+    {"success": False, "status": 401, "error": "Unauthorized"},
+])
+@pytest.mark.parametrize("refusal,again", [(NOT_READY, True), ({"success": False, "error": "store is down"}, False)])
+def test_search_every_layer_refused_by_a_reachable_node_is_not_offline(provider_factory, status, refusal, again):
+    provider = provider_factory({"context_graph": "team"})
+    provider._cache = {"memory": [{"content": "tea"}]}
+    provider_factory.get.side_effect = lambda path: status if path == "/api/status" else {"agentAddress": "0x" + "1" * 40}
+    provider_factory.post.return_value = refusal
+    result = tool(provider, "memory_search", {"query": "tea"})
+    assert "offline" not in result
+    assert result["not_searched"] == [f"{graph}-{layer}" for graph in ("agent-context", "project") for layer in ("wm", "swm", "vm")]
+    assert "hits may be missing" in result["note"]
+    assert ("search again in a moment" in result["note"]) is again
+    assert result["scope"] == "team" and [hit["layer"] for hit in result["hits"]] == ["local-cache"]
 
 
 @pytest.mark.parametrize("limit,sources,scores", [

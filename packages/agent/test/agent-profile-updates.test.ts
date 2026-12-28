@@ -9,6 +9,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DKG_ONTOLOGY, DKG_RDF_LITERAL_SAFE_MUTF8_BYTES } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { buildBlankNodeSafeDelete } from '@origintrail-official/dkg-storage/dist/adapters/sparql-http.js';
 import { AGENT_LAST_SEEN_CLOCK_SKEW_MS, usableLastSeenMs } from '../src/agent-peer-discovery.js';
 import {
   AGENT_LAST_SEEN_WRITE_INTERVAL_MS,
@@ -32,6 +33,8 @@ const RELAY = `${DKG}relayAddress`;
 const MULTIADDR = `${DKG}multiaddr`;
 const NODE_ROLE = `${DKG}nodeRole`;
 const PUBLIC_KEY = `${DKG}publicKey`;
+const AT_TIME = 'http://www.w3.org/ns/prov#atTime';
+const REGISTRATION = `${SUBJECT}/.well-known/genid/registration`;
 const NOW = Date.parse('2026-10-30T12:00:00.000Z');
 const minutesAgo = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
 
@@ -42,6 +45,7 @@ function profile(peerId: string, lastSeen: string, extra: Partial<Parameters<typ
     skills: [],
     agentAddress: WALLET,
     lastSeen,
+    registeredAt: '2026-03-01T09:00:00.000Z',
     relayAddress: `/dns4/relay-of-${peerId}/tcp/9090`,
     multiaddrs: [`/dns4/relay-of-${peerId}/tcp/9090/p2p-circuit/p2p/${peerId}`],
     publicKey: `key-of-${peerId}`,
@@ -728,6 +732,184 @@ describe('applying agent profile updates to the store', () => {
       expect(withoutSender).toEqual(quads);
       expect(gossipedAgentProfileQuads(notAnAgent, { fromPeerId: 'peer-1', knownAgent: false })).toEqual([]);
       expect(gossipedAgentProfileQuads(notAnAgent, { knownAgent: true })).toEqual([]);
+    });
+  });
+
+  describe('the time of an agent\'s registration', () => {
+    const time = (iso: string, subject = REGISTRATION): Quad => quad(AT_TIME, literal(iso), subject);
+    const registrationOf = (index: number) => `did:dkg:agent:0x${String(index).padStart(40, '0')}/.well-known/genid/registration`;
+    /** A profile of a node that gives its registration the time of every heartbeat. */
+    const heartbeat = (minutes: number): Quad[] => profile('peer-1', minutesAgo(minutes))
+      .map((row) => (row.predicate === AT_TIME ? time(minutesAgo(minutes)) : row));
+
+    it('is the earliest one across heartbeats, while the peer\'s date moves on', async () => {
+      const { applyPage, values, datesHeld } = fixture();
+      for (const minutes of [900, 460, 20]) await applyPage(heartbeat(minutes));
+      expect(await values(AT_TIME, REGISTRATION)).toEqual([literal(minutesAgo(900))]);
+      expect(await datesHeld()).toEqual([date('peer-1', 20)]);
+    });
+
+    it('is the same whatever the order of the deliveries, replays and a second hop included', async () => {
+      for (const order of [[40, 20, 0], [0, 20, 40], [20, 40, 0, 20, 40]]) {
+        const { store, applyPage, values } = fixture();
+        for (const minutes of order) await applyPage(heartbeat(minutes));
+        expect(await values(AT_TIME, REGISTRATION), order.join()).toEqual([literal(minutesAgo(40))]);
+
+        const next = fixture();
+        await next.applyPage(heartbeat(0));
+        const served = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${AGENT_REGISTRY_GRAPH}> { ?s ?p ?o } }`);
+        if (served.type !== 'quads') throw new Error('expected quads');
+        await next.applyPage(served.quads.map((row) => ({ ...row, graph: AGENT_REGISTRY_GRAPH })));
+        expect(await next.values(AT_TIME, REGISTRATION)).toEqual([literal(minutesAgo(40))]);
+      }
+    });
+
+    it('stays one when an older peer serves thousands, in pages that hold nothing else', async () => {
+      const { store, insert, applyPage, values } = fixture();
+      const history = Array.from({ length: 3_000 }, (_, index) => time(minutesAgo(index * 20)));
+      const pages = Array.from({ length: 6 }, (_, page) => history.slice(page * 500, (page + 1) * 500));
+      for (const page of pages) await applyPage(page);
+      expect(await values(AT_TIME, REGISTRATION)).toEqual([literal(minutesAgo(2_999 * 20))]);
+
+      // Served again, it changes nothing and writes nothing.
+      const inserted = vi.fn(insert);
+      const deleted = vi.spyOn(store, 'delete');
+      for (const page of pages) await storeAgentProfileQuads(store, page, inserted, { nowMs: NOW, syncPage: true });
+      expect(inserted).not.toHaveBeenCalled();
+      expect(deleted).not.toHaveBeenCalled();
+      expect(await values(AT_TIME, REGISTRATION)).toEqual([literal(minutesAgo(2_999 * 20))]);
+    });
+
+    it('replaces the times stored earlier for a registration a page names, and touches no other registration', async () => {
+      const { store, applyPage, values } = fixture();
+      const other = 'did:dkg:agent:0x00000000000000000000000000000000000000cd/.well-known/genid/registration';
+      const stored = Array.from({ length: 6_000 }, (_, index) => minutesAgo(index * 20));
+      await store.insert(stored.map((iso) => time(iso)));
+      await store.insert([time(minutesAgo(1), other), time(minutesAgo(2), other)]);
+      await applyPage([time(minutesAgo(0))]);
+      expect(await values(AT_TIME, REGISTRATION)).toEqual([literal(stored.at(-1)!)]);
+      expect(await values(AT_TIME, other)).toHaveLength(2);
+    });
+
+    it('is never one that no registration can have', async () => {
+      const unusable = [
+        literal('soon'),
+        literal(''),
+        literal('1'),
+        literal('2026-10-01'),
+        literal('2026-10-01T10:00:00'),
+        literal('2026-02-30T10:00:00.000Z'),
+        literal('1970-01-01T00:00:00.000Z'),
+        literal('0000-01-01T00:00:00.000Z'),
+        literal('2026-01-31T23:59:59.999Z'),
+        literal(new Date(NOW + AGENT_LAST_SEEN_CLOCK_SKEW_MS + 1).toISOString()),
+        literal('9999-12-31T23:59:59.999Z'),
+        'https://example.org/2026-10-01T10:00:00.000Z',
+        literal('9'.repeat(DKG_RDF_LITERAL_SAFE_MUTF8_BYTES + 1)),
+      ].map((object) => quad(AT_TIME, object, REGISTRATION));
+      const { store, applyPage, values } = fixture();
+      await applyPage(unusable);
+      expect(await values(AT_TIME, REGISTRATION), 'alone').toEqual([]);
+      await applyPage([...unusable, time(minutesAgo(5))]);
+      expect(await values(AT_TIME, REGISTRATION), 'beside a real one').toEqual([literal(minutesAgo(5))]);
+      await applyPage(unusable);
+      expect(await values(AT_TIME, REGISTRATION), 'after a real one').toEqual([literal(minutesAgo(5))]);
+
+      // One stored earlier stays until a real one takes its place.
+      await store.delete([time(minutesAgo(5))]);
+      await store.insert([unusable[0]!, unusable[6]!]);
+      await applyPage(unusable);
+      expect(await values(AT_TIME, REGISTRATION)).toHaveLength(2);
+      await applyPage([time(minutesAgo(3))]);
+      expect(await values(AT_TIME, REGISTRATION)).toEqual([literal(minutesAgo(3))]);
+    });
+
+    it('is written one way, however a peer spells the instant', async () => {
+      const spellings = [
+        literal('2026-10-01T10:00:00.000Z'),
+        literal('2026-10-01T10:00:00Z'),
+        literal('2026-10-01T12:00:00.000+02:00'),
+        '"2026-10-01T10:00:00.000Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>',
+      ].map((object) => quad(AT_TIME, object, REGISTRATION));
+      for (const order of [spellings, [...spellings].reverse()]) {
+        const { applyPage, values } = fixture();
+        for (const row of order) await applyPage([row]);
+        expect(await values(AT_TIME, REGISTRATION)).toEqual([literal('2026-10-01T10:00:00.000Z')]);
+      }
+    });
+
+    it('is one for a gossiped profile too, when its sender gives the time of the heartbeat', async () => {
+      const { store, insert, values } = fixture();
+      for (const minutes of [40, 20, 0]) {
+        await storeAgentProfileQuads(store, heartbeat(minutes), insert, { nowMs: NOW, listedPeersOnly: true });
+      }
+      expect(await values(AT_TIME, REGISTRATION)).toEqual([literal(minutesAgo(40))]);
+    });
+
+    it('is one after pages that race, and after a write that failed', async () => {
+      const { store, applyPage, values } = fixture();
+      const deleted = vi.spyOn(store, 'delete');
+      await store.insert([time(minutesAgo(1)), time(minutesAgo(2))]);
+      await expect(storeAgentProfileQuads(store, [time(minutesAgo(3))], async () => {
+        throw new Error('store is busy');
+      }, { nowMs: NOW, syncPage: true })).rejects.toThrow('store is busy');
+      expect(deleted).not.toHaveBeenCalled();
+      expect(await values(AT_TIME, REGISTRATION)).toHaveLength(2);
+      await Promise.all([10, 30, 20, 5].map((minutes) => applyPage([time(minutesAgo(minutes))])));
+      expect(await values(AT_TIME, REGISTRATION)).toEqual([literal(minutesAgo(30))]);
+    });
+
+    it('outlives a blank node stored as a time, which a SPARQL endpoint can delete only as a pattern', async () => {
+      const { store, applyPage, values } = fixture();
+      vi.spyOn(store, 'delete').mockImplementation(async (quads) => store.update(buildBlankNodeSafeDelete(quads)!));
+      await store.insert([quad(AT_TIME, '_:time', REGISTRATION), time(minutesAgo(1))]);
+      await applyPage([time(minutesAgo(5))]);
+      const held = await values(AT_TIME, REGISTRATION);
+      expect(held.filter((term) => !term.startsWith('_:'))).toEqual([literal(minutesAgo(5))]);
+    });
+
+    it('is not mistaken for the time of anything else', async () => {
+      const { store } = fixture();
+      const query = vi.spyOn(store, 'query');
+      const insert = vi.fn(async (quads: Quad[]) => quads);
+      const others = [
+        time(minutesAgo(1), SUBJECT),
+        time(minutesAgo(1), `${SUBJECT}/.well-known/genid/registration2`),
+        time(minutesAgo(1), `${SUBJECT}/.well-known/genid/registration/step`),
+        time(minutesAgo(1), `${SUBJECT}/.well-known/genid/cap1/.well-known/genid/registration`),
+        time(minutesAgo(1), `${SUBJECT}#x25519-0123/.well-known/genid/registration`),
+        time(minutesAgo(1), 'did:dkg:agent:0xab> <injected/.well-known/genid/registration'),
+        quad(DKG_ONTOLOGY.DKG_REVOKED_AT, literal(minutesAgo(1)), REGISTRATION),
+        quad(DKG_ONTOLOGY.DKG_REVOKED_AT, literal(minutesAgo(1)), `${SUBJECT}#x25519-0123`),
+        { ...time(minutesAgo(1)), graph: `${AGENT_REGISTRY_GRAPH}/_meta` },
+        { ...time(minutesAgo(1)), graph: 'did:dkg:context-graph:other' },
+      ];
+      await expect(storeAgentProfileQuads(store, others, insert, { nowMs: NOW, syncPage: true })).resolves.toEqual(others);
+      expect(insert).toHaveBeenCalledTimes(1);
+      expect(query).not.toHaveBeenCalled();
+    });
+
+    it('costs a page of many agents a few reads and one write', async () => {
+      const { store, insert, applyPage, values } = fixture();
+      const page = (minutes: number): Quad[] => Array.from({ length: 300 }, (_, index) => time(minutesAgo(minutes), registrationOf(index)));
+      await applyPage(page(20));
+      const query = vi.spyOn(store, 'query');
+      const deleted = vi.spyOn(store, 'delete');
+      const inserted = vi.fn(insert);
+      await storeAgentProfileQuads(store, page(40), inserted, { nowMs: NOW, syncPage: true });
+      expect([query.mock.calls.length, inserted.mock.calls.length, deleted.mock.calls.length]).toEqual([3, 1, 1]);
+      query.mockRestore();
+      for (const index of [0, 127, 128, 299]) {
+        expect(await values(AT_TIME, registrationOf(index))).toEqual([literal(minutesAgo(40))]);
+      }
+    });
+
+    it('is stored for a page of any size', async () => {
+      const { store } = fixture();
+      vi.spyOn(store, 'query').mockResolvedValue({ type: 'bindings', bindings: [] });
+      const page = Array.from({ length: 200_000 }, (_, index) => time(minutesAgo(1), registrationOf(index)));
+      await expect(storeAgentProfileQuads(store, page, async (quads) => quads, { nowMs: NOW, syncPage: true }))
+        .resolves.toHaveLength(page.length);
     });
   });
 

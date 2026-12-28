@@ -84,7 +84,7 @@ export function rethrowDraftVerificationFailure(error: unknown): never {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
   if (typeof code === 'string' && [
     'WM_DRAFT_NOT_EXACT', 'WM_RECOVERY_SOURCE_UNAVAILABLE', 'WM_RECOVERY_UNAVAILABLE',
-    'SUB_GRAPH_NOT_FOUND', 'KA_ASSERTION_ALREADY_FINALIZED', 'KA_PROMOTE_RECOVERY_REQUIRED',
+    'SUB_GRAPH_NOT_FOUND', 'SUB_GRAPH_LOOKUP_UNAVAILABLE', 'KA_ASSERTION_ALREADY_FINALIZED', 'KA_PROMOTE_RECOVERY_REQUIRED',
   ].includes(code)) throw error;
   throw Object.assign(new Error('Draft recovery verification failed; no draft was modified.'),
     { code: 'WM_RECOVERY_VERIFICATION_FAILED' });

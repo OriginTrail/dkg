@@ -19,7 +19,8 @@ export async function openDaemonCheckpointAgent(config: DKGAgentConfig, spec: Da
   // Exclusive preparation directory: a failed attempt cannot be replayed automatically.
   const preparationDir = join(home, 'public-checkpoint-preparation');
   await mkdir(preparationDir, { mode: 0o700 });
-  const preparing = await DKGAgent.create({ ...config, listenPort: 0, store: new OxigraphStore(),
+  // Temporary: never serves relay, whatever the daemon's own setting (the final agent keeps it).
+  const preparing = await DKGAgent.create({ ...config, listenPort: 0, store: new OxigraphStore(), enableRelayServer: false,
     dataDir: preparationDir, syncOnConnectEnabled: false, syncReconcilerEnabled: false, vmReconcilerEnabled: false });
   let handoff: Awaited<ReturnType<DKGAgent['preparePublicCheckpointHandoff']>>;
   try {

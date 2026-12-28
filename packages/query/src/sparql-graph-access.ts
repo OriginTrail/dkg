@@ -1,7 +1,13 @@
+import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
 import { assertSafeIri } from '@origintrail-official/dkg-core';
 import type { VariableAllocator } from './sparql-rewrite-names.js';
 
-export type GraphAccessMode = 'values' | 'dataset';
+/**
+ * values: the graphs are listed in the query. dataset: the query's dataset selects them,
+ * with a conditional read for repeated paths. named: the query's FROM NAMED holds exactly
+ * the read's graphs, so a graph variable ranges over them and no list is written.
+ */
+export type GraphAccessMode = 'values' | 'dataset' | 'named';
 
 interface FilterBindings {
   readonly pattern: string;
@@ -11,17 +17,23 @@ interface FilterBindings {
 
 /** Backend barriers share the rewrite's private-variable allocator. */
 export interface GraphAccess {
+  readonly pureFilterPlacement: 'after-dedup' | 'before-dedup';
   candidate(inner: string, graph: string): string;
   replay(inner: string, graph: string, variables: string, bindings: FilterBindings): string;
   fallback(inner: string): string;
 }
 
-export function createGraphAccess(mode: GraphAccessMode, graphs: readonly string[], allocate: VariableAllocator): GraphAccess {
+export function createGraphAccess(mode: GraphAccessMode, graphs: readonly string[], allocate: VariableAllocator, engine: SparqlEngineFamily | null = null): GraphAccess {
+  // Access modes are shared by backends; only an explicit Blazegraph policy pushes filters.
+  const pureFilterPlacement = engine === 'blazegraph' ? 'before-dedup' : 'after-dedup';
   const values = graphs.map(graph => `<${assertSafeIri(graph)}>`).join(' ');
   const viewGraph = allocate('__dkgViewGraph');
-  if (mode === 'values') {
-    const candidate = (inner: string, graph: string) => `VALUES ${graph} { ${values} } GRAPH ${graph} { ${inner} }`;
+  if (mode === 'values' || mode === 'named') {
+    const candidate = mode === 'named'
+      ? (inner: string, graph: string) => `GRAPH ${graph} { ${inner} }`
+      : (inner: string, graph: string) => `VALUES ${graph} { ${values} } GRAPH ${graph} { ${inner} }`;
     return {
+      pureFilterPlacement,
       candidate,
       replay: (inner, graph, _variables, bindings) => `OPTIONAL { GRAPH ${graph} { ${inner} ${bindings.pattern} } }`,
       fallback: inner => candidate(inner, viewGraph),
@@ -33,6 +45,7 @@ export function createGraphAccess(mode: GraphAccessMode, graphs: readonly string
   const candidate = (inner: string, graph: string) =>
     `VALUES ${graph} { ${values} } OPTIONAL { GRAPH ${graph} { ${inner} } BIND(true AS ${matched}) } FILTER(${matched})`;
   return {
+    pureFilterPlacement,
     candidate,
     replay: (inner, graph, variables, bindings) => {
       const read = candidate(`${inner} ${bindings.pattern}`, graph);

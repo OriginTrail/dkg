@@ -29,8 +29,9 @@
  * `21_TRI_MODAL_MEMORY.md §5`.
  */
 
-import { sparqlString } from '@origintrail-official/dkg-core';
-import type { DkgDaemonClient } from './dkg-client.js';
+import { sparqlString, validateSubGraphName } from '@origintrail-official/dkg-core';
+import { concreteContextGraphId, type DkgDaemonClient } from './dkg-client.js';
+import { unreadLayers, type MemorySearchOutcome } from './unread-layers.js';
 import type {
   DkgOpenClawConfig,
   MemoryEmbeddingProbeResult,
@@ -161,17 +162,15 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     options?: MemorySearchOptions,
   ): Promise<MemorySearchResult[]> {
     const cap = options?.maxResults ?? 5;
-    return this.runSearch(query, { ...options, maxResults: cap });
+    return (await this.runSearch(query, { ...options, maxResults: cap })).hits;
   }
 
   async search(query: string, options?: MemorySearchOptions): Promise<MemorySearchResult[]> {
-    return this.runSearch(query, options);
+    return (await this.runSearch(query, options)).hits;
   }
 
-  private async runSearch(
-    query: string,
-    options?: MemorySearchOptions,
-  ): Promise<MemorySearchResult[]> {
+  /** `search`, and the layers that could not be read: for the tool, which names them. */
+  async runSearch(query: string, options?: MemorySearchOptions): Promise<MemorySearchOutcome> {
     // B37: The clamped value is interpolated directly into the SPARQL
     // `LIMIT` clause below, so it must be an integer. A fractional
     // input like `2.5` would produce `LIMIT 2.5`, which is invalid
@@ -185,15 +184,15 @@ export class DkgMemorySearchManager implements MemorySearchManager {
 
     const session = this.deps.resolver.getSession(sessionKey);
     const rawAgentAddress = session?.agentAddress ?? this.deps.resolver.getDefaultAgentAddress();
-    // B43: Normalize to the raw peer-ID form for WM view routing. The
-    // daemon's query engine uses the raw peer ID (not the DID form)
-    // when constructing assertion-graph URIs for `view: 'working-memory'`
-    // reads. Resolver implementations are not contractually required
-    // to strip the `did:dkg:agent:` prefix, so we do it here at the
-    // consumption boundary. `toAgentPeerId` is a no-op on already-raw
-    // inputs, so passing a raw peer ID through the resolver still works.
+    // Resolver identities may be DIDs; normalize them before selecting the WM owner.
     const agentAddress = rawAgentAddress ? toAgentPeerId(rawAgentAddress) : undefined;
     const projectContextGraphId = session?.projectContextGraphId;
+    const subGraphName = options?.subGraphName;
+    if (subGraphName !== undefined) {
+      if (typeof subGraphName !== 'string' || !validateSubGraphName(subGraphName).valid) throw new Error('Invalid project subgraph name');
+      const scopedProject = concreteContextGraphId(projectContextGraphId);
+      if (!scopedProject || scopedProject === AGENT_CONTEXT_GRAPH) throw new Error('A subgraph scope requires a project distinct from agent-context, not "all" or an empty id');
+    }
 
     // B28: Preflight the agent address BEFORE firing WM queries. The query
     // engine at `packages/query/src/dkg-query-engine.ts:47-48` throws
@@ -217,12 +216,12 @@ export class DkgMemorySearchManager implements MemorySearchManager {
         'Returning empty result set for this call; lazy re-probe has been scheduled by the resolver, ' +
         'so the next search after the probe lands will proceed normally.',
       );
-      return [];
+      return { hits: [], note: 'Nothing was searched: the node\'s agent address is not known yet. Ask again in a moment.' };
     }
 
     const keywords = query.toLowerCase().split(/\s+/).filter(k => k.length >= 2);
     if (keywords.length === 0) {
-      return [];
+      return { hits: [] };
     }
     const filter = keywords
       .map(k => `CONTAINS(LCASE(STR(?text)), ${sparqlString(k)})`)
@@ -278,6 +277,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     // one failing (cg, view) pair emits exactly one warn and the
     // surviving layers continue to contribute results.
     interface LayerPlan {
+      subGraphName?: string;
       layer: MemoryLayer;
       source: MemorySource;
       trustWeight: number;
@@ -285,87 +285,38 @@ export class DkgMemorySearchManager implements MemorySearchManager {
       view: 'working-memory' | 'shared-working-memory' | 'verifiable-memory';
       sparql: string;
     }
-    const plans: LayerPlan[] = [
-      {
-        layer: 'agent-context-wm',
-        source: 'sessions',
-        trustWeight: 1.0,
-        contextGraphId: AGENT_CONTEXT_GRAPH,
-        view: 'working-memory',
-        sparql: permissiveSparql,
-      },
-      {
-        layer: 'agent-context-swm',
-        source: 'sessions',
-        trustWeight: 1.15,
-        contextGraphId: AGENT_CONTEXT_GRAPH,
-        view: 'shared-working-memory',
-        sparql: permissiveSparql,
-      },
-      {
-        layer: 'agent-context-vm',
-        source: 'sessions',
-        trustWeight: 1.3,
-        contextGraphId: AGENT_CONTEXT_GRAPH,
-        view: 'verifiable-memory',
-        sparql: permissiveSparql,
-      },
+    const scopes: Array<{ prefix: 'agent-context' | 'project'; source: MemorySource; contextGraphId: string; subGraphName?: string }> = [
+      { prefix: 'agent-context', source: 'sessions', contextGraphId: AGENT_CONTEXT_GRAPH },
     ];
-    if (projectContextGraphId) {
-      plans.push(
-        {
-          layer: 'project-wm',
-          source: 'memory',
-          trustWeight: 1.0,
-          contextGraphId: projectContextGraphId,
-          view: 'working-memory',
-          sparql: permissiveSparql,
-        },
-        {
-          layer: 'project-swm',
-          source: 'memory',
-          trustWeight: 1.15,
-          contextGraphId: projectContextGraphId,
-          view: 'shared-working-memory',
-          sparql: permissiveSparql,
-        },
-        {
-          layer: 'project-vm',
-          source: 'memory',
-          trustWeight: 1.3,
-          contextGraphId: projectContextGraphId,
-          view: 'verifiable-memory',
-          sparql: permissiveSparql,
-        },
-      );
-    }
+    if (projectContextGraphId) scopes.push({ prefix: 'project', source: 'memory', contextGraphId: projectContextGraphId, subGraphName });
+    const views = [ ['wm', 'working-memory', 1.0], ['swm', 'shared-working-memory', 1.15], ['vm', 'verifiable-memory', 1.3] ] as const;
+    const plans: LayerPlan[] = scopes.flatMap(scope => views.map(([suffix, view, trustWeight]) => ({
+      layer: `${scope.prefix}-${suffix}` as const, source: scope.source, contextGraphId: scope.contextGraphId,
+      subGraphName: scope.subGraphName, view, trustWeight, sparql: permissiveSparql,
+    })));
 
     const settled = await Promise.all(
       plans.map(plan =>
         this.deps.client
           .query(plan.sparql, {
             contextGraphId: plan.contextGraphId,
-            view: plan.view,
-            agentAddress,
+            ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
+            view: plan.view, agentAddress, notReadyIsFinal: plan.view === 'shared-working-memory', // the other layers answer
+            ...(options?.caller === 'hook' ? { once: true } : {}), // that caller waits 250 ms
           })
-          .then(r => ({ plan, bindings: extractBindings(r) }))
+          .then(r => ({ plan, bindings: extractBindings(r), succeeded: true, error: undefined as unknown }))
           .catch(err => {
             this.deps.logger?.warn?.(
               `[dkg-memory] ${plan.layer} search failed (cg=${plan.contextGraphId}, view=${plan.view}): ${errorMessage(err)}`,
             );
-            return { plan, bindings: [] as any[] };
+            return { plan, bindings: [] as any[], succeeded: false, error: err as unknown };
           }),
       ),
     );
 
-    // Observability: one info-level log per search call showing the
-    // query, resolved project CG, layer count, and per-layer raw hit
-    // counts. This is the diagnostic we were missing during the
-    // 2026-04-15 live validation — without it, a failed recall was
-    // indistinguishable from "slot never called at all". The log
-    // fires once per `search()` invocation regardless of whether any
-    // layer returned hits, so operators can see the slot is alive
-    // and reason about why specific queries aren't matching.
+    if (!settled.some(result => result.succeeded)) throw new Error(`All memory query layers failed; recall is unavailable. ${settled[0].plan.layer}: ${errorMessage(settled[0].error)}`);
+
+    // Record the layer counts so a failed recall remains distinguishable from an empty one.
     const totalRawHits = settled.reduce((n, s) => n + s.bindings.length, 0);
     const perLayerBreakdown = settled
       .map(s => `${s.plan.layer}:${s.bindings.length}`)
@@ -441,7 +392,8 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     }
 
     const ranked = Array.from(best.values()).sort((a, b) => b._rank - a._rank);
-    return ranked.slice(0, limit).map(({ _rank, ...rest }) => rest);
+    const unread = settled.filter(s => !s.succeeded).map(s => ({ layer: s.plan.layer, error: s.error }));
+    return { hits: ranked.slice(0, limit).map(({ _rank, ...rest }) => rest), ...unreadLayers(unread) };
   }
 
   async readFile(request: MemoryReadFileRequest): Promise<MemoryReadFileResult> {

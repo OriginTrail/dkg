@@ -31,7 +31,7 @@ async function fixture(trusted = false, subGraphName?: string) {
     { accessPolicy: 'ownerOnly', publisherPeerId: 'local-owner', allowedPeers: [] });
   const replay = () => materializeVerifiedGraphScopedAsset({ store, asset: { ...asset, metadataQuads } });
   await replay();
-  const read = () => readHeldGraphScopedAssets(store, { contextGraphId,
+  const read = (acceptLocalAttribution?: boolean) => readHeldGraphScopedAssets(store, { contextGraphId, acceptLocalAttribution,
     descriptors: createGraphScopedDurableManifestPlan(meta, contextGraphId)!.descriptors });
   return { store, ual, metaGraph: asset.metaGraph, replay, read };
 }
@@ -60,6 +60,18 @@ it('preserves a matching trusted override and repairs its divergent materialized
   expect(await f.read()).toEqual(new Set([f.ual]));
   expect(await f.store.query(`ASK { GRAPH <${f.metaGraph}> { <${f.ual}> <${ns}accessPolicy> "ownerOnly" } }`))
     .toEqual({ type: 'boolean', value: true });
+});
+
+it('takes the attribution of a local writer only when asked, and only beside matching trusted controls', async () => {
+  const attribution = { predicate: 'http://www.w3.org/ns/prov#wasAttributedTo', object: 'did:dkg:agent:0x00000000000000000000000000000000000000ef' };
+  const [trusted, untrusted] = [await fixture(true), await fixture()];
+  for (const f of [trusted, untrusted]) await f.store.insert([{ subject: f.ual, graph: f.metaGraph, ...attribution }]);
+  expect(await trusted.read()).toEqual(new Set());
+  expect(await trusted.read(true)).toEqual(new Set([trusted.ual]));
+  // Without a trusted publisher peer, readers would take the attribution for the owner.
+  expect(await untrusted.read(true)).toEqual(new Set());
+  await trusted.store.insert([{ subject: trusted.ual, graph: trusted.metaGraph, predicate: ns + 'publisherPeerId', object: '"other"' }]);
+  expect(await trusted.read(true)).toEqual(new Set());
 });
 
 it.each(['missing', 'wrong'])('requires replay for a confirmed named asset with a %s routing attestation', async fault => {

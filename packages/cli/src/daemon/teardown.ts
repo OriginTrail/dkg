@@ -75,7 +75,7 @@ import type { PublisherLiveControl } from '../publisher-live-control.js';
  * IIFE, and it is idempotent with the later `cleanupStateFiles()` call, so a
  * failure here lands us exactly where a failed late removal would.
  *
- * `endShareAdmissionWaits` runs first too (GH#3052): a share held back by a
+ * `beginAgentShutdown` runs first too (GH#3052): a share held back by a
  * legacy SWM fence is refused at once from here on, so the promote worker
  * records its job and retries it after the restart, instead of the shutdown
  * deadline cutting the promote off in the middle (which leaves the job to an
@@ -94,6 +94,11 @@ import type { PublisherLiveControl } from '../publisher-live-control.js';
  * `endCpuProfile` does the same for an operator's CPU profile, which records
  * for up to 60 s inside its request: it is stopped and written at once, and a
  * later one is refused.
+ *
+ * `endReadGraphRequests` ends an operator's read-graph check, rebuild or drop
+ * (`dkg store read-graphs`), which can run for minutes inside its request: it
+ * stops at its next store call and answers at once, and a later one is
+ * refused.
  */
 export async function beginGracefulShutdown(deps: {
   state: { catchupAcceptingJobs: boolean };
@@ -101,13 +106,15 @@ export async function beginGracefulShutdown(deps: {
   publisherControl?: Pick<PublisherLiveControl, 'close'>;
   removeApiPort: () => Promise<void>;
   log: (message: string) => void;
-  endShareAdmissionWaits?: () => void;
+  beginAgentShutdown?: () => void;
   /** Refuses the writes that wait for their graph's catch-up, and every later one that would. */
   endWriteReadinessWaits?: () => void;
   /** Stops the triggers of later catch-up jobs. */
   stopCatchupTriggers?: () => void;
   /** Stops a running CPU profile now and refuses later ones. */
   endCpuProfile?: () => void;
+  /** Ends the running read-graph requests now and refuses later ones. */
+  endReadGraphRequests?: () => void;
 }): Promise<void> {
   deps.state.catchupAcceptingJobs = false;
   const reportControlClose = (error: unknown) => deps.log(`Publisher control shutdown error: ${error instanceof Error ? error.message : String(error)}`);
@@ -115,7 +122,7 @@ export async function beginGracefulShutdown(deps: {
   try { void deps.publisherControl?.close().catch(reportControlClose); }
   catch (error) { reportControlClose(error); }
   try {
-    deps.endShareAdmissionWaits?.();
+    deps.beginAgentShutdown?.();
   } catch (err: any) {
     deps.log(`Share admission wait shutdown error: ${err?.message ?? String(err)}`);
   }
@@ -134,6 +141,11 @@ export async function beginGracefulShutdown(deps: {
   } catch (err: any) {
     deps.log(`CPU profile stop error: ${err?.message ?? String(err)}`);
   }
+  try {
+    deps.endReadGraphRequests?.();
+  } catch (err: any) {
+    deps.log(`Read-graph request stop error: ${err?.message ?? String(err)}`);
+  }
   deps.log('Shutting down...');
   await deps.removeApiPort().catch((err: any) =>
     deps.log(`Early api.port cleanup error: ${err?.message ?? String(err)}`),
@@ -144,6 +156,8 @@ export interface ProducerQuiescentTeardownSteps {
   /** Stop accepting new connections and drain in-flight callbacks while their
    * dependencies are still alive. The outer shutdown deadline bounds this. */
   closeServer: () => Promise<void>;
+  /** Retire Program intake/Workers before their model and agent dependencies. */
+  stopSemanticRuntime: () => Promise<void>;
   /** Close the daemon-owned MCP child before the DKG agent/store retires. */
   closeEntitySearch: () => Promise<void>;
   closeLocalLlm: () => Promise<void>;
@@ -190,6 +204,7 @@ export type TeardownStepName = keyof ProducerQuiescentTeardownSteps;
  */
 const TEARDOWN_ORDER = [
   'closeServer',
+  'stopSemanticRuntime',
   'closeEntitySearch',
   'closeLocalLlm',
   'drainCatchupJobs',
@@ -367,6 +382,7 @@ export async function closeDaemonBackingStoresAfterTeardown(
 export interface ProducerQuiescentTeardownDeps {
   /** HTTP-layer operation that ends permanent streams, stops admission, and drains finite callbacks. */
   closeHttpServer: () => Promise<void>;
+  stopSemanticRuntime: () => Promise<void>;
   closeEntitySearch: () => Promise<void>;
   closeLocalLlm: () => Promise<void>;
   drainCatchupJobs: (budgetMs: number, log: (message: string) => void) => Promise<unknown>;
@@ -391,6 +407,7 @@ export function buildProducerQuiescentTeardownSteps(
 ): ProducerQuiescentTeardownSteps {
   return {
     closeServer: () => deps.closeHttpServer(),
+    stopSemanticRuntime: () => deps.stopSemanticRuntime(),
     closeEntitySearch: () => deps.closeEntitySearch(),
     closeLocalLlm: () => deps.closeLocalLlm(),
     drainCatchupJobs: async () => {

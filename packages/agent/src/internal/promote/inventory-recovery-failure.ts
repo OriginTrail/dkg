@@ -34,20 +34,36 @@ export async function throwInventoryRecoveryFailure(error: unknown): Promise<nev
   throw cause;
 }
 
-/** Failures of the confirmed VM ownership step: they keep the recovery answer whatever their cause. */
-const CONFIRMED_OWNERSHIP_FAILURES = new WeakSet<object>();
+type RetryableHandoffFailure = ReturnType<typeof createPromoteRetryableFailure>;
 
-/** As throwInventoryRecoveryFailure, for the confirmed VM ownership step. */
+/** Explicit normalization result; private fields do not change queue diagnostics. */
+export class InventoryHandoffFailure extends Error implements Pick<RetryableHandoffFailure, 'code'> {
+  readonly code = 'PROMOTE_RETRYABLE_FAILURE' as const;
+  readonly #step: 'inventory' | 'confirmed-ownership';
+  readonly #committed?: CommittedSharePendingCatalogHandoff;
+
+  constructor(failure: RetryableHandoffFailure, step: 'inventory' | 'confirmed-ownership', committed?: CommittedSharePendingCatalogHandoff) {
+    super(failure.message, { cause: failure.cause });
+    this.name = failure.name;
+    this.stack = failure.stack;
+    this.#step = step;
+    this.#committed = committed;
+  }
+
+  get step(): 'inventory' | 'confirmed-ownership' { return this.#step; }
+  get committedShare(): CommittedSharePendingCatalogHandoff | undefined { return this.#committed; }
+}
+
+/** Confirmed ownership never permits a pending-success answer, even for a readiness failure. */
 export async function throwConfirmedOwnershipFailure(error: unknown): Promise<never> {
   try { return await throwInventoryRecoveryFailure(error); } catch (failure) {
-    if (typeof failure === 'object' && failure !== null) CONFIRMED_OWNERSHIP_FAILURES.add(failure);
-    throw failure;
+    throw retryableFailure(failure) ? new InventoryHandoffFailure(failure, 'confirmed-ownership') : failure;
   }
 }
 
 /** The queue's retryable marker, read by its code as the publisher's own guard does. */
-function retryableFailure(error: unknown): error is Error {
-  return error instanceof Error && Reflect.get(error, 'code') === 'PROMOTE_RETRYABLE_FAILURE';
+function retryableFailure(error: unknown): error is RetryableHandoffFailure {
+  return error instanceof Error && 'code' in error && error.code === 'PROMOTE_RETRYABLE_FAILURE';
 }
 
 /** The typed waiting step of a retryable handoff failure; anything else has none. */
@@ -74,37 +90,24 @@ export interface CommittedSharePendingCatalogHandoff {
   readonly result: Readonly<{ promotedCount: number; sealed: true; publishReady: true; shareOperationId: string }>;
 }
 
-const COMMITTED_SHARE_PENDING_CATALOG_HANDOFF = Symbol.for('dkg.agent.committedSharePendingCatalogHandoff.v1');
-
 export function committedSharePendingReason(error: unknown): CommittedShareCatalogHandoffReason | undefined {
-  if (typeof error === 'object' && error !== null && CONFIRMED_OWNERSHIP_FAILURES.has(error)) return undefined;
+  if (error instanceof InventoryHandoffFailure && error.step === 'confirmed-ownership') return undefined;
   const reason = inventoryHandoffPendingReason(error);
   if (reason === 'inactive-lane' || reason === 'authority-transition' || reason === 'projection-admission') return reason;
   return reason === undefined && retryableFailure(error) && error.cause instanceof SwmCatalogAuthorityNotReady
     ? 'authority-not-ready' : undefined;
 }
 
-/**
- * Record the committed share on the failure that keeps its durable obligation.
- * The failure's identity, code, cause, message and serialized form are unchanged.
- */
-export function attachCommittedShare<E>(error: E, result: CommittedSharePendingCatalogHandoff['result']): E {
+/** Normalize once to an explicit failure carrying the step and committed result. */
+export function attachCommittedShare<E>(error: E, result: CommittedSharePendingCatalogHandoff['result']): E | InventoryHandoffFailure {
   const reason = committedSharePendingReason(error);
-  if (reason === undefined || !Object.isExtensible(error)
-    || Object.getOwnPropertyDescriptor(error, COMMITTED_SHARE_PENDING_CATALOG_HANDOFF)) return error;
-  Object.defineProperty(error, COMMITTED_SHARE_PENDING_CATALOG_HANDOFF, {
-    value: Object.freeze({ reason, result: Object.freeze({ ...result }) }),
-  });
-  return error;
+  if (reason === undefined || !retryableFailure(error)) return error;
+  if (error instanceof InventoryHandoffFailure && error.committedShare) return error;
+  return new InventoryHandoffFailure(error, 'inventory', Object.freeze({ reason, result: Object.freeze({ ...result }) }));
 }
 
-/** The committed share carried by a pending handoff failure whose typed cause still matches it. */
+/** Only normalized inventory failures can carry a pending-success result. */
 export function committedSharePendingCatalogHandoff(error: unknown): CommittedSharePendingCatalogHandoff | undefined {
-  if ((typeof error !== 'object' && typeof error !== 'function') || error === null) return undefined;
-  const value: unknown = Object.getOwnPropertyDescriptor(error, COMMITTED_SHARE_PENDING_CATALOG_HANDOFF)?.value;
-  if (typeof value !== 'object' || value === null) return undefined;
-  const { reason, result } = value as Partial<CommittedSharePendingCatalogHandoff>;
-  return reason !== undefined && reason === committedSharePendingReason(error)
-    && typeof result?.shareOperationId === 'string' && typeof result.promotedCount === 'number'
-    ? value as CommittedSharePendingCatalogHandoff : undefined;
+  return error instanceof InventoryHandoffFailure && error.step === 'inventory'
+    && error.committedShare?.reason === committedSharePendingReason(error) ? error.committedShare : undefined;
 }

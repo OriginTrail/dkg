@@ -1,5 +1,7 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { viewSession, type ViewParam, type ViewRead, type ViewRequest } from './lib/view-cache.js';
+import { useMemo, useState, useEffect, useCallback, useRef } from 'react';
 import { apiTokenSurvivesReload, currentApiToken } from './lib/apiToken.js';
+import { truncateAddress } from './lib/format.js';
 
 const RELOADED_FOR_401_KEY = '__dkg_401_reloaded';
 
@@ -22,14 +24,49 @@ function markReloadedFor401(): boolean {
   }
 }
 
+/** For a read answered 401: reloads the page once when that can bring a rotated token, otherwise says what to do. */
+export function recoverFrom401(): string | null {
+  const hasToken = currentApiToken() !== undefined;
+  // Reload once to pick up a rotated token — but only when the token
+  // survives the reload; one held only in this page would be lost.
+  if (hasToken && apiTokenSurvivesReload() && !reloadedFor401() && markReloadedFor401()) {
+    window.location.reload();
+    return null;
+  }
+  return hasToken
+    ? 'Authentication expired: refresh the page.'
+    : 'API token required — enter it at the top of the page.';
+}
+
 /** Fetch on mount or an interval. A scope may be a string or a stable opaque request identity. */
 export function useFetch<T>(
+  fetcher: () => Promise<T>, deps: unknown[] = [], intervalMs = 0,
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean } = {},
+) {
+  return useRead(fetcher, deps, intervalMs, options);
+}
+
+/** Every primitive request parameter doubles as a cache discriminator and a React dependency. */
+export function useViewFetch<A extends ViewParam[], T>(
+  request: ViewRequest<A, T>, params: NoInfer<A>, intervalMs: number,
+  options: { scope?: ViewParam; enabled?: boolean } = {},
+) {
+  const view = request.bind(params, options.scope);
+  return useRead(view.load, params, intervalMs, { enabled: options.enabled, view });
+}
+
+function useRead<T>(
   fetcher: () => Promise<T>,
   deps: unknown[] = [],
   intervalMs = 0,
-  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean } = {},
-): { data: T | null; loading: boolean; error: string | null; refresh: () => void } {
-  const { scope, retention = 'keep', enabled = true } = options;
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; view?: ViewRead<T> } = {},
+): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void } {
+  const { enabled = true, view } = options;
+  const session = view ? viewSession() : undefined;
+  const key = view?.key;
+  const identity = useMemo(() => ({ session, key, scope: options.scope }), [session, key, options.scope]);
+  const scope = view ? identity : options.scope;
+  const retention = view ? 'scope' : options.retention ?? 'keep';
   const [data, setData] = useState<{ scope?: unknown; value: T } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ scope?: unknown; message: string } | null>(null);
@@ -48,22 +85,19 @@ export function useFetch<T>(
     try {
       const result = await fetcher();
       if (mountedRef.current && generation === generationRef.current) {
+        view?.keep(session, result);
         setData({ scope, value: result });
         setError(null);
       }
     } catch (err: any) {
       if (mountedRef.current && generation === generationRef.current) {
+        if (view && (err?.status === 401 || err?.status === 403)) {
+          session?.invalidate();
+          setData(null);
+        }
         if (err?.status === 401) {
-          const hasToken = currentApiToken() !== undefined;
-          // Reload once to pick up a rotated token — but only when the token
-          // survives the reload; one held only in this page would be lost.
-          if (hasToken && apiTokenSurvivesReload() && !reloadedFor401() && markReloadedFor401()) {
-            window.location.reload();
-            return;
-          }
-          setError({ scope, message: hasToken
-            ? 'Authentication expired — please refresh the page.'
-            : 'API token required — enter it at the top of the page.' });
+          const message = recoverFrom401();
+          if (message) setError({ scope, message });
           return;
         }
         setError({ scope, message: err.message });
@@ -115,9 +149,13 @@ export function useFetch<T>(
 
   // Scoped reads retain data during a refresh, but never expose another
   // selection's data or error, including the render before effects run.
+  const pending = enabled && (loading || (retention === 'scope' && startedScope.current !== scope));
+  const own = retention !== 'scope' || data?.scope === scope;
+  const cached = !own && pending && view ? view.cached(session) : null;
   return {
-    data: retention === 'scope' && data?.scope !== scope ? null : data?.value ?? null,
-    loading: enabled && (loading || (retention === 'scope' && startedScope.current !== scope)),
+    data: own ? data?.value ?? null : cached,
+    loading: pending && cached === null,
+    refreshing: cached !== null,
     error: retention === 'scope' && error?.scope !== scope ? null : error?.message ?? null,
     refresh: load,
   };
@@ -179,5 +217,5 @@ export function formatTime(ts: number | string | Date | null | undefined, now: D
 export function shortId(id: string | null | undefined, len = 8): string {
   if (!id) return '—';
   if (id.length <= len * 2) return id;
-  return id.slice(0, len) + '...' + id.slice(-4);
+  return truncateAddress(id, len, 4);
 }

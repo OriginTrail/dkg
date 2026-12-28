@@ -51,7 +51,8 @@ with (out / 'requests.csv').open('w') as handle:
     for request in requests:
         writer.writerow({key: request.get(key) for key in ['label', 'startedAt', 'durationMs', 'status']} | {
             'errorCode': request.get('value', {}).get('code'),
-            'jobId': request.get('value', {}).get('jobId') or request.get('value', {}).get('recoveryJobId'),
+            'jobId': request.get('value', {}).get('jobId') or request.get('value', {}).get('recoveryJobId')
+                or (request.get('value', {}).get('catalogHandoff') or {}).get('recoveryJobId'),
         })
 jobs = read(f'{label}/-api-publisher-jobs.json')['value']['jobs']
 protocol = read('protocol.json')

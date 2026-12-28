@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 import { MAX_UINT72_DECIMAL } from '@origintrail-official/dkg-core';
 import { addFinalizedPublishOptions, parseFinalizedPublishOptions } from '../src/commands/finalized-publish-command-options.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   finalizedPublishOptionsPayload,
   formatFinalizedPublishOptionError,
@@ -10,6 +10,19 @@ import {
 } from '../src/finalized-publish-options.js';
 
 describe('finalized publication pricing options', () => {
+  it('warns on stderr before an explicit lifetime can spend wallet TRAC and preserves the request', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      parseFinalizedPublishOptions({});
+      expect(warn).not.toHaveBeenCalled();
+      expect(parseFinalizedPublishOptions({ publishEpochs: '6' })).toMatchObject({ publishEpochs: 6 });
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/6 epochs.*exact lock match.*wallet full TRAC/));
+      expect(addFinalizedPublishOptions(new Command()).helpInformation()).toMatch(/match\s+the\s+PCA\s+lock\s+exactly/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('normalizes full-content pricing across CLI, HTTP, and SDK boundaries', () => {
     expect(parseCliFinalizedPublishOptions({ pricingPolicy: 'full-content' })).toEqual({
       ok: true,

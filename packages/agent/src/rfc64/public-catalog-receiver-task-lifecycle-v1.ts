@@ -432,7 +432,7 @@ export function rfc64ReceiverHeadKeyV1(
 
 /** One-writer semantic scope key owned by the receiver scheduler. */
 export function rfc64ReceiverCatalogScopeKeyV1(
-  announcement: Rfc64PublicCatalogHeadAnnouncementV1,
+  announcement: Pick<Rfc64PublicCatalogHeadAnnouncementV1, 'networkId' | 'contextGraphId' | 'subGraphName' | 'authorAddress' | 'catalogEra'>,
 ): string {
   return [
     announcement.networkId,

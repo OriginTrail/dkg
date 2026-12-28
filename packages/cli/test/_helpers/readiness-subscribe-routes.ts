@@ -47,21 +47,25 @@ export async function startReadinessRoutes(member: ReturnType<typeof memberEdge>
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
+  const finished = (jobId: string) => waitUntil(() => {
+    const job = catchupTracker.jobs.get(jobId);
+    return job?.finishedAt ? job : undefined;
+  }, `job ${jobId}`);
+  const beginSubscribe = async (body: Record<string, unknown> = {}): Promise<string> => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/context-graph/subscribe`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contextGraphId: CG, includeSharedMemory: true, ...body }),
+    });
+    expect(response.status).toBe(200);
+    return ((await response.json()) as { catchup: { jobId: string } }).catchup.jobId;
+  };
   return {
-    catchupTracker,
+    catchupTracker, beginSubscribe, finished,
+    job: (jobId: string) => catchupTracker.jobs.get(jobId),
+    latestJobId: () => catchupTracker.latestByContextGraph.get(CG),
     /** Subscribe; resolves with the job once it has finished. */
     async subscribe(includeSharedMemory = true): Promise<CatchupJob> {
-      const response = await fetch(`http://127.0.0.1:${port}/api/context-graph/subscribe`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contextGraphId: CG, includeSharedMemory }),
-      });
-      expect(response.status).toBe(200);
-      const { jobId } = ((await response.json()) as { catchup: { jobId: string } }).catchup;
-      return waitUntil(() => {
-        const job = catchupTracker.jobs.get(jobId);
-        return job?.finishedAt ? job : undefined;
-      }, `job ${jobId}`);
+      return finished(await beginSubscribe({ includeSharedMemory }));
     },
   };
 }

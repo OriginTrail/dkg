@@ -117,6 +117,12 @@ export interface SendOptions {
   /** Optional caller cancellation signal composed with timeout and node stop. */
   signal?: AbortSignal;
   /**
+   * Told as an attempt writes the payload to a stream to the peer: past
+   * admission, the dial and any wait behind an earlier pooled request to it.
+   * Told again for each retry's write. Its errors are ignored.
+   */
+  onPayloadSubmitted?: () => void;
+  /**
    * Per-call ceiling on the RESPONSE bytes read back from the peer. Clamped
    * to the router-wide {@link ProtocolRouter.maxReadBytes} (it can only
    * tighten that value, never widen it). Lets a small fixed-size protocol
@@ -982,6 +988,7 @@ export class ProtocolRouter {
     const stopSignal = this.node.stopSignal;
     const overallSignal = lifecycle.signal;
     const openStream = await this.createAdmittedPeerStreamOperation(peerIdStr, protocolId, overallSignal, timeoutMs);
+    const tellSubmitted = () => { try { opts.onPayloadSubmitted?.(); } catch { /* a caller's hook never fails the send */ } };
 
     // Pooled overlay short-circuit. When `enablePooling(protocolId)`
     // has been called for this logical protocol AND the peer hasn't
@@ -997,15 +1004,10 @@ export class ProtocolRouter {
     // substrate outbox can retry; without bubbling we'd convert a
     // genuine transport failure into a phantom one-shot fallback and
     // mask the underlying issue.
-    // Overall wall-clock budget guard. Codex PR #560 round-4 caught
-    // that the pool branch and the one-shot fallback each got a
-    // FRESH `timeoutMs` budget — a slow pool failure followed by a
-    // slow one-shot retry could blow the API contract by ~2x. We
-    // now stamp the start, share a single AbortSignal across both
-    // branches, and compute a remaining-budget that the one-shot
-    // fallback honors. The shared signal aborts BOTH the pool
-    // attempt and any one-shot retry as soon as the overall budget
-    // is exhausted.
+    // Overall wall-clock budget (#560): the pool branch and the one-shot
+    // fallback share one start stamp and one AbortSignal, so a slow pool
+    // failure followed by a slow one-shot retry cannot take twice
+    // `timeoutMs`; the shared signal aborts both once the budget is spent.
     const overlay = this.pooledByLogical.get(protocolId);
     const memoizedVariant = this.peerWireVariantFor(peerIdStr, protocolId);
     // Relay-only gate for the pooled wire. The pooled variant
@@ -1042,12 +1044,11 @@ export class ProtocolRouter {
       try {
         const remainingForPool = Math.max(0, timeoutMs - (Date.now() - overallStartedAt));
         const response = await overlay.pool.send(peerIdStr, data, {
-          // Share the OVERALL deadline so a fall-through to one-shot
-          // doesn't get a fresh budget. Codex PR #560 round 4.
+          // The OVERALL deadline: a fall-through to one-shot gets no fresh budget.
           signal: overallSignal,
-          // Thread the remaining wall-clock into the pool's own
-          // request timer so it lines up with the shared deadline.
+          // The pool's own request timer ends at that shared deadline.
           timeoutMs: remainingForPool,
+          onSubmitted: tellSubmitted,
         });
         this.memoizePeerWire(peerIdStr, protocolId, 'pooled');
         return response;
@@ -1135,6 +1136,7 @@ export class ProtocolRouter {
         parallelPaths,
         signal: multipathSignalWithStop,
         maxReadBytes,
+        onSubmitted: tellSubmitted,
       });
       if (multipathResult !== null) {
         const totalDurationMs = Date.now() - startedAt;
@@ -1145,10 +1147,7 @@ export class ProtocolRouter {
         }
         return multipathResult.response;
       }
-      // All multi-path candidates failed (or fewer than 2 existed) —
-      // fall through to the single-path retry loop. The single-path
-      // does resolver-prime + dialProtocol with the full 3x retry
-      // budget, so we get cold-peer recovery for free.
+      // Cold peers and exhausted races fall back to the normal dial and retry loop.
     }
 
     if (!this.peerResolver && !this.warnedMissingResolver) {
@@ -1205,10 +1204,8 @@ export class ProtocolRouter {
       // budget does, so every attempt shares the request signal.
       const attemptSignal = overallSignal;
       if (attemptSignal.aborted) throw asAbortError(attemptSignal.reason);
-      // Track which connection (if any) the fast path picked this
-      // attempt so the catch block can blacklist it on failure
-      // without needing to inspect stream/connection internals from
-      // the error.
+      // The connection (if any) the fast path picked this attempt, so the catch
+      // block can exclude it on failure without reading it from the error.
       let pickedConnection: ReusableConnection | null = null;
       let attemptedNormalDial = false;
       try {
@@ -1233,6 +1230,7 @@ export class ProtocolRouter {
 
         const sendStartedAt = Date.now();
         stream.send(data);
+        tellSubmitted();
         await stream.close({ signal: attemptSignal });
         const sendDurationMs = Date.now() - sendStartedAt;
 
@@ -1711,6 +1709,7 @@ export async function raceMultiPath(args: {
   parallelPaths: number;
   signal: AbortSignal;
   maxReadBytes: number;
+  onSubmitted?: () => void;
 }): Promise<MultiPathResult | null> {
   const { protocolId, data, parallelPaths, signal, maxReadBytes } = args;
   if (signal.aborted) throw asAbortError(signal.reason);
@@ -1778,6 +1777,7 @@ export async function raceMultiPath(args: {
       throw new Error('multipath: stream returned in closed state');
     }
     stream.send(data);
+    args.onSubmitted?.();
     await stream.close({ signal: pathSignal });
     return await readAllWithSignal(stream, maxReadBytes, pathSignal);
   });

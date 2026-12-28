@@ -5,12 +5,12 @@ import { describe, expect, it } from 'vitest';
 import {
   RFC64_ANNOUNCED_HEAD_MAX_RETRY_DELAY_MS_V1,
   RFC64_ANNOUNCED_HEAD_QUIET_MS_V1,
+  Rfc64AnnouncedCurrentHeadLaneV1,
   Rfc64AnnouncedHeadRetryScheduleV1,
   announcedCurrentHeadRetainCapacityErrorV1,
   compareCatalogVersionsV1,
   hintSettlesRetainedAnnouncedHeadV1,
   retainAnnouncedCurrentHeadTargetV1,
-  type AnnouncedCurrentHeadTargetV1,
 } from '../src/rfc64/announced-current-head-retry-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from '../src/rfc64/public-catalog-transport-v1.js';
 
@@ -29,10 +29,12 @@ function headAt(version: string, digestByte = 'aa'): Rfc64PublicCatalogHeadAnnou
   } as Rfc64PublicCatalogHeadAnnouncementV1;
 }
 
+type RetainedTarget = Parameters<typeof retainAnnouncedCurrentHeadTargetV1>[2];
+
 function retainedTarget(
   announcement: Rfc64PublicCatalogHeadAnnouncementV1,
   pullRequested = false,
-): AnnouncedCurrentHeadTargetV1 {
+): RetainedTarget {
   return {
     scope: {
       networkId: announcement.networkId,
@@ -193,7 +195,7 @@ describe('RFC-64 announced-head target retention', () => {
     const fresh = { ...retainedTarget(headAt('1'), true), attempts: 0 };
     const old = { ...retainedTarget(headAt('1')), attempts: 3 };
     const targets = new Map([['fresh', fresh], ['old', old]]);
-    const evicted: AnnouncedCurrentHeadTargetV1[] = [];
+    const evicted: RetainedTarget[] = [];
 
     expect(retainAnnouncedCurrentHeadTargetV1(
       targets, 'pulled', { ...retainedTarget(headAt('1')), attempts: 1 }, limits, (victim) => evicted.push(victim),
@@ -232,4 +234,44 @@ describe('RFC-64 announced-head helpers', () => {
     expect(announcedCurrentHeadRetainCapacityErrorV1(cause).cause).toBe(cause);
     expect(announcedCurrentHeadRetainCapacityErrorV1(null)).not.toHaveProperty('cause');
   });
+});
+
+it('settles each graph once and drains sibling targets before reporting a pass failure', async () => {
+  const lane = new Rfc64AnnouncedCurrentHeadLaneV1({ intervalMs: 1000, maxScopes: 3, maxProviders: 1, maxAttempts: 2 });
+  const first = headAt('1');
+  const second = { ...first, contextGraphId: first.contextGraphId + '-second' };
+  lane.request(first, 'a');
+  lane.request(second, 'b');
+  const progress: string[] = [];
+  const error = new Error('unexpected pull failure');
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  let firstDone!: () => void;
+  const settled = new Promise<void>(resolve => { firstDone = resolve; });
+  const result = lane.runPass({
+    concurrency: 2,
+    pull: async target => {
+      if (target.announcement === first) throw error;
+      await wait;
+      return { retryable: true, error: null };
+    },
+    progress: id => { progress.push(id); if (id === first.contextGraphId) firstDone(); },
+    failure: () => {},
+  });
+  let finished = false;
+  const markFinished = () => { finished = true; };
+  void result.then(markFinished, markFinished);
+  await settled;
+  try {
+    // Flush all promise reactions to the first pull's rejection. A fail-fast
+    // pass would already be settled, while the second pull is still gated.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(finished).toBe(false);
+    expect(lane.outstanding(first.contextGraphId)).toHaveLength(0);
+    expect(lane.outstanding(second.contextGraphId)).toEqual([second]);
+  } finally { release(); }
+  await expect(result).rejects.toBe(error);
+  expect(progress).toEqual([first.contextGraphId, second.contextGraphId]);
+  expect(lane.outstanding(second.contextGraphId)).toHaveLength(0);
+  expect(lane.size).toBe(1);
 });

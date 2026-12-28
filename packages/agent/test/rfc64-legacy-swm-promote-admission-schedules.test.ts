@@ -156,27 +156,6 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/**
- * The coordinator's scope map, recording every change of a scope's holder count
- * the moment it happens (a holder raised, or dropped) with the fake instant.
- */
-class RecordingScopes extends Map<string, { holders: Holder[] }> {
-  constructor(private readonly onChange: (key: string, holders: number) => void) {
-    super();
-  }
-
-  override set(key: string, scope: { holders: Holder[] }): this {
-    const onChange = this.onChange;
-    scope.holders = new Proxy(scope.holders, {
-      set(array, property, value, receiver) {
-        const done = Reflect.set(array, property, value, receiver);
-        if (property === 'length') onChange(key, array.length);
-        return done;
-      },
-    });
-    return super.set(key, scope);
-  }
-}
 
 /** The recorded fence of each scope key: whether it is up, and since when without a break. */
 class FenceTimeline {
@@ -244,17 +223,16 @@ async function runSchedule(seed: number, waiter: Waiter, options: ScheduleOption
   globalThis.setTimeout = ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => (
     fakeSetTimeout(() => { turns.push(seq++); callback(...args); }, ms)
   )) as typeof setTimeout;
-  const fence = createRfc64LegacySwmFenceCoordinatorV1({ now: () => Date.now() });
   // Holders to raise again, by scope key, a few microtasks after that scope's fence drops.
   const raiseAgain = new Map<string, (() => void)[]>();
-  (fence as unknown as { scopes: Map<string, unknown> }).scopes = new RecordingScopes((key, holders) => {
+  const fence = createRfc64LegacySwmFenceCoordinatorV1({ now: () => Date.now(), onTransition: ({ scopeKey: key, holders }) => {
     changes.push({ seq: seq++, at: Date.now() - origin, key, holders });
     const again = holders === 0 ? raiseAgain.get(key)?.shift() : undefined;
     if (again === undefined) return;
     let hops: Promise<void> = Promise.resolve();
     for (let hop = 1 + Math.floor(rng() * 12); hop > 1; hop -= 1) hops = hops.then(() => undefined);
     void hops.then(again);
-  });
+  } });
   const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
 
   let closedAt: number | undefined;

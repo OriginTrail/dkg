@@ -1,4 +1,6 @@
 import { test, expect } from '../fixtures/base.js';
+import { devnetApiFetch } from '../helpers/devnet.js';
+import { sel } from '../helpers/selectors.js';
 
 test.describe('Create Context Graph Modal (rc.12)', () => {
   test.beforeEach(async ({ shell, leftPanel, createProjectModal }) => {
@@ -10,8 +12,8 @@ test.describe('Create Context Graph Modal (rc.12)', () => {
     await expect(createProjectModal.submitBtn).not.toHaveText(/Loading agent|Agent unavailable/, { timeout: 15_000 });
   });
 
-  test('modal title is "Create New Context Graph"', async ({ createProjectModal }) => {
-    await expect(createProjectModal.title).toHaveText('Create New Context Graph');
+  test('modal title is "Create new Context Graph"', async ({ createProjectModal }) => {
+    await expect(createProjectModal.title).toHaveText('Create new context graph');
   });
 
   test('name input is visible and accepts text', async ({ createProjectModal }) => {
@@ -73,10 +75,10 @@ test.describe('Create Context Graph Modal (rc.12)', () => {
   test('submit button text is "Create Context Graph"', async ({ createProjectModal }) => {
     await createProjectModal.fill('My Graph');
     const text = await createProjectModal.getSubmitText();
-    expect(text?.trim()).toBe('Create Context Graph');
+    expect(text?.trim()).toBe('Create context graph');
   });
 
-  test('modal subtitle describes context graph purpose', async ({ page }) => {
+  test('modal subtitle describes Context Graph purpose', async ({ page }) => {
     const subtitle = page.locator('.v10-modal-subtitle');
     await expect(subtitle).toBeVisible();
     expect(await subtitle.textContent()).toContain('structured memory');
@@ -96,9 +98,9 @@ test.describe('Create Context Graph Modal (rc.12)', () => {
     expect(await createProjectModal.isAdvancedVisible()).toBe(false);
   });
 
-  test('Advanced settings contains Consensus Quorum dropdown (disabled)', async ({ createProjectModal, page }) => {
+  test('Advanced settings contains Consensus quorum dropdown (disabled)', async ({ createProjectModal, page }) => {
     await createProjectModal.toggleAdvanced();
-    const quorum = page.locator('.v10-form-advanced-body .v10-form-group').filter({ hasText: 'Consensus Quorum' });
+    const quorum = page.locator('.v10-form-advanced-body .v10-form-group').filter({ hasText: 'Consensus quorum' });
     await expect(quorum).toBeVisible();
     expect(await quorum.locator('select').isDisabled()).toBe(true);
   });
@@ -108,4 +110,43 @@ test.describe('Create Context Graph Modal (rc.12)', () => {
     await leftPanel.clickNewProject();
     expect(await createProjectModal.isOpen()).toBe(true);
   });
+
+  // The graph is made on the real node, with the access that was picked, and opened. The dialog's
+  // last step, connecting a workspace, isn't covered here.
+  for (const { sharing, pick, listed } of [
+    { sharing: 'invite-only', pick: null, listed: 'private' },
+    { sharing: 'open', pick: /^Open/, listed: 'public' },
+  ]) {
+    test(`submitting creates ${sharing === 'open' ? 'an open' : 'an invite-only'} graph and opens it`, async ({ createProjectModal, leftPanel, page }) => {
+      const name = `UI ${sharing} ${Date.now()}`;
+      // The dialog goes on without the starter ontology when installing it fails, and logs why.
+      const problems: string[] = [];
+      page.on('console', (message) => {
+        if (message.text().startsWith('[CreateProjectModal] ontology')) problems.push(message.text());
+      });
+
+      const choices = page.locator('.v10-form-group').filter({ hasText: 'Sharing' });
+      await expect(choices.getByRole('radio', { name: /^Invite-only/ }), 'a new graph is invite-only unless told otherwise').toBeChecked();
+      if (pick) await choices.getByRole('radio', { name: pick }).check();
+      await createProjectModal.fill(name, 'Made by a browser test');
+      await createProjectModal.submit();
+
+      // An error in the dialog is what a failed creation shows, so it's named with the open tab.
+      await expect.poll(async () => [
+        ...await createProjectModal.errorMsg.allInnerTexts(), ...await page.locator(sel.center.activeTab).allInnerTexts(),
+      ].join(' '), { message: 'the new graph is open', timeout: 60_000 }).toContain(name);
+      await expect.poll(() => leftPanel.getProjectNames(), { message: 'the sidebar lists the graph', timeout: 15_000 }).toContain(name);
+      const res = await devnetApiFetch('/api/context-graph/list');
+      const { contextGraphs } = (await res.json()) as { contextGraphs: Array<{ id: string; name: string; accessPolicy?: string }> };
+      const created = contextGraphs.filter((g) => g.name === name);
+      expect(created.map((g) => g.accessPolicy), 'the node has it once, with that access').toEqual([listed]);
+
+      expect(problems, 'the starter ontology was installed').toEqual([]);
+      const query = new URLSearchParams({ contextGraphId: created[0]!.id, subGraphName: 'meta' });
+      const ontology = await devnetApiFetch(`/api/knowledge-assets/project-ontology?${query}`);
+      const answer = await ontology.text();
+      expect(ontology.status, `the node has the graph's ontology; it answered ${answer}`).toBe(200);
+      expect(JSON.parse(answer), 'it is shared, so that members get it').toMatchObject({ name: 'project-ontology', memoryLayer: 'SWM' });
+    });
+  }
 });

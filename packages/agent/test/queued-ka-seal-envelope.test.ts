@@ -1,3 +1,5 @@
+import { VmPublishIntentMethods } from '../src/vm-publish-intent.js';
+import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
@@ -61,14 +63,14 @@ describe('validated queued KA seal envelope', () => {
     const queued = request(override);
     const readChain = vi.fn(() => { throw new Error('Invalid envelopes must not reach chain reads'); });
     const host = { admitConfirmedCatalogPublicationV1: PublishMethods.prototype.admitConfirmedCatalogPublicationV1, config: confirmedPublicationCatalogConfigV1(false), publisher: {}, chain: { getChainId: readChain } } as unknown as DKGAgent;
-    await expect(PublishMethods.prototype.preflightQueuedKnowledgeAssetVmPublishExecution.call(host, queued))
+    await expect(VmPublishIntentMethods.prototype.preflightQueuedKnowledgeAssetVmPublishExecution.call(host, queued))
       .rejects.toBeInstanceOf(LegacyKnowledgeAssetReadOnlyError);
     // The envelope is checked before any persisted receipt/job fields are read.
     const recovery = { request: queued } as Parameters<DKGAgent['_finalizeRecoveredQueuedKnowledgeAssetVmPublish']>[0];
     await expect(PublishMethods.prototype._finalizeRecoveredQueuedKnowledgeAssetVmPublish.call(
       host, recovery, createOperationContext('publishFromSWM'),
     )).rejects.toBeInstanceOf(LegacyKnowledgeAssetReadOnlyError);
-    const executing = PublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, {});
+    const executing = QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, {});
     if (queued.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
       await expect(executing).rejects.toBeInstanceOf(LegacyKnowledgeAssetReadOnlyError);
     } else {
@@ -79,7 +81,7 @@ describe('validated queued KA seal envelope', () => {
 
   it('keeps queued pricing disagreement ahead of legacy envelope rejection', async () => {
     const queued = request({ contentScopeVersion: 1 });
-    await expect(PublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(
+    await expect(QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(
       { admitConfirmedCatalogPublicationV1: PublishMethods.prototype.admitConfirmedCatalogPublicationV1, config: confirmedPublicationCatalogConfigV1(false), publisher: {} } as unknown as DKGAgent, queued, { pricingPolicy: 'full-content' },
     )).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
   });

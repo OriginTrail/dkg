@@ -356,7 +356,7 @@ export function registerQueryCatalogTools(
           'Prefer the selector returned by dkg_query_catalog_list. Selectors are scoped to a Context Graph, '
           + 'so pass the same projectId used for that list call.',
         ),
-        parameters: z.record(parameterValueSchema).optional().default({}),
+        parameters: z.record(z.string(), parameterValueSchema).optional().default({}),
         limit: z.number().int().min(1).max(500).optional().default(100),
       },
     },

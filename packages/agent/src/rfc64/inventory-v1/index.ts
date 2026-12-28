@@ -46,6 +46,11 @@ export type {
   InventoryV1QuarantineCapability,
   Rfc64InventoryV1Foundation,
 } from './open.js';
+export type {
+  Rfc64SwmInventorySummaryOperationsV1,
+  SwmAuthorInventoryHeadTypeV1,
+  SwmAuthorInventorySummaryV1,
+} from './swm-inventory-summary-v1.js';
 export * from './scalars.js';
 export * from './sql.js';
 export * from './statements.js';

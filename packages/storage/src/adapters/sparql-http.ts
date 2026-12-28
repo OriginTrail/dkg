@@ -7,10 +7,10 @@ import { refuseWithheldGraphQuery } from '../withheld-graph-query.js';
 import { buildAtomicAssetGroupUpdate, type AtomicAssetReplacement } from '../atomic-asset-group.js';
 import { prepareAtomicGraphReplace, prepareAtomicGraphAndSubjectReplace, prepareAtomicSubjectReplace, prepareAtomicSubjectAndInsert } from './atomic-write-plans.js';
 import { SparqlHttpResponseError, isDefinitiveSparqlUpdateRejectionV1 } from './sparql-http-response-error.js';
+import { sparqlHttpReadGraphCapabilities, sparqlHttpWriteRequest, type ReadGraphCapableAdapter } from './sparql-http-read-graphs.js';
 /**
  * SparqlHttpStore — TripleStore adapter for any SPARQL 1.1 Protocol endpoint.
  *
- * Uses standard W3C SPARQL 1.1 Protocol "direct POST":
  * - Query: POST to queryEndpoint (Content-Type: application/sparql-query, raw body)
  * - Update: POST to updateEndpoint (Content-Type: application/sparql-update, raw body)
  *
@@ -36,7 +36,7 @@ import type {
   StorePressureSnapshot,
 } from '../triple-store.js';
 import { registerTripleStoreAdapter } from '../triple-store.js';
-import { assertGraphCatalogWithinResponseLimit } from '../graph-catalog-response-limit.js';
+import { internalCatalogReadOptions, readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { SPARQL_QUERY_CONTENT_TYPE, SPARQL_UPDATE_CONTENT_TYPE } from './sparql-content-types.js';
 import { decodeSparqlHttpQueryResponse, sparqlQueryResponseAccept } from './sparql-query-response.js';
 import { externalStorePriorityScheduler, type StorePriorityScheduler } from '../store-priority-scheduler.js';
@@ -47,7 +47,7 @@ import {
   type GraphWriteScope,
 } from '../graph-write-gen.js';
 import { NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY } from './graph-enumeration-query.js';
-import { isAtomicGraphReplaceStagingGraph } from '../atomic-graph-replace.js';
+import { storeGraphEnumerationVisibility } from '../graph-enumeration-visibility.js';
 import {
   buildRfc64AuthorCommitCasUpdateV1,
   type Rfc64AuthorCommitCasInputV1,
@@ -221,11 +221,13 @@ export interface SparqlHttpStoreOptions {
   now?: () => number;
 }
 
-export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapability {
+export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapability, ReadGraphCapableAdapter {
   readonly queryResponseLimitMode = 'pre-materialization' as const;
   readonly writeRevisionCoverage = 'process-local' as const;
-  readonly graphEnumerationVisibility = (graph: string): boolean => Boolean(graph) && !isAtomicGraphReplaceStagingGraph(graph);
+  readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly queryCancellation = 'interruptible' as const;
+  get atomicSparqlModify(): true | undefined { return this.supportsConsistency('atomic-update') ? true : undefined; }
+  readonly readGraphCapabilities: ReturnType<typeof sparqlHttpReadGraphCapabilities>;
   /**
    * RFC-64 stream capability installed only for a storage-created managed
    * Oxigraph runtime configuration, never for an arbitrary SPARQL URL.
@@ -277,9 +279,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     this.updateEndpoint = (options.updateEndpoint ?? options.queryEndpoint).replace(/\/$/, '');
     this.timeout = options.timeout ?? DEFAULT_SPARQL_HTTP_TIMEOUT_MS;
     this.managedByDkg = options.managedByDkg === true;
-    this.managedOxigraph = isManagedOxigraphRuntimeConstructionAuthorityV1(
-      constructionAuthority,
-    );
+    this.managedOxigraph = isManagedOxigraphRuntimeConstructionAuthorityV1(constructionAuthority);
     const managedRuntimeHooks = getManagedOxigraphRuntimeHooksV1(constructionAuthority);
     const managedRecovery = this.managedOxigraph
       ? snapshotManagedRecoveryCapability(options.managedRecovery)
@@ -309,6 +309,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     this.consistencyProfile = this.managedOxigraph
       ? 'atomic-readback'
       : resolveConsistencyProfile(options);
+    this.readGraphCapabilities = sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update'), managedRuntimeHooks?.settlesEarlierProcessUpdates);
     this.scheduler = options.scheduler ?? externalStorePriorityScheduler;
     this.now = options.now ?? monotonicNow;
     this.slowQueryThresholdMs = normalizeNonNegativeNumber(
@@ -1031,11 +1032,12 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
       operation: StoreOperation;
     };
   }): Promise<void> {
+    const request = sparqlHttpWriteRequest(opts, this.readGraphCapabilities);
     let lifecycle: GraphWriteLifecycle | undefined;
     try {
-      await this.postUpdate(opts.update, opts.options, opts.operation, () => {
+      await this.postUpdate(request.update, opts.options, opts.operation, () => {
         // Begin the semantic write only after all pre-dispatch refusals.
-        lifecycle = this.writeGen.beginWrite(opts.scope);
+        lifecycle = this.writeGen.beginWrite(request.scope);
         this.invalidateListGraphsCache();
         this.logicalMutationScope.markMutationDispatched();
       });
@@ -1175,26 +1177,25 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   async listGraphs(options?: QueryOptions): Promise<string[]> {
-    if (!this.managedByDkg) {
-      return this.listGraphsDirect(options);
-    }
+    if (!this.managedByDkg) return this.listGraphsDirect(options);
     throwIfAborted(options?.signal);
     if (
-      this.listGraphsCache &&
+      !options?.graphInventoryRevision && this.listGraphsCache &&
       this.now() - this.listGraphsCachedAt < MANAGED_LIST_GRAPHS_CACHE_MS
     ) {
-      assertGraphCatalogWithinResponseLimit(this.listGraphsCache, options?.maxResponseBytes);
       return [...this.listGraphsCache];
     }
 
-    // Cancellation is caller-local; transport ceilings and telemetry stay on the shared flight.
-    const refreshOptions = { source: options?.source, priority: options?.priority,
-      maxResponseBytes: options?.maxResponseBytes, maxLiteralHydrationBytes: options?.maxLiteralHydrationBytes };
+    // Cancellation is caller-local; the internal catalog ceiling and telemetry stay on the shared flight.
+    const refreshOptions = internalCatalogReadOptions({ source: options?.source, priority: options?.priority,
+      graphInventoryRevision: options?.graphInventoryRevision });
     const key = JSON.stringify([graphCatalogFlightKey(refreshOptions), refreshOptions.priority ?? 'normal', refreshOptions.source ?? null]);
-    const inFlight = this.listGraphsInFlight.get(key) ?? this.refreshListGraphsCache(key, refreshOptions);
-    const graphs = await raceStoreWorkAgainstAbort(inFlight, options?.signal);
-    assertGraphCatalogWithinResponseLimit(graphs, options?.maxResponseBytes);
-    return [...graphs];
+    let inFlight = this.listGraphsInFlight.get(key);
+    if (!inFlight) {
+      if (options?.graphInventoryRevision) this.invalidateListGraphsCache();
+      inFlight = this.refreshListGraphsCache(key, refreshOptions);
+    }
+    return [...await raceStoreWorkAgainstAbort(inFlight, options?.signal)];
   }
 
   private async listGraphsDirect(options?: QueryOptions): Promise<string[]> {
@@ -1202,11 +1203,12 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     // Index-read enumeration shared with OxigraphStore — see the rationale on
     // NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY (O(#graphs) vs the legacy O(#quads)
     // scan; FILTER EXISTS preserves the non-empty-only contract).
-    const r = await this.queryWithOperation(
+    // The complete list is node state: the internal catalog ceiling bounds the read, not a caller's limit.
+    const r = await readCompleteGraphCatalog(options, internal => this.queryWithOperation(
       NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY,
-      { ...options, source: options?.source ?? 'sparql-http.listGraphs' },
+      { ...internal, source: internal.source ?? 'sparql-http.listGraphs' },
       'listGraphs',
-    );
+    ));
     return r.type === 'bindings'
       ? r.bindings
           .map((b) => b.g)
@@ -1215,7 +1217,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   private refreshListGraphsCache(key: string, options?: QueryOptions): Promise<string[]> {
-    const generation = this.listGraphsGeneration;
+    const generation = ++this.listGraphsGeneration;
     const task = Promise.resolve().then(async () => {
       try {
         const graphs = await this.listGraphsDirect(options);

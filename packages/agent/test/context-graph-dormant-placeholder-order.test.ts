@@ -32,7 +32,7 @@ function pair(order: Order, clear: Partial<ContextGraphSubscriptionRecord> = {},
   return order === 'cleartext-first' ? rows : rows.reverse();
 }
 
-async function fixture(rows: ContextGraphSubscriptionRecord[], admitted?: 'member' | 'host') {
+async function fixture(rows: ContextGraphSubscriptionRecord[], admitted?: 'member' | 'host', literal = false) {
   let retained = rows.map((row) => ({ ...row }));
   const save = vi.fn(async (row: ContextGraphSubscriptionRecord) => {
     retained = [...retained.filter((old) => old.id !== row.id), { ...row }];
@@ -59,7 +59,8 @@ async function fixture(rows: ContextGraphSubscriptionRecord[], admitted?: 'membe
   if (admitted) state.setContextGraphSubscription(HASH, {
     subscribed: admitted === 'member', coreHosted: admitted === 'host',
     synced: true, sharedMemorySynced: true, metaSynced: true,
-    onChainId: SLOT, onChainHash: HASH, lastReconciledOrdinal: 17,
+    onChainId: SLOT, onChainHash: literal ? ethers.keccak256(ethers.toUtf8Bytes(HASH)) : HASH,
+    lastReconciledOrdinal: 17,
   }, { persist: false });
   const original = state.subscribedContextGraphs.get(HASH);
   const originalSnapshot = original && { ...original };
@@ -122,6 +123,14 @@ describe('dormant superseded placeholder partition is independent of activation'
     await expect(agent.resolveContextGraphOnChainIdReference('#582')).resolves.toMatchObject({
       kind: 'resolved', contextGraphId: HASH, onChainId: SLOT, nameHash: HASH,
     });
+  });
+
+  it.each(ORDERS)('routes the name and an admitted hash-shaped literal when a saved placeholder is skipped (%s)', async order => {
+    const { state, original } = await fixture(pair(order, { onChainId: '581' }), 'member', true);
+    expect(state.subscribedContextGraphs.get(HASH)).toBe(original);
+    expect(state.wireIdToLocalCgId.get(ethers.keccak256(ethers.toUtf8Bytes(HASH)))).toBe(HASH);
+    expectInactive(state.subscribedContextGraphs.get(LOCAL));
+    expect(state.wireIdToLocalCgId.get(HASH)).toBe(LOCAL);
   });
 
   it.each(ORDERS)('does not restore or alias a noncanonical saved slot (%s)', async (order) => {

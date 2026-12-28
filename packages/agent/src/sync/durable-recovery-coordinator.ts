@@ -123,6 +123,8 @@ export interface DurableRecoveryOwnerControl {
   readonly contextGraphId: string;
   readonly manifestDigest?: DurableManifestDigest;
   bindManifest(manifestDigest: DurableManifestDigest): void;
+  /** Release this owner and commit its turn transition synchronously before a retry can run. */
+  settle(): void;
   /** Release the current scheduler turn before exactly one continuation slice. */
   scheduleContinuation(): Promise<void>;
 }
@@ -146,6 +148,8 @@ export class DurableRecoveryCoordinator<T> {
     contextGraphId: string;
     manifestDigest?: DurableManifestDigest;
     runOwner: (control: DurableRecoveryOwnerControl) => Promise<T>;
+    /** Called once after both ownership indexes are released, including an exceptional exit. */
+    onOwnerSettled?: () => void;
   }): Promise<T> {
     const manifestKey = input.manifestDigest === undefined
       ? undefined
@@ -155,12 +159,26 @@ export class DurableRecoveryCoordinator<T> {
     if (existing) return existing.promise;
 
     let entry!: ActiveDurableRecovery<T>;
+    let settled = false;
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      if (this.activeByContextGraph.get(input.contextGraphId) === entry) {
+        this.activeByContextGraph.delete(input.contextGraphId);
+      }
+      if (entry.manifestDigest !== undefined) {
+        const key = DurableRecoveryCoordinator.manifestKey(input.contextGraphId, entry.manifestDigest);
+        if (this.activeByManifest.get(key) === entry) this.activeByManifest.delete(key);
+      }
+      input.onOwnerSettled?.();
+    };
     const control: DurableRecoveryOwnerControl = {
       contextGraphId: input.contextGraphId,
       get manifestDigest() {
         return entry.manifestDigest;
       },
       bindManifest: (manifestDigest) => {
+        if (settled) throw new Error('Cannot bind a manifest after the durable recovery owner settled');
         if (entry.manifestDigest === manifestDigest) return;
         if (entry.manifestDigest !== undefined) {
           this.activeByManifest.delete(DurableRecoveryCoordinator.manifestKey(
@@ -175,22 +193,12 @@ export class DurableRecoveryCoordinator<T> {
         );
       },
       scheduleContinuation: () => new Promise<void>((resolve) => setImmediate(resolve)),
+      settle,
     };
 
     const promise = Promise.resolve()
       .then(() => input.runOwner(control))
-      .finally(() => {
-        if (this.activeByContextGraph.get(input.contextGraphId) === entry) {
-          this.activeByContextGraph.delete(input.contextGraphId);
-        }
-        if (entry.manifestDigest !== undefined) {
-          const key = DurableRecoveryCoordinator.manifestKey(
-            input.contextGraphId,
-            entry.manifestDigest,
-          );
-          if (this.activeByManifest.get(key) === entry) this.activeByManifest.delete(key);
-        }
-      });
+      .finally(settle);
     entry = { manifestDigest: input.manifestDigest, promise };
     this.activeByContextGraph.set(input.contextGraphId, entry);
     if (manifestKey) this.activeByManifest.set(manifestKey, entry);

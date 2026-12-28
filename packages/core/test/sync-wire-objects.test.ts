@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   assertExactKeys,
@@ -58,6 +58,29 @@ describe('RFC-64 sync wire object helpers', () => {
     expect(() => assertExactKeys(symbolRecord, ['value'], 'fixture')).toThrow(
       /symbol properties/,
     );
+  });
+
+  it('lets callers classify missing fields without rereading an untrusted record', () => {
+    const ownKeys = vi.fn(Reflect.ownKeys);
+    const descriptor = vi.fn(Object.getOwnPropertyDescriptor);
+    const missingError = new Error('required dependency missing');
+    const rejectMissingFields = vi.fn((_missing: readonly string[]): never => { throw missingError; });
+    const input = new Proxy({ kept: 1 }, { ownKeys, getOwnPropertyDescriptor: descriptor });
+    expect(() => snapshotExactDataRecord(input, ['kept', 'absent'], 'fixture', { rejectMissingFields }))
+      .toThrow(missingError);
+    expect(rejectMissingFields).toHaveBeenCalledExactlyOnceWith(['absent']);
+    expect(Object.isFrozen(rejectMissingFields.mock.calls[0]![0])).toBe(true);
+    expect(ownKeys).toHaveBeenCalledOnce();
+    expect(descriptor).not.toHaveBeenCalled();
+  });
+
+  it('keeps unknown and symbol fields ahead of missing-field classification', () => {
+    const rejectMissingFields = vi.fn((): never => { throw new Error('missing'); });
+    expect(() => snapshotExactDataRecord({ unexpected: 1 }, ['absent'], 'fixture', { rejectMissingFields }))
+      .toThrow(/unknown or missing fields/);
+    expect(() => snapshotExactDataRecord({ [Symbol('extra')]: 1 }, ['absent'], 'fixture', { rejectMissingFields }))
+      .toThrow(/symbol properties/);
+    expect(rejectMissingFields).not.toHaveBeenCalled();
   });
 
   it('validates exact keys independently of insertion/schema order and freezes the snapshot', () => {

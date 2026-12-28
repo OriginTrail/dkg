@@ -336,4 +336,21 @@ describe('#2079 isGraphAssetMaterialized fast path', () => {
     // Store now holds v1; ask whether v2 is materialized. Count matches (6 = 6).
     expect(await mat.isGraphAssetMaterialized(descriptorFor(v2))).toBe(false);
   });
+
+  it('does not certify v1 once v2 with the same quad COUNT has replaced it', async () => {
+    const store = newStore();
+    const v1 = payload('v1', 6);
+    const v2 = payload('v2', 6);
+    const mat = createSharedMemorySnapshotMaterializer({
+      store,
+      writeLocks: new Map<string, Promise<void>>(),
+      invalidateListContextGraphsCache: () => {},
+    });
+    await mat.replaceGraph(GRAPH, v1.map((q) => ({ ...q, graph: GRAPH })));
+    expect(await mat.isGraphAssetMaterialized(descriptorFor(v1))).toBe(true);
+
+    await mat.replaceGraph(GRAPH, v2.map((q) => ({ ...q, graph: GRAPH })));
+
+    expect(await mat.isGraphAssetMaterialized(descriptorFor(v1))).toBe(false);
+  });
 });

@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Learn how knowledge moves between people and AI agents on the DKG network, and what Edge Nodes and Core Nodes each do to support it."
 ---
 
 # DKG Network

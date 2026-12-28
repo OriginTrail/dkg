@@ -21,7 +21,7 @@ import {
 import yaml from 'js-yaml';
 import {
   loadConfig, saveConfig, configExists, configPath, exitOnStoreConfigErrors,
-  readPid, isProcessRunning, dkgDir, logPath, ensureDkgDir, removeApiPort,
+  readPid, readApiPort, isProcessRunning, dkgDir, logPath, ensureDkgDir, removeApiPort,
   apiPortPath,
   loadNetworkConfig, loadProjectConfig, resolveAutoUpdateConfig, resolveAutoUpdateSource, resolveChainConfig,
   releasesDir, activeSlot, swapSlot,
@@ -31,6 +31,7 @@ import {
   type AutoUpdateConfig,
 } from '../config.js';
 import { resolveRetentionConfigOrExit } from '../retention-config.js';
+import { resolveQueryConfigOrExit } from '../update/read-graph-rollback-target.js';
 import { ApiClient, type DaemonStatusResponse } from '../api-client.js';
 import {
   STORE_QUADS_REFRESH_AFTER_MS,
@@ -99,6 +100,7 @@ import {
   daemonShutdownCoordinator,
   reportDaemonShutdownResult,
   type DaemonShutdownCoordinator,
+  type DaemonShutdownResult,
 } from '../daemon/shutdown-wait.js';
 
 interface StopCommandDependencies {
@@ -115,15 +117,36 @@ const defaultStopCommandDependencies: StopCommandDependencies = {
   error: (message) => console.error(message),
 };
 
+/**
+ * Whether `error` says that this home's API is not up, rather than that it
+ * refused the request: the daemon has published no API port, or a public
+ * bootstrap still answers in place of the API. A port that is published but
+ * does not answer is not taken as proof, and neither is anything said by the
+ * API that DKG_API_PORT names, which can be another node's.
+ */
+async function isApiNotUp(error: unknown): Promise<boolean> {
+  if ((process.env.DKG_API_PORT || 'home') !== 'home') return false;
+  const { httpStatus, responseBody } = error as { httpStatus?: number; responseBody?: { state?: unknown } };
+  if (httpStatus !== undefined) return httpStatus === 503 && responseBody?.state === 'public-bootstrap-starting';
+  return await readApiPort() === null;
+}
+
 /** Executable boundary for the user-facing `dkg stop` lifecycle. */
 export async function executeStopCommand(
   dependencies: StopCommandDependencies = defaultStopCommandDependencies,
 ): Promise<boolean> {
-  const client = await dependencies.connectApi();
-  const result = await dependencies.coordinator.stopViaApi(async () => {
-    await client.shutdown();
-    dependencies.log('Daemon stopping...');
-  });
+  let result: DaemonShutdownResult;
+  try {
+    const client = await dependencies.connectApi();
+    result = await dependencies.coordinator.stopViaApi(async () => {
+      await client.shutdown();
+      dependencies.log('Daemon stopping...');
+    });
+  } catch (error) {
+    if (!await isApiNotUp(error)) throw error;
+    result = await dependencies.coordinator.stopViaRequest();
+    if (result.status === 'not-running') throw error;
+  }
   return reportDaemonShutdownResult(result, dependencies);
 }
 
@@ -270,7 +293,7 @@ program
   .command('daemon-supervisor', { hidden: true })
   .description('Internal: supervise daemon worker restarts')
   .action(async () => {
-    await runDaemonSupervisor();
+    process.exitCode = await runDaemonSupervisor();
   });
 
 program
@@ -299,6 +322,8 @@ program
     exitOnStoreConfigErrors(bootConfig, (message) => console.error(message));
     // OT-RFC-73 P10b: a bad queue-retention value is refused here, naming the key, before a detached daemon could hide it.
     resolveRetentionConfigOrExit(bootConfig.queueRetention, (message) => console.error(message));
+    // OT-RFC-74: so is a bad `query` value, and read graphs that the rollback target would not recognize.
+    await resolveQueryConfigOrExit(bootConfig, (message) => console.error(message));
 
     const pid = await readPid();
     if (pid && isProcessRunning(pid)) {
@@ -398,7 +423,7 @@ program
   .description('Stop the DKG daemon')
   .action(async () => {
     try {
-      await executeStopCommand();
+      if (!await executeStopCommand()) process.exit(1);
     } catch (err) {
       console.error(toErrorMessage(err));
       process.exit(1);

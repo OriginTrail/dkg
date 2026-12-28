@@ -270,6 +270,9 @@ export async function buildRfc64StatusBlocksV1(input: Readonly<{
           accepted?.policyEnvelope.payload.accessPolicy === 1
           && accepted.policyEnvelope.payload.source.kind === 'finalized-chain',
         targetCount: targets.length,
+        // Targets whose last check ended with an error, also those that stay `applied`.
+        // Only the number: no provider and no error text.
+        failingTargetCount: targets.filter(({ lastError }) => lastError !== null).length,
         outcomeCounts,
         completionReasons,
       };

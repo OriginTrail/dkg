@@ -41,8 +41,8 @@ export function controlPlaneReserve(): SyncReserve {
 
 /** The reserve an admission may use: control-plane fetches only. */
 export function controlPlaneReserveFor(
-  policy: object,
+  reserves: readonly SyncReserve[],
   source: SyncAdmissionSource,
 ): SyncReserve | undefined {
-  return source === 'control-plane' ? syncReserveOf(policy, CONTROL_PLANE_RESERVE) : undefined;
+  return source === 'control-plane' ? syncReserveOf(reserves, CONTROL_PLANE_RESERVE) : undefined;
 }

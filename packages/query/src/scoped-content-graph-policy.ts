@@ -1,8 +1,9 @@
+import { graphCandidates, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import { validateSubGraphName } from '@origintrail-official/dkg-core';
 // SPDX-License-Identifier: Apache-2.0
 import { contextGraphDataUri, contextGraphSharedMemoryMetaUri } from '@origintrail-official/dkg-core';
 import { staticScopedRouteGraphs } from './static-scoped-route-graphs.js';
-import { classifyScopedContentGraph, isExcludedContentGraphTail, isKnownChildContextGraphPartition } from './scoped-content-partition.js';
+import { classifyScopedContentGraph, isExcludedContentGraph, isKnownChildContextGraphPartition } from './scoped-content-partition.js';
 import { resolveDraftAccessPolicy, isContentPartitionEligible } from './content-partition-policy.js';
 import type { ContentPartition } from './content-partition-policy.js';
 import type { QueryOptions } from './query-engine.js';
@@ -50,9 +51,12 @@ export function selectScopedRoutePartitions(policy: RoutePolicy, partitions: rea
   return selectScopedRouteGraphs(policy, partitions).map(graph => ({ graph, admission: shared.has(graph) ? 'shared-memory' : 'public' }));
 }
 /** Legacy explicit IRIs retain prefix authority without gaining classified draft expansion. */
-export function selectLegacyScopedRouteGraphs(policy: RoutePolicy, partitions: ReadonlyMap<string, readonly string[]>): string[] {
-  return mergeRouteGraphs(policy, scopedRouteContentPrefixes(policy).flatMap(({ root }) =>
-    (partitions.get(root) ?? []).filter(graph => !isExcludedContentGraphTail(graph.slice(policy.rootGraph.length + 1)))));
+export function selectLegacyScopedRouteCandidates(policy: RoutePolicy, partitions: ReadonlyMap<string, readonly string[]>): GraphCandidate[] {
+  return mergeGraphCandidates(
+    graphCandidates([...policy.staticContentGraphs, ...policy.metaAllowList], 'static'),
+    graphCandidates(scopedRouteContentPrefixes(policy).flatMap(({ root }) =>
+      (partitions.get(root) ?? []).filter(graph => !isExcludedContentGraph(graph, policy.rootGraph))), 'inventory'),
+  );
 }
 export function isScopedRoutePartition(policy: RoutePolicy,
   graph: string, registeredSubGraphs: Set<string>, registeredAssertionGraphs: Set<string>, children: Set<string>): boolean {

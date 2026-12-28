@@ -1,10 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { analyzeTestSource, analyzeD1Source, analyzeD2Source, isD1ScannableFile, isD2ScannableFile, isScannableFile } from './disabled-test-scanner.mjs';
+import { analyzeTestSource, isScannableFile } from './disabled-test-scanner.mjs';
+import { createTestFixtureImportResolver } from './test-fixture-imports.mjs';
+import { readGitBlobs } from './git-blobs.mjs';
 
 export function auditTestFiles(filePaths, options) {
+  const resolveTestImport = createTestFixtureImportResolver((file) => {
+    try { return readFileSync(file, 'utf8'); } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'EISDIR') return undefined;
+      throw error;
+    }
+  });
   return filePaths.filter(isScannableFile).map((filePath) => ({
-    filePath, ...analyzeTestSource(readFileSync(filePath, 'utf8'), filePath, options),
+    filePath, ...analyzeTestSource(readFileSync(filePath, 'utf8'), filePath, { resolveTestImport, ...options }),
   }));
 }
 
@@ -61,25 +69,64 @@ function changedEntries(baseRevision, headRevision, cwd) {
   return entries;
 }
 
-function findingsAt(revision, filePath, cwd) {
-  if (!filePath) return [];
-  const source = git(['show', `${revision}:${filePath}`], cwd);
-  return [
-    ...(isD1ScannableFile(filePath) ? analyzeD1Source(source, filePath) : []),
-    ...(isD2ScannableFile(filePath) ? analyzeD2Source(source, filePath) : []),
-  ];
+/** Revision-owned blobs only: directories never masquerade as source files. */
+function revisionSources(revision, cwd, contents) {
+  const blobs = new Map(git(['ls-tree', '-r', '-z', revision], cwd).split('\0').flatMap(entry => {
+    if (!entry) return [];
+    const tab = entry.indexOf('\t');
+    const [, type, oid] = entry.slice(0, tab).split(' ');
+    return type === 'blob' ? [[entry.slice(tab + 1), oid]] : [];
+  }));
+  const read = (file) => {
+    const oid = blobs.get(file);
+    if (!oid) return undefined;
+    if (!contents.has(oid)) preload([file]);
+    return contents.get(oid);
+  };
+  // An unchanged test can gain a suppression through a changed fixture. Read
+  // candidates in bounded batches instead of spawning Git once per test file.
+  const preload = (files) => {
+    const ids = [...new Set(files.map(file => blobs.get(file)).filter(oid => oid && !contents.has(oid)))];
+    for (const { objectId, contents: bytes } of readGitBlobs(ids, { repoRoot: cwd })) {
+      contents.set(objectId, bytes.toString('utf8'));
+    }
+  };
+  return { blobs, read, preload };
 }
 
 export function computeDiffFindings(baseRevision, headRevision, cwd = process.cwd()) {
   const entries = changedEntries(baseRevision, headRevision, cwd);
+  const contents = new Map();
+  const base = revisionSources(baseRevision, cwd, contents);
+  const head = revisionSources(headRevision, cwd, contents);
+  const findings = (snapshot) => {
+    const resolveTestImport = createTestFixtureImportResolver(snapshot.read);
+    const cache = new Map();
+    return (file) => {
+      if (!file) return [];
+      if (!cache.has(file)) cache.set(file, analyzeTestSource(snapshot.read(file), file, { resolveTestImport }).disabled);
+      return cache.get(file);
+    };
+  };
+  const baseFindings = findings(base), headFindings = findings(head);
+  const selected = new Set(entries.flatMap(entry => [entry.basePath, entry.headPath]));
+  const unchanged = [...head.blobs].filter(([file, oid]) => !selected.has(file) && isScannableFile(file) && base.blobs.get(file) === oid)
+    .map(([file]) => file);
+  head.preload(unchanged);
+  const identities = (rows) => rows.map(row => row.fingerprint).sort().join('\n');
+  for (const file of unchanged) {
+    // Relative fixture imports are the only cross-file input to this scanner.
+    if (!head.read(file).includes('./')) continue;
+    if (identities(baseFindings(file)) !== identities(headFindings(file))) entries.push({ basePath: file, headPath: file });
+  }
   const baseline = new Map();
   for (const entry of entries) {
-    for (const finding of findingsAt(baseRevision, entry.basePath, cwd)) {
+    for (const finding of baseFindings(entry.basePath)) {
       baseline.set(finding.fingerprint, (baseline.get(finding.fingerprint) ?? 0) + 1);
     }
   }
 
-  const results = entries.flatMap((entry) => findingsAt(headRevision, entry.headPath, cwd))
+  const results = entries.flatMap((entry) => headFindings(entry.headPath))
     .map((finding) => {
       const remaining = baseline.get(finding.fingerprint) ?? 0;
       if (remaining === 0) return { ...finding, verdict: 'new' };

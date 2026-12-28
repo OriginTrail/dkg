@@ -251,6 +251,7 @@ describe('scalar extension wrappers and defensive merge boundaries', () => {
     ['native enum', z.nativeEnum({ Ready: 'ready', Busy: 'busy' } as const), 'ready', 'ready'],
     ['number literal', z.literal(42), 42, 42],
     ['boolean literal', z.literal(false), false, false],
+    ['multiple scalar literals', z.literal(['ready', 'busy']), 'ready', 'ready'],
   ])('accepts a %s wrapper that still produces scalar fields', (_name, field, input, expected) => {
     const schema = z.object({ extra: field as z.ZodTypeAny });
     expect(() => validateExtensionAgainstCore({ schema, augment: () => ({}) }, coreSchema)).not.toThrow();
@@ -261,6 +262,7 @@ describe('scalar extension wrappers and defensive merge boundaries', () => {
     z.string().nullable().default(null),
     z.string().nullable().catch(null),
     z.string().nullable().refine(() => true).optional(),
+    z.literal(['ready', null]).optional(),
   ])('rejects null hidden inside scalar wrappers', field => {
     expect(() => validateExtensionAgainstCore({ schema: z.object({ hidden: field }), augment: () => ({}) }, coreSchema))
       .toThrow(ExtensionSchemaUnsupportedFieldError);

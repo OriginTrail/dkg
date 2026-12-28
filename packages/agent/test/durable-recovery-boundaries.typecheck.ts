@@ -82,3 +82,13 @@ confirmation.forRound({ budget, authenticateHeld, binding: () => ({ generation: 
 const requiredConfirmer: ConfirmHeldAssetsCurrent = confirmation.forRound({ budget, authenticateHeld,
   binding: () => ({ onChainId: '1', generation: 0 }) });
 void requiredConfirmer;
+
+import type { DurableSyncResult } from '../src/index.js';
+import { skippedDurableSync } from '../src/index.js';
+
+interface InstrumentedResult extends DurableSyncResult { elapsedMs: number }
+const skipped = skippedDurableSync('durable-disabled');
+const measured: InstrumentedResult = { ...skipped, elapsedMs: 1 };
+const skippedCount: 0 = skipped.insertedTriples;
+const skippedReason: 'durable-disabled' = skipped.notAttempted;
+void [measured, skippedCount, skippedReason];

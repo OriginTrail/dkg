@@ -45,6 +45,17 @@ export const MAX_PROBE_AGE_MS = 30_000;
 export const RPC_READ_STALL_TIMEOUT_MS = 4_000;
 
 /**
+ * Cap for a foreground request several callers share, on a node with one
+ * endpoint. None of them can cancel it, so leaving it uncapped like their own
+ * reads (#894) would bound it only by ethers' 300s FetchRequest expiry. The cap
+ * includes the wait for local governor admission. With the default request
+ * budget a full queue takes 256 / 10 = 25.6s, so a busy node still gets its
+ * answer. A lower rate or a longer queue (`chain.rpcRequestBudget`) can take
+ * longer than the cap; the reads then count as not answered.
+ */
+export const RPC_SHARED_READ_SINGLE_RPC_TIMEOUT_MS = 30_000;
+
+/**
  * Per-endpoint cap for a live Context Graph authority read performed under the
  * agent's 2.5s fail-closed security deadline. The ordinary 4s point-read cap
  * cannot fail over before that caller deadline aborts the whole read, so a
@@ -55,8 +66,8 @@ export const RPC_READ_STALL_TIMEOUT_MS = 4_000;
 export const RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS = 1_000;
 
 /**
- * Per-attempt deadline for the configured-chainId identity gate
- * (`ensureConfiguredStaticChainIdValidated`) and its caller-side wrappers.
+ * Per-attempt deadline for the configured-chainId identity gate owned by
+ * ValidatedRpcEndpoint and enforced during provider acquisition.
  *
  * Deliberately ALWAYS capped: unlike the `pointRead` policy this does NOT
  * relax to uncapped on a single-RPC node (`resolveCapMs`,
@@ -80,6 +91,15 @@ export const RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS = 1_000;
 export const CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS = 45_000;
 
 /**
+ * How long the Context Graph name lookup still waits for the registry counter
+ * of the other endpoints once more than half of them have answered. It reads
+ * the counter several times: one endpoint that takes requests and never answers
+ * would otherwise use up the whole time of the lookup, and nothing could be
+ * registered until that endpoint is back.
+ */
+export const CONTEXT_GRAPH_NAME_HASH_LATE_COUNTER_WAIT_MS = 4_000;
+
+/**
  * Preserve the legacy Context Graph registry scan span while using smaller,
  * RPC-safe pages. Kept outside the adapter base so the dedicated reverse-name
  * resolver can consume the budget without introducing a base/resolver module
@@ -93,6 +113,15 @@ export const CG_REGISTRY_MAX_SCAN_PAGES = Math.ceil(
   (CG_REGISTRY_LEGACY_PAGE_SIZE * CG_REGISTRY_LEGACY_MAX_SCAN_PAGES) /
   CG_REGISTRY_DEFAULT_PAGE_SIZE,
 );
+
+/**
+ * Most blocks one pass of the chain index climbs while it is behind and few
+ * logs come in: the page the event lanes already ask the same endpoints for. A
+ * pass also reads the head and two block hashes, so a narrower one would spend
+ * most of its requests on those. The reader fits the range to each provider's
+ * span cap.
+ */
+export const CHAIN_INDEX_CATCH_UP_BLOCKS = 9_000;
 
 /**
  * TTL (ms) for the `RpcFailoverClient` endpoint-stickiness "primary re-probe"

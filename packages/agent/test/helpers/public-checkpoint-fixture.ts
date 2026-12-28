@@ -1,12 +1,13 @@
 import { vi } from 'vitest';
 import { ethers } from 'ethers';
+import { startRequestAbortLifecycle } from '@origintrail-official/dkg-core';
 import { sealPublicGraphSnapshot } from '@origintrail-official/dkg-chain';
 import { preparePublicSnapshotCheckpoint } from '../../src/public-snapshot-checkpoint.js';
 import type { PublicSnapshotMode, PublicSnapshotObservation } from '../../src/public-snapshot-evidence.js';
 import { fixture, cg, address } from './bulk-graph-fixture.js';
 
-export async function checkpointFixture(options: Parameters<typeof fixture>[3] = {}, mode: PublicSnapshotMode = 'core-cache') {
-  const f = await fixture(3, -1, false, options);
+export async function checkpointFixture(options: Parameters<typeof fixture>[3] = {}, mode: PublicSnapshotMode = 'core-cache', count = 3) {
+  const f = await fixture(count, -1, false, options);
   const now = Date.now();
   const snapshot = sealPublicGraphSnapshot({ version: 1, chainId: 'base:84532', deploymentId: 'fixture',
     contextGraphId: cg, onChainId: '14', nameHash: ethers.id(cg),
@@ -19,10 +20,17 @@ export async function checkpointFixture(options: Parameters<typeof fixture>[3] =
     ? { mode, snapshot, sourceCore: f.supplierPeer } : { mode, snapshot, sourceCore: null };
   const abort = new AbortController();
   const readFresh = vi.fn(async () => initial);
-  const run = (dataDir = f.directory) => preparePublicSnapshotCheckpoint({ router: f.router, ensurePeerConnected: async () => {} }, {
-    initial, readFresh, peerBatches: async function* () { yield [f.supplierPeer]; }, dataDir,
-    signal: abort.signal, assertCurrent: () => abort.signal.throwIfAborted(), deadline: Date.now() + 30_000,
-  });
+  const run = async (dataDir = f.directory, timeoutMs = 30_000) => {
+    // Match the foreground owner's single job lifetime; retries must never renew this deadline.
+    const deadline = Date.now() + timeoutMs;
+    const lifetime = startRequestAbortLifecycle(timeoutMs, [abort.signal]);
+    try {
+      return await preparePublicSnapshotCheckpoint({ router: f.router, ensurePeerConnected: async () => {} }, {
+        initial, readFresh, peerBatches: async function* () { yield [f.supplierPeer]; }, dataDir,
+        signal: lifetime.signal, assertCurrent: () => lifetime.signal.throwIfAborted(), deadline,
+      });
+    } finally { lifetime.release(); }
+  };
   return { ...f, run, readFresh, initial, abort };
 }
 

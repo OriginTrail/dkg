@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: architecture
+description: "Technical notes on how DKG Edge Nodes behind a home or office router stay reachable, reconnect after a drop and recover their relay slots."
 ---
 
 # P2P Resilience for NAT'd edge nodes

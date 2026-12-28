@@ -4,9 +4,10 @@
 // stay in input order and one-per-item (so the downstream aggregation is
 // unchanged), and no more than `limit` callbacks are ever in flight (so a
 // high-degree node's subscribe round can't flood its own store).
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   everyWithConcurrency,
+  mapWithConcurrencyAbortAndDrain,
   mapWithConcurrency,
   mapWithConcurrencyDrained,
   mapWithConcurrencySettled,
@@ -162,6 +163,11 @@ describe('mapWithConcurrency', () => {
 });
 
 describe('mapWithConcurrencyDrained', () => {
+  it.each([0, -1, NaN, Infinity, 1.5, Number.MAX_VALUE])('retains the legacy limit normalization for %s', async limit => {
+    expect(await mapWithConcurrencyDrained([3, 1, 2], limit, async n => n * 2)).toEqual([6, 2, 4]);
+    expect(await mapWithConcurrencyDrained([], limit, async () => 0)).toEqual([]);
+  });
+
   it('preserves input order and the concurrency bound', async () => {
     let inFlight = 0;
     let peak = 0;
@@ -215,5 +221,61 @@ describe('mapWithConcurrencyDrained', () => {
     });
     // Item 2 fails first in time; that is the error the call reports.
     await expect(run).rejects.toThrow('item 2 failed');
+  });
+});
+
+
+describe('mapWithConcurrencyAbortAndDrain', () => {
+  it('preserves input order under bounded out-of-order completion', async () => {
+    let active = 0; let peak = 0;
+    expect(await mapWithConcurrencyAbortAndDrain([1, 2, 3, 4], 2, async (n, index, signal) => {
+      active++; peak = Math.max(peak, active);
+      await new Promise(resolve => setTimeout(resolve, 5 - n));
+      expect(signal.aborted).toBe(false); active--;
+      return n + index;
+    })).toEqual([1, 3, 5, 7]);
+    expect(peak).toBe(2);
+  });
+
+  it('retains the first error, aborts siblings and drains noncooperative work before rejecting', async () => {
+    const failure = new Error('first');
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const started: number[] = []; const signals: AbortSignal[] = [];
+    let settled = false;
+    const task = mapWithConcurrencyAbortAndDrain([0, 1, 2, 3], 2, async (n, _index, signal) => {
+      started.push(n); signals.push(signal);
+      if (n === 0) { await tick(); throw failure; }
+      await held; throw new Error('later');
+    }).catch(error => { settled = true; return error; });
+    await tick(); await tick();
+    expect(started).toEqual([0, 1]); expect(settled).toBe(false);
+    expect(signals.every(signal => signal.aborted)).toBe(true);
+    release(); expect(await task).toBe(failure);
+  });
+
+  it('follows cancellation, drains and removes its source listener', async () => {
+    const stop = new AbortController(); const reason = new Error('stop');
+    const added = vi.spyOn(stop.signal, 'addEventListener');
+    const removed = vi.spyOn(stop.signal, 'removeEventListener');
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const started: number[] = []; let settled = false;
+    const task = mapWithConcurrencyAbortAndDrain([0, 1, 2], 1, async n => {
+      started.push(n); await held; return n;
+    }, stop.signal).catch(error => { settled = true; return error; });
+    stop.abort(reason); await tick();
+    expect(settled).toBe(false); expect(started).toEqual([0]);
+    release(); expect(await task).toBe(reason);
+    expect(removed.mock.calls[0]?.slice(0, 2)).toEqual(added.mock.calls[0]?.slice(0, 2));
+  });
+
+  it('starts nothing for a cancelled caller and cleans up an empty successful batch', async () => {
+    const stop = new AbortController(); stop.abort(); const fn = vi.fn();
+    await expect(mapWithConcurrencyAbortAndDrain([0], 1, fn, stop.signal)).rejects.toBe(stop.signal.reason);
+    expect(fn).not.toHaveBeenCalled();
+    const live = new AbortController(); const removed = vi.spyOn(live.signal, 'removeEventListener');
+    expect(await mapWithConcurrencyAbortAndDrain([], 1, fn, live.signal)).toEqual([]);
+    expect(removed).toHaveBeenCalledOnce();
   });
 });

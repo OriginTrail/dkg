@@ -37,6 +37,9 @@
  *   that has stopped sending them. Every agent sends one each 20 minutes, and
  *   each store write ends what this node's caches hold.
  *
+ * The time of the agent's registration names no node either, and there is one of
+ * it, whatever its peers (`agent-registration-time.ts`).
+ *
  * Encryption keys are not node fields, and stay on the subject. A sender must
  * encrypt to every key the wallet has proved (`resolveWorkspaceAgentRecipientKeys`),
  * since another of the wallet's nodes may hold the private half, and only a
@@ -57,8 +60,10 @@ import {
 import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import { usableLastSeenMs } from './agent-peer-discovery.js';
+import { isAgentRegistrationTime, planAgentRegistrationTimes } from './agent-registration-time.js';
 import { rememberBounded } from './bounded-map.js';
 import { AGENT_PROFILE_STALE_THRESHOLD_MS } from './dkg-agent-constants.js';
+import { appendInPlace } from './sync/append-in-place.js';
 
 const DKG = 'https://dkg.network/ontology#';
 const AGENT_SUBJECT_PREFIX = 'did:dkg:agent:';
@@ -87,6 +92,8 @@ const NODE_FIELDS: ReadonlySet<string> = new Set([
 const UNATTRIBUTED_VALUES_MAX = 8;
 /** Subjects one read of stored node fields asks for. */
 const STORED_FIELDS_SUBJECTS_PER_READ = 128;
+/** Quads one delete takes. Only the times an older node stored for a registration are ever this many. */
+const REMOVES_PER_DELETE = 5_000;
 /** How far a heartbeat's date must have moved to be written on its own: a quarter of the staleness bound. */
 export const AGENT_LAST_SEEN_WRITE_INTERVAL_MS = 6 * 60 * 60_000;
 /** How far a peer's date must be behind a heartbeat for that peer to have stopped sending them: two heartbeats. */
@@ -338,6 +345,11 @@ function oneAtATime<T>(state: StoreProfileState, work: () => Promise<T>): Promis
   return run;
 }
 
+/** Run `work`, which must not store a profile through this module, while no update of a profile is under way in `store`. */
+export function withoutAgentProfileUpdates<T>(store: TripleStore, work: () => Promise<T>): Promise<T> {
+  return oneAtATime(stateOf(store), work);
+}
+
 function inPredicateOrder(quads: readonly Quad[]): boolean {
   return quads.every((quad, index) => index === 0 || quads[index - 1]!.predicate <= quad.predicate);
 }
@@ -372,12 +384,12 @@ function isUpdateQuad(quad: Quad): boolean {
 }
 
 /**
- * Store `quads` through `insert`, with the node fields of agent profiles among
- * them applied as this module describes. The `agents` graph holds agents, so its
- * quads about any other subject are not stored. Quads of any other kind go to
- * `insert` unchanged. Resolves with what `insert` stored. `syncPage` says the
- * quads are a page of a sync, which may stop inside a subject; `listedPeersOnly`
- * says they are a gossiped profile.
+ * Store `quads` through `insert`, with the node fields and the registration times
+ * of agent profiles among them applied as this module describes. The `agents` graph
+ * holds agents, so its quads about any other subject are not stored. Quads of any
+ * other kind go to `insert` unchanged. Resolves with what `insert` stored.
+ * `syncPage` says the quads are a page of a sync, which may stop inside a subject;
+ * `listedPeersOnly` says they are a gossiped profile.
  */
 export async function storeAgentProfileQuads(
   store: TripleStore,
@@ -388,23 +400,27 @@ export async function storeAgentProfileQuads(
   if (quads.length === 0) return [];
   const { nowMs, syncPage = false, listedPeersOnly = false, ...storeOptions } = options;
   const updates = new Map<string, Quad[]>();
+  const registrationTimes = new Map<string, Quad[]>();
   const others: Quad[] = [];
   for (const quad of quads) {
     if (quad.graph === AGENTS_DATA_GRAPH && !quad.subject.startsWith(AGENT_SUBJECT_PREFIX)) continue;
-    if (!isUpdateQuad(quad)) {
+    const bySubject = isUpdateQuad(quad) ? updates : isAgentRegistrationTime(quad) ? registrationTimes : undefined;
+    if (bySubject === undefined) {
       others.push(quad);
       continue;
     }
-    const update = updates.get(quad.subject);
-    if (update === undefined) updates.set(quad.subject, [quad]);
+    const update = bySubject.get(quad.subject);
+    if (update === undefined) bySubject.set(quad.subject, [quad]);
     else update.push(quad);
   }
-  if (updates.size === 0) return others.length > 0 ? insert(others) : [];
+  if (updates.size === 0 && registrationTimes.size === 0) return others.length > 0 ? insert(others) : [];
   const state = stateOf(store);
   return oneAtATime(state, async () => {
     const held = await readHeldNodeFields(store, [...updates.keys()], storeOptions);
     const at = nowMs ?? Date.now();
-    const removes: Quad[] = [];
+    const times = await planAgentRegistrationTimes(store, registrationTimes, at, storeOptions);
+    appendInPlace(others, times.insert);
+    const removes = [...times.remove];
     const lastSubject = [...updates.keys()].at(-1);
     for (const [subject, update] of updates) {
       const whole = syncPage ? joinSyncPages(state, subject, update, at, subject === lastSubject) : update;
@@ -415,7 +431,9 @@ export async function storeAgentProfileQuads(
       removes.push(...writes.remove);
     }
     const stored = others.length > 0 ? await insert(others) : [];
-    if (removes.length > 0) await store.delete(removes, storeOptions);
+    for (let start = 0; start < removes.length; start += REMOVES_PER_DELETE) {
+      await store.delete(removes.slice(start, start + REMOVES_PER_DELETE), storeOptions);
+    }
     return stored;
   });
 }

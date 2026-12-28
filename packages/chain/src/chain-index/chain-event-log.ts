@@ -57,7 +57,7 @@ export interface ChainEventLogCursor {
   readonly settledBlockNumber: number;
   readonly settledBlockHash: string;
   readonly head: ChainEventLogHead;
-  /** Bumps whenever the indexed address/topic set changes, forcing a backfill. */
+  /** Opaque global/family filter versions; only changed families restart their backfill. */
   readonly topicSetVersion: string;
 }
 

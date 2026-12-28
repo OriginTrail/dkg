@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { normalizeSyncAdmissionSource, type SyncAdmissionSource } from './sync/policy.js';
 import { activeSyncAdmissionSource, recordSyncSingleFlightJoin, type SyncSingleFlightScope } from './sync/attempt-telemetry.js';
+import { SharedMemoryRequestScope } from './sync/shared-memory-peer-deliveries.js';
 
 type InFlightSyncSingleFlight = {
+  transfer?: SharedMemoryRequestScope;
   promise: Promise<unknown>;
   /** Same contract as {@link InFlightSyncPageFetch.ownerSource}. */
   ownerSource: SyncAdmissionSource;
@@ -37,6 +39,7 @@ export function runSyncSingleFlight<T>(
       ownerSource: existing.ownerSource,
       joinerSource,
     });
+    if (existing.transfer) SharedMemoryRequestScope.join(existing.transfer);
     return existing.promise as Promise<T>;
   }
 
@@ -44,14 +47,16 @@ export function runSyncSingleFlight<T>(
   // must compare the ENTRY it created, not the promise, so a later generation
   // for the same key cannot be evicted by an earlier one's `finally`.
   let entry!: InFlightSyncSingleFlight;
+  const transfer = scope === 'shared-memory' ? new SharedMemoryRequestScope() : undefined;
+  if (transfer) SharedMemoryRequestScope.join(transfer);
   const promise = Promise.resolve()
-    .then(factory)
+    .then(() => transfer ? transfer.run(factory) : factory())
     .finally(() => {
       if (inFlight.get(key) === entry) {
         inFlight.delete(key);
       }
     });
-  entry = { promise, ownerSource: joinerSource };
+  entry = { promise, ownerSource: joinerSource, transfer };
   inFlight.set(key, entry);
   return promise;
 }

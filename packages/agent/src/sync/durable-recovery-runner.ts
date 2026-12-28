@@ -7,7 +7,7 @@ import type { DurableSyncResult } from '../dkg-agent-types.js';
 import {
   createDurableSyncAccumulator,
   createFailedPeerDurableSyncResult,
-  createIncompleteDurableSyncResult,
+  createIncompleteDurableSyncResult, skippedDurableSync,
   recordDurableSyncDiagnostics,
 } from './durable-progress.js';
 import {
@@ -39,6 +39,8 @@ export type DurableRecoveryExecutionOutcome = DurableRecoveryContinuationOutcome
 
 export interface DurableRecoveryExecution {
   readonly outcome: DurableRecoveryExecutionOutcome;
+  /** A failed policy lookup stopped the owner. No peer is responsible for that failure. */
+  readonly eligibilityFailed?: true;
   readonly result: DurableSyncResult;
   readonly peerResults: readonly DurableRecoveryPeerExecution[];
   readonly slices: number;
@@ -80,6 +82,7 @@ export interface DurableRecoveryRunnerDependencies {
     privateOnly: boolean,
   ): string[];
   isSyncCapable(peerId: string): Promise<boolean>;
+  graphRoundRefusal?(): Promise<DurableSyncResult['notAttempted']>;
   executeSlice(
     peerId: string,
     recovery: GraphOwnedRecoveryInput,
@@ -141,6 +144,18 @@ type MutablePeerExecution = {
   progressTotals: ProgressTotals;
 };
 
+type LocalStop = { stop: 'local'; refusal: NonNullable<DurableSyncResult['notAttempted']>; eligibilityFailed?: true };
+type Stop = LocalStop | { stop: 'incompatible' | 'no-progress' };
+async function graphStop(contextGraphId: string, deps: DurableRecoveryRunnerDependencies): Promise<LocalStop | undefined> {
+  try {
+    const refusal = await deps.graphRoundRefusal?.();
+    if (refusal || !deps.isRunning()) return { stop: 'local', refusal: refusal ?? true };
+  } catch (error) {
+    deps.logWarn(`Durable recovery eligibility for "${contextGraphId}" failed: ${error instanceof Error ? error.message : String(error)}`);
+    return { stop: 'local', refusal: true, eligibilityFailed: true };
+  }
+}
+
 /**
  * The answer for a graph that waits for a sync slot: no slice ran. A caller that
  * reads results per peer finds the deferral on the first peer it offered.
@@ -163,6 +178,11 @@ export class DurableRecoveryRunner {
 
   private readonly turns: DurableRecoveryTurns;
 
+  /** Calls are numbered, so a slow eligibility read cannot put an older caller's inputs over a newer one's. */
+  private lastCall = 0;
+
+  private readonly retryCalls = new Map<string, number>();
+
   constructor(options: { readonly turns?: DurableRecoveryTurns } = {}) {
     this.turns = options.turns ?? new DurableRecoveryTurns();
   }
@@ -174,8 +194,9 @@ export class DurableRecoveryRunner {
   }): Promise<DurableRecoveryExecution> {
     const { contextGraphId, dependencies } = input;
     const retry: DurableRecoveryRetry = {
-      // One macrotask later, so that the coordinator no longer lists the refused owner this retry follows.
-      run: () => setImmediate(() => {
+      run: () => queueMicrotask(() => {
+        // Ownership is already released. A microtask bounds the stack when skipped graphs
+        // immediately hand their turn to the next waiter, without a macrotask delay.
         // An unsubscribed graph is not retried: its turn ends here and it leaves the line.
         if (dependencies.inRecoveryScope?.() === false) {
           this.turns.roundEnded(contextGraphId);
@@ -187,23 +208,29 @@ export class DurableRecoveryRunner {
       }),
       admissible: () => dependencies.admissionAvailable?.() ?? true,
     };
+    const call = ++this.lastCall;
     if (this.turns.isDeferred(contextGraphId)) {
-      // The graph waits for a sync slot and the runner retries it: answer at once, without a round.
-      this.turns.setRetry(contextGraphId, retry);
-      return Promise.resolve(deferredExecution(input.options));
+      // Waiting for capacity is not a lease on the graph. Leave the
+      // queued owner intact if today's caller no longer needs the lane.
+      return graphStop(contextGraphId, dependencies).then(stop => {
+        if (stop) return {
+          outcome: 'no-progress' as const, result: skippedDurableSync(stop.refusal),
+          ...(stop.eligibilityFailed ? { eligibilityFailed: true as const } : {}),
+          peerResults: [], slices: 0, safeOffset: 0,
+        };
+        // The retry may have acquired the slot during the eligibility read.
+        if (!this.turns.isDeferred(contextGraphId)) return this.run(input);
+        if (call > (this.retryCalls.get(contextGraphId) ?? 0)) {
+          this.retryCalls.set(contextGraphId, call);
+          this.turns.setRetry(contextGraphId, retry);
+        }
+        return deferredExecution(input.options);
+      });
     }
     return this.coordinator.join({
       contextGraphId,
-      runOwner: (owner) => {
-        // A round hands its turn on when it settles its result, so nothing can be woken in between.
-        let ended = false;
-        const endRound = () => {
-          if (ended) return;
-          ended = true;
-          this.turns.roundEnded(contextGraphId);
-        };
-        return this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry, endRound).finally(endRound);
-      },
+      runOwner: owner => this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry),
+      onOwnerSettled: () => this.turns.roundEnded(contextGraphId),
     });
   }
 
@@ -238,7 +265,6 @@ export class DurableRecoveryRunner {
     owner: DurableRecoveryOwnerControl,
     deps: DurableRecoveryRunnerDependencies,
     retry: DurableRecoveryRetry,
-    endRound: () => void,
   ): Promise<DurableRecoveryExecution> {
     const progressTotals = createProgressTotals();
     const attemptedWithoutProgress = new Set<string>();
@@ -269,9 +295,12 @@ export class DurableRecoveryRunner {
     };
 
     const finish = (
-      outcome: DurableRecoveryExecutionOutcome,
+      exit: DurableRecoveryExecutionOutcome | LocalStop,
     ): DurableRecoveryExecution => {
-      endRound();
+      const local = typeof exit === 'string' ? undefined : exit;
+      const outcome = typeof exit === 'string' ? exit : 'no-progress';
+      const interrupted = local?.eligibilityFailed ? { eligibilityFailed: true as const } : {};
+      owner.settle();
       for (const continuation of metaContinuations.values()) {
         if (continuation.state) {
           deleteSyncPageCheckpoint(deps.checkpointStore, continuation.state.checkpointKey);
@@ -296,10 +325,13 @@ export class DurableRecoveryRunner {
       if (outcome === 'deferred') diagnostics = deferred(diagnostics);
       return {
         outcome,
-        result: { ...diagnostics, complete: outcome === 'terminal' },
+        // An ineligible continuation cannot erase evidence from slices that ran.
+        ...interrupted,
+        result: local && !slices ? skippedDurableSync(local.refusal)
+          : { ...diagnostics, ...interrupted, complete: outcome === 'terminal' },
         peerResults: peers.map(({ peerId, diagnostics }) => ({ peerId,
           result: { ...(outcome === 'deferred' && peerId === lastPeerId ? deferred(diagnostics) : diagnostics),
-            complete: outcome === 'terminal' && peerId === lastPeerId } })),
+            ...interrupted, complete: outcome === 'terminal' && peerId === lastPeerId } })),
         slices,
         ...(lastPeerId ? { peerId: lastPeerId } : {}),
         ...(owner.manifestDigest ? { manifestDigest: owner.manifestDigest } : {}),
@@ -443,8 +475,8 @@ export class DurableRecoveryRunner {
       const result = round.result;
       if (round.admission === 'local-admission-deferred') return deferredAction(recoveryActionDiagnostics(result));
       const after = deps.checkpointStore.get(checkpointKey);
-      resume.recordSlice({ peerId: action.peerId, checkpointKey, before, after,
-        rejectedOffset: round.decision.rejectedResumeOffset, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
+      resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
+        rejection: round.decision.resumeRejection, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
       const manifestDigest = after?.manifestDigest ?? before?.manifestDigest;
       const checkpointOffset = after?.offset ?? before?.offset ?? 0;
       if (manifestDigest && manifestDigest !== owner.manifestDigest) {
@@ -518,22 +550,25 @@ export class DurableRecoveryRunner {
       }
     };
 
+    // Discovery may await connections and admission. Check before those effects,
+    // then revalidate immediately before dispatch. Exact actions keep their own policy.
+    const selectAction = async (): Promise<DurableRecoveryAction | Stop> => {
+      const exact = fetchPolicy.nextExact();
+      if (exact) return exact;
+      const beforeDiscovery = await graphStop(contextGraphId, deps);
+      if (beforeDiscovery) return beforeDiscovery;
+      const ranked = await discoverRankedCandidates();
+      const candidate = ranked.find(({ peerId }) => !attemptedWithoutProgress.has(peerId));
+      if (!candidate) return { stop: ranked.length && ranked.every(({ peerId }) => incompatiblePeers.has(peerId))
+        ? 'incompatible' : 'no-progress' };
+      return await graphStop(contextGraphId, deps) ?? { kind: 'graph-round', peerId: candidate.peerId };
+    };
+
     for (;;) {
-      if (!deps.isRunning()) return finish('no-progress');
-
-      // Exact batches are actions of this same owner loop; their order is retained
-      // across admission releases without a nested execution/bookkeeping loop.
-      let action: DurableRecoveryAction | undefined = fetchPolicy.nextExact();
-      if (!action) {
-        const rankedCandidates = await discoverRankedCandidates();
-        const candidate = rankedCandidates.find(({ peerId }) => !attemptedWithoutProgress.has(peerId));
-        if (!candidate) {
-          return finish(rankedCandidates.length > 0
-            && rankedCandidates.every(({ peerId }) => incompatiblePeers.has(peerId)) ? 'incompatible' : 'no-progress');
-        }
-        action = { kind: 'graph-round', peerId: candidate.peerId };
-      }
-
+      if (!deps.isRunning()) return finish({ stop: 'local', refusal: true });
+      const action = await selectAction();
+      if ('stop' in action) return finish(action.stop === 'local' ? action : action.stop);
+      if (!deps.isRunning()) return finish({ stop: 'local', refusal: true });
       slices += 1;
       lastPeerId = action.peerId;
       this.turns.sliceStarting(contextGraphId);

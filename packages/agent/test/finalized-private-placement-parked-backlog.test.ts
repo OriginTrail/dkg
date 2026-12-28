@@ -4,24 +4,14 @@
  * between two awaits, and hands the event loop back every few milliseconds of work. It keeps
  * every durable obligation, lane reset and capacity rule it had.
  */
+import { admittedPlacement } from './support/admitted-placement.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOperationContext, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
-
 import { CatalogPlacementTimingV1 } from '../src/internal/catalog-placement-timing.js';
 import { FinalizedPrivatePlacementOwnerV1 } from '../src/internal/finalized-private-placement-owner.js';
 import { FullCatalogParkingV1 } from '../src/internal/full-catalog-parking.js';
 import type { PrivatePlacementFailureStateV1 } from '../src/rfc64/private-placement-failure-state-v1.js';
-import {
-  BACKLOG_GRAPH,
-  backlogV1,
-  catalogScopeDigestV1,
-  ctx,
-  parkedBacklogNodeV1,
-  scopeBaseV1,
-  v1MarkerV1,
-  v2MarkerV1,
-  type Marker,
-} from './support/parked-private-backlog-fixture.js';
+import { BACKLOG_GRAPH, backlogV1, catalogScopeDigestV1, ctx, parkedBacklogNodeV1, scopeBaseV1, v1MarkerV1, v2MarkerV1, type Marker } from './support/parked-private-backlog-fixture.js';
 
 const owners: Array<{ close(): Promise<void> }> = [];
 afterEach(async () => { await Promise.all(owners.splice(0).map((owner) => owner.close())); });
@@ -228,7 +218,7 @@ describe('a pass that hands the event loop back between markers', () => {
       // The lane moves to era 2 after its first read: a transition while the pass is between turns.
       readFinalizedPlacementAuthority: (contextGraphId) => ({ status: 'active', lane: { kind: 'private',
         acceptsFinalizedVmRepair: true, scopeBase: scopeBaseV1(contextGraphId as ContextGraphIdV1, ++reads === 1 ? '1' : '2') } }),
-      repairFinalizedPrivatePlacement: async () => { throw new Error('the catalog is unreachable'); },
+      repairFinalizedPrivatePlacement: admittedPlacement(async () => { throw new Error('the catalog is unreachable'); }),
       readPrivateFailure: (repair) => {
         // The tenth marker's history read outlasts a slice, so the pass yields after it.
         if (repair === markers[9] && !slowed) {
@@ -243,10 +233,9 @@ describe('a pass that hands the event loop back between markers', () => {
         for (const entry of entries) failures.set(entry.repair.kaUal, entry.state);
       },
       warn: () => {},
-    }, { retryIntervalMs: 0, timing: () => timing, fullCatalogs: new FullCatalogParkingV1({ warn: () => {} }),
-      ctx: createOperationContext('system') });
+    }, { accepting: () => true, timing: () => timing, fullCatalogs: new FullCatalogParkingV1({ warn: () => {} }) }, () => 0);
     owners.push(owner);
-    owner.requestPass();
+    owner.refresh(createOperationContext('system'), 0);
     await owner.whenIdle();
     // The first slice kept its one read; the read after the turn saw era 2 and reset all 100 at once.
     expect(reads).toBeGreaterThanOrEqual(2);

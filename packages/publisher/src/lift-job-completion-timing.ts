@@ -37,7 +37,7 @@ const MAX_TRACKED_JOBS = 512;
  * - `detached`: the executor was detached at RPC acceptance; recovery wrote the terminal record.
  * - `held-failed`: the record was finalized from a held failed job, under the claim lock.
  * - `interrupted`: recovery finalized a live record no executor in this process owned (a restart,
- *   or an ambiguous post-broadcast failure).
+ *   an ambiguous post-broadcast failure, or an inline publish whose local work was incomplete).
  */
 export type LiftJobCompletionPath = 'inline' | 'detached' | 'held-failed' | 'interrupted';
 

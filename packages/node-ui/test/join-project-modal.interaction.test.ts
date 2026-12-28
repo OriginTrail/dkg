@@ -4,6 +4,8 @@ import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 const {
   fetchContextGraphsMock,
   subscribeToContextGraphMock,
@@ -192,7 +194,7 @@ describe('JoinProjectModal public subscription interaction', () => {
   it('makes restart-durable synchronization an explicit public-graph choice', async () => {
     const { container } = await renderModal('open-project');
     const keepSynced = container.querySelector(
-      'input[aria-label="Keep this Context Graph synchronized after restart"]',
+      'input[aria-label="Keep this context graph synchronized after restart"]',
     ) as HTMLInputElement;
     expect(keepSynced.checked).toBe(false);
 

@@ -4,8 +4,10 @@ import * as core from '@origintrail-official/dkg-core';
 import { DKGEvent, TypedEventBus } from '@origintrail-official/dkg-core';
 import type { DashboardDB } from '@origintrail-official/dkg-node-ui';
 import {
+  PRIVATE_EMPTY_VM_HURRY_GAP_MS,
   PRIVATE_EMPTY_VM_REPEAT_DELAYS_MS,
   PRIVATE_EMPTY_VM_REPEAT_WINDOW_MS,
+  privateEmptyVmRepeatProgress,
   privateEmptyVmRepeatTimers,
 } from '../src/context-graph-empty-vm-repeat.js';
 import {
@@ -26,8 +28,8 @@ const INSPECTION = {
   authority: CANDIDATE,
 } as const;
 
-type ProofAnswer = { proven: true } | { proven: false; retryable?: boolean; final?: boolean; stage?: string };
-const TRY_LATER: ProofAnswer = { proven: false, stage: 'finalized-zero-proof-false' };
+type ProofAnswer = { proven: true } | { proven: false; retry: 'soon' | 'later' | 'never'; stage?: string };
+const TRY_LATER: ProofAnswer = { proven: false, retry: 'later', stage: 'finalized-zero-proof-false' };
 
 /** A member's node as the settlement sees it: subscribed, unsynced, with a scripted proof. */
 function memberNode(answer: (attempt: number, signal?: AbortSignal) => ProofAnswer | Promise<ProofAnswer> = () => TRY_LATER) {
@@ -148,7 +150,7 @@ describe('the repeat of the empty-VM proof', () => {
     let metadataArrived = false;
     const node = memberNode(() => (metadataArrived
       ? { proven: true }
-      : { proven: false, stage: 'finalized-zero-proof-false' }));
+      : { proven: false, retry: 'later', stage: 'finalized-zero-proof-false' }));
     expect(await node.settleAfterJoin()).toBe(false);
     await fireRepeat();
     expect(node.subscription().synced).toBe(false);
@@ -163,7 +165,7 @@ describe('the repeat of the empty-VM proof', () => {
   });
 
   it('makes one pass per repeat, leaving a transient answer to its schedule', async () => {
-    const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, retryable: true, stage: 'proof-error:TimeoutError' }));
+    const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, retry: 'soon', stage: 'proof-error:TimeoutError' }));
     await node.settleAfterJoin();
 
     await fireRepeat();
@@ -207,7 +209,7 @@ describe('the repeat of the empty-VM proof', () => {
   });
 
   it('ends on an attempt that answers finally', async () => {
-    const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, final: true, stage: 'finalized-not-empty' }));
+    const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, retry: 'never', stage: 'finalized-not-empty' }));
     await node.settleAfterJoin();
 
     await fireRepeat();
@@ -304,7 +306,7 @@ describe('the repeat of the empty-VM proof', () => {
   it('does not take one caller\'s final answer as another\'s schedule', async () => {
     const denied = `0x${'33'.repeat(20)}`;
     const node = memberNode((attempt) => (node.callers[attempt - 1] === denied
-      ? { proven: false, final: true, stage: 'authority-not-registered-allowed' }
+      ? { proven: false, retry: 'never', stage: 'authority-not-registered-allowed' }
       : TRY_LATER));
     await node.settleAfterJoin();
     await settlePrivateEmptyVmAfterJoinMetadata(node.agent, node.dashboard, GRAPH, denied);
@@ -316,7 +318,7 @@ describe('the repeat of the empty-VM proof', () => {
 
   it.each([
     ['a proven settlement', { proven: true } as ProofAnswer],
-    ['a final answer', { proven: false, final: true, stage: 'not-private' } as ProofAnswer],
+    ['a final answer', { proven: false, retry: 'never', stage: 'not-private' } as ProofAnswer],
   ])('arms nothing after %s', async (_label, answer) => {
     const node = memberNode(() => answer);
     await node.settleAfterJoin();
@@ -367,7 +369,7 @@ describe('the repeat of the empty-VM proof', () => {
   it('arms after a catch-up job whose own proof ended unproven, and logs its end', async () => {
     const node = memberNode();
 
-    await expect(attemptAtCatchup(node, { proven: false, stage: 'indexed-private-authority-absent' })).resolves.toBe('classified');
+    await expect(attemptAtCatchup(node, { proven: false, retry: 'later', stage: 'indexed-private-authority-absent' })).resolves.toBe('classified');
 
     expect(armed.map((repeat) => repeat.delayMs)).toEqual([15_000]);
     expect(settlementLines()).toEqual([
@@ -377,8 +379,8 @@ describe('the repeat of the empty-VM proof', () => {
 
   it.each([
     ['a proven one', { proven: true }, 'vm-ready'],
-    ['a final one', { proven: false, final: true, stage: 'finalized-not-empty' }, 'finalized-not-empty'],
-    ['one that names no stage', { proven: false, final: true }, 'proof-false'],
+    ['a final one', { proven: false, retry: 'never', stage: 'finalized-not-empty' }, 'finalized-not-empty'],
+    ['one that names no stage', { proven: false, retry: 'never' }, 'proof-false'],
   ])('arms nothing after %s at catch-up', async (_label, completion, stage) => {
     const node = memberNode();
 
@@ -391,7 +393,7 @@ describe('the repeat of the empty-VM proof', () => {
   it('reports a catch-up attempt that fails to its job, and leaves the graph free for the next', async () => {
     const node = memberNode();
 
-    await expect(attemptAtCatchup(node, { proven: false }, async () => { throw new Error('commit failed'); }))
+    await expect(attemptAtCatchup(node, { proven: false, retry: 'later' }, async () => { throw new Error('commit failed'); }))
       .rejects.toThrow('commit failed');
 
     expect(armed).toEqual([]);
@@ -400,13 +402,205 @@ describe('the repeat of the empty-VM proof', () => {
     expect(node.attempts()).toBe(1);
   });
 
-  describe('one attempt at a time', () => {
-    function pendingProof() {
-      let answerAll!: (answer: ProofAnswer) => void;
-      const pending = new Promise<ProofAnswer>((resolve) => { answerAll = resolve; });
-      return { pending, answerAll };
-    }
+  function pendingProof() {
+    let answerAll!: (answer: ProofAnswer) => void;
+    const pending = new Promise<ProofAnswer>((resolve) => { answerAll = resolve; });
+    return { pending, answerAll };
+  }
 
+  describe('while a write waits for the graph', () => {
+    let now: number;
+    beforeEach(() => {
+      now = 1_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+    });
+    const delays = () => armed.map((repeat) => repeat.delayMs);
+
+    it('reports the graph as being caught up while an attempt runs or a repeat is armed, and no longer', async () => {
+      const first = pendingProof();
+      const second = pendingProof();
+      const node = memberNode((attempt) => (attempt === 1 ? first.pending : second.pending));
+      const progress = privateEmptyVmRepeatProgress(node.agent);
+      expect(progress.catchingUp(GRAPH)).toBe(false);
+
+      const settling = node.settleAfterJoin();
+      expect(progress.catchingUp(GRAPH)).toBe(true);
+      first.answerAll(TRY_LATER);
+      await settling;
+      expect(delays()).toEqual([15_000]);
+      expect(progress.catchingUp(GRAPH)).toBe(true);
+      expect(progress.catchingUp('another-graph')).toBe(false);
+
+      await fireRepeat();
+      expect(armed).toEqual([]);
+      expect(progress.catchingUp(GRAPH)).toBe(true);
+      second.answerAll({ proven: false, retry: 'never', stage: 'finalized-not-empty' });
+      await settled();
+
+      expect(progress.catchingUp(GRAPH)).toBe(false);
+      // A private graph: nobody is told it is known here on the strength of this.
+      expect(progress.admittedPublic).toBeUndefined();
+    });
+
+    it('makes one extra attempt per armed repeat, not right after the last attempt, and leaves the repeat its time', async () => {
+      const node = memberNode();
+      const progress = privateEmptyVmRepeatProgress(node.agent);
+      await node.settleAfterJoin();
+
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS - 1;
+      progress.hurry!(GRAPH);
+      progress.hurry!('another-graph');
+      await settled();
+      expect(node.attempts()).toBe(1);
+
+      now += 1;
+      for (let poll = 0; poll < 5; poll += 1) progress.hurry!(GRAPH);
+      await settled();
+      expect(node.attempts()).toBe(2);
+      expect(delays()).toEqual([15_000 - PRIVATE_EMPTY_VM_HURRY_GAP_MS]);
+
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      progress.hurry!(GRAPH);
+      await settled();
+      expect(node.attempts()).toBe(2);
+
+      // The repeat itself, and the next one gets an extra attempt of its own.
+      await fireRepeat();
+      expect(node.attempts()).toBe(3);
+      expect(delays()).toEqual([30_000]);
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      progress.hurry!(GRAPH);
+      await settled();
+      expect(node.attempts()).toBe(4);
+      expect(delays()).toEqual([30_000 - PRIVATE_EMPTY_VM_HURRY_GAP_MS]);
+    });
+
+    it('at most doubles the attempts, however long writes keep asking, and uses up no repeat', async () => {
+      const node = memberNode();
+      const progress = privateEmptyVmRepeatProgress(node.agent);
+      const startedAt = now;
+      await node.settleAfterJoin();
+
+      const firedAt: number[] = [];
+      while (armed.length > 0) {
+        const dueAt = now + armed[0]!.delayMs;
+        while (now + 1_000 < dueAt) {
+          now += 1_000;
+          progress.hurry!(GRAPH);
+          await settled();
+        }
+        now = dueAt;
+        await fireRepeat();
+        firedAt.push(now - startedAt);
+      }
+
+      expect(firedAt).toEqual([15_000, 45_000, 105_000, 225_000, 525_000, 825_000, 1_125_000, 1_425_000, 1_725_000]);
+      expect(node.attempts()).toBe(1 + 2 * PRIVATE_EMPTY_VM_REPEAT_DELAYS_MS.length);
+      expect(progress.catchingUp(GRAPH)).toBe(false);
+    });
+
+    it('keeps the gap after an extra attempt that outlasted the repeat it was made beside', async () => {
+      const { pending, answerAll } = pendingProof();
+      const node = memberNode((attempt) => (attempt === 2 ? pending : TRY_LATER));
+      await node.settleAfterJoin();
+      now += 10_000;
+      privateEmptyVmRepeatProgress(node.agent).hurry!(GRAPH);
+      await settled();
+      expect(armed).toEqual([]);
+
+      now += 20_000;
+      answerAll(TRY_LATER);
+      await settled();
+
+      expect(delays()).toEqual([PRIVATE_EMPTY_VM_HURRY_GAP_MS]);
+    });
+
+    it('starts nothing beside an attempt of another settlement, and counts the gap from its end', async () => {
+      const { pending, answerAll } = pendingProof();
+      const node = memberNode((attempt) => (attempt === 2 ? pending : TRY_LATER));
+      const progress = privateEmptyVmRepeatProgress(node.agent);
+      await node.settleAfterJoin();
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      const other = settlePrivateEmptyVmAfterJoinMetadata(node.agent, node.dashboard, GRAPH, `0x${'22'.repeat(20)}`);
+      await settled();
+
+      progress.hurry!(GRAPH);
+      expect(delays()).toEqual([15_000]);
+      answerAll(TRY_LATER);
+      await other;
+      progress.hurry!(GRAPH);
+      await settled();
+      expect(node.attempts()).toBe(2);
+
+      // Both callers have a repeat armed: a write starts one attempt, then the other a gap later.
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      progress.hurry!(GRAPH);
+      await settled();
+      expect(node.attempts()).toBe(3);
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      progress.hurry!(GRAPH);
+      await settled();
+      expect(node.attempts()).toBe(4);
+      expect(new Set(node.callers.slice(2)).size).toBe(2);
+    });
+
+    it('does not lose an authority accepted while the extra attempt runs', async () => {
+      const { pending, answerAll } = pendingProof();
+      const node = memberNode((attempt) => (attempt === 2 ? pending : attempt === 1 ? TRY_LATER : { proven: true }));
+      registerJoinMetadataEmptyVmSettlement({ agent: node.agent, dashboard: node.dashboard, log: () => {} });
+      await node.settleAfterJoin();
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      privateEmptyVmRepeatProgress(node.agent).hurry!(GRAPH);
+      await settled();
+
+      node.agent.eventBus.emit(DKGEvent.CATALOG_READINESS_CHECK_REQUESTED, { contextGraphId: GRAPH });
+      answerAll(TRY_LATER);
+      await settled();
+
+      expect(node.attempts()).toBe(3);
+      expect(node.subscription().synced).toBe(true);
+      expect(armed).toEqual([]);
+    });
+
+    it('keeps the repeats when the extra attempt fails, and makes no second one for the same repeat', async () => {
+      const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const node = memberNode((attempt) => {
+        if (attempt === 2) throw new Error('commit failed');
+        return TRY_LATER;
+      });
+      const progress = privateEmptyVmRepeatProgress(node.agent);
+      await node.settleAfterJoin();
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      progress.hurry!(GRAPH);
+      await settled();
+
+      expect(warned.mock.calls.at(-1)?.[0]).toMatch(/repeat for "approved-private-graph" failed: commit failed/);
+      expect(delays()).toEqual([15_000 - PRIVATE_EMPTY_VM_HURRY_GAP_MS]);
+      expect(progress.catchingUp(GRAPH)).toBe(true);
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      progress.hurry!(GRAPH);
+      await settled();
+      expect(node.attempts()).toBe(2);
+
+      await fireRepeat();
+      expect(node.attempts()).toBe(3);
+      expect(delays()).toEqual([30_000]);
+    });
+
+    it('ends for good when the extra attempt gets a final answer', async () => {
+      const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, retry: 'never', stage: 'authority-denied' }));
+      const progress = privateEmptyVmRepeatProgress(node.agent);
+      await node.settleAfterJoin();
+      now += PRIVATE_EMPTY_VM_HURRY_GAP_MS;
+      progress.hurry!(GRAPH);
+      await settled();
+
+      expect(armed).toEqual([]);
+      expect(progress.catchingUp(GRAPH)).toBe(false);
+    });
+  });
+
+  describe('one attempt at a time', () => {
     it('joins a subscribe, join metadata and a repeat onto the attempt already running', async () => {
       const { pending, answerAll } = pendingProof();
       let running = 0;
@@ -446,7 +640,7 @@ describe('the repeat of the empty-VM proof', () => {
       const first = node.settleAfterJoin();
       const second = node.settleAtSubscribe();
       await settled();
-      answerAll({ proven: false, stage: 'finalized-zero-proof-false' });
+      answerAll({ proven: false, retry: 'later', stage: 'finalized-zero-proof-false' });
       await Promise.all([first, second]);
 
       expect(settlementLines()).toEqual([
@@ -468,7 +662,7 @@ describe('the repeat of the empty-VM proof', () => {
         await settled();
         expect(node.attempts()).toBe(1);
 
-        answerAll({ proven: false, final: true, stage: 'authority-denied' });
+        answerAll({ proven: false, retry: 'never', stage: 'authority-denied' });
 
         await expect(denied).resolves.toBe(false);
         await expect(other).resolves.toBe(true);
@@ -610,7 +804,7 @@ describe('the repeat of the empty-VM proof', () => {
       await settled();
       const attempt = vi.fn(async () => 'classified');
 
-      const atCatchup = attemptAtCatchup(node, { proven: false, stage: 'finalized-zero-proof-false' }, attempt);
+      const atCatchup = attemptAtCatchup(node, { proven: false, retry: 'later', stage: 'finalized-zero-proof-false' }, attempt);
       await settled();
       expect(attempt).not.toHaveBeenCalled();
 
@@ -735,7 +929,7 @@ describe('the repeat of the empty-VM proof', () => {
         const deadline = AbortSignal.timeout(40);
         return { signal: deadline, deadline, release: () => {} };
       });
-      const node = memberNode(() => ({ proven: false, retryable: true, stage: 'metadata-not-yet-confirmed' }));
+      const node = memberNode(() => ({ proven: false, retry: 'soon', stage: 'metadata-not-yet-confirmed' }));
 
       await node.settleAtSubscribe();
 

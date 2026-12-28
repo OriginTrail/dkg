@@ -25,6 +25,7 @@
     "test/finalized-private-placement-key.test.ts",
     "test/confirmed-catalog-obligation-recovery.test.ts",
     "test/rfc64-unpublished-catalog-revision.test.ts",
-    "test/catalog-asset-vm-boundary.test.ts"
+    "test/catalog-asset-vm-boundary.test.ts",
+    "test/offline-author-catchup.test.ts"
   ]
 }

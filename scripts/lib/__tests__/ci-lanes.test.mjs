@@ -69,7 +69,7 @@ test('emitted agent deadlines cover both inventories when policy counts and lane
     fs.writeFileSync(path.join(root, 'scripts/ci/agent-shard-policy.json'), JSON.stringify(policy));
     const env = { ...process.env }; delete env.GITHUB_OUTPUT;
     const matrices = JSON.parse(execFileSync(process.execPath, [path.join(root, 'scripts/ci/emit-test-matrices.mjs')], { env, encoding: 'utf8' }));
-    const expected = policy.lanes.flatMap(lane => lane.shards.map(() => 12));
+    const expected = policy.lanes.flatMap(lane => lane.shards.map(() => 20));
     assert.deepEqual(matrices['tornado-agent'].include.map(row => row.timeoutMinutes), expected);
     for (const [job, { include }] of Object.entries(matrices)) {
       if (job !== 'tornado-agent') assert.ok(include.every(row => row.timeoutMinutes === undefined), job);
@@ -99,7 +99,7 @@ test('bounded supporting execution finishes every lane after failures and except
   } });
   assert.equal(status, 1);
   assert.equal(peak, 3);
-  assert.deepEqual(finished.sort(), Object.keys(COVERAGE_JOBS['kosava-supporting']).sort());
+  assert.deepEqual(finished.sort(), [...ciJobRow('kosava-supporting', 0).packages].sort());
   assert.equal(await runVitestLanes('bura-supporting', 3, { execute: async () => 0 }), 0);
   await assert.rejects(runVitestLanes('tornado-agent'), /unsharded/);
   await assert.rejects(runVitestLanes('kosava-supporting', 0), /concurrency/);

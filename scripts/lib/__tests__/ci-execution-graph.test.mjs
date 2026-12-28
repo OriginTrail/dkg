@@ -49,10 +49,11 @@ test('a step runs in its working directory, its job default or its workflow defa
   assert.deepEqual(files(`defaults:\n  run:\n    working-directory: packages/cli\n${job(prerequisites)}`), cli);
   assert.deepEqual(files(job(prerequisites)), [], 'the repository root has no scripts/build-prerequisites.mjs');
   const helpers = 'run: node ../../scripts/devnet-publish-helpers.sh';
-  assert.deepEqual(files(job(`${helpers}\n        working-directory: packages/cli`)), ['scripts/devnet-publish-helpers.sh']);
+  assert.deepEqual(files(job(`${helpers}\n        working-directory: packages/cli`)), ['scripts/devnet-publish-helpers.sh', 'scripts/lib/devnet-ka-publish.mjs']);
   // The file carries the job's lane like any other the job runs.
   const seeds = laneSeeds({ workflows: [['ci.yml', job(`${helpers}\n        working-directory: packages/cli`)]], workspaceCode: false });
   assert.equal(seeds.get('scripts/devnet-publish-helpers.sh')?.has('bura_cli'), true);
+  assert.equal(seeds.get('scripts/lib/devnet-ka-publish.mjs')?.has('bura_cli'), true);
   // A directory the graph cannot resolve statically fails instead of guessing.
   assert.throws(() => workflowExecution(job('run: pnpm test\n        working-directory: ${{ matrix.package }}')), /cannot resolve/);
 

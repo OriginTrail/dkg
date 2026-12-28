@@ -7,7 +7,7 @@ export interface ActiveLiftJobClaimTransitionBoundary {
 
 export interface LiftJobRecoveryTransitionScope {
   commitRecoveryReset(reset: LiftJobAccepted): Promise<LiftJobAccepted>;
-  commitProofFailure(failed: LiftJob): Promise<LiftJob>;
+  commitProofFailure(failed: LiftJob, failureDetail?: string): Promise<LiftJob>;
   commitProofFinalization(
     finalize: () => Promise<LiftJob | null>,
   ): Promise<LiftJob | null>;
@@ -16,7 +16,7 @@ export interface LiftJobRecoveryTransitionScope {
 }
 
 export interface LiftJobTransitionScope extends LiftJobRecoveryTransitionScope {
-  commit(next: LiftJob, kind: JournalKind): Promise<LiftJob>;
+  commit(next: LiftJob, kind: JournalKind, failureDetail?: string): Promise<LiftJob>;
   commitProofInclusion(included: LiftJob): Promise<LiftJob>;
 }
 

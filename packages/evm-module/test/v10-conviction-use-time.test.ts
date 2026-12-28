@@ -1,5 +1,5 @@
-// Conviction Accounts pay at use time (OT-RFC-27, PublishingConviction 10.2.0,
-// ServiceSubscriptions 1.2.0): a payment is booked when it is made, into its
+// Conviction Accounts pay at use time (OT-RFC-27, PublishingConviction 10.3.0,
+// ServiceSubscriptions 1.3.0): a payment is booked when it is made, into its
 // category's pool, in the epochs where the work it pays for is counted.
 //
 // Covered, on the real account stack with ServiceSubscriptions registered and
@@ -9,8 +9,9 @@
 //   - a subscription's cost is booked in QueryInferenceStorage under the
 //     subscription's epoch, funded now or ahead, with nothing in the staker pool;
 //   - an account that 10.0.8 or 10.1.0 scheduled publishes exactly as before
-//     (a allowance gate, its top-up overflow forward over the lock) and is
-//     refused services;
+//     (a allowance gate, its top-up overflow forward over the lock) and, with
+//     the cap on base service spending at 0, pays for services from its top-up
+//     buffer alone;
 //   - a publish and a service spend in one window share its allowance, and the
 //     window books only what neither spent;
 //   - a top-up books the windows that have closed, as every touch does;
@@ -68,7 +69,7 @@ async function deployFixture() {
   return { ...stack, QIS, SSS, SS, Harness };
 }
 
-describe('@integration Conviction Accounts pay at use time (PublishingConviction 10.2.0)', function () {
+describe('@integration Conviction Accounts pay at use time (PublishingConviction 10.3.0)', function () {
   let accounts: SignerWithAddress[];
   let Token: Token;
   let ChronosContract: Chronos;
@@ -236,7 +237,7 @@ describe('@integration Conviction Accounts pay at use time (PublishingConviction
   // Scheduled accounts
   // -------------------------------------------------------------------------
 
-  it('an account that 10.0.8 or 10.1.0 scheduled publishes exactly as before, and is refused services', async () => {
+  it('an account that 10.0.8 or 10.1.0 scheduled publishes exactly as before, and pays for services from its top-up buffer alone while the cap is 0', async () => {
     const { accountId } = await createAccount();
     await Harness.scheduleInFull(accountId);
     expect((await PCS.getAccount(accountId)).lastSettledWindow).to.equal(lock);
@@ -260,11 +261,21 @@ describe('@integration Conviction Accounts pay at use time (PublishingConviction
       prorateActiveSink(overflow, e0, lock, epLen, await timeLeftAt(ts)).map((r) => [r.start, r.end, r.amount]),
     );
     expect(await PCS.topUpBalance(accountId)).to.equal(1_000n * TRAC - overflow);
+    expect(await PCS.windowSpent(accountId, 0n)).to.equal(B);
 
-    // Services: the opt-in is refused, and so is a spend.
-    await expect(SS.connect(owner).setServiceSpending(accountId, true))
-      .to.be.revertedWithCustomError(SS, 'EmissionAlreadyScheduled')
-      .withArgs(accountId);
+    // Services: the owner opts in, and a subscription's cost comes from the
+    // top-up buffer alone, booked under its epoch, with the window as it was.
+    await openForServices(accountId);
+    const e1 = await epochNow();
+    const funded = await fund(accountId, 100n * TRAC);
+    const serviceCost = costOf(100n * TRAC, BPS);
+    expect(await credits(funded)).to.have.length(0);
+    const [covered] = await eventsOf(funded, PC, 'ServiceCostCovered');
+    expect([covered.cost, covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([serviceCost, 0n, serviceCost]);
+    expect(await QIS.accountFunding(e1)).to.equal(serviceCost);
+    expect(await PCS.windowSpent(accountId, 0n)).to.equal(B);
+    const tail = 1_000n * TRAC - overflow - serviceCost;
+    expect(await PCS.topUpBalance(accountId)).to.equal(tail);
 
     // Windows later, settle books nothing; at expiry only the top-up tail.
     await time.increase(3n * epLen);
@@ -273,17 +284,26 @@ describe('@integration Conviction Accounts pay at use time (PublishingConviction
     const final = (await (await PC.settle(accountId)).wait())!;
     expect(await eventsOf(final, PC, 'EmissionScheduled')).to.have.length(0);
     const [swept] = await eventsOf(final, PC, 'AccountFinalSwept');
-    expect(swept.topUpSwept).to.equal(1_000n * TRAC - overflow);
+    expect(swept.topUpSwept).to.equal(tail);
   });
 
-  it('an account scheduled in full after it opted in has its spends refused through ServiceSubscriptions, with nothing spent', async () => {
+  it('an account scheduled in full after it opted in spends its top-up buffer alone through ServiceSubscriptions while the cap is 0; with no buffer its spend is refused, with nothing spent', async () => {
     const { accountId } = await createAccount();
     await openForServices(accountId);
     await Harness.scheduleInFull(accountId);
-    await expect(SS.connect(buyer).fundFromAccount(requestOf(accountId, await epochNow())))
-      .to.be.revertedWithCustomError(PC, 'EmissionAlreadyScheduled')
-      .withArgs(accountId);
+    const e0 = await epochNow();
+    const cost = costOf(10n * TRAC, BPS);
+    await expect(SS.connect(buyer).fundFromAccount(requestOf(accountId, e0)))
+      .to.be.revertedWithCustomError(PC, 'InsufficientAllowance')
+      .withArgs(accountId, e0, cost, 0n);
     expect(await PCS.windowSpent(accountId, 0n)).to.equal(0n);
+    expect(await QIS.accountFunding(e0)).to.equal(0n);
+
+    await topUp(accountId, 10n * TRAC);
+    await fund(accountId, 10n * TRAC);
+    expect(await PCS.windowSpent(accountId, 0n)).to.equal(0n);
+    expect(await PCS.topUpBalance(accountId)).to.equal(10n * TRAC - cost);
+    expect(await QIS.accountFunding(e0)).to.equal(cost);
   });
 
   // -------------------------------------------------------------------------

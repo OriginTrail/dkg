@@ -84,16 +84,16 @@ describe('EVM adapter endpoint validation', () => {
 
     const first = withRpcRequestContext(
       { signal: firstController.signal },
-      () => adapter.ensureConfiguredStaticChainIdValidated(provider),
+      () => adapter.validatedRpcEndpoint(provider).providerForRequest(),
     );
-    const second = adapter.ensureConfiguredStaticChainIdValidated(provider);
+    const second = adapter.validatedRpcEndpoint(provider).providerForRequest();
     firstController.abort(firstAbort);
 
     await expect(first).rejects.toBe(firstAbort);
     expect(provider.send).toHaveBeenCalledTimes(1);
     resolveChainId('0x7a69');
-    await expect(second).resolves.toBe(31337n);
-    await expect(adapter.ensureConfiguredStaticChainIdValidated(provider)).resolves.toBe(31337n);
+    await expect(second).resolves.toBe(provider);
+    await expect(adapter.validatedRpcEndpoint(provider).providerForRequest()).resolves.toBe(provider);
     expect(provider.send).toHaveBeenCalledTimes(1);
   });
 
@@ -124,15 +124,15 @@ describe('EVM adapter endpoint validation', () => {
 
     const background = withRpcRequestContext(
       { requestClass: 'background' },
-      () => adapter.ensureConfiguredStaticChainIdValidated(provider),
+      () => adapter.validatedRpcEndpoint(provider).providerForRequest(),
     );
     await backgroundDidStart;
 
     const foreground = withRpcRequestContext(
       { requestClass: 'foreground' },
-      () => adapter.ensureConfiguredStaticChainIdValidated(provider),
+      () => adapter.validatedRpcEndpoint(provider).providerForRequest(),
     );
-    await expect(foreground).resolves.toBe(31337n);
+    await expect(foreground).resolves.toBe(provider);
     expect(provider.send).toHaveBeenCalledTimes(2);
     expect(governor.snapshot()).toMatchObject({
       backgroundAdmitted: 1,
@@ -140,7 +140,7 @@ describe('EVM adapter endpoint validation', () => {
     });
 
     releaseBackground();
-    await expect(background).resolves.toBe(31337n);
+    await expect(background).resolves.toBe(provider);
   });
 
   it('STATIC NETWORK: ordinary reads validate configured chain id once, then avoid steady eth_chainId calls', async () => {

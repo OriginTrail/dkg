@@ -447,8 +447,8 @@ describe('author catalog selected directory paths', () => {
     const fixture = twoLevelFixture(300n);
     const childDescriptor = fixture.root.payload.entries[1];
     const bucketDescriptor = fixture.leaf.payload.entries[0];
-    // The path normalizer's leaf/branch guards sit behind this check, so a
-    // mixed node must already fail here, with the schema code.
+    // The structure check owns the leaf/branch type refinement used by path traversal.
+    // Mixed entries must fail here with the existing schema code.
     expect(() => assertAuthorCatalogDirectoryNodeV1({
       ...fixture.leaf.payload,
       entries: fixture.leaf.payload.entries.map((entry, index) => index === 0

@@ -1,3 +1,4 @@
+import { captureObservedRpcRequest, type ObservedRpcRequest } from './helpers/observed-rpc-request.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -11,10 +12,8 @@ import { isContractViewRetryable } from '../src/rpc-failover-client.js';
 import { RpcRequestGovernorQueueFullError } from '../src/rpc-request-governor.js';
 import { createRpcTimeoutError } from '../src/chain-rpc-transport-error.js';
 import {
-  activeRpcRequestContext,
   withRpcRequestContext,
   waitForActiveRpcRequest,
-  type RpcRequestContext,
   type RpcResponseStallPolicy,
 } from '../src/rpc-request-transport.js';
 
@@ -228,7 +227,7 @@ describe('readFirstProviderWithTransientRetry', () => {
       (provider, effectiveSignal) => {
         attempts.push(provider);
         attemptSignal = effectiveSignal;
-        expect(activeRpcRequestContext()).toMatchObject({
+        expect(captureObservedRpcRequest()).toMatchObject({
           signal: effectiveSignal, requestClass: 'background', admissionPriority: 'authority',
         });
         started.resolve();
@@ -273,8 +272,8 @@ describe('readFirstProviderWithTransientRetry', () => {
       async (provider, signal) => {
         attempts.push(provider);
         primarySignal = signal;
-        policy = activeRpcRequestContext().responseStallPolicy;
-        expect(activeRpcRequestContext().signal).toBe(signal);
+        policy = captureObservedRpcRequest().responseStallPolicy;
+        expect(captureObservedRpcRequest().signal).toBe(signal);
         started.resolve();
         // No raw response has been admitted here. Admission/staged work may
         // legitimately take longer than the per-physical-response stall cap.
@@ -293,7 +292,7 @@ describe('readFirstProviderWithTransientRetry', () => {
     await expect(result).resolves.toBe('paced primary view');
     expect(attempts).toEqual(['primary']);
     expect(primarySignal?.aborted).toBe(true); // Successful endpoint scope is retired too.
-    expect(activeRpcRequestContext().responseStallPolicy).toBeUndefined();
+    expect(captureObservedRpcRequest().responseStallPolicy).toBeUndefined();
   });
 
   it('does not retry a full TIMEOUT and retires its endpoint signal before the next provider', async () => {
@@ -305,7 +304,7 @@ describe('readFirstProviderWithTransientRetry', () => {
       ['primary', 'fallback'],
       async (provider, signal) => {
         attempts.push(provider);
-        expect(activeRpcRequestContext().responseStallPolicy?.timeoutMs).toBe(4_000);
+        expect(captureObservedRpcRequest().responseStallPolicy?.timeoutMs).toBe(4_000);
         if (provider === 'primary') {
           primarySignal = signal;
           throw Object.assign(new Error('admitted physical response stalled'), { code: 'TIMEOUT' });
@@ -347,7 +346,7 @@ describe('readFirstProviderWithTransientRetry', () => {
           return 'fallback view';
         }
         primarySignal = signal;
-        policy = activeRpcRequestContext().responseStallPolicy;
+        policy = captureObservedRpcRequest().responseStallPolicy;
         started.resolve();
         try {
           // Physical timeout dispatch is proved by the transport/settlement
@@ -384,14 +383,14 @@ describe('readFirstProviderWithTransientRetry', () => {
     const caller = new AbortController();
     const onProgress = vi.fn();
     const attempts: string[] = [];
-    const contexts: RpcRequestContext[] = [];
+    const contexts: ObservedRpcRequest[] = [];
     const result = withRpcRequestContext({
       signal: caller.signal, requestClass: 'background', admissionPriority: 'authority', onProgress,
     }, () => readFirstProviderWithTransientRetry(
       ['primary', 'fallback'],
       async (provider, signal) => {
         attempts.push(provider);
-        const context = activeRpcRequestContext();
+        const context = captureObservedRpcRequest();
         contexts.push(context);
         expect(context).toMatchObject({ signal, requestClass: 'background', admissionPriority: 'authority', onProgress });
         expect(context.responseStallPolicy?.timeoutMs).toBe(4_000);
@@ -412,7 +411,7 @@ describe('readFirstProviderWithTransientRetry', () => {
     expect(contexts[1].responseStallPolicy).toBe(contexts[0].responseStallPolicy);
     expect(contexts[0].signal?.aborted).toBe(true);
     expect(caller.signal.aborted).toBe(false);
-    expect(activeRpcRequestContext().responseStallPolicy).toBeUndefined();
+    expect(captureObservedRpcRequest().responseStallPolicy).toBeUndefined();
   });
 
   // No HTTP request is admitted by this deferred callback; physical single-RPC

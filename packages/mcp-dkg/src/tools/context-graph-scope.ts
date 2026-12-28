@@ -1,5 +1,14 @@
 import { contextGraphBelongsToAgent } from '@origintrail-official/dkg-core';
-import type { DkgClient, ProjectRow } from '../client.js';
+import { normalizeContextGraphId, type DkgClient, type ProjectRow } from '../client.js';
+
+/**
+ * The one context graph a value names, normalized; '' when the daemon would read
+ * every graph instead (an empty id, or its unscoped 'all' sentinel).
+ */
+export function concreteContextGraphId(value: string | null | undefined): string {
+  const id = typeof value === 'string' ? normalizeContextGraphId(value) : '';
+  return id === 'all' ? '' : id;
+}
 
 export function contextGraphBelongsToCaller(row: ProjectRow, agentDid?: string): boolean {
   return row.isSystem !== true && contextGraphBelongsToAgent(row, agentDid);

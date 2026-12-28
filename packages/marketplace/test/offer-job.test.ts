@@ -191,13 +191,34 @@ describe('the offer job', () => {
     expect(new Set(offersOf(A).map((o) => o.signedAt)).size).toBe(4);
     expect(offersOf(B)).toHaveLength(1);
 
-    // The next epoch: A's 30 holds now, and the epoch after goes back to the settings' price; B's schedule still holds.
+    // The existing signed schedule prices both of the following epochs. No new offer is needed.
     mock.__advanceEpoch();
     await settle(seller);
-    expect(offersOf(A).at(-1)).toMatchObject({ pricePerUnit: 30n, priceEpoch: epoch + 1, nextPricePerUnit: PRICE });
+    expect(offersOf(A)).toHaveLength(4);
+    expect(offersOf(A).at(-1)).toMatchObject({ pricePerUnit: PRICE, priceEpoch: epoch, nextPricePerUnit: 30n });
     expect(offersOf(B)).toHaveLength(1);
+    mock.__advanceEpoch();
     await settle(seller);
-    expect(assets.published).toHaveLength(6);
+    expect(assets.published).toHaveLength(5);
+  });
+
+  it('publishes the fallback for a one-epoch price when it becomes current', async () => {
+    const seller = sellerWith();
+    await seller.load();
+    await settle(seller);
+    const { epoch } = await chain.getEpochTimes();
+    await seller.setNextPrice(A, 30n, false);
+    await settle(seller);
+    expect(offersOf(A).at(-1)).toMatchObject({ priceEpoch: epoch, pricePerUnit: PRICE, nextPricePerUnit: 30n });
+    mock.__advanceEpoch();
+    await settle(seller);
+    const { price, nextPrice } = await seller.pricesOf(A);
+    expect([price, nextPrice]).toEqual([30n, PRICE]);
+    expect(offersOf(A)).toHaveLength(3);
+    expect(offersOf(A).at(-1)).toMatchObject({ priceEpoch: epoch + 1, pricePerUnit: price, nextPricePerUnit: nextPrice });
+    mock.__advanceEpoch();
+    await settle(seller);
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: PRICE });
   });
 
   it('extends an asset with two epochs or fewer left, and publishes its new last epoch', async () => {
@@ -438,7 +459,7 @@ describe('the offer job', () => {
     await seller.setNextPrice(A, 30n);
     seller.offers!.poke();
     release();
-    await vi.waitFor(() => expect(slow.published.map((p) => p.offer.nextPricePerUnit)).toEqual([undefined, 30n]));
+    await vi.waitFor(() => expect(slow.published.map((p) => p.offer.nextPricePerUnit)).toEqual([undefined, 30n]), { timeout: 10_000 });
     // A run in progress at stop is waited for, and none follows it.
     held = new Promise<void>((resolve) => { release = resolve; });
     publishing = new Promise<void>((resolve) => { entered = resolve; });
@@ -464,7 +485,7 @@ describe('the offer job', () => {
     await seller.load();
     vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     seller.offers!.poke();
-    await vi.waitFor(() => expect(logs).toContainEqual(expect.stringMatching(/offers were not kept: socket hang up/)));
+    await vi.waitFor(() => expect(logs).toContainEqual(expect.stringMatching(/offers were not kept: socket hang up/)), { timeout: 10_000 });
     await mkdir(join(dir, FILE));
     await expect(sellerWith().load()).rejects.toThrow();
   });

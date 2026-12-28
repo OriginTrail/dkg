@@ -47,7 +47,7 @@ describe('classifyAddressesForNat — pure classifier', () => {
     ['RFC1918 192.168 → private', ['/ip4/192.168.1.10/tcp/4001'], 'private'],
     ['RFC1918 10.0 → private', ['/ip4/10.0.0.5/tcp/4001'], 'private'],
     ['RFC1918 172.16 → private', ['/ip4/172.20.0.10/tcp/4001'], 'private'],
-    ['CGNAT 100.64 → private (Tailscale)', ['/ip4/100.99.142.87/tcp/4001'], 'private'],
+    ['CGNAT 100.64 → private (Tailscale)', ['/ip4/100.100.0.10/tcp/4001'], 'private'],
     ['link-local 169.254 → private', ['/ip4/169.254.1.1/tcp/4001'], 'private'],
     ['invalid IPv4 octet → private', ['/ip4/999.1.1.1/tcp/4001'], 'private'],
     ['IPv6 loopback ::1 → private', ['/ip6/::1/tcp/4001'], 'private'],
@@ -68,7 +68,7 @@ describe('classifyAddressesForNat — pure classifier', () => {
     ['mix: private + circuit → private', ['/ip4/192.168.1.5/tcp/4001', '/ip4/8.8.8.8/p2p-circuit'], 'private'],
     [
       'beacon-01 repro: CGNAT-only Tailscale node',
-      ['/ip4/100.99.142.87/tcp/4001/p2p/Qm...'],
+      ['/ip4/100.64.0.10/tcp/4001/p2p/Qm...'],
       'private',
     ],
   ])('%s', (_label, addrs, expected) => {

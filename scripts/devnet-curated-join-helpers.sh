@@ -23,14 +23,20 @@ _devnet_member_api() {
   curl "${args[@]}" "http://127.0.0.1:$(node_port "$node")$path"
 }
 
+# Dial the curator from the member until the member's node has verified it. Just
+# after a start, or under load, that can take a dozen tries, about a minute. The
+# last answer is in DEVNET_CONNECT_ANSWER, for the caller's message.
 devnet_connect_member_to_curator() {
-  local member="$1" curator="$2" curator_addr response i
+  local member="$1" curator="$2" curator_addr body i
+  DEVNET_CONNECT_ANSWER="node $curator has no multiaddr file"
   curator_addr=$(cat "$DEVNET_DIR/node${curator}/multiaddr") || return 1
   [ -n "$curator_addr" ] || return 1
-  for i in 1 2 3; do
-    response=$(_devnet_member_api "$member" POST /api/connect "$(CURATOR_ADDR="$curator_addr" node -e 'console.log(JSON.stringify({multiaddr:process.env.CURATOR_ADDR}))')") || return 1
-    [ "$(devnet_json_field "$response" '.connected')" = "true" ] && return 0
-    sleep 5
+  body=$(CURATOR_ADDR="$curator_addr" node -e 'console.log(JSON.stringify({multiaddr:process.env.CURATOR_ADDR}))') || return 1
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    [ "$i" -eq 1 ] || sleep 5
+    DEVNET_CONNECT_ANSWER=$(_devnet_member_api "$member" POST /api/connect "$body" 2>&1) \
+      || { DEVNET_CONNECT_ANSWER="no answer from node $member: ${DEVNET_CONNECT_ANSWER:-no agent token}"; continue; }
+    [ "$(devnet_json_field "$DEVNET_CONNECT_ANSWER" '.connected')" = "true" ] && return 0
   done
   return 1
 }
@@ -61,6 +67,28 @@ devnet_approve_curated_join() {
   encoded=$(CG_ID="$cg_id" node -e 'console.log(encodeURIComponent(process.env.CG_ID))') || return 1
   body=$(MEMBER_AGENT="$member_agent" node -e 'console.log(JSON.stringify({agentAddress:process.env.MEMBER_AGENT}))') || return 1
   api_call "$curator" POST "/api/context-graph/${encoded}/approve-join" "$body"
+}
+
+# A "pending" answer from request-join can mean that the member's direct send
+# did not complete and its outbox queued the request. The outbox resends it
+# 5 s, 15 s, 30 s and 60 s apart, so wait until the curator holds the request
+# before approving it.
+devnet_wait_curated_join_pending() {
+  local curator="$1" cg_id="$2" member_agent="$3" timeout_s="${4:-120}" encoded requests start
+  encoded=$(CG_ID="$cg_id" node -e 'console.log(encodeURIComponent(process.env.CG_ID))') || return 1
+  start=$(date +%s)
+  while :; do
+    requests=$(api_call "$curator" GET "/api/context-graph/${encoded}/join-requests" 2>/dev/null) || requests=''
+    if MEMBER_AGENT="$member_agent" REQUESTS="$requests" node -e '
+      try {
+        const j=JSON.parse(process.env.REQUESTS);
+        process.exit(Array.isArray(j.requests) && j.requests.some((r)=>
+          typeof r?.agentAddress === "string" && r.agentAddress.toLowerCase() === process.env.MEMBER_AGENT.toLowerCase()) ? 0 : 1);
+      } catch { process.exit(1); }
+    '; then return 0; fi
+    [ $(( $(date +%s) - start )) -lt "$timeout_s" ] || return 1
+    sleep 2
+  done
 }
 
 devnet_wait_curated_member_ready() {

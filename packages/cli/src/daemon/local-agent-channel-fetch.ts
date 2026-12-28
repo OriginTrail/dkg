@@ -36,10 +36,18 @@ function localAgentChannelDispatcher(deadlineMs: number): Dispatcher {
     const undici = requireUndici('undici') as typeof import('undici');
     const timeoutMs = localAgentChannelDispatcherTimeoutMs(deadlineMs);
     dispatcher = new undici.Agent({ headersTimeout: timeoutMs, bodyTimeout: timeoutMs })
-      .compose(refuseBrotliResponses as unknown as Dispatcher.DispatcherComposeInterceptor);
+      .compose(refuseBrotliResponses);
     dispatchers.set(deadlineMs, dispatcher);
   }
   return dispatcher;
+}
+
+/**
+ * The same dispatcher for any other request to the daemon that may run longer
+ * than undici's 300 s timers, such as `dkg store read-graphs check`.
+ */
+export function longRequestDispatcher(deadlineMs: number): Dispatcher {
+  return localAgentChannelDispatcher(deadlineMs);
 }
 
 /**

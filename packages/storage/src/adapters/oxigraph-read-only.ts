@@ -17,6 +17,12 @@ export interface OxigraphStoreOptions {
    * `close()` write nothing, and a file that fails to parse stays in place.
    */
   readOnly?: boolean;
+  /**
+   * Override the background snapshot delay with a fixed number of milliseconds.
+   * By default it adapts to four times the previous snapshot's cost, between
+   * 50 and 5,000 ms. `flush()` and `close()` bypass this delay.
+   */
+  flushDelayMs?: number;
 }
 
 export const OXIGRAPH_STORE_READ_ONLY_CODE = 'DKG_STORE_READ_ONLY';

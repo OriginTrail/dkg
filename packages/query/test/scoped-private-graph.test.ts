@@ -221,6 +221,25 @@ describe('DKGQueryEngine — `_private` graph scope guard (#789 follow-up: EPCIS
     expect(rows.some((row) => row.includes('must-not-leak'))).toBe(false);
   });
 
+  it('admits only the partition of the whole graph, and no asset private graph, with `root-graph`', async () => {
+    const options = { contextGraphId: CG, includePrivate: 'root-graph' } as const;
+    const variable = await engine.query(`SELECT ?g ?s ?o WHERE { GRAPH ?g { ?s <http://example.org/secret> ?o } }`, options);
+    expect(variable.bindings).toEqual([{ g: PRIVATE_GRAPH, s: PRIVATE_EVENT, o: '"classified"' }]);
+    expect((await engine.query(privateOnlyQuery, options)).bindings.map((row) => row['o'])).toContain('"classified"');
+    for (const graph of [ROOTLESS_PRIVATE_GRAPH, ROOTLESS_PRIVATE_DRAFT_GRAPH, OTHER_PRIVATE_GRAPH, SUB_PRIVATE_GRAPH]) {
+      await expect(engine.query(`SELECT ?s WHERE { GRAPH <${graph}> { ?s ?p ?o } }`, options), graph)
+        .rejects.toThrowError(ScopedQueryViolationError);
+    }
+    // The private graphs of assets are not even looked up, so their number does not matter.
+    const asked: string[] = [];
+    const query = store.query.bind(store);
+    store.query = async (sparql, ...rest) => { asked.push(sparql); return query(sparql, ...rest); };
+    await engine.query(`SELECT ?g WHERE { GRAPH ?g { ?s <http://example.org/secret> ?o } }`, options);
+    expect(asked.filter((sparql) => sparql.includes('privateTripleCount'))).toEqual([]);
+    await engine.query(`SELECT ?g WHERE { GRAPH ?g { ?s <http://example.org/secret> ?o } }`, { contextGraphId: CG, includePrivate: true });
+    expect(asked.filter((sparql) => sparql.includes('privateTripleCount'))).not.toEqual([]);
+  });
+
   it('reproduces the full EPCIS-shaped query (public UNION private + meta OPTIONAL)', async () => {
     // Mirrors the structure emitted by packages/epcis/src/query-builder.ts:
     // a public branch, a private branch gated on the public anchor, and an

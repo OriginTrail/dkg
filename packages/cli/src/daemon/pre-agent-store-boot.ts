@@ -6,9 +6,9 @@ import {
   chainResetWipe, formatChainResetWipeOutcome, skipChainResetWipe,
 } from './chain-reset-wipe.js';
 import {
-  checkExternalStoreReachable, checkOrSetStoreIdentity,
-  formatHealthCheckFailure, formatIdentityTagMismatch,
+  checkExternalStoreReachable, formatHealthCheckFailure, formatIdentityTagMismatch,
 } from './store-health-check.js';
+import { awaitStoreIdentity } from './store-identity-wait.js';
 
 interface PreAgentStoreBootOptions {
   managedOxigraph: Pick<OxigraphServerHandle, 'registerStoreActivity'> | null;
@@ -19,9 +19,20 @@ interface PreAgentStoreBootOptions {
   randomSamplingWalPath?: string;
   nodeName: string;
   log: (message: string) => void;
+  /** Ends the wait for a slow store: the node is asked to stop. */
+  signal?: AbortSignal;
 }
 
-/** Fence direct requests before the adapter exists; preserve validate/probe/tag/wipe/re-tag order. */
+/**
+ * Fence direct requests before the adapter exists; preserve validate/probe/tag/wipe/re-tag order.
+ *
+ * These steps send SPARQL to an external store directly, past the read-graph layer, so none of them may leave a read
+ * graph whose state row still says `ready` for member graphs it changed:
+ * - the chain-reset wipe removes every read-graph partition, its state graph included, in the same request as the
+ *   graphs it removes: the scoped delete covers every `did:dkg:context-graph:` graph, and `DROP ALL` everything;
+ * - the identity tag lives in a graph that no context graph holds, and the reachability probe only reads.
+ * `test/direct-store-writers-read-graphs.test.ts` runs both requests of the wipe on a real engine.
+ */
 export async function runPreAgentStoreBootSteps(options: PreAgentStoreBootOptions): Promise<void> {
   const { log } = options;
   const activity = options.managedOxigraph?.registerStoreActivity();
@@ -61,7 +72,7 @@ export async function runPreAgentStoreBootSteps(options: PreAgentStoreBootOption
       // namespace silently corrupt each other. Fires BEFORE
       // chainResetWipe so a mismatched tag never triggers a wipe of
       // someone else's data.
-      await ensureStoreIdentityOrExit(options.runtimeStore, options.nodeName, log, 'startup');
+      await ensureStoreIdentityOrExit(options, 'startup');
     }
 
     const wipeResult = await chainResetWipe({
@@ -90,7 +101,7 @@ export async function runPreAgentStoreBootSteps(options: PreAgentStoreBootOption
       // Re-tag even when cleanup or marker persistence failed: the remote
       // request can take effect independently of those local outcomes.
       if (isExternalBackend(options.runtimeStore?.backend)) {
-        await ensureStoreIdentityOrExit(options.runtimeStore, options.nodeName, log, 'post-wipe');
+        await ensureStoreIdentityOrExit(options, 'post-wipe');
       }
     }
   } finally {
@@ -101,12 +112,10 @@ export async function runPreAgentStoreBootSteps(options: PreAgentStoreBootOption
 type StoreIdentityPhase = 'startup' | 'post-wipe';
 
 async function ensureStoreIdentityOrExit(
-  storeConfig: Parameters<typeof checkOrSetStoreIdentity>[0]['storeConfig'],
-  nodeName: string,
-  log: (message: string) => void,
+  { runtimeStore: storeConfig, nodeName, log, signal }: PreAgentStoreBootOptions,
   phase: StoreIdentityPhase,
 ): Promise<void> {
-  const identity = await checkOrSetStoreIdentity({ storeConfig, nodeName });
+  const identity = await awaitStoreIdentity({ storeConfig, nodeName, log, signal });
   if (!identity.ok) {
     if (identity.action === 'mismatch') {
       log(formatIdentityTagMismatch(identity));

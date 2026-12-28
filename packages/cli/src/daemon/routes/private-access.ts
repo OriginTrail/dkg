@@ -1,3 +1,4 @@
+import { isSafeIri } from '@origintrail-official/dkg-core';
 import { isAccessError, type AccessErrorCode } from '@origintrail-official/dkg-publisher';
 import type { RequestContext } from './context.js';
 import { requireNodeAdmin } from '../node-admin-guard.js';
@@ -5,6 +6,8 @@ import { jsonResponse, readBody, safeParseJson, sendSerializedJsonResponse, seri
 import { createStoreQueryRequestLifecycle } from '../store-query-lifecycle.js';
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const DEFAULT_PAGE_SIZE = 200;
+const MAX_PAGE_SIZE = 1_000;
 const failures = {
   ACCESS_INVALID_REQUEST: { status: 400, error: 'A valid publisher peer ID and current KA UAL are required' },
   ACCESS_RESPONSE_TOO_LARGE: { status: 413, error: 'Private access response is too large' },
@@ -15,10 +18,38 @@ const failures = {
   ACCESS_REQUEST_OWNED_REQUIRED: { status: 503, error: 'Private access is unavailable' },
 } satisfies Record<AccessErrorCode, { status: number; error: string }>;
 
-/** Explicit operator read; returned content is never inserted into local graphs. */
 export async function handlePrivateAccessRoutes(ctx: RequestContext): Promise<void> {
-  const { req, res, path, authentication, agent } = ctx;
-  if (req.method !== 'POST' || path !== '/api/access/request') return;
+  if (ctx.req.method === 'POST' && ctx.path === '/api/access/request') return requestPrivateAccess(ctx);
+  if (ctx.req.method === 'GET' && ctx.path === '/api/access/open-private') return listOpenPrivate(ctx);
+}
+
+/** The assets whose private part this node gives to every node that asks for it, for their owner to review. */
+async function listOpenPrivate(ctx: RequestContext): Promise<void> {
+  const { req, res, url, authentication, agent } = ctx;
+  if (!requireNodeAdmin(authentication, res, 'GET /api/access/open-private', 'list who may read private content')) return;
+  const cursor = url.searchParams.get('cursor') ?? undefined;
+  const pageSize = Number(url.searchParams.get('pageSize') ?? DEFAULT_PAGE_SIZE);
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE || (cursor !== undefined && !isSafeIri(cursor))) {
+    jsonResponse(res, 400, {
+      code: 'ACCESS_INVALID_REQUEST',
+      error: `"pageSize" must be 1 to ${MAX_PAGE_SIZE}, and "cursor" the nextCursor of the page before`,
+    });
+    return;
+  }
+  const lifecycle = createStoreQueryRequestLifecycle(req, res, 'api.private-access.open');
+  try {
+    const page = await agent.listPrivateContentOpenToAll({ pageSize, cursor, signal: lifecycle.signal });
+    if (!lifecycle.signal.aborted) jsonResponse(res, 200, page);
+  } catch (error) {
+    if (!lifecycle.signal.aborted) throw error;
+  } finally {
+    lifecycle.dispose();
+  }
+}
+
+/** Explicit operator read; returned content is never inserted into local graphs. */
+async function requestPrivateAccess(ctx: RequestContext): Promise<void> {
+  const { req, res, authentication, agent } = ctx;
   if (!requireNodeAdmin(authentication, res, 'POST /api/access/request', 'request private content as the node')) return;
   const body = safeParseJson(await readBody(req, SMALL_BODY_BYTES), res);
   if (!body) return;

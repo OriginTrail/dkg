@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # Live-devnet regression for #1561. A temporary node uses two logical RPC
-# endpoints behind a fault proxy. The first eth_getBlockByNumber on each endpoint
-# returns 429 (one complete throttled pool); the next pool pass forwards and the
-# publish must confirm.
+# endpoints behind a fault proxy. For the block of each transaction the publish
+# sends, the proxy answers eth_getBlockByNumber with 429 until BOTH endpoints
+# have refused it (one complete throttled pool), and forwards it afterwards. The
+# publish must read that block again and confirm.
+#
+# The proxy starts refusing just before the publish. A 429 on whatever block the
+# node reads first after its start would be spent before the publish begins.
+#
+# The temporary node gets the devnet's local chain-request budget: under test is
+# the answer to an endpoint that throttles, not the node's own budget.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,37 +33,45 @@ trap cleanup EXIT INT TERM
 
 UPSTREAM="$UPSTREAM" PROXY_PORT="$PROXY_PORT" node --input-type=module <<'NODE' &
 import http from 'node:http';
-const counts = new Map();
+let armed = false;
+const sent = new Set();   // transactions broadcast while armed
+const blocks = new Map(); // block of such a transaction -> what each endpoint did with it
+const json = (res, status, value) => {
+  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+};
 http.createServer(async (req, res) => {
-  if (req.method === 'GET' && req.url === '/stats') {
-    res.setHeader('content-type', 'application/json');
-    return res.end(JSON.stringify(Object.fromEntries(counts)));
-  }
+  if (req.url === '/arm') { armed = true; return json(res, 200, {}); }
+  if (req.url === '/stats') return json(res, 200, { sent: [...sent], blocks: Object.fromEntries(blocks) });
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const body = Buffer.concat(chunks);
-  let method = '';
-  try { method = JSON.parse(body.toString()).method; } catch {}
-  const key = `${req.url}:${method}`;
-  const count = counts.get(key) ?? 0;
-  counts.set(key, count + 1);
-  if (method === 'eth_getBlockByNumber' && count === 0) {
-    res.statusCode = 429;
-    res.setHeader('content-type', 'application/json');
-    return res.end(JSON.stringify({ error: 'Too Many Requests' }));
+  let call = {};
+  try { call = JSON.parse(body.toString()); } catch {}
+  const block = call.method === 'eth_getBlockByNumber' ? blocks.get(call.params?.[0]) : undefined;
+  if (block && !(block.refused['/a'] && block.refused['/b'])) {
+    block.refused[req.url] = (block.refused[req.url] ?? 0) + 1;
+    return json(res, 429, { error: 'Too Many Requests' });
   }
   const upstream = await fetch(process.env.UPSTREAM, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body,
   });
-  res.statusCode = upstream.status;
-  res.end(Buffer.from(await upstream.arrayBuffer()));
+  const answer = Buffer.from(await upstream.arrayBuffer());
+  let result;
+  try { result = JSON.parse(answer.toString()).result; } catch {}
+  if (block && result) block.served += 1;
+  if (armed && call.method === 'eth_sendRawTransaction' && result) sent.add(result);
+  if (call.method === 'eth_getTransactionReceipt' && result?.blockNumber && sent.has(call.params[0])
+      && !blocks.has(result.blockNumber)) {
+    blocks.set(result.blockNumber, { tx: call.params[0], refused: {}, served: 0 });
+  }
+  res.writeHead(upstream.status, { 'content-type': 'application/json' }).end(answer);
 }).listen(Number(process.env.PROXY_PORT), '127.0.0.1');
 NODE
 proxy_pid=$!
-sleep 1
+for _ in $(seq 1 20); do curl -fsS "http://127.0.0.1:$PROXY_PORT/stats" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "http://127.0.0.1:$PROXY_PORT/stats" >/dev/null || fail "fault proxy did not start"
 
-"$ROOT/scripts/devnet.sh" addnode "$NODE" edge >/dev/null
+DEVNET_RPC_BUDGET=local "$ROOT/scripts/devnet.sh" addnode "$NODE" edge >/dev/null
 "$ROOT/scripts/devnet.sh" stop-node "$NODE" >/dev/null
 NODE_DIR="$NODE_DIR" PROXY_PORT="$PROXY_PORT" node --input-type=module <<'NODE'
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -76,28 +91,31 @@ for _ in $(seq 1 90); do
   sleep 1
 done
 [[ "$(code_of "$(api "$NODE" GET /api/status)")" == 200 ]] || fail "temporary node not ready"
-status_before="$(api "$NODE" GET /api/status)"
-exhaustions_before="$(field "$(body_of "$status_before")" chain.rpcExhaustions)"
-[[ -n "$exhaustions_before" ]] || exhaustions_before=0
 api "$NODE" POST /api/identity/ensure '{}' >/dev/null || true
 
-name="issue-1561-$(date +%s)-$$"; subject="urn:issue:1561:$name"
-api "$NODE" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG\",\"name\":\"$name\"}" >/dev/null
-api "$NODE" POST "/api/knowledge-assets/$name/wm/write" \
-  "{\"contextGraphId\":\"$CG\",\"quads\":[{\"subject\":\"$subject\",\"predicate\":\"http://schema.org/name\",\"object\":\"\\\"429 recovery probe\\\"\",\"graph\":\"\"}]}" >/dev/null
-api "$NODE" POST "/api/knowledge-assets/$name/wm/finalize" "{\"contextGraphId\":\"$CG\"}" >/dev/null
-api "$NODE" POST "/api/knowledge-assets/$name/swm/share" "{\"contextGraphId\":\"$CG\"}" >/dev/null
+name="issue-1561-$(date +%s)-$$"
+share_statement "$NODE" "$CG" "$name" "urn:issue:1561:$name" "429 recovery probe" || fail "the asset was not shared, so there is nothing to publish"
+exhaustions() { local status; status="$(api "$NODE" GET /api/status)"; field "$(body_of "$status")" chain.rpcExhaustions; }
+exhaustions_before="$(exhaustions)"
+curl -fsS "http://127.0.0.1:$PROXY_PORT/arm" >/dev/null || fail "fault proxy did not arm"
 result="$(api "$NODE" POST "/api/knowledge-assets/$name/vm/publish" "{\"contextGraphId\":\"$CG\"}")"
-[[ "$(code_of "$result")" == 200 ]] || fail "publish failed: $(body_of "$result")"
-[[ "$(field "$(body_of "$result")" status)" == confirmed ]] || fail "publish not confirmed"
-
-status_after="$(api "$NODE" GET /api/status)"
-exhaustions_after="$(field "$(body_of "$status_after")" chain.rpcExhaustions)"
-[[ -n "$exhaustions_after" ]] || exhaustions_after=0
-[[ "$exhaustions_after" == "$exhaustions_before" ]] \
-  || fail "recovered throttle pass was reported as terminal exhaustion ($exhaustions_before -> $exhaustions_after)"
-
 stats="$(curl -fsS "http://127.0.0.1:$PROXY_PORT/stats")"
-STATS="$stats" node -e 'const s=JSON.parse(process.env.STATS); for (const p of ["/a","/b"]) { const n=s[`${p}:eth_getBlockByNumber`]||0; if(n<2) throw new Error(`${p} getBlock calls=${n}, expected throttle plus recovery`); }' \
-  || fail "proxy did not observe a full throttled pass plus recovery: $stats"
-echo "[#1561] PASS: publish recovered after both RPC endpoints returned 429"
+[[ "$(code_of "$result")" == 200 ]] || fail "publish failed: $(body_of "$result") (proxy: $stats)"
+[[ "$(field "$(body_of "$result")" status)" == confirmed ]] || fail "publish not confirmed: $(body_of "$result")"
+exhaustions_after="$(exhaustions)"
+[[ -n "$exhaustions_before" && -n "$exhaustions_after" ]] || fail "the node reports no chain.rpcExhaustions"
+
+# The publish's own transaction met a full throttled pool and its block was read
+# again afterwards. Each such pool counts as one exhausted read at most.
+STATS="$stats" TX="$(field "$(body_of "$result")" txHash)" EXHAUSTED=$((exhaustions_after - exhaustions_before)) node -e '
+  const { sent, blocks } = JSON.parse(process.env.STATS);
+  const hit = Object.values(blocks);
+  const own = hit.find((block) => block.tx === process.env.TX);
+  const stop = (why) => { console.error(why); process.exit(1); };
+  if (!own) stop(`no block of the publish transaction ${process.env.TX || "(none)"} was seen`);
+  if (!own.refused["/a"] || !own.refused["/b"]) stop("the 429 did not reach both endpoints");
+  if (own.served < 1) stop("the refused block was never read again");
+  if (Number(process.env.EXHAUSTED) > hit.length) stop(`${process.env.EXHAUSTED} exhausted reads for ${hit.length} throttled pools`);
+  console.log(`[#1561] ${sent.length} transactions sent, ${hit.length} throttled pools, ${process.env.EXHAUSTED} exhausted reads counted`);
+' || fail "the throttled publish did not go as expected: $stats"
+echo "[#1561] PASS: publish confirmed after both RPC endpoints refused its block with 429"

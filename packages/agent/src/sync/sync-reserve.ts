@@ -1,4 +1,4 @@
-import type { SchedulerPressureCapacity } from '@origintrail-official/dkg-core';
+import { GENERAL_PRESSURE_POOL, type SchedulerPoolCapacity, type SchedulerPressureCapacity } from '@origintrail-official/dkg-core';
 
 /**
  * Sync capacity held back for one kind of work that must not wait for a
@@ -23,30 +23,34 @@ export interface SyncReserve {
 
 type CapacityLimits = { queueLimit?: number | null; inflightLimit?: number | null };
 
-const reserves = new WeakMap<object, readonly SyncReserve[]>();
-
-/** Record a resolved sync policy's reserves, like its other limits. A reserve of 0 slots is off. */
-export function recordSyncReserves(policy: object, ...policyReserves: SyncReserve[]): void {
-  reserves.set(policy, Object.freeze(policyReserves.filter((reserve) => reserve.maxInflight > 0)));
-}
-
 /** The reserve of `pool` that a policy holds, unless it is off. */
-export function syncReserveOf(policy: object, pool: string): SyncReserve | undefined {
-  return reserves.get(policy)?.find((reserve) => reserve.pool === pool);
+export function syncReserveOf(reserves: readonly SyncReserve[], pool: string): SyncReserve | undefined {
+  return reserves.find((reserve) => reserve.pool === pool);
 }
 
 /**
  * Count the reserved slots and their queues in the capacity a scheduler
- * publishes, so its pressure reads against everything it admits. Under
- * partitions only shared-memory pulls hold a reserve, and they are slow-lane
- * work.
+ * publishes, so its totals read against everything it admits, and name each
+ * pool beside them: a full general queue refuses work whatever room a reserve
+ * has, so pressure is judged on each pool alone (#3280). Under partitions only
+ * shared-memory pulls hold a reserve, and they are slow-lane work.
  */
 export function withSyncReserveCapacity(
   capacity: SchedulerPressureCapacity,
-  policy: object,
+  reserves: readonly SyncReserve[],
 ): SchedulerPressureCapacity {
   if (!capacity.inflightLimit) return capacity;
-  return (reserves.get(policy) ?? []).reduce((grown, reserve) => {
+  const lanes = Object.entries(capacity.lanes ?? {});
+  const pools: SchedulerPoolCapacity[] = [
+    {
+      pool: GENERAL_PRESSURE_POOL,
+      queueLimit: capacity.queueLimit ?? 0,
+      inflightLimit: capacity.inflightLimit,
+      laneQueueLimits: Object.fromEntries(lanes.map(([lane, limits]) => [lane, limits.queueLimit ?? 0])),
+    },
+    ...reserves.map(({ pool, queue, maxInflight }) => ({ pool, queueLimit: queue?.limit ?? 0, inflightLimit: maxInflight })),
+  ];
+  return reserves.reduce<SchedulerPressureCapacity>((grown, reserve) => {
     const grow = (limits: CapacityLimits) => ({
       ...limits,
       queueLimit: (limits.queueLimit ?? 0) + (reserve.queue?.limit ?? 0),
@@ -56,7 +60,7 @@ export function withSyncReserveCapacity(
       return { ...grown, ...grow(grown) } as SchedulerPressureCapacity;
     }
     return { ...grown, ...grow(grown), lanes: { ...grown.lanes, slow: grow(grown.lanes.slow) } };
-  }, capacity);
+  }, { ...capacity, pools });
 }
 
 /** Running count of the reserved slots of the one sync-global scheduler, per reserve. */

@@ -405,7 +405,7 @@ describe('EVMChainAdapter PCA read cache', () => {
     expect(adapter.readContract.calls).toHaveLength(2);
   });
 
-  it('keeps strict agent lookups isolated from soft fail-safe single-flight results', async () => {
+  it('interprets a shared failed agent lookup separately for strict and soft callers', async () => {
     const adapter = pcaReadCacheAdapter([]) as any;
     adapter.readContract = recorder(async () => {
       const err = new Error('missing revert data');
@@ -418,7 +418,18 @@ describe('EVMChainAdapter PCA read cache', () => {
 
     await expect(soft).resolves.toBe(0n);
     await expect(strict).rejects.toMatchObject({ code: 'CALL_EXCEPTION' });
-    expect(adapter.readContract.calls).toHaveLength(2);
+    expect(adapter.readContract.calls).toHaveLength(1);
+  });
+
+  it.each([false, true])('shares successful agent lookups across read modes (first strict=%s)', async (strict) => {
+    const adapter = pcaReadCacheAdapter([]) as any;
+    const read = deferred<bigint>();
+    adapter.readContract = recorder(() => read.promise);
+    const first = adapter.getConvictionAgentAccountId(AGENT, { strict });
+    const second = adapter.getConvictionAgentAccountId(AGENT, { strict: !strict });
+    read.resolve(7n);
+    await expect(Promise.all([first, second])).resolves.toEqual([7n, 7n]);
+    expect(adapter.readContract.calls).toHaveLength(1);
   });
 
   it('public agent registration clears older in-flight reverse-agent lookups', async () => {
@@ -489,20 +500,38 @@ describe('EVMChainAdapter PCA read cache', () => {
     const adapter = pcaReadCacheAdapter([]) as any;
     const readFailure = Object.assign(new Error('PCA contract read failed'), { code: 'CALL_EXCEPTION' });
     const softRead = deferred<unknown>();
-    const strictRead = deferred<unknown>();
-    const reads = [softRead.promise, strictRead.promise];
-    adapter.readContract = recorder(async () => reads.shift()!);
+    adapter.readContract = recorder(async () => softRead.promise);
 
     const soft = adapter.getPublishingConvictionAccountInfo(9n);
     await vi.waitFor(() => expect(adapter.readContract.calls).toHaveLength(1));
     const strict = adapter.getPublishingConvictionAccountInfo(9n, { strict: true });
     const strictResult = expect(strict).rejects.toBe(readFailure);
-    await vi.waitFor(() => expect(adapter.readContract.calls).toHaveLength(2));
-    strictRead.reject(readFailure);
+    await Promise.resolve();
     softRead.reject(readFailure);
     await expect(soft).resolves.toBeNull();
     await strictResult;
-    expect(adapter.readContract.calls).toHaveLength(2);
+    expect(adapter.readContract.calls).toHaveLength(1);
+  });
+
+  it.each([false, true])('reuses successful account values across read modes (first strict=%s)', async (strict) => {
+    const adapter = pcaReadCacheAdapter([accountInfoTuple(OWNER)]) as any;
+    const first = await adapter.getPublishingConvictionAccountInfo(9n, { strict });
+    const second = await adapter.getPublishingConvictionAccountInfo(9n, { strict: !strict });
+    expect(second).toEqual(first);
+    expect(adapter.readContract.calls).toHaveLength(1);
+  });
+
+  it.each([false, true])('shares an account read in flight across modes (first strict=%s)', async (strict) => {
+    const adapter = pcaReadCacheAdapter([]) as any;
+    const read = deferred<unknown>();
+    adapter.readContract = recorder(() => read.promise);
+    const first = adapter.getPublishingConvictionAccountInfo(9n, { strict });
+    const second = adapter.getPublishingConvictionAccountInfo(9n, { strict: !strict });
+    read.resolve(accountInfoTuple(OWNER));
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.committedTRAC).toBe(100n);
+    expect(b).toEqual(a);
+    expect(adapter.readContract.calls).toHaveLength(1);
   });
 
   it.each([false, true])('public top-up refreshes warmed account-info cache immediately (strict=%s)', async (strict) => {

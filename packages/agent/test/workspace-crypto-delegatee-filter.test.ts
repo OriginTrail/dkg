@@ -7,6 +7,7 @@ import {
   contextGraphMetaGraphUri,
 } from '@origintrail-official/dkg-core';
 import { DKGAgent } from '../src/index.js';
+import { signedDelegationQuads } from './_helpers/signed-delegation.js';
 
 describe('workspace crypto delegatee authorization lookups', () => {
   let agent: DKGAgent | undefined;
@@ -24,11 +25,16 @@ describe('workspace crypto delegatee authorization lookups', () => {
     const contextGraphId = 'workspace-crypto-delegatee-filter';
     const cgEntity = contextGraphDataGraphUri(contextGraphId);
     const metaGraph = contextGraphMetaGraphUri(contextGraphId);
-    const allowedAgent = ethers.Wallet.createRandom().address;
-    const participantAgent = ethers.Wallet.createRandom().address;
-    const orphanedAgent = ethers.Wallet.createRandom().address;
-    const revokedAgent = ethers.Wallet.createRandom().address;
-    const expiredAgent = ethers.Wallet.createRandom().address;
+    const allowedAgentWallet = ethers.Wallet.createRandom();
+    const allowedAgent = allowedAgentWallet.address;
+    const participantAgentWallet = ethers.Wallet.createRandom();
+    const participantAgent = participantAgentWallet.address;
+    const orphanedAgentWallet = ethers.Wallet.createRandom();
+    const orphanedAgent = orphanedAgentWallet.address;
+    const revokedAgentWallet = ethers.Wallet.createRandom();
+    const revokedAgent = revokedAgentWallet.address;
+    const expiredAgentWallet = ethers.Wallet.createRandom();
+    const expiredAgent = expiredAgentWallet.address;
     const allowedKey = ethers.Wallet.createRandom().address;
     const participantKey = ethers.Wallet.createRandom().address;
     const orphanedKey = ethers.Wallet.createRandom().address;
@@ -39,24 +45,9 @@ describe('workspace crypto delegatee authorization lookups', () => {
     const orphanedPeer = '12D3KooWOrphanedDelegatee';
     const revokedPeer = '12D3KooWRevokedDelegatee';
     const expiredPeer = '12D3KooWExpiredDelegatee';
-    const delegationSubject = (principal: string) =>
-      `did:dkg:agent-delegation:${contextGraphId}:${principal.toLowerCase()}`;
-    const delegationQuads = (principal: string, peer: string, key: string) => [{
-      graph: metaGraph,
-      subject: delegationSubject(principal),
-      predicate: DKG_ONTOLOGY.DKG_DELEGATION_AGENT,
-      object: `"${principal}"`,
-    }, {
-      graph: metaGraph,
-      subject: delegationSubject(principal),
-      predicate: DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
-      object: `"${peer}"`,
-    }, {
-      graph: metaGraph,
-      subject: delegationSubject(principal),
-      predicate: DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
-      object: `"${key}"`,
-    }];
+    const deploymentId = (agent as any).chain.deploymentId as string;
+    const delegationQuads = (wallet: ethers.HDNodeWallet, peerId: string, opKey: string, expiresAtMs?: number) =>
+      signedDelegationQuads(contextGraphId, wallet, { peerId, opKey, expiresAtMs, deploymentId });
 
     await agent.store.insert([
       {
@@ -89,17 +80,11 @@ describe('workspace crypto delegatee authorization lookups', () => {
         predicate: DKG_ONTOLOGY.DKG_REVOKED_AGENT,
         object: `"${revokedAgent.toLowerCase()}"`,
       },
-      ...delegationQuads(allowedAgent, allowedPeer, allowedKey),
-      ...delegationQuads(participantAgent, participantPeer, participantKey),
-      ...delegationQuads(orphanedAgent, orphanedPeer, orphanedKey),
-      ...delegationQuads(revokedAgent, revokedPeer, revokedKey),
-      ...delegationQuads(expiredAgent, expiredPeer, expiredKey),
-      {
-        graph: metaGraph,
-        subject: delegationSubject(expiredAgent),
-        predicate: DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
-        object: `"${Date.now() - 1}"`,
-      },
+      ...await delegationQuads(allowedAgentWallet, allowedPeer, allowedKey),
+      ...await delegationQuads(participantAgentWallet, participantPeer, participantKey),
+      ...await delegationQuads(orphanedAgentWallet, orphanedPeer, orphanedKey),
+      ...await delegationQuads(revokedAgentWallet, revokedPeer, revokedKey),
+      ...await delegationQuads(expiredAgentWallet, expiredPeer, expiredKey, Date.now() - 1),
     ]);
 
     const querySpy = vi.spyOn(agent.store, 'query');
@@ -122,12 +107,7 @@ describe('workspace crypto delegatee authorization lookups', () => {
     expect(keys.has(expiredAgent.toLowerCase())).toBe(false);
 
     const refreshedPeer = '12D3KooWRefreshedDelegatee';
-    await agent.store.insert([{
-      graph: metaGraph,
-      subject: delegationSubject(allowedAgent),
-      predicate: DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
-      object: `"${refreshedPeer}"`,
-    }]);
+    await agent.store.insert(await delegationQuads(allowedAgentWallet, refreshedPeer, allowedKey));
     const refreshedPeers = await (agent as any).getContextGraphAllowedDelegateePeers(contextGraphId);
     expect(querySpy.mock.calls.length).toBeGreaterThan(queriesAfterProjectionBuild);
     expect(refreshedPeers.get(allowedAgent.toLowerCase())).toHaveLength(2);

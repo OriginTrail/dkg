@@ -1,6 +1,6 @@
 import { classifyWritePreflightFailure } from '@origintrail-official/dkg-agent/write-preflight-attribution';
 import { recordWritePreflightUnavailable, type WritePreflightDiagnosticFailure, type WritePreflightDiagnostics, type WritePreflightRescueOutcome } from './write-preflight-diagnostics.js';
-import { evaluateExactWritePreflight, rescueWriteTargetWithoutStore } from './write-context-graph-preflight.js';
+import { evaluateExactWritePreflight, isWalletScopedContextGraphId, rescueWriteTargetWithoutStore, type SubscribedGraphKnowledge } from './write-context-graph-preflight.js';
 import type { CoalescingProbeAgent } from './write-preflight-coalescing.js';
 export { WRITE_PREFLIGHT_CHAIN_RESCUE_TIMEOUT_MS } from './write-context-graph-preflight.js';
 import { classifyReconcileUnavailable } from './reconcile-unavailable.js';
@@ -21,6 +21,7 @@ import {
   validateContextGraphId,
   validateSubGraphName,
   isSafeIri,
+  UNSCOPED_QUERY_UNCHECKED_MESSAGE, isSparqlTermValidationError, USER_AUTHORED_TRUST_LEVEL_CODE,
   PCA_FUNDING_UNKNOWN_CODE,
   PCA_FUNDING_UNKNOWN_MESSAGE,
   NO_FUNDED_PUBLISHER_WALLET_CODE,
@@ -39,13 +40,14 @@ import {
 import type { DkgConfig } from '../config.js';
 import {
   createReadAuthorityDiagnostics,
-  decodeReadAuthorityAttribution,
+  decodeReadAuthorityAttribution, ownerSearchMessage,
   type ContextGraphReadAuthorityAttribution,
 } from './read-authority-diagnostics.js';
 import { enforceSignedRequestPostBody } from '../auth.js';
-import { knownNotWritableAnswer, resolveAwaitingWriteReadiness, type ContextGraphSubscriptionReader, type KnownNotWritable, type WriteReadinessOutcome } from './context-graph-write-readiness.js';
+import { knownNotWritableAnswer, resolveAwaitingWriteReadiness, type ContextGraphSubscriptionReader, type KnownNotWritable } from './context-graph-write-readiness.js';
 import type { CorsAllowlist } from './state.js';
 import { admissionStep, noteAdmissionResponse } from './async-admission-trace.js';
+import { isStoreInternalLimit, storeInternalLimitResponseBody } from './store-internal-limit.js';
 
 export function isPayloadTooLargeError(err: unknown): err is PayloadTooLargeError {
   if (err instanceof PayloadTooLargeError) return true;
@@ -89,9 +91,9 @@ export interface StoreUnavailableClassification {
 }
 
 /**
- * Pure store-failure classification. Routes with partial-success context can
- * extend `body` before rendering it instead of losing that context through the
- * ordinary all-or-nothing responder below.
+ * Store-failure classification. Routes with partial-success context can extend
+ * `body` before rendering it instead of losing that context through the
+ * ordinary all-or-nothing responder below. A node-side limit logs its line here.
  */
 export function classifyStoreUnavailable(
   err: unknown,
@@ -110,6 +112,7 @@ export function classifyStoreUnavailable(
     };
   }
 
+  if (isStoreInternalLimit(err)) return { outcome: 'indeterminate', body: storeInternalLimitResponseBody(err) };
   if (!isStoreOperationTimeoutError(err)) return null;
   const outcome = err.outcome ?? 'indeterminate';
   return {
@@ -166,7 +169,7 @@ export function respondContextGraphReadAuthorityUnavailable(
     res,
     503,
     {
-      error: 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
+      error: attribution.unscoped ? UNSCOPED_QUERY_UNCHECKED_MESSAGE : attribution.reason === 'shared-memory-catalog-authority-pending' ? 'Shared memory of this Context Graph is still loading. Ask again shortly, or ask for published data only.' : ownerSearchMessage(attribution) ?? 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
       code,
       retryable: true,
     },
@@ -177,7 +180,7 @@ export function respondContextGraphReadAuthorityUnavailable(
 
 /**
  * Renders the read-authority 503 for the agent's thrown marker. Shared by
- * every route that reaches `DKGAgent.query` with a scoped `contextGraphId`, so
+ * every route that reaches `DKGAgent.query`, with or without a `contextGraphId`, so
  * a chain/metadata outage is never reported as a 500.
  */
 export function respondIfContextGraphReadAuthorityUnavailable(
@@ -249,11 +252,11 @@ export function respondIfPcaFundingUnknown(res: ServerResponse, err: unknown): b
 
 /**
  * Map a thrown request error to the daemon's top-level HTTP response — the
- * single neutral place that rethrowing lifecycle publish routes
- * and the lifecycle catch agree on status codes: 413 payload-too-large; 400 for
- * SyntaxError / reserved-namespace / NO_FUNDED_PUBLISHER_WALLET; 503 for
- * inconclusive PCA funding; otherwise a 500
- * with the EVM-decoded message. Unit-testable in isolation.
+ * single neutral place that rethrowing lifecycle publish routes and the
+ * lifecycle catch agree on status codes: 413 payload-too-large; 400 for
+ * SyntaxError / reserved-namespace / refused RDF term / user-authored trust
+ * metadata / NO_FUNDED_PUBLISHER_WALLET; 503 for inconclusive PCA funding;
+ * otherwise a 500 with the EVM-decoded message. Unit-testable in isolation.
  */
 export function respondWithDaemonError(res: ServerResponse, err: any): void {
   if (res.headersSent || res.writableEnded) return;
@@ -268,6 +271,8 @@ export function respondWithDaemonError(res: ServerResponse, err: any): void {
     (typeof err?.message === 'string' && err.message.includes('reserved namespace'))
   ) {
     jsonResponse(res, 400, { error: err.message });
+  } else if (isSparqlTermValidationError(err) || err?.code === USER_AUTHORED_TRUST_LEVEL_CODE) {
+    jsonResponse(res, 400, { error: err.message, code: err.code });
   } else if (isNoFundedPublisherWalletLike(err)) {
     // Funded-wallet selection found no operational wallet with gas + TRAC — a
     // user-actionable funding condition (4xx), not a server bug.
@@ -381,6 +386,7 @@ export function sanitizeRpcMessage(msg: string): string {
  *   - `RPC_ENDPOINTS_EXHAUSTED`   → 503 (all configured endpoints failed over)
  *   - `RPC_RECEIPT_LOOKUP_FAILED` → 503 (receipt lookup failed on every endpoint)
  *   - `RPC_REQUEST_GOVERNOR_QUEUE_FULL` → 503 (operation outcome is conservative)
+ *   - `RPC_ENDPOINT_MAJORITY_UNAVAILABLE` → 503 (too few endpoints answered a lookup)
  *   - `TIMEOUT`                   → 504 (receipt wait / RPC request timed out)
  *
  * Returns `undefined` for anything else. On-chain reverts (`CALL_EXCEPTION`),
@@ -414,6 +420,7 @@ export function classifyChainRpcTransportStatus(
   // classifier can never silently inherit timeout/504 semantics for a new code.
   switch (code) {
     case "RPC_ENDPOINTS_EXHAUSTED":
+    case "RPC_ENDPOINT_MAJORITY_UNAVAILABLE":
       return {
         status: 503,
         body: transportBody(msg || "Configured chain RPC endpoints were exhausted.", code),
@@ -421,10 +428,7 @@ export function classifyChainRpcTransportStatus(
     case "RPC_RECEIPT_LOOKUP_FAILED":
       return {
         status: 503,
-        body: transportBody(
-          msg || "Transaction receipt lookup failed on all configured chain RPC endpoints.",
-          code,
-        ),
+        body: transportBody(msg || "Transaction receipt lookup failed on all configured chain RPC endpoints.", code),
       };
     case "RPC_REQUEST_GOVERNOR_QUEUE_FULL":
       return {
@@ -783,10 +787,6 @@ function uniqueStrings(values: Iterable<string>): string[] {
   return [...new Set(values)];
 }
 
-function isWalletScopedContextGraphId(id: string): boolean {
-  return /^0x[0-9a-fA-F]{40}\//.test(id);
-}
-
 function isShadowLikeBareContextGraphRow(row: ExistingContextGraphRow): boolean {
   const id = typeof row.id === "string" ? row.id : "";
   if (!id || id.includes("/")) return false;
@@ -824,8 +824,8 @@ async function contextGraphRowIsWritable(
   return false;
 }
 
-function rejectKnownNonWritableContextGraph(res: ServerResponse, raw: string, outcome: WriteReadinessOutcome): null {
-  const answer = knownNotWritableAnswer(raw, outcome);
+function rejectKnownNonWritableContextGraph(res: ServerResponse, ...refused: Parameters<typeof knownNotWritableAnswer>): null {
+  const answer = knownNotWritableAnswer(...refused);
   jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
   return null;
 }
@@ -875,12 +875,12 @@ export function resolveRequiredWriteContextGraphId(...args: Parameters<typeof re
   const [agent, contextGraphId, res, opts] = args;
   return admissionStep(res, 'write_preflight', () => resolveAwaitingWriteReadiness(agent,
     (afterWait) => resolveWriteContextGraphIdOnce(agent, contextGraphId, res, afterWait ? { ...opts, freshProbe: true } : opts),
-    (raw, outcome) => rejectKnownNonWritableContextGraph(res, raw, outcome), res));
+    (raw, outcome, undescribed) => rejectKnownNonWritableContextGraph(res, raw, outcome, undescribed), res));
 }
 
 /** One pass of {@link resolveRequiredWriteContextGraphId}: a known graph that is not writable here is returned, not answered. */
 async function resolveWriteContextGraphIdOnce(
-  agent: {
+  agent: SubscribedGraphKnowledge & {
     listContextGraphs(opts?: {
       callerAgentAddress?: string | null;
     }): Promise<ExistingContextGraphRow[]>;
@@ -921,6 +921,7 @@ async function resolveWriteContextGraphIdOnce(
     writePreflightDiagnostics?: WritePreflightDiagnostics;
     /** Set by the re-resolve after a readiness wait: the exact probe must not share one that began before it. */
     freshProbe?: boolean;
+    asyncAdmission?: boolean;
     /** Caller-owned rendering for validation/store unavailability, never permission or readiness refusals. */
     renderUnavailable?: UnavailableResponseRenderer;
   } = {},
@@ -951,13 +952,14 @@ async function resolveWriteContextGraphIdOnce(
     isBareCandidateId,
     allowLocalExactFallback: opts.allowLocalExactFallback === true,
     freshProbe: opts.freshProbe,
+    asyncAdmission: opts.asyncAdmission,
   });
   if (exactDecision.kind === "accept") return candidateId;
   if (exactDecision.kind === "rejectUnknown") {
     return rejectUnknownContextGraph(res, raw);
   }
   if (exactDecision.kind === "rejectNonWritable") {
-    return { notWritable: candidateId, raw };
+    return { notWritable: candidateId, raw, undescribed: exactDecision.undescribed };
   }
   if (exactDecision.kind === "validationUnavailable") {
     return contextGraphValidationUnavailable(res, exactDecision.errorMessage, exactDecision.attribution, 'not-attempted', opts.writePreflightDiagnostics, opts.renderUnavailable);

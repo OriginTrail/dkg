@@ -46,13 +46,15 @@ export class EvmContextGraphNameHashResolver {
   }
 
   /** One fresh proof for all names; supersede older scalar evidence before return. */
-  async resolveMany(nameHashes: readonly string[], signal?: AbortSignal): Promise<ReadonlyMap<string, bigint | null>> {
+  async resolveMany(
+    nameHashes: readonly string[], signal?: AbortSignal, newestId?: bigint,
+  ): Promise<ReadonlyMap<string, bigint | null>> {
     signal?.throwIfAborted();
     const normalized = normalizeContextGraphNameHashBatch(nameHashes);
     if (normalized.length === 0) return new Map();
     try {
       return await withRpcRequestContext({ signal }, async () => {
-        const bindings = await this.source.resolveMany(normalized);
+        const bindings = await this.source.resolveMany(normalized, newestId);
         activeRpcRequestContext().signal?.throwIfAborted();
         // Historical proofs do not advance the current-slot generation. A
         // subsequent scalar policy check must not reuse an older cached miss.

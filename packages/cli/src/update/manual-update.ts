@@ -21,6 +21,8 @@ export type ManualUpdateState = {
   config: LoadedManualUpdateConfig;
   context: {
     installMode: 'npm' | 'source';
+    /** `autoUpdate.source`, where one is set. */
+    source?: 'auto' | 'npm' | 'git' | 'monorepo';
     allowPrerelease: boolean;
     channel?: string;
   };
@@ -73,6 +75,7 @@ export async function loadManualUpdateState(
         ? 'npm'
         : 'source',
       allowPrerelease: preferences.allowPrerelease,
+      ...(preferences.source ? { source: preferences.source } : {}),
       ...(preferences.channel ? { channel: preferences.channel } : {}),
     },
   };

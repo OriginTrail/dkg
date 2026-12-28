@@ -89,9 +89,9 @@ describe.sequential('assertion CLI smoke', () => {
         res.end(JSON.stringify({
           swmShared: true,
           promotedCount: 14,
-          contextGraphId: 'research',
-          sharedMemoryGraph: 'did:dkg:context-graph:research/shared-memory',
-          rootEntities: ['urn:company:acme'],
+          sealed: true,
+          publishReady: true,
+          shareOperationId: 'share-cli-14',
         }));
         return;
       }
@@ -285,8 +285,8 @@ describe.sequential('assertion CLI smoke', () => {
     ], { env });
 
     expect(promoted.stdout).toContain('Assertion promoted to shared memory:');
+    expect(promoted.stdout).toContain('Context graph:  research');
     expect(promoted.stdout).toContain('Triples:        14');
-    expect(promoted.stdout).toContain('urn:company:acme');
     expect(promoted.stdout).toContain('Next:           dkg ka publish-async paper --context-graph-id research');
     expect(promoted.stdout).toContain('Alias:          dkg publisher publish-async research paper');
 

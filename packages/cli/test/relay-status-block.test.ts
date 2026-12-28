@@ -14,11 +14,7 @@ const FULL_STATS: RelayStatsSubset = {
 
 describe('buildRelayStatusBlock — edge node shape', () => {
   it('null relayStats yields the edge baseline: held=0, capacity/circuits/bytes null', () => {
-    // Edge nodes don't run a relay server, so `agent.node.getRelayStats()`
-    // returns null. The block still includes the relay key (uniform shape),
-    // but every role-irrelevant field is null. The one exception is
-    // `reservationsHeld` which is `0` rather than null — semantically more
-    // truthful (zero is "no held reservations", null is "field not applicable").
+    // An Edge with the default setting has no server and holds no reservations.
     const block = buildRelayStatusBlock({
       isCore: false,
       relayStats: null,

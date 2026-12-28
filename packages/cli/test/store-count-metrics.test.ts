@@ -76,12 +76,20 @@ describe('createStoreCountMetrics snapshot lifecycle', () => {
     expect((await refresh).totalTriples).toBe(6);
   });
 
-  it('invalidates retained counts after a denied health check and retries without local backoff', async () => {
+  it.each([
+    ['a denied health check', 'health probe was denied', async () => askRow(false)],
+    // An unscoped read whose graphs cannot be checked fails instead of coming back empty.
+    ['a health check that cannot be authorized right now', 'temporarily unavailable', async () => {
+      throw Object.assign(new Error('Read authority is temporarily unavailable'), {
+        code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
+      });
+    }],
+  ])('invalidates retained counts after %s and retries without local backoff', async (_label, reason, refuse) => {
     let authorized = true;
     let value = 5;
     let reconciliations = 0;
     const query = vi.fn(async (sparql: string) => {
-      if (sparql === 'ASK {}') return askRow(authorized);
+      if (sparql === 'ASK {}') return authorized ? askRow(true) : refuse();
       reconciliations += 1;
       return countRow(String(value));
     });
@@ -89,7 +97,7 @@ describe('createStoreCountMetrics snapshot lifecycle', () => {
 
     expect((await metrics.getStoreCountSnapshot()).totalTriples).toBe(5);
     authorized = false;
-    await expect(metrics.getStoreCountSnapshot()).rejects.toThrow('health probe was denied');
+    await expect(metrics.getStoreCountSnapshot()).rejects.toThrow(reason);
     authorized = true;
     value = 6;
     expect((await metrics.getStoreCountSnapshot()).totalTriples).toBe(6);

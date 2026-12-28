@@ -106,6 +106,27 @@ function useFakeClock(): void {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('VM reconcile whose read-authority check gets no answer', () => {
+  it('retires a parked authority retry when its graph is unsubscribed', async () => {
+    const host = await subscribedHost([notAdmitted, publicGraph]);
+    const execute = vi.spyOn(host.h.agent, 'executeVmReconcileForCg');
+    useFakeClock();
+    try {
+      host.runtime.triggerLive(localCgId);
+      await host.runtime.waitForIdle();
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(host.logged.info()).toHaveLength(1);
+      host.internals.subscribedContextGraphs.delete(localCgId);
+      await vi.advanceTimersByTimeAsync(10 * RETRY_MS);
+      await host.runtime.waitForIdle();
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(host.passesPastGate).not.toHaveBeenCalled();
+      expect(host.logged.warn()).toEqual([]);
+    } finally {
+      execute.mockRestore();
+      await host.close();
+    }
+  });
+
   it('asks again as soon as the check answers, without waiting for the periodic sweep', async () => {
     const host = await subscribedHost([notAdmitted, publicGraph]);
     const { runtime, authorityReads, passesPastGate, logged } = host;

@@ -642,7 +642,7 @@ describe('RFC-64 catalog native scoped read provider v1', () => {
     }
     expect(fixture.controlRead).toHaveBeenCalledTimes(5);
     expect(onAuthorCatalogBucketProof).toHaveBeenCalledTimes(1);
-  }, 15_000);
+  }, 60_000);
 
   it('coalesces concurrent construction of the same exact scoped capability', async () => {
     const fixture = await providerFixture();

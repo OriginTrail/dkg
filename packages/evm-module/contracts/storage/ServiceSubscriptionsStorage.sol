@@ -4,8 +4,8 @@ pragma solidity ^0.8.20;
 
 import {INamed} from "../interfaces/INamed.sol";
 import {IVersioned} from "../interfaces/IVersioned.sol";
-import {IInitializable} from "../interfaces/IInitializable.sol";
 import {HubDependent} from "../abstract/HubDependent.sol";
+import {ParametersStorage} from "./ParametersStorage.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 /**
@@ -37,8 +37,7 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
  *     reads as existing (`createSubscription`, `setSubscription`), and only a
  *     written record takes budgets or a top-up, at the indexes of its budgets
  *     (`applyTopUp`, `setBudget`, `appendBudget`). Business events come from
- *     the logic contracts; this contract emits events only for its own
- *     parameters.
+ *     the logic contracts; this contract emits none.
  *   - Every field has a view, and every field the logic contracts write has a
  *     narrow setter that writes that field alone, beside the writes they make
  *     today (`setGrant` and `createSubscription` write several fields at once).
@@ -46,18 +45,20 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
  *     storage, which would start empty. The writes of several fields remain the
  *     normal path: a writer that calls a narrow setter keeps in step the fields
  *     its NatSpec names.
- *   - The parameter setters are `onlyHub`, so governance reaches them through
- *     `Hub.forwardCall` (the Hub owner may also call them directly).
+ *   - It keeps no setting. The most budgets per subscription is
+ *     `ParametersStorage`'s (1.3.0), and `maxBudgetsPerSubscription` reads it
+ *     from the Hub's `ParametersStorage` at the call, with the signature it
+ *     had.
  *
  * Fresh state: the contract ships empty and is never upgraded in place. A
  * replacement starts empty, so the storage layout matters to indexers rather
  * than to migrations. The declaration order of the state below IS the layout:
- * slot 0 packs the inherited `hub` with `maxBudgetsPerSubscription` (21 of 32
- * bytes); slots 1 to 6 and 13 to 15 hold the mappings in order, at the slots
- * 1.0.0 and 1.1.0 gave them; slots 7 to 12, where 1.1.0 kept the service
- * labels, stay empty; slot 16, last, holds the ends of replaced grants.
+ * slot 0 holds the inherited `hub` alone; slots 1 to 6 and 13 to 15 hold the
+ * mappings in order, at the slots 1.0.0 and 1.1.0 gave them; slots 7 to 12,
+ * where 1.1.0 kept the service labels, stay empty; slot 16, last, holds the
+ * ends of replaced grants.
  */
-contract ServiceSubscriptionsStorage is INamed, IVersioned, HubDependent, IInitializable {
+contract ServiceSubscriptionsStorage is INamed, IVersioned, HubDependent {
     string private constant _NAME = "ServiceSubscriptionsStorage";
     // Version history:
     //   1.0.0 — Conviction Account service spending: opt-ins, grants, usage,
@@ -90,10 +91,12 @@ contract ServiceSubscriptionsStorage is INamed, IVersioned, HubDependent, IIniti
     //           `setReplacedGrantEnd`, `listBuyer`, `setUsage`,
     //           `setSubscription`, `setBudget`, `appendBudget` and
     //           `appendAccountSubscription`.
-    string private constant _VERSION = "1.2.0";
-
-    uint8 internal constant _DEFAULT_MAX_BUDGETS_PER_SUBSCRIPTION = 16;
-    uint8 internal constant _BUDGETS_PER_SUBSCRIPTION_UPPER_BOUND = 32;
+    //   1.3.0 — the most budgets per subscription is `ParametersStorage`'s
+    //           (10.1.0): its field, its setter and event, `initialize()`,
+    //           which seeded it, and `InvalidParameter` are gone, and
+    //           `maxBudgetsPerSubscription` reads it there. Every mapping keeps
+    //           its slot.
+    string private constant _VERSION = "1.3.0";
 
     /// @notice Service class of an inference budget; its units are tokens.
     uint8 public constant CLASS_INFERENCE = 1;
@@ -177,16 +180,9 @@ contract ServiceSubscriptionsStorage is INamed, IVersioned, HubDependent, IIniti
     }
 
     // ============================================================
-    //                    Events (parameters only)
-    // ============================================================
-
-    event MaxBudgetsPerSubscriptionSet(uint8 oldValue, uint8 newValue);
-
-    // ============================================================
     //                          Errors
     // ============================================================
 
-    error InvalidParameter(string name);
     /// @notice The id already holds a subscription record or budgets.
     error SubscriptionExists(bytes32 subscriptionId);
     /// @notice The subscription record has a `startsAt` of 0, so it would read
@@ -200,10 +196,6 @@ contract ServiceSubscriptionsStorage is INamed, IVersioned, HubDependent, IIniti
     // ============================================================
     //          State (the declaration order is the layout)
     // ============================================================
-
-    /// @notice The most budgets one funded subscription may carry, its top-ups
-    ///         included.
-    uint8 public maxBudgetsPerSubscription;
 
     /// @dev accountId => its opt-in to service spending.
     mapping(uint256 => ServiceSpending) internal _serviceSpending;
@@ -235,35 +227,12 @@ contract ServiceSubscriptionsStorage is INamed, IVersioned, HubDependent, IIniti
 
     constructor(address hubAddress) HubDependent(hubAddress) {}
 
-    /// @dev Idempotent across redeploys: seeds each parameter's default only
-    ///      while it is unset, so a value governance has tuned survives a
-    ///      re-initialization.
-    function initialize() external onlyHub {
-        if (maxBudgetsPerSubscription == 0) {
-            maxBudgetsPerSubscription = _DEFAULT_MAX_BUDGETS_PER_SUBSCRIPTION;
-        }
-    }
-
     function name() external pure virtual override returns (string memory) {
         return _NAME;
     }
 
     function version() external pure virtual override returns (string memory) {
         return _VERSION;
-    }
-
-    // ============================================================
-    //               Parameters (onlyHub: Hub.forwardCall)
-    // ============================================================
-
-    /// @notice Set the most budgets per subscription, from 1 to 32.
-    function setMaxBudgetsPerSubscription(uint8 value) external onlyHub {
-        if (value == 0 || value > _BUDGETS_PER_SUBSCRIPTION_UPPER_BOUND) {
-            revert InvalidParameter("maxBudgetsPerSubscription");
-        }
-        uint8 old = maxBudgetsPerSubscription;
-        maxBudgetsPerSubscription = value;
-        emit MaxBudgetsPerSubscriptionSet(old, value);
     }
 
     // ============================================================
@@ -505,6 +474,14 @@ contract ServiceSubscriptionsStorage is INamed, IVersioned, HubDependent, IIniti
     // ============================================================
     //                           Views
     // ============================================================
+
+    /// @notice The most budgets one funded subscription may carry, its top-ups
+    ///         included: `ParametersStorage.maxBudgetsPerSubscription`, read
+    ///         from the Hub's `ParametersStorage` (1.3.0; the signature is
+    ///         1.2.0's).
+    function maxBudgetsPerSubscription() external view returns (uint8) {
+        return ParametersStorage(hub.getContractAddress("ParametersStorage")).maxBudgetsPerSubscription();
+    }
 
     /// @notice An account's opt-in, and the owner who made it; it counts only
     ///         while that owner holds the account.

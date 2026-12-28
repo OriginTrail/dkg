@@ -30,6 +30,7 @@ const chain = Object.assign(new NoChainAdapter(), {
   getKnowledgeAssetsLifecycleAddress: async () => kav10,
 });
 const store = new OxigraphStore(path.join(dataDir, 'store.nq'));
+let signingAvailable = !['reject', 'legacy'].includes(phase);
 const agent = await DKGAgent.create({ name: `unregistered-${phase}`, dataDir, store,
   listenHost: '127.0.0.1', listenPort: 0, bootstrapPeers: [], nodeRole: 'edge',
   chainAdapter: chain, kaNumberAllocator: allocator,
@@ -39,11 +40,11 @@ const agent = await DKGAgent.create({ name: `unregistered-${phase}`, dataDir, st
     rfc64CatalogDeploymentProfile: { networkId, assertedAtChainId: '20430', assertedAtKav10Address: kav10 },
     rfc64PublicCatalogAutoPublish: { peers: [], catalogIssuerDelegationExpiresAt: '1893456000000' },
   }),
-  ...(['reject', 'intent-reject', 'legacy'].includes(phase) ? {} : { authorSigners: {
-    addresses: [wallet.address], signerFor: async address => address.toLowerCase() === author ? wallet : undefined,
+  ...(['reject', 'legacy'].includes(phase) ? {} : { authorSigners: {
+    addresses: [wallet.address], signerFor: async address => signingAvailable && address.toLowerCase() === author ? wallet : undefined,
     firstSignerOf: async addresses => {
       const address = addresses.find(value => value.toLowerCase() === author);
-      return address ? { address, signer: wallet } : undefined;
+      return signingAvailable && address ? { address, signer: wallet } : undefined;
     },
   } }),
 });
@@ -104,6 +105,9 @@ if (phase === 'recover') {
       publisherPeerId: agent.node.peerId.toString(),
       confirmBeforeCommit: async () => { throw new CuratorUnconfirmedError(cg); },
     }), { code: 'CURATOR_UNCONFIRMED' });
+    // Prepare the immutable intent with its real signer, then simulate losing that
+    // signer before the durable API retries the pre-existing intent.
+    signingAvailable = false;
     const existing = await snapshot();
     assert.ok(existing.bindings.some(r => r.p === 'http://dkg.io/ontology/promoteOperationIntent'));
     assert.equal((await agent.promoteQueue.list({ contextGraphId: cg })).length, 0);

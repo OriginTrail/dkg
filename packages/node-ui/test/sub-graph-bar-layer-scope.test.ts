@@ -852,7 +852,7 @@ describe('SubGraphBar — layer-scoped chip counts (P4)', () => {
     const allChip = Array.from(container.querySelectorAll('button.v10-subgraph-chip'))
       .find(b => b.textContent?.includes('All')) as HTMLButtonElement;
     const title = allChip.getAttribute('title') ?? '';
-    expect(title).toContain('· 42 triples');
+    expect(title).toContain(', 42 triples');
     expect(title).not.toContain('18 triples');
   });
 
@@ -868,7 +868,7 @@ describe('SubGraphBar — layer-scoped chip counts (P4)', () => {
     await flushNet();
     const allChip = Array.from(container.querySelectorAll('button.v10-subgraph-chip'))
       .find(b => b.textContent?.includes('All')) as HTMLButtonElement;
-    expect(allChip.getAttribute('title') ?? '').toContain('· 18 triples');
+    expect(allChip.getAttribute('title') ?? '').toContain(', 18 triples');
   });
 
   it('layer mode never prints a triple count even when `allTriplesTotal` is passed', async () => {

@@ -1,0 +1,92 @@
+{
+  "_format": "hh-sol-build-info-1",
+  "solcVersion": "0.8.20",
+  "solcLongVersion": "0.8.20+commit.a1b79de6",
+  "input": {
+    "sources": {
+      "contracts/interfaces/IInitializable.sol": {
+        "content": "// SPDX-License-Identifier: Apache-2.0\n\npragma solidity ^0.8.20;\n\ninterface IInitializable {\n    function initialize() external;\n}\n"
+      }
+    }
+  },
+  "output": {
+    "sources": {
+      "contracts/interfaces/IInitializable.sol": {
+        "ast": {
+          "absolutePath": "contracts/interfaces/IInitializable.sol",
+          "exportedSymbols": {
+            "IInitializable": [
+              8684
+            ]
+          },
+          "id": 8685,
+          "license": "Apache-2.0",
+          "nodeType": "SourceUnit",
+          "nodes": [
+            {
+              "id": 8680,
+              "literals": [
+                "solidity",
+                "^",
+                "0.8",
+                ".20"
+              ],
+              "nodeType": "PragmaDirective",
+              "src": "40:24:18"
+            },
+            {
+              "abstract": false,
+              "baseContracts": [],
+              "canonicalName": "IInitializable",
+              "contractDependencies": [],
+              "contractKind": "interface",
+              "fullyImplemented": false,
+              "id": 8684,
+              "linearizedBaseContracts": [
+                8684
+              ],
+              "name": "IInitializable",
+              "nameLocation": "76:14:18",
+              "nodeType": "ContractDefinition",
+              "nodes": [
+                {
+                  "functionSelector": "8129fc1c",
+                  "id": 8683,
+                  "implemented": false,
+                  "kind": "function",
+                  "modifiers": [],
+                  "name": "initialize",
+                  "nameLocation": "106:10:18",
+                  "nodeType": "FunctionDefinition",
+                  "parameters": {
+                    "id": 8681,
+                    "nodeType": "ParameterList",
+                    "parameters": [],
+                    "src": "116:2:18"
+                  },
+                  "returnParameters": {
+                    "id": 8682,
+                    "nodeType": "ParameterList",
+                    "parameters": [],
+                    "src": "127:0:18"
+                  },
+                  "scope": 8684,
+                  "src": "97:31:18",
+                  "stateMutability": "nonpayable",
+                  "virtual": false,
+                  "visibility": "external"
+                }
+              ],
+              "scope": 8685,
+              "src": "66:64:18",
+              "usedErrors": [],
+              "usedEvents": []
+            }
+          ],
+          "src": "40:91:18"
+        },
+        "id": 18
+      }
+    }
+  }
+}

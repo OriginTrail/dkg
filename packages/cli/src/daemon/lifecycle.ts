@@ -1,5 +1,8 @@
+import { createPublisherStartupLifecycle } from '../publisher-startup-lifecycle.js';
+import { migrateLegacyContextGraphReadiness } from '../context-graph-readiness-migration.js';
 import { getBoundListenMultiaddrs } from './bound-listen-addresses.js';
 import { PublicCheckpointStartup } from './public-checkpoint-startup.js';
+import { apiBindRefusal } from './api-bind-guard.js';
 import { checkDaemonCheckpointEligibility, bindCheckpointNetwork } from './public-checkpoint-config.js';
 import { buildCoreChainCacheConfig } from './core-chain-cache-config.js';
 // daemon/lifecycle.ts
@@ -10,10 +13,7 @@ import { buildCoreChainCacheConfig } from './core-chain-cache-config.js';
 // imported here purely so `createServer` can wire it up.
 
 import { resolveDaemonPromoteQueueConfig } from './promote-queue-config.js';
-import {
-  createServer,
-  type IncomingMessage,
-} from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import {
   buildContextGraphDeclarationsSparql,
@@ -88,6 +88,7 @@ import {
   type DKGAgentConfig,
 } from '@origintrail-official/dkg-agent';
 import { configureStoreControlPath, isExternalBackend, logStoreControlPathGeometry } from '@origintrail-official/dkg-storage';
+import { daemonRelayEnabled, relayStatsForNode } from './relay-service.js';
 import { BackpressureMonitor, computeNetworkId, createOperationContext, createLogRedactor, DKGEvent, Logger, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, validateContextGraphId, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri, pickNetworkTunables, isKaPublishLifecycleDebugLoggingEnabled, setKaPublishLifecycleDebugLoggingEnabled, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import {
   DEFAULT_REQUIRED_ACKS,
@@ -102,7 +103,6 @@ import {
   DashboardDB,
   MetricsCollector,
   OperationTracker,
-  handleNodeUIRequest,
   ChatMemoryManager,
   LogPushWorker,
   OtlpLogWorker,
@@ -168,13 +168,20 @@ import {
   formatMetricsCollectorStartupLog,
   resolveMetricsCollectorConfig,
 } from '../metrics-collector-config.js';
+import { startDaemonSemanticRuntime } from '../semantic-runtime.js';
+import {
+  registerSemanticRuntimeInboxSkill,
+  SEMANTIC_RUNTIME_INBOX_SKILL_IRI,
+} from '../semantic-runtime-inbox.js';
 import { assertNodeRuntimeSupported } from '../node-runtime-preflight.js';
 import { refuseBrotliOnDaemonFetch } from './outbound-brotli-refusal.js';
 import { startDashboardLogVolumePruner } from './dashboard-log-volume-pruner.js';
+import { startDashboardRetentionPruner } from './dashboard-retention-pruner.js';
 import {
   exitAfterFatalLogDrain,
   startDaemonLogController,
   type DaemonLogExporterStartResult,
+  startupFailureCleanup,
 } from './log-lifecycle.js';
 import { startDaemonLogFileWriter } from './daemon-log-file-writer.js';
 import {
@@ -193,6 +200,8 @@ export {
   createChainDiscoveryScanRunner,
 } from './chain-discovery-scan.js';
 import { createDaemonLocalLlmService } from './local-llm-service.js';
+import { buyerGrantsFile } from '@origintrail-official/dkg-marketplace';
+import { registerJoinNotifications } from './join-notifications.js';
 import { startMarketplace } from './marketplace-buyer.js';
 import { appendBoundedDaemonLogDiagnostic } from './daemon-log-diagnostics.js';
 import {
@@ -208,24 +217,27 @@ import { SqliteSnapshotPageIndexStore } from './snapshot-page-index-store.js';
 import { createProtocolStores } from './protocol-persistence.js';
 import { createContextGraphJoinPolicyStore } from './join-policy-store.js';
 
-import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, createPublicSnapshotStore, createPublisherControlFromStore, startPublisherRuntimeWithOutcome, type PublisherState } from '../publisher-runner.js';
+import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, createPublicSnapshotStore, createPublisherControlFromStore, startPublisherRuntimeWithOutcome } from '../publisher-runner.js';
 import { backfillVmPublishIntentIndexOnBoot } from './vm-publish-intent-backfill.js';
 import { createCatchupRunner, type CatchupJobResult, type CatchupRunner } from '../catchup-runner.js';
 import {
-  migrateLegacyContextGraphReadiness,
   reconcileConfiguredContextGraphMetadata,
   registerProjectSyncedReadinessPersistence,
   writeContextGraphReadiness,
   type ContextGraphReadinessStore,
 } from '../context-graph-readiness.js';
 import { registerJoinMetadataEmptyVmSettlement } from '../context-graph-empty-vm-readiness.js';
-import { startActivationCatchups } from './context-graph-activation-catchup.js';
-import { cancelContextGraphReadinessRepeats } from './context-graph-readiness-repeat.js';
+import { startBackgroundContextGraphCatchups } from './context-graph-background-catchups.js';
+import { recoverApprovedMemberReadinessAtStartup } from '../context-graph-empty-vm-startup.js';
 import { endContextGraphWriteReadinessWaits } from './context-graph-write-readiness.js';
 import { daemonCpuProfiles } from './cpu-profile.js';
-import { startContextGraphCatchupProgress } from './context-graph-catchup-progress-sources.js';
+import { daemonReadGraphRequests } from './routes/read-graphs.js';
+import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
-import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
+import { authenticateHttpRequest, loadTokens } from '../auth.js';
+import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
+import { answerRequestOriginRules } from './request-origin-guard.js';
+import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
 import { ExtractionPipelineRegistry } from '@origintrail-official/dkg-core';
 import { MarkItDownConverter, isMarkItDownAvailable, extractFromMarkdown, extractWithLlm } from '../extraction/index.js';
 import {
@@ -240,6 +252,7 @@ import {
 } from '../../scripts/markitdown-bundle-validation.mjs';
 import { type ExtractionStatusRecord, getExtractionStatusRecord, setExtractionStatusRecord } from '../extraction-status.js';
 import { FileStore } from '../file-store.js';
+import { peerTextLine } from '../peer-text.js';
 import { createEntitySearch } from '../entity-search/runtime.js';
 import { VectorStore, OpenAIEmbeddingProvider, type EmbeddingProvider } from '../vector-store.js';
 import { parseBoundary, parseMultipart, MultipartParseError } from '../http/multipart.js';
@@ -326,9 +339,12 @@ import {
   raceShutdownWithTimeout,
 } from './shutdown.js';
 import { resolveShutdownPolicy, type ShutdownPolicy } from './shutdown-policy.js';
+import { apiExposureWarnings } from './api-exposure-warning.js';
 import {
   daemonRuntimeState,
 } from './shutdown-wait.js';
+import { createStartupStop } from './startup-stop.js';
+import { watchStopRequest } from './stop-request.js';
 import {
   resolveNameToPeerId,
   safeDecodeURIComponent,
@@ -437,8 +453,10 @@ import {
   extractionRecordMatchesOpenClawAttachmentRef,
   verifyOpenClawAttachmentRefsProvenance,
 } from './openclaw.js';
+import { resumeOpenClawConnect } from './openclaw-resume-connect.js';
 import { buildChatAcl } from './chat-acl.js';
 import { recordAssertionActivity, localNodeInvolvedInContextGraph } from './activity-notification.js';
+import { trackPublishedOperation } from './published-operation.js';
 import {
   type LocalAgentIntegrationDefinition,
   type LocalAgentIntegrationRecord,
@@ -470,11 +488,16 @@ import {
   refreshLocalAgentIntegrationFromUi,
 } from './local-agents.js';
 
-import { handleRequest } from './handle-request.js';
+import { dispatchDaemonRequest } from './dispatch-daemon-request.js';
 import { configureApiQueryPriority } from './api-query-priority.js';
 import { configureWritePreflightCoalescing } from './write-preflight-coalescing.js';
 import { startRetention, type RetentionHandle } from './retention-sweeps.js';
+import { networkRelaysForAuthoritySeed } from './authority-seed-relays.js';
+import { removeConfigLeftovers } from '../config-saves.js';
 import { resolveRetentionConfig } from '../retention-config.js';
+import { readGraphStoreSettings, resolveQueryConfig } from '../read-graphs-config.js';
+import { assertQueryConfigFitsNode } from '../update/read-graph-rollback-target.js';
+import { applyGraphCatalogConfig } from '../graph-catalog-config.js';
 import { loadRoutePlugins, countConfiguredPluginSpecs } from './plugin-loader.js';
 import type { MemoryGraphChangedEvent, MemoryGraphLayer } from './routes/context.js';
 import { buildChatMemoryStack } from './memory-tool-context.js';
@@ -881,6 +904,10 @@ export async function validateStartupGenesis(
 export async function runDaemon(foreground: boolean): Promise<void> {
   await ensureDkgDir();
   const shutdownPolicy = resolveShutdownPolicy(process.env.DKG_SHUTDOWN_HARD_TIMEOUT_MS);
+  const startupStop = createStartupStop(shutdownPolicy);
+  process.on('SIGINT', startupStop.run);
+  process.on('SIGTERM', startupStop.run);
+  watchStopRequest();
   try {
     const config = await loadConfig();
     configureKaPublishLifecycleDebugLogging(config);
@@ -889,10 +916,16 @@ export async function runDaemon(foreground: boolean): Promise<void> {
     // Claim PID + shutdown policy together so lifecycle commands never have
     // to coordinate independent ownership files.
     await daemonRuntimeState.claim(process.pid, shutdownPolicy);
-    await runDaemonInner(foreground, config, startedAt, shutdownPolicy);
+    await removeConfigLeftovers(dkgDir());
+    await runDaemonInner(foreground, config, startedAt, shutdownPolicy, startupStop);
   } catch (err) {
+    // A stop makes the start fail too, and that would end the process with 1 before the stop is done.
+    await startupStop.settled();
     await removeOwnedDaemonRuntimeState().catch(() => {});
     throw err;
+  } finally {
+    process.removeListener('SIGINT', startupStop.run);
+    process.removeListener('SIGTERM', startupStop.run);
   }
 }
 
@@ -1129,8 +1162,9 @@ export async function runDaemonInner(
   config: Awaited<ReturnType<typeof loadConfig>>,
   startedAt: number,
   shutdownPolicy: ShutdownPolicy,
+  startupStop = createStartupStop(shutdownPolicy),
 ): Promise<void> {
-  let cleanupOwnedStartupResources: (() => Promise<void>) | undefined;
+  let cleanupOwnedStartupResources: ((error: unknown) => Promise<void>) | undefined;
   try {
     await runDaemonInnerWithStartupOwnership(
       foreground,
@@ -1138,9 +1172,10 @@ export async function runDaemonInner(
       startedAt,
       (cleanup) => { cleanupOwnedStartupResources = cleanup; },
       shutdownPolicy,
+      startupStop,
     );
   } catch (error) {
-    await cleanupOwnedStartupResources?.();
+    await cleanupOwnedStartupResources?.(error);
     throw error;
   }
 }
@@ -1149,8 +1184,9 @@ async function runDaemonInnerWithStartupOwnership(
   foreground: boolean,
   config: Awaited<ReturnType<typeof loadConfig>>,
   startedAt: number,
-  registerStartupFailureCleanup: (cleanup: () => Promise<void>) => void,
+  registerStartupFailureCleanup: (cleanup: (error: unknown) => Promise<void>) => void,
   shutdownPolicy: ShutdownPolicy,
+  startupStop: ReturnType<typeof createStartupStop>,
 ): Promise<void> {
   // Snapshot peers supply authority-bearing state. Validate explicit operator
   // trust before allocating startup resources; it always wins. Without it an
@@ -1243,7 +1279,8 @@ async function runDaemonInnerWithStartupOwnership(
     detachDaemonLogTee();
     await daemonLogFileWriter.shutdown();
   })();
-  registerStartupFailureCleanup(cleanupStartup);
+  registerStartupFailureCleanup(startupFailureCleanup(log, cleanupStartup));
+  startupStop.cleanup = cleanupStartup;
 
   function log(msg: string) {
     const line = `[${new Date().toISOString()}] ${msg}`;
@@ -1253,6 +1290,14 @@ async function runDaemonInnerWithStartupOwnership(
   if (!assertNodeRuntimeSupported(log)) {
     throw new Error('Node runtime preflight failed; see the preceding fatal message.');
   }
+  // Before anything listens on apiHost: the public-checkpoint status server and the API both do.
+  const apiRefusal = apiBindRefusal(config);
+  if (apiRefusal !== null) {
+    log(`FATAL: ${apiRefusal}`);
+    throw new Error(`Refusing to start: ${apiRefusal}`);
+  }
+  // Once daemon.log is ready and before the dashboard database opens: a relay setting that is not a boolean warns and keeps the role default.
+  const serveRelay = daemonRelayEnabled(config.nodeRole, config, (message) => log(`[warn] ${message}`));
   refuseBrotliOnDaemonFetch(log);
   const backpressureMonitor = new BackpressureMonitor({
     emit: (level, message) => log(`[${level}] ${message}`),
@@ -1393,6 +1438,11 @@ async function runDaemonInnerWithStartupOwnership(
   }
   // OT-RFC-73 P10b: a bad queue-retention value fails the boot here and the error names the key (the default is off for both queues).
   const retentionSettings = resolveRetentionConfig(config.queueRetention);
+  // OT-RFC-74: a bad `query` value fails the boot here, and so do read graphs that the rollback target would not recognize.
+  const queryConfig = resolveQueryConfig(config.query);
+  await assertQueryConfigFitsNode(queryConfig, role, Boolean(checkpointMode));
+  // A bad `store.graphCatalog` or DKG_STORE_GRAPH_CATALOG_MAX_BYTES fails the boot here; a good value bounds every catalog read of this process.
+  const graphCatalog = applyGraphCatalogConfig(config.store?.graphCatalog);
   const { name: selectedNetworkConfig, network } = await loadResolvedNetworkConfig(
     config,
     loadNetworkConfig,
@@ -1541,7 +1591,8 @@ async function runDaemonInnerWithStartupOwnership(
   // For the directory-backed blob/snapshot stores we use the managed
   // defaults (the rewritten sparql-http backend has no `options.path` to
   // infer a directory from, unlike the local Oxigraph backend).
-  const runtimeStore = managed?.storeConfig ?? config.store;
+  // A store section that holds only settings (no backend) keeps the default store.
+  const runtimeStore = managed?.storeConfig ?? (config.store?.backend ? config.store : undefined);
   const runtimeLargeLiteralStorage =
     managed?.largeLiteralStorage ?? config.largeLiteralStorage;
   const runtimeSnapshotStorage =
@@ -1573,7 +1624,7 @@ async function runDaemonInnerWithStartupOwnership(
     managedOxigraph, runtimeStore, runtimeStoreConfig,
     dataDir: dkgDir(), chainResetMarker: network?.chainResetMarker,
     randomSamplingWalPath: config.randomSampling?.walPath,
-    nodeName: config.name, log,
+    nodeName: config.name, log, signal: startupStop.signal,
   });
 
   // Operational keys from ~/.dkg/wallets.json, or an external signer (chain.signer).
@@ -1739,7 +1790,7 @@ async function runDaemonInnerWithStartupOwnership(
         ? `${chainBase.chainId}:hub=none`
         : 'none:hub=none';
 
-  if (role === 'core' && config.core?.allowDegradedRelay === false) {
+  if (role === 'core' && serveRelay && config.core?.allowDegradedRelay === false) {
     const hostInterfaces = Object.values(osModule.networkInterfaces())
       .flat()
       .filter((i): i is NetworkInterfaceInfo => i !== undefined);
@@ -1789,8 +1840,15 @@ async function runDaemonInnerWithStartupOwnership(
     managedStore: managed?.storeConfig,
     changelogEnabled: Boolean(config.store?.changelog),
     changelogEraGuard: protocolStores.changelogEraGuard,
+    // Only a written `query` section is carried, so a node without one builds its stores exactly as before. A node
+    // that starts from a public checkpoint gets its store from the checkpoint.
+    readGraphs: config.query === undefined || checkpointMode ? undefined : readGraphStoreSettings(queryConfig),
+    dataDir: dkgDir(),
+    graphCatalog,
   });
 
+  // Snapshot the admission budget before agent startup. Both paths stamp the same value.
+  const maxRetries: AsyncLiftPublisherConfig['maxRetries'] = config.publisher?.maxRetries;
   const agentConfig: DKGAgentConfig = {
     ...buildCoreChainCacheConfig({ enabled: config.DKG_Core_chain_cache, role,
       networkName: selectedNetworkConfig, networkId, chain: chainBase, admission: rpcRequestGovernor }),
@@ -1810,8 +1868,8 @@ async function runDaemonInnerWithStartupOwnership(
     relayPeers,
     // Only the network file's relays seed an edge without `authorityIndex`:
     // `relayPeers` may carry operator transport relays, which never become
-    // snapshot trust, and `relay: "none"` means no relay is contacted at all.
-    networkRelays: config.relay === "none" ? [] : network?.relays ?? [],
+    // snapshot trust, and with `relay: "none"` no relay is contacted at all.
+    networkRelays: networkRelaysForAuthoritySeed({ relay: config.relay, network, chain: chainBase }, log),
     otherNetworkRelays: otherNetworkRelays.relays,
     networkPeerIsolation: networkPeerIsolationEnabled,
     preferredACKPeerIds: preferredACKPeerIds.length > 0 ? preferredACKPeerIds : undefined,
@@ -1819,6 +1877,7 @@ async function runDaemonInnerWithStartupOwnership(
     publicAddressesOnly,
     nodeRole: role,
     authorityIndex,
+    enableRelayServer: serveRelay,
     relayServerCapacity: config.relayServerCapacity,
     relayReservationCount: config.relayReservationCount,
     logging: config.logging,
@@ -1873,8 +1932,7 @@ async function runDaemonInnerWithStartupOwnership(
     syncContextGraphPriorities: config.syncContextGraphPriorities,
     storageAckHandlerDeadlineMs: config.storageAckHandlerDeadlineMs,
     swmAwaitCuratorAck: config.swmAwaitCuratorAck,
-    // Forward the operator retry budget to publishAsync producers (#1836).
-    publisherMaxRetries: config.publisher?.maxRetries,
+    publisherMaxRetries: maxRetries,
     syncAgentsMeta: resolveSyncAgentsMeta(config.syncAgentsMeta, process.env.DKG_SYNC_AGENTS_META),
     // The agent's write-preflight policy: how long sharing stays off after a policy write of unknown outcome (0 = strict).
     writePreflightUnresolvedWriteWindowMs: writePreflightCoalescing.unresolvedWriteWindowMs,
@@ -1901,6 +1959,7 @@ async function runDaemonInnerWithStartupOwnership(
     localContextGraphAuthorityHistoryStore: protocolStores.localContextGraphAuthorityHistoryStore,
     localContextGraphAuthorityIndexStore: protocolStores.localContextGraphAuthorityIndexStore,
     chainEventLogStore: protocolStores.chainEventLogStore,
+    buyerGrantsFile: buyerGrantsFile(join(dkgDir(), 'marketplace')),
     contextGraphSubscriptionStore: {
       loadAll: async () => dashDb.listContextGraphSubscriptions().map((row) => ({
         id: row.context_graph_id,
@@ -2082,23 +2141,65 @@ async function runDaemonInnerWithStartupOwnership(
   }
   log(formatAuthorityIndexStartupLine(authorityIndexPlan));
   const promoteQueuePolicy = resolveDaemonPromoteQueueConfig(config.promoteQueue);
+  // Before anything listens on apiHost: the public-checkpoint status server and the API both do.
+  for (const warning of apiExposureWarnings(config)) log(`WARNING: ${warning}`);
   let checkpointAgent: DKGAgent | undefined;
   if (checkpointMode) {
-    checkpointStartup = new PublicCheckpointStartup(async () => {
-      try { await cleanupStartup(); } finally { process.exit(1); }
-    });
+    checkpointStartup = new PublicCheckpointStartup(startupStop.run);
     log(`[bootstrap] ${checkpointMode === 'fresh' ? 'Preparing verified public data' : 'Opening retained native journal'}`);
     checkpointAgent = await checkpointStartup.open(agentConfig, config.publicSnapshotBootstrap!, checkpointMode,
       config.apiPort, config.apiHost, writeApiPort);
   }
-  const agent = checkpointAgent ?? await DKGAgent.create(agentConfig);
+  const creating = checkpointAgent ? Promise.resolve(checkpointAgent) : DKGAgent.create(agentConfig);
+  let agentStarting = false;
+  startupStop.cleanup = async () => {
+    // `create`, and `start` until the network is up, can be in the middle of a migration, and `stop` does nothing
+    // for an agent then. So neither is cut off before the shutdown deadline. The rest of `start` is not waited
+    // for: it begins with dialling the relays one by one, which can take longer than that.
+    log('[shutdown] Asked to stop while starting: waiting for the agent and its store');
+    await creating.then(async (created) => {
+      while (agentStarting && !created.node.isStarted) await new Promise((resolve) => { setTimeout(resolve, 50); });
+      if (checkpointStartup) return; // It puts its agent away itself, in `cleanupStartup`.
+      await created.stop();
+      // The store may hold writes that it has not saved, and `stop` closes it only for an agent that has started.
+      // Not reached for an agent that did not come to rest.
+      await created.store.close();
+    }).catch((err: unknown) => {
+      log(`[shutdown] Agent cleanup error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    await cleanupStartup();
+  };
+  const agent = await creating;
+  await startupStop.settled(); // A stop that came meanwhile is putting this agent away.
   agent.configurePromoteQueue(promoteQueuePolicy);
   const publicSnapshotStore = agent.publicSnapshotStore;
 
-  let publisherState: PublisherState = createInitialPublisherState(config);
-  const publisherStartupController = new AbortController();
-  let publisherStartupTimer: ReturnType<typeof setTimeout> | undefined;
-  let publisherStartup: Promise<void> | undefined;
+  const publisherLifecycle = createPublisherStartupLifecycle({
+    initialState: createInitialPublisherState(config),
+    log,
+    start: (startupSignal) => startPublisherRuntimeWithOutcome({
+      dataDir: dkgDir(),
+      config,
+      store: agent.store,
+      keypair: agent.wallet.keypair,
+      chainBase: publisherChainBase,
+      // Late-bound: Hub rotation/rebuild clears the owner binding before a
+      // replacement exists, and every wallet must observe that gap as a
+      // live-fallback signal rather than retain the retired generation.
+      chainEventLogBindingSource: () => agent.getChainEventLogBinding(),
+      ackTransportFactory: agent.createACKTransportFactory({
+        sendTimeoutMs: storageAckTiming.sendTimeoutMs,
+        log,
+      }),
+      publishEncryptionFactory: (publishOptions) => resolveDaemonPublishEncryption(agent, publishOptions),
+      knowledgeAssetVmPublishHandler: createKnowledgeAssetVmPublishHandler(agent),
+      storageAckCopyCleanup: agent.storageAckCopyCleanup,
+      publicSnapshotStore,
+      log,
+      startupSignal,
+      eventBus: agent.eventBus,
+    }),
+  });
   // Holds the running async-promote worker lifecycle (PR #3 of the
   // async-promote-queue series). Initialised in `startPostApiPublishing`
   // after the API is up so a recoverOnStartup hiccup never blocks boot;
@@ -2110,10 +2211,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   const publisherControl = createPublisherControlFromStore(agent.store, {
     publicSnapshotStore,
-    // #1836 — the daemon admission instance MUST carry the operator's retry
-    // budget; without it every API-admitted VM-publish job was stamped with the
-    // built-in default (10) even when publisher.maxRetries was configured (incl. 0).
-    maxRetries: config.publisher?.maxRetries,
+    maxRetries,
     // GH#2270 — the retry knobs must reach this instance too: it derives the `retryState`
     // the job-detail routes serve. A DORMANT publisher block is deliberately not resolved
     // (a typo there must not stop a node that publishes nothing — the boot gate above skips
@@ -2124,10 +2222,10 @@ async function runDaemonInnerWithStartupOwnership(
       : { autoRetryEnabled: false },
     // GH#2270 follow-up (🔴 3822987482) — admission asks the LIVE runtime whether an automatic
     // exit exists for this job's wallet and operation, instead of inferring "no" from its own
-    // deliberately resolver-less wiring. `publisherState` is late-bound (the runtime starts after
+    // deliberately resolver-less wiring. `publisherLifecycle.state` is late-bound (the runtime starts after
     // this instance is built), which is why this is a closure and not a value — the same pattern
     // the RPC-usage drain above already uses.
-    chainProofCapableForWallet: createAdmissionRecoveryCapabilityProbe(() => publisherState),
+    recoveryProbe: createAdmissionRecoveryCapabilityProbe(() => publisherLifecycle.state),
   });
   // #1828 — one-time idempotent backfill of the durable-admission intent index
   // for VM-publish jobs admitted before it existed. Additive-only (RDF set
@@ -2163,7 +2261,14 @@ async function runDaemonInnerWithStartupOwnership(
   {
     const openSkills = config.messaging?.openSkills === true;
     const allowedSkillPeers = new Set(config.messaging?.skillAllowedPeers ?? []);
-    agent.setSkillAcl((senderPeerId: string) => {
+    agent.setSkillAcl((senderPeerId: string, skillUri: string) => {
+      // The semantic handler verifies wallet signatures, then live graph membership
+      // for Programs or tenant approval for bound operations. Let only it reach its
+      // stronger application-level gate without opening unrelated skills.
+      if (
+        config.semanticRuntime?.enabled === true
+        && skillUri === SEMANTIC_RUNTIME_INBOX_SKILL_IRI
+      ) return { accept: true };
       if (openSkills) return { accept: true };
       if (allowedSkillPeers.has(senderPeerId)) return { accept: true };
       return {
@@ -2175,79 +2280,144 @@ async function runDaemonInnerWithStartupOwnership(
     });
   }
 
-  let chatDb: DashboardDB | null = null;
+  // A message can arrive as soon as the messenger is live, and its sender then counts it as delivered.
   agent.onChat((text, senderPeerId, _convId, senderContextGraphId, verifiedContextGraphId, messageId) => {
-    if (chatDb) {
-      // `messageId` is forwarded from the encrypted payload (V11+
-      // senders). `insertChatMessage` uses it as the dedup key
-      // against the `idx_chat_msgid` partial unique index — same
-      // logical message arriving twice on parallel transport paths
-      // (the seq=13 class from the May 2026 soak postmortem) gets
-      // silently dropped on the second insert. The outcome now governs
-      // LOGGING only (ADR-001 removed the bell `chat_message` notification
-      // this block used to fire — chat owns its own unread surface):
-      //   - `'stored'`  — fresh row written, log normally.
-      //   - `'deduped'` — `INSERT OR IGNORE` dropped a duplicate row; log a
-      //                   `(deduped)` line and return (operator already saw
-      //                   the first one).
-      //   - `'failed'`  — `insertChatMessage` threw. We log the failure and
-      //                   fall through to the normal CHAT IN log so the
-      //                   inbound message is still visible to the operator
-      //                   even when persistence failed (the spirit of the
-      //                   Codex PR #534 fix, minus the now-removed notify).
-      let writeOutcome: 'stored' | 'deduped' | 'failed' = 'failed';
-      try {
-        const inserted = chatDb.insertChatMessage({
-          ts: Date.now(),
-          direction: "in",
-          peer: senderPeerId,
-          text,
-          messageId,
-        });
-        writeOutcome = inserted ? 'stored' : 'deduped';
-      } catch (err) {
-        log(
-          `CHAT IN  [${shortId(senderPeerId)}] chat_messages persistence failed (message still logged below): ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-      if (writeOutcome === 'deduped') {
-        const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
-        log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${text}`);
-        return;
-      }
-      // ADR-001: inbound peer chat no longer produces a bell notification —
-      // peer-to-peer chat is a separate surface that owns its own unread
-      // state, and these rows aren't CG-scoped. The message itself is still
-      // persisted via `insertChatMessage` above; we only drop the
-      // bell-pane `chat_message` notification.
+    // `messageId` is forwarded from the encrypted payload (V11+
+    // senders). `insertChatMessage` uses it as the dedup key
+    // against the `idx_chat_msgid` partial unique index — same
+    // logical message arriving twice on parallel transport paths
+    // (the seq=13 class from the May 2026 soak postmortem) gets
+    // silently dropped on the second insert. The outcome now governs
+    // LOGGING only (ADR-001 removed the bell `chat_message` notification
+    // this block used to fire — chat owns its own unread surface):
+    //   - `'stored'`  — fresh row written, log normally.
+    //   - `'deduped'` — `INSERT OR IGNORE` dropped a duplicate row; log a
+    //                   `(deduped)` line and return (operator already saw
+    //                   the first one).
+    //   - `'failed'`  — `insertChatMessage` threw. We log the failure and
+    //                   fall through to the normal CHAT IN log so the
+    //                   inbound message is still visible to the operator
+    //                   even when persistence failed (the spirit of the
+    //                   fix in PR #534, minus the now-removed notify).
+    let writeOutcome: 'stored' | 'deduped' | 'failed' = 'failed';
+    try {
+      const inserted = dashDb.insertChatMessage({
+        ts: Date.now(),
+        direction: "in",
+        peer: senderPeerId,
+        text,
+        messageId,
+      });
+      writeOutcome = inserted ? 'stored' : 'deduped';
+    } catch (err) {
+      log(
+        `CHAT IN  [${shortId(senderPeerId)}] chat_messages persistence failed (message still logged below): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     }
+    if (writeOutcome === 'deduped') {
+      const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
+      log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag} (deduped): ${peerTextLine(text)}`);
+      return;
+    }
+    // ADR-001: inbound peer chat no longer produces a bell notification —
+    // peer-to-peer chat is a separate surface that owns its own unread
+    // state, and these rows aren't CG-scoped. The message itself is still
+    // persisted via `insertChatMessage` above; we only drop the
+    // bell-pane `chat_message` notification.
     const cgTag = verifiedContextGraphId ? ` cg=${shortId(verifiedContextGraphId)}` : '';
-    log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${text}`);
+    log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${peerTextLine(text)}`);
   });
 
-  // Register before network startup. A queued join approval can arrive as
-  // soon as the messenger is live, before the later UI/SSE listeners are
-  // installed, and its automatic catch-up proof must survive restart.
+  // Connected node-UI SSE dashboard clients, which the /api/events handler further down adds.
+  const sseClients = createDaemonSseRegistry();
+
+  // Register before network startup: approvals can arrive as soon as the messenger is live.
+  registerJoinNotifications({ eventBus: agent.eventBus, dashboard: dashDb, broadcast: sseBroadcast, emitNotification });
   registerProjectSyncedReadinessPersistence({
     agent,
     store: dashDb,
     log,
   });
-  // The same holds for the metadata a join approval fetches: it can arrive
-  // after the member's own subscribe call has finished its readiness attempts.
+  // Metadata may arrive after subscribe-time readiness attempts finish.
   registerJoinMetadataEmptyVmSettlement({ agent, dashboard: dashDb, log });
 
-  await agent.start();
+  await startupStop.settled(); // Nothing waits for a start that begins after the stop.
+  agentStarting = true;
+  try {
+    await agent.start({ signal: startupStop.signal });
+  } finally {
+    agentStarting = false;
+  }
+  await startupStop.settled();
+  void recoverApprovedMemberReadinessAtStartup({ agent, dashboard: dashDb, log })
+    .catch((error) => log(`[warn] Startup approved-member readiness recovery failed: ${String(error)}`));
   if (checkpointStartup) {
     const coverage = await checkpointStartup.complete();
     log(`[bootstrap] Current public coverage: ${coverage.committed}/${coverage.assets}`);
   }
+  const localLlm = createDaemonLocalLlmService({
+    dkgHome: dkgDir(), cwd: process.cwd(),
+    stderr: (line) => log(`[dkg-mcp] ${line}`),
+  });
+
+  // The runtime starts when `semanticRuntime.enabled` is true, or when this
+  // node already stored Program configuration. A management request never
+  // turns it on; an explicit enabled:false remains the operator's kill switch.
+  config.semanticRuntime ??= {};
+  type SemanticRuntimeService = Awaited<ReturnType<typeof startDaemonSemanticRuntime>>;
+  let semanticRuntimeHost: SemanticRuntimeService = null;
+  let semanticRuntimeStarting: Promise<SemanticRuntimeService> | undefined;
+  const ensureSemanticRuntime = async (): Promise<SemanticRuntimeService> => {
+    if (semanticRuntimeHost) return semanticRuntimeHost;
+    if (semanticRuntimeStarting) return semanticRuntimeStarting;
+    semanticRuntimeStarting = (async () => {
+      const started = await startDaemonSemanticRuntime(config.semanticRuntime, {
+        log, dataDirectory: dkgDir(), localLlmProvider: localLlm.programProvider,
+      });
+      if (started) {
+        try { registerSemanticRuntimeInboxSkill(agent, started, config.semanticRuntime, config.llm); }
+        catch (error) { await started.stop(); throw error; }
+      }
+      semanticRuntimeHost = started;
+      return started;
+    })();
+    try { return await semanticRuntimeStarting; }
+    finally { semanticRuntimeStarting = undefined; }
+  };
+  try {
+    semanticRuntimeHost = await ensureSemanticRuntime();
+  } catch (err) {
+    await localLlm.close();
+    await semanticRuntimeHost?.stop().catch((stopErr: any) =>
+      log(`Semantic runtime startup rollback could not stop runtime: ${stopErr?.message ?? String(stopErr)}`),
+    );
+    semanticRuntimeHost = null;
+    await agent.stop().catch((stopErr: any) =>
+      log(`Semantic runtime startup rollback could not stop agent: ${stopErr?.message ?? String(stopErr)}`),
+    );
+    await managedOxigraph
+      ?.stop()
+      .catch((stopErr: any) =>
+        log(`Semantic runtime startup rollback could not stop managed Oxigraph: ${stopErr?.message ?? String(stopErr)}`),
+      );
+    try {
+      dashDb.close();
+    } catch (closeErr: any) {
+      log(`Semantic runtime startup rollback could not close dashboard DB: ${closeErr?.message ?? String(closeErr)}`);
+    }
+    throw new Error(
+      `Semantic runtime startup failed: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+
   // The marketplace (OT-RFC-27), when enabled: the buyer, whose job keeps the standing plan funded, its gateway, and
   // the seller. A part that fails to start is logged and stays off; the node boots on.
   const { marketplace, marketplaceGateway, marketplaceSeller } = await startMarketplace({
     config, network, agent, wallets: evmSigning.addresses.wallets.map((w) => w.address), dataDir: dkgDir(), dashDb, log,
+    graphComputer: { runtime: () => semanticRuntimeHost, config: () => config.semanticRuntime },
   });
 
   // Classify configured graphs before migrating legacy readiness. Explicit
@@ -2305,7 +2475,7 @@ async function runDaemonInnerWithStartupOwnership(
   // latter is the advertised self-address set and can include public
   // announce addrs or `/p2p-circuit` reservations.
   let natStatusWatcherStop: (() => void) | null = null;
-  if (role === 'core') {
+  if (role === 'core' && serveRelay) {
     const watcher = startNatStatusWatcher({
       node: agent.node.libp2p as unknown as {
         addEventListener(event: 'self:peer:update', h: () => void): void;
@@ -2419,46 +2589,7 @@ async function runDaemonInnerWithStartupOwnership(
     // Queue retention (off by default) runs only here, in the daemon's admission instance, over each queue's own store object (the share queue's, and `publisherControl`'s).
     daemonRetention = startRetention({ runtime: 'daemon-admission', settings: retentionSettings, agent, publisher: publisherControl, log });
 
-    publisherStartupTimer = setTimeout(() => {
-      if (publisherStartupController.signal.aborted) return;
-      publisherStartup = (async () => {
-        const outcome = await startPublisherRuntimeWithOutcome({
-          dataDir: dkgDir(),
-          config,
-          store: agent.store,
-          keypair: agent.wallet.keypair,
-          chainBase: publisherChainBase,
-          // Late-bound: Hub rotation/rebuild clears the owner binding before a
-          // replacement exists, and every wallet must observe that gap as a
-          // live-fallback signal rather than retain the retired generation.
-          chainEventLogBindingSource: () => agent.getChainEventLogBinding(),
-          ackTransportFactory: agent.createACKTransportFactory({
-            sendTimeoutMs: storageAckTiming.sendTimeoutMs,
-            log,
-          }),
-          publishEncryptionFactory: (publishOptions) => resolveDaemonPublishEncryption(agent, publishOptions),
-          knowledgeAssetVmPublishHandler: createKnowledgeAssetVmPublishHandler(agent),
-          storageAckCopyCleanup: agent.storageAckCopyCleanup,
-          publicSnapshotStore,
-          log,
-          startupSignal: publisherStartupController.signal,
-        });
-        if (publisherStartupController.signal.aborted) {
-          await outcome.runtime?.stop();
-          return;
-        }
-        publisherState = outcome;
-        if (!outcome.availability.available
-          && outcome.availability.reason === 'publisher_startup_failed'
-          && 'error' in outcome) {
-          const err = outcome.error as any;
-          log(`Async publisher startup failed: ${err?.message ?? String(err)}`);
-        }
-      })().catch((error) => {
-        log(`Publisher startup cleanup error: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    }, 0);
-    publisherStartupTimer.unref?.();
+    publisherLifecycle.schedule();
   };
 
   log(`PeerId: ${agent.peerId}`);
@@ -2550,7 +2681,6 @@ async function runDaemonInnerWithStartupOwnership(
 
   // --- Dashboard DB + Metrics ---
 
-  chatDb = dashDb;
   log("Dashboard DB initialized at " + join(dkgDir(), "node-ui.db"));
 
   // Redactor for the copy of each record that LEAVES the node. The local path
@@ -2682,10 +2812,6 @@ async function runDaemonInnerWithStartupOwnership(
     },
   };
 
-  // Connected node-UI SSE dashboard clients. Declared here (before the metrics
-  // collector) so the presence gate below can consult it; the /api/events
-  // handler further down populates it.
-  const sseClients = createDaemonSseRegistry();
   const detachedHttpResponses = createDaemonDetachedResponseRegistry();
 
   // Metrics presence gate (#1066 Item 1): the metric COUNT getters are
@@ -2760,7 +2886,7 @@ async function runDaemonInnerWithStartupOwnership(
         error: `Telemetry streaming is not available for ${networkKey} (no syslog endpoint configured)`,
       };
     }
-    const autoUpdateEnabled = config.autoUpdate?.enabled ?? false;
+    const autoUpdateEnabled = daemonState.autoUpdateEnabled;
     const result = daemonLogController.startExporter(mode, () => {
       const worker = new LogPushWorker({
         host: syslogEndpoint.host,
@@ -2857,17 +2983,8 @@ async function runDaemonInnerWithStartupOwnership(
   });
 
   const PRUNE_INTERVAL_MS = 6 * 60 * 60_000; // 6 hours
-  const pruneRuntimeState = async (): Promise<void> => {
-    try {
-      dashDb.prune();
-    } catch {
-      /* never crash the daemon */
-    }
-  };
-  const pruneTimer = setInterval(() => {
-    void pruneRuntimeState();
-  }, PRUNE_INTERVAL_MS);
-  pruneTimer.unref();
+  // In short slices between other work; it never rewrites node-ui.db.
+  const pruneTimer = startDashboardRetentionPruner({ dashDb, intervalMs: PRUNE_INTERVAL_MS });
   // daemon.log rotates to numbered files and keeps 72 hours within a size cap
   // (log-rotation.ts), checked every 10 minutes between the writer's appends.
   const daemonLogRotationChecks = startDaemonLogRotationChecks({
@@ -2897,7 +3014,7 @@ async function runDaemonInnerWithStartupOwnership(
   // Wiring only (scheduling/format live in rpc-usage-log.ts, unit-tested).
   // The composite source merges EVERY drainable this process owns: the agent
   // (its chain adapter) plus the async-publisher runtime's per-wallet
-  // adapters — `publisherState` is late-bound, so read the live runtime at
+  // adapters — `publisherLifecycle.state` is late-bound, so read the live runtime at
   // each drain. chainId is the EFFECTIVE one (chainBase resolves field-level
   // inheritance; config.chain?.chainId alone is undefined for configs that
   // override only rpcUrl).
@@ -2905,7 +3022,7 @@ async function runDaemonInnerWithStartupOwnership(
   const rpcUsageTelemetry = startRpcUsageTelemetry({
     source: createDaemonRpcTelemetrySource([
       () => agent.drainRpcUsage(),
-      () => publisherState.runtime?.drainRpcUsage(),
+      () => publisherLifecycle.state.runtime?.drainRpcUsage(),
       () => daemonRpcRuntime?.drainRouteRpcUsage(),
     ], rpcRequestGovernor),
     emit: (line) => rpcUsageLogger.info(createOperationContext("system"), line),
@@ -2932,13 +3049,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   // Track publishes via KC_PUBLISHED event (covers GossipSub-received publishes)
   agent.eventBus.on(DKGEvent.KC_PUBLISHED, (data: any) => {
-    const ctx = createOperationContext("publish");
-    const kaId = data.kaId != null ? String(data.kaId) : undefined;
-    tracker.start(ctx, {
-      contextGraphId: data.contextGraphId,
-      details: { kaId, source: "gossipsub" },
-    });
-    tracker.complete(ctx, { tripleCount: data.tripleCount });
+    trackPublishedOperation(tracker, data);
     try {
       // ADR-001: the raw `kc_published` bell notification is removed — it
       // fired for ANY CG overheard on gossip (not just the user's), the
@@ -3003,8 +3114,6 @@ async function runDaemonInnerWithStartupOwnership(
   });
 
   // SSE (Server-Sent Events) broadcast: real-time push to connected UI clients.
-  // `sseClients` is declared earlier (by the metrics collector) so the metrics
-  // presence gate can consult it.
   function sseBroadcast(event: string, payload: Record<string, unknown>) {
     const data = JSON.stringify(payload);
     const msg = `event: ${event}\ndata: ${data}\n\n`;
@@ -3029,86 +3138,6 @@ async function runDaemonInnerWithStartupOwnership(
       type: event.type,
     });
   }
-
-  agent.eventBus.on(DKGEvent.JOIN_REQUEST_RECEIVED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_request",
-        title: "Join request received",
-        message: `${data.agentName ?? shortId(data.agentAddress)} wants to join project ${shortId(data.contextGraphId)}`,
-        source: "access-control",
-        // R2-1: the scoping key MUST be on the top-level `context_graph_id`
-        // column (not only in `meta`) — the scoped read filters on the column
-        // (getNotificationsForContextGraphs), so without this the row is NULL-
-        // scoped and dropped from the bell entirely.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-          agentName: data.agentName,
-        }),
-      });
-      sseBroadcast("join_request", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-        agentName: data.agentName,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_request" });
-    } catch {
-      /* never crash */
-    }
-  });
-
-  agent.eventBus.on(DKGEvent.JOIN_APPROVED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_approved",
-        title: "Join approved",
-        message: `You have been approved to join project ${shortId(data.contextGraphId)}`,
-        source: "access-control",
-        // R2-1: top-level scoping column so the scoped read returns it.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-        }),
-      });
-      sseBroadcast("join_approved", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_approved" });
-    } catch {
-      /* never crash */
-    }
-  });
-
-  agent.eventBus.on(DKGEvent.JOIN_REJECTED, (data: any) => {
-    try {
-      dashDb.insertNotification({
-        ts: Date.now(),
-        type: "join_rejected",
-        title: "Join request rejected",
-        message: `Your request to join project ${shortId(data.contextGraphId)} was declined by the curator.`,
-        source: "access-control",
-        // R2-1: top-level scoping column so the scoped read returns it.
-        contextGraphId: data.contextGraphId,
-        meta: JSON.stringify({
-          contextGraphId: data.contextGraphId,
-          agentAddress: data.agentAddress,
-        }),
-      });
-      sseBroadcast("join_rejected", {
-        contextGraphId: data.contextGraphId,
-        agentAddress: data.agentAddress,
-      });
-      emitNotification({ contextGraphId: data.contextGraphId, type: "join_rejected" });
-    } catch {
-      /* never crash */
-    }
-  });
 
   agent.eventBus.on(DKGEvent.PROJECT_SYNCED, (data: any) => {
     try {
@@ -3224,6 +3253,8 @@ async function runDaemonInnerWithStartupOwnership(
   // --- Authentication ---
 
   const authEnabled = config.auth?.enabled !== false;
+  const operatorAgentAddresses = normalizeOperatorAgentAddresses(config.auth?.operatorAgentAddresses);
+  const agentHttpNonces = new SqliteAgentHttpNonceStore(dashDb.db);
   const validTokens = await loadTokens(config.auth);
   const bridgeAuthToken =
     (await loadBridgeAuthToken()) ??
@@ -3311,12 +3342,6 @@ async function runDaemonInnerWithStartupOwnership(
   // (version counters or ETag-like compare-and-swap) to close the race
   // across processes — out of scope for Round 6.
   const assertionImportLocks = new Map<string, Promise<void>>();
-  const localLlm = createDaemonLocalLlmService({
-    dkgHome: dkgDir(),
-    cwd: process.cwd(),
-    stderr: (line) => log(`[dkg-mcp] ${line}`),
-  });
-
   // --- HTTP API ---
 
   const rateLimiter = new HttpRateLimiter(
@@ -3364,17 +3389,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   let corsAllowed: CorsAllowlist = "*";
   daemonState.catchupRunner = createCatchupRunner(agent);
-  // A persisted subscription the agent restores unsynced (at start, or later
-  // when its authority recovers) gets the subscribe route's catch-up job.
-  const stopActivationCatchups = startActivationCatchups({ agent, store: dashDb, catchupTracker, log });
-  // A write that finds its graph unsynced waits while a catch-up job or a
-  // readiness repeat catches the graph up (context-graph-write-readiness.ts).
-  const stopCatchupProgress = startContextGraphCatchupProgress();
-  stopCatchupTriggers = () => {
-    stopActivationCatchups();
-    stopCatchupProgress();
-    cancelContextGraphReadinessRepeats();
-  };
+  stopCatchupTriggers = startBackgroundContextGraphCatchups({ agent, store: dashDb, catchupTracker, log });
 
   const server = createServer(async (req, res) => {
     try {
@@ -3413,22 +3428,8 @@ async function runDaemonInnerWithStartupOwnership(
       // (admitRequest registers slot release on the response's `close` event —
       // covers streaming/plugin responses; nothing to release here.)
 
-      // CORS preflight
-      if (req.method === "OPTIONS") {
-        if (!reqCorsOrigin && corsAllowed !== "*") {
-          res.writeHead(403).end();
-          return;
-        }
-        res.writeHead(204, {
-          ...(reqCorsOrigin
-            ? { "Access-Control-Allow-Origin": reqCorsOrigin }
-            : {}),
-          "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization",
-        });
-        res.end();
-        return;
-      }
+      // CORS preflight, and the Origin and Host rules (request-origin-guard.ts)
+      if (answerRequestOriginRules(req, res, { allowlist: corsAllowed, authEnabled, corsOrigin: reqCorsOrigin })) return;
 
       // Auth guard — rejects with 401 if token is invalid/missing
       const authentication = await authenticateHttpRequest({
@@ -3437,6 +3438,12 @@ async function runDaemonInnerWithStartupOwnership(
         authEnabled,
         validTokens,
         resolveAgentByToken: (token) => agent.resolveAgentByToken(token),
+        agentKey: {
+          targetPeerId: agent.peerId,
+          operatorAgentAddresses,
+          isRegisteredAgent: (address) => isKnownAgentKeySigner(agent, address, reqUrl.pathname),
+          nonces: agentHttpNonces,
+        },
         corsOrigin: resolveCorsOrigin(req, corsAllowed),
       });
       if (!authentication.allowed) return;
@@ -3508,44 +3515,29 @@ async function runDaemonInnerWithStartupOwnership(
       })) return;
 
       // Node UI routes (metrics, operations, logs, saved queries, chat, static UI).
-      // The dashboard shell is served with the node-operator token only for a
-      // trusted local request (loopback socket and loopback Host).
+      // The dashboard shell carries the node-operator token only when the
+      // operator turned on auth.dashboardAutoSignIn, and then only for a trusted
+      // local request (loopback socket, loopback Host, no proxy headers).
       const uiToken = nodeUiTokenForRequest(req, {
         authEnabled,
+        autoSignIn: config.auth?.dashboardAutoSignIn === true,
         validTokens,
         resolveAgentByToken: (token) => agent.resolveAgentByToken(token),
       });
-      // Only inject the relay-stats provider when this node is actually
-      // running a relay server. Without this gate, edge nodes always
-      // hit the `relayStatsProvider != null` branch in `api.ts` and
-      // surface the "not yet ready" 404 path even though they're a
-      // perfectly healthy non-relay node — Codex review on PR #525
-      // (round 2) flagged this as a misleading 404. The "this node is
-      // not running a relay server" branch was unreachable in
-      // production until now.
-      //
-      // The daemon's DkgConfig doesn't expose `enableRelayServer`
-      // independently of `nodeRole` — DKGNode.start() defaults
-      // `enableRelayServer` to `nodeRole === 'core'`, and that's the
-      // only path the daemon uses. So role-based gating here matches
-      // the actual runtime behaviour.
-      const relayStatsProvider = role === 'core' ? () => agent.node.getRelayStats() : undefined;
+      const relayStatsProvider = relayStatsForNode(serveRelay, agent.node);
       // Metrics presence (#1066 Item 1): a served read of /api/metrics[/history]
       // marks a consumer, keeping the collector's store scans warm for Grafana /
       // health probes as well as the dashboard. Marking happens INSIDE the route
       // handler (below) so it only fires after rate-limit, admission, and auth
       // have accepted the request — a rejected/unauthenticated request cannot
       // open the store-metrics gate.
-      const handled = await handleNodeUIRequest(req, res, reqUrl, dashDb, nodeUiStaticDir, undefined, metricsCollector, uiToken, memoryManager, llmSettings, telemetrySettings, resolveCorsOrigin(req, corsAllowed), relayStatsProvider, () => metricsPresence.mark(), canAdministerNode(authentication));
-      if (handled) return;
-
-      await handleRequest({
+      await dispatchDaemonRequest({
         req,
         res,
         authentication,
         agent,
         publisherControl,
-        publisherState,
+        publisherState: publisherLifecycle.state,
         config,
         rfc64Catalog,
         rfc64CatalogActivationState,
@@ -3574,11 +3566,18 @@ async function runDaemonInnerWithStartupOwnership(
         eventLoopDelay: eventLoopDelayView,
         localLlm,
         routeRpcTransport: daemonRpcRuntime?.routeTransport,
+        semanticRuntimeHost,
+        ensureSemanticRuntime,
         marketplace,
         marketplaceGateway,
         marketplaceSeller: marketplaceSeller?.seller,
         emitMemoryGraphChanged,
         emitNotification,
+        requestShutdown: () => { void shutdown(0); },
+      }, {
+        url: reqUrl, staticDir: nodeUiStaticDir, metricsCollector, uiToken, llmSettings,
+        telemetrySettings, corsOrigin: resolveCorsOrigin(req, corsAllowed), relayStatsProvider,
+        markMetricsConsumer: () => metricsPresence.mark(),
       });
     } catch (err: any) {
       // Single top-level error→HTTP mapping (in http-utils.ts
@@ -3603,6 +3602,7 @@ async function runDaemonInnerWithStartupOwnership(
   // Resolution + assignment live in applyServerLimits (unit-tested); tunable via
   // DKG_MAX_CONNECTIONS / DKG_HEADERS_TIMEOUT_MS, with malformed/empty values
   // falling back to defaults rather than becoming NaN.
+  observeShareConnections(server);
   applyServerLimits(server, {
     maxConnectionsEnv: process.env.DKG_MAX_CONNECTIONS,
     maxConnectionsConfig: config.maxConnections,
@@ -3647,6 +3647,7 @@ async function runDaemonInnerWithStartupOwnership(
   log(`Node UI: http://${apiHost}:${boundPort}/ui`);
   log('Node is running. Use "dkg status" or "dkg peers" to interact.');
   startPostApiPublishing();
+  resumeOpenClawConnect(config, bridgeAuthToken, { log });
 
   // Graceful shutdown — wrapped with a hard wall-clock timeout so a deadlock in
   // any of the cleanup awaits below (notably `agent.stop()` when in-flight sync
@@ -3658,8 +3659,7 @@ async function runDaemonInnerWithStartupOwnership(
   async function shutdown(exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
-    clearTimeout(publisherStartupTimer);
-    publisherStartupController.abort(new Error('Daemon is shutting down'));
+    publisherLifecycle.beginShutdown(new Error('Daemon is shutting down'));
     // Closes catch-up admission ahead of every await below, announces, and
     // performs the early `api.port` removal that tells the supervisor's
     // liveness watcher (PR #664) this is a graceful shutdown — so it reads the
@@ -3672,13 +3672,14 @@ async function runDaemonInnerWithStartupOwnership(
     // suspend inside `removeApiPort` and prove a subscribe crossing that
     // window is already refused — which is not observable from here.
     await beginGracefulShutdown({
-      state: daemonState, publisherControl: publisherState.runtime?.control,
+      state: daemonState, publisherControl: publisherLifecycle.state.runtime?.control,
       removeApiPort,
       log,
-      endShareAdmissionWaits: () => agent.endLegacySwmShareAdmissionWaits(),
+      beginAgentShutdown: () => agent.beginShutdown(),
       endWriteReadinessWaits: endContextGraphWriteReadinessWaits,
       stopCatchupTriggers,
       endCpuProfile: () => daemonCpuProfiles.end(),
+      endReadGraphRequests: () => daemonReadGraphRequests.end(),
     });
     const cleanupStateFiles = async () => {
       await removeOwnedDaemonRuntimeState().catch((err: any) =>
@@ -3726,14 +3727,17 @@ async function runDaemonInnerWithStartupOwnership(
         const teardown = await runProducerQuiescentTeardown(
           buildProducerQuiescentTeardownSteps({
             closeHttpServer: () => closeDaemonHttpServer(server, detachedHttpResponses),
+            stopSemanticRuntime: async () => {
+              const runtimeToStop = semanticRuntimeHost;
+              semanticRuntimeHost = null;
+              await runtimeToStop?.stop();
+            },
             closeEntitySearch: async () => { entitySearch?.close(); },
             closeLocalLlm: () => localLlm.close(),
             drainCatchupJobs,
             flushTelemetry,
             stopPublisherRuntime: async () => {
-              await publisherStartup;
-              await publisherState.runtime
-                ?.stop()
+              await publisherLifecycle.stop()
                 .catch((err: any) =>
                   log(`Publisher runtime stop error: ${err?.message ?? String(err)}`),
                 );

@@ -1,3 +1,5 @@
+import { Rfc64AppliedHeadReplayBudgetV1 } from './applied-head-replay-budget-v1.js';
+import { rfc64ReceiverHeadKeyV1 } from './public-catalog-receiver-task-lifecycle-v1.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -30,7 +32,7 @@ import {
 import type {
   Rfc64PublicCatalogCurrentReceiverReconcilerV1,
   Rfc64PublicCatalogReconcileResultV1,
-} from './public-catalog-receiver-v1.js';
+} from './public-catalog-reconciler-contract-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './public-catalog-transport-v1.js';
 
 export interface Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 {
@@ -170,18 +172,16 @@ export interface Rfc64BoundedPublicRootCatalogNativeReconcilerOptionsV1 {
    * Optional only for Gate-1 compatibility; a multi-row lane must provide it.
    */
   readonly stagedCatalogHeads?: Rfc64BoundedPublicRootCatalogStagedHeadsV1;
-  /**
-   * Force an exact durable replay through the native receiver's precommit.
-   * Private finalized catalogs use this to recheck the accepted policy/roster
-   * generation and current chain truth even when the head digest is unchanged.
-   */
-  readonly requiresAppliedHeadPrecommit?: (
-    announcement: Rfc64PublicCatalogHeadAnnouncementV1,
-  ) => boolean;
+  /** One policy distinguishes required private lifecycle work from suppressible cleanup. */
+  readonly resolveAppliedHeadReplay?: (announcement: Rfc64PublicCatalogHeadAnnouncementV1) =>
+    | { readonly kind: 'none' }
+    | { readonly kind: 'required' }
+    | { readonly kind: 'cleanup'; readonly revision: string };
 }
 
 export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
   implements Rfc64PublicCatalogCurrentReceiverReconcilerV1 {
+  readonly #replayBudget = new Rfc64AppliedHeadReplayBudgetV1();
   constructor(
     private readonly options: Rfc64BoundedPublicRootCatalogNativeReconcilerOptionsV1,
   ) {
@@ -200,19 +200,23 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
           )
         )
       )
-      || (
-        options?.requiresAppliedHeadPrecommit !== undefined
-        && typeof options.requiresAppliedHeadPrecommit !== 'function'
-      )
+      || (options?.resolveAppliedHeadReplay !== undefined && typeof options.resolveAppliedHeadReplay !== 'function')
     ) {
       throw new TypeError('RFC-64 bounded public root native reconciler dependencies are incomplete');
     }
   }
 
-  async isHeadSatisfied(
+  isHeadSatisfied(announcement: Rfc64PublicCatalogHeadAnnouncementV1): Promise<boolean> {
+    return this.checkHeadSatisfied(announcement, false);
+  }
+  isHeadDurablySatisfied(announcement: Rfc64PublicCatalogHeadAnnouncementV1): Promise<boolean> {
+    return this.checkHeadSatisfied(announcement, true);
+  }
+  private async checkHeadSatisfied(
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
+    durableOnly: boolean,
   ): Promise<boolean> {
-    const applied = this.readAppliedHeadForSatisfaction(announcement);
+    const applied = this.readAppliedHeadForSatisfaction(announcement, durableOnly);
     if (typeof applied === 'boolean') return applied;
     const expectedInventoryRowCount = await this.readExpectedInventoryRowCount(
       announcement,
@@ -278,6 +282,7 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
    */
   private readAppliedHeadForSatisfaction(
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
+    durableOnly = false,
   ): boolean | Readonly<{
     trustedCatalogScope: Readonly<AuthorCatalogScopeV1>;
     current: AppliedCatalogHeadSnapshotV1;
@@ -304,9 +309,10 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
     if (BigInt(current.catalogVersion) > BigInt(announcement.catalogVersion)) {
       return true;
     }
-    if (this.options.requiresAppliedHeadPrecommit?.(announcement) === true) {
-      return false;
-    }
+    const policy = this.options.resolveAppliedHeadReplay?.(announcement) ?? { kind: 'none' };
+    if (policy.kind === 'required') return false;
+    if (policy.kind === 'cleanup' && !durableOnly
+      && !this.#replayBudget.suppressed(rfc64ReceiverHeadKeyV1(announcement), policy.revision)) return false;
     return Object.freeze({ trustedCatalogScope, current });
   }
 
@@ -332,6 +338,9 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
     throwIfAborted(signal);
     const trustedCatalogScope = this.options.resolveTrustedCatalogScope(announcement);
     throwIfAborted(signal);
+    const policy = this.options.resolveAppliedHeadReplay?.(announcement);
+    const revision = policy?.kind === 'cleanup' ? policy.revision : undefined;
+    const replay = revision !== undefined && await this.isHeadDurablySatisfied(announcement);
     const deployment = await this.options.resolveDeployment(announcement, signal);
     throwIfAborted(signal);
     try {
@@ -342,6 +351,7 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
         deployment,
         signal,
       );
+      if (replay && revision != null) this.#replayBudget.complete(rfc64ReceiverHeadKeyV1(announcement), revision);
       return 'applied';
     } catch (cause) {
       if (
@@ -358,7 +368,7 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
 /** Construct the production scheduler adapter around one native receiver. */
 export function createRfc64BoundedPublicRootCatalogNativeReconcilerV1(
   options: Rfc64BoundedPublicRootCatalogNativeReconcilerOptionsV1,
-): Rfc64PublicCatalogCurrentReceiverReconcilerV1 {
+): Rfc64BoundedPublicRootCatalogNativeReconcilerV1 {
   return new Rfc64BoundedPublicRootCatalogNativeReconcilerV1(options);
 }
 

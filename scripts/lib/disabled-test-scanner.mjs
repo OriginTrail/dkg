@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { DIRECT_BASES, FOCUSED_ALIASES, LEGACY_ALIASES, frameworkTestBinding, isTestApiName, isTestFramework } from './test-framework-bindings.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
@@ -13,11 +14,8 @@ const TEST_EXCLUSION_PATH = /(^|\/)(?:test|tests|__tests__|spec|e2e)(?:\/|$)/i;
 const TEST_EXCLUSION_FILE = /\.(?:test|spec)\.[^/]+$/i;
 const EXCLUDED_TREE = /(^|\/)(?:node_modules|dist|build|out|generated|coverage|\.nyc_output|\.turbo)(?:\/|$)/;
 const D1_ARCHIVE_TREE = /(^|\/)(?:test|tests)\/archive(?:\/|$)/;
-const DIRECT_BASES = new Set(['describe', 'it', 'suite', 'test']);
-const DIRECT_MEMBERS = new Set(['skip', 'todo', 'skipIf', 'runIf']);
+const DIRECT_MEMBERS = new Set(['skip', 'todo', 'skipIf', 'runIf', 'fixme']);
 const CONDITIONAL_MEMBERS = new Set(['skipIf', 'runIf']);
-const FOCUSED_ALIASES = new Set(['fit', 'fdescribe', 'ftest']);
-const LEGACY_ALIASES = new Set(['xdescribe', 'xit', 'xtest']);
 const TICKET = /^(?:#\d+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+|[A-Z][A-Z0-9]*-\d+)$/i;
 const AST_PRINTER = ts.createPrinter({ removeComments: true });
 
@@ -214,31 +212,60 @@ function resolvedExclusionEntries(element, sourceFile, arrayInitializer) {
 }
 
 function isTestTargetingExclusion(value) {
-  const candidate = value.replaceAll('\\', '/');
-  return TEST_EXCLUSION_PATH.test(candidate) || TEST_EXCLUSION_FILE.test(candidate);
+  const pending = [value.replaceAll('\\', '/')];
+  // Inspect brace alternatives without materializing their Cartesian product.
+  // Complex/range patterns remain explicit debt instead of silently bypassing
+  // the gate or allowing a configuration to exhaust the scanner's resources.
+  let inspected = 0;
+  while (pending.length > 0) {
+    if (++inspected > 128) return true;
+    const candidate = pending.pop();
+    if (TEST_EXCLUSION_PATH.test(candidate) || TEST_EXCLUSION_FILE.test(candidate)) return true;
+    const brace = /\{([^{}]*)\}/.exec(candidate);
+    if (!brace) continue;
+    const alternatives = brace[1].split(',');
+    if (alternatives.length === 1) {
+      if (brace[1].includes('..')) return true;
+      continue;
+    }
+    if (pending.length + alternatives.length > 128) return true;
+    for (const alternative of alternatives) {
+      pending.push(candidate.slice(0, brace.index) + alternative + candidate.slice(brace.index + brace[0].length));
+    }
+  }
+  return false;
 }
 
-function sourceComments(source, sourceFile, filePath) {
-  const languageVariant = /\.[jt]sx$/i.test(filePath)
-    ? ts.LanguageVariant.JSX
-    : ts.LanguageVariant.Standard;
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, languageVariant, source);
+function sourceComments(source, sourceFile) {
   const comments = [];
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false);
+  let previousEnd = 0;
 
-  for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
-    if (
-      token !== ts.SyntaxKind.SingleLineCommentTrivia
-      && token !== ts.SyntaxKind.MultiLineCommentTrivia
-    ) continue;
-
-    const start = scanner.getTokenPos();
-    const end = scanner.getTextPos();
-    comments.push({
-      text: source.slice(start, end),
-      line: sourceFile.getLineAndCharacterOfPosition(start).line + 1,
-      endLine: sourceFile.getLineAndCharacterOfPosition(end - 1).line + 1,
-    });
+  // The parser owns template tails, regular expressions and JSX text. Scan
+  // only the trivia between its tokens: scanning the whole source without
+  // parser-directed rescans can swallow real comments after `${...}`.
+  function visit(node) {
+    if (node.kind === ts.SyntaxKind.JSDocComment) return;
+    if (!ts.isToken(node)) {
+      for (const child of node.getChildren(sourceFile)) visit(child);
+      return;
+    }
+    const start = node.kind === ts.SyntaxKind.JsxText ? node.pos : node.getStart(sourceFile);
+    scanner.setText(source, previousEnd, start - previousEnd);
+    for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
+      if (token !== ts.SyntaxKind.SingleLineCommentTrivia
+        && token !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
+      const commentStart = scanner.getTokenPos();
+      const end = scanner.getTextPos();
+      comments.push({
+        text: source.slice(commentStart, end),
+        line: sourceFile.getLineAndCharacterOfPosition(commentStart).line + 1,
+        endLine: sourceFile.getLineAndCharacterOfPosition(end - 1).line + 1,
+      });
+    }
+    previousEnd = node.end;
   }
+  visit(sourceFile);
   return comments;
 }
 
@@ -279,7 +306,7 @@ export function isScannableFile(filePath) {
   return isD1ScannableFile(filePath) || isD2ScannableFile(filePath);
 }
 
-export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD1ScannableFile(filePath), d2 = isD2ScannableFile(filePath), applyWaivers = true } = {}) {
+export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD1ScannableFile(filePath), d2 = isD2ScannableFile(filePath), applyWaivers = true, resolveTestImport } = {}) {
   const sourceFile = ts.createSourceFile(
     filePath,
     source,
@@ -298,15 +325,19 @@ export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD
       if (bindings && ts.isNamespaceImport(bindings)) importedNames.add(bindings.name.text);
       if (bindings && ts.isNamedImports(bindings)) for (const item of bindings.elements) importedNames.add(item.name.text);
     }
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) ||
-      !['vitest', '@playwright/test', 'node:test', 'bun:test'].includes(statement.moduleSpecifier.text)) continue;
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const framework = isTestFramework(statement.moduleSpecifier.text);
     const clause = statement.importClause;
     if (clause?.name && statement.moduleSpecifier.text === 'node:test') imports.set(clause.name.text, 'test');
     const bindings = clause?.namedBindings;
-    if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+    if (framework && bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
     if (bindings && ts.isNamedImports(bindings)) for (const item of bindings.elements) {
       const original = item.propertyName?.text ?? item.name.text;
-      if (DIRECT_BASES.has(original) || LEGACY_ALIASES.has(original) || FOCUSED_ALIASES.has(original)) imports.set(item.name.text, original);
+      if (isTestApiName(original)) {
+        const base = frameworkTestBinding(statement.moduleSpecifier.text, original)
+          ?? resolveTestImport?.(statement.moduleSpecifier.text, original, normalizedPath(filePath));
+        if (base) imports.set(item.name.text, base);
+      }
     }
   }
   const member = (node) => ts.isPropertyAccessExpression(node) ? node.name.text
@@ -322,22 +353,25 @@ export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD
     if (ts.isIdentifier(node)) {
       if (imports.has(node.text)) return shadowed(node) ? undefined : imports.get(node.text);
       if (importedNames.has(node.text)) return undefined;
-      if ((DIRECT_BASES.has(node.text) || LEGACY_ALIASES.has(node.text) || FOCUSED_ALIASES.has(node.text)) && !shadowed(node)) return node.text;
+      if (isTestApiName(node.text) && !shadowed(node)) return node.text;
       const initializer = staticConstantInitializer(node);
       if (initializer && !seen.has(initializer)) return testBase(initializer, new Set([...seen, initializer]));
       return undefined;
     }
     if (ts.isCallExpression(node)) return testBase(node.expression, seen);
     if (member(node)) {
-      if (ts.isIdentifier(node.expression) && namespaces.has(node.expression.text) && !shadowed(node.expression) && (DIRECT_BASES.has(member(node)) || LEGACY_ALIASES.has(member(node)) || FOCUSED_ALIASES.has(member(node)))) return member(node);
-      if (['concurrent', 'sequential', 'each', 'only', 'skip', 'todo', 'skipIf', 'runIf'].includes(member(node))) return testBase(node.expression, seen);
+      if (ts.isIdentifier(node.expression) && namespaces.has(node.expression.text) && !shadowed(node.expression) && isTestApiName(member(node))) return member(node);
+      if (member(node) === 'describe' && testBase(node.expression, seen) === 'test') return 'describe';
+      if (['concurrent', 'sequential', 'each', 'only'].includes(member(node)) || DIRECT_MEMBERS.has(member(node))) return testBase(node.expression, seen);
     }
     return undefined;
   };
-  const comments = sourceComments(source, sourceFile, filePath);
+  const comments = sourceComments(source, sourceFile);
   const findings = [];
   const focused = [];
-  const invalidExceptions = invalidExceptionLines(comments, now);
+  const exceptions = classifyExceptions(comments, now);
+  // The invalid-line list predates the states and is derived from them.
+  const invalidExceptions = exceptions.filter(({ state }) => state === 'malformed' || state === 'expired').map(({ line }) => line);
 
   const addFinding = (node, api, pattern, titleNode, fallbackNode = node) => {
     const location = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
@@ -429,7 +463,7 @@ export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD
   };
 
   visit(sourceFile);
-  return { disabled: applyWaivers ? findings.filter((finding) => !isAllowed(finding, comments)) : findings, focused: [...new Set(focused)], invalidExceptions };
+  return { disabled: applyWaivers ? findings.filter((finding) => !isAllowed(finding, comments)) : findings, focused: [...new Set(focused)], exceptions, invalidExceptions };
 }
 
 // Compatibility entry points for the reviewed D1/D2 delta and fingerprint API.
@@ -440,14 +474,24 @@ export function analyzeD2Source(source, filePath) {
   return analyzeTestSource(source, filePath, { d1: false }).disabled;
 }
 
-function invalidExceptionLines(comments, now) {
-  return comments.filter(({ text }) => {
-    if (!text.includes('test-disable-allow:')) return false;
+// Days before an exception's deadline at which the audit starts warning.
+export const EXCEPTION_RENEWAL_WARNING_DAYS = 7;
+
+// One record per exception, by state: `malformed` when it lacks an owner, an
+// execution obligation or a real deadline at most 31 days away; `expired` once
+// that deadline has passed; `expiring` within the warning window; else `valid`.
+function classifyExceptions(comments, now) {
+  const exceptions = [];
+  for (const { text, line } of comments) {
+    if (!text.includes('test-disable-allow:')) continue;
     const expiry = /\bexpires=(\d{4}-\d{2}-\d{2})\b/.exec(text)?.[1];
     const owner = /\bowner=([\w@.-]+)/.exec(text)?.[1];
     const lane = /\blane=([\w:-]+)/.exec(text)?.[1];
     const date = expiry ? new Date(`${expiry}T23:59:59Z`) : new Date(NaN);
     const remaining = date.valueOf() - now.valueOf();
-    return !owner || !lane || !Number.isFinite(remaining) || date.toISOString().slice(0, 10) !== expiry || remaining < 0 || remaining > 31 * 86_400_000;
-  }).map(({ line }) => line);
+    const wellFormed = Boolean(owner && lane) && Number.isFinite(remaining) && date.toISOString().slice(0, 10) === expiry && remaining <= 31 * 86_400_000;
+    const state = !wellFormed ? 'malformed' : remaining < 0 ? 'expired' : remaining <= EXCEPTION_RENEWAL_WARNING_DAYS * 86_400_000 ? 'expiring' : 'valid';
+    exceptions.push({ line, state, expires: expiry, owner, lane, daysLeft: wellFormed ? Math.floor(remaining / 86_400_000) : undefined });
+  }
+  return exceptions;
 }

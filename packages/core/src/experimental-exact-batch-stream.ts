@@ -3,6 +3,7 @@
  * connections. Core owns framing; KA proofs/gzip/verified atomic commits stay agent-owned.
  * No pooled RESPONSE frame, new cipher, default registration or payload replay.
  */
+import { observeSafely } from './observe-safely.js';
 import type { Stream } from '@libp2p/interface';
 import { isProtocolUnsupportedError, type ProtocolRouter, type DuplexStreamOptions } from './protocol-router.js';
 
@@ -42,11 +43,7 @@ export interface ExactBatchTransportOptions extends DuplexStreamOptions {
 
 function observe(options: ExactBatchTransportOptions, event: ExactBatchTransportEvent): void {
   if (!options.onTransportEvent) return;
-  try {
-    const pending = options.onTransportEvent(Object.freeze(event));
-    if (pending) void Promise.resolve(pending).catch(() => undefined);
-  }
-  catch { /* An observer cannot turn a transport outcome into a failure. */ }
+  observeSafely(() => options.onTransportEvent?.(Object.freeze(event)));
 }
 
 function observeFrame(options: ExactBatchTransportOptions, direction: 'sent' | 'received', kind: number): void {

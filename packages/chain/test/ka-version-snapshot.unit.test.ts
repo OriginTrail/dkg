@@ -93,13 +93,12 @@ function adapterOver(
 
   const validated: number[] = [];
   const a: any = new EVMChainAdapter(minimalConfig(opts.finalityConfirmations));
-  a.ensureConfiguredStaticChainIdValidated = async (provider: (typeof providers)[number]) => {
-    // r17 (3814893080) — faithful to production: under the supported `staticNetwork: false`
-    // mode this validator returns early WITHOUT comparing anything, so the harness must not
-    // fabricate a rejection here. A wrong-chain endpoint may only be rejected by the explicit
-    // per-endpoint comparison in the snapshot read itself.
+  const endpointFor = a.validatedRpcEndpoint.bind(a);
+  a.validatedRpcEndpoint = (provider: (typeof providers)[number]) => {
+    // Observe the actual endpoint boundary. Dynamic-network mode still relies
+    // on the snapshot's explicit fresh network comparison for chain identity.
     validated.push(provider.__index);
-    return 31337n;
+    return endpointFor(provider);
   };
   a.initialized = true;
   a.init = async () => {};

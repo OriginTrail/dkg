@@ -17,6 +17,7 @@
  */
 import { join } from 'node:path';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { isHubBindingNotFoundError } from '@origintrail-official/dkg-chain';
 import {
   AccessKeys,
   Buyer,
@@ -24,8 +25,11 @@ import {
   Gateway,
   PEER_LIMITS,
   Router,
+  callServiceOffersFromBindings,
+  callServiceOffersQuery,
   decodeMessage,
   encodeMessage,
+  pinnedFromPlan,
   serviceOffersFromBindings,
   serviceOffersQuery,
   NO_FX,
@@ -37,10 +41,27 @@ import {
 import type { DashboardDB } from '@origintrail-official/dkg-node-ui';
 import type { DkgConfig } from '../config.js';
 import { subscribeWhenAdmitted } from './marketplace-context-graph.js';
+import type { GraphComputerAccess } from './marketplace-operations.js';
 import { startMarketplaceSeller, type MarketplaceSellerRuntime } from './marketplace-seller.js';
 import { withNetworkMarketplaceContextGraph } from './marketplace-network-default.js';
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/**
+ * Whether the node's chain lacks the marketplace's contracts: its Hub names none
+ * of them. Only the Hub's own answer counts. A failed RPC call says nothing about
+ * the contracts, so the marketplace then starts as before and its parts handle it.
+ */
+async function chainLacksMarketplace(agent: DKGAgent): Promise<boolean> {
+  const chain = agent.marketplaceChain();
+  if (!chain) return false;
+  try {
+    await chain.getMarketplaceContracts();
+    return false;
+  } catch (err) {
+    return isHubBindingNotFoundError(err);
+  }
+}
 
 export interface MarketplaceBuyerOptions {
   config: Pick<DkgConfig, 'marketplace'>;
@@ -120,17 +141,19 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
   const offers = async () => contextGraphId
     ? serviceOffersFromBindings((await agent.query(serviceOffersQuery(), { contextGraphId, view: 'verifiable-memory' })).bindings as Record<string, unknown>[])
     : [];
+  const callOffers = async () => contextGraphId
+    ? callServiceOffersFromBindings((await agent.query(callServiceOffersQuery(), { contextGraphId, view: 'verifiable-memory' })).bindings as Record<string, unknown>[])
+    : [];
   const router = new Router({
     chain: buyer.chain,
     offers,
+    callOffers,
     // The router reads the answer as a quote.
     quote: async (peerId, services) => decodeMessage(await agent.sendMarketplaceMessage(peerId, 'quote', encodeMessage({ services }), {
       timeoutMs: PEER_LIMITS.quoteTimeoutMs, maxReadBytes: PEER_LIMITS.quoteResponseBytes,
     })),
-    pinned: async (serviceId) => {
-      const pinned = (await buyer.store.readPlan())?.services.find((s) => s.serviceId === serviceId)?.pinnedSeller;
-      return pinned === undefined ? [] : [pinned];
-    },
+    // The sellers the plan in force for a call's epoch pins: a plan saved for a later epoch moves no call before then.
+    pinned: pinnedFromPlan(buyer.store),
   });
   const dir = join(dataDir, 'marketplace');
   let fx = NO_FX;
@@ -139,22 +162,26 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
   } catch (err) {
     options.log?.(`[marketplace] ${err instanceof Error ? err.message : String(err)}: the catalog shows no USD`);
   }
+  const keys = new AccessKeys(dir);
   const gateway = new Gateway({
     chain: buyer.chain,
     buyerWallet: buyer.buyerWallet,
     store: buyer.store,
     router,
-    keys: new AccessKeys(dir),
+    keys,
     send: (peerId, payload, messageId) => agent.sendMarketplaceMessage(peerId, 'serve', payload, {
       timeoutMs: PEER_LIMITS.serveTimeoutMs, maxReadBytes: PEER_LIMITS.serveResponseBytes, messageId,
     }),
-    dir,
     modelOf: async (serviceId, epoch) => (await router.offersOf([epoch])).find((o) => o.serviceId === serviceId)?.model,
     fx,
     ...(options.log ? { log: options.log } : {}),
   });
   await gateway.load();
   gateway.start(buyer.config.tickSeconds);
+  // The buyer's automatic top-ups read the node's calls from the keys' ledger once the gateway has looked which of
+  // them landed: before that, a call that landed without an answer would count at the most it could have cost. Each
+  // top-up has the gateway look again first.
+  void gateway.looked.then(() => buyer.useCalls(keys.ledger, () => gateway.look()));
   if (contextGraphId) {
     try {
       // Asked until the graph admits the node, or until the gateway stops.
@@ -182,6 +209,8 @@ export interface MarketplaceStartOptions {
   dataDir: string;
   dashDb: Pick<DashboardDB, 'insertNotification'>;
   log: (message: string) => void;
+  /** The node's Graph Computer, as it is when each is read: the seller runs the operations it sells through it. */
+  graphComputer?: GraphComputerAccess;
 }
 
 /** What runs of the marketplace: each part `undefined` while it is off. */
@@ -196,11 +225,18 @@ export interface MarketplaceParts {
  * seller. A part that fails to start is logged and stays off, and never stops
  * the boot: a buyer whose gateway fails stops with it, since nothing could
  * spend what it funds. Both use the network's Marketplace Context Graph unless
- * the node's config names its own.
+ * the node's config names its own. On a chain without the marketplace's
+ * contracts both stay off, logged once: the buyer's job would fail on every
+ * tick, and a seller could offer nothing.
  */
 export async function startMarketplace(options: MarketplaceStartOptions): Promise<MarketplaceParts> {
   const { agent, wallets, dataDir, dashDb, log } = options;
   const config = withNetworkMarketplaceContextGraph(options.config, options.network);
+  const settings = config.marketplace;
+  if ((settings?.enabled === true || settings?.seller?.enabled === true) && await chainLacksMarketplace(agent)) {
+    log('[marketplace] the chain has no marketplace contracts: buying and selling stay off');
+    return { marketplace: undefined, marketplaceGateway: undefined, marketplaceSeller: undefined };
+  }
   let marketplace: Buyer | undefined;
   let marketplaceGateway: Gateway | undefined;
   try {
@@ -213,7 +249,7 @@ export async function startMarketplace(options: MarketplaceStartOptions): Promis
   }
   let marketplaceSeller: MarketplaceSellerRuntime | undefined;
   try {
-    marketplaceSeller = await startMarketplaceSeller({ config, agent, signer: wallets[0], wallets, dataDir, log });
+    marketplaceSeller = await startMarketplaceSeller({ config, agent, signer: wallets[0], wallets, dataDir, log, graphComputer: options.graphComputer });
   } catch (err) {
     log(`[marketplace] selling could not start and stays off: ${messageOf(err)}`);
   }

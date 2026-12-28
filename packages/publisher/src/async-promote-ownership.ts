@@ -1,6 +1,8 @@
+import { hasPromoteStorageLaneFormat } from './async-promote-format.js';
 import { isRetiredBoundRejection } from './promote-no-effect-rejection.js';
 import type { QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import type { PromoteJob } from './async-promote-queue-types.js';
+import type { PromoteRecoveryReason } from './promote-recovery-reason.js';
 import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_CONTEXT_GRAPH_ID, PROMOTE_ASSERTION_NAME, PROMOTE_STATE,
   PROMOTE_UNIQUENESS_KEY, PROMOTE_PAYLOAD, expectBindings, literal, parseJobPayload,
   promoteLaneConflictScope, promoteLaneScopesConflict, uniquenessLookupKeys,
@@ -28,7 +30,7 @@ export function hasUnfinishedBoundObligation(job: Omit<PromoteJob, 'state'> & { 
 }
 export function storedPromoteLaneScope(job: PromoteJob) {
   return promoteLaneConflictScope(job.request, {
-    missingAgentAddressMatchesAnyLane: (job.formatVersion ?? 0) < 3 && job.request.agentAddress === undefined,
+    missingAgentAddressMatchesAnyLane: !hasPromoteStorageLaneFormat(job.formatVersion) && job.request.agentAddress === undefined,
   });
 }
 export function promoteOwnershipLookup(request: PromoteUniquenessInput, missingLaneMatchesAnyLane = false) {
@@ -101,7 +103,7 @@ export async function readPromoteOwnershipCandidates(store: TripleStore, graph: 
   return rows.filter(row => (seen.has(row.payload) ? false : (seen.add(row.payload), true))).map(row => {
     const job = parseJobPayload(row.payload);
     if (!job) throw Object.assign(new Error('Conflicting share ownership record is unreadable; inspection required'),
-      { code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
+      { code: 'KA_PROMOTE_RECOVERY_REQUIRED', recoveryReason: 'share-job-unreadable' satisfies PromoteRecoveryReason });
     return job;
   }).filter(job => promoteLaneScopesConflict(storedPromoteLaneScope(job), lookup.laneScope));
 }

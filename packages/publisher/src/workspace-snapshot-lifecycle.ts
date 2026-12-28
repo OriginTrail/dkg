@@ -284,6 +284,11 @@ export async function withClientDeadline<T>(operation: Promise<T>, timeoutMs: nu
   } finally { if (timer) clearTimeout(timer); }
 }
 
+/** A late reference answer can never authorize deletion after the caller has timed out. */
+export function checkSnapshotReferenceWithDeadline(check: (ref: string) => Promise<boolean>, ref: string): Promise<boolean> {
+  return withClientDeadline(check(ref), 2_000, 'Snapshot reference check timed out');
+}
+
 export function snapshotReferenceCheck(store: TripleStore): (ref: string) => Promise<boolean> {
   return async ref => {
     // Accept the legacy bare hash and case variants as well as the canonical ref.

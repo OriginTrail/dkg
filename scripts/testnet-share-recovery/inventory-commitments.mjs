@@ -1,4 +1,4 @@
-import { assertSwmAuthorInventorySnapshotBindingV1, compareSwmAuthorInventoryRowsV1,
+import { assertLocalSwmInventoryBinding, compareSwmAuthorInventoryRowsV1,
   deriveAuthorCatalogScopeFromHeadV1, computeAuthorCatalogScopeDigestV1,
   computeAuthorCatalogHeadObjectDigestV1, computeAuthorCatalogDirectoryNodeObjectDigestV1,
   computeAuthorCatalogBucketObjectDigestV1, assertAuthorCatalogDirectoryNodeScopeBindingV1,
@@ -12,8 +12,9 @@ export const inventoryRow = row => ({ assertionCoordinate: row.assertion_coordin
   privateTripleCount: BigInt(row.private_triple_count_u64be).toString(), sealDigest: row.seal_digest,
   sharedAt: BigInt(row.shared_at_u64be).toString(), expiresAt: row.expires_at_u64be === null ? null : BigInt(row.expires_at_u64be).toString() });
 
+/** Accepts the v1 head and the node's local head above the 8 MiB wire limit; the head type must match the row set's size. */
 export function verifyInventoryCommitment(head, rows) {
-  assertSwmAuthorInventorySnapshotBindingV1({ head, rows: rows.map(inventoryRow).sort(compareSwmAuthorInventoryRowsV1) });
+  assertLocalSwmInventoryBinding({ head, rows: rows.map(inventoryRow).sort(compareSwmAuthorInventoryRowsV1) });
 }
 
 /** Verify the complete immutable object closure, without inventing signature authority. */

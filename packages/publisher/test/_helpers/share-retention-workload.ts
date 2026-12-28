@@ -20,7 +20,7 @@ export async function driveRetentionWorkload(recorder: ShareStoreRecorder, inner
     mk('fatal', 'failed', {}, 20 * W), mk('queued', 'queued', {}, 10 * W), mk('young', 'succeeded', {}, 1000));
   standInForTheQueue(recorder.store, options.graphUri);                                // no queue is built here: make the coordinator its constructor would
   const retention = createShareRetention({
-    store: recorder.store, mode: options.mode, intervalMs: 60_000, succeededMaxAgeMs: W, benignFailedMaxAgeMs: W, batchSize: 4, sliceSize: 2,
+    store: recorder.store, admissions: standInForTheQueue(recorder.store, options.graphUri), mode: options.mode, intervalMs: 60_000, succeededMaxAgeMs: W, benignFailedMaxAgeMs: W, batchSize: 4, sliceSize: 2,
     now: () => NOW, monotonicNow: () => 0, logger: captureLogger(),
   });
   let deleted = 0, wouldDelete = 0;

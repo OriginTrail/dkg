@@ -17,6 +17,7 @@ import {EpochStorage} from "./storage/EpochStorage.sol";
 import {RandomSamplingStorage} from "./storage/RandomSamplingStorage.sol";
 import {ParametersStorage} from "./storage/ParametersStorage.sol";
 import {QueryInferenceSettlement} from "./QueryInferenceSettlement.sol";
+import {ServiceSpendingStorage} from "./storage/ServiceSpendingStorage.sol";
 
 contract StakingKPI is INamed, IVersioned, ContractStatus, IInitializable {
     string private constant _NAME = "StakingKPI";
@@ -36,7 +37,14 @@ contract StakingKPI is INamed, IVersioned, ContractStatus, IInitializable {
     //           read through `QueryInferenceSettlement.queryInferenceGross`.
     //           The settlement is read from the Hub at each use, where the Hub
     //           holds it.
-    string private constant _VERSION = "10.1.0";
+    //   10.2.0 — Mirrors StakingV10 10.2.0: the publishing pool of an epoch is
+    //           read net of `epochServiceSpend(e)` of the Hub's
+    //           `ServiceSpendingStorage`, what scheduled Conviction Accounts
+    //           spent from it on services, and as 0 when the
+    //           spend is the larger. The storage is read from the Hub at
+    //           each use, where the Hub holds it. Once the Hub names it, no
+    //           StakingKPI older than this one may be registered.
+    string private constant _VERSION = "10.2.0";
     uint256 public constant SCALE18 = 1e18;
 
     IdentityStorage public identityStorage;
@@ -92,6 +100,14 @@ contract StakingKPI is INamed, IVersioned, ContractStatus, IInitializable {
     function queryInferenceSettlement() public view returns (QueryInferenceSettlement) {
         if (!hub.isContract("QueryInferenceSettlement")) return QueryInferenceSettlement(address(0));
         return QueryInferenceSettlement(hub.getContractAddress("QueryInferenceSettlement"));
+    }
+
+    /// @notice What scheduled Conviction Accounts spend on services from each
+    ///         epoch's publishing pool (10.2.0), read from the Hub
+    ///         at each use, as `StakingV10` reads it; 0 where the Hub holds none.
+    function serviceSpendingStorage() public view returns (ServiceSpendingStorage) {
+        if (!hub.isContract("ServiceSpendingStorage")) return ServiceSpendingStorage(address(0));
+        return ServiceSpendingStorage(hub.getContractAddress("ServiceSpendingStorage"));
     }
 
     /**
@@ -243,6 +259,11 @@ contract StakingKPI is INamed, IVersioned, ContractStatus, IInitializable {
         if (allNodesScore18 == 0) return 0;
 
         uint256 epocRewardsPool = epochStorage.getEpochPool(1, epoch);
+        ServiceSpendingStorage spending = serviceSpendingStorage();
+        if (address(spending) != address(0)) {
+            uint256 spent = spending.epochServiceSpend(epoch);
+            epocRewardsPool = epocRewardsPool > spent ? epocRewardsPool - spent : 0;
+        }
 
         uint256 totalNodeRewards = (epocRewardsPool * nodeScore18) / allNodesScore18;
         QueryInferenceSettlement settlement = queryInferenceSettlement();

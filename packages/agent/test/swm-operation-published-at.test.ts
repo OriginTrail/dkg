@@ -19,8 +19,12 @@ import { resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-pu
 import { GraphManager, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { canonicalGraphScopedSnapshotManifestQuads, parseGraphScopedSwmRecoveryDescriptors } from '../src/sync/graph-scoped-swm-recovery.js';
 import { parseGraphScopedSwmRecoveryHeadResults } from '../src/sync/graph-scoped-swm-recovery.js';
+import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
+import { createAgentStoreComposition } from '../src/internal/agent-store-composition.js';
+import { createProjectionMutationObserver } from '../src/internal/projection-mutation-observer.js';
+import type { StoreMutation } from '../src/internal/store-mutation.js';
 import { readSharedMemoryPhaseFailureAttribution } from '../src/sync/shared-memory-diagnostics.js';
-import { insertKeepingOnePublishedAt, planOperationPublishedAt } from '../src/sync/swm-operation-published-at.js';
+import { deleteSwmOperationMetadata, insertKeepingOnePublishedAt, planOperationPublishedAt } from '../src/sync/swm-operation-published-at.js';
 import { createSwmRecoveryMutationRuntimeV1 } from '../src/sync/requester/swm-recovery-apply.js';
 import { SwmTargetExecutorV1 } from '../src/sync/requester/swm-target-executor.js';
 import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
@@ -711,5 +715,60 @@ describe('timestamp replacement keeps stored evidence through failed writes', ()
     retire.mockRestore();
     await write();
     expect(await publishedAtOf(store, ack.operationSubject)).toEqual([PEER]);
+  });
+});
+
+describe('operation metadata writes through the agent store name what they remove', () => {
+  const options = { source: 'test', seam: 'test', recordDrops: () => {} };
+  /** The agent's store composition over `raw`, with its metadata projection observing every write. */
+  function agentStore(raw: OxigraphStore) {
+    let projection: ContextGraphMetaProjection | undefined;
+    const observed: StoreMutation[] = [];
+    const observer = createProjectionMutationObserver(() => projection);
+    const { store } = createAgentStoreComposition(raw, () => undefined, {
+      begin: (mutation) => { observed.push(mutation); return observer.begin(mutation); },
+    });
+    projection = new ContextGraphMetaProjection(store);
+    return { store, projection, observed };
+  }
+
+  it('replaces an operation\'s metadata keeping its publishedAt, and moves no graph\'s authority revision', async () => {
+    const { store, projection, observed } = agentStore(newStore());
+    await store.insert(stampedAt(ack.meta, ack.operationSubject, LOCAL));
+    const revision = projection.readContextGraphAuthorityFactsRevision(CG);
+    observed.length = 0;
+
+    await deleteSwmOperationMetadata(store, WS_META, ack.operationSubject, true, {});
+
+    expect(observed).toEqual([{ removals: [{ graph: WS_META, subject: ack.operationSubject }] }]);
+    expect(projection.readContextGraphAuthorityFactsRevision(CG)).toBe(revision);
+    expect((await rowsOf(store, WS_META, ack.operationSubject)).map(({ predicate }) => predicate)).toEqual([PUBLISHED_AT]);
+    expect(await publishedAtOf(store, ack.operationSubject)).toEqual([LOCAL]);
+  });
+
+  it('retires losing stamps, and moves no graph\'s authority revision', async () => {
+    const { store, projection, observed } = agentStore(newStore());
+    await store.insert(stampedAt(operationRows(ack), ack.operationSubject, LOCAL, LATER));
+    const revision = projection.readContextGraphAuthorityFactsRevision(CG);
+    observed.length = 0;
+
+    await insertKeepingOnePublishedAt(store, stampedAt(operationRows(ack), ack.operationSubject, PEER), options);
+
+    expect(await publishedAtOf(store, ack.operationSubject)).toEqual([PEER]);
+    expect(observed.filter((mutation) => mutation.everything)).toEqual([]);
+    expect(observed).toContainEqual({
+      removals: [{ graph: WS_META, subject: ack.operationSubject, predicate: PUBLISHED_AT }],
+    });
+    expect(projection.readContextGraphAuthorityFactsRevision(CG)).toBe(revision);
+  });
+
+  it('still observes any other update as one that may change anything', async () => {
+    const { store, projection } = agentStore(newStore());
+    const revision = projection.readContextGraphAuthorityFactsRevision(CG);
+
+    await store.update!(`INSERT DATA { GRAPH <${WS_META}> { <${ack.operationSubject}> <${DKG}state> "x" } }`,
+      { writtenGraphs: [WS_META] });
+
+    expect(projection.readContextGraphAuthorityFactsRevision(CG)).not.toBe(revision);
   });
 });
