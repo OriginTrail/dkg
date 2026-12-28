@@ -125,11 +125,13 @@ describe('a first publish whose transaction is mined after the wait for it ended
     agent.assertion.write(contextGraphId, name, { public: { '@id': 'urn:asset', 'urn:label': 'second' } } as never);
 
   /** The chain sweep finds the asset by itself and moves its public content to verified memory. */
-  const reconcile = ({ agent }: { agent: DKGAgent }, sealed: AssertionFinalizeResult) =>
-    expect(agent.getOrCreateFinalizationHandler().handleChainReconciledKC({
+  const reconcile = async ({ agent }: { agent: DKGAgent }, sealed: AssertionFinalizeResult) => {
+    await expect(agent.getOrCreateFinalizationHandler().handleChainReconciledKC({
       contextGraphId, onChainCgId: '5', ual: sealed.kaUal, merkleRoot: sealed.merkleRoot, publisherAddress: wallet.address,
       kaId: sealed.reservedKaId!, batchId: sealed.reservedKaId!, versionBlock: 7, authorAddress: wallet.address,
     }, createOperationContext('system'))).resolves.toBe('promoted');
+    await agent['workLifetime'].drain();
+  };
 
   /** The newer draft is numbered as the second version, and the node plans its publish as an update. */
   async function expectNextPublishIsUpdate(node: { agent: DKGAgent }, first: AssertionFinalizeResult) {

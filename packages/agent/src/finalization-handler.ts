@@ -197,6 +197,8 @@ export interface FinalizationHandlerOptions {
     evidence: Readonly<FinalizedSwmTwinProjectionEvidence>,
     ctx: OperationContext,
   ) => Promise<void>;
+  /** A version is confirmed here, and its shared copy cleared away. Called with locks of the asset held, so it must not wait. */
+  onVersionConfirmed?: (version: { contextGraphId: string; ual: string }) => void;
   lifecycleLogOptions?: FinalizationLifecycleLogOptions;
   recoveryStore?: FinalizationRecoveryStore;
   runtime?: FinalizationRuntime;
@@ -340,6 +342,7 @@ export class FinalizationHandler {
     RetireConfirmedGraphScopedSwmTwinIfOrphaned | undefined;
   private readonly reconcileConfirmedGraphScopedSwmTwin:
     FinalizationHandlerOptions['reconcileConfirmedGraphScopedSwmTwin'];
+  private readonly onVersionConfirmed: FinalizationHandlerOptions['onVersionConfirmed'];
   private readonly recovery: FinalizationRecovery<PreparedGraphScopedMaterialization>;
   private readonly log = new Logger('FinalizationHandler');
   private readonly lifecycle: FinalizationLifecycleLogger;
@@ -390,6 +393,7 @@ export class FinalizationHandler {
       options.retireConfirmedGraphScopedSwmTwinIfOrphaned;
     this.reconcileConfirmedGraphScopedSwmTwin =
       options.reconcileConfirmedGraphScopedSwmTwin;
+    this.onVersionConfirmed = options.onVersionConfirmed;
     this.finalizationRecoveryEligibility = options.finalizationRecoveryEligibility
       ?? createDurableFinalizationRecoveryEligibility({
         store,
@@ -1874,9 +1878,7 @@ export class FinalizationHandler {
     subGraphName?: string;
     ctx: OperationContext;
   }): Promise<void> {
-    const reconcile = this.reconcileConfirmedGraphScopedSwmTwin;
-    if (reconcile === undefined) return;
-    await reconcile(Object.freeze({
+    await this.reconcileConfirmedGraphScopedSwmTwin?.(Object.freeze({
       contextGraphId: input.contextGraphId,
       ...(input.subGraphName === undefined
         ? {}
@@ -1892,6 +1894,7 @@ export class FinalizationHandler {
         : { privateMerkleRoot: input.head.privateMerkleRoot }),
       expectedMerkleRoot: ethers.hexlify(input.expectedMerkleRoot),
     }), input.ctx);
+    this.onVersionConfirmed?.({ contextGraphId: input.contextGraphId, ual: input.scope.ual });
   }
 
   private async repairExactGraphScopedVmMetadata(input: {

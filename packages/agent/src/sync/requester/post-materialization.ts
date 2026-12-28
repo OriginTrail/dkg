@@ -12,13 +12,17 @@ interface ReconciliationHost {
   retireLegacySwmAfterVerifiedVmTwin: (params: { contextGraphId: string; kaUal: string; assertionVersion: bigint; subGraphName?: string }) => Promise<void>;
   /** Whether the asset's shared copy left its marker behind. Read for every held asset, so without store I/O. */
   hasLegacySwmMarker: (contextGraphId: string, kaUal: string) => boolean;
+  /** The version is confirmed, and its shared copy cleared away. */
+  onVersionConfirmed: (version: { contextGraphId: string; ual: string }) => void;
   invalidateListContextGraphsCache: () => void;
   log: { info: (ctx: OperationContext, message: string) => void; warn: (ctx: OperationContext, message: string) => void };
 }
 
 export function reconcileAfterMaterialization(agent: ReconciliationHost, asset: VerifiedGraphScopedAsset, ctx: OperationContext): Promise<void> {
-  return bestEffortReconciliation(agent, asset.ual, ctx, () =>
-    reconcileVerifiedVm(agent, commitmentFromVmAsset(asset), ctx));
+  return bestEffortReconciliation(agent, asset.ual, ctx, async () => {
+    await reconcileVerifiedVm(agent, commitmentFromVmAsset(asset), ctx);
+    agent.onVersionConfirmed({ contextGraphId: asset.contextGraphId, ual: asset.ual });
+  });
 }
 
 export function reconcileAfterHeldAsset(agent: ReconciliationHost, commitment: FinalizedVmAssetCommitment, ctx: OperationContext): Promise<void> {

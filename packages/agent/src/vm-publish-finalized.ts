@@ -5,14 +5,15 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { clearSharedCopyAfterConfirmedUpdate } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { forgetUnconfirmedPublishes, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
+import { forgetUnconfirmedPublishes, hasUnconfirmedPublish, onePublishAtATime, publishKeepingTransactions, settleBeforeReplacing, settleEarlierPublish } from './late-publish-record.js';
 import { storeAdmissionRetrier } from './store-admission-retry.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, whileVmPublishRuns, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import { finishConfirmedPublish } from './finish-confirmed-publish.js';
+import { finishConfirmedPublish, recordPublishElsewhere } from './finish-confirmed-publish.js';
+import { findOwnAsset, type OwnAsset } from './sync/own-asset-records.js';
 import { waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
 import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
@@ -23,12 +24,43 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
   /** Mark an asset, by default one of the default agent, as published when the chain confirmed it and only that step is missing. */
   async finishConfirmedPublish(this: DKGAgent, contextGraphId: string, name: string, owner?: { agentAddress: string; subGraphName?: string }): Promise<boolean> {
     return finishConfirmedPublish(
-      {
-        store: this.store, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter,
-        forgetTransactions: (kaUal, merkleRoot) => forgetUnconfirmedPublishes(this, kaUal, merkleRoot),
-      },
+      this.confirmedPublishHost(),
       { contextGraphId, name, agentAddress: owner?.agentAddress ?? this.defaultAgentAddress ?? this.peerId, subGraphName: owner?.subGraphName },
     );
+  }
+
+  private confirmedPublishHost(this: DKGAgent) {
+    return {
+      store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, stampPublishedLifecycle: this.publishedNamedKaVmLifecycleWriter,
+      forgetTransactions: (kaUal: string, merkleRoot: string) => forgetUnconfirmedPublishes(this, kaUal, merkleRoot),
+      hasOpenTransaction: (kaUal: string) => hasUnconfirmedPublish(this.store, kaUal),
+    };
+  }
+
+  /** Bring this node's records of own assets up to date with what another node has published. What fails now is done with the next sync. */
+  async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>): Promise<void> {
+    for (const asset of assets) {
+      await recordPublishElsewhere(this.confirmedPublishHost(), asset).catch((error: unknown) => this.warnNotRecorded(asset.name, error));
+    }
+  }
+
+  /**
+   * A version has just been confirmed in this node's store, and its shared copy cleared away. Does not keep the caller
+   * waiting: it can hold locks of the asset.
+   */
+  onVersionConfirmed(this: DKGAgent, version: { readonly contextGraphId: string; readonly ual: string }): void {
+    this.workLifetime.track(findOwnAsset(this.store, version, () => this.ownAuthors())
+      .then(asset => asset && this.recordPublishesElsewhere([asset]))
+      .catch((error: unknown) => this.warnNotRecorded(version.ual, error)));
+  }
+
+  /** Whose assets are this node's own. */
+  ownAuthors(this: DKGAgent): (string | undefined)[] {
+    return [...this.localAgents.keys(), this.defaultAgentAddress, this.node.peerId];
+  }
+
+  private warnNotRecorded(this: DKGAgent, asset: string, error: unknown): void {
+    this.log.warn(createOperationContext('sync'), `"${asset}" is not recorded as published yet: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   /**
