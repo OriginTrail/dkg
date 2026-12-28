@@ -167,6 +167,14 @@ export class ContextGraphAuthorityIndexView {
     return this.#checkpoint.states.some((state) => state.contextGraphId === contextGraphId);
   }
 
+  /** N when the graphs are numbered 1 to N, as the contract numbers them; `undefined` when a number is missing. */
+  graphCountWithoutGap(): bigint | undefined {
+    const ids = new Set(this.#checkpoint.states.map((state) => BigInt(state.contextGraphId)));
+    const count = BigInt(ids.size);
+    for (const id of ids) if (id < 1n || id > count) return undefined;
+    return count;
+  }
+
   /** ABSENT is explicit: it throws, and is never a public/inactive/zero default. */
   resolve(contextGraphId: ContextGraphAuthorityIndexId): ContextGraphAuthorityIndexState {
     const state = this.#checkpoint.states.find((candidate) => (
@@ -376,11 +384,13 @@ export interface ContextGraphAuthorityIndexProjectionReadInput<T> {
    * graph has not been registered since the projection was built. `withinTick`
    * says whether the projection is still inside the tick it answers complete
    * reads for, for a reader whose contract accepts that much.
+   * `anchor-checked` is a yes that has just asked the chain for the anchor
+   * block, too, so that `validateAnchor` doesn't ask for it a second time.
    */
   readonly validateIncomplete?: (
     projection: ContextGraphAuthorityIndexProjection,
     served: Readonly<{ withinTick: boolean }>,
-  ) => Promise<boolean>;
+  ) => Promise<boolean | 'anchor-checked'>;
   /** Today's complete read: head, cursor admission, scan, stabilize. */
   readonly refresh: () => Promise<
     ContextGraphAuthorityIndexCompletedProjection | ContextGraphAuthorityIndexProjectionFault
@@ -686,12 +696,14 @@ export class ContextGraphAuthorityIndexProjectionCache {
       }
     }
     const projected = input.project(projection);
+    let anchorChecked = false;
     if (!projected.complete) {
-      if (input.validateIncomplete === undefined
-        || !await input.validateIncomplete(projection, { withinTick: fresh })) return PROJECTION_CACHE_MISS;
+      const admitted = await input.validateIncomplete?.(projection, { withinTick: fresh }) ?? false;
+      if (admitted === false) return PROJECTION_CACHE_MISS;
+      anchorChecked = admitted === 'anchor-checked';
       input.signal?.throwIfAborted();
     }
-    if (projection.requiresAnchorValidation === true) {
+    if (projection.requiresAnchorValidation === true && !anchorChecked) {
       if (input.validateAnchor === undefined) return PROJECTION_CACHE_MISS;
       let anchorIsCurrent: boolean | undefined;
       try {
