@@ -223,7 +223,8 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
 
     member = await restartNode(member, chain, saved);
     const kept = (await joinState(member.agent, capitals, member.address))!;
-    expect((await member.agent.readGraphWish(capitals)).hasLeft(kept), 'so the node goes on repeating it').toBe(false);
+    expect((await member.agent.readGraphWish(capitals)).hasLeft(kept)).toBe(false);
+    expect(await startAutomatic(member.agent, capitals, member.address, generation, curatorPeer), 'the node repeats it').toMatchObject({ kind: 'started' });
     expect(await member.agent.decideRequesterJoinRequest(capitals, member.address, generation, 'approved', curatorPeer)).toMatchObject({ kind: 'approved' });
   }, 60_000);
 
