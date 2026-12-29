@@ -12,4 +12,4 @@ import { readFileSync } from 'node:fs';
  */
 export const MULTICALL3_RUNTIME_CODE = readFileSync(
   new URL('./multicall3-runtime-code.txt', import.meta.url), 'utf8',
-).replaceAll('\n', '');
+).replace(/\s/g, '');
