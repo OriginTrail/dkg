@@ -460,8 +460,8 @@ export function assetCounts(logText, { graph, assets }) {
  *   can be at work without a line). Nothing counts once it has left the slot: by
  *   the next admission to it, of any graph, or by a reading after its own log
  *   second that shows the slot without the transfer;
- * - `turnsBefore`: when the slot was given to other work before the first of
- *   them, each time;
+ * - `turnsBefore`: when the slot was given to a fetch of the same graph's shared
+ *   memory before the first of them, each time;
  * - `counts`: its assetCounts of the graph;
  * - `until`.
  * `isTransfer` tells an admission of the transfer, and `graph` is the large
@@ -489,7 +489,8 @@ export function transferHistory(logText, admissions, { isTransfer, graph, assets
   const first = general.findIndex(isTransfer);
   return {
     admissions: general.flatMap((admission, i) => (isTransfer(admission) ? [{ at: admission.at, to: lastAtWork(admission, general[i + 1]) }] : [])),
-    turnsBefore: (first < 0 ? general : general.slice(0, first)).map(({ at }) => at),
+    turnsBefore: (first < 0 ? general : general.slice(0, first))
+      .filter(({ label }) => label.startsWith(`shared-memory:${graph}:`)).map(({ at }) => at),
     counts: assetCounts(logText, { graph, assets }).filter(count => count.at <= until),
     until,
   };
@@ -514,11 +515,12 @@ export function assetsMissing({ counts }) {
  * (a log line says no more than its second) to the next admission, or to the
  * history's end after the last one, and no further than the first pass from
  * which on the graph is complete. Before the first admission it stands still
- * from the first count on, or from one turn of other work in the slot to the
- * next: a node that has just subscribed fetches the graph's shared memory from
- * each of its peers first. So their number does not count, but each of them
- * that holds the slot for too long does. All assets are published before the
- * node subscribes, so until that pass some are missing.
+ * from the first count on, or from one fetch of the graph's shared memory to the
+ * next: a node that has just subscribed asks each of its peers for that first.
+ * So their number does not count, but each of them that holds the slot for too
+ * long does, and so does all the time that work on other graphs takes from it.
+ * All assets are published before the node subscribes, so until that pass some
+ * are missing.
  * Returns { ms, missing, of, left }: `ms` is 0 when it never stood still,
  * `missing` the last count of the missing ones by the pause's end (null without
  * one) and `left` the last count of all. Null when the log gives no count.
