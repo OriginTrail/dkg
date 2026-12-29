@@ -325,6 +325,7 @@ describe('applySwmRecovery (per-root replace, not union)', () => {
         replacedRoots: 1,
         replacedGraphs: 1,
         keptGraphs: [],
+        leftForPublish: 0,
         insertedRootQuads: rootData.length,
         insertedGraphQuads: graphData.length,
         insertedMetaQuads: verifiedMeta.length,
