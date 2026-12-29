@@ -28,7 +28,8 @@ export interface Rfc64CatalogWorkloadOwnerV1 {
 /** A workload whose coalescing scheduler accepts an explicit refresh nudge. */
 export interface Rfc64CatalogRefreshableWorkloadOwnerV1
 extends Rfc64CatalogWorkloadOwnerV1 {
-  trigger(): void;
+  /** With a graph: refresh that one, because this node's facts about it changed. */
+  trigger(changedContextGraphId?: string): void;
 }
 
 /** Public transport adds an early receiver-admission fence to the owner contract. */

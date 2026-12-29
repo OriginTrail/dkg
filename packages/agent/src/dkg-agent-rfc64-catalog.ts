@@ -3287,6 +3287,13 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         reason: null,
         updatedAtMs: Date.now(),
       });
+      // When an agent of this node has left the list, decide anew whether to follow the graph.
+      const listed = new Set(acceptedAuthority.roster?.members.map(({ agentAddress }) => agentAddress));
+      const gone = (previousAuthority?.roster?.members ?? [])
+        .map(({ agentAddress }) => agentAddress).filter((address) => !listed.has(address));
+      if (gone.length > 0 && this.hasLocalAgentInGate(gone)) {
+        this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
+      }
       // Restart can restore all applied heads without a receiver completion.
       // Fresh accepted authority must also wake the live readiness verifier.
       if (approvedPrivateReplicaAuthority !== null) {
@@ -3792,10 +3799,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     this.contextGraphMetaProjection.onFactsWritten = watchMemberLists(this, {
       watches: (contextGraphId) => {
         const row = this.subscribedContextGraphs.get(contextGraphId);
-        return row !== undefined && row.onChainId === undefined && (this.localApprovedAgentByCG.has(contextGraphId)
-          || rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan)
-            .read(contextGraphId).responsibilityReason === 'private-membership'
-          || this.readAcceptedRfc64CatalogAccessPolicyV1(contextGraphId) === 'private');
+        return row !== undefined && (rfc64CatalogResponsibilityRegistryForV1(this, this.config.rfc64CatalogExecutionPlan)
+          .read(contextGraphId).responsibilityReason === 'private-membership'
+          || (row.onChainId === undefined && (this.localApprovedAgentByCG.has(contextGraphId)
+            || this.readAcceptedRfc64CatalogAccessPolicyV1(contextGraphId) === 'private')));
       },
       schedule: (workKey, work) => { this.rfc64BackgroundWorkDispatcherV1.scheduleKeyed(workKey, work); },
       readFacts: async (contextGraphId, signal) => {
@@ -3806,7 +3813,12 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           approvedAgent && await this.readRequesterJoinRequestState(contextGraphId, approvedAgent, { signal }),
         );
       },
-      refresh: (contextGraphId) => { this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId); },
+      refresh: (contextGraphId) => {
+        // For a graph on chain the refresh loop goes by the chain's index, which shows no change here.
+        if (this.subscribedContextGraphs.get(contextGraphId)?.onChainId !== undefined) {
+          this.rfc64PublicCatalogOwnerV1.requestAuthorityRefresh(contextGraphId);
+        } else this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId);
+      },
     });
   }
 
