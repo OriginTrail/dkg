@@ -366,7 +366,7 @@ describe('a share of a version that this node publishes', () => {
     await timesOut(node.publish());
     chain.answer = { status: 'reverted' };
     let end = () => {};
-    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<void>((resolve) => { end = resolve; }));
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<boolean>((resolve) => { end = () => resolve(true); }));
     await settleUnconfirmedPublishes(node.agent);
     await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
     expect(await quadsOf(RECORDS)).not.toEqual([]);

@@ -47,14 +47,18 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
   /**
    * Bring this node's record of an own asset up to date with what another node has published. What this node publishes
-   * right now is looked at again after that, and what fails now, or `signal` ends, is done with the next sync. Never throws.
+   * right now is looked at again after that, and what fails now, or `signal` ends, is done with the next sync: then this
+   * returns `false`. Never throws.
    */
-  private async recordPublishElsewhere(this: DKGAgent, asset: OwnAsset, signal: AbortSignal): Promise<void> {
-    await recordPublishElsewhere({
+  private async recordPublishElsewhere(this: DKGAgent, asset: OwnAsset, signal: AbortSignal): Promise<boolean> {
+    return recordPublishElsewhere({
       ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain, ownAuthors: () => this.ownAuthors(),
       isPublishOpen: (kaUal, whenRunning, chainSays) => isPublishOpen(this, kaUal, whenRunning, chainSays),
       leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset), signal,
-    }, asset).catch((error: unknown) => { if (!signal.aborted) this.warnNotRecorded(asset.name, error); });
+    }, asset).then(() => true, (error: unknown) => {
+      if (!signal.aborted) this.warnNotRecorded(asset.name, error);
+      return false;
+    });
   }
 
   /**
@@ -75,22 +79,24 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
    * locks of the asset.
    */
   onVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): void {
-    this.workLifetime.track(this.findConfirmed(version).then(asset => { if (asset) this.recordPublishesElsewhere([asset]); }));
+    this.workLifetime.track(this.findConfirmed(version).then(found => { if (found?.asset) this.recordPublishesElsewhere([found.asset]); }));
   }
 
   /**
    * Record the version of an own asset that is confirmed in this node's store, if there is one, for a caller that needs
    * the result: it does not queue behind what the syncs bring. Asks the chain until the node stops. Never throws.
+   * Returns `false` when something failed or was stopped, so that it is worth another try.
    */
-  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<void> {
+  async recordVersionConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<boolean> {
     const { signal } = this.workLifetime;
-    const asset = await this.findConfirmed(version);
-    if (asset) await this.recordPublishElsewhere(asset, signal);
+    const found = await this.findConfirmed(version);
+    return found?.asset ? this.recordPublishElsewhere(found.asset, signal) : found !== undefined;
   }
 
-  private async findConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<OwnAsset | undefined> {
+  /** `undefined` when the store gives no answer. */
+  private async findConfirmed(this: DKGAgent, version: ConfirmedVersionRef): Promise<{ readonly asset?: OwnAsset } | undefined> {
     try {
-      return await findOwnAsset(this.store, version, () => this.ownAuthors());
+      return { asset: await findOwnAsset(this.store, version, () => this.ownAuthors()) };
     } catch (error) {
       this.warnNotRecorded(version.ual, error);
       return undefined;

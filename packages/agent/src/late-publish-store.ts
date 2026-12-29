@@ -2,7 +2,7 @@
 
 /** Where the transactions of `late-publish-record.ts` are kept: in the node's store, and in memory while that does not take one. */
 import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
-import type { KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
+import { withKeyedLocks, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 import type { DirectUpdateRequest } from './late-direct-update.js';
 import type { ChainRecordedRequest } from './late-chain-recorded-publish.js';
 
@@ -39,15 +39,23 @@ const inMemory = new WeakMap<object, Map<string, UnconfirmedPublish>>();
 
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
+/** By store and transaction: only this node writes these records, and not all stores can read and delete in one step. */
+const locksByStore = new WeakMap<object, Map<string, Promise<void>>>();
+function withRecordLock(store: object, txHash: string, task: () => Promise<void>): Promise<void> {
+  const locks = locksByStore.get(store) ?? new Map<string, Promise<void>>();
+  locksByStore.set(store, locks);
+  return withKeyedLocks(locks, [subjectOf(txHash)], task);
+}
+
 export async function keepTransaction(store: Store, record: UnconfirmedPublish): Promise<void> {
   const subject = subjectOf(record.txHash);
   // base64url: the request holds user text, and this needs no literal escaping.
   const encoded = Buffer.from(JSON.stringify(record), 'utf8').toString('base64url');
   const predicate = 'recordedFromChain' in record.request ? CHAIN_RECORDED : record.request.name === undefined ? DIRECT_RECORD : RECORD;
-  await store.insert([
+  await withRecordLock(store, record.txHash, () => store.insert([
     { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` },
     { graph: GRAPH, subject, predicate, object: `"${encoded}"` },
-  ]);
+  ]));
 }
 
 export function keepTransactionInMemory(store: object, record: UnconfirmedPublish): void {
@@ -65,8 +73,10 @@ export async function forgetTransaction(store: Store, txHash: string): Promise<v
 
 /** Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. */
 export async function forgetRecord(store: Store, { txHash, signedAtMs, request }: UnconfirmedPublish): Promise<void> {
-  const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
-  if (kept?.signedAtMs === signedAtMs) await forgetTransaction(store, txHash);
+  await withRecordLock(store, txHash, async () => {
+    const kept = (await readRecords(store, request.kaUal)).find((record) => record.txHash === txHash);
+    if (kept?.signedAtMs === signedAtMs) await forgetTransaction(store, txHash);
+  });
 }
 
 /** Binds `?record` to each kept transaction, of one asset or of all. */

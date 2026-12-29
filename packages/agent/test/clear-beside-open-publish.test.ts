@@ -257,7 +257,7 @@ describe('a clear of the shares of a graph', () => {
     it('does not wait for a transaction that the chain has refused, also while the version of another node is still looked for', async () => {
       await timesOut(publish('A'));
       let end = () => {};
-      const look = vi.spyOn(agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<void>((resolve) => { end = resolve; }));
+      const look = vi.spyOn(agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<boolean>((resolve) => { end = () => resolve(true); }));
       chain.answer = { status: 'reverted' };
       await settleUnconfirmedPublishes(agent);
       await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
