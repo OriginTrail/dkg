@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 /** The timer and whoever replaces the content ask the chain about one transaction, and the older answer comes last. */
-import type { PublishTransactionResolution } from '@origintrail-official/dkg-chain';
+import { createRpcTimeoutError, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { dropNotes, watchOpen } from '../src/internal/settled-publish-look.js';
 import { hasOpenPublish, settleBeforeReplacing, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
-import { MINUTE, latePublishFixture, txHash } from './_helpers/late-publish.js';
+import { readAllRecords } from '../src/late-publish-store.js';
+import { MINUTE, contextGraphId, latePublishFixture, replacedBy, txHash } from './_helpers/late-publish.js';
 import { timerTurn } from './_helpers/timer-turn.js';
+
+vi.mock('../src/internal/settled-publish-look.js', async (importOriginal) => {
+  const look = await importOriginal<typeof import('../src/internal/settled-publish-look.js')>();
+  return { ...look, dropNotes: vi.fn(look.dropNotes) };
+});
 
 describe('an answer of the chain that comes after a newer one', () => {
   const late = latePublishFixture();
-  const { later, records, timedOutPublish, expectRecorded } = late;
-  let { chain } = late;
-  beforeEach(() => { ({ chain } = late); });
+  const { later, records, reconcile, timedOutPublish, expectRecorded } = late;
+  let { store, chain } = late;
+  beforeEach(() => { ({ store, chain } = late); });
 
   /** The next question waits, and is told later that no node knows the transaction. The ones after it get the chain's answer. */
   function delayNextAnswer() {
@@ -40,6 +47,25 @@ describe('an answer of the chain that comes after a newer one', () => {
     await expectRecorded(node, sealed);
   });
 
+  it('leaves no note in memory about a transaction once it is recorded', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    const [record] = await readAllRecords(store);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await timerTurn(node.agent);
+    const [runtime] = vi.mocked(dropNotes).mock.lastCall!;
+    const isNoted = watchOpen(runtime, record!);
+    await timerTurn(node.agent);
+    chain.confirm(sealed);
+    await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
+    const isStillNoted = watchOpen(runtime, record!);
+    expect([isNoted(), isStillNoted()]).toEqual([false, true]); // Found open since the first look.
+
+    await timerTurn(node.agent);
+    expect(isStillNoted()).toBe(false);
+    expect(runtime.released.size).toBe(0);
+  });
+
   it('does not let new content in while the timer has found the transaction pending', async () => {
     const { sealed, ...node } = await timedOutPublish();
     later(5 * MINUTE);
@@ -52,5 +78,46 @@ describe('an answer of the chain that comes after a newer one', () => {
     sayNotFound();
     await expect(replaces).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
     expect(asked).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['the newer one, whose answer it has already', replacedBy], ['the older one, whose answer it waits for', txHash], ['none', undefined],
+  ])('does not let a sync record the version when one of two transactions is found open meanwhile: %s', async (_which, foundOpen) => {
+    const { sealed, ...node } = await timedOutPublish();
+    later(3 * MINUTE);
+    node.send.mockImplementationOnce(async (...[, , options]) => {
+      await options!.onPhase?.(`chain:txsigned:tx-${replacedBy}`, 'start');
+      throw createRpcTimeoutError(`tx ${replacedBy} timed out waiting for a receipt`, { txHash: replacedBy });
+    });
+    await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
+    later(16 * MINUTE);
+    await timerTurn(node.agent);
+    expect(await records()).toHaveLength(2);
+    const setPrivatePart = (value: string) => store.update!(
+      `DELETE { GRAPH ?g { ?s <urn:secret> ?o } } INSERT { GRAPH ?g { ?s <urn:secret> "${value}" } } WHERE { GRAPH ?g { ?s <urn:secret> ?o } }`);
+    await setPrivatePart('other'); // That of what was published is missing.
+    chain.confirm(sealed);
+    chain.answers.clear();
+
+    // The sync hears that no node knows the newer one, and waits for the answer about the older one.
+    let answer!: (resolution: PublishTransactionResolution) => void;
+    const asked = vi.spyOn(chain, 'resolvePublishTransaction')
+      .mockResolvedValueOnce({ status: 'not-found' }).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const sync = reconcile(node, sealed);
+    await vi.waitFor(() => expect(asked).toHaveBeenCalledTimes(2));
+    expect(asked.mock.calls.map(([hash]) => hash)).toEqual([replacedBy, txHash]);
+    if (foundOpen) {
+      chain.answers.set(foundOpen, { status: 'pending-mempool' });
+      await expect(settleBeforeReplacing(node.agent, sealed.kaUal)).rejects.toMatchObject({ txHash: foundOpen });
+    }
+    answer({ status: 'not-found' });
+    await sync;
+    expect(await node.history()).toMatchObject({ state: foundOpen ? 'promoted' : 'published' });
+    if (!foundOpen) return;
+
+    // It failed after all.
+    chain.answers.set(foundOpen, { status: 'reverted' });
+    await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
+    expect(await node.history()).toMatchObject({ state: 'published' });
   });
 });

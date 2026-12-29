@@ -43,7 +43,7 @@ import type { ChainSays } from './finish-confirmed-publish.js';
 import { assertPrivatePartIsHere, isPrivatePartHere } from './internal/private-part-of-record.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { askAndNote, isAsked, isOver, noteMined, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
+import { askAndNote, dropNotes, isAsked, isOver, noteMined, recordElsewhereThenForget, watchOpen, whileAsked, type ConfirmedOnlyError, type FailedOnceMined, type ReleasedState, type Settlement } from './internal/settled-publish-look.js';
 import { RunningPublishes } from './running-publishes.js';
 
 export { bareRoot, type UnconfirmedPublish };
@@ -68,18 +68,6 @@ const OLD_EVERY_TURNS = 10;
 const SIGNED_TRANSACTION_PHASE = /^chain:tx(?:signed|replaced):tx-(0x[0-9a-fA-F]+)$/;
 
 type SealedContent = Pick<AssertionSeal, 'kaUal' | 'assertionVersion' | 'merkleRoot'>;
-
-type Settlement =
-  | { readonly state: 'recorded'; readonly publish: OnChainPublishResult }
-  | { readonly state: 'pending'; readonly retryAtMs: number }
-  | { readonly state: 'confirmed-only'; readonly error: ConfirmedOnlyError }
-  /** Confirmed, but the chain has a newer version, which this node does not hold yet: this one is never recorded. */
-  | { readonly state: 'overtaken'; readonly newestRoot: string; readonly error: Error }
-  /** Nothing to wait for: never mined, or a newer version has replaced this one. */
-  | { readonly state: 'gone'; readonly left: ReleasedState };
-
-/** The transaction is confirmed, and its content is not recorded as published yet. */
-type ConfirmedOnlyError = Error & { readonly confirmedOnly: true };
 
 interface Runtime {
   /** How many of this node's own requests publish the asset right now. */
@@ -229,11 +217,12 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     // One that a newer version has replaced, or that the chain's version records, needs no private part.
     if (release === 'replaced' || isChainRecorded(record.request) || await isPrivatePartHere(agent, record.request)) continue;
     if (!release) return true;
-    if (await chainSays(record.txHash, async signal => {
+    if (await chainSays(key, signal => whileAsked(runtimeOf(agent), record, async () => {
+      const stillCounts = watchOpen(runtimeOf(agent), record);
       const isMined = await canBeMinedByNow(agent['chain'], record.txHash, signal);
       if (isMined && !signal.aborted) await noteMined(agent.store, runtimeOf(agent), record);
-      return isMined;
-    })) return true;
+      return () => isMined || (stillCounts() ? false : undefined);
+    }))) return true;
   }
   return false;
 }
@@ -546,7 +535,7 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
     const records = await readAllRecords(agent.store);
     if (records.length > 0) runtime.storeIsEmpty = false;
     const kept = new Set(records.map(openKeyOf));
-    for (const [key, state] of runtime.released) if (!kept.has(key) && !isOver(state)) runtime.released.delete(key);
+    dropNotes(runtime, kept);
     // One that is over and still here had its clean-up fail or wait: it takes no turn from one that is open.
     const waits = (record: UnconfirmedPublish) => Number(isOver(runtime.released.get(openKeyOf(record))));
     const due = records.reverse()
@@ -602,7 +591,7 @@ export async function hasOnlyEndedPublishes(agent: DKGAgent, kaUal: string): Pro
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { readonly signal?: AbortSignal }): Promise<Settlement> {
   const runtime = runtimeOf(agent);
   const key = openKeyOf(record);
-  const { answer: settlement, state } = await askAndNote(agent.store, runtime, record, async (): Promise<Settlement | { readonly state: 'failed'; readonly error: unknown }> => {
+  const { answer: settlement, state } = await whileAsked(runtime, record, () => askAndNote(agent.store, runtime, record, async (): Promise<Settlement | FailedOnceMined> => {
     let isMined = false;
     const answer = await settleTransaction(agent, record, () => { isMined = true; }, timer?.signal).catch((error: unknown) => {
       // It is not over, whatever fails after that. One that a newer version had replaced stays so, unless it is recorded.
@@ -612,7 +601,7 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { rea
     });
     const isUnknown = answer.state === 'gone' && answer.left === 'retry' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS;
     return isUnknown ? { state: 'gone', left: 'unknown' } : answer;
-  });
+  }));
   if (settlement.state === 'failed') throw settlement.error;
   if (state === undefined) return settlement;
   const look = () => recordElsewhereThenForget(agent, record, () => runtime.released.get(key), agent['workLifetime'].signal);

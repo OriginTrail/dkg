@@ -23,8 +23,10 @@ interface PublishHost {
   store: TripleStore; writeLocks: Map<string, Promise<void>>; stampPublishedLifecycle: PublishedNamedKaVmLifecycleWriter;
 }
 
-type AskChain = (signal: AbortSignal) => Promise<boolean>;
-/** What the chain answers to `ask`. `about` tells the questions apart: the same one is asked only once. */
+/** What the chain has answered, or undefined once that no longer counts, because someone else has learned more since. */
+type ChainAnswer = () => boolean | undefined;
+type AskChain = (signal: AbortSignal) => Promise<ChainAnswer>;
+/** What the chain answers to `ask`. `about` tells the questions apart: the same one is asked again only when its answer no longer counts. */
 export type ChainSays = (about: string, ask: AskChain) => Promise<boolean>;
 
 interface ElsewhereHost extends PublishHost {
@@ -87,9 +89,9 @@ export async function recordPublishElsewhere(host: ElsewhereHost, asset: NamedAs
     if (isRunning) host.leaveToPublish(key);
     return isRunning;
   };
-  const answers = new Map<string, boolean>();
+  const answers = new Map<string, ChainAnswer>();
   const chainSays: ChainSays = async (about, ask) => {
-    const answer = answers.get(about);
+    const answer = answers.get(about)?.();
     if (answer === undefined) throw new ChainQuestion(about, ask);
     return answer;
   };
@@ -115,7 +117,10 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
   // An answer says nothing about a version that came here after the question, nor about one that the record has named since.
   const asOf = `${version.publishedUal}/${version.scope.assertionVersion}, ${version.merkleRoot}, after ${record.publishedRoots.join()}`;
   const ofVersion: ChainSays = (about, ask) => chainSays(`${about} of ${asOf}`, ask);
-  const isCurrent = () => ofVersion('current version', signal => isNewest(host.chain, version, signal));
+  const isCurrent = () => ofVersion('current version', async signal => {
+    const isIt = await isNewest(host.chain, version, signal);
+    return () => isIt;
+  });
   // In this order: a transaction that isn't mined once the chain has the version did not bring it.
   const isMined: ChainSays = async (txHash, ask) => await isCurrent() && await ofVersion(txHash, ask);
   if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal), isMined)) return;
