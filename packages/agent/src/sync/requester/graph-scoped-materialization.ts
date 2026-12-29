@@ -1,7 +1,7 @@
 import { prepareGraphScopedChainViewRead, validateGraphScopedChainEvidence, type GraphScopedChainEvidence, type VerifyContextGraphBinding } from './graph-scoped-chain-views.js';
 import type { ExchangeChainViews } from './exchange-chain-views.js';
 import { packKnowledgeAssetIdFromIdentity } from '../../ka-identity.js';
-import { executeGraphScopedPublication } from './graph-scoped-publication.js';
+import { executeGraphScopedPublication, type GraphScopedPublicationResult, type HeldCopyPolicy } from './graph-scoped-publication.js';
 import {
   parseDeterministicKnowledgeAssetUal,
 } from '@origintrail-official/dkg-core';
@@ -310,35 +310,51 @@ export async function authenticateVerifiedGraphScopedAsset(
   };
 }
 
-/**
- * Materialize one already-verified V2 KA as the current version-independent
- * assertion graph and metadata subject. The per-KA lock and version gate make
- * retrying or racing durable pages idempotent, while exact graph replacement
- * heals replicas that were poisoned by the former insert-only path.
- */
-export async function materializeVerifiedGraphScopedAsset(params: {
+export interface GraphScopedMaterializationRequest {
   store: TripleStore;
   asset: VerifiedGraphScopedAsset;
   isCurrent?: () => boolean;
   shouldQuarantineCommitted?: () => boolean;
   /** Internal composition seam for callers that already hold this asset's shared lock. */
   lockAlreadyHeldByCaller?: boolean;
-  /**
-   * A same-version replay whose stored copy already is exactly the replacement
-   * (metadata rows and assertion graph rows) is not written again: the outcome
-   * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
-   */
-  keepHeldCopy?: boolean;
   options?: QueryOptions;
   oversizeHooks?: OversizeGuardHooks;
-}): Promise<GraphScopedMaterializationOutcome> {
+}
+
+/** What the recovery of one asset did to the store. Only an applied write can have added or repaired content. */
+export type GraphScopedRecoveryResult =
+  | Extract<GraphScopedPublicationResult, { readonly outcome: 'applied' }>
+  | { readonly outcome: Exclude<GraphScopedMaterializationOutcome, 'applied'>; readonly contentAdded: false };
+
+/**
+ * Materialize one already-verified V2 KA as the current version-independent
+ * assertion graph and metadata subject. The per-KA lock and version gate make
+ * retrying or racing durable pages idempotent, while exact graph replacement
+ * heals replicas that were poisoned by the former insert-only path.
+ */
+export async function materializeVerifiedGraphScopedAsset(params: GraphScopedMaterializationRequest): Promise<GraphScopedMaterializationOutcome> {
+  return (await writeVerifiedGraphScopedAsset(params, 'replace')).outcome;
+}
+
+/**
+ * The same for a recovery, which may read again what this node already holds. A
+ * same-version replay whose stored copy already is exactly the replacement
+ * (metadata rows and assertion graph rows) is not written again: the outcome
+ * is 'unchanged'. Any other copy, a poisoned one included, is still replaced.
+ */
+export async function recoverVerifiedGraphScopedAsset(params: GraphScopedMaterializationRequest): Promise<GraphScopedRecoveryResult> {
+  return writeVerifiedGraphScopedAsset(params, 'keep-exact');
+}
+
+async function writeVerifiedGraphScopedAsset(
+  params: GraphScopedMaterializationRequest, heldCopies: HeldCopyPolicy,
+): Promise<GraphScopedRecoveryResult> {
   const {
     store,
     asset,
     isCurrent,
     shouldQuarantineCommitted,
     lockAlreadyHeldByCaller = false,
-    keepHeldCopy = false,
     options = {},
     oversizeHooks,
   } = params;
@@ -349,6 +365,7 @@ export async function materializeVerifiedGraphScopedAsset(params: {
       throw error;
     }
   };
+  const nothingAdded = (outcome: Exclude<GraphScopedMaterializationOutcome, 'applied'>): GraphScopedRecoveryResult => ({ outcome, contentAdded: false });
   assertCurrent();
   const filtered = filterOversizedSyncQuads([
     ...asset.dataQuads,
@@ -356,7 +373,7 @@ export async function materializeVerifiedGraphScopedAsset(params: {
   ]);
   if (filtered.dropped.length > 0) {
     oversizeHooks?.recordDrops(filtered.dropped, 'durable-sync:graph-scoped');
-    return 'quarantined';
+    return nothingAdded('quarantined');
   }
 
   const write = async (replacements: AtomicAssetReplacement[], commitOptions: QueryOptions, capability: string) => {
@@ -366,13 +383,13 @@ export async function materializeVerifiedGraphScopedAsset(params: {
     if (!replaced) throw Object.assign(new Error(ATOMIC_REPLACE_UNSUPPORTED_MESSAGE_V1(capability)),
       { code: 'VM_ATOMIC_REPLACE_UNSUPPORTED' });
   };
-  return executeGraphScopedPublication<GraphScopedMaterializationOutcome>({ store, assets: [asset], options, assertCurrent,
-    shouldQuarantineCommitted, lockAlreadyHeldByCaller, requireCurrentMetadata: false,
-    stale: () => 'stale', complete: () => isCurrent?.() === false ? 'quarantined' : 'applied',
-    ...(keepHeldCopy ? { unchanged: () => 'unchanged' as const } : {}),
+  const result = await executeGraphScopedPublication({ store, assets: [asset], options, assertCurrent,
+    shouldQuarantineCommitted, lockAlreadyHeldByCaller, requireCurrentMetadata: false, heldCopies,
     publish: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic data/metadata replacement'),
     quarantine: (replacements, commitOptions) => write(replacements, commitOptions, 'atomic stale-binding quarantine'),
   });
+  if (result.outcome !== 'applied') return nothingAdded(result.outcome);
+  return isCurrent?.() === false ? nothingAdded('quarantined') : result;
 }
 
 type PublishReceipt = Awaited<ReturnType<NonNullable<ChainAdapter['resolvePublishByTxHash']>>>;

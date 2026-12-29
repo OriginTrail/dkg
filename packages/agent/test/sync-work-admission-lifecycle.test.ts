@@ -1,11 +1,14 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import * as recoveryGraph from '../src/durable-recovery-graph.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import { createSyncWorkAdmission, type SyncWorkAdmission } from '../src/sync/work-admission.js';
 import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
+
+afterEach(() => vi.restoreAllMocks());
 
 it('keeps independently budgeted lifecycle fetches separate and forwards their admission policy', async () => {
   const agent = await DKGAgent.create({
@@ -94,7 +97,7 @@ it('skips graph-owned recovery before candidate setup when the catalog refuses l
     await agent.start();
     const catalog = vi.spyOn(agent, 'canUseLegacyDurableSyncForContextGraphV1').mockResolvedValue(false);
     const admit = vi.spyOn(agent, 'ensurePeerAdmittedForRecovery').mockResolvedValue(true);
-    const round = vi.spyOn(agent, 'runGraphOwnedDurableRecoveryRound');
+    const round = vi.spyOn(agent, 'runGraphOwnedRound');
     const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
     const recovery = await agent.syncDurableRecoveryContextGraph('catalog-cg', {
       candidatePeerIds: [candidate], candidatesAreSyncCapable: true, restrictToCandidatePeerIds: true,
@@ -129,8 +132,8 @@ it('lets an approved private member through both durable paths and turns an outs
     vi.spyOn(agent, 'ensurePeerAdmittedForRecovery').mockResolvedValue(true);
     vi.spyOn(agent, 'ensurePeerConnected').mockResolvedValue(undefined as never);
     const complete = { ...createIncompleteDurableSyncResult(), complete: true };
-    const round = vi.spyOn(agent, 'runGraphOwnedDurableRecoveryRound').mockResolvedValue({
-      result: complete, decision: { strategy: 'legacy' }, admission: 'work-started',
+    const round = vi.spyOn(agent, 'runGraphOwnedRound').mockResolvedValue({
+      result: complete, decision: { strategy: 'legacy' },
     });
     const transfer = vi.spyOn(agent, 'runLegacyDurableSync').mockResolvedValue(complete);
     const candidate = '12D3KooWPvHB21rJUKQuPb7sZDCyveJmtsL3PryNN3y99n6hqRNh';
@@ -149,6 +152,60 @@ it('lets an approved private member through both durable paths and turns an outs
     expect(transfer).toHaveBeenCalledOnce();
   } finally {
     vi.unstubAllEnvs();
+    await agent.stop();
+  }
+});
+
+it('still runs one graph-owned round for a caller of the agent, and says how far local admission let it go', async () => {
+  const agent = await DKGAgent.create({
+    name: 'CallersOwnedRound', listenHost: '127.0.0.1', syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 0,
+    chainAdapter: new MockChainAdapter(), rfc64CatalogActivation: { enabled: false },
+  });
+  const ctx = createOperationContext('sync');
+  const complete = { ...createIncompleteDurableSyncResult(), complete: true };
+  // Only the transfer is replaced: the method, its bindings and the node's admission are the agent's own.
+  const transfer = vi.spyOn(recoveryGraph, 'runAdmittedGraphOwnedDurableGraph')
+    .mockResolvedValue({ result: complete, decision: { strategy: 'held' } });
+  const onWorkStarted = vi.fn();
+  const recovery = { meta: { requesterScope: 'durable-recovery-meta:caller' as const }, holdings: {} };
+  const round = (signal?: AbortSignal) => agent.runGraphOwnedDurableRecoveryRound({
+    ctx, remotePeerId: 'peer', contextGraphId: 'callers-cg', recovery,
+    options: { onWorkStarted, signal, source: 'vm-recovery', settlementSliceTimeoutMs: 1_000 },
+  });
+  let release!: () => void;
+  let occupied: Promise<unknown> | undefined;
+  try {
+    expect(await round()).toEqual({ result: complete, decision: { strategy: 'held' }, admission: 'work-started' });
+    expect(onWorkStarted).toHaveBeenCalledOnce();
+    expect(transfer).toHaveBeenCalledOnce();
+    expect(transfer.mock.calls[0]![0]).toMatchObject({ ctx, remotePeerId: 'peer', contextGraphId: 'callers-cg' });
+    expect(transfer.mock.calls[0]![0].host.owner).toBe(agent);
+    expect(transfer.mock.calls[0]![0].recovery).toBe(recovery);
+
+    const notStarted = (deferredBackpressure: number) => ({
+      result: { complete: false, deferredBackpressure }, decision: { strategy: 'not-started' },
+    });
+    await new Promise<void>((started) => {
+      occupied = agent.runContextGraphSyncWithBackpressure(ctx, 'other-cg', 'durable', 'other transfer',
+        () => { started(); return new Promise<void>(resolve => { release = resolve; }); }, { source: 'on-connect' });
+    });
+    // Each round has a boundary of its own: the first one's start does not hide that this one was put off.
+    expect(await round()).toMatchObject({ ...notStarted(1), admission: 'local-admission-deferred' });
+    expect(await round(AbortSignal.abort())).toMatchObject({ ...notStarted(0), admission: 'not-started' });
+    expect(onWorkStarted).toHaveBeenCalledOnce();
+    expect(transfer).toHaveBeenCalledOnce();
+
+    release();
+    await occupied;
+    transfer.mockRejectedValueOnce(new Error('the transfer broke off'));
+    await expect(round()).rejects.toThrow('the transfer broke off');
+    expect(onWorkStarted).toHaveBeenCalledTimes(2);
+    const [first, last] = transfer.mock.calls.map(([request]) => request);
+    expect(last!.host).not.toBe(first!.host);
+    expect(last!.authority).not.toBe(first!.authority);
+  } finally {
+    release?.();
+    await Promise.allSettled([occupied]);
     await agent.stop();
   }
 });

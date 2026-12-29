@@ -61,17 +61,19 @@ function runner(
     isPrivateContextGraph: async () => false,
     orderPeerIds: (peerIds) => [...peerIds],
     isSyncCapable: async () => true,
-    executeSlice: async (_peerId, { holdings: continuation }) => {
+    executeSlice: async (_peerId, { holdings: continuation }, admission) => {
+      admission.startWork();
       offered.push(continuation.ownerFetchesMissingAssets === true);
       const next = rounds.shift();
       if (!next) throw new Error('no scripted round left');
       return next(continuation, store);
     },
     ...(withExactRequests ? {
-      executeExactSlice: async (_peerId: string, assetUals: readonly string[]) => {
+      executeExactSlice: async (_peerId, assetUals, admission) => {
+        admission.startWork();
         exactRequests.push([...assetUals]);
         const complete = await exact(assetUals);
-        return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), insertedDataTriples: complete ? 7 : 0, complete }, true, 'work-started');
+        return exactRecoveryActionOutcome({ ...createIncompleteDurableSyncResult(), insertedDataTriples: complete ? 7 : 0, complete }, true);
       },
     } : {}),
     logDebug: () => {},
