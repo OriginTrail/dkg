@@ -13,7 +13,6 @@ import {
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 import { DEFAULT_SWM_TTL_MS } from '../dkg-agent-constants.js';
-import { hasUnconfirmedPublish } from '../late-publish-record.js';
 import { removeReturnedListedContentV1 } from './returned-listed-content.js';
 
 type Row = Readonly<SwmAuthorInventoryRowV1>;
@@ -39,6 +38,7 @@ export interface ExpiredInventoryRowsV1 {
 export function expiredInventoryRowsV1(
   node: Readonly<{
     store: TripleStore; publisher: DKGPublisher; writeLocks: Map<string, Promise<void>>; sharedMemoryTtlMs: number | undefined;
+    hasOpenPublish: (kaUal: string) => Promise<boolean>;
   }>,
   contextGraphId: ContextGraphIdV1,
   authorAddress: EvmAddressV1,
@@ -54,7 +54,7 @@ export function expiredInventoryRowsV1(
         sharedMemoryGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory,
           createGraphKnowledgeAssetScope(row.kaUal, row.assertionVersion)),
       }) === 'in-use'
-      || await hasUnconfirmedPublish(store, row.kaUal);
+      || await node.hasOpenPublish(row.kaUal);
   };
   return {
     isDue: row => Number(row.sharedAt) < Date.now() - ttl,

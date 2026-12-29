@@ -44,6 +44,7 @@ import {
   type SharedAssetV1,
 } from './support/rfc64-member-share-fixture.js';
 import type { DKGAgent } from '../src/index.js';
+import { forgetTransaction, keepTransaction, type UnconfirmedPublish } from '../src/internal/unconfirmed-publish-records.js';
 
 stopAgentsAfterEach();
 
@@ -416,6 +417,23 @@ describe('an author with more shares than the list has room for', () => {
     expect(removed.mock.calls.map(([{ moreRows }]) => 1 + (moreRows?.length ?? 0))).toEqual([12]);
     expect(inventoryRows(author)).toEqual(uals(later));
     expect(projectionRepair(author)).toMatchObject({ outcome: 'reconciled', inventoryRowCount: '1' });
+  }, 120_000);
+
+  it('keeps an expired share listed while a transaction that publishes it can still be mined', async () => {
+    const author = await startAgent('full-list-open-transaction');
+    const [, sent] = await shareMany(author, 1, 5);
+    const transaction = { txHash: '0x01', signedAtMs: Date.now(), request: { name: 'asset-2', kaUal: sent!.kaUal } };
+    await keepTransaction(author.store, transaction as UnconfirmedPublish);
+    await expireShares(author);
+    const [next] = await shareMany(author, 6, 6);
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(inventoryRows(author)).toEqual(uals([sent!, next!]));
+
+    await forgetTransaction(author.store, transaction.txHash);
+    anHourLater();
+    const [last] = await shareMany(author, 7, 7);
+    await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
+    expect(inventoryRows(author)).toEqual(uals([next!, last!]));
   }, 120_000);
 
   it('lists the other shares when only those with private content alone take the author past the limit', async () => {

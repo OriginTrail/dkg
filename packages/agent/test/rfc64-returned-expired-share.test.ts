@@ -145,7 +145,9 @@ describe('what a list has left of an expired share', () => {
     } as unknown as SwmAuthorInventoryRowV1;
     const writeLocks = new Map<string, Promise<void>>();
     const publisher = {} as DKGPublisher;
-    const rows = expiredInventoryRowsV1({ store, publisher, writeLocks, sharedMemoryTtlMs: undefined }, CONTEXT_GRAPH_ID, AUTHOR)!;
+    const rows = expiredInventoryRowsV1(
+      { store, publisher, writeLocks, sharedMemoryTtlMs: undefined, hasOpenPublish: async () => false }, CONTEXT_GRAPH_ID, AUTHOR,
+    )!;
     const has = async (graph: string, subject?: string) => (await store.query(
       `ASK { GRAPH <${graph}> { ${subject === undefined ? '?s' : `<${subject}>`} ?p ?o } }`) as { value: boolean }).value;
     return {

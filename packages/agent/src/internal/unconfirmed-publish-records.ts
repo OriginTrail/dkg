@@ -47,6 +47,11 @@ export async function forgetTransaction(store: TripleStore, txHash: string): Pro
   await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
 }
 
+/** Whether any transaction of the asset is kept, also one that is over and only waits to be forgotten. */
+export async function hasUnconfirmedPublish(store: TripleStore, kaUal: string): Promise<boolean> {
+  return (await readRecords(store, kaUal)).length > 0;
+}
+
 /**
  * Forget this one, unless a publish that was signed again meanwhile is kept under the same hash. `isStillOver` is asked
  * right before the delete, which waits for the lock and for the store.

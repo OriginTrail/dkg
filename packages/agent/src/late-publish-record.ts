@@ -40,7 +40,7 @@ import type { ChainSays } from './finish-confirmed-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
 import { isOver, noteState, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
-import { forgetRecord, forgetTransaction, keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
+import { forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
 const ANSWER_REPEAT_MS = 24 * 60 * 60 * 1000;
@@ -428,9 +428,7 @@ export async function settleBeforeDirectUpdate(
     const isRepeat = last && BigInt(last.request.assertionVersion) + 1n === BigInt(request.assertionVersion)
       && bareRoot(last.request.sealMerkleRoot) === bareRoot(request.sealMerkleRoot) && isSameCall(request, last.request)
       && (last.late ? Date.now() - last.atMs < ANSWER_REPEAT_MS : arrivedAtMs < last.atMs);
-    const canBeReplaced = async () => (await readRecords(agent.store, request.kaUal))
-      .some((record) => !isOver(runtimeOf(agent).released.get(openKeyOf(record))));
-    return { done: done ?? (isRepeat && !(last.late && await canBeReplaced()) ? last.publish : undefined) };
+    return { done: done ?? (isRepeat && !(last.late && await hasOpenPublish(agent, request.kaUal)) ? last.publish : undefined) };
   } catch (error) {
     if (!(error as Partial<ConfirmedOnlyError>).confirmedOnly) throw error;
     return {
@@ -535,9 +533,9 @@ export async function forgetUnconfirmedPublishes(agent: DKGAgent, kaUal: string,
   }
 }
 
-/** Whether a transaction of the asset is kept because its fate is not settled yet. Reads only, also under the asset's lock. */
-export async function hasUnconfirmedPublish(store: DKGAgent['store'], kaUal: string): Promise<boolean> {
-  return (await readRecords(store, kaUal)).length > 0;
+/** Whether a kept transaction of the asset is not over, as far as the chain has been asked since the start. Reads only, also under the asset's lock. */
+export async function hasOpenPublish(agent: DKGAgent, kaUal: string): Promise<boolean> {
+  return (await readRecords(agent.store, kaUal)).some((record) => !isOver(runtimeOf(agent).released.get(openKeyOf(record))));
 }
 
 /** Once new content no longer waits for it, another one may have published the asset. The timer doesn't wait until that is recorded. */

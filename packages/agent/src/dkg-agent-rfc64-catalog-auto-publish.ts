@@ -10,6 +10,7 @@ import {
   endReturnedOwnerListRows, judgeUnpreparedOwnerListRow, unclearOwnerListRowsMessage, type UnpreparedOwnerListRowReason,
 } from './internal/owner-list-carry-over.js';
 import { expiredInventoryRowsV1 } from './internal/expired-inventory-row.js';
+import { hasOpenPublish } from './late-publish-record.js';
 import { finishDurableShare } from './internal/promote/durable-share-inventory.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -354,7 +355,10 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
         );
         if (unclear.length > 0) {
           const expired = expiredInventoryRowsV1(
-            { store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs },
+            {
+              store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs,
+              hasOpenPublish: kaUal => hasOpenPublish(this, kaUal),
+            },
             contextGraphId as ContextGraphIdV1, authorAddress,
           );
           if (await endReturnedOwnerListRows(expired, unclear, signal)) continue;
