@@ -98,7 +98,7 @@ describe('terminal execution receipt journal', () => {
           journal.prepare(${JSON.stringify(terminal)});
           journal.checkpoint(${JSON.stringify(progress)});
           process.kill(process.pid, 'SIGKILL');
-        `], { encoding: 'utf8', timeout: 10000 });
+        `], { encoding: 'utf8', timeout: 25_000 }); // On a busy machine the start alone can take 12 seconds.
         expect(child.stderr).toBe('');
         expect(child.signal).toBe('SIGKILL');
         const store = new SemanticRuntimeStore(temporary.path);
