@@ -1,0 +1,4 @@
+packages/agent test/sync-responder-page-ends.test.ts
+packages/agent test/sync-responder-many-shares.test.ts
+packages/agent test/sync-responder-swm-meta-ceiling.test.ts
+packages/agent test/sync-responder-rootless-perf.test.ts
