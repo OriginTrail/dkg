@@ -338,6 +338,7 @@ export class SwmTargetExecutorV1 {
       heldAsRetiredFinalizedTwin: (contextGraphId, descriptor) => (
         this.#heldAsRetiredFinalizedTwin(target, contextGraphId, descriptor)
       ),
+      registerHeldSubGraph: (descriptor) => this.#registerSyncedSubGraphs(target, descriptor.metadataQuads),
       storeInsert,
       publicSnapshotStore: this.#ports.publicSnapshotStore,
       deleteCheckpoint: this.#ports.deletePublicCheckpoint,

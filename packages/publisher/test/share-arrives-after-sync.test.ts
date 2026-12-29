@@ -6,7 +6,10 @@
  */
 import { ethers } from 'ethers';
 import { describe, expect, it } from 'vitest';
-import { GRAPH_KA_CONTENT_SCOPE_VERSION, TypedEventBus, contextGraphMetaUri, encodeWorkspacePublishRequest } from '@origintrail-official/dkg-core';
+import {
+  DKGEvent, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, contextGraphMetaUri, createGraphKnowledgeAssetScope,
+  encodeWorkspacePublishRequest, knowledgeAssetLayerGraphUri,
+} from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { computeFlatKCRootV10, receivedShareAuthorRows } from '../src/index.js';
 import { storageAckLedgerEntryQuads } from '../src/storage-ack-ledger.js';
@@ -53,7 +56,10 @@ const shareOf = (name: Name, subGraphName: string, timestampMs = SHARED_AT[name]
 function node(sub: string, { rostered, replay }: Way) {
   const store = new OxigraphStore();
   const allowedAgents = [AUTHOR.address, AGENT.address];
-  const start = () => new SharedMemoryHandler(store, new TypedEventBus(), rostered ? {
+  const bus = new TypedEventBus();
+  let changes = 0;
+  bus.on(DKGEvent.MEMORY_GRAPH_CHANGED, () => { changes += 1; });
+  const start = () => new SharedMemoryHandler(store, bus, rostered ? {
     contextGraphMetaOracle: async () => ({ allowedAgents }), localAgentAddresses: () => allowedAgents, publicAccessPolicyOracle: async () => true,
   } : {});
   let handler = start();
@@ -61,6 +67,8 @@ function node(sub: string, { rostered, replay }: Way) {
     store,
     metaGraph: `did:dkg:context-graph:${CG}${sub ? `/${sub}` : ''}/_shared_memory_meta`,
     restart: () => { handler = start(); },
+    /** How often applications were told that shared memory changed. */
+    changes: () => changes,
     /** The author's signed share arrives, under a fresh signature. */
     arrives: async (name: Name, timestampMs?: number) => handler.handle(
       await signedWorkspaceShare(shareOf(name, sub, timestampMs), AUTHOR), replay ? HOST : PEER, undefined, replay ? { trustedReplay: true } : undefined),
@@ -199,18 +207,51 @@ describe.each(PLACES)('the time that a synced share states, in %s', (_place, sub
   });
 });
 
-describe.each(PLACES)('a share that arrives late, in %s', (_place, sub) => {
-  it('is not stored once its version is published and the shared copy is gone', async () => {
+/** The member holds `name` as the published `version`, and the shared copy was cleared away before. */
+async function publish(member: Node, name: Name, sub: string, version = 1): Promise<void> {
+  const quad = { subject: 'urn:report:1', predicate: 'http://schema.org/name', object: `"${name}"` };
+  const vmGraph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(UAL, version), sub || undefined);
+  const row = (predicate: string, object: string) => ({ subject: UAL, predicate: `http://dkg.io/ontology/${predicate}`, object, graph: contextGraphMetaUri(CG) });
+  await member.store.insert([
+    { ...quad, graph: vmGraph },
+    row('status', '"confirmed"'), row('assertionVersion', `"${version}"^^<http://www.w3.org/2001/XMLSchema#integer>`),
+    row('merkleRoot', `"${ethers.hexlify(computeFlatKCRootV10([{ ...quad, graph: '' }], []))}"`),
+  ]);
+}
+
+describe.each(PLACES)('a share that arrives after a publication, in %s', (_place, sub) => {
+  it('is answered as taken and not stored when its content is the published version', async () => {
     const member = node(sub, OPEN);
-    const root = computeFlatKCRootV10([{ subject: 'urn:report:1', predicate: 'http://schema.org/name', object: '"B"', graph: '' }], []);
-    await member.store.insert([
-      { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: contextGraphMetaUri(CG) },
-      { subject: UAL, predicate: 'http://dkg.io/ontology/assertionVersion', object: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', graph: contextGraphMetaUri(CG) },
-      { subject: UAL, predicate: 'http://dkg.io/ontology/merkleRoot', object: `"${ethers.hexlify(root)}"`, graph: contextGraphMetaUri(CG) },
-    ]);
-    const outcome = await member.arrives('B');
+    await publish(member, 'B', sub);
+    // The same answer as for a stored one, but nothing was inserted, and no application hears of a change.
+    expect(await member.arrives('B')).toMatchObject({ applied: true, shareOperationId: 'op-B', publisherPeerId: PEER, insertedTriples: 0 });
     expect(await member.shown()).toBe('');
-    expect(outcome).toMatchObject({ applied: false, retryable: false });
+    const rows = await member.store.query('SELECT ?g WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?g), "_shared_memory")) }');
+    expect(rows).toMatchObject({ bindings: [] });
+    expect(member.changes()).toBe(0);
+  });
+
+  it('is stored when it has other content under the same number', async () => {
+    const member = node(sub, OPEN);
+    await publish(member, 'B', sub);
+    expect(await member.arrives('C')).toMatchObject({ applied: true, insertedTriples: 1 });
+    expect(await member.shown()).toBe('"C"');
+    expect(member.changes()).toBe(1);
+  });
+
+  it('is stored when the content of the published version is not here', async () => {
+    const member = node(sub, OPEN);
+    await publish(member, 'B', sub);
+    await member.store.dropGraph(knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(UAL, 1), sub || undefined));
+    expect(await member.arrives('B')).toMatchObject({ applied: true, insertedTriples: 1 });
+    expect(await member.shown()).toBe('"B"');
+  });
+
+  it('is refused when a later version is published', async () => {
+    const member = node(sub, OPEN);
+    await publish(member, 'C', sub, 2);
+    expect(await member.arrives('B')).toMatchObject({ applied: false, retryable: false, reason: expect.stringContaining('STALE_KA_ASSERTION_VERSION') });
+    expect(await member.shown()).toBe('');
   });
 });
 

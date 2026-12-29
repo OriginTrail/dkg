@@ -643,6 +643,7 @@ export { isVmPublishRunning } from './vm-publish-running.js';
 export { whileVmPublishRuns } from './vm-publish-running.js';
 
 export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+export { PUBLISHED_VERSION_VARIABLES, isPublishedContentHere, publishedVersionFromRows, publishedVersionPattern, shareContentRoot, type PublishedVersionHere } from './published-version-here.js';
 export { dropPublishedShare, newerCatalogShareVersion, type ConfirmedShareContentV1 } from './newer-catalog-share.js';
 export { SWM_SHARE_COMPLETE_PRED, keepSharedMemoryAuthorSeal, verifySharedMemoryAuthorSeal } from './shared-memory-author-seal.js';
 export { SHARE_AUTHOR_PREDICATE, SHARE_CLAIMED_AUTHOR_PREDICATE, isShareAuthorPredicate, receivedShareAuthorRows, servedShareAuthorPredicate } from './share-author-record.js';

@@ -20,17 +20,27 @@
  * While this node publishes what it stores, even a newer one that a peer serves
  * waits: only the content that the transaction carries can be recorded once it
  * is mined (`publishKeepsStoredHead`). The next sync brings the newer one.
+ *
+ * Once a version is published here, neither a copy of it nor an older version
+ * comes back to shared memory (`contentIsPublished`, `laterVersionIsPublished`).
+ * Other content with the same number does: its author can have shared it while
+ * the publication waited for the chain.
  */
 import { assertSafeIri, isSafeIri } from '@origintrail-official/dkg-core';
 import {
   earliestWorkspaceOperationTimestamp,
   isKnowledgeAssetWorkspaceHeadCorruptError,
+  isPublishedContentHere,
   resolveKnowledgeAssetWorkspaceHead,
+  shareContentRoot,
   workspacePublicQuadsDigest,
   type KnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
+import { normalizeHex32 } from './finalized-swm-twin-literals.js';
+import { contextGraphIdOf } from './swm-stored-head-read.js';
 import type { SharedMemorySnapshotMaterializer, StoredWorkspaceHeadState } from './swm-snapshot-materializer.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -66,6 +76,47 @@ export async function laterShareOfSameVersionIsHeld(
   // Without an operation id the head names several, such as the share and the copy that a Core signed of it.
   return stored.version === descriptor.assertionVersion
     && stored.shareOperationId !== descriptor.shareOperationId && await isNewerHeld();
+}
+
+/**
+ * True when the stored head already certifies exactly THIS descriptor's
+ * version. Anything else — no head at all, or an older one — must be
+ * rewritten once `storedHeadOutranksDescriptor` has ruled out every stored
+ * version that outranks or fails to parse: a surviving mismatch is a head that
+ * under-states what the store holds. That is reachable whenever a pass replaced
+ * the graph and stopped before the head swap, and it never self-heals through
+ * partial rounds — which is the only kind of round #2050's scenario gets.
+ */
+export function headCertifiesDescriptor(stored: string | null, descriptorVersion: string): boolean {
+  if (stored === null) return false;
+  try {
+    return BigInt(stored) === BigInt(descriptorVersion);
+  } catch {
+    return false;
+  }
+}
+
+/** A later version than the one that the peer serves is published here: the asset is held. */
+export const laterVersionIsPublished = (
+  { published }: Pick<StoredWorkspaceHeadState, 'published'>, { assertionVersion }: GraphScopedSwmRecoveryDescriptor,
+): boolean => published !== undefined && published.version > BigInt(assertionVersion);
+
+/**
+ * What the peer serves is the published version that this node holds, and nothing of the asset is left in shared
+ * memory but at most a whole head of that version. A head in part, or an older one, is written over as before: the
+ * proof after the write then clears it away with the copy.
+ */
+export async function contentIsPublished(
+  store: TripleStore, { published, version, needsRepair }: StoredWorkspaceHeadState,
+  descriptor: GraphScopedSwmRecoveryDescriptor, publicQuads: readonly Quad[],
+): Promise<boolean> {
+  if (published === undefined || needsRepair || (version !== null && !headCertifiesDescriptor(version, descriptor.assertionVersion))) return false;
+  const { subGraphName, kaUal, assertionVersion, privateMerkleRoot } = descriptor;
+  return await isPublishedContentHere(store, published, {
+    contextGraphId: contextGraphIdOf(descriptor), subGraphName, kaUal, assertionVersion, publicTriples: publicQuads.length,
+    merkleRoot: () => shareContentRoot(publicQuads, privateMerkleRoot === undefined ? undefined : ethers.getBytes(normalizeHex32(privateMerkleRoot))),
+    ...(version === null ? { noHead: descriptor } : {}),
+  }, 'agent.sharedMemorySync.publishedContent');
 }
 
 /** For a descriptor with other content than the stored head. No answer counts as open. */
