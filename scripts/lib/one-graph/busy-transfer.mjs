@@ -61,7 +61,10 @@ const SHARE_ATTEMPTS = 6;
 const TRANSFER_GAP_MS = 30_000;
 // How long the transfer may stand still while edgeB misses assets of the large
 // graph. Between two of its admissions lie up to 17 s; a node that waits for
-// its next periodic sweep to go on stands still for up to a minute.
+// its next periodic sweep to go on stands still for up to a minute. Before the
+// first one edgeB fetches the graph's shared memory from each of its peers in
+// the same slot, up to 34 s in all. That is no standstill: it counts from the
+// last time the slot was given to such work.
 const STANDSTILL_MS = 30_000;
 // How long the case waits for the whole large graph once the reports are judged.
 const TRANSFER_MS = 120_000;
