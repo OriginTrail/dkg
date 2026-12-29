@@ -310,7 +310,7 @@ export function rewriteGraphSet(
     }
     if (policy === 'distinct-values-union' && hasNestedSelect(scope)) {
       const graph = allocate('__dkgJoinGraph');
-      const inner = localSubqueryPattern(scope, graph);
+      const inner = localSubqueryPattern(scope, graph, allocate);
       if (inner) strategies.unshift((input, graphs) =>
         wrapWithProjectedGraphSubselect(input, graphs, () => ({ pattern: access.candidate(inner, graph) })));
     }

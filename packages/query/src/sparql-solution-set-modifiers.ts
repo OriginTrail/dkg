@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { transitionGraphScope } from './sparql-query-transition.js';
-import { createBlankNodeRenamer } from './sparql-rewrite-names.js';
-import { scopedSolutionModifiers, isSparqlKeyword, readSparqlQueryBoundaries, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
+import { solutionProjectionPlan, isSparqlKeyword, readSparqlQueryBoundaries, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
 
@@ -27,16 +27,6 @@ function hasAggregation(scope: PreparedSparqlQuery): boolean {
   });
 }
 
-function projectionPlan(scope: PreparedSparqlQuery) {
-  let modified = false;
-  const sliced = new Set<number>();
-  for (const { modifier, selectIndex } of scopedSolutionModifiers(scope)) {
-    modified = true;
-    if (modifier !== 'ORDER BY' && selectIndex !== undefined) sliced.add(selectIndex);
-  }
-  return { modified, sliced };
-}
-
 /** Preserve the combined route's binding deduplication before slicing.
  * DISTINCT is applied to the caller's projection, not to the graph input.
  * Existing aggregate answers already use one read and remain unchanged. */
@@ -44,13 +34,14 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   if (hasAggregation(scope)) return scope;
   const { prepared, source } = scope;
   const { tokens } = prepared;
-  const { modified, sliced: projections } = projectionPlan(scope);
+  const { modified, selects } = solutionProjectionPlan(scope);
   if (!modified) return;
   if (scope.operation !== 'SELECT') return scope;
-  projections.add(prepared.prologue.endTokenIndex);
+  const projections = [...selects].filter(([index, entry]) =>
+    index === prepared.prologue.endTokenIndex || entry.sliced).map(([index]) => index);
   // Insert from right to left so each coordinate still names the raw token.
   let rewritten = source;
-  for (const index of [...projections].sort((a, b) => b - a)) {
+  for (const index of projections.reverse()) {
     const select = tokens[index]!, next = tokens[index + 1];
     if (next?.kind === 'word' && next.upper === 'DISTINCT') continue;
     const end = next?.kind === 'word' && next.upper === 'REDUCED' ? next.end : select.end;
@@ -59,53 +50,69 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   return rewritten === source ? scope : transitionGraphScope(scope, rewritten);
 }
 
-// The projection of a wildcard ends at its own closing brace. In particular
-// a later outer BIND is allowed to introduce a new name.
-function starVariables(scope: PreparedSparqlQuery, start: number, end: number): string {
+// A wildcard ends at the enclosing brace. Never introduce names from a
+// later sibling or a BIND that belongs to the outer query.
+function variableNames(scope: PreparedSparqlQuery, start: number, end: number): string[] {
   const variables = new Map<string, string>();
   for (const token of scope.prepared.tokens.slice(start, end)) {
     if (token.kind === 'variable') variables.set(token.logicalValue.slice(1), token.raw);
   }
-  return [...variables.values()].join(' ');
+  return [...variables.values()];
 }
 
 /** Keep the active graph in sibling joins, hidden from the final projection. */
-export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string): string | undefined {
+export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, allocate: VariableAllocator): string | undefined {
   if (!scope.where || hasAggregation(scope)) return;
-  const { tokens } = scope.prepared;
-  const { sliced } = projectionPlan(scope);
+  const { source, prepared: { tokens } } = scope;
   const { openEnd, close, openingTokenIndex, closingTokenIndex } = scope.where;
-  const selects = [];
-  for (let i = openingTokenIndex + 1; i < closingTokenIndex; i++) {
-    if (isSparqlKeyword(tokens, i, 'SELECT')) selects.push(i);
-  }
-  if (!selects.length || (selects.length === 1 && sliced.has(selects[0]!))) return;
+  const selects = [...solutionProjectionPlan(scope).selects]
+    .filter(([i]) => i > openingTokenIndex && i < closingTokenIndex);
+  if (!selects.length || (selects.length === 1 && selects[0]![1].sliced)) return;
+
   const replaySource = createBlankNodeRenamer(scope);
-  let pattern = scope.source.slice(openEnd, close);
-  for (const index of selects.reverse()) {
+  // Render children before their parents. Only original source coordinates
+  // delimit a group, regardless of how much its children grew.
+  const edits: { from: number; to: number; text: string }[] = [];
+  function render(from: number, to: number): string {
+    let text = '', cursor = from;
+    while (edits.length && edits.at(-1)!.from < to) {
+      const child = edits.pop()!;
+      text += source.slice(cursor, child.from) + child.text;
+      cursor = child.to;
+    }
+    return text + source.slice(cursor, to);
+  }
+
+  for (const [index, { end, sliced }] of selects.reverse()) {
+    const { where } = readSparqlQueryBoundaries(scope.prepared, scope.structure, {
+      operationTokenIndex: index, endTokenIndex: end,
+    });
+    if (!where) continue;
     const start = index + (isSparqlKeyword(tokens, index + 1, 'DISTINCT')
       || isSparqlKeyword(tokens, index + 1, 'REDUCED') ? 2 : 1);
     const first = tokens[start]!;
     const star = first.kind === 'symbol' && first.logicalValue === '*';
-    const end = scope.structure.braces.matchingTokenIndexes[index - 1]!;
-    if (end === undefined || end < start) continue;
-    const before = first.start - openEnd;
-    const visible = star ? starVariables(scope, start, end) : '';
-    const projection = graph + ' ' + visible + ' ';
-    if (sliced.has(index)) {
-      // Slice the original projection once. Rejoin its matches to recover
-      // their graph identities without charging duplicates against LIMIT.
-      const { where } = readSparqlQueryBoundaries(scope.prepared, scope.structure, {
-        operationTokenIndex: index, endTokenIndex: end,
-      });
-      if (!where) continue;
-      const startAt = tokens[index]!.start - openEnd, endAt = tokens[end]!.start - openEnd;
-      const replay = scope.source.slice(tokens[index]!.start, first.start) + projection
-        + replaySource(star ? first.end : first.start, tokens[where.closingTokenIndex]!.end);
-      pattern = pattern.slice(0, startAt) + `{ ${pattern.slice(startAt, endAt)} } { ${replay} }` + pattern.slice(endAt);
-    } else {
-      pattern = pattern.slice(0, before) + projection + pattern.slice(star ? first.end - openEnd : before);
+    const from = tokens[index]!.start, to = tokens[end]!.start;
+    const names = star ? variableNames(scope, where.openingTokenIndex, end)
+      : variableNames(scope, start, where.openingTokenIndex);
+    const head = source.slice(from, first.start);
+    const projection = star ? names.join(' ') + ' ' : '';
+    const rest = star ? first.end : first.start;
+    const body = render(rest, to);
+    // Never repeat a computed projection or a non-deterministic expression.
+    const computed = tokens.slice(start, where.openingTokenIndex).some(t => t.kind === 'symbol' && t.logicalValue === '(');
+    const volatile = tokens.slice(start, end).some(t => t.kind === 'word' && ['RAND', 'UUID', 'STRUUID', 'BNODE'].includes(t.upper));
+    if (!sliced || computed || volatile) {
+      edits.push({ from, to, text: `${head}${graph} ${projection}${body}` });
+      continue;
     }
+    // The distinct page owns its slice. Restore the graph of each selected
+    // binding by matching the same terms AND the same boundness. Otherwise
+    // an unbound winner would also match a losing bound row.
+    const flags = names.map(name => `(BOUND(${name}) AS ${allocate('__dkgBound')})`).join(' ');
+    const winner = `${head}${flags} ${projection}${body}`;
+    const replay = `${head}${graph} ${flags} ${projection}${replaySource(rest, tokens[where.closingTokenIndex]!.end)}`;
+    edits.push({ from, to, text: `{ ${winner} } { ${replay} }` });
   }
-  return pattern;
+  return render(openEnd, close);
 }

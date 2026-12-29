@@ -181,10 +181,33 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     } ORDER BY ?s`);
     const split = `{ SELECT ?s ?b WHERE { ?s <${NEXT}> ?b } ORDER BY ?s LIMIT 1 }`;
     expect(await join(split, `{ SELECT REDUCED * WHERE { ?b <${NOTE}> ?c } }`)).toEqual([]);
+    const winner = `{ SELECT ?s WHERE { ?s <${NAME}> ?name } ORDER BY ?s LIMIT 1 }`;
+    const runner = `{ SELECT ?s WHERE { ?s <${NOTE}> ?note } }`;
+    expect(await join(winner, runner)).toEqual([]);
+    expect(await join(winner.replace('LIMIT 1', 'LIMIT 1 OFFSET 1'), runner)).toEqual([{ s: 'urn:item:b' }]);
     const page = `{ SELECT ?s WHERE { ?s <${NAME}> ?name } ORDER BY ?s LIMIT 1 OFFSET 1 }`;
     const kind = `{ SELECT REDUCED * WHERE { ?s <${KIND}> ?kind } }`;
     expect(await join(page, kind)).toEqual([{ s: 'urn:item:b' }]);
     expect(await join(page.replace('OFFSET 1', 'OFFSET 5'), kind)).toEqual([{ s: 'urn:item:f' }]);
+  });
+
+  it('does not bind an unbound page winner from a losing sibling graph', async () => {
+    const page = `SELECT ?x ?y WHERE {
+      { SELECT ?x WHERE { { ?x <${NEXT}> ?v } UNION { ?s <${NOTE}> ?v } } ORDER BY ?x LIMIT 1 }
+      { SELECT ?y WHERE { ?y <${NEXT}> ?z } }
+    } ORDER BY ?y`;
+    expect(await rows(page)).toEqual([]);
+    expect(await rows(page.replace('LIMIT 1', 'LIMIT 1 OFFSET 1')))
+      .toEqual([{ x: 'urn:item:a', y: 'urn:item:a' }]);
+  });
+
+  it.each(['', 'ORDER BY ?s LIMIT 3'])('renders nested pages from complete child spans (%s)', async slice => {
+    const text = `SELECT ?s WHERE {
+      { SELECT ?s WHERE { { SELECT ?s WHERE { ?s <${NAME}> ?n } ${slice} } } ORDER BY ?s LIMIT 1 OFFSET 1 }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?v } }
+    } ORDER BY ?s`;
+    expect(await rows(text)).toEqual([{ s: 'urn:item:b' }]);
+    expect(await rows(text.replace('OFFSET 1', 'OFFSET 0'))).toEqual([]);
   });
 
   it('constructs only the requested page over the two layers', async () => {

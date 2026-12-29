@@ -27,4 +27,4 @@ export {
   type SparqlGraphTarget,
 } from './sparql-query.js';
 
-export { boundPreparedSelect, scopedSolutionModifiers, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';
+export { boundPreparedSelect, solutionProjectionPlan, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';

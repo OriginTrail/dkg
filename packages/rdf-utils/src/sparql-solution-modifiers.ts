@@ -17,19 +17,29 @@ function solutionModifierAt({ tokens }: ValidPreparedSparql, index: number) {
   if (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY') return 'ORDER BY';
 }
 
-/** Match a modifier to the SELECT at its own brace depth. */
-export function* scopedSolutionModifiers({ prepared, structure }: PreparedSparqlQuery) {
-  const { tokens } = prepared;
+/** One lexical pass assigns each modifier to its own SELECT. Token
+ * coordinates stay in the original source, including for nested pages. */
+export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQuery) {
   const owners = new Map<number, number>();
-  for (const [index, token] of tokens.entries()) {
+  const selects = new Map<number, { end: number; sliced: boolean }>();
+  let modified = false;
+  for (const [index, token] of prepared.tokens.entries()) {
     const depth = structure.braces.depthBefore[index]!;
     if (token.kind === 'symbol' && token.logicalValue === '{') owners.delete(depth + 1);
-    if (token.kind === 'word' && token.upper === 'SELECT' && !isSparqlWordPayload(tokens, index)) {
-      owners.set(depth, index);
+    if (token.kind === 'word' && token.upper === 'SELECT' && !isSparqlWordPayload(prepared.tokens, index)) {
+      const end = depth ? structure.braces.matchingTokenIndexes[index - 1] : prepared.tokens.length;
+      if (end !== undefined && end > index) {
+        owners.set(depth, index);
+        selects.set(index, { end, sliced: false });
+      }
     }
     const modifier = solutionModifierAt(prepared, index);
-    if (modifier) yield { modifier, depth, selectIndex: owners.get(depth) };
+    if (!modifier) continue;
+    modified = true;
+    const owner = owners.get(depth);
+    if (owner !== undefined && modifier !== 'ORDER BY') selects.get(owner)!.sliced = true;
   }
+  return { modified, selects };
 }
 
 /** Syntax facts only; request ceilings and complete/page policy belong to callers. */
