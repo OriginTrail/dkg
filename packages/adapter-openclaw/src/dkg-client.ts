@@ -948,7 +948,7 @@ export class DkgDaemonClient {
   async inviteToContextGraph(
     contextGraphId: string,
     peerId: string,
-  ): Promise<{ invited: string; contextGraphId: string; nodeListed?: boolean; hint?: string }> {
+  ): Promise<{ invited: string; contextGraphId: string }> {
     return this.post('/api/context-graph/invite', { contextGraphId: normalizeContextGraphId(contextGraphId), peerId });
   }
 

@@ -746,7 +746,6 @@ export default defineConfig({
       "test/registrations-between-nodes.test.ts",
       "test/share-authors-between-nodes.test.ts",
       "test/share-node-list-incomplete.test.ts",
-      "test/private-graph-node-invitation.test.ts",
       "test/swm-materialization-budget.test.ts",
       "test/replace-subject-agent-wrapper.test.ts",
       "test/mutation-observed-store-control-options.test.ts",

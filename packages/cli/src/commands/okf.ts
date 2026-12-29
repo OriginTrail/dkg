@@ -169,14 +169,13 @@ export function registerOkfCommand(program: Command): void {
     .option(
       '--private',
       'Import each concept as its own named Knowledge Asset in the private Context Graph, ' +
-        'then finalize and share those assets to Shared Working Memory. Only members of the ' +
-        'Context Graph receive the content. Implies a private CG on --create-context-graph.',
+        'then finalize and share those assets to Shared Working Memory. Content stays ' +
+        'gossip-restricted to allowlisted peers. Implies a private CG on --create-context-graph.',
     )
     .option(
       '--allowed-peer <peerId>',
-      'Invite a peer id to the private Context Graph (repeatable). On --create-context-graph the peers ' +
-        'form its list of node ids, and every member needs a node on that list. On an existing CG with such ' +
-        'a list each is added to it; without one the members are agent addresses (see "context-graph add-agent").',
+      'Allowlist a peer id on the private Context Graph (repeatable). On --create-context-graph the ' +
+        'peers seed the allowlist; on an existing CG each is invited.',
       collect,
       [] as string[],
     )
@@ -254,7 +253,6 @@ export function registerOkfCommand(program: Command): void {
           : [];
 
         const client = await ApiClient.connect();
-        let listedPeers = allowedPeers.length;
 
         // Ensure the Context Graph exists.
         const { exists } = await client.contextGraphExists(contextGraphId);
@@ -302,9 +300,8 @@ export function registerOkfCommand(program: Command): void {
           // Invite each allowlisted peer (best-effort; already-member is fine).
           for (const peerId of allowedPeers) {
             try {
-              const { nodeListed, hint } = await client.inviteToContextGraph(contextGraphId, peerId);
-              if (nodeListed === false) listedPeers -= 1;
-              console.log(`  invited peer ${peerId}${hint ? `. ${hint}` : ''}`);
+              await client.inviteToContextGraph(contextGraphId, peerId);
+              console.log(`  invited peer ${peerId}`);
             } catch (e) {
               console.error(`  could not invite ${peerId}: ${toErrorMessage(e)}`);
             }
@@ -329,7 +326,7 @@ export function registerOkfCommand(program: Command): void {
               contextGraphId,
               memoryLayer: layer,
               importMode: 'per-concept',
-              ...(isPrivate ? { accessPolicy: 'private (invite-only, off-chain)', allowlistedPeers: listedPeers } : {}),
+              ...(isPrivate ? { accessPolicy: 'private (invite-only, off-chain)', allowlistedPeers: allowedPeers.length } : {}),
               okfVersion: imported.okfVersion,
               ...summary,
               triplesWritten: written,
