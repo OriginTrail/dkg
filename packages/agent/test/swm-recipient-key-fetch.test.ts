@@ -220,6 +220,8 @@ describe('private share recipients with a missing member key (#2849)', () => {
     function fetching(members: ethers.HDNodeWallet[], cores: ethers.HDNodeWallet[][]) {
       const { host, store } = sender(members);
       const asked: string[] = [];
+      // Every Core has the same profile of a member.
+      const profiles = new Map(cores.flat().map((wallet) => [wallet.address, signedKeyQuads(wallet)]));
       Object.assign(host, { ensureAgentsInOnDemandPhonebook: DKGAgent.prototype.ensureAgentsInOnDemandPhonebook });
       const deps = host.createOnDemandAgentsPhonebookDeps();
       Object.assign(host, { createOnDemandAgentsPhonebookDeps: () => ({
@@ -230,7 +232,7 @@ describe('private share recipients with a missing member key (#2849)', () => {
         whileFetching: (_owner: unknown, fetch: () => Promise<void>) => fetch(),
         syncAgentsFromPeer: async (peerId: string) => {
           asked.push(peerId);
-          for (const wallet of cores[Number(peerId.slice(5))]!) await store.insert(signedKeyQuads(wallet));
+          for (const wallet of cores[Number(peerId.slice(5))]!) await store.insert(profiles.get(wallet.address)!);
           return { fetchedTriples: 75_141, insertedTriples: 6, complete: true };
         },
         logInfo: () => {},
