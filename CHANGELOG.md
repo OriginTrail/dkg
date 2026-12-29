@@ -12,6 +12,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
   round. (#4562)
 - A node no longer warns of a failed transfer each time it has told another node
   that it does not have an asset. (#4563)
+- A share is no longer refused when an older Blazegraph server leaves out a
+  value that it has, which can happen right after the server's start. The node
+  looks again first. (#4565)
 
 ## [10.2.8] - 2026-12-30
 

@@ -176,6 +176,7 @@ export default defineConfig({
       'test/ka-graph-publish-ack.test.ts',
       'test/ka-graph-publish-handler.test.ts',
       'test/assertion-pull-from.test.ts',
+      'test/promote-claim-readback.test.ts',
       'test/assertion-reopen-empty.test.ts',
       'test/assertion-lifecycle-reset.test.ts',
       'test/ka-update-single-record-write.test.ts',
