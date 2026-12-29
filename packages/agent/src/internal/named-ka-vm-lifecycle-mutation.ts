@@ -12,7 +12,7 @@ import {
 import {
   type Quad,
 } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { PROV_WAS_REVISION_OF, VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 
 const MEMORY_LAYER_PRED = 'http://dkg.io/ontology/memoryLayer';
 const STATE_PRED = 'http://dkg.io/ontology/state';
@@ -106,7 +106,7 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     const prior = input.priorAssertion.toLowerCase().replace(/^0x/, '');
     if (!/^[0-9a-f]{64}$/.test(prior)) throw new Error('Invalid prior assertion for named KA VM lifecycle');
     const priorUri = `${lifecycleUri}#assertion-${prior}`;
-    appendOnly.push(replacement(lifecycleUri, 'http://www.w3.org/ns/prov#wasRevisionOf', priorUri),
+    appendOnly.push(replacement(lifecycleUri, PROV_WAS_REVISION_OF, priorUri),
       replacement(priorUri, VM_CURRENT_ASSERTION_PRED, sparqlString(prior)));
     if (!input.besideNewerContent) deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: WM_CURRENT_ASSERTION_PRED });
   }
