@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { DEFAULT_LARGE_LITERAL_THRESHOLD_BYTES, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { SYNC_BYTE_BUDGET_MAX_ROWS, SYNC_BYTE_BUDGET_PAGE_MODE } from '../src/dkg-agent-constants.js';
 import { linesFromNquads, registerTestSyncHandler } from './_helpers/sync-responder.js';
-import { openLaneStore } from './_helpers/lane-store.js';
+import { keepLongTextsInFiles, openLaneStore } from './_helpers/lane-store.js';
 
 /*
  * A page has up to 8,192 rows, but an answer holds 4 MiB. With long values the
@@ -12,12 +12,14 @@ import { openLaneStore } from './_helpers/lane-store.js';
 const CG = 'cut-answers';
 const DATA = `did:dkg:context-graph:${CG}/context/1`;
 const SHARED = `did:dkg:context-graph:${CG}/_shared_memory`;
-/** 69 of these rows fill an answer. */
 const NAMES = Array.from({ length: 80 }, (_, i) => String(100 + i));
-const LONG = 'x'.repeat(60_000);
+/** How many rows fill an answer when their texts have this many letters. */
+const FULL = { 60_000: 69, 70_000: 59 } as const;
+type Letters = keyof typeof FULL;
 
-const aboutEntities = (graph: string, name: string): Quad => ({ graph, subject: `urn:row:${name}`, predicate: 'urn:text', object: `"${name} ${LONG}"` });
-const aboutOneProperty = (graph: string, name: string): Quad => ({ graph, subject: 'urn:list', predicate: 'urn:item', object: `"${name} ${LONG}"` });
+const text = (name: string, letters: Letters): string => `"${name} ${'x'.repeat(letters)}"`;
+const aboutEntities = (graph: string, name: string, letters: Letters): Quad => ({ graph, subject: `urn:row:${name}`, predicate: 'urn:text', object: text(name, letters) });
+const aboutOneProperty = (graph: string, name: string, letters: Letters): Quad => ({ graph, subject: 'urn:list', predicate: 'urn:item', object: text(name, letters) });
 const nameOf = (line: string): string => /"(\d+) x/.exec(line)![1]!;
 
 let store: TripleStore;
@@ -37,12 +39,14 @@ function askAsPeer(keeps: number, includeSharedMemory: boolean): (offset: number
 }
 
 const LANES = {
-  'a graph read page by page': { graph: DATA, row: aboutEntities, keeps: 1, withOneLess: 'all' },
-  'shared memory without an expiry limit': { graph: SHARED, row: aboutEntities, keeps: 1, withOneLess: 'all' },
+  'a graph read page by page': { graph: DATA, row: aboutEntities, letters: 60_000, keeps: 1, withOneLess: 'all' },
+  'shared memory without an expiry limit': { graph: SHARED, row: aboutEntities, letters: 60_000, keeps: 1, withOneLess: 'all' },
+  // A node with local storage keeps texts of this length in files.
+  'shared memory with texts in files': { graph: SHARED, row: aboutEntities, letters: 70_000, keeps: 1, withOneLess: 'all' },
   // Where a page ends inside a property, the values before it are counted.
-  'the values of one property': { graph: DATA, row: aboutOneProperty, keeps: 1, withOneLess: 'changed' },
+  'the values of one property': { graph: DATA, row: aboutOneProperty, letters: 60_000, keeps: 1, withOneLess: 'changed' },
   // The page goes on into the next graph, and the node keeps a copy of the last one only. A new copy has to be as long.
-  'a graph kept as one copy': { graph: DATA, row: aboutEntities, keeps: NAMES.length, withOneLess: 'changed' },
+  'a graph kept as one copy': { graph: DATA, row: aboutEntities, letters: 60_000, keeps: NAMES.length, withOneLess: 'changed' },
 } as const;
 
 describe('a peer whose answers are full before the page is', () => {
@@ -53,19 +57,20 @@ describe('a peer whose answers are full before the page is', () => {
     [name, 'one after goes and one before comes', ['175'], ['000'], 'changed'],
     [name, 'one before goes', ['105'], [], withOneLess],
   ] as const))('%s: %s', async (lane, _what, gone, come, end) => {
-    const { graph, row, keeps } = LANES[lane as keyof typeof LANES];
-    for (let i = 0; i < NAMES.length; i += 20) await store.insert(NAMES.slice(i, i + 20).map(name => row(graph, name)));
-    if (graph === DATA) await store.insert([{ graph: `${DATA}0`, subject: 'urn:next', predicate: 'urn:text', object: `"200 ${LONG}"` }]);
+    const { graph, row, letters, keeps } = LANES[lane as keyof typeof LANES], full = FULL[letters];
+    if (letters > DEFAULT_LARGE_LITERAL_THRESHOLD_BYTES) ({ store, close } = await keepLongTextsInFiles({ store, close }, DEFAULT_LARGE_LITERAL_THRESHOLD_BYTES));
+    for (let i = 0; i < NAMES.length; i += 20) await store.insert(NAMES.slice(i, i + 20).map(name => row(graph, name, letters)));
+    if (graph === DATA) await store.insert([{ graph: `${DATA}0`, subject: 'urn:next', predicate: 'urn:text', object: text('200', letters) }]);
     const all = graph === DATA ? [...NAMES, '200'] : NAMES;
     const page = askAsPeer(keeps, graph === SHARED);
     const got = await page(0);
-    expect(got).toHaveLength(69);
+    expect(got).toHaveLength(full);
 
-    for (const name of gone) await store.deleteByPattern({ graph, object: row(graph, name).object });
-    if (come.length > 0) await store.insert(come.map(name => row(graph, name)));
+    for (const name of gone) await store.deleteByPattern({ graph, object: row(graph, name, letters).object });
+    if (come.length > 0) await store.insert(come.map(name => row(graph, name, letters)));
     const rest = async (): Promise<string[]> => {
-      const rows = await page(69);
-      return [...rows, ...await page(69 + rows.length)];
+      const rows = await page(full);
+      return [...rows, ...await page(full + rows.length)];
     };
     if (end === 'changed') {
       await expect(rest()).rejects.toThrow(/plan changed/);

@@ -1,7 +1,8 @@
+import { readdir } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sparqlEngineOf, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { linesFromNquads, registerTestSyncHandler } from './_helpers/sync-responder.js';
-import { openLaneStore } from './_helpers/lane-store.js';
+import { keepLongTextsInFiles, openLaneStore } from './_helpers/lane-store.js';
 
 /*
  * A graph that is too large to be kept for a session goes out in pages straight
@@ -36,18 +37,18 @@ beforeEach(async () => { ({ store, close } = await openLaneStore()); });
 afterEach(async () => { vi.restoreAllMocks(); await close(); });
 
 /** A peer: gives the rows of a page that begins at a row. */
-function askAsPeer(limit: number): (offset: number) => Promise<string[]> {
+function askAsPeer(limit: number, includeSharedMemory = false): (offset: number) => Promise<string[]> {
   const peer = registerTestSyncHandler(store, {
     syncPageSize: limit,
     snapshotBudget: { maxRows: 1_000, maxBytesEstimate: 10_000_000, maxSnapshotRows: 1, maxSnapshotBytesEstimate: 10_000_000 },
   });
   return async offset => linesFromNquads(await peer.invoke({
-    contextGraphId: CG, includeSharedMemory: false, phase: 'data', offset, limit, syncSessionId: `pages of ${limit}`,
+    contextGraphId: CG, includeSharedMemory, phase: 'data', offset, limit, syncSessionId: `pages of ${limit}`,
   }));
 }
 
-async function pull(limit: number): Promise<string[]> {
-  const page = askAsPeer(limit);
+async function pull(limit: number, includeSharedMemory = false): Promise<string[]> {
+  const page = askAsPeer(limit, includeSharedMemory);
   const got: string[] = [];
   for (;;) {
     const some = await page(got.length);
@@ -89,6 +90,28 @@ describe('a peer that gets a large graph in pages', () => {
     const all = await pull(500);
     expect(new Set(all).size).toBe(blank.length);
     for (const limit of [1, 2, 3, 5]) expect(await pull(limit)).toEqual(all);
+  });
+
+  it.each([1, 2, 3, 5, 8])('gets shared texts that the node keeps in files, also after a row before them went (pages of %i rows)', async (limit) => {
+    const lane = await keepLongTextsInFiles({ store, close }, 100);
+    ({ store, close } = lane);
+    const SHARED = `did:dkg:context-graph:${CG}/_shared_memory`;
+    const texts = Array.from({ length: 24 }, (_, i) => `"text ${i}${i % 2 ? ` ${'x'.repeat(100)}` : ''}"`);
+    await store.insert([
+      ...rows(1, 'urn:a', 'urn:item', ['"first"']), ...entities(1), ...rows(1, 'urn:list', 'urn:item', texts),
+    ].map(quad => ({ ...quad, graph: SHARED })));
+    expect(await readdir(lane.files)).toHaveLength(12);
+    const all = await pull(500, true);
+    expect(new Set(all).size).toBe(await store.countQuads());
+    expect(all.filter(line => line.includes(' xxx'))).toHaveLength(12);
+    expect(await pull(limit, true)).toEqual(all);
+
+    const page = askAsPeer(limit, true);
+    const got = await page(0);
+    if (limit === 1) got.push(...await page(1));
+    await store.deleteByPattern({ graph: SHARED, subject: 'urn:a' });
+    while (got.length < all.length) got.push(...await page(got.length));
+    expect(got).toEqual(all);
   });
 });
 

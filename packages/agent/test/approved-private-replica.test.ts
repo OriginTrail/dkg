@@ -2729,15 +2729,17 @@ describe('a change of the member list on an approved private replica', () => {
     const page = (quads: Quad[], fromPeerId: string): Promise<void> => (receiver as unknown as {
       insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options: { fromPeerId: string }): Promise<void>;
     }).insertSyncedQuadsAndInvalidateListCache(quads, { fromPeerId });
-    const listInUse = async () => {
+    // The node looks at a changed list itself, too. When two looks overlap, the earlier one gives nothing: ask again.
+    const listInUse = () => vi.waitFor(async () => {
       const authority = await receiver.reconcileRfc64CatalogAccessAuthorityV1(
         CONTEXT_GRAPH_ID, undefined, { kind: 'finalized-absence' },
       );
+      if (!authority) throw new Error('A later look has overtaken this one');
       return {
-        version: authority?.roster?.version,
-        members: authority?.roster?.members.map(({ agentAddress }) => agentAddress),
+        version: authority.roster?.version,
+        members: authority.roster?.members.map(({ agentAddress }) => agentAddress),
       };
-    };
+    }, { timeout: 10_000 });
     expect(await listInUse()).toEqual({ version: '1000', members: [OUTSIDER, OWNER, memberAddress].sort() });
     return { ...fixture, askCurator, listInUse, members, page, row, version };
   }
