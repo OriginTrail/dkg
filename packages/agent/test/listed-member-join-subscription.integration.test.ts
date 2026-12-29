@@ -8,7 +8,7 @@ import { SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 import type { ContextGraphSubscriptionRecord } from '../src/index.js';
 import {
-  aMinuteLater, answerOf, connect, encoded, eventually, intentsOf, isApproved, joinMessagesOf, joinState, logOf, messengerOf, privateGraph,
+  aMinuteLater, answerOf, connect, dialsBeforeSending, encoded, eventually, intentsOf, isApproved, joinMessagesOf, joinState, logOf, messengerOf, privateGraph,
   received, savedRows, share, sharedChain, startNode, stopNodesAfterEach, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
@@ -63,7 +63,7 @@ describe("the user's subscription, across a join the node does by itself", () =>
     expect([...subscriptions.keys()]).not.toContain(contextGraphId);
   }, 150_000);
 
-  it.each(['signJoinRequest', 'rememberJoinIntent'] as const)(
+  it.each(['signJoinRequest', 'rememberJoinIntent', 'dialling the curator\'s node'] as const)(
     'sends nothing when the user unsubscribed while the node was at %s', async (step) => {
       const chain = sharedChain();
       const curator = await startNode('Curator', chain);
@@ -72,24 +72,26 @@ describe("the user's subscription, across a join the node does by itself", () =>
       const { contextGraphId, onChainId } = await privateGraph(
         curator.agent, curator.address, { allowedAgents: [member.address] },
       );
-      let reach!: () => void;
-      let goOn!: () => void;
-      const reached = new Promise<void>((resolve) => { reach = resolve; });
-      const released = new Promise<void>((resolve) => { goOn = resolve; });
-      const run = (member.agent[step] as (...args: unknown[]) => Promise<unknown>).bind(member.agent);
-      const held = vi.spyOn(member.agent as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>, step)
-        .mockImplementationOnce(async (...args) => {
-          const result = await run(...args);
-          reach();
-          await released;
-          return result;
-        });
+      const holdAfter = (method: 'signJoinRequest' | 'rememberJoinIntent') => {
+        const { promise: reached, resolve: reach } = Promise.withResolvers<void>();
+        const { promise: released, resolve: goOn } = Promise.withResolvers<void>();
+        const run = (member.agent[method] as (...args: unknown[]) => Promise<unknown>).bind(member.agent);
+        vi.spyOn(member.agent as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>, method)
+          .mockImplementationOnce(async (...args) => {
+            const result = await run(...args);
+            reach();
+            await released;
+            return result;
+          });
+        return { reached, goOn };
+      };
+      const { reached, goOn } = step === 'signJoinRequest' || step === 'rememberJoinIntent' ? holdAfter(step)
+        : (({ isDialling, goOn: dial }) => ({ reached: isDialling, goOn: dial }))(dialsBeforeSending(member.agent, curator.agent));
       const requests = joinMessagesOf(member.agent);
       const joined = vi.spyOn(member.agent, 'sendListedMemberJoin');
       member.agent.subscribeToContextGraph(contextGraphId, { onChainId });
       await reached;
-      expect(held).toHaveBeenCalledTimes(1);
-      // At the later step the request is on record already, and has to be taken back.
+      // At the later steps the request is on record already, and has to be taken back.
       expect((await joinState(member.agent, contextGraphId, member.address))?.status)
         .toBe(step === 'signJoinRequest' ? undefined : 'pending');
       member.agent.unsubscribeFromContextGraph(contextGraphId);
@@ -191,7 +193,11 @@ describe("the user's subscription, across a join the node does by itself", () =>
     expect(await joinState(after.agent, contextGraphId, after.address)).toMatchObject({ status: 'approved' });
   }, 120_000);
 
-  it('sends the user\'s request again only once they come back to a graph that they left, and that the node has subscribed since', async () => {
+  it.each<[string, { leaves: 'before' | 'while it dials'; comesBack: 'at once' | 'later' }]>([
+    ['they had left it before, and come back later', { leaves: 'before', comesBack: 'later' }],
+    ['they had left it before, and come back while the node still handles that', { leaves: 'before', comesBack: 'at once' }],
+    ['they leave it while the node dials the curator\'s, and come back while it still handles that', { leaves: 'while it dials', comesBack: 'at once' }],
+  ])('sends the user\'s request again only once they come back to a graph that they left, and that the node has subscribed since: %s', async (_when, { leaves, comesBack }) => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
     const { agent, address } = await startNode('Member', chain);
@@ -199,24 +205,61 @@ describe("the user's subscription, across a join the node does by itself", () =>
     const { peerId } = curator.agent;
     vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValueOnce({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
     await agent.forwardJoinRequest(contextGraphId, await agent.signJoinRequest(contextGraphId, address), undefined, peerId);
-    agent.unsubscribeFromContextGraph(contextGraphId);
+    const asked = await joinState(agent, contextGraphId, address);
+    expect(asked).toMatchObject({ status: 'pending', origin: 'manual' });
+    if (leaves === 'before') agent.unsubscribeFromContextGraph(contextGraphId);
     await connect(agent, curator.agent);
     aMinuteLater();
     const requests = joinMessagesOf(agent);
     const before = requests().length;
     const joined = vi.spyOn(agent, 'forwardAutomaticJoinRequest');
     const said = logOf(agent, contextGraphId);
+    const { promise: cameBack, resolve: comeBack } = Promise.withResolvers<void>();
+    const send = agent.sendListedMemberJoin.bind(agent);
+    vi.spyOn(agent, 'sendListedMemberJoin').mockImplementationOnce(async (...args) => {
+      const result = await send(...args);
+      if (comesBack === 'at once') await cameBack;
+      return result;
+    });
     // As a Core does for a graph that it finds on chain.
-    agent.startContextGraphSubscription(contextGraphId, { onChainId, syncMode: 'always-on' });
+    const nodeSubscribes = () => agent.startContextGraphSubscription(contextGraphId, { onChainId, syncMode: 'always-on' });
+    if (leaves === 'while it dials') {
+      const { isDialling, goOn } = dialsBeforeSending(agent, curator.agent);
+      nodeSubscribes();
+      await isDialling;
+      expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: 'pending', origin: 'manual-retry' });
+      agent.unsubscribeFromContextGraph(contextGraphId);
+      nodeSubscribes();
+      goOn();
+    } else {
+      nodeSubscribes();
+    }
     expect(await answerOf(joined)).toEqual({ kind: 'left' });
-    await eventually(said, (messages) => messages.some((message) => message.includes('its user has left it since')));
+    if (comesBack === 'later') {
+      expect(await eventually(said, (messages) => messages.some((message) => message.includes('its user has left it since'))))
+        .toContainEqual(expect.stringContaining('its user has left it since'));
+    }
     expect(requests()).toHaveLength(before);
-    expect(await joinState(agent, contextGraphId, address)).toMatchObject({ status: 'pending', origin: 'manual' });
+    expect(await joinState(agent, contextGraphId, address)).toEqual(asked);
 
     agent.subscribeToContextGraph(contextGraphId, { onChainId });
-    expect(await eventually(() => joinState(agent, contextGraphId, address), isApproved, 40_000)).toMatchObject({ origin: 'manual-retry' });
+    comeBack();
+    expect(await eventually(() => joinState(agent, contextGraphId, address), isApproved, 40_000))
+      .toMatchObject({ origin: 'manual-retry', requestGeneration: asked!.requestGeneration });
     expect(requests()).toHaveLength(before + 1);
   }, 90_000);
+
+  it('sends its own request for a subscription that the node starts after the user has left the graph', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const { agent, address } = await startNode('Member', chain);
+    await connect(agent, curator.agent);
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, { allowedAgents: [address] });
+    agent.unsubscribeFromContextGraph(contextGraphId);
+    expect(agent.knownGraphLeft(contextGraphId)).toBe(true);
+    agent.startContextGraphSubscription(contextGraphId, { onChainId, syncMode: 'always-on' });
+    expect(await eventually(() => joinState(agent, contextGraphId, address), isApproved, 40_000)).toMatchObject({ origin: 'automatic' });
+  }, 60_000);
 
   it('leaves a subscription alone that the node starts by itself after the user has left the graph beside an approval', async () => {
     const chain = sharedChain();

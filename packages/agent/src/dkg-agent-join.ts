@@ -3180,7 +3180,8 @@ export class JoinRequestMethods extends DKGAgentBase {
    * it, nor once `isNext` says no: the user may have asked for an agent since the
    * node chose this one, and that agent then stays the graph's. `isWanted` is
    * asked right before it goes out, because the curator's node may have to be
-   * dialled first.
+   * dialled first. For a request of the user's it doesn't tell on its own: they
+   * may have left the graph since, and the node subscribed it by itself.
    */
   async forwardAutomaticJoinRequest(this: DKGAgent,
     contextGraphId: string,
@@ -3196,9 +3197,15 @@ export class JoinRequestMethods extends DKGAgentBase {
       const delegation = await this.signOpenJoinRequest(contextGraphId, agentAddress);
       const start = await this.startJoinRequest(contextGraphId, delegation, curatorPeerId, automaticJoinRequest(automatic.isNext));
       if (start.kind !== 'started') return start;
-      return automaticJoinRequestResult(await this.deliverJoinRequest(
-        contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, start, automatic.isWanted,
-      ));
+      const ofUser = start.previous !== null && start.previous.origin !== 'automatic';
+      let hasLeft = false;
+      const delivery = await this.deliverJoinRequest(
+        contextGraphId, delegation, this.localAgents.get(agentAddress)?.name, curatorPeerId, start, () => {
+          hasLeft = ofUser && this.knownGraphLeft(contextGraphId) === true;
+          return !hasLeft && automatic.isWanted();
+        },
+      );
+      return hasLeft ? { kind: 'left' } : automaticJoinRequestResult(delivery);
     });
   }
 

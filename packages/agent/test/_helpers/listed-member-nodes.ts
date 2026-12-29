@@ -270,6 +270,30 @@ export function nextRequestOf(agent: DKGAgent) {
 }
 
 /**
+ * Once its next request is on record, the node loses the connection to the curator's and has to dial it before the
+ * request can go out. `isDialling` settles when it gets there, and it waits there for `goOn`.
+ */
+export function dialsBeforeSending(agent: DKGAgent, curator: DKGAgent) {
+  const { promise: isDialling, resolve: dials } = Promise.withResolvers<void>();
+  const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
+  const remember = agent.rememberJoinIntent.bind(agent);
+  const dial = agent.peerResolver.connect.bind(agent.peerResolver);
+  vi.spyOn(agent, 'rememberJoinIntent').mockImplementationOnce(async (...args) => {
+    const forgetIntent = await remember(...args);
+    vi.spyOn(agent.peerResolver, 'connect').mockImplementation(async (peerId, ...options) => {
+      if (peerId === curator.peerId) {
+        dials();
+        await mayGoOn;
+      }
+      return dial(peerId, ...options);
+    });
+    await agent.node.libp2p.hangUp(curator.node.libp2p.peerId);
+    return forgetIntent;
+  });
+  return { isDialling, goOn };
+}
+
+/**
  * The curator's node cannot tell who is on the list until this is restored, so it leaves each decision to its user.
  * A list that it only cannot read at the moment would have the member's outbox repeat the request by itself.
  */
