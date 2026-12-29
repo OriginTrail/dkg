@@ -10,6 +10,7 @@ import {
   asGraphWriteRevisionSource,
   supportsBoundedExactGraphExport,
   readBoundedGraphPayload,
+  type GraphWriteRevision,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import {
@@ -358,9 +359,9 @@ export function createBoundedExactAssetExportCache(params: {
       metaGraph: contextGraphMetaGraphUri(request.contextGraphId), bindings: metadata.bindings };
   };
 
-  const captureSource = (request: ExactAssetExportRequest, metadata: VerifiedMetadata): ExactExportSource => (
+  const captureSource = (request: ExactAssetExportRequest, metadata: VerifiedMetadata, metaBefore?: GraphWriteRevision): ExactExportSource => (
     captureExactExportSource(revisions, {
-      graph: request.graph, metaGraph: metadata.metaGraph, checkGraphPublic: request.checkGraphPublic, signal: request.signal,
+      graph: request.graph, metaGraph: metadata.metaGraph, metaBefore, checkGraphPublic: request.checkGraphPublic, signal: request.signal,
       onlyGraphSaysPublic: metadata.accessPolicy === 'absent',
       checkMetadata: async () => { await readSameProfile(request, metadata.identity); }, changed,
     })
@@ -563,6 +564,7 @@ export function createBoundedExactAssetExportCache(params: {
       const scope = { ...input, readPriority: input.readPriority ?? 'background' };
       throwIfAborted(scope.signal);
       if (!canReadWholeAsset) return refuse('store-capability', scope);
+      const metaBefore = revisions?.getWriteRevision(contextGraphMetaGraphUri(scope.contextGraphId));
       const metadata = await readFirstMetadata(scope);
       if (!metadata) return null;
       const request: ExactAssetExportRequest = { ...scope, graph: metadata.envelope.assertionGraph,
@@ -572,14 +574,15 @@ export function createBoundedExactAssetExportCache(params: {
         s: request.assetUal, p: row.predicate, o: row.object, g: metadata.metaGraph,
       }))));
       if (metaBytes.byteLength > EXACT_BATCH_MAX_FRAME_BYTES) return refuse('metadata-profile', request);
-      const source = captureSource(request, metadata);
+      const source = captureSource(request, metadata, metaBefore);
       const key = encodedKey(request, metadata, source.encodedRevision);
       pruneEncoded();
       // Disk keys exclude process-local write generations. The full confirmed
       // metadata identity selects an immutable assertion across restarts; fresh
       // authority and the source fence still apply.
       const diskKey = encodedKey(request, metadata, null);
-      const hit = source.reusable ? encodedCache.get(key) : undefined;
+      // Looked up again after the check, because the copy can go while that waits.
+      const hit = source.reusable && encodedCache.has(key) && await source.admitsKeptCopy() ? encodedCache.get(key) : undefined;
       if (!hit && source.reusable && params.preparedContentCache) {
         const readId = Symbol('prepared-content-read');
         const rejected = reserve(readId, `${key}:prepared-read`, 0, RESPONSE_RESERVATION_BYTES, () => {});
@@ -588,7 +591,7 @@ export function createBoundedExactAssetExportCache(params: {
         try {
           const prepared = await params.preparedContentCache.get(diskKey);
           throwIfAborted(request.signal);
-          if (prepared && await source.admitsPreparedCopy()) {
+          if (prepared && await source.admitsKeptCopy()) {
             // Keep the read reservation as response ownership even if memory retention declines.
             const body = prepared.body; // get() transfers ownership; retention below makes its own copy.
             retainEncoded(key, body, prepared.plainBytes, metadata.identity);

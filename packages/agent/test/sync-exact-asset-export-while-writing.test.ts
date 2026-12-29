@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { GraphWriteGenTracker } from '@origintrail-official/dkg-storage';
 import { createBoundedExactAssetExportCache } from '../src/sync/responder/exact-asset-export-cache.js';
+import type { PreparedContentCache } from '../src/sync/responder/prepared-content-cache.js';
 import { captureExactExportSource } from '../src/sync/responder/exact-export-source.js';
 
 // The pauses between two looks are written down and not waited for.
@@ -120,11 +121,54 @@ describe('a prepared copy while the node writes other things', () => {
   it('is shared by a request that began before a write once that has ended, and never by one that began during it', async () => {
     const f = writing(30), begin = () => captureExactExportSource(f.writes, { graph: f.graph, metaGraph: f.metaGraph,
       onlyGraphSaysPublic: false, checkGraphPublic: async () => true, checkMetadata: async () => {}, changed: () => new Error('changed') });
-    const shares = async (request: ReturnType<typeof begin>) => [request.canRetainNow(), request.rowSnapshot() !== null, await request.admitsPreparedCopy()];
+    const shares = async (request: ReturnType<typeof begin>) => [request.canRetainNow(), request.rowSnapshot() !== null, await request.admitsKeptCopy()];
     const before = begin(), write = f.writes.beginWrite({ kind: 'graphs', graphs: [f.metaGraph] }), during = begin();
     expect([await shares(before), await shares(during)]).toEqual([[false, false, false], [false, false, false]]);
     write.settle();
     expect([await shares(before), await shares(during)]).toEqual([[true, true, true], [false, false, false]]);
+  });
+
+  it.each([['memory', 'has'], ['memory', 'has none'], ['disk', 'has'], ['disk', 'has none']] as const)(
+    'is looked at once more before it goes out of %s when an asset that %s access settings of its own was written after the first look',
+    async (place, own) => {
+      const f = writing(30), saved = new Map<string, Awaited<ReturnType<PreparedContentCache['get']>>>();
+      const start = () => createBoundedExactAssetExportCache({ store: f.store, budget: f.budget, preparedContentCache: {
+        get: async key => saved.get(key) ?? null, put: async (key, copy) => { saved.set(key, copy); } } });
+      if (own === 'has none') f.meta.splice(f.meta.findIndex(quad => quad.predicate === ACCESS_POLICY), 1);
+      /** Kept or read, and how often were the metadata and the graph looked at? */
+      const next = async (): Promise<[string, number, number]> => {
+        if (place === 'disk') f.cache = start();
+        f.reads.length = 0;
+        f.asked!.mockClear();
+        return [await prepare(f), f.reads.length, f.asked!.mock.calls.length];
+      };
+      f.cache = start();
+      await prepare(f);
+      expect(await next()).toEqual(['kept', 2, own === 'has' ? 0 : 2]); // Nothing was written: the first look, and the check at the end.
+      afterReads(f, 1, () => f.write(f.metaGraph)); // Another asset.
+      expect(await next()).toEqual(['kept', 3, own === 'has' ? 2 : 3]);
+      afterReads(f, 1, () => { f.meta.push({ ...f.meta[0]!, predicate: 'urn:test:new' }); f.write(f.metaGraph); });
+      await expect(next()).rejects.toMatchObject(CHANGED);
+      expect(f.reads).toHaveLength(2);
+      expect(f.payloads()).toBe(0);
+    });
+
+  it('is looked up again after that, because it can go meanwhile', async () => {
+    const f = writing(30), query = f.query.getMockImplementation()!;
+    f.cache = createBoundedExactAssetExportCache({ store: f.store, budget: f.budget, encodedMaxEntries: 1 });
+    await prepare(f);
+    let reads = 0;
+    f.query.mockImplementation(async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (++reads === 1) f.write(f.metaGraph);
+      if (reads !== 2) return result;
+      f.meta.push({ ...f.meta[0]!, predicate: 'urn:test:new' }); f.write(f.metaGraph);
+      await prepare(f); // This copy takes the only place.
+      f.meta.pop(); f.write(f.metaGraph);
+      return result;
+    });
+    expect(await prepare(f)).toBe('read');
+    expect(f.cache.stats().encodedCacheEntries).toBe(1);
   });
 
   it('is kept at the next check when something is being written at the first', async () => {

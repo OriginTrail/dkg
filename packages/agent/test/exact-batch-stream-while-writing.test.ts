@@ -59,6 +59,25 @@ describe.each(['every graph', 'the metadata'] as const)('a node that goes on wri
       } finally { wire.abort(); await f.close(); }
     });
 
+  it('sends nothing of a kept copy when the metadata of its asset changed right after the first look', async () => {
+    const { f, write } = await writing(1), item = f.items[0]!, wire = duplex(f.receiver.assetUals);
+    const kept = (await f.exportCache.acquireEncoded({ contextGraphId: f.contextGraphId, assetUal: item.ual, checkGraphPublic: async () => true }))!;
+    await kept.assertCurrent();
+    kept.release();
+    const query = f.store.query.bind(f.store);
+    let looks = 0;
+    f.store.query = async (...input: Parameters<typeof query>) => {
+      const result = await query(...input);
+      if (++looks === 1) { await f.backing.insert([{ graph: item.meta[0]!.graph, subject: item.ual, predicate: 'urn:test:new', object: '"new"' }]); write(); }
+      return result;
+    };
+    try {
+      await expect(run(f, wire)).rejects.toMatchObject({ code: 'EXACT_BATCH_PARTIAL', cause: { code: 'SYNC_EXACT_EXPORT_CHANGED' } });
+      expect(looks).toBe(2);
+      expect(wire.sent[1]).toEqual([]);
+    } finally { wire.abort(); await f.close(); }
+  });
+
   // The first two assets go out at once. The third one waits for an answer of the other node and is checked after that.
   it.each([['while it prepares the first asset', 0, 0], ['while it prepares the third', 2, 0], ['during the check before it sends the third', 2, 1],
     ['during the check before it ends the first', 0, 1], ['during the check before it ends the third', 2, 2]] as const)(

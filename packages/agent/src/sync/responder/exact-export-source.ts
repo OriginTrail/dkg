@@ -1,4 +1,4 @@
-import type { GraphWriteRevisionSource } from '@origintrail-official/dkg-storage';
+import type { GraphWriteRevision, GraphWriteRevisionSource } from '@origintrail-official/dkg-storage';
 import { pause } from './abortable-pause.js';
 
 /**
@@ -15,8 +15,11 @@ export interface ExactExportSource {
   readonly encodedRevision: string | null;
   /** Throws when the request's copy is not current any more. */
   assertCurrent(): Promise<void>;
-  /** Whether a copy that was just read from disk may go out. Not while something is being written: then the content is read afresh. */
-  admitsPreparedCopy(): Promise<boolean>;
+  /**
+   * Whether a copy that was kept, in memory or on disk, may go out. Not while something is being written: then the
+   * content is read afresh. Throws when the request's metadata is old already.
+   */
+  admitsKeptCopy(): Promise<boolean>;
   /** Whether the request's copy may be kept for others at this moment. */
   canRetainNow(): boolean;
   /** The counters of this moment, for the key of kept rows. Null: none may be used or kept now. */
@@ -36,6 +39,8 @@ export interface ExactExportSource {
 export function captureExactExportSource(revisions: GraphWriteRevisionSource | null, asset: {
   readonly graph: string;
   readonly metaGraph: string;
+  /** The counter of `metaGraph` from before the request first read the asset's metadata. */
+  readonly metaBefore?: GraphWriteRevision;
   /** The asset has no access settings of its own. */
   readonly onlyGraphSaysPublic: boolean;
   readonly checkGraphPublic?: () => Promise<boolean>;
@@ -57,6 +62,9 @@ export function captureExactExportSource(revisions: GraphWriteRevisionSource | n
   };
   const found = now();
   const written = () => now().key !== found.key;
+  // The metadata was read before `found`. What was written in between can have made it old already, and the last answer about the graph, too.
+  const overtaken = asset.metaBefore !== undefined
+    && revisions?.getWriteRevision(asset.metaGraph).generation !== asset.metaBefore.generation;
   const assertCurrent = async () => {
     if (!checkGraphPublic) {
       // Nobody can say whether the graph is still public, so any write ends the copy.
@@ -70,7 +78,7 @@ export function captureExactExportSource(revisions: GraphWriteRevisionSource | n
       await checkMetadata();
       // A write can show in the store before it is reported as finished, and no counter moves then.
       const writing = !start.reusable;
-      if (asset.onlyGraphSaysPublic || start.key !== found.key || writing) {
+      if (asset.onlyGraphSaysPublic || overtaken || start.key !== found.key || writing) {
         if ((await checkGraphPublic()) !== true) throw changed();
         if (writing) await checkMetadata();
       }
@@ -85,8 +93,8 @@ export function captureExactExportSource(revisions: GraphWriteRevisionSource | n
     reusable: found.reusable,
     encodedRevision: checkGraphPublic ? null : found.key,
     assertCurrent,
-    async admitsPreparedCopy() {
-      if (written()) await assertCurrent();
+    async admitsKeptCopy() {
+      if (overtaken || written()) await assertCurrent();
       return mayShare();
     },
     canRetainNow: () => mayShare(),
