@@ -375,7 +375,7 @@ export interface MadeKey extends Key { secret: string }
 
 /** Why a seller's offer is not listed, or why its last publish or extension failed. */
 export type ListingProblem =
-  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
+  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-gas' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
 
 /**
  * Whether a service's offer is in the catalog: published to Verifiable

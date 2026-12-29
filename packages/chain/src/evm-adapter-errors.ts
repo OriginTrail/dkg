@@ -427,10 +427,13 @@ export interface PublisherWalletBalance {
 export class InsufficientPublisherFundsError extends Error {
   readonly code = NO_FUNDED_PUBLISHER_WALLET_CODE;
   readonly balances: PublisherWalletBalance[];
-  constructor(message: string, balances: PublisherWalletBalance[], options?: { cause?: unknown }) {
+  /** A wallet that may pay has the TRAC, or needs none: gas is all it lacks. */
+  readonly onlyGasMissing: boolean;
+  constructor(message: string, balances: PublisherWalletBalance[], options?: { cause?: unknown; onlyGasMissing?: boolean }) {
     super(message, options);
     this.name = 'InsufficientPublisherFundsError';
     this.balances = balances;
+    this.onlyGasMissing = options?.onlyGasMissing === true;
   }
 }
 

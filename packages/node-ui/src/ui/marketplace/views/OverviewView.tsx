@@ -135,6 +135,10 @@ function NeedsYou({ alerts, err, catalog, onChanged }: { alerts: Alert[] | null;
         return { title: copy('ov.alert.ceiling', { name: n }), reason: copy('ov.alert.ceiling.body', { next: a.facts.next ?? '—', t: relAt(Number(a.facts.endsAt)) }),
           action: <button type="button" className="ds-btn ds-primary" data-testid={`mkt-ov-fix-${a.id}`} data-copy="fork.topup" onClick={() => { askPlans({ kind: 'top-up', serviceId: a.serviceId! }); go('plans', 'epoch'); }}>{copy('fork.topup')}</button> };
       case 'offer-unlisted':
+        if (a.facts.problem === 'no-gas') {
+          return { title: copy('ov.alert.unlisted', { name: n }), reason: copy('ov.alert.unlisted.gas', { time: fmtTime(Number(a.facts.retryAt)) }),
+            action: <button type="button" className="ds-btn" data-testid={`mkt-ov-fix-${a.id}`} data-copy="ov.open.wallets" onClick={() => go('operate', 'wallets')}>{copy('ov.open.wallets')}</button> };
+        }
         return { title: copy('ov.alert.unlisted', { name: n }), reason: copy('ov.alert.unlisted.body', { time: fmtTime(Number(a.facts.retryAt)) }),
           action: <button type="button" className="ds-btn" data-testid={`mkt-ov-fix-${a.id}`} data-copy="ov.alert.addtrac" onClick={() => go('operate', 'wallets')}>{copy('ov.alert.addtrac')}</button> };
       case 'backend-down':

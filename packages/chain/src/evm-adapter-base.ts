@@ -108,7 +108,7 @@ import {
   type SelectSignerSpec,
 } from './signer-selection.js';
 export type { FundingMode, NativeAndTracFundingMode, NativeOnlyFundingMode, PcaFundingMode, SelectSignerSpec } from './signer-selection.js';
-import type { PublisherCandidateFundingAssessment, PublisherUnfundedCandidateFundingAssessment, PublisherFundingSelection } from './evm-publisher-funding.js';
+import { lacksOnlyGas, type PublisherCandidateFundingAssessment, type PublisherUnfundedCandidateFundingAssessment, type PublisherFundingSelection } from './evm-publisher-funding.js';
 import type { PublisherConvictionPlanReader } from './publisher-plan.js';
 import { HubRotationPoller } from './hub-rotation-poller.js';
 import type {
@@ -2676,9 +2676,13 @@ export class EVMChainAdapterBase {
     const diagnostics = unfunded.map(({ candidate, funding }) => ({
       address: candidate.address, nativeWei: funding.native, tracWei: funding.trac,
     }));
-    return { kind: 'unfunded', assessments: unfunded, error: new InsufficientPublisherFundsError(
-      formatNoFundedPublisherWalletMessage(diagnostics), diagnostics,
-    ) };
+    return { kind: 'unfunded', assessments: unfunded, error: new InsufficientPublisherFundsError(formatNoFundedPublisherWalletMessage(diagnostics), diagnostics, {
+      onlyGasMissing: await this._lacksOnlyGas(unfunded.map(({ candidate, funding }) => ({ address: candidate.address, funding, mode: fundingFor(candidate) }))),
+    }) };
+  }
+
+  private _lacksOnlyGas(wallets: Parameters<typeof lacksOnlyGas>[0]): Promise<boolean> {
+    return lacksOnlyGas(wallets, !!this.contracts.token, (address, f, mode) => this.isWalletFundable(address, f, mode, true));
   }
 
   /** Canonical native/direct/PCA interpretation shared by funding and reconciliation. */
@@ -2729,18 +2733,16 @@ export class EVMChainAdapterBase {
    * error-enrichment path. Native+TRAC with the operator floors and PCA fallback.
    */
   protected async isWalletPublishFundable(
-    address: string,
-    f: { native: bigint | null; trac: bigint | null },
-    requiredTracWei: bigint,
-    gasCostWei = 0n,
+    address: string, f: { native: bigint | null; trac: bigint | null }, requiredTracWei: bigint, gasCostWei = 0n,
   ): Promise<boolean> {
-    return this.isWalletFundable(address, f, {
-      kind: 'native+trac',
-      nativeFloorWei: this.nativeFloorFor(gasCostWei),
-      tracFloorWei: this.minPublisherTracWei,
-      requiredTracWei,
-      pca: { kind: 'provisional-publish' },
-    });
+    return this.isWalletFundable(address, f, this._publishFundingMode(requiredTracWei, gasCostWei));
+  }
+
+  private _publishFundingMode(requiredTracWei: bigint, gasCostWei: bigint): NativeAndTracFundingMode {
+    return {
+      kind: 'native+trac', nativeFloorWei: this.nativeFloorFor(gasCostWei), tracFloorWei: this.minPublisherTracWei,
+      requiredTracWei, pca: { kind: 'provisional-publish' },
+    };
   }
 
   /** The floor a balance has to be above: the operator's, or one that leaves `gasCostWei` covered. */
@@ -2767,10 +2769,7 @@ export class EVMChainAdapterBase {
     const assessments = await this._scanCandidateFunding(
       await this._authorizedPublisherSigners(others, params.contextGraphId),
       (wallet) => ({
-        kind: 'native+trac',
-        nativeFloorWei: this.nativeFloorFor(statedShortfall(refusal)?.cost ?? 0n),
-        tracFloorWei: this.minPublisherTracWei,
-        requiredTracWei: tracFor(wallet),
+        ...this._publishFundingMode(tracFor(wallet), statedShortfall(refusal)?.cost ?? 0n),
         pca: { kind: 'publish', epochs: params.epochs },
       }), true, true);
     const able: typeof assessments = [];
@@ -2918,6 +2917,8 @@ export class EVMChainAdapterBase {
     requiredTracWei: bigint = 0n,
     /** The gas money the refusal asked for, where an endpoint or our own check has said so. */
     gasNeed?: PublishGasNeed,
+    /** The wallets the publish could have gone out from. */
+    mayPay: EvmSigner[] = this.signerPool,
   ): Promise<unknown> {
     // A signer's refusal is final as it is, never re-read as a funding failure.
     if (isCausedByRemoteSigner(err)) return err;
@@ -2942,10 +2943,12 @@ export class EVMChainAdapterBase {
       // wallet instead of being told no wallet is funded.
       if (selectedShort && !(await this.poolHasFundableSigner(contextGraphId, requiredTracWei, gasNeed?.costWei))) {
         const balances = await this.snapshotPublisherWalletBalances();
+        const mode = this._publishFundingMode(requiredTracWei, gasNeed?.costWei ?? 0n);
+        const onlyGasMissing = await this._authorizedPublisherSigners(mayPay, contextGraphId)
+          .then((wallets) => Promise.all(wallets.map(async ({ address }) => ({ address, funding: await this.getWalletFunding(address), mode }))))
+          .then((wallets) => this._lacksOnlyGas(wallets)).catch(() => false);
         return new InsufficientPublisherFundsError(
-          formatNoFundedPublisherWalletMessage(balances, gasNeed),
-          balances,
-          { cause: err },
+          formatNoFundedPublisherWalletMessage(balances, gasNeed), balances, { cause: err, onlyGasMissing },
         );
       }
     } catch {
@@ -4283,6 +4286,7 @@ export class EVMChainAdapterBase {
         params.contextGraphId,
         floorPublishTokenAmount(params.tokenAmount),
         mayUseAnotherWallet ? statedGasNeed(err) : undefined,
+        mayUseAnotherWallet ? undefined : [lastPayer],
       ),
     });
     txSigner = payer;

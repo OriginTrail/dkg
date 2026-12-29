@@ -123,6 +123,49 @@ describe('a publish whose wallet cannot pay the gas', () => {
   });
 });
 
+describe('whether gas is all that is missing', () => {
+  type Node = ReturnType<typeof setup>;
+  const refusalOf = async (work: Promise<unknown>) => {
+    const { error } = await settled(work);
+    expect(error).toMatchObject({ code: 'NO_FUNDED_PUBLISHER_WALLET' });
+    return error.onlyGasMissing;
+  };
+  const planned = (node: Node, over = {}) => refusalOf(node.adapter.resolvePublisherPublishPlan({
+    contextGraphId: 7n, effectiveByteSize: 100n, defaultPublishEpochs: EPOCHS, ...over,
+  }));
+
+  it.each<[string, boolean, (node: Node) => void]>([
+    ['every wallet has the TRAC', true, () => {}],
+    ['one wallet has the TRAC', true, ({ wallets }) => { wallets[0]!.trac = 0n; }],
+    ['no wallet has the TRAC', false, ({ wallets }) => { for (const wallet of wallets) wallet.trac = TRAC - 1n; }],
+    ['the wallet with the TRAC may not publish', false, ({ wallets }) => { wallets[0]!.trac = 0n; wallets[1]!.authorized = false; }],
+    ['a Conviction Account pays', true, ({ adapter, wallets }) => {
+      for (const wallet of wallets) wallet.trac = 0n;
+      adapter.isConvictionFundedAgent = async (address: string) => address === wallets[1]!.address;
+    }],
+    ['the TRAC cannot be read', false, ({ adapter }) => { adapter.readTracBalance = async () => null; }],
+  ])('says it right before and after planning when %s', async (_name, onlyGas, change) => {
+    const empty = setup([0n, 0n]);
+    change(empty);
+    expect(await planned(empty)).toBe(onlyGas);
+    // Some gas money, but too little for this publish: seen only once it is prepared.
+    const short = setup([SHORT, SHORT]);
+    short.allowAll();
+    change(short);
+    expect(await refusalOf(short.publish({ publisherAddress: short.wallets[0]!.address, publisherAddressIsSuggestion: true }))).toBe(onlyGas);
+  });
+
+  it('counts only the configured wallet when there is one', async () => {
+    const node = setup([PLENTY, 0n]);
+    node.wallets[0]!.trac = 0n;
+    expect(await planned(node)).toBe(true);
+    expect(await planned(node, { publisherAddress: node.wallets[0]!.address })).toBe(false);
+    node.allowAll();
+    node.adapter.prepareV10WithAllowanceRecovery = async () => { throw new Error('execution reverted: ERC20: transfer amount exceeds balance'); };
+    expect(await refusalOf(node.publish({ publisherAddress: node.wallets[0]!.address }))).toBe(false);
+  });
+});
+
 describe('a publish that a Conviction Account pays for', () => {
   /** `lifetimes`: the lifetime each wallet's account pays for; 0 without one. */
   function withAccounts(lifetimes: number[]) {

@@ -116,7 +116,7 @@ describe('publishing from several wallets with one nearly out of gas money', () 
     await almostEmpty();
     await setBalance(paying.address, 1_000n);
     const before = [await transactionsOf(short.address), await transactionsOf(paying.address)];
-    await expect(publish()).rejects.toMatchObject({ code: 'NO_FUNDED_PUBLISHER_WALLET', message: expect.stringContaining('This one needs up to') });
+    await expect(publish()).rejects.toMatchObject({ code: 'NO_FUNDED_PUBLISHER_WALLET', onlyGasMissing: true, message: expect.stringContaining('This one needs up to') });
     expect([await transactionsOf(short.address), await transactionsOf(paying.address)]).toEqual(before);
   }, 120_000);
 });
