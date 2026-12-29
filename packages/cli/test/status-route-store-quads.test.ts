@@ -964,26 +964,38 @@ describe('/api/status store reachability check', () => {
     return await response.json() as StatusBody;
   }
 
-  it.each(['empty', 'stalled'] as const)('checks a named graph on Blazegraph when a bare ASK works (%s)', async response => {
+  it.each(['empty', 'failed', 'stalled'] as const)('checks a named graph on Blazegraph when a bare ASK works (%s)', async response => {
+    const held = deferred<unknown>();
     const queries: string[] = [];
     const { server, baseUrl } = await startStatusServer(async (sparql) => {
       queries.push(sparql);
       if (isAsk(sparql)) return ASK_TRUE;
-      if (response === 'stalled') throw new Error('store request timed out');
+      if (response === 'stalled') return held.promise;
+      if (response === 'failed') throw new Error('store request failed');
       return { type: 'bindings', bindings: [] };
     }, { backend: 'blazegraph', options: { url: 'http://127.0.0.1:9/bigdata/sparql' } });
     try {
       await fetch(`${baseUrl}/api/status`).then(result => result.json());
       expect(queries).toEqual([]);
-      expect(await fetchProbed(baseUrl)).toMatchObject({
-        storeReachability: response === 'empty' ? 'reachable' : 'unreachable',
+      const startedAt = performance.now();
+      const reading = await fetchProbed(baseUrl);
+      const waitedMs = performance.now() - startedAt;
+      expect(reading).toMatchObject({
+        storeReachability: { empty: 'reachable', stalled: 'no-answer', failed: 'unreachable' }[response],
         storeQuadsStatus: 'not-requested',
       });
+      if (response === 'stalled') {
+        expect(waitedMs).toBeGreaterThanOrEqual(4_900);
+        expect(waitedMs).toBeLessThan(15_000);
+      }
       expect(queries).toEqual([
         'SELECT ?name WHERE { GRAPH <urn:dkg:store-meta> { <urn:dkg:store-tag> <urn:dkg:storeTaggedFor> ?name } } LIMIT 1',
       ]);
-    } finally { await closeServer(server); }
-  });
+    } finally {
+      held.resolve({ type: 'bindings', bindings: [] });
+      await closeServer(server);
+    }
+  }, 30_000);
 
   it.each([
     ['an external SPARQL store', SPARQL_HTTP_STORE],

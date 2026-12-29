@@ -53,8 +53,7 @@ function runProbe(agent: DKGAgent, backend?: string): Promise<StoreReachability>
  */
 export async function probeExternalStore(
   agent: DKGAgent,
-  waitMs: number = STORE_PROBE_WAIT_MS,
-  backend?: string,
+  { waitMs = STORE_PROBE_WAIT_MS, backend }: { waitMs?: number; backend?: string } = {},
 ): Promise<StoreReachability> {
   const store = agent.store;
   let probe = runningProbes.get(store);
