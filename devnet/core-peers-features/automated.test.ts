@@ -55,8 +55,8 @@ import { execFile, spawn } from 'node:child_process';
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as http from 'node:http';
-import { ethers } from 'ethers';
 import { readNodeConfig, runKaPublishLifecycle, subscribeToGraph, waitFor, type DevnetNode } from '../_bootstrap/harness';
+import { devnetProvider } from '../_bootstrap/gas-margin-provider';
 import { expectPublishedValues } from '../_bootstrap/published-values';
 import * as lifecycle from '../_bootstrap/node-lifecycle';
 import * as busy from './busy-core';
@@ -283,7 +283,7 @@ beforeAll(async () => {
     throw new Error(`${DEVNET_DIR} missing — run \`./scripts/devnet.sh clean && ./scripts/devnet.sh start 6\` first.`);
   }
   // Hardhat must be reachable.
-  const provider = new ethers.JsonRpcProvider(RPC, { chainId: 31337, name: 'localhost' });
+  const provider = devnetProvider(RPC);
   const chainId = await provider.send('eth_chainId', []);
   expect(chainId, 'devnet hardhat not reachable on :8545').toBeTruthy();
 
