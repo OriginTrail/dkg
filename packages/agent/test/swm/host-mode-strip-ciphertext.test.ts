@@ -25,6 +25,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { GraphManager } from '@origintrail-official/dkg-storage';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,6 +73,7 @@ interface StripInternals {
   isPrivateContextGraph(cgId: string): Promise<boolean>;
   wireSwmHostModeHandler(cgId: string, source?: SubscriptionSource, curated?: boolean): void;
   reconcileSwmHostModeSubscription(cgId: string): Promise<void>;
+  canonicalSwmHostModeKey(cgId: string): string;
   ingestSwmHostModeEnvelope(cgId: string, data: Uint8Array, from: string): Promise<void>;
   ingestSwmCiphertextChunkEnvelope(cgId: string, data: Uint8Array, from: string): Promise<void>;
   enableSwmHostModeFor(cgId: string): Promise<{
@@ -116,6 +118,7 @@ describe('OT-RFC-49 WS-A — host-mode private-ciphertext strip', () => {
   const agents: DKGAgent[] = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await Promise.all(agents.splice(0).map((a) => a.stop().catch(() => {}).then(() => a.store.close().catch(() => {}))));
     // Subscribing records it in the host store in the background, which may still write then.
     await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true, maxRetries: 5 })));
@@ -599,6 +602,50 @@ describe('OT-RFC-49 WS-A — host-mode private-ciphertext strip', () => {
     handler('', hostEnvelope(cgId, true), 'peer-chunk');
     expect(legacyIngest).not.toHaveBeenCalled();
     expect(chunkIngest).not.toHaveBeenCalled();
+  });
+
+  /** A private graph that the store holds rows of. */
+  async function storePrivateGraph(core: DKGAgent, id: string): Promise<void> {
+    await core.store.insert([{ subject: `http://example.org/${id}`, predicate: 'http://schema.org/name',
+      object: `"${id}"`, graph: new GraphManager(core.store).dataGraphUri(id) }]);
+    await installCurated(core, id);
+  }
+
+  it.each([undefined, true])('strip=%s: the periodic pass goes over the hosted graphs only and lists none of the store', async (strip) => {
+    const core = await makeCore(strip);
+    const g = core as unknown as StripInternals;
+    await storePrivateGraph(core, 'cg-in-the-store-1');
+    await storePrivateGraph(core, 'cg-in-the-store-2');
+    const lookedAt = vi.spyOn(g, 'reconcileSwmHostModeSubscription');
+    const asked = vi.spyOn(core.store, 'query');
+    const listed = vi.spyOn(GraphManager.prototype, 'listContextGraphs');
+    await core.reconcileHostModeSubscriptions();
+    expect(lookedAt).not.toHaveBeenCalled();
+    expect(asked).not.toHaveBeenCalled();
+
+    // Hosted by its hash at the operator's wish. Its name is still unknown.
+    // The pass before this one had nothing to do. That must not keep this one from starting.
+    const name = 'cg-hosted'; const hash = ethers.keccak256(ethers.toUtf8Bytes(name)).toLowerCase();
+    g.wireSwmHostModeHandler(hash, SUBSCRIPTION_SOURCES.MANUAL, false);
+    await core.reconcileHostModeSubscriptions();
+    expect(lookedAt.mock.calls).toEqual([[hash]]);
+
+    // Then the node learns its name, and that it is private.
+    const { contextGraphId } = await g.chain.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 1, nameHash: hash });
+    g.setContextGraphSubscription(name, { subscribed: false, synced: false, onChainHash: hash, onChainId: String(contextGraphId) }, { persist: false });
+    g.onChainAccessPolicyCache.set(String(contextGraphId), 1);
+    await core.reconcileHostModeSubscriptions();
+    expect(lookedAt.mock.calls).toEqual([[hash], [name]]);
+    expect([...g.swmHostModeCurated]).toEqual([[hash, true]]);
+    expect(listed).not.toHaveBeenCalled();
+  });
+
+  it('strip OFF (baseline): the periodic pass takes on the private graphs that the store holds', async () => {
+    const core = await makeCore(false);
+    const g = core as unknown as StripInternals;
+    await storePrivateGraph(core, 'cg-in-the-store');
+    await core.reconcileHostModeSubscriptions();
+    expect([...g.swmHostModeHandlers.keys()]).toEqual([g.canonicalSwmHostModeKey('cg-in-the-store')]);
   });
 
   // ── 3 + 4. serve responders RETIRED ──────────────────────────────────────

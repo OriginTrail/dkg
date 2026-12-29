@@ -1728,7 +1728,7 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterCon
    *  - `unregistered`: TTL/byte-cap for CGs the core knows about but that aren't on-chain registered yet.
    *  - `registered`: TTL/byte-cap for on-chain registered CGs (typically larger).
    *  - `pruneIntervalMs`: how often the TTL/cap sweep runs.
-   *  - `reconcileIntervalMs`: how often the host-mode subscription reconciler sweeps known curated CGs. With `stripCiphertext` on (the default) it declines them, so no curated CG is hosted in host mode.
+   *  - `reconcileIntervalMs`: how often the host-mode subscription reconciler sweeps known curated CGs. With `stripCiphertext` on (the default) it only goes over the CGs that are hosted already, so no curated CG is taken on.
    *  - `reconcileBatchSize`: max known CGs reconciled per tick. Default 32.
    *  - `reconcileJitterRatio`: startup interval jitter ratio in [0, 1]. Default 0.15.
    */

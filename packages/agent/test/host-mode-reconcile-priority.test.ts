@@ -18,7 +18,7 @@ it('keeps host discovery and reconciliation off the foreground store lane', asyn
     await record(); return ['alpha', 'beta'];
   });
   const agent = { store: {}, swmHostModeStore: {}, config: { swmHostMode: { reconcileBatchSize: 2 } },
-    hostModeReconcileCursor: 0, hostModeReconcileInflight: undefined,
+    hostModeReconcileCursor: 0, hostModeReconcileInflight: undefined, swmHostModeStripCiphertext: () => false,
     reconcileSwmHostModeSubscription: record };
   await SwmHostModeMethods.prototype.reconcileHostModeSubscriptions.call(agent as never);
   expect(priorities).toEqual(['background', 'background', 'background']);
