@@ -1,0 +1,6 @@
+packages/agent test/approved-private-replica.test.ts
+packages/agent test/sync-responder-concurrent-interleaving.test.ts
+packages/agent test/sync-responder-many-shares.test.ts
+packages/publisher test/chain-event-lane-lifecycle.test.ts
+devnet/_bootstrap suite-manifest.test.ts
+devnet TYPES
