@@ -211,21 +211,22 @@ export function judgeTopology({ observations, links, members, known }) {
     const mine = seen.connections.filter(c => c.peerId === to.peerId);
     return { readable: true, total: mine.length, relayed: mine.filter(c => c.transport === 'relayed').length };
   };
-  const problems = [];
-  let oneEnded = 0; // links that one end lacks and the other lists as it should be: one problem each
-  for (const [one, other, expect] of links) {
-    const [there, back] = [[one, other], [other, one]].map(([from, to]) => judgeLink(between(from, to), expect, from.label, to.label));
-    problems.push(...[there.problem, back.problem].filter(Boolean));
-    if (['missing ok', 'ok missing'].includes(`${there.verdict} ${back.verdict}`)) oneEnded += 1;
-  }
-  problems.push(...members.flatMap(member => {
+  const faultyLinks = links
+    .map(([one, other, expect]) => [[one, other], [other, one]].map(([from, to]) => judgeLink(between(from, to), expect, from.label, to.label)))
+    .filter(ends => ends.some(({ verdict }) => verdict !== 'ok'));
+  const strangers = members.flatMap(member => {
     const seen = observations.get(member.number);
     if (!seen?.readable) return []; // reported by the link checks
     const ids = [...new Set(seen.connections.map(c => c.peerId).filter(id => typeof id === 'string' && !known.has(id)))];
     if (ids.length === 0) return [];
     return [`${member.label} is connected to ${ids.length} peer(s) that are no node of this devnet (${ids.map(id => id.slice(-8)).join(', ')}): they could carry the graph`];
-  }));
-  return { problems, settling: oneEnded > 0 && oneEnded === problems.length };
+  });
+  // One end lacks the link, and the other lists it as it should be.
+  const settles = ([there, back]) => (there.verdict === 'missing' && back.verdict === 'ok') || (there.verdict === 'ok' && back.verdict === 'missing');
+  return {
+    problems: [...faultyLinks.flat().map(({ problem }) => problem).filter(Boolean), ...strangers],
+    settling: faultyLinks.length > 0 && faultyLinks.every(settles) && strangers.length === 0,
+  };
 }
 
 /** Where a write went, and the write as the report names it. */
