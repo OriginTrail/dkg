@@ -90,6 +90,25 @@ describe('a version that another node publishes while this node waits for its ow
     await expectNextPublishIsUpdate(node, elsewhere);
   });
 
+  it('is recorded without another sync when it is a later version, and the private part of the one that this node published is gone', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    await setPrivatePart('other');
+    const scope = createGraphKnowledgeAssetScope(sealed.kaUal, 2);
+    const later = await storeKnowledgeAssetThroughSync({
+      store, contextGraphId, scope, triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"elsewhere"', graph: '' }],
+    });
+    chain.confirm(sealed);
+    chain.readKnowledgeAssetVersionSnapshot = async () => ({
+      latestRoot: ethers.hexlify(later), rootCount: 2n, latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 9,
+    });
+
+    await timerTurn(node.agent);
+
+    // Its own transaction is mined, but nothing comes of it any more, so it holds nothing back.
+    expect(await records()).toEqual([]);
+    expect(await node.history()).toMatchObject({ vmCurrentAssertion: ethers.hexlify(later).slice(2) });
+  });
+
   it('is recorded once the publish of this node has failed before it signed anything', async () => {
     const { sealed, ...node } = await sharedAsset({ withPrivatePart: false });
     node.send.mockImplementationOnce(async () => {
@@ -429,10 +448,10 @@ describe('a version that another node publishes while this node waits for its ow
         ? settleUnconfirmedPublishes(node.agent, lifetime.signal) : node.agent.settleOpenPublish(sealed.kaUal));
       const warn = vi.spyOn(node.agent['log'], 'warn');
       const limit = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal); // It would end the wait too.
-      const asked = vi.fn();
+      const [asked, ended] = [vi.fn(), vi.fn()];
       const noAnswer = (signal?: AbortSignal) => new Promise<never>((_, reject) => {
         asked();
-        signal!.addEventListener('abort', () => reject(signal!.reason));
+        signal!.addEventListener('abort', () => { ended(); reject(signal!.reason); });
       });
       if (question === 'which version is the current one') {
         vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce((_id, options) => noAnswer(options?.signal));
@@ -448,6 +467,7 @@ describe('a version that another node publishes while this node waits for its ow
       lifetime.close(new Error('the node stops'));
       expect(await settled).toBe(who === 'a turn of the timer' ? undefined : false);
       await lifetime.drain();
+      expect(ended, 'the adapter is told').toHaveBeenCalledOnce();
       expect(await node.history()).toMatchObject({ state: 'promoted' });
       expect(await records()).toHaveLength(1);
       expect(warn).not.toHaveBeenCalled();
