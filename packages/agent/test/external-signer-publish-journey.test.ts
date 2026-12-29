@@ -7,7 +7,8 @@
  * a knowledge asset into it. Every signature the node needs is requested from
  * the external signer. Its shares into an open graph, which has no signing
  * roster, are signed by its default agent's author key in the same way, so a
- * hosting core admits and replays them, and so are the sync requests with
+ * hosting core admits and replays them, as is the author's statement that each
+ * share carries, and so are the sync requests with
  * which it bootstraps a core's public graph.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -16,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { EVMChainAdapter, connectRemoteSigners, type RemoteSigners } from '@origintrail-official/dkg-chain';
-import { GOSSIP_TYPE_WORKSPACE_PUBLISH, computeGossipSigningPayload, decodeGossipEnvelope } from '@origintrail-official/dkg-core';
+import { GOSSIP_TYPE_WORKSPACE_PUBLISH, computeGossipSigningPayload, decodeGossipEnvelope, decodeWorkspacePublishRequest } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
 import { SwmHostModeStore } from '../src/swm/host-mode-store.js';
@@ -142,13 +143,17 @@ describe('publish journey of a node that signs through an external signer', () =
     const published = await edge.publishFromFinalizedAssertion(CG, NAME);
     expect(published.status).toBe('confirmed');
 
-    // The shared-memory envelope was signed by the author key through the
-    // signer, over the four length-framed fields; payers signed transactions.
+    // The share's author statement and then its shared-memory envelope, over the
+    // four length-framed fields, were signed by the author key through the
+    // signer; payers signed transactions.
     const messages = fake.calls('eth_sign');
-    expect(messages).toHaveLength(1);
-    expect(messages[0].authorization).toBe(`Bearer ${AUTHOR_TOKEN}`);
-    expect(ethers.getAddress(String(messages[0].params[0]))).toBe(author.address);
-    const signed = ethers.getBytes(String(messages[0].params[1]));
+    expect(messages).toHaveLength(2);
+    for (const message of messages) {
+      expect(message.authorization).toBe(`Bearer ${AUTHOR_TOKEN}`);
+      expect(ethers.getAddress(String(message.params[0]))).toBe(author.address);
+    }
+    expect(ethers.toUtf8String(String(messages[0].params[1]))).toMatch(/^dkg-share-statement\/1\n\[/);
+    const signed = ethers.getBytes(String(messages[1].params[1]));
     const type = new TextDecoder().decode(signed.subarray(4, 4 + new DataView(signed.buffer, signed.byteOffset).getUint32(0)));
     expect(type).toBe('share-write');
     expect(fake.requests.filter((request) => request.authorization === `Bearer ${PAYER_TOKEN}` && request.method.includes('sign'))
@@ -184,10 +189,16 @@ describe('publish journey of a node that signs through an external signer', () =
     expect(envelope.agentAddress).toBe(author.address);
     const signed = computeGossipSigningPayload(envelope.type, envelope.contextGraphId, envelope.timestamp, envelope.payload);
     expect(ethers.verifyMessage(signed, ethers.hexlify(envelope.signature))).toBe(author.address);
+    // So is the author's statement that the share carries.
     const messages = fake.calls('eth_sign').slice(before);
-    expect(messages).toHaveLength(1);
-    expect(messages[0].authorization).toBe(`Bearer ${AUTHOR_TOKEN}`);
-    expect(messages[0].params).toEqual([author.address.toLowerCase(), ethers.hexlify(signed)]);
+    expect(messages).toHaveLength(2);
+    expect(messages.map((message) => message.authorization)).toEqual([`Bearer ${AUTHOR_TOKEN}`, `Bearer ${AUTHOR_TOKEN}`]);
+    expect(messages[1].params).toEqual([author.address.toLowerCase(), ethers.hexlify(signed)]);
+    const statement = ethers.toUtf8String(String(messages[0].params[1]));
+    const share = decodeWorkspacePublishRequest(envelope.payload);
+    expect(statement).toMatch(/^dkg-share-statement\/1\n\[/);
+    expect(statement).toContain(JSON.stringify(share.shareOperationId));
+    expect(ethers.verifyMessage(statement, ethers.hexlify(share.authorStatement!))).toBe(author.address);
 
     // A hosting core admits it and keeps it for catch-up, and its replay
     // applies the share to the core's shared memory.
