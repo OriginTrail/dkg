@@ -17,7 +17,7 @@ import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 /**
  * The oversized-snapshot fallbacks for durable-meta and TTL-cutoff SWM-data
  * read store-bounded pages (durable meta: exact subject lookups from a session
- * plan; SWM data: readFreshSwmDataRowsPage) instead of re-materializing the
+ * plan; SWM data: readFreshSwmDataRowsPageFromPlan) instead of re-materializing the
  * complete filtered set per page. These tests prove the paged path returns the
  * SAME SET of rows as the canonical in-memory filter, and that its store
  * queries are bounded.
