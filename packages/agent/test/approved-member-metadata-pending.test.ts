@@ -136,6 +136,13 @@ describe('a join approval whose member list is pending (#3421)', () => {
     };
   }
 
+  /** Has the requests of the user's answered by the curator's node, without a network. */
+  function answersRequests(member: DKGAgent, answer: { delivered: number; errors: string[]; alreadyMember?: boolean }) {
+    const steps = member as unknown as Record<'startJoinRequest' | 'deliverJoinRequest', () => Promise<unknown>>;
+    vi.spyOn(steps, 'startJoinRequest').mockResolvedValue({ kind: 'started' });
+    return vi.spyOn(steps, 'deliverJoinRequest').mockResolvedValue(answer);
+  }
+
   describe('a write by the approved member', () => {
     it('is refused as a retryable authority wait while its member list is pending', async () => {
       const { member, address } = await approvedMember();
@@ -274,7 +281,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
 
     it('keeps the approval and sends nothing unless a new request is asked for explicitly', async () => {
       const { member, address } = await approvedMember();
-      const send = vi.spyOn(member, 'forwardJoinRequestOnce').mockResolvedValue({ delivered: 1, errors: [] });
+      const send = answersRequests(member, { delivered: 1, errors: [] });
       const delegation = { agentAddress: address } as never;
 
       await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER))
@@ -287,7 +294,7 @@ describe('a join approval whose member list is pending (#3421)', () => {
 
       await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, { reRequest: true }))
         .resolves.toEqual({ delivered: 1, errors: [] });
-      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, expect.anything());
+      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, undefined, CURATOR_PEER, { kind: 'started' });
     });
 
     it('is what a request of the node\'s own comes to as well, which then counts as sent', async () => {
@@ -311,13 +318,13 @@ describe('a join approval whose member list is pending (#3421)', () => {
       // Unconfirmed: the member list names the member, and its delegation in it has expired.
       const { member, address, recover } = await approvedMember({ metadataConfirmed: false });
       await memberListArrives(member, address, { peerId: '12D3KooWPendingApprovalMember', expiresAtMs: Date.now() - 60_000 });
-      const send = vi.spyOn(member, 'forwardJoinRequestOnce').mockResolvedValue({ delivered: 1, errors: [], alreadyMember: true });
+      const send = answersRequests(member, { delivered: 1, errors: [], alreadyMember: true });
       const delegation = { agentAddress: address } as never;
 
       await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER))
         .resolves.toEqual({ delivered: 1, errors: [], alreadyMember: true });
 
-      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, expect.anything());
+      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, undefined, CURATOR_PEER, { kind: 'started' });
       expect(recover).not.toHaveBeenCalled();
       await expect(readApprovedMemberMetadataPending(member, CONTEXT_GRAPH)).resolves.toBeUndefined();
     });

@@ -622,6 +622,67 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(rejections()).toEqual([]);
   }, 60_000);
 
+  it.each([
+    ['the user', 'anew while the approval is being stored', { reRequest: true }],
+    ['the user', 'once more just before the approval arrives', {}],
+    ['the node', 'once more just before the approval arrives', undefined],
+  ] as const)('does not take an approval that cannot be stored for the state before a request: %s asks %s', async (_by, when, options) => {
+    const chain = sharedChain();
+    const [{ agent, address }, curator] = [await startNode('Member', chain, savedRows()), await startNode('Curator', chain)];
+    await connect(curator.agent, agent);
+    const { peerId } = curator.agent;
+    const graph = `${ethers.Wallet.createRandom().address.toLowerCase()}/foreign`;
+    agent.setContextGraphSubscription(graph, { subscribed: true, synced: false });
+    const ask = async () => (options === undefined ? agent.forwardAutomaticJoinRequest(graph, address, peerId, unconditionally)
+      : agent.forwardJoinRequest(graph, await agent.signJoinRequest(graph, address), undefined, peerId, options));
+    const sent = vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    await ask();
+    const first = (await joinState(agent, graph, address))!;
+    const { promise: stored, reject: fail } = Promise.withResolvers<void>();
+    stored.catch(() => {});
+    const storing = vi.spyOn(agent, 'persistJoinApprovalStateStrict').mockImplementationOnce(() => stored);
+    const approve = () => messengerOf(curator.agent).sendReliable(agent.peerId, PROTOCOL_JOIN_REQUEST, encoded({
+      type: 'join-approved', contextGraphId: graph, agentAddress: address, requestGeneration: first.requestGeneration,
+    }));
+    let approval!: ReturnType<typeof approve>;
+    sent.mockClear();
+    sent.mockImplementationOnce(async () => {
+      fail(new Error('the disk is full'));
+      if (options !== undefined) await approval;
+      return { delivered: true, response: encoded({ ok: false, error: 'not now' }) };
+    });
+    if (when === 'anew while the approval is being stored') {
+      approval = approve();
+      await vi.waitFor(() => expect(storing).toHaveBeenCalled(), { timeout: 10_000 });
+    } else {
+      const steps = agent as unknown as { startJoinRequest(...args: unknown[]): Promise<unknown> };
+      const start = steps.startJoinRequest.bind(agent);
+      vi.spyOn(steps, 'startJoinRequest').mockImplementationOnce(async (...args) => {
+        approval = approve();
+        await vi.waitFor(() => expect(approvalLock.waiting === 1 || storing.mock.calls.length > 0).toBe(true), { timeout: 10_000 });
+        return start(...args);
+      });
+    }
+    const asking = ask();
+    if (when === 'anew while the approval is being stored') {
+      await vi.waitFor(() => expect(approvalLock.waiting === 1 || sent.mock.calls.length > 0).toBe(true), { timeout: 10_000 });
+      fail(new Error('the disk is full'));
+    }
+
+    expect(await asking).toEqual(options === undefined ? { kind: 'failed', reason: 'not now' }
+      : { delivered: 0, errors: [expect.stringContaining('not now')], refusal: 'not now' });
+    expect(sent).toHaveBeenCalledOnce();
+    expect(await approval).toMatchObject({ delivered: true });
+    if (options !== undefined) {
+      // The first request is open as before, and its approval counts when it is sent again.
+      expect(await joinState(agent, graph, address)).toEqual(first);
+      storing.mockRestore();
+      expect(await approve()).toMatchObject({ delivered: true });
+    }
+    expect(await joinState(agent, graph, address)).toMatchObject({ status: 'approved', requestGeneration: first.requestGeneration });
+    expect(agent.getSubscribedContextGraphs().get(graph)).toMatchObject({ subscribed: true, pendingMeta: true });
+  }, 60_000);
+
   it('sends a request again by itself when it could not store the rejection of it, and then ends it', async () => {
     const chain = sharedChain();
     const curator = await startNode('Curator', chain);
