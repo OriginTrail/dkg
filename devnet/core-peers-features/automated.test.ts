@@ -578,6 +578,13 @@ describe('Shares — a Core that is stopped for a moment', () => {
       seen = `${JSON.stringify(now)}, before the share ${JSON.stringify(before)}`;
       return now.watched <= before.watched && now.acknowledged > before.acknowledged ? true : null;
     }).catch((err: Error) => { throw new Error(`${err.message}; last seen: ${seen}`); });
+    // The later value has to find the first one on every Core, or it would only be a first one there.
+    let held = '';
+    await waitFor('every Core holds the first value', DIRECT_MS, 500, async () => {
+      const values = await Promise.all(cores().map((core) => busy.sharedValues(core, asset)));
+      held = JSON.stringify(values);
+      return values.every((value) => value.length === 1 && value[0] === asset.value) || null;
+    }).catch((err: Error) => { throw new Error(`${err.message}; last seen: ${held}`); });
 
     // Another value of the same asset, which is still unpublished and so keeps its version: the later share takes the
     // place of the first one, on every Core. Then two new assets. The three Cores that never stood still are the

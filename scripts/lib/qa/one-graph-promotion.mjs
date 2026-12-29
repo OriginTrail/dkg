@@ -460,8 +460,8 @@ export function assetCounts(logText, { graph, assets }) {
  *   can be at work without a line). Nothing counts once it has left the slot: by
  *   the next admission to it, of any graph, or by a reading after its own log
  *   second that shows the slot without the transfer;
- * - `queuedUntil`: when the slot was last given to other work before the first
- *   of them, or null;
+ * - `turnsBefore`: when the slot was given to other work before the first of
+ *   them, each time;
  * - `counts`: its assetCounts of the graph;
  * - `until`.
  * `isTransfer` tells an admission of the transfer, and `graph` is the large
@@ -486,9 +486,10 @@ export function transferHistory(logText, admissions, { isTransfer, graph, assets
     const leftBy = Math.min(next?.at ?? Infinity, ...without.filter(moment => moment > at + 999));
     return Math.max(at + 999, ...work.get(ctx).filter(({ from }) => from < leftBy).map(({ to }) => to));
   };
+  const first = general.findIndex(isTransfer);
   return {
     admissions: general.flatMap((admission, i) => (isTransfer(admission) ? [{ at: admission.at, to: lastAtWork(admission, general[i + 1]) }] : [])),
-    queuedUntil: general[general.findIndex(isTransfer) - 1]?.at ?? null,
+    turnsBefore: (first < 0 ? general : general.slice(0, first)).map(({ at }) => at),
     counts: assetCounts(logText, { graph, assets }).filter(count => count.at <= until),
     until,
   };
@@ -513,20 +514,21 @@ export function assetsMissing({ counts }) {
  * (a log line says no more than its second) to the next admission, or to the
  * history's end after the last one, and no further than the first pass from
  * which on the graph is complete. Before the first admission it stands still
- * from the first count on, or from the last time the slot was given to other
- * work: a node that has just subscribed fetches the graph's shared memory from
- * each of its peers first. One such job that holds the slot for too long still
- * counts. All assets are published before the node subscribes, so until that
- * pass some are missing.
+ * from the first count on, or from one turn of other work in the slot to the
+ * next: a node that has just subscribed fetches the graph's shared memory from
+ * each of its peers first. So their number does not count, but each of them
+ * that holds the slot for too long does. All assets are published before the
+ * node subscribes, so until that pass some are missing.
  * Returns { ms, missing, of, left }: `ms` is 0 when it never stood still,
  * `missing` the last count of the missing ones by the pause's end (null without
  * one) and `left` the last count of all. Null when the log gives no count.
  */
-export function transferStandstill({ admissions, queuedUntil, counts, until }) {
+export function transferStandstill({ admissions, turnsBefore, counts, until }) {
   if (counts.length === 0) return null;
   const complete = counts[counts.findLastIndex(count => count.missing > 0) + 1]?.at ?? until;
   // A first count that comes only after the first admission adds nothing here.
-  const steps = [{ to: Math.max(counts[0].at, queuedUntil ?? 0) + 999 }, ...admissions];
+  const waiting = [counts[0].at, ...turnsBefore.filter(at => at > counts[0].at)].map(at => ({ at, to: at + 999 }));
+  const steps = [...waiting, ...admissions];
   let longest = { ms: 0, missing: 0 };
   steps.forEach(({ to: since }, i) => {
     const to = Math.min(steps[i + 1]?.at ?? until, complete);
