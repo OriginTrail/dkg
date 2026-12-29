@@ -20,6 +20,7 @@ import {
 import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 import { DKGAgent } from '../src/index.js';
 import { runQueuedPublish } from '../src/late-publish-record.js';
+import { dropFromMemory, keepTransactionInMemory } from '../src/late-publish-store.js';
 
 const CG = 'in-use-cg';
 const META = contextGraphSharedMemoryMetaUri(CG);
@@ -95,6 +96,11 @@ describe('an expired share that a publish needs', () => {
     ['a transaction is not settled', async (store, asset) => {
       await store.insert(unsettled(asset));
       return () => store.dropGraph(UNSETTLED);
+    }],
+    ['a transaction that the store did not take is not settled', async (store, { kaUal }) => {
+      const txHash = `0x${'ab'.repeat(32)}`;
+      keepTransactionInMemory(store, { txHash, signedAtMs: Date.now(), request: { kaUal } as never });
+      return async () => dropFromMemory(store, txHash);
     }],
     ['a queued publish is unfinished', async (store, asset) => {
       const id = await enqueue(store, asset);

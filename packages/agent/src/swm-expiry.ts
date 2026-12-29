@@ -23,6 +23,7 @@ import {
   swmKaWriteLockKey, unfinishedPublishPattern, withKeyedLocks, xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
 import { stripLiteral } from './dkg-agent-utils.js';
+import { recordsInMemory } from './late-publish-store.js';
 import { unsettledTransactionPattern } from './open-publish-retention.js';
 import type { RunningPublishes } from './running-publishes.js';
 import { SWM_EXPIRY_KEPT_AT } from './storage-ack-retention.js';
@@ -281,6 +282,8 @@ async function removeSharesOfAsset(scope: SwmExpiryScope, kaUal: string, operati
   const headSubject = `${kaUal}#dkg-swm-head`;
   const lock = swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal);
   return withKeyedLocks(scope.writeLocks, [lock], () => scope.running.watch(kaUal, async (hasRun) => {
+    // A sent transaction that the store has not taken. First: it can go into the store meanwhile, and a new one comes from a publish that runs.
+    if (recordsInMemory(store, kaUal).length > 0) return [];
     const goes: ExpiredOperation[] = [];
     const onHead: Array<{ readonly subject: string; readonly id: string }> = [];
     let assertionGraph: string | undefined;
