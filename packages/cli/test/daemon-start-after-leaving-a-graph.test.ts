@@ -135,6 +135,7 @@ describe('a graph that the user has left, at the next start of the daemon', () =
       }
       daemonState.catchupRunner = { run: () => new Promise(() => {}), close: async () => {} };
       const subscribes = vi.spyOn(agent, 'subscribeToContextGraph');
+      const looks = vi.spyOn(agent, 'awaitsSubscribedMetadata');
       expect(await callContextGraphRoute(agent, 'subscribe', { contextGraphId }, {
         by: address as `0x${string}`,
         catchupTracker,
@@ -146,7 +147,9 @@ describe('a graph that the user has left, at the next start of the daemon', () =
       })).toMatchObject({ status: 200, body: { subscribed: contextGraphId, syncMode: 'always-on', catchup: { status: catchup } } });
       expect(subscribes).toHaveBeenCalledTimes(catchup === 'queued' ? 1 : 0);
 
-      if (catchup !== 'done') {
+      if (catchup === 'done') {
+        await vi.waitFor(() => expect(looks, 'the node looks at the graph again').toHaveReturnedWith(false), 20_000);
+      } else {
         const again = await eventually(() => forwarded.mock.settledResults[1], (result) => (result?.type ?? 'incomplete') !== 'incomplete');
         expect(again).toEqual({ type: 'fulfilled', value: { kind: 'sent' } });
       }
