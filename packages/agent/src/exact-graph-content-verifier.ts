@@ -65,7 +65,7 @@ export async function verifyExactGraphContent(
   let quads: Quad[];
   try {
     quads = await readExactGraph(store, input.graphUri, {
-      profile: 'bounded-single-result',
+      profile: 'bounded-single-result', askSizeFirst: true,
       ...input.readLimits,
       expectedQuadCount: input.publicTripleCount,
       outputGraph: '',

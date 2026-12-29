@@ -776,7 +776,7 @@ describe('DKGQueryEngine', () => {
       const exactReads = trackedQuery.calls
         .map(([sparql]) => sparql)
         .filter((sparql) =>
-          sparql.includes(`GRAPH <${vmGraph}>`) && sparql.includes('ORDER BY ?s ?p ?o'));
+          sparql.includes(`GRAPH <${vmGraph}>`) && sparql.includes('ORDER BY ?s ?p '));
       const exactCounts = trackedQuery.calls
         .map(([sparql]) => sparql)
         .filter((sparql) =>

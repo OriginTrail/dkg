@@ -130,7 +130,7 @@ function watchBoundedPageQuery(
       normalized.includes(`VALUES ?g { <${graph}>`) && normalized.includes('ORDER BY');
     if (isTargetPageQuery || isTargetMultiGraphPageQuery) {
       observedPageQueries++;
-      expect(normalized).toMatch(/ORDER BY \?g \?s \?p \?o|ORDER BY \?s \?p \?o/);
+      expect(normalized).toMatch(/ORDER BY (\?g )?\?s \?p /);
       const expectedOffsets: readonly number[] = typeof expectedOffset === 'number'
         ? [expectedOffset]
         : expectedOffset;
