@@ -213,7 +213,8 @@ export async function readOtherPublishes(
  * as long as a pending one can, and then only while the private part of what it published is missing here: once the
  * asset is recorded, {@link assertPrivatePartIsHere} no longer finds that out. So then `chainSays` is also asked again
  * about one that new content no longer waits for, unless a newer version has replaced it. Reads only, also under the
- * asset's lock. `whenRunning` is called while the publish that runs cannot end yet.
+ * asset's lock; one that the chain knows after all is kept anew with its answer. `whenRunning` is called while the publish
+ * that runs cannot end yet.
  */
 export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean> {
   const { released, running } = runtimeOf(agent);
@@ -229,9 +230,12 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     // One that a newer version has replaced, or that the chain's version records, needs no private part.
     if (release === 'replaced' || isChainRecorded(record.request) || await isPrivatePartHere(agent, record.request)) continue;
     if (!release) return true;
-    if (!await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) continue;
-    await noteState(agent.store, runtimeOf(agent), record, 'retry'); // An endpoint knows it after all.
-    return true;
+    if (await chainSays(record.txHash, async (signal) => {
+      const isKnown = await canBeMinedByNow(agent['chain'], record.txHash, signal);
+      // Noted with the answer: whoever asked reads the records again after it, and the clean-up can be through by then.
+      if (isKnown) await noteState(agent.store, runtimeOf(agent), record, 'retry', false, release);
+      return isKnown;
+    })) return true;
   }
   return false;
 }
@@ -586,13 +590,14 @@ export async function hasOpenPublish(agent: DKGAgent, kaUal: string): Promise<bo
 
 /** Once new content no longer waits for it, another one may have published the asset. The timer doesn't wait until that is recorded. */
 async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { readonly signal?: AbortSignal }): Promise<Settlement> {
-  const settlement = await settleTransaction(agent, record, timer?.signal);
-  const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
   const { released } = runtimeOf(agent);
   const key = openKeyOf(record);
+  const before = released.get(key);
+  const settlement = await settleTransaction(agent, record, timer?.signal);
+  const isAwaited = settlement.state === 'pending' ? settlement.retryAtMs > Date.now() : settlement.state !== 'gone';
   const left = settlement.state === 'gone' ? settlement.left : isAwaited ? undefined : 'retry';
   const isUnknown = settlement.state === 'gone' && left === 'retry' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS;
-  await noteState(agent.store, runtimeOf(agent), record, isUnknown ? 'unknown' : left, settlement.state === 'recorded');
+  await noteState(agent.store, runtimeOf(agent), record, isUnknown ? 'unknown' : left, settlement.state === 'recorded', before);
   if (isAwaited) return settlement;
   const look = () => recordElsewhereThenForget(agent, record, () => released.get(key), agent['workLifetime'].signal);
   if (!timer) await look();

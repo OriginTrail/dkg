@@ -402,6 +402,37 @@ describe('a version that another node publishes while this node waits for its ow
       await expectRecorded(node, sealed);
     });
 
+    it.each([['a sync', 'confirmed'], ['a sync', 'pending-mempool'], ['a new draft', 'confirmed'], ['a new draft', 'pending-mempool']] as const)(
+      'keeps the transaction that no node has known for a week, when %s finds it after its clean-up and the next turn of the timer: %s', async (who, status) => {
+        const { sealed, confirmed, ...node } = await letGo('it stays open');
+        later(8 * 24 * 60 * MINUTE);
+        chain.answers.set(txHash, { status: 'not-found' });
+        const { promise: looked, resolve: goOn } = Promise.withResolvers<boolean>();
+        vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementationOnce(() => looked);
+        const tenTurns = async () => { for (let turn = 0; turn < 10; turn++) await settleUnconfirmedPublishes(node.agent); };
+        await tenTurns();
+        const { promise: mayAnswer, resolve: answer } = Promise.withResolvers<void>();
+        const asked = vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(async () => {
+          await mayAnswer;
+          return status === 'confirmed' ? confirmed : { status };
+        });
+        const found = who === 'a sync' ? reconcile(node, sealed) : node.agent.settleOpenPublish(sealed.kaUal!).catch(() => undefined);
+        await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+        goOn(true);
+        await vi.waitFor(async () => expect(await records()).toEqual([]));
+        await tenTurns();
+        answer();
+        await found;
+        await node.agent['workLifetime'].drain();
+        expect(await records()).toHaveLength(1);
+
+        chain.answers.set(txHash, confirmed);
+        await setPrivatePart('hidden');
+        await tenTurns();
+        await node.agent['workLifetime'].drain();
+        await expectRecorded(node, sealed);
+      });
+
     it('is recorded, and nothing kept, when the transaction that no node has known for a week is mined before its clean-up succeeds', async () => {
       const { sealed, confirmed, ...node } = await letGo('it stays open');
       later(8 * 24 * 60 * MINUTE);
