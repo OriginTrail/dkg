@@ -265,12 +265,13 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
   const { store, metaGraph, cutoff } = scope;
   const { subject, scopeVersion, shareOperationIds, snapshotGraph } = operation;
   if (scopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) return true;
+  const dropSnapshot = async () => { if (snapshotGraph && isSafeIri(snapshotGraph)) await store.dropGraph(snapshotGraph); };
   const kaUal = lockedAsset(operation);
   if (kaUal) {
     const headSubject = `${kaUal}#dkg-swm-head`;
     // Checked and torn down under the per-KA write lock, so an ACK or share
     // that repoints the head in between is never deleted with the operation.
-    const goes = await withKeyedLocks(scope.writeLocks, [swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal)], () => scope.running.watch(kaUal, async (hasRun) => {
+    return withKeyedLocks(scope.writeLocks, [swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal)], () => scope.running.watch(kaUal, async (hasRun) => {
       // Both dkg:shareOperationId literals are written by the same serializer.
       // The timestamp is checked again: the same operation can be stored anew
       // while this run is on its way. So is what keeps an expired operation. An
@@ -299,17 +300,19 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
       const heir = opId ? await operationThatNeedsTheCopy(scope, { subject, kaUal, headSubject }, going.map(operation => operation.subject)) : undefined;
       // Last, with no wait in between: a publish that starts from here on finds no share. One that has ended
       // since the question may have sent a transaction that the answer does not have.
+      // A publish that is only queued since the answer is not seen: it fails, as its share has expired.
       if (hasRun()) return false;
       if (heir !== undefined) await passHeadOn(scope, headSubject, opId!, heir);
       else if (opId) {
         if (assertionGraph && isSafeIri(assertionGraph)) await store.dropGraph(assertionGraph);
         await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: headSubject });
       }
+      // Under the lock as well: the same share can be stored anew as soon as it is free.
+      await dropSnapshot();
       return true;
     }));
-    if (!goes) return false;
   }
-  if (snapshotGraph && isSafeIri(snapshotGraph)) await store.dropGraph(snapshotGraph);
+  await dropSnapshot();
   return true;
 }
 

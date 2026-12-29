@@ -11,7 +11,8 @@ import {
   MemoryLayer, contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import {
-  TripleStoreAsyncLiftPublisher, generateKnowledgeAssetShareMetadata, storeKnowledgeAssetWorkspaceHead, xsdDateTimeLiteral,
+  TripleStoreAsyncLiftPublisher, generateKnowledgeAssetShareMetadata, storeKnowledgeAssetWorkspaceHead, swmKaWriteLockKey, withKeyedLocks,
+  xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
 import {
   BlazegraphNamespaceManager, BlazegraphStore, GraphManager, OxigraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint, type Quad, type QueryResult, type TripleStore,
@@ -458,5 +459,36 @@ describe('an expired share that a publish needs', () => {
 
     await expect(run()).resolves.toBe(1);
     expect(await rowsOf(store, asset)).toEqual([0, 0, 0]);
+  });
+
+  it('keeps the snapshot when the same share is stored anew as soon as its asset is free', async () => {
+    const store = await open();
+    const asset = await share(store, 19);
+    const snapshot = `did:dkg:context-graph:${CG}/_shared_memory_snapshots/share-19`;
+    const rows = [quad(META, asset.op, `${DKG}publicSnapshotGraph`, snapshot), quad(snapshot, 'urn:asset:19')];
+    await store.insert(rows);
+    const { agent, run } = host(store);
+    const { writeLocks } = agent as unknown as { writeLocks: Map<string, Promise<void>> };
+    const lock = swmKaWriteLockKey(CG, undefined, asset.kaUal);
+    const drop = store.dropGraph.bind(store);
+    let anew: Promise<void> | undefined;
+    store.dropGraph = async (graph) => {
+      if (graph === snapshot && !anew) {
+        const isFree = !writeLocks.has(lock);
+        anew = withKeyedLocks(writeLocks, [lock], async () => {
+          await store.deleteByPattern({ graph: META, subject: asset.op });
+          await share(store, 19, 0);
+          await store.insert(rows);
+        });
+        if (isFree) await anew;
+      }
+      return drop(graph);
+    };
+
+    await run();
+    await anew;
+
+    expect([await size(store, snapshot), await size(store, asset.graph), (await rowsOf(store, asset))[2]! > 0]).toEqual([1, 1, true]);
+    expect(await size(store, META, asset.op)).toBeGreaterThan(0);
   });
 });
