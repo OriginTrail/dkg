@@ -11,7 +11,8 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { startedDirectly } from '../started-directly.mjs';
 
 const EVM_MODULE = fileURLToPath(new URL('../../../packages/evm-module/', import.meta.url));
 const NAME = 'KnowledgeAssetsLifecycle';
@@ -82,6 +83,6 @@ async function main([mode, devnetDir, stateFile]) {
     provider.destroy();
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
 }

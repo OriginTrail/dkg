@@ -15,9 +15,9 @@
 // is away gets the share from the list alone. With LISTED=1 every other reader
 // also has to apply a list of the graph that is newer than all it had before.
 // It is for a graph where only the node named shares.
-import { pathToFileURL } from 'node:url';
 import { bare, checkRun, devnetFromEnv, until } from '../devnet-check-run.mjs';
 import { shareOne } from '../devnet-publish-one.mjs';
+import { startedDirectly } from '../started-directly.mjs';
 import { subscriptionState } from './context-graph-listing.mjs';
 
 /** The nodes that follow the graph. A node that doesn't say whether it does is no reader to leave out, but an error. */
@@ -80,6 +80,6 @@ async function main(writers) {
   }
   process.exitCode = finish();
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
 }

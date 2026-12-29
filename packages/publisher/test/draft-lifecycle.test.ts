@@ -2841,6 +2841,7 @@ describe('Working Memory Assertion Lifecycle', () => {
       { subject: `did:dkg:context-graph:${CG_ID}`, predicate: RDF_TYPE, object: `${DKG}ContextGraph`, graph: CG_META },
     ]);
 
+    // A profile proves nothing about a share, so each agent is kept as a claim.
     // First pass: rewrite resolvable rows (OP_KNOWN + SNAPSHOT_LEGACY = 2),
     // leave the unresolved one, drop a marker.
     const r1 = await publisher.migrateSwmAttributionToAgentDid();
@@ -2848,7 +2849,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(r1.skipped).toBe(1);
 
     const rowsAfter = await store.query(
-      `SELECT ?s ?o WHERE { GRAPH <${SWM_META}> { ?s <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?s ?o WHERE { GRAPH <${SWM_META}> { { ?s <${DKG}claimedAuthor> ?o } UNION { ?s <${PROV}wasAttributedTo> ?o . FILTER(isLiteral(?o)) } } }`,
     );
     expect(rowsAfter.type).toBe('bindings');
     if (rowsAfter.type === 'bindings') {
@@ -2959,9 +2960,9 @@ describe('Working Memory Assertion Lifecycle', () => {
     const r = await publisher.migrateSwmAttributionToAgentDid();
     expect(r.rewritten).toBeGreaterThanOrEqual(1);
 
-    // After cleanup, exactly ONE wasAttributedTo (the URI form) remains.
+    // After cleanup, exactly ONE name (the URI form, as a claim) remains.
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${SWM_META_LOCAL}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?o WHERE { GRAPH <${SWM_META_LOCAL}> { <${OP}> <${PROV}wasAttributedTo>|<${DKG}claimedAuthor> ?o } }`,
     );
     if (after.type === 'bindings') {
       expect(after.bindings.length).toBe(1);
@@ -3016,7 +3017,7 @@ describe('Working Memory Assertion Lifecycle', () => {
 
     // Curated CG's SWM-meta row was rewritten to URI form.
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${CURATED_SWM_META}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?o WHERE { GRAPH <${CURATED_SWM_META}> { <${OP}> <${DKG}claimedAuthor> ?o } }`,
     );
     if (after.type === 'bindings') {
       expect(after.bindings.length).toBe(1);
@@ -3117,12 +3118,11 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(r.skipped).toBe(0);
 
     const after = await store.query(
-      `SELECT ?o WHERE { GRAPH <${SWM_META}> { <${OP}> <${PROV}wasAttributedTo> ?o } }`,
+      `SELECT ?p ?o WHERE { GRAPH <${SWM_META}> { <${OP}> ?p ?o . FILTER(?p IN (<${PROV}wasAttributedTo>, <${DKG}claimedAuthor>)) } }`,
     );
-    if (after.type === 'bindings') {
-      expect(after.bindings.length).toBe(1);
-      expect(after.bindings[0]['o']).toBe(`did:dkg:agent:${ADDR}`);
-    }
+    // One agent, kept as a claim: a profile proves nothing about a share.
+    expect(after.type === 'bindings' ? after.bindings.map((row) => [row['p'], row['o']]) : after.type)
+      .toEqual([[`${DKG}claimedAuthor`, `did:dkg:agent:${ADDR}`]]);
   });
 
   it('GH #748 Codex round 2: ambiguous peer→agent mapping (multi-agent-per-node) leaves literal in place', async () => {

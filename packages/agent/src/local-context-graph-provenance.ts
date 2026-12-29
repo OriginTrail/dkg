@@ -53,6 +53,11 @@ export class LocalContextGraphProvenance {
     return this.#createdContextGraphIds.has(contextGraphId);
   }
 
+  /** The ids this node created. */
+  localCreates(): readonly string[] {
+    return [...this.#createdContextGraphIds];
+  }
+
   /** Restore the independent, graph-keyed durable origin journal. */
   restoreOriginRecords(
     records: Iterable<Pick<LocalContextGraphOriginRecord,

@@ -12,6 +12,8 @@ import { resolveSyncAgentsMeta } from './sync/agents-meta-policy.js';
 import { runExactBatchStreamDriver } from './sync/requester/exact-batch-stream-driver.js';
 import { resolveExactBatchStreamEnabled } from './sync/backpressure.js';
 import { HeldAssetsConfirmationRun, HeldGenerationNotCurrentError } from './sync/requester/durable-data-holdings.js';
+import { confirmOwnHeldAssets, proveOwnHeldAssets } from './sync/requester/own-held-assets.js';
+import { ownSyncedRows } from './sync/owned-graphs.js';
 import { SYNC_TOTAL_TIMEOUT_MS } from './dkg-agent-constants.js';
 
 import type { DurableGraphCommonOptions, DurableGraphOptions, PhysicalDurableSyncResult } from './durable-recovery-types.js';
@@ -81,6 +83,7 @@ function prepareDurableGraph(request: DurableGraphIdentity & {
     stopOnBackoffWorthyFailure,
     admitVerifiedPage: page => authority.admitVerifiedPage(page),
     processDurableBatchInWorker: host.verification.processBatch,
+    ownRows: (id, rows, records) => ownSyncedRows(id, rows, records, host.keepsContextGraphId),
     storeInsert: request => host.storeInsert({ ...request, fromPeerId: remotePeerId }),
     logInfo: (opCtx, message) => host.log.info(opCtx, message),
     logWarn: (opCtx, message) => host.log.warn(opCtx, message),
@@ -169,7 +172,7 @@ export async function runAdmittedDurableGraph(request: DurableGraphRequest): Pro
     }
   }
   const runPaging = (fence?: HeldAssetFence) => runDurableSyncDetailed({ ...durableContext,
-    contentProofs: fence && host.heldStore ? { prove: host.heldStore.prove, assertOwnership: fence.assertCurrent } : undefined,
+    contentProofs: fence && host.heldStore ? { prove: proveOwnHeldAssets(host.heldStore.prove, host.keepsContextGraphId), assertOwnership: fence.assertCurrent } : undefined,
   });
   return host.heldStore && !onVerifiedFullSnapshot
     ? materialization.withHeldAssetFence(runPaging, signal) : runPaging();
@@ -197,10 +200,10 @@ export async function runAdmittedGraphOwnedDurableGraph(request: OwnedDurableGra
     return runGraphOwnedDurableSyncDetailed({ ...ports, ...host.checkpoints,
       ...graphPageTransport(host, { forceFreshSession: false }), contextGraphId,
       storeGraphScopedAsset: materialization.storeGraphScopedAsset,
-      contentProofs: fence && host.heldStore ? { prove: host.heldStore.prove, assertOwnership: fence.assertCurrent } : undefined,
+      contentProofs: fence && host.heldStore ? { prove: proveOwnHeldAssets(host.heldStore.prove, host.keepsContextGraphId), assertOwnership: fence.assertCurrent } : undefined,
       recovery: { ...recovery,
         held: confirmCurrent && host.heldStore && fence
-          ? { confirmCurrent } : undefined },
+          ? { confirmCurrent: confirmOwnHeldAssets(confirmCurrent, host.keepsContextGraphId) } : undefined },
     });
   };
   return host.heldStore ? materialization.withHeldAssetFence(runPaging, options.signal) : runPaging();

@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: [
+      'test/promote-job-caller.test.ts',
       'test/catalog-commitment.test.ts',
       'test/publish-confirmation-bound.test.ts',
       'test/publish-confirmation-reorg.test.ts',
@@ -183,6 +184,9 @@ export default defineConfig({
       'test/assertion-draft-recovery.test.ts',
       'test/ka-graph-update-ack.test.ts',
       'test/ka-graph-update-handler.test.ts',
+      'test/ka-update-look-again.test.ts',
+      'test/update-graph-binding.test.ts',
+      'test/old-format-update-shares.test.ts',
       'test/peer-write-term-validation.test.ts',
       'test/protocol-metadata.test.ts',
       'test/ka-graph-private-only-publish.test.ts',
@@ -190,6 +194,7 @@ export default defineConfig({
       'test/ka-graph-one-copy.test.ts',
       'test/rootless-access.test.ts',
       'test/private-content-access.test.ts',
+      'test/named-share-access.test.ts',
       'test/agents-meta-bound.test.ts',
       'test/ack-collector.test.ts',
       'test/ack-collector-diagnostics.test.ts',

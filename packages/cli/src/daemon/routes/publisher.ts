@@ -766,11 +766,15 @@ export async function handlePublisherRoutes(ctx: RequestContext): Promise<void> 
         }
       }
     }
+    const callerAgentAddress = authenticatedAgentAddress(authentication);
     return respondTerminalClearOutcome(
       res,
       await publisherControl.clearTerminalJob(
         jobId,
-        pendingTransactionOverride ? { pendingTransactionOverride } : {},
+        {
+          ...(callerAgentAddress && !canAdministerNode(authentication) ? { callerAgentAddress } : {}),
+          ...(pendingTransactionOverride ? { pendingTransactionOverride } : {}),
+        },
       ),
       jobId,
     );

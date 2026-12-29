@@ -524,17 +524,26 @@ print(json.dumps({'contextGraphId':os.environ['CG'],'graphSuffix':'_shared_memor
   'sparql':f'SELECT ?o WHERE {{ <{os.environ["SUBJECT"]}> <http://schema.org/name> ?o }}'}))
 PYQUERY
 )
-pre_member_query=$(api "$N2" POST /api/query "$pre_query_body")
-if QUERY="$pre_member_query" python3 - <<'PYCHECK'
-import json,os,sys
+# N2 answers reads from a member list that it took off the chain up to six
+# seconds ago (chain.indexTickMs). Step 3 made it look right before the
+# approval, so for that long it can still refuse its own agent, with an empty
+# answer. Wait for that only: any other answer is final.
+for attempt in $(seq 1 15); do
+  pre_member_query=$(api "$N2" POST /api/query "$pre_query_body")
+  pre_member_state=$(QUERY="$pre_member_query" python3 - <<'PYCHECK'
+import json,os
 try:
-    values=[str(b.get('o','')) for b in json.loads(os.environ['QUERY']).get('result',{}).get('bindings',[])]
-    sys.exit(0 if values == ['"Before approval"'] else 1)
-except Exception: sys.exit(1)
+    values=[str(b.get('o','')) for b in json.loads(os.environ['QUERY'])['result']['bindings']]
+    print('exact' if values == ['"Before approval"'] else 'other' if values else 'empty')
+except Exception: print('other')
 PYCHECK
-then ok "N2 holds the exact historical SWM triple from catch-up"
-else fail "N2 missed historical SWM data after catch-up: $pre_member_query"
-fi
+)
+  [ "$pre_member_state" = empty ] || break
+  sleep 1
+done
+[ "$pre_member_state" = exact ] || fail "N2 missed historical SWM data after catch-up: $pre_member_query"
+[ "$attempt" -eq 1 ] || note "N2 refused its own agent's first $((attempt - 1)) read(s) after the approval"
+ok "N2 holds the exact historical SWM triple from catch-up"
 
 hr "Step 7b — N2 learns its curator and approved membership"
 participants_ok=no

@@ -2,6 +2,7 @@
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 import { QueryHandler, type QueryAccessConfig } from '@origintrail-official/dkg-query';
+import { resolveGoverningContextGraph } from './context-graph-names.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { assertPublicSnapshotQueryTrust } from './public-snapshot-evidence.js';
 
@@ -16,5 +17,10 @@ export function createRemoteQueryHandler(agent: DKGAgent, config: QueryAccessCon
     isContextGraphPublic: id => withRpcUsageSite(CONTEXT_GRAPH_AUTHORITY_RPC_SITES.remoteQuery,
       () => agent.isContextGraphPublicOnChain(id, createOperationContext('query'))),
     servingWithheld: id => agent.contextGraphServingWithheld(id),
+    policyContextGraphId: async id => {
+      const governing = await resolveGoverningContextGraph(agent, id);
+      if (governing === undefined) return id;
+      return governing.namesSubGraph ? governing.contextGraphId : null;
+    },
   });
 }

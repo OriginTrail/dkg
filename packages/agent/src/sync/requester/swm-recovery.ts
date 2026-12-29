@@ -1,6 +1,6 @@
 import { quarantineUnusableSwmHistory } from './swm-history-admission.js';
 import { planSwmAggregateData } from './public-swm-data-phase.js';
-import { snapshotOperation, type WorkspaceSnapshotScope } from '@origintrail-official/dkg-publisher';
+import { receivedShareAuthorRows, snapshotOperation, type WorkspaceSnapshotScope } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import {
   withKeyedLocks,
@@ -398,11 +398,11 @@ async function recoverContextGraphSwmUnlocked(
       completed: false,
     };
   }
-  let metaQuads = deps.includeRootScope === false
+  let metaQuads = receivedShareAuthorRows(deps.includeRootScope === false
     ? meta.quads.filter((quad) => (
       isNamedSubgraphSharedMemoryMetaGraph(deps.contextGraphId, quad.graph)
     ))
-    : meta.quads;
+    : meta.quads);
 
   const registered = deps.getRegisteredSubGraphNames
     ? await boundary.read(() => deps.getRegisteredSubGraphNames!(deps.contextGraphId))

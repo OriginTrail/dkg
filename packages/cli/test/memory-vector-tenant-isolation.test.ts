@@ -83,6 +83,7 @@ function request(store: VectorStore, principal: Parameters<typeof requestAuthent
     listContextGraphs: async () => [{ id: CG, subscribed: true, synced: true }],
     contextGraphExists: async () => true,
     assertion: { create: vi.fn(async () => 'wm-graph'), write: vi.fn(async () => undefined) },
+    store: { insert: vi.fn(async () => undefined) },
   };
   const url = new URL(`http://127.0.0.1${path}`);
   const ctx = { req, res, agent, config: {}, vectorStore: store,
@@ -270,6 +271,10 @@ describe('enabled vector memory search tenant isolation', () => {
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body).embeddingId).toBeTruthy();
     expect(agent.assertion.create).toHaveBeenCalledWith(CG, expect.any(String), { agentAddress: B });
+    // The stored file is recorded as this agent's.
+    expect(agent.store.insert).toHaveBeenCalledWith([expect.objectContaining({
+      subject: expect.stringContaining(B), object: '"abc123"',
+    })]);
     const visible = await store.search([1, 0], { contextGraphId: CG, memoryLayers: ['wm'],
       limit: 10, workingMemoryScope: owned(B) });
     expect(visible).toHaveLength(1);

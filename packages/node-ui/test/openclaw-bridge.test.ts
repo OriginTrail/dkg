@@ -116,7 +116,7 @@ describe('OpenClaw bridge API contract', () => {
 
 describe('OpenClaw daemon endpoints', () => {
   const daemonSrc = readCliFile('daemon.ts');
-  const chatOpenClawStart = daemonSrc.indexOf('/api/chat-openclaw');
+  const chatOpenClawStart = daemonSrc.search(/path\s*===\s*["']\/api\/chat-openclaw["']/);
   const chatOpenClawEnd = daemonSrc.indexOf('// -----------------------------------------------------------------------', chatOpenClawStart);
   const chatOclawBlock = daemonSrc.slice(chatOpenClawStart, chatOpenClawEnd === -1 ? undefined : chatOpenClawEnd);
 
@@ -404,7 +404,7 @@ function createTrackingFetch(responses: Array<{ ok: boolean; json: () => Promise
 
 describe('OpenClaw bridge behavioral tests', () => {
   const daemonSrc = readCliFile('daemon.ts');
-  const chatOpenClawStart = daemonSrc.indexOf('/api/chat-openclaw');
+  const chatOpenClawStart = daemonSrc.search(/path\s*===\s*["']\/api\/chat-openclaw["']/);
   const chatOpenClawEnd = daemonSrc.indexOf('// -----------------------------------------------------------------------', chatOpenClawStart);
   const chatOclawBlock = daemonSrc.slice(chatOpenClawStart, chatOpenClawEnd === -1 ? undefined : chatOpenClawEnd);
 

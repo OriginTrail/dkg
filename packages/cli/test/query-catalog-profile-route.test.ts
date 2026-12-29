@@ -817,7 +817,7 @@ describe('the saved-query catalog while shared memory is not ready', () => {
       config: {}, log: { info() {}, warn() {}, debug() {}, error() {} },
       store: { query: async () => ({ type: 'bindings', bindings: [] }) },
       subscribedContextGraphs: new Map(), localApprovedAgentByCG: new Map(), localAgents: new Map(),
-      localContextGraphProvenance: { hasLocalCreate: () => true },
+      localContextGraphProvenance: { hasLocalCreate: (id: string) => id === CONTEXT_GRAPH_ID },
       queryEngine: { query: async (_sparql: string, options: { view: string }) => ({ bindings: [{ q: options.view }] }) },
       resolveContextGraphReadAuthority: async () => ({
         outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'chain-public',

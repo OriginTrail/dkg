@@ -114,10 +114,10 @@ export function sameRfc64SuccessorAssetV1(
   left: Rfc64PublicCatalogSuccessorAssetInputV1,
   right: Rfc64PublicCatalogSuccessorAssetInputV1,
 ): boolean {
-  return left.assertionCoordinate === right.assertionCoordinate
+  return left === right || (left.assertionCoordinate === right.assertionCoordinate
     && canonicalizeCanonicalGraphScopedAuthorSealV1(left.seal)
       === canonicalizeCanonicalGraphScopedAuthorSealV1(right.seal)
-    && equalBytes(left.projectionBytes, right.projectionBytes);
+    && equalBytes(left.projectionBytes, right.projectionBytes));
 }
 
 function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
