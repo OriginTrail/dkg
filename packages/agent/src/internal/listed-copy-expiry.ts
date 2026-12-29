@@ -385,6 +385,8 @@ class ListedCopyExpiry {
         }
       } catch (error) {
         // Its mark stays, and the next round asks again. The store may be busy, so the rest waits as well, without a mark.
+        // Last among those that failed, so that one that always fails does not keep the others from their turn.
+        this.remembered.failed.delete(nameOf(contextGraphId, entry));
         this.remembered.failed.add(nameOf(contextGraphId, entry));
         for (const rest of chosen.slice(index + 1)) states.set(rest.key, rest.entry.state);
         failure = { error };
@@ -421,8 +423,9 @@ class ListedCopyExpiry {
       if (expired.length > 0) due.push(...await this.withContent(contextGraphId, expired, await this.copies(lane)));
       if (due.length === 0) compared.add(laneKey(contextGraphId, authorAddress));
     }
-    const hasFailed = (entry: ListedArrivalV1) => Number(failed.has(nameOf(contextGraphId, entry)));
-    return due.sort((a, b) => hasFailed(a) - hasFailed(b) || a.arrivedAt - b.arrivedAt);
+    const turns = new Map([...failed].map((name, at) => [name, at + 1]));
+    const turnOf = (entry: ListedArrivalV1) => turns.get(nameOf(contextGraphId, entry)) ?? 0;
+    return due.sort((a, b) => turnOf(a) - turnOf(b) || a.arrivedAt - b.arrivedAt);
   }
 
   private async finishedBefore(lane: Lane, entry: ListedArrivalV1, cutoff: number): Promise<boolean> {

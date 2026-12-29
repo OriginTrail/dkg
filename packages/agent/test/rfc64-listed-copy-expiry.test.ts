@@ -407,6 +407,29 @@ describe('a round over listed copies that is cut short', () => {
     expect(await restarted.has()).toEqual(both());
   }, 60_000);
 
+  it('gives each copy that has failed its turn, also beside one that always fails', async () => {
+    const { from, node } = await due();
+    await node.receive(await from.share(3, 'third'));
+    const query = node.store.query.bind(node.store);
+    let failing = [1];
+    vi.spyOn(node.store, 'query').mockImplementation(async (text, options) => {
+      if (options?.source === 'rfc64-public-catalog-transition-snapshot' && failing.some(n => text.includes(`${graphOf(n)}>`))) throw new Error('store is busy');
+      return query(text, options);
+    });
+    // A failure ends the turn of the list, so each round has one: first the oldest copy, then the next one.
+    await node.cleanUp();
+    failing = [1, 2];
+    await node.cleanUp();
+    expect((await node.has()).content).toEqual([1, 2, 3]);
+    failing = [1];
+    await node.cleanUp();
+    await node.cleanUp();
+    expect((await node.has()).content).toEqual([1]);
+    failing = [];
+    await node.cleanUp();
+    expect(await node.has()).toEqual(both());
+  }, 60_000);
+
   it('takes a limited number in one round and goes on in the next', async () => {
     const { node } = await due();
     const { listedArrivals } = persistenceOf(node.agent);
