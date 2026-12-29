@@ -495,6 +495,7 @@ export function JoinProjectModal({ open, onClose, initialContextGraphId }: JoinP
       }
 
       setPhase('pending');
+      if (result.warning) setError(result.warning);
     } catch (err: unknown) {
       // `post()` throws `HttpError` for non-2xx, attaching the parsed
       // JSON body. For 502 the daemon includes `errors[]` with per-peer

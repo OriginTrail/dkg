@@ -367,6 +367,7 @@ import {
 } from '../local-agents.js';
 
 import type { RequestContext } from './context.js';
+import { joinWishNotStoredWarning } from '../../context-graph-join-result.js';
 import { actorFromRequestContext } from './context.js';
 
 const ALREADY_ON_CHAIN_HINT = 'The same owner had registered this context graph before. The node uses that '
@@ -1312,6 +1313,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         });
       }
       const result = await agent.forwardJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, { reRequest });
+      const notStored = result.wishNotStored === undefined ? {} : { warning: joinWishNotStoredWarning(result.wishNotStored) };
       if (result.approvedMetadataPending === true) {
         // The curator approved this agent already and its member list is on its
         // way: nothing was sent, and the curator is not asked to approve again.
@@ -1321,6 +1323,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           joinState: 'approved-metadata-pending',
           delivered: 0,
           alreadyMember: true,
+          ...notStored,
         });
       }
       // An approval can arrive before a refusal of the same request, and the member list with it: that is no failure.
@@ -1356,6 +1359,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         ...(result.queued === true ? { queued: true } : {}),
         ...(result.alreadyMember || result.autoApproved ? { alreadyMember: true } : {}),
         ...(result.autoApproved ? { autoApproved: true } : {}),
+        ...notStored,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);

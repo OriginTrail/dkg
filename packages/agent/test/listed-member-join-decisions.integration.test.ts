@@ -10,8 +10,8 @@ import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from '../src/index.js';
 import {
   aMinuteLater, answerOf, connect, decoded, encoded, eventually, failsToStoreRejectionOnce, intentsOf, isApproved, joinMessagesOf, joinState, logOf,
-  messengerOf, privateGraph, received, rejectionsTold, savedRows, share, sharedChain, startAutomatic, startNode, stopNodesAfterEach, subscribeAndLook,
-  unconditionally, withoutChain, withoutRejectedGeneration,
+  messengerOf, privateGraph, received, rejectionsTold, savedRows, share, sharedChain, startAutomatic, startNode, stopNodesAfterEach, storedJoinState,
+  subscribeAndLook, unconditionally, withoutChain, withoutRejectedGeneration,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -118,11 +118,11 @@ describe('the requests of a join the node does by itself, and the decisions on t
     const open = await state();
     await messengerOf(member.agent).processOutboxTick(Date.now() + 10_000);
     expect(failed).toHaveBeenCalledOnce();
-    member.agent.requesterJoinStateCache().clear(); // So that this comes from the store.
-    expect(await state()).toEqual(open);
+    const stored = () => storedJoinState(member.agent, contextGraphId, member.address);
+    expect(await stored()).toEqual(open);
     expect(rejections()).toEqual([]);
     await messengerOf(member.agent).processOutboxTick(Date.now() + 100_000);
-    expect(await state()).toMatchObject({ status: 'rejected', origin: 'automatic', requestGeneration: first.requestGeneration });
+    expect(await stored()).toMatchObject({ status: 'rejected', origin: 'automatic', requestGeneration: first.requestGeneration });
     expect(rejections())
       .toEqual([expect.objectContaining({ contextGraphId, agentAddress: member.address, source: 'join-request-outbox-response' })]);
   }, 90_000);
@@ -549,11 +549,12 @@ describe('the requests of a join the node does by itself, and the decisions on t
     // Nothing is decided here: what is on record is still the open request.
     expect(await answerOf(forwarded)).toEqual({ kind: 'rejection-not-stored' });
     expect(failed).toHaveBeenCalledOnce();
-    member.agent.requesterJoinStateCache().clear(); // So that this comes from the store.
-    expect(await state()).toEqual(first);
+    const stored = () => storedJoinState(member.agent, contextGraphId, member.address);
+    expect(await stored()).toEqual(first);
     expect(rejections()).toEqual([]);
     // Nobody asks for the next attempt.
-    expect(await eventually(state, (current) => current?.status !== 'pending'))
+    await eventually(state, (current) => current?.status !== 'pending');
+    expect(await stored())
       .toEqual({ ...first, status: 'rejected', sentAt: expect.any(Number) });
     const generations = () => requests().map(({ message }) => message.requestGeneration);
     expect(generations()).toEqual(Array.from({ length: 3 }, () => first.requestGeneration));
@@ -595,8 +596,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
       : { delivered: 0, refusal: 'already rejected', outcome: { kind: 'rejection-not-stored' } });
     expect(failed).toHaveBeenCalledOnce();
     expect(requestGeneration).not.toBe(before?.requestGeneration);
-    agent.requesterJoinStateCache().clear(); // So that this comes from the store.
-    expect(await joinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration, curatorPeerId: peerId });
+    expect(await storedJoinState(agent, graph, address)).toMatchObject({ status: 'pending', requestGeneration, curatorPeerId: peerId });
     expect(intentsOf(agent).get(graph)).toBe(address.toLowerCase());
     expect(rejections()).toEqual([]);
 
@@ -604,7 +604,7 @@ describe('the requests of a join the node does by itself, and the decisions on t
     expect(await messengerOf(curator.agent).sendReliable(agent.peerId, PROTOCOL_JOIN_REQUEST, encoded({
       type: 'join-rejected', contextGraphId: graph, agentAddress: address, requestGeneration,
     }))).toMatchObject({ delivered: true });
-    expect(await joinState(agent, graph, address)).toMatchObject({ status: 'rejected', requestGeneration });
+    expect(await storedJoinState(agent, graph, address)).toMatchObject({ status: 'rejected', requestGeneration });
     expect(rejections()).toEqual([{ contextGraphId: graph, agentAddress: address, source: 'join-rejected' }]);
     aMinuteLater();
     expect(await agent.forwardAutomaticJoinRequest(graph, address, peerId, unconditionally)).toEqual({ kind: 'decided', status: 'rejected' });

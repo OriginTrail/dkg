@@ -14,7 +14,8 @@ import {
   requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LAST_CLEAR, REQUESTER_JOIN_STATE_WANTED_SINCE,
 } from '../src/requester-join-state-record.js';
 import {
-  encoded, joinState, messengerOf, queuedWrites, restartNode, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
+  encoded, joinState, messengerOf, queuedWrites, restartNode, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach, storedJoinState,
+  unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -376,8 +377,8 @@ describe('what is stored of a user who leaves a graph that they asked to join, o
     expect(await restarted.forwardAutomaticJoinRequest(graph, address, 'curator', unconditionally)).toEqual({ kind: 'sent' });
   }, 60_000);
 
-  it('does not take a new request for a failed one when it cannot store that the user wants the graph again', async () => {
-    const { agent, address, wallet, dataDir, chain, saved, graph, store, subject, stored, ask } = await askedAndLeft();
+  it.each(['asks again', 'does not ask again'] as const)('says it when it cannot store that the user wants the graph again, although the request went out, and the user %s', async (then) => {
+    const { agent, address, wallet, dataDir, chain, saved, graph, store, subject, stored, takesRequests, ask } = await askedAndLeft();
     const insert = store.insert.bind(store);
     const failed = vi.fn();
     vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
@@ -385,13 +386,25 @@ describe('what is stored of a user who leaves a graph that they asked to join, o
       failed();
       throw new Error('the disk is full');
     });
-    expect(await ask()).toMatchObject({ delivered: 1 });
+    expect(await ask()).toMatchObject({ delivered: 1, wishNotStored: expect.stringContaining('the disk is full') });
     expect(failed).toHaveBeenCalled();
     expect(await stored()).toEqual(['"left"']);
-    // The approval of the user's own still counts after a restart.
+    const sent = (await storedJoinState(agent, graph, address))!;
+    expect(sent).toMatchObject({ status: 'pending', origin: 'manual' });
+    if (then === 'asks again') {
+      const answer = await ask();
+      expect(answer).toMatchObject({ delivered: 1 });
+      expect(answer).not.toHaveProperty('wishNotStored');
+      expect(await stored()).not.toEqual(['"left"']);
+    }
     const { agent: restarted } = await restartNode({ agent, wallet, dataDir }, chain, saved);
     const { requestGeneration, origin } = (await joinState(restarted, graph, address))!;
     expect(origin).toBe('manual');
+    if (then === 'does not ask again') expect(requestGeneration).toBe(sent.requestGeneration);
+    // The node repeats it by itself only when it knows that the user wants the graph. The approval of it counts in any case.
+    takesRequests(restarted);
+    expect(await restarted.forwardAutomaticJoinRequest(graph, address, 'curator', unconditionally))
+      .toEqual({ kind: then === 'asks again' ? 'sent' : 'left' });
     expect(await restarted.decideRequesterJoinRequest(graph, address, requestGeneration, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
   }, 60_000);
 

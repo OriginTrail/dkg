@@ -3176,9 +3176,9 @@ export class JoinRequestMethods extends DKGAgentBase {
       return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, agentName, curatorPeerId, start), () => (
         readApprovedMemberMetadataPending(this, contextGraphId, delegation.agentAddress).then((pending) => pending !== undefined, () => true)));
     });
-    // Unless it was taken back. Who is told that the request went out can count on it, also after a crash.
-    await asking.keep();
-    return delivery;
+    // Unless it was taken back. Who is told that the request went out, and no more, can count on it, also after a crash.
+    const wishNotStored = await asking.keep();
+    return wishNotStored === undefined ? delivery : { ...delivery, wishNotStored };
   }
 
   /**

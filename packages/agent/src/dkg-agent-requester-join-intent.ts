@@ -55,8 +55,12 @@ const unsaved = new WeakSet<DKGAgent>();
 export interface UserGraphRequest {
   /** Whether they still want the graph with it. */
   readonly isWanted: () => boolean;
-  /** It went out: they want the graph from now on. Settles as `noteUserGraphChange` does. */
-  readonly keep: () => Promise<void>;
+  /**
+   * It went out: they want the graph from now on. Resolves once that is stored, or with the reason why it could not be:
+   * if they had left the graph before, the node doesn't repeat the request after a restart then. Another request by hand
+   * stores it. Never rejects.
+   */
+  readonly keep: () => Promise<string | undefined>;
   /** It did not go out, or was rejected at once, and there is nothing to keep. */
   readonly takeBack: () => void;
 }
@@ -173,7 +177,11 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     const isWanted = () => !isOver && graphsLeft.get(this) === known && lastChange() === before;
     return {
       isWanted,
-      keep: async () => { if (isWanted()) await this.noteUserGraphChange(contextGraphId, 'asked for'); },
+      keep: async () => {
+        if (!isWanted()) return undefined;
+        return this.storeUserGraphChange(contextGraphId, 'asked for')
+          .then(() => undefined, (error: unknown) => (error instanceof Error ? error.message : String(error)));
+      },
       takeBack: () => { isOver = true; },
     };
   }

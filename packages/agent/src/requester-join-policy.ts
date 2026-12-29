@@ -174,6 +174,8 @@ export interface JoinRequestDelivery {
   autoApproved?: boolean;
   /** Not sent: the node holds the curator's approval, and fetches the graph's metadata. */
   approvedMetadataPending?: boolean;
+  /** Beside any of that, for a request by hand: why it could not be stored that the user wants the graph again. */
+  wishNotStored?: string;
 }
 
 /** The answer to a join request whose approval the node holds already, shaped as a delivery. */

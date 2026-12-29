@@ -72,6 +72,19 @@ describe('queued join request CLI', () => {
     expect(exit).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['sent', { status: 'pending', delivered: 1 }, 'Join request sent'],
+    ['approved', { status: 'approved', delivered: 0, alreadyMember: true, joinState: 'approved-metadata-pending' }, 'Join approved'],
+  ])('prints a warning beside the result of a request that is %s, without exiting', async (_what, told, line) => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('unexpected exit'); }) as typeof process.exit);
+    await requestJoin(false, { answer: { ok: true, ...told, warning: 'it could not be stored' } });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining(line));
+    expect(error.mock.calls).toEqual([['Warning: it could not be stored']]);
+    expect(exit).not.toHaveBeenCalled();
+  });
+
   it('asks for a new request with --re-request', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('unexpected exit'); }) as typeof process.exit);

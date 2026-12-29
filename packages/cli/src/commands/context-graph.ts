@@ -349,6 +349,7 @@ contextGraphCmd
         undefined,
         { reRequest: opts.reRequest === true },
       );
+      if (result.warning !== undefined) console.error(`Warning: ${result.warning}`);
       if (result.joinState === 'approved-metadata-pending') {
         console.log(`Join approved for "${contextGraphId}"; the graph's member list is still on its way from the curator.`);
         console.log('  Shares are retried until it arrives. Check status with:');
