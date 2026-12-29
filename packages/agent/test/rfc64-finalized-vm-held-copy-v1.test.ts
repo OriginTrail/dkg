@@ -326,6 +326,12 @@ describe('the question which proved copies are still the same', () => {
     expect(node.counted).toEqual([2, 1, 1, 2]);
   });
 
+  it('counts twenty assets at most in one request', async () => {
+    const node = await proved(Array.from({ length: 45 }, () => 1));
+    expect(await node.stillHeld()).toHaveLength(45);
+    expect(node.counted).toEqual([20, 20, 5]);
+  });
+
   it('takes a copy without a count in the answer for one that is not held', async () => {
     const node = await proved([1, 1, 1]);
     node.answersWith(result => (result.type === 'bindings' ? { ...result, bindings: result.bindings.filter(row => !row['c1']) } : result));
