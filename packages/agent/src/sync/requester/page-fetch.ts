@@ -164,22 +164,20 @@ export function deleteSyncPageCheckpoint(
   checkpointStore.delete(checkpointKey);
 }
 
-export function isSyncResponderSessionInvalidError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const message = err.message.toLowerCase();
-  return message.includes('sync session') && (
-    message.includes('superseded')
-    || message.includes('expired')
-  );
+/**
+ * What the peer says about the session of a page that it didn't send. It has
+ * dropped the session, so that asking for the same page again fails again, or
+ * it keeps the session and only has no room for the asset at the moment. Only
+ * the message arrives here, not the peer's error code.
+ */
+function responderSessionFailure(err: unknown): 'dropped' | 'no-room' | undefined {
+  const message = err instanceof Error ? err.message.toLowerCase() : '';
+  if (!message.includes('sync session') || !(message.includes('superseded') || message.includes('expired'))) return undefined;
+  return message.includes('export unavailable') ? 'no-room' : 'dropped';
 }
 
-/**
- * Whether the peer has dropped the session, so that asking for the same page
- * again fails again. When it only has no room for the asset at the moment, it
- * keeps the session.
- */
-function hasDroppedResponderSession(err: unknown): boolean {
-  return isSyncResponderSessionInvalidError(err) && !(err as Error).message.includes('export unavailable');
+export function isSyncResponderSessionInvalidError(err: unknown): boolean {
+  return responderSessionFailure(err) !== undefined;
 }
 
 function usesResponderSession(includeSharedMemory: boolean, phase: SyncPhase): boolean {
@@ -933,7 +931,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       },
       // Past the first page the peer only goes on with a session it still has.
       // Once it has dropped this one, a new session has to start at the first row.
-      failsAgain: (error) => requestOffset > 0 && hasDroppedResponderSession(error),
+      failsAgain: (error) => requestOffset > 0 && responderSessionFailure(error) === 'dropped',
       onRetry,
     });
     const bytes = await sendPage().catch(error => {
