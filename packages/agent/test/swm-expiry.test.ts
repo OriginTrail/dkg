@@ -448,7 +448,7 @@ describe('shared-memory expiry', () => {
     ['given up', ['storageAckUnregisteredAt'], false],
     ['replaced', ['storageAckSupersededAt'], false],
     ['past the longest time, but seen on chain', ['storageAckRegisteredAt'], true],
-    ['past the longest time', [], false],
+    ['past the longest time, and its target on chain is not known', [], false],
   ] as const)('looks at every operation of a head: another copy is %s', async (state, stamps, stays) => {
     const store = open();
     const copy = await share(store, 6, HOUR);
@@ -460,7 +460,7 @@ describe('shared-memory expiry', () => {
       ...storageAckLedgerEntryQuads({
         operationSubject: other, namespace: CG, metaGraph: META, contextGraphId: '55', kaUal: copy.kaUal,
         assertionVersion: 1, operation: 'publish', signedAt: new Date(Date.now() - age),
-      }),
+      }).filter(({ predicate }) => !state.endsWith('not known') || predicate !== `${DKG}storageAckContextGraphId`),
       ...stamps.map((stamp) => quad(STORAGE_ACK_LEDGER_GRAPH, other, `${DKG}${stamp}`, xsdDateTimeLiteral(new Date()))),
     ]);
 
@@ -595,7 +595,7 @@ describe('shared-memory expiry', () => {
       ...storageAckLedgerEntryQuads({
         operationSubject: other, namespace: CG, metaGraph: META, contextGraphId: '55', kaUal: copy.kaUal,
         assertionVersion: 1, operation: 'publish', signedAt: new Date(Date.now() - HOUR),
-      }),
+      }).filter(({ predicate }) => predicate !== `${DKG}storageAckContextGraphId`),
     ]);
 
     // An operation is as old as its earliest time, and this one is past what a Core keeps for the chain.
