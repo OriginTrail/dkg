@@ -11,7 +11,7 @@ import {
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import { extractV10KCFromStore } from '@origintrail-official/dkg-random-sampling';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { EXACT_GRAPH_EXPORT_MAX_ROWS, OxigraphStore, StoreResponseTooLargeError, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE } from '@origintrail-official/dkg-core';
 import { reconcileContextGraph } from '../src/chain-reconciler.js';
@@ -399,6 +399,48 @@ describe('a published asset held only as an old share', () => {
     await expectLegacyCopy(target);
     await store.delete([pub]);
     await expectMissing(target);
+  });
+
+  it('retains a full page of public data beside private metadata and detects a lost row', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const privateRoot = new Uint8Array(32).fill(29);
+    const data = contextGraphDataUri(CG);
+    const rows = Array.from({ length: EXACT_GRAPH_EXPORT_MAX_ROWS }, (_, i) =>
+      ({ ...ROWS[0]!, graph: data, object: `"v${i}"` }));
+    chain.root = computeFlatKCRootV10(rows, [privateRoot]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+      { subject: UAL + '/2', predicate: DKG + 'partOf', object: UAL, graph },
+      { subject: UAL + '/2', predicate: DKG + 'rootEntity', object: ROWS[1]!.subject, graph },
+      { subject: UAL + '/2', predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(privateRoot)}"`, graph },
+      ...rows,
+    ]);
+    const target = handler();
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    await store.delete([rows[0]!]);
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+  }, 30_000);
+
+  it.each(['rows', 'response'])('requests recovery on deterministic private snapshot overflow (%s)', async mode => {
+    const graph = contextGraphMetaUri(CG);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${'ab'.repeat(32)}"`, graph },
+    ]);
+    const query = store.query.bind(store);
+    const overflow = vi.fn();
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      if (opts?.source !== 'agent.finalization.legacyPrivateMembers') return query(sparql, opts);
+      const limit = Number(/LIMIT (\d+)\s*$/.exec(sparql)?.[1]);
+      overflow(limit);
+      if (mode === 'response') throw new StoreResponseTooLargeError(1024, 1025);
+      return { type: 'bindings', bindings: Array.from({ length: limit }, () => ({ root: ROWS[0]!.subject })) };
+    });
+    await expectMissing(handler());
+    expect(overflow.mock.calls).toEqual([[2 * EXACT_GRAPH_EXPORT_MAX_ROWS + 1], [2 * EXACT_GRAPH_EXPORT_MAX_ROWS + 1]]);
   });
 
   it('retries a private snapshot without a local anchor and settles only against the chain', async () => {

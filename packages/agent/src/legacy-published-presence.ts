@@ -8,10 +8,13 @@ import { ethers } from 'ethers';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import {
-  EXACT_GRAPH_EXPORT_MAX_ROWS, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, type Quad, type TripleStore,
+  EXACT_GRAPH_EXPORT_MAX_ROWS, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, isStoreResponseTooLargeError, type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
 
 const DKG = 'http://dkg.io/ontology/';
+// The snapshot also includes commitments, member links and the stored anchor.
+// Allow another bounded set of rows for those, with the same byte ceiling.
+const MEMBER_SNAPSHOT_MAX_ROWS = 2 * EXACT_GRAPH_EXPORT_MAX_ROWS;
 /** A statement added by the local node is not evidence of an asset payload. */
 export function publishedContentFilter(predicate: `?${string}`): string {
   return `FILTER(${predicate} NOT IN (<${TRUST_LEVEL_PREDICATE}>,
@@ -145,11 +148,16 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
         }
         UNION ${commitments}
         UNION ${anchor}
-      } LIMIT ${EXACT_GRAPH_EXPORT_MAX_ROWS + 1}`, {
+      } LIMIT ${MEMBER_SNAPSHOT_MAX_ROWS + 1}`, {
         source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
+      }).catch(error => {
+        if (isStoreResponseTooLargeError(error)) return null;
+        throw error;
       });
-      if (snapshot.type !== 'bindings') return { status: 'unknown' };
-      const verified = verifyPrivateMembers(snapshot.bindings, asset.merkleRoot);
+      // Repeating an oversized read can never settle the ordinal. Let
+      // normal verified recovery handle it, without trusting partial data.
+      if (snapshot && snapshot.type !== 'bindings') return { status: 'unknown' };
+      const verified = snapshot ? verifyPrivateMembers(snapshot.bindings, asset.merkleRoot) : false;
       if (verified === undefined) return { status: 'unknown' };
       complete = verified;
     }
@@ -164,14 +172,15 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
 
 /** A UAL-level private root is unambiguous only for a single member. */
 function verifyPrivateMembers(rows: readonly Record<string, string>[], expected?: Uint8Array): boolean | undefined {
-  if (!rows.length || rows.length > EXACT_GRAPH_EXPORT_MAX_ROWS) return;
+  if (!rows.length) return;
+  if (rows.length > MEMBER_SNAPSHOT_MAX_ROWS) return false;
   const members = new Set<string>(), published = new Set<string>(), paired = new Set<string>();
   const privateRoots = new Set<string>(), anchors = new Set<string>();
   const quads: Quad[] = [];
   let bytes = 0;
   for (const row of rows) {
     for (const term of Object.values(row)) bytes += Buffer.byteLength(term);
-    if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return;
+    if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return false;
     if (row.root) {
       members.add(row.root);
       if (row.p && row.o) {
