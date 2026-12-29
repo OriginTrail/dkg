@@ -687,10 +687,11 @@ describe('the Marketplace Context Graph at boot', () => {
     confirmedBefore = false;
     for (const isRecorded of [true, false]) {
       [state, steps.length] = ['promoted', 0];
+      node.settleOpenPublish.mockClear();
       node.settleOpenPublish.mockImplementationOnce(async () => { state = 'published'; return isRecorded; });
       expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
       expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
-      expect(node.settleOpenPublish).toHaveBeenLastCalledWith('did:dkg:test/offer-a');
+      expect(node.settleOpenPublish.mock.calls).toEqual([['did:dkg:test/offer-a']]);
     }
     // Still open: the offer keeps its content, also when that is a renewal of a published version.
     steps.length = 0;
