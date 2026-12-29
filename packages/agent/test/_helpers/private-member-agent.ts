@@ -16,9 +16,9 @@ const ROSTER_VERSION = 'https://dkg.network/ontology#rfc64RosterVersion';
 /**
  * A started agent whose owner approved it for a private graph that is not
  * registered on chain, with the graph's definition stored. Only the chain is
- * scripted: it knows no such name.
+ * scripted: it knows no such name, unless `chain` answers for it.
  */
-export async function startPrivateMember(harness: ReturnType<typeof createRfc64RolloutAgentHarness>) {
+export async function startPrivateMember(harness: ReturnType<typeof createRfc64RolloutAgentHarness>, chain: object = {}) {
   const lookups = vi.fn(async () => new Map());
   const agent = await harness.startAgent({
     name: 'private-member',
@@ -31,7 +31,7 @@ export async function startPrivateMember(harness: ReturnType<typeof createRfc64R
           whenIdle: async () => undefined,
           readContextGraphAuthorityIndexRevisions: async () => new Map(),
         },
-      }),
+      }, chain),
     },
   });
   const member = (await agent.registerAgent('member', {
