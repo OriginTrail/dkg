@@ -42,9 +42,9 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   // Insert from right to left so each coordinate still names the raw token.
   let rewritten = source;
   for (const index of projections.reverse()) {
-    const select = tokens[index]!, next = tokens[index + 1];
-    if (next?.kind === 'word' && next.upper === 'DISTINCT') continue;
-    const end = next?.kind === 'word' && next.upper === 'REDUCED' ? next.end : select.end;
+    const select = tokens[index]!, projection = selects.get(index)!;
+    if (projection.distinct) continue;
+    const end = tokens[projection.start - 1]!.end;
     rewritten = rewritten.slice(0, select.end) + ' DISTINCT ' + rewritten.slice(end);
   }
   return rewritten === source ? scope : transitionGraphScope(scope, rewritten);
@@ -73,27 +73,31 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     return text + source.slice(cursor, to);
   }
 
-  for (const [index, { end, sliced }] of selects.reverse()) {
+  for (const [index, { end, sliced, start, wildcard: star, values }] of selects.reverse()) {
     const { where } = readSparqlQueryBoundaries(scope.prepared, scope.structure, {
       operationTokenIndex: index, endTokenIndex: end,
     });
     if (!where) continue;
-    const start = index + (isSparqlKeyword(tokens, index + 1, 'DISTINCT')
-      || isSparqlKeyword(tokens, index + 1, 'REDUCED') ? 2 : 1);
     const first = tokens[start]!;
-    const star = first.kind === 'symbol' && first.logicalValue === '*';
     const from = tokens[index]!.start, to = tokens[end]!.start;
-    const names = variablesInRange(scope.prepared,
-      star ? where.openingTokenIndex : start, star ? end : where.openingTokenIndex,
-    ).map(variable => variable.source);
+    // Only named outputs participate in a replay join. Inputs to an
+    // expression such as STR(?s) AS ?key are private to that projection.
+    const names = star
+      ? variablesInRange(scope.prepared, where.openingTokenIndex, end).map(variable => variable.source)
+      : tokens.slice(start, where.openingTokenIndex).flatMap((t, offset) => {
+        if (t.kind !== 'variable') return [];
+        const i = start + offset;
+        return scope.structure.parentheses.depthBefore[i] === scope.structure.parentheses.depthBefore[index]
+          || isSparqlKeyword(tokens, i - 1, 'AS') ? [t.raw] : [];
+      });
     const head = source.slice(from, first.start);
     const projection = star ? names.join(' ') + ' ' : '';
     const rest = star ? first.end : first.start;
     const body = render(rest, to);
-    // Never repeat a computed projection or a non-deterministic expression.
-    const computed = tokens.slice(start, where.openingTokenIndex).some(t => t.kind === 'symbol' && t.logicalValue === '(');
-    const volatile = tokens.slice(start, end).some(t => t.kind === 'word' && ['RAND', 'UUID', 'STRUUID', 'BNODE'].includes(t.upper));
-    if (!sliced || computed || volatile) {
+    // Do not generate a second UUID, blank node or random value on replay.
+    const volatile = tokens.slice(start, where.closingTokenIndex).some(t =>
+      t.kind === 'word' && ['RAND', 'UUID', 'STRUUID', 'BNODE'].includes(t.upper));
+    if (!sliced || volatile || !names.length) {
       edits.push({ from, to, text: `${head}${graph} ${projection}${body}` });
       continue;
     }
@@ -101,8 +105,13 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     // binding by matching the same terms AND the same boundness. Otherwise
     // an unbound winner would also match a losing bound row.
     const flags = names.map(name => `(BOUND(${name}) AS ${allocate('__dkgBound')})`).join(' ');
-    const winner = `${head}${flags} ${projection}${body}`;
-    const replay = `${head}${graph} ${flags} ${projection}${replaySource(rest, tokens[where.closingTokenIndex]!.end)}`;
+    const outputs = names.join(' ');
+    const winner = `SELECT ${outputs} ${flags} WHERE { { ${head}${projection}${body} } }`;
+    const trailing = values === undefined ? '' : source.slice(tokens[values]!.start, to);
+    const matches = replaySource(rest, tokens[where.closingTokenIndex]!.end);
+    const replay = `SELECT ${graph} ${outputs} ${flags} WHERE {
+      { ${head}${graph} ${projection}${matches} ${trailing} }
+    }`;
     edits.push({ from, to, text: `{ ${winner} } { ${replay} }` });
   }
   return render(openEnd, close);

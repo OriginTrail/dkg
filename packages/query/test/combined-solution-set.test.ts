@@ -53,6 +53,10 @@ const data: Quad[] = [
   quad('urn:a', NAME, '"published"', uri(PROJECTED)),
   quad('urn:b', NAME, '"published"', `${uri(PROJECTED)}/_shared_memory/a/1`),
   quad('urn:c', NAME, '"shared"', `${uri(PROJECTED)}/_shared_memory/a/1`),
+  // One projected subject is present in both layers, only one qualifies.
+  quad('urn:both', VIA, '"published"', uri(PROJECTED)),
+  quad('urn:both', VIA, '"shared"', `${uri(PROJECTED)}/_shared_memory/a/1`),
+  quad('urn:both', NOTE, '"sibling"', `${uri(PROJECTED)}/_shared_memory/a/1`),
   // More published than shared.
   ...Array.from({ length: 12 }, (_, n) => quad(`urn:busy:${n}`, NAME, '"published"', uri(BUSY))),
   quad('urn:busy:shared', NAME, '"shared"', `${uri(BUSY)}/_shared_memory/a/1`),
@@ -230,6 +234,35 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       ORDER BY ?s LIMIT 1`;
     expect(await rows(single, { contextGraphId: ONLY_SHARED })).toEqual([{ s: 'urn:s:0' }]);
     expect(await rows(single.replace('$s', String.raw`?\u0073`))).toEqual([{ s: 'urn:item:a' }]);
+  });
+
+  it('slices computed aliases before restoring their matching graphs', async () => {
+    const text = `SELECT ?key WHERE {
+      { SELECT (STR(?s) AS ?key) WHERE { ?s <${NAME}> ?n } ORDER BY ?s LIMIT 1 OFFSET 5 }
+      { SELECT ?key WHERE { ?t <${KIND}> ?kind BIND(STR(?t) AS ?key) } }
+    } ORDER BY ?key`;
+    expect(await rows(text)).toEqual([{ key: 'urn:item:f' }]);
+  });
+
+  it('retains trailing VALUES when matching the graph of a winning page', async () => {
+    const text = `SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${VIA}> ?v } ORDER BY ?s LIMIT 1 VALUES ?v { "published" } }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?b } }
+    } ORDER BY ?s`;
+    const scope = { contextGraphId: PROJECTED };
+    expect(await rows(text, scope)).toEqual([]);
+    expect(await rows(text.replace('"published"', '"shared"'), scope)).toEqual([{ s: 'urn:both' }]);
+  });
+
+  it.each(['(UUID() AS ?id)', '?id'])('keeps a volatile projection bound across sibling joins (%s)', async projection => {
+    const bind = projection === '?id' ? 'BIND(UUID() AS ?id)' : '';
+    const text = `SELECT ?s ?id WHERE {
+      { SELECT ?s ${projection} WHERE { ?s <${NAME}> ?n ${bind} } ORDER BY ?s LIMIT 1 OFFSET 0 }
+      { SELECT ?s WHERE { ?s <${NOTE}> ?v } }
+    } ORDER BY ?s`;
+    expect(await rows(text)).toEqual([]);
+    expect(await rows(text.replace('OFFSET 0', 'OFFSET 1')))
+      .toEqual([{ s: 'urn:item:b', id: expect.stringMatching(/^urn:uuid:/) }]);
   });
 
   it('constructs only the requested page over the two layers', async () => {

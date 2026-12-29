@@ -200,17 +200,20 @@ interface ProjectedGraphPattern {
   readonly emptyProjection?: string;
 }
 
+function groupGraphAlternatives(scope: PreparedGraphScope, inner: string): string {
+  return scope.where?.hasUnion ? `{ ${inner} }` : inner;
+}
+
 function wrapWithProjectedGraphSubselect(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
   buildPattern: (inner: string, graphs: readonly string[]) => ProjectedGraphPattern | null,
-  renderInner?: () => string | undefined,
 ): GraphScopeRewriteResult {
   if (scope.hasGraphClause) return ready(transitionGraphScope(scope, scope.source));
   if (graphUris.length === 0) return ready(transitionGraphScope(scope, scope.source));
   if (!scope.where) return unsupported('missing-where');
 
-  const { openEnd, close, hasUnion } = scope.where;
+  const { openEnd, close } = scope.where;
   const inner = scope.source.slice(openEnd, close);
   const graphs = [...new Set(graphUris)];
   if (graphs.length === 1) {
@@ -219,9 +222,7 @@ function wrapWithProjectedGraphSubselect(
       `${scope.source.slice(0, openEnd)} GRAPH <${assertSafeIri(graphs[0])}> { ${inner} } ${scope.source.slice(close)}`,
     ));
   }
-  const body = renderInner ? renderInner() : inner;
-  if (body === undefined) return unsupported('strategy-rejected');
-  const built = buildPattern(hasUnion ? `{ ${body} }` : body, graphs);
+  const built = buildPattern(groupGraphAlternatives(scope, inner), graphs);
   if (!built) return unsupported('strategy-rejected');
   const { pattern, distinct, hidden = [], emptyProjection } = built;
 
@@ -313,10 +314,10 @@ export function rewriteGraphSet(
     }
     if (policy === 'distinct-values-union' && hasNestedSelect(scope)) {
       const graph = allocate('__dkgJoinGraph');
-      strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(
-        input, graphs, inner => ({ pattern: access.candidate(inner, graph) }),
-        () => localSubqueryPattern(input, graph, allocate),
-      ));
+      strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, () => {
+        const inner = localSubqueryPattern(input, graph, allocate);
+        return inner === undefined ? null : { pattern: access.candidate(groupGraphAlternatives(input, inner), graph) };
+      }));
     }
     let last = unsupported('strategy-rejected');
     for (const strategy of strategies) {

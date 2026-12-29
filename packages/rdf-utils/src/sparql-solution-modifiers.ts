@@ -1,4 +1,4 @@
-import { isSparqlWordPayload, type ValidPreparedSparql } from './sparql-lexical-scanner.js';
+import { isSparqlKeyword, isSparqlWordPayload, type ValidPreparedSparql } from './sparql-lexical-scanner.js';
 import type { PreparedSparqlQuery } from './sparql-query.js';
 import type { SparqlStructure } from './sparql-structure.js';
 
@@ -21,7 +21,9 @@ function solutionModifierAt({ tokens }: ValidPreparedSparql, index: number) {
  * coordinates stay in the original source, including for nested pages. */
 export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQuery) {
   const owners = new Map<number, number>();
-  const selects = new Map<number, { end: number; sliced: boolean }>();
+  const selects = new Map<number, {
+    end: number; sliced: boolean; start: number; distinct: boolean; wildcard: boolean; values?: number;
+  }>();
   let modified = false;
   for (const [index, token] of prepared.tokens.entries()) {
     const depth = structure.braces.depthBefore[index]!;
@@ -30,13 +32,18 @@ export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQu
       const end = depth ? structure.braces.matchingTokenIndexes[index - 1] : prepared.tokens.length;
       if (end !== undefined && end > index) {
         owners.set(depth, index);
-        selects.set(index, { end, sliced: false });
+        const distinct = isSparqlKeyword(prepared.tokens, index + 1, 'DISTINCT');
+        const start = index + (distinct || isSparqlKeyword(prepared.tokens, index + 1, 'REDUCED') ? 2 : 1);
+        const first = prepared.tokens[start];
+        const wildcard = first?.kind === 'symbol' && first.logicalValue === '*';
+        selects.set(index, { end, sliced: false, start, distinct, wildcard });
       }
     }
+    const owner = owners.get(depth);
+    if (owner !== undefined && isSparqlKeyword(prepared.tokens, index, 'VALUES')) selects.get(owner)!.values = index;
     const modifier = solutionModifierAt(prepared, index);
     if (!modifier) continue;
     modified = true;
-    const owner = owners.get(depth);
     if (owner !== undefined && modifier !== 'ORDER BY') selects.get(owner)!.sliced = true;
   }
   return { modified, selects };
