@@ -87,7 +87,7 @@ interface Runtime {
   }>;
   /** By asset: its last confirmed direct update. `late`: it was recorded after its call had ended without a result. */
   readonly lastDirect: Map<string, { readonly request: DirectUpdateRequest; readonly publish: OnChainPublishResult; readonly atMs: number; readonly late: boolean }>;
-  /** The kept transactions that new content no longer waits for, by {@link openKeyOf}, by the last answer of the chain. */
+  /** The kept transactions that new content no longer waits for, by {@link openKeyOf}, by the last answer of the chain. One that is over stays, see {@link noteState}. */
   readonly released: Map<string, ReleasedState>;
   storeIsEmpty: boolean;
   settling: boolean;
@@ -203,8 +203,8 @@ export async function readOtherPublishes(
  * content still waits for. One that the chain wasn't asked about yet, or that is confirmed and not recorded, counts for
  * as long as a pending one can, and then only while the private part of what it published is missing here: once the
  * asset is recorded, {@link assertPrivatePartIsHere} no longer finds that out. So then `chainSays` is also asked again
- * about one that new content no longer waits for, unless a newer version has replaced it. Reads only, also under the
- * asset's lock. `whenRunning` is called while the publish that runs cannot end yet.
+ * about one that new content no longer waits for, unless a newer version has replaced it. Only its answer writes, and
+ * that comes without the asset's lock. `whenRunning` is called while the publish that runs cannot end yet.
  */
 export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean> {
   const { released, running } = runtimeOf(agent);
@@ -218,9 +218,11 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     if (!released.has(key) && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
     if (released.get(key) === 'replaced' || await isPrivatePartHere(agent, record.request)) continue;
     if (!released.has(key)) return true;
-    if (!await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) continue;
-    await noteState(agent.store, runtimeOf(agent), record, 'retry'); // Not over after all.
-    return true;
+    if (await chainSays(record.txHash, async signal => {
+      const isMined = await canBeMinedByNow(agent['chain'], record.txHash, signal);
+      if (isMined && !signal.aborted) await noteState(agent.store, runtimeOf(agent), record, 'retry'); // Its clean-up may have deleted it.
+      return isMined;
+    })) return true;
   }
   return false;
 }
@@ -500,7 +502,7 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
     const records = await readRecords(agent.store);
     if (records.length > 0) runtime.storeIsEmpty = false;
     const kept = new Set(records.map(openKeyOf));
-    for (const key of runtime.released.keys()) if (!kept.has(key)) runtime.released.delete(key);
+    for (const [key, state] of runtime.released) if (!kept.has(key) && !isOver(state)) runtime.released.delete(key);
     // One that is over and still here had its clean-up fail or wait: it takes no turn from one that is open.
     const waits = (record: UnconfirmedPublish) => Number(isOver(runtime.released.get(openKeyOf(record))));
     const due = records.reverse()

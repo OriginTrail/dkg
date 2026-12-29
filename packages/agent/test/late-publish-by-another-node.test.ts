@@ -14,7 +14,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { readRecords } from '../src/internal/unconfirmed-publish-records.js';
-import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { hasOpenPublish, isPublishOpen, settleBeforeReplacing, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 import { timerTurn } from './_helpers/timer-turn.js';
 import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
@@ -397,6 +397,56 @@ describe('a version that another node publishes while this node waits for its ow
       await tenTurns();
       await node.agent['workLifetime'].drain();
       await expectRecorded(node, sealed);
+    });
+
+    it.each([
+      ['a sync', 'confirmed'], ['a sync', 'pending-mempool'], ['new content', 'confirmed'], ['new content', 'pending-mempool'],
+    ] as const)(
+      'keeps the transaction that no node has known for a week, when %s hears of it only after a turn of the timer has found it deleted: %s', async (who, status) => {
+        const { sealed, confirmed, ...node } = await letGo('it stays open');
+        later(8 * 24 * 60 * MINUTE);
+        chain.answers.set(txHash, { status: 'not-found' });
+        const { promise: isLookedAt, resolve: cleanUp } = Promise.withResolvers<boolean>();
+        vi.spyOn(node.agent, 'recordVersionConfirmed').mockReturnValueOnce(isLookedAt);
+        const tenTurns = async () => { for (let turn = 0; turn < 10; turn++) await settleUnconfirmedPublishes(node.agent); };
+        await tenTurns();
+
+        const { promise: mayAnswer, resolve: answer } = Promise.withResolvers<void>();
+        const resolve = chain.resolvePublishTransaction!.bind(chain);
+        const asked = vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(async (...args) => {
+          await mayAnswer;
+          return resolve(...args);
+        });
+        const found = who === 'a sync' ? reconcile(node, sealed) : settleBeforeReplacing(node.agent, sealed.kaUal).catch(() => undefined);
+        await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+        cleanUp(true);
+        await vi.waitFor(async () => expect(await records()).toEqual([]));
+        await tenTurns();
+        chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
+        answer();
+        await found;
+        await node.agent['workLifetime'].drain();
+        expect(await records()).toHaveLength(1);
+
+        chain.answers.set(txHash, confirmed);
+        await setPrivatePart('hidden');
+        await tenTurns();
+        await node.agent['workLifetime'].drain();
+        await expectRecorded(node, sealed);
+      });
+
+    it('takes no answer about a transaction that is over from a chain adapter that goes on after the question has ended', async () => {
+      const { sealed, confirmed, ...node } = await letGo('it stays open');
+      later(8 * 24 * 60 * MINUTE);
+      chain.answers.set(txHash, { status: 'not-found' });
+      vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue(false);
+      for (let turn = 0; turn < 10; turn++) await timerTurn(node.agent);
+      chain.answers.set(txHash, confirmed);
+      const ask = (signal: AbortSignal) => isPublishOpen(node.agent, sealed.kaUal, vi.fn(), (_, question) => question(signal));
+      await ask(AbortSignal.abort());
+      expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(false);
+      await ask(new AbortController().signal);
+      expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(true);
     });
 
     it('is recorded, and nothing kept, when the transaction that no node has known for a week is mined before its clean-up succeeds', async () => {
