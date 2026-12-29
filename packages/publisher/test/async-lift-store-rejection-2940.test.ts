@@ -614,6 +614,7 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
       'records %s from validated after a clean rollback, and tries the same job again',
       async (_label, make) => {
         let flushes = 0;
+        let sends = 0;
         (h.store as unknown as FlushableStore).flush = async () => {
           flushes += 1;
           if (flushes === 1) throw make();
@@ -627,7 +628,9 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
               } catch (hookError) {
                 throw adapterRewrap(hookError);
               }
-              throw new Error('unreachable: send after a failed write-ahead');
+              sends += 1;
+              const result = confirmedPublishResult();
+              return { ...result, onChainResult: { ...result.onChainResult, txHash: TX_HASH } };
             },
           },
         });
@@ -641,6 +644,14 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
         expect(scheduledDelay(failed)).toBe(100);
         // Rolled back: no phantom broadcast record, so no evidence and no hold.
         expect((await publisher.getStatus(jobId))?.broadcast).toBeUndefined();
+        expect(sends).toBe(0);
+
+        h.advance(100);
+        const finalized = await publisher.processNext('wallet-2');
+
+        expect(finalized).toMatchObject({ jobId, status: 'finalized', broadcast: { txHash: TX_HASH }, retries: { retryCount: 1 } });
+        expect(flushes).toBe(2);
+        expect(sends).toBe(1);
       },
     );
   });
