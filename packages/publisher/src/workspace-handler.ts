@@ -1510,9 +1510,6 @@ export class SharedMemoryHandler {
         // Validated as received; record and persist it in the form the store
         // returns it in.
         const normalized = acceptIncomingPublicQuads(quads).map((q) => ({ ...q, graph: swmGraph }));
-        const publicDigest = workspacePublicQuadsDigest(
-          normalized.map((quad) => ({ ...quad, graph: '' })),
-        );
         const operationTimestamp = new Date(Number(timestampMs));
         if (Number.isNaN(operationTimestamp.getTime())) {
           const reason = `invalid timestampMs ${String(timestampMs)}`;
@@ -1584,6 +1581,7 @@ export class SharedMemoryHandler {
             return rejectWithinLocks('validation', reason);
           }
           if (incomingVersion === currentVersion) {
+            const publicDigest = workspacePublicQuadsDigest(normalized, currentHead.publicQuadsDigest);
             const sameAssertion =
               workspaceHeadIncludesShareOperationId(currentHead, shareOperationId) &&
               currentHead.publisherPeerId === publisherPeerId &&

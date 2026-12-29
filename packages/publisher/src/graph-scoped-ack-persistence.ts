@@ -9,7 +9,7 @@ import { generateKnowledgeAssetShareMetadata } from './metadata.js';
 import { assertWritableQuadTerms } from './validation.js';
 import { storageAckOperationId, storageAckOwedCopiesByScopeQuery, STORAGE_ACK_LEDGER_PREDICATES, STORAGE_ACK_LEDGER_GRAPH, xsdDateTimeLiteral, storageAckLedgerRecordUpdate, storageAckLedgerEntryQuads, type StorageAckLedgerEntry } from './storage-ack-ledger.js';
 import { planStorageAckHeadPersistence, type StorageAckRequestContext } from './storage-ack-head-policy.js';
-import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
+import { workspacePublicQuadsDigest, workspacePublicQuadsDigestAsStored } from './workspace-public-quads-digest.js';
 import { storeKnowledgeAssetWorkspaceHead, tryResolveKnowledgeAssetWorkspaceHead, type KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 
 /** The verified graph envelope stored by a core before it signs. */
@@ -25,7 +25,9 @@ export type GraphScopedAckCopy = {
 
 export type AckCopyHeadVerdict =
   | { readonly kind: 'decline'; readonly decline: Uint8Array }
-  | { readonly kind: 'replace-head' | 'preserve-head'; readonly supersede: readonly string[] };
+  | { readonly kind: 'replace-head' | 'preserve-head'; readonly supersede: readonly string[];
+    /** The digest as the kept head has it: the head may name this copy's operation as well. */
+    readonly keptDigest?: string };
 
 export interface GraphScopedACKPersistenceRequest {
   cgId: string;
@@ -105,6 +107,8 @@ export function assertPersistQuadTermsSafe(quads: Quad[]): void {
     }
   }
 }
+
+const PUBLIC_QUADS_DIGEST = 'http://dkg.io/ontology/publicQuadsDigest';
 
 type PreparedGraphCopy = {
   request: GraphScopedACKPersistenceRequest;
@@ -213,7 +217,7 @@ export class GraphScopedACKPersistence {
     if (!operationSubject) throw new Error('StorageACK: graph-scoped workspace metadata is empty');
     metadata.push({
       subject: operationSubject,
-      predicate: 'http://dkg.io/ontology/publicQuadsDigest',
+      predicate: PUBLIC_QUADS_DIGEST,
       object: `"${publicDigest}"`,
       graph: metaGraph,
     });
@@ -237,6 +241,7 @@ export class GraphScopedACKPersistence {
         scope: request.graphPublish.scope,
         subGraphName: request.graphPublish.subGraphName,
         publicDigest: copy.publicDigest,
+        publicQuads: copy.normalized,
         publicTripleCount: copy.normalized.length,
         privateTripleCount: request.graphPublish.privateTripleCount,
         privateMerkleRoot: copy.incomingPrivateRoot,
@@ -297,7 +302,8 @@ export class GraphScopedACKPersistence {
       (options) => deleteByPatternWithoutCount(store,
         { graph: metaGraph, subject: operationSubject }, options));
     await commit.write('storage-ack.persistGraphScoped.insertOperationMeta',
-      (options) => store.insert(metadata, options));
+      (options) => store.insert(metadata.map((row) => (verdict.keptDigest && row.predicate === PUBLIC_QUADS_DIGEST
+        ? { ...row, object: `"${verdict.keptDigest}"` } : row)), options));
     if (verdict.kind === 'replace-head') {
       await commit.write('storage-ack.persistGraphScoped.workspaceHead',
         (options) => storeKnowledgeAssetWorkspaceHead({
@@ -454,6 +460,7 @@ export class GraphScopedACKPersistence {
     scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
     subGraphName?: string;
     publicDigest: string;
+    publicQuads: readonly Quad[];
     publicTripleCount: number;
     privateTripleCount: number;
     privateMerkleRoot?: string;
@@ -483,20 +490,21 @@ export class GraphScopedACKPersistence {
       };
     }
     const head = resolution.status === 'resolved' ? resolution.head : undefined;
+    const publicDigest = workspacePublicQuadsDigestAsStored(input.publicQuads, input.publicDigest, head?.publicQuadsDigest);
     const policy = planStorageAckHeadPersistence({
       context: input.context,
       head,
       kaUal: input.scope.ual,
       assertionVersion: input.scope.assertionVersion,
       publisherPeerId: input.publisherPeerId,
-      publicDigest: input.publicDigest,
+      publicDigest,
       publicTripleCount: input.publicTripleCount,
       privateTripleCount: input.privateTripleCount,
       privateMerkleRoot: input.privateMerkleRoot,
     });
     if (policy.kind === 'decline-stale-local-head') return this.declineStaleLocalHead(input.cgId);
     if (policy.kind === 'preserve-head' || policy.kind === 'replace-head') {
-      return { kind: policy.kind, supersede: [] };
+      return { kind: policy.kind, supersede: [], ...(policy.kind === 'preserve-head' && { keptDigest: publicDigest }) };
     }
     if (!head) throw new Error('StorageACK head policy requested conflict check without a head');
     const incomingVersion = BigInt(input.scope.assertionVersion);

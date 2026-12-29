@@ -1,5 +1,7 @@
 import { observeSnapshot, type SnapshotValidationEvidence } from './workspace-snapshot-validation.js';
 import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
+import { workspacePublicQuadsDigest } from './workspace-public-quads-digest.js';
+export { workspacePublicQuadsDigest } from './workspace-public-quads-digest.js';
 import { resolveSnapshotGarbageCollectionConfig, SnapshotWriteCollections, SNAPSHOT_GC_RESERVE_ROUND_MS, type SnapshotReserveRound, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
 import { InvalidWorkspaceSnapshotError, WorkspaceSnapshotIntegrityError, parseSnapshotJson } from './workspace-snapshot-error.js';
 import { FinalizedSnapshotCollector, SNAPSHOT_RETIREMENT_PATTERN } from './finalized-snapshot-collector.js';
@@ -357,7 +359,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         if (source === null) { this.validationCache.delete(hash); return false; }
         const observed = await observeSnapshot(source, this.validationCache.get(hash), raw => {
           const quads = this.parseSnapshot(source, ref, raw);
-          return quads && { count: quads.length, digest: workspacePublicQuadsDigest(quads) };
+          return quads && { count: quads.length, digest: workspacePublicQuadsDigest(quads, expectedDigest) };
         });
         if (!observed) { this.validationCache.delete(hash); return false; }
         this.validationCache.set(hash, observed);
@@ -897,20 +899,6 @@ function decodeSnapshotPageIndexRecord(
 
 export function serializeWorkspacePublicSnapshotQuads(quads: readonly Quad[]): string {
   return serializeWorkspacePublicSnapshotWithIndex(quads).payload;
-}
-
-export function workspacePublicQuadsDigest(quads: readonly Quad[]): string {
-  const canonical = quads
-    .map((quad) => JSON.stringify([quad.subject, quad.predicate, quad.object, '']))
-    .sort((a, b) => a.localeCompare(b));
-  const hash = createHash('sha256');
-  hash.update('[');
-  canonical.forEach((row, index) => {
-    if (index > 0) hash.update(',');
-    hash.update(row);
-  });
-  hash.update(']');
-  return `sha256:${hash.digest('hex')}`;
 }
 
 function quadToNQuad(quad: Quad): string {

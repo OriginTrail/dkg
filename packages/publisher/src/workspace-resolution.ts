@@ -1127,7 +1127,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
   }
   if (
     quads.length !== expectedCount ||
-    workspacePublicQuadsDigest(quads) !== expectedDigest
+    workspacePublicQuadsDigest(quads, expectedDigest) !== expectedDigest
   ) {
     throw new WorkspaceSnapshotIntegrityError(
       `Immutable graph-scoped public snapshot is missing or corrupt for ` +
@@ -1516,7 +1516,7 @@ async function resolveCompactWorkspaceOperationPublicQuads(params: {
       missingRoots.push(root);
       continue;
     }
-    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads);
+    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads, expectedDigest);
     if (snapshotDigest !== expectedDigest || snapshotQuads.length !== expectedCount) {
       staleRoots.push(root);
       continue;

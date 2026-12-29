@@ -139,6 +139,6 @@ export async function graphHoldsContent(store: TripleStore, graph: string, head:
     { priority: 'background', source: 'agent.sharedMemorySync.storedHeadProof.readGraph' },
   );
   if (content.type !== 'quads' || content.quads.length !== head.publicTripleCount) return false;
-  const digest = workspacePublicQuadsDigest(content.quads.map((quad) => ({ ...quad, graph: '' })));
-  return digest === head.publicQuadsDigest.toLowerCase();
+  const expected = head.publicQuadsDigest.toLowerCase();
+  return workspacePublicQuadsDigest(content.quads, expected) === expected;
 }
