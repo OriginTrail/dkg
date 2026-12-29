@@ -467,12 +467,13 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
 
       // An earlier step took the asset as here: this round, or one before it, which can also have left it out. Nothing is
       // written for one that is not. The head tells of most, but a publication can clear the content and leave the head.
-      // One without a head and without a publication is taken as it was found: its rows are still to be written.
+      // Without a head as well: the clean-up can have removed the asset since. Content that is still here gets its rows.
       if (asset.kind !== 'replace'
         && (storedHead.published?.version === BigInt(descriptor.assertionVersion)
-          || (storedHead.version !== null && storedHead.shareOperationId !== descriptor.shareOperationId))
+          || storedHead.shareOperationId !== descriptor.shareOperationId)
         && !await ports.snapshotMaterializer.isGraphAssetMaterialized(descriptor)) {
-        return storedHead.published && await ports.snapshotMaterializer.isPublishedContent(storedHead, descriptor) ? publishedHere() : left();
+        return storedHead.published && await ports.snapshotMaterializer.isPublishedContent(storedHead, descriptor) ? publishedHere()
+          : { ...left(), withholdRows: descriptor.metadataQuads };
       }
 
       if (asset.kind === 'replace') {
