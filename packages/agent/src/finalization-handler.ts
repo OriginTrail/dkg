@@ -2534,8 +2534,8 @@ export class FinalizationHandler {
    *     `confirmed-vm`, unless an orphaned SWM twin is left to retire;
    *  4. graph-scoped metadata without a head or confirmed copy, or rows in
    *     the KA's own share graph, which may be all there is of it;
-   *  5. the legacy confirmed marker, which that path answers
-   *     `already-confirmed` without reading the root;
+   *  5. a confirmed legacy marker and its published root subjects. Missing
+   *     subjects need recovery and inconclusive store reads need a retry;
    *  6. nothing else is searched, so everything left is `none`.
    *
    * `confirmed-vm` trusts the root the local copy was confirmed at; a newer

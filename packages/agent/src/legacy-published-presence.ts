@@ -7,8 +7,10 @@ import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 const DKG = 'http://dkg.io/ontology/';
 /** A statement added by the local node is not evidence of an asset payload. */
-export const PUBLISHED_CONTENT_FILTER = `FILTER(?p NOT IN (<${TRUST_LEVEL_PREDICATE}>,
-  <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>))`;
+export function publishedContentFilter(predicate: `?${string}`): string {
+  return `FILTER(${predicate} NOT IN (<${TRUST_LEVEL_PREDICATE}>,
+    <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>))`;
+}
 type Presence = 'unmarked' | 'present' | 'missing' | 'unknown';
 
 export function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName }: {
@@ -45,7 +47,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
     }`);
     // Test membership and completeness in one store snapshot. During a
     // replacement the marker can survive deletion of the last entity link.
-    const payload = union(data, `?root ?p ?o ${PUBLISHED_CONTENT_FILTER}`);
+    const payload = union(data, `?root ?p ?o ${publishedContentFilter('?p')}`);
     const complete = await store.query(`ASK {
       FILTER EXISTS { ${links} }
       FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }

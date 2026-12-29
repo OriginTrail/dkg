@@ -97,7 +97,7 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
     expect(promoted).toEqual({ type: 'boolean', value: false });
   });
 
-  it('still answers already-confirmed from the historical confirmed marker', async () => {
+  it('requests recovery for a historical marker without published data and skips unrelated workspace rows', async () => {
     const store = new OxigraphStore();
     const chain = new MockChainAdapter();
     const fh = new FinalizationHandler(store, chain);
@@ -111,8 +111,12 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
     }]);
     const queries = recordQueries(store);
 
-    expect(await reconcileOne(chain, fh, 942n)).toBe('already-confirmed');
-    expect(queries.filter((sparql) => sparql.includes(ROOT_ENTITY_PRED))).toEqual([]);
+    expect(await reconcileOne(chain, fh, 942n)).toBe('no-swm');
+    const lookups = queries.filter(sparql => sparql.includes(ROOT_ENTITY_PRED));
+    expect(lookups).toHaveLength(1);
+    expect(lookups[0]).toContain(await ualFor(chain, 942n));
+    expect(lookups[0]).not.toContain(wsMetaGraph);
+    expect(lookups[0]).not.toContain(wsGraph);
   });
 
   it('classifies a KA as none when only historical workspace operations exist', async () => {
