@@ -3,10 +3,15 @@ import type { QueryResult } from '@origintrail-official/dkg-storage';
 import { promoteClaimRefusal } from '../src/assertion-promote-evidence.js';
 import { makePublisher, seedShared } from './_helpers/assertion-pull.js';
 
-const pauses = vi.hoisted(() => ({ ms: [] as number[] }));
+// A pause lasts until everything that doesn't wait for it has gone on.
+const pauses = vi.hoisted(() => ({ ms: [] as number[], running: false }));
 vi.mock('node:timers/promises', async original => ({
   ...await original<typeof import('node:timers/promises')>(),
-  setTimeout: async (ms: number) => { pauses.ms.push(ms); },
+  setTimeout: async (ms: number) => {
+    Object.assign(pauses, { ms: [...pauses.ms, ms], running: true });
+    await new Promise<void>(resolve => { setImmediate(resolve); });
+    pauses.running = false;
+  },
 }));
 
 type Claim = readonly [ids: QueryResult, intents: QueryResult];
@@ -15,9 +20,12 @@ const OPERATION = 'operation-1', INTENT = '{"version":1}';
 const ID_ROW = { id: JSON.stringify(OPERATION) }, INTENT_ROW = { intent: JSON.stringify(INTENT) };
 const COMPLETE: Claim = [rows(ID_ROW), rows(INTENT_ROW)];
 
-/** Gives one answer after the other. The last one stays. */
+/** Gives one answer after the other, and none before a pause is over. The last one stays. */
 function store(...answers: Claim[]) {
-  return vi.fn(async () => (answers.length > 1 ? answers.shift()! : answers[0]!));
+  return vi.fn(async () => {
+    expect(pauses.running).toBe(false);
+    return answers.length > 1 ? answers.shift()! : answers[0]!;
+  });
 }
 
 describe('reading back the claim of a share', () => {
@@ -60,7 +68,9 @@ describe('reading back the claim of a share', () => {
     ['another ID', [rows({ id: '"operation-2"' }), rows(INTENT_ROW)], 'conflicting', true],
     ['a second ID', [rows(ID_ROW, { id: '"operation-2"' }), rows(INTENT_ROW)], 'conflicting', true],
     ['another intent and no ID', [rows(), rows({ intent: '"{}"' })], 'conflicting', true],
+    ['a second intent', [rows(ID_ROW), rows(INTENT_ROW, { intent: '"{}"' })], 'conflicting', true],
     ['an ID that is no literal', [rows({ id: 'operation-1' }), rows(INTENT_ROW)], 'corrupt', false],
+    ['an intent that is no literal, and no ID', [rows(), rows({ intent: '{}' })], 'corrupt', false],
   ])('looks no further when it finds %s', async (_what, found, outcome, withdraw) => {
     const first = store(found, COMPLETE), second = store([rows(ID_ROW), rows({})], found, COMPLETE);
     expect(await promoteClaimRefusal(first, OPERATION, INTENT)).toMatchObject({ withdraw, error: { readback: { outcome } } });
