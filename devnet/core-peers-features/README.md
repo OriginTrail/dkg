@@ -13,7 +13,7 @@ End-to-end devnet gate for the chain-driven VM reconciliation effort
 | **D (fill-the-gap)** | That core, taken **offline during a publish**, still hosts the graph after its restart, still without a subscription, and fills its own gap from chain: a `core-fill` replication event newer than the restart, and the missed text in its verifiable-memory. |
 | **D (proof)** | The same core then proves that very asset on chain, in a proof period that began after the fill. The asset is about 64 KB, so that the contract draws it often. |
 | **C** | With the additive, unsigned `sinceBatchId` hint in place, a publish still reaches another core and an edge with its exact text. (Its responder/envelope behaviour is unit-pinned in `packages/agent/test/sync-{responder,envelope}-cursor.test.ts`; it has no active production caller yet, so it isn't independently triggerable on devnet.) |
-| **Shares** | An Edge shares into a sub-graph of a graph that all four Cores host, while Core 3 is stopped. Core 3 gets the share on a retry. It then refuses another value of the same version, as all Cores do, and still gets the next two shares directly, about as fast as the other three. |
+| **Shares** | An Edge shares into a sub-graph of a graph that all four Cores host, while Core 3 is stopped. Core 3 gets the share on a retry. Then it gets the next three directly, about as fast as the other three Cores: another value of the same asset and two new assets. On every Core the later value has taken the place of the first one. |
 
 The last one reads a share's arrival from the line that only the handler of a share
 sent straight to the node writes, so the author's catalog, a sync, the reconciler or a
