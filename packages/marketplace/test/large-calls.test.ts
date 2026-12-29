@@ -415,8 +415,14 @@ describe('a large call that goes wrong after it was signed', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
     try {
       let answer: GatewayAnswer | undefined;
+      const before = sent.length;
       const done = call(chat(textOf(900_000))).then((a) => { answer = a; });
-      for (let i = 0; i < 400 && !answer; i++) await vi.advanceTimersByTimeAsync(1_000);
+      // Time moves on only once the call is on its way, and leaves the disk its turns.
+      while (sent.length === before) await new Promise((resolve) => setImmediate(resolve));
+      while (!answer) {
+        await vi.advanceTimersByTimeAsync(1_000);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
       await done;
       expect(answer!.status).toBe(503);
     } finally {
