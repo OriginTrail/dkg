@@ -2,20 +2,20 @@
 //
 //   node scripts/lib/devnet-many-graphs.mjs <devnet directory> <graphs>
 //
-// It puts Multicall3 at its usual address, which the chains of our networks
-// have and a new Hardhat chain has not, and registers public graphs with names
-// nobody uses until the registry holds at least <graphs>. They come straight
-// from an account of their own, one transaction each: no node takes part, and
-// no node's wallet is touched. Prints the number of graphs in the registry.
-// Both stay on the chain, so this is for a network that nothing else uses after.
+// It puts Multicall3 at its usual address, if the devnet was started without it,
+// and registers public graphs with names nobody uses until the registry holds at
+// least <graphs>. They come straight from an account of their own, one
+// transaction each: no node takes part, and no node's wallet is touched. Prints
+// the number of graphs in the registry. Both stay on the chain, so this is for a
+// network that nothing else uses after.
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { devnetChain, placeMulticall3 } from './devnet-multicall3.mjs';
 import { startedDirectly } from './started-directly.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
-const MULTICALL3 = '0xcA11bde05977b3631167028862bE2a173976CA11';
 const ABI = [
   'function getContractAddress(string) view returns (address)',
   'function contextGraphStorage() view returns (address)',
@@ -25,15 +25,6 @@ const ABI = [
   'function approve(address, uint256) returns (bool)',
   'function createContextGraph(address[], uint256, uint8, uint8, address, uint256, bytes32) returns (uint256)',
 ];
-
-/** The contract's code, from the fixture that the unit tests of packages/chain use. */
-export async function multicall3Code() {
-  const source = await readFile(join(ROOT, 'packages/chain/test/fixtures/multicall3-runtime-code.ts'), 'utf8');
-  const pieces = /MULTICALL3_RUNTIME_CODE = \[([^\]]*)\]\.join\(''\)/.exec(source)?.[1].match(/(?<=')[0-9a-fx]+(?=')/g);
-  const code = pieces?.join('') ?? '';
-  if (!/^0x(?:[0-9a-f]{2})+$/.test(code)) throw new Error('the fixture multicall3-runtime-code.ts no longer has the code as a list of hex pieces');
-  return code;
-}
 
 /** Calls `register` until the registry's counter is at least `graphs`; gives the counter. */
 export async function registerUntil({ graphs, count, register }) {
@@ -53,16 +44,7 @@ async function main([devnetDir, wanted]) {
     throw new Error('usage: devnet-many-graphs.mjs <devnet directory> <graphs, 1 to 1000>');
   }
   const { ethers } = createRequire(join(ROOT, 'packages/evm-module/package.json'))('ethers');
-  const url = `http://127.0.0.1:${process.env.HARDHAT_PORT || 8545}`;
-  const rpc = async (method, ...params) => {
-    const response = await fetch(url, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(30_000),
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-    });
-    const { result, error } = await response.json();
-    if (error) throw new Error(`${method}: ${error.message}`);
-    return result;
-  };
+  const rpc = devnetChain();
   const contracts = new ethers.Interface(ABI);
   const read = async (to, view, ...args) =>
     contracts.decodeFunctionResult(view, await rpc('eth_call', { to, data: contracts.encodeFunctionData(view, args) }, 'latest'))[0];
@@ -78,10 +60,7 @@ async function main([devnetDir, wanted]) {
     throw new Error(`${name}: transaction ${hash} was not mined in 10s`);
   };
 
-  const code = await multicall3Code();
-  const there = await rpc('eth_getCode', MULTICALL3, 'latest');
-  if (there === '0x') await rpc('hardhat_setCode', MULTICALL3, code);
-  else if (there !== code) throw new Error(`the chain has another contract at ${MULTICALL3}`);
+  await placeMulticall3(rpc);
 
   const hub = (await readFile(join(devnetDir, 'hardhat/hub_address'), 'utf8')).trim();
   const contextGraphs = await read(hub, 'getContractAddress', 'ContextGraphs');

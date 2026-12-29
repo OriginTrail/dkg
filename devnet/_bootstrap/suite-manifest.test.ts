@@ -102,6 +102,21 @@ describe('devnet suite manifest (suites.json) — drift guard', () => {
     expect(placementProblems({ list: manifest, suites: onDisk, scripts, harnesses, programs, rootScripts: pkg.scripts, read, readSuite })).toEqual([]);
   });
 
+  // ethers answers from its memory for a quarter of a second. A suite that moves the clock then reads the time from before.
+  it('no connection to the chain under devnet/ remembers its answers', () => {
+    const files = (folder: string): string[] => readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
+      const path = resolve(folder, entry.name);
+      if (entry.isDirectory()) return entry.name === 'node_modules' ? [] : files(path);
+      return /\.[cm]?[jt]s$/.test(entry.name) ? [path] : [];
+    });
+    const connections = files(DEVNET).flatMap((file) =>
+      [...readFileSync(file, 'utf8').matchAll(/\bnew (?:ethers\.)?(?:JsonRpc|GasMargin)Provider\([^;]*;/g)].map(([code]) => ({ file, code })));
+    // devnetProvider() makes one, and bootstrap.cjs, which can't import it, makes its own.
+    expect(connections.length).toBeGreaterThan(1);
+    const remembering = connections.filter(({ code }) => !code.includes('cacheTimeout: -1'));
+    expect(remembering, 'use devnetProvider() from _bootstrap/gas-margin-provider.ts').toEqual([]);
+  });
+
   // Harnesses that nobody type-checks go out of date in the same way.
   it('every tsconfig under devnet/ is checked by typecheck:devnet:suites or typecheck:devnet:harnesses', () => {
     const scriptsOf = (file: string) => (JSON.parse(readFileSync(file, 'utf8')) as { scripts?: Record<string, string> }).scripts ?? {};

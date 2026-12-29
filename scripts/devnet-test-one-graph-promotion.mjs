@@ -160,7 +160,9 @@
 //                             folder and no listener on their libp2p port; one
 //                             whose API port is in use gets another)
 //   ONE_GRAPH_LARGE_ASSETS    assets of the large graph of case 6 (24)
-//   ONE_GRAPH_LARGE_TRIPLES   triples per asset of that graph (3000)
+//   ONE_GRAPH_LARGE_TRIPLES   triples per asset of that graph (8000). The transfer
+//                             must outlast two promotions: up to 30 s from the
+//                             curator's confirmation until edgeB has the report
 //   ONE_GRAPH_KEEP_NODES=1    leave the temporary nodes running (debugging)
 // Run it with the DEVNET_* environment the devnet was started with: the Edges
 // get the config blocks it selects (the publisher's, the chain RPC budget).
@@ -216,7 +218,7 @@ const DEFINITION_MS = 90_000;
 // The reports that should already be where they are, read once more.
 const CHECK_MS = 30_000;
 const LARGE_ASSETS = Math.round(positive('ONE_GRAPH_LARGE_ASSETS', 24));
-const LARGE_TRIPLES = Math.round(positive('ONE_GRAPH_LARGE_TRIPLES', 3000));
+const LARGE_TRIPLES = Math.round(positive('ONE_GRAPH_LARGE_TRIPLES', 8000));
 const SUB = 'reports';
 const STAMP = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${process.pid}`;
 const STARTED = Date.now();
