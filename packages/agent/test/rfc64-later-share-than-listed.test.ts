@@ -125,6 +125,7 @@ async function lists() {
 }
 
 type Barrier = Rfc64PublicCatalogNativeReceiverOptionsV1['beforeAppliedHeadCommit'];
+type Inventory = Rfc64PublicCatalogNativeReceiverOptionsV1['inventory'];
 /** With `store`, the node has what is in there, but has not applied any list. */
 async function receiving(
   author: DKGAgent, name: string, store?: DKGAgent['store'], writeLocks?: Map<string, Promise<void>>,
@@ -136,7 +137,7 @@ async function receiving(
   const target = persistenceOf(agent);
   const readObject = (objectDigest: Parameters<typeof source.controlObjects.getVerifiedObjectByDigest>[0]['objectDigest']) =>
     source.controlObjects.getVerifiedObjectByDigest({ objectDigest, verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1 });
-  const receive = (announcement: Announcement, beforeAppliedHeadCommit?: Barrier) => new Rfc64PublicCatalogNativeReceiverV1({
+  const receive = (announcement: Announcement, beforeAppliedHeadCommit?: Barrier, inventory: Inventory = target.inventory) => new Rfc64PublicCatalogNativeReceiverV1({
     headTransport: { fetchCatalogHead: async (_peer, { catalogHeadObjectDigest }) => {
       const found = await readObject(catalogHeadObjectDigest);
       if (found === null) return null;
@@ -147,7 +148,7 @@ async function receiving(
       fetchCatalogObject: async (_peer, request) => readObject(request.targetObjectDigest),
       fetchKaBundle: async (_peer, request) => source.kaBundles.readKaBundleByDigest(request.blobDigest),
     },
-    controlObjects: target.controlObjects, inventory: target.inventory, kaBundles: target.kaBundles,
+    controlObjects: target.controlObjects, inventory, kaBundles: target.kaBundles,
     store: store ?? agent.store, beforeAppliedHeadCommit, writeLocks, openPublishes,
     ...(store && { resolveColdBootstrapLegacySwmGraphAllowlist: async () => new Set([GRAPH]) }),
   }).synchronizeBoundedPublicRootCatalog('in-process-author', announcement, SCOPE, NATIVE_DEPLOYMENT);
@@ -388,6 +389,39 @@ describe('a list beside a share that the node publishes', () => {
     expect(await node.agent.store.hasGraph(OTHER_GRAPH)).toBe(false);
     expect([applied(), node.isIncomplete(list)]).toEqual([before, false]);
   }, 60_000);
+
+  it.each(['the end of its transaction', 'the read after it', 'every answer about it'])(
+    'does not count as complete when the list is the applied one and %s fails, and the next round completes it', async (what) => {
+      const { author, node, isPublishOpen, applied } = await publishing(`fails-after-the-list-${what.length}`);
+      await author.share(NEW);
+      const list = await author.shareOther();
+      const { inventory } = persistenceOf(node.agent);
+      let isApplied = false;
+      const failing: Inventory = {
+        readAppliedCatalogHeadV1: (...input) => {
+          if (isApplied && what !== 'the end of its transaction') throw new Error('no answer');
+          return inventory.readAppliedCatalogHeadV1(...input);
+        },
+        compareAndSwapAppliedCatalogHeadV1: (...input) => {
+          const swapped = inventory.compareAndSwapAppliedCatalogHeadV1(...input);
+          isApplied = true;
+          if (what === 'every answer about it') throw new Error('no answer');
+          return swapped;
+        },
+      };
+
+      await expect(node.receive(list, async () => ({ rollback: async () => {},
+        commit: async () => { if (what === 'the end of its transaction') throw new Error('not now'); } }), failing)).rejects.not.toMatchObject(WITHOUT_IT);
+      expect(isApplied).toBe(true);
+      expect(applied()).toBe(list.catalogVersion);
+      expect(await holding(node.agent)).toEqual(has(OLD, OLD));
+      expect(node.isIncomplete(list)).toBe(true);
+
+      isPublishOpen.mockResolvedValue(false);
+      await expect(node.receive(list)).resolves.toMatchObject({ inventoryRowCount: 2 });
+      expect(await holding(node.agent)).toEqual(has(NEW, NEW));
+      expect(node.isIncomplete(list)).toBe(false);
+    }, 60_000);
 
   it('is taken without the asset when there is no answer to whether the node publishes it', async () => {
     const { author, node, isPublishOpen } = await publishing('no-answer-beside-list');

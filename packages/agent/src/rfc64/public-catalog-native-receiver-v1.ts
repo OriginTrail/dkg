@@ -1490,6 +1490,8 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         // Once the exact target head is known durable, SWM and VM are the target
         // generation. Finalize that recovery unit before a diagnostic post-read:
         // a later read fault must never restore VM behind the committed head.
+        // What the list lacks is noted first: it is the applied one from here on, whatever fails after this.
+        this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
         await finalizeTargetTransition();
         const durablePostRead = this.options.inventory.readAppliedCatalogHeadV1(
           catalogScopeDigest,
@@ -1511,12 +1513,12 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         } else {
           // A confirmed or possibly committed CAS fences predecessor rollback.
           // Keep both semantic journals on the target for exact durable repair.
+          this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
           await finalizeTargetTransition();
         }
         throw cause;
       }
 
-      this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
       // This is intentionally outside the transaction/CAS catch. At this point
       // the exact head and primary transaction are durable and the post-read has
       // succeeded. A cleanup failure is retryable by replay, never by restoring
