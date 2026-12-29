@@ -22,6 +22,8 @@ async function heldPublishes(config: Partial<AsyncLiftPublisherConfig> = {}) {
   const clock = { now: 1_000_000 };
   /** Why the repair of an asset fails, by its name. An asset without an entry is repaired. */
   const refusals = new Map<string, () => unknown>();
+  /** What happens during a try, by the name of the asset. */
+  const during = new Map<string, (signal?: AbortSignal) => Promise<unknown>>();
   const tries: { name: string; at: number }[] = [];
   const sent: string[] = [];
   let ids = 0;
@@ -37,8 +39,9 @@ async function heldPublishes(config: Partial<AsyncLiftPublisherConfig> = {}) {
         await publishOptions.onBroadcastAccepted?.(signed);
         throw busy();
       },
-      finalizeRecovered: async ({ request }) => {
+      finalizeRecovered: async ({ request, signal }) => {
         tries.push({ name: request.name, at: clock.now });
+        await during.get(request.name)?.(signal);
         const refusal = refusals.get(request.name);
         if (refusal) throw refusal();
       },
@@ -62,19 +65,20 @@ async function heldPublishes(config: Partial<AsyncLiftPublisherConfig> = {}) {
   const triesOf = (name: string) => tries.filter((entry) => entry.name === name);
   const secondsBetween = (name: string) => triesOf(name).slice(1).map(({ at }, i) => (at - triesOf(name)[i]!.at) / 1000);
   const statusOf = async (jobId: string) => (await publisher.getStatus(jobId))?.status;
-  return { store, clock, refusals, sent, start, publisher, publish, passes, triesOf, secondsBetween, statusOf };
+  return { store, clock, refusals, during, sent, start, publisher, publish, passes, triesOf, secondsBetween, statusOf };
 }
 
+type Node = Awaited<ReturnType<typeof heldPublishes>>;
 const asset = (name: string) => ({ contextGraphId: 'music-social', name, agentAddress: KA_VM_AUTHOR_ADDRESS });
 
 describe('the pause between two tries of a local repair', () => {
-  it('grows while the store refuses the repair, up to four minutes', async () => {
+  it('grows while the store refuses the repair, up to two minutes', async () => {
     const node = await heldPublishes();
     node.refusals.set('albums', busy);
     const jobId = await node.publish('albums');
     await node.passes(15 * 60_000);
     // On every pass these would be 180 tries.
-    expect(node.secondsBetween('albums')).toEqual([5, 10, 20, 40, 80, 160, 240, 240]);
+    expect(node.secondsBetween('albums')).toEqual([5, 10, 20, 40, 80, 120, 120, 120, 120, 120, 120]);
     // The job is held as before, still counts as work to do, and nothing was sent again.
     expect(await node.statusOf(jobId)).toBe('broadcast');
     expect(await node.publisher.reconciliationScheduling.reconcile()).toEqual({ reconciled: 0, pendingWork: true });
@@ -87,7 +91,7 @@ describe('the pause between two tries of a local repair', () => {
     const jobId = await node.publish('albums');
     await node.passes(10 * 60_000);
     node.refusals.clear();
-    await node.passes(4 * 60_000);
+    await node.passes(2 * 60_000);
     expect(await node.statusOf(jobId)).toBe('finalized');
     expect(node.sent).toEqual(['albums']);
     const tries = node.triesOf('albums').length;
@@ -175,18 +179,18 @@ describe('who meets a job in its pause', () => {
   });
 
   it.each([
-    ['new content of the asset', async (node: Awaited<ReturnType<typeof heldPublishes>>) => {
+    ['new content of the asset', async (node: Node) => {
       expect(await readOpenQueuedTransactions(node.store, asset('albums'))).toHaveLength(1);
     }],
-    ['a direct publish of the same version', async (node: Awaited<ReturnType<typeof heldPublishes>>) => {
+    ['a direct publish of the same version', async (node: Node) => {
       await expect(refuseBesideQueuedTransaction(node.store, asset('albums'), '1')).rejects.toThrow('not settled yet');
     }],
-    ['a queued publish of its next version', async (node: Awaited<ReturnType<typeof heldPublishes>>) => {
+    ['a queued publish of its next version', async (node: Node) => {
       await expect(node.start().enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({
         name: 'albums', shareOperationId: 'share-next', assertionVersion: '2', intentKey: `sha256:${'cd'.repeat(32)}`,
       }))).rejects.toBeInstanceOf(AsyncLiftJobConflictError);
     }],
-    ['the same request once more', async (node: Awaited<ReturnType<typeof heldPublishes>>) => {
+    ['the same request once more', async (node: Node) => {
       expect(await node.start().enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: 'albums', shareOperationId: 'share-albums' })))
         .toBe('job-1');
     }],
@@ -225,6 +229,95 @@ describe('who meets a job in its pause', () => {
     await node.passes(PASS_MS);
     expect(node.triesOf('albums')).toHaveLength(1);
   });
+});
+
+describe('who reads a job in its pause', () => {
+  it.each(['getStatus', 'inspectPreparedPayload'] as const)('all the time through %s gets a try every 30 s, not on every pass', async (read) => {
+    const node = await heldPublishes();
+    node.refusals.set('albums', busy);
+    const jobId = await node.publish('albums');
+    const api = node.start();
+    for (let pass = 0; pass < 60; pass += 1) {
+      await api[read](jobId);
+      await node.passes(PASS_MS);
+    }
+    expect(node.secondsBetween('albums')).toEqual([5, 10, 20, 30, 30, 30, 30, 30, 30, 30, 30]);
+    // And sees the repair at most 30 s and one pass after the store is well again.
+    node.refusals.clear();
+    const from = node.clock.now;
+    while ((await api.getStatus(jobId))?.status !== 'finalized') await node.passes(PASS_MS);
+    expect(node.clock.now - from).toBeLessThanOrEqual(35_000);
+  });
+
+  it('once gets the next pass when the last try was 30 s ago or more, and leaves the later pauses as they are', async () => {
+    const node = await heldPublishes();
+    node.refusals.set('albums', busy);
+    const jobId = await node.publish('albums');
+    // Tries at 0, 5, 15, 35, 75, 155 and 275 s.
+    await node.passes(315_000);
+    expect(node.triesOf('albums')).toHaveLength(7);
+    await node.publisher.getStatus(jobId);
+    await node.passes(4 * 60_000);
+    expect(node.secondsBetween('albums').slice(-3)).toEqual([120, 40, 120]);
+  });
+
+  it('has no effect on another job, and none by reading the list', async () => {
+    const node = await heldPublishes();
+    node.refusals.set('albums', busy);
+    node.refusals.set('songs', busy);
+    await node.publish('albums');
+    const songs = await node.publish('songs', 'wallet-2');
+    for (let pass = 0; pass < 60; pass += 1) {
+      await node.publisher.getStatus(songs);
+      expect(await node.publisher.list()).toHaveLength(2);
+      await node.passes(PASS_MS);
+    }
+    expect(node.secondsBetween('albums')).toEqual([5, 10, 20, 40, 80, 120]);
+    expect(node.secondsBetween('songs')).toEqual([5, 10, 20, 30, 30, 30, 30, 30, 30, 30, 30]);
+  });
+});
+
+describe('while a try is running', () => {
+  it.each([
+    ['new content begins to wait', PASS_MS, (node: Node) => readOpenQueuedTransactions(node.store, asset('albums'))],
+    ['somebody reads the job', 30_000, (node: Node) => node.publisher.getStatus('job-1')],
+  ] as const)('and %s, the next try comes for them', async (_what, expected, ask) => {
+    const node = await heldPublishes();
+    node.refusals.set('albums', busy);
+    await node.publish('albums');
+    await node.passes(5 * 60_000);
+    const before = node.triesOf('albums').length;
+    let isAsked = false;
+    node.during.set('albums', async () => { if (!isAsked) { isAsked = true; await ask(node); } });
+    await node.passes(5 * 60_000);
+    const [asked, next, later] = node.triesOf('albums').slice(before);
+    expect(next!.at - asked!.at).toBe(expected);
+    // It is answered once.
+    expect(later!.at - next!.at).toBe(120_000);
+  });
+});
+
+describe('many jobs whose repairs each use up a whole pass', () => {
+  it('all get their turn, one after the other', async () => {
+    const node = await heldPublishes({ chainProofDispatchTimeBudgetMs: 4 });
+    const names = Array.from({ length: 20 }, (_, i) => `asset-${i}`);
+    for (const [i, name] of names.entries()) await node.publish(name, `wallet-${i}`);
+    const from = node.clock.now;
+    for (const name of names) {
+      node.refusals.set(name, () => new Error('recovery deadline reached'));
+      node.during.set(name, async (signal) => {
+        if (!signal!.aborted) await new Promise((resolve) => signal!.addEventListener('abort', resolve, { once: true }));
+        node.clock.now += 15_000;
+      });
+    }
+    // Two hours of a slow store, a pass of 15 s and 5 s until the next one.
+    while (node.clock.now < from + 2 * 60 * 60_000) await node.passes(PASS_MS);
+    const longestWait = Math.max(...names.map((name) => {
+      const turns = [from, ...node.triesOf(name).map(({ at }) => at), node.clock.now];
+      return Math.max(...turns.slice(1).map((at, i) => at - turns[i]!));
+    }));
+    expect(longestWait).toBeLessThanOrEqual(20 * 20_000 + 20_000);
+  }, 60_000);
 });
 
 describe('a failure that passes by itself', () => {

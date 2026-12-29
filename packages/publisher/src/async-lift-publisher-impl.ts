@@ -113,7 +113,7 @@ import {
   type LiftJobRetryProjection,
 } from './async-lift-retry-disposition.js';
 import { recoveryBinding } from './chain-proof-binding.js';
-import { LocalRepairPauses, awaitLocalRepair, isPassingRepairFailure } from './local-repair-pause.js';
+import { LocalRepairPauses, awaitLocalRepair, isPassingRepairFailure, noteJobRead } from './local-repair-pause.js';
 import type { TargetedLiftJobClearOptions, TerminalJobClearOutcome } from './terminal-job-clear.js';
 import type { LiftJobPage, LiftJobPageRequest } from './lift-job-page.js';
 import { isSafeJobId } from './job-id.js';
@@ -842,6 +842,7 @@ export class TripleStoreAsyncLiftPublisher
   }
 
   async getStatus(jobId: string): Promise<PersistedLiftJob | null> {
+    noteJobRead(this.store, jobId);
     await this.ensureGraph();
     return this.chainObservations.project(decodedLiftJobOrThrow(await this.readJobPayload(jobId)));
   }
@@ -1914,6 +1915,7 @@ export class TripleStoreAsyncLiftPublisher
       if (options?.signal?.aborted) return null;
       if (this.finalizationsInFlight.has(job.jobId)) return null;
       this.finalizationsInFlight.add(job.jobId);
+      this.repairPauses.started(job.jobId);
       try {
         await finalizeRecovered({
           walletId: origin.lookup.walletId,
@@ -2207,18 +2209,19 @@ export class TripleStoreAsyncLiftPublisher
     const waiting = new Set(txBearing.map((job) => job.jobId));
     for (const jobId of this.interruptedChecks.keys()) if (!waiting.has(jobId)) this.interruptedChecks.delete(jobId);
     this.repairPauses.keepOnly(waiting);
-    const due = txBearing.filter((job) => this.repairPauses.isDue(job.jobId));
     // The pass deadline below may truncate this walk, and `list()` order is stable — without
     // rotation a head job behind a slow resolver would be re-asked every pass while the tail
-    // starved. Rotating the start bounds every job's wait to at most `txBearing.length` passes.
+    // starved. Rotating the start bounds every job's wait to at most `txBearing.length` passes,
+    // so it goes over all of them: the number of jobs that are due changes from pass to pass.
     // (The failed-job lane needs no rotation: its per-job due times already rotate the batch.)
-    const offset = due.length > 0 ? this.reconcilePassOffset++ % due.length : 0;
-    const rotatedTxBearing = due.slice(offset).concat(due.slice(0, offset));
+    const offset = txBearing.length > 0 ? this.reconcilePassOffset++ % txBearing.length : 0;
+    const rotatedTxBearing = txBearing.slice(offset).concat(txBearing.slice(0, offset))
+      .filter((job) => this.repairPauses.isDue(job.jobId));
 
     // Live jobs this pass could not settle: still awaiting proof after their turn, in the pause
     // after a failed local repair, or not reached before the deadline. Held-failed jobs are
     // deliberately NOT counted — the failed-job dispatcher paces itself with per-job due times.
-    let remainingLive = txBearing.length - due.length;
+    let remainingLive = txBearing.length - rotatedTxBearing.length;
     // Jobs the live lane settled THIS pass. A settle can be a transition INTO the held-failed
     // state (inconclusive timeout, proven revert), and the dispatcher below must see those in
     // the same pass — with only the shared start-of-pass snapshot they would wait out the idle
