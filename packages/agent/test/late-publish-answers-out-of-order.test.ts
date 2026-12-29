@@ -138,10 +138,11 @@ describe('an answer of the chain that comes after a newer one', () => {
   });
 
   it.each([
-    ['the only one, whose private part it reads', 1, txHash], ['one that it has looked at before that', 2, replacedBy],
-  ])('does not let a sync record the version when a transaction is found open while the store reads: %s', async (_which, read, foundOpen) => {
+    ['the only one, whose private part it reads', 1, txHash, 3], ['the last of two', 2, txHash, 3], ['one that it has looked at before that', 2, replacedBy, 3],
+    ['one that is too old to wait for, so the version is recorded', 1, txHash, 16],
+  ])('looks again when a sync has the store read about a transaction and it is found open meanwhile: %s', async (_which, read, foundOpen, minutes) => {
     const { sealed, ...node } = await timedOutPublish();
-    later(3 * MINUTE);
+    later(minutes * MINUTE);
     if (read === 2) {
       node.send.mockImplementationOnce(async (...[, , options]) => {
         await options!.onPhase?.(`chain:txsigned:tx-${replacedBy}`, 'start');
@@ -174,7 +175,7 @@ describe('an answer of the chain that comes after a newer one', () => {
       reading.mockRestore();
     }
     expect(found).toHaveBeenCalledOnce();
-    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    expect(await node.history()).toMatchObject({ state: minutes < 15 ? 'promoted' : 'published' });
 
     chain.answers.set(foundOpen, { status: 'reverted' });
     await timerTurn(node.agent);
