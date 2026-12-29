@@ -9,6 +9,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { isAnyPublishOpen } from '../src/internal/open-publish-wait.js';
 import { readRecords } from '../src/late-publish-store.js';
 import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
@@ -367,6 +368,21 @@ describe('a version that another node publishes while this node waits for its ow
       chain.answers.set(mined, { status: 'not-found' });
       await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
       expect(await node.history()).toMatchObject({ state: 'published' });
+    });
+
+    it('has shares wait again for a transaction that no node knew for a quarter of an hour, once a sync finds it open', async () => {
+      const { sealed, ...node } = await timedOutPublish();
+      later(16 * MINUTE);
+      await timerTurn(node.agent);
+      await setPrivatePart('other');
+      const isOpen = () => isAnyPublishOpen(node.agent, contextGraphId, sealed.kaUal);
+      expect(await isOpen()).toBe(false);
+
+      chain.confirm(sealed);
+      chain.answers.set(txHash, { status: 'pending-mempool' });
+      await reconcile(node, sealed);
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      expect(await isOpen()).toBe(true);
     });
 
     it('is recorded by the next sync when the chain does not answer the first one', async () => {
