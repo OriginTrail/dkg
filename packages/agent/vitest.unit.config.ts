@@ -720,6 +720,7 @@ export default defineConfig({
       // #3296 — a newer stored head proves an asset held only with its content.
       "test/swm-same-version-share.test.ts",
       "test/share-digest-language.test.ts",
+      "test/hashed-in-one-order.test.ts",
       "test/swm-stored-head-proof.test.ts",
       "test/swm-head-identity-preservation.test.ts",
       // One publishedAt per share operation, and a defective head set aside
