@@ -13,10 +13,10 @@ export const OXIGRAPH_WATCHDOG_OOM_MARKER =
 
 /**
  * SIGTERM → SIGKILL grace for Oxigraph, shared by every path that stops it.
- * GH#1400 — a LEAK GUARD, not a flush window. Measured: oxigraph 0.5.8
- * installs no SIGTERM handler, so the child dies by default disposition and
- * the WAL is byte-identical across the signal. Raising this cannot buy a
- * RocksDB flush; it would only delay teardown.
+ * GH#1400 — a LEAK GUARD, not a flush window. Oxigraph installs no SIGTERM
+ * handler (measured on 0.5.8, and the same code in 0.5.14), so the child dies
+ * by default disposition and the WAL is byte-identical across the signal.
+ * Raising this cannot buy a RocksDB flush; it would only delay teardown.
  */
 export const OXIGRAPH_STOP_GRACE_MS = 5_000;
 
