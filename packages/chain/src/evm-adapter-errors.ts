@@ -461,14 +461,23 @@ function formatWeiOrUnknown(wei: bigint | null): string {
   return wei === null ? 'unknown' : ethers.formatEther(wei);
 }
 
+/** What a refused publish can cost in gas; `approvalOnly`: that is the approval's part, the publish itself wasn't priced yet. */
+export interface PublishGasNeed {
+  readonly costWei: bigint;
+  readonly approvalOnly: boolean;
+}
+
 /** Build the actionable, user-facing no-funded-wallet publish error message. */
-export function formatNoFundedPublisherWalletMessage(balances: PublisherWalletBalance[]): string {
+export function formatNoFundedPublisherWalletMessage(balances: PublisherWalletBalance[], gasNeed?: PublishGasNeed): string {
   const lines = balances
     .map((b) => `  ${b.address}: ${formatWeiOrUnknown(b.tracWei)} TRAC, ${formatWeiOrUnknown(b.nativeWei)} gas`)
     .join('\n');
   return (
     `${NO_FUNDED_PUBLISHER_WALLET_MESSAGE_PREFIX} to publish to Verifiable Memory — ` +
     'each publish needs native gas AND TRAC on the same wallet. ' +
+    (gasNeed === undefined ? '' : gasNeed.approvalOnly
+      ? `This one needs up to ${ethers.formatEther(gasNeed.costWei)} gas for the TRAC approval alone, and the publish itself comes on top. `
+      : `This one needs up to ${ethers.formatEther(gasNeed.costWei)} gas. `) +
     'Operational wallet balances:\n' + lines + '\n' +
     'Fund one of these wallets (run `dkg wallets` to list addresses) and retry the publish.'
   );
