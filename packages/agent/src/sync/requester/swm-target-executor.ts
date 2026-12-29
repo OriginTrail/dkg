@@ -51,6 +51,7 @@ import {
   type PrivateSwmSnapshotWalkLease,
 } from './private-swm-snapshot-walk-registry.js';
 import { SnapshotImportRound } from './snapshot-import-round.js';
+import { tellingOfFence } from '../../internal/recovery-after-fence.js';
 import { SyncedSubGraphRegistration } from './synced-sub-graph-registration.js';
 
 type RecoverContextGraphSwmOptions = Parameters<typeof recoverContextGraphSwm>[0];
@@ -76,6 +77,8 @@ export interface SwmTargetExecutorPortsV1 {
   readonly ordinaryRootSnapshotApplyAllowed?: (contextGraphId: string) => boolean;
   readonly resolveRootSnapshotAtomicCompanion?:
     SharedMemorySyncContext['resolveRootSnapshotAtomicCompanion'];
+  /** A fence of this node refused a root write of a recovery or an ordinary round with this peer. */
+  readonly onRootWriteFenced?: (peerId: string, write: Readonly<{ contextGraphId: string; kaUal: string }>) => void;
   readonly recordDrops: OversizeGuardHooks['recordDrops'];
   readonly invalidateListContextGraphsCache: () => void;
   readonly recoveryMutation: SwmRecoveryMutationRuntimeV1;
@@ -193,6 +196,11 @@ export class SwmTargetExecutorV1 {
     });
   }
 
+  #rootCompanion(peerId: string): SwmTargetExecutorPortsV1['resolveRootSnapshotAtomicCompanion'] {
+    const { resolveRootSnapshotAtomicCompanion, onRootWriteFenced } = this.#ports;
+    return tellingOfFence(resolveRootSnapshotAtomicCompanion, onRootWriteFenced && ((write) => onRootWriteFenced(peerId, write)));
+  }
+
   async recoverPrivateTarget(
     target: PrivateSwmRecoveryTargetV1,
   ): Promise<RecoverContextGraphSwmResult> {
@@ -228,7 +236,7 @@ export class SwmTargetExecutorV1 {
       writeLocks: this.#ports.writeLocks,
       publicSnapshotStore: this.#ports.publicSnapshotStore,
       snapshotMaterializer: snapshots.materializer(this.#snapshotMaterializer),
-      resolveRootAtomicCompanion: this.#ports.resolveRootSnapshotAtomicCompanion,
+      resolveRootAtomicCompanion: this.#rootCompanion(target.remotePeerId),
       store: snapshots.recoveryStore(this.#recoveryMutation.store),
       replaceMetaForRoots: (roots, metaGraphs) => this.#recoveryMutation
         .replaceMetaForRoots(
@@ -330,8 +338,9 @@ export class SwmTargetExecutorV1 {
       ensureContextGraph: this.#recoveryMutation.ensureContextGraph,
       snapshotMaterializer: snapshots.materializer(this.#snapshotMaterializer),
       ordinaryRootSnapshotApplyAllowed: this.#ports.ordinaryRootSnapshotApplyAllowed,
-      resolveRootSnapshotAtomicCompanion:
-        this.#ports.resolveRootSnapshotAtomicCompanion,
+      // A selected recovery has its own continuation and lease.
+      resolveRootSnapshotAtomicCompanion: mode.kind === 'ordinary'
+        ? this.#rootCompanion(target.remotePeerId) : this.#ports.resolveRootSnapshotAtomicCompanion,
       reconcileFinalizedTwin: (contextGraphId, descriptor) => (
         this.#retireFinalizedTwinAfterWrite(target, contextGraphId, descriptor)
       ),

@@ -23,6 +23,7 @@ import { readShareInventorySizeV1, type ShareInventorySizeFilterV1 } from './rfc
 import type { StorageAckLedgerTimestampWriter } from './internal/storage-ack-ledger-timestamp-writer.js';
 
 import { createACKSendP2P } from './internal/storage-ack-owned-request.js';
+import { recoverAfterFence } from './internal/recovery-after-fence.js';
 import { resolvePrivateSwmRecoveryBudgetMs } from './sync/requester/private-swm-recovery-budget.js';
 import { PrivateAccessMethods } from './private-access-request.js';
 import { randomUUID } from 'node:crypto';
@@ -918,6 +919,11 @@ export class DKGAgent extends DKGAgentBase {
           input.assertionVersion,
         );
       },
+      onRootWriteFenced: (peerId, write) => recoverAfterFence(this, {
+        background: this.rfc64BackgroundWorkDispatcherV1,
+        isSubscribed: (contextGraphId) => this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true,
+        info: (message) => this.log.info(createOperationContext('sync'), message),
+      }, peerId, write),
       recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam),
       invalidateListContextGraphsCache: () => this.invalidateListContextGraphsCache(),
       recoveryMutation: createSwmRecoveryMutationRuntimeV1({
