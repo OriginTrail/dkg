@@ -1,4 +1,4 @@
-import { deleteSwmOperationMetadata } from '../swm-operation-published-at.js';
+import { deleteReplacedOperation } from '../swm-operation-published-at.js';
 /**
  * The store adapter behind public SWM catch-up snapshot materialization.
  *
@@ -776,9 +776,8 @@ export function createSharedMemorySnapshotMaterializer(deps: {
         { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.deleteHead' },
       );
       for (const operationSubject of operationSubjects) {
-        await deleteSwmOperationMetadata(
-          deps.store, descriptor.metaGraph, operationSubject,
-          descriptor.equivalentOperationSubjects.includes(operationSubject),
+        await deleteReplacedOperation(
+          deps.store, descriptor, operationSubject,
           { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.deleteOperation' },
         );
       }
@@ -788,7 +787,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       for (const asset of assets) {
         // ONE deletion-set rule with the preserving repair: the kaUal-owned
         // operation subjects linked through the head's current id rows (no
-        // exclusion), retaining clocks only for incoming operation identities.
+        // exclusion), retaining clocks and statements only for incoming operation identities.
         const operationSubjects = await collectOwnedHeadOperationSubjects(
           asset,
           { seed: [asset.operationSubject] },
@@ -799,9 +798,8 @@ export function createSharedMemorySnapshotMaterializer(deps: {
           { priority: 'background', source: 'agent.swmRecovery.replaceMetaForGraphAssets.deleteHead' },
         );
         for (const operationSubject of operationSubjects) {
-          await deleteSwmOperationMetadata(
-            deps.store, asset.metaGraph, operationSubject,
-            asset.equivalentOperationSubjects.includes(operationSubject),
+          await deleteReplacedOperation(
+            deps.store, asset, operationSubject,
             { priority: 'background', source: 'agent.swmRecovery.replaceMetaForGraphAssets.deleteOperation' },
           );
         }

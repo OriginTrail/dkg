@@ -4,11 +4,12 @@
  * A share with letters and an emoji on its way from member to member. Blazegraph answers a CONSTRUCT in ASCII, the other
  * stores with the letters, so the record of one share can have the digest of either text. Its author's statement holds with both.
  */
+import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, contextGraphSharedMemoryMetaUri, createOperationContext, generateEd25519Keypair } from '@origintrail-official/dkg-core';
-import { DKGPublisher, SharedMemoryHandler, compactShareStatement, shareStatementText } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, SHARE_STATEMENT_PREDICATE, SharedMemoryHandler, compactShareStatement, shareStatementText } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad, type QueryOptions, type QueryResult, type TripleStore } from '@origintrail-official/dkg-storage';
 import { finalizeRootlessAssertionForTest } from '../../publisher/test/_helpers/rootless-lifecycle.js';
 import { signedWorkspaceShare } from '../../publisher/test/_helpers/rootless-workspace.js';
@@ -16,6 +17,7 @@ import { takeMemberProvenShares } from '../src/sync/requester/member-proven-shar
 import { composeSyncWorkAdmission } from '../src/sync/work-admission.js';
 import { openLaneStore } from './_helpers/lane-store.js';
 import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
+import { recoverySession } from './_helpers/private-recovery.js';
 
 const AUTHOR = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const CG = `${ethers.computeAddress(`0x${'11'.repeat(32)}`).toLowerCase()}/letters`;
@@ -79,13 +81,13 @@ type Node = Awaited<ReturnType<typeof startNode>>;
 const digestOf = (rows: Quad[]) => rows.find(({ predicate }) => predicate === `${DKG}publicQuadsDigest`)!.object;
 
 /** The author's node, which made the share, and the message that it sent. */
-async function startAuthor(kind: Kind) {
+async function startAuthor(kind: Kind, content = CONTENT) {
   const node = await startNode(kind);
   const publisher = new DKGPublisher({
     store: node.store, chain: new MockChainAdapter(), eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(), publicSnapshotStore: node.snapshots,
   });
   await publisher.assertionCreate(CG, 'report', AUTHOR.address);
-  await publisher.assertionWrite(CG, 'report', AUTHOR.address, CONTENT);
+  await publisher.assertionWrite(CG, 'report', AUTHOR.address, content);
   await finalizeRootlessAssertionForTest({ publisher, store: node.store, contextGraphId: CG, name: 'report', agentAddress: AUTHOR.address });
   const { gossipMessage } = await publisher.assertionPromote(CG, 'report', AUTHOR.address, {
     publisherPeerId: PEER, signShareStatement: async (terms) => compactShareStatement(await AUTHOR.signMessage(shareStatementText(DEPLOYMENT, terms))),
@@ -106,6 +108,19 @@ async function takeFrom(here: Node, member: Pick<Node, 'records' | 'snapshots'>)
     apply: (terms, statement, quads) => here.handler.applyStatedShare(terms, statement, quads, 'member-peer'),
   });
   return { ...result, contents };
+}
+
+/** One round of `to` as a catch-up of shared memory, or as the recovery of a private graph, from a peer with these records. */
+async function syncFrom(lane: 'public' | 'private', to: Node, from: Pick<Node, 'records' | 'snapshots'>) {
+  const meta = await from.records();
+  const fetchSyncPages = async (...[, , , , phase, , , options]: any[]) => {
+    const quads = phase === 'meta' ? meta : phase === 'snapshot' ? await from.snapshots.getSnapshot(options.snapshotRef) ?? [] : [];
+    return { quads, bytesReceived: 0, timedOut: false, resumedFromOffset: 0, nextOffset: quads.length, checkpointKey: phase, completed: true } as never;
+  };
+  const session = recoverySession(to.store as OxigraphStore, [], undefined, { fetchSyncPages, publicSnapshotStore: to.snapshots } as never);
+  const target = { ctx: createOperationContext('sync'), remotePeerId: 'owner-peer', contextGraphId: CG, includeRootScope: true };
+  if (lane === 'private') await session.recoverPrivateTarget(target as never);
+  else await session.syncPublicTarget({ ...target, remainingContextGraphs: 1, mode: { kind: 'ordinary' } } as never);
 }
 const ONE = { takenShares: 1, insertedTriples: CONTENT.length, withoutProof: 0, completed: true, contents: 1 };
 
@@ -144,5 +159,45 @@ describe.each<[Kind, Kind]>([['ASCII', 'letters'], ['letters', 'ASCII'], ['ASCII
     const records = async () => (await member.records()).map((row) => (row.predicate === `${DKG}publicQuadsDigest` ? { ...row, object: authorsDigest } : row));
     expect(digestOf(await member.records()) === authorsDigest).toBe(kind === 'letters');
     expect(await takeFrom(await startNode(other), { records, snapshots: author.node.snapshots })).toMatchObject(ONE);
+  });
+});
+
+describe('a share in plain text', () => {
+  const PLAIN = ['urn:says:0', 'urn:says:1'].map((predicate) => ({ subject: 'urn:report:1', predicate, object: '"plain"', graph: '' }));
+  const TAKEN = { ...ONE, insertedTriples: PLAIN.length };
+  const isStatement = ({ predicate }: Quad) => predicate === SHARE_STATEMENT_PREDICATE;
+
+  it('goes on from a node whose record has the digest of another order, and from one that names no stated digest', async () => {
+    const [author, member] = [await startAuthor('letters', PLAIN), await startNode('letters')];
+    expect(await member.handler.handle(author.share, PEER)).toMatchObject({ applied: true });
+    // The digest up to 10.2.8, by the order of that node's own system language.
+    const digest = `sha256:${createHash('sha256').update(`[${PLAIN.map(({ subject, predicate, object }) => JSON.stringify([subject, predicate, object, ''])).reverse().join()}]`).digest('hex')}`;
+    const snapshots = new MemoryWorkspaceSnapshotStore();
+    await snapshots.putSnapshot({ digest, quads: PLAIN });
+    const records = async () => (await member.records()).map((row) => (row.predicate === `${DKG}publicQuadsDigest` ? { ...row, object: `"${digest}"` } : row));
+    expect(digestOf(await records())).not.toBe(digestOf(await member.records()));
+    expect(await takeFrom(await startNode('letters'), { records, snapshots })).toMatchObject(TAKEN);
+    const unnamed = async () => (await member.records()).map((row) => (isStatement(row) ? { ...row, object: row.object.replace(/ .*$/u, '"') } : row));
+    expect(await takeFrom(await startNode('letters'), { records: unnamed, snapshots: member.snapshots })).toMatchObject(TAKEN);
+  });
+
+  it.each(['public', 'private'] as const)('keeps its author\'s statement in a %s sync with a node that has none', async (lane) => {
+    const [author, member] = [await startAuthor('letters', PLAIN), await startNode('letters')];
+    expect(await member.handler.handle(author.share, PEER)).toMatchObject({ applied: true });
+    const stated = (await member.records()).filter(isStatement);
+    expect(stated).toHaveLength(1);
+    const owner = { records: async () => (await author.node.records()).filter((row) => !isStatement(row)), snapshots: author.node.snapshots };
+    for (let round = 0; round < 2; round += 1) {
+      await syncFrom(lane, member, owner);
+      expect((await member.records()).filter(isStatement)).toEqual(stated);
+    }
+    expect(await takeFrom(await startNode('letters'), member)).toMatchObject(TAKEN);
+    // One that a peer has takes the place of the held one, so that a record doesn't collect them.
+    const theirs = `"${'A'.repeat(86)}"`;
+    if (lane === 'private') {
+      const records = async () => (await author.node.records()).map((row) => (isStatement(row) ? { ...row, object: theirs } : row));
+      await syncFrom(lane, member, { records, snapshots: author.node.snapshots });
+      expect((await member.records()).filter(isStatement).map(({ object }) => object)).toEqual([theirs]);
+    }
   });
 });
