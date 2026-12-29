@@ -82,8 +82,9 @@ export function devnetFromEnv(env = process.env) {
      * read, or that is empty, throws.
      */
     stored(node, pattern) {
-      const read = spawnSync('bash', ['-c', 'source "$0" && devnet_storage_query "$@"', join(REPO_ROOT, 'scripts/devnet-observation-helpers.sh'),
-        devnet.dir, String(devnet.nodePorts(node)[0]), `SELECT ?g WHERE { GRAPH ?g { ${pattern} } }`, 'g', 'rows'], { encoding: 'utf8', timeout: 120_000 });
+      const read = spawnSync('bash', ['-c', 'source "$HELPERS" && devnet_storage_query "$DEVNET" "$@"', 'stored',
+        String(devnet.nodePorts(node)[0]), `SELECT ?g WHERE { GRAPH ?g { ${pattern} } }`, 'g', 'rows'], { encoding: 'utf8', timeout: 120_000,
+        env: { ...process.env, HELPERS: join(REPO_ROOT, 'scripts/devnet-observation-helpers.sh'), DEVNET: devnet.dir } });
       const count = read.stdout?.trim();
       if (read.status !== 0 || !/^\d+$/.test(count)) throw new Error(`the store of node ${node} could not be read: ${String(read.stderr || read.error).trim().slice(-300)}`);
       return Number(count);
