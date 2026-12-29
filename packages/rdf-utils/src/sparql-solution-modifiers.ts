@@ -32,7 +32,7 @@ export interface SolutionSelect {
  * coordinates stay in the original source, including for nested pages. */
 export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQuery) {
   const roots: SolutionSelect[] = [];
-  const insertDistinct: SolutionSelect[] = [];
+  const selects: SolutionSelect[] = [];
   const parents: SolutionSelect[] = [];
   let modified = false;
   for (const [index, token] of prepared.tokens.entries()) {
@@ -48,7 +48,7 @@ export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQu
         const entry: SolutionSelect = { index, end, sliced: false, start, distinct, wildcard, children: [] };
         (parents.at(-1)?.children ?? roots).push(entry);
         parents.push(entry);
-        if (!distinct && depth === 0) insertDistinct.push(entry);
+        selects.push(entry);
       }
     }
     const owner = parents.at(-1);
@@ -57,14 +57,9 @@ export function solutionProjectionPlan({ prepared, structure }: PreparedSparqlQu
     const modifier = solutionModifierAt(prepared, index);
     if (!modifier) continue;
     modified = true;
-    if (ownClause && modifier !== 'ORDER BY' && !owner.sliced) {
-      owner.sliced = true;
-      if (!owner.distinct && depth > 0) insertDistinct.push(owner);
-    }
+    if (ownClause && modifier !== 'ORDER BY') owner.sliced = true;
   }
-  // A child's LIMIT can precede its parent's. Insert from the right.
-  insertDistinct.sort((a, b) => b.index - a.index);
-  return { modified, roots, insertDistinct };
+  return { modified, roots, selects };
 }
 
 /** Syntax facts only; request ceilings and complete/page policy belong to callers. */

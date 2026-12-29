@@ -173,6 +173,17 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     }
   });
 
+  it('keeps disjoint MINUS projections and removes only same-graph matches', async () => {
+    const minus = (name: string, predicate: string) => rows(`SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${NAME}> ?name } }
+      MINUS { SELECT ${name} WHERE { ${name} <${predicate}> ?other } }
+    } ORDER BY ?s LIMIT 1`);
+    expect(await minus('?t', KIND)).toEqual([{ s: 'urn:item:a' }]);
+    expect(await minus('?s', KIND)).toEqual([]);
+    // The NEXT statement for a belongs to a different graph from its NAME.
+    expect(await minus('?s', NEXT)).toEqual([{ s: 'urn:item:a' }]);
+  });
+
   it('keeps sibling SELECT joins local when sorting and slicing their combined answers', async () => {
     const siblings = `SELECT ?a ?c WHERE {
       { SELECT ?a ?b WHERE { ?a <${NEXT}> ?b } }
@@ -301,6 +312,8 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text)).toEqual([]);
     expect(await rows(text.replace('OFFSET 0', 'OFFSET 1')))
       .toEqual([{ s: 'urn:item:b', id: expect.stringMatching(/^urn:uuid:/) }]);
+    const overlap = text.replace(`<${NOTE}>`, `<${KIND}>`).replace('OFFSET 0', 'OFFSET 5');
+    expect(await rows(overlap)).toEqual([{ s: 'urn:item:f', id: expect.stringMatching(/^urn:uuid:/) }]);
   });
 
   it('constructs only the requested page over the two layers', async () => {

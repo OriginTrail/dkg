@@ -33,11 +33,13 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
   if (hasAggregation(scope)) return scope;
   const { prepared, source } = scope;
   const { tokens } = prepared;
-  const { modified, insertDistinct } = solutionProjectionPlan(scope);
+  const { modified, selects } = solutionProjectionPlan(scope);
   if (!modified) return;
   if (scope.operation !== 'SELECT') return scope;
   let rewritten = source;
-  for (const projection of insertDistinct) {
+  // Apply edits in reverse source order to preserve all token coordinates.
+  for (const projection of selects.reverse()) {
+    if (projection.distinct || (projection.index !== prepared.prologue.endTokenIndex && !projection.sliced)) continue;
     const select = tokens[projection.index]!;
     const end = tokens[projection.start - 1]!.end;
     rewritten = rewritten.slice(0, select.end) + ' DISTINCT ' + rewritten.slice(end);

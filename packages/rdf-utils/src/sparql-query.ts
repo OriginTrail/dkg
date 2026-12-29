@@ -309,17 +309,24 @@ export function prepareSparqlQuery(prepared: ValidPreparedSparql): PreparedSparq
   };
 }
 
-/** Build from the leaves so SELECT * sees only each child's outputs.
+export interface ResolvedSelect {
+  readonly entry: SolutionSelect;
+  readonly where: SparqlQueryGroupRange | null;
+  readonly outputs: readonly SparqlQueryVariable[];
+  readonly children: ResolvedSelect[];
+}
+
+/** Resolve bottom-up so SELECT * sees only each child's outputs.
  * FILTER/EXISTS, MINUS and BIND inputs do not introduce variables. */
-export function readSelectProjection(scope: PreparedSparqlQuery, entry: SolutionSelect,
-  children: ReadonlyMap<number, readonly SparqlQueryVariable[]>) {
+export function resolveSelectProjection(scope: PreparedSparqlQuery, entry: SolutionSelect): ResolvedSelect {
+  const children = entry.children.map(child => resolveSelectProjection(scope, child));
   const { prepared, structure } = scope;
   const { tokens } = prepared;
   const { index, start, end, wildcard, values } = entry;
   const { where } = readSparqlQueryBoundaries(prepared, structure, {
     operationTokenIndex: index, endTokenIndex: end,
   });
-  if (!where) return;
+  if (!where) return { entry, where: null, outputs: [], children };
   const names = new Map<string, SparqlQueryVariable>();
   const add = (i: number) => {
     const token = tokens[i];
@@ -333,12 +340,12 @@ export function readSelectProjection(scope: PreparedSparqlQuery, entry: Solution
         || isSparqlKeyword(tokens, i - 1, 'AS')) add(i);
     }
   } else {
-    const nested = new Map(entry.children.map(child => [child.index, child]));
+    const nested = new Map(children.map(child => [child.entry.index, child]));
     for (let i = where.openingTokenIndex + 1; i < where.closingTokenIndex; i++) {
       const child = nested.get(i);
       if (child) {
-        for (const output of children.get(i) ?? []) names.set(output.logicalName, output);
-        i = child.end;
+        for (const output of child.outputs) names.set(output.logicalName, output);
+        i = child.entry.end;
         continue;
       }
       const token = tokens[i]!;
@@ -363,5 +370,5 @@ export function readSelectProjection(scope: PreparedSparqlQuery, entry: Solution
     }
     if (values !== undefined) for (let i = values + 1; i < end; i++) add(i);
   }
-  return { where, outputs: [...names.values()] };
+  return { entry, where, children, outputs: [...names.values()] };
 }

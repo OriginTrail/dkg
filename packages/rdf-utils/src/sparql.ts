@@ -21,7 +21,8 @@ export {
 export {
   prepareSparqlQuery,
   readSparqlQueryBoundaries,
-  readSelectProjection,
+  resolveSelectProjection,
+  type ResolvedSelect,
   type PreparedSparqlQuery,
   type SparqlQueryGroupRange,
   type SparqlQueryVariable,
