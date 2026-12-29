@@ -48,6 +48,10 @@ export const LARGE_CALLS = Object.freeze({
   /** The longest a backend takes, and the least it is given: with less left, the call is refused before it runs. */
   backendMs: 210_000,
   leastBackendMs: 60_000,
+  /** How long a buyer whose call broke off asks for a place again: a seller that restarts, or a line that dropped, takes a while. */
+  askAgainForMs: 60_000,
+  /** How long a place waits for a call that broke off: longer than its buyer asks, its last question's answer included. */
+  brokenOffMs: 75_000,
 });
 
 /**

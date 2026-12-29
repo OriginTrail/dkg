@@ -366,6 +366,36 @@ describe('a large call that goes wrong after it was signed', () => {
     expect(backend.calls).toHaveLength(1);
   });
 
+  it.each([40, 58])('is served once when the line dropped for %i s while it was sent', async (seconds) => {
+    await setUp();
+    let back = Infinity;
+    onLarge = async (_id, answer) => {
+      if (sent.length > 1) return answer();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+      back = Date.now() + seconds * 1_000;
+      seller.large.grants(BUYER_PEER, () => undefined).release?.();
+      throw new Error('the stream broke');
+    };
+    // Until the line is back no question reaches the seller.
+    const quote = seller.quote.bind(seller);
+    vi.spyOn(seller, 'quote').mockImplementation(async (...args) => {
+      if (sent.length > 0 && Date.now() < back) throw new Error('unreachable');
+      return quote(...args);
+    });
+    try {
+      let answer: GatewayAnswer | undefined;
+      const done = call(chat(textOf(900_000))).then((a) => { answer = a; });
+      while (sent.length === 0) await new Promise((resolve) => setImmediate(resolve));
+      for (let i = 0; i < 90 && !answer; i++) await vi.advanceTimersByTimeAsync(1_000);
+      await done;
+      expect(answer!.status).toBe(200);
+      expect(backend.calls).toHaveLength(1);
+      expect(sent.map((s) => s.request.nonce)).toEqual(['0', '0']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('that finds only the mark of an answer sent before asks for the stored one', async () => {
     await setUp();
     let tries = 0;

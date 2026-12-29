@@ -6,8 +6,9 @@
  *   - A place is given to a peer whose question the seller has checked against its subscription (`answer`), one per
  *     peer and one per subscription, each out of the node's room for large calls (`LargeRoom`). One that no call comes
  *     to within `PLACE_MS`, or that is not read whole by the time a call has, is free again, and its subscription
- *     waits `UNUSED_WAIT_MS` for another. So it does after a call that was not its own: one refused before its
- *     signature and its subscription were found right.
+ *     waits `UNUSED_WAIT_MS` for another. A call that broke off is waited for longer, `LARGE_CALLS.brokenOffMs`: its
+ *     buyer has signed it, and asks for the place again once its line is back. The subscription waits, too, after a
+ *     call that was not its own: one refused before its signature and its subscription were found right.
  *   - A stream on `serve-large` may send what its peer's place allows, and `STRANGER_BYTES` without one, so nobody
  *     makes the seller read a large message before the seller knows its subscription. One stream of a place is read at
  *     a time: a new one ends the one before, which the peer has given up on though the seller may not have seen it.
@@ -32,7 +33,7 @@ import { LARGE_CALLS, NODE_LARGE_ROOM, askSigner, largeTermsOf, type LargeRoom }
 import type { SubscriptionEntry } from './seller-deps.js';
 import { LARGE_CALL_MESSAGES, PEER_LIMITS, type LargeAsk, type LargeTerms, type NotReady } from './wire.js';
 
-/** How long a place waits for its call, and for its next try once one broke off. */
+/** How long a place waits for its call's first stream. */
 export const PLACE_MS = 30_000;
 /** How long a subscription waits after a place it did not use. */
 export const UNUSED_WAIT_MS = 5 * 60_000;
@@ -297,10 +298,10 @@ export class LargeCalls {
     return place.openedAt !== undefined && Date.now() - place.openedAt > LARGE_CALLS.answeredByMs;
   }
 
-  /** Keep `place` for its call's next stream, for `PLACE_MS`; then its subscription waits. */
+  /** Keep `place` for its call's next stream, longer once one has come; then its subscription waits. */
   private awaitStream(place: HeldPlace): void {
     clearTimeout(place.unused);
-    place.unused = setTimeout(() => this.drop(place), PLACE_MS);
+    place.unused = setTimeout(() => this.drop(place), place.openedAt === undefined ? PLACE_MS : LARGE_CALLS.brokenOffMs);
     place.unused.unref?.();
   }
 
