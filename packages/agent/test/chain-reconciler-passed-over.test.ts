@@ -184,10 +184,10 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
   });
 
   it('are left to the sweep when every peer was asked for them', async () => {
-    // Nobody has the oldest ten, and the pass that asked for them has no peer left.
-    const { asked, passes } = download(20, (ordinal) => ordinal > 9, { recent: 0, together: true });
+    // Nobody has the oldest three, and the pass that asked for them has no peer left.
+    const { asked, passes } = download(20, (ordinal) => ordinal > 2, { recent: 0, together: true });
 
-    expect((await passes()).shouldContinueImmediately).toBe(false);
+    expect(await passes()).toMatchObject({ pending: 3, shouldContinueImmediately: false });
     expect(asked).toEqual([
       [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
       [10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
