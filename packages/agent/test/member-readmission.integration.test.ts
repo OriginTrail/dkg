@@ -238,8 +238,11 @@ describe('a member who is removed from a private graph and invited again', () =>
     // The contract has the member again, but the node stopped before it stored that.
     const onChainId = (Reflect.get(curator.agent, 'subscribedContextGraphs') as Map<string, { onChainId?: string }>).get(id)!.onChainId!;
     await (Reflect.get(curator.agent, 'chain') as MockChainAdapter).addContextGraphParticipantAgent(BigInt(onChainId), member);
+    expect(await counts(curator, returning, id), 'before the invitation is repeated').toEqual(REMOVED);
     const events: string[] = [];
-    Reflect.get(curator.agent, 'contextGraphMetaProjection').onFactsWritten = (written: string) => { events.push(`told of ${written}`); };
+    const projection = Reflect.get(curator.agent, 'contextGraphMetaProjection') as { onFactsWritten: (written: string) => void };
+    const tell = projection.onFactsWritten;
+    projection.onFactsWritten = (written) => { events.push(`told of ${written}`); tell(written); };
     const { store } = curator.internals;
     const update = store.update!.bind(store);
     vi.spyOn(store, 'update').mockImplementation(async (...args) => {
@@ -249,5 +252,6 @@ describe('a member who is removed from a private graph and invited again', () =>
     await curator.agent.inviteAgentToContextGraph(id, member, curator.address);
     expect(events).toContain('the removal has ended');
     expect(events.slice(events.indexOf('the removal has ended') + 1)).toContain(`told of ${id}`);
+    expect(await counts(curator, returning, id)).toEqual(MEMBER);
   }, 60_000);
 });

@@ -178,11 +178,11 @@ describe('a private graph\'s member list', () => {
       start('second-author', LISTS[1]!),
       start('third-author', LISTS[2]!),
     ]);
-    const strangers = await Promise.all(['3', '4'].map((digit) =>
-      start(`stranger-${digit}`, `0x${digit.repeat(40)}` as EvmAddressV1)));
+    const outsiders = await Promise.all(['3', '4'].map((digit) =>
+      start(`outsider-${digit}`, `0x${digit.repeat(40)}` as EvmAddressV1)));
     for (const node of [curator, member, ...others]) accept(node, '0', MEMBERS);
     const announcements = await storeLists(curator);
-    for (const peer of [...strangers, ...others, curator]) {
+    for (const peer of [...outsiders, ...others, curator]) {
       await member.node.libp2p.dial(multiaddr(peer.multiaddrs.find((address) => address.includes('/tcp/'))!));
     }
     const askPeers = async () => {
@@ -201,13 +201,13 @@ describe('a private graph\'s member list', () => {
     expect(await askPeers()).toEqual([]);
     // It is let in with the first question after that.
     chain.members = MEMBERS;
-    const startedAt = performance.now();
+    // An answer counts for five seconds. They don't pass here, however slow the machine is.
+    vi.spyOn(performance, 'now').mockReturnValue(performance.now());
     expect(await askPeers()).toEqual(LISTS);
     // Two peers are asked for their lists at the same time, the others go by the same answer. Then
     // for each list: when the member's node hears of it, when it asks for the newest version, and
-    // when it fetches the list. An answer counts for five seconds, so a slow machine asks again.
-    const spans = 1 + Math.floor((performance.now() - startedAt) / 5_000);
-    expect(takeCount('member').asked).toBeLessThanOrEqual((2 + 3 * announcements.length) * spans);
+    // when it fetches the list.
+    expect(takeCount('member').asked).toBeLessThanOrEqual(2 + 3 * announcements.length);
   }, 90_000);
 
   it('is read once for all the lists that a peer has asked for, and for all the peers of one list', async () => {
@@ -218,7 +218,7 @@ describe('a private graph\'s member list', () => {
     // More than the node tells at the same time: the later ones go by the answer for the first ones.
     const members = Array.from({ length: 20 }, (_, index) => `12D3KooWMember${index}`);
     for (const peerId of members) agents.set(peerId, MEMBER);
-    agents.set('12D3KooWStranger', '0x3333333333333333333333333333333333333333' as EvmAddressV1);
+    agents.set('12D3KooWOutsider', '0x3333333333333333333333333333333333333333' as EvmAddressV1);
     const send = vi.spyOn((curator as any).router, 'send').mockResolvedValue(Uint8Array.of(1));
     const told = () => send.mock.calls
       .filter(([, protocol]) => protocol === RFC64_PUBLIC_CATALOG_HEAD_ANNOUNCEMENT_PROTOCOL_V1)
@@ -240,9 +240,9 @@ describe('a private graph\'s member list', () => {
     }
 
     send.mockClear();
-    const peers = ['12D3KooWStranger', ...members];
+    const peers = ['12D3KooWOutsider', ...members];
     expect(await curator.announceRfc64PublicCatalogHeadV1({ announcement: announcements[0]!, peers }))
-      .toMatchObject({ announcedPeers: members, failedPeers: [{ peerId: '12D3KooWStranger' }] });
+      .toMatchObject({ announcedPeers: members, failedPeers: [{ peerId: '12D3KooWOutsider' }] });
     expect(takeCount('curator').reads).toBe(1);
 
     send.mockClear();

@@ -251,9 +251,8 @@ Rfc64CatalogAuthorityRevisionSourceV1 = Object.freeze({
 /** One graph's physical worker and all revision state it owns. */
 class Rfc64CatalogAuthorityRefreshLaneV1 {
   readonly #task: CoalescingRecurringTask;
-  /** The revision of the last refresh that was accepted, and whether one has come to nothing since. */
+  /** The revision that the last refresh accepted. None when that refresh came to nothing. */
   #acceptedRevision: string | undefined;
-  #unsettled = false;
   #failureRetry: { attempts: number; timer: ReturnType<typeof setTimeout> | null } | undefined;
   #target: Readonly<{
     revision: string | null;
@@ -291,16 +290,15 @@ class Rfc64CatalogAuthorityRefreshLaneV1 {
           );
           if (signal.aborted) return;
           if (result === 'superseded') {
-            this.#unsettled = true;
+            this.#acceptedRevision = undefined;
             this.armFailureRetry();
             return;
           }
-          this.#unsettled = false;
           if (target.revision !== null) this.#acceptedRevision = target.revision;
           this.#clearFailureRetry();
         } catch (error) {
           if (signal.aborted) return;
-          this.#unsettled = true;
+          this.#acceptedRevision = undefined;
           onFailure(this.contextGraphId, error);
           if (this.retry.isActive()) this.#failureRetry ??= { attempts: 0, timer: null };
           this.armFailureRetry();
@@ -331,7 +329,7 @@ class Rfc64CatalogAuthorityRefreshLaneV1 {
   /** `changed`: a refresh that is running may have read this node's facts before they changed. */
   needsRequest(revision: string | null, force: boolean, changed: boolean): boolean {
     if (changed) return true;
-    if (!force && !this.#unsettled && revision !== null && this.#acceptedRevision === revision) return false;
+    if (!force && revision !== null && this.#acceptedRevision === revision) return false;
     return !(
       this.#task.running
       && this.#target?.revision === revision

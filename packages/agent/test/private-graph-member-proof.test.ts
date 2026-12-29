@@ -193,7 +193,7 @@ describe('the wallet of a catalog peer', () => {
     expect(await privateReadsAllowed(node, id, member.address)).toEqual([false, false, false]);
   }, 60_000);
 
-  it('is not known yet, rather than a stranger\'s, while the graph\'s metadata is not confirmed', async () => {
+  it('is not known yet, rather than taken for no member, while the graph\'s metadata is not confirmed', async () => {
     const id = 'catalog-peer-unconfirmed';
     const member = ethers.Wallet.createRandom();
     const { agent, node } = await privateGraph(id, true, [member.address]);

@@ -35,7 +35,7 @@ import {
   type NetworkIdV1,
 } from '@origintrail-official/dkg-core';
 
-import { isOwnMembershipKnownInExchange, noteOwnMembershipInExchange } from '../internal/catalog-exchange.js';
+import { noteOwnMemberInExchange, ownMemberInExchange } from '../internal/catalog-exchange.js';
 import { classifyRfc64PolicyCellV1 } from './policy-cell-v1.js';
 
 export type Rfc64CatalogAccessOperationV1 =
@@ -57,26 +57,30 @@ export type Rfc64CatalogAuthorityOperationV1 =
 
 export type Rfc64CatalogAuthorityDirectionV1 = 'serving' | 'receiving';
 
+/** Which side of every RFC-64 transport operation this node is on, and whether a peer started it. */
+const OPERATIONS: Readonly<Record<Rfc64CatalogAuthorityOperationV1, {
+  readonly direction: Rfc64CatalogAuthorityDirectionV1;
+  readonly startedBy: 'this-node' | 'peer';
+}>> = {
+  'announce-outbound': { direction: 'serving', startedBy: 'this-node' },
+  'announce-inbound': { direction: 'receiving', startedBy: 'peer' },
+  'head-replay-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'head-replay-inbound': { direction: 'serving', startedBy: 'peer' },
+  'fetch-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'fetch-inbound': { direction: 'serving', startedBy: 'peer' },
+  'catalog-object-fetch-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'catalog-object-fetch-inbound': { direction: 'serving', startedBy: 'peer' },
+  'ka-bundle-fetch-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'ka-bundle-fetch-inbound': { direction: 'serving', startedBy: 'peer' },
+  'current-head-discovery-outbound': { direction: 'receiving', startedBy: 'this-node' },
+  'current-head-discovery-inbound': { direction: 'serving', startedBy: 'peer' },
+};
+
 /** One exhaustive authority direction for every RFC-64 transport operation. */
 export function rfc64CatalogAuthorityDirectionV1(
   operation: Rfc64CatalogAuthorityOperationV1,
 ): Rfc64CatalogAuthorityDirectionV1 {
-  switch (operation) {
-    case 'announce-outbound':
-    case 'head-replay-inbound':
-    case 'fetch-inbound':
-    case 'catalog-object-fetch-inbound':
-    case 'ka-bundle-fetch-inbound':
-    case 'current-head-discovery-inbound':
-      return 'serving';
-    case 'announce-inbound':
-    case 'head-replay-outbound':
-    case 'fetch-outbound':
-    case 'catalog-object-fetch-outbound':
-    case 'ka-bundle-fetch-outbound':
-    case 'current-head-discovery-outbound':
-      return 'receiving';
-  }
+  return OPERATIONS[operation].direction;
 }
 
 export interface Rfc64CatalogAccessAuthorizationInputV1 {
@@ -438,9 +442,8 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
     if (scopedGeneration !== undefined && scopedGeneration !== held) return null;
 
     // The peer first: for one that is no member, the chain isn't asked which
-    // of this node's own agents is one. For the others it is asked once for
-    // each request of a peer (every operation that a peer starts ends in
-    // "-inbound"), and once per exchange for what this node does itself.
+    // of this node's own agents is one. For the others it is asked for every
+    // operation that a peer starts, and once per exchange for this node's own.
     const remoteAgentAddress = await this.#resolveRemoteMemberAddress(
       boundary.remotePeerId,
       boundary.contextGraphId,
@@ -449,23 +452,23 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
       ? undefined
       : held.members.get(remoteAgentAddress);
     if (remoteMember === undefined) return null;
-    const ownMembershipKnown = scopedGeneration === held
-      || (!boundary.operation.endsWith('-inbound') && isOwnMembershipKnownInExchange(held));
-    const askedAt = performance.now();
-    const localAgentAddress = await this.#resolveLocalMemberAddress(
-      boundary.contextGraphId,
-      ownMembershipKnown ? localAuthorizationScope(held) : undefined,
-    );
-    if (localAgentAddress === null) return null;
+    const named = OPERATIONS[boundary.operation].startedBy === 'this-node' ? ownMemberInExchange(held) : undefined;
+    const known = scopedGeneration === held ? [...held.members.keys()] : named && [named];
+    let localAgentAddress = known === undefined ? null
+      : await this.#resolveLocalMemberAddress(boundary.contextGraphId, localAuthorizationScope(held, known));
+    if (localAgentAddress === null && scopedGeneration !== held) {
+      const askedAt = performance.now();
+      localAgentAddress = await this.#resolveLocalMemberAddress(boundary.contextGraphId);
+      noteOwnMemberInExchange(held, askedAt, localAgentAddress !== null && held.members.has(localAgentAddress) ? localAgentAddress : undefined);
+    }
+    const localMember = localAgentAddress === null ? undefined : held.members.get(localAgentAddress);
+    if (localMember === undefined) return null;
     // A future verified transition path may replace the held snapshot while
     // either authenticated identity binding is being resolved. Never authorize
     // against a snapshot that stopped being current during those awaits.
     if (this.#byKey.get(key) !== held) return null;
-    const localMember = held.members.get(localAgentAddress);
-    if (localMember === undefined) return null;
-    if (!ownMembershipKnown) noteOwnMembershipInExchange(held, askedAt);
 
-    const servingMember = servingSide(boundary.operation) === 'local'
+    const servingMember = rfc64CatalogAuthorityDirectionV1(boundary.operation) === 'serving'
       ? localMember
       : remoteMember;
     if (!servingMember.roles.includes('provider')) return null;
@@ -648,6 +651,7 @@ function authorization(
 
 function localAuthorizationScope(
   held: HeldCatalogAccessSnapshotV1,
+  memberAddresses: readonly EvmAddressV1[],
 ): Readonly<Rfc64CatalogLocalAuthorizationScopeV1> {
   const roster = held.roster;
   if (roster === null || held.members === null) {
@@ -662,7 +666,7 @@ function localAuthorizationScope(
     policyVersion: held.policy.version,
     administrativeDelegationDigest: held.policy.administrativeDelegationDigest,
     rosterVersion: roster.version,
-    memberAddresses: Object.freeze([...held.members.keys()]),
+    memberAddresses: Object.freeze(memberAddresses),
   });
 }
 
@@ -689,10 +693,6 @@ function authorizationScopeKey(
     input.contextGraphId,
     input.policyDigest,
   ].join('\n');
-}
-
-function servingSide(operation: Rfc64CatalogAccessOperationV1): 'local' | 'remote' {
-  return rfc64CatalogAuthorityDirectionV1(operation) === 'serving' ? 'local' : 'remote';
 }
 
 function snapshotAuthorizationInput(
