@@ -625,7 +625,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
       const state = {
         ownAgents: [LOCAL],
         chain: LOCAL as EvmAddressV1 | null,
-        peers: new Map<string, EvmAddressV1>([['member', REMOTE], ['stranger', OUTSIDER], ['newcomer', NEW_MEMBER]]),
+        peers: new Map<string, EvmAddressV1>([['member', REMOTE], ['outsider', OUTSIDER], ['newcomer', NEW_MEMBER]]),
         nowMs: 1_000,
         chainAnswers: Promise.resolve(),
         peerAnswers: Promise.resolve(),
@@ -677,13 +677,13 @@ describe('RFC-64 D26 catalog access authorization', () => {
       state.lookups.length = 0;
       await withCatalogExchange(async () => {
         for (const operation of operations) expect(await allowed(operation)).toBe(true);
-        expect(await allowed('announce-outbound', 'stranger')).toBe(false);
+        expect(await allowed('announce-outbound', 'outsider')).toBe(false);
         // An exchange inside of it is part of it.
         expect(await withCatalogExchange(() => allowed('announce-outbound', 'second-member'))).toBe(true);
         expect(await allowed('head-replay-outbound')).toBe(true);
       });
       expect(state.reads).toBe(1);
-      expect(state.lookups).toEqual([...operations.map(() => 'member'), 'stranger', 'second-member', 'member']);
+      expect(state.lookups).toEqual([...operations.map(() => 'member'), 'outsider', 'second-member', 'member']);
     });
 
     it('goes by who the peer is at each transfer, and by the agents that the node has', async () => {
@@ -789,6 +789,46 @@ describe('RFC-64 D26 catalog access authorization', () => {
       });
     });
 
+    it.each([
+      ['no agent of the node', null],
+      ['one that is not on the accepted list', OUTSIDER],
+    ])('asks again once a later answer has named %s', async (_name, named) => {
+      const { state, allowed } = node();
+      await withCatalogExchange(async () => {
+        expect(await allowed('fetch-outbound')).toBe(true);
+        state.chain = named;
+        expect(await allowed('announce-inbound')).toBe(false);
+        expect(await allowed('fetch-outbound')).toBe(false);
+        expect(state.reads).toBe(3);
+        state.chain = LOCAL;
+        for (let transfer = 0; transfer < 3; transfer += 1) expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(4);
+      });
+    });
+
+    it.each([
+      ['a yes', LOCAL, null],
+      ['a no', null, LOCAL],
+    ])('goes by the later one of two questions when %s to the earlier one comes in last', async (_name, earlier, later) => {
+      const { state, allowed } = node();
+      await withCatalogExchange(async () => {
+        let answer!: () => void;
+        state.chainAnswers = new Promise<void>((resolve) => { answer = resolve; });
+        const first = allowed('fetch-outbound');
+        await vi.waitFor(() => expect(state.reads).toBe(1));
+        state.nowMs += 1;
+        state.chainAnswers = Promise.resolve();
+        state.chain = later;
+        expect(await allowed('fetch-inbound')).toBe(later !== null);
+        state.chain = earlier;
+        answer();
+        expect(await first).toBe(earlier !== null);
+        state.chain = LOCAL;
+        expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(later === null ? 3 : 2);
+      });
+    });
+
     it('keeps no answer for what goes on after its end, nor for another exchange', async () => {
       const { state, allowed } = node();
       const twoTransfers = async () => {
@@ -843,8 +883,8 @@ describe('RFC-64 D26 catalog access authorization', () => {
     });
     subject.accept({ policy: acceptedPolicy, policyDigest, roster: roster(policyDigest) });
 
-    for (const stranger of [null, OUTSIDER]) {
-      peer = stranger;
+    for (const noMember of [null, OUTSIDER]) {
+      peer = noMember;
       for (const operation of ['announce-outbound', 'announce-inbound', 'head-replay-outbound', 'fetch-inbound'] as const) {
         await expect(subject.authorize(authInput(operation, policyDigest))).resolves.toBeNull();
       }
