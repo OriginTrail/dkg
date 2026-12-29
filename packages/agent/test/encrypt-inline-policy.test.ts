@@ -1027,6 +1027,7 @@ function makeQueuedAgentHarness(options: {
   }));
   const agentLike: any = {
     peerId: options.peerId,
+    writeLocks: new Map(),
     admitConfirmedCatalogPublicationV1: PublishMethods.prototype.admitConfirmedCatalogPublicationV1,
     config: confirmedPublicationCatalogConfigV1(),
     readAcceptedRfc64CatalogAccessSnapshotV1: () => ({ policy: { accessPolicy: 0 } }),

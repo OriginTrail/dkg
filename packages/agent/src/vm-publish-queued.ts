@@ -23,10 +23,9 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     publishOptions: PublishOptions,
     opts?: QueuedKnowledgeAssetVmPublishExecutionOptions,
   ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
-    return runQueuedPublish(this, request.kaUal, async () => {
-      await assertShareIsStored(this, request, publishOptions.quads);
-      return QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts);
-    }, request.sealMerkleRoot);
+    return runQueuedPublish(this, request.kaUal, () =>
+      QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts),
+    request.sealMerkleRoot);
   }
 
   protected async executeQueuedKnowledgeAssetVmPublish(
@@ -69,6 +68,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     if (!request) {
       throw new Error('Queued graph-scoped VM publish has an incomplete KA content envelope');
     }
+    await assertShareIsStored(this, request, publishOptions.quads);
     const graphScope = createGraphKnowledgeAssetScope(
       request.kaUal,
       request.assertionVersion,

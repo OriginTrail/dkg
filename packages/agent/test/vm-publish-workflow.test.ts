@@ -163,7 +163,7 @@ describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal
     const update = vi.fn().mockRejectedValue(new Error('reached update'));
     const attest = vi.fn();
     const host = Object.setPrototypeOf({
-      store, chain: {}, peerId: 'peer', defaultAgentAddress: author, localAgents: new Map(),
+      store, chain: {}, peerId: 'peer', defaultAgentAddress: author, localAgents: new Map(), writeLocks: new Map(),
       config: confirmedPublicationCatalogConfigV1(false), log: { warn: vi.fn(), info: vi.fn() },
       publisher: { hasSwmShareComplete: async () => true },
       resolveFinalizedAssertionPublishAuthor: async () => author,
@@ -212,7 +212,7 @@ describe('sealed publication deployment binding', () => {
     const store = new OxigraphStore();
     const update = vi.fn(); const publishFromSharedMemory = vi.fn();
     const host = Object.setPrototypeOf({
-      store, localAgents: new Map(), config: confirmedPublicationCatalogConfigV1(false),
+      store, localAgents: new Map(), writeLocks: new Map(), config: confirmedPublicationCatalogConfigV1(false),
       resolveFinalizedAssertionPublishAuthor: async () => author,
       publisher: { publishFromSharedMemory, hasSwmShareComplete: async () => true }, update,
       chain: { getEvmChainId: async () => mismatch === 'chain' ? 100n : 31337n,
@@ -453,7 +453,7 @@ describe('the way on from a seal for another chain or deployment', () => {
 
 describe('queued publication rejects stale work before transaction execution', () => {
   function host(history: unknown, shared = true): DKGAgent {
-    return Object.setPrototypeOf({ config: confirmedPublicationCatalogConfigV1(false), chain: {},
+    return Object.setPrototypeOf({ config: confirmedPublicationCatalogConfigV1(false), chain: {}, writeLocks: new Map(),
       store: { query: async () => ({ type: 'bindings', bindings: [] }) },
       assertion: { history: vi.fn(async () => history) },
       publisher: { hasSwmShareComplete: vi.fn(async () => shared), publish: vi.fn() },
