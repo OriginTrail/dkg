@@ -298,12 +298,51 @@ describe('a published asset held only as an old share', () => {
     await expectLegacyCopy(target, name);
   });
 
+  it.each(['replica', 'author', 'checksummed author'])('resolves a partition-only legacy name for an unhinted %s', async layout => {
+    const name = 'requested';
+    await listInOlderLayout();
+    await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"',
+      graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) }]);
+    await insert(contextGraphDataUri(CG), ROWS);
+    await insert(PUBLISHED, ROWS);
+    const target = handler();
+    await expectMissing(target);
+    const vm = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
+    const graph = layout === 'replica' ? contextGraphSubGraphUri(CG, name)
+      : layout === 'author' ? vm : vm.replace(AUTHOR.toLowerCase(), AUTHOR);
+    await insert(graph, ROWS);
+    await expectLegacyCopy(target);
+  });
+
+  it('defers ambiguous legacy namespaces instead of accepting default data', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), ROWS);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'subGraphName', object: '"one"', graph: contextGraphMetaUri(CG) },
+      { subject: UAL, predicate: DKG + 'subGraphName', object: '"two"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
+    ]);
+    await expect(reconcile(handler())).resolves.toBe('unverified');
+  });
+
+  it.each([true, false])('counts only token roots belonging to this UAL (own payload=%s)', async own => {
+    const graph = contextGraphMetaUri(CG);
+    await store.insert([UAL, UAL + '0'].flatMap((subject, i) => [
+      { subject, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: subject + ':token', predicate: DKG + 'partOf', object: subject, graph },
+      { subject: subject + ':token', predicate: DKG + 'rootEntity', object: ROWS[i]!.subject, graph },
+    ]));
+    await insert(contextGraphDataUri(CG), [ROWS[own ? 0 : 1]!]);
+    if (own) await expectLegacyCopy(handler());
+    else await expectMissing(handler());
+  });
+
   it('promotes a matching named share even when the default graph holds the same rows', async () => {
     const name = 'requested';
     await listInOlderLayout();
     await insert(contextGraphDataUri(CG), ROWS);
     await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
-    await expect(reconcile(handler(), name)).resolves.toBe('promoted');
+    await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"', graph: contextGraphMetaUri(CG) }]);
+    await expect(reconcile(handler())).resolves.toBe('promoted');
     const graph = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
     expect(await store.countQuads(graph)).toBe(ROWS.length);
     expect(await store.countQuads(PUBLISHED)).toBe(0);
@@ -384,7 +423,7 @@ describe('a published asset held only as an old share', () => {
     expect(removed).toBe(true);
   });
 
-  it.each(['agent.finalization.alreadyConfirmed', 'agent.finalization.legacyPresence'])(
+  it.each(['agent.finalization.alreadyConfirmed', 'agent.finalization.legacyNamespace', 'agent.finalization.legacyPresence'])(
     'defers an inconclusive %s read without settling the ordinal', async source => {
       await listInOlderLayout();
       const query = store.query.bind(store);

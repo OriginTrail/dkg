@@ -11,7 +11,7 @@
  * many thousands and are never searched.
  */
 
-import { legacyPublishedGraphs, publishedContentFilter } from './legacy-published-presence.js';
+import { publishedContentFilter } from './legacy-published-presence.js';
 import {
   BoundedLruCache,
   MemoryLayer,
@@ -97,7 +97,7 @@ const COMPARE_AGAIN_AFTER_MS = 12 * 60 * 60 * 1_000;
 /**
  * The rows of the asset's share, if they give the Merkle root the chain has.
  *
- * With `inOlderLayout` the node lists the asset as published in the layout from
+ * With `publishedGraphs` the node lists the asset as published in the layout from
  * before each asset had a graph of its own. Where that data is complete there
  * is nothing to do, so only a share with a row that it lacks counts.
  *
@@ -121,15 +121,13 @@ async function compareOldShares(
     readonly onChainCgId: string;
     readonly kaId: bigint;
     readonly merkleRoot: Uint8Array;
-    readonly inOlderLayout: boolean;
+    readonly publishedGraphs: readonly string[];
   },
   unmatched: UnmatchedOldShares,
 ): Promise<PublishedContentInOldShare> {
   if (typeof chain?.getMerkleLeafCount !== 'function' || typeof chain.getMerkleRootCount !== 'function') return { status: 'none' };
-  const lacking = asset.inOlderLayout
-    ? legacyPublishedGraphs(asset)
-      .map(graph => `FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`).join(' ')
-    : '';
+  const lacking = asset.publishedGraphs
+    .map(graph => `FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`).join(' ');
   for (const graphUri of shareGraphs(asset)) {
     const held = await store.query(
       `ASK { GRAPH <${assertSafeIri(graphUri)}> { ?s ?p ?o } ${lacking} }`,

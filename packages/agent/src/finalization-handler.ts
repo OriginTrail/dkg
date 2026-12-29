@@ -2497,17 +2497,17 @@ export class FinalizationHandler {
     const exact = await this.reconcileExactChainRegisteredKC(rawInput, ctx);
     if (!exact.legacyMarkerEligible) return exact.outcome;
     const { ual } = exact.input;
-    const legacy = await legacyPublishedPresence(this.store, exact.input);
+    const { status: legacy, publishedGraphs, subGraphName } = await legacyPublishedPresence(this.store, exact.input);
     if (legacy === 'unknown') return 'unverified';
-    const inOlderLayout = legacy !== 'unmarked';
-    const share = await findPublishedContentInOldShare(this.store, this.chain, { ...exact.input, inOlderLayout }, this.unmatchedOldShares);
+    const input = subGraphName === undefined ? exact.input : { ...exact.input, subGraphName };
+    const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, publishedGraphs }, this.unmatchedOldShares);
     if (share.status === 'unknown') {
       this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
       return 'unverified';
     }
     if (share.status === 'found') {
-      const stored = await this.applyPublicFinalizedMaterialization({ ...exact.input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
-      if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(exact.input, ctx), (why) => this.log.info(ctx, why));
+      const stored = await this.applyPublicFinalizedMaterialization({ ...input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
+      if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(input, ctx), (why) => this.log.info(ctx, why));
       if (stored !== 'verified-vm-metadata-pending') return stored;
     }
     if (legacy === 'present') return 'already-confirmed';
@@ -2609,7 +2609,7 @@ export class FinalizationHandler {
     }
     if (await hasGraphScopedMetadata(this.store, { contextGraphId, ual, subGraphName }, true)) return LOCAL_CANDIDATE_PRESENT;
 
-    const legacy = await legacyPublishedPresence(this.store, input);
+    const { status: legacy } = await legacyPublishedPresence(this.store, input);
     if (legacy === 'unknown') return LOCAL_CANDIDATE_PRESENT;
     if (legacy === 'present') return { kind: 'confirmed-vm', layout: 'legacy' };
     return { kind: 'none' };

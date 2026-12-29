@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   assertSafeIri, ENTITY_PRED_ALT, contextGraphDataUri, contextGraphMetaUri, contextGraphSubGraphUri,
+  validateSubGraphName, MemoryLayer, contextGraphLayerUriCandidates, createGraphKnowledgeAssetScope,
   LEGACY_TRUST_LEVEL_PREDICATE, TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE,
 } from '@origintrail-official/dkg-core';
+import { ethers } from 'ethers';
+import { stripLiteral } from './dkg-agent-utils.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -11,13 +14,27 @@ export function publishedContentFilter(predicate: `?${string}`): string {
   return `FILTER(${predicate} NOT IN (<${TRUST_LEVEL_PREDICATE}>,
     <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>))`;
 }
-type Presence = 'unmarked' | 'present' | 'missing' | 'unknown';
+interface Presence {
+  status: 'unmarked' | 'present' | 'missing' | 'unknown';
+  publishedGraphs: readonly string[];
+  subGraphName?: string;
+}
 
-export function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName }: {
-  contextGraphId: string; onChainCgId: string; subGraphName?: string;
+function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, ual }: {
+  contextGraphId: string; onChainCgId: string; subGraphName?: string; ual: string;
 }): string[] {
-  if (subGraphName) return [contextGraphSubGraphUri(id, subGraphName)];
-  return [contextGraphDataUri(id), ...(onChainCgId ? [contextGraphDataUri(id, onChainCgId)] : [])];
+  const replicas = subGraphName ? [contextGraphSubGraphUri(id, subGraphName)]
+    : [contextGraphDataUri(id), ...(onChainCgId ? [contextGraphDataUri(id, onChainCgId)] : [])];
+  // The publishing node can still hold only the author's own VM graph.
+  // Older UALs without an author and number have no such location.
+  try {
+    const scope = createGraphKnowledgeAssetScope(ual, 1);
+    return [...replicas, ...contextGraphLayerUriCandidates(
+      id, MemoryLayer.VerifiableMemory, ethers.getAddress(scope.agentAddress), scope.kaNumber, subGraphName,
+    )];
+  } catch {
+    return replicas;
+  }
 }
 
 /**
@@ -32,14 +49,27 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
   const { contextGraphId: id, onChainCgId: onChain } = asset;
   const ual = assertSafeIri(asset.ual);
   const meta = [contextGraphMetaUri(id), ...(onChain ? [contextGraphMetaUri(id, onChain)] : [])];
-  const data = legacyPublishedGraphs(asset);
   const union = (graphs: string[], pattern: string) => graphs.map(graph =>
     `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } }`).join(' UNION ');
   try {
     const marked = await store.query(`ASK { ${union(meta, `<${ual}> <${DKG}status> "confirmed"`)} }`,
       { source: 'agent.finalization.alreadyConfirmed' });
-    if (marked.type !== 'boolean') return 'unknown';
-    if (!marked.value) return 'unmarked';
+    if (marked.type !== 'boolean') return { status: 'unknown', publishedGraphs: [] };
+    if (!marked.value) return { status: 'unmarked', publishedGraphs: [] };
+    // This fallback is only for an already marked legacy asset. A UAL
+    // label cannot establish an authenticated graph-scoped namespace.
+    let subGraphName = asset.subGraphName;
+    if (subGraphName === undefined) {
+      const names = await store.query(`SELECT DISTINCT ?name WHERE {
+        ${union(meta, `<${ual}> <${DKG}subGraphName> ?name`)}
+      } LIMIT 2`, { source: 'agent.finalization.legacyNamespace' });
+      if (names.type !== 'bindings' || names.bindings.length > 1) return { status: 'unknown', publishedGraphs: [] };
+      if (names.bindings.length) {
+        subGraphName = stripLiteral(names.bindings[0]!.name ?? '');
+        if (!validateSubGraphName(subGraphName).valid) return { status: 'unknown', publishedGraphs: [] };
+      }
+    }
+    const data = legacyPublishedGraphs({ ...asset, subGraphName });
 
     // Both the collapsed UAL and the token + partOf layout are in use.
     const links = union(meta, `{ <${ual}> ${ENTITY_PRED_ALT} ?root } UNION {
@@ -52,9 +82,9 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
       FILTER EXISTS { ${links} }
       FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
     }`, { source: 'agent.finalization.legacyPresence' });
-    if (complete.type !== 'boolean') return 'unknown';
-    return complete.value ? 'present' : 'missing';
+    if (complete.type !== 'boolean') return { status: 'unknown', publishedGraphs: [] };
+    return { status: complete.value ? 'present' : 'missing', publishedGraphs: data, subGraphName };
   } catch {
-    return 'unknown';
+    return { status: 'unknown', publishedGraphs: [] };
   }
 }
