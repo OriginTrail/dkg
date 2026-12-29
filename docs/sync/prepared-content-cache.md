@@ -46,10 +46,12 @@ responder's existing graph authority checks still run. A checksum, strict byte
 bounds, absolute retention age and manifest-key equality validate the disk
 copy before use. The asset's metadata is read again before and after sending, and
 any change to it ends the transfer. A changed version or any changed metadata
-selects a different key. When the source is still being written after a request's
-first look at the metadata, the request neither reuses nor saves a prepared copy.
-A copy from disk is not used either when a write began while it was read and still
-goes on, and no save is started then.
+selects a different key. When the metadata graph was written to since the request
+first read the metadata, it is read once more before a prepared copy is used, from
+memory or from disk. When the source is still being written after that first look,
+the request neither reuses nor saves a prepared copy. A copy from disk is not used
+either when a write began while it was read and still goes on, and no save is
+started then.
 
 The store's write revisions do not end a transfer by themselves, because they also
 move with writes that have nothing to do with the asset: another asset published
