@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VmReconcileSchedulingRuntime } from '../src/vm-reconcile-dispatcher.js';
+import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 import { createMember, stopMembers } from './_helpers/vm-recovery-member.js';
 
 beforeEach(() => { vi.stubEnv('DKG_EXACT_BATCH_STREAM_ENABLED', '0'); });
@@ -20,6 +21,16 @@ describe('what a pass asks the owner for', () => {
     expect(await m.held()).toEqual(upTo(10));
     expect(m.asked()).toEqual([[0], upTo(10, 1)]);
     expect(m.requests()).toBe(8);
+  });
+
+  it('sends an owner of an older version nothing that a request for one asset does not have', async () => {
+    const sent: SyncRequestEnvelope[] = [];
+    const m = await createMember({ assets: 10, answer: async (request, own) => { sent.push(request); return own(); } });
+    await m.pass();
+    const fields = (requests: SyncRequestEnvelope[]) => new Set(requests.flatMap((request) => Object.keys(request)));
+    const known = fields(sent.filter((request) => !several(request)));
+    expect(sent.some(several)).toBe(true);
+    expect([...fields(sent.filter(several))].filter((field) => !known.has(field))).toEqual([]);
   });
 
   it('brings thirty assets in three passes, with fewer requests and chain reads than one by one', async () => {
