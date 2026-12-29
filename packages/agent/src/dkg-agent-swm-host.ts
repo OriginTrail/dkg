@@ -14,6 +14,7 @@ import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryRe
 import type { KnowledgeAssetUpdateIdentity } from '@origintrail-official/dkg-chain';
 import { orderVmRecoveryCandidates } from './vm-recovery-candidate-order.js';
 import { connectedPeerIds } from './vm-recovery-missing-assets.js';
+import { VmRecoveryMemberBatch } from './vm-recovery-member-batch.js';
 import { connectNamedOwner } from './vm-recovery-named-owner.js';
 import { readLatestMerkleRootAndPublisher } from './ka-latest-root-and-publisher.js';
 import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
@@ -705,7 +706,8 @@ interface VmRecoveryBatchAttempt {
  * or broken stream gave no verdict on the peer's data, so this pass may ask it
  * again once its hold-off has passed. `retain-for-next-pass`: a private graph's
  * curator was interrupted mid-transfer; this pass has spent its attempt there,
- * and the next pass asks the curator first.
+ * and the next pass asks the curator first. `goes-alone-next`: an exchange for several
+ * assets did not bring this one, which the next pass asks the same peer for alone.
  */
 
 interface CheckedOrdinal extends VmRecoveryObservation {
@@ -6022,6 +6024,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     legacyAttemptTimeoutMs?: number;
     /** The connected peers that serve this graph over the stream. */
     streamPeerIds?: ReadonlySet<string>;
+    /** Several assets of a private graph. */
+    memberBatch?: boolean;
     /**
      * The owning pass's own fresh positive registered-public answer, for the exchange's
      * pre-flight to rely on instead of reading it a second time. Only this exchange gets it.
@@ -6035,6 +6039,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       isRecoveryCurrent, revalidateTarget, ctx, exactRecoveryTransportMode = 'stream-preferred',
       legacyAttemptTimeoutMs, streamPeerIds, registeredPublicEvidence, phases,
     } = input;
+    const memberBatch = input.memberBatch ? new VmRecoveryMemberBatch(this.vmReconcileRotationPolicy, localCgId, peerId) : undefined;
     const unavailablePeerIdSet = new Set(unavailablePeerIds);
     const { installedRecord: firstRecord, candidatePeerIds: firstCandidates } = attempts[0]!;
     const busyTurn = streamPeerIds && this.vmReconcileStreamSetbackPolicy.busyTurn(localCgId, peerId,
@@ -6142,7 +6147,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           {
             signal, isCurrent: isRecoveryCurrent, onWorkStarted, exactRecoveryTransportMode,
             ...(legacyAttemptTimeoutMs === undefined ? {} : { totalTimeoutMs: legacyAttemptTimeoutMs }),
-            ...(registeredPublicEvidence ? { registeredPublicEvidence } : {}),
+            ...(registeredPublicEvidence ? { registeredPublicEvidence } : {}), ...(memberBatch ? { memberBatch: memberBatch.exchange } : {}),
             ...(this.vmReconcileRotationPolicy.asksOnce(attempts[0]!.entry.target) ? { maxBusyRetries: 0 } : busyTurn ? { maxBusyRetries: busyTurn.maxBusyRetries } : {}),
           },
         );
@@ -6241,13 +6246,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (workStarted) this.vmReconcileRotationPolicy.noteAnswer(batchTarget, peerId, perTargetDisposition, attempt.installedRecord);
       if (outcome.status === 'pending' && outcome.recovery) {
         if (!workStarted) continue;
+        const targetTurn = memberBatch?.turnOf(batchTarget, perTargetDisposition, turn) ?? turn;
         const batchRecord = attempt.installedRecord;
         if (!batchRecord || this.vmReconcileRotationClosed) continue;
         if (
           !this.vmReconcileRotationPolicy.current(batchTarget, batchRecord)
         ) continue;
         const candidateMembershipAfter = this.vmReconcileObservedCandidatePeerIds(localCgId);
-        if (turn !== 'settle') this.vmReconcileRotationPolicy.release(batchTarget, peerId, batchRecord, turn);
+        if (targetTurn !== 'settle') this.vmReconcileRotationPolicy.release(batchTarget, peerId, batchRecord, targetTurn);
         if (!this.vmReconcileRotationPolicy.membershipMatches(
           batchRecord.candidatePeerIds,
           candidateMembershipAfter,
@@ -6257,7 +6263,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             candidateMembershipAfter,
             batchRecord.curatorRosterConfirmed,
           );
-        } else if (turn === 'settle'
+        } else if (targetTurn === 'settle'
           && this.vmReconcileRecoveryTargetMatches(batchTarget, outcome.recovery)) {
           this.vmReconcileRotationPolicy.settle(
             batchTarget,
@@ -6279,7 +6285,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       attemptedOrdinals,
       providerDisposition: disposition,
       perUalDispositions: [...perUalDispositions],
-      turn,
+      turn: memberBatch?.passTurn(turn, [...perUalDispositions.values()].filter((found) => found === 'found').length) ?? turn,
     };
   }
 
@@ -6795,6 +6801,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         })),
         providerAttemptKind: providerAttempt.kind, onChainCgId,
         streamEligible: streamEligibleProvider, registeredPublicAccess: passAuthority.isPublic,
+        ...(privateGraph() ? { memberBatches: { goesAlone: ({ entry: candidate }) => this.vmReconcileRotationPolicy.goesAlone(candidate.target, peerId) } } : {}),
         legacyAttemptTimeoutMs: this.vmReconcileTransportBudgetPolicy.timeoutFor({
           target, peerId, providerAttemptKind: providerAttempt.kind,
           registeredPublicAccess: passAuthority.isPublic,
@@ -6828,7 +6835,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (!isRecoveryCurrent()) return staleRecovery();
       const {
         attempts: batchAttempts, transportMode: exactRecoveryTransportMode,
-        publicAccessEvidence: publicRecoveryAccessVerified, packing, legacyAttemptTimeoutMs,
+        publicAccessEvidence: publicRecoveryAccessVerified, packing, legacyAttemptTimeoutMs, memberBatch,
       } = transportPlan;
       if (batchAttempts.length === 0) {
         this.vmReconcilePublicCoreTransportPreferencePolicy.revoke(preferenceAttempt, peerId);
@@ -6896,7 +6903,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         ctx,
         exactRecoveryTransportMode,
         ...(legacyAttemptTimeoutMs === undefined ? {} : { legacyAttemptTimeoutMs }),
-        streamPeerIds: experimentalStreamPeerIds,
+        streamPeerIds: experimentalStreamPeerIds, memberBatch,
         ...(registeredPublicEvidence ? { registeredPublicEvidence } : {}),
         phases,
       }).finally(() => registeredPublicEvidence?.revoke());
@@ -6930,6 +6937,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
           execution.providerDisposition,
           new Map(execution.perUalDispositions),
         );
+        // What did not come alone would not come with others either: it goes alone, and after them.
+        if (batchAttempts.length === 1 && execution.turn === 'settle' && execution.providerDisposition === 'incomplete' && privateGraph()) {
+          this.vmReconcileRotationPolicy.goAlone(target, true);
+        }
       }
       const completelyVerified = execution.providerDisposition === 'found'
         && execution.perUalDispositions.length === batchAttempts.length
@@ -6946,12 +6957,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
           + `holderCreditPresent=${preferenceSettlement.holderCreditPresent}`);
         break;
       }
-      if (execution.turn === 'retain-for-next-pass') {
+      if (execution.turn === 'retain-for-next-pass' || execution.turn === 'goes-alone-next') {
         // The curator's attempt is spent above, so this pass cannot wait on it
         // again. Other peers do not hold the graph's data: yield, and let the
         // scan resume at the interrupted assets so the next pass asks the curator first.
+        // The same goes for assets that an exchange for several did not bring.
         curatorRetryOrdinal = target.ordinal;
-        this.log.info(ctx, `VM exact recovery yield: reason=curator-transfer-interrupted `
+        this.log.info(ctx, `VM exact recovery yield: reason=${execution.turn === 'goes-alone-next' ? 'batch-incomplete' : 'curator-transfer-interrupted'} `
           + `assets=${batchAttempts.length} resumeOrdinal=${target.ordinal}`);
         break;
       }

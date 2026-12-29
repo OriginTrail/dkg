@@ -87,3 +87,22 @@ export function createDurableDataRoundBoundary(input: {
     return true;
   };
 }
+
+/**
+ * Selected assets are complete once every row that their metadata counts has arrived, so the request that would only
+ * bring an empty page is left out. Any other row, or a phase that did not start at its first one, is read to the end
+ * as usual. The assets are verified in either case.
+ */
+export function createExactDataEnd(manifest: GraphScopedDurableManifestPlan): (progress: SyncPageProgress) => 'complete' | false {
+  const missing = new Map(manifestGraphsAfter(manifest, 0).map(({ graph, rows }) => [graph, rows]));
+  let asCounted = true;
+  return ({ resumedFromOffset, nextOffset, pageQuads }) => {
+    for (const { graph } of pageQuads) {
+      const left = missing.get(graph);
+      if (left === undefined) asCounted = false;
+      else if (left === 1) missing.delete(graph);
+      else missing.set(graph, left - 1);
+    }
+    return asCounted && missing.size === 0 && resumedFromOffset === 0 && nextOffset === manifest.manifestRowCount ? 'complete' : false;
+  };
+}

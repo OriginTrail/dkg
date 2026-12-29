@@ -12,7 +12,7 @@ import type { SyncPageResult } from './page-fetch.js';
 import { graphScopedDurableManifestPrefixAtOffset, isGraphScopedDurableManifestBoundary,
   planBoundedGraphScopedDurableBatch } from '../durable-integrity.js';
 import { filterExactAssetDurablePayload } from './exact-durable-fetch.js';
-import { createDurableDataRoundBoundary } from './durable-data-round.js';
+import { createDurableDataRoundBoundary, createExactDataEnd } from './durable-data-round.js';
 
 type PreparationContext = Pick<DurableSyncContext, 'ctx' | 'signal' | 'contentProofs' | 'deleteCheckpoint' | 'logInfo' | 'logWarn'>;
 
@@ -51,6 +51,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
             `Durable data round for "${pid}" reached its hard limit at ${acceptedQuads} rows `
               + `(offset ${resumedFromOffset}->${nextOffset}) without a complete graph to checkpoint`) })
       : undefined;
+    const exactEnd = graphScopedManifest && exactAssetUals !== undefined ? createExactDataEnd(graphScopedManifest) : undefined;
     const graphOrder = graphScopedManifest ? createDurableGraphOrderObserver() : undefined;
     const rawDataResult = await fetchPhase({
       phase: 'data',
@@ -65,7 +66,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
         : undefined,
       forceFreshSession: preparedMeta.forceFreshUnboundDataSession || (graphScopedManifest !== null && !context.contentProofs),
       shouldStopAfterPage: graphOrder ? (progress) =>
-        !graphOrder.observe(progress.pageQuads) || (roundBoundary?.(progress) ?? false) : undefined,
+        !graphOrder.observe(progress.pageQuads) || (roundBoundary?.(progress) ?? exactEnd?.(progress) ?? false) : undefined,
     });
     settlement.assertCurrent();
     events.peerResponded();

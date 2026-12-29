@@ -14,6 +14,8 @@ import { resolveExactBatchStreamEnabled } from './sync/backpressure.js';
 import { HeldAssetsConfirmationRun, HeldGenerationNotCurrentError } from './sync/requester/durable-data-holdings.js';
 import { confirmOwnHeldAssets, proveOwnHeldAssets } from './sync/requester/own-held-assets.js';
 import { ownSyncedRows } from './sync/owned-graphs.js';
+import { notingWhereItStopped, type VmMemberBatchExchange } from './vm-recovery-member-batch.js';
+import type { SyncPageProgress } from './sync/requester/page-fetch.js';
 import { SYNC_TOTAL_TIMEOUT_MS } from './dkg-agent-constants.js';
 
 import type { DurableGraphCommonOptions, DurableGraphOptions, PhysicalDurableSyncResult } from './durable-recovery-types.js';
@@ -96,13 +98,18 @@ function prepareDurableGraph(request: DurableGraphIdentity & {
 export function graphPageTransport(host: Pick<DurableGraphHost, 'owner' | 'transport'>, options: {
   readonly forceFreshSession: boolean;
   readonly checkpointStore?: MemorySyncCheckpointStore;
+  readonly memberBatch?: VmMemberBatchExchange;
 }): DurableSyncPageTransport {
-  return { fetchSyncPages(request) {
+  return { fetchSyncPages(asked) {
+    const { memberBatch } = options;
+    const request = memberBatch && asked.phase === 'data' ? { ...asked, shouldStopAfterPage: (progress: SyncPageProgress) =>
+      asked.shouldStopAfterPage?.(progress) || memberBatch.endsWithPage(progress.acceptedHeapBytesEstimate) } : asked;
     const fetch = (lifetime?: PageFetchLifetime) => host.transport.fetchPages(request, {
       lifetime,
       assetUals: request.exactAssetUals,
       forceFreshSession: options.forceFreshSession,
       checkpointStore: request.ephemeralRequesterState ? options.checkpointStore : undefined,
+      ...(memberBatch ? { acceptAtMost: memberBatch.acceptAtMost } : {}),
     });
     return request.phase === 'meta'
       ? fetchDurableMeta(host.owner, request.remotePeerId, request.contextGraphId, {
@@ -139,13 +146,13 @@ export async function runAdmittedDurableGraph(request: DurableGraphRequest): Pro
   }
   const durableContext: DurableSyncContext = {
     ...ports, ...host.checkpoints,
-    ...graphPageTransport(host, { forceFreshSession: onVerifiedFullSnapshot !== undefined }),
+    ...graphPageTransport(host, { forceFreshSession: onVerifiedFullSnapshot !== undefined, memberBatch: options.memberBatch }),
     contextGraphIds: [contextGraphId],
     sinceBatchIdFor: options.sinceBatchIdFor,
     onVerifiedFullSnapshot,
     exactAssetFetchPolicyFor: () => exactAssetFetchPolicy?.kind !== 'ephemeral-challenge'
       ? exactAssetFetchPolicy : undefined,
-    storeGraphScopedAsset: materialization.storeGraphScopedAsset,
+    storeGraphScopedAsset: notingWhereItStopped(materialization.storeGraphScopedAsset, options.memberBatch),
   };
   if (exactAssetSelection !== undefined) {
     const outcome = await runExactBatchStreamDriver({

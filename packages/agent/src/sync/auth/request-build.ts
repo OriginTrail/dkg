@@ -6,7 +6,7 @@ import {
 } from '../../dkg-agent-constants.js';
 import { requireExactAssetUals } from '../exact-assets.js';
 import { encodePipeSyncRequestTail } from './pipe-request-tail.js';
-import { EXACT_SYNC_GZIP_ENCODING, resolveExactSyncGzipProfile } from '../wire-compression.js';
+import { EXACT_SYNC_GZIP_ENCODING, resolveExactSyncGzipProfile, resolveExactSyncPageGzip } from '../wire-compression.js';
 import type { SyncRequestSigner } from './request-signing.js';
 
 // 'catalog' (§7) — the public facet open-serve: served to ANYONE
@@ -101,6 +101,8 @@ interface BuildSyncRequestParams {
   sinceBatchId?: string;
   assetUals?: string[];
   refusalV1?: boolean;
+  /** The caller reads compressed pages for several assets, too. Without it the request names no encoding for them. */
+  gzipForSeveral?: boolean;
   syncSessionId?: string;
   needsAuth: boolean;
   /**
@@ -195,7 +197,7 @@ export async function buildSyncRequestEnvelope(params: BuildSyncRequestParams): 
   // Cold public recovery still uses an authenticated envelope. This hint is
   // independent of needsAuth and is appended after the unchanged digest;
   // responder authorization must succeed before any compression or export.
-  const responseEncoding = resolveExactSyncGzipProfile({
+  const responseEncoding = (params.gzipForSeveral ? resolveExactSyncPageGzip : resolveExactSyncGzipProfile)({
     includeSharedMemory, phase, assetUals, responseEncoding: EXACT_SYNC_GZIP_ENCODING,
   })?.responseEncoding;
   // Advertise byte-budget page mode for durable DATA and META (#1916/#1923).

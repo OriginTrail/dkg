@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { gzipBounded, gunzipBounded } from '@origintrail-official/dkg-core';
+import { setTimeout as wait } from 'node:timers/promises';
+import { BoundedGzipCapacityError, gzipBounded, gunzipBounded } from '@origintrail-official/dkg-core';
 
 export const EXACT_SYNC_GZIP_ENCODING = 'gzip-nquads-v1' as const;
 export const EXACT_SYNC_GZIP_MAX_COMPRESSED_BYTES = 4 * 1024 * 1024;
@@ -13,10 +14,18 @@ const EXACT_SYNC_GZIP_PROFILE = Object.freeze({
   maxRows: EXACT_SYNC_GZIP_MAX_ROWS,
   maxHeapBytesEstimate: EXACT_SYNC_GZIP_MAX_HEAP_BYTES_ESTIMATE,
 });
-export type ExactSyncGzipProfile = typeof EXACT_SYNC_GZIP_PROFILE;
+/** For one finished page with rows of several assets. It is read and cut as a plain page, and has no other limits. */
+const EXACT_SYNC_GZIP_SEVERAL_PROFILE = Object.freeze({
+  ...EXACT_SYNC_GZIP_PROFILE, maxInflatedBytes: EXACT_SYNC_GZIP_MAX_COMPRESSED_BYTES, plainBeyondLimits: true,
+});
+export type ExactSyncGzipProfile = Readonly<Omit<typeof EXACT_SYNC_GZIP_PROFILE, 'maxInflatedBytes'>
+  & { maxInflatedBytes: number; plainBeyondLimits?: boolean }>;
 const MAGIC = new TextEncoder().encode('DKGZQ01\n');
 export const EXACT_SYNC_GZIP_HEADER_BYTES = 20;
 const CODEC_TIMEOUT_MS = 5_000;
+/** How often, and after which pause, a page is unpacked again while all codecs of this node are busy. */
+const CODEC_ATTEMPTS = 10;
+const CODEC_WAIT_MS = 100;
 type CompressionRequest = Readonly<{ responseEncoding?: unknown; assetUals?: readonly string[];
   includeSharedMemory?: boolean; phase?: string }>;
 export function normalizeExactSyncResponseEncoding(value: unknown): typeof EXACT_SYNC_GZIP_ENCODING | undefined {
@@ -30,6 +39,12 @@ export function negotiatesExactSyncGzip(request: CompressionRequest): boolean {
 /** One negotiated encoding decision and its fixed resource ceilings. */
 export function resolveExactSyncGzipProfile(request: CompressionRequest): typeof EXACT_SYNC_GZIP_PROFILE | undefined {
   return negotiatesExactSyncGzip(request) ? EXACT_SYNC_GZIP_PROFILE : undefined;
+}
+/** How a page for a selection of assets may be compressed. Limits and reading of the page do not follow from it. */
+export function resolveExactSyncPageGzip(request: CompressionRequest): ExactSyncGzipProfile | undefined {
+  const count = request.assetUals?.length ?? 0;
+  if (count < 2) return resolveExactSyncGzipProfile(request);
+  return negotiatesExactSyncGzip({ ...request, assetUals: request.assetUals!.slice(0, 1) }) ? EXACT_SYNC_GZIP_SEVERAL_PROFILE : undefined;
 }
 export function isExactSyncGzipFrame(bytes: Uint8Array): boolean {
   return bytes.byteLength >= MAGIC.length && MAGIC.every((byte, index) => bytes[index] === byte);
@@ -56,6 +71,7 @@ export async function encodeResolvedExactSyncResponse(bytes: Uint8Array, options
   const profile = options.profile;
   if (!profile || bytes.byteLength === 0) return bytes;
   if (bytes.byteLength > profile.maxInflatedBytes || lines(bytes) > profile.maxRows) {
+    if (profile.plainBeyondLimits) return bytes;
     throw new RangeError('Exact sync decoded page exceeds bounded transport profile');
   }
   let compressed: Uint8Array;
@@ -97,8 +113,17 @@ export async function decodeNegotiatedExactSyncResponse(bytes: Uint8Array, optio
   const inflatedLength = view.getUint32(8), rowCount = view.getUint32(12), compressedLength = view.getUint32(16);
   if (inflatedLength < 1 || inflatedLength > maxInflated || rowCount < 1 || rowCount > EXACT_SYNC_GZIP_MAX_ROWS
     || compressedLength < 18 || compressedLength !== bytes.byteLength - EXACT_SYNC_GZIP_HEADER_BYTES) throw new Error('Invalid exact sync gzip lengths or rows');
-  const inflated = await gunzipBounded(bytes.subarray(EXACT_SYNC_GZIP_HEADER_BYTES), { maxInputBytes: EXACT_SYNC_GZIP_MAX_COMPRESSED_BYTES,
+  const inflate = () => gunzipBounded(bytes.subarray(EXACT_SYNC_GZIP_HEADER_BYTES), { maxInputBytes: EXACT_SYNC_GZIP_MAX_COMPRESSED_BYTES,
     maxOutputBytes: inflatedLength, maxOutputLines: rowCount, timeoutMs: CODEC_TIMEOUT_MS, signal: options.signal });
+  let inflated: Uint8Array | undefined;
+  // This node's own codecs may be busy for a moment. The page is here already, and its peer did nothing wrong.
+  for (let attempt = 1; inflated === undefined; attempt += 1) {
+    try { inflated = await inflate(); } catch (error) {
+      if (!(error instanceof BoundedGzipCapacityError) || attempt >= CODEC_ATTEMPTS) throw error;
+      try { await wait(CODEC_WAIT_MS, undefined, { signal: options.signal }); }
+      catch (stopped) { options.signal?.throwIfAborted(); throw stopped; }
+    }
+  }
   if (inflated.byteLength !== inflatedLength || lines(inflated) !== rowCount) throw new Error('Exact sync gzip declared length/row mismatch');
   new TextDecoder('utf-8', { fatal: true }).decode(inflated);
   options.signal?.throwIfAborted(); return Object.freeze({ bytes: inflated, compressed: true, rows: rowCount });

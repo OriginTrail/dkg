@@ -976,7 +976,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
       if (totalDurationMs > 100) {
         logDebug(createOperationContext('sync'), `Sync responder total for "${contextGraphId}" (phase=${phase}, workspace=${isWorkspace}): ${totalDurationMs}ms`);
       }
-      const bytes = await encodeResolvedExactSyncResponse(new TextEncoder().encode(nquads.join('\n')), { profile: requestProfile.compression, signal });
+      const bytes = await encodeResolvedExactSyncResponse(new TextEncoder().encode(nquads.join('\n')), { profile: requestProfile.pageCompression, signal });
       for (const lease of exactExportLeases) await lease.assertCurrent();
       throwIfAborted(signal);
       return bytes;
