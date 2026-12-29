@@ -22,6 +22,9 @@ export interface UnconfirmedPublish {
 
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
+/** A publish that is signed again can have the hash of the earlier one, and is awaited anew. */
+export const openKeyOf = ({ txHash, signedAtMs }: UnconfirmedPublish): string => `${txHash} ${signedAtMs}`;
+
 /** By store and transaction: only this node writes these records, and not all stores can read and delete in one step. */
 const locksByStore = new WeakMap<TripleStore, Map<string, Promise<void>>>();
 function withRecordLock(store: TripleStore, txHash: string, task: () => Promise<void>): Promise<void> {

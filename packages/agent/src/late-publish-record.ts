@@ -39,8 +39,8 @@ import { canBeMinedByNow } from './internal/mined-by-now.js';
 import type { ChainSays } from './finish-confirmed-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
-import { recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
-import { forgetRecord, forgetTransaction, keepTransaction, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
+import { isOver, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
+import { forgetRecord, forgetTransaction, keepTransaction, openKeyOf, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
 const ANSWER_REPEAT_MS = 24 * 60 * 60 * 1000;
@@ -108,8 +108,6 @@ function runtimeOf(agent: DKGAgent): Runtime {
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 export { bareRoot };
-/** A publish that is signed again can have the hash of the earlier one, and is awaited anew. */
-const openKeyOf = ({ txHash, signedAtMs }: UnconfirmedPublish): string => `${txHash} ${signedAtMs}`;
 
 /** What a request publishes, and how: two that differ in this would pay for different publishes. */
 const contentOf = (seal: SealedContent, opts?: FinalizedAssertionVmPublishOptions): string => [
@@ -431,7 +429,7 @@ export async function settleBeforeDirectUpdate(
       && bareRoot(last.request.sealMerkleRoot) === bareRoot(request.sealMerkleRoot) && isSameCall(request, last.request)
       && (last.late ? Date.now() - last.atMs < ANSWER_REPEAT_MS : arrivedAtMs < last.atMs);
     const canBeReplaced = async () => (await readRecords(agent.store, request.kaUal))
-      .some((record) => (runtimeOf(agent).released.get(openKeyOf(record)) ?? 'retry') === 'retry');
+      .some((record) => !isOver(runtimeOf(agent).released.get(openKeyOf(record))));
     return { done: done ?? (isRepeat && !(last.late && await canBeReplaced()) ? last.publish : undefined) };
   } catch (error) {
     if (!(error as Partial<ConfirmedOnlyError>).confirmedOnly) throw error;
@@ -505,10 +503,12 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
     if (records.length > 0) runtime.storeIsEmpty = false;
     const kept = new Set(records.map(openKeyOf));
     for (const key of runtime.released.keys()) if (!kept.has(key)) runtime.released.delete(key);
+    // One that is over and still here had its clean-up fail or wait: it takes no turn from one that is open.
+    const waits = (record: UnconfirmedPublish) => Number(isOver(runtime.released.get(openKeyOf(record))));
     const due = records.reverse()
       .filter(({ signedAtMs, request }) => (withOld || Date.now() - signedAtMs < OLD_AFTER_MS)
         && !runtime.publishing.has(request.kaUal))
-      .sort((a, b) => withOld ? Number(a.signedAtMs <= runtime.oldSeenUpToMs) - Number(b.signedAtMs <= runtime.oldSeenUpToMs) : 0)
+      .sort((a, b) => withOld ? Number(a.signedAtMs <= runtime.oldSeenUpToMs) - Number(b.signedAtMs <= runtime.oldSeenUpToMs) : waits(a) - waits(b))
       .slice(0, MAX_SETTLED_PER_TURN);
     if (withOld) runtime.oldSeenUpToMs = due.at(-1)?.signedAtMs ?? 0;
     for (const record of due) {

@@ -11,6 +11,9 @@ export type ReleasedState =
   /** It is mined, but a newer version has replaced what it published: nothing of it is recorded any more, whatever is missing here. */
   | 'replaced';
 
+/** Nothing of the transaction can be recorded any more: it only waits to be forgotten. */
+export const isOver = (state: ReleasedState | undefined): boolean => state === 'forgettable' || state === 'replaced';
+
 /**
  * New content no longer waits for this transaction, so another one may have published the asset: record that version.
  * A transaction that is over is forgotten only after that: until then, whoever replaces the content finds it, and waits.
@@ -24,6 +27,5 @@ export async function recordElsewhereThenForget(
   // Whichever version is confirmed here, if any: the transaction says nothing about that.
   const isDone = await agent.recordVersionConfirmed({ contextGraphId: record.request.contextGraphId, ual: record.request.kaUal });
   if (!isDone) return;
-  const left = state();
-  if (left === 'forgettable' || left === 'replaced') await forgetRecord(agent.store, record);
+  if (isOver(state())) await forgetRecord(agent.store, record);
 }
