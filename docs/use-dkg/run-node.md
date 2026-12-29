@@ -333,9 +333,15 @@ applies, when:
   flight); or
 - the chain has moved past its version (a later version landed), so it can no
   longer be promoted as-is; or
-- it is older than 90 days (`DKG_STORAGE_ACK_RETENTION_MAX_MS`) and the audit
-  never saw it registered on chain. A copy seen registered is kept until it is
-  promoted or superseded.
+- it is older than 90 days (`DKG_STORAGE_ACK_RETENTION_MAX_MS`), its record
+  does not name the Context Graph on chain (a copy stored before the ledger),
+  and it was never seen registered on chain. Any other copy is kept, whatever
+  its age, until one of the points above holds.
+
+An expired share, signed for or not, also stays while this node publishes the
+asset, while a queued publish of the share is unfinished, and while a
+transaction of the asset is not settled. Until the ledger is ready after a
+start, every copy with the `storage-ack-` prefix stays.
 
 An ACK signature carries no on-chain deadline and does not name the Knowledge
 Asset id, so the absence check is conservative evidence rather than proof; the

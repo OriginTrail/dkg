@@ -33,7 +33,7 @@ export interface SwmCleanupInput {
   readonly ownedEntities: SwmExpiryScope['ownedEntities'];
   /** How long a share lives. */
   readonly ttlMs: number;
-  /** The longest time that a copy this core signed for is kept by its age alone. */
+  /** How long a copy this core signed for is kept when its target on chain is not known. */
   readonly ackRetentionMs: number;
   /** Operations listed in one request. */
   readonly batchSize: number;
@@ -71,7 +71,7 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
       // TTL (see storage-ack-retention.ts).
       retentionCutoffIso: new Date(now - Math.max(input.ttlMs, input.ackRetentionMs)).toISOString(),
       // A core grandfathers its pre-ledger ACK copies before anything can
-      // expire; until that succeeds every young `storage-ack-` copy is kept.
+      // expire; until that succeeds every `storage-ack-` copy is kept.
       ledgerReady: !input.isCore || await agent.ensureStorageAckLedgerReady(),
       removed: 0, budget: SWM_CLEANUP_RUN_LIMIT, moreWaiting: false,
     };

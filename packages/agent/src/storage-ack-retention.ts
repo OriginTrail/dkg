@@ -17,10 +17,15 @@
  *     or later (twin retirement then removes the copy),
  *   - the promotion audit proved twice, past the TTL, that the chain does not
  *     have it (`storageAckUnregisteredAt`), or
- *   - it is older than the hard ceiling AND the audit never saw it registered
- *     on chain. A copy seen registered (`storageAckRegisteredAt`) but not
- *     promoted is kept until it is promoted: deleting it would turn a stalled
- *     promotion into data loss for an ACK this core signed.
+ *   - it is older than the hard ceiling, its record names no target on chain,
+ *     and it was never seen registered there.
+ *
+ * Age alone never ends the retention of a copy whose target on chain is known:
+ * the chain can be asked about it, and deleting it before there is an answer
+ * would turn a stalled promotion into data loss for an ACK this core signed.
+ * The same holds for a copy seen registered (`storageAckRegisteredAt`) but not
+ * promoted. The ceiling is for copies from before the ledger, whose record has
+ * no target.
  *
  * ACK signatures carry no chain deadline and do not bind the kaId, so the
  * "never registered" stamp is conservative evidence, not proof: a publisher
@@ -78,14 +83,15 @@ function ledgeredAndOwed(input: RetentionConditionInput): string {
 
 /**
  * SPARQL group-body conditions that hold when `?<opVar>` is a ledgered copy
- * still owed to VM and seen registered on chain: retained with no ceiling.
- * Callers splice them into the group that binds (or, inside EXISTS,
- * substitutes) the variable. Plain row patterns only: no aggregates.
+ * still owed to VM whose target on chain is known, or that was seen registered
+ * there: retained with no ceiling. Callers splice them into the group that
+ * binds (or, inside EXISTS, substitutes) the variable. Plain row patterns only:
+ * no aggregates.
  */
-export function storageAckRetainedAsRegistered(input: RetentionConditionInput): string {
+export function storageAckRetainedAtAnyAge(input: RetentionConditionInput): string {
   return `${ledgeredAndOwed(input)}
     GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> {
-      ${input.opVar} <${LEDGER.registeredAt}> ?storageAckRegisteredAt${input.suffix}
+      ${input.opVar} <${LEDGER.contextGraphId}>|<${LEDGER.registeredAt}> ?storageAckOnChain${input.suffix}
     }`;
 }
 
@@ -103,29 +109,26 @@ export function storageAckRetainedByAge(input: RetentionConditionInput & Readonl
 
 /**
  * Fail-safe used only while a core has not finished grandfathering its
- * pre-ledger copies: every `storage-ack-` operation younger than the ceiling
- * is kept, as before the ledger existed.
+ * pre-ledger copies: every `storage-ack-` operation is kept, however old, as
+ * nothing tells yet which of them this core signed.
  */
 export function storageAckRetainedByPrefix(input: Readonly<{
   metaGraph: string;
   opVar: string;
-  tsVar: string;
-  retentionCutoffIso: string;
   suffix: string;
 }>): string {
   return `GRAPH <${input.metaGraph}> {
       ${input.opVar} <${DKG}shareOperationId> ?storageAckPrefixOpId${input.suffix} .
       FILTER(STRSTARTS(STR(?storageAckPrefixOpId${input.suffix}), "${STORAGE_ACK_SHARE_OPERATION_ID_PREFIX}"))
-    }
-    FILTER(${input.tsVar} >= "${input.retentionCutoffIso}"^^<${XSD_DATE_TIME}>)`;
+    }`;
 }
 
 /**
- * What the TTL cleanup leaves in place: one `FILTER NOT EXISTS`
- * per way a copy can be retained (registered; younger than the ceiling; left in
- * place by an earlier cleanup; needed by an open publish; and, until the ledger
- * is ready, the pre-ledger prefix fail-safe). `binding` is
- * spliced into each so it binds `opVar`/`tsVar` there (empty when the outer
+ * What the TTL cleanup leaves in place: one `FILTER NOT EXISTS` per way a copy
+ * can be retained (seen on chain, or its target there is known; younger than
+ * the ceiling; left in place by an earlier cleanup; needed by an open publish;
+ * and, until the ledger is ready, the pre-ledger prefix fail-safe). `binding`
+ * is spliced into each so it binds `opVar`/`tsVar` there (empty when the outer
  * group binds them). Every block gets its own variable suffix derived from
  * `suffix`, so blocks never share a variable by accident.
  */
@@ -143,15 +146,13 @@ export function storageAckNotRetainedFilters(input: Readonly<{
 }>): string {
   const { rootMetaGraph, metaGraph, opVar, tsVar, retentionCutoffIso, suffix } = input;
   return [
-    storageAckRetainedAsRegistered({ rootMetaGraph, opVar, suffix: `${suffix}Registered` }),
+    storageAckRetainedAtAnyAge({ rootMetaGraph, opVar, suffix: `${suffix}OnChain` }),
     storageAckRetainedByAge({ rootMetaGraph, opVar, tsVar, retentionCutoffIso, suffix: `${suffix}Age` }),
     `GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> { ${opVar} <${SWM_EXPIRY_KEPT_AT}> ?swmExpiryKeptAt${suffix} }`,
     ...openPublishPatterns({ metaGraph, opVar, suffix, publishing: input.publishing }),
     ...(input.ledgerReady ? [] : [storageAckRetainedByPrefix({
       metaGraph,
       opVar,
-      tsVar,
-      retentionCutoffIso,
       suffix: `${suffix}Prefix`,
     })]),
   ].map((retained) => `FILTER NOT EXISTS { ${input.binding}

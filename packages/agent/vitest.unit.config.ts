@@ -125,6 +125,7 @@ export default defineConfig({
       "test/swm-expiry.test.ts",
       "test/swm-expiry-in-use.test.ts",
       "test/swm-cleanup-round.test.ts",
+      "test/storage-ack-retention-target.test.ts",
       "test/expired-share-name.test.ts",
       "test/rfc64-full-inventory-sweep.test.ts",
       "test/own-asset-records.test.ts",
