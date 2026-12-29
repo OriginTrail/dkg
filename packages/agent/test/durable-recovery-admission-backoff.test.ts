@@ -144,6 +144,25 @@ describe('durable recovery and a peer whose identity probe backs off (GH#3579)',
   });
 });
 
+describe('the durable recovery of a graph whose curator is this node', () => {
+  it('asks its peers, and never itself', async () => {
+    const h = recoveryHost();
+    Object.assign(h.host, {
+      peerId: SELF, preferredSyncPeers: new Map(),
+      getCgMeta: async () => ({ curator: `did:dkg:agent:${SELF}`, curators: [], creators: [] }),
+      resolvePreferredSyncPeerId: LifecycleSyncMethods.prototype.resolvePreferredSyncPeerId,
+    });
+    await expect(h.recover()).resolves.toMatchObject({ outcome: 'no-progress' });
+    expect(h.ensurePeerConnected).not.toHaveBeenCalled();
+    expect(h.slicedPeerIds).toEqual([]);
+
+    h.host.node.libp2p.getConnections = () => [{ remotePeer: PEER }] as never;
+    h.makeReachable();
+    await h.recover();
+    expect(h.slicedPeerIds).toEqual([PEER]);
+  });
+});
+
 describe('a durable recovery round with peers in admission backoff', () => {
   const LIVE = '12D3KooWAbLiM6Xy2TfXtFpUrXqttnTSuctW8Lo1mkauaijsNrWw';
   const OTHER = '12D3KooWPyTpqBBtU1AvzSsd5rWXCQzFcGtG44qDmeYenWcpzsge';
