@@ -25,6 +25,7 @@ import { normalizeContextGraphNameHash } from './context-graph-name-candidate.js
 import { createHash, randomUUID } from 'node:crypto';
 import { createSwmHostModeHandler } from './internal/gossip/host-mode-handler.js';
 import { ensureCoreHostedDefinition } from './core-hosted-definition.js';
+import { resolveBoundedCuratorSyncPeer } from './dkg-agent-cg-resolve.js';
 import { Buffer } from 'node:buffer';
 import { VmRecoveryCoreTransportPreferencePolicy } from './vm-recovery-core-transport-preference.js';
 import { VmRecoveryPassAuthority, type VmRecoveryRegisteredPublicEvidence } from './vm-recovery-pass-authority.js';
@@ -6484,6 +6485,15 @@ export class SwmHostModeMethods extends DKGAgentBase {
         () => this.resolvePreferredSyncPeerId(localCgId),
       );
     }
+    // A new member's list of agents may not name the owner's node yet, while the graph's metadata or the join
+    // approval does. Only members have a private graph's assets, so that node is asked first. That is no lookup
+    // that succeeded: the roster stays unconfirmed. All of it is read locally.
+    let namedOwnerPeerId: string | undefined;
+    if (curatorResolution.lookupFailed === true && cachedCuratorPeerIds.length === 0 && approvedCuratorPeerId === undefined) {
+      namedOwnerPeerId = await phases.measure('roster', async () => (await this.isPrivateContextGraph(localCgId, { signal })
+        ? (await resolveBoundedCuratorSyncPeer(this, this.preferredSyncPeers, localCgId, { signal })).peerId
+        : undefined)).catch(() => undefined);
+    }
     if (!isRecoveryCurrent()) return staleRecovery();
     const authoritativeCuratorPeerIds = resolutionSucceeded
       ? resolvedCuratorPeerIds
@@ -6494,6 +6504,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       ...authoritativeCuratorPeerIds,
       legacyPreferredPeerId,
       approvedCuratorPeerId,
+      namedOwnerPeerId,
     ].filter((peerId): peerId is string => Boolean(peerId && peerId !== this.peerId)))]
       .slice(0, DKGAgentBase.VM_RECONCILE_EXACT_ROSTER_MAX);
     // Persist the bounded full authoritative roster. Individual passes still

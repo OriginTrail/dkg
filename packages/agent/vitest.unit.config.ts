@@ -583,6 +583,7 @@ export default defineConfig({
       "test/vm-recovery-stream-setback-policy.test.ts",
       "test/vm-recovery-busy-peers.test.ts",
       "test/vm-recovery-private-curator-turn.test.ts",
+      "test/vm-recovery-named-owner-first.test.ts",
       "test/vm-recovery-microbatch-host.test.ts",
       "test/vm-recovery-footprint-bridge.test.ts",
       "test/vm-recovery-footprint-bridge-adversarial.test.ts",
