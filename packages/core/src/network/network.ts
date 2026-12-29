@@ -146,7 +146,7 @@ export interface Network {
    */
   findPeer?(
     peerId: NodeIdentity,
-    opts?: { signal?: AbortSignal; timeoutMs?: number },
+    opts?: { signal?: AbortSignal; timeoutMs?: number; useCache?: boolean },
   ): Promise<Address[]>;
 
   /**

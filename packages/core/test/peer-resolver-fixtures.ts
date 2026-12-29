@@ -14,7 +14,7 @@ export const TARGET_PEER_ID = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg
 
 export type FindPeerImpl = (
   peerId: NodeIdentity,
-  opts?: { signal?: AbortSignal; timeoutMs?: number },
+  opts?: { signal?: AbortSignal; timeoutMs?: number; useCache?: boolean },
 ) => Promise<Address[]>;
 
 export interface MockNetwork extends PeerConnectionNetwork {
@@ -49,7 +49,7 @@ export function makeNetwork(): MockNetwork {
     async addKnownAddresses(peerId: NodeIdentity, addrs: Address[]) {
       added.push({ peerId, addrs });
     },
-    async findPeer(peerId: NodeIdentity, opts?: { signal?: AbortSignal; timeoutMs?: number }) {
+    async findPeer(peerId: NodeIdentity, opts?: { signal?: AbortSignal; timeoutMs?: number; useCache?: boolean }) {
       if (!findPeerImpl) throw new Error('findPeer not configured');
       return findPeerImpl(peerId, opts);
     },

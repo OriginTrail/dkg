@@ -219,6 +219,9 @@ function supportsPeerConnection(network: Network): network is PeerConnectionNetw
 
 export class PeerResolver {
   private readonly network: Network;
+  // Failed peers are often retried by several consumers at once. Spend at
+  // most one uncached lookup per minute per peer, with bounded bookkeeping.
+  private readonly refreshAfter = new Map<NodeIdentity, number>();
   private readonly registry: NetworkStateRegistry;
   private readonly agentDirectory: AgentDirectoryLookup;
   private readonly logger: PeerResolverLogger;
@@ -560,6 +563,38 @@ export class PeerResolver {
     }
   }
 
+  private async freshRoutes(peerId: NodeIdentity, tried: Address[], opts: ConnectOpts, signal?: AbortSignal) {
+    const network = this.network;
+    if (opts.skipDht || !network.findPeer || signal?.aborted) return [];
+    const now = Date.now();
+    if ((this.refreshAfter.get(peerId) ?? 0) > now) return [];
+    this.refreshAfter.delete(peerId);
+    if (this.refreshAfter.size >= 4096) this.refreshAfter.delete(this.refreshAfter.keys().next().value!);
+    this.refreshAfter.set(peerId, now + 60_000);
+    const timeoutMs = opts.perStepTimeoutMs ?? this.defaultPerStepTimeoutMs;
+    const lifecycle = startRequestAbortLifecycle(timeoutMs > 0 ? timeoutMs : this.defaultPerStepTimeoutMs, [signal]);
+    try {
+      const routes = await resolveWithinAbort(
+        lookupSignal => network.findPeer!(peerId, { useCache: false, signal: lookupSignal, timeoutMs }),
+        lifecycle.signal,
+      );
+      const suffix = `/p2p/${peerId}`;
+      const key = (address: Address) => address.endsWith(suffix) ? address.slice(0, -suffix.length) : address;
+      const seen = new Set(tried.map(key));
+      return (routes ?? []).filter(address => {
+        const route = key(address);
+        if (!route || seen.has(route)) return false;
+        seen.add(route);
+        return true;
+      });
+    } catch (error) {
+      this.logger.debug?.(`Fresh peer lookup for ${peerId} failed: ${errMsg(error)}`);
+      return [];
+    } finally {
+      lifecycle.release();
+    }
+  }
+
   /** Shared resolution, transport call, and unresolved-error mapping. */
   private async resolveAndConnect(
     peerId: NodeIdentity,
@@ -582,6 +617,19 @@ export class PeerResolver {
       });
       return { status: 'connected', resolvedAddresses: addresses };
     } catch (error) {
+      if (network && !signal?.aborted) {
+        // An expired address book entry can still count as a cache hit even
+        // when it returns no addresses. Retry only routes not tried above.
+        const fresh = await this.freshRoutes(peerId, addresses, opts, signal);
+        signal?.throwIfAborted();
+        if (fresh.length) {
+          await network.connectPeer(peerId, fresh, {
+            signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log,
+            ...transportOptions, skipIdentityFallback: true,
+          });
+          return { status: 'connected', resolvedAddresses: fresh };
+        }
+      }
       if (
         !signal?.aborted
         && addresses.length === 0

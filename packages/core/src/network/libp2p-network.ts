@@ -152,12 +152,12 @@ export class LibP2PNetwork implements PeerConnectionNetwork {
 
   async findPeer(
     peerId: NodeIdentity,
-    opts?: { signal?: AbortSignal; timeoutMs?: number },
+    opts?: { signal?: AbortSignal; timeoutMs?: number; useCache?: boolean },
   ): Promise<Address[]> {
     const pid = peerIdFromString(peerId);
     const timeoutMs = opts?.timeoutMs ?? DEFAULT_FIND_PEER_TIMEOUT_MS;
     const signal = opts?.signal ?? AbortSignal.timeout(timeoutMs);
-    const info = await this.node.libp2p.peerRouting.findPeer(pid, { signal });
+    const info = await this.node.libp2p.peerRouting.findPeer(pid, { signal, useCache: opts?.useCache });
     return (info?.multiaddrs ?? []).map((m) => m.toString());
   }
 }
