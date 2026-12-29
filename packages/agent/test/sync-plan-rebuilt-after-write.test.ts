@@ -314,3 +314,73 @@ describe('a node that asks a peer which keeps the plan of a session', () => {
     expect(round.backoffWorthyFailures ?? 0).toBe(0);
   });
 });
+
+describe('a node that reads a graph in pages while the peer stores more of it', () => {
+  const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+
+  /** Pulls the rows of `names` in pages of two from a peer that keeps only its plan, not the rows. */
+  async function pagedPull(attempts: number, writeBefore: number, added: string) {
+    const store = new OxigraphStore();
+    await store.insert(names.map(name => row(PLAIN, name)));
+    const peer = registerTestSyncHandler(store, { snapshotBudget: {
+      maxRows: 100, maxBytesEstimate: 1_000_000, maxSnapshotRows: 1, maxSnapshotBytesEstimate: 1_000_000,
+    } });
+    const checkpointStore = new MemorySyncCheckpointStore();
+    const asked: Array<{ offset: number; session: string }> = [];
+    let written = false;
+    const pull = () => fetchSyncPages({
+      ctx: { kind: 'system', id: 'plan', startedAt: Date.now() } as never,
+      remotePeerId: 'peer', contextGraphId: CG, includeSharedMemory: false, phase: 'data',
+      graphUri: PLAIN, deadline: Date.now() + 20_000, syncPageTimeoutMs: 5_000, syncRouterAttempts: 1,
+      syncPageRetryAttempts: attempts, syncPageSize: 2, syncDeniedResponse: '#DENIED', debugSyncProgress: false,
+      protocolSync: '/test/sync', checkpointStore, forceFreshSession: false,
+      buildSyncRequest: async (_cg, offset, limit, _swm, _peer, phase, _ref, _batch, session) =>
+        new TextEncoder().encode(JSON.stringify({
+          contextGraphId: CG, includeSharedMemory: false, phase, offset, limit: Math.min(limit, 2), syncSessionId: session,
+        })),
+      send: async (_peer, _protocol, bytes) => {
+        const request = JSON.parse(new TextDecoder().decode(bytes));
+        asked.push({ offset: request.offset, session: request.syncSessionId });
+        if (request.offset === writeBefore && !written) { written = true; await store.insert([row(PLAIN, added)]); }
+        return new TextEncoder().encode(await peer.invoke(request));
+      },
+      parseAndFilter: async text => {
+        const quads = linesFromNquads(text).map(line => row(PLAIN, /"([^"]*)"/.exec(line)![1]!));
+        return { quads, totalQuads: quads.length };
+      },
+      logWarn: () => {}, logInfo: () => {}, logDebug: () => {},
+    });
+    return { store, pull, asked };
+  }
+  const served = (quads: readonly Quad[]) => quads.map(quad => quad.object.replaceAll('"', ''));
+
+  it.each([1, 3])('ends the round at once with the rows it has, not as timed out (%s attempts per page)', async (attempts) => {
+    const { store, pull, asked } = await pagedPull(attempts, 2, 'g');
+    try {
+      const round = await pull();
+      expect(round).toMatchObject({ completed: false, timedOut: false, planChanged: true });
+      const got = served(round.quads);
+      expect(got.length).toBeGreaterThan(0);
+      expect(got).toEqual(names.slice(0, got.length));
+      // Every page was asked for once, the refused one too.
+      const pages = asked.length;
+      expect(asked.map(({ offset }) => offset)).toEqual([0, 2, 4, 6].slice(0, pages));
+      expect(pages).toBe(got.length / 2 + 1);
+      const next = await pull();
+      expect(next.completed).toBe(true);
+      expect(new Set(asked.slice(pages).map(({ session }) => session))).not.toContain(asked[0]!.session);
+    } finally { await store.close(); }
+  }, 30_000);
+
+  it.each(['A0', 'bb', 'z'])('never completes a round with the rows of two plans when %s is added at any page', async (added) => {
+    for (const writeBefore of [0, 2, 4, 6]) {
+      const { store, pull } = await pagedPull(3, writeBefore, added);
+      try {
+        const round = await pull();
+        const got = served(round.quads);
+        expect(new Set(got).size).toBe(got.length);
+        if (round.completed) expect([names.join(), [...names, added].sort().join()]).toContain(got.join());
+      } finally { await store.close(); }
+    }
+  }, 30_000);
+});

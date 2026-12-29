@@ -207,6 +207,7 @@ interface SyncPageResultFields {
   checkpointKey: string;
   /** Retried attempts plus any terminal interruption that returned a prefix. */
   transportInterruptions?: number;
+  readonly planChanged?: true; // The peer broke this phase off because its rows changed; the rows here are a prefix.
 }
 
 /**
@@ -762,7 +763,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   let transportInterruptions = 0;
   let admissionOutcome: SyncAdmissionTerminalOutcome | undefined;
   let yielded = false;
-  const prefix = (outcome: SharedMemoryWorkOutcome | 'held', interruptions: number): SyncPageResult => ({
+  const prefix = (outcome: SharedMemoryWorkOutcome | 'held' | 'plan-changed', interruptions: number): SyncPageResult => ({
     quads: allQuads,
     ...(hasCompleteQuadRawOffsetMapping ? { quadRawOffsets: allQuadRawOffsets } : {}),
     bytesReceived,
@@ -775,17 +776,14 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     rawNextOffset: offset,
     checkpointKey,
     ...(interruptions > 0 ? { transportInterruptions: interruptions } : {}),
-    ...sharedMemoryCompletionFields(outcome === 'held' ? 'incomplete' : outcome),
+    ...(outcome === 'plan-changed' ? { planChanged: true as const } : {}),
+    ...sharedMemoryCompletionFields(outcome === 'held' || outcome === 'plan-changed' ? 'incomplete' : outcome),
   });
-  // Ordinary unknown paths start conservatively; a bounded exact singleton
-  // starts at its negotiated ceiling. Keep previously learned stalls within
-  // that encoding profile and reduce
-  // within the existing bounded retry budget if a response cannot traverse
-  // the wire.
-  // ProtocolRouter may surface an oversized response as a generic stream reset,
-  // so the reduction intentionally applies to any retryable transport failure.
-  // A transient failure merely makes the remainder of this phase conservative;
-  // it never changes offsets or responder-session identity.
+  // Ordinary unknown paths start conservatively; a bounded exact singleton starts at its negotiated ceiling. Keep
+  // previously learned stalls within that encoding profile and reduce within the existing bounded retry budget if a
+  // response cannot traverse the wire. ProtocolRouter may surface an oversized response as a generic stream reset,
+  // so the reduction intentionally applies to any retryable transport failure. A transient failure merely makes the
+  // remainder of this phase conservative; it never changes offsets or responder-session identity.
   // Byte-budget pagination: a SHORT page is NOT EOF — only an empty response is
   // (see the loop's EOF checks). This is a REQUESTER-SIDE default derived from
   // `syncPageSize > SYNC_PAGE_SIZE` (the fetch wrapper passes
@@ -1022,6 +1020,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         curOffset,
         () => adaptivePageSizer.current(),
         (attempt, delay, err) => {
+          // The peer ended the session of this plan: another try for a later page only hears that it expired.
+          if (curOffset > 0 && isSyncResponderPlanChangedError(err)) throw err;
           if (isKnownRetryableSyncTransportInterruption(err)) transportInterruptions += 1;
           if (responderSession && curOffset === 0 && needsNewSession(err)) {
             responderSession.syncSessionId = createResponderSessionId(includeSharedMemory, phase);
@@ -1193,7 +1193,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         `Durable data transport interrupted after ${allQuads.length} accepted triples for "${contextGraphId}"; returning a verifiable prefix at raw offset ${offset}`,
       );
       phaseTelemetry.finish(held || planChanged ? 'local_yield' : 'timed_out', allQuads.length);
-      return prefix(held || planChanged ? 'held' : 'timed-out', 0);
+      return prefix(planChanged ? 'plan-changed' : held ? 'held' : 'timed-out', 0);
     }
 
     // Selected RFC-64 SWM metadata has a stricter all-or-nothing activation
