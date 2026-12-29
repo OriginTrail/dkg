@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  BlazegraphStore, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_ROWS, OxigraphStore,
+  BlazegraphStore, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_ROWS, mayReadExactGraphInLargeAnswers, OxigraphStore,
   readBoundedGraphPayload, readExactGraph, readExactGraphWithDiscoveredCount, SparqlHttpStore,
   type QueryOptions, type QueryResult, type TripleStore,
 } from '../src/index.js';
@@ -245,6 +245,28 @@ describe('a store that cannot limit its answers, asked for the size first', () =
     const profile = { maxRows: 300, maxResponseBytes: 100_000, maxNQuadsBytes: 100_000, maxHeapBytes: 1_000_000, rowOverheadBytes: 0 };
     expect(await readBoundedGraphPayload(store, graph, { expectedQuadCount: 300, profile: { ...profile, heapAccounting: 'output-graph' } }))
       .toEqual({ status: 'refused', reason: 'store-capability' });
+  });
+
+  it('tells a caller that has its own pages whether they may be large', async () => {
+    const store = await embedded(quads(300));
+    const questions = asked(store);
+    expect(await mayReadExactGraphInLargeAnswers(store, graph, { source: 'test' })).toBe(true);
+    await expect(mayReadExactGraphInLargeAnswers(store, 'urn:a> { ?s ?p ?o } #')).rejects.toThrow();
+    expect(questions()).toEqual(['size']);
+    expect(vi.mocked(store.query).mock.calls[0]![1]?.source).toBe('test');
+    // Any number of rows will do, since each page has a limit. All of them together have to fit.
+    for (const [answer, may] of [
+      [size(EXACT_GRAPH_EXPORT_MAX_ROWS * 2, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES), true],
+      [size(3, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES + 1), false], [size(3), false], [size('many', 10), false],
+    ] as const) {
+      const other = await embedded([]);
+      afterSize(other, answer);
+      expect(await mayReadExactGraphInLargeAnswers(other, graph)).toBe(may);
+    }
+    const limitsItsAnswers = new BlazegraphStore('http://store.test/query');
+    const query = vi.spyOn(limitsItsAnswers, 'query');
+    expect(await mayReadExactGraphInLargeAnswers(limitsItsAnswers, graph)).toBe(true);
+    expect(query).not.toHaveBeenCalled();
   });
 
   it('reads blank nodes in one document', async () => {
