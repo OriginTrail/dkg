@@ -1,10 +1,10 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
-import { BlazegraphStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { BlazegraphStore, OxigraphStore, type GraphWriteRevisionSource, type Quad } from '@origintrail-official/dkg-storage';
 import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
 
-export type CountWrites = (graph: string) => { generation: number; stable: boolean };
+export type CountWrites = GraphWriteRevisionSource['getWriteRevision'];
 
 /** Confirmed assets of a public graph in a store that is asked over HTTP. */
 export async function publicAssetsInStore(assetCount: number, rows: number, countWrites?: CountWrites) {

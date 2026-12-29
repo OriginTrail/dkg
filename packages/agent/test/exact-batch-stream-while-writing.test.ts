@@ -58,4 +58,47 @@ describe.each(['every graph', 'the metadata'] as const)('a node that goes on wri
         expect(f.applied).not.toContain(f.receiver.assetUals[1]);
       } finally { wire.abort(); await f.close(); }
     });
+
+  it('sends nothing of a kept copy when the metadata of its asset changed right after the first look', async () => {
+    const { f, write } = await writing(1), item = f.items[0]!, wire = duplex(f.receiver.assetUals);
+    const kept = (await f.exportCache.acquireEncoded({ contextGraphId: f.contextGraphId, assetUal: item.ual, checkGraphPublic: async () => true }))!;
+    await kept.assertCurrent();
+    kept.release();
+    const query = f.store.query.bind(f.store);
+    let looks = 0;
+    f.store.query = async (...input: Parameters<typeof query>) => {
+      const result = await query(...input);
+      if (++looks === 1) { await f.backing.insert([{ graph: item.meta[0]!.graph, subject: item.ual, predicate: 'urn:test:new', object: '"new"' }]); write(); }
+      return result;
+    };
+    try {
+      await expect(run(f, wire)).rejects.toMatchObject({ code: 'EXACT_BATCH_PARTIAL', cause: { code: 'SYNC_EXACT_EXPORT_CHANGED' } });
+      expect(looks).toBe(2);
+      expect(wire.sent[1]).toEqual([]);
+    } finally { wire.abort(); await f.close(); }
+  });
+
+  // The first two assets go out at once. The third one waits for an answer of the other node and is checked after that.
+  it.each([['while it prepares the first asset', 0, 0], ['while it prepares the third', 2, 0], ['during the check before it sends the third', 2, 1],
+    ['during the check before it ends the first', 0, 1], ['during the check before it ends the third', 2, 2]] as const)(
+    'tells the other node to come back later when it stops serving the graph %s', async (_when, index, check) => {
+      const { f, write } = await writing(3), wire = duplex(f.receiver.assetUals), asset = f.receiver.assetUals[index]!;
+      const acquire = f.exportCache.acquireEncoded.bind(f.exportCache);
+      vi.spyOn(f.exportCache, 'acquireEncoded').mockImplementation(async request => {
+        const lease = await acquire(request);
+        if (!lease || request.assetUal !== asset) return lease;
+        let checks = 0; // The graph stays public and the asset as it was, so the check itself passes.
+        const hold = () => { if (checks++ === check) f.withheld.mockReturnValue(true); };
+        hold();
+        return { ...lease, assertCurrent: async () => { write(); await lease.assertCurrent(); hold(); } };
+      });
+      try {
+        await expect(run(f, wire)).rejects.toMatchObject({ refusalObservation: { code: 'BUSY' } });
+        const kinds = new Set(wire.sent[1]!.filter(frame => frame.assetIndex === index && frame.kind !== K.REFUSE).map(frame => frame.kind));
+        expect([...kinds]).toEqual(check === (index === 0 ? 1 : 2) ? [K.META, K.DATA] : []);
+        expect(f.applied).not.toContain(asset);
+        const { maxRows, maxBytesEstimate } = f.resources.snapshotBudget.limits();
+        expect(f.resources.snapshotBudget.headroom()).toEqual({ maxRows, maxBytesEstimate });
+      } finally { wire.abort(); await f.close(); }
+    });
 });
