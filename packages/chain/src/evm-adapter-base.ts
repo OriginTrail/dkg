@@ -51,7 +51,7 @@ import { SignerTxSerializer } from './signer-tx-serializer.js';
 import { SentNonces } from './sent-nonces.js'; import { beforeReplacement, runBeforeBroadcast, type BeforeRegistrationBroadcast } from './context-graph-registration-transaction.js';
 import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-official/dkg-core';
 import { loadAbi } from './evm-adapter-abi.js';
-import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublisherWalletBalance } from './evm-adapter-errors.js';
+import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublishGasNeed, type PublisherWalletBalance } from './evm-adapter-errors.js';
 import { collectEvmErrorText } from './evm-error-text.js';
 import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import {
@@ -84,6 +84,7 @@ import  {
 } from './rpc-failover-client.js';
 import { UnminedSpends, type ContractWriteOptions, type ContractWriteSender } from './unmined-spends.js';
 import { markTransactionNotSubmitted } from './transaction-submission.js';
+import { ShortWallets, isGasRefusal, refusedApproval, refusedBeforeSigning, refuseWhenShortOfGas, sendFromPayingWallet, statedGasNeed, statedShortfall } from './publish-wallet-gas.js';
 import {
   RpcUsageTracker,
   withRpcUsageConsumer,
@@ -658,6 +659,9 @@ export class EVMChainAdapterBase {
   // can never overwrite a valid cached TRAC balance with a fail-open `null` —
   // which a publish selection inside the TTL would misread as "TRAC-fundable".
   protected readonly fundingCache = new Map<string, { native: bigint | null; nativeTs: number; trac: bigint | null; tracTs: number }>();
+
+  /** Wallets just refused for gas money: others go first (publish-wallet-gas.ts). */
+  private readonly shortWallets = new ShortWallets();
 
   protected readonly hubAddress: string;
 
@@ -2080,7 +2084,8 @@ export class EVMChainAdapterBase {
     opts?: ContractWriteOptions,
   ): Promise<PreparedTransaction> {
     const prepared = await this.sentNonces.prepare(signer.address, label, (nonceWait) =>
-      this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts, nonceWait));
+      this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts, nonceWait))
+      .catch((err: unknown) => { throw refusedBeforeSigning(err); });
     this.unminedSpends.record(signer.address, prepared.transaction, opts?.spendsTrac);
     return prepared;
   }
@@ -2147,7 +2152,15 @@ export class EVMChainAdapterBase {
         },
       })),
       writeLabel,
-    );
+    ).catch((err: unknown) => { this.noteShortWallet(signer.address, err); throw err; });
+  }
+
+  /** The wallet was refused for gas money: others go first for a while, and its balances are read anew. */
+  private noteShortWallet(address: string, err: unknown): void {
+    if (!isGasRefusal(err)) return;
+    const key = address.toLowerCase();
+    this.shortWallets.note(address, statedShortfall(err), this.fundingCache.get(key)?.native);
+    this.fundingCache.delete(key);
   }
 
   private async sendContractTransactionUnlocked(
@@ -2279,13 +2292,11 @@ export class EVMChainAdapterBase {
           `transferFrom-minimum workaround; not a stuck approval.`,
         );
       }
-      await approvalSender(
-        tokenWithSigner,
-        'approve',
-        [kav10Address, target],
-        signer,
-        txLabel,
-      );
+      try {
+        await approvalSender(tokenWithSigner, 'approve', [kav10Address, target], signer, txLabel);
+      } catch (err) {
+        throw refusedApproval(err);
+      }
       // #888: only on the forced re-approve (the retry after a
       // `TooLowAllowance` revert) do we confirm the approve is visible on
       // the same read path the caller's gas-estimation will use, so the
@@ -2613,7 +2624,11 @@ export class EVMChainAdapterBase {
     // deadline-bound write doesn't queue behind a slow in-flight send. Falls
     // straight through to the first funded candidate when none is idle or the
     // preference is off — so it can never EXCLUDE a wallet, only reorder.
-    const selected = preferredFundableCandidate(assessments.filter((assessment) => assessment.kind === 'funded'), {
+    // The note on a wallet that was refused for gas is weaker still: it decides between equal lanes only,
+    // and not at all when lanes are ignored, so a proof never waits behind a busy wallet because of it.
+    const funded = assessments.filter((assessment) => assessment.kind === 'funded');
+    const ordered = policy.preferIdle && this.idleAwareSelectionDisabled ? funded : this.shortWallets.preferPaying(funded);
+    const selected = preferredFundableCandidate(ordered, {
       ...policy, idleAwareSelectionDisabled: this.idleAwareSelectionDisabled,
       laneState: (address) => this.signerTxSerializer.state(address),
     });
@@ -2639,7 +2654,7 @@ export class EVMChainAdapterBase {
     policy: { preferIdle: boolean },
   ): Promise<PublisherFundingSelection<T>> {
     const choose = (assessments: PublisherCandidateFundingAssessment<T>[]): T | undefined =>
-      preferredFundableCandidate(assessments.filter((assessment) => assessment.kind === 'funded'), {
+      preferredFundableCandidate(this.shortWallets.preferPaying(assessments.filter((assessment) => assessment.kind === 'funded')), {
         ...policy, idleAwareSelectionDisabled: this.idleAwareSelectionDisabled,
         laneState: (address) => this.signerTxSerializer.state(address),
       });
@@ -2717,13 +2732,56 @@ export class EVMChainAdapterBase {
     address: string,
     f: { native: bigint | null; trac: bigint | null },
     requiredTracWei: bigint,
+    gasCostWei = 0n,
   ): Promise<boolean> {
     return this.isWalletFundable(address, f, {
       kind: 'native+trac',
-      nativeFloorWei: this.minPublisherNativeWei,
+      nativeFloorWei: this.nativeFloorFor(gasCostWei),
       tracFloorWei: this.minPublisherTracWei,
       requiredTracWei,
       pca: { kind: 'provisional-publish' },
+    });
+  }
+
+  /** The floor a balance has to be above: the operator's, or one that leaves `gasCostWei` covered. */
+  private nativeFloorFor(gasCostWei: bigint): bigint {
+    return gasCostWei > this.minPublisherNativeWei ? gasCostWei - 1n : this.minPublisherNativeWei;
+  }
+
+  /**
+   * Another wallet for a publish that `tried` could not pay the gas of: allowed to publish into the
+   * graph, with that gas and the exact TRAC on fresh balances that could be read, and with what its
+   * own transactions on their way will take on top. The lifetime is fixed by the confirmations. So
+   * when a Conviction Account was to pay, only a wallet whose account covers the same lifetime will do.
+   */
+  private async nextPublishWallet(
+    params: V10PublishParams, kaAddress: string, tried: readonly EvmSigner[], refusal: unknown,
+  ): Promise<EvmSigner | undefined> {
+    const others = this.signerPool.filter((wallet) => !tried.includes(wallet));
+    if (others.length === 0) return undefined;
+    const trac = effectivePublishAllowance(params.tokenAmount);
+    const accountPays = (wallet: EvmSigner, cost = trac): Promise<boolean> =>
+      this.isConvictionFundedAgent(wallet.address, cost, params.epochs, true);
+    const needsAccount = await accountPays(tried[0]!);
+    const tracFor = (wallet: EvmSigner): bigint => trac + this.unminedSpends.total(wallet.address, kaAddress);
+    const assessments = await this._scanCandidateFunding(
+      await this._authorizedPublisherSigners(others, params.contextGraphId),
+      (wallet) => ({
+        kind: 'native+trac',
+        nativeFloorWei: this.nativeFloorFor(statedShortfall(refusal)?.cost ?? 0n),
+        tracFloorWei: this.minPublisherTracWei,
+        requiredTracWei: tracFor(wallet),
+        pca: { kind: 'publish', epochs: params.epochs },
+      }), true, true);
+    const able: typeof assessments = [];
+    for (const assessment of assessments) {
+      const { kind, candidate, funding } = assessment;
+      if (kind !== 'funded' || funding.native === null || (funding.trac === null && this.contracts.token)) continue;
+      if (!needsAccount || await accountPays(candidate, tracFor(candidate)).catch(() => false)) able.push(assessment);
+    }
+    return preferredFundableCandidate(this.shortWallets.preferPaying(able), {
+      preferIdle: true, idleAwareSelectionDisabled: this.idleAwareSelectionDisabled,
+      laneState: (address) => this.signerTxSerializer.state(address),
     });
   }
 
@@ -2858,6 +2916,8 @@ export class EVMChainAdapterBase {
     signer: EvmSigner,
     contextGraphId: bigint,
     requiredTracWei: bigint = 0n,
+    /** The gas money the refusal asked for, where an endpoint or our own check has said so. */
+    gasNeed?: PublishGasNeed,
   ): Promise<unknown> {
     // A signer's refusal is final as it is, never re-read as a funding failure.
     if (isCausedByRemoteSigner(err)) return err;
@@ -2880,10 +2940,10 @@ export class EVMChainAdapterBase {
       // cost-blind pre-pin, an explicit pinned address, or a stale cached
       // balance), preserve the original error so a retry can reroute to that
       // wallet instead of being told no wallet is funded.
-      if (selectedShort && !(await this.poolHasFundableSigner(contextGraphId, requiredTracWei))) {
+      if (selectedShort && !(await this.poolHasFundableSigner(contextGraphId, requiredTracWei, gasNeed?.costWei))) {
         const balances = await this.snapshotPublisherWalletBalances();
         return new InsufficientPublisherFundsError(
-          formatNoFundedPublisherWalletMessage(balances),
+          formatNoFundedPublisherWalletMessage(balances, gasNeed),
           balances,
           { cause: err },
         );
@@ -2903,7 +2963,7 @@ export class EVMChainAdapterBase {
    * selected wallet merely being the wrong, recoverable pick. Cached reads;
    * fail-open per wallet.
    */
-  protected async poolHasFundableSigner(contextGraphId: bigint, requiredTracWei: bigint): Promise<boolean> {
+  protected async poolHasFundableSigner(contextGraphId: bigint, requiredTracWei: bigint, gasCostWei?: bigint): Promise<boolean> {
     const contextGraphs = this.contracts.contextGraphs;
     const checks = await Promise.all(
       this.signerPool.map(async (s) => {
@@ -2914,7 +2974,7 @@ export class EVMChainAdapterBase {
           contextGraphs, 'contextGraphs.isAuthorizedPublisher',
           'isAuthorizedPublisher', contextGraphId, s.address,
         ))) return false;
-        return this.isWalletPublishFundable(s.address, await this.getWalletFunding(s.address), requiredTracWei);
+        return this.isWalletPublishFundable(s.address, await this.getWalletFunding(s.address), requiredTracWei, gasCostWei);
       }),
     );
     return checks.some(Boolean);
@@ -4014,6 +4074,9 @@ export class EVMChainAdapterBase {
       );
     }
 
+    // A wallet that the node itself chose may give way to another one; a configured one never does.
+    const mayUseAnotherWallet = !this.fundedWalletSelectionDisabled
+      && (!params.publisherAddress || params.publisherAddressIsSuggestion === true);
     let txSigner: EvmSigner;
     if (params.publisherAddress) {
       txSigner = await this.resolvePinnedPublisherSigner(
@@ -4165,18 +4228,18 @@ export class EVMChainAdapterBase {
     // serialized per operational wallet by `dispatchSerializedV10Write`. The
     // forced re-approve + single retry runs strictly before the broadcast, so
     // it has no on-chain side effect.
-    const receipt = await this.dispatchSerializedV10Write(
-      txSigner,
+    const send = (payer: EvmSigner): Promise<ethers.TransactionReceipt> => this.dispatchSerializedV10Write(
+      payer,
       'publish',
       params.onBroadcast,
       async (ctx) => {
-        // #953: the initial allowance approve sends its OWN tx on `txSigner`,
+        // #953: the initial allowance approve sends its OWN tx on `payer`,
         // so it must run INSIDE the per-wallet lock too. If it stayed before
         // the lock, two concurrent same-wallet publishes starting from
         // insufficient allowance would race on the approve nonce and the
         // second would revert `Nonce too low` before the publish even began.
         await this.ensureV10ApproveTrac(
-          txSigner,
+          payer,
           kaAddress,
           params.tokenAmount,
           'approve V10 publish TRAC',
@@ -4184,8 +4247,8 @@ export class EVMChainAdapterBase {
           ctx.sendContractTransaction,
           params.epochs,
         );
-        return this.signPreparedTransaction(await this.prepareV10WithAllowanceRecovery(
-          txSigner,
+        const prepared = await this.prepareV10WithAllowanceRecovery(
+          payer,
           ka as Contract,
           'publish',
           publishParamsStruct,
@@ -4193,26 +4256,36 @@ export class EVMChainAdapterBase {
           params.tokenAmount,
           'approve V10 publish TRAC (forced re-approve, #888)',
           ctx.sendContractTransaction,
-        ));
+        );
+        if (mayUseAnotherWallet) {
+          await refuseWhenShortOfGas(prepared, this.fundingCache.get(payer.address.toLowerCase())?.native);
+        }
+        return this.signPreparedTransaction(prepared);
       },
       () => {
         throw new Error('Transaction receipt is null');
       },
       params.onBroadcastAccepted,
       params.onBeforeReplacementBroadcast,
-    ).catch(async (err: unknown) => {
+    );
+    const { payer, sent: receipt } = await sendFromPayingWallet(txSigner, {
+      send,
+      next: async (tried, refusal) => (mayUseAnotherWallet
+        ? this.nextPublishWallet(params, kaAddress, tried, refusal) : undefined),
       // Turn an insufficient-funds failure (native gas OR a zero-TRAC
       // transferFrom revert) on the selected wallet into an actionable
       // InsufficientPublisherFundsError listing every operational wallet's
       // balances, so the user is told which wallet to fund instead of seeing a
       // raw ethers "insufficient funds" string. Non-funds errors pass through.
-      throw await this.enrichInsufficientPublisherFundsError(
+      explain: (err, lastPayer) => this.enrichInsufficientPublisherFundsError(
         err,
-        txSigner,
+        lastPayer,
         params.contextGraphId,
         floorPublishTokenAmount(params.tokenAmount),
-      );
+        mayUseAnotherWallet ? statedGasNeed(err) : undefined,
+      ),
     });
+    txSigner = payer;
 
     let kaId = 0n;
     let startKAId = 0n;

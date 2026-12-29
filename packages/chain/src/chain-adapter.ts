@@ -961,6 +961,12 @@ export interface V10PublishParams {
    * to the same key.
    */
   publisherAddress?: string;
+  /**
+   * The node chose `publisherAddress` itself, nobody configured it. An adapter with several wallets
+   * may then send this publish from another one, as long as nothing was signed: when that wallet
+   * can't pay the gas. The result names the wallet that paid. Absent, the address is binding.
+   */
+  publisherAddressIsSuggestion?: boolean;
   merkleRoot: Uint8Array;
   knowledgeAssetsAmount: number;
   byteSize: bigint;

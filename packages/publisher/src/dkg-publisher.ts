@@ -459,6 +459,8 @@ export interface DKGPublisherConfig {
   publisherAddress?: string;
   /** Retryable publisher address resolver for adapter-backed signing. */
   publisherAddressResolver?: (contextGraphId?: bigint) => Promise<string | undefined>;
+  /** The resolver only suggests one of the node's own wallets; without this its answer is binding. */
+  publisherAddressResolverSuggests?: boolean;
   /** EVM private key for signing publish requests (hex string with 0x prefix) */
   publisherPrivateKey?: string;
   /** Author (asset owner) signing attestations instead of the paying wallet; `null`, or omitted over a chain whose wallets sign externally: the paying wallet never authors. */
@@ -974,6 +976,7 @@ export class DKGPublisher implements Publisher {
   private publisherNodeIdentityId: bigint;
   private readonly publisherAddress?: string;
   private readonly publisherAddressResolver?: (contextGraphId?: bigint) => Promise<string | undefined>;
+  private readonly publisherAddressResolverSuggests: boolean;
   private readonly publisherWallet?: ethers.Wallet;
   private readonly fallbackAuthor: () => Promise<FallbackAuthor | undefined>;
   private readonly publisherPlanner: PublisherPlanner;
@@ -1019,6 +1022,7 @@ export class DKGPublisher implements Publisher {
     this.keypair = config.keypair;
     this.publisherNodeIdentityId = config.publisherNodeIdentityId ?? 0n;
     this.publisherAddressResolver = config.publisherAddressResolver;
+    this.publisherAddressResolverSuggests = config.publisherAddressResolverSuggests === true;
     this.fallbackAuthor = fallbackAuthorResolver(config.authorSigner, config.chain, () => this.resolvePublisherAddress(), (address) => this.getPublisherSigner(address));
 
     const configuredPublisherAddress = normalizePublisherAddress(config.publisherAddress);
@@ -1313,6 +1317,7 @@ export class DKGPublisher implements Publisher {
           address: resolved,
           planningPin: resolved,
           planningPinLabel: 'publisherAddressResolver',
+          ...(this.publisherAddressResolverSuggests ? { pinIsSuggestion: true } : {}),
         };
       }
     }
@@ -3876,6 +3881,9 @@ export class DKGPublisher implements Publisher {
             publishOperationId,
             contextGraphId: v10CgId,
             publisherAddress: publisherSigner.address,
+            // A durable record of the send (the queue's) is tied to one wallet and its nonces.
+            ...(finalizedPublisherPlan.kind === 'on-chain' && finalizedPublisherPlan.publisherAddressIsSuggestion
+              && !onBeforeBroadcast ? { publisherAddressIsSuggestion: true } : {}),
             reservedKaId,
             merkleRoot: kcMerkleRoot,
             knowledgeAssetsAmount: kaCount,

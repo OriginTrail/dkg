@@ -37,6 +37,7 @@ import type {
   V10UpdateKAParams,
 } from './chain-adapter.js';
 import { publisherPublishPlanByteSize } from './chain-adapter.js';
+import { nameWalletShortForUpdate } from './publish-wallet-gas.js';
 import { beginUpdateBindingSession, resolvedUpdateAckDigest } from './evm-update-bindings.js';
 import { AUTHOR_SCHEME_VERSION_V1 } from '@origintrail-official/dkg-core';
 import { resolveQuotedPublisherCandidatePricing } from './publisher-plan.js';
@@ -1463,7 +1464,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       },
       params.onBroadcastAccepted,
       params.onBeforeReplacementBroadcast,
-    );
+    ).catch((err: unknown) => { throw nameWalletShortForUpdate(err, signer.address); });
 
     return {
       hash: receipt.hash,

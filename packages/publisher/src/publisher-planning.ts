@@ -22,6 +22,8 @@ export interface PublisherAddressResolution {
   address?: string;
   planningPin?: string;
   planningPinLabel?: 'publisherPrivateKey' | 'configured publisherAddress' | 'publisherAddressResolver';
+  /** Nobody configured the pin: the node's own resolver proposed it. */
+  pinIsSuggestion?: true;
 }
 
 interface PublisherPlanningStateLocal {
@@ -62,6 +64,7 @@ export type FinalizedPublisherPlan =
     pcaCandidate?: PublisherPublishPlan['pcaCandidate'];
     signer: PublisherSigner;
     publisherAddress: string;
+    publisherAddressIsSuggestion?: true;
     publishEpochs: number;
     tokenAmount: bigint;
   };
@@ -341,7 +344,7 @@ export class PublisherPlanner {
       billableByteSize: input.billableByteSize,
       ctx: input.ctx,
     });
-    return { kind: 'on-chain', ...plan };
+    return { kind: 'on-chain', ...plan, ...(state.selection.pinIsSuggestion ? { publisherAddressIsSuggestion: true } : {}) };
   }
 
   private isChainV10Ready(): boolean {
