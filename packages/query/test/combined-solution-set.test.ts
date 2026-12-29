@@ -331,9 +331,23 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       { SELECT ?s WHERE { ?s <${NAME}> ?name } ORDER BY ?s RAND() LIMIT 1 OFFSET 5 }
       { SELECT ?s WHERE { ?s <${KIND}> ?kind } }
     }`;
-    expect(await rows(text)).toEqual([{ s: 'urn:item:f' }]);
+    const sent = vi.spyOn(store, 'query');
+    try {
+      expect(await rows(text)).toEqual([{ s: 'urn:item:f' }]);
+      const reads = sent.mock.calls.map(([queryText]) => queryText).filter(queryText => queryText.includes(NAME));
+      expect(reads).toHaveLength(1);
+      expect(reads[0]).toMatch(/ORDER BY\s+\?s\s+RAND\(\)\s+LIMIT 1 OFFSET 5/i);
+      expect(reads[0]!.match(/\bRAND\s*\(/gi)).toHaveLength(1);
+    } finally { sent.mockRestore(); }
     await expect(rows(text.replace('ORDER BY ?s RAND()', 'ORDER BY ?s').replace('?name }', '?name FILTER(RAND() > 0) }')))
       .rejects.toThrow(/volatile expression/);
+  });
+
+  it('refuses a parent replay that would reroll the child page', async () => {
+    const page = `SELECT ?s WHERE { { SELECT ?s WHERE {
+      { SELECT ?s WHERE { ?s <${NAME}> ?o } ORDER BY RAND() LIMIT 1 }
+    } LIMIT 1 } }`;
+    await expect(rows(page)).rejects.toThrow(/volatile expression/);
   });
 
   it('constructs only the requested page over the two layers', async () => {

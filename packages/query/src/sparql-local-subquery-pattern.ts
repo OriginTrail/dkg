@@ -3,7 +3,7 @@ import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
 import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { isSparqlKeyword, solutionProjectionPlan, resolveSelectProjection, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSparqlKeyword, readSparqlAssignment, solutionProjectionPlan, resolveSelectProjection, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 interface RenderPlan {
   entry: SolutionSelect;
@@ -27,19 +27,19 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   const { where, entry, outputs } = select;
   if (!where || outputs.length < 2) return;
   const { tokens } = scope.prepared;
-  const open = call - 1, close = call + 5;
-  const alias = tokens[call + 4];
-  if (alias?.kind !== 'variable' || !isSparqlKeyword(tokens, call + 3, 'AS')
-    || scope.structure.parentheses.matchingTokenIndexes[open] !== close
-    || scope.structure.parentheses.matchingTokenIndexes[call + 1] !== call + 2) return;
-  const variable = outputs.find(output => output.logicalName === alias.logicalValue.slice(1));
+  const open = call - 1;
+  const assignment = readSparqlAssignment(scope, open);
+  const endCall = scope.structure.parentheses.matchingTokenIndexes[call + 1];
+  if (!assignment || endCall !== call + 2 || assignment.targetIndex !== endCall + 2) return;
+  const close = assignment.closing;
+  const variable = outputs.find(output => output.logicalName === assignment.name);
   if (!variable) return;
   const bind = isSparqlKeyword(tokens, open - 1, 'BIND');
   if (bind ? close + 1 !== where.closingTokenIndex : open >= where.openingTokenIndex) return;
   const omit = [{ start: tokens[bind ? open - 1 : open]!.start, end: tokens[close]!.end }];
   for (let i = entry.start; i < entry.end; i++) {
     const token = tokens[i]!;
-    if (token.kind !== 'variable' || token.logicalValue.slice(1) !== variable.logicalName || i === call + 4) continue;
+    if (token.kind !== 'variable' || token.logicalValue.slice(1) !== variable.logicalName || i === assignment.targetIndex) continue;
     if (!bind || i >= where.openingTokenIndex || scope.structure.parentheses.depthBefore[i] !== scope.structure.parentheses.depthBefore[entry.index]) return;
     omit.unshift({ start: token.start, end: token.end });
   }
@@ -60,6 +60,8 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
   function plan(select: ResolvedSelect): RenderPlan {
     const { entry, outputs, where } = select;
     const children = select.children.map(plan);
+    // Scan the full body including descendant ORDER BY clauses. Only
+    // this SELECT's own ordering is omitted when the body is replayed.
     const calls: number[] = [];
     for (let i = entry.start; i < (where?.closingTokenIndex ?? entry.end); i++) {
       const t = tokens[i]!;
