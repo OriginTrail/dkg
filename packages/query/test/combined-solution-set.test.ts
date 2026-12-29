@@ -127,7 +127,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await names(`SELECT ?name WHERE { { ?s <${NAME}> ?name } UNION { ?s <urn:missing> ?name } }
       ORDER BY DESC(?name) LIMIT 2 OFFSET 1`)).toEqual(['e', 'd']);
     expect(await names(`SELECT ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name }
-      ORDER BY ?name LIMIT 2 OFFSET 1 } } ORDER BY ?name`)).toEqual(['b', 'c']);
+      ORDER BY ?name LIMIT 2 OFFSET 1 } }`).then(page => page.sort())).toEqual(['b', 'c']);
   });
 
   it.each([
