@@ -262,10 +262,11 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
     const goes = await withKeyedLocks(scope.writeLocks, [swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal)], async () => {
       // Both dkg:shareOperationId literals are written by the same serializer.
       // The timestamp is checked again: the same operation can be stored anew
-      // while this run is on its way. So is what keeps an expired operation, and
-      // each open publish of it is a row of its own.
+      // while this run is on its way. So is what keeps an expired operation. An
+      // open publish is an OPTIONAL: beside a UNION, Blazegraph takes a copy that
+      // was published for one that is still owed.
       const found = await store.query(
-        `SELECT ?opTs ?opId ?assertionGraph ?unsettled ?shareInUse WHERE { {
+        `SELECT ?opTs ?opId ?assertionGraph ?unsettled ?shareInUse WHERE {
           GRAPH <${metaGraph}> {
             <${subject}> <${DKG}publishedAt> ?opTs .
             OPTIONAL {
@@ -276,8 +277,9 @@ async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOp
             FILTER(?opTs < "${cutoff}"^^<${XSD_DATE_TIME}>)
           }
           ${scope.storageAckNotRetained('', `<${subject}>`, '?opTs', 'Owned')}
-        } UNION ${unsettledTransactionPattern(kaUal)}
-        ${shareOperationIds.length > 0 ? `UNION ${unfinishedPublishPattern(shareOperationIds)}` : ''} }`,
+          OPTIONAL ${unsettledTransactionPattern(kaUal)}
+          ${shareOperationIds.length > 0 ? `OPTIONAL { ${unfinishedPublishPattern(shareOperationIds)} }` : ''}
+        }`,
         { source: 'agent.swmCleanup.currentHeadOwner' },
       );
       if (found.type !== 'bindings' || found.bindings.length === 0) return false;
@@ -317,9 +319,9 @@ interface HeadHeir { readonly id: string; readonly onHead: boolean }
 async function operationThatNeedsTheCopy(
   scope: SwmExpiryScope, { subject, kaUal, headSubject }: { subject: string; kaUal: string; headSubject: string },
 ): Promise<HeadHeir | undefined> {
-  const others = async (source: string, condition = '', orElse = '') => {
+  const others = async (source: string, condition = '') => {
     const found = await scope.store.query(
-      `SELECT DISTINCT ?aliasOp ?aliasOpId ?aliasTs ?onHead ?shareInUse WHERE { {
+      `SELECT DISTINCT ?aliasOp ?aliasOpId ?aliasTs ?onHead ?shareInUse WHERE {
         GRAPH <${scope.metaGraph}> {
           {
             <${headSubject}> <${DKG}shareOperationId> ?aliasOpId .
@@ -336,7 +338,7 @@ async function operationThatNeedsTheCopy(
           FILTER(?aliasOp != <${subject}>)
         }
         ${condition}
-      } ${orElse} }`,
+      }`,
       { source },
     );
     const rows = found.type === 'bindings' ? found.bindings : [];
@@ -350,8 +352,8 @@ async function operationThatNeedsTheCopy(
   // An operation can have two times. This run removes it when one of them is over and nothing keeps it.
   const over = [...new Set(all.filter(isOver).map(({ id }) => stripLiteral(id)))];
   const free = over.length > 0
-    ? (await others('agent.swmCleanup.freeHeadOperations', scope.storageAckNotRetained('', '?aliasOp', '?aliasTs', 'Alias'),
-      `UNION ${unfinishedPublishPattern(over)}`)).filter(isOver)
+    ? (await others('agent.swmCleanup.freeHeadOperations', scope.storageAckNotRetained('', '?aliasOp', '?aliasTs', 'Alias')
+      + ` OPTIONAL { ${unfinishedPublishPattern(over)} }`)).filter(isOver)
     : [];
   return all
     .filter(({ operation }) => !free.some((gone) => gone.operation === operation))
