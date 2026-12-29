@@ -370,7 +370,7 @@ import {
 } from './chain-reconciler.js';
 import type { ContextGraphReconcileResult } from './vm-reconcile-service.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
-import { VmRefreshQueue } from './vm-refresh.js';
+import { VM_REFRESH_TIMES, VmRefreshQueue } from './vm-refresh.js'; import { vmLearnedRootsOf } from './vm-learned-roots.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
 // (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
 // the approvals that still wait there, for listPendingJoinApprovalRetries(),
@@ -671,6 +671,7 @@ export class DKGAgentBase {
         verifyContextGraphBinding: (id, onChainId, signal) => agent.requireLocalCgMatchesOnChainSlot(id, onChainId, ctx, { signal }),
         resolveAuthority: (id, signal) => agent.resolveRegisteredContextGraphAuthority(id, { authorityReadMode: 'finalized-index-or-live', signal }),
         warn: message => agent.log.warn(ctx, message),
+        noteLatestRoot: (id, ual, latestRoot) => vmLearnedRootsOf(agent).note(id, ual, latestRoot),
       }, input),
     };
   }
@@ -1198,12 +1199,12 @@ export class DKGAgentBase {
   static readonly VM_REFRESH_ATTEMPT_TIMEOUT_MS = 10 * 60_000;
   /**
    * Delay before refreshing a copy whose workspace already stages a newer
-   * version. The lane that staged it (the publisher's own update, a core's
-   * StorageACK pending-update lane) promotes it within seconds of the
-   * confirmation. On a member nothing does (a curator's shared memory it
-   * recovered after a restart, for example), so then the refresh takes over.
+   * version: mostly another lane promotes it within seconds, and nothing is left
+   * to do. It protects nothing: this node's own update is left alone while it is
+   * open (`openOwnUpdate`), and a core's StorageACK pending-update lane writes
+   * the same chain-verified version under the same lock, whichever comes first.
    */
-  static readonly VM_REFRESH_STAGED_GRACE_MS = 30_000;
+  static readonly VM_REFRESH_STAGED_GRACE_MS = 10_000;
 
   static readonly LIST_CONTEXT_GRAPHS_CACHE_TTL_MS =
     // A full catalogue scan enriches every globally known graph and is
@@ -1346,7 +1347,7 @@ export class DKGAgentBase {
     maxEntries: DKGAgentBase.VM_REFRESH_MAX_ENTRIES,
     baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
-    maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS,
+    maxAgeMs: DKGAgentBase.VM_REFRESH_MAX_AGE_MS, ...VM_REFRESH_TIMES,
     onDue: () => (this as unknown as DKGAgent).triggerDueVmRefreshPasses(),
   });
   /** #2858 — the running refresh worker of each graph, at most one per graph. */

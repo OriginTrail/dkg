@@ -394,8 +394,10 @@ export class ChainEventPoller {
         enabled: () => !!this.onCollectionUpdated,
         eventTypes: () => ['KnowledgeAssetUpdated'],
         cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
-        // VM refresh is background recovery; avoid a head/log read every 12 seconds.
+        // VM refresh is background recovery; avoid a head/log read every 12 seconds. The local log holds the same
+        // events, and a look into it sends no request.
         cadenceMs: Math.max(this.intervalMs, 60_000),
+        logCadenceMs: this.intervalMs,
         replay: {
           // Includes the index's 50-block reorg repair overlap.
           lookbackBlocks: 64,

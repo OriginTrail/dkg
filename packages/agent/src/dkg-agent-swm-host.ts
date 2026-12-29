@@ -320,6 +320,8 @@ import {
 } from './vm-recovery-preparation.js';
 import { saveVmReconcileProgress, vmExchangePremises, vmReconcileSubscriptionTargetHolds } from './internal/vm-reconcile-held-target.js';
 import { forgetVmRecoverySize, forgetVmRecoverySizes, vmRecoverySizingReader } from './vm-recovery-size-memory.js';
+import { forgetVmLearnedRoots, vmLearnedRootsOf } from './vm-learned-roots.js';
+import { isOwnPublishRunning, openOwnUpdate } from './own-update-open.js';
 import { planVmRecoveryTransport, VmRecoveryTransportPreparation, VM_EXACT_MICROBATCH_LIMITS } from './vm-recovery-transport-plan.js';
 import { EXACT_BATCH_STREAM_PROTOCOL } from './sync/exact-batch-stream-contract.js';
 import { exactBatchStreamUnsupported } from './sync/exact-batch-stream-capability.js';
@@ -3385,6 +3387,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       && !lifecycleSignal?.aborted
       && this.workLifetime.generation === lifecycleGeneration;
     if (!isLifecycleCurrent() || kaId <= 0n || merkleRoot.length !== 32) return [];
+    const eventRoot = ethers.hexlify(merkleRoot).toLowerCase();
+    // Before the reads: an older copy can be confirmed here only after the event has gone by.
+    vmLearnedRootsOf(this).noteUpdate(kaId, eventRoot);
     this.expireVmRefreshTargets(ctx);
     const update = `update${blockNumber === undefined ? '' : ` at block ${blockNumber}`}`;
 
@@ -3406,7 +3411,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       );
     }
 
-    const eventRoot = ethers.hexlify(merkleRoot).toLowerCase();
     this.vmReconcileRotationPolicy.noteEvent(kaId.toString(), eventRoot);
     const queued: VmRefreshTarget[] = [];
     if (holders.length === 0) {
@@ -3478,6 +3482,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         );
       }
       queued.push(target);
+      const waitMs = this.vmRefreshQueue.waitMs(localCgId, ual);
       if (sameRoot) {
         this.log.debug(
           ctx,
@@ -3487,8 +3492,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
         this.log.info(
           ctx,
           `VM refresh: ${ual} in "${localCgId}" does not hold its update's root and stages a newer `
-            + `version; refresh queued in ${Math.round(delayMs / 1000)}s unless that version is promoted first`,
+            + `version; refresh queued in ${Math.round(waitMs / 1000)}s unless that version is promoted first`,
         );
+      } else if (waitMs > 0) {
+        this.log.info(ctx, `VM refresh: ${ual} in "${localCgId}" does not hold its update's root and was refreshed or asked for within the last minute; refresh queued in ${Math.round(waitMs / 1000)}s`);
       } else {
         this.log.info(
           ctx,
@@ -3497,7 +3504,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       // A delayed target is not due yet: the queue asks for its graph's pass
       // when it is.
-      if (delayMs === 0 && this.vmReconcileScheduling && isLifecycleCurrent()) {
+      if (waitMs === 0 && this.vmReconcileScheduling && isLifecycleCurrent()) {
         this.vmReconcileScheduling.triggerLive(localCgId);
       }
     }
@@ -3818,6 +3825,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (!target.checkVersion && local.merkleRoot === target.merkleRoot) {
       return { outcome: 'current', detail: 'the copy holds the update root' };
     }
+    const ownUpdate = await openOwnUpdate(this, target, local.staged);
+    if (ownUpdate !== undefined) return { outcome: 'retry', retryReason: 'own-update', detail: `this node publishes the update itself: waits for ${ownUpdate}` };
     if (typeof this.chain.getLatestMerkleRoot !== 'function') {
       return { outcome: 'not-applicable', detail: 'the chain adapter reads no latest root' };
     }
@@ -3847,7 +3856,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     let result: ContextGraphAssetFetchResult;
     try {
       result = await this.runExactAssetFetchForContextGraph(target.localCgId, [target.ual], {
-        isCurrent: () => isTargetCurrent() && !signal?.aborted,
+        isCurrent: () => isTargetCurrent() && !signal?.aborted && !isOwnPublishRunning(this, target.ual),
         ...(signal ? { signal } : {}),
         expectedOnChainId: onChainId,
         maxPeers: DKGAgentBase.VM_RECONCILE_EXACT_PEER_MAX,
@@ -3874,19 +3883,25 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (err instanceof ExactAssetVersionBehindError) {
         return { outcome: 'retry', retryReason: 'chain-behind', detail: err.message };
       }
+      if (isOwnPublishRunning(this, target.ual)) return { outcome: 'retry', retryReason: 'own-update', detail: 'this node has begun to publish the asset itself' };
       throw err;
     }
     const status = result.items[0]?.status;
     if (status === 'materialized' || status === 'fetched') {
       return { outcome: 'refreshed', detail: `${status} after ${result.peerAttempts} peer attempt(s)` };
     }
-    if (status === 'already-present') {
-      return { outcome: 'current', detail: 'the exact inspection found the current version' };
-    }
     // The exact inspection can refuse a refreshed copy while a workspace head
     // names another version (an older one, or one staged ahead of the chain);
     // the confirmed copy itself is the answer here.
     const after = await this.readVmRefreshLocalState(target.localCgId, target.ual);
+    if (status === 'already-present') {
+      // The inspection's view can be older than the root read above, or than
+      // the block at which the copy was stored. Then the copy is as it was.
+      const unmoved = chainRoot !== local.merkleRoot && after.kind === 'confirmed' && after.merkleRoot === local.merkleRoot;
+      return unmoved
+        ? { outcome: 'retry', retryReason: 'chain-behind', detail: 'the chain view used for the fetch does not show the latest root yet' }
+        : { outcome: 'current', detail: 'the exact inspection found the current version' };
+    }
     if (
       after.kind === 'confirmed'
       && after.merkleRoot === chainRoot
@@ -5726,6 +5741,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this.vmReconcilePublicCoreTransportPreferencePolicy?.clear();
     this.vmRefreshQueue?.clear();
     forgetVmRecoverySizes(this);
+    forgetVmLearnedRoots(this);
     // Cancel speculative sizing reads and let shutdown wait for them to settle.
     const preparation = existingVmRecoveryPreparation(this);
     if (preparation && this.workLifetime) {
@@ -7156,8 +7172,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // Trusted at the root the copy was confirmed at, with no chain read. An
       // update to it reaches VM through the `KnowledgeAssetUpdated` refresh
       // (`handleKAUpdatedNudge`), not through this walk: a settled ordinal is
-      // never visited again.
+      // never visited again. When the chain named another root for the asset
+      // while it was open here, that refresh starts now.
       { const stop = await blocked(); if (stop) return stop; }
+      await this.refreshVmCopyBehindChain(localCgId, onChainCgId, { ual, kaId, roots: vmLearnedRootsOf(this).take(localCgId, ual, kaId) }, options.isTargetCurrent);
       this.clearVmReconcileRotationStateForSlot(localCgId, onChainCgId, ordinal);
       this.emitReplication({
         contextGraphId: localCgId, onChainCgId: onChainCgId.toString(),
@@ -7256,6 +7274,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (options.isTargetCurrent && !options.isTargetCurrent()) {
       return { status: 'skip' };
     }
+    // While the asset stays open, a later look may settle it from its copy alone, which can be of another version.
+    const readRoot = ethers.hexlify(merkleRoot);
+    vmLearnedRootsOf(this).note(localCgId, ual, readRoot);
     const reconcileInput = {
       contextGraphId: localCgId,
       onChainCgId: onChainCgId.toString(),
@@ -7328,6 +7349,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return { status: 'skip' };
     }
 
+    if (outcome === 'promoted' || outcome === 'already-confirmed' || outcome === 'stale-target') {
+      // `stale-target`: the copy was stored at a later block than this pass's head, and can still be an older version.
+      const known = vmLearnedRootsOf(this).take(localCgId, ual, kaId);
+      const roots = outcome === 'stale-target' ? [readRoot, ...known] : known.filter(root => root !== readRoot);
+      await this.refreshVmCopyBehindChain(localCgId, onChainCgId, { ual, kaId, roots }, options.isTargetCurrent);
+    }
     const rememberSlotBlock = options.rememberFinalizedEvidence === false
       ? undefined
       : finalizedSlotBlock;
