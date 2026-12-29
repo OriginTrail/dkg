@@ -483,7 +483,7 @@ export class TemporaryEdges {
         continue;
       }
       this.devnet.devnetShSync(['stop-node', String(node.number)]);
-      if (!this.#noteWorkersThatLeft(node) && failed) {
+      if (!this.#noteWorkersThatLeft(node)) {
         const kept = this.#keepLogs(node);
         if (kept) this.log.say(`${node.label}: ${kept}`);
       }
