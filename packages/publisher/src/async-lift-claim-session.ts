@@ -553,14 +553,14 @@ export class AsyncLiftClaimCoordinator {
     return owner.runCanonical((section) => this.withOwnedTransition(section, claim, transition));
   }
 
-  /** Only pre-send work can restore its exact captured validated record after a durability failure. */
+  /** Only pre-send work can commit over its captured validated record, and restore it after a durability failure. */
   private runPreSendTransaction<T>(
     owner: JournalOperation,
     claim: ActiveLiftJobClaim,
-    transition: (current: LiftJob, scope: LiftJobTransitionScope, restoreValidated: () => Promise<void>) => Promise<T>,
+    transition: (current: LiftJob, commitBroadcast: (next: LiftJob) => Promise<LiftJob>, restoreValidated: () => Promise<void>) => Promise<T>,
   ): Promise<T> {
-    return owner.runCanonical((section) => this.withOwnedTransition(section, claim, (current, scope) =>
-      transition(current, scope, async () => {
+    return owner.runCanonical((section) => this.withOwnedTransition(section, claim, (current) =>
+      transition(current, (next) => this.commitTransition(section, current, next, 'broadcast', undefined, 'validated'), async () => {
         section.assertOpen();
         if (current.status !== 'validated') throw new Error('Pre-send rollback requires captured validated state');
         await this.dependencies.writeJob(section, current, 'rollback-noop', 'broadcast');
@@ -697,8 +697,8 @@ export class AsyncLiftClaimCoordinator {
         : next);
     return {
       ...recoveryScope,
-      commit: async (next, kind, failureDetail, over) => await advance(
-        async (before) => await this.commitTransition(section, before, next, kind, failureDetail, over),
+      commit: async (next, kind, failureDetail) => await advance(
+        async (before) => await this.commitTransition(section, before, next, kind, failureDetail),
       ),
       commitProofInclusion: async (included) => await state.close(async (before) => {
         this.assertLifecycleTransition(before, included, 'included');

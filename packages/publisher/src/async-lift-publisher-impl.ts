@@ -3130,7 +3130,7 @@ export class TripleStoreAsyncLiftPublisher
     merkleRoot?: LiftJobHex;
     publicByteSize?: number;
   }): Promise<WriteAheadFailure | undefined> {
-    return await session.preSend(async (current, scope, restoreValidated) => {
+    return await session.preSend(async (current, commitBroadcast, restoreValidated) => {
       const jobId = session.claim.jobId;
       if (current.status === 'broadcast') return undefined;
       if (current.status !== 'validated') {
@@ -3138,7 +3138,7 @@ export class TripleStoreAsyncLiftPublisher
           `Cannot record pre-send broadcast for job ${jobId} from status ${current.status}`,
         );
       }
-      return await this.recordDurableBroadcastBeforeSend(current, scope, restoreValidated, {
+      return await this.recordDurableBroadcastBeforeSend(current, commitBroadcast, restoreValidated, {
         txHash: params.txHash,
         walletId: session.claim.claim.walletId,
         nonce: params.nonce,
@@ -3176,14 +3176,14 @@ export class TripleStoreAsyncLiftPublisher
    */
   private async recordDurableBroadcastBeforeSend(
     current: LiftJob,
-    scope: LiftJobTransitionScope,
+    commitBroadcast: (next: LiftJob) => Promise<LiftJob>,
     restoreValidated: () => Promise<void>,
     broadcast: LiftJobBroadcastMetadata,
   ): Promise<WriteAheadFailure | undefined> {
     try {
       const next = this.buildTransitionJob(current, 'broadcast', { broadcast });
       this.assertJobMatchesStatus(next);
-      await scope.commit(next, 'broadcast', undefined, 'validated');
+      await commitBroadcast(next);
       await this.store.flush?.();
       return undefined;
     } catch (error) {

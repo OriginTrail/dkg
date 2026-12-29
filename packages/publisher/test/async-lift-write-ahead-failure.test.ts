@@ -422,19 +422,26 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       // attempt writes. Over the record of a transaction that was sent it would put a hash that never was.
       beforeEach(() => runUpdatesSideBySide());
 
-      it.each(['create', 'update'] as const)('the roll-back (%s): no second attempt starts while it is open', async (kind) => {
-        failFirstRecord('lost', 'late');
+      it.each([
+        ['create', 'lost'],
+        ['update', 'lost'],
+        // The store never started the record, so the roll-back alone is open.
+        ['create', 'busy'],
+        ['update', 'busy'],
+      ] as const)('the roll-back (%s, record %s): no second attempt starts while it is open', async (kind, record) => {
+        failFirstRecord(record, 'late');
         const { publisher, seen } = publisherOf(kind, { verdict: 'inconclusive' });
         const jobId = await enqueue(publisher, kind);
 
         for (let round = 0; round < 3; round += 1) {
           await publisher.processNext('wallet-1');
-          h.advance(100);
+          h.advance(600_000); // past the pause before a retry, and past the lease
           await publisher.recover();
         }
 
         expect(seen).toEqual({ attempts: 1, sent: [] });
         const job = expectFailed(await publisher.getStatus(jobId));
+        expect(job.timestamps.nextRetryAt).toBeUndefined();
         expect(publisher.describeConfiguredRetryState(job)).toMatchObject({ autoRetryEligible: false, waitingReason: 'operator' });
       });
 
