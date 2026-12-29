@@ -138,7 +138,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     });
     const stampedNumberStr = request.kaNumber ?? stripLit(pointerRow?.['kaNum']);
 
-    const packedKaId = vmPublishAssetId('queued', operationPlan.kind, graphScope, seal, stampedNumberStr);
+    const packedKaId = vmPublishAssetId(operationPlan.kind, graphScope, seal, stampedNumberStr);
     let result: PublishResult;
     const onChainCapable =
       typeof this.chain.getEvmChainId === 'function' &&

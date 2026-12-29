@@ -154,8 +154,22 @@ describe('shared named KA VM publication', () => {
   });
 });
 
+function withPrivatePayload() {
+  const secret = [{ ...quads[0]!, predicate: 'urn:secret', object: '"private"' }];
+  const privateRoot = computePrivateRootV10(secret)!;
+  const combined = computeFlatKCRootV10(quads, [privateRoot]);
+  const hex = ethers.hexlify(combined) as `0x${string}`;
+  const sealed = { ...seal, merkleRoot: combined, privateMerkleRoot: privateRoot, privateTripleCount: 1 };
+  const request: KnowledgeAssetVmPublishRequest = {
+    ...queued, sealMerkleRoot: hex, seal: { ...queued.seal, merkleRoot: hex },
+    privateTripleCount: 1, privateMerkleRoot: ethers.hexlify(privateRoot) as `0x${string}`,
+  };
+  return { secret, privateRoot, sealed, request };
+}
+
 describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', mode => {
-  it.each(['owner', 'other', 'mint', 'stamp', 'reservation'] as const)('checks the signer for %s without changing the asset id', async scenario => {
+  async function transfer(scenario: 'owner' | 'other' | 'mint' | 'stamp' | 'reservation') {
+    const { secret, sealed, request } = withPrivatePayload();
     const store = new OxigraphStore();
     const signer = ethers.Wallet.createRandom();
     const address = signer.address;
@@ -168,6 +182,8 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
     const accepted = new Error('authorized before broadcast');
     const submit = vi.fn().mockRejectedValue(accepted);
     const stage = vi.fn(async () => ({}));
+    const privateStore = new PrivateContentStore(store, new GraphManager(store));
+    const scope = createGraphKnowledgeAssetScope(ual, '2');
     const privateWrite = vi.spyOn(PrivateContentStore.prototype, 'replaceKnowledgeAssetPrivateTriples');
     const host = createPublishHost(store, address, {
       chain,
@@ -194,53 +210,77 @@ describe.each(['direct', 'queued'] as const)('%s after an ownership transfer', m
         await store.insert([...rows, { ...quads[0]!, object: '"old"', graph }]);
       }
       await store.insert([
-        ...buildAssertionSealQuads({ ...seal, authorAddress: address, reservedKaId,
+        ...buildAssertionSealQuads({ ...sealed, authorAddress: address, reservedKaId,
           assertionUri: contextGraphAssertionUri(contextGraphId, address, name), metaGraph }),
         { subject: assertionLifecycleUri(contextGraphId, address, name),
           predicate: KA_ID_PRED, object: `"${kaNumber}"`, graph: metaGraph },
         ...(current ? [{ subject: assertionLifecycleUri(contextGraphId, address, name),
           predicate: VM_CURRENT_ASSERTION_PRED, object: `"${current}"`, graph: metaGraph }] : []),
       ]);
-      const output = mode === 'direct'
+      await privateStore.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, secret);
+      privateWrite.mockClear();
+      const publish = () => mode === 'direct'
         ? FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name)
         : QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, {
-          ...queued, agentAddress: address, kaNumber, vmCurrentAssertion: current,
-          seal: { ...queued.seal, reservedKaId: String(reservedKaId), authorAddress: address as `0x${string}` },
-        }, { contextGraphId, quads: quads.map(q => ({ ...q, graph: 'urn:swm' })) } as PublishOptions);
-      if (scenario === 'stamp' || scenario === 'reservation') {
-        await expect(output).rejects.toThrow(scenario === 'stamp'
-          ? /kaId number 8 does not match (graph-scoped )?UAL number 7/
-          : `reservedKaId ${kaId + 1n} does not match UAL-derived kaId ${kaId}`);
-        expect(chain.getKnowledgeAssetOwner).not.toHaveBeenCalled();
-      } else if (scenario === 'mint') {
-        await expect(output).rejects.toThrow('does not match UAL author');
-        expect(chain.getKnowledgeAssetOwner).not.toHaveBeenCalled();
-      } else {
-        if (scenario === 'owner') {
-          await expect(output).rejects.toBe(accepted);
-          expect(submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
-        } else await expect(output).rejects.toMatchObject({ code: 'KA_UPDATE_AUTHOR_NOT_OWNER' });
-        expect(chain.getKnowledgeAssetOwner).toHaveBeenCalledExactlyOnceWith(kaId);
-      }
-      if (scenario !== 'owner') {
-        expect(stage).not.toHaveBeenCalled();
-        expect(privateWrite).not.toHaveBeenCalled();
-        expect(submit).not.toHaveBeenCalled();
-      }
-    } finally { privateWrite.mockRestore(); await store.close(); }
+          ...request, agentAddress: address, kaNumber, vmCurrentAssertion: current,
+          seal: { ...request.seal, reservedKaId: String(reservedKaId), authorAddress: address as `0x${string}` },
+        }, {
+          contextGraphId, quads: quads.map(q => ({ ...q, graph: 'urn:swm' })),
+          privateQuads: secret.map(q => ({ ...q, graph: 'urn:private' })),
+        } as PublishOptions);
+      return { publish, accepted, submit, stage, privateWrite, owner: chain.getKnowledgeAssetOwner,
+        read: () => privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope), secret,
+        close: async () => { privateWrite.mockRestore(); await store.close(); } };
+    } catch (error) {
+      privateWrite.mockRestore();
+      await store.close();
+      throw error;
+    }
+  }
+
+  it('publishes with the new owner and preserves the sealed private part', async () => {
+    const f = await transfer('owner');
+    try {
+      await expect(f.publish()).rejects.toBe(f.accepted);
+      expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
+      expect(f.submit).toHaveBeenCalledExactlyOnceWith(kaId, expect.objectContaining({ kaUal: ual }));
+      // Queued retries reuse the durable shared operation without rewriting it.
+      expect(f.privateWrite).toHaveBeenCalledTimes(mode === 'direct' ? 1 : 0);
+      expect(await f.read()).toEqual(f.secret);
+    } finally { await f.close(); }
+  });
+
+  it.each([
+    ['mint', /does not match UAL author/],
+    ['stamp', /kaId number 8 does not match (graph-scoped )?UAL number 7/],
+    ['reservation', `reservedKaId ${kaId + 1n} does not match UAL-derived kaId ${kaId}`],
+  ] as const)('rejects %s before owner lookup', async (scenario, reason) => {
+    const f = await transfer(scenario);
+    try {
+      await expect(f.publish()).rejects.toThrow(reason);
+      expect(f.owner).not.toHaveBeenCalled();
+      expect(f.stage).not.toHaveBeenCalled();
+      expect(f.privateWrite).not.toHaveBeenCalled();
+      expect(f.submit).not.toHaveBeenCalled();
+      expect(await f.read()).toEqual(f.secret);
+    } finally { await f.close(); }
+  });
+
+  it('rejects the wrong owner before any staging or private write', async () => {
+    const f = await transfer('other');
+    try {
+      await expect(f.publish()).rejects.toMatchObject({ code: 'KA_UPDATE_AUTHOR_NOT_OWNER' });
+      expect(f.owner).toHaveBeenCalledExactlyOnceWith(kaId);
+      expect(f.stage).not.toHaveBeenCalled();
+      expect(f.privateWrite).not.toHaveBeenCalled();
+      expect(f.submit).not.toHaveBeenCalled();
+      expect(await f.read()).toEqual(f.secret);
+    } finally { await f.close(); }
   });
 });
 
 describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal before update', mode => {
-  const secret = [{ ...quads[0]!, predicate: 'urn:secret', object: '"private"' }];
-  const privateRoot = computePrivateRootV10(secret)!;
-  const combined = computeFlatKCRootV10(quads, [privateRoot]);
-  const hex = ethers.hexlify(combined) as `0x${string}`;
-  const sealed = { ...seal, merkleRoot: combined, privateMerkleRoot: privateRoot, privateTripleCount: 1 };
-  const request: KnowledgeAssetVmPublishRequest = {
-    ...queued, sealMerkleRoot: hex, seal: { ...queued.seal, merkleRoot: hex },
-    privateTripleCount: 1, privateMerkleRoot: ethers.hexlify(privateRoot) as `0x${string}`,
-  };
+  const { secret, privateRoot, sealed, request } = withPrivatePayload();
 
   it.each(['valid', 'public', 'private', 'missing private'] as const)('handles %s content', async scenario => {
     const store = new OxigraphStore();

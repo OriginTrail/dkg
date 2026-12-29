@@ -260,7 +260,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     });
     const stampedNumberStr = stripLit(pointerRow?.['kaNum']);
 
-    const packedKaId = vmPublishAssetId('direct', operationPlan.kind, graphScope, seal, stampedNumberStr);
+    const packedKaId = vmPublishAssetId(operationPlan.kind, graphScope, seal, stampedNumberStr);
     const newMerkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
     const recoveredReservedKaId = seal.reservedKaId ?? packedKaId;
     const sharedMemoryScope: SharedMemoryGraphScope = {
