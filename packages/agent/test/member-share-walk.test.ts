@@ -11,7 +11,7 @@ import { MAX_WAITING_HEAD_BYTES, MemberShareWalk, type MemberShareScope } from '
 const AUTHOR = `0x${'22'.repeat(20)}`;
 const CG = `0x${'11'.repeat(20)}/walk`;
 const META = contextGraphSharedMemoryMetaUri(CG);
-const scope: MemberShareScope = { contextGraphId: CG, members: [AUTHOR], oldest: 0, includeRootScope: true };
+const scope: MemberShareScope = { contextGraphId: CG, members: new Set([AUTHOR]), oldest: 0, includeRootScope: true };
 const DKG = 'http://dkg.io/ontology/';
 const ualOf = (number: number) => `did:dkg:evm:31337/${AUTHOR}/${number}`;
 const rowsOf = (subject: string, values: Record<string, string>): Quad[] => Object.entries(values)

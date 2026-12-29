@@ -729,6 +729,7 @@ export default defineConfig({
       "test/member-proven-shares.test.ts",
       "test/member-shares-in-parts.test.ts",
       "test/member-share-walk.test.ts",
+      "test/member-shares-by-the-list.test.ts",
       "test/shares-from-member-nodes.test.ts",
       "test/swm-materialization-budget.test.ts",
       "test/replace-subject-agent-wrapper.test.ts",

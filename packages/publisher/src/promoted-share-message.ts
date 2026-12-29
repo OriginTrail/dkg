@@ -12,8 +12,9 @@ import {
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import type { PromoteOperationIntent } from './promote-operation-intent.js';
-import type { ShareStatementSigner, ShareStatementTerms } from './share-author-statement.js';
+import { shareStatementAuthor, type ShareStatementSigner, type ShareStatementTerms } from './share-author-statement.js';
 import { sharedMemoryAuthorSealFields } from './shared-memory-author-seal.js';
+import type { SharedMemoryApplyOutcome } from './workspace-sender-key-receive.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 
 /** One validated draft on its way into Shared Memory. */
@@ -54,6 +55,21 @@ export function statedShareMessage(terms: ShareStatementTerms, authorStatement: 
     allowedPeers: [...terms.allowedPeers],
     authorStatement,
   };
+}
+
+/** The answer to a stated share whose author or publisher may not write in the graph, as to one that they send here. */
+export function refuseStatedShare(
+  terms: ShareStatementTerms, { revokedAgents, allowedPeers }: { readonly revokedAgents: ReadonlySet<string>; readonly allowedPeers: readonly string[] | null },
+  logWarn: (message: string) => void,
+): SharedMemoryApplyOutcome | undefined {
+  let reason: string | undefined;
+  if (revokedAgents.has(shareStatementAuthor(terms))) reason = 'agent envelope verification failed';
+  else if (allowedPeers !== null && !allowedPeers.includes(terms.publisherPeerId)) {
+    reason = `peer "${terms.publisherPeerId}" not in allowlist for context graph "${terms.contextGraphId}"`;
+  }
+  if (reason === undefined) return undefined;
+  logWarn(`SWM write rejected: ${reason}`);
+  return { applied: false, reason, retryable: false };
 }
 
 /** The share message of a promoted draft, and the author's statement in it, if the node could sign one. */

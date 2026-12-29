@@ -124,7 +124,7 @@ function wireTo(member: Node, pageRows: number) {
 
 function ask(here: Node, wire: Pick<ReturnType<typeof wireTo>, 'fetch'>, input: Partial<MemberProvenSharesInput> = {}) {
   return takeMemberProvenShares({
-    ctx: createOperationContext('sync'), remotePeerId: MEMBER_PEER, contextGraphId: CG, deploymentId: DEPLOYMENT, members: MEMBERS, ttlMs: TTL_MS,
+    ctx: createOperationContext('sync'), remotePeerId: MEMBER_PEER, contextGraphId: CG, deploymentId: DEPLOYMENT, members: async () => MEMBERS, ttlMs: TTL_MS,
     includeRootScope: true, createDeadline: () => Date.now() + 120_000, admit: (deadline) => composeSyncWorkAdmission({ deadline }), fetchSyncPages: wire.fetch,
     deleteCheckpoint: () => {}, store: here.store, apply: (terms, statement, quads) => here.handler.applyStatedShare(terms, statement, quads, MEMBER_PEER),
     partHeapBytes: 1, ...input,
@@ -216,7 +216,7 @@ describe('a member\'s records that are read in parts', () => {
     const head = (await (await memberWith(1)).records()).find((row) => row.subject.endsWith('#dkg-swm-head'))!;
     const fetched = vi.fn(async (...[, , , , , , , options]: Parameters<MemberProvenSharesInput['fetchSyncPages']>) => {
       options?.shouldStopAfterPage?.({ resumedFromOffset: 0, nextOffset: 0, acceptedQuads: 0, acceptedHeapBytesEstimate: 1, pageQuads: [] });
-      const quads = new Array<Quad>(MEMBER_RECORD_MAX_ROWS).fill(head);
+      const quads = Array.from({ length: MEMBER_RECORD_MAX_ROWS }, () => head);
       return { quads, bytesReceived: 0, resumedFromOffset: 0, nextOffset: quads.length, checkpointKey: 'k', completed: false, timedOut: false } as never;
     });
     const result = await ask(startNode(), { fetch: fetched });
@@ -276,7 +276,7 @@ describe('a member\'s records that are read in parts', () => {
     let contents = 0;
     const node = {
       chain: { deploymentId: DEPLOYMENT }, config: {}, store: here.store, syncCheckpoints: new MemorySyncCheckpointStore(),
-      log: { info: vi.fn(), warn: vi.fn() }, getMemberRecoveryGate: async () => MEMBERS, rfc64LegacySwmGossipAllowedForContextGraph: () => true,
+      log: { info: vi.fn(), warn: vi.fn() }, membersWithThisNode: async () => MEMBERS, rfc64LegacySwmGossipAllowedForContextGraph: () => true,
       getOrCreateSharedMemoryHandler: () => here.handler, runContextGraphSyncWithBackpressure: async (...[, , , , work]: [unknown, unknown, unknown, unknown, () => Promise<unknown>]) => work(),
       fetchSyncPages: (async (...args) => {
         if (args[4] === 'snapshot' && (contents += 1) <= MAX_FAILED_CONTENTS) throw new Error('no answer');

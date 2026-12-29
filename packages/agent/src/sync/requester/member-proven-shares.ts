@@ -16,7 +16,7 @@
  */
 
 import { contextGraphMetaUri, contextGraphSharedMemoryMetaUri, type OperationContext } from '@origintrail-official/dkg-core';
-import { isShareStatementOf, workspacePublicQuadsDigest, type ShareStatementTerms, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
+import { isShareStatementOf, shareStatementAuthor, workspacePublicQuadsDigest, type ShareStatementTerms, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { createMainThreadTimeSlice } from '../../main-thread-time-slice.js';
 import { stripMetadataLiteral } from '../metadata-literal.js';
@@ -44,8 +44,11 @@ export interface MemberProvenSharesInput {
   readonly contextGraphId: string;
   /** The deployment this node's chain names; without it no statement holds. */
   readonly deploymentId: string | undefined;
-  /** The agents on this node's own list of the graph's members. */
-  readonly members: readonly string[];
+  /**
+   * The agents on this node's own list of the graph's members, as of now: none when no agent of this node is one, and nothing
+   * while that can't be told. Asked again for each share, since a call can take minutes.
+   */
+  readonly members: () => Promise<readonly string[] | undefined>;
   /** How long this node keeps a share; 0 for ever. */
   readonly ttlMs: number;
   /** False where the graph's own scope comes from a catalog and only its sub-graphs from shares. */
@@ -92,6 +95,8 @@ interface Tally {
   failedStatements: number;
   failedContents: number;
   error?: string;
+  /** This node is no member any more. */
+  over: boolean;
 }
 
 const messageOf = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
@@ -103,12 +108,12 @@ const messageOf = (cause: unknown): string => (cause instanceof Error ? cause.me
 export async function takeMemberProvenShares(input: MemberProvenSharesInput): Promise<MemberProvenSharesResult> {
   const { contextGraphId } = input;
   const slice = createMainThreadTimeSlice({ sliceMs: 25, maxIterations: 64 });
-  const scope: MemberShareScope = {
-    contextGraphId, members: input.members, includeRootScope: input.includeRootScope,
+  const scope: Omit<MemberShareScope, 'members'> = {
+    contextGraphId, includeRootScope: input.includeRootScope,
     oldest: input.ttlMs > 0 ? (input.now ?? Date.now)() - input.ttlMs : -Infinity,
   };
   const partBytes = input.partHeapBytes ?? MEMBER_RECORD_PART_HEAP_BYTES;
-  const tally: Tally = { insertedTriples: 0, fetchedDataTriples: 0, takenShares: 0, failedStatements: 0, failedContents: 0 };
+  const tally: Tally = { insertedTriples: 0, fetchedDataTriples: 0, takenShares: 0, failedStatements: 0, failedContents: 0, over: false };
   let place = input.place ?? new MemberSharePlace();
   /** The time for records alone, as for those of an ordinary sync; that for contents doesn't count. */
   let timeLeft = Math.max(0, input.createDeadline() - Date.now());
@@ -142,17 +147,28 @@ export async function takeMemberProvenShares(input: MemberProvenSharesInput): Pr
     if ((part.rawResumedFromOffset ?? 0) !== place.offset) place = new MemberSharePlace(place.checkpoints);
     parts += 1;
     fetchedMetaTriples += part.quads.length;
+    const members = await currentMembers(input, tally);
+    if (members === undefined) break;
     [place.offset, place.ended, place.failed] = [part.nextOffset, part.completed, false];
     // What came before the time ran out is as good as the rest: each share is proven by itself.
-    place.waiting = await place.walk.read(part.quads, part.completed, scope, slice);
+    place.waiting = await place.walk.read(part.quads, part.completed, { ...scope, members }, slice);
     goesOn = cut && timeLeft > 0;
   }
   const over = place.ended && place.waiting.length === 0;
   const { insertedTriples, fetchedDataTriples, takenShares, error } = tally;
   return {
     insertedTriples, fetchedMetaTriples, fetchedDataTriples, takenShares, withoutProof: place.withoutProof, notLookedAt: place.left,
-    completed: over && !place.missed, ...(error === undefined ? {} : { error }), ...(over || lost || place.offset === 0 ? {} : { place }),
+    completed: over && !place.missed, ...(error === undefined ? {} : { error }), ...(over || lost || tally.over || place.offset === 0 ? {} : { place }),
   };
+}
+
+/** The members in lower case. Nothing, and the reason in the tally, when no share may be taken now. */
+async function currentMembers(input: MemberProvenSharesInput, tally: Tally): Promise<ReadonlySet<string> | undefined> {
+  const members = await input.members();
+  if (members !== undefined && members.length > 0) return new Set(members.map((member) => member.toLowerCase()));
+  tally.over = members !== undefined;
+  tally.error = members === undefined ? 'the members of the context graph can\'t be told now' : 'no agent of this node is a member of the context graph';
+  return undefined;
 }
 
 /** Take what is proven of the shares that wait. False when it stops before the last one, which then waits for the next call. */
@@ -180,6 +196,12 @@ async function takeWaiting(input: MemberProvenSharesInput, place: MemberSharePla
         continue;
       }
       tally.fetchedDataTriples += content.length;
+      const members = await currentMembers(input, tally);
+      if (members === undefined) {
+        place.waiting = [...open.slice(index), ...later];
+        return false;
+      }
+      if (!members.has(shareStatementAuthor(proven.terms))) continue;
       const outcome = await input.apply(proven.terms, proven.statement, content);
       if (outcome.applied) {
         tally.takenShares += 1;

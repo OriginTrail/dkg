@@ -47,8 +47,8 @@ export interface MemberShareCandidate {
 /** Which of the shares count for this node. */
 export interface MemberShareScope {
   readonly contextGraphId: string;
-  /** The agents on this node's own list of the graph's members. */
-  readonly members: readonly string[];
+  /** The agents on this node's own list of the graph's members, in lower case. */
+  readonly members: ReadonlySet<string>;
   /** The time after which a share must have been made. */
   readonly oldest: number;
   /** False where the graph's own scope comes from a catalog and only its sub-graphs from shares. */
@@ -84,7 +84,6 @@ export class MemberShareWalk {
     if (rows.length === 0 && !ended) return [];
     const { contextGraphId } = scope;
     const rootGraph = contextGraphSharedMemoryMetaUri(contextGraphId);
-    const members = new Set(scope.members.map((member) => member.toLowerCase()));
     /** The records of each graph that this node takes shares for; the rows of other graphs are passed over. */
     const graphs = new Map<string, { subGraphName?: string; subjects: Map<string, Quad[]> } | undefined>();
     for (const part of [this.cut, rows]) {
@@ -127,7 +126,7 @@ export class MemberShareWalk {
         const record = readRecord(contextGraphId, graph?.subGraphName, operationId, subject, recordRows);
         if (
           record && workspaceKnowledgeAssetHeadSubject(record.terms.kaUal) === head.subject
-          && members.has(record.author) && record.terms.timestampMs > scope.oldest
+          && scope.members.has(record.author) && record.terms.timestampMs > scope.oldest
         ) this.keep(head, record, recordRows);
         if (head.missing === 0) complete.push(...this.giveOut(head));
       }

@@ -42,7 +42,7 @@ import type { AdmissionMetadata, AgentEnvelopeVerdict, SwmAgentGateRefreshOracle
 import { computeFlatKCRootV10 } from './merkle.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
-import { statedShareMessage } from './promoted-share-message.js';
+import { refuseStatedShare, statedShareMessage } from './promoted-share-message.js';
 import type { ShareStatementTerms } from './share-author-statement.js';
 import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
 import { dropShareAuthorProof, shareGivesWay } from './share-author-record.js';
@@ -1002,11 +1002,8 @@ export class SharedMemoryHandler {
         ?? decoded.encryptedPayload?.subGraphName
         ?? null;
       // Still undecrypted, a write the gate declines for now can be offered again.
-      const encodedScopeApply = this.legacyApplyAllowedOracle === undefined
-        || await this.legacyApplyAllowedOracle(contextGraphId, encodedSubGraphName);
-      if (encodedScopeApply !== true) {
-        return this.declineNonAuthoritativeLegacyApply(contextGraphId, encodedSubGraphName, ctx, encodedScopeApply === null);
-      }
+      const declined = await this.declineUnlessLegacyApplies(contextGraphId, encodedSubGraphName, ctx);
+      if (declined) return declined;
 
       // One inbound envelope must be judged from one projected metadata read.
       // Besides keeping the agent/peer/policy gates on a coherent snapshot,
@@ -1019,10 +1016,7 @@ export class SharedMemoryHandler {
         () => this.getContextGraphAgentGateAddresses(contextGraphId, readProjectedMeta),
       );
       const allowedPeers = await this.getContextGraphAllowedPeers(contextGraphId, readProjectedMeta);
-      const hasPrivateAccessPolicy = await this.contextGraphHasPrivateAccessPolicy(
-        contextGraphId,
-        readProjectedMeta,
-      );
+      const hasPrivateAccessPolicy = await this.contextGraphHasPrivateAccessPolicy(contextGraphId, readProjectedMeta);
 
       if (hasPrivateAccessPolicy && agentGateAddresses === null && allowedPeers === null) {
         const reason = `private context graph "${contextGraphId}" has no gossip allowlist`;
@@ -1203,26 +1197,34 @@ export class SharedMemoryHandler {
 
   /**
    * Take a share that `fromPeerId` keeps a record of, as if its author had sent it here: when the author states exactly
-   * this share, with this content. It is not sent on, and its sender gets no receipt.
+   * this share, with this content, and may write here as of now. It is not sent on, and its sender gets no receipt.
    */
-  applyStatedShare(terms: ShareStatementTerms, statement: Uint8Array, quads: readonly Quad[], fromPeerId: string): Promise<SharedMemoryApplyOutcome> {
-    return this.applyWorkspaceRequest(statedShareMessage(terms, statement, quads), {
-      contextGraphId: terms.contextGraphId, encodedSubGraphName: terms.subGraphName ?? null, fromPeerId, ctx: createOperationContext('share'),
-      signedPayload: new Uint8Array(), allowedPeers: null, trustedReplay: true, rostered: true, byStatementOnly: true,
-    });
+  async applyStatedShare(terms: ShareStatementTerms, statement: Uint8Array, quads: readonly Quad[], fromPeerId: string): Promise<SharedMemoryApplyOutcome> {
+    const [ctx, contextGraphId, encodedSubGraphName] = [createOperationContext('share'), terms.contextGraphId, terms.subGraphName ?? null];
+    try {
+      const declined = await this.declineUnlessLegacyApplies(contextGraphId, encodedSubGraphName, ctx)
+        ?? refuseStatedShare(terms, await this.readAdmissionMetadata(contextGraphId), (message) => this.log.warn(ctx, message));
+      return declined ?? await this.applyWorkspaceRequest(statedShareMessage(terms, statement, quads), {
+        contextGraphId, encodedSubGraphName, fromPeerId, ctx, signedPayload: new Uint8Array(), allowedPeers: null, trustedReplay: true, rostered: true, byStatementOnly: true,
+      });
+    } catch (err) {
+      return this.failedWorkspaceApply(ctx, err);
+    }
   }
 
-  private declineNonAuthoritativeLegacyApply(contextGraphId: string, subGraphName: string | null,
-    ctx: OperationContext, pending = false,
-  ): SharedMemoryApplyOutcome {
+  /** The answer to a write in a scope that takes none this way, or only later (`null`); nothing where it goes on. */
+  private async declineUnlessLegacyApplies(contextGraphId: string, subGraphName: string | null, ctx: OperationContext) {
+    const applies = this.legacyApplyAllowedOracle === undefined || await this.legacyApplyAllowedOracle(contextGraphId, subGraphName);
+    return applies === true ? undefined : this.declineNonAuthoritativeLegacyApply(contextGraphId, subGraphName, ctx, applies === null);
+  }
+
+  private declineNonAuthoritativeLegacyApply(contextGraphId: string, subGraphName: string | null, ctx: OperationContext, pending = false): SharedMemoryApplyOutcome {
     const reason = legacyApplyDeclineReason(contextGraphId, subGraphName, pending);
     this.log.debug(ctx, `SWM write declined: ${reason}`);
     return { applied: false, reason, retryable: pending };
   }
 
-  private failedWorkspaceApply(ctx: OperationContext, err: unknown,
-    fields?: SharedMemoryLifecycleFields,
-  ): SharedMemoryApplyOutcome {
+  private failedWorkspaceApply(ctx: OperationContext, err: unknown, fields?: SharedMemoryLifecycleFields): SharedMemoryApplyOutcome {
     const reason = err instanceof Error ? err.message : String(err);
     this.log.error(ctx, `SWM handle failed: ${reason}`);
     return isSparqlTermValidationError(err)
@@ -1230,9 +1232,7 @@ export class SharedMemoryHandler {
       : failedSharedMemoryOutcome(fields, reason);
   }
 
-  private async applyWorkspaceRequest(request: WorkspacePublishRequestMsg,
-    context: WorkspaceRequestApplyContext,
-  ): Promise<SharedMemoryApplyOutcome> {
+  private async applyWorkspaceRequest(request: WorkspacePublishRequestMsg, context: WorkspaceRequestApplyContext): Promise<SharedMemoryApplyOutcome> {
     const { contextGraphId, encodedSubGraphName, fromPeerId, onPhase, envelope, signedPayload,
       allowedPeers, trustedReplay, rostered } = context;
     let ctx = context.ctx;

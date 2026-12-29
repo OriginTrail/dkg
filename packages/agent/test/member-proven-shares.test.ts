@@ -112,7 +112,7 @@ async function askMember(
   };
   const deleteCheckpoint = vi.fn();
   const result = await takeMemberProvenShares({
-    ctx: createOperationContext('sync'), remotePeerId: 'member-peer', contextGraphId: CG, deploymentId: DEPLOYMENT, members: MEMBERS, ttlMs: 30 * DAY,
+    ctx: createOperationContext('sync'), remotePeerId: 'member-peer', contextGraphId: CG, deploymentId: DEPLOYMENT, members: async () => MEMBERS, ttlMs: 30 * DAY,
     includeRootScope: true, createDeadline: () => Date.now() + 60_000, admit: (deadline) => composeSyncWorkAdmission({ deadline }), fetchSyncPages,
     deleteCheckpoint, store: here.store, now: () => NOW,
     apply: (terms, statement, quads) => here.applied(terms, statement, quads, 'member-peer'), ...input,
@@ -182,10 +182,10 @@ describe('the shares that a member keeps', () => {
   it('are left out when their author is not on this node\'s list, or their time here is over', async () => {
     const [member, here] = [startNode(), startNode()];
     await member.take({ text: 'one', number: 1 }, { text: 'two', number: 2, author: SECOND }, { text: 'three', number: 3, at: NOW - 31 * DAY });
-    expect(await askMember(here, member, { members: [OWNER.address, AUTHOR.address.toLowerCase()] }))
+    expect(await askMember(here, member, { members: async () => [OWNER.address, AUTHOR.address.toLowerCase()] }))
       .toMatchObject({ takenShares: 1, withoutProof: 0, completed: true, contents: 1 });
     expect(await here.shown()).toEqual(['one']);
-    expect(await askMember(here, member, { members: [] })).toMatchObject({ takenShares: 0, withoutProof: 0, contents: 0 });
+    expect(await askMember(here, member, { members: async () => [] })).toMatchObject({ takenShares: 0, withoutProof: 0, contents: 0 });
     expect(await askMember(here, member, { ttlMs: 0 })).toMatchObject({ takenShares: 2 });
   });
 

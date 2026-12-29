@@ -52,6 +52,18 @@ export class ProvenShareMethods extends DKGAgentBase {
   }
 
   /**
+   * The graph's members but for those that this node has removed: none when no agent of this node is among them, and nothing
+   * while the list can't be told.
+   */
+  async membersWithThisNode(this: DKGAgent, contextGraphId: string): Promise<string[] | undefined> {
+    const gate = await this.getMemberRecoveryGate(contextGraphId);
+    if (gate === null) return undefined;
+    const removed = new Set((await this.getCgMeta(contextGraphId)).revokedAgents.map((agent) => agent.toLowerCase()));
+    const members = gate.map((member) => member.toLowerCase()).filter((member) => !removed.has(member));
+    return [...this.localAgents.keys()].some((agent) => members.includes(agent.toLowerCase())) ? members : [];
+  }
+
+  /**
    * Take the shares that a member's node keeps of the private graph and that their authors state
    * (`sync/requester/member-proven-shares.ts`). Calls for one peer and graph share one run, and a later one goes on where
    * the last one stopped, while the member keeps its session.
@@ -72,7 +84,7 @@ export class ProvenShareMethods extends DKGAgentBase {
           remotePeerId: peerId,
           contextGraphId,
           deploymentId: this.chain?.deploymentId,
-          members: await this.getMemberRecoveryGate(contextGraphId) ?? [],
+          members: () => this.membersWithThisNode(contextGraphId),
           ttlMs: this.config.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS,
           includeRootScope: this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)
             || await this.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId),
