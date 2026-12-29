@@ -30,6 +30,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   the owner adds their nodes. (#4566)
 - The marketplace gateway now answers `413` `request_too_large`, naming the size
   limit, when a call's body is too large.
+- When an asset is shared again before it is published, every node keeps the later
+  share, in whichever order the two arrive. (#2964)
 
 ### Fixed
 
@@ -50,6 +52,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   (#4571)
 - A node with an external signer no longer loses a signing request because the
   signer closes an idle connection at that very moment. (#4573)
+- An asset keeps its shared copy while its publish is open: neither a later share,
+  nor a sync, nor another publish with `clearAfter` takes it away before the
+  result is known. When a publish clears no shares for that reason, its answer
+  names the asset it waits for.
+- The clean-up of expired shares keeps each share that a publish still needs, and
+  a context graph that fails no longer ends the round for the others.
 
 ## [10.2.8] - 2026-12-30
 
