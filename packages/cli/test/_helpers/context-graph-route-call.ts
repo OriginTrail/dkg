@@ -11,7 +11,11 @@ export async function callContextGraphRoute(
   agent: unknown,
   route: 'subscribe' | 'unsubscribe',
   body: Record<string, unknown>,
-  { by, ...daemon }: { by: 'the operator' | `0x${string}`; catchupTracker?: CatchupTracker; dashDb?: object },
+  { by, onAnswer, ...daemon }: {
+    by: 'the operator' | `0x${string}`; catchupTracker?: CatchupTracker; dashDb?: object;
+    /** The route gives its answer now, before anything of it is sent. */
+    onAnswer?: (status: number) => void;
+  },
 ): Promise<{ status: number; body: any }> {
   const requestAgentAddress = by === 'the operator' ? undefined : by;
   const authentication = requestAuthentication(
@@ -19,6 +23,8 @@ export async function callContextGraphRoute(
   );
   const server = createServer((req, res) => {
     const url = new URL(req.url!, 'http://127.0.0.1');
+    const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => typeof res;
+    res.writeHead = ((...args: unknown[]) => { onAnswer?.(args[0] as number); return writeHead(...args); }) as typeof res.writeHead;
     void handleContextGraphRoutes({
       req, res, agent, url, path: url.pathname, authentication, requestAgentAddress, config: {}, dashDb: {}, ...daemon,
     } as unknown as Parameters<typeof handleContextGraphRoutes>[0]).catch((error: unknown) => { res.destroy(error as Error); });

@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGEvent, PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.js';
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
 import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
@@ -317,3 +318,16 @@ export const storedJoinState = (member: DKGAgent, contextGraphId: string, addres
   return joinState(member, contextGraphId, address);
 };
 export const isApproved = (state: { status: string } | null) => state?.status === 'approved';
+
+/** The next rejection that the node is told of can't be stored. */
+export function failsToStoreRejectionOnce(agent: DKGAgent) {
+  const store = Reflect.get(agent, 'store') as Required<Pick<TripleStore, 'update'>>;
+  const update = store.update.bind(store);
+  const failed = vi.fn();
+  vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+    if (failed.mock.calls.length > 0 || !args[0].includes('"rejected"')) return update(...args);
+    failed();
+    throw new Error('store busy');
+  });
+  return failed;
+}

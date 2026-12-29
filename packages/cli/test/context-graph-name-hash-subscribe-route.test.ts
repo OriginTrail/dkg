@@ -90,6 +90,7 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
     authorityOptions: [] as unknown[],
     subscribe: [] as string[],
     unsubscribe: [] as string[],
+    withdraw: [] as string[],
     stop: [] as string[],
     graphSync: [] as string[],
     metadataBootstrap: [] as Array<{ id: string; proof: unknown }>,
@@ -127,6 +128,11 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
     leaveContextGraph: async (contextGraphId: string) => {
       calls.unsubscribe.push(contextGraphId);
       stopRow(contextGraphId);
+      await options.storeLeave?.();
+    },
+    // The user leaves it, but its subscription goes on.
+    withdrawFromContextGraph: async (contextGraphId: string) => {
+      calls.withdraw.push(contextGraphId);
       await options.storeLeave?.();
     },
     // The same without the user leaving the graph.
@@ -427,14 +433,14 @@ describe('managing a subscription made by name hash', () => {
     expect(JSON.stringify(response.body)).not.toContain(CLEARTEXT);
     expect(agent.calls.authority).toEqual([CLEARTEXT]);
     // Not even under the hash, which the agent knows the graph by.
-    expect(agent.calls).toMatchObject({ unsubscribe: [], stop: [] });
+    expect(agent.calls).toMatchObject({ unsubscribe: [], withdraw: [], stop: [] });
     expect(subscriptions.get(CLEARTEXT)).toMatchObject({ subscribed: true });
   });
 
   it.each([
-    ['the only agent with a request leaves the graph', [OTHER_AGENT_ADDRESS], [CLEARTEXT]],
+    ['the only agent with a request withdraws that and stops nothing', [OTHER_AGENT_ADDRESS], [CLEARTEXT]],
     ['one of two agents with a request changes nothing', [OTHER_AGENT_ADDRESS, OPERATOR_ADDRESS], []],
-  ])('by a hash the node has resolved, %s, and is told no name', async (_who, requesters, left) => {
+  ])('by a hash the node has resolved, %s, and is told no name', async (_who, requesters, withdrawn) => {
     const subscriptions = new Map([[CLEARTEXT, { subscribed: true, synced: true }]]);
     const agent = nameHashAgent({
       isResolved: () => true,
@@ -449,11 +455,11 @@ describe('managing a subscription made by name hash', () => {
       status: 200,
       body: { unsubscribed: NAME_HASH, subscribed: false, coreHosted: false },
     });
-    expect(agent.calls).toMatchObject({ unsubscribe: left, stop: [] });
-    expect(subscriptions.get(CLEARTEXT)).toMatchObject({ subscribed: left.length === 0 });
+    expect(agent.calls).toMatchObject({ unsubscribe: [], withdraw: withdrawn, stop: [] });
     const again = await route.unsubscribe(NAME_HASH);
-    expect(again.status).toBe(left.length === 0 ? 200 : 503);
+    expect(again.status).toBe(withdrawn.length === 0 ? 200 : 503);
     expect(JSON.stringify(again.body)).not.toContain(CLEARTEXT);
+    expect(subscriptions.get(CLEARTEXT)).toMatchObject({ subscribed: true });
   });
 
   describe.each([

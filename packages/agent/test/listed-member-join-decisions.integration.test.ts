@@ -7,28 +7,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../src/index.js';
 import {
-  aMinuteLater, answerOf, connect, decoded, encoded, eventually, intentsOf, isApproved, joinMessagesOf, joinState, logOf, messengerOf,
-  privateGraph, received, rejectionsTold, savedRows, share, sharedChain, startAutomatic, startNode, stopNodesAfterEach, subscribeAndLook,
+  aMinuteLater, answerOf, connect, decoded, encoded, eventually, failsToStoreRejectionOnce, intentsOf, isApproved, joinMessagesOf, joinState, logOf,
+  messengerOf, privateGraph, received, rejectionsTold, savedRows, share, sharedChain, startAutomatic, startNode, stopNodesAfterEach, subscribeAndLook,
   unconditionally, withoutChain, withoutRejectedGeneration,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
-
-/** The next rejection that the node is told of can't be stored. */
-function failsToStoreRejectionOnce(agent: DKGAgent) {
-  const store = Reflect.get(agent, 'store') as Required<Pick<TripleStore, 'update'>>;
-  const update = store.update.bind(store);
-  const failed = vi.fn();
-  vi.spyOn(store, 'update').mockImplementation(async (...args) => {
-    if (failed.mock.calls.length > 0 || !args[0].includes('"rejected"')) return update(...args);
-    failed();
-    throw new Error('store busy');
-  });
-  return failed;
-}
 
 describe('the requests of a join the node does by itself, and the decisions on them', () => {
   it('asks again when the curator\'s node only stored the first request', async () => {

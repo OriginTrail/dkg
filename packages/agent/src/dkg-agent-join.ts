@@ -3280,9 +3280,8 @@ export class JoinRequestMethods extends DKGAgentBase {
 
   /**
    * Send a request that is on record. One that is not accepted leaves the state
-   * from before it was (`requestAfterFailedSend`), unless the curator's answer
-   * is that it has rejected it.
-   * `isWanted` is asked right before it goes out.
+   * from before it was (`requestAfterFailedSend`), unless the curator's answer is
+   * that it has rejected it. `isWanted` is asked right before it goes out.
    */
   private async deliverJoinRequest(this: DKGAgent,
     contextGraphId: string,
@@ -3301,7 +3300,7 @@ export class JoinRequestMethods extends DKGAgentBase {
         previousRequesterState.requestGeneration,
       ));
     }
-    let acceptedForDelivery = false;
+    let staysOnRecord = false; // As it is by then. Otherwise what was there before the request is put back.
     try {
     const payload = JSON.stringify({ contextGraphId, delegation, agentName, requestGeneration });
     const payloadBytes = new TextEncoder().encode(payload);
@@ -3358,7 +3357,7 @@ export class JoinRequestMethods extends DKGAgentBase {
           // request; it is still accepted for eventual delivery. Preserve the
           // generation and trusted curator. A durable queue acceptance is
           // pending success rather than a synchronous delivery failure.
-          acceptedForDelivery = true;
+          staysOnRecord = true;
           recordAcceptedBy(curatorPeerId);
           this.log.info(
             ctx,
@@ -3378,7 +3377,7 @@ export class JoinRequestMethods extends DKGAgentBase {
             `Forwarded join request for "${contextGraphId}" from ${agentAddress}: 1 curator(s) received ` +
               `(direct${alreadyMember ? ', already-member' : ''}${autoApproved ? ', auto-approved' : ''})`,
           );
-          acceptedForDelivery = true;
+          staysOnRecord = true;
           return {
             delivered: 1,
             errors,
@@ -3405,9 +3404,10 @@ export class JoinRequestMethods extends DKGAgentBase {
         // delivery). Return the rejection now.
         const outcome = verdict === 'rejected'
           ? await this.takeRejectionFromReply(contextGraphId, agentAddress, requestGeneration, curatorPeerId) : undefined;
-        // When the rejection could not be stored, the request stays open for the notice of it. What was there before is only
-        // put back if that is the same request, sent earlier: it is open then too, and is sent again sooner.
-        acceptedForDelivery = outcome?.kind === 'rejection-not-stored' && previousRequesterState?.requestGeneration !== requestGeneration;
+        if (outcome?.kind === 'rejection-not-stored') {
+          asking?.takeBack(); // It brings back nothing that they had left, as when it is stored.
+          staysOnRecord = previousRequesterState?.requestGeneration !== requestGeneration; // If not, what is put back is open too.
+        }
         return { delivered: 0, errors, refusal, ...(outcome && { outcome }) };
       } catch (dialErr) {
         forgetAcceptedBy(curatorPeerId);
@@ -3426,7 +3426,7 @@ export class JoinRequestMethods extends DKGAgentBase {
     };
     } finally {
       const onRecord = () => this.readRequesterJoinRequestState(contextGraphId, delegation.agentAddress).catch(() => null);
-      if (acceptedForDelivery) {
+      if (staysOnRecord) {
         // A notice of its rejection can have come before the answer that the curator has it. Then it brings nothing back either.
         const state = asking && await onRecord();
         if (state?.status === 'rejected' && state.requestGeneration === requestGeneration) asking?.takeBack();

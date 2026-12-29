@@ -13,7 +13,8 @@ import {
   requesterJoinGraphSubject, REQUESTER_JOIN_STATE_GRAPH, REQUESTER_JOIN_STATE_LAST_CLEAR, REQUESTER_JOIN_STATE_WANTED_SINCE,
 } from '../src/requester-join-state-record.js';
 import {
-  connect, dialsBeforeSending, encoded, joinState, messengerOf, restartNode, savedRows, sharedChain, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
+  connect, dialsBeforeSending, encoded, failsToStoreRejectionOnce, joinState, messengerOf, restartNode, savedRows, sharedChain, startAutomatic, startNode,
+  stopNodesAfterEach, storedJoinState, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -377,6 +378,8 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
 
   it.each([
     ['is rejected', 'unsubscribes', 'withdrawn'], ['is rejected', 'clears all', 'withdrawn'],
+    // The new request stays open then, for a late notice of that.
+    ['is rejected, which cannot be stored', 'unsubscribes', 'withdrawn'], ['is rejected, which cannot be stored', 'clears all', 'withdrawn'],
     ['was rejected by a notice before that', 'unsubscribes', 'withdrawn'], ['was rejected by a notice before that', 'clears all', 'withdrawn'],
     ['was approved by a notice before that', 'unsubscribes', 'approved'],
     ['is pending, after a notice that it was rejected', 'unsubscribes', 'withdrawn'],
@@ -398,15 +401,18 @@ describe('a user who leaves a graph that they asked to join, or comes back to it
 
     vi.spyOn(messengerOf(member.agent), 'sendReliable').mockImplementationOnce(async () => {
       const { requestGeneration } = (await joinState(member.agent, graph, second))!;
-      if (decision === 'is rejected') {
+      if (decision.startsWith('is rejected')) {
         return { delivered: true, response: encoded({ ok: false, error: 'rejected before', rejectedGeneration: requestGeneration }) };
       }
       const status = kind === 'approved' ? 'approved' : 'rejected';
       expect(await member.agent.decideRequesterJoinRequest(graph, second, requestGeneration, status, 'curator')).toMatchObject({ kind: status });
       return { delivered: true, response: encoded(decision.startsWith('is pending') ? { ok: true, status: 'pending' } : { ok: false, error: 'not open' }) };
     });
+    const isStored = decision !== 'is rejected, which cannot be stored';
+    const failed = isStored ? undefined : failsToStoreRejectionOnce(member.agent);
     await member.agent.forwardJoinRequest(graph, await member.agent.signJoinRequest(graph, second), undefined, 'curator');
-    expect(await joinState(member.agent, graph, second)).toMatchObject({ status: kind === 'approved' ? 'approved' : 'rejected' });
+    if (failed) expect(failed).toHaveBeenCalledOnce();
+    expect(await storedJoinState(member.agent, graph, second)).toMatchObject({ status: kind === 'approved' ? 'approved' : isStored ? 'rejected' : 'pending' });
 
     for (const isRestarted of [false, true]) {
       if (isRestarted) {

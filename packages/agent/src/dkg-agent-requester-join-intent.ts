@@ -119,6 +119,14 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    */
   async leaveContextGraph(this: DKGAgent, contextGraphId: string): Promise<void> {
     this.endContextGraphSubscription(contextGraphId);
+    await this.withdrawFromContextGraph(contextGraphId);
+  }
+
+  /**
+   * The same without the subscription, which goes on: for a caller that may take back the join requests that the node
+   * repeats for it, and no more.
+   */
+  async withdrawFromContextGraph(this: DKGAgent, contextGraphId: string): Promise<void> {
     await this.storeUserGraphChange(contextGraphId, 'left');
   }
 

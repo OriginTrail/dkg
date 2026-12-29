@@ -82,8 +82,8 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
       status: 200,
       body: { unsubscribed: id, subscribed: false, coreHosted: false, ...(isNamed ? { unsubscribed: contextGraphId, requestedContextGraphId: hash } : {}) },
     });
-    // By the name the subscription itself stops for anyone, as it always did.
-    expect(isSubscribed()).toBe(!hasRestarted && !leaves && reference === 'hash');
+    // By the name the subscription itself stops for anyone, as it always did, and by the hash only for who may read the graph.
+    expect(isSubscribed()).toBe(!hasRestarted && reference === 'hash' && by !== 'the operator');
 
     member = await restartNode(member, chain, saved);
     await connect(member.agent, curator.agent);
@@ -93,6 +93,46 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     expect(await member.agent.decideRequesterJoinRequest(contextGraphId, member.address, requestGeneration, 'approved', curatorPeer))
       .toMatchObject({ kind: leaves ? 'withdrawn' : 'approved' });
   }, 120_000);
+
+  it('by the hash of its name stops no subscription for an agent that only has a request of its own', async () => {
+    const chain = sharedChain();
+    const curator = await startNode('Curator', chain);
+    const saved = savedRows();
+    const member = await startNode('Member', chain, saved);
+    const { contextGraphId, onChainId } = await privateGraph(curator.agent, curator.address, {});
+    // The node's user has the graph, and no request for it.
+    const hash = member.agent.contextGraphWireId(contextGraphId);
+    member.agent.setContextGraphSubscription(contextGraphId, {
+      ...member.agent.subscribeToContextGraph(contextGraphId, { onChainId, syncMode: 'always-on' }), onChainHash: hash,
+    }, { persist: true });
+    expect(member.agent.resolveContextGraphIdAlias(hash)).toBe(contextGraphId);
+    const isSubscribed = () => member.agent.subscribedContextGraphs.get(contextGraphId)?.subscribed;
+    const { agentAddress: caller } = await member.agent.registerAgent('stranger', { framework: 'test' });
+    await member.agent.forwardJoinRequest(hash, await member.agent.signJoinRequest(hash, caller), 'stranger', NOBODY).catch(() => undefined);
+    expect(await joinState(member.agent, hash, caller)).toMatchObject({ status: 'pending' });
+    await queuedWrites(member.agent);
+    const stored = saved.subscriptions.get(contextGraphId);
+    expect(stored).toMatchObject({ subscribed: true });
+    const unsubscribe = () => callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId: hash }, { by: caller as `0x${string}` });
+
+    const store = Reflect.get(member.agent, 'store') as { insert(quads: Array<{ object: string }>): Promise<void> };
+    const insert = store.insert.bind(store);
+    const inserts = vi.spyOn(store, 'insert').mockImplementation(async (quads) => {
+      if (quads.some(({ object }) => object === '"left"')) throw new Error('the disk is full');
+      await insert(quads);
+    });
+    const failed = await unsubscribe();
+    expect(failed).toMatchObject({ status: 503, body: { code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED', contextGraphId: hash } });
+    expect(JSON.stringify(failed.body)).not.toContain(contextGraphId);
+    expect(failed.body.error).not.toContain('has stopped');
+    expect(isSubscribed()).toBe(true);
+    inserts.mockRestore();
+
+    expect(await unsubscribe()).toEqual({ status: 200, body: { unsubscribed: hash, subscribed: false, coreHosted: false } });
+    expect(isSubscribed()).toBe(true);
+    await queuedWrites(member.agent);
+    expect(saved.subscriptions.get(contextGraphId), 'what the next start goes by').toEqual(stored);
+  }, 60_000);
 
   it('is reported as done only once it is stored, and can be repeated after a write that failed', async () => {
     const chain = sharedChain();
@@ -106,7 +146,8 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     member.agent.subscribeToContextGraph(contextGraphId, { onChainId, syncMode: 'on-demand' });
     expect(await member.agent.forwardAutomaticJoinRequest(contextGraphId, member.address, curatorPeer, unconditionally)).toEqual({ kind: 'sent' });
     await queuedWrites(member.agent);
-    const unsubscribe = () => callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId }, { by: 'the operator' });
+    const unsubscribe = (options: { onAnswer?: (status: number) => void } = {}) => (
+      callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId }, { by: 'the operator', ...options }));
     const store = Reflect.get(member.agent, 'store') as { insert(quads: Array<{ object: string }>): Promise<void>; flush(): Promise<void> };
     const notStored = { status: 503, body: { code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED', retryable: true, contextGraphId } };
     const insert = store.insert.bind(store);
@@ -123,16 +164,23 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     await rmdir(`${file}.tmp`);
 
     const flush = store.flush.bind(store);
-    const save = Promise.withResolvers<void>();
-    let isSaving = false;
-    vi.spyOn(store, 'flush').mockImplementation(async () => { isSaving = true; await save.promise; await flush(); });
-    let isAnswered = false;
-    const answer = unsubscribe().finally(() => { isAnswered = true; });
-    await vi.waitFor(() => expect(isSaving).toBe(true));
-    await new Promise((resolve) => { setTimeout(resolve, 50); });
-    expect(isAnswered, 'it is not on disk yet').toBe(false);
-    save.resolve();
+    const steps: string[] = [];
+    const { promise: mayBeSaved, resolve: goOn } = Promise.withResolvers<void>();
+    vi.spyOn(store, 'flush').mockImplementation(async () => {
+      steps.push('saving');
+      await mayBeSaved;
+      await flush();
+      steps.push('saved');
+    });
+    const answer = unsubscribe({ onAnswer: (status) => { steps.push(`answered ${status}`); } });
+    try {
+      await vi.waitFor(() => expect(steps).toContain('saving'));
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+    } finally {
+      goOn();
+    }
     expect(await answer).toMatchObject({ status: 200, body: { unsubscribed: contextGraphId, subscribed: false } });
+    expect(steps).toEqual(['saving', 'saved', 'answered 200']);
 
     // The node crashes right then: what is on disk now is all there is.
     const onDisk = await readFile(file);
