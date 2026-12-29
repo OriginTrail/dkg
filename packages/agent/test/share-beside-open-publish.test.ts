@@ -108,14 +108,14 @@ describe('a share of a version that this node publishes', () => {
   const published = (node: Node) => labelIn(MemoryLayer.VerifiableMemory, node);
 
   /** C, the author's next share, made on another node, reaches this one. */
-  async function cArrives({ agent, sealed }: Node) {
+  async function cArrives({ agent, sealed }: Node, { version = '1', from = 'peer-two' } = {}) {
     const message = await signedWorkspaceShare(encodeWorkspacePublishRequest({
       contextGraphId, nquads: new TextEncoder().encode(`<urn:asset> <urn:label> "C" <did:dkg:context-graph:${contextGraphId}> .`), manifest: [],
-      publisherPeerId: 'peer-two', shareOperationId: 'op-C', timestampMs: Date.now() + 1_000, agentAddress: wallet.address.toLowerCase(),
-      kaNumber: sealed.kaUal.split('/').at(-1)!, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, kaUal: sealed.kaUal, assertionVersion: '1',
+      publisherPeerId: from, shareOperationId: 'op-C', timestampMs: Date.now() + 1_000, agentAddress: wallet.address.toLowerCase(),
+      kaNumber: sealed.kaUal.split('/').at(-1)!, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, kaUal: sealed.kaUal, assertionVersion: version,
       publicTripleCount: 1, privateTripleCount: 0,
     }), wallet);
-    return agent.getOrCreateSharedMemoryHandler().handle(message, 'peer-two');
+    return agent.getOrCreateSharedMemoryHandler().handle(message, from);
   }
   async function expectCWaits(node: Node) {
     expect(await cArrives(node)).toMatchObject(WAITS);
@@ -165,6 +165,28 @@ describe('a share of a version that this node publishes', () => {
     chain.mine(node.sealed);
     await settleUnconfirmedPublishes(node.agent);
     await expectBRecorded(node);
+  });
+
+  it('waits also as the next version, when it comes from another publisher', async () => {
+    const node = await nodeWithB();
+    await timesOut(node.publish());
+
+    expect(await cArrives(node, { version: '2' })).toMatchObject(WAITS);
+    expect(await shared(node)).toBe('"B"');
+
+    chain.mine(node.sealed);
+    await settleUnconfirmedPublishes(node.agent);
+    await expectBRecorded(node);
+    expect(await cArrives(node, { version: '2' })).toMatchObject(TAKEN);
+    expect(await shared(node)).toBe('"C"');
+  });
+
+  it('takes its place as the next version of the same publisher', async () => {
+    const node = await nodeWithB();
+    await timesOut(node.publish());
+
+    expect(await cArrives(node, { version: '2', from: 'peer' })).toMatchObject(TAKEN);
+    expect(await shared(node)).toBe('"C"');
   });
 
   it('takes its place at the next try once the chain has refused the transaction', async () => {

@@ -1644,18 +1644,20 @@ export class SharedMemoryHandler {
               this.log.warn(ctx, `SWM validation rejected: ${reason}`);
               return rejectWithinLocks('validation', reason);
             }
-            // Only the content that a transaction carries can be recorded once it is mined. No answer counts as open.
-            if (await this.isPublishOpen?.(contextGraphId, contentScope.ual).catch(() => true)) {
-              const reason = `KA_PUBLISH_OPEN: this node publishes ${contentScope.ual} version ${currentVersion}, and the result is not known yet`;
-              this.log.info(ctx, `SWM share deferred: ${reason}`);
-              return rejectWithinLocks('corrupt-head', reason);
-            }
             replacedPublisher = currentHead.publisherPeerId;
           }
           if (!author.signedByAuthor && currentHead.publisherPeerId !== publisherPeerId) {
             const reason = `KA_PUBLISHER_MISMATCH: ${contentScope.ual} is owned in SWM by ${currentHead.publisherPeerId}, not ${publisherPeerId}`;
             this.log.warn(ctx, `SWM validation rejected: ${reason}`);
             return rejectWithinLocks('validation', reason);
+          }
+          // Only the content that a transaction carries can be recorded once it is mined. No answer counts as open.
+          // The next version from the publisher of this one takes its place without this question.
+          if ((incomingVersion === currentVersion || currentHead.publisherPeerId !== publisherPeerId)
+            && await this.isPublishOpen?.(contextGraphId, contentScope.ual).catch(() => true)) {
+            const reason = `KA_PUBLISH_OPEN: this node publishes ${contentScope.ual} version ${currentVersion}, and the result is not known yet`;
+            this.log.info(ctx, `SWM share deferred: ${reason}`);
+            return rejectWithinLocks('corrupt-head', reason);
           }
           // A core replaces the StorageACK copy it signed only once that
           // version is in its VM (or the chain moved past it, which releases
