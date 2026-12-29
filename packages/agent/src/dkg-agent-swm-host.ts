@@ -58,7 +58,7 @@ import {
   decodeEncryptedWorkspacePayload, ENCRYPTED_WORKSPACE_ENVELOPE_TYPE,
   decodeSwmSenderKeyMessage, SWM_SENDER_KEY_MESSAGE_TYPE,
   getGenesisQuads, computeNetworkId, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY,
-  Logger, createOperationContext, sparqlString, isSafeIri, assertSafeIri, GRAPH_KA_CONTENT_SCOPE_VERSION,
+  Logger, createOperationContext, isSafeIri, assertSafeIri,
   TrustLevel,
   TRUST_LEVEL_PREDICATE,
   LEGACY_TRUST_LEVEL_PREDICATE,
@@ -119,7 +119,7 @@ import {
   SUBSCRIPTION_SOURCES,
   pickNetworkTunables,
 } from '@origintrail-official/dkg-core';
-import { GraphManager, PrivateContentStore, isStoreSchedulerBusyError, withDefaultStoreWorkPriority, createTripleStore, tryUpdateWithTouchedGraphs, type TripleStore, type TripleStoreConfig, type QueryOptions, type Quad, type LargeLiteralStorageConfig, type SelectResult } from '@origintrail-official/dkg-storage';
+import { GraphManager, PrivateContentStore, isStoreSchedulerBusyError, withDefaultStoreWorkPriority, createTripleStore, tryUpdateWithTouchedGraphs, type TripleStoreConfig, type Quad, type LargeLiteralStorageConfig } from '@origintrail-official/dkg-storage';
 import { EVMChainAdapter, NoChainAdapter, enrichEvmError, type EVMAdapterConfig, type ChainAdapter, type ContextGraphAuthoritySnapshot, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type KnowledgeAssetVersionSnapshot, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
   DKGPublisher, PublishHandler, SharedMemoryHandler, UpdateHandler, ChainEventPoller, AccessHandler, AccessClient,
@@ -348,81 +348,12 @@ import type {
 import { readVmRefreshVersionView } from './vm-refresh-version-view.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
 import { copyStrandedMetadata, noteRsHealTry, rsHealWaitKey, rsHealWaits } from './internal/rs-heal-metadata-copy.js';
+import {
+  GRAPH_KA_CONTENT_SCOPE_VERSION_PREDICATE, advanceRsHealCursor, readRsHealStrandedPage, rsHealStoreOptions, rsHealStrandedPattern, stripBindingQuotes,
+  type RsHealPassResult,
+} from './internal/rs-heal-stranded.js';
 
-/** Graph-scoped KA metadata marker; its presence names the metadata graph. */
-const GRAPH_KA_CONTENT_SCOPE_VERSION_PREDICATE = 'http://dkg.io/ontology/contentScopeVersion';
-
-function rsHealStoreOptions(operation: string, signal?: AbortSignal): QueryOptions {
-  return {
-    priority: 'background',
-    source: `agent.swm.rsHeal.${operation}`,
-    ...(signal ? { signal } : {}),
-  };
-}
-
-export type RsHealPassResult =
-  | { status: 'completed'; inspected: number }
-  | { status: 'skipped'; reason: 'not-current' | 'unsupported-store' | 'no-work' | 'invalid-result' | 'failed' }
-  | { status: 'deferred'; reason: 'store-busy' };
-
-/**
- * Assets (`?ual`, `?b`) whose scoped copy is missing or incomplete. Graph-scoped
- * assets never need that copy: proofs find them through the graph's own `_meta`.
- */
-function rsHealStrandedPattern(legacyMeta: string, scopedMeta: string): string {
-  const DKG = 'http://dkg.io/ontology/';
-  return `GRAPH <${legacyMeta}> { ?ual <${DKG}batchId> ?b }
-       FILTER NOT EXISTS { GRAPH <${legacyMeta}> { ?ual <${GRAPH_KA_CONTENT_SCOPE_VERSION_PREDICATE}> ${GRAPH_KA_CONTENT_SCOPE_VERSION} } }
-       FILTER NOT EXISTS { GRAPH <${scopedMeta}> { ?ual <${DKG}batchId> ?b ; <${DKG}materializedVersion> ?version } }`;
-}
-
-async function readRsHealStrandedPage(
-  store: TripleStore,
-  legacyMeta: string,
-  scopedMeta: string,
-  cursor: string | undefined,
-  batchSize: number,
-  signal?: AbortSignal,
-): Promise<SelectResult | null> {
-  const result = await store.query(
-    `SELECT ?ual ?b WHERE {
-       ${rsHealStrandedPattern(legacyMeta, scopedMeta)}
-       FILTER(isIRI(?ual))
-       ${cursor ? `FILTER(STR(?ual) > ${sparqlString(cursor)})` : ''}
-     }
-     ORDER BY STR(?ual)
-     LIMIT ${batchSize}`,
-    rsHealStoreOptions('enumerate', signal),
-  );
-  return result.type === 'bindings' ? result : null;
-}
-
-function advanceRsHealCursor(
-  cursorMap: Map<string, string>,
-  cursorKey: string,
-  bindings: SelectResult['bindings'],
-  batchSize: number,
-  maxEntries: number,
-): void {
-  if (bindings.length === 0 || bindings.length < batchSize) {
-    cursorMap.delete(cursorKey);
-    return;
-  }
-  const lastUal = stripBindingQuotes(bindings[bindings.length - 1]?.['ual'] ?? '');
-  if (!lastUal || !isSafeIri(lastUal)) {
-    // The query constrains ?ual to an IRI, but fail open to a fresh scan rather
-    // than pinning a corrupt cursor if an adapter returns malformed bindings.
-    cursorMap.delete(cursorKey);
-    return;
-  }
-  cursorMap.delete(cursorKey);
-  cursorMap.set(cursorKey, lastUal);
-  while (cursorMap.size > maxEntries) {
-    const oldest = cursorMap.keys().next().value;
-    if (oldest === undefined) break;
-    cursorMap.delete(oldest);
-  }
-}
+export type { RsHealPassResult } from './internal/rs-heal-stranded.js';
 
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
 // (durable, SQLite-backed) replaces it. pending-join-approvals.ts reads
@@ -735,24 +666,6 @@ type VmRecoveryBatchExecutionResult =
 function normalizeHostModeReconcileBatchSize(value: number | undefined): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_HOST_MODE_RECONCILE_BATCH_SIZE;
   return Math.max(1, Math.floor(value));
-}
-
-/**
- * Strip surrounding quotes from a SPARQL SELECT binding value — mirrors
- * `ka-extractor.ts:stripQuotes` verbatim so the RS-heal resolves the SAME
- * `?ual`/`?root` strings the prover does. IRIs come back bare from both store
- * adapters (oxigraph/sparql-http), so this is a no-op for them; it only peels
- * the `"..."` / `"value"^^<dt>` literal wrappers some result formats apply.
- */
-function stripBindingQuotes(v: string): string {
-  if (v.startsWith('"') && v.endsWith('"')) {
-    return v.slice(1, -1);
-  }
-  const ix = v.indexOf('"^^');
-  if (v.startsWith('"') && ix !== -1) {
-    return v.slice(1, ix);
-  }
-  return v;
 }
 
 async function raceVmReconcileAbort<T>(
