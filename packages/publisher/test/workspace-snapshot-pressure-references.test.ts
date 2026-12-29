@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { FileWorkspacePublicSnapshotStore, SnapshotStorageCapacityError, workspacePublicQuadsDigest } from '../src/workspace-snapshot-store.js';
-import { snapshotReferenceCheck, withSnapshotScope } from '../src/workspace-snapshot-lifecycle.js';
+import { snapshotLifecycleGate, snapshotHash, snapshotReferenceCheck, withSnapshotScope } from '../src/workspace-snapshot-lifecycle.js';
 import { makeQuads, snapshotPath } from './_helpers/workspace-snapshot-store.js';
 
 const dirs: string[] = [];
@@ -170,17 +170,22 @@ describe('pressure eviction respects live references without a retirement marker
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       f.setFree((hard ? 1 : 10) * GIB);
-      const first = put('deadline');
+      let completed = false;
+      const first = put('deadline').finally(() => { completed = true; });
       await entered.promise;
+      await vi.advanceTimersByTimeAsync((hard ? 1_000 : 250) - 1);
+      expect(completed).toBe(false);
       if (hard) f.setFree(10 * GIB);
-      await vi.advanceTimersByTimeAsync(hard ? 1_000 : 250);
+      await vi.advanceTimersByTimeAsync(1);
       await first;
       await put('still-running');
       expect(collect).toHaveBeenCalledOnce();
+      expect(await snapshotLifecycleGate(f.directory).tryCollect(snapshotHash(ref), async () => true)).toBeUndefined();
     } finally {
       release.resolve();
       await collect.mock.results[0]?.value;
     }
+    expect(await snapshotLifecycleGate(f.directory).tryCollect(snapshotHash(ref), async () => true)).toBe(true);
   }, 5_000);
 
   it('reports a late collection error once and propagates an early one', async () => {

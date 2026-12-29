@@ -20,7 +20,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { withSnapshotSource, readSnapshotSource, readSnapshotFileIdentity, sameSnapshotFileIdentity, snapshotPath, SnapshotSourceChangedError, type OpenedSnapshotSource, type SnapshotFileIdentity, type SnapshotFileReader } from './workspace-snapshot-source.js';
 import { BoundedLruCache } from '@origintrail-official/dkg-core';
-import { withClientDeadline, snapshotHash, snapshotLifecycleGate, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
+import { waitForSnapshotWork, snapshotHash, snapshotLifecycleGate, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
 export interface SharedMemoryPublicSnapshotStorageConfig {
   enabled?: boolean;
   directory?: string;
@@ -579,12 +579,9 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     // The store owns one ongoing pass, including after an admission stops
     // waiting. Never cancel a reference check or release its lifecycle lease.
     const pass = this.collectGarbage({ requiredWriteBytes });
-    const expired = new Error('Snapshot write stopped waiting for collection');
-    let result: SnapshotGarbageCollectionResult | undefined;
-    try {
-      result = await withClientDeadline(pass, hard ? 1_000 : 250, expired);
-    } catch (error) {
-      if (error !== expired) throw error;
+    const outcome = await waitForSnapshotWork(pass, hard ? 1_000 : 250, { keepAlive: true });
+    const result = outcome.status === 'done' ? outcome.value : undefined;
+    if (outcome.status === 'timeout') {
       void pass.catch(cause => this.log?.(
         `[SWM-SNAPSHOT-GC] collection failed after write deadline: ${errorMessage(cause)}`,
       ));

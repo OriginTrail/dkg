@@ -271,14 +271,21 @@ export function snapshotOperation<Params extends { publicSnapshotStore?: Workspa
  * the store process even when the query already finished (the store layer's own
  * deadline governs the query itself), so the limit is applied on the client side only.
  */
-export async function withClientDeadline<T>(operation: Promise<T>, timeoutMs: number, message: string | Error): Promise<T> {
+export async function withClientDeadline<T>(operation: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  const result = await waitForSnapshotWork(operation, timeoutMs, { keepAlive: false });
+  if (result.status === 'timeout') throw new Error(message);
+  return result.value;
+}
+
+/** Admission owns a referenced timer. Background queries may let the process exit. */
+export async function waitForSnapshotWork<T>(operation: Promise<T>, timeoutMs: number, options: { keepAlive: boolean }) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      operation,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(typeof message === 'string' ? new Error(message) : message), timeoutMs);
-        timer.unref();
+      operation.then(value => ({ status: 'done' as const, value })),
+      new Promise<{ status: 'timeout' }>(resolve => {
+        timer = setTimeout(() => resolve({ status: 'timeout' }), timeoutMs);
+        if (!options.keepAlive) timer.unref();
       }),
     ]);
   } finally { if (timer) clearTimeout(timer); }
