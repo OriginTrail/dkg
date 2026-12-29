@@ -851,20 +851,29 @@ describe('an own asset that another node publishes', () => {
       const second: Seal = { ...first, assertionVersion: '2', merkleRoot: new Uint8Array(32).fill(7) };
       const query = node.store.query.bind(node.store);
       const reads = node.chainReads();
+      const { writeLocks, publishedNamedKaVmLifecycleWriter: write } = node.agent;
+      const order: string[] = [];
+      node.agent.publishedNamedKaVmLifecycleWriter = async (input: Parameters<typeof write>[0]) => {
+        await write(input);
+        order.push(`written: ${input.merkleRoot}`);
+      };
       let publish: Promise<unknown> | undefined;
-      let recorded: string | null | undefined;
       vi.spyOn(node.store, 'query').mockImplementation(async (text, ...options) => {
         if (!publish && reads.mock.calls.length > 0 && options[0]?.source === 'agent.ownAssetRecords.byUal') {
+          const gate = writeLocks.get(key);
           publish = run(node, first, async () => {
             if (result === 'fails') throw new Error('no node takes the transaction');
-            await withKeyedLocks(node.agent.writeLocks, [key], async () => {
-              recorded = (await node.history())?.vmCurrentAssertion;
+            await withKeyedLocks(writeLocks, [key], async () => {
+              order.push('the publish has the lock');
               await node.agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
                 { contextGraphId: CG, name: NAME, agentAddress: AUTHOR, sealMerkleRoot: ethers.hexlify(second.merkleRoot) } as never,
                 second.kaUal, { packedKaId: second.reservedKaId, priorAssertion: root(one) });
             });
           }).catch((error: unknown) => error);
-          await new Promise(resolve => { setTimeout(resolve, 50); }); // It would be done by now if it did not have to wait.
+          // The lock is taken, and the publish is in line for it before this goes on.
+          expect(gate).toBeDefined();
+          if (result === 'succeeds') await vi.waitFor(() => expect(writeLocks.get(key)).not.toBe(gate));
+          expect(order).toEqual([]);
         }
         return query(text, ...options);
       });
@@ -874,7 +883,9 @@ describe('an own asset that another node publishes', () => {
       await node.agent.workLifetime.drain();
 
       if (result === 'fails') expect(ended).toMatchObject({ message: 'no node takes the transaction' });
-      else expect(recorded).toBe(root(one));
+      const recorded = `written: ${ethers.hexlify(one.merkleRoot)}`;
+      expect(order).toEqual(result === 'fails' ? [recorded]
+        : [recorded, 'the publish has the lock', `written: ${ethers.hexlify(second.merkleRoot)}`]);
       expect(await node.history()).toMatchObject({ vmCurrentAssertion: root(result === 'fails' ? one : second) });
       expect(node.warnings).toEqual([]);
     });
