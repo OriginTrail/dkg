@@ -440,25 +440,33 @@ describe('a published asset held only as an old share', () => {
   });
 
   it.each(['classify', 'reconcile'])('uses membership and data from one snapshot during %s', async operation => {
-    const graph = contextGraphMetaUri(CG);
-    const link = { subject: UAL, predicate: DKG + 'entity', object: ROWS[0]!.subject, graph };
-    await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph }, link]);
-    await insert(contextGraphDataUri(CG), ROWS);
+    const meta = contextGraphMetaUri(CG);
+    const data = contextGraphDataUri(CG);
+    const copy = (row: Quad) => `
+      GRAPH <${meta}> { <${UAL}> <${DKG}entity> <${row.subject}> }
+      GRAPH <${data}> { <${row.subject}> <${row.predicate}> ${row.object} }`;
+    await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: meta }]);
+    await store.update(`INSERT DATA { ${copy(ROWS[0]!)} }`);
     const query = store.query.bind(store);
-    let removed = false;
+    let replaced = false;
     vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
       const result = await query(sparql, opts);
-      if (!removed && sparql.includes(UAL) && sparql.includes(DKG + 'rootEntity')) {
-        removed = true;
-        await store.delete([link]);
+      if (!replaced && sparql.includes(UAL) && sparql.includes(DKG + 'rootEntity')) {
+        replaced = true;
+        // Replace membership and payload together. A second read of the old
+        // root would now see no data, even though both copies are complete.
+        await store.update(`DELETE { ${copy(ROWS[0]!)} } INSERT { ${copy(ROWS[1]!)} } WHERE {}`);
       }
       return result;
     });
     const target = handler();
-    if (operation === 'classify') await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
-    else await expect(reconcile(target)).resolves.toBe('already-confirmed');
-    expect(removed).toBe(true);
-    await expectMissing(target);
+    for (let visit = 0; visit < 2; visit++) {
+      if (operation === 'classify') await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+      else await expect(reconcile(target)).resolves.toBe('already-confirmed');
+      expect(replaced).toBe(true);
+    }
+    expect(await query(`ASK { ${copy(ROWS[0]!)} }`)).toEqual({ type: 'boolean', value: false });
+    expect(await query(`ASK { ${copy(ROWS[1]!)} }`)).toEqual({ type: 'boolean', value: true });
   });
 
   it.each(['marker', 'renamed', 'added', 'removed', 'ambiguous'])(
@@ -553,7 +561,8 @@ describe('a published asset held only as an old share', () => {
     const graph = contextGraphSubGraphUri(CG, name);
     const vm = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
     await listInOlderLayout();
-    await insert(graph, ROWS);
+    // EXTRA keeps the first root present when its matching row goes away.
+    await insert(graph, [...ROWS, EXTRA]);
     await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
     const leafCount = vi.spyOn(chain, 'leafCount');
     const target = handler();
@@ -561,6 +570,8 @@ describe('a published asset held only as an old share', () => {
     expect(leafCount).not.toHaveBeenCalled();
     expect(await store.countQuads(vm)).toBe(0);
     await store.delete([{ ...ROWS[0]!, graph }]);
+    expect(await store.query(`ASK { GRAPH <${graph}> { <${EXTRA.subject}> <${EXTRA.predicate}> ${EXTRA.object} } }`))
+      .toEqual({ type: 'boolean', value: true });
     await expect(reconcile(target, name)).resolves.toBe('promoted');
     expect(leafCount).toHaveBeenCalled();
     expect(await store.countQuads(vm)).toBe(ROWS.length);
