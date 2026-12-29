@@ -536,6 +536,7 @@ describe('an own asset that another node publishes', () => {
         end();
         await node.agent.workLifetime.drain();
         expect(timeout.mock.calls).toEqual(names.map(() => [10_000]));
+        expect(reads.mock.calls.map(([, options]) => options?.signal?.aborted), 'the adapter is told').toEqual(names.map(() => true));
         expect(node.warnings.splice(0)).toEqual(names.map(name => `"${name}" is not recorded as published yet: no answer in time`));
 
         answer();
