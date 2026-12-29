@@ -1014,7 +1014,7 @@ describe('sync responder pagination interleaving', () => {
       if (
         normalized.startsWith('SELECT ?g ?s ?p ?o WHERE {') &&
         normalized.includes('VALUES ?g') &&
-        normalized.includes('ORDER BY ?g ?s ?p ?o')
+        normalized.includes('ORDER BY ?g ?s ?p ')
       ) {
         throw new Error(`durable fallback must not globally sort graph rows: ${normalized}`);
       }

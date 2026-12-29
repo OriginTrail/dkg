@@ -808,7 +808,7 @@ describe('SWM meta lane above the legacy 64,000-row snapshot ceiling (#1847)', (
       if (
         normalized.includes('VALUES ?g') &&
         normalized.includes('_shared_memory_meta') &&
-        normalized.includes('ORDER BY ?g ?s ?p ?o') &&
+        normalized.includes('ORDER BY ?g ?s ?p ') &&
         /OFFSET \d+/.test(normalized)
       ) {
         // The legacy paged query must never carry the TTL join.
