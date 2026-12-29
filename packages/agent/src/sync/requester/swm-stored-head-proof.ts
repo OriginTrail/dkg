@@ -40,7 +40,7 @@ import { GraphManager, type Quad, type TripleStore } from '@origintrail-official
 import { ethers } from 'ethers';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import { normalizeHex32 } from './finalized-swm-twin-literals.js';
-import { takesOverDigestOf } from './swm-earlier-digest.js';
+import { takeOverDigestOfDescriptor, takesOverDigestOf } from './swm-earlier-digest.js';
 import { contextGraphIdOf } from './swm-stored-head-read.js';
 import type { SharedMemorySnapshotMaterializer, StoredWorkspaceHeadState } from './swm-snapshot-materializer.js';
 
@@ -190,8 +190,9 @@ export async function resolveStoredHead(
  * A head can name the descriptor's rows by another digest: one that this node
  * wrote under another system language, or that of the text which another store
  * gives for letters such as é. It is compared under the descriptor's digest
- * then, and the same content is not newer: the caller goes on to look at the
- * asset, which takes over the digest and keeps the operation.
+ * then. A later share of the same content stays, with its access settings and
+ * its time, and takes over that digest. The caller holds the asset's
+ * shared-memory write lock.
  */
 export async function newerStoredHeadIsMaterialized(
   store: TripleStore,
@@ -199,22 +200,23 @@ export async function newerStoredHeadIsMaterialized(
   descriptor: GraphScopedSwmRecoveryDescriptor,
 ): Promise<boolean> {
   let head = await resolveStoredHead(store, contextGraphId, descriptor);
+  const recordedDigest = head?.publicQuadsDigest;
   let held: Quad[] | null | undefined;
   if (head !== undefined && takesOverDigestOf(descriptor) && head.assertionVersion === descriptor.assertionVersion
     && head.publicTripleCount === descriptor.publicQuadsCount && head.publicQuadsDigest !== descriptor.publicQuadsDigest) {
     held = await readContent(store, head.assertionGraph, head);
     if (held !== null && workspacePublicQuadsDigest(held, descriptor.publicQuadsDigest) === descriptor.publicQuadsDigest) {
       head = { ...head, publicQuadsDigest: descriptor.publicQuadsDigest };
-      if (contentOf(head) === contentOf(descriptor)) return false;
     }
   }
   if (head === undefined || !headIsNewer(head, descriptor)) return false;
   // For the same content, a copy that this node could not serve is replaced by the one that the peer serves.
   if (head.assertionVersion === descriptor.assertionVersion && contentOf(head) === contentOf(descriptor)) {
     for (const { snapshotLocator } of head.operationAliases) {
-      if (snapshotLocator.kind === 'store' ? snapshotLocator.ref !== head.publicQuadsDigest
+      if (snapshotLocator.kind === 'store' ? snapshotLocator.ref !== recordedDigest
         : !isSafeIri(snapshotLocator.graph) || !await graphHoldsContent(store, snapshotLocator.graph, head)) return false;
     }
+    if (held) await takeOverDigestOfDescriptor(store, descriptor, held);
   }
   return held === undefined ? graphHoldsContent(store, head.assertionGraph, head) : held !== null;
 }

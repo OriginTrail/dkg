@@ -231,7 +231,7 @@ export interface SharedMemorySnapshotMaterializer {
     | { outcome: 'preserved'; withholdRows: readonly Quad[] }
     | { outcome: 'replace' }
   >;
-  /** Newer than the descriptor, and with its own committed content in the store. Keeping a newer head is not holding it. */
+  /** Under the asset's write lock: newer than the descriptor, with its own committed content in the store. Keeping a newer head is not holding it. */
   isNewerStoredHeadMaterialized(contextGraphId: string, descriptor: GraphScopedSwmRecoveryDescriptor): Promise<boolean>;
   /** The node publishes what it stores of the asset, so other content waits for the result. Missing where a node never publishes. */
   isPublishOpen?(contextGraphId: string, kaUal: string): Promise<boolean>;

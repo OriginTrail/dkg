@@ -330,9 +330,11 @@ describe('a node with another system language', () => {
     expect(await newerStoredHeadIsMaterialized(await nodeWith([...torn.meta, ...inGraph(torn)]), CG, served)).toBe(false);
     const plain = shareEarlier('queued-share', 1, LATER);
     const other = await nodeWith([...plain.meta, ...inGraph(plain)]);
-    expect(await newerStoredHeadIsMaterialized(other, CG, served)).toBe(false);
     const withoutFile = { ...served, snapshotSource: { ...served.snapshotSource, locator: { kind: 'graph', graph: 'urn:snapshot' } } } as typeof served;
     expect(await newerStoredHeadIsMaterialized(other, CG, withoutFile)).toBe(true);
+    expect(await digestsOf(other)).toEqual({ 'queued-share': DANISH });
+    expect(await newerStoredHeadIsMaterialized(other, CG, served)).toBe(true);
+    expect(await digestsOf(other)).toEqual({ 'queued-share': EVERYWHERE });
   });
 
   it.each(['da-DK', 'en-US', 'und'])('reads the held rows once to compare two digests: %s', async (language) => {

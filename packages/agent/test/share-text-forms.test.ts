@@ -7,9 +7,10 @@
  * that the holder's store gives. Runs on Blazegraph itself as well.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveKnowledgeAssetWorkspaceHead, rowsForEveryStore, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
+import { computeFlatKCRootV10, resolveKnowledgeAssetWorkspaceHead, rowsForEveryStore, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
 import { GraphManager, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { digestInOrderOf, useSystemLanguage } from '../../../scripts/testing/system-language.js';
+import { verifyExactGraphContent } from '../src/exact-graph-content-verifier.js';
 import { parseGraphScopedSwmRecoveryDescriptors } from '../src/sync/graph-scoped-swm-recovery.js';
 import { newerStoredHeadIsMaterialized } from '../src/sync/requester/swm-stored-head-proof.js';
 import { asBlazegraphAnswers, BlazegraphTextStore, LettersStore, ROWS_WITH_LETTERS as ROWS } from './_helpers/blazegraph-text-store.js';
@@ -25,8 +26,8 @@ const [EARLIER, SHARED_AT, LATER] = ['2026-11-30', '2026-12-01', '2026-12-02'].m
 /** The share as an author records and serves it, by the text that its store gives. */
 const authors = { letters: (rows: Quad[]) => rows, ASCII: (rows: Quad[]) => asBlazegraphAnswers(rows) };
 type Text = keyof typeof authors;
-const shareBy = (text: Text, operationId: string, { version = 1, sharedAt = SHARED_AT, rows = ROWS } = {}): SwmShare =>
-  fx.share({ version, operationId, marker: 'x', ual: UAL, payload: authors[text](rows), sharedAt });
+const shareBy = (text: Text, operationId: string, { version = 1, sharedAt = SHARED_AT, rows = ROWS, accessPolicy = 'public' as 'public' | 'ownerOnly' } = {}): SwmShare =>
+  fx.share({ version, operationId, marker: 'x', ual: UAL, payload: authors[text](rows), sharedAt, accessPolicy });
 const descriptorOf = (share: SwmShare) => parseGraphScopedSwmRecoveryDescriptors({ contextGraphId: CG, metaQuads: share.meta })[0]!;
 
 const closing: Array<() => Promise<unknown>> = [];
@@ -57,7 +58,7 @@ describe.each(Object.entries(stores))('a node with a store %s', (_store, open) =
     const head = await resolveKnowledgeAssetWorkspaceHead({ store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: UAL });
     const rows = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${head!.assertionGraph}> { ?s ?p ?o } }`);
     return {
-      operations: head!.shareOperationIds, version: head!.assertionVersion, digest: head!.publicQuadsDigest,
+      operations: head!.shareOperationIds, version: head!.assertionVersion, digest: head!.publicQuadsDigest, access: head!.accessPolicy,
       content: workspacePublicQuadsDigest((rows.type === 'bindings' ? rows.bindings : []).map(({ s, p, o }) => ({ subject: s!, predicate: p!, object: o! }))),
     };
   };
@@ -69,7 +70,7 @@ describe.each(Object.entries(stores))('a node with a store %s', (_store, open) =
       const offered = shareBy(served, 'queued-share');
       for (let round = 0; round < 2; round += 1) {
         expect(await sync(store, offered)).toEqual({ incomplete: 0 });
-        expect(await shareIn(store)).toEqual({ operations: ['queued-share'], version: '1', digest: offered.digest, content: content(ROWS) });
+        expect(await shareIn(store)).toEqual({ operations: ['queued-share'], version: '1', digest: offered.digest, access: 'public', content: content(ROWS) });
       }
       expect(rewrites()).toBe(0);
     });
@@ -92,12 +93,22 @@ describe.each(Object.entries(stores))('a node with a store %s', (_store, open) =
       }
     });
 
+    it.each(everyPair)('keeps the access settings of a later share when a peer offers the same content with the earlier ones, held: $held, served: $served', async ({ held, served }) => {
+      const { store, rewrites } = await nodeWith(shareBy(held, 'new-share', { sharedAt: LATER, accessPolicy: 'ownerOnly' }));
+      const offered = shareBy(served, 'old-share', { sharedAt: EARLIER });
+      for (let round = 0; round < 2; round += 1) {
+        expect(await sync(store, offered)).toEqual({ incomplete: 0 });
+        expect(await shareIn(store)).toEqual({ operations: ['new-share'], version: '1', digest: offered.digest, access: 'ownerOnly', content: content(ROWS) });
+      }
+      expect(rewrites()).toBe(0);
+    });
+
     it.each(['letters', 'ASCII'] as const)('takes a share that it does not have yet and knows it again, served: %s', async (served) => {
       const store = await open();
       const offered = shareBy(served, 'first-share');
       const replace = vi.spyOn(store as Required<TripleStore>, 'replaceGraph');
       for (let round = 0; round < 2; round += 1) expect(await sync(store, offered)).toEqual({ incomplete: 0 });
-      expect(await shareIn(store)).toEqual({ operations: ['first-share'], version: '1', digest: offered.digest, content: content(ROWS) });
+      expect(await shareIn(store)).toEqual({ operations: ['first-share'], version: '1', digest: offered.digest, access: 'public', content: content(ROWS) });
       expect(replace.mock.calls.filter(([graph]) => graph === offered.assertionGraph)).toHaveLength(1);
     });
 
@@ -129,6 +140,27 @@ describe.each(Object.entries(stores))('a node with a store %s', (_store, open) =
     const query = vi.spyOn(store, 'query');
     expect(await newerStoredHeadIsMaterialized(store, CG, descriptorOf(shareBy(served, 'old-share')))).toBe(true);
     expect(query.mock.calls.filter(([text]) => text.includes(`GRAPH <${own.assertionGraph}>`))).toHaveLength(1);
+  });
+
+  it.each(['letters', 'ASCII'] as const)('proves published rows for an operation that named them by their %s', async (text) => {
+    const store = await open();
+    await store.insert(ROWS.map((quad) => ({ ...quad, graph: 'urn:published' })));
+    const operation = shareBy(text, 'queued-share');
+    const other = [{ ...operation.payload[0]!, object: '"tea"' }, ...operation.payload.slice(1)];
+    const verify = (expectedPublicQuadsDigest: string, operationQuads?: Quad[]) => verifyExactGraphContent(store, {
+      graphUri: 'urn:published', publicTripleCount: ROWS.length, expectedMerkleRoot: computeFlatKCRootV10(ROWS, []),
+      expectedPublicQuadsDigest, operationQuads, source: 'test',
+    });
+    const verified = await verify(operation.digest, operation.payload);
+    if (verified.status !== 'verified') throw new Error(verified.status);
+    const namedOtherwise = workspacePublicQuadsDigest(verified.quads) !== operation.digest;
+    expect(verified.equivalentOperationDigest).toBe(namedOtherwise ? operation.digest : undefined);
+    for (const rows of [undefined, other]) {
+      const byDigest = await verify(operation.digest, rows);
+      expect(byDigest.status).toBe('verified');
+      expect(byDigest).not.toHaveProperty('equivalentOperationDigest');
+    }
+    for (const rows of [undefined, operation.payload, other]) expect(await verify(`sha256:${'0'.repeat(64)}`, rows)).toMatchObject({ status: 'head-mismatch' });
   });
 
   it('gives rows whose digest is found from their letters, and the other way round', async () => {
