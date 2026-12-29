@@ -19,23 +19,25 @@ describe('an answer of the chain that comes after a newer one', () => {
   let { store, chain } = late;
   beforeEach(() => { ({ store, chain } = late); });
 
-  /** The next question waits, and is told later that no node knows the transaction. The ones after it get the chain's answer. */
+  /** The next question waits, and is answered later. The ones after it get the chain's answer. */
   function delayNextAnswer() {
     let answer!: (resolution: PublishTransactionResolution) => void;
     const asked = vi.spyOn(chain, 'resolvePublishTransaction')
       .mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
-    return { asked, isWaiting: () => vi.waitFor(() => expect(asked).toHaveBeenCalledOnce()), sayNotFound: () => answer({ status: 'not-found' }) };
+    return { asked, isWaiting: () => vi.waitFor(() => expect(asked).toHaveBeenCalledOnce()), answer: (resolution: PublishTransactionResolution) => answer(resolution) };
   }
+  const setPrivatePart = (value: string) => store.update!(
+    `DELETE { GRAPH ?g { ?s <urn:secret> ?o } } INSERT { GRAPH ?g { ?s <urn:secret> "${value}" } } WHERE { GRAPH ?g { ?s <urn:secret> ?o } }`);
 
   it('does not make the timer forget a transaction that whoever replaces the content has found pending', async () => {
     const { sealed, ...node } = await timedOutPublish();
     later(8 * 24 * 60 * MINUTE);
-    const { asked, isWaiting, sayNotFound } = delayNextAnswer();
+    const { asked, isWaiting, answer } = delayNextAnswer();
     const turn = settleUnconfirmedPublishes(node.agent);
     await isWaiting();
     chain.answers.set(txHash, { status: 'pending-mempool' });
     await expect(settleBeforeReplacing(node.agent, sealed.kaUal)).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
-    sayNotFound();
+    answer({ status: 'not-found' });
     await turn;
     await node.agent['workLifetime'].drain();
     expect(asked).toHaveBeenCalledTimes(3);
@@ -44,6 +46,60 @@ describe('an answer of the chain that comes after a newer one', () => {
 
     chain.confirm(sealed);
     for (let next = 0; next < 10; next++) await timerTurn(node.agent); // It asks about old ones only every tenth time.
+    await expectRecorded(node, sealed);
+  });
+
+  it('is still awaited when the store has not taken it back, and the same transaction is signed again and refused', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    later(16 * MINUTE);
+    const { isWaiting, answer } = delayNextAnswer();
+    const first = await readAllRecords(store);
+    const replaces = settleBeforeReplacing(node.agent, sealed.kaUal).catch((error: Error) => error);
+    await isWaiting();
+    chain.answers.set(txHash, { status: 'reverted' });
+    await timerTurn(node.agent);
+    expect(await records()).toEqual([]);
+    const inserts = vi.spyOn(store, 'insert').mockRejectedValue(new Error('the disk is full'));
+    answer({ status: 'pending-mempool' });
+    expect(await replaces).toMatchObject({ message: 'the disk is full' });
+    inserts.mockRestore();
+
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    const refusal = Object.assign(new Error('insufficient funds for gas * price + value: balance 1, tx cost 2, overshot 1'), { code: 'INSUFFICIENT_FUNDS' });
+    node.send.mockImplementationOnce(async (...[, , options]) => {
+      await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
+      throw refusal;
+    });
+    await expect(node.publish()).rejects.toBe(refusal);
+    expect(await readAllRecords(store), 'the earlier signing is the one that stays').toEqual(first);
+    chain.confirm(sealed);
+    await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
+  it('does not make the node forget that the transaction is confirmed, when it had been pending for long before', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    later(16 * MINUTE);
+    await setPrivatePart('other'); // That of what was published is missing, so it cannot be recorded.
+    const { asked, isWaiting, answer } = delayNextAnswer();
+    const turn = settleUnconfirmedPublishes(node.agent);
+    await isWaiting();
+    chain.confirm(sealed);
+    await settleBeforeReplacing(node.agent, sealed.kaUal).catch(() => undefined);
+    answer({ status: 'pending-mempool' });
+    await turn;
+    await node.agent['workLifetime'].drain();
+    expect(asked).toHaveBeenCalledTimes(3);
+
+    // An endpoint that is behind does not know the transaction. The node knows better, and does not ask.
+    chain.answers.set(txHash, { status: 'not-found' });
+    await reconcile(node, sealed);
+    expect(await node.history()).toMatchObject({ state: 'promoted' });
+    expect(asked).toHaveBeenCalledTimes(3);
+
+    await setPrivatePart('hidden');
+    chain.confirm(sealed);
+    await timerTurn(node.agent);
     await expectRecorded(node, sealed);
   });
 
@@ -69,13 +125,13 @@ describe('an answer of the chain that comes after a newer one', () => {
   it('does not let new content in while the timer has found the transaction pending', async () => {
     const { sealed, ...node } = await timedOutPublish();
     later(5 * MINUTE);
-    const { asked, isWaiting, sayNotFound } = delayNextAnswer();
+    const { asked, isWaiting, answer } = delayNextAnswer();
     const replaces = settleBeforeReplacing(node.agent, sealed.kaUal);
     replaces.catch(() => {}); // Looked at below.
     await isWaiting();
     chain.answers.set(txHash, { status: 'pending-mempool' });
     await timerTurn(node.agent);
-    sayNotFound();
+    answer({ status: 'not-found' });
     await expect(replaces).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
     expect(asked).toHaveBeenCalledTimes(3);
   });
@@ -93,8 +149,6 @@ describe('an answer of the chain that comes after a newer one', () => {
     later(16 * MINUTE);
     await timerTurn(node.agent);
     expect(await records()).toHaveLength(2);
-    const setPrivatePart = (value: string) => store.update!(
-      `DELETE { GRAPH ?g { ?s <urn:secret> ?o } } INSERT { GRAPH ?g { ?s <urn:secret> "${value}" } } WHERE { GRAPH ?g { ?s <urn:secret> ?o } }`);
     await setPrivatePart('other'); // That of what was published is missing.
     chain.confirm(sealed);
     chain.answers.clear();

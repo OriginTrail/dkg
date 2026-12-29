@@ -44,7 +44,7 @@ const memoryKeyOf = (txHash: string, signedAtMs: number): string => `${txHash.to
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
 /** A publish that is signed again can have the hash of the earlier one, and is awaited anew. */
-export const openKeyOf = ({ txHash, signedAtMs }: UnconfirmedPublish): string => `${txHash} ${signedAtMs}`;
+export const openKeyOf = ({ txHash, signedAtMs }: Pick<UnconfirmedPublish, 'txHash' | 'signedAtMs'>): string => `${txHash} ${signedAtMs}`;
 
 /** By store and transaction: only this node writes these records, and not all stores can read and delete in one step. */
 const locksByStore = new WeakMap<object, Map<string, Promise<void>>>();
@@ -91,9 +91,13 @@ export function dropFromMemory(store: object, txHash: string, signedAtMs?: numbe
   }
 }
 
+const deleteRecords = (store: Store, txHash: string): Promise<void> => (
+  deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) }));
+
+/** Forget every signing of the transaction: the asset is recorded with it. */
 export async function forgetTransaction(store: Store, txHash: string): Promise<void> {
   dropFromMemory(store, txHash);
-  await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
+  await deleteRecords(store, txHash);
 }
 
 /**
@@ -107,9 +111,10 @@ export async function forgetRecord(store: Store, record: UnconfirmedPublish, isS
     // One signing can have two records, when its first write gave an error and was done all the same.
     const goes = kept.filter((one) => one.signedAtMs === signedAtMs);
     if (goes.length === 0 || !isStillOver()) return;
-    if (goes.length === kept.length) return forgetTransaction(store, txHash);
+    // Only this one: another can be kept in memory since the read, and waits for the lock.
     dropFromMemory(store, txHash, signedAtMs);
-    await store.delete(goes.map(recordQuad));
+    if (goes.length === kept.length) await deleteRecords(store, txHash);
+    else await store.delete(goes.map(recordQuad));
   });
 }
 

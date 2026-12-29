@@ -81,8 +81,11 @@ export async function finishConfirmedPublish(
  * publish that begins only now can record its result. So all is looked at anew once the answer is there. A publish that
  * begins after the last look, while this has the lock, did not send this version: it was here before. Its result waits
  * for the lock, and so comes after this.
+ *
+ * Returns `false` when there is something to record, and that is left to a publish that runs: until somebody has looked
+ * again, it is not done. When no version is confirmed here, whoever brings one comes to the asset by itself.
  */
-export async function recordPublishElsewhere(host: ElsewhereHost, asset: NamedAsset): Promise<void> {
+export async function recordPublishElsewhere(host: ElsewhereHost, asset: NamedAsset): Promise<boolean> {
   const key = lifecycleKey(asset);
   const isLeftToPublish = (): boolean => {
     const isRunning = isVmPublishRunning(host.publisher, key);
@@ -97,8 +100,7 @@ export async function recordPublishElsewhere(host: ElsewhereHost, asset: NamedAs
   };
   while (!isLeftToPublish()) {
     try {
-      await withKeyedLocks(host.writeLocks, [key], async () => { if (!isLeftToPublish()) await recordConfirmed(host, asset, chainSays); });
-      return;
+      return await withKeyedLocks(host.writeLocks, [key], async () => !isLeftToPublish() && await recordConfirmed(host, asset, chainSays));
     } catch (error) {
       if (!(error instanceof ChainQuestion)) throw error;
       const limit = AbortSignal.any([host.signal, AbortSignal.timeout(CHAIN_ANSWER_TIMEOUT_MS)]);
@@ -106,13 +108,15 @@ export async function recordPublishElsewhere(host: ElsewhereHost, asset: NamedAs
       answers.set(error.about, await untilOperationAborted(error.ask(limit), limit));
     }
   }
+  const confirmed = await readConfirmed(host.store, asset, await readRecord(host.store, asset));
+  return (confirmed?.action ?? 'none') === 'none';
 }
 
-/** Under the asset's lock. Writes nothing before the last question is answered. */
-async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays: ChainSays): Promise<void> {
+/** Under the asset's lock. Writes nothing before the last question is answered. `false` as for {@link recordPublishElsewhere}. */
+async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays: ChainSays): Promise<boolean> {
   const record = await readRecord(host.store, asset);
   const confirmed = await readConfirmed(host.store, asset, record);
-  if (!confirmed) return;
+  if (!confirmed) return true;
   const { version, action } = confirmed;
   // An answer says nothing about a version that came here after the question, nor about one that the record has named since.
   const asOf = `${version.publishedUal}/${version.scope.assertionVersion}, ${version.merkleRoot}, after ${record.publishedRoots.join()}`;
@@ -123,11 +127,14 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
   });
   // In this order: a transaction that isn't mined once the chain has the version did not bring it.
   const isMined: ChainSays = async (txHash, ask) => await isCurrent() && await ofVersion(txHash, ask);
-  if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal), isMined)) return;
-  if (action === 'none' || await isClaimedTwice(host.store, asset.contextGraphId, record.reservedUal!, host.ownAuthors)) return;
-  if (!await isCurrent()) return;
+  let isLeft = false;
+  const whenRunning = () => { host.leaveToPublish(version.publishedUal); isLeft = true; };
+  if (await host.isPublishOpen(version.publishedUal, whenRunning, isMined)) return !isLeft || action === 'none';
+  if (action === 'none' || await isClaimedTwice(host.store, asset.contextGraphId, record.reservedUal!, host.ownAuthors)) return true;
+  if (!await isCurrent()) return true;
   if (action === 'finishShare') await markAsPublished(host, asset, version);
   else await host.stampPublishedLifecycle({ ...version, besideNewerContent: true });
+  return true;
 }
 
 /**

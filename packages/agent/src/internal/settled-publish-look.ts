@@ -91,8 +91,9 @@ export async function whileAsked<T>(runtime: Runtime, record: UnconfirmedPublish
 
 /**
  * Ask what became of a kept transaction, and note what is left to do about it. The timer and whoever replaces the
- * content can ask at the same time, and the older answer can come last. So when "gone" no longer counts
- * ({@link watchOpen}), the chain is asked again. An open one always counts.
+ * content can ask at the same time, and the older answer can come last. So one that lets new content in, because the
+ * transaction is gone or has been pending for long, counts only as long as {@link watchOpen} says. Else the chain is asked
+ * again. One that keeps new content waiting always counts.
  */
 export async function askAndNote<Answer extends Settlement | FailedOnceMined>(
   store: DKGAgent['store'], runtime: Runtime, record: UnconfirmedPublish, ask: () => Promise<Answer>,
@@ -100,9 +101,9 @@ export async function askAndNote<Answer extends Settlement | FailedOnceMined>(
   for (;;) {
     const stillCounts = watchOpen(runtime, record);
     const answer = await ask();
-    if (answer.state === 'gone' && !stillCounts()) continue;
-    if (answer.state !== 'gone') markOpen(runtime, record);
     const state = leftOf(answer);
+    if (state !== undefined && !stillCounts()) continue;
+    if (answer.state !== 'gone') markOpen(runtime, record);
     await noteState(store, runtime, record, state, answer.state === 'recorded');
     return { answer, state };
   }
