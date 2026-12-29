@@ -62,7 +62,7 @@ export default defineConfig({
       'test/async-lift-ka-broadcast-progress.test.ts',
       'test/async-lift-broadcast-durability.test.ts',
       'test/async-lift-intent-lookup.test.ts',
-      'test/unfinished-publish-pattern.test.ts',
+      'test/unfinished-publishes.test.ts',
       'test/async-lift-list-context-graph.test.ts',
       'test/async-lift-writejob-atomicity.test.ts',
       'test/async-lift-primary-persistence.test.ts',

@@ -8,6 +8,8 @@ export default defineConfig({
       // These run on Oxigraph in the unit lane and here once more on Blazegraph.
       'test/context-graph-lifecycle-cache.test.ts',
       'test/storage-ack-copy-cleanup-writer.test.ts',
+      'test/swm-expiry-in-use.test.ts',
+      'test/storage-ack-retention-target.test.ts',
     ],
     env: { DKG_REQUIRE_BLAZEGRAPH: '1' },
     testTimeout: 30_000,

@@ -11,11 +11,12 @@
  */
 
 import {
-  Logger, contextGraphMetaUri, contextGraphWorkspaceMetaGraphUri, createOperationContext, validateSubGraphName, type OperationContext,
+  Logger, contextGraphMetaUri, contextGraphWorkspaceMetaGraphUri, createOperationContext, sparqlIri, validateSubGraphName, type OperationContext,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
 import { assetsPublishingNow } from './late-publish-record.js';
+import { expiredOperationsInUse, readOpenPublishes, type OpenPublishes } from './open-publish-retention.js';
 import { storageAckNotRetainedFilters } from './storage-ack-retention.js';
 import { SWM_CLEANUP_RUN_LIMIT, removeExpiredSwmOperations, type SwmExpiryScope } from './swm-expiry.js';
 
@@ -44,6 +45,8 @@ interface Round extends SwmCleanupInput {
   readonly cutoff: string;
   readonly retentionCutoffIso: string;
   readonly ledgerReady: boolean;
+  /** Read once per round, before the first listing; again while that fails. */
+  open?: OpenPublishes;
   removed: number;
   /** A node with a long backlog works it off over several runs. */
   budget: number;
@@ -120,6 +123,7 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
 async function cleanContextGraph(round: Round, contextGraphId: string): Promise<void> {
   const { agent, log, ctx } = round;
   const before = round.removed;
+  round.open ??= await readOpenPublishes(agent.store);
   // Graph-scoped V2 operations and heads for sub-graph shares live in
   // per-subgraph `…/{subGraph}/_shared_memory_meta` graphs (see
   // GraphManager.sharedMemoryMetaUri), not only in the root
@@ -141,18 +145,20 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
   const metaRest = metaGraph.startsWith(namespacePrefix) ? metaGraph.slice(namespacePrefix.length) : '_shared_memory_meta';
   const subGraphName = metaRest === '_shared_memory_meta' ? undefined : metaRest.slice(0, -'/_shared_memory_meta'.length);
   const publishingNow = () => assetsPublishingNow(agent);
-  const notRetained: SwmExpiryScope['notRetained'] = (binding, opVar, tsVar, suffix) => storageAckNotRetainedFilters({
+  const storageAckNotRetained: SwmExpiryScope['storageAckNotRetained'] = (binding, opVar, tsVar, suffix) => storageAckNotRetainedFilters({
     // Graph-scoped KAs are confirmed in the root `_meta`, sub-graphs included.
     rootMetaGraph: contextGraphMetaUri(contextGraphId), metaGraph,
-    binding, opVar, tsVar, suffix, retentionCutoffIso, ledgerReady, publishing: publishingNow(),
+    binding, opVar, tsVar, suffix, retentionCutoffIso, ledgerReady,
   });
   const scope: SwmExpiryScope = {
     store: agent.store, writeLocks: round.writeLocks, ownedEntities: round.ownedEntities,
-    contextGraphId, subGraphName, metaGraph, cutoff, notRetained, publishingNow,
+    contextGraphId, subGraphName, metaGraph, cutoff, storageAckNotRetained, publishingNow,
   };
   // Operations this run has tried to remove here, and those the store listed again.
   const tried = new Set<string>();
   const stuck = new Set<string>();
+  // Operations that an open publish needs, once something has expired here.
+  let inUse: Set<string> | undefined;
   for (;;) {
     // Retained StorageACK copies are excluded inside the query, not
     // skipped in the loop: skipped rows would come back in every
@@ -164,11 +170,18 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
           ?op <http://dkg.io/ontology/publishedAt> ?ts .
           FILTER(?ts < "${cutoff}"^^<http://www.w3.org/2001/XMLSchema#dateTime>)
         }
-        ${notRetained('', '?op', '?ts', 'Expired')}
+        ${storageAckNotRetained('', '?op', '?ts', 'Expired')}
+        ${inUse?.size ? `FILTER(?op NOT IN (${[...inUse].map(sparqlIri).join(', ')}))` : ''}
       } LIMIT ${round.batchSize}`,
       { source: 'agent.swmCleanup.expiredOperations' },
     );
     if (expiredOps.type !== 'bindings' || expiredOps.bindings.length === 0) return;
+    if (inUse === undefined) {
+      const { shareOperationIds, assets } = round.open!;
+      inUse = new Set(await expiredOperationsInUse(agent.store, metaGraph, cutoff, { shareOperationIds, assets: [...assets, ...publishingNow()] }));
+      // Listed again without them: they must not fill the batch.
+      if (inUse.size > 0) continue;
+    }
     const listed = expiredOps.bindings.flatMap((row) => (row['op'] ? [row['op']] : []));
     const again = listed.filter((op) => tried.has(op) && !stuck.has(op));
     for (const op of again) stuck.add(op);
@@ -185,8 +198,7 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
     const batch = untried.slice(0, round.budget);
     round.budget -= batch.length;
     for (const op of batch) tried.add(op);
-    // One that stays was not counted, so it does not count again when it is listed again.
-    for (const op of await removeExpiredSwmOperations(scope, batch, (removed) => { round.removed += removed; })) stuck.add(op);
+    for (const op of await removeExpiredSwmOperations(scope, batch, (removed) => { round.removed += removed; })) inUse.add(op);
   }
 }
 

@@ -37,7 +37,6 @@ import {
   STORAGE_ACK_LEDGER_GRAPH,
   STORAGE_ACK_LEDGER_PREDICATES as LEDGER,
 } from '@origintrail-official/dkg-publisher';
-import { openPublishPatterns } from './open-publish-retention.js';
 
 /** `dkg:shareOperationId` prefix of every StorageACK-persisted operation. */
 export const STORAGE_ACK_SHARE_OPERATION_ID_PREFIX = 'storage-ack-';
@@ -124,11 +123,11 @@ export function storageAckRetainedByPrefix(input: Readonly<{
 }
 
 /**
- * What the TTL cleanup leaves in place: one `FILTER NOT EXISTS` per way a copy
- * can be retained (seen on chain, or its target there is known; younger than
- * the ceiling; left in place by an earlier cleanup; needed by an open publish;
- * and, until the ledger is ready, the pre-ledger prefix fail-safe). `binding`
- * is spliced into each so it binds `opVar`/`tsVar` there (empty when the outer
+ * The TTL-cleanup exclusion for StorageACK copies: one `FILTER NOT EXISTS` per
+ * way a copy can be retained (seen on chain, or its target there is known;
+ * younger than the ceiling; left in place by an earlier cleanup; and, until the
+ * ledger is ready, the pre-ledger prefix fail-safe). `binding` is
+ * spliced into each so it binds `opVar`/`tsVar` there (empty when the outer
  * group binds them). Every block gets its own variable suffix derived from
  * `suffix`, so blocks never share a variable by accident.
  */
@@ -141,15 +140,12 @@ export function storageAckNotRetainedFilters(input: Readonly<{
   retentionCutoffIso: string;
   suffix: string;
   ledgerReady: boolean;
-  /** The assets that this node publishes right now. */
-  publishing: readonly string[];
 }>): string {
   const { rootMetaGraph, metaGraph, opVar, tsVar, retentionCutoffIso, suffix } = input;
   return [
     storageAckRetainedAtAnyAge({ rootMetaGraph, opVar, suffix: `${suffix}OnChain` }),
     storageAckRetainedByAge({ rootMetaGraph, opVar, tsVar, retentionCutoffIso, suffix: `${suffix}Age` }),
     `GRAPH <${STORAGE_ACK_LEDGER_GRAPH}> { ${opVar} <${SWM_EXPIRY_KEPT_AT}> ?swmExpiryKeptAt${suffix} }`,
-    ...openPublishPatterns({ metaGraph, opVar, suffix, publishing: input.publishing }),
     ...(input.ledgerReady ? [] : [storageAckRetainedByPrefix({
       metaGraph,
       opVar,

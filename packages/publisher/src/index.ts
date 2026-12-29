@@ -641,7 +641,7 @@ export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
 export { remainsOfShare, type GoneShareInput } from './expired-share.js';
 export { isVmPublishRunning } from './vm-publish-running.js';
 export { whileVmPublishRuns } from './vm-publish-running.js';
-export { unfinishedPublishPattern } from './unfinished-publish-pattern.js';
+export { readUnfinishedPublishShares, unfinishedPublishPattern } from './unfinished-publishes.js';
 
 export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 export { dropPublishedShare, newerCatalogShareVersion, type ConfirmedShareContentV1 } from './newer-catalog-share.js';

@@ -2,8 +2,10 @@
 /**
  * How long a core keeps a copy that it signed for. Age alone ends that only for
  * a copy whose target on chain is not known; any other copy goes when it is
- * published here, overtaken, or found absent on chain.
+ * published here, overtaken, or found absent on chain. On Oxigraph, and in the
+ * Blazegraph lane there.
  */
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   MemoryLayer, contextGraphMetaUri, contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
@@ -12,7 +14,9 @@ import {
   STORAGE_ACK_LEDGER_GRAPH, STORAGE_ACK_LEDGER_PREDICATES as LEDGER, generateKnowledgeAssetShareMetadata, storageAckLedgerEntryQuads,
   storeKnowledgeAssetWorkspaceHead, xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import {
+  BlazegraphNamespaceManager, BlazegraphStore, GraphManager, OxigraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint, type Quad, type TripleStore,
+} from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
 
 const CG = 'signed-cg';
@@ -53,10 +57,25 @@ function cleanUp(store: TripleStore, limitDays: number, ledgerReady = true): Pro
   return DKGAgent.prototype.cleanupExpiredSharedMemory.call(agent as unknown as DKGAgent);
 }
 
+/** Oxigraph; in the Blazegraph lane a namespace of its own there, gone after the test. */
+async function openStore(cleanups: Array<() => Promise<unknown>>): Promise<TripleStore> {
+  const url = process.env['BLAZEGRAPH_TEST_URL'];
+  if (process.env['DKG_REQUIRE_BLAZEGRAPH'] === '1' && !url) throw new Error('Blazegraph endpoint required');
+  let store: TripleStore;
+  if (url) {
+    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(url) });
+    const handles = await manager.acquireMany([`signed-copy-${randomUUID()}`]);
+    cleanups.push(() => manager.disposeAll(handles));
+    store = new BlazegraphStore(handles[0]!.sparqlUrl);
+  } else store = new OxigraphStore();
+  cleanups.push(() => store.close());
+  return store;
+}
+
 describe('a copy that a core signed for', () => {
-  const stores: OxigraphStore[] = [];
-  const open = () => { const store = new OxigraphStore(); stores.push(store); return store; };
-  afterEach(async () => { await Promise.all(stores.splice(0).map(store => store.close())); });
+  const cleanups: Array<() => Promise<unknown>> = [];
+  const open = () => openStore(cleanups);
+  afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
   const isHere = async (store: TripleStore, { graph, op }: Copy) => {
     const has = async (pattern: string) => {
       const result = await store.query(`ASK { ${pattern} }`);
@@ -80,7 +99,7 @@ describe('a copy that a core signed for', () => {
     ['none', 30, 400, false, true],
     ['none', 180, 181, false, true],
   ])('record %s, limit %i days, age %i days, ledger ready %s: stays %s', async (record, limit, age, ready, stays) => {
-    const store = open();
+    const store = await open();
     const signed = await copy(store, 1, age * DAY, record);
     const other = await copy(store, 2, age * DAY, 'none', 'share-');
 
@@ -97,7 +116,7 @@ describe('a copy that a core signed for', () => {
       quad(contextGraphMetaUri(CG), kaUal, `${DKG}assertionVersion`, '"1"^^<http://www.w3.org/2001/XMLSchema#integer>'),
     ]],
   ])('goes once it is %s, and not after a first look that found it absent', async (_what, rows) => {
-    const store = open();
+    const store = await open();
     const signed = await copy(store, 3, 400 * DAY, 'with a target');
     await store.insert([quad(STORAGE_ACK_LEDGER_GRAPH, signed.op, LEDGER.absentSeenAt, xsdDateTimeLiteral(new Date()))]);
 

@@ -3,7 +3,9 @@
  * Expired shares that a publish still needs stay in shared memory: while the
  * node publishes the asset, while a queued publish of the share is unfinished,
  * and while a transaction of the asset is not settled. They go once that is over.
+ * On Oxigraph, and in the Blazegraph lane there.
  */
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   MemoryLayer, contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
@@ -11,7 +13,9 @@ import {
 import {
   TripleStoreAsyncLiftPublisher, generateKnowledgeAssetShareMetadata, storeKnowledgeAssetWorkspaceHead, xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import {
+  BlazegraphNamespaceManager, BlazegraphStore, GraphManager, OxigraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint, type Quad, type TripleStore,
+} from '@origintrail-official/dkg-storage';
 import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 import { DKGAgent } from '../src/index.js';
 import { runQueuedPublish } from '../src/late-publish-record.js';
@@ -51,18 +55,34 @@ function host(store: TripleStore) {
   return { agent, lines, run: () => DKGAgent.prototype.cleanupExpiredSharedMemory.call(agent) };
 }
 
-const unsettled = ({ kaUal }: Share): Quad[] => {
-  const tx = `${UNSETTLED}:0x${'ab'.repeat(32)}`;
-  const record = Buffer.from(JSON.stringify({ txHash: `0x${'ab'.repeat(32)}`, signedAtMs: Date.now(), request: { kaUal } })).toString('base64url');
+const unsettled = ({ kaUal }: Share, n = 1): Quad[] => {
+  const txHash = `0x${n.toString(16).padStart(64, '0')}`;
+  const tx = `${UNSETTLED}:${txHash}`;
+  const record = Buffer.from(JSON.stringify({ txHash, signedAtMs: Date.now(), request: { kaUal } })).toString('base64url');
   return [quad(UNSETTLED, tx, `${UNSETTLED}:ual`, `"${kaUal}"`), quad(UNSETTLED, tx, `${UNSETTLED}:record`, `"${record}"`)];
 };
-const enqueue = (store: TripleStore, { kaUal, shareOperationId }: Share) => new TripleStoreAsyncLiftPublisher(store).enqueueKnowledgeAssetVmPublish(
-  kaVmPublishRequest({ contextGraphId: CG, kaUal, reservedUal: kaUal, shareOperationId }));
+const enqueue = (store: TripleStore, { kaUal, shareOperationId }: Share, name = 'albums') => new TripleStoreAsyncLiftPublisher(store).enqueueKnowledgeAssetVmPublish(
+  kaVmPublishRequest({ contextGraphId: CG, name, kaUal, reservedUal: kaUal, shareOperationId }));
+
+/** Oxigraph; in the Blazegraph lane a namespace of its own there, gone after the test. */
+async function openStore(cleanups: Array<() => Promise<unknown>>): Promise<TripleStore> {
+  const url = process.env['BLAZEGRAPH_TEST_URL'];
+  if (process.env['DKG_REQUIRE_BLAZEGRAPH'] === '1' && !url) throw new Error('Blazegraph endpoint required');
+  let store: TripleStore;
+  if (url) {
+    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(url) });
+    const handles = await manager.acquireMany([`open-publish-${randomUUID()}`]);
+    cleanups.push(() => manager.disposeAll(handles));
+    store = new BlazegraphStore(handles[0]!.sparqlUrl);
+  } else store = new OxigraphStore();
+  cleanups.push(() => store.close());
+  return store;
+}
 
 describe('an expired share that a publish needs', () => {
-  const stores: OxigraphStore[] = [];
-  const open = () => { const store = new OxigraphStore(); stores.push(store); return store; };
-  afterEach(async () => { await Promise.all(stores.splice(0).map(store => store.close())); });
+  const cleanups: Array<() => Promise<unknown>> = [];
+  const open = () => openStore(cleanups);
+  afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
   const size = async (store: TripleStore, graph: string, subject?: string) => {
     const result = await store.query(`SELECT ?p WHERE { GRAPH <${graph}> { ${subject ? `<${subject}>` : '?s'} ?p ?o } }`);
     return result.type === 'bindings' ? result.bindings.length : -1;
@@ -79,7 +99,7 @@ describe('an expired share that a publish needs', () => {
       return () => new TripleStoreAsyncLiftPublisher(store).cancel(id);
     }],
   ])('stays whole while %s, beside one that goes', async (_what, arrange) => {
-    const store = open();
+    const store = await open();
     const needed = await share(store, 1);
     const other = await share(store, 2);
     const before = await rowsOf(store, needed);
@@ -98,7 +118,7 @@ describe('an expired share that a publish needs', () => {
   });
 
   it('stays while this node publishes the asset', async () => {
-    const store = open();
+    const store = await open();
     const asset = await share(store, 3);
     const before = await rowsOf(store, asset);
     const { agent, run, lines } = host(store);
@@ -113,11 +133,11 @@ describe('an expired share that a publish needs', () => {
 
   it.each<[string, string, (store: TripleStore, asset: Share, agent: DKGAgent) => Promise<unknown>]>([
     ['a transaction was sent', 'graphScopedMetadata', (store, asset) => store.insert(unsettled(asset))],
-    ['a publish was queued', 'graphScopedMetadata', enqueue],
+    ['a publish was queued', 'graphScopedMetadata', (store, asset) => enqueue(store, asset)],
     ['a publish began', 'graphScopedMetadata', async (_store, asset, agent) => { void runQueuedPublish(agent, asset.kaUal, () => new Promise(() => {})); }],
     ['a publish began', 'headOperations', async (_store, asset, agent) => { void runQueuedPublish(agent, asset.kaUal, () => new Promise(() => {})); }],
   ])('stays when %s after the run had listed it (%s)', async (_what, moment, happen) => {
-    const store = open();
+    const store = await open();
     const asset = await share(store, 4);
     const other = await share(store, 5);
     const before = await rowsOf(store, asset);
@@ -141,32 +161,90 @@ describe('an expired share that a publish needs', () => {
     expect(lines).toEqual([`SWM cleanup for "${CG}": evicted 1 expired operation(s)`]);
   });
 
-  it('counts right when the publish is over before the run lists the share again', async () => {
-    const store = open();
+  it('leaves a share alone for the rest of the run when its publish is over before the next listing', async () => {
+    const store = await open();
     const asset = await share(store, 6);
-    const { agent, run } = host(store);
+    const { agent, run, lines } = host(store);
     const query = store.query.bind(store);
-    let listed = 0;
+    let publish: Promise<unknown> | undefined;
     let end = () => {};
+    let listed = 0;
     store.query = async (sparql, options) => {
       if (options?.source === 'agent.swmCleanup.expiredOperations' && (listed += 1) === 2) {
         end();
-        await new Promise(resolve => setImmediate(resolve));
-        // The filter of this listing was written while the publish ran.
-        sparql = sparql.replaceAll(asset.kaUal, 'urn:none');
+        await publish;
       }
       const result = await query(sparql, options);
-      if (options?.source === 'agent.swmCleanup.graphScopedMetadata') void runQueuedPublish(agent, asset.kaUal, () => new Promise<void>(resolve => { end = resolve; }));
+      if (options?.source === 'agent.swmCleanup.graphScopedMetadata') {
+        publish ??= runQueuedPublish(agent, asset.kaUal, () => new Promise<void>(resolve => { end = resolve; }));
+      }
       return result;
     };
 
     await expect(run()).resolves.toBe(0);
-    expect(listed).toBe(2);
-    expect(await size(store, asset.graph)).toBe(1);
+    expect([listed, await size(store, asset.graph), lines]).toEqual([2, 1, []]);
+    await expect(run()).resolves.toBe(1);
+  });
+
+  it('gets to the shares behind more than a batch of those in use, and names them in blocks', async () => {
+    const store = await open();
+    const inUse = 260; // more than one listing holds, and more than one request names
+    for (let n = 100; n < 100 + inUse; n += 1) {
+      const asset = await share(store, n);
+      if (n % 2 === 0) await enqueue(store, asset, `asset-${n}`);
+      else await store.insert(unsettled(asset, n));
+    }
+    const free = await share(store, 9);
+    const asked: string[] = [];
+    const query = store.query.bind(store);
+    store.query = async (sparql, options) => { asked.push(options?.source ?? ''); return query(sparql, options); };
+
+    await expect(host(store).run()).resolves.toBe(1);
+
+    expect(await rowsOf(store, free)).toEqual([0, 0, 0]);
+    expect(asked.filter(source => source === 'agent.openPublishes.expiredShares')).toHaveLength(2);
+    const left = await store.query(`SELECT DISTINCT ?op WHERE { GRAPH <${META}> { ?op <${DKG}publishedAt> ?ts } }`);
+    expect(left.type === 'bindings' ? left.bindings.length : -1).toBe(inUse);
+  });
+
+  it.each(['jobs', 'transactions', 'expiredShares'])('removes nothing while the open publishes cannot be read (%s)', async (part) => {
+    const store = await open();
+    const asset = await share(store, 10);
+    const before = await rowsOf(store, asset);
+    const needed = await share(store, 11);
+    await store.insert(unsettled(needed));
+    const { run, lines } = host(store);
+    const query = store.query.bind(store);
+    let busy = true;
+    store.query = async (sparql, options) => {
+      if (busy && options?.source === `agent.openPublishes.${part}`) throw new Error('the store is busy');
+      return query(sparql, options);
+    };
+
+    await expect(run()).resolves.toBe(0);
+    expect(await rowsOf(store, asset)).toEqual(before);
+    expect(lines).toEqual(['SWM cleanup failed after removing 0 expired operation(s): the store is busy']);
+
+    busy = false;
+    await expect(run()).resolves.toBe(1);
+    expect(await rowsOf(store, asset)).toEqual([0, 0, 0]);
+  });
+
+  it('asks only for the open publishes and the expired shares when nothing is due', async () => {
+    const store = await open();
+    await share(store, 12, 0);
+    const asked: string[] = [];
+    const query = store.query.bind(store);
+    store.query = async (sparql, options) => { asked.push(options?.source ?? ''); return query(sparql, options); };
+
+    await expect(host(store).run()).resolves.toBe(0);
+
+    expect(asked.filter(source => /^agent\.(swmCleanup|openPublishes)\./.test(source)))
+      .toEqual(['agent.openPublishes.jobs', 'agent.openPublishes.transactions', 'agent.swmCleanup.expiredOperations']);
   });
 
   it('keeps an expired share without a record of its own that a queued publish names', async () => {
-    const store = open();
+    const store = await open();
     const old = (id: string) => [
       quad(META, `urn:dkg:share:${CG}:${id}`, 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', `${DKG}WorkspaceOperation`),
       quad(META, `urn:dkg:share:${CG}:${id}`, `${DKG}shareOperationId`, `"${id}"`),
@@ -182,8 +260,29 @@ describe('an expired share that a publish needs', () => {
     expect(await size(store, `did:dkg:context-graph:${CG}/_shared_memory`, 'urn:free')).toBe(0);
   });
 
+  it('keeps such a share also when the publish is queued after the run had listed it', async () => {
+    const store = await open();
+    const [op, data] = [`urn:dkg:share:${CG}:late`, `did:dkg:context-graph:${CG}/_shared_memory`];
+    await store.insert([
+      quad(META, op, 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', `${DKG}WorkspaceOperation`), quad(META, op, `${DKG}shareOperationId`, '"late"'),
+      quad(META, op, `${DKG}publishedAt`, xsdDateTimeLiteral(new Date(Date.now() - HOUR))), quad(META, op, `${DKG}rootEntity`, 'urn:late'), quad(data, 'urn:late'),
+    ]);
+    const query = store.query.bind(store);
+    store.query = async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (options?.source === 'agent.swmCleanup.graphScopedMetadata') {
+        await enqueue(store, { shareOperationId: 'late', kaUal: `did:dkg:otp:20430/${AUTHOR}/13` } as Share);
+      }
+      return result;
+    };
+
+    await expect(host(store).run()).resolves.toBe(0);
+
+    expect([await size(store, data, 'urn:late'), await size(store, META, op)]).toEqual([1, 4]);
+  });
+
   it('leaves the copy to another operation of its version that a queued publish needs', async () => {
-    const store = open();
+    const store = await open();
     const asset = await share(store, 8);
     const queued = generateKnowledgeAssetShareMetadata({
       shareOperationId: 'queued-8', contextGraphId: CG, kaUal: asset.kaUal, assertionVersion: 1, publicTripleCount: 1, publisherPeerId: 'peer',

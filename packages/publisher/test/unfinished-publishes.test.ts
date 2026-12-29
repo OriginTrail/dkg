@@ -1,19 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
-/** Which queued publishes the pattern counts as unfinished, over jobs that the queue itself has written. */
-import { afterEach, describe, expect, it } from 'vitest';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+/** Which queued publishes count as unfinished, over jobs that the queue itself has written. On Oxigraph, and in the Blazegraph lane there. */
+import { randomUUID } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  BlazegraphNamespaceManager, BlazegraphStore, OxigraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint, type TripleStore,
+} from '@origintrail-official/dkg-storage';
 import { KA_VM_BROADCAST_TX, KA_VM_INCLUSION, KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
-import { CONTROL_FAILURE_CODE, DEFAULT_CONTROL_GRAPH_URI, jobSubject, literal } from '../src/async-lift-control-plane.js';
+import { CONTROL_FAILURE_CODE, DEFAULT_CONTROL_GRAPH_URI, jobSubject } from '../src/async-lift-control-plane.js';
 import { remainsOfShare } from '../src/expired-share.js';
 import { TripleStoreAsyncLiftPublisher } from '../src/index.js';
-import { unfinishedPublishPattern } from '../src/unfinished-publish-pattern.js';
+import { readUnfinishedPublishShares } from '../src/unfinished-publishes.js';
 
 type Queue = TripleStoreAsyncLiftPublisher;
 type State = 'claimed' | 'validated' | 'broadcast' | 'included';
 
-describe('the pattern for an unfinished publish', () => {
-  const stores: OxigraphStore[] = [];
-  afterEach(async () => { await Promise.all(stores.splice(0).map(store => store.close())); });
+/** Oxigraph; in the Blazegraph lane a namespace of its own there, gone after the test. */
+async function openStore(cleanups: Array<() => Promise<unknown>>): Promise<TripleStore> {
+  const url = process.env['BLAZEGRAPH_TEST_URL'];
+  if (process.env['DKG_REQUIRE_BLAZEGRAPH'] === '1' && !url) throw new Error('Blazegraph endpoint required');
+  let store: TripleStore;
+  if (url) {
+    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(url) });
+    const handles = await manager.acquireMany([`open-publish-${randomUUID()}`]);
+    cleanups.push(() => manager.disposeAll(handles));
+    store = new BlazegraphStore(handles[0]!.sparqlUrl);
+  } else store = new OxigraphStore();
+  cleanups.push(() => store.close());
+  return store;
+}
+
+describe('the queued publishes that are not finished', () => {
+  const cleanups: Array<() => Promise<unknown>> = [];
+  afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
   const goTo = async (queue: Queue, id: string, state: State) => {
     await queue.claimNext('wallet-1');
@@ -40,8 +58,7 @@ describe('the pattern for an unfinished publish', () => {
     ['failed, and its transaction had no effect', failAt('broadcast', 'execution reverted'), false, 'failed tx_reverted'],
     ['failed before it sent anything', queue => queue.processNext('wallet-1'), false, 'failed publish_intent_stale'],
   ])('%s', async (_what, arrange, unfinished, state) => {
-    const store = new OxigraphStore();
-    stores.push(store);
+    const store = await openStore(cleanups);
     const queue = new TripleStoreAsyncLiftPublisher(store, { knowledgeAssetVmPublishHandler: {
       preflight: async () => { throw Object.assign(new Error('the share has changed'), { code: 'PUBLISH_INTENT_STALE' }); },
       execute: async () => { throw new Error('nothing may be sent'); },
@@ -52,12 +69,10 @@ describe('the pattern for an unfinished publish', () => {
     const job = (await queue.getStatus(id))!;
     expect(`${job.status} ${'failure' in job && job.failure ? job.failure.code : ''}`.trim()).toContain(state);
 
-    const holds = async (shareOperationId: string) => {
-      const result = await store.query(`ASK { ${unfinishedPublishPattern(literal(shareOperationId), 'Test')} }`);
-      return result.type === 'boolean' && result.value;
-    };
-    expect(await holds('the-share')).toBe(unfinished);
-    expect(await holds('another-share')).toBe(false);
+    const expected = unfinished ? ['the-share'] : [];
+    expect(await readUnfinishedPublishShares(store, 'test')).toEqual(expected);
+    expect(await readUnfinishedPublishShares(store, 'test', ['the-share', 'another-share'])).toEqual(expected);
+    expect(await readUnfinishedPublishShares(store, 'test', ['another-share'])).toEqual([]);
     // The rule for one asset by its name gives the same answer.
     expect(await remainsOfShare(store, {
       contextGraphId: request.contextGraphId, name: request.name, agentAddress: request.agentAddress, kaUal: request.kaUal!, sharedMemoryGraph: 'urn:none',
@@ -65,15 +80,29 @@ describe('the pattern for an unfinished publish', () => {
   });
 
   it('counts no job that is done', async () => {
-    const store = new OxigraphStore();
-    stores.push(store);
+    const store = await openStore(cleanups);
     const queue = new TripleStoreAsyncLiftPublisher(store);
     const id = await queue.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ shareOperationId: 'the-share' }));
     await goTo(queue, id, 'validated');
     await queue.update(id, 'finalized', { finalization: { mode: 'local' } });
 
-    expect(await store.query(`ASK { ${unfinishedPublishPattern('"the-share"', 'Test')} }`)).toEqual({ type: 'boolean', value: false });
+    expect(await readUnfinishedPublishShares(store, 'test')).toEqual([]);
     expect(await store.query(`ASK { GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> { <${jobSubject(id)}> <${CONTROL_FAILURE_CODE}> ?code } }`))
       .toEqual({ type: 'boolean', value: false });
+  });
+
+  it('names each share once, whatever its name is made of, and asks nothing about no share', async () => {
+    const store = await openStore(cleanups);
+    const queue = new TripleStoreAsyncLiftPublisher(store);
+    const odd = 'a "quoted" \\ share\nwith two lines';
+    for (const [name, shareOperationId] of [['one', odd], ['two', odd], ['three', 'plain']] as const) {
+      await queue.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name, shareOperationId }));
+    }
+
+    expect((await readUnfinishedPublishShares(store, 'test')).sort()).toEqual([odd, 'plain'].sort());
+    expect(await readUnfinishedPublishShares(store, 'test', [odd])).toEqual([odd]);
+    const query = vi.spyOn(store, 'query');
+    expect(await readUnfinishedPublishShares(store, 'test', [])).toEqual([]);
+    expect(query).not.toHaveBeenCalled();
   });
 });

@@ -132,7 +132,7 @@ describe('one round of the shared-memory clean-up', () => {
 
     expect([idle.removed, idle.lines]).toEqual([0, []]);
     expect(debug.mock.calls.map(([, message]) => message)).toEqual(['SWM cleanup: nothing to remove in 3 graph(s)']);
-    // Per graph: its meta graphs and its expired operations; once: the Context Graphs.
-    expect(idle.requests).toBeLessThanOrEqual(1 + 2 * 3);
+    // Per graph: its meta graphs and its expired operations; once: the Context Graphs, and the two reads of open publishes.
+    expect(idle.requests).toBeLessThanOrEqual(3 + 2 * 3);
   });
 });
