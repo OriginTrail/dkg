@@ -22,6 +22,20 @@ interface PublishHost {
   store: TripleStore; writeLocks: Map<string, Promise<void>>; stampPublishedLifecycle: PublishedNamedKaVmLifecycleWriter;
 }
 
+/** What the chain answers to `ask`. `about` tells the questions apart: the same one is asked only once. */
+export type ChainSays = (about: string, ask: () => Promise<boolean>) => Promise<boolean>;
+
+interface ElsewhereHost extends PublishHost {
+  readonly publisher: object; readonly chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>;
+  leaveToPublish(runsUnder: string): void; ownAuthors(): Iterable<string | undefined>;
+  isPublishOpen(kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean>;
+}
+
+/** Leaves the lock of the asset with a question for the chain. */
+class ChainQuestion extends Error {
+  constructor(readonly about: string, readonly ask: () => Promise<boolean>) { super(`the chain was not asked about ${about}`); }
+}
+
 const lifecycleKey = ({ contextGraphId, name, agentAddress, subGraphName }: NamedAsset) =>
   assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress, subGraphName);
 
@@ -53,35 +67,50 @@ export async function finishConfirmedPublish(
  * to it with `leaveToPublish`, by what it runs under, for when it ends without one. A publish whose wait has ended also
  * records its result, as long as its transaction can still be mined: it has more to do than this. When it was not that
  * transaction, whoever finds out comes back here. What is kept of it stays.
+ *
+ * The chain is asked without the lock. Its answer can take long, and meanwhile the author can change the asset, and a
+ * publish that begins only now can record its result. So all is looked at anew once the answer is there.
  */
-export async function recordPublishElsewhere(
-  host: PublishHost & {
-    readonly publisher: object; readonly chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>;
-    leaveToPublish(runsUnder: string): void; ownAuthors(): Iterable<string | undefined>; isPublishOpen(kaUal: string, whenRunning: () => void): Promise<boolean>;
-  }, asset: NamedAsset,
-): Promise<void> {
+export async function recordPublishElsewhere(host: ElsewhereHost, asset: NamedAsset): Promise<void> {
   const key = lifecycleKey(asset);
   const isLeftToPublish = (): boolean => {
     const isRunning = isVmPublishRunning(host.publisher, key);
     if (isRunning) host.leaveToPublish(key);
     return isRunning;
   };
-  if (isLeftToPublish()) return;
-  await withKeyedLocks(host.writeLocks, [key], async () => {
-    if (isLeftToPublish()) return;
-    const record = await readRecord(host.store, asset);
-    const confirmed = await readConfirmed(host.store, asset, record);
-    if (!confirmed) return;
-    const { version, action } = confirmed;
-    if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal))) return;
-    if (action === 'none' || await isClaimedTwice(host.store, asset.contextGraphId, record.reservedUal!, host.ownAuthors)) return;
-    if (!await isNewest(host.chain, version)) return;
-    if (action === 'finishShare') await markAsPublished(host, asset, version);
-    else await host.stampPublishedLifecycle({ ...version, besideNewerContent: true });
-  });
+  const answers = new Map<string, boolean>();
+  const chainSays: ChainSays = async (about, ask) => {
+    const answer = answers.get(about);
+    if (answer === undefined) throw new ChainQuestion(about, ask);
+    return answer;
+  };
+  while (!isLeftToPublish()) {
+    try {
+      await withKeyedLocks(host.writeLocks, [key], async () => { if (!isLeftToPublish()) await recordConfirmed(host, asset, chainSays); });
+      return;
+    } catch (error) {
+      if (!(error instanceof ChainQuestion)) throw error;
+      answers.set(error.about, await error.ask());
+    }
+  }
 }
 
-/** Whoever wants to change the asset waits for its lock meanwhile. */
+/** Under the asset's lock. Writes nothing before the last question is answered. */
+async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays: ChainSays): Promise<void> {
+  const record = await readRecord(host.store, asset);
+  const confirmed = await readConfirmed(host.store, asset, record);
+  if (!confirmed) return;
+  const { version, action } = confirmed;
+  // An answer says nothing about a version that came here after the question.
+  const ofVersion: ChainSays = (about, ask) => chainSays(`${about} of ${version.publishedUal}/${version.scope.assertionVersion}, ${version.merkleRoot}`, ask);
+  if (await host.isPublishOpen(version.publishedUal, () => host.leaveToPublish(version.publishedUal), ofVersion)) return;
+  if (action === 'none' || await isClaimedTwice(host.store, asset.contextGraphId, record.reservedUal!, host.ownAuthors)) return;
+  if (!await ofVersion('current version', () => isNewest(host.chain, version))) return;
+  if (action === 'finishShare') await markAsPublished(host, asset, version);
+  else await host.stampPublishedLifecycle({ ...version, besideNewerContent: true });
+}
+
+/** A sync waits for the answer. */
 const CURRENT_VERSION_TIMEOUT_MS = 10_000;
 
 /**

@@ -407,6 +407,30 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await receipt()).toMatchObject({ bindings: [{ tx: `"${txHash}"` }] });
   });
 
+  it('does not keep the recovery of its queue job from its lock while a sync waits for the chain', async () => {
+    const { node, sealed, input } = await publishJob();
+    const reads = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot');
+    const answer = chain.readKnowledgeAssetVersionSnapshot.bind(chain);
+    let release!: () => void;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    const asked = new Promise<void>(resolve => {
+      reads.mockImplementationOnce(async (...question) => { resolve(); await slow; return answer(...question); });
+    });
+    const looked = reconcile(node, sealed);
+    await asked;
+
+    await node.agent.finalizeRecoveredQueuedKnowledgeAssetVmPublish(input);
+
+    const isRecorded = async () => {
+      expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: ethers.hexlify(sealed.merkleRoot).slice(2) });
+      expect(await receipt()).toMatchObject({ bindings: [{ tx: `"${txHash}"` }] });
+    };
+    await isRecorded();
+    release();
+    await looked;
+    await isRecorded();
+  });
+
   it.each([['names its author', wallet.address], ['is of the default agent', undefined]])(
     'is left to the recovery of its queue job, which tries only once for the lock of the asset, for a job that %s', async (_job, agentAddress) => {
       const { node, sealed, input } = await publishJob();

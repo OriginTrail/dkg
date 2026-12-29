@@ -90,7 +90,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
   async function startNode() {
     const { agent, publisher } = await createPromotionAgentForTest(store, { agentAddress: wallet.address, peerId: 'peer', chain });
     Object.assign(agent, {
-      kaNumberAllocator: allocator, writeLocks: new Map(), reconciledKaAuthors: new Set(),
+      kaNumberAllocator: allocator, reconciledKaAuthors: new Set(),
       localAgents: new Map([[wallet.address, { mode: 'custodial', privateKey: wallet.privateKey }]]),
       eventBus: new TypedEventBus(), namedKaRecoveryPendingLog: new NamedKaRecoveryPendingLog(),
       resolveFinalizedAssertionPublishAuthor: async () => wallet.address, _resolveInlineEncryption: async () => ({}),
@@ -431,7 +431,7 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       const secrets = new PrivateContentStore(store, new GraphManager(store));
       const [own] = await secrets.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
       await secrets.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, [{ ...own!, object: '"of another draft"' }]);
-      const isOpen = () => isPublishOpen(node.agent, second.kaUal, () => {});
+      const isOpen = () => isPublishOpen(node.agent, second.kaUal, () => {}, (_about, ask) => ask());
       expect(await isOpen()).toBe(false);
       chain.mine(second);
       const receipt = chain.receipts.get(hashOf(1))!;

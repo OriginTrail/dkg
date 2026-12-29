@@ -12,7 +12,7 @@ import {
   createGraphKnowledgeAssetScope, createOperationContext, generateEd25519Keypair, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import {
-  DKGPublisher, VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, withKeyedLocks,
+  DKGPublisher, VM_CURRENT_ASSERTION_PRED, assertionLifecycleWriteLockKey, tryWithKeyedLocks, withKeyedLocks,
 } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
@@ -410,7 +410,7 @@ describe('an own asset that another node publishes', () => {
     reads.mockResolvedValueOnce(null);
     expect(await recorded(next)).toMatchObject({ version: root(one) });
     expect(node.warnings.splice(0)).toEqual([`"${NAME}" is not recorded as published yet: the chain did not tell which version is the current one`]);
-    // An endpoint that does not answer keeps the asset locked for a limited time only.
+    // An endpoint that does not answer keeps a sync waiting for a limited time only.
     const limit = new AbortController();
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(limit.signal);
     reads.mockImplementationOnce((_id, options) => new Promise((_, reject) => {
@@ -726,6 +726,59 @@ describe('an own asset that another node publishes', () => {
 
     await node.agent.workLifetime.drain();
     expect(await node.history()).toMatchObject({ state: 'published' });
+  });
+
+  describe('while the chain is asked about it', () => {
+    const key = assertionLifecycleWriteLockKey(CG, NAME, AUTHOR);
+    /** Look at `version`, which the chain says is the current one, and do this before that answer is here. */
+    async function lookAnd(node: Node, version: Seal, meanwhile: () => Promise<unknown>) {
+      const reads = node.chainReads();
+      let isFree = false;
+      reads.mockImplementationOnce(async (knowledgeAssetId) => {
+        isFree = (await tryWithKeyedLocks(node.agent.writeLocks, [key], async () => {})).acquired;
+        if (isFree) await meanwhile();
+        return { knowledgeAssetId, latestRoot: ethers.hexlify(version.merkleRoot), rootCount: BigInt(version.assertionVersion) };
+      });
+      await node.look(version);
+      expect(isFree).toBe(true);
+      return reads.mock.calls.length;
+    }
+
+    it('can get a newer version, which the answer says nothing about', async () => {
+      const { node, first } = await shared();
+      await node.reopen('swm');
+      const one = await node.publishElsewhere(first, 1, 'elsewhere');
+      let next!: Seal;
+
+      expect(await lookAnd(node, one, async () => { next = await node.publishElsewhere(first, 2, 'elsewhere, again'); })).toBe(2);
+
+      expect(await node.history()).toMatchObject({ vmCurrentAssertion: root(next) });
+    });
+
+    it('can be reopened by its author, whose draft stays', async () => {
+      const { node, first } = await shared();
+
+      expect(await lookAnd(node, first, () => node.reopen('vm'))).toBe(1);
+
+      expect(await node.history()).toMatchObject({ state: 'created', memoryLayer: 'WM', vmCurrentAssertion: root(first) });
+    });
+
+    it('can be published by this node, and is left to that publish', async () => {
+      const { node, first } = await shared();
+      const before = await node.record();
+      let end!: () => void;
+      let publish!: Promise<void>;
+
+      expect(await lookAnd(node, first, async () => {
+        publish = whileOwnPublishRuns(node.agent, key, () => new Promise<void>(resolve => { end = resolve; }));
+      })).toBe(1);
+
+      expect(await node.record()).toEqual(before);
+      end();
+      await publish;
+      await node.agent.workLifetime.drain();
+      expect(await node.history()).toMatchObject({ state: 'published', vmCurrentAssertion: root(first) });
+    });
   });
 
   it('is recorded with the next sync when the store fails', async () => {

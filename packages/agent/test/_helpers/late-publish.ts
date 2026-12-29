@@ -71,7 +71,7 @@ export function latePublishFixture() {
       throw createRpcTimeoutError(`tx ${txHash} timed out waiting for a receipt`, { txHash });
     });
     Object.assign(agent, {
-      kaNumberAllocator: allocator, writeLocks: new Map(), reconciledKaAuthors: new Set(), localAgents: new Map(),
+      kaNumberAllocator: allocator, reconciledKaAuthors: new Set(), localAgents: new Map(),
       eventBus: new TypedEventBus(), namedKaRecoveryPendingLog: new NamedKaRecoveryPendingLog(),
       resolveFinalizedAssertionPublishAuthor: async () => wallet.address,
       getContextGraphOnChainId: async () => '5', invalidateListContextGraphsCache: () => {}, observeRfc64ConfirmedVmV1: async () => {},

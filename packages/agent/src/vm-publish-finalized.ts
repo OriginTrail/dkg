@@ -12,7 +12,7 @@ import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '
 import { refuseBesideQueuedTransaction, validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, assertionLifecycleWriteLockKey, withKeyedLocks, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import { finishConfirmedPublish, recordPublishElsewhere } from './finish-confirmed-publish.js';
+import { finishConfirmedPublish, recordPublishElsewhere, type ChainSays } from './finish-confirmed-publish.js';
 import { findOwnAsset, type ConfirmedVersionRef, type OwnAsset } from './sync/own-asset-records.js';
 import { leaveToOwnPublish, whileOwnPublishRuns } from './internal/left-to-own-publish.js';
 import { waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
@@ -41,7 +41,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
   async recordPublishesElsewhere(this: DKGAgent, assets: Iterable<OwnAsset>): Promise<void> {
     const host = {
       ...this.confirmedPublishHost(), publisher: this.publisher, chain: this.chain, ownAuthors: () => this.ownAuthors(),
-      isPublishOpen: (kaUal: string, whenRunning: () => void) => isPublishOpen(this, kaUal, whenRunning),
+      isPublishOpen: (kaUal: string, whenRunning: () => void, chainSays: ChainSays) => isPublishOpen(this, kaUal, whenRunning, chainSays),
     };
     for (const asset of assets) {
       await recordPublishElsewhere({ ...host, leaveToPublish: runsUnder => leaveToOwnPublish(this, runsUnder, asset) }, asset)

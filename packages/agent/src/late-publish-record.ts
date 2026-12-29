@@ -36,6 +36,7 @@ import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { lookAgainAfter } from './internal/left-to-own-publish.js';
 import { isMinedByNow } from './internal/mined-by-now.js';
+import type { ChainSays } from './finish-confirmed-publish.js';
 import { succeedsWithin } from './internal/succeeds-within.js';
 import { forgetTransaction, keepTransaction, readRecords, type UnconfirmedPublish } from './internal/unconfirmed-publish-records.js';
 
@@ -201,11 +202,11 @@ export async function readOtherPublishes(
  * Whether this node can still record a publish of the asset by itself: one runs, or a transaction was sent that new
  * content still waits for. One that the chain wasn't asked about yet, or that is confirmed and not recorded, counts for
  * as long as a pending one can, and then only while the private part of what it published is missing here: once the
- * asset is recorded, {@link assertPrivatePartIsHere} no longer finds that out. So then the chain is also asked again
+ * asset is recorded, {@link assertPrivatePartIsHere} no longer finds that out. So then `chainSays` is also asked again
  * about one that new content no longer waits for. Reads only, also under the asset's lock. `whenRunning` is called
  * while the publish that runs cannot end yet.
  */
-export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void): Promise<boolean> {
+export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean> {
   const { released, running } = runtimeOf(agent);
   if (running.has(kaUal)) {
     whenRunning();
@@ -216,7 +217,7 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     const isReleased = released.has(openKeyOf(record));
     if (!isReleased && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
     if (await isPrivatePartHere(agent, record.request)) continue;
-    if (!isReleased || await isMinedByNow(agent['chain'], record.txHash)) return true;
+    if (!isReleased || await chainSays(record.txHash, () => isMinedByNow(agent['chain'], record.txHash))) return true;
   }
   return false;
 }

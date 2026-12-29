@@ -2,7 +2,7 @@
 
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 
-/** Whoever wants to change the asset waits for its lock meanwhile. */
+/** A sync waits for the answer. */
 const MINED_BY_NOW_TIMEOUT_MS = 10_000;
 
 /**
