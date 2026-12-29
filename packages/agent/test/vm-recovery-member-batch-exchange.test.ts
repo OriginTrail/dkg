@@ -3,11 +3,12 @@
  * exchange, checks and store are the real ones, so the counts are those of two nodes.
  */
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { syncProgressUsage } from '@origintrail-official/dkg-core';
 import { GraphWriteGenTracker, SparqlHttpStore } from '@origintrail-official/dkg-storage';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import { VmReconcileSchedulingRuntime } from '../src/vm-reconcile-dispatcher.js';
 import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
-import { createMember, stopMembers } from './_helpers/vm-recovery-member.js';
+import { createMember, OWNER, stopMembers } from './_helpers/vm-recovery-member.js';
 
 beforeEach(() => { vi.stubEnv('DKG_EXACT_BATCH_STREAM_ENABLED', '0'); });
 afterEach(async () => { await stopMembers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
@@ -155,6 +156,42 @@ describe('an owner that has none of the others', () => {
     await m.pass();
     expect(await m.held()).toEqual([0]);
     expect(new Set(m.asked().flat()).size).toBe(m.asked().flat().length);
+  });
+});
+
+describe('what the sync_progress line says of these exchanges', () => {
+  const stored = () => { const { assetsStored, storedGraphs } = syncProgressUsage.take(); return [assetsStored, storedGraphs]; };
+  beforeEach(() => { syncProgressUsage.reset(); });
+
+  it('counts each asset that an exchange for several brought once, and nothing for one that did not come', async () => {
+    const m = await createMember({ assets: 10, absent: [5] });
+    m.internal.configOwner.addSyncContextGraph(m.graphId);
+    await m.pass();
+    expect(stored()).toEqual([9, 1]);
+    await m.pass();
+    expect(stored()).toEqual([0, 0]);
+    // A pass is no recovery attempt, so an asset that stays away does not make the graph one that recovers.
+    expect(m.internal.countRecoveringContextGraphs()).toBe(0);
+  });
+
+  it('counts nothing for an exchange that broke off, and each asset once when it comes alone afterwards', async () => {
+    const m = await createMember({ assets: 10, answer: async (request, own) => {
+      if (several(request)) throw new Error('connection reset');
+      return own();
+    } });
+    await m.pass();
+    expect(stored()).toEqual([1, 1]);
+    await m.pass();
+    expect(stored()).toEqual([9, 1]);
+  });
+
+  it('does not count an asset that is fetched again and is already here', async () => {
+    const m = await createMember({ assets: 3 });
+    await m.pass();
+    expect(stored()).toEqual([3, 1]);
+    await m.internal.syncExactKnowledgeAssetsFromPeerDetailed(OWNER, m.graphId, m.assets.map(({ ual }) => ual));
+    expect(await m.held()).toEqual(upTo(3));
+    expect(stored()).toEqual([0, 0]);
   });
 });
 

@@ -1050,21 +1050,21 @@ describe('NetworkAdmissionCoordinator', () => {
   });
 
   it('counts a peer whose identity proof is rejected as one failed probe, however many callers waited for it', async () => {
-    const fixture = buildCoordinator({
-      identity,
-      sendIdentityProbe: async () => new TextEncoder().encode(JSON.stringify({
-        version: 1, peerId: REMOTE_PEER_ID, networkId: 'network-b', genesisId: identity.genesisId,
-        proofKind: 'ed25519-peer-id', signature: 'invalid-signature',
-      })),
-    });
+    const sendIdentityProbe = vi.fn(async () => new TextEncoder().encode(JSON.stringify({
+      version: 1, peerId: REMOTE_PEER_ID, networkId: 'network-b', genesisId: identity.genesisId,
+      proofKind: 'ed25519-peer-id', signature: 'invalid-signature',
+    })));
+    const fixture = buildCoordinator({ identity, sendIdentityProbe });
     const admit = () => fixture.coordinator.ensureAdmitted(REMOTE_PEER_ID, createOperationContext('connect'));
     syncProgressUsage.reset();
 
     await expect(Promise.all([admit(), admit()])).resolves.toEqual([false, false]);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(1);
     expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 1, probeFailedPeers: 1 });
 
     // Within the cooldown nothing is probed, so nothing is counted.
     await expect(admit()).resolves.toBe(false);
+    expect(sendIdentityProbe).toHaveBeenCalledTimes(1);
     expect(syncProgressUsage.take()).toMatchObject({ probeFailures: 0, probeFailedPeers: 0 });
   });
 
