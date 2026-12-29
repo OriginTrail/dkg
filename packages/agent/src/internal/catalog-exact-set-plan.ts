@@ -57,7 +57,7 @@ export function planNextRfc64CatalogExactSetV1(
 /** An asset never changes, so its length is computed once for all the versions it is in. */
 const BUNDLE_BYTES_V1 = new WeakMap<Rfc64CatalogSuccessorAssetInputV1, bigint>();
 
-function bundleBytesOf(asset: Rfc64CatalogSuccessorAssetInputV1): bigint {
+export function bundleBytesOf(asset: Rfc64CatalogSuccessorAssetInputV1): bigint {
   let bytes = BUNDLE_BYTES_V1.get(asset);
   if (bytes === undefined) {
     bytes = rfc64SuccessorAssetBundleByteLengthV1(asset);

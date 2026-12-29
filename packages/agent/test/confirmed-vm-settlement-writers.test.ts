@@ -25,6 +25,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { mockChainStubACKProvider } from '../../publisher/test/_helpers/acks.js';
+import { signedWorkspaceShare } from '../../publisher/test/_helpers/rootless-workspace.js';
 import { buildSeal, mockSealCtx } from '../../publisher/test/_helpers/seal.js';
 import { resolveConfirmedVmBelowWorkspaceHead } from '../src/confirmed-vm-below-workspace-head.js';
 import { FinalizationHandler } from '../src/finalization-handler.js';
@@ -32,7 +33,7 @@ import { parseGraphScopedDescriptor } from '../src/sync/durable-integrity.js';
 import { readHeldGraphScopedAssets } from '../src/sync/requester/stored-graph-assets.js';
 import { knowledgeAssetIdFromUal } from '../src/vm-promotion-audit.js';
 import {
-  AUTHOR, CG, PUBLISHER, UAL, createGraphFinalizationFixture, legacyFinalizationChain,
+  AUTHOR, AUTHOR_WALLET, CG, PUBLISHER, UAL, createGraphFinalizationFixture, legacyFinalizationChain,
 } from './_helpers/graph-finalization-fixture.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 
@@ -110,7 +111,7 @@ const writers: Record<string, (access: Access, subGraphName?: string) => Promise
     const { message } = await createGraphFinalizationFixture().stageGraph(undefined, subGraphName);
     const { store, graphManager } = createGraphFinalizationFixture();
     if (subGraphName) await graphManager.ensureSubGraph(CG, subGraphName);
-    const shared = await new SharedMemoryHandler(store, new TypedEventBus()).handle(encodeWorkspacePublishRequest({
+    const shared = await new SharedMemoryHandler(store, new TypedEventBus()).handle(await signedWorkspaceShare(encodeWorkspacePublishRequest({
       contextGraphId: CG, subGraphName, shareOperationId: 'share', timestampMs: Date.now(), manifest: [],
       nquads: new TextEncoder().encode(PUBLIC
         .map(({ subject, predicate, object }) => `<${subject}> <${predicate}> ${object} <did:dkg:context-graph:${CG}> .`)
@@ -118,7 +119,7 @@ const writers: Record<string, (access: Access, subGraphName?: string) => Promise
       publisherPeerId: PEER, agentAddress: AUTHOR, kaNumber: '7', kaUal: UAL, assertionVersion: '1',
       contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
       publicTripleCount: PUBLIC.length, privateTripleCount: 1, privateMerkleRoot: message.privateMerkleRoot, ...access,
-    }), PEER);
+    }), AUTHOR_WALLET), PEER);
     expect(shared).toMatchObject({ applied: true });
     await new FinalizationHandler(store, legacyFinalizationChain())
       .handleFinalizationMessage(encodeFinalizationMessage({ ...message, ...access }), CG, PEER);

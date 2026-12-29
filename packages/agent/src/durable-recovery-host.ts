@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { OperationContext } from '@origintrail-official/dkg-core';
+import type { KeepsContextGraphId, OperationContext } from '@origintrail-official/dkg-core';
 import type { SyncAdmissionSource, SyncContextGraphPriorityConfig } from './sync/policy.js';
 import type { SyncOperationLane } from './sync/attempt-telemetry.js';
 import type { PageFetchLifetime } from './sync/requester/sync-page-fetch-options.js';
@@ -55,6 +55,8 @@ export interface DurableRecoveryHost {
     readonly debug: DurableSyncContext['logDebug'];
   };
   readonly storeInsert: DurableSyncContext['storeInsert'];
+  /** Which ids this node keeps, from memory: a pull stores nothing in a graph that another kept id owns. */
+  readonly keepsContextGraphId?: KeepsContextGraphId;
   /** Which assets of a verified generation the store holds; a graph-owned round skips their DATA. */
   readonly heldStore?: {
     readonly prove: ProveHeldAssets;

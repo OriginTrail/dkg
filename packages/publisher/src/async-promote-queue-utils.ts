@@ -22,6 +22,7 @@ import {
   type PromoteAttemptError,
   type PromoteCommitMarker,
   type PromoteJob,
+  type PromoteJobCaller,
   type PromoteJobState,
   type PromoteLease,
   type PromoteRequest,
@@ -100,6 +101,13 @@ export type PromoteLaneConflictScope = {
 export function normalizePromoteAgentLane(agentAddress?: string): string {
   const lane = agentAddress?.trim() ?? '';
   return /^0x[0-9a-fA-F]{40}$/.test(lane) ? lane.toLowerCase() : lane;
+}
+
+/** Whether `caller` may act on a job; no caller is the node operator, who may act on every job. */
+export function promoteJobIsOpenTo(job: Pick<PromoteJob, 'request'>, caller?: PromoteJobCaller): boolean {
+  if (caller === undefined) return true;
+  const lane = normalizePromoteAgentLane(caller.agentAddress);
+  return lane !== '' && lane === normalizePromoteAgentLane(job.request?.agentAddress);
 }
 
 export function legacyUniquenessKey(request: PromoteUniquenessInput): string {

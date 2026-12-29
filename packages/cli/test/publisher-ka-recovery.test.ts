@@ -627,7 +627,7 @@ describe('named KA publisher recovery wiring', () => {
     onTestFinished(() => chain.destroy());
     // Stop at the local graph lookup after the production agent has validated the view.
     const agent = Object.assign(Object.create(DKGAgent.prototype), {
-      chain, namedKaRecoveryPendingLog: { versionViewRead: viewRead, deferred },
+      chain, publisher: publisherB, defaultAgentAddress: walletB, namedKaRecoveryPendingLog: { versionViewRead: viewRead, deferred },
       getContextGraphOnChainId: localBinding,
     }) as DKGAgent;
     const finalizeRecovered = vi.fn(async () => { expect(activeRpcRequestContext().expectedChainId).toBe(31337n); });

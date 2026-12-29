@@ -35,6 +35,15 @@ A signed request always acts as the agent that signed it, also when that agent i
 
 The node UI asks for the node token once per browser tab. `auth.dashboardAutoSignIn` skips that for a browser on the node's own machine. It is off by default; leave it off when a reverse proxy sits in front of the node.
 
+### Answers to an agent's token
+
+Each route is open to a fixed kind of caller, by method and path. Since 10.2.8:
+
+- A route for the node operator answers an agent's token with `403`. These include the counters (`GET /api/slo`), the replication records (`GET /api/replication/per-cg`, `timeline`, `cursors` and `events`), the operation and query records, and the list of subscriptions (`GET /api/context-graph/subscriptions`). Scripts that read them need the node token.
+- A method or path the node doesn't have gets an agent's token a `404`. Where the node token gets a `405` for a wrong method, an agent's token gets the `404` too.
+- The answers about wallets and the marketplace leave the node's wallet addresses out: a single address is `null`, a list of addresses is empty, and `addressesRedacted` is `true`. The amounts stay. The purchase routes for agents (`/api/marketplace/agent/purchases` and its `preview`) are the exception: their `notice`, and a refusal about funds or the paying account, can name the buyer wallet, so that the user knows what pays and where to send TRAC.
+- An agent changes and clears its own share jobs and publish jobs. For a job of another agent the clear answers `409` with `reason: "unknown"`.
+
 Since 10.2.0, a request that changes state is refused with `403 ORIGIN_NOT_ALLOWED` when it comes from a web page whose origin the node doesn't allow. Add that exact origin to `corsOrigins` in `config.json`. With authentication off, the node answers only requests sent to a loopback address, such as `127.0.0.1`, and others get `403 HOST_NOT_LOOPBACK`. Keep authentication on for remote access.
 
 ## Limits
@@ -93,7 +102,7 @@ Named Knowledge Assets use the lifecycle route family below. The active publishi
 | Share WM to SWM | `POST /api/knowledge-assets/{name}/swm/share` |
 | Enqueue async WM to SWM share | `POST /api/knowledge-assets/{name}/swm/share-async` (responses: [Async Share and Publish Jobs](../build/async-jobs.md)) |
 | Inspect async share jobs | `GET /api/knowledge-assets/swm/share-jobs` (the complete list, or one page: [Listing async jobs](#listing-async-jobs)), `GET /api/knowledge-assets/swm/share-jobs/{jobId}` |
-| Cancel/recover/clear async share jobs | `DELETE /api/knowledge-assets/swm/share-jobs/{jobId}` (`queued` jobs only), `POST /api/knowledge-assets/swm/share-jobs/{jobId}/recover`, `POST /api/knowledge-assets/swm/share-jobs/{jobId}/clear` (removes one finished job; `409` while the job is not finished or still has recovery work to do; API only for now) |
+| Cancel/recover/clear async share jobs | `DELETE /api/knowledge-assets/swm/share-jobs/{jobId}` (`queued` jobs only), `POST /api/knowledge-assets/swm/share-jobs/{jobId}/recover`, `POST /api/knowledge-assets/swm/share-jobs/{jobId}/clear` (removes one finished job; `409` while the job is not finished or still has recovery work to do; API only for now). An agent token changes the jobs of its agent, the node-admin token every job |
 | Retire an obsolete failed share | Node operators can inspect and retire one bound job using `GET` and `POST /api/knowledge-assets/swm/share-jobs/{jobId}/retire`. See [When a failed share is obsolete](../use-dkg/async-queue-operations.md#when-a-failed-share-is-obsolete). |
 | Reconcile an async share whose replies were lost | `GET /api/knowledge-assets/swm/share-jobs/reconcile` (read-only; see [Async Share and Publish Jobs](../build/async-jobs.md)) |
 | See how full an author's share inventory is | `GET /api/knowledge-assets/swm/share-inventory?contextGraphId=<id>` (read-only, from the signed heads; see [How full is a share inventory?](../build/async-jobs.md#how-full-is-a-share-inventory)) |

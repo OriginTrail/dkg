@@ -347,6 +347,7 @@ import { handleIdentityWalletRoutes } from './routes/identity-wallets.js';
 import { handleNotificationRoutes } from './routes/notifications.js';
 import { handlePluginRoutes } from './routes/plugins.js';
 import type { RoutePlugin } from './plugin-api.js';
+import { hasRouteFor } from './route-access.js';
 
 
 export type HandleRequestInput = Omit<
@@ -394,94 +395,100 @@ async function routeRequest(input: HandleRequestInput): Promise<void> {
     },
   }) as RequestContext;
 
-  await handleStatusRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleBackpressureRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleViewSemanticsRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleCpuProfileRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleReadGraphRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleAgentChatRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleOpenclawRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleHermesRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handlePrimeAgentRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleLocalLlmRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleMemoryRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handlePrivateAccessRoutes(ctx);
-  if (res.writableEnded || req.aborted || res.destroyed) return;
-  await handlePublisherRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleContextGraphRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleKnowledgeAssetsRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleKcChainMetadataRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleFileServingRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleEntityRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleBoundedQueryRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleQueryRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleCclRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleSemanticRuntimeRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleLocalAgentsRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleEpcisRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handlePcaRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleMarketplaceRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleOperationalWalletRoutes(ctx);
-  if (res.writableEnded) return;
-  await handleIdentityWalletRoutes(ctx);
-  if (res.writableEnded) return;
-
-  await handleNotificationRoutes(ctx);
-  if (res.writableEnded) return;
+  if (hasRouteFor(authentication, req.method, path) && await answeredByDaemonRoutes(ctx)) return;
 
   await handlePluginRoutes(ctx);
   // Streaming plugins set `headersSent` without `end()`; treat that as claimed too, else the 404 below crashes ERR_HTTP_HEADERS_SENT.
   if (res.writableEnded || res.headersSent) return;
 
   jsonResponse(res, 404, { error: 'Not found' });
+}
+
+/** The daemon's own routes: `true` once one has answered, or the request is over. */
+async function answeredByDaemonRoutes(ctx: RequestContext): Promise<boolean> {
+  const { req, res } = ctx;
+  await handleStatusRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleBackpressureRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleViewSemanticsRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleCpuProfileRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleReadGraphRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleAgentChatRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleOpenclawRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleHermesRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handlePrimeAgentRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleLocalLlmRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleMemoryRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handlePrivateAccessRoutes(ctx);
+  if (res.writableEnded || req.aborted || res.destroyed) return true;
+  await handlePublisherRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleContextGraphRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleKnowledgeAssetsRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleKcChainMetadataRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleFileServingRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleEntityRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleBoundedQueryRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleQueryRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleCclRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleSemanticRuntimeRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleLocalAgentsRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleEpcisRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handlePcaRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleMarketplaceRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleOperationalWalletRoutes(ctx);
+  if (res.writableEnded) return true;
+  await handleIdentityWalletRoutes(ctx);
+  if (res.writableEnded) return true;
+
+  await handleNotificationRoutes(ctx);
+  return res.writableEnded;
 }

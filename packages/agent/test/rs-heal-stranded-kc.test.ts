@@ -119,6 +119,8 @@ function makeAgentLike(store: OxigraphStore): unknown {
     // This synthetic bound-graph fixture has no local-create provenance.
     localContextGraphProvenance: { hasLocalCreate: () => false },
     rsHealCursorByCg: new Map<string, string>(),
+    // No event reported a new asset, so no pass for one follows.
+    vmReconcileRotationPolicy: { newAssets: { isDue: () => false } },
     log: { info: () => undefined, warn: () => undefined, error: () => undefined },
   });
 }

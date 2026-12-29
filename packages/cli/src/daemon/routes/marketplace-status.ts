@@ -3,7 +3,7 @@
 // GET /api/marketplace/status (OT-RFC-27): the marketplace's status, which
 // every page's epoch clock reads. It answers while buying and selling are off,
 // so the marketplace routes ask it before their on/off check, and any valid
-// token reads it. It reads the running epoch and the node's identity through
+// token reads it, an agent's without the buyer wallet's address. It reads the running epoch and the node's identity through
 // the agent's chain, the Marketplace graph's admission through the agent, and
 // the rest from the node's config and the parts that run;
 // `packages/marketplace` builds the answer.
@@ -25,6 +25,7 @@ import { jsonResponse, respondIfChainRpcTransportError, sanitizeRpcMessage } fro
 import { networkMarketplaceContextGraphId } from '../marketplace-network-default.js';
 import { marketplaceRestartNeeded, runningMarketplaceBlock } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
+import { marketplaceWalletView } from './marketplace-addresses-view.js';
 
 /** What the status is read from: the chain, the node's config and network, and what runs of the marketplace. */
 export interface MarketplaceStatusSources {
@@ -139,7 +140,7 @@ export function withSavedSettings(config: Pick<DkgConfig, 'marketplace'>, status
 export async function handleMarketplaceStatus(ctx: RequestContext): Promise<void> {
   const { res } = ctx;
   try {
-    return jsonResponse(res, 200, await marketplaceStatusAnswer(ctx));
+    return jsonResponse(res, 200, marketplaceWalletView(ctx.actor.authentication, await marketplaceStatusAnswer(ctx)));
   } catch (err) {
     if ((err as { code?: unknown }).code === 'MarketplaceOff' || isHubBindingNotFoundError(err)) {
       const error = isHubBindingNotFoundError(err) ? 'The chain has no marketplace contracts' : (err as Error).message;

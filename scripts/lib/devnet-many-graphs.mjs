@@ -11,7 +11,8 @@
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { startedDirectly } from './started-directly.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const MULTICALL3 = '0xcA11bde05977b3631167028862bE2a173976CA11';
@@ -108,6 +109,6 @@ async function main([devnetDir, wanted]) {
     await rpc('hardhat_stopImpersonatingAccount', from);
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   main(process.argv.slice(2)).catch((error) => { console.error(error.message); process.exitCode = 1; });
 }

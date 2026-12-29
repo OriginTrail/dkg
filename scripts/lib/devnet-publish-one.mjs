@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { clientAnswer } from '../devnet-soak-rs-publisher.mjs';
 import { followShareJob, shareWithClientRule } from '../devnet-soak-rs-share.mjs';
+import { startedDirectly } from './started-directly.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(import.meta.url), '../../..');
 const RETRY_MS = 5_000;
@@ -113,6 +114,6 @@ async function main(args) {
     }
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (startedDirectly(import.meta.url)) {
   main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
 }

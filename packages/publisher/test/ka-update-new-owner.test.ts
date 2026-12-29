@@ -34,9 +34,11 @@ class OwnedAssetChain extends MockChainAdapter {
   versionAuthor: (version: bigint) => string = () => { throw new Error('no answer'); };
   async getKnowledgeAssetVersionAuthor(_kaId: bigint, version: bigint): Promise<string> { return this.versionAuthor(version); }
   override async getKnowledgeAssetOwner(): Promise<string> { return this.owner(); }
+  /** Set when an early look found the receipt. */
+  receipt: Pick<TxResult, 'receiptFoundEarlyAtMs'> = {};
   override async updateKnowledgeCollectionV10(params: V10UpdateKAParams): Promise<TxResult> {
     this.submitted.push(params);
-    return { success: true, hash: `0x${'ab'.repeat(32)}`, blockNumber: 2, txIndex: 0, publisherAddress: STRANGER.address };
+    return { success: true, hash: `0x${'ab'.repeat(32)}`, blockNumber: 2, txIndex: 0, publisherAddress: STRANGER.address, ...this.receipt };
   }
 }
 
@@ -82,6 +84,14 @@ describe('an update after the asset changed its owner', () => {
       .toEqual([{ kaId: KA_ID, authorAddress: NEXT.address }]);
     expect(await asset.held()).toEqual(['"two"']);
     expect(await asset.author()).toEqual([did(NEXT)]);
+  });
+
+  it('says when an early look found the receipt, for whoever tells other nodes about it', async () => {
+    const asset = await published(() => NEXT.address);
+    asset.chain.receipt = { receiptFoundEarlyAtMs: 1_234 };
+    expect((await asset.update(NEXT)).onChainResult?.receiptFoundEarlyAtMs).toBe(1_234);
+    asset.chain.receipt = {};
+    expect((await asset.update(NEXT, { assertionVersion: 3 })).onChainResult).not.toHaveProperty('receiptFoundEarlyAtMs');
   });
 
   it('is stored as the first author\'s while they still own the asset', async () => {

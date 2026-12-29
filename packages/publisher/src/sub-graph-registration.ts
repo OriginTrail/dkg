@@ -148,17 +148,23 @@ export async function ensureSubGraphRegistration(
   return { registered: true, quads };
 }
 
+/** Whether `<contextGraphId>/<subGraphName>` belongs to another context graph this node keeps. */
+export type ForeignSubGraphCheck = (contextGraphId: string, subGraphName: string) => Promise<boolean>;
+
 /**
  * Admit a write into `subGraphName`: return when the sub-graph is registered
  * on this node, or when `resolve` registers it; otherwise throw its
- * {@link subGraphRefusal}.
+ * {@link subGraphRefusal}. A name that belongs to another context graph is
+ * refused the same way, whatever is registered.
  */
 export async function requireSubGraphRegistration(
   store: TripleStore,
   contextGraphId: string,
   subGraphName: string,
   resolve?: UnregisteredSubGraphResolver,
+  isForeign?: ForeignSubGraphCheck,
 ): Promise<void> {
+  if (await isForeign?.(contextGraphId, subGraphName)) throw subGraphRefusal(contextGraphId, subGraphName, undefined);
   if (await hasSubGraphRegistration(store, contextGraphId, subGraphName)) return;
   const resolution = resolve === undefined ? undefined : await resolve(contextGraphId, subGraphName);
   if (resolution?.registered === true && await hasSubGraphRegistration(store, contextGraphId, subGraphName)) return;

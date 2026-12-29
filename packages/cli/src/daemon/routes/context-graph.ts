@@ -845,6 +845,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       ) {
         return jsonResponse(res, 409, { error: msg });
       }
+      if (msg.includes("uses wallet namespace")) return jsonResponse(res, 403, { error: msg });
+      if (msg.startsWith("Invalid context graph ID")) return jsonResponse(res, 400, { error: msg });
       throw err;
     }
     // Registration is opt-in: callers that want on-chain registration
@@ -2219,11 +2221,11 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     // Same synchronous run: this call's repeat sequence replaces any older one.
     followContextGraphCatchupJob({ ...subscribeJob, requestAgentAddress }, started);
     const { jobId } = started.job;
-    // The catch-up leaves a registered graph's published assets to the VM
-    // reconciler. Ask it for this graph once the job is over, however it ended.
-    void started.settled.then(() => agent.requestVmReconcilePassAfterSubscribe?.(
-      started.job.resolvedContextGraphId ?? contextGraphId,
-    ));
+    // The catch-up leaves a registered graph's published assets to the VM reconciler.
+    // Ask it for this graph now, and again once the job is over, however it ended.
+    agent.requestVmReconcilePassAtSubscribe?.(contextGraphId);
+    void started.settled.then(() =>
+      agent.requestVmReconcilePassAfterSubscribe?.(started.job.resolvedContextGraphId ?? contextGraphId));
 
     try {
       await settlePrivateEmptyVmAtSubscribe(agent, dashDb, contextGraphId, readAuthority, callerAddr);

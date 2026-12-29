@@ -49,6 +49,20 @@ describe('manual private access over real local peers', () => {
     await publisher.store.insert(metadata);
   }
 
+  /** Share a draft with one public and one private triple in a new public graph. */
+  async function shareDraft(id: string, options: Parameters<DKGAgent['assertion']['promote']>[2]): Promise<string> {
+    await publisher.createContextGraph({ id, name: id, accessPolicy: 0 });
+    await publisher.registerContextGraph(id, { accessPolicy: 0 });
+    await publisher.assertion.create(id, 'draft');
+    await publisher.assertion.write(id, 'draft', {
+      public: { '@id': 'urn:draft', 'http://schema.org/name': 'public part' },
+      private: { '@id': 'urn:draft', 'http://schema.org/description': 'private part' },
+    });
+    const { kaUal } = await publisher.assertion.finalize(id, 'draft');
+    await publisher.assertion.promote(id, 'draft', options);
+    return kaUal!;
+  }
+
   beforeAll(async () => {
     await bootstrap.start();
     publisher = await create('manual-access-publisher');
@@ -104,20 +118,20 @@ describe('manual private access over real local peers', () => {
     ['refuses', 'nobody named a policy', undefined, false],
     ['serves', 'the caller named "public"', 'public', true],
   ] as const)('%s the private part of a draft in a public graph when %s', async (_verb, _case, accessPolicy, granted) => {
-    const id = `public-graph-${granted}`;
-    await publisher.createContextGraph({ id, name: id, accessPolicy: 0 });
-    await publisher.registerContextGraph(id, { accessPolicy: 0 });
-    await publisher.assertion.create(id, 'draft');
-    await publisher.assertion.write(id, 'draft', {
-      public: { '@id': 'urn:draft', 'http://schema.org/name': 'public part' },
-      private: { '@id': 'urn:draft', 'http://schema.org/description': 'private part' },
-    });
-    const { kaUal } = await publisher.assertion.finalize(id, 'draft');
-    await publisher.assertion.promote(id, 'draft', accessPolicy ? { accessPolicy } : undefined);
+    const kaUal = await shareDraft(`public-graph-${granted}`, accessPolicy ? { accessPolicy } : undefined);
 
-    const result = await denied.requestPrivateAccess({ publisherPeerId: publisher.peerId, kaUal: kaUal! });
+    const result = await denied.requestPrivateAccess({ publisherPeerId: publisher.peerId, kaUal });
 
     expect(result.granted).toBe(granted);
     expect(result.quads.map((quad) => quad.object)).toEqual(granted ? ['"private part"'] : []);
+  });
+
+  it('serves the private part of a draft to a peer on its allow list, in a graph whose id has a slash', async () => {
+    const id = `${publisher.getDefaultAgentAddress()}/project`;
+    const kaUal = await shareDraft(id, { accessPolicy: 'allowList', allowedPeers: [allowed.peerId] });
+    const ask = (peer: DKGAgent) => peer.requestPrivateAccess({ publisherPeerId: publisher.peerId, kaUal });
+
+    expect(await ask(allowed)).toMatchObject({ granted: true, quads: [{ object: '"private part"' }] });
+    expect(await ask(denied)).toMatchObject({ granted: false, quads: [] });
   });
 });

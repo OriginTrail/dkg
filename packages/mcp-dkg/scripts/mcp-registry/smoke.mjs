@@ -31,6 +31,9 @@ const { spec } = smokeTarget(JSON.parse(readFileSync(manifest, 'utf8')));
 const home = mkdtempSync(join(tmpdir(), 'dkg-home-'));
 const info = await checkInitialize({
   ...npx(spec),
+  // A checkout of the released version has a package of the same name and version, and npx would
+  // take that one. The new DKG home is empty, so npx starts there.
+  cwd: home,
   env: { DKG_HOME: home, DKG_API: 'http://127.0.0.1:9' },
 });
 console.log(`OK npx --yes ${spec} completed initialize as ${JSON.stringify(info)}`);

@@ -21,6 +21,10 @@ import type {
 import {
   decodeKnowledgeAssetMerkleRootCount,
 } from './evm-knowledge-asset-update-context.js';
+import {
+  decodeKnowledgeAssetChainViews, knowledgeAssetChainViewCalls, MAX_KNOWLEDGE_ASSETS_PER_CHAIN_VIEWS_READ,
+  type KnowledgeAssetChainViews, type KnowledgeAssetChainViewsReader,
+} from './evm-knowledge-asset-chain-views.js';
 import { confirmedStateBlockAtHead } from './evm-adapter-constants.js';
 import {
   KnowledgeAssetVersionSnapshotTrace,
@@ -30,7 +34,7 @@ import { isContractViewRetryable } from './rpc-failover-client.js';
 import { readFirstProviderWithTransientRetry } from './rpc-provider-fallback.js';
 import { readRpcTuple } from './rpc-read-lifecycle.js';
 import { SealedEndpointMismatch } from './validated-rpc-endpoint.js';
-import { activeRpcRequestAbortSignal } from './rpc-request-transport.js';
+import { activeRpcRequestAbortSignal, activeRpcRequestContext } from './rpc-request-transport.js';
 import { withRpcUsageConsumer } from './rpc-usage.js';
 
 /** One in-place retry per endpoint for transient transport blips before fallback. */
@@ -60,7 +64,7 @@ function sameStorage(a: StorageIdentity, b: StorageIdentity) {
   return a.address === b.address && (a.kind === 'receipt' ? b.kind === 'receipt' : b.kind === 'live' && a.generation === b.generation);
 }
 
-export class StorageReadMethods extends EVMChainAdapterBase {
+export class StorageReadMethods extends EVMChainAdapterBase implements KnowledgeAssetChainViewsReader {
   /** Select one binding lifetime for both snapshot acquisition and its currency check. */
   private async snapshotStoragePolicy(receiptStorageAddress?: string) {
     if (receiptStorageAddress !== undefined) {
@@ -166,6 +170,25 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       { signal: options.signal },
     );
     return decodeKnowledgeAssetMerkleRootCount(context, kaId);
+  }
+
+  /** See {@link KnowledgeAssetChainViewsReader}. Background work only, like every shared read. */
+  async readKnowledgeAssetChainViews(
+    kaIds: readonly bigint[],
+    options: ChainReadOptions = {},
+  ): Promise<ReadonlyMap<bigint, KnowledgeAssetChainViews> | undefined> {
+    // A sealed recovery reads the graph of an asset in its own way.
+    if (activeRpcRequestContext().recoveryLifecycle !== undefined) return undefined;
+    await this.init();
+    const contracts = { knowledgeAssets: this.requireKCStorage(), contextGraphs: this.requireContextGraphStorage() };
+    const asked = kaIds.slice(0, MAX_KNOWLEDGE_ASSETS_PER_CHAIN_VIEWS_READ);
+    const results = await this.backgroundReadBatching.aggregateAtBlock(
+      () => knowledgeAssetChainViewCalls(contracts, asked),
+      undefined,
+      (multicall3, request) => this.readContractWith(multicall3, 'kas.chainViews aggregate3', request,
+        { signal: options.signal, policy: 'watchdogPointRead' }),
+    );
+    return results && decodeKnowledgeAssetChainViews(contracts, asked, results);
   }
 
   /**
