@@ -129,13 +129,14 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
  * Whether the chain has this version as the current one. The store can still have a version from before the one that the
  * record names, and the record names only its root, not its number. When it names none, that is no proof that there was
  * none before: a write that replaces the old root by the new one can stop between the two. So the chain decides, and
- * without its answer the record stays as it is until the next sync. It takes the number and the root of one and the same
+ * without its answer the record stays as it is until it is asked again, by the next sync or the timer, also when the
+ * adapter cannot give one. It takes the number and the root of one and the same
  * view: a later version can have the content of an earlier one again.
  */
 async function isNewest(
   chain: Pick<ChainAdapter, 'readKnowledgeAssetVersionSnapshot'>, { packedKaId, merkleRoot, scope }: ConfirmedVersion, signal: AbortSignal,
 ): Promise<boolean> {
-  if (!chain.readKnowledgeAssetVersionSnapshot) return false;
+  if (!chain.readKnowledgeAssetVersionSnapshot) throw new Error('the chain adapter of this node cannot tell which version is the current one');
   const current = await chain.readKnowledgeAssetVersionSnapshot(packedKaId, { signal });
   if (!current) throw new Error('the chain did not tell which version is the current one');
   return current.rootCount === BigInt(scope.assertionVersion) && bareRoot(current.latestRoot) === bareRoot(merkleRoot);

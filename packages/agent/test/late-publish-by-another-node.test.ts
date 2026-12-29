@@ -676,6 +676,28 @@ describe('a version that another node publishes while this node waits for its ow
     await expectRecorded(node, sealed);
   });
 
+  it('is recorded after a restart with a chain adapter that can tell which version is the current one, without another sync', async () => {
+    const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+    chain.confirm(sealed);
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    await reconcile(node, sealed);
+    chain.answers.set(txHash, { status: 'reverted' });
+    const read = chain.readKnowledgeAssetVersionSnapshot;
+    Object.assign(chain, { readKnowledgeAssetVersionSnapshot: undefined });
+    const warn = vi.spyOn(node.agent['log'], 'warn');
+    for (const turn of [1, 2]) {
+      await timerTurn(node.agent);
+      expect(await records(), 'the failed transaction is what the timer comes back for').toHaveLength(1);
+      expect(await node.history()).toMatchObject({ state: 'promoted' });
+      expect(warn.mock.calls.map(([, line]) => line)).toEqual(Array.from({ length: turn }, () => expect.stringContaining('the chain adapter of this node cannot tell')));
+    }
+
+    Object.assign(chain, { readKnowledgeAssetVersionSnapshot: read });
+    const restarted = await startNode();
+    await timerTurn(restarted.agent);
+    await expectRecorded(restarted, sealed);
+  });
+
   it('is not recorded while a transaction is open that was signed again under its hash while the timer still looked at the failed one', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     const signedAt = async () => (await readRecords(store, sealed.kaUal)).map(({ signedAtMs }) => signedAtMs);
