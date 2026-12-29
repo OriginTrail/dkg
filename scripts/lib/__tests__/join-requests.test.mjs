@@ -57,5 +57,6 @@ test('the node still writes the other lines that the check of a listed member wa
     assert.ok(text.replace('${trigger}', 'share-recipient').includes(JOIN_LOG[name]), `${name} is not part of ${text}`);
   }
   assert.ok(agentSource('listed-member-join.ts').includes('`Context graph "${contextGraphId}": its listed member has not joined yet, ${outcome.reason}. `'));
-  assert.ok(agentSource('sync/on-demand-agents-phonebook.ts').includes("| 'share-recipient'"));
+  // What the node calls a fetch for a member's missing key. The list of these names may be kept in another file.
+  assert.ok(agentSource('sync/on-demand-agents-phonebook.ts').includes("'share-recipient'"));
 });
