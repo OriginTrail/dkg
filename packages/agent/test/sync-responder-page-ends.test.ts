@@ -58,7 +58,8 @@ async function pull(limit: number): Promise<string[]> {
 
 describe('a peer that gets a large graph in pages', () => {
   it.each([1, 2, 3, 4, 5, 7, 11, 25])('gets every row once, wherever a page of %i rows ends', async (limit) => {
-    await store.insert([...entities(1), ...rows(2, 'urn:list', 'urn:item', LIST), ...entities(3)]);
+    // Two assets may say something of the same entity, one right after the other.
+    await store.insert([...entities(1), ...[2, 3].flatMap(number => rows(number, 'urn:list', 'urn:item', LIST)), ...entities(4)]);
     const all = await pull(500);
     expect(new Set(all).size).toBe(await store.countQuads());
     const query = vi.spyOn(store, 'query');
