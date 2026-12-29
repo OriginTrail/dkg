@@ -51,40 +51,15 @@ export interface FindPeerOptions {
   useCache?: boolean;
 }
 
-// A connection includes both the initial dial and a possible route refresh.
-// The final peer-id suffix is optional on direct multiaddrs.
-export class PeerDialHistory {
-  private readonly tried = new Set<Address>();
-  private readonly reserved = new Set<Address>();
-  private readonly suffix: string;
-  constructor(peerId: NodeIdentity) { this.suffix = `/p2p/${peerId}`; }
-
-  private key(address: Address): string {
-    if (address.includes('/p2p-circuit/')) return address;
-    return address.endsWith(this.suffix) ? address.slice(0, -this.suffix.length) : address;
-  }
-
-  has(address: Address): boolean { return this.tried.has(this.key(address)); }
-  add(address: Address): void { this.tried.add(this.key(address)); }
-  // A fallback slot belongs to the first walk even if its budget ran out
-  // before the slot was dialed. Keep this distinct from attempted routes.
-  reserve(address: Address): void { this.reserved.add(this.key(address)); }
-  isReserved(address: Address): boolean { return this.reserved.has(this.key(address)); }
-  fresh(routes: readonly Address[]): Address[] {
-    const seen = new Set([...this.tried, ...this.reserved]);
-    return routes.filter(address => {
-      const key = this.key(address);
-      if (!key || seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-  }
+export interface PeerDialHistory {
+  add(address: Address): void;
+  fresh(routes: readonly Address[]): Address[];
 }
 
 export interface PeerConnectOpts {
   /** One mutable context per logical connection. Forward it unchanged so
    * the transport can carry its own dial policy across a fresh lookup. */
-  dialContext?: { routes: Pick<PeerDialHistory, 'has' | 'add' | 'reserve' | 'isReserved'> };
+  dialContext?: PeerDialHistory;
   /** A refresh may try only newly resolved routes, without transport fallbacks. */
   onlyResolvedRoutes?: boolean;
   /** One caller-owned deadline shared by resolution and every dial attempt. */
@@ -206,6 +181,8 @@ export interface Network {
  * and open protocol streams.
  */
 export interface PeerConnectionNetwork extends Network {
+  /** Transport-specific route equivalence and fallback reservations. */
+  createDialHistory?(peerId: NodeIdentity): PeerDialHistory;
   /**
    * Establish a connection using an ordered resolver result. Implementations
    * own address filtering, transport-specific relay setup, candidate timeout,

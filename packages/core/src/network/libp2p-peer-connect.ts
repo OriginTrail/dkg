@@ -9,6 +9,36 @@ import type { ConfiguredRelayTarget } from './relay-target.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
 import { resolveWithinAbort } from '../abort-boundary.js';
 
+// A connection includes both the initial dial and a possible route refresh.
+// The final peer-id suffix is optional on direct multiaddrs.
+export class Libp2pDialHistory {
+  private readonly tried = new Set<Address>();
+  private readonly reserved = new Set<Address>();
+  private readonly suffix: string;
+  constructor(peerId: NodeIdentity) { this.suffix = `/p2p/${peerId}`; }
+
+  private key(address: Address): string {
+    if (address.includes('/p2p-circuit/')) return address;
+    return address.endsWith(this.suffix) ? address.slice(0, -this.suffix.length) : address;
+  }
+
+  has(address: Address): boolean { return this.tried.has(this.key(address)); }
+  add(address: Address): void { this.tried.add(this.key(address)); }
+  // A fallback slot belongs to the first walk even if its budget ran out
+  // before the slot was dialed. Keep this distinct from attempted routes.
+  reserve(address: Address): void { this.reserved.add(this.key(address)); }
+  isReserved(address: Address): boolean { return this.reserved.has(this.key(address)); }
+  fresh(routes: readonly Address[]): Address[] {
+    const seen = new Set([...this.tried, ...this.reserved]);
+    return routes.filter(address => {
+      const key = this.key(address);
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+}
+
 export interface Libp2pConnectHost {
   getConnections(): Array<{ remotePeer: { toString(): string } }>;
   dial(target: PeerId | Multiaddr, options?: { signal?: AbortSignal }): Promise<unknown>;
@@ -366,22 +396,22 @@ export async function connectLibp2pPeer(
   );
 
   const candidateTimeoutMs = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
-  const context = options.dialContext;
+  const context = options.dialContext instanceof Libp2pDialHistory ? options.dialContext : undefined;
   // A single walk owns all configured circuits, including the ones it
   // cannot reach before its deadline. Never reclassify them as fresh.
   if (context) {
-    for (const candidate of candidates.slice(relayFallbackFrom)) context.routes.reserve(candidate.address);
+    for (const candidate of candidates.slice(relayFallbackFrom)) context.reserve(candidate.address);
   }
   let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
   let lastCandidateError: unknown;
   for (const [index, candidate] of candidates.entries()) {
     throwIfAborted(options.signal);
     // A fresh peer lookup must not restart the configured-relay walk.
-    if (context?.routes.has(candidate.address)) continue;
-    if (options.onlyResolvedRoutes && context?.routes.isReserved(candidate.address)) continue;
+    if (context?.has(candidate.address)) continue;
+    if (options.onlyResolvedRoutes && context?.isReserved(candidate.address)) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
-    context?.routes.add(candidate.address);
+    context?.add(candidate.address);
     const startedAt = Date.now();
     try {
       await connectLibp2pCandidate(host, candidate, {

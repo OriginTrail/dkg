@@ -22,7 +22,7 @@ import type {
   PeerRecoveryStageOpts,
   ProtocolHandler,
 } from './network.js';
-import { connectLibp2pPeer, tryConnectLibp2pRecoveryStage } from './libp2p-peer-connect.js';
+import { Libp2pDialHistory, connectLibp2pPeer, tryConnectLibp2pRecoveryStage } from './libp2p-peer-connect.js';
 import type { DKGNode } from '../node.js';
 import { storedAddress } from '../peer-address-renewal.js';
 
@@ -82,6 +82,8 @@ export class LibP2PNetwork implements PeerConnectionNetwork {
       runOnLimitedConnection: true,
     });
   }
+
+  createDialHistory(peerId: NodeIdentity) { return new Libp2pDialHistory(peerId); }
 
   async connectPeer(
     peerId: NodeIdentity,

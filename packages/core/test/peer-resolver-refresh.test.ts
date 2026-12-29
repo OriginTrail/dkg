@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
 import { PeerResolver, StubNetworkStateRegistry, PeerConnectionUnresolvedError } from '../src/network/index.js';
+import { Libp2pDialHistory } from '../src/network/libp2p-peer-connect.js';
 import { LibP2PNetwork } from '../src/network/libp2p-network.js';
 import { makeAgentDir, makeNetwork, TARGET_PEER_ID as peer } from './peer-resolver-fixtures.js';
 
@@ -8,6 +9,7 @@ const old = '/ip4/178.104.54.178/tcp/9090';
 const moved = '/ip4/178.104.54.178/tcp/9091';
 function fixture() {
   const net = makeNetwork();
+  net.createDialHistory = id => new Libp2pDialHistory(id);
   const resolver = new PeerResolver({ network: net, registry: new StubNetworkStateRegistry(), agentDirectory: makeAgentDir() });
   return { net, resolver };
 }
@@ -94,6 +96,25 @@ describe('stale address recovery', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('admits the oldest key again when 4,096 separate peers have consumed reservations', async () => {
+    const { net, resolver } = fixture();
+    const walks: string[] = [];
+    net.__findPeerImpl = async (id, opts) => {
+      if (opts?.useCache === false) walks.push(id);
+      return [];
+    };
+    net.connectPeer = async () => { throw new PeerConnectionUnresolvedError(); };
+    vi.useFakeTimers();
+    try {
+      for (let i = 0; i < 4096; i++) await resolver.connect(String(i));
+      await resolver.connect('0');
+      expect(walks).toHaveLength(4096);
+      await resolver.connect('4096');
+      await resolver.connect('0');
+      expect(walks.slice(-2)).toEqual(['4096', '0']);
+    } finally { vi.useRealTimers(); }
+  }, 15_000);
+
   it('bounds a stalled fresh lookup even if the transport ignores cancellation', async () => {
     const { net, resolver } = fixture();
     const started = vi.fn();
@@ -115,10 +136,10 @@ describe('stale address recovery', () => {
     net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, circuit, moved] : [old];
     net.connectPeer = async (_, routes, opts) => {
       if (!opts?.skipIdentityFallback) {
-        opts!.dialContext!.routes.add(circuit);
+        opts!.dialContext!.add(circuit);
         throw new Error('relay offline');
       }
-      expect(opts.dialContext?.routes.has(circuit)).toBe(true);
+      expect(opts.dialContext?.fresh([circuit])).toEqual([]);
       expect(routes).toEqual([moved]);
     };
     await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
@@ -207,14 +228,19 @@ describe('stale address recovery', () => {
     };
     const adapter = new LibP2PNetwork({ libp2p: host, getConfiguredRelayTargets: () => relays } as never);
     net.connectPeer = adapter.connectPeer.bind(adapter);
-    net.__findPeerImpl = async (_, opts) => opts?.useCache === false
-      ? publicFirst ? ['/ip4/192.168.1.20/tcp/9091'] : [circuits[4]!, moved]
-      : publicFirst ? [old] : [];
+    net.createDialHistory = adapter.createDialHistory.bind(adapter);
+    const lookups: string[] = [];
+    net.__findPeerImpl = async (id, opts) => {
+      if (opts?.useCache !== false) return publicFirst ? [old] : [];
+      lookups.push(id);
+      return publicFirst ? ['/ip4/192.168.1.20/tcp/9091'] : [circuits[4]!, moved];
+    };
     vi.useFakeTimers();
     try {
       const connection = resolver.connect(peer, { candidateTimeoutMs: 50 });
       if (publicFirst) await expect(connection).rejects.toBe(offline);
       else await expect(connection).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+      expect(lookups).toEqual([peer]);
       expect(calls).toEqual(publicFirst ? [old] : [...circuits.slice(0, 4), moved]);
     } finally { vi.useRealTimers(); }
   });

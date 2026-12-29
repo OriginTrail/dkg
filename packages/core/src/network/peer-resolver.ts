@@ -46,7 +46,7 @@ import type {
   PeerConnectOpts,
 } from './network.js';
 import { createBoundedKeyedLimiter } from '../bounded-denial-logger.js';
-import { PeerConnectionUnresolvedError, PeerDialHistory } from './network.js';
+import { PeerConnectionUnresolvedError, type PeerDialHistory } from './network.js';
 import { startRequestAbortLifecycle } from '../request-abort-lifecycle.js';
 import { resolveWithinAbort } from '../abort-boundary.js';
 import type { NetworkStateRegistry } from './network-state-registry.js';
@@ -321,8 +321,8 @@ export class PeerResolver {
     // would on a peerStore failure leave the caller thinking
     // resolution succeeded while the bare peer-id dial silently
     // missed every address.
-    const primeAndAppend = (addrs: Address[], label: string) =>
-      this.primeRoutes(peerId, addrs, label, append);
+    const primeAndAppend = async (addrs: Address[], label: string) =>
+      append(await this.primeRoutes(peerId, addrs, label));
 
     // Step 2: DHT lookup. Cheap for peers in the routing table;
     // expensive for cold peers. Skipped if caller asked or transport
@@ -525,25 +525,27 @@ export class PeerResolver {
 
   private async primeRoutes(
     peerId: NodeIdentity, routes: Address[], label: string,
-    append: (stored: Address[]) => void, signal?: AbortSignal,
-  ): Promise<void> {
-    if (!routes.length) return;
+    signal?: AbortSignal,
+  ): Promise<Address[]> {
+    if (!routes.length) return [];
     signal?.throwIfAborted();
     try {
       await this.network.addKnownAddresses(peerId, routes);
-      append(routes);
+      return routes;
     } catch (error) {
       // One malformed multiaddr can invalidate an otherwise useful batch.
       this.logger.debug?.(`peerStore batch merge during ${label} for ${peerId} failed (${errMsg(error)}); retrying per-address`);
+      const stored: Address[] = [];
       for (const route of routes) {
         signal?.throwIfAborted();
         try {
           await this.network.addKnownAddresses(peerId, [route]);
-          append([route]);
+          stored.push(route);
         } catch (inner) {
           this.logger.debug?.(`peerStore per-addr merge during ${label} for ${peerId}/${route} failed: ${errMsg(inner)}`);
         }
       }
+      return stored;
     }
   }
 
@@ -559,9 +561,7 @@ export class PeerResolver {
       const find = network.findPeer.bind(network);
       return await resolveWithinAbort(async step => {
         const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
-        const stored: Address[] = [];
-        await this.primeRoutes(peerId, history.fresh(routes ?? []), 'fresh DHT', batch => stored.push(...batch), step);
-        return stored;
+        return this.primeRoutes(peerId, history.fresh(routes ?? []), 'fresh DHT', step);
       }, lookupSignal(signal, timeoutMs)) ?? [];
     } catch (error) {
       this.logger.debug?.(`Fresh peer lookup for ${peerId} failed: ${errMsg(error)}`);
@@ -580,8 +580,11 @@ export class PeerResolver {
     const addresses = await this.resolve(peerId, { ...opts, signal });
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
-    const attemptedRoutes = new PeerDialHistory(peerId);
-    const dialContext = { routes: attemptedRoutes };
+    const seen = new Set<Address>();
+    const dialContext = network.createDialHistory?.(peerId) ?? {
+      add: (route: Address) => { seen.add(route); },
+      fresh: (routes: readonly Address[]) => [...new Set(routes)].filter(route => !!route && !seen.has(route)),
+    };
     const dial = async (routes: Address[], refresh: boolean): Promise<PeerConnectionOutcome> => {
       await network.connectPeer(peerId, routes, {
         signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, dialContext,
@@ -594,8 +597,8 @@ export class PeerResolver {
     } catch (error) {
       if (signal?.aborted) throw error;
       // Transports can also report implicit attempts (configured relays).
-      for (const address of addresses) attemptedRoutes.add(address);
-      const fresh = await this.freshRoutes(peerId, attemptedRoutes, opts, signal);
+      for (const address of addresses) dialContext.add(address);
+      const fresh = await this.freshRoutes(peerId, dialContext, opts, signal);
       signal?.throwIfAborted();
       if (fresh.length) {
         try { return await dial(fresh, true); }

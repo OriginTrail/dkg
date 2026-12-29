@@ -1,7 +1,6 @@
-import { PeerDialHistory } from '../src/network/network.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  connectLibp2pPeer,
+  Libp2pDialHistory, connectLibp2pPeer,
   parseLibp2pConnectCandidate,
   tryConnectLibp2pRecoveryStage,
   planLibp2pPeerConnectionAddresses,
@@ -643,8 +642,8 @@ describe('connectLibp2pPeer', () => {
         dial: vi.fn(async () => { vi.advanceTimersByTime(50); throw new Error('offline'); }),
         peerStore: { merge: vi.fn(async () => undefined) },
       };
-      const history = new PeerDialHistory(TARGET);
-      const options = { dialContext: { routes: history }, configuredRelayTargets: relays, candidateTimeoutMs: 50, skipIdentityFallback: true };
+      const history = new Libp2pDialHistory(TARGET);
+      const options = { dialContext: history, configuredRelayTargets: relays, candidateTimeoutMs: 50, skipIdentityFallback: true };
       await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow();
       expect(host.dial).toHaveBeenCalledTimes(4);
       await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, onlyResolvedRoutes: true }))
@@ -653,7 +652,7 @@ describe('connectLibp2pPeer', () => {
       expect(history.has(circuitThrough(relays[4]!))).toBe(false);
       const untried = circuitThrough(relays[4]!);
       await expect(connectLibp2pPeer(host, TARGET, [untried, TARGETLESS_DIRECT], {
-        ...options, onlyResolvedRoutes: true, dialContext: { ...options.dialContext },
+        ...options, onlyResolvedRoutes: true,
       })).rejects.toThrow();
       expect(host.dial).toHaveBeenCalledTimes(5);
       expect(history.has(untried)).toBe(false);
@@ -667,7 +666,7 @@ describe('connectLibp2pPeer', () => {
       dial: vi.fn(async () => { throw new Error('relay offline'); }),
       peerStore: { merge: vi.fn(async () => undefined) },
     };
-    const options = { dialContext: { routes: new PeerDialHistory(TARGET) }, configuredRelayTargets: [CONFIGURED_RELAYS[0]!], skipIdentityFallback: true };
+    const options = { dialContext: new Libp2pDialHistory(TARGET), configuredRelayTargets: [CONFIGURED_RELAYS[0]!], skipIdentityFallback: true };
     await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow('relay offline');
     const calls = host.dial.mock.calls.length;
     expect(calls).toBeGreaterThan(0);
