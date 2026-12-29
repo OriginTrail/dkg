@@ -9,8 +9,8 @@
  * WHY THIS SHAPE:
  *   - `GRAPH ?g {}` matches each REGISTERED named graph exactly once. On
  *     oxigraph (RocksDB-backed server and in-process alike) this reads the
- *     graph index → O(#graphs), flat. Benchmarked on the pinned 0.5.8 RocksDB
- *     binary: ~5–14 ms regardless of store size.
+ *     graph index → O(#graphs), flat. Benchmarked on the 0.5.8 RocksDB
+ *     server: ~5–14 ms regardless of store size.
  *   - The legacy `SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }` forces an
  *     O(#quads) scan + DISTINCT: 12 ms → 947 ms across 25k → 1M quads (super-
  *     linear). On a large core store it exceeds the request timeout, the
