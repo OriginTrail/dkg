@@ -196,33 +196,36 @@ describe('the agent\'s side of a listed member\'s join', () => {
   }, 60_000);
 
   it.each([
-    'cleared by the hash in small letters', 'approved by the same hash and cleared', 'replaced by the hash in small letters and cleared',
-  ])('keeps no request of an earlier version by the hash with capitals once it is %s', async (how) => {
+    ['with capitals', 'cleared by the hash in small letters'],
+    ['with capitals', 'approved by the same hash and cleared by the one in small letters'],
+    ['with some capitals', 'approved by the same hash and cleared by the one in small letters'],
+    ['with capitals', 'replaced and cleared by the hash in small letters'],
+  ])('keeps no request of an earlier version by the hash %s once it is %s', async (_, how) => {
     const chain = sharedChain();
     const saved = savedRows();
     let member = await startNode('Member', chain, saved);
     const { address } = member;
-    const [capitals, hash] = [`0x${'AB'.repeat(32)}`, `0x${'ab'.repeat(32)}`];
+    const [typed, hash] = [`0x${(_ === 'with capitals' ? 'AB' : 'Ab').repeat(32)}`, `0x${'ab'.repeat(32)}`];
     const generation = `0x${'a'.repeat(64)}`;
-    await storeAsEarlierVersion(member.agent, capitals, address, 'pending', generation);
+    await storeAsEarlierVersion(member.agent, typed, address, 'pending', generation);
     if (how.startsWith('approved')) {
-      expect(await member.agent.decideRequesterJoinRequest(capitals, address, generation, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
+      expect(await member.agent.decideRequesterJoinRequest(typed, address, generation, 'approved', 'curator')).toMatchObject({ kind: 'approved' });
       expect(await storedJoinState(member.agent, hash, address)).toMatchObject({ status: 'approved' });
     } else if (how.startsWith('replaced')) {
       await member.agent.setRequesterJoinRequestPending(hash, address, `0x${'b'.repeat(64)}`, 'curator');
     }
     await member.agent.clearRequesterJoinRequestState(hash, address);
     member = await restartNode(member, chain, saved);
-    expect(await joinState(member.agent, capitals, address)).toBeNull();
+    expect(await joinState(member.agent, typed, address)).toBeNull();
     expect(await joinState(member.agent, hash, address)).toBeNull();
   }, 60_000);
 
   it('goes by the newer request beside one of an earlier version by the hash with capitals, whichever the store names first', async () => {
     const { agent, address } = await startNode('Member', sharedChain());
     const [capitals, hash] = [`0x${'AB'.repeat(32)}`, `0x${'ab'.repeat(32)}`];
-    await storeAsEarlierVersion(agent, capitals, address, 'pending', `0x${'a'.repeat(64)}`);
     const requestGeneration = `0x${'b'.repeat(64)}`;
     await agent.setRequesterJoinRequestPending(hash, address, requestGeneration, 'curator');
+    await storeAsEarlierVersion(agent, capitals, address, 'pending', `0x${'a'.repeat(64)}`);
     expect(await storedJoinState(agent, capitals, address)).toMatchObject({ requestGeneration });
     const store = Reflect.get(agent, 'store') as { query(...args: unknown[]): Promise<{ bindings?: unknown[] }> };
     const query = store.query.bind(store);
@@ -263,7 +266,7 @@ describe('the agent\'s side of a listed member\'s join', () => {
     expect(await storedJoinState(agent, capitals, address)).toMatchObject({ status: 'approved' });
     // Two names that differ in that are two graphs.
     const wallet = ethers.Wallet.createRandom().address.toLowerCase();
-    await agent.setRequesterJoinRequestPending(`${wallet}/Notes`, address, generation, 'curator');
+    for (const other of [`${wallet}/Notes`, `0x${wallet.slice(2).toUpperCase()}/NOTES`]) await agent.setRequesterJoinRequestPending(other, address, generation, 'curator');
     expect(await storedJoinState(agent, `${wallet}/notes`, address)).toBeNull();
   }, 60_000);
 
