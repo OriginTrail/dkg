@@ -1,6 +1,6 @@
 import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationReceipt, type CanonicalFinalizationReceiptReadOptions, type CanonicalFinalizationReceiptResolution, type PublishTransactionResolution } from '@origintrail-official/dkg-chain';
 import { MemoryLayer, TypedEventBus, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, contextGraphMetaUri, createGraphKnowledgeAssetScope, createOperationContext, decodeAccessResponse, ed25519Sign, encodeAccessRequest, generateEd25519Keypair, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
-import { AccessHandler, generateGraphKnowledgeAssetMetadata, readConfirmedGraphKnowledgeAssetMetadataEnvelope, readLocallyTrustedKnowledgeAssetControlEnvelope, replaceLocallyTrustedKnowledgeAssetControlEnvelope, type UpdateOptions } from '@origintrail-official/dkg-publisher';
+import { AccessHandler, RESERVED_UAL_PRED, generateGraphKnowledgeAssetMetadata, readConfirmedGraphKnowledgeAssetMetadataEnvelope, readLocallyTrustedKnowledgeAssetControlEnvelope, replaceLocallyTrustedKnowledgeAssetControlEnvelope, type UpdateOptions } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -781,6 +781,15 @@ describe.each(['public', 'private'] as const)('an update of a named asset in a %
       const { second } = await timedOutDirectUpdate();
       chain.answers.set(hashOf(1), { status: 'reverted' });
       await expect(second.send()).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash: hashOf(2) });
+    });
+
+    it.each(['has', 'does not have'])('is forgotten by the timer when its transaction failed, also when the node %s a record of the asset', async (has) => {
+      const node = await timedOutDirectUpdate();
+      if (has !== 'has') await store.deleteByPattern({ graph: META, predicate: RESERVED_UAL_PRED, object: `"${node.first.kaUal}"` });
+      chain.answers.set(hashOf(1), { status: 'reverted' });
+      await timerTurn(node.agent);
+      expect(await records()).toEqual([]);
+      expect(await published(node)).toMatchObject({ version: '1' });
     });
 
     it('is not recorded when the transaction carries other content, or the chain has a newer version', async () => {
