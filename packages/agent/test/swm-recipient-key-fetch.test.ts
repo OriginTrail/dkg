@@ -268,6 +268,31 @@ describe('private share recipients with a missing member key (#2849)', () => {
     });
   });
 
+  it('leaves the look unfinished for a key that arrives while the keys are read again', async () => {
+    const member = ethers.Wallet.createRandom();
+    const { host, store } = sender([member]);
+    const collect = (host as any).contextGraphMetaProjection.recipientKeyCollect;
+    const resolveKey = collect.resolve.bind(collect);
+    let running = true;
+    let reads = 0;
+    collect.resolve = async (address: string) => {
+      const second = ++reads === 2;
+      try {
+        return await resolveKey(address);
+      } finally {
+        if (second) {
+          await store.insert(signedKeyQuads(member));
+          running = false;
+        }
+      }
+    };
+    Object.assign(host, { recipientKeySearchUnfinished: () => running });
+
+    const error = await resolve(host).then(() => null, (thrown: unknown) => thrown);
+    expect(error).toMatchObject({ code: 'WORKSPACE_RECIPIENT_KEY_MISSING', searchUnfinished: true });
+    expect((await resolve(host)).recipients).toHaveLength(1);
+  });
+
   it('counts a recipient as known to the phonebook fetcher only by a verified key', async () => {
     const member = ethers.Wallet.createRandom();
     const { host, store } = sender([member]);

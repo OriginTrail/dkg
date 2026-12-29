@@ -1585,6 +1585,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     // Every member still needs a key, so a share that cannot get one stays
     // closed.
     const resolveWithPhonebookHydration = async (): Promise<RecipientSnapshot> => {
+      let searchUnfinished: boolean;
       try {
         return await resolveKeys();
       } catch (error) {
@@ -1596,12 +1597,14 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
           error.agentAddresses.map((address) => address.toLowerCase()),
           AbortSignal.timeout(SWM_RECIPIENT_KEY_FETCH_WAIT_MS),
         );
+        // Asked before the keys are read again: a fetch that ends during that read may have brought the key.
+        searchUnfinished = this.recipientKeySearchUnfinished?.(error.agentAddresses) ?? false;
       }
       try {
         return await resolveKeys();
       } catch (error) {
         throw isWorkspaceAgentEncryptionKeyMissingError(error)
-          ? withMemberKeyHint(error, this.recipientKeySearchUnfinished?.(error.agentAddresses) ?? false) : error;
+          ? withMemberKeyHint(error, searchUnfinished) : error;
       }
     };
     let snapshot = await resolveWithPhonebookHydration();
