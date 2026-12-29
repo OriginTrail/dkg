@@ -4,9 +4,10 @@ import { waitForRfc64ScheduledResponsibilityDelayV1 } from '../rfc64/abort-v1.js
 import type { ContextGraphMetaRecord } from './context-graph-meta-record.js';
 
 /**
- * The accepted authority of a private graph that is not registered on chain
- * rests on facts stored on this node: its access policy, its member list with
- * the delegations, and this node's own join. However such a fact changes (the
+ * The accepted authority of a private graph rests on facts stored on this node:
+ * its access policy, its member list with the delegations, and this node's own
+ * join. For a graph that is registered on chain the members come from there, and
+ * the owner's new list tells this node to look. However such a fact changes (the
  * owner's list was fetched, a page or a message brought it, a user changed it
  * here), the metadata projection sees the write. The authority is then refreshed
  * at once, but only when the facts differ from the last ones: storing the same
