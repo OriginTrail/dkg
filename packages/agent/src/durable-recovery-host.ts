@@ -3,6 +3,7 @@ import type { KeepsContextGraphId, OperationContext } from '@origintrail-officia
 import type { SyncAdmissionSource, SyncContextGraphPriorityConfig } from './sync/policy.js';
 import type { SyncOperationLane } from './sync/attempt-telemetry.js';
 import type { PageFetchLifetime } from './sync/requester/sync-page-fetch-options.js';
+import type { VmMemberBatchExchange } from './vm-recovery-member-batch.js';
 import type { SyncCheckpointStore } from './sync/checkpoint/state.js';
 import type { DurableSyncContext, DurableSyncFetchRequest } from './sync/requester/durable-sync.js';
 import type { ProveHeldAssets } from './sync/requester/held-assets-contracts.js';
@@ -40,6 +41,7 @@ export interface DurableRecoveryHost {
       readonly assetUals?: string[];
       readonly forceFreshSession: boolean;
       readonly checkpointStore?: SyncCheckpointStore;
+      readonly acceptAtMost?: VmMemberBatchExchange['acceptAtMost'];
     }): ReturnType<DurableSyncContext['fetchSyncPages']>;
     stream(ctx: OperationContext, remotePeerId: string, contextGraphId: string): RecoveryStreamTransport;
   };

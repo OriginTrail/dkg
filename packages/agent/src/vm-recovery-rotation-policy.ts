@@ -21,7 +21,7 @@ export interface VmRecoveryRotationTarget extends OrdinalRecoveryTarget {
 const UNCONFIRMED_PAUSE_GROWTH = 3;
 const UNCONFIRMED_LONGEST_PAUSE_FACTOR = 2;
 
-export type VmRecoveryTurnDecision = 'settle' | 'retain-for-stream-retry' | 'retain-for-next-pass';
+export type VmRecoveryTurnDecision = 'settle' | 'retain-for-stream-retry' | 'retain-for-next-pass' | 'goes-alone-next';
 interface MutableRotationRecord {
   localCgId: string;
   onChainCgId: string;
@@ -106,6 +106,8 @@ export class VmRecoveryRotationPolicy {
   private readonly reportedPauses = new Map<string, { readonly rounds: number; readonly endsAt: number }>();
   /** The peer that last delivered an asset of a graph, and since when it is the one. */
   private readonly deliveredBy = new Map<string, Readonly<{ peerId: string; since: number }>>();
+  /** Assets that an exchange for several did not bring, and which of them such an exchange stopped at. */
+  private readonly alone = new Map<string, { readonly last: boolean }>();
   private readonly missing: VmRecoveryMissingAssets | undefined;
   /** Told by the chain's events which assets are new. */
   readonly newAssets: VmRecoveryNewAssets;
@@ -262,6 +264,7 @@ export class VmRecoveryRotationPolicy {
             ? 1 : 0;
           // A fresh asset does not wait for those that are asked for in turns.
           return Number(left.prepared.record?.inTurns ?? false) - Number(right.prepared.record?.inTurns ?? false)
+            || this.aloneOrder(left.target) - this.aloneOrder(right.target)
             || Number(this.missing?.isTurnBeside(right.target) ?? false) - Number(this.missing?.isTurnBeside(left.target) ?? false)
             || rightInstalled - leftInstalled || left.index - right.index;
         });
@@ -336,8 +339,16 @@ export class VmRecoveryRotationPolicy {
   held(slot: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): void {
     this.missing?.forget(slot);
     this.newAssets.forget(slot);
+    this.alone.delete(this.slotKey(slot));
     this.forget(slot);
   }
+
+  /** The asset is asked for alone until this node holds it; `last`: after the others of its pass. */
+  goAlone(target: VmRecoveryRotationTarget, last: boolean): void { rememberBounded(this.alone, this.slotKey(target), { last }, this.options.maxEntries); }
+
+  goesAlone(target: VmRecoveryRotationTarget): boolean { return this.alone.has(this.slotKey(target)) || this.current(target)?.inTurns === true; }
+
+  private aloneOrder(target: VmRecoveryRotationTarget): number { return this.alone.get(this.slotKey(target))?.last ? 1 : 0; }
 
   /** A store write settled that may hold a share or a copy of a resting asset. */
   noteStored(mutation: StoreMutation): void { this.missing?.noteStored(mutation); }
@@ -374,12 +385,12 @@ export class VmRecoveryRotationPolicy {
     this.admissionCursors.delete(localCgId);
     this.reportedPauses.delete(localCgId);
     const prefix = `${localCgId}\0`;
-    for (const state of [this.records, this.unconfirmedPauses]) {
+    for (const state of [this.records, this.unconfirmedPauses, this.alone]) {
       for (const key of state.keys()) if (key.startsWith(prefix)) state.delete(key);
     }
   }
   clear(): void {
-    for (const state of [this.records, this.admissionCursors, this.deliveredBy, this.unconfirmedPauses, this.reportedPauses]) state.clear();
+    for (const state of [this.records, this.admissionCursors, this.deliveredBy, this.unconfirmedPauses, this.reportedPauses, this.alone]) state.clear();
     this.missing?.clear();
     this.newAssets.clear();
   }
@@ -781,8 +792,8 @@ export class VmRecoveryRotationPolicy {
     const record = this.records.get(slotKey);
     if (!record || record !== capturedRecord || record.inTurns) return;
     record.attemptedPeerIds.delete(peerId);
-    (record.streamSetbackPeerIds ??= new Set()).add(peerId);
-    if (turn === 'retain-for-next-pass') record.lastAttemptedPeerId = undefined;
+    if (turn !== 'goes-alone-next') (record.streamSetbackPeerIds ??= new Set()).add(peerId);
+    if (turn !== 'retain-for-stream-retry') record.lastAttemptedPeerId = undefined;
     this.touch(slotKey, record);
   }
 }

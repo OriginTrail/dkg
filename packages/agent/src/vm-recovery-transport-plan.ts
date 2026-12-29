@@ -13,6 +13,7 @@ import {
 import type { VmRecoveryChainFootprint } from './vm-recovery-types.js';
 import { planVmRecoveryMicrobatch, type VmRecoveryMicrobatchPlan } from './vm-recovery-microbatch.js';
 import type { VmRecoveryProviderAttemptKind } from './vm-recovery-provider-policy.js';
+import { candidatesThatTravelTogether, VM_MEMBER_BATCH_LIMITS } from './vm-recovery-member-batch.js';
 import { planVmRecoveryStreamMicrobatch } from './vm-recovery-stream-profile.js';
 
 // Exact ordinary responses are capped at 64 rows per page. These soft targets
@@ -41,6 +42,8 @@ export interface VmRecoveryTransportPlanningOptions<T> {
   readonly onChainCgId: bigint;
   readonly streamEligible: boolean;
   readonly registeredPublicAccess: boolean;
+  /** Set for a private graph: the assets after the first travel together, except those that go alone. */
+  readonly memberBatches?: { goesAlone(attempt: T): boolean };
   /** Budget selected by transport policy for this probe and its full-scan fallback. */
   readonly legacyAttemptTimeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -76,6 +79,8 @@ export interface VmRecoveryTransportPlan<T> {
   readonly legacyAttemptTimeoutMs?: number;
   /** Unobserved probes cannot create reusable public-holder credit. */
   readonly publicAccessEvidence: boolean | undefined;
+  /** Several assets of a private graph in one exchange. */
+  readonly memberBatch: boolean;
   readonly packing: Readonly<Omit<VmRecoveryMicrobatchPlan<unknown>, 'targets'>> | undefined;
   /** The sized candidates a holder plan did not select, in candidate order. */
   readonly unplanned: readonly VmRecoveryUnplannedCandidate<T>[];
@@ -88,11 +93,12 @@ function freezePlan<T>(
   packing?: VmRecoveryTransportPlan<T>['packing'],
   unplanned: readonly VmRecoveryUnplannedCandidate<T>[] = [],
   legacyAttemptTimeoutMs?: number,
+  memberBatch = false,
 ): VmRecoveryTransportPlan<T> {
   // Attempt records remain owned by the host; only the planning decision and
   // its selected order are frozen, without freezing mutable rotation state.
   return Object.freeze({
-    attempts: Object.freeze([...attempts]), transportMode, publicAccessEvidence,
+    attempts: Object.freeze([...attempts]), transportMode, publicAccessEvidence, memberBatch,
     ...(legacyAttemptTimeoutMs === undefined ? {} : { legacyAttemptTimeoutMs }),
     packing: packing === undefined ? undefined : Object.freeze({ ...packing }),
     unplanned: Object.freeze([...unplanned]),
@@ -160,6 +166,13 @@ async function selectVmRecoveryTransport<T>(
   }
 
   let publicAccessEvidence: boolean | undefined;
+  const sizing = ports.createSizingReader();
+  const readOptions = {
+    signal: options.signal, isCurrent: options.isCurrent,
+    ...(options.observeSizing ? { observe: options.observeSizing } : {}),
+    ...(options.sizingReadConcurrency !== undefined ? { readConcurrency: options.sizingReadConcurrency } : {}),
+    ...(options.sizingReadTimeoutMs !== undefined ? { sizingReadTimeoutMs: options.sizingReadTimeoutMs } : {}),
+  };
   const sized = await enrichVmRecoveryFootprints(candidates, options.onChainCgId, {
     resolvePublicAccess: async (contextGraphId, readOptions) => {
       const allowed = options.registeredPublicAccess
@@ -167,14 +180,10 @@ async function selectVmRecoveryTransport<T>(
       if (!probe && !options.signal?.aborted && options.isCurrent()) publicAccessEvidence = allowed;
       return allowed;
     },
-    sizing: ports.createSizingReader(),
+    sizing,
     ...(!probe && preparedHints ? { prepared: preparedHints } : {}),
   }, {
-    maxContextReads: probe ? 1 : MAX_EXACT_SYNC_ASSETS,
-    signal: options.signal, isCurrent: options.isCurrent,
-    ...(options.observeSizing ? { observe: options.observeSizing } : {}),
-    ...(options.sizingReadConcurrency !== undefined ? { readConcurrency: options.sizingReadConcurrency } : {}),
-    ...(options.sizingReadTimeoutMs !== undefined ? { sizingReadTimeoutMs: options.sizingReadTimeoutMs } : {}),
+    maxContextReads: probe ? 1 : MAX_EXACT_SYNC_ASSETS, ...readOptions,
   });
   if (options.signal?.aborted || !options.isCurrent()) publicAccessEvidence = undefined;
   const selectorBytesFor = (selected: readonly typeof sized[number][]) => Buffer.byteLength(
@@ -187,6 +196,19 @@ async function selectVmRecoveryTransport<T>(
     // Only its optional wire changes; ordinary probe admission is unchanged.
     return freezePlan(candidates.map(({ attempt }) => attempt),
       streamPlan === undefined ? 'legacy' : 'stream-preferred', undefined);
+  }
+  const { memberBatches } = options;
+  const together = memberBatches && publicAccessEvidence !== true
+    ? candidatesThatTravelTogether(candidates, ({ attempt }) => memberBatches.goesAlone(attempt)) : [];
+  if (together.length > 1) {
+    // Only the leaf count is used of these sizes, and it needs no public access: the chain tells it for every asset.
+    const counted = await enrichVmRecoveryFootprints(together, options.onChainCgId,
+      { resolvePublicAccess: async () => true, sizing }, { maxContextReads: MAX_EXACT_SYNC_ASSETS, ...readOptions });
+    const { targets, ...packing } = planVmRecoveryMicrobatch(
+      counted, { ...VM_EXACT_MICROBATCH_LIMITS, ...VM_MEMBER_BATCH_LIMITS }, selectorBytesFor);
+    if (targets.length > 1) {
+      return freezePlan(targets.map(({ attempt }) => attempt), 'legacy', publicAccessEvidence, packing, [], undefined, true);
+    }
   }
   const plan = streamPlan ?? planVmRecoveryMicrobatch(sized, VM_EXACT_MICROBATCH_LIMITS, selectorBytesFor);
   const { targets, ...packing } = plan;

@@ -9,6 +9,7 @@ import { type ExactAssetResponderCapability, type VerifiedFullSnapshot } from '.
 import {
   type ExactAssetFetchSessionPolicy, type ExactDurableFetchDisposition, type ExactExchangeInterruption,
 } from './sync/requester/exact-durable-fetch.js';
+import { type VmMemberBatchExchange } from './vm-recovery-member-batch.js';
 import { type SyncAdmissionSource } from './sync/policy.js';
 import { type DurableSyncResult } from './dkg-agent-types.js';
 
@@ -19,6 +20,8 @@ export type ExactRecoveryOptions = {
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
   /** Further requests to a peer that answers BUSY, inside this fetch. */
   maxBusyRetries?: number;
+  /** Set for several assets of a private graph in one exchange. */
+  memberBatch?: VmMemberBatchExchange;
   totalTimeoutMs?: number;
 };
 
@@ -85,6 +88,7 @@ export type DurableRecoveryOptions = DurableRecoverySchedulingOptions & {
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
   /** Further requests to a peer that answers BUSY, inside this fetch. */
   maxBusyRetries?: number;
+  memberBatch?: VmMemberBatchExchange;
 };
 
 type LegacyExactAssetFetchOptions = {
@@ -148,6 +152,7 @@ export interface DurableGraphOptions extends DurableGraphCommonOptions {
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
   /** Further requests to a peer that answers BUSY, inside this fetch. */
   maxBusyRetries?: number;
+  memberBatch?: VmMemberBatchExchange;
 }
 
 export type LegacyDurableContextGraphOptions = DurableRecoveryInput & DurableGraphOptions & LegacyExactAssetFetchOptions;

@@ -14,6 +14,7 @@ import { resolveExactBatchStreamEnabled } from './sync/backpressure.js';
 import { HeldAssetsConfirmationRun, HeldGenerationNotCurrentError } from './sync/requester/durable-data-holdings.js';
 import { confirmOwnHeldAssets, proveOwnHeldAssets } from './sync/requester/own-held-assets.js';
 import { ownSyncedRows } from './sync/owned-graphs.js';
+import { notingWhereItStopped, type VmMemberBatchExchange } from './vm-recovery-member-batch.js';
 import { SYNC_TOTAL_TIMEOUT_MS } from './dkg-agent-constants.js';
 
 import type { DurableGraphCommonOptions, DurableGraphOptions, PhysicalDurableSyncResult } from './durable-recovery-types.js';
@@ -96,6 +97,7 @@ function prepareDurableGraph(request: DurableGraphIdentity & {
 export function graphPageTransport(host: Pick<DurableGraphHost, 'owner' | 'transport'>, options: {
   readonly forceFreshSession: boolean;
   readonly checkpointStore?: MemorySyncCheckpointStore;
+  readonly acceptAtMost?: VmMemberBatchExchange['acceptAtMost'];
 }): DurableSyncPageTransport {
   return { fetchSyncPages(request) {
     const fetch = (lifetime?: PageFetchLifetime) => host.transport.fetchPages(request, {
@@ -103,6 +105,7 @@ export function graphPageTransport(host: Pick<DurableGraphHost, 'owner' | 'trans
       assetUals: request.exactAssetUals,
       forceFreshSession: options.forceFreshSession,
       checkpointStore: request.ephemeralRequesterState ? options.checkpointStore : undefined,
+      ...(options.acceptAtMost ? { acceptAtMost: options.acceptAtMost } : {}),
     });
     return request.phase === 'meta'
       ? fetchDurableMeta(host.owner, request.remotePeerId, request.contextGraphId, {
@@ -139,13 +142,13 @@ export async function runAdmittedDurableGraph(request: DurableGraphRequest): Pro
   }
   const durableContext: DurableSyncContext = {
     ...ports, ...host.checkpoints,
-    ...graphPageTransport(host, { forceFreshSession: onVerifiedFullSnapshot !== undefined }),
+    ...graphPageTransport(host, { forceFreshSession: onVerifiedFullSnapshot !== undefined, acceptAtMost: options.memberBatch?.acceptAtMost }),
     contextGraphIds: [contextGraphId],
     sinceBatchIdFor: options.sinceBatchIdFor,
     onVerifiedFullSnapshot,
     exactAssetFetchPolicyFor: () => exactAssetFetchPolicy?.kind !== 'ephemeral-challenge'
       ? exactAssetFetchPolicy : undefined,
-    storeGraphScopedAsset: materialization.storeGraphScopedAsset,
+    storeGraphScopedAsset: notingWhereItStopped(materialization.storeGraphScopedAsset, options.memberBatch),
   };
   if (exactAssetSelection !== undefined) {
     const outcome = await runExactBatchStreamDriver({

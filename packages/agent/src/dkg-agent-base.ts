@@ -619,7 +619,7 @@ export class DKGAgentBase {
             ephemeralRequesterState: request.ephemeralRequesterState,
             forceFreshSession: request.forceFreshSession || options.forceFreshSession,
             assetUals: options.assetUals,
-            checkpointStore: options.checkpointStore,
+            checkpointStore: options.checkpointStore, ...options.acceptAtMost,
           });
         },
         stream: (ctx, remotePeerId, contextGraphId) => ({
