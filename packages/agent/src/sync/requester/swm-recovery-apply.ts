@@ -531,6 +531,10 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
           }
         }
 
+      }
+
+      // Also at the end of a round that has kept the identity in an earlier step.
+      if (asset.kind !== 'replace') {
         // This is the locked form of preserveStoredIdentityForSkippedAsset.
         // Calling that convenience method here would reacquire the same key
         // and deadlock; its component capabilities explicitly require the
@@ -556,13 +560,16 @@ export async function applyVerifiedSwmRecoveryGraphAsset(params: Readonly<{
             descriptor,
           );
           if (selected !== null) {
-            await ports.snapshotMaterializer.repairHeadPreservingIdentity(
-              params.contextGraphId,
-              descriptor,
-              selected.winnerShareOperationId,
-            );
             const withheld = new Set(selected.withholdRows.map(canonicalQuadKey));
-            await insertRows(headRows.filter((row) => !withheld.has(canonicalQuadKey(row))));
+            const rows = headRows.map((row) => withheld.has(canonicalQuadKey(row)) ? { ...row, object: JSON.stringify(selected.winnerShareOperationId) } : row);
+            if (!await ports.snapshotMaterializer.holdsHeadRows(descriptor, rows)) {
+              await ports.snapshotMaterializer.repairHeadPreservingIdentity(
+                params.contextGraphId,
+                descriptor,
+                selected.winnerShareOperationId,
+              );
+              await insertRows(rows);
+            }
             return {
               keptIdentity: true,
               insertedGraphQuads: descriptor.publicQuadsCount,

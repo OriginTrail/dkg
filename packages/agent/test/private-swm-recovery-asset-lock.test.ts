@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { swmKaWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { resolveKnowledgeAssetWorkspaceHead, swmKaWriteLockKey, withKeyedLocks } from '@origintrail-official/dkg-publisher';
+import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { CG, DKG, recoverySession, shareOf, shownShare, type RecoveryShare } from './_helpers/private-recovery.js';
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -57,6 +57,29 @@ describe.each([['the root graph', undefined], ['a sub-graph', 'reports']])('the 
     await landed();
     expect(await shownShare(store, live)).toEqual(['live 1', 'live-1']);
     await store.close();
+  });
+
+  it('go on naming the operation under which this node has the same content', async () => {
+    const [store, next] = [new OxigraphStore(), new OxigraphStore()];
+    const theirs = await shareOf(1, 'theirs', sub);
+    const ownId = (term: string) => term.replace('theirs-1', 'own-1');
+    const own = (await shareOf(1, 'theirs', sub, '2026-12-20T00:00:00Z')).stored.map(row => ({ ...row, subject: ownId(row.subject), object: ownId(row.object) }));
+    await store.insert(own);
+    for (let round = 0; round < 2; round += 1) {
+      const writes = [vi.spyOn(store, 'insert'), vi.spyOn(store, 'deleteByPattern')];
+      expect(await recover(store, theirs)).toMatchObject({ completed: true, alreadyHeldGraphs: 1 });
+      if (round === 1) for (const write of writes) expect(write).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
+      // A queued publish asks for its operation in the head as it is resolved here.
+      const head = await resolveKnowledgeAssetWorkspaceHead({ store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal: theirs.ual, subGraphName: sub });
+      expect(head?.shareOperationIds).toEqual(['own-1']);
+    }
+    // A node that asks this one for the asset gets a head with its operation.
+    const read = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${theirs.metaGraph}> { ?s ?p ?o } }`);
+    const meta = read.type === 'bindings' ? read.bindings.map(row => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: theirs.metaGraph })) : [];
+    expect(await recover(next, { ...theirs, meta })).toMatchObject({ completed: true, replacedGraphs: 1 });
+    expect(await shownShare(next, theirs)).toEqual(['theirs 1', 'own-1']);
+    await Promise.all([store.close(), next.close()]);
   });
 
   it('are written once, and not again while they are all here', async () => {
