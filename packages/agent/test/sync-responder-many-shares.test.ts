@@ -181,14 +181,17 @@ describe('a peer that asks for the shared memory of a context graph', () => {
     }
   });
 
-  it.each(BOTH_WAYS)('gets only the shared rows of graphs in which older shares lie (%s)', async (_, snapshotBudget) => {
+  it.each(BOTH_WAYS)('gets only the shared rows of graphs in which older shares lie (%s)', async (way, snapshotBudget) => {
     const shares = [
       ...many(20), olderShare('first', TOGETHER), olderShare('second', TOGETHER), olderShare('third', ownGraph(7_777)),
       ...[8_001, 8_002, 8_003].map(number => shareOf(number, 2)),
     ];
     await keep(shares);
     await store.insert([TOGETHER, ownGraph(7_777)].flatMap(graph => rowsOf(graph, 'not-shared', 3)));
+    const asked = watchStore();
     everyRowOnce(await pull({ snapshotBudget }), shares);
+    // One question for each graph with older shares, and at most three for the others, which lie before and after them.
+    if (way === 'kept for its session') expect(reads(asked).length).toBeLessThanOrEqual(2 + 3);
   });
 
   it.each(BOTH_WAYS)('gets every letter as it was shared (%s)', async (_, snapshotBudget) => {
@@ -278,6 +281,18 @@ describe('a peer that asks for the shared memory of a context graph', () => {
     expect(pages.map(page => page.length)).toEqual([83, 83, 74]);
     // One or two answers fill it, and one more brings the rest of the share in which the page before ended.
     expect(reads(asked).length).toBeLessThanOrEqual(7);
+  });
+
+  it('goes on in the same order in a share in which a page has ended', async () => {
+    // As whole terms, these are in the opposite order, because a quotation mark comes after a blank.
+    const values = Array.from({ length: 16 }, (_, i) => `"${'x'.repeat(50_000)}${' !'.repeat(i)}"`);
+    const shares = Array.from({ length: 8 }, (_share, i) => newShare(i + 1, values.map(object => ({
+      graph: '', subject: `urn:long:${i}`, predicate: 'urn:value', object,
+    }))));
+    await keep(shares);
+    const pages = await pull({ untilFull: true, snapshotBudget: TOO_MANY });
+    everyRowOnce(pages, shares);
+    expect(pages[0]!.length % 16).toBeGreaterThan(0);
   });
 
   it.each([['a new one', () => shareOf(1, 3_000)], ['an older one', () => {
