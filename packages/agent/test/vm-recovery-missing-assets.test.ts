@@ -82,7 +82,7 @@ async function network(
     Parameters<typeof h.agent.createVmReconcileDeps>[2];
   const { restingOrdinals, maxOrdinalsPerPass } = h.agent.createVmReconcileDeps(CG, 0, target);
   const operatorDeps = h.agent.createVmReconcileDeps(CG, 0, target, undefined, {
-    identityCursor: createCursorState(0), persistWatermark: () => {}, everyAsset: true,
+    identityCursor: createCursorState(0), persistWatermark: () => {}, source: 'manual',
   });
   const cursor = createCursorState(0);
   let count = assets;
