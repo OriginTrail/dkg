@@ -1,0 +1,7 @@
+packages/agent test/fresh-swm-data.test.ts
+packages/agent test/sync-responder-page-ends.test.ts
+packages/agent test/sync-responder-many-shares.test.ts
+packages/agent test/swm/host-mode-strip-ciphertext.test.ts
+packages/agent test/swm/host-mode-key-canonicalization.test.ts
+packages/agent test/host-mode-reconcile-priority.test.ts
+packages/agent test/swm-host-dormancy.test.ts
