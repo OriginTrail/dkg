@@ -18,6 +18,7 @@ import type {
   Address,
   DialOpts,
   PeerConnectOpts,
+  FindPeerOptions,
   PeerRecoveryStageOpts,
   ProtocolHandler,
 } from './network.js';
@@ -152,7 +153,7 @@ export class LibP2PNetwork implements PeerConnectionNetwork {
 
   async findPeer(
     peerId: NodeIdentity,
-    opts?: { signal?: AbortSignal; timeoutMs?: number; useCache?: boolean },
+    opts?: FindPeerOptions,
   ): Promise<Address[]> {
     const pid = peerIdFromString(peerId);
     const timeoutMs = opts?.timeoutMs ?? DEFAULT_FIND_PEER_TIMEOUT_MS;

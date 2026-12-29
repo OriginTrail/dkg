@@ -370,6 +370,9 @@ export async function connectLibp2pPeer(
   let lastCandidateError: unknown;
   for (const [index, candidate] of candidates.entries()) {
     throwIfAborted(options.signal);
+    // A fresh peer lookup must not restart the configured-relay walk.
+    if (options.attemptedRoutes?.has(candidate.address)) continue;
+    options.attemptedRoutes?.add(candidate.address);
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
     const startedAt = Date.now();

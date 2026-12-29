@@ -1,4 +1,5 @@
 import {
+  type Network,
   type PeerConnectionNetwork,
   type AgentDirectoryLookup,
   type Address,
@@ -12,10 +13,7 @@ export const RELAY_ADDR =
   `/ip4/178.104.54.178/tcp/9090/p2p/${RELAY_PEER_ID}`;
 export const TARGET_PEER_ID = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6';
 
-export type FindPeerImpl = (
-  peerId: NodeIdentity,
-  opts?: { signal?: AbortSignal; timeoutMs?: number; useCache?: boolean },
-) => Promise<Address[]>;
+export type FindPeerImpl = NonNullable<Network['findPeer']>;
 
 export interface MockNetwork extends PeerConnectionNetwork {
   __conns: Map<NodeIdentity, Array<{ remoteAddr: { toString(): string } }>>;
@@ -49,7 +47,7 @@ export function makeNetwork(): MockNetwork {
     async addKnownAddresses(peerId: NodeIdentity, addrs: Address[]) {
       added.push({ peerId, addrs });
     },
-    async findPeer(peerId: NodeIdentity, opts?: { signal?: AbortSignal; timeoutMs?: number; useCache?: boolean }) {
+    async findPeer(peerId, opts) {
       if (!findPeerImpl) throw new Error('findPeer not configured');
       return findPeerImpl(peerId, opts);
     },

@@ -1,6 +1,7 @@
 export type {
   Network,
   PeerConnectionNetwork,
+  FindPeerOptions,
   NodeIdentity,
   Address,
   DialOpts,

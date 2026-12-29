@@ -633,6 +633,21 @@ describe('connectLibp2pPeer', () => {
     expect(host.dial).not.toHaveBeenCalled();
   });
 
+  it('does not redial a configured relay on a filtered refresh', async () => {
+    const host = {
+      getConnections: () => [],
+      dial: vi.fn(async () => { throw new Error('relay offline'); }),
+      peerStore: { merge: vi.fn(async () => undefined) },
+    };
+    const options = { attemptedRoutes: new Set<string>(), configuredRelayTargets: [CONFIGURED_RELAYS[0]!], skipIdentityFallback: true };
+    await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow('relay offline');
+    const calls = host.dial.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+    await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], options))
+      .rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
+    expect(host.dial).toHaveBeenCalledTimes(calls);
+  });
+
   it('tries a fresh target-bound private route before configured relays', async () => {
     const privateRoute = `/ip4/192.168.1.20/tcp/9091/p2p/${TARGET}`;
     const calls: string[] = [];

@@ -46,17 +46,58 @@ describe('stale address recovery', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('does not dial again when cancelled during an uncached walk', async () => {
+  it('aborts the pending walk and never dials again on caller cancellation', async () => {
     const { net, resolver } = fixture();
     const ctrl = new AbortController();
+    const started = Promise.withResolvers<AbortSignal>();
     net.__findPeerImpl = async (_, opts) => {
       if (opts?.useCache !== false) return [old];
-      ctrl.abort();
-      return [moved];
+      started.resolve(opts.signal!);
+      return new Promise<string[]>(() => {});
     };
     const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(new Error('offline'));
-    await expect(resolver.connect(peer, { signal: ctrl.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    const pending = resolver.connect(peer, { signal: ctrl.signal, perStepTimeoutMs: 60_000 });
+    const signal = await started.promise;
+    expect(signal.aborted).toBe(false);
+    ctrl.abort();
+    expect(signal.aborted).toBe(true);
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     expect(dial).toHaveBeenCalledOnce();
+  }, 2_000);
+
+  it('throttles overlapping walks independently per peer', async () => {
+    const { net, resolver } = fixture();
+    const release = Promise.withResolvers<string[]>();
+    const walks: string[] = [];
+    net.__findPeerImpl = async (id, opts) => {
+      if (opts?.useCache !== false) return [];
+      walks.push(id);
+      return release.promise;
+    };
+    vi.spyOn(net, 'connectPeer').mockRejectedValue(new PeerConnectionUnresolvedError());
+    const requests = [peer, peer, 'other'].map(id => resolver.connect(id));
+    try {
+      await vi.waitFor(() => expect([...walks].sort()).toEqual([peer, 'other'].sort()));
+      expect((await requests[1]!).status).toBe('unresolved');
+    } finally { release.resolve([]); }
+    await Promise.all(requests);
+    expect(walks).toHaveLength(2);
+  });
+
+  it('keeps the unresolved outcome for unusable refreshed routes and forwards the dial policy', async () => {
+    const { net, resolver } = fixture();
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [];
+    net.tryConnectRecoveryStage = async () => false;
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(new PeerConnectionUnresolvedError());
+    const log = vi.fn();
+    expect(await resolver.connect(peer, { recovery: {}, candidateTimeoutMs: 456, log })).toEqual({
+      status: 'unresolved', resolvedAddresses: [],
+    });
+    expect(dial).toHaveBeenCalledTimes(2);
+    for (const [, , options] of dial.mock.calls) expect(options).toMatchObject({
+      signal: dial.mock.calls[0]![2]!.signal, candidateTimeoutMs: 456, log, skipIdentityFallback: true,
+      allowResolvedPrivateDirect: true,
+    });
   });
 
   it('passes useCache through to libp2p routing', async () => {

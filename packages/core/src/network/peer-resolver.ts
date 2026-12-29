@@ -285,21 +285,6 @@ export class PeerResolver {
     // every step short-circuit when the signal is aborted.
     const aborted = (): boolean => opts?.signal?.aborted === true;
 
-    // Codex feedback PR #496 round 3: `ResolveOpts.perStepTimeoutMs`
-    // was documented as a real per-step cap, but when `opts.signal`
-    // was also passed, `LibP2PNetwork.findPeer` honoured the signal
-    // and silently dropped the timeout. Compose a step-local signal
-    // that combines BOTH inputs so the per-step contract holds even
-    // when the outer signal is longer-lived. Returns undefined when
-    // no per-step cap and no outer signal are provided.
-    const stepSignal = (perStepMs?: number): AbortSignal | undefined => {
-      const withTimeout =
-        perStepMs && perStepMs > 0 ? AbortSignal.timeout(perStepMs) : undefined;
-      const outer = opts?.signal;
-      if (withTimeout && outer) return AbortSignal.any([withTimeout, outer]);
-      return withTimeout ?? outer;
-    };
-
     // Step 1: active-connection cache. Sub-millisecond. If a live
     // connection exists the caller will reuse it via libp2p
     // connection-deduplication; no need to walk further.
@@ -369,11 +354,7 @@ export class PeerResolver {
     if (!opts?.skipDht && typeof this.network.findPeer === 'function') {
       if (aborted()) return accumulated;
       try {
-        const perStepMs = opts?.perStepTimeoutMs ?? this.defaultPerStepTimeoutMs;
-        const dhtAddrs = await this.network.findPeer(peerId, {
-          signal: stepSignal(perStepMs),
-          timeoutMs: perStepMs,
-        });
+        const dhtAddrs = await this.lookup(peerId, opts ?? {}, opts?.signal, true);
         await primeAndAppend(dhtAddrs, 'DHT');
       } catch (err) {
         // DHT miss is the steady-state expectation for non-staked or
@@ -563,6 +544,17 @@ export class PeerResolver {
     }
   }
 
+  private async lookup(peerId: NodeIdentity, opts: ResolveOpts, outer: AbortSignal | undefined, useCache: boolean) {
+    const ms = opts.perStepTimeoutMs ?? this.defaultPerStepTimeoutMs;
+    // Ordinary resolution accepts an explicit opt-out. A speculative second
+    // lookup always has a deadline, even for a transport that ignores abort.
+    const timeoutMs = !useCache && ms <= 0 ? this.defaultPerStepTimeoutMs : ms;
+    const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+    const signal = timeout && outer ? AbortSignal.any([timeout, outer]) : timeout ?? outer;
+    const read = () => this.network.findPeer!(peerId, { signal, timeoutMs, useCache });
+    return useCache ? read() : (await resolveWithinAbort(read, signal) ?? []);
+  }
+
   private async freshRoutes(peerId: NodeIdentity, tried: Address[], opts: ConnectOpts, signal?: AbortSignal) {
     const network = this.network;
     if (opts.skipDht || !network.findPeer || signal?.aborted) return [];
@@ -571,13 +563,8 @@ export class PeerResolver {
     this.refreshAfter.delete(peerId);
     if (this.refreshAfter.size >= 4096) this.refreshAfter.delete(this.refreshAfter.keys().next().value!);
     this.refreshAfter.set(peerId, now + 60_000);
-    const timeoutMs = opts.perStepTimeoutMs ?? this.defaultPerStepTimeoutMs;
-    const lifecycle = startRequestAbortLifecycle(timeoutMs > 0 ? timeoutMs : this.defaultPerStepTimeoutMs, [signal]);
     try {
-      const routes = await resolveWithinAbort(
-        lookupSignal => network.findPeer!(peerId, { useCache: false, signal: lookupSignal, timeoutMs }),
-        lifecycle.signal,
-      );
+      const routes = await this.lookup(peerId, opts, signal, false);
       const suffix = `/p2p/${peerId}`;
       const key = (address: Address) => address.endsWith(suffix) ? address.slice(0, -suffix.length) : address;
       const seen = new Set(tried.map(key));
@@ -590,8 +577,6 @@ export class PeerResolver {
     } catch (error) {
       this.logger.debug?.(`Fresh peer lookup for ${peerId} failed: ${errMsg(error)}`);
       return [];
-    } finally {
-      lifecycle.release();
     }
   }
 
@@ -605,36 +590,30 @@ export class PeerResolver {
   ): Promise<PeerConnectionOutcome> {
     const addresses = await this.resolve(peerId, { ...opts, signal });
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
-    try {
-      if (!network) {
-        throw new Error('Network transport does not implement the peer-connection capability');
-      }
-      await network.connectPeer(peerId, addresses, {
-        signal,
-        candidateTimeoutMs: opts.candidateTimeoutMs,
-        log: opts.log,
-        ...transportOptions,
+    if (!network) throw new Error('Network transport does not implement the peer-connection capability');
+    const attemptedRoutes = new Set<Address>();
+    const dial = async (routes: Address[], refresh: boolean): Promise<PeerConnectionOutcome> => {
+      await network.connectPeer(peerId, routes, {
+        signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, attemptedRoutes,
+        ...transportOptions, ...(refresh ? { skipIdentityFallback: true } : {}),
       });
-      return { status: 'connected', resolvedAddresses: addresses };
+      return { status: 'connected', resolvedAddresses: routes };
+    };
+    try {
+      return await dial(addresses, false);
     } catch (error) {
-      if (network && !signal?.aborted) {
-        // An expired address book entry can still count as a cache hit even
-        // when it returns no addresses. Retry only routes not tried above.
-        const fresh = await this.freshRoutes(peerId, addresses, opts, signal);
-        signal?.throwIfAborted();
-        if (fresh.length) {
-          await network.connectPeer(peerId, fresh, {
-            signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log,
-            ...transportOptions, skipIdentityFallback: true,
-          });
-          return { status: 'connected', resolvedAddresses: fresh };
+      if (signal?.aborted) throw error;
+      const fresh = await this.freshRoutes(peerId, addresses, opts, signal);
+      signal?.throwIfAborted();
+      if (fresh.length) {
+        try { return await dial(fresh, true); }
+        catch (retry) {
+          // Filtered or already-tried routes do not replace the original
+          // transport error, including an honest empty-resolution outcome.
+          if (signal?.aborted || !(retry instanceof PeerConnectionUnresolvedError)) throw retry;
         }
       }
-      if (
-        !signal?.aborted
-        && addresses.length === 0
-        && error instanceof PeerConnectionUnresolvedError
-      ) {
+      if (addresses.length === 0 && error instanceof PeerConnectionUnresolvedError) {
         return { status: 'unresolved', resolvedAddresses: [] };
       }
       throw error;

@@ -44,7 +44,16 @@ export interface DialOpts {
   signal?: AbortSignal;
 }
 
+export interface FindPeerOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  /** Set false to bypass the routing cache after exhausting known routes. */
+  useCache?: boolean;
+}
+
 export interface PeerConnectOpts {
+  /** Candidate addresses attempted in this logical connection, including relay fallbacks. */
+  attemptedRoutes?: Set<Address>;
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;
   /** Per-candidate cap so one stale route cannot starve later candidates. */
@@ -146,7 +155,7 @@ export interface Network {
    */
   findPeer?(
     peerId: NodeIdentity,
-    opts?: { signal?: AbortSignal; timeoutMs?: number; useCache?: boolean },
+    opts?: FindPeerOptions,
   ): Promise<Address[]>;
 
   /**
