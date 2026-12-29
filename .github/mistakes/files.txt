@@ -1,0 +1,17 @@
+packages/agent test/sync-exact-data-session-contract.test.ts
+packages/agent test/messenger-outbox-budget.test.ts
+packages/agent test/messenger-substrate.test.ts
+packages/cli test/log-lifecycle.test.ts
+packages/cli test/maintenance-update-gate.test.ts
+packages/core test/experimental-exact-batch-stream.test.ts
+packages/core test/ka-content-scope.test.ts
+packages/core test/log-redaction.test.ts
+packages/core test/sparql-operation.test.ts
+packages/core test/swm-author-inventory-v1.test.ts
+packages/core test/encryption-key-revocation.test.ts
+packages/core test/libp2p-tunables-wiring.test.ts
+packages/kafka-plugin test/factory.test.ts
+packages/node-ui test/db.test.ts
+packages/publisher test/lift-job-types.test.ts
+packages/publisher test/async-lift-bounded-admission.test.ts
+packages/query test/query-engine.test.ts
