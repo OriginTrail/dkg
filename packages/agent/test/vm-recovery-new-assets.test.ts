@@ -153,12 +153,19 @@ async function graph(
       ...(typeof curatorKnown === 'boolean' ? {} : { lookupFailed: !known }),
     };
   };
+  /** When the node wanted to fetch something and had no room for it. */
+  const refusedAt: number[] = [];
+  const hasRoom = () => {
+    const room = !full(elapsed());
+    if (!room) refusedAt.push(elapsed());
+    return room;
+  };
   const fetch = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
-  h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (...request) => full(elapsed()) ? {
+  h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (...request) => hasRoom() ? fetch(...request) : {
     admission: 'local-admission-deferred', disposition: 'incomplete',
     result: { fetchedDataTriples: 0, fetchedMetaTriples: 0, insertedTriples: 0, failedPeers: 0, failedPhases: 0, deferredBackpressure: 1 },
-  } : fetch(...request);
-  vi.spyOn(h.agent, 'vmRecoverySyncAdmissionAvailable').mockImplementation(() => !full(elapsed()));
+  };
+  vi.spyOn(h.agent, 'vmRecoverySyncAdmissionAvailable').mockImplementation(hasRoom);
   const look = h.internals.reconcileChainOrdinal;
   h.internals.reconcileChainOrdinal = async (cg, onChainCgId, ordinal, head) => {
     looks += 1;
@@ -223,7 +230,7 @@ async function graph(
     expect(failures).toEqual([]);
   };
   const questionsFor = (ordinal: number) => asked.filter(({ ordinals }) => ordinals.includes(ordinal));
-  return { h, runtime, cursor, passes, asked, looked, arrivedAt, upkeep, questionsFor, runUntil };
+  return { h, runtime, cursor, passes, asked, refusedAt, looked, arrivedAt, upkeep, questionsFor, runUntil };
 }
 
 describe('a new asset', () => {
@@ -250,6 +257,7 @@ describe('a new asset', () => {
     // No turn in the sweep and no further event helps.
     const net = await graph([{ confirmedAt: 0, heldAt: 0 }, ...news], { turns: 0, full: (at) => at >= 19 * SECOND && at < 22 * SECOND });
     await net.runUntil(MINUTE);
+    expect(net.refusedAt[0], 'the round comes while there is no room').toBe(20 * SECOND);
     const arrivals = news.map((_, index) => net.arrivedAt.get(index + 1) ?? NEVER);
     expect(Math.min(...arrivals)).toBeGreaterThanOrEqual(22 * SECOND);
     expect(Math.max(...arrivals)).toBeLessThanOrEqual(25 * SECOND);
@@ -622,21 +630,21 @@ describe('what the node remembers of new assets', () => {
 
   it('knows whether a new asset of a graph is due', () => {
     const { newAssets } = memory();
-    const due = () => [['graph', '1'], ['graph', '2'], ['another', '1']]
-      .filter(([localCgId, onChainCgId]) => newAssets.isDue({ localCgId: localCgId!, onChainCgId: onChainCgId! })).map((graph) => graph.join(' '));
+    const graph = { localCgId: 'graph', onChainCgId: '1' };
+    const due = () => [graph, { ...graph, onChainCgId: '2' }, { ...graph, localCgId: 'another' }].filter((candidate) => newAssets.isDue(candidate));
     newAssets.noteEvent('asset-1');
     newAssets.noteMissing(asset(2)); // That one is older.
     expect(due()).toEqual([]);
     newAssets.noteMissing(asset(1));
-    expect(due()).toEqual(['graph 1']);
+    expect(due()).toEqual([graph]);
     newAssets.nextRoundAt(asset(1), Infinity);
     expect(due()).toEqual([]);
     vi.advanceTimersByTime(VM_NEW_ASSET_PAUSE_MS);
-    expect(due()).toEqual(['graph 1']);
+    expect(due()).toEqual([graph]);
     newAssets.forget(asset(1));
     expect(due()).toEqual([]);
     newAssets.noteMissing(asset(1));
-    expect(due()).toEqual(['graph 1']);
+    expect(due()).toEqual([graph]);
     vi.advanceTimersByTime(VM_NEW_ASSET_MS);
     expect(due()).toEqual([]);
   });

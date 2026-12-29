@@ -77,7 +77,7 @@ export class VmRecoveryNewAssets {
     const known = this.news.get(kaId);
     const reported = updatedTo?.toLowerCase();
     if (reported === undefined ? known : known?.reported === reported || known?.met.includes(reported)) return [];
-    const slots = [...this.known().values()].filter((asset) => asset.kaId === kaId);
+    const slots = [...this.known()].filter((asset) => asset.kaId === kaId);
     // A copy that is here in an older version is refreshed elsewhere.
     if (reported !== undefined && slots.length === 0) return [];
     this.remember(kaId, { since: this.options.now(), reported });
@@ -117,7 +117,7 @@ export class VmRecoveryNewAssets {
 
   /** Whether a new asset of the graph is known to be missing that no pass has asked for in its present round. */
   isDue({ localCgId, onChainCgId }: Omit<MissingAssetSlot, 'ordinal'>): boolean {
-    for (const asset of this.known().values()) {
+    for (const asset of this.known()) {
       // The graph can have been another one on chain before.
       if (asset.localCgId === localCgId && asset.onChainCgId === onChainCgId
         && this.newSince(asset.kaId) !== undefined && !this.waits(asset)) return true;
@@ -173,7 +173,10 @@ export class VmRecoveryNewAssets {
   }
 
   /** The assets known to be missing. Many older ones can be found missing between two rounds, more than `missing` holds. */
-  private known(): ReadonlyMap<string, MissingAt> { return new Map<string, MissingAt>([...this.rounds, ...this.missing]); }
+  private *known(): Iterable<MissingAt> {
+    yield* this.missing.values();
+    for (const [key, rounds] of this.rounds) if (!this.missing.has(key)) yield rounds;
+  }
 
   private newSince(kaId: string): number | undefined {
     const since = this.news.get(kaId)?.since;
