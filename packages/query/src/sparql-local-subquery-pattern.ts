@@ -55,7 +55,21 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
   if (!modified) return;
   const outer = roots.find(entry => entry.index === scope.prepared.prologue.endTokenIndex);
   const top = (outer?.children ?? roots).filter(child => child.index > openingTokenIndex && child.end <= closingTokenIndex);
-  if (!top.length || (top.length === 1 && top[0]!.sliced && !top[0]!.children.length)) return;
+  if (!top.length) return;
+  // Hide the graph at a page boundary only when the page fills the whole
+  // outer group. Ordinary triple patterns on either side also need its key.
+  function operand(entry: SolutionSelect) {
+    let open = entry.index - 1, close = entry.end;
+    while (open > openingTokenIndex && scope.structure.braces.matchingTokenIndexes[open - 1] === close + 1) {
+      open--;
+      close++;
+    }
+    return { open, close };
+  }
+  if (top.length === 1 && top[0]!.sliced && !top[0]!.children.length) {
+    const span = operand(top[0]!);
+    if (span.open === openingTokenIndex && span.close === closingTokenIndex) return;
+  }
 
   function plan(select: ResolvedSelect): RenderPlan {
     const { entry, outputs, where } = select;
@@ -76,12 +90,7 @@ export function localSubqueryPattern(scope: PreparedSparqlQuery, graph: string, 
     if (entry.sliced && calls.length && !deferred) {
       throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
     }
-    // Match a SELECT operand with any number of redundant group braces.
-    let open = entry.index - 1, close = entry.end;
-    while (open > openingTokenIndex && scope.structure.braces.matchingTokenIndexes[open - 1] === close + 1) {
-      open--;
-      close++;
-    }
+    const { open, close } = operand(entry);
     const minus = isSparqlKeyword(tokens, open - 1, 'MINUS')
       ? { keyword: open - 1, close, names: outputs.map(output => output.source) } : undefined;
     return { entry, names, children, where, replay: entry.sliced && names.length > 0, deferred, minus };

@@ -303,6 +303,15 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     await expect(rows(`SELECT ?s WHERE { ${read} }`)).rejects.toThrow(/graph rewrite branch limit/);
   });
 
+  it.each([true, false])('keeps ordinary neighbors of a single sliced subquery in its graph (page first = %s)', async first => {
+    const page = `{ SELECT ?s WHERE { ?s <${VIA}> "published" } ORDER BY ?s LIMIT 1 }`;
+    const sibling = `?s <${NOTE}> ?note .`;
+    const text = `SELECT ?s WHERE { ${first ? page + ' ' + sibling : sibling + ' ' + page} }`;
+    const scope = { contextGraphId: PROJECTED };
+    expect(await rows(text, scope)).toEqual([]);
+    expect(await rows(text.replace('"published"', '"shared"'), scope)).toEqual([{ s: 'urn:both' }]);
+  });
+
   it('retains trailing VALUES when matching the graph of a winning page', async () => {
     const text = `SELECT ?s WHERE {
       { SELECT ?s WHERE { ?s <${VIA}> ?v } ORDER BY ?s LIMIT 1 VALUES ?v { "published" } }
@@ -369,7 +378,10 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
   });
 
   it('covers a UNION and a nested page over both parts', async () => {
-    expect(await names(`SELECT ?name WHERE { { ?s <${NAME}> ?name } UNION { ?s <urn:missing> ?name } }
+    expect(await names(`SELECT ?name WHERE {
+        { VALUES ?name { "a" "c" "e" } ?s <${NAME}> ?name }
+        UNION { VALUES ?name { "b" "d" "f" } ?s <${NAME}> ?name }
+      }
       ORDER BY DESC(?name) LIMIT 2 OFFSET 1`)).toEqual(['e', 'd']);
     expect(await names(`SELECT ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name }
       ORDER BY ?name LIMIT 2 OFFSET 1 } }`).then(page => page.sort())).toEqual(['b', 'c']);
