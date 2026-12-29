@@ -18,6 +18,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   value that it has, which can happen right after the server's start. The node
   looks again first. (#4565)
 
+- A node's first start no longer fails when the download of its Oxigraph server
+  meets a busy server or a broken connection. The node asks up to three times.
+  (#4571)
+
 ## [10.2.8] - 2026-12-30
 
 Fixes and improvements after 10.2.7. Nothing changes on chain, so a node
