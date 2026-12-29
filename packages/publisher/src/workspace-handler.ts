@@ -1240,10 +1240,10 @@ export class SharedMemoryHandler {
     let verifiedLifecycleFields: SharedMemoryLifecycleFields | undefined;
     type SwmWriteDecision =
       | { readonly applied: true }
-      | { readonly applied: false; readonly kind: 'validation' | 'cas' | 'corrupt-head' | 'authority'; readonly reason?: string };
+      | { readonly applied: false; readonly kind: 'validation' | 'cas' | 'corrupt-head' | 'deferred' | 'authority'; readonly reason?: string };
     const swmWriteApplied: SwmWriteDecision = { applied: true };
     const rejectWithinLocks = (
-      kind: 'validation' | 'cas' | 'corrupt-head' | 'authority',
+      kind: 'validation' | 'cas' | 'corrupt-head' | 'deferred' | 'authority',
       reason?: string,
     ): SwmWriteDecision => ({ applied: false, kind, ...(reason === undefined ? {} : { reason }) });
     try {
@@ -1658,7 +1658,7 @@ export class SharedMemoryHandler {
             && await this.isPublishOpen?.(contextGraphId, contentScope.ual).catch(() => true)) {
             const reason = `KA_PUBLISH_OPEN: this node publishes ${contentScope.ual} version ${currentVersion}, and the result is not known yet`;
             this.log.info(ctx, `SWM share deferred: ${reason}`);
-            return rejectWithinLocks('corrupt-head', reason);
+            return rejectWithinLocks('deferred', reason);
           }
           // A core replaces the StorageACK copy it signed only once that
           // version is in its VM (or the chain moved past it, which releases
@@ -1669,7 +1669,7 @@ export class SharedMemoryHandler {
             const reason = `OWED_STORAGE_ACK_COPY: ${contentScope.ual} version ${currentVersion} is a StorageACK `
               + 'copy this node signed and has not promoted yet';
             this.log.info(ctx, `SWM share deferred: ${reason}`);
-            return rejectWithinLocks('corrupt-head', reason);
+            return rejectWithinLocks('deferred', reason);
           }
         }
         // The shares that waited for a node while it was off can arrive after the published state. An older version
@@ -1832,6 +1832,15 @@ export class SharedMemoryHandler {
           return rejectedSharedMemoryOutcome(
             verifiedFields,
             `${decision.reason ?? 'CORRUPT_SWM_HEAD'} (transient: may apply after sync repair converges the head)`,
+            true,
+            true,
+          );
+        case 'deferred':
+          // The stored copy is healthy, and a result that is still to come decides. The sender's outbox tries again for a
+          // while, and after that a sync brings the share.
+          return rejectedSharedMemoryOutcome(
+            verifiedFields,
+            `${decision.reason ?? 'SWM_SHARE_DEFERRED'} (transient: may apply once that is settled)`,
             true,
             true,
           );
