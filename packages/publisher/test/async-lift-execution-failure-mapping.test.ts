@@ -17,6 +17,7 @@ import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
 import {
   RpcPreconditionError,
+  StaleLiftJobClaimError,
   SubGraphLookupUnavailableError,
   getLiftJobFailurePolicy,
   type ActiveLiftJobClaim,
@@ -249,8 +250,19 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => receiptWaitTimeout(TX_HASH), to('broadcast', 'tx_submit_timeout', { timeout: true }), PROVEN),
   row('proof + a receipt lookup failure -> legacy catch-all', 'validated', 'broadcast',
     receiptLookupFailed, to('broadcast', 'rpc_unavailable'), PROVEN),
-  row('an untyped write-ahead failure is not a store rejection, even with the proof', 'validated', 'broadcast',
-    () => adapterRewrap(new Error('ENOSPC: no space left on device')), to('broadcast', 'rpc_unavailable'), PROVEN),
+  // The adapter awaits the write-ahead hook before the send, so the hook's failure is pre-send whatever its cause.
+  row('a failed write-ahead with an untyped cause is pre-send with the proof', 'validated', 'broadcast',
+    () => adapterRewrap(new Error('ENOSPC: no space left on device')), preSend, PROVEN),
+  row('a failed write-ahead with an unknown store outcome is pre-send with the proof', 'validated', 'broadcast',
+    () => adapterRewrap(indeterminateStoreTimeout()), preSend, PROVEN),
+  row('a failed write-ahead without the proof -> legacy', 'validated', 'broadcast',
+    () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable')),
+  row('a failed write-ahead that may have been sent -> legacy', 'validated', 'broadcast',
+    () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable'), MAYBE_SENT),
+  row('a failed write-ahead whose record is still at broadcast -> legacy (the rollback failed)', 'broadcast', 'broadcast',
+    () => adapterRewrap(indeterminateStoreTimeout()), to('broadcast', 'rpc_unavailable'), PROVEN),
+  row('a write-ahead that failed because the claim was lost -> legacy, never scheduled again', 'validated', 'broadcast',
+    () => adapterRewrap(new StaleLiftJobClaimError('job-1', 'claim token was superseded')), to('broadcast', 'rpc_unavailable'), PROVEN),
   row('a wrapper that dropped its cause does not qualify', 'validated', 'broadcast',
     () => legacyAdapterRewrap(schedulerBusy()), to('broadcast', 'tx_submit_timeout', { timeout: true }), PROVEN),
   row('a typed cause on an arbitrary error is not unwrapped', 'validated', 'broadcast',
@@ -289,12 +301,12 @@ const MAPPING_ROWS: readonly MappingRow[] = [
   row('a null throw', 'claimed', 'claimed', () => null, to('claimed', 'validation_unknown', { message: 'null' })),
   row('a null-prototype throw rejects on the legacy path, nothing recorded', 'claimed', 'claimed',
     nullPrototypeThrow, to('claimed', 'validation_unknown')),
-  row('a hostile cause accessor does not escape the typed check', 'validated', 'broadcast',
+  row('a hostile cause accessor does not escape the typed check: the wrapper alone decides', 'validated', 'broadcast',
     () => Object.defineProperty(
       Object.assign(new Error('hostile wrapper'), { code: 'CHAIN_WRITE_AHEAD_HOOK_FAILED' }),
       'cause',
       { get() { throw new Error('getter exploded'); } },
-    ), to('broadcast', 'rpc_unavailable'), PROVEN),
+    ), preSend, PROVEN),
   // The two branches read a non-Error throw differently: the legacy claimed/validated path reads
   // `String(error)`, the publish mapper prefers a string `.message`. Pinned, not endorsed.
   row('a non-Error throw with a .message: the publish mapper classifies on .message and persists it', 'broadcast', 'broadcast',

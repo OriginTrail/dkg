@@ -5,11 +5,12 @@ import { LiftPayloadValidationError, LiftValidationStageError, type LiftValidati
 import { isCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import {
   getChainWriteAheadHookCause,
+  isChainWriteAheadHookError,
   isTransientRpcTransportFailureWithoutTransaction,
 } from '@origintrail-official/dkg-chain';
 import { PCA_FUNDING_UNKNOWN_CODE, RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE } from '@origintrail-official/dkg-core';
 import { isRpcPreconditionError } from './ack-errors.js';
-import type { ExecutionFailureEvidence } from './async-lift-publisher-types.js';
+import { StaleLiftJobClaimError, type ExecutionFailureEvidence } from './async-lift-publisher-types.js';
 import type { PersistedFailedJob } from './async-lift-publisher-utils.js';
 import { isPermanentAuthorCapabilityFailure, decidePublishExceptionFailure, readPublishErrorFacts } from './async-lift-publish-result.js';
 import {
@@ -33,6 +34,18 @@ import { isKnowledgeAssetWorkspaceHeadCorruptError } from './workspace-resolutio
 function isProvenStoreRejection(error: unknown): boolean {
   return isStoreOperationProvenNotStarted(error)
     || isStoreOperationProvenNotStarted(getChainWriteAheadHookCause(error));
+}
+
+/**
+ * Did the write-ahead hook itself fail? The adapter awaits it before the send and sends nothing if it
+ * fails, so the store's answer does not matter: a write that ran into its deadline may still have reached
+ * the store, but no publication was sent. The proof is the position, so this counts only with both
+ * conditions below (`validated_only`). A hook that failed because this worker lost its claim is not
+ * included: the job then belongs to its next owner, and this worker must not schedule it again.
+ */
+function isWriteAheadHookFailure(error: unknown): boolean {
+  return isChainWriteAheadHookError(error)
+    && !(getChainWriteAheadHookCause(error) instanceof StaleLiftJobClaimError);
 }
 
 /**
@@ -231,7 +244,7 @@ function classifyValidationFailure(error: unknown): {
           ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const
           : isCatalogFloorAuthorityUnavailable(error)
             ? { code: 'authority_unavailable', cause: 'precondition', gate: 'validated_only' } as const
-            : isRefusedForTakenNonce(error)
+            : isRefusedForTakenNonce(error) || isWriteAheadHookFailure(error)
               ? { code: 'workspace_unavailable', cause: 'precondition', gate: 'validated_only' } as const : undefined;
   const structured = classifyKnowledgeAssetVmPublishPreconditionCode(error);
   if (structured) return { code: structured, cause: 'precondition', gate: dependency?.gate };
@@ -285,6 +298,8 @@ export interface ExecutionFailureInput {
  * #4552 — and for a transaction refused because another one of the wallet has its nonce
  * (`isRefusedForTakenNonce`): with the proof below it was the approval or the registration, never the
  * publication.
+ * And for a write-ahead hook that failed, whatever the reason (`isWriteAheadHookFailure`): the adapter
+ * sends nothing then. Only a lost claim is left out.
  * All three conjuncts are required, and each is an independent barrier (the first two overlap in
  * practice — a recorded write-ahead leaves the record at 'broadcast' — which is exactly why neither
  * may stand in for the other):
@@ -295,9 +310,9 @@ export interface ExecutionFailureInput {
  *     (the state model throws), so it falls back to the held failure it has always been;
  *   - the cause is typed: the storage layer's `not_started` contract, on the thrown error or on the
  *     hook error that the chain adapter's write-ahead wrapper carries as `cause`
- *     (`isProvenStoreRejection`), the chain's transient transport failure, or ethers' code for a
- *     taken nonce. Prose never qualifies, and an absent `txHash` is never a proof — it is only one
- *     more exclusion.
+ *     (`isProvenStoreRejection`), that wrapper itself, the chain's transient transport failure, or
+ *     ethers' code for a taken nonce. Prose never qualifies, and an absent `txHash` is never a proof —
+ *     it is only one more exclusion.
  */
 export function mapExecutionFailure(input: ExecutionFailureInput): LiftJobFailureMetadata {
   return decideExecutionFailure(input).metadata;
