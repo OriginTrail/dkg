@@ -47,6 +47,33 @@ describe('an answer of the chain that comes after a newer one', () => {
     await expectRecorded(node, sealed);
   });
 
+  it('is still awaited when the store has not taken it back, and the same transaction is signed again and refused', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    later(16 * MINUTE);
+    let answer!: (resolution: PublishTransactionResolution) => void;
+    const asked = vi.spyOn(chain, 'resolvePublishTransaction').mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const replaces = settleBeforeReplacing(node.agent, sealed.kaUal).catch((error: Error) => error);
+    await vi.waitFor(() => expect(asked).toHaveBeenCalledOnce());
+    chain.answers.set(txHash, { status: 'reverted' });
+    await timerTurn(node.agent);
+    expect(await records()).toEqual([]);
+    const inserts = vi.spyOn(store, 'insert').mockRejectedValue(new Error('the disk is full'));
+    answer({ status: 'pending-mempool' });
+    expect(await replaces).toMatchObject({ message: 'the disk is full' });
+    inserts.mockRestore();
+
+    chain.answers.set(txHash, { status: 'pending-mempool' });
+    const refusal = Object.assign(new Error('insufficient funds for gas * price + value: balance 1, tx cost 2, overshot 1'), { code: 'INSUFFICIENT_FUNDS' });
+    node.send.mockImplementationOnce(async (...[, , options]) => {
+      await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
+      throw refusal;
+    });
+    await expect(node.publish()).rejects.toBe(refusal);
+    chain.confirm(sealed);
+    await timerTurn(node.agent);
+    await expectRecorded(node, sealed);
+  });
+
   it('leaves no note in memory about a transaction once it is recorded', async () => {
     const { sealed, ...node } = await timedOutPublish();
     const [record] = await readAllRecords(store);

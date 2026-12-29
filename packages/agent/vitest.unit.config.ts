@@ -182,6 +182,7 @@ export default defineConfig({
       "test/vm-publish-workflow.test.ts",
       "test/late-publish-record.test.ts",
       "test/late-publish-by-another-node.test.ts",
+      "test/late-publish-answers-out-of-order.test.ts",
       "test/unconfirmed-publish-records.test.ts",
       "test/settled-publish-look.test.ts",
       "test/late-update-record.test.ts",

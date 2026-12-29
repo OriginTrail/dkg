@@ -143,13 +143,15 @@ describe('a first publish whose transaction is mined after the wait for it ended
 
     it('still keeps the hash when an earlier publish had signed the same transaction', async () => {
       const node = await timedOutPublish();
+      const earlier = await readRecords(store);
       later(3 * MINUTE);
       node.send.mockImplementationOnce(async (_graph, _selection, options) => {
         await options!.onPhase?.(`chain:txsigned:tx-${txHash}`, 'start');
+        expect(await readRecords(store)).toHaveLength(2);
         throw refusal;
       });
       await expect(node.publish()).rejects.toBe(refusal);
-      expect(await records()).not.toEqual([]);
+      expect(await readRecords(store)).toEqual(earlier);
     });
   });
 

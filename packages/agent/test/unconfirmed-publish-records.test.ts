@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
-import { forgetRecord, keepAnew, keepTransaction, readAllRecords, readRecords, type UnconfirmedPublish } from '../src/internal/unconfirmed-publish-records.js';
+import { forgetRecord, forgetTransaction, keepAnew, keepTransaction, readAllRecords, readRecords, type UnconfirmedPublish } from '../src/internal/unconfirmed-publish-records.js';
 
 const kaUal = 'did:dkg:mock:31337/0x1111111111111111111111111111111111111111/1';
 const sent = (txHash: string, signedAtMs: number) => ({ txHash, signedAtMs, request: { kaUal, name: 'asset' } }) as UnconfirmedPublish;
@@ -123,5 +123,53 @@ it('forgets one that the store has never taken', async () => {
   await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
   await forgetRecord(store, record);
   expect(await readAllRecords(store)).toEqual([]);
+  await store.close();
+});
+
+it('keeps one that the store has not taken when it is signed again under the same hash, and that one is forgotten', async () => {
+  const store = new OxigraphStore();
+  const [pending, again] = [sent('0xaa', 1), sent('0xaa', 2)];
+  vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+  await expect(keepAnew(store, pending)).rejects.toThrow('the disk is full');
+  await keepTransaction(store, again);
+  expect(await readRecords(store, kaUal)).toEqual([again, pending]);
+  await forgetRecord(store, again);
+  expect(await readRecords(store, kaUal)).toEqual([pending]);
+  expect(await readAllRecords(store)).toEqual([pending]);
+  expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(2);
+  await store.close();
+});
+
+it('forgets one that the store has not taken beside another of the same hash, and both at once', async () => {
+  const store = new OxigraphStore();
+  const [failed, again, other] = [sent('0xaa', 1), sent('0xaa', 2), sent('0xbb', 1)];
+  await keepTransaction(store, again);
+  const inserts = vi.spyOn(store, 'insert').mockRejectedValue(new Error('the disk is full'));
+  for (const record of [failed, other]) await expect(keepAnew(store, record)).rejects.toThrow('the disk is full');
+  await forgetRecord(store, failed);
+  expect(await readAllRecords(store)).toEqual([again, other]);
+  await expect(keepAnew(store, failed)).rejects.toThrow('the disk is full');
+  await forgetTransaction(store, '0xAA');
+  expect(await readAllRecords(store)).toEqual([other]);
+  inserts.mockRestore();
+  expect(await readAllRecords(store)).toEqual([other]);
+  await store.close();
+});
+
+it('does not lose one that has to be kept anew just when another of its hash is forgotten, and that the store does not take', async () => {
+  const store = new OxigraphStore();
+  const [pending, failed] = [sent('0xaa', 1), sent('0xaa', 2)];
+  await keepTransaction(store, failed);
+  const query = store.query.bind(store);
+  let keeping!: Promise<unknown>;
+  vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+    const found = await query(...args);
+    vi.spyOn(store, 'insert').mockRejectedValueOnce(new Error('the disk is full'));
+    keeping = keepAnew(store, pending).catch((error: Error) => error.message);
+    return found;
+  });
+  await forgetRecord(store, failed);
+  expect(await keeping).toBe('the disk is full');
+  expect(await readAllRecords(store)).toEqual([pending]);
   await store.close();
 });

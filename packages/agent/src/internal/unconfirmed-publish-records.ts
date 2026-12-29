@@ -23,7 +23,7 @@ export interface UnconfirmedPublish {
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
 
 /** A publish that is signed again can have the hash of the earlier one, and is awaited anew. */
-export const openKeyOf = ({ txHash, signedAtMs }: UnconfirmedPublish): string => `${txHash} ${signedAtMs}`;
+export const openKeyOf = ({ txHash, signedAtMs }: Pick<UnconfirmedPublish, 'txHash' | 'signedAtMs'>): string => `${txHash} ${signedAtMs}`;
 
 /** By store and transaction: only this node writes these records, and not all stores can read and delete in one step. */
 const locksByStore = new WeakMap<TripleStore, Map<string, Promise<void>>>();
@@ -33,7 +33,7 @@ function withRecordLock(store: TripleStore, txHash: string, task: () => Promise<
   return withKeyedLocks(locks, [subjectOf(txHash)], task);
 }
 
-/** By store and transaction: those of {@link keepAnew} that the store has not taken yet. */
+/** By store and {@link openKeyOf}: those of {@link keepAnew} that the store has not taken yet. */
 const owedByStore = new WeakMap<TripleStore, Map<string, UnconfirmedPublish>>();
 const owedOf = (store: TripleStore): UnconfirmedPublish[] => [...owedByStore.get(store)?.values() ?? []];
 
@@ -44,11 +44,10 @@ const recordQuad = (record: UnconfirmedPublish): Quad => ({
 });
 
 export async function keepTransaction(store: TripleStore, record: UnconfirmedPublish): Promise<void> {
-  const subject = subjectOf(record.txHash);
   await withRecordLock(store, record.txHash, () => store.insert([
-    { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` }, recordQuad(record),
+    { graph: GRAPH, subject: subjectOf(record.txHash), predicate: UAL, object: `"${record.request.kaUal}"` }, recordQuad(record),
   ]));
-  owedByStore.get(store)?.delete(subject);
+  owedByStore.get(store)?.delete(openKeyOf(record));
 }
 
 /**
@@ -58,13 +57,19 @@ export async function keepTransaction(store: TripleStore, record: UnconfirmedPub
 export async function keepAnew(store: TripleStore, record: UnconfirmedPublish): Promise<void> {
   const owed = owedByStore.get(store) ?? new Map<string, UnconfirmedPublish>();
   owedByStore.set(store, owed);
-  owed.set(subjectOf(record.txHash), record);
+  owed.set(openKeyOf(record), record);
   await keepTransaction(store, record);
 }
 
+const deleteRecords = (store: TripleStore, txHash: string): Promise<void> => (
+  deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) }));
+
+/** Forget every signing of the transaction: the asset is recorded with it. */
 export async function forgetTransaction(store: TripleStore, txHash: string): Promise<void> {
-  owedByStore.get(store)?.delete(subjectOf(txHash));
-  await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
+  for (const record of owedOf(store)) {
+    if (subjectOf(record.txHash) === subjectOf(txHash)) owedByStore.get(store)?.delete(openKeyOf(record));
+  }
+  await deleteRecords(store, txHash);
 }
 
 /** Whether any transaction of the asset is kept, also one that is over and only waits to be forgotten. */
@@ -81,7 +86,8 @@ export async function forgetRecord(store: TripleStore, record: UnconfirmedPublis
   await withRecordLock(store, txHash, async () => {
     const kept = (await readRecords(store, request.kaUal)).filter((one) => one.txHash === txHash);
     if (!kept.some((one) => openKeyOf(one) === openKeyOf(record)) || !isStillOver()) return;
-    if (kept.length === 1) await forgetTransaction(store, txHash);
+    owedByStore.get(store)?.delete(openKeyOf(record));
+    if (kept.length === 1) await deleteRecords(store, txHash);
     else await store.delete([recordQuad(record)]);
   });
 }

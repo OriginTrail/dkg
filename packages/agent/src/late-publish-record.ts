@@ -257,11 +257,11 @@ export async function publishKeepingTransactions<T>(
     await keepTransaction(agent.store, { txHash, signedAtMs, request: { ...request, kaUal } });
     runtimeOf(agent).storeIsEmpty = false;
   };
-  const signed: { readonly txHash: string; written: Promise<void> }[] = [];
+  const signed: { readonly txHash: string; readonly signedAtMs: number; written: Promise<void> }[] = [];
   const keep = async (txHash: string): Promise<void> => {
     const signedAtMs = Date.now();
     const first = write(txHash, signedAtMs);
-    const entry = { txHash, written: first };
+    const entry = { txHash, signedAtMs, written: first };
     signed.push(entry);
     if (await succeedsWithin(first, KEEP_WAIT_MS)) return;
     // The send goes on now; a write that failed is tried once more beside it.
@@ -283,9 +283,9 @@ export async function publishKeepingTransactions<T>(
     const [only, ...others] = signed;
     if (!only || others.length > 0 || !isDefinitivePreAcceptanceSendFailure(error)) return;
     if (!await succeedsWithin(only.written, KEEP_WAIT_MS) || publishing.get(kaUal) !== 1) return;
-    // Two records of one hash: an earlier publish signed the same bytes, and this refusal says nothing about that one.
-    const records = (await readRecords(agent.store, kaUal)).filter(({ txHash }) => txHash === only.txHash);
-    if (records.length === 1) await forgetTransaction(agent.store, only.txHash);
+    // Only this one: an earlier publish can have signed the same bytes, and this refusal says nothing about that one.
+    const own = (await readRecords(agent.store, kaUal)).find((record) => openKeyOf(record) === openKeyOf(only));
+    if (own) await forgetRecord(agent.store, own);
   };
   // Only a signed transaction makes this wait: the publisher awaits that phase before it sends
   // (`createWriteAheadHook`) and calls every other one without awaiting it.
