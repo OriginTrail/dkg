@@ -478,6 +478,45 @@ describe('a version that another node publishes while this node waits for its ow
     await expectRecorded(restarted, sealed);
   });
 
+  it('is recorded in the turn that finds the transaction of this node mined and overtaken, also when other content has replaced its private part', async () => {
+    const { sealed, ...node } = await timedOutPublish();
+    later(16 * MINUTE);
+    await reopen(node);
+    await edit(node);
+    await setPrivatePart('other');
+    await sealAndShare(node);
+    chain.confirm(sealed);
+    const merkleRoot = await storeKnowledgeAssetThroughSync({ store, contextGraphId, scope: createGraphKnowledgeAssetScope(sealed.kaUal, 2),
+      triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"of another node"', graph: '' }] });
+    chain.readKnowledgeAssetVersionSnapshot = async () => ({ latestRoot: ethers.hexlify(merkleRoot), rootCount: 2n,
+      latestAuthor: wallet.address, latestPublisher: wallet.address, blockNumber: 9 });
+    node.agent.onVersionConfirmed({ contextGraphId, ual: sealed.kaUal, merkleRoot: ethers.hexlify(merkleRoot) });
+    await node.agent['workLifetime'].drain();
+    expect(await node.history()).not.toHaveProperty('vmCurrentAssertion', expect.any(String));
+
+    await timerTurn(node.agent);
+
+    expect(await records()).toEqual([]);
+    expect(await node.history()).toMatchObject({ vmCurrentAssertion: ethers.hexlify(merkleRoot).slice(2) });
+    await reopen(node);
+    await edit(node);
+    expect(await sealAndShare(node)).toMatchObject({ assertionVersion: '3' });
+  });
+
+  it('says so when a transaction that is settled cannot be forgotten, and forgets it at the next turn', async () => {
+    const { ...node } = await timedOutPublish();
+    chain.answers.set(txHash, { status: 'reverted' });
+    const debug = vi.spyOn(node.agent['log'], 'debug');
+    const remove = vi.spyOn(store, 'deleteByPattern').mockRejectedValueOnce(new Error('the store is busy'));
+    await timerTurn(node.agent);
+    remove.mockRestore();
+    expect(debug.mock.calls.map(([, message]) => message)).toContainEqual(expect.stringMatching(new RegExp(`${txHash} is asked about again: the store is busy`)));
+    expect(await records()).toHaveLength(1);
+
+    await timerTurn(node.agent);
+    expect(await records()).toEqual([]);
+  });
+
   it('does not keep the timer from the transaction of another asset while the chain does not tell which version is the current one', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);

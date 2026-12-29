@@ -252,21 +252,21 @@ describe('a clear of the shares of a graph', () => {
       expect(await isShared(c)).toBe(false);
     });
 
-    it('keeps the shares until the version of another node is looked for, after the chain has refused the transaction', async () => {
+    it('does not wait for a transaction that the chain has refused, also while the version of another node is still looked for', async () => {
       await timesOut(publish('A'));
       let end = () => {};
       const look = vi.spyOn(agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<void>((resolve) => { end = resolve; }));
       chain.answer = { status: 'reverted' };
       await settleUnconfirmedPublishes(agent);
       await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
-      expect(await publish('B', true)).toMatchObject({ status: 'confirmed', sharedMemoryClearError: OPEN });
-      expect(await isShared(a)).toBe(true);
+      expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBeGreaterThan(0);
+
+      expect(await publish('B', true)).not.toHaveProperty('sharedMemoryClearError');
+      expect(await isShared(a)).toBe(false);
 
       end();
       await agent['workLifetime'].drain();
-      b = await share('C');
-      expect(await publish('C', true)).not.toHaveProperty('sharedMemoryClearError');
-      expect(await isShared(a)).toBe(false);
+      expect(await store.countQuads('urn:dkg:local:unconfirmed-publishes')).toBe(0);
     });
 
     it('tells only the request that asked for it, when two get the result of one publish', async () => {

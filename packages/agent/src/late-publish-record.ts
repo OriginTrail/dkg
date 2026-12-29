@@ -96,9 +96,10 @@ interface Runtime {
   readonly lastDirect: Map<string, { readonly request: DirectUpdateRequest; readonly publish: OnChainPublishResult; readonly atMs: number; readonly late: boolean }>;
   /**
    * The kept transactions that new content no longer waits for, by the last answer of the chain, see {@link openKeyOf}.
-   * `isUnknown`: open for long enough when no endpoint knew it, or it did not publish the asset. A share does not wait for that one either.
+   * `isOver`: settled for good, and kept only until the version of another node is recorded. `isUnknown`: that, or open
+   * for long enough when no endpoint knew it. A share does not wait for such a one.
    */
-  readonly released: Map<string, { readonly isUnknown: boolean }>;
+  readonly released: Map<string, { readonly isOver: boolean; readonly isUnknown: boolean }>;
   storeIsEmpty: boolean;
   settling: boolean;
   turns: number;
@@ -227,11 +228,12 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
   }
   const { sent } = await readOtherPublishes(agent, kaUal);
   for (const record of sent) {
-    const isReleased = released.has(openKeyOf(record));
-    if (!isReleased && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
+    const release = released.get(openKeyOf(record));
+    if (release?.isOver) continue;
+    if (!release && Date.now() - record.signedAtMs < HOLD_BACK_PENDING_MS) return true;
     // One that the chain's version records needs no private part.
     if (isChainRecorded(record.request) || await isPrivatePartHere(agent, record.request)) continue;
-    if (!isReleased || await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) return true;
+    if (!release || await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) return true;
   }
   return false;
 }
@@ -239,7 +241,7 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
 export const runningPublishes = (agent: DKGAgent): Runtime['running'] => runtimeOf(agent).running;
 export const isPublishRunning = (agent: DKGAgent, kaUal: string): boolean => runningPublishes(agent).has(kaUal);
 
-/** No endpoint knew this transaction when it was last asked about. */
+/** No endpoint knew this transaction when it was last asked about, or it is settled for good. */
 export const isUnknownTransaction = (agent: DKGAgent, record: UnconfirmedPublish): boolean => runtimeOf(agent).released.get(openKeyOf(record))?.isUnknown === true;
 
 /** Whether a share of the asset has to wait for this transaction: not when nothing is to be expected of it any more. */
@@ -585,10 +587,14 @@ async function settle(agent: DKGAgent, record: UnconfirmedPublish, timer?: { rea
     released.delete(openKeyOf(record));
     return settlement;
   }
-  released.set(openKeyOf(record), { isUnknown: settlement.state === 'gone' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS });
-  const look = () => recordElsewhereThenForget(agent, record, settlement.state === 'gone' && settlement.isOver, signal);
-  if (timer) lookBesideOtherWork(agent, openKeyOf(record), () => look().catch(() => undefined)); // One that is still kept is settled again.
-  else await look();
+  const isOver = settlement.state === 'gone' && settlement.isOver;
+  released.set(openKeyOf(record), { isOver, isUnknown: isOver || (settlement.state === 'gone' && Date.now() - record.signedAtMs >= HOLD_BACK_PENDING_MS) });
+  const look = () => recordElsewhereThenForget(agent, record, isOver, signal);
+  if (!timer) await look();
+  // One that is still kept is settled again.
+  else lookBesideOtherWork(agent, openKeyOf(record), () => look().catch((error: unknown) => {
+    agent['log'].debug(createOperationContext('publishFromSWM'), `Publish transaction ${record.txHash} is asked about again: ${errorText(error)}`);
+  }));
   return settlement;
 }
 

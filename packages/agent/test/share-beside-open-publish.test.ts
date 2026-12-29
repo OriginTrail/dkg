@@ -357,24 +357,19 @@ describe('a share of a version that this node publishes', () => {
     await expectCTaken(node);
   });
 
-  it('waits at most a quarter of an hour for the look at the version of another node, after the chain has refused the transaction', async () => {
+  it('takes its place once the chain has refused the transaction, also while the version of another node is still looked for', async () => {
     const node = await nodeWithB();
     await timesOut(node.publish());
     chain.answer = { status: 'reverted' };
-    const ends: (() => void)[] = [];
-    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<void>((resolve) => { ends.push(resolve); }));
+    let end = () => {};
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<void>((resolve) => { end = resolve; }));
     await settleUnconfirmedPublishes(node.agent);
     await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
-    await expectCWaits(node);
-
-    const later = Date.now() + 16 * MINUTE;
-    vi.spyOn(Date, 'now').mockImplementation(() => later);
-    await settleUnconfirmedPublishes(node.agent);
     expect(await quadsOf(RECORDS)).not.toEqual([]);
+
     await expectCTaken(node);
 
-    look.mockImplementation(async () => {});
-    for (const end of ends) end();
+    end();
     await node.agent['workLifetime'].drain();
     expect(await quadsOf(RECORDS)).toEqual([]);
   });
