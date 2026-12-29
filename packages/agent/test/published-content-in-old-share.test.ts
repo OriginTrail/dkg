@@ -245,6 +245,16 @@ describe('a published asset held only as an old share', () => {
       .resolves.toEqual({ type: 'boolean', value: true });
   });
 
+  async function expectMissing(target: FinalizationHandler, name?: string) {
+    await expect(classify(target, name)).resolves.toEqual({ kind: 'none' });
+    await expect(reconcile(target, name)).resolves.toBe('no-swm');
+  }
+
+  async function expectLegacyCopy(target: FinalizationHandler, name?: string) {
+    await expect(classify(target, name)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    await expect(reconcile(target, name)).resolves.toBe('already-confirmed');
+  }
+
   it('requires a real statement on the direct UAL root, not just bookkeeping', async () => {
     const graph = contextGraphMetaUri(CG);
     const root = ROWS[0]!.subject;
@@ -255,11 +265,9 @@ describe('a published asset held only as an old share', () => {
         ({ subject: root, predicate, object: '"local"', graph: contextGraphDataUri(CG) })),
     ]);
     const target = handler();
-    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
-    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await expectMissing(target);
     await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
-    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
-    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    await expectLegacyCopy(target);
   });
 
   it.each([UAL, 'urn:token'])('requires entity-only members and accepts dual links from %s', async subject => {
@@ -273,11 +281,9 @@ describe('a published asset held only as an old share', () => {
     ]);
     const target = handler();
     await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
-    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
-    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await expectMissing(target);
     await insert(contextGraphDataUri(CG), ROWS.slice(1, 2));
-    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
-    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    await expectLegacyCopy(target);
   });
 
   it('requires a named asset in its own subgraph even when other graphs contain every root', async () => {
@@ -287,11 +293,9 @@ describe('a published asset held only as an old share', () => {
     await insert(contextGraphSubGraphUri(CG, 'other'), ROWS);
     const target = handler();
     const name = 'requested';
-    await expect(classify(target, name)).resolves.toEqual({ kind: 'none' });
-    await expect(reconcile(target, name)).resolves.toBe('no-swm');
+    await expectMissing(target, name);
     await insert(contextGraphSubGraphUri(CG, name), ROWS);
-    await expect(classify(target, name)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
-    await expect(reconcile(target, name)).resolves.toBe('already-confirmed');
+    await expectLegacyCopy(target, name);
   });
 
   it('promotes a matching named share even when the default graph holds the same rows', async () => {
@@ -317,11 +321,9 @@ describe('a published asset held only as an old share', () => {
     ]);
     await insert(contextGraphDataUri(CG), ROWS.slice(1, 2));
     const target = handler();
-    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
-    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await expectMissing(target);
     await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
-    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
-    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    await expectLegacyCopy(target);
   });
 
   it('does not settle a mixed layout on token roots alone', async () => {
@@ -356,13 +358,11 @@ describe('a published asset held only as an old share', () => {
     await listInOlderLayout();
     const target = handler();
     await insert(contextGraphDataUri(CG), [{ ...EXTRA, subject: 'urn:other' }]);
-    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
-    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await expectMissing(target);
     await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
     await expect(classify(target)).resolves.toEqual({ kind: 'none' });
     await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS.slice(1));
-    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
-    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    await expectLegacyCopy(target);
   });
 
   it.each(['classify', 'reconcile'])('does not settle after losing the last link during %s', async operation => {
@@ -384,24 +384,26 @@ describe('a published asset held only as an old share', () => {
     expect(removed).toBe(true);
   });
 
-  it('defers an inconclusive legacy read without settling the ordinal', async () => {
-    await listInOlderLayout();
-    const query = store.query.bind(store);
-    const busy = vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
-      if (opts?.source === 'agent.finalization.legacyPresence') throw new Error('busy');
-      return query(sparql, opts);
-    });
-    await expect(classify(handler())).resolves.toEqual({ kind: 'present' });
-    const { visits, pass } = passes(handler());
-    await pass();
-    expect(visits).toEqual(['unverified']);
-    busy.mockRestore();
-    await insert(contextGraphDataUri(CG), ROWS);
-    await pass();
-    expect(visits).toEqual(['unverified', 'already-confirmed']);
-    await pass();
-    expect(visits).toEqual(['unverified', 'already-confirmed']);
-  });
+  it.each(['agent.finalization.alreadyConfirmed', 'agent.finalization.legacyPresence'])(
+    'defers an inconclusive %s read without settling the ordinal', async source => {
+      await listInOlderLayout();
+      const query = store.query.bind(store);
+      const busy = vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+        if (opts?.source === source) throw new Error('busy');
+        return query(sparql, opts);
+      });
+      await expect(classify(handler())).resolves.toEqual({ kind: 'present' });
+      const { visits, pass } = passes(handler());
+      await pass();
+      expect(visits).toEqual(['unverified']);
+      busy.mockRestore();
+      await insert(contextGraphDataUri(CG), ROWS);
+      await pass();
+      expect(visits).toEqual(['unverified', 'already-confirmed']);
+      await pass();
+      expect(visits).toEqual(['unverified', 'already-confirmed']);
+    },
+  );
 
   it('gets its published copy although the older layout lists it, when the data is not there', async () => {
     await listInOlderLayout();
