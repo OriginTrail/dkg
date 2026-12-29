@@ -20,7 +20,7 @@
  * parameterization (like passing `platform: 'linux'`), not a behaviour
  * double — everything downstream of detection runs for real.
  */
-import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, onTestFinished } from 'vitest';
 import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { mkdtemp, readFile, rm, stat, writeFile, chmod, access } from 'node:fs/promises';
@@ -186,11 +186,6 @@ describe('resolveOxigraphBinary (real server + real filesystem)', () => {
 
 describe('a download that fails for the moment (a real server of its own for each case)', () => {
   type Trouble = 'busy' | 'busy, with a page that never ends' | 'limited' | 'breaks off' | 'no answer';
-  const cleanUps: (() => Promise<unknown>)[] = [];
-
-  afterEach(async () => {
-    for (const cleanUp of cleanUps.splice(0)) await cleanUp();
-  });
 
   /** A server that does this to its first requests, and then sends the file. */
   async function serverWith(...trouble: Trouble[]) {
@@ -217,12 +212,12 @@ describe('a download that fails for the moment (a real server of its own for eac
       }
     });
     await new Promise<void>((resolve) => { own.listen(0, '127.0.0.1', resolve); });
-    const cacheDir = await freshCache();
-    cleanUps.push(async () => {
+    onTestFinished(async () => {
       own.closeAllConnections();
       await new Promise((resolve) => { own.close(resolve); });
-      await rm(cacheDir, { recursive: true, force: true });
     });
+    const cacheDir = await freshCache();
+    onTestFinished(() => rm(cacheDir, { recursive: true, force: true }));
     const url = `http://127.0.0.1:${(own.address() as AddressInfo).port}/`;
     return {
       requests, signals, lines,
@@ -246,21 +241,15 @@ describe('a download that fails for the moment (a real server of its own for eac
     expect(lines.filter((line) => line.includes('trying again'))).toHaveLength(trouble.length);
   });
 
-  it('is asked for again after one and after five seconds by default', async () => {
-    const { requests, lines, download } = await serverWith('busy', 'busy');
-    expect(await download()).toEqual(bytes);
+  it('is given up after three tries: by default it is asked for again after one and after five seconds', async () => {
+    const { requests, lines, download } = await serverWith('busy', 'busy', 'busy');
+    await expect(download()).rejects.toThrow(/HTTP 502/);
     expect(requests).toHaveLength(3);
     // A timer may fire a moment early.
     expect(requests[1]!.atMs - requests[0]!.atMs).toBeGreaterThan(950);
     expect(requests[2]!.atMs - requests[1]!.atMs).toBeGreaterThan(4_950);
     expect(lines.flatMap((line) => /trying again in (.*)…/u.exec(line)?.[1] ?? [])).toEqual(['1 s', '5 s']);
   }, 30_000);
-
-  it('is given up after three tries', async () => {
-    const { requests, download } = await serverWith('busy', 'busy', 'busy');
-    await expect(download({ retryPausesMs: [5, 10] })).rejects.toThrow(/HTTP 502/);
-    expect(requests).toHaveLength(3);
-  });
 
   it('leaves no page of a failed answer open when it is asked for again', async () => {
     const page = 'busy, with a page that never ends';
