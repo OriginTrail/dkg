@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { DKG_ONTOLOGY as D } from '@origintrail-official/dkg-core';
+import { CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, DKG_ONTOLOGY as D } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -219,6 +219,19 @@ describe('a changed member list of a private graph that is registered', () => {
     expect(node.members()).not.toContain(LATE);
     // Whether this node follows the graph is no question then.
     expect(decisions).not.toHaveBeenCalled();
+  });
+
+  it('takes effect at once when the owner\'s metadata names the registration', async () => {
+    const node = await settledRegisteredMember();
+    // The registration has a member that the owner's list doesn't have yet.
+    node.chain.members = node.chain.final = [OWNER, node.member, LATER];
+    node.chain.revision = 'two';
+    node.nextPass();
+    await node.reads();
+    expect(node.members()).not.toContain(LATER);
+
+    await node.receive([[CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, '"9"'], [D.DKG_REGISTRATION_STATUS, '"registered"']]);
+    await vi.waitFor(() => expect(node.members()).toContain(LATER), soon);
   });
 
   it('takes effect with the next look at the index, also when it is this node\'s own agent that left', async () => {
@@ -576,16 +589,16 @@ describe('the watch of the stored member lists', () => {
     expect(node.reads).toBe(0);
   });
 
-  it('compares members, delegations and access, in any order', () => {
+  it('compares members, delegations, access and the registration, in any order', () => {
     const meta = (overrides: object = {}) => ({
       accessPolicy: 'private', creators: [], curators: [], allowedAgents: ['a', 'b'], participantAgents: [], participantIdentityIds: [],
-      revokedAgents: [], allowedPeers: [],
+      revokedAgents: [], allowedPeers: [], ownRegistration: { curators: ['c', 'd'] },
       delegations: [{ uri: 'd', agents: ['a'], allowedPeers: ['p', 'q'], allowedKeys: [], expiresAtValues: [], signed: [] }],
       ...overrides,
     }) as never;
     const base = memberListFacts(meta(), '1', { status: 'approved' });
     expect(memberListFacts(meta({
-      allowedAgents: ['b', 'a'],
+      allowedAgents: ['b', 'a'], ownRegistration: { curators: ['d', 'c'] },
       delegations: [{ uri: 'd', agents: ['a'], allowedPeers: ['q', 'p'], allowedKeys: [], expiresAtValues: [], signed: [] }],
     }), '1', { status: 'approved' })).toBe(base);
     const changed = [
@@ -593,6 +606,10 @@ describe('the watch of the stored member lists', () => {
       memberListFacts(meta({ revokedAgents: ['b'] }), '1', { status: 'approved' }),
       memberListFacts(meta({ delegations: [] }), '1', { status: 'approved' }),
       memberListFacts(meta({ accessPolicy: 'public' }), '1', { status: 'approved' }),
+      memberListFacts(meta({ ownRegistration: { curators: ['c', 'd'], onChainId: '9' } }), '1', { status: 'approved' }),
+      memberListFacts(meta({ ownRegistration: { curators: ['c', 'd'], accessPolicy: 'private' } }), '1', { status: 'approved' }),
+      memberListFacts(meta({ ownRegistration: { curators: ['c'] } }), '1', { status: 'approved' }),
+      memberListFacts(meta({ registrationStatus: 'registered' }), '1', { status: 'approved' }),
       memberListFacts(meta(), '2', { status: 'approved' }),
       memberListFacts(meta(), '1', { status: 'rejected' }),
       memberListFacts(meta(), '1', undefined),
