@@ -3,7 +3,7 @@
  * exchange, checks and store are the real ones, so the counts are those of two nodes.
  */
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { SparqlHttpStore } from '@origintrail-official/dkg-storage';
+import { GraphWriteGenTracker, SparqlHttpStore } from '@origintrail-official/dkg-storage';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import { VmReconcileSchedulingRuntime } from '../src/vm-reconcile-dispatcher.js';
 import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
@@ -159,55 +159,55 @@ describe('an owner that has none of the others', () => {
 });
 
 describe('what an exchange may hold in memory', () => {
-  // A literal may have 60,000 bytes. The chain counts rows and says nothing about their length.
-  const text = 'x'.repeat(59_000);
-  const valueOf = (ordinal: number, row: number) => `${ordinal}-${row}-${text}`;
+  // A page ends at 512 rows or 4 MB, and an exchange with the page that passes 2 MB. A literal may have 60,000 bytes, and
+  // the chain counts rows and says nothing about their length: the first test has real sizes. The others reach the 2 MB
+  // with one page of 512 shorter rows, of which the chain counts fewer, so that the assets are planned together.
+  const long = (length: number) => (ordinal: number, row: number) => `${ordinal}-${row}-${'x'.repeat(length)}`;
 
   it('keeps what the first large page brought complete, and gets the rest alone in the next pass', async () => {
-    // These nine come to 26 MB. Together they are not compressed, and an owner that writes meanwhile does not serve a
-    // second page. So the exchange ends with the page that passes 2 MB, where it used to go on to the last asset.
-    const m = await createMember({ assets: 10, rowsOf: () => 50, valueOf });
+    // Two of these have 2 MB each. A second page would bring the last one, and an owner that writes meanwhile does not
+    // serve it.
+    const m = await createMember({ assets: 4, rowsOf: (ordinal) => [1, 34, 34, 6][ordinal]!, valueOf: long(59_000) });
     await m.pass();
-    const first = await m.held();
-    expect(first.length).toBeGreaterThan(1);
-    expect(first.length).toBeLessThan(10);
-    expect(m.asked()).toEqual([[0], upTo(10, 1)]);
+    expect(await m.held()).toEqual([0, 1, 2]);
+    expect(m.asked()).toEqual([[0], [1, 2, 3]]);
     expect(m.exchanges[1]!.requests).toBe(3);
     await m.pass();
-    expect(await m.held()).toEqual(upTo(10));
-    expect(m.asked().slice(2)).toEqual(upTo(10).filter((ordinal) => !first.includes(ordinal)).map((ordinal) => [ordinal]));
+    expect(await m.held()).toEqual(upTo(4));
+    expect(m.asked().slice(2)).toEqual([[3]]);
   });
 
-  it('gets each of them alone when not even the first one fits', async () => {
-    const m = await createMember({ assets: 10, rowsOf: () => 80, valueOf, countedLeaves: 50 });
+  it('gets each of them alone when not even the first one fits, and goes on asking for several others', async () => {
+    // The owner sends them in the order of their names, and the one of ordinal 9 ends with 10: it is the first.
+    const m = await createMember({ assets: 30, rowsOf: (ordinal) => ordinal === 9 ? 520 : 5, countedLeaves: 50,
+      valueOf: (ordinal, row) => ordinal === 9 ? long(4_000)(ordinal, row) : String(row) });
     await m.pass();
     expect(await m.held()).toEqual([0]);
     expect(m.asked()).toEqual([[0], upTo(10, 1)]);
     await m.pass();
-    expect(await m.held()).toEqual(upTo(10));
-    expect(m.asked().slice(2)).toEqual(upTo(10, 1).map((ordinal) => [ordinal]));
-  });
-
-  it('goes on asking for several when one asset was too large for them', async () => {
-    const m = await createMember({ assets: 30, rowsOf: (ordinal) => ordinal === 1 ? 80 : 10,
-      valueOf: (ordinal, row) => ordinal === 1 ? valueOf(ordinal, row) : String(row) });
-    await m.passes(8);
+    expect(await m.held()).toEqual(upTo(11));
+    expect(m.asked().slice(2)).toEqual(upTo(11, 1).map((ordinal) => [ordinal]));
+    await m.passes(2);
     expect(await m.held()).toEqual(upTo(30));
-    const together = m.asked().filter(({ length }) => length > 1);
-    expect(together[0]).toContain(1);
-    expect(together.length).toBeGreaterThan(2);
-    expect(together.slice(1).flat()).not.toContain(1);
+    expect(m.asked().slice(12)).toEqual([[11], upTo(21, 12), [21], upTo(30, 22)]);
   });
 
   it('asks one by one for ten minutes once two exchanges in a row were too large', async () => {
-    const m = await createMember({ assets: 50, rowsOf: () => 45, valueOf: (ordinal, row) => `${ordinal}-${row}-${text.slice(20_000)}` });
+    // Nine of the first nineteen have 540 rows, 28 more than a page.
+    const m = await createMember({ assets: 32, rowsOf: (ordinal) => ordinal < 19 ? 60 : 5, countedLeaves: 50,
+      valueOf: (ordinal, row) => ordinal < 19 ? long(4_000)(ordinal, row) : String(row) });
     let now = 1_000_000;
     m.internal.vmReconcileRotationNow = () => now;
-    while ((await m.held()).length < 40) await m.pass();
-    expect(m.asked().filter(({ length }) => length > 1)).toHaveLength(2);
-    now += 11 * 60_000;
     await m.pass();
-    expect(m.asked().filter(({ length }) => length > 1)).toHaveLength(3);
+    await m.pass();
+    expect(m.asked()).toEqual([[0], upTo(10, 1), [8], upTo(19, 10)]);
+    now += 9 * 60_000;
+    await m.pass();
+    expect(m.asked().slice(4)).toEqual(upTo(28, 18).map((ordinal) => [ordinal]));
+    now += 2 * 60_000;
+    await m.pass();
+    expect(m.asked().slice(14)).toEqual([[28], [29, 30, 31]]);
+    expect(await m.held()).toEqual(upTo(32));
   });
 });
 
@@ -216,17 +216,23 @@ it('an owner that serves one asset and not several is asked for several once, an
   const endpoint = await startOxigraphSparqlEndpoint();
   onTestFinished(() => endpoint.close());
   const ownerStore = new SparqlHttpStore({ queryEndpoint: endpoint.queryEndpoint, updateEndpoint: endpoint.updateEndpoint });
-  const m = await createMember({ assets: 30, ownerStore });
+  const m = await createMember({ assets: 21, ownerStore });
   let now = 1_000_000;
   m.internal.vmReconcileRotationNow = () => now;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (ownerStore as any).writeGen.beginWrite({ kind: 'graphs', graphs: [m.assets[0]!.metadata[0]!.graph] }).indeterminate();
-  const together = () => m.asked().filter(({ length }) => length > 1);
-  while ((await m.held()).length < 20) await m.pass();
-  expect(together()).toHaveLength(1);
-  now += 11 * 60_000;
+  const owner = ownerStore as unknown as { writeGen: GraphWriteGenTracker };
+  owner.writeGen.beginWrite({ kind: 'graphs', graphs: [m.assets[0]!.metadata[0]!.graph] }).indeterminate();
   await m.pass();
-  expect(together()).toHaveLength(2);
+  expect(await m.held()).toEqual([0]);
+  expect(m.asked()).toEqual([[0], upTo(10, 1)]);
+  // Only the first two of these went along with others before.
+  await m.pass(8);
+  expect(m.asked().slice(2)).toEqual(upTo(18, 8).map((ordinal) => [ordinal]));
+  // The owner's node started again meanwhile, and its store has no such write any more.
+  owner.writeGen = new GraphWriteGenTracker();
+  now += 11 * 60_000;
+  await m.pass(18);
+  expect(m.asked().slice(12)).toEqual([[18], [19, 20]]);
+  expect(await m.held()).toEqual([0, ...upTo(21, 8)]);
 });
 
 it('a graph with one missing asset waits for one pass of a graph with thirty, and no longer than for ten single ones', async () => {
