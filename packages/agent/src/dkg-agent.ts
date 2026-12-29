@@ -1141,6 +1141,7 @@ export class DKGAgent extends DKGAgentBase {
             : 'committed'
         ))
       ),
+      isUnsettled: (contextGraphId) => this.isRfc64CatalogAuthorityUnsettledV1(contextGraphId),
       onRefreshFailure: (contextGraphId, error) => {
         this.log.warn(
           createOperationContext('system'),

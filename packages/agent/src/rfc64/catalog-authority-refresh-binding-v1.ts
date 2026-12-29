@@ -110,6 +110,7 @@ export interface Rfc64CatalogAuthorityRefreshBindingV1 {
   readonly onActiveContextGraphIdsReadFailure: (error: unknown) => void;
   readonly onAuthorityRevisionsReadFailure: (error: unknown) => void;
   readonly onRefreshFailure: (contextGraphId: string, error: unknown) => void;
+  readonly isUnsettled?: (contextGraphId: string) => boolean;
   readonly scheduler?: Rfc64CatalogAuthorityRefreshSchedulerV1;
 }
 
@@ -132,6 +133,7 @@ export function createRfc64CatalogAuthorityRefreshOwnerV1(
     onActiveContextGraphIdsReadFailure: binding.onActiveContextGraphIdsReadFailure,
     onAuthorityRevisionsReadFailure: binding.onAuthorityRevisionsReadFailure,
     onRefreshFailure: binding.onRefreshFailure,
+    ...(binding.isUnsettled === undefined ? {} : { isUnsettled: binding.isUnsettled }),
     ...(binding.scheduler === undefined ? {} : { scheduler: binding.scheduler }),
   });
 }
