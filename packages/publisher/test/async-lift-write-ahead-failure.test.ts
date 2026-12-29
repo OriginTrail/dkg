@@ -339,6 +339,30 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       expect(seen.sent).toEqual([attemptHash(2)]);
     });
 
+    // The second attempt is `validated` as well, so its status alone would let the late record in.
+    it.each(['create', 'update'] as const)('the record of the %s, while the second attempt is about to write its own: only the claim tells them apart, and the second hash is sent', async (kind) => {
+      const land = failFirstRecord('late');
+      let afterLanding: Awaited<ReturnType<typeof publisher.getStatus>> | undefined;
+      const { publisher, seen } = publisherOf(kind, {
+        verdict: 'inconclusive',
+        beforeRecord: async (attempt) => {
+          if (attempt !== 2) return;
+          await land();
+          afterLanding = await publisher.getStatus(jobId);
+        },
+      });
+      const jobId = await enqueue(publisher, kind);
+      expectFailed(await publisher.processNext('wallet-1'));
+      h.advance(100);
+
+      const done = await publisher.processNext('wallet-1');
+
+      expect(afterLanding?.status).toBe('validated');
+      expect(afterLanding?.broadcast).toBeUndefined();
+      expect(done).toMatchObject({ jobId, status: 'finalized', broadcast: { txHash: attemptHash(2) } });
+      expect(seen).toEqual({ attempts: 2, sent: [attemptHash(2)] });
+    });
+
     // The first record can also be overtaken by the write that takes it back, and land right after it.
     it('the record, before the job is read again: its hash is seen and asked for on chain', async () => {
       const land = failFirstRecord('late');
