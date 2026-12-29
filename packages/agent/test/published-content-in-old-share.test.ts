@@ -4,6 +4,7 @@ import {
   contextGraphDataUri,
   contextGraphLayerUri,
   contextGraphMetaUri,
+  contextGraphSubGraphUri,
   contextGraphWorkspaceMetaGraphUri,
   createOperationContext,
 } from '@origintrail-official/dkg-core';
@@ -261,6 +262,42 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(target)).resolves.toBe('already-confirmed');
   });
 
+  it.each([UAL, 'urn:token'])('requires entity-only members and accepts dual links from %s', async subject => {
+    const graph = contextGraphMetaUri(CG);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      ...(subject === UAL ? [] : [{ subject, predicate: DKG + 'partOf', object: UAL, graph }]),
+      { subject, predicate: DKG + 'entity', object: ROWS[0]!.subject, graph },
+      { subject, predicate: DKG + 'rootEntity', object: ROWS[0]!.subject, graph },
+      { subject, predicate: DKG + 'entity', object: ROWS[1]!.subject, graph },
+    ]);
+    const target = handler();
+    await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    await expect(classify(target)).resolves.toEqual({ kind: 'none' });
+    await expect(reconcile(target)).resolves.toBe('no-swm');
+    await insert(contextGraphDataUri(CG), ROWS.slice(1, 2));
+    await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+  });
+
+  it('requires a named asset in its own subgraph even when other graphs contain every root', async () => {
+    await listInOlderLayout();
+    await insert(contextGraphDataUri(CG), ROWS);
+    await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS);
+    await insert(contextGraphSubGraphUri(CG, 'other'), ROWS);
+    const target = handler();
+    const input = { ...asset, subGraphName: 'requested' };
+    const classifyNamed = () => target.classifyChainReconcileLocalCandidate(input, createOperationContext('system'));
+    const reconcileNamed = () => target.handleChainReconciledKC({
+      ...input, merkleRoot: chain.root, publisherAddress: AUTHOR, versionBlock: 123,
+    }, createOperationContext('system'));
+    await expect(classifyNamed()).resolves.toEqual({ kind: 'none' });
+    await expect(reconcileNamed()).resolves.toBe('no-swm');
+    await insert(contextGraphSubGraphUri(CG, input.subGraphName), ROWS);
+    await expect(classifyNamed()).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    await expect(reconcileNamed()).resolves.toBe('already-confirmed');
+  });
+
   it('does not settle a mixed layout on token roots alone', async () => {
     await listInOlderLayout();
     await insert(contextGraphDataUri(CG), ROWS.slice(1));
@@ -268,7 +305,7 @@ describe('a published asset held only as an old share', () => {
     await expect(reconcile(handler())).resolves.toBe('no-swm');
   });
 
-  it.each([true, false])('checks 1,025 roots in pages and still tries a matching share (complete=%s)', async complete => {
+  it.each([true, false])('checks all 1,025 roots and still tries a matching share (complete=%s)', async complete => {
     const rows = Array.from({ length: 1_025 }, (_, i) => ({ ...ROWS[0]!, subject: 'urn:entity:' + String(i).padStart(4, '0') }));
     const graph = contextGraphMetaUri(CG);
     await store.insert([
