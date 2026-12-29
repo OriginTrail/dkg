@@ -143,7 +143,9 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
    * own ones wait for the lock, and one by hand is known from its first moment.
    *
    * A request is kept under the id it was made with, the graph's name or its hash, and a name has both. A hash alone
-   * doesn't tell the name, nor whether another agent has asked by it, so there the answer is no.
+   * doesn't tell the name, nor whether another agent has asked by it, so there the answer is no. An earlier version kept
+   * the hash as it was typed. Most often that is with capitals, and the node repeats such a request only under the
+   * spelling of its subscription. Each spelling also finds what this version keeps under the hash.
    */
   async leaveAsOnlyJoinRequester(
     this: DKGAgent, contextGraphId: string, agentAddress: string | undefined, options: { readonly keepSubscription?: true } = {},
@@ -151,7 +153,8 @@ export class RequesterJoinIntentMethods extends DKGAgentBase {
     const wireId = this.wireIdOfGraph(contextGraphId);
     if (wireId === undefined || contextGraphId.toLowerCase() === wireId || this.mayMissLocalAgents) return false;
     const leave = await withRequesterJoinGraphLock(this, wireId, async () => {
-      const onRecord = await Promise.all([contextGraphId, wireId].map((id) => this.readRequesterJoinRequestSummaries(id)))
+      const spellings = [`0x${wireId.slice(2).toUpperCase()}`, ...[...this.subscribedContextGraphs.keys()].filter((id) => id.toLowerCase() === wireId)];
+      const onRecord = await Promise.all([contextGraphId, ...new Set(spellings)].map((id) => this.readRequesterJoinRequestSummaries(id)))
         .catch(() => undefined);
       if (onRecord === undefined) return undefined;
       // Nothing is waited for from here until the leave counts.

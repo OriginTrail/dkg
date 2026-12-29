@@ -125,6 +125,7 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
       if (isLook) await mayGoOn;
       return found;
     });
+    const changes = vi.spyOn(member.agent, 'storeGraphLeft');
     const unsubscribed = callContextGraphRoute(member.agent, 'unsubscribe', { contextGraphId: reference === 'hash' ? hash : contextGraphId }, {
       by: member.address as `0x${string}`,
     });
@@ -135,6 +136,8 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     expect((await unsubscribed).status).toBe(200);
     expect(await request).toEqual({ delivered: 1, errors: [] });
     await queuedWrites(member.agent);
+    // Not even for a moment: the second request would hide it.
+    expect(changes.mock.calls.map(([, left]) => left)).toEqual([false]);
     taken.mockRestore();
 
     member = await restartNode(member, chain, saved);
@@ -219,6 +222,8 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
       .toMatchObject({ status: 200, body: { unsubscribed: contextGraphId, subscribed: false } });
 
     member = await restartNode(member, chain, saved);
+    const kept = (await joinState(member.agent, capitals, member.address))!;
+    expect((await member.agent.readGraphWish(capitals)).hasLeft(kept), 'so the node goes on repeating it').toBe(false);
     expect(await member.agent.decideRequesterJoinRequest(capitals, member.address, generation, 'approved', curatorPeer)).toMatchObject({ kind: 'approved' });
   }, 60_000);
 

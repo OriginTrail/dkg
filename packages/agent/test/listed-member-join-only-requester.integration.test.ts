@@ -8,7 +8,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from '../src/index.js';
 import {
-  encoded, messengerOf, queuedWrites, restartNode, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach, unconditionally,
+  encoded, messengerOf, queuedWrites, restartNode, savedRows, sharedChain, sleep, startAutomatic, startNode, stopNodesAfterEach,
+  storeAsEarlierVersion, unconditionally,
 } from './_helpers/listed-member-nodes.js';
 
 stopNodesAfterEach();
@@ -88,6 +89,25 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
 
     expect(await agent.leaveAsOnlyJoinRequester(name, own, { keepSubscription: true })).toBe(true);
     expect([isSubscribed(agent, name), agent.knownGraphLeft(name)]).toEqual([true, true]);
+  }, 60_000);
+
+  it.each([
+    ['with capitals', false], ['with capitals', true], ['with some capitals', true],
+  ])('sees a request that an earlier version stored by the hash %s (subscribed by it: %s)', async (_, subscribed) => {
+    const { agent, own, other, graph } = await twoAgents();
+    const { name, hash, capitals } = graph();
+    const typed = _ === 'with capitals' ? capitals : `${capitals.slice(0, 34)}${hash.slice(34)}`;
+    if (subscribed) agent.subscribeToContextGraph(typed);
+    await agent.setRequesterJoinRequestPending(name, own, generation(1), 'curator');
+    await storeAsEarlierVersion(agent, typed, other, 'pending', generation(2));
+    expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(false);
+    expect(agent.knownGraphLeft(name)).not.toBe(true);
+
+    // Its own is no reason against it.
+    const alone = graph();
+    if (subscribed) agent.subscribeToContextGraph(alone.capitals);
+    await storeAsEarlierVersion(agent, alone.capitals, own, 'pending', generation(3));
+    expect(await agent.leaveAsOnlyJoinRequester(alone.name, own)).toBe(true);
   }, 60_000);
 
   it('leaves a request alone of an agent that the node could not load', async () => {
