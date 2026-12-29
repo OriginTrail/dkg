@@ -147,6 +147,7 @@ export default defineConfig({
       "test/swm-pull-knowledge-asset-share.test.ts",
       "test/swm-change-notice.test.ts",
       "test/share-author-claims.test.ts",
+      "test/share-statement-signer.test.ts",
       "test/swm-change-notice-wiring.test.ts",
       "test/core-hosted-sub-graph-share.test.ts",
       "test/restart-curator-reconnect.test.ts",

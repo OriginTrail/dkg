@@ -27,6 +27,7 @@ import {
   toHex,
 } from './metadata.js';
 import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
+import { shareStatementRows } from './share-author-statement.js';
 import { WorkspaceSnapshotIntegrityError } from './workspace-snapshot-error.js';
 import { workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import {
@@ -917,6 +918,7 @@ type StoreKnowledgeAssetOperationPublicQuadsParams = {
   agentAddress?: string; claimedAgentAddress?: string;
   subGraphName?: string;
   timestamp?: Date;
+  authorStatement?: Uint8Array;
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
 };
 
@@ -972,12 +974,10 @@ export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKn
     },
     workspaceMetaGraph,
   );
-  metadata.push({
-    subject: operationSubject,
-    predicate: `${DKG}publicQuadsDigest`,
-    object: lit(digest),
-    graph: workspaceMetaGraph,
-  });
+  metadata.push(
+    { subject: operationSubject, predicate: `${DKG}publicQuadsDigest`, object: lit(digest), graph: workspaceMetaGraph },
+    ...shareStatementRows(params.contextGraphId, params.shareOperationId, params.authorStatement, workspaceMetaGraph),
+  );
   if (snapshotGraph) {
     metadata.push({
       subject: operationSubject,

@@ -37,6 +37,8 @@ export type CommittedAssertionPromoteContext = Readonly<{
   promotedPrivateRoot: Uint8Array | undefined;
   privateTripleCount: number;
   operationIntent: PromoteOperationIntent;
+  /** The author's signature over the terms of this share, see `share-author-statement.ts`. */
+  authorStatement?: Uint8Array;
 }>;
 
 interface AssertionPromoteFinalizationHost {
@@ -58,7 +60,7 @@ export async function finalizeCommittedAssertionPromote(
   await runPromoteCommittedFinalization(async () => {
     const {
       contextGraphId, name, agentAddress, subGraphName, contentScope, graphUri,
-      swmGraphUri, swmQuads, promotedPrivateRoot, privateTripleCount, operationIntent,
+      swmGraphUri, swmQuads, promotedPrivateRoot, privateTripleCount, operationIntent, authorStatement,
     } = context;
     const promoteMetaGraph = contextGraphMetaUri(contextGraphId);
     const lifecycleSubject = assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName);
@@ -120,6 +122,7 @@ export async function finalizeCommittedAssertionPromote(
       agentAddress: contentScope.agentAddress,
       subGraphName,
       timestamp: operationTimestamp,
+      authorStatement,
       publicSnapshotStore: host.publicSnapshotStore,
     });
     // The originator does not receive its own GossipSub message, so it must

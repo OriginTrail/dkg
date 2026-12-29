@@ -1758,7 +1758,7 @@ export class SharedMemoryHandler {
           // An agent address, so that the name survives peer-key rotation (GH #748).
           agentAddress: author.agentAddress, claimedAgentAddress: author.claimedAgentAddress,
           subGraphName,
-          timestamp: operationTimestamp,
+          timestamp: operationTimestamp, authorStatement: request.authorStatement,
           publicSnapshotStore: this.publicSnapshotStore,
         });
         const proof = author.provenBySeal ? 'seal' : author.claimedAgentAddress && 'none';
