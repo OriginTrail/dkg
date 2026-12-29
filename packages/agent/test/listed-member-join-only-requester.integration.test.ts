@@ -22,12 +22,13 @@ stopNodesAfterEach();
 const generation = (digit: number) => `0x${String(digit).repeat(64)}`;
 
 /** A node with a second agent, and a new graph that it is subscribed to for each of `graph()`. */
-async function twoAgents() {
-  const { agent, address: own } = await startNode('Member', sharedChain());
+async function twoAgents(chain = sharedChain(), saved?: ReturnType<typeof savedRows>) {
+  const node = await startNode('Member', chain, saved);
+  const { agent, address: own } = node;
   const { agentAddress: other } = await agent.registerAgent('second', { framework: 'test' });
   let graphs = 0;
   return {
-    agent, own, other,
+    node, agent, own, other,
     graph: () => {
       const name = `0x${'5'.repeat(40)}/graph-${++graphs}`;
       agent.subscribeToContextGraph(name);
@@ -250,6 +251,15 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
     expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(true);
   }, 60_000);
 
+  it('does not count a request whose agent has no address in text', async () => {
+    const { agent, own, other, graph } = await twoAgents();
+    const { name } = graph();
+    await agent.setRequesterJoinRequestPending(name, own, generation(1), 'curator');
+    const delegation = { ...await agent.signJoinRequest(name, other), agentAddress: 1 as never };
+    await expect(agent.forwardJoinRequest(name, delegation, 'second', 'curator')).rejects.toThrow(TypeError);
+    expect(await agent.leaveAsOnlyJoinRequester(name, own)).toBe(true);
+  }, 60_000);
+
   it.each(['name', 'hash'] as const)('has left before the node sends a request by itself for another agent, by the %s, that comes while it looks', async (id) => {
     const { agent, own, other, graph } = await twoAgents();
     const ids = graph();
@@ -284,15 +294,21 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
     expect(send).toHaveBeenCalledOnce();
   }, 60_000);
 
-  it('does not keep a request of another agent waiting for the store', async () => {
-    const { agent, own, other, graph } = await twoAgents();
+  it('does not keep a request of another agent waiting for the store, which has it as the later one', async () => {
+    const chain = sharedChain();
+    const saved = savedRows();
+    const { node, agent, own, other, graph } = await twoAgents(chain, saved);
     const { name } = graph();
     await agent.setRequesterJoinRequestPending(name, own, generation(1), 'curator');
     const delegation = await agent.signJoinRequest(name, other);
     vi.spyOn(messengerOf(agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
     await queuedWrites(agent);
     const { promise: storeWorks, resolve: goOn } = Promise.withResolvers<void>();
-    const storing = vi.spyOn(agent, 'storeGraphLeft').mockImplementationOnce(() => storeWorks);
+    const store = agent.storeGraphLeft.bind(agent);
+    const storing = vi.spyOn(agent, 'storeGraphLeft').mockImplementationOnce(async (...args) => {
+      await storeWorks;
+      await store(...args);
+    });
     const left = agent.leaveAsOnlyJoinRequester(name, own);
     try {
       await vi.waitFor(() => expect(storing).toHaveBeenCalledOnce());
@@ -306,5 +322,12 @@ describe('an agent that leaves a graph as the only one that asks to join it', ()
     }
     expect(await left).toBe(true);
     expect(agent.knownGraphLeft(name), 'the other agent has asked since').toBe(false);
+    expect(storing.mock.calls.map(([, isLeft]) => isLeft)).toEqual([true, false]);
+
+    // Only the store tells after a restart, and the node still sends that request again.
+    const { requestGeneration } = (await agent.readRequesterJoinRequestState(name, other))!;
+    const { agent: restarted } = await restartNode(node, chain, saved);
+    expect(restarted.knownGraphLeft(name)).toBeUndefined();
+    expect(await startAutomatic(restarted, name, other, requestGeneration, 'curator')).toMatchObject({ kind: 'started' });
   }, 60_000);
 });

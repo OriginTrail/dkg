@@ -442,8 +442,9 @@ describe('the requests of a join the node does by itself, and the decisions on t
         ...(queued ? { source: 'join-request-outbox-response', reason: error ?? 'join request rejected' } : { source: 'join-rejected' }),
       }] : []);
       // An open one is sent again as it was.
+      sent.mockClear();
       expect(await send({ ok: true, status: 'pending' })).toEqual(isNamed ? { kind: 'decided', status: 'rejected' } : { kind: 'sent' });
-      if (!isNamed) expect(decoded(sent.mock.lastCall![2])).toMatchObject({ requestGeneration: asked.requestGeneration });
+      expect(sent.mock.calls.map(([, , payload]) => decoded(payload)['requestGeneration'])).toEqual(isNamed ? [] : [asked.requestGeneration]);
       sent.mockReset();
     }
   }, 60_000);

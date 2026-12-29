@@ -3160,8 +3160,8 @@ export class JoinRequestMethods extends DKGAgentBase {
         `Ask the curator to share an updated invite code.`,
       );
     }
+    const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress); // First: it throws for an address that is no text.
     const asking = this.userAsksForGraph(contextGraphId, delegation.agentAddress);
-    const key = requesterJoinStateKey(contextGraphId, delegation.agentAddress);
     const delivery = await withRequesterJoinForwardLock(this, key, async () => {
       // The state it replaces, and goes back to when it is refused, is never an approval that may not be stored.
       const start = await withJoinApprovalLock(this, key, async () => (options.reRequest === true ? undefined
