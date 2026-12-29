@@ -73,11 +73,20 @@ const tampered = new Uint8Array([42, 42, 42]);
 let server: Server;
 let baseUrl = '';
 let hits = 0;
+/** What the server does to the next requests instead of answering them. */
+let trouble: ('busy' | 'limited' | 'breaks off')[] = [];
 
 beforeAll(async () => {
   server = createServer((req, res) => {
     hits += 1;
-    if (req.url === '/ok') {
+    const now = trouble.shift();
+    if (now === 'breaks off') {
+      res.writeHead(200, { 'Content-Length': String(bytes.length) });
+      res.write(Buffer.from(bytes.slice(0, 3)), () => res.destroy());
+    } else if (now !== undefined) {
+      res.writeHead(now === 'busy' ? 502 : 429);
+      res.end();
+    } else if (req.url === '/ok') {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
       res.end(Buffer.from(bytes));
     } else if (req.url === '/tampered') {
@@ -171,11 +180,53 @@ describe('resolveOxigraphBinary (real server + real filesystem)', () => {
 
   it('throws on a REAL HTTP 404', async () => {
     const cacheDir = await freshCache();
+    const before = hits;
     try {
       await expect(
         resolveOxigraphBinary({ cacheDir, asset: assetFor('/missing', 'oxi-real-bin'), log: () => {} }),
       ).rejects.toThrow(/HTTP 404/);
+      expect(hits - before, 'a missing file is not asked for again').toBe(1);
     } finally {
+      await rm(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { answers: ['busy', 'breaks off'] as const },
+    { answers: ['limited'] as const },
+  ])('asks again when a download fails for the moment: $answers', async ({ answers }) => {
+    const cacheDir = await freshCache();
+    const before = hits;
+    const lines: string[] = [];
+    trouble = [...answers];
+    try {
+      const binary = await resolveOxigraphBinary({
+        cacheDir, asset: assetFor('/ok', 'oxi-real-bin'), log: (line) => { lines.push(line); }, retryPausesMs: [5, 10],
+      });
+      expect(new Uint8Array(await readFile(binary.path))).toEqual(bytes);
+      expect(hits - before).toBe(answers.length + 1);
+      expect(lines.filter((line) => line.includes('trying again'))).toHaveLength(answers.length);
+    } finally {
+      trouble = [];
+      await rm(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives up after three tries, and never takes longer than the timeout', async () => {
+    const cacheDir = await freshCache();
+    const failing = (more: { retryPausesMs: number[]; timeoutMs?: number }) => expect(
+      resolveOxigraphBinary({ cacheDir, asset: assetFor('/ok', 'oxi-real-bin'), log: () => {}, ...more }),
+    ).rejects.toThrow(/HTTP 502/);
+    trouble = Array.from({ length: 10 }, () => 'busy');
+    try {
+      await failing({ retryPausesMs: [5, 10] });
+      expect(trouble, 'three requests').toHaveLength(7);
+      const start = Date.now();
+      await failing({ retryPausesMs: [30_000], timeoutMs: 1_000 });
+      expect(Date.now() - start).toBeLessThan(10_000);
+      expect(trouble, 'one more request').toHaveLength(6);
+    } finally {
+      trouble = [];
       await rm(cacheDir, { recursive: true, force: true });
     }
   });
