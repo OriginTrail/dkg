@@ -133,6 +133,37 @@ describe('requireSubGraphRegistration', () => {
   });
 });
 
+describe('a sub-graph name that belongs to another context graph', () => {
+  it('is refused like an unregistered one, although it is registered, and the resolver is not asked', async () => {
+    const store = openStore();
+    await store.insert(registration());
+    const resolve = vi.fn<UnregisteredSubGraphResolver>();
+
+    await expect(requireSubGraphRegistration(store, CG, SUB_GRAPH, resolve, async () => false)).resolves.toBeUndefined();
+    const refusal = await requireSubGraphRegistration(store, CG, SUB_GRAPH, resolve, async () => true).catch((error: unknown) => error);
+    expect(refusal).toEqual(await requireSubGraphRegistration(openStore(), CG, SUB_GRAPH).catch((error: unknown) => error));
+    expect(refusal).toBeInstanceOf(SubGraphNotFoundError);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('takes no create, share or publish of the publisher', async () => {
+    const store = openStore();
+    await store.insert(registration());
+    const isForeignSubGraph = vi.fn(async () => true);
+    const publisher = new DKGPublisher({
+      store, chain: new MockChainAdapter(), eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(), isForeignSubGraph,
+    });
+    const quads = [{ subject: 'urn:test:foreign-name', predicate: 'http://schema.org/name', object: '"x"', graph: '' }];
+    const before = await store.countQuads();
+
+    await expect(publisher.assertionCreate(CG, 'draft', AUTHOR, SUB_GRAPH)).rejects.toBeInstanceOf(SubGraphNotFoundError);
+    await expect(publisher.writeToWorkspace(CG, quads, { publisherPeerId: 'peer', subGraphName: SUB_GRAPH })).rejects.toBeInstanceOf(SubGraphNotFoundError);
+    await expect(publisher.publish({ contextGraphId: CG, quads, subGraphName: SUB_GRAPH })).rejects.toBeInstanceOf(SubGraphNotFoundError);
+    expect(isForeignSubGraph).toHaveBeenCalledWith(CG, SUB_GRAPH);
+    await expect(store.countQuads()).resolves.toBe(before);
+  });
+});
+
 describe('DKGPublisher with a sub-graph resolver', () => {
   it('lets the first assertion write into a sub-graph its resolver finds', async () => {
     const store = openStore();

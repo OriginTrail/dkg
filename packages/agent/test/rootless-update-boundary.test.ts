@@ -859,6 +859,31 @@ describe('DKGAgent rootless update boundary', () => {
 
     expect(published).toEqual(Array(broadcasts).fill(contextGraphUpdateTopic(CG)));
   });
+
+  it('answers at once when the receipt was found early, and announces the update a second after that', async () => {
+    const store = new OxigraphStore();
+    await seedConfirmedRootlessHead(store);
+    const publicQuads = [q('urn:update:broadcast', 'urn:value', '"soon"')];
+    const { canonical, attestation } = await updateAttestation(publicQuads, []);
+    let foundAtMs = 0;
+    const agent = await makeAgentLike(store, async (kaId) => ({
+      kaId, ual: UAL, merkleRoot: attestation.expectedNewMerkleRoot, kaManifest: [], status: 'confirmed', publicQuads: canonical.publicQuads,
+      onChainResult: {
+        publisherAddress: CURRENT_OWNER, txHash: `0x${'12'.repeat(32)}`, blockNumber: 42, receiptFoundEarlyAtMs: foundAtMs = Date.now(),
+      },
+    }));
+    const published: Array<{ topic: string; afterMs: number }> = [];
+    const publish = async (topic: string) => { published.push({ topic, afterMs: Date.now() - foundAtMs }); };
+    agent.gossip = { publish };
+    const update = () => (PublishMethods.prototype as any).update.call(
+      agent, KA_ID, CG, publicQuads, [], { precomputedUpdateAttestation: attestation },
+    );
+    await expect(update()).resolves.toMatchObject({ status: 'confirmed' });
+    expect(published).toEqual([]);
+    await expect.poll(() => published.length, { timeout: 3_000 }).toBe(1);
+    expect(published[0]!.topic).toBe(contextGraphUpdateTopic(CG));
+    expect(published[0]!.afterMs).toBeGreaterThanOrEqual(995);
+  });
 });
 
 describe('GH#2958 update() refuses a seal that is not the next version with a typed, terminal error', () => {

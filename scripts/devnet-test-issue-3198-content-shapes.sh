@@ -384,6 +384,7 @@ for n in $UP_NODES; do
     case "$kind" in
       repair-failed-repeatedly) repeated=1; bad "author node$n logged catalog_repair_failed $count time(s), failing repeatedly; one of them: $sample" ;;
       repair-failed-recovered) note "author node$n logged catalog_repair_failed $count time(s) and recovered each time" ;;
+      share-left-out) bad "author node$n left a share out of its list (catalog_share_left_out, $count time(s)); first: $sample" ;;
       read-back-refused) refused=1; bad "$(store_label "$n") refused what it read back from its store $count time(s); first: $sample" ;;
     esac
   done <<EOF

@@ -1067,7 +1067,7 @@ export class DkgClient {
   }
 
   /**
-   * Node status: peer ID, connected peers, multiaddrs, wallet addresses.
+   * Node status: peer ID, connected peers, multiaddrs.
    * Wraps `GET /api/status` (the same endpoint the OpenClaw adapter calls
    * at `getFullStatus`).
    */
@@ -1099,7 +1099,8 @@ export class DkgClient {
    */
   async getWalletBalances(): Promise<{
     wallets: string[];
-    balances: Array<{ address: string; eth: string; trac: string; symbol: string }>;
+    /** `address` is null for a token other than the node operator's. */
+    balances: Array<{ address: string | null; eth: string; trac: string; symbol: string }>;
     chainId: string | null;
     rpcUrl: string | null;
     error?: string;

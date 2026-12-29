@@ -1,4 +1,6 @@
 import { KA_VM_RECOVERY_INCONSISTENT_CODE } from '@origintrail-official/dkg-core';
+import { localAgentRecord } from './node-held-author.js';
+import { keepsContextGraphId, mayStartContextGraph, namesSubGraphHere } from './context-graph-names.js';
 import { stampPublishedVersion, type PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
@@ -11,14 +13,16 @@ import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publi
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, whileVmPublishRuns, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
 import { clearSharedCopyAfterConfirmedUpdate, noteVersionBesideNewerContent, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { namedAccessOf, ualOfKnowledgeAssetId, type DirectUpdateRequest } from './late-direct-update.js';
+import { keepPrivatePartOfDraft } from './internal/draft-beside-update.js';
 import { NoDraftLeft, afterOpenPublish, numberOfSealedDraft, renumberSeal } from './internal/open-publish-wait.js';
+import { announceOnChainChange } from './announce-on-chain-change.js';
 import { closeDirectUpdate, publishKeepingTransactions, runQueuedPublish, settleBeforeDirectUpdate } from './late-publish-record.js';
 
 /**
@@ -50,7 +54,7 @@ import { DKGPublisher, computeFlatKCRootV10 as computeFlatKCRoot, computePrivate
 import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { join } from 'node:path';
-
+import { publishReachMessage } from './unscoped-publish-gossip.js';
 
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
 
@@ -1895,7 +1899,7 @@ export class PublishMethods extends DKGAgentBase {
     }
 
     onPhase?.('broadcast', 'start');
-    this.log.info(ctx, `Local publish complete, broadcasting to peers`);
+    this.log.info(ctx, publishReachMessage(contextGraphId, onChainId, result));
     await this.broadcastPublish(contextGraphId, result, ctx, {
       accessPolicy: opts?.accessPolicy,
       allowedPeers: opts?.allowedPeers,
@@ -2166,13 +2170,10 @@ export class PublishMethods extends DKGAgentBase {
     // that same-job retry validates. Direct updates still stage fresh content.
     const queuedOperation = opts?.[INTERNAL_QUEUED_UPDATE_OPERATION];
     if (!queuedOperation) {
-      const graphManager = new GraphManager(this.store);
-      const updatePrivateStore = new PrivateContentStore(this.store, graphManager);
+      const updatePrivateStore = new PrivateContentStore(this.store, new GraphManager(this.store));
+      if (isDirect) await keepPrivatePartOfDraft(this, updatePrivateStore, contextGraphId, updateScope, opts?.subGraphName, arrivedAtMs);
       await updatePrivateStore.replaceKnowledgeAssetPrivateTriples(
-        contextGraphId,
-        updateScope,
-        canonicalParts.privateQuads,
-        opts?.subGraphName,
+        contextGraphId, updateScope, canonicalParts.privateQuads, opts?.subGraphName,
       );
     }
     // Stage a direct update, or validate the existing queued snapshot, before
@@ -2321,6 +2322,7 @@ export class PublishMethods extends DKGAgentBase {
     // event, which refreshes their Verifiable Memory from the curator. The
     // graph's update topic carries public updates only.
     if (result.onChainResult && result.publicQuads && !isCuratedUpdate) {
+      const failed = (err: unknown) => this.log.warn(ctx, `Failed to broadcast KA update: ${err instanceof Error ? err.message : String(err)}`);
       try {
         const dataGraph = knowledgeAssetLayerGraphUri(
           contextGraphId,
@@ -2355,10 +2357,12 @@ export class PublishMethods extends DKGAgentBase {
           subGraphName: opts?.subGraphName,
         });
         const topic = contextGraphUpdateTopic(contextGraphId);
-        await this.gossip.publish(topic, message);
-        this.log.info(ctx, `Broadcast KA update for batchId=${kaId} on ${topic}`);
+        await announceOnChainChange(this, {
+          topic, encode: () => message, asset: updateScope.ual, onChain: result.onChainResult, failed,
+          sent: () => this.log.info(ctx, `Broadcast KA update for batchId=${kaId} on ${topic}`),
+        });
       } catch (err) {
-        this.log.warn(ctx, `Failed to broadcast KA update: ${err instanceof Error ? err.message : String(err)}`);
+        failed(err);
       }
     }
     onPhase?.('broadcast', 'end');
@@ -2390,6 +2394,7 @@ export class PublishMethods extends DKGAgentBase {
     const sgLabel = opts?.subGraphName ? ` (sub-graph: ${opts.subGraphName})` : '';
     this.log.info(ctx, `Sharing ${quads.length} quads to SWM for context graph ${contextGraphId}${sgLabel}${opts?.localOnly ? ' (local-only)' : ''}`);
     const shouldCreateImplicitContextGraph = await this.shouldCreateImplicitSharedMemoryContextGraph(contextGraphId);
+    if (shouldCreateImplicitContextGraph) await this.assertMayShareFirst(contextGraphId, opts?.callerAgentAddress);
     const gossipSigner = opts?.localOnly ? null : await this.resolveWorkspaceGossipSigningAgent(contextGraphId);
 
     // The gossip envelope is signed before the write commits, and the strict
@@ -2565,6 +2570,7 @@ export class PublishMethods extends DKGAgentBase {
     const sgLabel = opts?.subGraphName ? ` (sub-graph: ${opts.subGraphName})` : '';
     this.log.info(ctx, `CAS write: ${quads.length} quads, ${conditions.length} conditions for ${contextGraphId}${sgLabel}`);
     const shouldCreateImplicitContextGraph = await this.shouldCreateImplicitSharedMemoryContextGraph(contextGraphId);
+    if (shouldCreateImplicitContextGraph) await this.assertMayShareFirst(contextGraphId, opts?.callerAgentAddress);
     const gossipSigner = opts?.localOnly ? null : await this.resolveWorkspaceGossipSigningAgent(contextGraphId);
     // Signed (and curator-confirmed) before the commit — same seam as share()
     // (both flow through _shareImpl), after the conditions are checked.
@@ -2643,6 +2649,20 @@ export class PublishMethods extends DKGAgentBase {
     return true;
   }
 
+  /**
+   * Refuse a first share that would start a graph which is somebody else's to start. A share into
+   * `<address>/<name>` of another node may come before the graph is followed; the bare address, a
+   * longer id, and every id of an agent of this node are for that wallet and the operator.
+   */
+  async assertMayShareFirst(this: DKGAgent, contextGraphId: string, caller: string | undefined): Promise<void> {
+    const [address, ...names] = contextGraphId.split('/');
+    const isOwnersToStart = names.length !== 1 || localAgentRecord(this.localAgents, address!) !== undefined;
+    if ((isOwnersToStart && !keepsContextGraphId(this, contextGraphId) && !mayStartContextGraph(this, contextGraphId, caller))
+      || await namesSubGraphHere(this, contextGraphId)) {
+      throw new Error(`Context graph "${contextGraphId}" does not exist`);
+    }
+  }
+
   async ensureImplicitSharedMemoryContextGraph(this: DKGAgent,
     contextGraphId: string,
     opts: { callerAgentAddress?: string } = {},
@@ -2650,6 +2670,7 @@ export class PublishMethods extends DKGAgentBase {
     if (!(await this.shouldCreateImplicitSharedMemoryContextGraph(contextGraphId))) {
       return;
     }
+    await this.assertMayShareFirst(contextGraphId, opts.callerAgentAddress);
 
     const gm = new GraphManager(this.store);
     const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
@@ -2870,6 +2891,7 @@ export class PublishMethods extends DKGAgentBase {
       opts?.subGraphName,
     );
     if (opts?.onlyDraft && rawQuads.length === 0 && rawPrivateQuads.length === 0) throw new NoDraftLeft();
+    const isFromDraft = rawPrivateQuads.length > 0;
     if (
       rawPrivateQuads.length === 0
       && existingSeal?.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
@@ -2984,8 +3006,9 @@ export class PublishMethods extends DKGAgentBase {
       const canonicalGraph = await this.publisher.materializeCanonicalWorkingMemory(
         contextGraphId, ual, version, normalizedKnowledgeAssetQuads, opts?.subGraphName);
       await assertCurrent();
-      await privateStore.replaceKnowledgeAssetPrivateTriples(
-        contextGraphId, createGraphKnowledgeAssetScope(ual, version), normalizedPrivateKnowledgeAssetQuads, opts?.subGraphName);
+      const scope = createGraphKnowledgeAssetScope(ual, version);
+      if (isFromDraft || version !== existingSeal?.assertionVersion) await this.publisher['privateAccess'].forget({ contextGraphId, scope, subGraphName: opts?.subGraphName });
+      await privateStore.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, normalizedPrivateKnowledgeAssetQuads, opts?.subGraphName);
       if (persistFreshSeal) { await assertCurrent(); await persistFreshSeal(); }
       await stampFinalizedLifecycle(version, root); // Checks authority between its writes.
       await assertCurrent();
@@ -3799,10 +3822,12 @@ export class PublishMethods extends DKGAgentBase {
       // 'unregistered': no on-chain slot at all (a pure-local CG). Fall back to
       // the local allowlist-implies-private heuristic; absent that, keep the
       // long-standing plaintext-inline default for local-only workspaces.
+      // A failed read is no answer about it.
       try {
-        if (await this.isPrivateContextGraph(cgId)) return true;
-      } catch { /* fall through to the plaintext-inline default */ }
-      return false;
+        return await this.isPrivateContextGraph(cgId);
+      } catch {
+        return null;
+      }
     };
     const explicitRawTarget = explicitPolicyTargetContextGraphId !== undefined && /^\d+$/.test(targetCgId.trim());
     let sourceIsCurated: boolean | null;
@@ -4355,8 +4380,12 @@ export class PublishMethods extends DKGAgentBase {
   ): Promise<void> {
     // The queue job is the operation this recovery serves: every line it logs carries [from:<jobId>].
     const ctx = createOperationContext('publishFromSWM', input.job.jobId);
+    const { contextGraphId, name, agentAddress, subGraphName } = input.request;
     try {
-      await this._finalizeRecoveredQueuedKnowledgeAssetVmPublish(input, ctx);
+      // It tries only once for the lifecycle lock, so nothing may take that to record the version it confirms.
+      await whileVmPublishRuns(this.publisher,
+        assertionLifecycleWriteLockKey(contextGraphId, name, agentAddress ?? this.defaultAgentAddress ?? this.peerId, subGraphName),
+        () => this._finalizeRecoveredQueuedKnowledgeAssetVmPublish(input, ctx));
     } catch (error) {
       // One line when the reason appears or changes, then summaries: see the module.
       this.namedKaRecoveryPendingLog.deferred(input.request, error, (line) => this.log.warn(ctx, line));
@@ -5111,12 +5140,11 @@ export class PublishMethods extends DKGAgentBase {
       };
 
       const topic = contextGraphFinalizationTopic(contextGraphId);
-      try {
-        await this.gossip.publish(topic, encodeFinalizationMessage(msg));
-        this.log.info(ctx, `Broadcast finalization for ${result.ual} to ${topic}${broadcastCgId ? ` (contextGraph=${broadcastCgId})` : ''}${result.contextGraphError ? ' (ctx-graph registration failed, omitting targetContextGraphId)' : ''}`);
-      } catch {
-        this.log.warn(ctx, `No peers subscribed to ${topic} yet`);
-      }
+      await announceOnChainChange(this, {
+        topic, encode: () => encodeFinalizationMessage(msg), asset: result.ual, onChain: result.onChainResult,
+        sent: () => this.log.info(ctx, `Broadcast finalization for ${result.ual} to ${topic}${broadcastCgId ? ` (contextGraph=${broadcastCgId})` : ''}${result.contextGraphError ? ' (ctx-graph registration failed, omitting targetContextGraphId)' : ''}`),
+        failed: () => this.log.warn(ctx, `No peers subscribed to ${topic} yet`),
+      });
     }
 
     recordPublishOutcome(result.status, 'swm', publishStartedAt, chainId);

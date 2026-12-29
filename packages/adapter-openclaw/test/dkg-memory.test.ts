@@ -880,34 +880,34 @@ describe('DkgMemoryPlugin.register', () => {
     expect(api.registerMemoryCapability).toHaveBeenCalledTimes(1);
   });
 
-  it('DkgMemorySearchManager.search floors fractional maxResults into a valid SPARQL LIMIT (Codex B37)', async () => {
-    const querySpy = vi.spyOn(client, 'query').mockResolvedValue({
-      result: { bindings: [] },
-    });
+  const manyRows = () => vi.spyOn(client, 'query').mockResolvedValue({
+    result: {
+      bindings: Array.from({ length: 150 }, (_, i) => ({ uri: { value: `urn:m:${i}` }, text: { value: `alpha item ${i}` } })),
+    },
+  });
+
+  it('DkgMemorySearchManager.search floors fractional maxResults to a whole number of hits (B37)', async () => {
+    const querySpy = manyRows();
     const manager = new DkgMemorySearchManager({ client, resolver: makeResolver() });
 
-    await manager.search('alpha beta', { maxResults: 2.5 });
+    const hits = await manager.search('alpha beta', { maxResults: 2.5 });
 
     expect(querySpy).toHaveBeenCalled();
     const sparql = querySpy.mock.calls[0][0] as string;
-    expect(sparql).toMatch(/LIMIT \d+(\s|$)/);
-    expect(sparql).toContain('LIMIT 2');
-    expect(sparql).not.toContain('LIMIT 2.5');
+    // The layers hand over the same number of rows whatever was asked for.
+    expect(sparql).toMatch(/LIMIT 200(\s|$)/);
+    expect(hits).toHaveLength(2);
   });
 
   it('DkgMemorySearchManager.search clamps-then-floors extreme fractional inputs (Codex B37)', async () => {
-    const querySpy = vi.spyOn(client, 'query').mockResolvedValue({
-      result: { bindings: [] },
-    });
+    manyRows();
     const managerHi = new DkgMemorySearchManager({ client, resolver: makeResolver() });
-    await managerHi.search('alpha', { maxResults: 150.9 });
+    const hi = await managerHi.search('alpha', { maxResults: 150.9 });
     const managerLo = new DkgMemorySearchManager({ client, resolver: makeResolver() });
-    await managerLo.search('alpha', { maxResults: 0.4 });
+    const lo = await managerLo.search('alpha', { maxResults: 0.4 });
 
-    const sparqlHi = querySpy.mock.calls[0][0] as string;
-    const sparqlLo = querySpy.mock.calls[1][0] as string;
-    expect(sparqlHi).toContain('LIMIT 100');
-    expect(sparqlLo).toContain('LIMIT 1');
+    expect(hi).toHaveLength(100);
+    expect(lo).toHaveLength(1);
   });
 
   it('DkgMemorySearchManager.search strips the did:dkg:agent: prefix when the resolver returns a DID-form address (Codex B43)', async () => {
@@ -1259,7 +1259,7 @@ describe('DkgMemorySearchManager', () => {
       const logLine = searchFiredLogs[0][0] as string;
       expect(logLine).not.toContain('query=');
       // T74 — caller defaults to 'unknown' when not supplied; limit is the
-      // SPARQL LIMIT applied to each layer query.
+      // number of hits asked for.
       expect(logLine).toContain('caller=unknown');
       expect(logLine).toMatch(/limit=\d+/);
       expect(logLine).toContain('project=research-x');

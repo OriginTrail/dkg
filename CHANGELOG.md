@@ -9,6 +9,116 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - A node no longer warns of a failed transfer each time it has told another node
   that it does not have an asset. (#4563)
 
+## [10.2.8] - 2026-12-30
+
+Fixes and improvements after 10.2.7. Nothing changes on chain, so a node
+updates from 10.2.7 by restarting. If you use OpenClaw, restart it after the
+update. If you use the Hermes plugin, run `dkg hermes setup` once after the
+update.
+
+### Changed
+
+- A context graph you subscribe to gets its published assets much sooner. While
+  you wait for them, the node reads the chain with requests that would
+  otherwise go unused, asks for all assets of a download together, and its
+  first pass goes on when the graph's name is confirmed on chain. The request
+  limits stay the same.
+- A share into a private context graph that isn't registered on chain answers
+  much sooner, above all on a chain that makes several blocks a second. The
+  node still asks the chain every time whether the graph has been registered
+  meanwhile, now in two requests at the same time instead of several one after
+  the other. It also makes fewer chain requests in the background.
+- When a transaction isn't confirmed at the first look, the node looks again
+  after a quarter, a half and one second instead of two, on chains with fast
+  blocks. Nodes whose chain endpoints are a little behind now take over new
+  assets and public updates within about three seconds.
+- Each stored graph name now belongs to exactly one context graph, and every
+  read, write and signature follows that graph's policy. A context graph can
+  have an id inside another one's, such as `library/drafts` beside `library`,
+  as long as `library` has no sub-graph `drafts`. An agent with a token of its
+  own creates graphs under its own wallet address, or with an id that has no
+  address. The node operator can still prepare a private graph under another
+  wallet's address.
+- Memory search finds a stored fact by its name, also when the name stands
+  next to punctuation, as in a question that ends with `?`, and after earlier
+  questions worded like the new one. Matches are ranked by how rare their
+  words are, and each memory layer offers up to 200 of them. This covers
+  `memory_search` and the automatic recall in OpenClaw, `dkg_memory_search` in
+  the MCP server and `memory_search` in Hermes. A search can take longer on a
+  large store.
+- Every daemon route now states who may call it: node counters, replication
+  records and subscriptions answer the node operator, agents clear the publish
+  jobs they enqueued, and marketplace answers name the node's wallets to its
+  operator. A plugin lists the routes that agents may use in `routes`; without
+  it, the plugin answers the operator only.
+- Nodes on the embedded store stay usable with a million rows: large stores are
+  saved graph by graph and answer questions meanwhile, and a save with nothing
+  new is skipped. The log and `dkg status` say when a node uses this
+  store.
+- Shared-memory shares are recorded under the author that their signature or
+  seal proves. Names without a proof are shown as not proven, and an author can
+  continue an asset from any of their nodes.
+- Core nodes with a slow store rarely download graphs again that they already
+  hold: an unfinished check goes on where it stopped, and only missing or
+  changed assets are fetched. Copying older assets to where proofs read them
+  needs far less work from the store.
+
+### Fixed
+
+- A new asset reaches the nodes that follow its graph sooner, also when the
+  other nodes don't have it yet at the first question. For its first ten
+  minutes a node asks for it again after about 10, 20, 40, 80 and 160 seconds,
+  on its own timer. It no longer waits for the graph's next event, or for the
+  one-minute pause after a download that brought nothing. (#4559)
+- A new member of a private context graph asks the owner's node for new assets
+  from the start. Before, it could ask nodes that don't have them for up to
+  40 seconds after joining.
+- Publishing a new asset into a private context graph that is registered on
+  chain no longer holds up the node. For each such publish the node read
+  through its whole log of chain events; now it reads the events of that one
+  graph. With a large log it could answer nothing for seconds. (#4553)
+- A private context graph takes its number on chain from a registration that
+  its owner made or that the owner's node names, and its members go on sharing
+  meanwhile, also while that node is offline.
+- The private part of a shared draft can be requested before the draft is
+  published, also when the id of its context graph has a slash, as in
+  `0x…/name`. Before, the node refused every such request, even from a peer on
+  the allow list. `GET /api/access/open-private` also takes every `nextCursor`
+  it has given as `cursor`; before, it refused some. (#4557)
+- One damaged share no longer holds back the other shares of its author in
+  public graphs: they are listed and reach other nodes, and the log names the
+  share and what to do. Shares that together exceed 64 MiB in one graph wait
+  their turn and are listed by themselves once there is room.
+- Drafts and imported files are read by the agent that made them, and by the
+  readers of a context graph once they are shared or published. The node
+  operator reads all of them.
+- A queued publish no longer ends as failed when another transaction of the
+  same wallet, such as a storage proof, takes the number (nonce) that the TRAC
+  approval before the publish was about to use. The node tries the same job
+  again by itself. A job whose publish may have gone out stays held, as
+  before. (#4555)
+- The access settings of a share are the ones that its last call names, also
+  after an interrupted share or an update in between. A finalized draft keeps
+  its private part when the same asset is changed with `POST /api/update`:
+  share it afterwards, and it becomes the version after the update. While a
+  share job of that draft is unfinished, `POST /api/update` answers `503` and
+  can be repeated.
+- When another member's node, such as the curator's, publishes an asset that
+  you shared, your node now marks it as published, also when it learns of it
+  only from the chain. If you have reopened, discarded or shared the asset
+  again meanwhile, your content stays, and your next version is numbered after
+  the published one. Before, it could be numbered as the first version again.
+  (#4560)
+- A node answers sync, snapshot, artifact and remote query requests for a
+  context graph with that graph's own content. When it keeps two context graphs
+  whose ids share a prefix, each syncs and lists only its own, and the sync
+  completes.
+- In a registered context graph, nodes take over publishes only in the current
+  format, and updates only in the graph that the chain has for the
+  asset.
+- The chat hooks of the MCP package also run when the path in an assistant's
+  settings goes through a link, such as a linked checkout. (#4551)
+
 ## [10.2.7] - 2026-12-28
 
 Fixes and improvements after 10.2.6. Nothing changes on chain, so a node updates
@@ -9176,6 +9286,7 @@ Storage layout: no changes — KAV10's added `ReentrancyGuard` storage slot land
 - **T6: skip post-publish `dkg:trustLevel` stamps in KA leaf extraction** (`packages/random-sampling/src/kc-extractor.ts`, `packages/random-sampling/test/kc-extractor.test.ts`): the daemon stamps `dkg:trustLevel` (and the legacy `legacy:trustLevel`) onto KCs after publish to mark verification status. The off-chain prover's leaf extractor was hashing these post-publish triples into the proof leaves while the on-chain anchor was set at publish time and never saw them — causing leaf-count mismatch and `V10ProofLeafCountMismatchError` on every public-CG proof attempt. The extractor now filters both predicates via a `POST_PUBLISH_PREDICATES_TO_SKIP` set. Regression test pinned.
 - **T8: devnet publish + cli-invite scripts hardened** (`scripts/devnet-test-publish.sh`, `scripts/devnet-test-cli-invite.sh`, `scripts/_devnet-full-sweep.sh`): `devnet-test-publish.sh` rewritten to use the daemon's `dkg context-graph create` + `dkg context-graph register` CLI (was: hand-rolled HTTP calls with stale request shape). `devnet-test-cli-invite.sh` swapped hardcoded addresses for dynamic discovery, case-insensitive grep on member-status replies, timestamp-suffixed CG slugs for idempotency, corrected the API flow to `sign-join` then `request-join`, and raised polling timeouts. New `_devnet-full-sweep.sh` harness composes the whole suite and is the single command operators should run pre-release to verify a devnet cluster.
 - **prover: expanded `rs.tick.data-corrupted` diagnostics** (`packages/random-sampling/src/prover.ts`): on leaf-count mismatch the log now carries `expectedLeafCount`, `actualLeafCount`, `merkleRoot`, `ciphertextRoot`, and the offending KA id — enough signal to triage the next regression without re-running the sweep with `DEBUG=*`.
+
 ## [10.0.0-rc.9] - 2026-05-17
 
 **Universal Messenger substrate**: every short peer-to-peer DKG protocol (chat, skill request, query-remote, swm-sender-key, private-access, join-request, storage-ack, verify-proposal) now routes through a single reliability layer with at-least-once delivery, receiver-side dedup keyed by `messageId`, sender-side response cache (256 KiB inline; mark-only beyond), SQLite-persisted retry outbox surviving daemon restart, opportunistic flush on `connection:open`, DHT-walk-on-stall recovery, and per-protocol latency observability via `/api/slo`. Architecture in [`docs/messenger.md`](./docs/messenger.md); operator surfaces in [`docs/messenger-operator.md`](./docs/messenger-operator.md); migration recipe in [`docs/messenger-add-protocol.md`](./docs/messenger-add-protocol.md).

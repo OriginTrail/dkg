@@ -58,6 +58,9 @@ function makeMockChain(onChainMerkleRoot: Uint8Array): ChainAdapter {
     async getDKGKnowledgeAssetsAddress() {
       return KAS_ADDRESS;
     },
+    async getKAContextGraphId() {
+      return BigInt(CG_ON_CHAIN_ID);
+    },
   } as unknown as ChainAdapter;
 }
 
@@ -146,6 +149,9 @@ describe('UpdateHandler — GH #842 deterministic-UAL fallback (gossip receiver)
     const handler = new UpdateHandler(store, chain, new TypedEventBus(), {
       resolveOnChainCgId: async () => {
         resolverCalls++;
+        // The first answer confirms that the asset is in this graph. The later
+        // lookup, for the per-cgId partition only, is the one that fails.
+        if (resolverCalls === 1) return CG_ON_CHAIN_ID;
         throw new Error('simulated transient ontology/store error');
       },
     });
@@ -165,7 +171,7 @@ describe('UpdateHandler — GH #842 deterministic-UAL fallback (gossip receiver)
 
     await handler.handle(msg, '12D3KooWPeer');
 
-    expect(resolverCalls).toBe(1);
+    expect(resolverCalls).toBe(2);
 
     // The verified update is restated into the per-KA verifiable-memory graph
     // (rc.17 uniform layout) the original publish wrote — keyed by the

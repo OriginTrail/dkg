@@ -9,7 +9,7 @@ import { withheldGraphQueryDataset } from './withheld-graph-dataset.js';
 import { existsSync, renameSync } from 'node:fs';
 import { OxigraphSnapshotWriter } from './oxigraph-snapshot-writer.js';
 import { guardEngineForEmbeddedStore } from './oxigraph-engine-guard.js';
-import { loadOxigraphSnapshot, OxigraphSnapshotReadError } from './oxigraph-snapshot.js';
+import { loadOxigraphSnapshot, OxigraphSnapshotReadError, captureOxigraphSnapshot } from './oxigraph-snapshot.js';
 import { OxigraphStoreReadOnlyError, type OxigraphStoreOptions } from './oxigraph-read-only.js';
 import type {
   TripleStore,
@@ -124,7 +124,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     this.readOnly = options.readOnly === true;
     if (persistPath) {
       this.hydrateSync(persistPath);
-      if (!this.readOnly) this.snapshots = new OxigraphSnapshotWriter(persistPath, () => this.store.match(), options.flushDelayMs);
+      if (!this.readOnly) this.snapshots = new OxigraphSnapshotWriter(persistPath, (fd, letReadsIn) => captureOxigraphSnapshot(this.store, fd, letReadsIn), options.flushDelayMs);
     }
   }
 
@@ -188,9 +188,15 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     }
   }
 
+  /** Every write starts with waiting for this: a save has all rows of one moment, and lets only reads in. */
+  private get saveReading(): Promise<void> | undefined {
+    return this.snapshots?.whileReading;
+  }
+
   /** The native store for a write. A read-only store refuses before anything changes. */
   private get writable(): OxStore {
     if (this.readOnly) throw new OxigraphStoreReadOnlyError(this.persistPath);
+    this.snapshots?.changing();
     return this.store;
   }
 
@@ -199,6 +205,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async insert(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
+    while (this.saveReading) await this.saveReading;
     if (quads.length === 0) return;
     // Oversize parity with the Blazegraph adapter (OT-RFC-56 §4.6): Oxigraph
     // itself has no literal-size limit, which made oxigraph-backed nodes
@@ -232,6 +239,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async delete(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
+    while (this.saveReading) await this.saveReading;
     deleteQuads(() => this.writable, quads, options, toOxQuad);
     this.scheduleFlush();
     this.writeGen.recordWrite(withReadGraphs({
@@ -241,6 +249,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async deleteByPattern(pattern: Partial<DKGQuad>, options?: QueryOptions): Promise<number> {
+    while (this.saveReading) await this.saveReading;
     const terms = [
       pattern.subject ? oxigraph.namedNode(pattern.subject) : null,
       pattern.predicate ? oxigraph.namedNode(pattern.predicate) : null,
@@ -345,6 +354,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async dropGraph(graphUri: string, options?: QueryOptions): Promise<void> {
+    while (this.saveReading) await this.saveReading;
     const plan = statements.dropGraph(graphUri);
     this.writable.update(withReadGraphOperations(plan.update, options));
     this.scheduleFlush();
@@ -352,6 +362,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async replaceGraph(graphUri: string, quads: DKGQuad[], options?: QueryOptions): Promise<void> {
+    while (this.saveReading) await this.saveReading;
     const guarded = quads.filter(
       (q) => !(q.graph && SHARED_MEMORY_DATA_SEGMENT_RE.test(q.graph)),
     );
@@ -382,6 +393,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async replaceAssetGroup(assets: readonly AtomicAssetReplacement[], options?: QueryOptions): Promise<void> {
+    while (this.saveReading) await this.saveReading;
     const plan = buildAtomicAssetGroupUpdate(assets);
     statements.checkIris.replaceAssetGroup(assets);
     options?.signal?.throwIfAborted();
@@ -398,6 +410,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     metadataQuads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
+    while (this.saveReading) await this.saveReading;
     assertQuadLiteralsMutf8Safe([...graphQuads, ...metadataQuads], {
       maxBytes: JAVA_WRITE_UTF_MAX_BYTES,
       label: 'OxigraphStore.replaceGraphAndSubject',
@@ -432,6 +445,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async replaceSubject(graphUri: string, subject: string, quads: DKGQuad[], options?: QueryOptions): Promise<void> {
+    while (this.saveReading) await this.saveReading;
     const guarded = quads.filter(
       (q) => !(q.graph && SHARED_MEMORY_DATA_SEGMENT_RE.test(q.graph)),
     );
@@ -456,6 +470,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     graphUri: string, subject: string, replacementQuads: DKGQuad[], insertQuads: DKGQuad[],
     options?: TripleStoreQueryOptions,
   ): Promise<void> {
+    while (this.saveReading) await this.saveReading;
     throwIfAborted(options?.signal);
     const quads = [...replacementQuads, ...insertQuads];
     const guarded = quads.filter(q => !(q.graph && SHARED_MEMORY_DATA_SEGMENT_RE.test(q.graph)));
@@ -494,6 +509,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   private async executeRfc64AuthorCommitCasPlanV1(
     plan: Rfc64AuthorCommitCasUpdateV1, options?: QueryOptions,
   ): Promise<Rfc64AuthorCommitCasResultV1> {
+    while (this.saveReading) await this.saveReading;
     const guarded = plan.semanticQuads.filter(
       (quad) => !(quad.graph && SHARED_MEMORY_DATA_SEGMENT_RE.test(quad.graph)),
     );
@@ -540,6 +556,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async deleteBySubjectPrefix(graphUri: string, prefix: string, options?: QueryOptions): Promise<number> {
+    while (this.saveReading) await this.saveReading;
     const plan = statements.deleteBySubjectPrefix(graphUri, prefix);
     const update = withReadGraphOperations(plan.update, options);
     const removed = quadsRemoved(this.store, graphUri, options, () => this.writable.update(update));
@@ -554,6 +571,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
    * termToString→parseTerm round-trip). See {@link TripleStore.update}.
    */
   async update(sparql: string, options?: UpdateOptions): Promise<void> {
+    while (this.saveReading) await this.saveReading;
     // In-process oxigraph is never wrapped by a graph-set index, so the
     // `touchedGraphs` hint is inapplicable here — accepted for a uniform
     // update contract, ignored.

@@ -118,6 +118,8 @@ import {
   createEvmChainIndexRuntime,
   type EvmChainIndexContract,
 } from './evm-chain-index-runtime.js';
+import { BlockTimeEstimator, earlyReceiptLookupsMs } from './receipt-poll-cadence.js';
+import { receiptFoundEarly } from './receipt-wait.js';
 import { EvmChainIndexRuntimeOwner } from './evm-chain-index-runtime-owner.js';
 import { acquireEvmEventScanHorizonLease } from './evm-event-scan-horizon-lease.js';
 // The tick cadence resolver lives with the projection cache because `T` is ONE
@@ -630,6 +632,8 @@ export class EVMChainAdapterBase {
    */
   protected readonly contextGraphBoundedAuthorityReadsEnabled: boolean;
   protected readonly receiptFinality: EvmReceiptFinalityReader;
+  /** How fast the chain makes blocks, from the head reads this adapter makes anyway. */
+  private readonly blockTimes = new BlockTimeEstimator();
 
   protected readonly maxFeePerGasWei?: bigint;
 
@@ -1889,11 +1893,13 @@ export class EVMChainAdapterBase {
     txHash: string,
     label: string,
     recovery?: StuckTransactionRecovery, receiptTimeoutMs = this.receiptTimeoutMs,
+    earlyLookupsMs?: readonly number[],
   ): Promise<ethers.TransactionReceipt> {
     return waitForRecoverableTransactionReceipt({
       txHash,
       label,
       receiptTimeoutMs,
+      earlyLookupsMs,
       getReceipt: (hash, options) => this.getTransactionReceiptWithFailover(hash, options),
       isReceiptEligible: async (receipt, { deadlineMs }) => (
         await this.receiptFinality.read(receipt, { deadlineMs })
@@ -2127,8 +2133,12 @@ export class EVMChainAdapterBase {
       label: `V10 ${label}`,
       beforeBroadcast: onBeforeReplacementBroadcast,
     });
+    // Nothing else is sent after a publish or an update, so its answer may follow the block at once.
+    // An approval keeps the regular interval: the transaction it is for is prepared right after it.
+    const earlyLookupsMs = label === 'publish' || label === 'update'
+      ? earlyReceiptLookupsMs(this.blockTimes.blockTimeMs()) : undefined;
     const receipt = await this.unminedSpends.settledBy(signer.address, prepared.nonce,
-      this.waitForReceiptWithFailover(prepared.preBroadcastTxHash, `V10 ${label}`, recovery));
+      this.waitForReceiptWithFailover(prepared.preBroadcastTxHash, `V10 ${label}`, recovery, undefined, earlyLookupsMs));
     if (!receipt) onNullReceipt(prepared.preBroadcastTxHash);
     return receipt;
   }
@@ -4019,22 +4029,21 @@ export class EVMChainAdapterBase {
    * does on-chain (see ChainAdapter.hasContractCode for the full
    * rationale). Treats a JSON-RPC failure as "unknown" (returns
    * `false` so the EOA recovery path stays in effect) — safer to
-   * preserve the existing strict check than to silently accept a
-   * potentially-bad signature when the provider is flaky.
+   * preserve the existing strict check than to silently accept a potentially-bad
+   * signature when the provider is flaky. With `strict`, the failure is thrown.
    */
-  async hasContractCode(address: string): Promise<boolean> {
+  async hasContractCode(address: string, options: { strict?: boolean } = {}): Promise<boolean> {
     try {
       const code = await this.readProvider('hasContractCode getCode', (p) => p.getCode(address));
       return code !== undefined && code !== null && code !== '0x' && code.length > 2;
-    } catch {
+    } catch (error) {
+      if (options.strict) throw error;
       return false;
     }
   }
 
   async verifyContractSignature(
-    address: string,
-    digest: string,
-    signature: string,
+    address: string, digest: string, signature: string, options: { strict?: boolean } = {},
   ): Promise<boolean> {
     const wallet = new Contract(
       ethers.getAddress(address),
@@ -4050,7 +4059,8 @@ export class EVMChainAdapterBase {
         signature,
       );
       return magic.toLowerCase() === '0x1626ba7e';
-    } catch {
+    } catch (error) {
+      if (options.strict && isRetryableRpcError(error)) throw error;
       return false;
     }
   }
@@ -4357,6 +4367,7 @@ export class EVMChainAdapterBase {
       effectiveGasPrice: receipt.gasPrice ? BigInt(receipt.gasPrice) : undefined,
       gasCostWei: receipt.gasUsed && receipt.gasPrice ? BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice) : undefined,
       tokenAmount: params.tokenAmount,
+      ...receiptFoundEarly(receipt),
       ...(convictionCostCovered ? {
         convictionCostCovered,
         attributionInput: { signerWallet: txSigner.address, publisherNodeIdentityId: params.publisherNodeIdentityId, blockHash: receipt.blockHash },
@@ -4507,7 +4518,9 @@ export class EVMChainAdapterBase {
     // challenge block, and finalization reads. A lagging sticky backend would
     // make the head non-monotonic across calls (poller moving backwards / re-
     // scanning), so read canonical-order + preference-transparent.
-    return this.readTipProvider('getBlockNumber', (p) => p.getBlockNumber());
+    const head = await this.readTipProvider('getBlockNumber', (p) => p.getBlockNumber());
+    this.blockTimes.observeHead(head);
+    return head;
   }
 
   /** Borrow the ONE log's upper bound for a publisher event lane; see evm-event-scan-horizon-lease.ts. */
@@ -4877,6 +4890,7 @@ export class EVMChainAdapterBase {
           'assetStorage',
         ),
         readTipProvider: (label, read, opts) => this.readTipProvider(label, read, opts),
+        onHead: (blockNumber) => this.blockTimes.observeHead(blockNumber),
         ...(this.contextGraphAuthorityIndexReader === undefined
           ? {}
           : {

@@ -140,6 +140,8 @@ it.each(['before', 'during'])('defers a verified rebind when wire activation sta
   a.contextGraphSubscriptionRehydrationAccountedIds.add(wire);
   vi.spyOn(a, 'vmReconcileEnabled').mockReturnValue(true);
   vi.spyOn(a, 'readCoreHostedPublicCgAccessPolicy').mockResolvedValue(0);
+  // The new row's shared-memory topics have a check of their own that asks the chain, sooner or later.
+  vi.spyOn(a, 'reconcileSharedMemoryGossipSubscription').mockResolvedValue(undefined);
   const liveness = Promise.withResolvers<boolean>();
   const live = vi.spyOn(a, 'isCoreHostedGraphStillLive').mockReturnValue(liveness.promise);
   const lookup = vi.spyOn(a.chain, 'getContextGraphNameHash').mockResolvedValueOnce(wire)

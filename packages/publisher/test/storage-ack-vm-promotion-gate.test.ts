@@ -39,11 +39,12 @@ const KA_ID = (BigInt(AUTHOR) << 96n) | 7n;
 const PEER = { toString: () => 'publisher-peer' };
 const OK: StorageAckVmPromotionVerdict = { ok: true };
 
-function layerGraph(layer: MemoryLayer, version: number): string {
+function layerGraph(layer: MemoryLayer, version: number, subGraphName?: string): string {
   return knowledgeAssetLayerGraphUri(
     SWM_GRAPH_ID,
     layer,
     createGraphKnowledgeAssetScope(UAL, version),
+    subGraphName,
   );
 }
 
@@ -112,10 +113,10 @@ function harness(
 /** A graph-scoped public publish, inline (`value`) or from local SWM (`inline: false`). */
 function publishIntent(
   value: string,
-  options: { inline?: boolean; version?: number; graphScoped?: boolean; publisherPeerId?: string } = {},
+  options: { inline?: boolean; version?: number; graphScoped?: boolean; publisherPeerId?: string; subGraphName?: string } = {},
 ): { bytes: Uint8Array; quads: Quad[] } {
   const version = options.version ?? 1;
-  const quads = assetQuads(value, layerGraph(MemoryLayer.SharedWorkingMemory, version));
+  const quads = assetQuads(value, layerGraph(MemoryLayer.SharedWorkingMemory, version, options.subGraphName));
   const graphScoped = options.graphScoped ?? true;
   return {
     quads,
@@ -124,6 +125,7 @@ function publishIntent(
       contextGraphId: CG_ID,
       swmGraphId: SWM_GRAPH_ID,
       publisherPeerId: options.publisherPeerId ?? 'publisher-peer',
+      ...(options.subGraphName ? { subGraphName: options.subGraphName } : {}),
       publicByteSize: options.inline === false ? byteSizeFloor(quads) : wireNquads(quads).length,
       isPrivate: false,
       kaCount: 1,
@@ -148,7 +150,7 @@ function publishIntent(
 /** The default public update: graph-scoped, payload inline from the publisher's VM graph. */
 function updateIntent(
   value: string,
-  options: { version?: number; graphScoped?: boolean; inline?: boolean; publisherPeerId?: string } = {},
+  options: { version?: number; graphScoped?: boolean; inline?: boolean; publisherPeerId?: string; subGraphName?: string } = {},
 ): { bytes: Uint8Array; quads: Quad[] } {
   const version = options.version ?? 2;
   const graphScoped = options.graphScoped ?? true;
@@ -156,7 +158,7 @@ function updateIntent(
   const quads = assetQuads(
     value,
     graphScoped
-      ? layerGraph(inline ? MemoryLayer.VerifiableMemory : MemoryLayer.SharedWorkingMemory, version)
+      ? layerGraph(inline ? MemoryLayer.VerifiableMemory : MemoryLayer.SharedWorkingMemory, version, options.subGraphName)
       : `did:dkg:context-graph:${SWM_GRAPH_ID}/_shared_memory`,
   );
   return {
@@ -173,6 +175,7 @@ function updateIntent(
       burnTokenIds: [],
       newMerkleLeafCount: computeFlatKCMerkleLeafCountV10([...quads], []),
       publisherPeerId: options.publisherPeerId ?? 'publisher-peer',
+      ...(options.subGraphName ? { subGraphName: options.subGraphName } : {}),
       ...(inline ? { stagingQuads: wireNquads(quads) } : {}),
       ...(graphScoped
         ? {
@@ -830,6 +833,19 @@ describe('StorageACK VM-promotion finality gate', () => {
     expect(isStorageACKDecline(updated)).toBe(false);
     expect(local.map((request) => request.operation)).toEqual(['publish', 'update']);
     expect(local.every((request) => !('publisherPeerId' in request))).toBe(true);
+  });
+
+  it('tells the gate the sub-graph of a publish or update, and none for the graph itself', async () => {
+    const asked: Array<[string | undefined, string | undefined]> = [];
+    const h = harness(async (request) => {
+      asked.push([request.operation, request.subGraphName]);
+      return { ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED, message: 'not here' };
+    });
+    for (const options of [{ subGraphName: 'research' }, {}]) {
+      await h.handler.handler(publishIntent('v1', options).bytes, PEER);
+      await h.handler.updateHandler(updateIntent('v2', options).bytes, PEER);
+    }
+    expect(asked).toEqual([['publish', 'research'], ['update', 'research'], ['publish', undefined], ['update', undefined]]);
   });
 
   it('keeps the pre-gate behaviour for an embedding that wires no gate', async () => {

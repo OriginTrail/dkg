@@ -1,4 +1,7 @@
-import { validateSubGraphName } from '@origintrail-official/dkg-core';
+import {
+  addUnseenMemoryRows, compareMemoryRanks, MEMORY_SEARCH_CANDIDATES, MEMORY_SEARCH_SECOND_ROWS,
+  memoryRowRanker, memorySearchWords, type MemoryRowRank, validateSubGraphName,
+} from '@origintrail-official/dkg-core';
 /**
  * `dkg_memory_search` — trust-weighted, multi-tier, multi-CG-fan-out
  * recall over agent-context WM/SWM/VM (and the project CG's matching
@@ -244,27 +247,22 @@ export function registerMemorySearchTool(
         );
       }
 
-      // Tokenise into ≥2-char keywords; the daemon's SPARQL filter strips
-      // shorter tokens silently, so a 1-char query would look like "no
-      // hits". We reject explicitly above instead.
-      const keywords = trimmed.toLowerCase().split(/\s+/).filter((k) => k.length >= 2);
+      // Words of two characters or more; a 1-char query would look like "no
+      // hits", so it is rejected explicitly above instead.
+      const keywords = memorySearchWords(trimmed);
       if (keywords.length === 0) return ok(`No hits for "${trimmed}".`);
-
-      const filterClause = keywords
-        .map((k) => `CONTAINS(LCASE(STR(?text)), "${escapeSparqlLiteral(k)}")`)
-        .join(' || ');
 
       // Permissive shape: any subject with any literal of length ≥20
       // matching at least one keyword. The 20-char floor strips tiny
       // metadata literals (booleans, numeric enums, single-word labels).
-      // Source: `DkgMemoryPlugin.ts:237-243`.
-      const sparql = `SELECT ?uri ?pred ?text WHERE {
+      // Source: `DkgMemoryPlugin.ts`.
+      const recallSparql = (words: string[], rows: number): string => `SELECT ?uri ?pred ?text WHERE {
   ?uri ?pred ?text .
   FILTER(isLiteral(?text))
   FILTER(STRLEN(STR(?text)) >= 20)
-  FILTER(${filterClause})
+  FILTER(${words.map((k) => `CONTAINS(LCASE(STR(?text)), "${escapeSparqlLiteral(k)}")`).join(' || ')})
 }
-LIMIT ${cap}`;
+LIMIT ${rows}`;
 
       const scopes: Array<{ prefix: 'agent-context' | 'project'; contextGraphId: string; subGraphName?: string }> = [
         { prefix: 'agent-context', contextGraphId: AGENT_CONTEXT_GRAPH },
@@ -279,19 +277,22 @@ LIMIT ${cap}`;
       // surface the error to stderr (callers tail daemon logs anyway) and
       // continue with the surviving layers; the answer names those left out.
       // Mirrors the partial-success semantics in `DkgMemoryPlugin.ts:336-352`.
+      const ask = (plan: LayerPlan, sparql: string) =>
+        client
+          .query({
+            sparql,
+            contextGraphId: plan.contextGraphId,
+            ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
+            view: plan.view,
+            agentAddress,
+            // The other layers answer without it, and the answer names it as left out.
+            notReadyIsFinal: plan.view === 'shared-working-memory',
+          })
+          .then((r) => r.bindings ?? []);
       const settled = await Promise.all(
         plans.map((plan) =>
-          client
-            .query({
-              sparql,
-              contextGraphId: plan.contextGraphId,
-              ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
-              view: plan.view,
-              agentAddress,
-              // The other layers answer without it, and the answer names it as left out.
-              notReadyIsFinal: plan.view === 'shared-working-memory',
-            })
-            .then((r) => ({ plan, bindings: r.bindings ?? [], succeeded: true, notReady: false, error: '' }))
+          ask(plan, recallSparql(keywords, MEMORY_SEARCH_CANDIDATES))
+            .then((bindings) => ({ plan, bindings, succeeded: true, notReady: false, error: '' }))
             .catch((err) => {
               process.stderr.write(
                 `[dkg-mcp] memory-search ${plan.layer} failed (cg=${plan.contextGraphId}, view=${plan.view}): ${formatError(err)}\n`,
@@ -303,11 +304,17 @@ LIMIT ${cap}`;
 
       if (!settled.some(result => result.succeeded)) return errResult(`All memory query layers failed; recall is unavailable. ${settled[0].plan.layer}: ${settled[0].error}`);
 
+      // Words no row had are asked for once more.
+      const rowText = (binding: Record<string, unknown>): string => bindingValue(binding.text as never) ?? '';
+      await addUnseenMemoryRows(keywords, settled, rowText, (layer, unseen) =>
+        ask(layer.plan, recallSparql(unseen, MEMORY_SEARCH_SECOND_ROWS)));
+
       // Dedup by (contextGraphId, uri-or-text-hash). Keep the highest-
-      // trust hit; tie-break on raw score. Source: `DkgMemoryPlugin.ts:381-433`.
+      // trust hit; then the higher rank. Source: `DkgMemoryPlugin.ts`.
       interface RankedHit extends Hit {
-        rank: number;
+        order: MemoryRowRank;
       }
+      const rankRow = memoryRowRanker(keywords, settled.flatMap((s) => s.bindings.map(rowText)));
       const best = new Map<string, RankedHit>();
       for (const { plan, bindings } of settled) {
         for (const binding of bindings) {
@@ -320,7 +327,6 @@ LIMIT ${cap}`;
           const rawScore = computeKeywordOverlap(text, keywords);
           if (rawScore <= 0) continue;
           const weight = TRUST_WEIGHT[plan.layer];
-          const weighted = rawScore * weight;
           const key = `${plan.contextGraphId}::${uri || hashString(text)}`;
           // Synthetic `path` mirrors the adapter shape
           // `dkg://${cg}/${layer}/${hash}` (`DkgMemoryPlugin.ts:410`)
@@ -335,7 +341,7 @@ LIMIT ${cap}`;
             entityUri: uri,
             snippet: truncate(text, 500),
             path,
-            rank: weighted,
+            order: rankRow(text, weight),
           };
           const existing = best.get(key);
           if (!existing) {
@@ -346,15 +352,15 @@ LIMIT ${cap}`;
           const candidateTrust = TRUST_ORDER[candidate.layer];
           if (
             candidateTrust > existingTrust ||
-            (candidateTrust === existingTrust && candidate.score > existing.score)
+            (candidateTrust === existingTrust && compareMemoryRanks(candidate.order, existing.order) < 0)
           ) {
             best.set(key, candidate);
           }
         }
       }
 
-      const ranked = Array.from(best.values()).sort((a, b) => b.rank - a.rank);
-      const top: Hit[] = ranked.slice(0, cap).map(({ rank: _rank, ...rest }) => rest);
+      const ranked = Array.from(best.values()).sort((a, b) => compareMemoryRanks(a.order, b.order));
+      const top: Hit[] = ranked.slice(0, cap).map(({ order: _order, ...rest }) => rest);
 
       const totalRaw = settled.reduce((n, s) => n + s.bindings.length, 0);
       const answered = settled.filter((s) => s.succeeded);

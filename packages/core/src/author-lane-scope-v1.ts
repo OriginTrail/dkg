@@ -12,6 +12,7 @@ import {
   assertNetworkIdV1,
   type NetworkIdV1,
 } from './sync-wire-identifiers.js';
+import { isStoredNameWord } from './context-graph-name-owner.js';
 import { assertExactKeys, isPlainRecord } from './sync-wire-objects.js';
 
 declare const CONTEXT_GRAPH_ID_V1_BRAND: unique symbol;
@@ -34,7 +35,6 @@ const AUTHOR_LANE_IDENTIFIER_ASCII_FORBIDDEN = new Set([
   '`',
   '\\',
 ]);
-const RESERVED_SUBGRAPH_NAMES = new Set(['context', 'assertion', 'draft']);
 const UTF8 = new TextEncoder();
 
 export interface CatalogLaneV1 {
@@ -101,7 +101,7 @@ export function assertAuthorLaneSubGraphNameV1(
   if (identifier.startsWith('_')) {
     fail('author-lane-identifier', `${label} must not start with underscore`);
   }
-  if (RESERVED_SUBGRAPH_NAMES.has(identifier)) {
+  if (isStoredNameWord(identifier)) {
     fail('author-lane-identifier', `${label} is a reserved subgraph name`);
   }
 }

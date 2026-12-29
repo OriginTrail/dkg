@@ -2,7 +2,8 @@ import { createEncodedResponseLease } from './encoded-response-lease.js';
 import type { PreparedContentCache } from './prepared-content-cache.js';
 import { EXACT_EXPORT_METADATA_OPERATION, EXACT_EXPORT_PAYLOAD_OPERATION,
   retryExactMetadataAdmission, retryExactPayloadAdmission, type ExactExportReadPriority } from './exact-metadata-admission.js';
-import { assertSafeIri, compareCodePoint } from '@origintrail-official/dkg-core';
+import { assertSafeIri, compareCodePoint, type KeepsContextGraphId } from '@origintrail-official/dkg-core';
+import { ownsStoredGraph } from '../owned-graphs.js';
 import {
   StoreResponseTooLargeError,
   ExactGraphReadError,
@@ -192,6 +193,8 @@ function compareRows(a: SyncRow, b: SyncRow): number {
 export function createBoundedExactAssetExportCache(params: {
   readonly store: TripleStore;
   readonly budget: SyncResponderSnapshotBudget;
+  /** An asset whose graph another kept context graph owns has no export here. */
+  readonly keepsContextGraphId?: KeepsContextGraphId;
   readonly ttlMs?: number;
   readonly maxEntries?: number;
   /** Test/operator construction may shrink, never raise, encoded retention. */
@@ -327,6 +330,9 @@ export function createBoundedExactAssetExportCache(params: {
         throw new ExactBatchAssetMissingError();
       }
       throw invalid();
+    }
+    if (!ownsStoredGraph(request.contextGraphId, parsed.envelope.assertionGraph, params.keepsContextGraphId)) {
+      throw expected === undefined ? new ExactBatchAssetMissingError() : changed();
     }
     if (metadata.accessPolicy !== 'public') {
       if (metadata.accessPolicy !== 'absent' || parsed.envelope.privateTripleCount !== 0

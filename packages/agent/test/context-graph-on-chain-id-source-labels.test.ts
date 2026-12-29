@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
 import { SlotFactsIndex } from '../src/context-graph-claim-proof.js';
 import { contextGraphNameCommitmentOf } from '../src/context-graph-name-candidate.js';
 import { ContextGraphRegistryMethods } from '../src/dkg-agent-cg-registry.js';
@@ -18,6 +19,7 @@ function fixture() {
     // The chain proves slot 7 for 'research', so the fallback reads the store.
     onChainContextGraphFacts: new SlotFactsIndex().set('7', { nameHash: contextGraphNameCommitmentOf('research') }),
     isWireIdKeyedSubscription: () => false,
+    contextGraphBindingState: new ContextGraphBindingState(),
   };
   agent.provenOnChainIdsFor = (contextGraphId: string) =>
     ContextGraphRegistryMethods.prototype.provenOnChainIdsFor.call(agent, contextGraphId);

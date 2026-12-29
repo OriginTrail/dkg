@@ -564,11 +564,15 @@ When the daemon is running, it exposes a local HTTP API (default: `http://localh
 - `POST /api/query`, `POST /api/query-remote` — SPARQL querying
 - `POST /api/endorse`, `POST /api/verify`, `POST /api/update` — Verifiable Memory trust operations
 - `GET /api/peers`, `GET /api/connections`, `GET /api/agents` — network introspection
-- `GET /api/wallets/balances`, `GET /api/chain/rpc-health` — wallet and chain health
+- `GET /api/wallets/balances`, `GET /api/chain/rpc-health` — wallet and chain health (with the node-admin token also the wallet addresses, and the scheme and host of the RPC endpoint)
+- `GET /api/operations`, `GET /api/failed-operations`, `GET /api/error-hotspots`, `GET /api/query-history`, `/api/saved-queries` — operation and query records (node-admin token)
+- `GET /api/slo`, `GET /api/replication/{per-cg,timeline,cursors,events}` — delivery counters and replication records (node-admin token)
 - `GET /api/diagnostics/backpressure` — node-admin scheduler pressure snapshot
 - `POST /api/diagnostics/cpu-profile` — node-admin CPU profile of the daemon's main thread, written to `<DKG home>/diagnostics` ([Troubleshooting](../../docs/use-dkg/troubleshooting.md#slow-or-stalled-node-record-a-cpu-profile))
 - `POST /api/knowledge-assets/{name}/swm/share-async`, `GET /api/knowledge-assets/swm/share-jobs`, `GET /api/publisher/jobs`, `GET /api/publisher/stats` — async share and publish queues (client contract: [Async Share and Publish Jobs](../../docs/build/async-jobs.md); paging: [Listing async jobs](../../docs/references/api.md#listing-async-jobs))
 - `GET /api/events` — Server-Sent Events stream for real-time notifications
+
+Who may call a route is in one table, `src/daemon/route-access.ts`. A new route needs a row there: without one it answers only the node operator. A [route plugin](#route-plugins) declares its own rows.
 
 `GET /api/info` retains its legacy `chain.rpcUrl`, `chain.rpcUrls`, and
 `chain.hubAddress` keys for response-shape compatibility. RPC endpoint values
@@ -765,6 +769,7 @@ import type { RoutePlugin } from '@origintrail-official/dkg/daemon/plugin-api';
 
 export const plugin: RoutePlugin = {
   name: 'my-fork-routes',
+  routes: [{ methods: 'GET', path: '/my-fork/hello', access: 'token' }],
   async handle(ctx) {
     if (ctx.url.pathname === '/my-fork/hello') {
       ctx.res.statusCode = 200;
@@ -773,6 +778,23 @@ export const plugin: RoutePlugin = {
   },
 };
 ```
+
+`routes` lists what callers other than the node operator may use. For an
+agent-scoped token `handle` is called on these routes alone, and any other path
+is answered with `404`. **A plugin without `routes` answers the node operator
+only**, and the daemon's log says so at startup
+(`route-plugin-operator-only`). Each row has `methods` (one, or several with a
+space between them), a `path` (`:name` for one segment, a `*` at the end for one
+or more) and `access`:
+
+- `token`: any accepted token;
+- `graphRead`: the handler answers for the graphs its caller may read, for
+  example by passing the caller's address to `ctx.agent.query`;
+- `owner`: the handler acts for the owner of what the request is about.
+
+The row lets the request in; the handler makes the finer decision, from
+`ctx.requestIdentity.principal`. A plugin written for an earlier release needs
+its `routes` before agents can use it again.
 
 Plugins are wired into the daemon via `~/.dkg/config.json`:
 

@@ -35,6 +35,8 @@ export interface LegacyPendingTransactionClearOverride {
 }
 
 export interface TargetedLiftJobClearOptions {
+  /** The agent that asks: it clears the jobs it admitted. The node operator asks without one, for every job. */
+  readonly callerAgentAddress?: string;
   readonly pendingTransactionOverride?:
     | PendingTransactionClearOverride
     | LegacyPendingTransactionClearOverride;

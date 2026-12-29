@@ -89,6 +89,13 @@ export interface QueryHandlerDeps {
    * the requester can retry instead of results.
    */
   servingWithheld?: (contextGraphId: string) => boolean;
+  /**
+   * The context graph whose access policy answers for an id that has no
+   * `queryAccess.contextGraphs` entry of its own: a sub-graph is read under
+   * the rules of the graph that owns its name. `null` when the id names a part
+   * of a graph that is not queryable by itself. Omitted: every id stands for itself.
+   */
+  policyContextGraphId?: (contextGraphId: string) => Promise<string | null>;
 }
 
 export class QueryHandler {
@@ -155,7 +162,9 @@ export class QueryHandler {
     if (rateResult) return { ...rateResult, operationId: opId };
 
     // Access policy check
-    const accessResult = await this.checkAccess(request.lookupType, contextGraphId, peerId);
+    const policyId = contextGraphId && request.lookupType !== 'ENTITY_BY_UAL'
+      ? await this.policyContextGraphId(contextGraphId) : contextGraphId;
+    const accessResult = await this.checkAccess(request.lookupType, contextGraphId, policyId, peerId);
     if (accessResult) return { ...accessResult, operationId: opId };
 
     // Dispatch to lookup handler
@@ -166,7 +175,7 @@ export class QueryHandler {
       await this.deps.assertReadEvidence?.(evidenceScope);
       const limit = Math.min(request.limit ?? DEFAULT_LIMIT, MAX_LIMIT);
       const timeout = Math.min(request.timeout ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
-      const contextGraphPolicy = this.contextGraphPolicy(contextGraphId);
+      const contextGraphPolicy = this.contextGraphPolicy(policyId ?? undefined);
 
       let response: QueryNonBusyResponse;
 
@@ -218,6 +227,7 @@ export class QueryHandler {
   private async checkAccess(
     lookupType: LookupType,
     contextGraphId: string | undefined,
+    policyId: string | null | undefined,
     peerId: string,
   ): Promise<QueryNonBusyResponse | null> {
     const defaultPolicy = this.config.defaultPolicy ?? 'deny';
@@ -236,7 +246,14 @@ export class QueryHandler {
       return null;
     }
 
-    return this.checkContextGraphAccess(lookupType, contextGraphId!, peerId);
+    // A denial names the id the requester sent, never the graph that owns it.
+    return this.checkContextGraphAccess(lookupType, policyId, peerId, { kind: 'Context graph', id: contextGraphId! });
+  }
+
+  /** The id whose access policy answers for `contextGraphId`; an operator's own entry for the id comes first. */
+  private async policyContextGraphId(contextGraphId: string): Promise<string | null> {
+    if (!this.deps.policyContextGraphId || this.contextGraphPolicy(contextGraphId)) return contextGraphId;
+    return this.deps.policyContextGraphId(contextGraphId).catch(() => null);
   }
 
   /**
@@ -245,12 +262,13 @@ export class QueryHandler {
    */
   private async checkContextGraphAccess(
     lookupType: LookupType,
-    contextGraphId: string,
+    contextGraphId: string | null | undefined,
     peerId: string,
-    // What a denial names: the context graph by default, or what the
-    // requester actually asked for when the graph is a local detail.
-    subject: AccessDenialSubject = { kind: 'Context graph', id: contextGraphId },
+    // What a denial names: what the requester actually asked for, since the
+    // graph whose policy answers can be a local detail.
+    subject: AccessDenialSubject,
   ): Promise<QueryNonBusyResponse | null> {
+    if (!contextGraphId) return errorResponse('', 'ACCESS_DENIED', `${subject.kind} '${subject.id}' is not queryable`);
     // Before the access policy, which may read the chain.
     if (this.deps.servingWithheld?.(contextGraphId)) {
       return errorResponse('', 'ERROR', `${subject.kind} '${subject.id}' is not served yet; retry later`);
@@ -386,7 +404,7 @@ export class QueryHandler {
     // local detail the requester didn't name, and may be private.
     const denied = await this.checkContextGraphAccess(
       'ENTITY_BY_UAL',
-      resolved.contextGraphId,
+      await this.policyContextGraphId(resolved.contextGraphId),
       peerId,
       { kind: 'Knowledge asset', id: ual },
     );

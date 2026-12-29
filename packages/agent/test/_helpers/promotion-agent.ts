@@ -3,6 +3,7 @@ import { DKGPublisher, type DKGPublisherConfig } from '@origintrail-official/dkg
 import { MockChainAdapter, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { AgentWorkLifetime } from '../../src/agent-work-lifetime.js';
 import { DKGAgent } from '../../src/dkg-agent.js';
 
 /** A "process" over a durable store: fresh in-memory agent + publisher objects. Both use `chain` when it is given. */
@@ -26,6 +27,8 @@ export async function createPromotionAgentForTest(
   agent.store = store;
   agent.publisher = publisher;
   agent.writeLocks = publisher.writeLocks;
+  agent.workLifetime = new AgentWorkLifetime();
+  agent.localAgents = new Map();
   if (chain) agent.chain = chain;
   agent.log = { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() };
   agent.prepareAtomicAssertionShare = async () => undefined;

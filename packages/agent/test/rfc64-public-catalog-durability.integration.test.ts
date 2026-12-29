@@ -51,6 +51,8 @@ describe('native catalog applied-head durability', () => {
       const captured = new Promise<void>((resolve) => { snapshotBarrier.captured = resolve; });
       snapshotBarrier.path = `${snapshot}.tmp`;
       snapshotBarrier.release = held;
+      // A save with nothing new leaves the file alone, so write the same rows again first.
+      await setTransactionTestVmGeneration(store, 'predecessor');
       oldFlush = store.flush();
       await captured; // Actual old N-Quads serialization has already happened.
       let activated!: () => void;
