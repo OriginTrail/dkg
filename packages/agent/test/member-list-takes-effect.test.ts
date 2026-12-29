@@ -239,17 +239,28 @@ describe('a changed member list of a private graph that is registered', () => {
     await vi.waitFor(() => expect(node.members()).toContain(LATER), soon);
   });
 
-  it('takes effect at once when the owner\'s metadata names another registration', async () => {
-    const node = await settledRegisteredMember();
-    node.chain.members = node.chain.final = [OWNER, node.member, LATE];
-    node.chain.revision = 'two';
-    node.nextPass();
-    await vi.waitFor(() => expect(node.members()).toContain(LATE), soon);
-
+  it.each(['the chain', 'the owner'] as const)('takes effect at once when the graph has a later registration, which %s tells first', async (first) => {
+    const node = await settledRegisteredMember([LATE]);
+    const { agent } = node;
+    // The later registration is on chain: another list, with one member more and one less.
     node.chain.second = { id: '10', members: [OWNER, node.member, LATER] };
+    const row = () => Reflect.get(agent, 'subscribedContextGraphs').get(GRAPH);
+    Reflect.get(agent, 'onChainContextGraphFacts').set('10', {
+      onChainId: '10', nameHash: row().onChainHash, owner: OWNER, accessPolicy: 1, publishPolicy: 0,
+      publishAuthority: OWNER, createdAt: null, active: true, observedAtBlock: 42,
+    });
+    if (first === 'the chain') {
+      // The owner's metadata still names the first one.
+      agent.bindSubscriptionOnChainId(GRAPH, row(), '10');
+      await vi.waitFor(async () => expect(await node.reads()).toBe(0), 20_000);
+      expect(node.members()).not.toContain(LATER);
+    }
     await node.receive([[CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, '"10"'], [D.DKG_REGISTRATION_STATUS, '"registered"']]);
+    // What every catch-up does at its end.
+    await agent.refreshMetaSyncedFlags([GRAPH]);
     await vi.waitFor(() => expect(node.members()).toContain(LATER), soon);
     expect(node.members()).not.toContain(LATE);
+    expect(row().onChainId).toBe('10');
   });
 
   it('takes effect with the next look at the index, also when it is this node\'s own agent that left', async () => {
