@@ -699,6 +699,16 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       const text = options?.maxResponseBytes === undefined
         ? await deadline.waitFor(res.text())
         : await deadline.waitFor(readResponseTextBounded(res, options.maxResponseBytes));
+      const last = ((globalThis as any).__lastReads ??= [] as string[]) as string[];
+      last.push(JSON.stringify({ at: Date.now(), sparql: trimmed.replace(/\s+/g, ' ').slice(0, 400), text: text.replace(/\s+/g, ' ').slice(0, 900) }));
+      if (last.length > 6) last.shift();
+      if (!isAsk && !/OPTIONAL|UNION|MINUS/i.test(trimmed)) {
+        const parsed = JSON.parse(text) as { head: { vars: string[] }; results: { bindings: Array<Record<string, unknown>> } };
+        if (parsed.results.bindings.some(row => parsed.head.vars.some(name => !(name in row)))) {
+          console.log('MISSING-VALUE raw ' + JSON.stringify(text));
+          for (const read of last) console.log('MISSING-VALUE last ' + read);
+        }
+      }
       return decodeSparqlJsonQueryResult(text, isAsk ? 'ask' : 'select');
       },
     );
