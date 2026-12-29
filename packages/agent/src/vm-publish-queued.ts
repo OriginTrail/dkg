@@ -1,5 +1,6 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { runQueuedPublish } from './late-publish-record.js';
+import { assertShareIsStored } from './internal/open-publish-wait.js';
 import { beforeFirstPublish, contextGraphNotRegisteredError, isNameWithSeveralNumbers } from './internal/registration-for-publish.js';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -22,8 +23,10 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     publishOptions: PublishOptions,
     opts?: QueuedKnowledgeAssetVmPublishExecutionOptions,
   ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
-    return runQueuedPublish(this, request.kaUal, () =>
-      QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts), request.sealMerkleRoot);
+    return runQueuedPublish(this, request.kaUal, async () => {
+      await assertShareIsStored(this, request, publishOptions.quads);
+      return QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts);
+    }, request.sealMerkleRoot);
   }
 
   protected async executeQueuedKnowledgeAssetVmPublish(

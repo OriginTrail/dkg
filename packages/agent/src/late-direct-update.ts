@@ -47,7 +47,7 @@ export const namedAccessOf = ({ accessPolicy, allowedPeers }: Pick<KnowledgeAsse
 };
 
 /** Is a call the same update as the one that was kept? It names the same access settings, and the same address signed it. */
-export const isSameCall = (call: DirectUpdateRequest, kept: DirectUpdateRequest | KnowledgeAssetVmPublishRequest): boolean =>
+export const isSameCall = (call: DirectUpdateRequest, kept: DirectUpdateRequest | Pick<KnowledgeAssetVmPublishRequest, 'kaUal' | 'name'>): boolean =>
   // An update by name names no access settings.
   call.namedAccess === (kept.name === undefined ? kept.namedAccess : '') && signerOf(call) === signerOf(kept);
 

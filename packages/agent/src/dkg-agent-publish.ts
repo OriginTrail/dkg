@@ -2309,7 +2309,7 @@ export class PublishMethods extends DKGAgentBase {
         publisher.updateKnowledgeAssetFromStagedSharedWorkingMemoryV1(kaId, sendOptions);
       const result = isDirect
         ? await publishKeepingTransactions(this, { contextGraphId, name: updateScope.ual, kaUal: updateScope.ual,
-          merkleRoot: canonicalMerkleRoot, isUpdate: true, direct: request, opts: { operationCtx: ctx, onPhase } },
+          assertionVersion: request.assertionVersion, merkleRoot: canonicalMerkleRoot, isUpdate: true, direct: request, opts: { operationCtx: ctx, onPhase } },
         (keepingPhase) => send({ ...publisherUpdateOptions, onPhase: keepingPhase }))
         : await send(publisherUpdateOptions);
       if (isDirect && result.status === 'confirmed' && result.onChainResult) {

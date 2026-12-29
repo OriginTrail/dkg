@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  MemoryLayer, assertionLifecycleUri, contextGraphMetaUri, isSafeIri, parseContextGraphAssertionStorageUri, parseDeterministicKnowledgeAssetUal,
+  ASSERTION_SEAL_PREDICATES, MemoryLayer, assertionLifecycleUri, contextGraphMetaUri, isSafeIri, parseContextGraphAssertionStorageUri, parseDeterministicKnowledgeAssetUal,
   sparqlIri, sparqlString,
 } from '@origintrail-official/dkg-core';
 import { RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
@@ -126,17 +126,20 @@ export async function withoutOwnAssetRecords(
 
 /**
  * The own asset of this node that a confirmed version belongs to. None for an asset of another author, and none when its
- * record is up to date already: it names the root as published, and the asset does not count as shared.
+ * record is up to date already: it names the root as published, and the asset does not count as shared. `orBySeal`: the
+ * seal names the asset too, where the record does not name its UAL.
  */
 export async function findOwnAsset(
-  store: TripleStore, { contextGraphId, ual, merkleRoot }: ConfirmedVersionRef, ownAuthors: () => Iterable<string | undefined>,
+  store: TripleStore, { contextGraphId, ual, merkleRoot }: ConfirmedVersionRef, ownAuthors: () => Iterable<string | undefined>, orBySeal = false,
 ): Promise<OwnAsset | undefined> {
   const authors = addressesOf(ownAuthors());
   // Most of what is confirmed here belongs to others, and that needs no look at the store.
   if (!authors.has(parseDeterministicKnowledgeAssetUal(ual).agentAddress.toLowerCase())) return undefined;
   const graph = contextGraphMetaUri(contextGraphId);
+  const byRecord = `?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)}`;
+  const names = orBySeal ? `{ ${byRecord} } UNION { ?record <${ASSERTION_SEAL_PREDICATES.KA_UAL}> ${sparqlIri(ual)} }` : `${byRecord} .`;
   const result = await store.query(
-    `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ?record <${RESERVED_UAL_PRED}> ${sparqlString(ual)} .
+    `SELECT ?record ?state ?published WHERE { GRAPH ${sparqlIri(graph)} { ${names}
       OPTIONAL { ?record <${DKG}state> ?state } OPTIONAL { ?record <${VM_CURRENT_ASSERTION_PRED}> ?published } } }`,
     { priority: 'background', source: 'agent.ownAssetRecords.byUal' },
   );
@@ -144,8 +147,11 @@ export async function findOwnAsset(
   if (merkleRoot !== undefined && result.bindings.every(({ state, published }) =>
     published !== undefined && bareRoot(published) === bareRoot(merkleRoot) && state?.replace(/^"|"$/g, '') !== 'promoted')) return undefined;
   const records = new Set(result.bindings.map(({ record }) => record ?? ''));
-  const assets = [...records].flatMap(subject => ownRows({ graph, subject }, authors)?.asset ?? []);
-  return assets.length === 1 ? assets[0] : undefined;
+  const assets = new Map([...records].flatMap(subject => {
+    const rows = ownRows({ graph, subject }, authors);
+    return rows?.asset ? [[rows.lifecycle.toLowerCase(), rows.asset] as const] : [];
+  }));
+  return assets.size === 1 ? [...assets.values()][0] : undefined;
 }
 
 const addressesOf = (authors: Iterable<string | undefined>) => new Set([...authors].flatMap(author => author ? [author.toLowerCase()] : []));
@@ -196,5 +202,6 @@ function ownRows({ graph, subject }: Pick<Quad, 'graph' | 'subject'>, authors: R
   const { scope, agentAddress, name } = sealed;
   const subGraphName = scope.startsWith(`${contextGraphId}/`) ? scope.slice(contextGraphId.length + 1) : undefined;
   if (subGraphName === undefined && scope !== contextGraphId) return undefined;
-  return { lifecycle: assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName), seal: true };
+  return { lifecycle: assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName), seal: true,
+    asset: { contextGraphId, agentAddress, name, subGraphName } };
 }

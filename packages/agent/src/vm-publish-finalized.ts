@@ -14,7 +14,7 @@ import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finishConfirmedPublish, recordPublishElsewhere } from './finish-confirmed-publish.js';
 import { findOwnAsset, type ConfirmedVersionRef, type OwnAsset } from './sync/own-asset-records.js';
-import { isAnyPublishOpen, waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
+import { afterSharesBeingWritten, isAnyPublishOpen, waitForOpenPublish, type NewContent } from './internal/open-publish-wait.js';
 import { stampPublishedVersion } from './named-ka-vm-lifecycle.js';
 import { keepCatalogShareAuthorSeal } from './catalog-share-author-seal.js';
 
@@ -170,6 +170,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         ...(running.status === 'confirmed' && opts?.clearSharedMemoryAfter === true ? await clearRemainingShares() : {}),
       };
     }
+
+    await afterSharesBeingWritten(this, { contextGraphId, subGraphName: opts?.subGraphName, kaUal: seal.kaUal });
 
     // #2976 — an earlier transaction for this version may have been mined after its publish stopped
     // waiting. Before the marker gate, because recording that publish uses up the share.
@@ -332,7 +334,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
     let result: PublishResult;
     if (operationPlan.kind === 'update') {
-    result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, merkleRoot: seal.merkleRoot, isUpdate: true, opts },
+    result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, assertionVersion: seal.assertionVersion, merkleRoot: seal.merkleRoot, isUpdate: true, opts },
       (onPhase) => executeSealedKnowledgeAssetVmUpdate({
         host: this, publisher, seal, packedKaId, contextGraphId,
         publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
@@ -350,7 +352,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       }
 
     } else {
-        result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, merkleRoot: seal.merkleRoot, isUpdate: false, opts },
+        result = await publishKeepingTransactions(this, { contextGraphId, name, kaUal: seal.kaUal, assertionVersion: seal.assertionVersion, merkleRoot: seal.merkleRoot, isUpdate: false, opts },
         (onPhase) => this.publishFromSharedMemory(
         contextGraphId,
         'all',

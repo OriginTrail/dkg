@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/** Where the transactions of `late-publish-record.ts` are kept: in the node's store, and in memory while that does not take one. */
+import { deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
+import type { KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
+import type { DirectUpdateRequest } from './late-direct-update.js';
+import type { ChainRecordedRequest } from './late-chain-recorded-publish.js';
+
+/** Node-local: `urn:dkg:local:*` graphs are never served or synced. */
+const GRAPH = 'urn:dkg:local:unconfirmed-publishes';
+const UAL = `${GRAPH}:ual`;
+const RECORD = `${GRAPH}:record`;
+/** The record of a direct update. Releases before 10.2.7 can't settle one, and don't look for this name. */
+const DIRECT_RECORD = `${GRAPH}:direct-record`;
+/** The record of a publish that only the chain's version can record. Releases before 10.2.9 don't look for this name. */
+const CHAIN_RECORDED = `${GRAPH}:chain-recorded`;
+
+export interface UnconfirmedPublish {
+  readonly txHash: string;
+  readonly signedAtMs: number;
+  /** One without a name is a direct update. */
+  readonly request: KnowledgeAssetVmPublishRequest | DirectUpdateRequest | ChainRecordedRequest;
+}
+
+type Store = Pick<TripleStore, 'insert' | 'query' | 'deleteByPattern'>;
+
+/** By store and transaction: those that the store did not take. They are gone after a restart. */
+const inMemory = new WeakMap<object, Map<string, UnconfirmedPublish>>();
+
+export const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
+const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
+
+export async function keepTransaction(store: Store, record: UnconfirmedPublish): Promise<void> {
+  const subject = subjectOf(record.txHash);
+  // base64url: the request holds user text, and this needs no literal escaping.
+  const encoded = Buffer.from(JSON.stringify(record), 'utf8').toString('base64url');
+  const predicate = 'recordedFromChain' in record.request ? CHAIN_RECORDED : record.request.name === undefined ? DIRECT_RECORD : RECORD;
+  await store.insert([
+    { graph: GRAPH, subject, predicate: UAL, object: `"${record.request.kaUal}"` },
+    { graph: GRAPH, subject, predicate, object: `"${encoded}"` },
+  ]);
+}
+
+export function keepTransactionInMemory(store: object, record: UnconfirmedPublish): void {
+  const records = inMemory.get(store) ?? new Map<string, UnconfirmedPublish>();
+  inMemory.set(store, records.set(record.txHash.toLowerCase(), record));
+}
+
+export async function forgetTransaction(store: Store, txHash: string): Promise<void> {
+  inMemory.get(store)?.delete(txHash.toLowerCase());
+  await deleteByPatternWithoutCount(store, { graph: GRAPH, subject: subjectOf(txHash) });
+}
+
+/** Newest first. */
+export async function readRecords(store: Store, kaUal?: string): Promise<UnconfirmedPublish[]> {
+  const found = await store.query(
+    `SELECT ?record WHERE { GRAPH <${GRAPH}> { ?tx <${RECORD}>|<${DIRECT_RECORD}>|<${CHAIN_RECORDED}> ?record ; <${UAL}> ${kaUal ? `"${kaUal}"` : '?ual'} } }`,
+    { source: 'agent.latePublish.records' },
+  );
+  const stored = found.type !== 'bindings' ? [] : found.bindings
+    .map((row) => JSON.parse(Buffer.from(row['record']!.split('"')[1]!, 'base64url').toString('utf8')) as UnconfirmedPublish);
+  // One can be in both when the store took it although it gave an error.
+  const others = [...inMemory.get(store)?.values() ?? []].filter(({ txHash, request }) =>
+    (kaUal === undefined || request.kaUal === kaUal) && !stored.some((record) => record.txHash === txHash));
+  return [...stored, ...others].sort((a, b) => b.signedAtMs - a.signedAtMs);
+}
+
+/** Whether a transaction of the asset is kept because its fate is not settled yet. Reads only, also under the asset's lock. */
+export async function hasUnconfirmedPublish(store: Store, kaUal: string): Promise<boolean> {
+  return (await readRecords(store, kaUal)).length > 0;
+}
