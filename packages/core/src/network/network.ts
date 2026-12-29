@@ -53,24 +53,20 @@ export interface FindPeerOptions {
 
 export interface PeerDialHistory {
   canRefresh(address: Address): boolean;
-  reserve(address: Address): void;
-  add(address: Address): void;
+  excludeFromRefresh(address: Address): void;
   fresh(routes: readonly Address[]): Address[];
 }
 
 export class DialHistory implements PeerDialHistory {
-  private readonly tried = new Set<Address>();
-  private readonly reserved = new Set<Address>();
+  // This is the set unavailable to a second walk, including relay slots
+  // which the original walk did not have the budget to try.
+  private readonly excluded = new Set<Address>();
   constructor(private readonly key: (address: Address) => string = address => address) {}
 
-  has(address: Address): boolean { return this.tried.has(this.key(address)); }
-  add(address: Address): void { this.tried.add(this.key(address)); }
-  // A fallback slot belongs to the first walk even if its budget ran out
-  // before the slot was dialed. Keep this distinct from attempted routes.
-  reserve(address: Address): void { this.reserved.add(this.key(address)); }
+  excludeFromRefresh(address: Address): void { this.excluded.add(this.key(address)); }
   canRefresh(address: Address): boolean {
     const key = this.key(address);
-    return !!key && !this.tried.has(key) && !this.reserved.has(key);
+    return !!key && !this.excluded.has(key);
   }
   fresh(routes: readonly Address[]): Address[] {
     const seen = new Set<Address>();

@@ -192,6 +192,14 @@ export interface ConnectOpts extends ResolveOpts {
   };
 }
 
+interface ConnectionPlan {
+  network?: PeerConnectionNetwork;
+  dialContext: PeerDialHistory;
+  fallback: NonNullable<PeerConnectOpts['fallback']>;
+  allowResolvedPrivateDirect?: boolean;
+  signal?: AbortSignal;
+}
+
 export type PeerConnectionOutcome =
   | { status: 'connected'; resolvedAddresses: Address[] }
   | { status: 'unresolved'; resolvedAddresses: [] };
@@ -452,10 +460,13 @@ export class PeerResolver {
    */
   async connect(peerId: NodeIdentity, opts: ConnectOpts = {}): Promise<PeerConnectionOutcome> {
     const network = supportsPeerConnection(this.network) ? this.network : undefined;
-    if (opts.recovery) {
-      return this.connectWithRecovery(peerId, opts, opts.recovery, network);
-    }
-    return this.resolveAndConnect(peerId, opts, network, opts.signal);
+    const plan: ConnectionPlan = {
+      network, signal: opts.signal, fallback: 'all',
+      dialContext: network?.createDialHistory?.(peerId) ?? new DialHistory(),
+    };
+    return opts.recovery
+      ? this.connectWithRecovery(peerId, opts, opts.recovery, plan)
+      : this.resolveAndConnect(peerId, opts, plan);
   }
 
   /** The recovery strategy owns its ordered fast paths and final deadline. */
@@ -463,10 +474,10 @@ export class PeerResolver {
     peerId: NodeIdentity,
     opts: ConnectOpts,
     recovery: NonNullable<ConnectOpts['recovery']>,
-    network: PeerConnectionNetwork | undefined,
+    plan: ConnectionPlan,
   ): Promise<PeerConnectionOutcome> {
+    const { network, dialContext } = plan;
     const recoveryNetwork = network?.tryConnectRecoveryStage;
-    const history = network?.createDialHistory?.(peerId) ?? new DialHistory();
     if (network && recoveryNetwork) {
       if (opts.signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
       if (this.network.getConnections(peerId).length > 0) {
@@ -486,13 +497,13 @@ export class PeerResolver {
       };
       if (recovery.verifiedInitialAddress && await tryStage({
         kind: 'hint',
-        address: recovery.verifiedInitialAddress, dialContext: history,
+        address: recovery.verifiedInitialAddress, dialContext,
         signal: opts.signal,
         timeoutMs: recovery.initialTimeoutMs ?? 5_000,
         log: opts.log,
       })) return { status: 'connected', resolvedAddresses: [] };
       if (await tryStage({
-        kind: 'cached',
+        kind: 'cached', dialContext,
         signal: opts.signal,
         timeoutMs: recovery.cachedTimeoutMs ?? 5_000,
         log: opts.log,
@@ -502,12 +513,10 @@ export class PeerResolver {
     }
     const lifecycle = startRequestAbortLifecycle(recovery.resolverTimeoutMs ?? 15_000, [opts.signal]);
     try {
-      const outcome = await this.resolveAndConnect(
-        peerId, opts, network, lifecycle.signal,
-        recoveryNetwork
-          ? { fallback: 'relays', allowResolvedPrivateDirect: true }
-          : {}, history,
-      );
+      const outcome = await this.resolveAndConnect(peerId, opts, {
+        ...plan, signal: lifecycle.signal,
+        ...(recoveryNetwork ? { fallback: 'relays', allowResolvedPrivateDirect: true } : {}),
+      });
       if (lifecycle.signal.aborted) throw lifecycle.signal.reason;
       if (outcome.status === 'connected' && this.network.getConnections(peerId).length === 0) {
         if (outcome.resolvedAddresses.length === 0) {
@@ -574,28 +583,27 @@ export class PeerResolver {
   private async resolveAndConnect(
     peerId: NodeIdentity,
     opts: ConnectOpts,
-    network: PeerConnectionNetwork | undefined,
-    signal?: AbortSignal,
-    transportOptions: Pick<PeerConnectOpts, 'fallback' | 'allowResolvedPrivateDirect'> = {},
-    history = network?.createDialHistory?.(peerId),
+    plan: ConnectionPlan,
   ): Promise<PeerConnectionOutcome> {
+    const { network, signal, dialContext, allowResolvedPrivateDirect } = plan;
     const addresses = await this.resolve(peerId, { ...opts, signal });
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
-    const dialContext = history ?? new DialHistory();
-    const dial = async (routes: Address[], fallback: PeerConnectOpts['fallback']): Promise<PeerConnectionOutcome> => {
+    const dial = async (routes: Address[], fallback: ConnectionPlan['fallback']): Promise<PeerConnectionOutcome> => {
       await network.connectPeer(peerId, routes, {
         signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, dialContext,
-        allowResolvedPrivateDirect: transportOptions.allowResolvedPrivateDirect, fallback,
+        allowResolvedPrivateDirect, fallback,
+        // Third-party transports may still implement only the original flag.
+        ...(fallback === 'all' ? {} : { skipIdentityFallback: true }),
       });
       return { status: 'connected', resolvedAddresses: routes };
     };
     try {
-      return await dial(addresses, transportOptions.fallback ?? 'all');
+      return await dial(addresses, plan.fallback);
     } catch (error) {
       if (signal?.aborted) throw error;
       // Transports can also report implicit attempts (configured relays).
-      for (const address of addresses) dialContext.add(address);
+      for (const address of addresses) dialContext.excludeFromRefresh(address);
       const fresh = await this.freshRoutes(peerId, dialContext, opts, signal);
       signal?.throwIfAborted();
       if (fresh.length) {

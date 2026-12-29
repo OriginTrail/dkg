@@ -170,7 +170,7 @@ describe('stale address recovery', () => {
     net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, circuit, moved] : [old];
     net.connectPeer = async (_, routes, opts) => {
       if (opts?.fallback !== 'none') {
-        opts!.dialContext!.add(circuit);
+        opts!.dialContext!.excludeFromRefresh(circuit);
         throw new Error('relay offline');
       }
       expect(opts.dialContext?.fresh([circuit])).toEqual([]);
@@ -183,10 +183,12 @@ describe('stale address recovery', () => {
     const { net, resolver } = fixture();
     const ctrl = new AbortController();
     const started = Promise.withResolvers<AbortSignal>();
+    const late = Promise.withResolvers<string[]>();
+    const writes = vi.spyOn(net, 'addKnownAddresses');
     net.__findPeerImpl = async (_, opts) => {
       if (opts?.useCache !== false) return [old];
       started.resolve(opts.signal!);
-      return new Promise<string[]>(() => {});
+      return late.promise;
     };
     const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(new Error('offline'));
     const pending = resolver.connect(peer, { signal: ctrl.signal, perStepTimeoutMs: 60_000 });
@@ -195,8 +197,38 @@ describe('stale address recovery', () => {
     ctrl.abort();
     expect(signal.aborted).toBe(true);
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    late.resolve([moved]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(writes).toHaveBeenCalledExactlyOnceWith(peer, [old]);
     expect(dial).toHaveBeenCalledOnce();
   }, 2_000);
+
+  it('shares one context and suppresses repeated identity dials on legacy transports', async () => {
+    const { net, resolver } = fixture();
+    const factory = vi.spyOn(net, 'createDialHistory');
+    const identity = vi.fn();
+    const context = new Libp2pDialHistory(peer);
+    factory.mockReturnValue(context);
+    const stages: unknown[] = [];
+    net.tryConnectRecoveryStage = async (_, stage) => {
+      if (stage.kind === 'cached') identity();
+      stages.push(stage.dialContext);
+      return false;
+    };
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [moved] : [old];
+    net.connectPeer = async (_, routes, opts) => {
+      stages.push(opts?.dialContext);
+      if (!opts?.skipIdentityFallback) identity();
+      if (!routes.includes(moved)) throw new Error('offline');
+      net.__conns.set(peer, [{ remoteAddr: { toString: () => moved } }]);
+    };
+    await expect(resolver.connect(peer, { recovery: { verifiedInitialAddress: old } }))
+      .resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+    expect(identity).toHaveBeenCalledOnce();
+    expect(factory).toHaveBeenCalledExactlyOnceWith(peer);
+    expect(stages).toHaveLength(4);
+    for (const stage of stages) expect(stage).toBe(context);
+  });
 
   it('throttles overlapping walks independently per peer', async () => {
     const { net, resolver } = fixture();

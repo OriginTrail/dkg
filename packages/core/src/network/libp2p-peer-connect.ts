@@ -323,7 +323,7 @@ export async function tryConnectLibp2pRecoveryStage(
     });
     // A recovery hint may be private, but must bind to the exact requested peer.
     if (candidate.targetPeerId !== canonicalPeerId) return false;
-    stage.dialContext?.add(candidate.address);
+    stage.dialContext?.excludeFromRefresh(candidate.address);
     await connectLibp2pCandidate(host, candidate, {
       expectedPeerId: canonicalPeerId,
       signal: stage.signal,
@@ -381,8 +381,9 @@ export async function connectLibp2pPeer(
   const context = options.dialContext;
   // A single walk owns all configured circuits, including the ones it
   // cannot reach before its deadline. Never reclassify them as fresh.
-  if (context) {
-    for (const candidate of candidates.slice(relayFallbackFrom)) context.reserve(candidate.address);
+  if (context && fallbackPolicy !== 'none') {
+    // Include canonicalized candidates as well as the raw resolver inputs.
+    for (const candidate of candidates) context.excludeFromRefresh(candidate.address);
   }
   let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
   let lastCandidateError: unknown;
@@ -393,7 +394,6 @@ export async function connectLibp2pPeer(
     if (fallbackPolicy === 'none' && context && !context.canRefresh(candidate.address)) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
-    context?.add(candidate.address);
     const startedAt = Date.now();
     try {
       await connectLibp2pCandidate(host, candidate, {

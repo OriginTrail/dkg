@@ -639,7 +639,7 @@ describe('connectLibp2pPeer', () => {
       const relays = SEVEN_CONFIGURED_RELAYS.slice(0, 6);
       const host = {
         getConnections: () => relays.map(({ peerId }) => ({ remotePeer: { toString: () => peerId } })),
-        dial: vi.fn(async () => { vi.advanceTimersByTime(50); throw new Error('offline'); }),
+        dial: vi.fn(async (_target: { toString(): string }) => { vi.advanceTimersByTime(50); throw new Error('offline'); }),
         peerStore: { merge: vi.fn(async () => undefined) },
       };
       const history = new Libp2pDialHistory(TARGET);
@@ -649,18 +649,19 @@ describe('connectLibp2pPeer', () => {
       await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], { dialContext: options.dialContext, configuredRelayTargets: options.configuredRelayTargets, fallback: 'none' }))
         .rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
       expect(host.dial).toHaveBeenCalledTimes(4);
-      expect(history.has(circuitThrough(relays[4]!))).toBe(false);
+      expect(history.canRefresh(circuitThrough(relays[4]!))).toBe(false);
       const untried = circuitThrough(relays[4]!);
       await expect(connectLibp2pPeer(host, TARGET, [untried, TARGETLESS_DIRECT], {
         ...options, fallback: 'none', dialContext: {
-          add: route => history.add(route), canRefresh: route => history.canRefresh(route),
-          reserve: route => history.reserve(route),
+          excludeFromRefresh: route => history.excludeFromRefresh(route),
+          canRefresh: route => history.canRefresh(route),
           fresh: routes => history.fresh(routes),
         },
       })).rejects.toThrow();
       expect(host.dial).toHaveBeenCalledTimes(5);
-      expect(history.has(untried)).toBe(false);
-      expect(history.has(TARGETLESS_DIRECT)).toBe(true);
+      expect(host.dial.mock.calls.map(args => args[0].toString())).toEqual([
+        ...relays.slice(0, 4).map(relay => relay.addresses[0]), TARGETLESS_DIRECT,
+      ]);
     } finally { vi.useRealTimers(); }
   });
 
