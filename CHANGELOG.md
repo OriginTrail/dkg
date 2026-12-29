@@ -52,6 +52,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   (#4571)
 - A node with an external signer no longer loses a signing request because the
   signer closes an idle connection at that very moment. (#4573)
+- Error messages name a chain endpoint as `[rpc]` in place of its whole address,
+  also when the address holds quotes or brackets.
+- When a node fetches several assets and the other node doesn't have one of them,
+  it keeps what has arrived in full and goes on with the others at once.
 - An asset keeps its shared copy while its publish is open: neither a later share,
   nor a sync, nor another publish with `clearAfter` takes it away before the
   result is known. When a publish clears no shares for that reason, its answer
