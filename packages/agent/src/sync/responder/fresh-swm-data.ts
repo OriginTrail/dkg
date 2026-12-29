@@ -22,11 +22,21 @@ interface FreshSwmDataGraphPlanEntry {
 export interface FreshSwmDataGraphPlan {
   readonly entries: readonly FreshSwmDataGraphPlanEntry[];
   readonly totalRows: number;
-  /** Older shares lie in one graph together. Only the rows of their root entities are read from it. */
-  readonly graphsReadByRoots: ReadonlySet<string>;
+  /**
+   * Graphs that are not read together with others. In some of them older
+   * shares lie, of which only the rows of their root entities count. Others
+   * turned out to have other rows by now than were counted.
+   */
+  readonly graphsReadAlone: Set<string>;
+  /** How large the rows of the last answer were. The next answer asks for as many as fit. */
+  bytesPerRow?: number;
 }
 
 interface Room { readonly maxRows: number; readonly maxBytesEstimate: number }
+
+/** What one answer may bring, in estimated bytes. A share has a few megabytes at most, so alone it nearly always fits. */
+const TOGETHER_MAX_BYTES = 8 * 1024 ** 2;
+const ALONE_MAX_BYTES = 16 * 1024 ** 2;
 
 /**
  * For a page straight from the store, a share of so many rows is read whole and
@@ -34,16 +44,20 @@ interface Room { readonly maxRows: number; readonly maxBytesEstimate: number }
  * on both pages when a share lies on two. Stores differ in how they sort
  * numbers, dates and text together, also between one graph and several.
  */
-const SMALL_SHARE: Room = { maxRows: 2_048, maxBytesEstimate: 8 * 1024 ** 2 };
+const SMALL_SHARE_MAX_ROWS = 2_048;
+
+/** How large these rows are, estimated. The next answer goes by it. */
+function noteSize(plan: FreshSwmDataGraphPlan, rows: readonly SyncRow[]): number {
+  const bytes = rows.reduce((sum, { s, p, o, g }) => sum + estimateStringRowHeapBytes(s, p, o, g), 0);
+  if (rows.length > 0) plan.bytesPerRow = bytes / rows.length;
+  return bytes;
+}
 
 /**
  * Reads the graphs from `first` on together, as many as fit into one answer. A
  * share has a graph of its own, and a busy context graph has thousands of them:
- * with one question for each, the first page took up to a minute.
- *
- * Without `rows` these graphs have to be read one by one: there is only one,
- * they are too large together, or one of them has other rows by now than were
- * counted. Shares come and go all the time, so that is no reason to refuse.
+ * with one question for each, the first page took up to a minute. Without
+ * `rows`, the first graph has to be read alone.
  */
 async function readTogether(
   store: TripleStore,
@@ -52,16 +66,22 @@ async function readTogether(
   room: Room,
   signal?: AbortSignal,
 ): Promise<{ readonly width: number; readonly rows?: readonly SyncRow[] }> {
-  const width = exactGraphSnapshotBatchWidth(store, plan.entries, first, room.maxRows, plan.graphsReadByRoots);
-  if (width === 1) return { width };
-  try {
-    const rows = await readExactGraphSnapshotBatch(store, plan.entries.slice(first, first + width),
-      snapshotResponseByteLimit(room.maxBytesEstimate), signal);
-    const bytes = rows.reduce((sum, { s, p, o, g }) => sum + estimateStringRowHeapBytes(s, p, o, g), 0);
-    return bytes <= room.maxBytesEstimate ? { width, rows } : { width };
-  } catch (error) {
-    if (error instanceof SyncPlanChangedError || error instanceof StoreResponseTooLargeError) return { width };
-    throw error;
+  const maxBytes = Math.min(room.maxBytesEstimate, TOGETHER_MAX_BYTES);
+  for (let mostRows = room.maxRows; ;) {
+    // Texts differ in length. So half of the room is left for longer ones.
+    if (plan.bytesPerRow) mostRows = Math.min(mostRows, Math.floor(maxBytes / 2 / plan.bytesPerRow));
+    const width = exactGraphSnapshotBatchWidth(store, plan.entries, first, mostRows, plan.graphsReadAlone);
+    if (width === 1) return { width };
+    const together = plan.entries.slice(first, first + width);
+    try {
+      const rows = await readExactGraphSnapshotBatch(store, together, snapshotResponseByteLimit(maxBytes), signal);
+      if (noteSize(plan, rows) <= maxBytes) return { width, rows };
+    } catch (error) {
+      // Shares come and go all the time. That is no reason to refuse the others.
+      if (error instanceof SyncPlanChangedError) plan.graphsReadAlone.add(error.difference.graph);
+      else if (!(error instanceof StoreResponseTooLargeError)) throw error;
+    }
+    mostRows = Math.floor(together.reduce((sum, { rowCount }) => sum + rowCount, 0) / 2);
   }
 }
 
@@ -103,35 +123,38 @@ export async function readFreshSwmDataSnapshot(
   let bytesEstimate = 0;
   const room = (): Room => ({ maxRows: build.maxRows - rows.length, maxBytesEstimate: build.maxBytesEstimate - bytesEstimate });
   const keep = (read: readonly SyncRow[]): void => {
-    for (const row of read) {
-      bytesEstimate += estimateStringRowHeapBytes(row.s, row.p, row.o, row.g);
-      if (rows.length + 1 > build.maxRows) throw build.overflow('rows', rows.length + 1, bytesEstimate);
-      if (bytesEstimate > build.maxBytesEstimate) throw build.overflow('bytes', rows.length + 1, bytesEstimate);
-      rows.push(row);
-    }
+    bytesEstimate += noteSize(plan, read);
+    for (const row of read) rows.push(row);
+    if (rows.length > build.maxRows) throw build.overflow('rows', rows.length, bytesEstimate);
+    if (bytesEstimate > build.maxBytesEstimate) throw build.overflow('bytes', rows.length, bytesEstimate);
   };
   const readAlone = async (entry: FreshSwmDataGraphPlanEntry): Promise<void> => {
-    const maxRows = EXACT_GRAPH_EXPORT_MAX_ROWS;
-    const whole = entry.roots === null && entry.rowCount <= maxRows
-      ? await readCountedGraphRows(store, entry.graph, { ...room(), maxRows })
-      : undefined;
-    if (whole) return keep(whole);
-    for (let skip = 0, last = false; !last; skip += maxRows) {
+    let step = EXACT_GRAPH_EXPORT_MAX_ROWS;
+    if (entry.roots === null && entry.rowCount <= step) {
+      const whole = await readCountedGraphRows(store, entry.graph,
+        { maxRows: step, maxBytesEstimate: Math.min(room().maxBytesEstimate, ALONE_MAX_BYTES) });
+      if (whole) return keep(whole);
+      step = Math.max(build.pageRows, Math.floor(entry.rowCount / 2) + 1);
+    }
+    for (let skip = 0; ;) {
+      const roomLeft = snapshotResponseByteLimit(room().maxBytesEstimate);
+      const maxResponseBytes = step > build.pageRows ? Math.min(roomLeft, ALONE_MAX_BYTES) : roomLeft;
       try {
-        const some = await readSortedRows(store, entry, skip, maxRows,
-          { maxResponseBytes: snapshotResponseByteLimit(room().maxBytesEstimate) });
+        const some = await readSortedRows(store, entry, skip, step, { maxResponseBytes });
         keep(some);
-        last = some.length < maxRows;
+        if (some.length < step) return;
+        skip += step;
       } catch (error) {
         if (!(error instanceof StoreResponseTooLargeError)) throw error;
-        throw build.overflow('bytes', rows.length, bytesEstimate + storeResponseActualBytes(error));
+        if (maxResponseBytes === roomLeft) throw build.overflow('bytes', rows.length, bytesEstimate + storeResponseActualBytes(error));
+        step = Math.max(build.pageRows, Math.floor(step / 2));
       }
     }
   };
   for (let i = 0; i < plan.entries.length;) {
     const together = await readTogether(store, plan, i, room());
     if (together.rows) keep(together.rows);
-    else for (const entry of plan.entries.slice(i, i + together.width)) await readAlone(entry);
+    else await readAlone(plan.entries[i]!);
     i += together.width;
     // An embedded store can answer within microtasks. Give ready callbacks a turn.
     if (i < plan.entries.length) await yieldToEventLoop();
@@ -145,36 +168,44 @@ export async function readFreshSwmDataRowsPageFromPlan(
   plan: FreshSwmDataGraphPlan,
   offset: number,
   limit: number,
-  signal?: AbortSignal,
+  { signal, maxPageBytes = Infinity }: { readonly signal?: AbortSignal; readonly maxPageBytes?: number } = {},
 ): Promise<SyncRow[]> {
   let skip = Math.max(0, Math.floor(offset));
   let remaining = Math.max(0, Math.floor(limit));
   if (remaining === 0 || skip >= plan.totalRows) return [];
   const rows: SyncRow[] = [];
+  let letters = 0;
   const keep = (read: readonly SyncRow[]): void => {
-    for (const row of read) rows.push(row);
+    noteSize(plan, read);
+    for (const row of read) {
+      rows.push(row);
+      letters += row.s.length + row.o.length + row.g.length;
+    }
     remaining -= read.length;
     skip = 0;
   };
   const readAlone = async (entry: FreshSwmDataGraphPlanEntry): Promise<readonly SyncRow[]> => {
-    const whole = entry.roots === null && entry.rowCount <= SMALL_SHARE.maxRows
-      ? await readCountedGraphRows(store, entry.graph, SMALL_SHARE, signal)
+    // The next page begins where the plan says. So rows that a share has got
+    // since it was counted must not push out the rows of the next one.
+    const wanted = Math.min(remaining, entry.rowCount - skip);
+    const whole = entry.roots === null && entry.rowCount <= SMALL_SHARE_MAX_ROWS
+      ? await readCountedGraphRows(store, entry.graph, { maxRows: SMALL_SHARE_MAX_ROWS, maxBytesEstimate: ALONE_MAX_BYTES }, signal)
       : undefined;
-    return whole ? whole.slice(skip, skip + remaining) : readSortedRows(store, entry, skip, remaining, { signal });
+    return whole ? whole.slice(skip, skip + wanted) : readSortedRows(store, entry, skip, wanted, { signal });
   };
-  for (let i = 0; i < plan.entries.length && remaining > 0;) {
-    const { rowCount } = plan.entries[i]!;
-    if (skip >= rowCount) {
-      skip -= rowCount;
+  // A letter has at least one byte. So what is read after this many would not fit on the page.
+  for (let i = 0; i < plan.entries.length && remaining > 0 && letters < maxPageBytes;) {
+    const entry = plan.entries[i]!;
+    if (skip >= entry.rowCount) {
+      skip -= entry.rowCount;
       i += 1;
       continue;
     }
-    const together = skip > 0
+    const { width, rows: together } = skip > 0
       ? { width: 1, rows: undefined }
-      : await readTogether(store, plan, i, { ...SMALL_SHARE, maxRows: remaining }, signal);
-    if (together.rows) keep(together.rows);
-    else for (const entry of plan.entries.slice(i, i + together.width)) if (remaining > 0) keep(await readAlone(entry));
-    i += together.width;
+      : await readTogether(store, plan, i, { maxRows: remaining, maxBytesEstimate: TOGETHER_MAX_BYTES }, signal);
+    keep(together ?? await readAlone(entry));
+    i += width;
   }
   return rows;
 }

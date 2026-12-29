@@ -744,6 +744,8 @@ export async function readSwmDataPage(params: {
   offset: number;
   limit: number;
   signal?: AbortSignal;
+  /** Rows beyond these bytes are cut off the page. So they don't have to be read. */
+  maxPageBytes?: number;
   rowListMemo?: SyncRowListMemo;
   rowListCacheKey?: string;
   refreshRowList?: boolean;
@@ -800,7 +802,7 @@ export async function readSwmDataPage(params: {
   return readResponderRowsPage(
     cache,
     async (offset, limit, signal) =>
-      readFreshSwmDataRowsPageFromPlan(params.store, await getPlan(offset, signal), offset, limit, signal),
+      readFreshSwmDataRowsPageFromPlan(params.store, await getPlan(offset, signal), offset, limit, { signal, maxPageBytes: params.maxPageBytes }),
     params.offset,
     params.limit,
     params.signal,
@@ -2521,7 +2523,7 @@ async function buildFreshSwmDataGraphPlan(
   return {
     entries,
     totalRows: entries.reduce((sum, entry) => sum + entry.rowCount, 0),
-    graphsReadByRoots: new Set(byRoots.map(({ graph }) => graph)),
+    graphsReadAlone: new Set(byRoots.map(({ graph }) => graph)),
   };
 }
 
