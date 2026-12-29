@@ -59,9 +59,10 @@ describe.each(['every graph', 'the metadata'] as const)('a node that goes on wri
       } finally { wire.abort(); await f.close(); }
     });
 
-  it('sends nothing of a kept copy when the metadata of its asset changed right after the first look', async () => {
+  it.each([['a packed copy', 2], ['rows', 3]] as const)('sends nothing when the metadata of an asset kept as %s changed right after the first look', async (form, expected) => {
     const { f, write } = await writing(1), item = f.items[0]!, wire = duplex(f.receiver.assetUals);
-    const kept = (await f.exportCache.acquireEncoded({ contextGraphId: f.contextGraphId, assetUal: item.ual, checkGraphPublic: async () => true }))!;
+    const request = { contextGraphId: f.contextGraphId, assetUal: item.ual, graph: item.graph, expectedRows: item.data.length, checkGraphPublic: async () => true };
+    const kept = (form === 'rows' ? await f.exportCache.acquire(request) : await f.exportCache.acquireEncoded(request))!;
     await kept.assertCurrent();
     kept.release();
     const query = f.store.query.bind(f.store);
@@ -73,7 +74,7 @@ describe.each(['every graph', 'the metadata'] as const)('a node that goes on wri
     };
     try {
       await expect(run(f, wire)).rejects.toMatchObject({ code: 'EXACT_BATCH_PARTIAL', cause: { code: 'SYNC_EXACT_EXPORT_CHANGED' } });
-      expect(looks).toBe(2);
+      expect(looks).toBe(expected);
       expect(wire.sent[1]).toEqual([]);
     } finally { wire.abort(); await f.close(); }
   });
