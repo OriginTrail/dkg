@@ -1,5 +1,6 @@
 import type { KeepsContextGraphId } from '@origintrail-official/dkg-core';
-import { asGraphWriteRevisionSource, type TripleStore } from '@origintrail-official/dkg-storage';
+import { asGraphWriteRevisionSource, mayReadExactGraphInLargeAnswers, type TripleStore } from '@origintrail-official/dkg-storage';
+import { SYNC_REQUEST_SAFE_PAGE_SIZE } from '../../dkg-agent-constants.js';
 import type { GraphMembershipSnapshot } from '../graph-membership-snapshot.js';
 import type { ExactGraphReadMode } from './durable-data-request-policy.js';
 import { createSessionPlanMemo, createPageOnlySessionPlanMemo, type SessionPlanMemo } from './session-plan-memo.js';
@@ -201,6 +202,8 @@ async function loadExactDataSession(params: ExactDataPageParams, cache: RowListC
 /** The bounded memo retains this owner itself, alongside its reusable store cursor state. */
 class ExactDataSessionOwner implements ExactDataSession {
   private readonly reader?: ExactPageSessionReader;
+  /** What is known of the graph that was read last. */
+  private known?: { readonly graph: string; readonly mayReadLargeAnswers: boolean };
 
   constructor(readonly graphPlan: ExactGraphPagePlan, private readonly store: TripleStore,
     private readonly limits: ExactGraphSnapshotLimits, private readonly fences: readonly ExactDataRevisionFence[],
@@ -208,6 +211,7 @@ class ExactDataSessionOwner implements ExactDataSession {
     if (byteBounded) this.reader = new ExactPageSessionReader({ totalRows: graphPlan.totalRows,
       readRows: (offset, limit, maxResponseBytes, signal) => readRowsPageFromExactGraphPlan(
         this.store, this.graphPlan, offset, limit, { ...this.limits, maxPageResponseBytes: maxResponseBytes }, signal),
+      mostRowsPerRead: (offset, signal) => this.mostRowsPerRead(offset, signal),
       rememberReturnedPrefix: (offset, rows) => rememberExactGraphReturnedPrefix(this.graphPlan, offset, rows),
     }, exportScope, requiresVerifiedExport);
   }
@@ -248,7 +252,28 @@ class ExactDataSessionOwner implements ExactDataSession {
     this.assertCurrent();
     return rows;
   }
+
+  /**
+   * The rest of the graph that `offset` is in, if one answer may be that large.
+   * Otherwise as few rows as fit whatever their length. One graph at a time,
+   * because each is an answer of its own, with the size limit of the whole read.
+   */
+  private async mostRowsPerRead(offset: number, signal?: AbortSignal): Promise<number> {
+    let end = 0;
+    for (const { graph, rowCount } of this.graphPlan.entries) {
+      end += rowCount;
+      if (offset >= end) continue;
+      if (end - offset <= SYNC_REQUEST_SAFE_PAGE_SIZE) return end - offset;
+      if (this.known?.graph !== graph) {
+        this.known = { graph, mayReadLargeAnswers: await mayReadExactGraphInLargeAnswers(this.store, graph,
+          { priority: 'background', source: 'sync.responder.readExactGraphSize', signal }) };
+      }
+      return this.known.mayReadLargeAnswers ? end - offset : SYNC_REQUEST_SAFE_PAGE_SIZE;
+    }
+    return SYNC_REQUEST_SAFE_PAGE_SIZE;
+  }
 }
+
 export function durableDataRowListCacheKey(
   scope: string,
   contextGraphId: string,

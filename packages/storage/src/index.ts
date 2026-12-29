@@ -251,6 +251,7 @@ export {
   readExactGraphPaged,
   readExactGraphPagedWithDiscoveredCount,
   readExactGraphWithDiscoveredCount,
+  mayReadExactGraphInLargeAnswers,
   supportsBoundedExactGraphExport,
   type ExactGraphReadErrorCode,
   type ExactGraphReadErrorKind,
