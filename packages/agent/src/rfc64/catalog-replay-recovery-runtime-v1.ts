@@ -4,6 +4,7 @@ import { CatalogReplayChunkV1, type CatalogReplayPeerWorkV1 } from './catalog-re
 // SPDX-License-Identifier: Apache-2.0
 import { FullReplayPassV1, ReplayRunEvidenceV1, resolveReplayRunSettlementV1, type ReplayRunSettlementV1, recordReplayPeerOutcomeV1, emptyReplayTargetsV1, mergeReplayTargetsV1, type BoundedReplayTargetsV1 } from './catalog-replay-evidence-v1.js';
 import { Rfc64CatalogReplayPeerWorklistV1 } from './catalog-replay-peer-worklist-v1.js';
+import { withCatalogExchange } from '../internal/catalog-exchange.js';
 
 import {
   RFC64_PUBLIC_CATALOG_ANNOUNCE_MAX_PEERS_V1,
@@ -388,7 +389,7 @@ export class Rfc64CatalogReplayRecoveryRuntimeV1<Target> {
         owner.signal?.throwIfAborted();
         for (;;) {
           const replayDemands = progress.peerWorklist.drain(run.chunk, owner);
-          const settled = await Promise.allSettled(replayDemands.map(async (demand) => {
+          const settled = await withCatalogExchange(() => Promise.allSettled(replayDemands.map(async (demand) => {
             const { peerId } = demand;
             for (let attempt = 0; attempt < 2; attempt += 1) {
               try {
@@ -416,7 +417,7 @@ export class Rfc64CatalogReplayRecoveryRuntimeV1<Target> {
                 }
               }
             }
-          }));
+          })));
           // Queued cancellation is immediate, but completion custody lasts until
           // every already-running transport has physically left its handler.
           const rejected = settled.find(result => result.status === 'rejected');
