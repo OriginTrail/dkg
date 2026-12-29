@@ -503,7 +503,8 @@ describe('StorageACK VM-promotion finality gate', () => {
         return { asked, ...harness(async () => OK, { store: unsigned.store, isPublishOpen: asked }) };
       }
       const ask = async (h: Harness, value: string, version = 1) =>
-        decodeStorageACK(await h.handler.handler(publishIntent(value, { version }).bytes, PEER));
+        decodeStorageACK(version === 1 ? await h.handler.handler(publishIntent(value).bytes, PEER)
+          : await h.handler.updateHandler(updateIntent(value, { version }).bytes, PEER));
 
       it.each([
         ['other content of the version', 1, async () => true], ['the next version', 2, async () => true],

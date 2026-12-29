@@ -8,17 +8,18 @@ import { ethers } from 'ethers';
 import { describe, expect, it } from 'vitest';
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, buildAssertionSealQuads, contextGraphMetaUri, createGraphKnowledgeAssetScope,
+  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, buildAssertionSealQuads, buildCatalogAssertionScopeV1, contextGraphMetaUri, createGraphKnowledgeAssetScope,
   encodeKAUpdateRequest, encodeWorkspacePublishRequest, knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { UpdateHandler, computeFlatKCRootV10, computePrivateRootV10 } from '../src/index.js';
 import { SharedMemoryHandler } from '../src/workspace-handler.js';
-import { AGENT, CG, ENTITY_1, ENTITY_3, NAME, SCHEMA, q } from './_helpers/assertion-pull.js';
-import { publishedAsset } from './_helpers/published-asset.js';
+import { AGENT, CG, DKG, ENTITY_1, ENTITY_3, NAME, SCHEMA, q } from './_helpers/assertion-pull.js';
+import { publishedAsset, setValues } from './_helpers/published-asset.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 import { signedWorkspaceShare } from './_helpers/rootless-workspace.js';
 
+const INTEGER = '^^<http://www.w3.org/2001/XMLSchema#integer>';
 const PUBLISHER = '0x2222222222222222222222222222222222222222';
 const content = (value: string) => [q(ENTITY_3, SCHEMA, `"${value}"`)];
 const secret = (value: string) => [q(ENTITY_1, 'urn:test:secret', `"${value}"`)];
@@ -61,7 +62,7 @@ async function confirmedElsewhere(store: TripleStore, ual: string, { publicQuads
 describe('on the author\'s node', () => {
   /** Version 1 is published. */
   async function author() {
-    const { publisher, store, kaUal } = await publishedAsset();
+    const { publisher, store, kaUal, lifecycle } = await publishedAsset();
     const next = async (value: string, version: number, privateQuads: Quad[] = []) => {
       await publisher.assertionWrite(CG, NAME, AGENT, content(value));
       if (privateQuads.length > 0) await publisher.assertionWritePrivate(CG, NAME, AGENT, privateQuads);
@@ -69,7 +70,7 @@ describe('on the author\'s node', () => {
       await publisher.assertionPromote(CG, NAME, AGENT);
     };
     await publisher.assertionReopenEmpty(CG, NAME, AGENT);
-    return { publisher, store, ual: kaUal, next };
+    return { publisher, store, ual: kaUal, lifecycle, next };
   }
 
   it('a later share with other content stays, and its author can open it again', async () => {
@@ -89,11 +90,16 @@ describe('on the author\'s node', () => {
   });
 
   it('the published share goes, and the next one stays when the message comes again', async () => {
-    const { publisher, store, ual, next } = await author();
+    const { publisher, store, ual, lifecycle, next } = await author();
     await next('published', 2);
     await confirmedElsewhere(store, ual, { publicQuads: content('published') });
     expect(await shared(store, ual)).toEqual([]);
 
+    // The name is recorded as published, which this message leaves to another step.
+    const root = Buffer.from(computeFlatKCRootV10(content('published'), [])).toString('hex');
+    for (const [name, values] of [['state', ['"published"']], ['memoryLayer', ['"VM"']], ['vmCurrentAssertion', [`"${root}"`]], ['shareOperationId', []]] as const) {
+      await setValues(store, lifecycle, `${DKG}${name}`, values);
+    }
     await publisher.assertionReopenEmpty(CG, NAME, AGENT);
     await next('later', 3);
     await confirmedElsewhere(store, ual, { publicQuads: content('published') });
@@ -105,6 +111,8 @@ describe('on another node', () => {
   const AUTHOR = new ethers.Wallet(`0x${'11'.repeat(32)}`);
   const UAL = `did:dkg:evm:31337/${AUTHOR.address.toLowerCase()}/7`;
   const PEER = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6';
+  const LANE = { contextGraphId: CG, subGraphName: null } as Parameters<typeof buildCatalogAssertionScopeV1>[0];
+  const CATALOG_META = `did:dkg:context-graph:${buildCatalogAssertionScopeV1(LANE)}/_meta`;
   const T0 = Date.now() - 60_000;
 
   function member() {
@@ -121,7 +129,15 @@ describe('on another node', () => {
         ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
       }), AUTHOR), PEER);
     };
-    return { store, arrives, confirmed: (part: Content) => confirmedElsewhere(store, UAL, part), shared: () => shared(store, UAL) };
+    /** The node has the record of version 1, and then the message about version 2 arrives. */
+    const confirmed = async (part: Content) => {
+      if ((await published(store, UAL)).length === 0) {
+        await store.insert([['contentScopeVersion', `"${GRAPH_KA_CONTENT_SCOPE_VERSION}"${INTEGER}`], ['assertionVersion', `"1"${INTEGER}`], ['accessPolicy', '"public"'],
+          ['publisherPeerId', `"${PEER}"`]].map(([name, object]) => q(UAL, `${DKG}${name}`, object!, contextGraphMetaUri(CG))));
+      }
+      await confirmedElsewhere(store, UAL, part);
+    };
+    return { store, arrives, confirmed, shared: () => shared(store, UAL) };
   }
 
   it('a later share with other content stays, whether or not the published one was here before it', async () => {
@@ -165,7 +181,7 @@ describe('on another node', () => {
     await node.store.insert([
       { ...quad!, graph: graphOf(UAL, 2, MemoryLayer.SharedWorkingMemory) },
       ...buildAssertionSealQuads({
-        assertionUri: 'urn:catalog:seal', metaGraph: contextGraphMetaUri(CG), merkleRoot: computeFlatKCRootV10([quad!], []), authorAddress: AUTHOR.address,
+        assertionUri: 'urn:catalog:seal', metaGraph: CATALOG_META, merkleRoot: computeFlatKCRootV10([quad!], []), authorAddress: AUTHOR.address,
         authorAttestationR: new Uint8Array(32).fill(1), authorAttestationVS: new Uint8Array(32).fill(2), authorSchemeVersion: 1,
         chainId: 31337n, kav10Address: PUBLISHER, reservedKaId: (BigInt(AUTHOR.address) << 96n) | 7n, finalizedAtIso: '2026-01-01T00:00:00.000Z',
         contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, kaUal: UAL, assertionVersion: '2', publicTripleCount: 1, privateTripleCount: 0,
