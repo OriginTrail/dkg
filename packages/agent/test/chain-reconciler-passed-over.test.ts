@@ -8,12 +8,18 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
    * A download as an Edge does it: each pass chooses the oldest three and the
    * newest seven missing assets and has eight requests, for the newest first.
    * A Core chooses the oldest ten (`recent: 0`). `answer` says what a request
-   * gives; `null` ends the pass there.
+   * gives; `null` ends the pass there. `together`: one request asks for the
+   * whole pass, and `morePeers` says whether another peer can be asked after it.
    */
   function download(
     assets: number,
     answer: (ordinal: number, pass: number) => boolean | null,
-    { rests = () => false, recent = 7 }: { rests?: (ordinal: number, pass: number) => boolean; recent?: number } = {},
+    { rests = () => false, recent = 7, together = false, morePeers = () => false }: {
+      rests?: (ordinal: number, pass: number) => boolean;
+      recent?: number;
+      together?: boolean;
+      morePeers?: (pass: number) => boolean;
+    } = {},
   ) {
     const asked: number[][] = [];
     const { deps } = makeDeps({
@@ -25,7 +31,7 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
       recoverPendingOrdinals: async (_cg, _onchain, targets) => {
         const pass = asked.push([]) - 1;
         const outcomes = new Map<number, OrdinalOutcome>();
-        for (const target of targets.slice(0, 8)) {
+        for (const target of together ? targets : targets.slice(0, 8)) {
           const got = answer(target.ordinal, pass);
           if (got === null) break;
           asked[pass]!.push(target.ordinal);
@@ -37,7 +43,7 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
           outcomes,
           attemptedOrdinals: asked[pass]!,
           continuationOrdinal: targets[asked[pass]!.length]?.ordinal,
-          hasImmediateRecoveryWork: false,
+          hasImmediateRecoveryWork: morePeers(pass),
         };
       },
     });
@@ -143,6 +149,48 @@ describe('reconcileContextGraph — assets a pass has no request left for', () =
       [8, 9, 10, 11, 12, 13, 14, 15],
       [16, 17, 18, 19],
       [3],
+    ]);
+  });
+
+  it('include what one request for the whole pass did not bring', async () => {
+    // The first peer stops at an asset that it does not have. The next one has them all.
+    const { asked, passes } = download(24, (ordinal, pass) => pass > 0 || ordinal > 16,
+      { together: true, morePeers: (pass) => pass === 0 });
+
+    expect((await passes()).pending).toBe(0);
+    expect(asked).toEqual([
+      [23, 22, 21, 20, 19, 18, 17, 0, 1, 2],
+      [16, 15, 14, 13, 12, 11, 10, 3, 4, 5],
+      [6, 7, 8, 9],
+      [0, 1, 2],
+    ]);
+  });
+
+  it('are asked for once more when no peer brought them in one request', async () => {
+    const { asked, passes } = download(24, (ordinal) => ordinal > 2, { together: true, morePeers: (pass) => pass === 0 });
+
+    expect(await passes()).toMatchObject({ pending: 3, shouldContinueImmediately: false });
+    expect(asked.slice(2)).toEqual([[6, 7, 8, 9], [0, 1, 2]]);
+  });
+
+  it('are left to the sweep when no request of the whole scan brought any', async () => {
+    const { asked, passes } = download(11, () => false, { together: true, morePeers: (pass) => pass === 0 });
+
+    expect(await passes()).toMatchObject({ pending: 11, shouldContinueImmediately: false });
+    expect(asked).toEqual([
+      [10, 9, 8, 7, 6, 5, 4, 0, 1, 2],
+      [3, 4, 5, 6, 7, 8, 9, 10],
+    ]);
+  });
+
+  it('are left to the sweep when every peer was asked for them', async () => {
+    // Nobody has the oldest three, and the pass that asked for them has no peer left.
+    const { asked, passes } = download(20, (ordinal) => ordinal > 2, { recent: 0, together: true });
+
+    expect(await passes()).toMatchObject({ pending: 3, shouldContinueImmediately: false });
+    expect(asked).toEqual([
+      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+      [10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
     ]);
   });
 
