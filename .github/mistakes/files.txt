@@ -1,0 +1,9 @@
+packages/agent test/rfc64-catalog-access-policy-v1.test.ts
+packages/agent test/rfc64-private-graph-join-reads.integration.test.ts
+packages/agent test/member-readmission.integration.test.ts
+packages/agent test/private-graph-member-proof.test.ts
+packages/agent test/member-list-takes-effect.test.ts
+packages/agent test/rfc64-catalog-replay-physical-bounds.test.ts
+packages/agent test/rfc64-manual-catalog-authority-scope-v1.test.ts
+packages/agent test/rfc64-public-catalog-native-transport-v1.test.ts
+packages/agent test/rfc64-public-catalog-transport-v1.test.ts
