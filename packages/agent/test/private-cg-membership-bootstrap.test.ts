@@ -1042,6 +1042,10 @@ describe('private CG membership bootstrap recovery', () => {
     const announced = vi.spyOn((agent as any).eventBus, 'emit');
     const rejections = () => announced.mock.calls.filter(([event]) => event === DKGEvent.JOIN_REJECTED).length;
 
+    // The graph stays with the agent that asked to join it until its request is rejected.
+    const agentOfGraph = () => agent!.localApprovedAgentByCG.get(contextGraphId);
+    agent.localApprovedAgentByCG.set(contextGraphId, agentAddress.toLowerCase());
+
     // The node's own, and the user's that the node has sent again.
     for (const origin of ['automatic', 'manual-retry'] as const) {
       if (origin === 'manual-retry') await send();
@@ -1056,12 +1060,14 @@ describe('private CG membership bootstrap recovery', () => {
     expect(await sentAgain).toMatchObject({ kind: 'started' });
     expect(await state()).toMatchObject({ status: 'pending', origin: 'manual-retry', requestGeneration });
     expect(rejections()).toBe(0);
+    expect(agentOfGraph()).toBe(agentAddress.toLowerCase());
 
     // The user's own waits for nothing else, so its refusal is told.
     await send();
     await refuseQueuedCopy();
     expect(await state()).toMatchObject({ status: 'rejected', origin: 'manual' });
     expect(rejections()).toBe(1);
+    expect(agentOfGraph()).toBeUndefined();
   });
 
   it('ignores queued NACKs from unrelated peers and stale generations', async () => {
