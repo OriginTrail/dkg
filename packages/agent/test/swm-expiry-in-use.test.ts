@@ -30,13 +30,14 @@ const UNSETTLED = 'urn:dkg:local:unconfirmed-publishes';
 const quad = (graph: string, subject: string, predicate = 'http://schema.org/name', object = '"x"'): Quad => ({ graph, subject, predicate, object });
 
 /** One graph-scoped share with its head and its data, through the production writers. */
-async function share(store: TripleStore, n: number, ageMs = HOUR, now = Date.now()) {
+async function share(store: TripleStore, n: number, ageMs = HOUR, now = Date.now(), halfWay = async () => {}) {
   const kaUal = `did:dkg:otp:20430/${AUTHOR}/${n}`;
   const shareOperationId = `share-${n}`;
   const metadata = generateKnowledgeAssetShareMetadata({
     shareOperationId, contextGraphId: CG, kaUal, assertionVersion: 1, publicTripleCount: 1, publisherPeerId: 'peer', timestamp: new Date(now - ageMs),
   }, META);
   await store.insert(metadata);
+  await halfWay();
   await storeKnowledgeAssetWorkspaceHead({ store, graphManager: new GraphManager(store), contextGraphId: CG, kaUal, assertionVersion: 1, shareOperationId });
   const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(kaUal, 1));
   await store.insert([quad(graph, `urn:asset:${n}`)]);
@@ -393,6 +394,7 @@ describe('an expired share that a publish needs', () => {
     ['no rows', 'graphScopedMetadata', () => ({ type: 'bindings', bindings: [] })],
     ['another kind', 'currentHeadOwner', () => ({ type: 'boolean', value: false })],
     ['another kind', 'headOperations', () => ({ type: 'boolean', value: false })],
+    ['no rows', 'headOperations', () => ({ type: 'bindings', bindings: [] })],
   ])('stays whole after an answer with %s about it (%s), and goes later', async (_what, question, wrong) => {
     const store = await open();
     const asset = await share(store, 16);
@@ -413,7 +415,12 @@ describe('an expired share that a publish needs', () => {
     expect(await rowsOf(store, asset)).toEqual([0, 0, 0]);
   });
 
-  it.each(['rootGraphs', 'otherOperations'])('leaves the entities of older shares in place after an answer of another kind (%s)', async (question) => {
+  it.each<[string, string, QueryResult]>([
+    ['another kind', 'rootGraphs', { type: 'boolean', value: false }],
+    ['another kind', 'otherOperations', { type: 'boolean', value: false }],
+    ['no rows', 'rootGraphs', { type: 'bindings', bindings: [] }],
+    ['no rows', 'otherOperations', { type: 'bindings', bindings: [] }],
+  ])('leaves the entities of older shares in place after an answer of %s (%s)', async (_what, question, wrong) => {
     const store = await open();
     const data = `did:dkg:context-graph:${CG}/_shared_memory`;
     const older = (id: string, ageMs: number, ...entities: string[]) => [
@@ -425,7 +432,7 @@ describe('an expired share that a publish needs', () => {
     const query = store.query.bind(store);
     let isWrong = true;
     store.query = async (sparql, options) => isWrong && options?.source === `agent.swmCleanup.${question}`
-      ? { type: 'boolean', value: false } : query(sparql, options);
+      ? wrong : query(sparql, options);
     const { run } = host(store);
     const left = async () => [await size(store, META, `urn:dkg:share:${CG}:expired`), await size(store, data, 'urn:own'), await size(store, data, 'urn:both')];
 
@@ -443,23 +450,65 @@ describe('an expired share that a publish needs', () => {
     const asset = await share(store, 17, HOUR, now);
     const gone = await share(store, 18);
     const before = await rowsOf(store, asset);
+    const { agent, run } = host(store);
+    const { writeLocks } = agent as unknown as { writeLocks: Map<string, Promise<void>> };
     const update = store.update!.bind(store);
-    let again = false;
+    let anew: Promise<unknown> | undefined;
     store.update = async (sparql, options) => {
-      if (options?.source === 'agent.swmCleanup.metadata' && !again) {
-        again = true;
-        expect((await rowsOf(store, asset))[2]).toBe(0);
-        await share(store, 17, HOUR, now);
-      }
-      return update(sparql, options);
+      if (options?.source !== 'agent.swmCleanup.metadata' || !sparql.includes(asset.op) || anew) return update(sparql, options);
+      let isDeleted = () => {};
+      const deleted = new Promise<void>((resolve) => { isDeleted = resolve; });
+      await new Promise<void>((resolve) => {
+        anew = withKeyedLocks(writeLocks, [swmKaWriteLockKey(CG, undefined, asset.kaUal)], () => share(store, 17, HOUR, now, () => (resolve(), deleted)));
+        setTimeout(resolve, 20);
+      });
+      await update(sparql, options);
+      isDeleted();
     };
-    const { run } = host(store);
 
-    await expect(run()).resolves.toBe(1);
-    expect([again, await rowsOf(store, asset), await rowsOf(store, gone)]).toEqual([true, before, [0, 0, 0]]);
+    await run();
+    await anew;
+    expect([await rowsOf(store, asset), await rowsOf(store, gone)]).toEqual([before, [0, 0, 0]]);
 
     await expect(run()).resolves.toBe(1);
     expect(await rowsOf(store, asset)).toEqual([0, 0, 0]);
+  });
+
+  it.each([
+    ['in one step', Infinity, [0, 0, 0], []],
+    ['one after the other', 1, [1, 0, 5], ['other-20']],
+  ] as const)('leaves no share without its copy when a transaction comes while the two shares of an asset go %s', async (_how, atOnce, copy, left) => {
+    const store = await open();
+    const asset = await share(store, 20);
+    const other = generateKnowledgeAssetShareMetadata({
+      shareOperationId: 'other-20', contextGraphId: CG, kaUal: asset.kaUal, assertionVersion: 1, publicTripleCount: 1, publisherPeerId: 'peer',
+      timestamp: new Date(Date.now() - HOUR),
+    }, META);
+    const op = other[0]!.subject;
+    await store.insert([...other, ...[op, asset.op].map(subject => quad(META, subject, `${DKG}publicQuadsDigest`, '"0xcd"'))]);
+    const { query, update, dropGraph } = { query: store.query.bind(store), update: store.update!.bind(store), dropGraph: store.dropGraph.bind(store) };
+    let hasCome = false;
+    const comes = async () => {
+      if (hasCome) return;
+      hasCome = true;
+      await store.insert(unsettled(asset));
+    };
+    store.query = async (sparql, options) => {
+      const result = await query(sparql, options);
+      const part = { 'agent.swmCleanup.expiredOperations': atOnce, 'agent.swmCleanup.graphScopedMetadata': Infinity }[options?.source ?? ''];
+      return part && result.type === 'bindings'
+        // The one that the head names goes first.
+        ? { ...result, bindings: [...result.bindings].sort((a, b) => Number(b['op'] === asset.op) - Number(a['op'] === asset.op)).slice(0, part) }
+        : result;
+    };
+    store.update = async (sparql, options) => { await comes(); return update(sparql, options); };
+    store.dropGraph = async (graph) => { await comes(); return dropGraph(graph); };
+
+    await expect(host(store).run()).resolves.toBe(2 - left.length);
+
+    const ids = await query(`SELECT ?id WHERE { GRAPH <${META}> { ?op a <${DKG}WorkspaceOperation> ; <${DKG}kaUal> <${asset.kaUal}> ; <${DKG}shareOperationId> ?id } }`);
+    expect(ids.type === 'bindings' && ids.bindings.map(row => row['id'])).toEqual(left.map(id => `"${id}"`));
+    expect(await rowsOf(store, asset)).toEqual(copy);
   });
 
   it('keeps the snapshot when the same share is stored anew as soon as its asset is free', async () => {
