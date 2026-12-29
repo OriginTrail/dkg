@@ -319,10 +319,7 @@ export class ChainEventPoller {
    * void; they just lose the in-flight-await guarantee.
    */
   async stop(): Promise<void> {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    this.timer = null;
     this.running = false;
     if (!this.pollLifecycle.signal.aborted) {
       this.pollLifecycle.abort(new DOMException(
