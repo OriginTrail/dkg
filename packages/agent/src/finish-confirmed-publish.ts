@@ -116,7 +116,7 @@ async function recordConfirmed(host: ElsewhereHost, asset: NamedAsset, chainSays
   else await host.stampPublishedLifecycle({ ...version, besideNewerContent: true });
 }
 
-/** A sync waits for the answer. */
+/** Who settles a transaction waits for the answer, and so does a stop of the node. */
 const CURRENT_VERSION_TIMEOUT_MS = 10_000;
 
 /**

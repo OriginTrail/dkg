@@ -2,7 +2,7 @@
 
 import { isPendingPublishTransactionStatus, type ChainAdapter } from '@origintrail-official/dkg-chain';
 
-/** A sync waits for the answer. */
+/** Who settles a transaction waits for the answer, and so does a stop of the node. */
 const MINED_BY_NOW_TIMEOUT_MS = 10_000;
 
 /**
