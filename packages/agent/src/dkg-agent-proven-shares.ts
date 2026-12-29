@@ -99,7 +99,11 @@ export class ProvenShareMethods extends DKGAgentBase {
     return runSyncSingleFlight(this, key, () => {
       const ctx = createOperationContext('sync');
       return this.runContextGraphSyncWithBackpressure(ctx, contextGraphId, 'swm_recovery', key, async () => {
-        const window = createPrivateSwmRecoveryWindow(resolvePrivateSwmRecoveryBudgetMs());
+        const budgetMs = resolvePrivateSwmRecoveryBudgetMs();
+        const window = createPrivateSwmRecoveryWindow(budgetMs);
+        const roundEnd = () => createContextGraphSyncDeadline({ remainingContextGraphs: 1 });
+        // Without a budget for further rounds, the whole call has the time of one.
+        const callEnd = budgetMs === 0 ? roundEnd() : Infinity;
         const handler = this.getOrCreateSharedMemoryHandler();
         const places = placesOf.get(this) ?? new MemberSharePlaces();
         placesOf.set(this, places);
@@ -121,12 +125,13 @@ export class ProvenShareMethods extends DKGAgentBase {
           ttlMs: this.config.sharedMemoryTtlMs ?? DEFAULT_SWM_TTL_MS,
           includeRootScope: this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)
             || await this.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId),
-          createDeadline: () => createContextGraphSyncDeadline({ remainingContextGraphs: 1 }),
+          createDeadline: () => Math.min(roundEnd(), callEnd),
           admit: (deadline) => window.admitRound(deadline),
           fetchSyncPages: this.fetchSyncPages.bind(this),
           deleteCheckpoint: (checkpoint) => this.syncCheckpoints.delete(checkpoint),
           store: this.store,
           signal: this.node.stopSignal ?? undefined,
+          onStopped: (cause) => this.log.warn(ctx, `Taking shares of "${contextGraphId}" from member ${peerId.slice(-8)} stopped: ${cause instanceof Error ? cause.message : String(cause)}`),
           apply: (terms, statement, quads) => handler.applyStatedShare(terms, statement, quads, peerId, settings),
         });
         if (place) places.keep(key, place);

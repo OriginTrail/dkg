@@ -39,6 +39,8 @@ export const MAX_FAILED_STATEMENTS = 1_000;
 /** Contents that the member didn't give, or not as stated, before it is asked for no more. */
 export const MAX_FAILED_CONTENTS = 5;
 
+/** What the public triples of one share may take, which is far more than one message can carry. */
+export const MEMBER_CONTENT_MAX_HEAP_BYTES = 256 * 1024 * 1024;
 /** How long one share, and all of a call, are waited for while this node can't store them, and the pauses between two tries. */
 export const MAX_WAIT_PER_SHARE_MS = 5_000;
 export const MAX_WAIT_PER_CALL_MS = 30_000;
@@ -78,6 +80,10 @@ export interface MemberProvenSharesInput {
   readonly place?: MemberSharePlace;
   /** Overrides {@link MEMBER_RECORD_PART_HEAP_BYTES}. */
   readonly partHeapBytes?: number;
+  /** Overrides {@link MEMBER_CONTENT_MAX_HEAP_BYTES}. */
+  readonly contentHeapBytes?: number;
+  /** Told of a failure on this node that ends the call. */
+  readonly onStopped?: (cause: unknown) => void;
 }
 
 export interface MemberProvenSharesResult {
@@ -135,11 +141,17 @@ export async function takeMemberProvenShares(input: MemberProvenSharesInput): Pr
   let [fetchedMetaTriples, parts, lost] = [0, 0, false];
   let goesOn = true;
   while (await takeWaiting(input, place, tally, slice) && !place.ended && goesOn && fetchedMetaTriples < MEMBER_RECORD_MAX_ROWS) {
+    let members: ReadonlySet<string> | undefined;
+    if (place.offset > 0) {
+      // Before the part is fetched: the member's session moves on with it, so that a part that is given up would be missing.
+      members = mayGoOn(input) ? await currentMembers(input, tally, true) : undefined;
+      if (members === undefined) break;
+    }
     let cut = false;
     const startedAt = Date.now();
     let part: SyncPageResult;
     try {
-      part = await fetchOnce(input, 'meta', contextGraphSharedMemoryMetaUri(contextGraphId), startedAt + timeLeft, {
+      part = await fetchOnce(input, 'meta', contextGraphSharedMemoryMetaUri(contextGraphId), Math.min(startedAt + timeLeft, input.createDeadline()), {
         forceFreshSession: place.offset === 0, requesterScope: 'member-shares', checkpointStore: place.checkpoints,
         maxAcceptedQuads: MEMBER_RECORD_MAX_ROWS, maxAcceptedHeapBytesEstimate: 2 * MEMBER_RECORD_PART_HEAP_BYTES,
         shouldStopAfterPage: ({ acceptedHeapBytesEstimate }) => (cut = acceptedHeapBytesEstimate >= partBytes),
@@ -162,15 +174,14 @@ export async function takeMemberProvenShares(input: MemberProvenSharesInput): Pr
     if ((part.rawResumedFromOffset ?? 0) !== place.offset) place = new MemberSharePlace(place.checkpoints);
     parts += 1;
     fetchedMetaTriples += part.quads.length;
-    const members = await currentMembers(input, tally, true);
+    members ??= await currentMembers(input, tally, true);
     if (members === undefined) break;
     [place.offset, place.ended, place.failed] = [part.nextOffset, part.completed, false];
     // What came before the time ran out is as good as the rest: each share is proven by itself.
     place.waiting = await place.walk.read(part.quads, part.completed, { ...scope, members }, slice);
     goesOn = cut && timeLeft > 0;
   }
-  await takePutOff(input, place, tally);
-  const over = place.ended && place.waiting.length === 0;
+  const over = await takePutOff(input, place, tally) && place.ended && place.waiting.length === 0;
   const { insertedTriples, fetchedDataTriples, takenShares, error } = tally;
   return {
     insertedTriples, fetchedMetaTriples, fetchedDataTriples, takenShares, withoutProof: place.withoutProof, notLookedAt: place.left,
@@ -180,7 +191,12 @@ export async function takeMemberProvenShares(input: MemberProvenSharesInput): Pr
 
 /** The members in lower case. Nothing, and the reason in the tally, when no share may be taken now. */
 async function currentMembers(input: MemberProvenSharesInput, tally: Tally, startOfPart: boolean): Promise<ReadonlySet<string> | undefined> {
-  const members = await input.members(startOfPart);
+  let members: readonly string[] | undefined;
+  try {
+    members = await input.members(startOfPart);
+  } catch (cause) {
+    input.onStopped?.(cause);
+  }
   if (members !== undefined && members.length > 0) return new Set(members.map((member) => member.toLowerCase()));
   tally.unlisted = true;
   tally.over = members !== undefined;
@@ -194,7 +210,8 @@ const mayGoOn = (input: MemberProvenSharesInput): boolean => input.signal?.abort
 /** Take what is proven of the shares that wait. False when it stops before the last one, which then waits for the next call. */
 async function takeWaiting(input: MemberProvenSharesInput, place: MemberSharePlace, tally: Tally, slice: () => Promise<void> | undefined): Promise<boolean> {
   while (place.waiting.length > 0) {
-    const open = await notHeldYet(input, place.waiting.slice(0, LOOK_UP_BATCH));
+    const open = await lookUp(input, place.waiting.slice(0, LOOK_UP_BATCH), tally);
+    if (open === undefined) return false;
     const later = place.waiting.slice(LOOK_UP_BATCH);
     for (const [index, candidate] of open.entries()) {
       const proven = await provenRecord(input, candidate, tally, slice);
@@ -214,21 +231,25 @@ async function takeWaiting(input: MemberProvenSharesInput, place: MemberSharePla
   return true;
 }
 
-/** Go once more over the shares that could not be stored. What still can't, or isn't reached, stays put off. */
-async function takePutOff(input: MemberProvenSharesInput, place: MemberSharePlace, tally: Tally): Promise<void> {
+/** Go once more over the shares that could not be stored. What still can't stays put off. False when it stops before the last one. */
+async function takePutOff(input: MemberProvenSharesInput, place: MemberSharePlace, tally: Tally): Promise<boolean> {
   const again = place.putOff;
-  if (again.length === 0 || tally.unlisted || !mayGoOn(input)) return;
-  const open = new Set(await notHeldYet(input, again.map(({ candidate }) => candidate)));
+  if (again.length === 0) return true;
+  if (tally.unlisted || !mayGoOn(input)) return false;
+  const found = await lookUp(input, again.map(({ candidate }) => candidate), tally);
+  if (found === undefined) return false;
+  const open = new Set(found);
   place.putOff = [];
   for (const [index, share] of again.entries()) {
     if (!open.has(share.candidate)) continue;
     const end = await takeShare(input, place, tally, share);
     if (end === 'stop') {
-      place.putOff.push(...again.slice(index));
-      return;
+      place.putOff.unshift(...again.slice(index));
+      return false;
     }
     if (end !== 'done') place.putOff.push(end);
   }
+  return true;
 }
 
 /**
@@ -243,6 +264,8 @@ async function takeShare(input: MemberProvenSharesInput, place: MemberSharePlace
     content = await fetchContent(input, share.terms, share.snapshotRef);
   } catch (cause) {
     tally.error = messageOf(cause);
+    // The call's time is over, which may not be the member's fault. The next call asks again, after the other shares.
+    if (!mayGoOn(input)) return share;
     tally.failedContents += 1;
     place.missed = true;
     return 'done';
@@ -304,7 +327,9 @@ async function fetchOnce(
 /** The public triples that the author states. Throws when the member gives others, or not all of them. */
 async function fetchContent(input: MemberProvenSharesInput, terms: ShareStatementTerms, snapshotRef: string): Promise<readonly Quad[]> {
   if (terms.publicTripleCount === 0) return [];
-  const result = await fetchOnce(input, 'snapshot', '', input.createDeadline(), { snapshotRef, maxAcceptedQuads: terms.publicTripleCount });
+  const result = await fetchOnce(input, 'snapshot', '', input.createDeadline(), {
+    snapshotRef, maxAcceptedQuads: terms.publicTripleCount, maxAcceptedHeapBytesEstimate: input.contentHeapBytes ?? MEMBER_CONTENT_MAX_HEAP_BYTES,
+  });
   const quads = result.quads.map((quad) => ({ ...quad, graph: '' }));
   if (!result.completed || quads.length !== terms.publicTripleCount || workspacePublicQuadsDigest(quads) !== terms.publicDigest) {
     throw new Error(`the peer did not give the content of ${terms.kaUal} version ${terms.assertionVersion}`);
@@ -316,6 +341,17 @@ async function fetchContent(input: MemberProvenSharesInput, terms: ShareStatemen
 function versionOf(object: string | undefined): bigint {
   const value = stripMetadataLiteral(object ?? '');
   return /^\d+$/u.test(value) ? BigInt(value) : 0n;
+}
+
+/** {@link notHeldYet}, or nothing, and the reason in the tally, when the store doesn't answer. */
+async function lookUp(input: MemberProvenSharesInput, candidates: readonly MemberShareCandidate[], tally: Tally): Promise<MemberShareCandidate[] | undefined> {
+  try {
+    return await notHeldYet(input, candidates);
+  } catch (cause) {
+    input.onStopped?.(cause);
+    tally.error = 'this node can\'t tell now which of the shares are here';
+    return undefined;
+  }
 }
 
 /** Leaves out each share that is here, itself or in a later version, and each version that is published here. */

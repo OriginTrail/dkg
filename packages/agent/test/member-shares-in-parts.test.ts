@@ -15,6 +15,7 @@ import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ProvenShareMethods } from '../src/dkg-agent-proven-shares.js';
 import { DURABLE_DATA_SYNC_SESSION_TTL_MS } from '../src/sync/durable-session.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
+import { estimateQuadHeapBytes } from '../src/sync/memory-telemetry.js';
 import { fetchSyncPages } from '../src/sync/requester/page-fetch.js';
 import { MAX_FAILED_CONTENTS, MEMBER_RECORD_MAX_ROWS, takeMemberProvenShares, type MemberProvenSharesInput } from '../src/sync/requester/member-proven-shares.js';
 import { composeSyncWorkAdmission } from '../src/sync/work-admission.js';
@@ -55,10 +56,10 @@ function startNode() {
 type Node = ReturnType<typeof startNode>;
 
 /** A member's node with shares whose records are listed in the order of their numbers. */
-async function memberWith(count: number): Promise<Node> {
+async function memberWith(count: number, named = nameOf): Promise<Node> {
   const member = startNode();
   for (let number = 1; number <= count; number += 1) {
-    const quads: Quad[] = [{ subject: `urn:report:${number}`, predicate: 'http://schema.org/name', object: `"${nameOf(number)}"`, graph: '' }];
+    const quads: Quad[] = [{ subject: `urn:report:${number}`, predicate: 'http://schema.org/name', object: `"${named(number)}"`, graph: '' }];
     const terms: ShareStatementTerms = {
       contextGraphId: CG, subGraphName: undefined, kaUal: `did:dkg:evm:31337/${AUTHOR.address.toLowerCase()}/${number}`, assertionVersion: '1',
       publicDigest: workspacePublicQuadsDigest(quads), publicTripleCount: 1, privateTripleCount: 0, timestampMs: Date.now() - 60_000,
@@ -292,6 +293,170 @@ describe('a member\'s records that are read in parts', () => {
     expect(await take()).toMatchObject({ takenShares: SHARES - MAX_FAILED_CONTENTS, notLookedAt: 0, completed: false });
     expect(records()).toBe(before);
     expect(await take()).toMatchObject({ takenShares: MAX_FAILED_CONTENTS, notLookedAt: 0, completed: true });
+    expect(await here.shown()).toEqual(all);
+  });
+});
+
+/** A node with the members' lists of its own, and the calls of one that asks the member by `wire`. */
+function nodeBy(here: Node, wire: Pick<ReturnType<typeof wireTo>, 'fetch'>) {
+  const node = {
+    revision: 1, localAgents: new Map([[AUTHOR.address, {}]]), chain: { deploymentId: DEPLOYMENT }, config: {}, store: here.store, node: {},
+    syncCheckpoints: new MemorySyncCheckpointStore(), log: { info: vi.fn(), warn: vi.fn() }, contextGraphMetaProjection: { readContextGraphAuthorityFactsRevision: () => node.revision },
+    getMemberRecoveryGate: async () => MEMBERS, resolveApprovedPrivateReplicaSwmAllowedPeersOverride: async () => undefined,
+    askMembersOf: ProvenShareMethods.prototype.askMembersOf, membersWithThisNode: ProvenShareMethods.prototype.membersWithThisNode,
+    getCgMeta: async () => ({ revokedAgents: [], allowedAgents: MEMBERS }), rfc64LegacySwmGossipAllowedForContextGraph: () => true, getOrCreateSharedMemoryHandler: () => here.handler,
+    runContextGraphSyncWithBackpressure: async (...[, , , , work]: [unknown, unknown, unknown, unknown, () => Promise<unknown>]) => work(), fetchSyncPages: wire.fetch,
+  };
+  return { node, take: () => ProvenShareMethods.prototype.takeProvenSharesOf.call(node as never, CG, MEMBER_PEER) };
+}
+
+describe('the contents of a member\'s shares', () => {
+  const size = (number: number, name: string) => estimateQuadHeapBytes({ subject: `urn:report:${number}`, predicate: 'http://schema.org/name', object: `"${name}"`, graph: '' });
+  const named = (number: number) => (number === 2 ? 'a much longer name' : nameOf(number));
+
+  it('are refused above the bound of bytes, and the call goes on with the next share', async () => {
+    const [member, here] = [await memberWith(3, named), startNode()];
+    const contentHeapBytes = size(2, named(2)) - 1;
+    expect(await ask(here, wireTo(member, 50), { contentHeapBytes })).toMatchObject({ takenShares: 2, notLookedAt: 0, completed: false, error: expect.stringContaining('heap-bytes') });
+    expect(await here.shown()).toEqual([nameOf(1), nameOf(3)]);
+    expect((await here.records()).filter(({ object }) => object === `"${nameOf(2)}"`)).toEqual([]);
+    // At the bound it is taken.
+    expect(await ask(here, wireTo(member, 50), { contentHeapBytes: contentHeapBytes + 1 })).toMatchObject({ takenShares: 1, completed: true });
+    expect(await here.shown()).toEqual([named(2), nameOf(1), nameOf(3)]);
+  });
+
+  it('are bounded at 256 MiB each', async () => {
+    const [wire, bounds] = [wireTo(await memberWith(2), 50), [] as unknown[]];
+    const fetch: typeof wire.fetch = (...args) => {
+      if (args[4] === 'snapshot') bounds.push(args[7]?.maxAcceptedHeapBytesEstimate);
+      return wire.fetch(...args);
+    };
+    expect(await ask(startNode(), { fetch })).toMatchObject({ takenShares: 2, completed: true });
+    expect(bounds).toEqual([256 * 1024 * 1024, 256 * 1024 * 1024]);
+  });
+});
+
+describe('a call without a budget for further rounds', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.stubEnv('DKG_PRIVATE_SWM_RECOVERY_BUDGET_MS', '0');
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  });
+
+  it('ends after two minutes with a slow member, and the next one goes on', async () => {
+    const [member, here] = [await memberWith(SHARES), startNode()];
+    const wire = wireTo(member, 5_000);
+    wire.before = async ({ phase }) => { if (phase === 'snapshot') vi.setSystemTime(Date.now() + 25_000); };
+    const { take } = nodeBy(here, wire);
+    let [taken, calls] = [0, 0];
+    for (let completed = false; !completed && calls < SHARES; calls += 1) {
+      const startedAt = Date.now();
+      const result = await take();
+      expect(result.takenShares).toBeGreaterThan(0);
+      // The request that is on its way when the time ends is the last one.
+      expect(Date.now() - startedAt).toBeLessThanOrEqual(120_000 + 25_000);
+      taken += result.takenShares;
+      ({ completed } = result);
+    }
+    expect(calls).toBeGreaterThan(1);
+    expect(taken).toBe(SHARES);
+    expect(await here.shown()).toEqual(all);
+  });
+
+  it('comes to the other shares when the content of one takes all of its time', async () => {
+    const [member, here] = [await memberWith(SHARES), startNode()];
+    const wire = wireTo(member, 5_000);
+    let slow: string | undefined;
+    wire.before = async ({ phase, ref }) => {
+      if (phase !== 'snapshot') return;
+      slow ??= ref;
+      if (ref !== slow) return;
+      vi.setSystemTime(Date.now() + 130_000);
+      throw new Error('no answer');
+    };
+    const { take } = nodeBy(here, wire);
+    expect(await take()).toMatchObject({ takenShares: 0, completed: false });
+    expect(await take()).toMatchObject({ takenShares: SHARES - 1, notLookedAt: 0, completed: false });
+    slow = '';
+    expect(await take()).toMatchObject({ takenShares: 1, notLookedAt: 0, completed: true });
+    expect(await here.shown()).toEqual(all);
+  });
+});
+
+describe('a failure of this node in the middle of a call', () => {
+  const CAUSE = 'the store is closed';
+  const BY_LIST = 'the members of the context graph can\'t be told now';
+  const BY_STORE = 'this node can\'t tell now which of the shares are here';
+
+  /** Throws once, at the first call for which `when` holds. */
+  const once = <Args extends unknown[], T>(when: () => boolean, then: (...args: Args) => Promise<T>) => {
+    let done = false;
+    return async (...args: Args): Promise<T> => {
+      if (done || !when()) return then(...args);
+      done = true;
+      throw new Error(CAUSE);
+    };
+  };
+
+  it.each(['getMemberRecoveryGate', 'membersWithThisNode'] as const)('leaves what was taken and the place when %s throws', async (name) => {
+    const [member, here] = [await memberWith(SHARES), startNode()];
+    const wire = wireTo(member, 5_000);
+    const { node, take } = nodeBy(here, wire);
+    // A change of the graph's settings lets the list be asked for anew.
+    wire.before = async () => { if (wire.contents() === 4) node.revision = 2; };
+    node[name] = once(() => wire.contents() > 4, (node[name] as (...args: unknown[]) => Promise<never>).bind(node)) as never;
+    expect(await take()).toMatchObject({ takenShares: 4, notLookedAt: SHARES - 4, completed: false, error: BY_LIST });
+    expect(await here.shown()).toEqual(all.slice(0, 4));
+    expect(node.log.warn.mock.calls.map(([, message]) => message)).toEqual([expect.stringContaining(CAUSE)]);
+    const records = () => wire.asked.filter(({ phase }) => phase === 'meta').length;
+    const before = records();
+    expect(await take()).toMatchObject({ takenShares: SHARES - 4, notLookedAt: 0, completed: true });
+    expect(records()).toBe(before);
+    expect(await here.shown()).toEqual(all);
+  });
+
+  it.each(['is an error', 'is nothing'])('leaves no part out when the answer about the members at its start %s', async (answer) => {
+    const [member, here] = [await memberWith(SHARES), startNode()];
+    const [wire, onStopped] = [wireTo(member, 50), vi.fn()];
+    const members = once(() => wire.contents() > 0, async (): Promise<string[] | undefined> => MEMBERS);
+    const atStart = () => (answer === 'is an error' ? members() : members().catch(() => undefined));
+    const first = await ask(here, wire, { members: async (startOfPart) => (startOfPart ? atStart() : MEMBERS), onStopped });
+    expect(first.takenShares).toBeGreaterThan(0);
+    expect(first).toMatchObject({ notLookedAt: SHARES - first.takenShares, completed: false, error: BY_LIST });
+    expect(onStopped.mock.calls).toEqual(answer === 'is an error' ? [[new Error(CAUSE)]] : []);
+    expect(await ask(here, wire, { place: first.place })).toMatchObject({ takenShares: SHARES - first.takenShares, notLookedAt: 0, completed: true });
+    const offsets = wire.asked.filter(({ phase }) => phase === 'meta').map(({ offset }) => offset);
+    expect(new Set(offsets).size).toBe(offsets.length);
+    expect(await here.shown()).toEqual(all);
+  });
+
+  it('leaves what was taken and the place when the look-up for the next shares throws', async () => {
+    const [member, here] = [await memberWith(SHARES), startNode()];
+    const wire = wireTo(member, 50);
+    const store = { query: once(() => wire.contents() > 0, here.store.query.bind(here.store)) } as never;
+    const first = await ask(here, wire, { store });
+    expect(first.takenShares).toBeGreaterThan(0);
+    expect(first).toMatchObject({ notLookedAt: SHARES - first.takenShares, completed: false, error: BY_STORE });
+    expect(await here.shown()).toEqual(all.slice(0, first.takenShares));
+    expect(await ask(here, wire, { place: first.place, store })).toMatchObject({ takenShares: SHARES - first.takenShares, notLookedAt: 0, completed: true });
+    expect(wire.contents()).toBe(SHARES);
+    expect(await here.shown()).toEqual(all);
+  });
+
+  it('leaves what was taken and the place when the look-up for the shares that were put off throws', async () => {
+    const [member, here] = [await memberWith(SHARES), startNode()];
+    const wire = wireTo(member, 5_000);
+    const store = { query: once(() => wire.contents() === SHARES, here.store.query.bind(here.store)) } as never;
+    const apply: MemberProvenSharesInput['apply'] = async (terms, statement, quads) => (terms.shareOperationId === nameOf(2)
+      ? { applied: false, retryable: true, reason: 'a publish is open' } : here.handler.applyStatedShare(terms, statement, quads, MEMBER_PEER));
+    const first = await ask(here, wire, { store, apply, pause: async () => {} });
+    expect(first).toMatchObject({ takenShares: SHARES - 1, notLookedAt: 0, completed: false, error: BY_STORE });
+    expect(await ask(here, wire, { place: first.place, store })).toMatchObject({ takenShares: 1, notLookedAt: 0, completed: true });
+    // Only the share that was put off is asked for again.
+    expect(wire.contents()).toBe(SHARES + 1);
     expect(await here.shown()).toEqual(all);
   });
 });
