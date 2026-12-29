@@ -52,20 +52,22 @@ describe('queued join request CLI', () => {
     expect(exit).toHaveBeenCalledWith(1);
   });
 
-  it('reports an approval whose member list is on its way without exiting (#3421)', async () => {
+  it.each([
+    ['whose member list is on its way', { status: 'approved', joinState: 'approved-metadata-pending' }, 'member list is still on its way'],
+    ['that came before a refusal, with the member list', { status: 'already-member' }, 'Join approved for "graph".'],
+  ])('reports an approval %s without exiting (#3421)', async (_what, told, line) => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('unexpected exit'); }) as typeof process.exit);
     await requestJoin(false, {
       answer: {
         ok: true,
-        status: 'approved',
-        joinState: 'approved-metadata-pending',
         delivered: 0,
         alreadyMember: true,
+        ...told,
       },
     });
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('member list is still on its way'));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining(line));
     expect(error).not.toHaveBeenCalled();
     expect(exit).not.toHaveBeenCalled();
   });

@@ -1316,7 +1316,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           alreadyMember: true,
         });
       }
-      if (result.delivered === 0 && result.queued !== true) {
+      // An approval can arrive before a refusal of the same request, and the member list with it: that is no failure.
+      if (result.delivered === 0 && result.queued !== true && result.alreadyMember !== true) {
         // Surface per-peer errors so the joiner can see WHY (curator
         // rejected with a specific reason, transport timed out, etc.)
         // instead of a generic "no curator". Silent error swallowing here

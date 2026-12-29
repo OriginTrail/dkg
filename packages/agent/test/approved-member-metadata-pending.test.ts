@@ -4,9 +4,11 @@ import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
   DKG_ONTOLOGY,
+  PROTOCOL_JOIN_REQUEST,
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
 } from '@origintrail-official/dkg-core';
+import { computeDelegationDigest } from '../src/auth/agent-delegation.js';
 import { agentFromPrivateKey, DKGAgent } from '../src/index.js';
 import {
   answerJoinFromHeldApproval,
@@ -29,6 +31,7 @@ import {
 import type { ContextGraphSub } from '../src/dkg-agent-types.js';
 
 const CURATOR_PEER = '12D3KooWPendingApprovalCurator';
+const MEMBER_PEER = '12D3KooWPendingApprovalMember';
 const OTHER_CURATOR_PEER = '12D3KooWPendingApprovalOtherCurator';
 const CURATOR_AGENT = '0x00000000000000000000000000000000000000c1';
 const CONTEXT_GRAPH = 'approved-member-metadata-pending';
@@ -136,11 +139,27 @@ describe('a join approval whose member list is pending (#3421)', () => {
     };
   }
 
-  /** Has the requests of the user's answered by the curator's node, without a network. */
-  function answersRequests(member: DKGAgent, answer: { delivered: number; errors: string[]; alreadyMember?: boolean }) {
-    const steps = member as unknown as Record<'startJoinRequest' | 'deliverJoinRequest', () => Promise<unknown>>;
-    vi.spyOn(steps, 'startJoinRequest').mockResolvedValue({ kind: 'started' });
-    return vi.spyOn(steps, 'deliverJoinRequest').mockResolvedValue(answer);
+  /** The curator's node answers what the member sends to it, without a network. `sent` is what went out. */
+  function curatorAnswers(member: DKGAgent, answer: (request: { requestGeneration: string }) => object | Promise<object>) {
+    vi.spyOn(member, 'peerId', 'get').mockReturnValue(MEMBER_PEER);
+    const sent: { to: string; protocol: string; request: { requestGeneration: string } }[] = [];
+    (member as unknown as { messenger: object }).messenger = {
+      sendReliable: async (to: string, protocol: string, bytes: Uint8Array) => {
+        const request = JSON.parse(new TextDecoder().decode(bytes));
+        sent.push({ to, protocol, request });
+        return { delivered: true, response: new TextEncoder().encode(JSON.stringify(await answer(request))) };
+      },
+    };
+    return sent;
+  }
+
+  /** What goes out for a request, and what is on record for it then. */
+  function requestOf(delegation: Awaited<ReturnType<DKGAgent['signJoinRequest']>>) {
+    const requestGeneration = ethers.hexlify(computeDelegationDigest(delegation));
+    return {
+      sent: { to: CURATOR_PEER, protocol: PROTOCOL_JOIN_REQUEST, request: { contextGraphId: CONTEXT_GRAPH, delegation, requestGeneration } },
+      state: { status: 'pending', origin: 'manual', requestGeneration, issuedAtMs: delegation.issuedAtMs, curatorPeerId: CURATOR_PEER },
+    };
   }
 
   describe('a write by the approved member', () => {
@@ -281,12 +300,12 @@ describe('a join approval whose member list is pending (#3421)', () => {
 
     it('keeps the approval and sends nothing unless a new request is asked for explicitly', async () => {
       const { member, address } = await approvedMember();
-      const send = answersRequests(member, { delivered: 1, errors: [] });
-      const delegation = { agentAddress: address } as never;
+      const sent = curatorAnswers(member, () => ({ ok: true, status: 'pending' }));
+      const delegation = await member.signJoinRequest(CONTEXT_GRAPH, ethers.getAddress(address));
 
       await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER))
         .resolves.toMatchObject({ delivered: 0, alreadyMember: true, approvedMetadataPending: true });
-      expect(send).not.toHaveBeenCalled();
+      expect(sent).toEqual([]);
       await expect(member.readRequesterJoinRequestState(CONTEXT_GRAPH, address)).resolves.toMatchObject({
         status: 'approved',
         requestGeneration: generation('1'),
@@ -294,7 +313,31 @@ describe('a join approval whose member list is pending (#3421)', () => {
 
       await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER, { reRequest: true }))
         .resolves.toEqual({ delivered: 1, errors: [] });
-      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, undefined, CURATOR_PEER, { kind: 'started' });
+      // The new request goes out as the user signed it, and takes the place of the approval.
+      expect(sent).toEqual([requestOf(delegation).sent]);
+      await expect(member.readRequesterJoinRequestState(CONTEXT_GRAPH, address)).resolves.toMatchObject(requestOf(delegation).state);
+    });
+
+    it.each([
+      ['has not arrived', 'says so', { approvedMetadataPending: true }],
+      ['has arrived', 'only says that the agent is a member', {}],
+      ['cannot be read', 'only says that the agent is a member', {}],
+    ] as const)('answers a request that was approved before its rejection came back: when the member list %s, it %s', async (list, _says, more) => {
+      const { member, address } = await approvedMember({ approve: false });
+      const sent = curatorAnswers(member, async ({ requestGeneration }) => {
+        await expect(member.decideRequesterJoinRequest(CONTEXT_GRAPH, address, requestGeneration, 'approved', CURATOR_PEER))
+          .resolves.toMatchObject({ kind: 'approved' });
+        if (list === 'has arrived') await memberListArrives(member, address);
+        if (list === 'cannot be read') vi.spyOn(member, 'getOwnCgMetaFacts').mockRejectedValue(new Error('store fault'));
+        return { ok: false, error: 'already rejected', rejectedGeneration: requestGeneration };
+      });
+      const delegation = await member.signJoinRequest(CONTEXT_GRAPH, ethers.getAddress(address));
+
+      await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER))
+        .resolves.toEqual({ delivered: 0, errors: [], alreadyMember: true, ...more });
+      expect(sent).toEqual([requestOf(delegation).sent]);
+      await expect(member.readRequesterJoinRequestState(CONTEXT_GRAPH, address))
+        .resolves.toMatchObject({ ...requestOf(delegation).state, status: 'approved' });
     });
 
     it('is what a request of the node\'s own comes to as well, which then counts as sent', async () => {
@@ -302,7 +345,6 @@ describe('a join approval whose member list is pending (#3421)', () => {
       vi.spyOn(member, 'ensureProfilePublished').mockResolvedValue(undefined);
       const recorded = vi.spyOn(member, 'setRequesterJoinRequestPending');
       const automatic = { isNext: () => true, isWanted: () => true };
-
 
       await expect(member.forwardAutomaticJoinRequest(CONTEXT_GRAPH, address, CURATOR_PEER, automatic))
         .resolves.toEqual({ kind: 'sent' });
@@ -318,13 +360,13 @@ describe('a join approval whose member list is pending (#3421)', () => {
       // Unconfirmed: the member list names the member, and its delegation in it has expired.
       const { member, address, recover } = await approvedMember({ metadataConfirmed: false });
       await memberListArrives(member, address, { peerId: '12D3KooWPendingApprovalMember', expiresAtMs: Date.now() - 60_000 });
-      const send = answersRequests(member, { delivered: 1, errors: [], alreadyMember: true });
-      const delegation = { agentAddress: address } as never;
+      const sent = curatorAnswers(member, () => ({ ok: true, alreadyMember: true }));
+      const delegation = await member.signJoinRequest(CONTEXT_GRAPH, ethers.getAddress(address));
 
       await expect(member.forwardJoinRequest(CONTEXT_GRAPH, delegation, undefined, CURATOR_PEER))
         .resolves.toEqual({ delivered: 1, errors: [], alreadyMember: true });
 
-      expect(send).toHaveBeenCalledWith(CONTEXT_GRAPH, undefined, CURATOR_PEER, { kind: 'started' });
+      expect(sent).toEqual([requestOf(delegation).sent]);
       expect(recover).not.toHaveBeenCalled();
       await expect(readApprovedMemberMetadataPending(member, CONTEXT_GRAPH)).resolves.toBeUndefined();
     });

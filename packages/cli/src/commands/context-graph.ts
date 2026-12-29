@@ -355,7 +355,7 @@ contextGraphCmd
         console.log(`  dkg context-graph info ${contextGraphId}`);
         return;
       }
-      if (result.delivered === 0 && result.queued !== true) {
+      if (result.delivered === 0 && result.queued !== true && result.alreadyMember !== true) {
         console.error(`Could not deliver join request to curator for "${contextGraphId}". No reachable curator found.`);
         process.exit(1);
       }

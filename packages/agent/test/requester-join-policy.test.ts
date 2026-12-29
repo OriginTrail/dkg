@@ -109,9 +109,9 @@ describe('what a delivery means for a request that the node sends by itself', ()
 describe('what a delivery says of a request that the user makes', () => {
   const refused = { delivered: 0, errors: ['b: already rejected'], refusal: 'already rejected' };
 
-  it('is the approval when that came before the refusal', () => {
-    expect(manualJoinRequestResult({ ...refused, outcome: { kind: 'decided', status: 'approved' } }))
-      .toEqual({ delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true });
+  it.each([[true, { approvedMetadataPending: true }], [false, {}]])('is the approval when that came before the refusal, with metadata pending: %s', async (isPending, more) => {
+    expect(await manualJoinRequestResult({ ...refused, outcome: { kind: 'decided', status: 'approved' } }, async () => isPending))
+      .toEqual({ delivered: 0, errors: [], alreadyMember: true, ...more });
   });
 
   it.each<[string, JoinRequestDelivery]>([
@@ -119,8 +119,10 @@ describe('what a delivery says of a request that the user makes', () => {
     ['a refusal like any other', refused],
     ['a rejection', { ...refused, outcome: { kind: 'decided', status: 'rejected' } }],
     ['a rejection that could not be stored', { ...refused, outcome: { kind: 'rejection-not-stored' } }],
-  ])('is itself otherwise: %s', (_what, delivery) => {
-    expect(manualJoinRequestResult(delivery)).toBe(delivery);
+  ])('is itself otherwise: %s', async (_what, delivery) => {
+    const isMetadataPending = vi.fn(async () => true);
+    expect(await manualJoinRequestResult(delivery, isMetadataPending)).toBe(delivery);
+    expect(isMetadataPending).not.toHaveBeenCalled();
   });
 });
 

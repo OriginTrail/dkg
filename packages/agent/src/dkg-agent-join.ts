@@ -1,6 +1,6 @@
 
 import { verifiedDelegationKeyIds, verifyJoinEncryptionKeyBundle } from './internal/join-encryption-key-bundle.js';
-import { answerJoinFromHeldApproval } from './internal/context-graph-authority/approved-member-metadata-pending.js';
+import { answerJoinFromHeldApproval, readApprovedMemberMetadataPending } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { joinAdmissionActiveMembers, joinPolicyMemberCount } from './internal/context-graph-authority/join-admission-members.js';
 import { applyJoinIngressLimit, decideJoinRequest } from './internal/deferred-join-requests.js';
 import type { PeerSyncConnection } from './p2p/peer-connection.js';
@@ -3173,7 +3173,9 @@ export class JoinRequestMethods extends DKGAgentBase {
         : await answerJoinFromHeldApproval(this, contextGraphId, delegation.agentAddress, curatorPeerId))
         ?? this.startJoinRequest(contextGraphId, delegation, curatorPeerId, manualJoinRequest, asking));
       if (!('kind' in start)) return start;
-      return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, agentName, curatorPeerId, start));
+      // Without an answer to that, only what is certain is said: the agent is a member.
+      return manualJoinRequestResult(await this.deliverJoinRequest(contextGraphId, agentName, curatorPeerId, start), async () => (
+        await readApprovedMemberMetadataPending(this, contextGraphId, delegation.agentAddress).catch(() => undefined)) !== undefined);
     });
     // Unless it was taken back. Who is told that the request went out can count on it, also after a crash.
     await asking.keep();

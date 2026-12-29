@@ -189,11 +189,15 @@ export const heldJoinApprovalAnswer = (): HeldJoinApprovalAnswer => (
 
 /**
  * The one reading of a delivery for a request that the user makes. An approval that came before the refusal is
- * the answer, as when the node holds it before the request is sent.
+ * the answer, as when the node holds it before the request is sent. The graph's metadata can have arrived by then
+ * too, so `isMetadataPending` is asked in that case.
  */
-export function manualJoinRequestResult(delivery: JoinRequestDelivery): JoinRequestDelivery {
+export async function manualJoinRequestResult(
+  delivery: JoinRequestDelivery, isMetadataPending: () => Promise<boolean>,
+): Promise<JoinRequestDelivery> {
   const { outcome } = delivery;
-  return outcome?.kind === 'decided' && outcome.status === 'approved' ? heldJoinApprovalAnswer() : delivery;
+  if (outcome?.kind !== 'decided' || outcome.status !== 'approved') return delivery;
+  return await isMetadataPending() ? heldJoinApprovalAnswer() : { delivered: 0, errors: [], alreadyMember: true };
 }
 
 /** What came of a request that the node wanted to send by itself. */

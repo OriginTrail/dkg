@@ -310,7 +310,10 @@ describe('POST /api/context-graph/{id}/request-join', () => {
     });
   });
 
-  it('answers a held approval whose member list is pending instead of a transport failure (#3421)', async () => {
+  it.each([
+    ['a held approval whose member list is pending', { approvedMetadataPending: true }, { status: 'approved', joinState: 'approved-metadata-pending' }],
+    ['an approval that came before a refusal, with the member list', {}, { status: 'already-member' }],
+  ])('answers %s instead of a transport failure (#3421)', async (_what, pending, told) => {
     const contextGraphId = 'public-approved-pending-metadata';
     const curatorPeerId = '12D3KooWPendingMetadataCurator';
     const delegation = {
@@ -324,7 +327,7 @@ describe('POST /api/context-graph/{id}/request-join', () => {
       delivered: 0,
       errors: [],
       alreadyMember: true,
-      approvedMetadataPending: true,
+      ...pending,
     });
     const agent = {
       peerId: delegation.delegateePeerId,
@@ -344,10 +347,9 @@ describe('POST /api/context-graph/{id}/request-join', () => {
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
       ok: true,
-      status: 'approved',
-      joinState: 'approved-metadata-pending',
       delivered: 0,
       alreadyMember: true,
+      ...told,
     });
     expect(forwardJoinRequest).toHaveBeenCalledWith(
       contextGraphId,
