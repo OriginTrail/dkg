@@ -430,10 +430,12 @@ describe('an author with more shares than the list has room for', () => {
     expect(inventoryRows(author)).toEqual(uals([sent!, next!]));
 
     await forgetTransaction(author.store, transaction.txHash);
+    // The clean-up has waited for it too. By now the other share has expired as well.
+    await expect(expireShares(author)).resolves.toBe(2);
     anHourLater();
     const [last] = await shareMany(author, 7, 7);
     await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
-    expect(inventoryRows(author)).toEqual(uals([next!, last!]));
+    expect(inventoryRows(author)).toEqual(uals([last!]));
   }, 120_000);
 
   it('lists the other shares when only those with private content alone take the author past the limit', async () => {

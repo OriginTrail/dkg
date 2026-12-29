@@ -30,8 +30,8 @@ export interface OpenPublishes {
   readonly assets: readonly string[];
 }
 
-/** All of this node; `hasOpenPublish` tells of an asset with kept transactions whether one is not over. Rejects when one of the two cannot be read. */
-export async function readOpenPublishes(store: TripleStore, hasOpenPublish: (kaUal: string) => Promise<boolean>): Promise<OpenPublishes> {
+/** All of this node, without the assets of which `hasOnlyEndedPublishes` tells that their transactions are over. Rejects when one of the two cannot be read. */
+export async function readOpenPublishes(store: TripleStore, hasOnlyEndedPublishes: (kaUal: string) => Promise<boolean>): Promise<OpenPublishes> {
   const shareOperationIds = await readUnfinishedPublishShares(store);
   const unsettled = await store.query(
     `SELECT DISTINCT ?ual WHERE { GRAPH <${UNCONFIRMED_PUBLISHES_GRAPH}> { ?tx <${UNCONFIRMED_PUBLISH_UAL}> ?ual } }`,
@@ -41,7 +41,7 @@ export async function readOpenPublishes(store: TripleStore, hasOpenPublish: (kaU
   const assets: string[] = [];
   for (const row of unsettled.bindings) {
     const kaUal = stripLiteral(row['ual']!);
-    if (await hasOpenPublish(kaUal)) assets.push(kaUal);
+    if (!await hasOnlyEndedPublishes(kaUal)) assets.push(kaUal);
   }
   return { shareOperationIds, assets };
 }

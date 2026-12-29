@@ -583,9 +583,23 @@ export async function forgetUnconfirmedPublishes(agent: DKGAgent, kaUal: string,
 
 /** Whether a kept transaction of the asset is not over, as far as the chain has been asked since the start. Reads only, also under the asset's lock. */
 export async function hasOpenPublish(agent: DKGAgent, kaUal: string): Promise<boolean> {
+  return (await keptAndOver(agent, kaUal)).includes(false);
+}
+
+/**
+ * Whether transactions of the asset are kept, and all are over: then its expired share is not needed for them. One that
+ * this version cannot read, or that has just been forgotten, is no proof of that.
+ */
+export async function hasOnlyEndedPublishes(agent: DKGAgent, kaUal: string): Promise<boolean> {
+  const areOver = await keptAndOver(agent, kaUal);
+  return areOver.length > 0 && !areOver.includes(false);
+}
+
+/** Of each kept transaction of the asset, whether it is over. */
+async function keptAndOver(agent: DKGAgent, kaUal: string): Promise<boolean[]> {
   // Memory before the store: a record can go from here into the store between the two.
   const inMemory = recordsInMemory(agent.store, kaUal);
-  return [...inMemory, ...await readRecords(agent.store, kaUal)].some((record) => !isOver(runtimeOf(agent).released.get(openKeyOf(record))));
+  return [...inMemory, ...await readRecords(agent.store, kaUal)].map((record) => isOver(runtimeOf(agent).released.get(openKeyOf(record))));
 }
 
 /** Once new content no longer waits for it, another one may have published the asset. The timer doesn't wait until that is recorded. */
