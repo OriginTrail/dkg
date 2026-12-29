@@ -112,8 +112,8 @@ export async function createMember(options: {
     minted: 1n, endEpoch: 1n, tokenAmount: 0n, isImmutable: false,
   }))();
   on.getLatestMerkleRoot = (kaId: bigint) => read('root', () => rootOf(kaId))();
-  on.getMerkleRootCount = (kaId: bigint) => read('count', () => 1n)();
-  on.getKAContextGraphId = (kaId: bigint) => read('graph', () => contextGraphId)();
+  on.getMerkleRootCount = (_kaId: bigint) => read('count', () => 1n)();
+  on.getKAContextGraphId = (_kaId: bigint) => read('graph', () => contextGraphId)();
   on.readKnowledgeAssetChainViews = (kaIds: readonly bigint[]) => read('views together', () => new Map(kaIds.map((kaId) => (
     [kaId, { latestRoot: rootOf(kaId), rootCount: 1n, boundContextGraphId: contextGraphId }]))), false)();
   on.resolvePublishByTxHash = (txHash: string) => read('receipt', () => {
