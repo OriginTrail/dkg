@@ -15,7 +15,7 @@ export type ExactGraphPayload =
   | { kind: 'overflow'; limit: number };
 
 /** At most `maxRows` rows and one more, which tells the caller that there are others. */
-async function readGraphRows(
+export async function readGraphRows(
   store: TripleStore, graph: string, maxRows: number, limit: number,
 ): Promise<ExactGraphPayload> {
   let result;

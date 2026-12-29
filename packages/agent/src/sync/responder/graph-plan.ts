@@ -1,3 +1,4 @@
+import { readFreshSwmDataRowsPageFromPlan, readFreshSwmDataSnapshot, type FreshSwmDataGraphPlan } from './fresh-swm-data.js';
 import { freshSwmRowsPattern } from './fresh-swm-rows-pattern.js';
 import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build-limits.js';
 import {
@@ -135,18 +136,6 @@ export interface SubGraphNameMemo {
     refreshGeneration?: string;
     signal?: AbortSignal;
   }): Promise<readonly string[]>;
-}
-
-interface FreshSwmDataGraphPlanEntry {
-  graph: string;
-  /** Null selects a complete graph-scoped KA; otherwise select root closures. */
-  roots: readonly string[] | null;
-  rowCount: number;
-}
-
-interface FreshSwmDataGraphPlan {
-  entries: readonly FreshSwmDataGraphPlanEntry[];
-  totalRows: number;
 }
 
 export type FreshSwmDataGraphPlanMemo = SessionPlanMemo<FreshSwmDataGraphPlan>;
@@ -793,40 +782,33 @@ export async function readSwmDataPage(params: {
     );
   }
 
-  const loadStoreBoundedPage: StorePageLoader = async (offset, limit, signal) => {
-    const loadPlan = () => buildFreshSwmDataGraphPlan(
+  const getPlan = createSessionPlanGetter(
+    params.freshGraphPlanMemo,
+    params.rowListCacheKey,
+    params.refreshRowList === true,
+    (signal) => buildFreshSwmDataGraphPlan(
       params.store,
       dataGraphs,
       params.graphMembership,
       params.cutoffIso!,
       params.contextGraphId,
       signal,
-    );
-    const plan = params.freshGraphPlanMemo && params.rowListCacheKey
-      ? await params.freshGraphPlanMemo.get(params.rowListCacheKey, loadPlan, {
-        refresh: offset === 0 ? params.refreshRowList : false,
-        refreshGeneration: params.refreshGeneration,
-        requireExisting: offset > 0,
-        signal,
-      })
-      : await loadPlan();
-    if (!plan) {
-      throw new Error('Shared-memory data sync session graph plan expired before page completion');
-    }
-    return readFreshSwmDataRowsPageFromPlan(
-      params.store,
-      plan,
-      offset,
-      limit,
-      signal,
-    );
-  };
+    ),
+    'Shared-memory data sync session graph plan expired before page completion',
+    params.refreshGeneration,
+  );
   return readResponderRowsPage(
     cache,
-    loadStoreBoundedPage,
+    async (offset, limit, signal) =>
+      readFreshSwmDataRowsPageFromPlan(params.store, await getPlan(offset, signal), offset, limit, signal),
     params.offset,
     params.limit,
     params.signal,
+    {
+      loadSnapshot: cache
+        ? async () => readFreshSwmDataSnapshot(params.store, await getPlan(0, undefined), cache)
+        : undefined,
+    },
   );
 }
 
@@ -2576,54 +2558,8 @@ async function buildFreshSwmDataGraphPlan(
   return {
     entries,
     totalRows: entries.reduce((sum, entry) => sum + entry.rowCount, 0),
+    graphsReadByRoots: new Set(entries.filter(({ roots }) => roots !== null).map(({ graph }) => graph)),
   };
-}
-
-async function readFreshSwmDataRowsPageFromPlan(
-  store: TripleStore,
-  plan: FreshSwmDataGraphPlan,
-  offset: number,
-  limit: number,
-  signal?: AbortSignal,
-): Promise<SyncRow[]> {
-  let skip = Math.max(0, Math.floor(offset));
-  let remaining = Math.max(0, Math.floor(limit));
-  if (remaining === 0 || skip >= plan.totalRows) return [];
-  const rows: SyncRow[] = [];
-  for (const entry of plan.entries) {
-    if (skip >= entry.rowCount) {
-      skip -= entry.rowCount;
-      continue;
-    }
-    const selection = entry.roots === null
-      ? `GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }`
-      : freshSwmRowsPattern(entry.graph, entry.roots);
-    // sparql-scan-allow: R3 -- the retained session plan pre-counts each exact admitted graph, bounds skip to that graph rowCount, and LIMIT is the remaining response page
-    const result = await store.query(`
-      SELECT DISTINCT ?s ?p ?o WHERE {
-        ${selection}
-      }
-      ORDER BY ?s ?p ?o
-      OFFSET ${skip}
-      LIMIT ${remaining}
-    `, syncResponderStoreOptions(signal, 'sync.responder.readFreshSwmDataRowsPage'));
-    let added = 0;
-    if (result.type === 'bindings') {
-      for (const row of result.bindings) {
-        const s = row['s'];
-        const p = row['p'];
-        const o = row['o'];
-        if (s && p && o) {
-          rows.push({ s, p, o, g: entry.graph });
-          added += 1;
-        }
-      }
-    }
-    remaining -= added;
-    if (remaining <= 0) break;
-    skip = 0;
-  }
-  return rows;
 }
 
 async function readFreshSwmRoots(
