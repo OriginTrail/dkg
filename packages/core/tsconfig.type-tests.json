@@ -4,8 +4,16 @@
     "declaration": false,
     "declarationMap": false,
     "noEmit": true,
-    "rootDir": "type-tests",
+    "rootDir": "../..",
     "sourceMap": false
   },
-  "include": ["type-tests/**/*.ts"]
+  "include": [
+    "type-tests/**/*.ts",
+    "src/rdf-canonize.d.ts",
+    "test/experimental-exact-batch-stream.test.ts",
+    "test/ka-content-scope.test.ts",
+    "test/log-redaction.test.ts",
+    "test/sparql-operation.test.ts",
+    "test/swm-author-inventory-v1.test.ts"
+  ]
 }
