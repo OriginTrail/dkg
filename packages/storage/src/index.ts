@@ -262,6 +262,7 @@ export {
   type BoundedGraphPayloadRefusalReason,
   type BoundedGraphPayloadResult,
 } from './bounded-rdf.js';
+export { ROW_ORDER } from './row-order.js';
 export {
   StoreResponseTooLargeError,
   isStoreResponseTooLargeError,

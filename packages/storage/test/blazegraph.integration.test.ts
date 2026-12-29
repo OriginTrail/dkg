@@ -6,7 +6,7 @@ import { blazegraphUnansweredRegistrationTests } from './_helpers/blazegraph-una
 import { buildAtomicAssetGroupUpdate, type AtomicAssetReplacement } from '../src/atomic-asset-group.js';
 import { buildBulkAssetGroupPlan } from '../src/adapters/bulk-asset-group.js';
 import { parseNQuadsTextTolerant } from '../src/nquads-text.js';
-import { quadsToNQuads } from '../src/bounded-rdf.js';
+import { quadsToNQuads, readExactGraphPaged } from '../src/bounded-rdf.js';
 /**
  * BlazegraphStore INTEGRATION tests — run against a REAL Blazegraph server.
  *
@@ -276,6 +276,19 @@ describe.skipIf(!BLAZEGRAPH_URL)('BlazegraphStore integration (live server)', ()
       await store.update(plan.cleanup);
       await store.update([`${root}:1`, `${root}:2`, meta].map(g => `DROP SILENT GRAPH <${g}>`).join(';'));
     }
+  });
+
+  it('reads a graph back page by page when some of its numbers count as equal', async () => {
+    const graph = `${GRAPH}:equal-numbers`;
+    const equal = [['1', 'integer'], ['1', 'int'], ['1', 'long'], ['1.0', 'decimal'], ['1.0E0', 'double'], ['1.0E0', 'float']]
+      .map(([value, type]) => `"${value}"^^<http://www.w3.org/2001/XMLSchema#${type}>`);
+    const quads = Array.from({ length: 20 }, (_, i) => equal.map(object => ({ graph, subject: `urn:bg-int:${RUN}:equal-${i}`, predicate: PRED, object }))).flat();
+    await store.insert(quads);
+    for (const pageSize of [1, 7, 50, 200]) {
+      const read = await readExactGraphPaged(store, graph, { expectedQuadCount: quads.length, pageSize });
+      expect(new Set(read.map(({ subject, object }) => `${subject} ${object}`)).size).toBe(quads.length);
+    }
+    await store.dropGraph(graph);
   });
 
   it('runs live requests under the configured deadline and recovers after pre-dispatch cancellation', async () => {

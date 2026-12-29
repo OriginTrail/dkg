@@ -10,6 +10,7 @@ import type {
 } from './triple-store.js';
 import { asBoundedQueryResponseCapability } from './triple-store.js';
 import { isStoreResponseTooLargeError } from './http-response-limit.js';
+import { ROW_ORDER } from './row-order.js';
 
 const DEFAULT_EXACT_GRAPH_PAGE_SIZE = 256;
 const DEFAULT_EXACT_GRAPH_MAX_QUADS = 100_000;
@@ -455,7 +456,7 @@ async function readExactGraphPagedInternal(
         `SELECT ?s ?p ?o WHERE {
         GRAPH <${graph}> { ?s ?p ?o }
       }
-      ORDER BY ?s ?p ?o
+      ORDER BY ${ROW_ORDER}
       LIMIT ${pageLimit}
       OFFSET ${offset}`,
         pageLimit <= DEFAULT_EXACT_GRAPH_PAGE_SIZE ? boundedQueryOptions : {

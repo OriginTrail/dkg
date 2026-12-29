@@ -203,8 +203,8 @@ describe('readExactGraphPaged', () => {
       graph,
     })));
     expect(queries).toHaveLength(2);
-    expect(queries[0]).toMatch(/ORDER BY \?s \?p \?o\s+LIMIT 2\s+OFFSET 0/);
-    expect(queries[1]).toMatch(/ORDER BY \?s \?p \?o\s+LIMIT 2\s+OFFSET 2/);
+    expect(queries[0]).toMatch(/ORDER BY \?s \?p .+ \?o\s+LIMIT 2\s+OFFSET 0/);
+    expect(queries[1]).toMatch(/ORDER BY \?s \?p .+ \?o\s+LIMIT 2\s+OFFSET 2/);
     expect(seenOptions).toHaveLength(4);
     for (const options of seenOptions) {
       expect(options).toMatchObject(queryOptions);
@@ -456,7 +456,7 @@ describe('storage-owned exact graph profiles', () => {
   const manyRows = (length: number) => Array.from({ length }, (_, index) => ({ s: `urn:s:${index}`, p: 'urn:p', o: 'urn:o' }));
   /** Rows and place of every sorted page that was asked for, with the limit of its answer. */
   const pagesOf = ({ mock }: ReturnType<typeof httpStore>['query']) => mock.calls.flatMap(([sparql, options]) => {
-    const page = /ORDER BY \?s \?p \?o\s+LIMIT (\d+)\s+OFFSET (\d+)/.exec(sparql);
+    const page = /ORDER BY \?s \?p .+ \?o\s+LIMIT (\d+)\s+OFFSET (\d+)/.exec(sparql);
     return page ? [{ rows: Number(page[1]), at: Number(page[2]), maxResponseBytes: options?.maxResponseBytes }] : [];
   });
 
