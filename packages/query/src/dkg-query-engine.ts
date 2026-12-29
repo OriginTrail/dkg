@@ -32,6 +32,7 @@ import type {
 import {
   ExactGraphReadError,
   GraphManager,
+  BOUNDED_EXACT_READ,
   readExactGraph,
   resolveGraphScopedOrLegacyMetadata,
 } from '@origintrail-official/dkg-storage';
@@ -936,7 +937,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     let quads: Quad[];
     try {
       quads = await readExactGraph(this.store, expectedGraph, {
-        profile: 'bounded-single-result', askSizeFirst: true,
+        ...BOUNDED_EXACT_READ,
         expectedQuadCount: metadata.publicTripleCount,
         queryOptions: { source: 'query.resolveKnowledgeAsset' },
       });

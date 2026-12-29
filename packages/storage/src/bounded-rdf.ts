@@ -15,6 +15,9 @@ const DEFAULT_EXACT_GRAPH_PAGE_SIZE = 256;
 const DEFAULT_EXACT_GRAPH_MAX_QUADS = 100_000;
 const DEFAULT_EXACT_GRAPH_MAX_NQUADS_BYTES = DEFAULT_MAX_READ_BYTES - 1024;
 const UTF8_ENCODER = new TextEncoder();
+/** Probe embedded stores first and fall back to pages on a bounded refusal. */
+export const BOUNDED_EXACT_READ = { profile: 'bounded-single-result', askSizeFirst: true } as const;
+
 /** Strategy ceilings do not expand the caller's accepted graph size. */
 export const EXACT_GRAPH_EXPORT_MAX_ROWS = 32_768;
 export const EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -34,6 +37,8 @@ export interface ReadExactGraphOptions extends ReadExactGraphPagedOptions {
   profile?: 'paged' | 'bounded-single-result';
   /** Ask a store that cannot limit its answers how large the graph is, and read it in one answer when it fits. */
   askSizeFirst?: boolean;
+  /** Preserve the paged reader's store order for order-sensitive receipts. */
+  ordered?: boolean;
 }
 
 /** Limits for one materialized payload; callers may shrink the strategy ceilings. */
@@ -95,6 +100,7 @@ async function readGraphPayload(
   graphIri: string,
   options: ReadBoundedGraphPayloadOptions,
   mayAsk: boolean,
+  ordered = false,
 ): Promise<BoundedGraphPayloadResult> {
   const graph = assertSafeIri(graphIri);
   const expected = nonNegativeSafeInteger(options.expectedQuadCount, 'expectedQuadCount');
@@ -118,7 +124,7 @@ async function readGraphPayload(
   try {
     // Keep decorators in the query path so they own term translation and policy.
     result = await store.query(
-      `SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } } LIMIT ${expected + 1}`,
+      `SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } }${ordered ? ' ORDER BY ?s ?p ?o' : ''} LIMIT ${expected + 1}`,
       { ...options.queryOptions, maxResponseBytes: Math.min(
         options.queryOptions?.maxResponseBytes ?? maxResponseBytes, maxResponseBytes,
       ) },
@@ -251,7 +257,7 @@ async function readExactGraphSingleResult(
 async function readExactGraphInOneAnswer(
   store: TripleStore,
   graphIri: string,
-  options: ReadExactGraphPagedOptions,
+  options: ReadExactGraphPagedOptions & Pick<ReadExactGraphOptions, 'ordered'>,
 ): Promise<Quad[] | null> {
   const { graph, expectedQuadCount, maxQuadCount, maxNQuadsBytes } = exactGraphReadLimits(graphIri, options);
   // The bounded SELECT validates the exact row count with an overflow sentinel.
@@ -265,7 +271,7 @@ async function readExactGraphInOneAnswer(
       maxNQuadsBytes, maxHeapBytes: EXACT_GRAPH_EXPORT_MAX_HEAP_BYTES,
       rowOverheadBytes: 256, heapAccounting: 'canonical-lines',
     },
-  }, true);
+  }, true, options.ordered);
   if (payload.status === 'refused') return null;
   await verifyExactGraphCount(store, graph, expectedQuadCount, maxQuadCount, exactGraphCountOptions(options));
   return payload.quads;

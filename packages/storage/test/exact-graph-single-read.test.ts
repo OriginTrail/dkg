@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   BlazegraphStore, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_ROWS, OxigraphStore,
-  readBoundedGraphPayload, readExactGraph, readExactGraphWithDiscoveredCount, SparqlHttpStore,
+  readBoundedGraphPayload, readExactGraph, readExactGraphPaged, quadsToNQuads, readExactGraphWithDiscoveredCount, SparqlHttpStore,
   type QueryOptions, type QueryResult, type TripleStore,
 } from '../src/index.js';
 import { startOxigraphSparqlEndpoint } from './helpers/oxigraph-sparql-endpoint.js';
@@ -18,6 +18,28 @@ describe('bounded exact graph verification', () => {
     });
     return { store, query };
   }
+
+  it('keeps the VM post-read bytes in paged order when a single result would be reversed', async () => {
+    const store = new OxigraphStore();
+    try {
+      await store.insert(['b', 'a', 'c'].map(id =>
+        ({ subject: 'urn:' + id, predicate: row.p, object: row.o, graph })));
+      const run = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        const result = await run(sparql, options);
+        if (result.type === 'bindings' && sparql.includes('SELECT ?s ?p ?o') && !sparql.includes('ORDER BY')) {
+          result.bindings.sort((a, b) => b.s!.localeCompare(a.s!));
+        }
+        return result;
+      });
+      const options = { expectedQuadCount: 3, outputGraph: '' };
+      const paged = await readExactGraphPaged(store, graph, { ...options, pageSize: 1 });
+      const single = await readExactGraph(store, graph, {
+        ...options, profile: 'bounded-single-result', askSizeFirst: true, ordered: true,
+      });
+      expect(quadsToNQuads(single)).toEqual(quadsToNQuads(paged));
+    } finally { await store.close(); }
+  });
 
   it.each([16_000, 20_000])('reads %i embedded rows without repeated sorts', async count => {
     const store = new OxigraphStore();

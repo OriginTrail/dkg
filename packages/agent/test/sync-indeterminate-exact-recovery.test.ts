@@ -169,6 +169,18 @@ describe('exact export recovery after an indeterminate unscoped HTTP update', ()
     } finally { await f.close(); }
   });
 
+  it('serves a verified HTTP export above the former 16,384-row boundary', async () => {
+    const f = await fixture();
+    try {
+      const large = asset('above-old-cap', 42, 16_385);
+      f.seed(large);
+      await f.fail();
+      const page = await f.page(large, 'large-export');
+      expect(page).toEqual(text(large.payload.slice(0, 512)));
+      expect(f.payloadReads()).toBe(1);
+    } finally { await f.close(); }
+  }, 30_000);
+
   it.each(['non-canonical', 'over-profile'] as const)('refuses %s metadata counts without ordinary store fallback', async countProfile => {
     const f = await fixture();
     try {

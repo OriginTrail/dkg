@@ -12,6 +12,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   quadsToNQuads,
+  BOUNDED_EXACT_READ,
   readExactGraph,
   readExactGraphWithDiscoveredCount,
   tryReplaceGraphAndSubjectAtomically,
@@ -199,7 +200,7 @@ export function createFinalizedVmStoreMaterializerV1(
       subGraphName,
     );
     const graphlessProjection = listedContentOfKeptRowV1(request.placement.sealBinding) ?? await readExactGraph(store, swmGraph, {
-      profile: 'bounded-single-result', askSizeFirst: true,
+      ...BOUNDED_EXACT_READ,
       expectedQuadCount: publicTripleCount,
       maxQuadCount: publicTripleCount,
       maxNQuadsBytes:
@@ -323,7 +324,8 @@ export function createFinalizedVmStoreMaterializerV1(
       request.signal.throwIfAborted();
 
       const postRead = await readExactGraph(store, vmGraph, {
-        profile: 'bounded-single-result', askSizeFirst: true,
+        // The receipt hashes the serialized rows in store order.
+        ...BOUNDED_EXACT_READ, ordered: true,
         expectedQuadCount: publicTripleCount,
         maxQuadCount: publicTripleCount,
         maxNQuadsBytes:
@@ -505,7 +507,7 @@ async function hasExactFinalizedMaterialization(
   let currentProjection: Quad[];
   try {
     currentProjection = await readExactGraph(store, asset.assertionGraph, {
-      profile: 'bounded-single-result', askSizeFirst: true,
+      ...BOUNDED_EXACT_READ,
       expectedQuadCount: graphlessProjection.length,
       maxQuadCount: graphlessProjection.length,
       maxNQuadsBytes:

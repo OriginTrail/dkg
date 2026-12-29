@@ -241,6 +241,7 @@ export {
   type GraphWriteScope,
 } from './graph-write-gen.js';
 export {
+  BOUNDED_EXACT_READ,
   EXACT_GRAPH_EXPORT_MAX_ROWS,
   EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
   ExactGraphReadError,

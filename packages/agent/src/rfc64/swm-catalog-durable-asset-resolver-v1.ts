@@ -20,6 +20,7 @@ import {
 import {
   ExactGraphReadError,
   GraphManager,
+  BOUNDED_EXACT_READ,
   readExactGraph,
   type Quad,
   type TripleStore,
@@ -255,7 +256,7 @@ async function resolveFinalizedVmProjectionQuadsV1(
   const quads = await observeCatalogRepairStageV1('vm_projection', async () => {
     try {
       return await readExactGraph(params.store, vmGraph, {
-        profile: 'bounded-single-result', askSizeFirst: true,
+        ...BOUNDED_EXACT_READ,
         expectedQuadCount: Number(seal.publicTripleCount),
         outputGraph: '',
         queryOptions: { source, signal: params.signal },
