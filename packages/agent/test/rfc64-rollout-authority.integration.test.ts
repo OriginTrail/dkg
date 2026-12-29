@@ -87,8 +87,7 @@ import { deriveRfc64PublicSwmGraphV1 } from
   '../src/rfc64/catalog-semantic-authority-transition-v1.js';
 import { computeRfc64AppliedInventoryDigestV1 } from
   '../src/rfc64/public-catalog-inventory-completeness-v1.js';
-import { forgetTransaction, keepTransaction, type UnconfirmedPublish } from
-  '../src/late-publish-store.js';
+import { keepTransactionInAgent, revertTransaction } from './_helpers/kept-transaction.js';
 import { maintainRfc64SwmAuthorInventoryV1 } from
   '../src/rfc64/swm-author-inventory-producer-v1.js';
 import {
@@ -2011,15 +2010,14 @@ describe('RFC-64 rollout authority integration', () => {
 
     // Expired, but a transaction that publishes it can still be mined.
     config.sharedMemoryTtlMs = 60_000;
-    await keepTransaction(store, {
-      txHash: '0x01', signedAtMs: Date.now(), request: { name: fixture.assertionCoordinate, kaUal: fixture.kaUal },
-    } as UnconfirmedPublish);
+    await keepTransactionInAgent(fixture.agent, { contextGraphId: CONTEXT_GRAPH_ID, name: fixture.assertionCoordinate, kaUal: fixture.kaUal });
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
     )).rejects.toThrow(/late-authority-returned-content/u);
     await expect(store.countQuads(graph)).resolves.toBe(PROJECTION_QUADS.length);
 
-    await forgetTransaction(store, '0x01');
+    // It has failed. That it is still in the store holds nothing back.
+    await revertTransaction(fixture.agent);
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
     )).resolves.toMatchObject({ authors: 1, rows: 1 });

@@ -44,7 +44,7 @@ import {
   type SharedAssetV1,
 } from './support/rfc64-member-share-fixture.js';
 import type { DKGAgent } from '../src/index.js';
-import { forgetTransaction, keepTransaction, type UnconfirmedPublish } from '../src/late-publish-store.js';
+import { keepTransactionInAgent, revertTransaction } from './_helpers/kept-transaction.js';
 
 stopAgentsAfterEach();
 
@@ -422,14 +422,13 @@ describe('an author with more shares than the list has room for', () => {
   it('keeps an expired share listed while a transaction that publishes it can still be mined', async () => {
     const author = await startAgent('full-list-open-transaction');
     const [, sent] = await shareMany(author, 1, 5);
-    const transaction = { txHash: '0x01', signedAtMs: Date.now(), request: { name: 'asset-2', kaUal: sent!.kaUal } };
-    await keepTransaction(author.store, transaction as UnconfirmedPublish);
+    await keepTransactionInAgent(author, { contextGraphId: CONTEXT_GRAPH_ID, name: 'asset-2', kaUal: sent!.kaUal });
     await expireShares(author);
     const [next] = await shareMany(author, 6, 6);
     await author.whenRfc64SwmCatalogProjectionSupervisorIdleV1();
     expect(inventoryRows(author)).toEqual(uals([sent!, next!]));
 
-    await forgetTransaction(author.store, transaction.txHash);
+    await revertTransaction(author); // It is still in the store.
     // The clean-up has waited for it too. By now the other share has expired as well.
     await expect(expireShares(author)).resolves.toBe(2);
     anHourLater();

@@ -19,15 +19,17 @@ export const isOver = (state: ReleasedState | undefined): boolean => state === '
 /**
  * What the last answer of the chain means for a kept transaction; no `state` when new content waits for it. One that is
  * not over after all is kept anew, because its clean-up can be deleting it: this comes after that. In memory when the
- * store does not take it. Not when the asset is recorded with it. `before` is its state from before the chain was asked:
- * once the clean-up is done, a turn of the timer drops the state while the answer is still on its way.
+ * store does not take it. Not when the asset is recorded with it.
+ *
+ * Whoever has read the record can hear that long after it is deleted. So that one was over stays noted until the next
+ * start: one short entry for each transaction that failed or was replaced.
  */
 export async function noteState(
   store: DKGAgent['store'], runtime: { readonly released: Map<string, ReleasedState>; storeIsEmpty: boolean },
-  record: UnconfirmedPublish, state: ReleasedState | undefined, isRecorded = false, before?: ReleasedState,
+  record: UnconfirmedPublish, state: ReleasedState | undefined, isRecorded = false,
 ): Promise<void> {
   const key = openKeyOf(record);
-  const wasOver = isOver(before) || isOver(runtime.released.get(key));
+  const wasOver = isOver(runtime.released.get(key));
   if (state === undefined) runtime.released.delete(key);
   else runtime.released.set(key, state);
   if (!wasOver || isOver(state) || isRecorded) return;
