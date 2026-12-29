@@ -685,7 +685,7 @@ export function receivedDuring({ received, life, held }) {
  * judged, says which: the transfer has brought nothing since such a receipt),
  * one without that evidence, or one whose readings cannot be placed leaves the
  * case not exercised and fails. Two exceptions, once a promotion arrived
- * during the transfer after contending with it (`deliveredDuring`): another
+ * during the transfer with that evidence (`deliveredDuring`): another
  * delivery that contended with the transfer may land after its end, and one
  * that lands during it needs no such evidence, since the transfer leaves the
  * slot while the Edge stores what came. By itself neither shows anything: the
@@ -704,7 +704,7 @@ export function busyReceiptOutcome(result, { received, life, held, left = null, 
   }
   if (!held?.held) {
     if (delivery && deliveredDuring) {
-      return { outcome: 'pass', text: `${result.text}, during the transfer; it met no admission of the transfer in the general slot, but another promotion did` };
+      return { outcome: 'pass', text: `${result.text}, during the transfer; it met no admission of the transfer in the general slot, but a promotion did` };
     }
     const missing = delivery ? 'the transfer never held the general slot between the promotion and the delivery' : 'no reading shows the transfer holding the general slot throughout the moments the report can have arrived';
     return { outcome: 'fail', text: `${result.text}; not exercised: ${missing} (${held?.why ?? 'no reading'})` };

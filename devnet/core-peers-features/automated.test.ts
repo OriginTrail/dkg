@@ -497,16 +497,17 @@ describe('Phase C — sinceBatchId is additive; normal sync is unaffected', () =
 // ───────────── 5. Shares — a Core that is stopped for a moment ─────────────
 /**
  * Core 3 stands still while an Edge shares, gets the share on a retry, and gets
- * the next ones at once again. A share takes this way only where the author is an
- * Edge, the graph is public, the share goes into a sub-graph (the root's content
- * travels in the author's catalog) and no Core subscribes to the graph or follows
- * it at the author's node: then it goes straight to the connected Cores, `cores=4`
- * in the author's log. A share by a Core never does. The test checks that it is
- * on this way. On a busy network a Core can begin to follow the graph at any
- * moment; then the scene is set up again with a new graph, and after the third
- * time the test says NOT RUN. After forty suites the Cores ask the Edges for the
- * catalogs of so many graphs that no scene comes about, so this suite is not one
- * of those that run in a row on one network (`inARow` in devnet/suites.json).
+ * the next ones at once again: a later value of the same asset, which takes the
+ * place of the first one, and two new assets. A share takes this way only where
+ * the author is an Edge, the graph is public, the share goes into a sub-graph (the
+ * root's content travels in the author's catalog) and no Core subscribes to the
+ * graph or follows it at the author's node: then it goes straight to the connected
+ * Cores, `cores=4` in the author's log. A share by a Core never does. The test
+ * checks that it is on this way. On a busy network a Core can begin to follow the
+ * graph at any moment; then the scene is set up again with a new graph, and after
+ * the third time the test says NOT RUN. After forty suites the Cores ask the Edges
+ * for the catalogs of so many graphs that no scene comes about, so this suite is not
+ * one of those that run in a row on one network (`inARow` in devnet/suites.json).
  *
  * The times, from the code:
  *  - one direct send ends after 15 s (SWM_SUBSTRATE_FANOUT_TIMEOUT_MS). The stop
@@ -515,12 +516,13 @@ describe('Phase C — sinceBatchId is additive; normal sync is unaffected', () =
  *  - the author's queue repeats a send that timed out after 5 s, at its next pass
  *    (every 30 s): 50 s after the share at the latest. The watch for missing
  *    acknowledgements sends it again 30 to 35 s after the share.
- *  - a Core that refuses a share gets none of that graph's next shares for 10 min,
- *    unless it took one in the 10 min before (SHARE_HOLDER_ACCEPT_TTL_MS).
  *
- * A share that no Core confirmed is kept for 30 min and offered again. That has no
- * test here: a Core may subscribe to a graph it finds at any moment, and then takes
- * the first send. packages/agent/test/swm-share-holder-cores.test.ts has it.
+ * Two rules have their tests in packages/agent/test/swm-share-holder-cores.test.ts only:
+ *  - A share that no Core confirmed is kept for 30 min and offered again. Here a Core
+ *    may subscribe to a graph it finds at any moment, and then takes the first send.
+ *  - A Core that refuses a share gets none of that graph's next shares for 10 min,
+ *    unless it took one in the 10 min before. Here no Core refuses one: the later of
+ *    two shares of one version stays, and a user's shares are made one after the other.
  */
 describe('Shares — a Core that is stopped for a moment', () => {
   const STOPPED = 3;
@@ -576,18 +578,17 @@ describe('Shares — a Core that is stopped for a moment', () => {
       return now.watched <= before.watched && now.acknowledged > before.acknowledged ? true : null;
     }).catch((err: Error) => { throw new Error(`${err.message}; last seen: ${seen}`); });
 
-    // Another value under the same version: every Core holds the first one and refuses this. The refusal looks
-    // like that of a Core that doesn't host the graph. Only a Core that is known to have taken a share stays in,
-    // and for node 3 that is known from the retry alone: the `onAcked` of the share's tracking
-    // (publishWorkspaceGossip in packages/agent/src/dkg-agent-publish.ts). Without it node 3 is left out below.
-    const conflicting = await busy.share(author, await busy.redraft(author, asset, 'another value'));
-    const refused = await busy.fanOutOf(author, conflicting);
-    if (refused.cores === 0) throw otherWay(refused);
-    if (refused.cores !== 4 || refused.rejected !== refused.attempted) throw busy.notRun(`all four Cores should have refused another value of the same version: ${refused.line}`);
-
-    // The next two. The three Cores that never stood still are the measure, for the same share at the same moment.
-    for (const label of ['next', 'second-next']) {
-      const next = await busy.share(author, await busy.draft(author, place, `${scene}-${label}`));
+    // Another value of the same asset, which is still unpublished and so keeps its version: the later share takes the
+    // place of the first one, on every Core. Then two new assets. The three Cores that never stood still are the
+    // measure, for the same share at the same moment.
+    const laterValue = 'another value';
+    const nextShares: [string, () => Promise<busy.Asset>][] = [
+      ['later-value', () => busy.redraft(author, asset, laterValue)],
+      ['next', () => busy.draft(author, place, `${scene}-next`)],
+      ['second-next', () => busy.draft(author, place, `${scene}-second-next`)],
+    ];
+    for (const [label, make] of nextShares) {
+      const next = await busy.share(author, await make());
       const went = await busy.fanOutOf(author, next);
       if (went.cores === 0) throw otherWay(went);
       const seenAt = await busy.arrivals(CORE_NODES, author, next, DIRECT_MS);
@@ -598,10 +599,12 @@ describe('Shares — a Core that is stopped for a moment', () => {
       const others = Math.max(...CORE_NODES.filter((n) => n !== STOPPED).map((n) => seenAt.get(n)!));
       expect(seenAt.get(STOPPED)! - others, `node${STOPPED} should get it about as fast as the others. ${arrived}`).toBeLessThan(10_000);
     }
-    expect(await busy.sharedValues(nodes[STOPPED]!, asset), `what node${STOPPED} holds of the share made during its stop`).toEqual([asset.value]);
+    for (const core of cores()) {
+      expect(await busy.sharedValues(core, asset), `what node${core.num} holds of the asset that was shared twice`).toEqual([laterValue]);
+    }
   }
 
-  it('a Core that takes a share on a retry gets the next ones directly, also after it refused one', async () => {
+  it('a Core that takes a share on a retry gets the next ones directly, first a later value of the same asset', async () => {
     const owner = await busy.identify(nodes[5]!);
     const author = await busy.identify(nodes[6]!);
     const began = Date.now();
