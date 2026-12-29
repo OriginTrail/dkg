@@ -13,6 +13,9 @@ export const INCOMING_COPY_ALLOWED_USERS = Object.freeze({
     // and the message carries them escaped. The Merkle root for that one check is
     // computed in memory; the parsed rows stay as they came.
     'packages/publisher/src/share-author-proof.ts',
+    // The author's statement names the digest of the terms as a store returns
+    // them. It is computed in memory for that one check, like the seal's root.
+    'packages/publisher/src/share-author-statement.ts',
     'packages/rdf-utils/src/index.ts',
     // Read-graph registry recognition compares the literals a write names with
     // the registry facts the store returns, in memory; it hashes nothing and
