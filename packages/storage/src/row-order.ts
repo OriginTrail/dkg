@@ -6,4 +6,4 @@
  * all, so a page could leave a row out or bring it twice. By their letters all values
  * have the same place on every store, each one its own.
  */
-export const ROW_ORDER = '?s ?p STR(?o) DATATYPE(?o) LANG(?o) ?o';
+export const ROW_ORDER = '?s ?p ?o';
