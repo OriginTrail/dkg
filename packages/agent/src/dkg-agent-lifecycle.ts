@@ -8325,7 +8325,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
   upsertContextGraphMember(this: DKGAgent,
     record: ContextGraphMembershipRecord,
-    options?: { strict?: boolean },
+    options?: { strict?: boolean; followDecision?: boolean },
   ): Promise<void> {
     const store = this.config.contextGraphMembershipStore;
     if (!store) {
@@ -8357,7 +8357,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // opt into the strict path above and receive the original rejection.
     return write.then((outcome) => {
       // The replacing write owns reconciliation when this update is superseded.
-      if (outcome === 'superseded') return;
+      if (outcome === 'superseded' || options?.followDecision === false) return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         normalizedRecord.contextGraphId,
       );
@@ -8452,6 +8452,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     source: ContextGraphMembershipSource = 'subscription',
   ): void {
     const sub = this.subscribedContextGraphs.get(contextGraphId);
+    // The record repeats the subscription and names no member. For a graph that this node
+    // follows as a member, writing it is no reason to ask the chain for the members again.
+    const followDecision = this.readRfc64CatalogResponsibilityV1(contextGraphId)
+      .responsibilityReason !== 'private-membership';
     this.upsertContextGraphMember({
       contextGraphId,
       principalType: 'node',
@@ -8467,7 +8471,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         metaSynced: sub?.metaSynced ?? false,
         ...(sub?.onChainId ? { onChainId: sub.onChainId } : {}),
       },
-    });
+    }, { followDecision });
   }
 
   getContextGraphSubscriptionRehydrationStatus(this: DKGAgent): ContextGraphSubscriptionRehydrationStatus | null {
