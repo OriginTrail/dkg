@@ -321,35 +321,8 @@ export class PeerResolver {
     // would on a peerStore failure leave the caller thinking
     // resolution succeeded while the bare peer-id dial silently
     // missed every address.
-    const primeAndAppend = async (
-      addrs: Address[],
-      stepLabel: string,
-    ): Promise<void> => {
-      if (addrs.length === 0) return;
-      try {
-        await this.network.addKnownAddresses(peerId, addrs);
-        append(addrs);
-      } catch (err) {
-        // Codex review of PR #700: a single malformed address (e.g.
-        // a `dkg:multiaddr` literal pulled from an untrusted profile
-        // in step 4) makes the whole batch `multiaddr()` conversion
-        // throw, poisoning every otherwise-valid sibling. Retry
-        // per-address so the bad entry is dropped in isolation.
-        this.logger.debug?.(
-          `peerStore batch merge during ${stepLabel} for ${peerId} failed (${errMsg(err)}); retrying per-address`,
-        );
-        for (const addr of addrs) {
-          try {
-            await this.network.addKnownAddresses(peerId, [addr]);
-            append([addr]);
-          } catch (innerErr) {
-            this.logger.debug?.(
-              `peerStore per-addr merge during ${stepLabel} for ${peerId}/${addr} failed: ${errMsg(innerErr)}`,
-            );
-          }
-        }
-      }
-    };
+    const primeAndAppend = (addrs: Address[], label: string) =>
+      this.primeRoutes(peerId, addrs, label, append);
 
     // Step 2: DHT lookup. Cheap for peers in the routing table;
     // expensive for cold peers. Skipped if caller asked or transport
@@ -550,6 +523,30 @@ export class PeerResolver {
     }
   }
 
+  private async primeRoutes(
+    peerId: NodeIdentity, routes: Address[], label: string,
+    append: (stored: Address[]) => void, signal?: AbortSignal,
+  ): Promise<void> {
+    if (!routes.length) return;
+    signal?.throwIfAborted();
+    try {
+      await this.network.addKnownAddresses(peerId, routes);
+      append(routes);
+    } catch (error) {
+      // One malformed multiaddr can invalidate an otherwise useful batch.
+      this.logger.debug?.(`peerStore batch merge during ${label} for ${peerId} failed (${errMsg(error)}); retrying per-address`);
+      for (const route of routes) {
+        signal?.throwIfAborted();
+        try {
+          await this.network.addKnownAddresses(peerId, [route]);
+          append([route]);
+        } catch (inner) {
+          this.logger.debug?.(`peerStore per-addr merge during ${label} for ${peerId}/${route} failed: ${errMsg(inner)}`);
+        }
+      }
+    }
+  }
+
   private async freshRoutes(peerId: NodeIdentity, history: PeerDialHistory, opts: ConnectOpts, signal?: AbortSignal) {
     const network = this.network;
     if (opts.skipDht || !network.findPeer || signal?.aborted) return [];
@@ -560,10 +557,12 @@ export class PeerResolver {
       const timeoutMs = opts.perStepTimeoutMs && opts.perStepTimeoutMs > 0
         ? opts.perStepTimeoutMs : this.defaultPerStepTimeoutMs;
       const find = network.findPeer.bind(network);
-      const routes = await resolveWithinAbort(
-        step => find(peerId, { signal: step, timeoutMs, useCache: false }), lookupSignal(signal, timeoutMs),
-      );
-      return history.fresh(routes ?? []);
+      return await resolveWithinAbort(async step => {
+        const routes = await find(peerId, { signal: step, timeoutMs, useCache: false });
+        const stored: Address[] = [];
+        await this.primeRoutes(peerId, history.fresh(routes ?? []), 'fresh DHT', batch => stored.push(...batch), step);
+        return stored;
+      }, lookupSignal(signal, timeoutMs)) ?? [];
     } catch (error) {
       this.logger.debug?.(`Fresh peer lookup for ${peerId} failed: ${errMsg(error)}`);
       return [];
@@ -582,7 +581,7 @@ export class PeerResolver {
     if (signal?.aborted) throw new DOMException('Peer connection aborted', 'AbortError');
     if (!network) throw new Error('Network transport does not implement the peer-connection capability');
     const attemptedRoutes = new PeerDialHistory(peerId);
-    const dialContext = { routes: attemptedRoutes, fallbacks: new Set<Address>() };
+    const dialContext = { routes: attemptedRoutes };
     const dial = async (routes: Address[], refresh: boolean): Promise<PeerConnectionOutcome> => {
       await network.connectPeer(peerId, routes, {
         signal, candidateTimeoutMs: opts.candidateTimeoutMs, log: opts.log, dialContext,
@@ -596,8 +595,7 @@ export class PeerResolver {
       if (signal?.aborted) throw error;
       // Transports can also report implicit attempts (configured relays).
       for (const address of addresses) attemptedRoutes.add(address);
-      const fresh = (await this.freshRoutes(peerId, attemptedRoutes, opts, signal))
-        .filter(route => !dialContext.fallbacks.has(route));
+      const fresh = await this.freshRoutes(peerId, attemptedRoutes, opts, signal);
       signal?.throwIfAborted();
       if (fresh.length) {
         try { return await dial(fresh, true); }

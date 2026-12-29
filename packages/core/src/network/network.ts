@@ -55,6 +55,7 @@ export interface FindPeerOptions {
 // The final peer-id suffix is optional on direct multiaddrs.
 export class PeerDialHistory {
   private readonly tried = new Set<Address>();
+  private readonly reserved = new Set<Address>();
   private readonly suffix: string;
   constructor(peerId: NodeIdentity) { this.suffix = `/p2p/${peerId}`; }
 
@@ -65,8 +66,12 @@ export class PeerDialHistory {
 
   has(address: Address): boolean { return this.tried.has(this.key(address)); }
   add(address: Address): void { this.tried.add(this.key(address)); }
+  // A fallback slot belongs to the first walk even if its budget ran out
+  // before the slot was dialed. Keep this distinct from attempted routes.
+  reserve(address: Address): void { this.reserved.add(this.key(address)); }
+  isReserved(address: Address): boolean { return this.reserved.has(this.key(address)); }
   fresh(routes: readonly Address[]): Address[] {
-    const seen = new Set(this.tried);
+    const seen = new Set([...this.tried, ...this.reserved]);
     return routes.filter(address => {
       const key = this.key(address);
       if (!key || seen.has(key)) return false;
@@ -79,7 +84,7 @@ export class PeerDialHistory {
 export interface PeerConnectOpts {
   /** One mutable context per logical connection. Forward it unchanged so
    * the transport can carry its own dial policy across a fresh lookup. */
-  dialContext?: { routes: Pick<PeerDialHistory, 'has' | 'add'>; fallbacks: Set<Address> };
+  dialContext?: { routes: Pick<PeerDialHistory, 'has' | 'add' | 'reserve' | 'isReserved'> };
   /** A refresh may try only newly resolved routes, without transport fallbacks. */
   onlyResolvedRoutes?: boolean;
   /** One caller-owned deadline shared by resolution and every dial attempt. */

@@ -28,6 +28,19 @@ describe('stale address recovery', () => {
     expect(connect.mock.calls[1]?.[2]?.skipIdentityFallback).toBe(true);
   });
 
+  it('reports and dials only successfully stored fresh addresses after a malformed batch', async () => {
+    const { net, resolver } = fixture();
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, 'bad', moved] : [old];
+    const save = vi.spyOn(net, 'addKnownAddresses').mockImplementation(async (_, routes) => {
+      if (routes.includes('bad')) throw new Error('invalid address');
+    });
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(new Error('moved'))
+      .mockResolvedValueOnce(undefined);
+    await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+    expect(save.mock.calls.map(([, routes]) => routes)).toEqual([[old], ['bad', moved], ['bad'], [moved]]);
+    expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[old], [moved]]);
+  });
+
   it('retries a complete circuit after an unusable targetless circuit', async () => {
     const { net, resolver } = fixture();
     const partial = old + '/p2p/relay/p2p-circuit';

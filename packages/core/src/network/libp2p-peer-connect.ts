@@ -370,7 +370,7 @@ export async function connectLibp2pPeer(
   // A single walk owns all configured circuits, including the ones it
   // cannot reach before its deadline. Never reclassify them as fresh.
   if (context) {
-    for (const candidate of candidates.slice(relayFallbackFrom)) context.fallbacks.add(candidate.address);
+    for (const candidate of candidates.slice(relayFallbackFrom)) context.routes.reserve(candidate.address);
   }
   let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
   let lastCandidateError: unknown;
@@ -378,7 +378,7 @@ export async function connectLibp2pPeer(
     throwIfAborted(options.signal);
     // A fresh peer lookup must not restart the configured-relay walk.
     if (context?.routes.has(candidate.address)) continue;
-    if (options.onlyResolvedRoutes && context?.fallbacks.has(candidate.address)) continue;
+    if (options.onlyResolvedRoutes && context?.routes.isReserved(candidate.address)) continue;
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
     context?.routes.add(candidate.address);
