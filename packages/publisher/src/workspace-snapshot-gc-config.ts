@@ -136,21 +136,27 @@ function snapshotGcInteger(
 export const SNAPSHOT_GC_WRITE_PAUSE_MS = 10_000;
 /** The same after a pass that did not get to every file: the next one goes on with the others. */
 export const SNAPSHOT_GC_WRITE_PAUSE_AT_LIMIT_MS = 2_000;
-/** The longest a write that does not fit above the hard reserve looks for files that can go. */
-export const SNAPSHOT_GC_RESERVE_ROUND_MS = 20_000;
+/**
+ * The longest a write that does not fit above the hard reserve looks for files that can go. It is
+ * shorter than the 15 seconds a sender waits for the answer to a share, so that the sender still
+ * gets the refusal and tries again. The next write goes on from there.
+ */
+export const SNAPSHOT_GC_RESERVE_ROUND_MS = 10_000;
 
 /** How a collection for a write at the hard reserve goes past the limits of one pass. */
 export interface SnapshotReserveRound {
   /** Asked at the limit of a pass, whether it goes on: the write still does not fit, and there is time left. */
   readonly goOn: () => Promise<boolean>;
-  readonly endsAtMs: number;
-  /** It looked at one file at least, however long it took to list them. */
-  started: boolean;
+  /** Never before the first file, however long it took to list them. */
+  readonly isTimeUp: () => boolean;
   /**
-   * Paths that were looked at, by this round or by one before it that ran out of time. They are
-   * left out until every other file was looked at too.
+   * Paths visited by this round and those before it, until all were: nobody is visited twice before
+   * that. One that was held by a reader or got no answer counts as well, or it would keep the look
+   * from ending, and files that can go by now from being visited again.
    */
-  readonly lookedAt: Set<string>;
+  readonly visited: Set<string>;
+  /** One of them was held by a reader or got no answer: nobody knows yet whether it can go. */
+  undecided: boolean;
 }
 
 /**

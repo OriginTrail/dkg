@@ -51,12 +51,13 @@ async function behindUsed(used: number, gc?: { finalizedCleanupEnabled: boolean 
   const f = await shortOfSpace({ isSnapshotReferenced: inUse, gc });
   f.at.free = 100 * GIB;
   const old: string[] = [];
-  for (let i = 0; i <= used; i += 1) { spare = await f.write(); old.push(spare.digest); await utimes(spare.path, i + 1, i + 1); }
+  let first = '';
+  for (let i = 0; i <= used; i += 1) { spare = await f.write(); old.push(spare.digest); first ||= spare.path; await utimes(spare.path, i + 1, i + 1); }
   const isThere = () => existsSync(spare.path);
   const { at } = f;
   let free = 10 * GIB;
   Object.defineProperty(at, 'free', { get: () => free + (isThere() ? 0 : 4 * GIB), set: (bytes: number) => { free = bytes; } });
-  return { ...f, inUse, isThere, old };
+  return { ...f, inUse, isThere, old, first };
 }
 const answerOf = (write: Promise<unknown>) => write.then(() => 'taken', (error: { code?: string }) => error.code);
 
@@ -167,7 +168,7 @@ describe('writes on a disk that is short of space', () => {
     expect((await refused()).asked).toBe(70);
   });
 
-  it('look again at the reserve when the last look was one above it', async () => {
+  it('control: look again at the reserve when the last look was one above it', async () => {
     const { store, at, write } = await shortOfSpace({ isSnapshotReferenced: async () => false, gc: { finalizedCleanupEnabled: true } });
     const published = await write();
     await store.lifecycle.markPublished([published.digest]);
@@ -179,7 +180,7 @@ describe('writes on a disk that is short of space', () => {
     expect(existsSync(published.path)).toBe(false);
   });
 
-  it('look again at the reserve when the check of a file gave no answer', async () => {
+  it('control: look again at the reserve when the check of a file gave no answer', async () => {
     let answers = false;
     const { at, write, isThere, inUse } = await behindUsed(1);
     const check = inUse.getMockImplementation()!;
@@ -191,7 +192,7 @@ describe('writes on a disk that is short of space', () => {
     expect(isThere()).toBe(false);
   });
 
-  it('do not wait for the round of a larger one when they fit', async () => {
+  it('control: do not wait for the round of a larger one when they fit', async () => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     const inUse = vi.fn(async () => { await held; return true; });
@@ -208,13 +209,49 @@ describe('writes on a disk that is short of space', () => {
     expect(await large).toBe('SNAPSHOT_STORAGE_CAPACITY');
   });
 
+  describe('at the reserve, after a file that was in use can go', () => {
+    /** 20 old files in use. The first one can go after three refused writes. How many more are refused? */
+    async function refusedAfterwards(block: (f: Awaited<ReturnType<typeof behindUsed>>) => Promise<string | undefined>, everyWrite?: (i: number) => Promise<void>) {
+      const f = await behindUsed(20);
+      const mute = await block(f);
+      let expired = '';
+      f.inUse.mockImplementation(async (ref) => { if (ref === mute) throw new Error('no answer'); return ref !== expired; });
+      f.at.free = 5 * GIB;
+      const first = f.first;
+      const write = async (i: number) => { await everyWrite?.(i); f.at.now += 1_000; return answerOf(f.write()); };
+      let i = 0;
+      while (i < 3) expect(await write(i += 1)).toBe('SNAPSHOT_STORAGE_CAPACITY');
+      expired = f.old[0]!;
+      let refused = 0;
+      while (existsSync(first) && refused < 50) { await write(i += 1); if (existsSync(first)) refused += 1; }
+      return refused;
+    }
+
+    it('a file held by a reader does not keep it from being looked at again', async () => {
+      expect(await refusedAfterwards(async (f) => { await f.store.lifecycle.operationLease!(f.old[10]!); return undefined; })).toBe(0);
+    });
+
+    it('a file without an answer does not keep it from being looked at again', async () => {
+      expect(await refusedAfterwards(async (f) => f.old[10])).toBeLessThanOrEqual(1);
+    });
+
+    it('nor does it while another file gets old enough before every write', async () => {
+      const young: string[] = [];
+      expect(await refusedAfterwards(async (f) => {
+        f.at.free = 100 * GIB;
+        for (let i = 0; i < 60; i += 1) young.push((await f.write()).path);
+        return f.old[10];
+      }, async (i) => { await utimes(young[i]!, 1_000 + i, 1_000 + i); })).toBeLessThanOrEqual(1);
+    });
+  });
+
   describe('at the reserve, when each question to the store takes a second', () => {
     /** Writes until one is taken. The clock moves only while the store is asked. */
     async function untilTaken(f: Awaited<ReturnType<typeof behindUsed>>, questionMs: number) {
-      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.useFakeTimers({ toFake: ['Date', 'performance'] });
       const asked: string[] = [];
       const check = f.inUse.getMockImplementation()!;
-      f.inUse.mockImplementation(async (ref) => { asked.push(ref); vi.setSystemTime(Date.now() + questionMs); return check(ref); });
+      f.inUse.mockImplementation(async (ref) => { asked.push(ref); vi.advanceTimersByTime(questionMs); return check(ref); });
       f.at.free = 5 * GIB;
       const writes: { answer: unknown; ms: number; asked: number }[] = [];
       do {
@@ -225,40 +262,54 @@ describe('writes on a disk that is short of space', () => {
       } while (writes.at(-1)!.answer !== 'taken' && writes.length < 10);
       return { writes, asked };
     }
-    const refused = { answer: 'SNAPSHOT_STORAGE_CAPACITY', ms: SNAPSHOT_GC_RESERVE_ROUND_MS, asked: 20 };
+    const refused = { answer: 'SNAPSHOT_STORAGE_CAPACITY', ms: SNAPSHOT_GC_RESERVE_ROUND_MS, asked: 10 };
 
-    it('a write is refused after 20 seconds and the next ones go on from there', async () => {
+    it('a write is refused after ten seconds and the next ones go on from there', async () => {
       const f = await behindUsed(50);
       const { writes, asked } = await untilTaken(f, 1_000);
-      expect(writes.slice(0, 2)).toEqual([refused, refused]);
-      expect(writes).toHaveLength(3);
-      expect(writes[2]!.answer).toBe('taken');
+      expect(writes.slice(0, 5)).toEqual(Array(5).fill(refused));
+      expect(writes).toHaveLength(6);
+      expect(writes[5]!.answer).toBe('taken');
       expect(asked.slice(0, 51)).toEqual(f.old);
     });
 
-    it('published files and others share the 20 seconds, and all are asked about once before one is again', async () => {
+    it('published files and others share the ten seconds, and all are asked about once before one is again', async () => {
       const f = await behindUsed(50, { finalizedCleanupEnabled: true });
       await f.store.lifecycle.markPublished(f.old.slice(0, 25));
       const { writes, asked } = await untilTaken(f, 1_000);
-      expect(writes.slice(0, 2)).toEqual([refused, refused]);
-      expect(writes).toHaveLength(3);
-      expect(writes[2]!.answer).toBe('taken');
+      expect(writes.slice(0, 5)).toEqual(Array(5).fill(refused));
+      expect(writes).toHaveLength(6);
+      expect(writes[5]!.answer).toBe('taken');
       expect(new Set(asked.slice(0, 25))).toEqual(new Set(f.old.slice(0, 25)));
       expect(asked.slice(25, 51)).toEqual(f.old.slice(25));
     });
 
     it('writes that wait together are refused together', async () => {
       const f = await behindUsed(50);
-      vi.useFakeTimers({ toFake: ['Date'] });
-      f.inUse.mockImplementation(async () => { vi.setSystemTime(Date.now() + 1_000); return true; });
+      vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+      f.inUse.mockImplementation(async () => { vi.advanceTimersByTime(1_000); return true; });
       f.at.free = 5 * GIB;
       f.inUse.mockClear();
       expect(await Promise.all([answerOf(f.write()), answerOf(f.write()), answerOf(f.write())]))
         .toEqual(Array(3).fill('SNAPSHOT_STORAGE_CAPACITY'));
-      expect(f.inUse).toHaveBeenCalledTimes(20);
+      expect(f.inUse).toHaveBeenCalledTimes(10);
     });
 
-    it('with quick answers the first write gets through', async () => {
+    it('a clock that is set back does not lengthen it', async () => {
+      const f = await behindUsed(50);
+      vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+      let asked = 0;
+      f.inUse.mockImplementation(async () => {
+        vi.advanceTimersByTime(1_000);
+        if ((asked += 1) === 5) vi.setSystemTime(Date.now() - DAY);
+        return true;
+      });
+      f.at.free = 5 * GIB;
+      expect(await answerOf(f.write())).toBe('SNAPSHOT_STORAGE_CAPACITY');
+      expect(asked).toBe(10);
+    });
+
+    it('control: with quick answers the first write gets through', async () => {
       const f = await behindUsed(50);
       const { writes, asked } = await untilTaken(f, 10);
       expect(writes).toEqual([{ answer: 'taken', ms: 510, asked: 51 }]);

@@ -38,26 +38,24 @@ export class PressureSnapshotCollector {
     const cursor = this.cursor;
     const resume = cursor ? sorted.findIndex(file => compareAge(file, cursor) > 0) : 0;
     const ordered = resume > 0 ? [...sorted.slice(resume), ...sorted.slice(0, resume)] : sorted;
-    const passEndsAt = () => Math.min(Date.now() + REFERENCE_PASS_MS, round?.endsAtMs ?? Infinity);
-    let deadline = passEndsAt();
+    let deadline = Date.now() + REFERENCE_PASS_MS;
     let examined = 0;
     let lookedAtAll = true;
     for (const file of ordered) {
       if (effects.bytes >= bytesNeeded) { lookedAtAll = false; break; }
       if (this.options.isSnapshotReferenced) {
-        if (round?.lookedAt.has(file.path)) continue;
-        if (examined >= REFERENCE_PASS_CANDIDATES || Date.now() >= deadline) {
+        if (round?.visited.has(file.path)) continue;
+        if (examined >= REFERENCE_PASS_CANDIDATES || Date.now() >= deadline || round?.isTimeUp()) {
           if (!await round?.goOn()) { lookedAtAll = false; break; }
           examined = 0;
-          deadline = passEndsAt();
+          deadline = Date.now() + REFERENCE_PASS_MS;
         }
         examined += 1;
-        if (round) round.started = true;
+        round?.visited.add(file.path);
         this.cursor = { mtimeMs: file.mtimeMs, path: file.path };
       }
       const outcome = await this.examine(file);
-      // One in use by a reader or without an answer is looked at again.
-      if (outcome.kind !== 'busy' && outcome.kind !== 'reference-failed') round?.lookedAt.add(file.path);
+      if (round && (outcome.kind === 'busy' || outcome.kind === 'reference-failed')) round.undecided = true;
       if (outcome.kind === 'busy') effects.busy += 1;
       else if (outcome.kind === 'referenced') effects.referenced += 1;
       else if (outcome.kind === 'reference-failed' || outcome.kind === 'delete-failed') {

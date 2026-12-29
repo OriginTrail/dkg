@@ -73,7 +73,7 @@ export class FinalizedSnapshotCollector {
   private retirementCursor = '';
   private persistedCursor = '';
   private cursorLoad?: Promise<void>;
-  /** The last pass got to every record, and the reference check answered for each it was asked about. */
+  /** The last pass got to every record. Outside a round, also: it could decide about each. */
   lookedAtAll = true;
   constructor(
     private readonly directory: string,
@@ -130,31 +130,32 @@ export class FinalizedSnapshotCollector {
     const ordered = [...candidates.filter(f => compareHashes(f.hash, this.retirementCursor) > 0),
       ...candidates.filter(f => compareHashes(f.hash, this.retirementCursor) <= 0)];
     const { bytesNeeded = 0, round } = options.pressure ?? {};
-    const passEndsAt = () => Math.min(Date.now() + COLLECTION_TIME_BUDGET_MS, round?.endsAtMs ?? Infinity);
-    let deadline = passEndsAt();
+    let deadline = Date.now() + COLLECTION_TIME_BUDGET_MS;
     let examined = 0;
     let previous: CandidateOutcome | undefined;
     for (const candidate of ordered) {
-      if (round?.lookedAt.has(candidate.path)) continue;
+      if (round?.visited.has(candidate.path)) continue;
       if (!mayExamineNext({
-        examined, previous, timeLeft: Date.now() < deadline, bytesReclaimed: result.bytes, pressure: options.pressure,
+        examined, previous, timeLeft: Date.now() < deadline && !round?.isTimeUp(), bytesReclaimed: result.bytes, pressure: options.pressure,
       })) {
         const unanswered = previous?.kind === 'failed' && previous.unanswered;
         if (result.bytes >= bytesNeeded || unanswered || !await round?.goOn()) { this.lookedAtAll = false; break; }
         examined = 0;
-        deadline = passEndsAt();
+        deadline = Date.now() + COLLECTION_TIME_BUDGET_MS;
       }
       examined += 1;
-      if (round) round.started = true;
+      round?.visited.add(candidate.path);
       this.retirementCursor = candidate.hash;
       previous = await this.collectCandidate(candidate, options);
-      if (previous.kind !== 'busy' && !(previous.kind === 'failed' && previous.unanswered)) round?.lookedAt.add(candidate.path);
+      if (previous.kind === 'busy' || (previous.kind === 'failed' && previous.unanswered)) {
+        if (round) round.undecided = true;
+        else this.lookedAtAll = false;
+      }
       result.deleted += previous.deleted;
       result.bytes += previous.bytes;
       if (previous.kind === 'retained' && previous.referenced) result.referenced += 1;
       if (previous.kind === 'failed') {
         result.failed += 1;
-        if (previous.unanswered) this.lookedAtAll = false;
         this.options.log?.(`[SWM-SNAPSHOT-GC] finalized collection failed for ${candidate.hash}: ${previous.error instanceof Error ? previous.error.message : String(previous.error)}`);
       }
     }
