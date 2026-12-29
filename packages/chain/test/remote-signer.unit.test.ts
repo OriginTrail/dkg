@@ -640,12 +640,13 @@ describe('signer connections', () => {
     await withTrustedCertificate(LOCALHOST_CERT, async () => {
       // Requests that follow each other share a connection.
       for (let request = 0; request < 3; request += 1) await signing.listAccounts();
-      expect(await signer.openConnections()).toBe(1);
+      expect(signer.acceptedConnections()).toBe(1);
       // The signer itself would keep it open for five seconds.
       await vi.waitFor(async () => expect(await signer.openConnections()).toBe(0), { timeout: 3_000, interval: 50 });
       // A connection that waits for an answer is not idle.
       answerAfterMs = 1_500;
       expect(await signing.listAccounts()).toEqual([WALLET_A.address, WALLET_B.address]);
+      expect(signer.acceptedConnections()).toBe(2);
     });
   });
 
