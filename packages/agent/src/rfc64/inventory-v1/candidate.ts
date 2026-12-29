@@ -1201,6 +1201,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     statement: (run) => this.statement(run), read: (run) => this.readTransaction(run),
     write: (label, run, strategy) => this.writeTransaction(label, run, strategy),
     corrupt: (message) => new InventoryV1CandidateError('candidate-database-corrupt', message),
+    db: () => this.database, interrupted: (message) => databaseError(message, undefined),
   });
   readonly listFinalizedPrivatePlacementRepairsAsync =
     this.finalizedRepairPersistence.listFinalizedPrivatePlacementRepairsAsync.bind(this.finalizedRepairPersistence);

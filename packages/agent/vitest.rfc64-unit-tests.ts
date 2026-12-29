@@ -14,6 +14,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-author-catalog-capacity.test.ts",
   "test/rfc64-full-catalog-parking.test.ts",
   // #3134 — a pass over thousands of parked markers does no per-marker work and yields to timers.
+  "test/finalized-private-marker-listing-pages.test.ts",
   "test/finalized-private-placement-parked-backlog.test.ts",
   "test/finalized-private-placement-warm-work.test.ts",
   "test/rfc64-full-author-catalog.test.ts",

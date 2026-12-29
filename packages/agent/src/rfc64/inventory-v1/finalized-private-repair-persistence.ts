@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createMainThreadTimeSlice } from '../../main-thread-time-slice.js';
-import type { StatementSync } from 'node:sqlite';
+import { createMainThreadTimeSlice, yieldMainThread } from '../../main-thread-time-slice.js';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   decodeStoredRfc64FinalizedPrivatePlacementRepairV1,
   digestRfc64FinalizedPrivatePlacementRepairV1,
@@ -23,7 +23,17 @@ interface Host {
     resolve(result: T): 'committed' | 'not-committed'; retry(result: T): T;
   }): T;
   corrupt(message: string): Error;
+  /** The current connection: only to notice a reopen between two pages of a listing. */
+  db(): DatabaseSync;
+  interrupted(message: string): Error;
 }
+
+/**
+ * The most rows one statement of a listing reads. Markers lie in the file in no useful order, so
+ * reading them all in one statement holds the main thread for as long as the disk needs for the
+ * whole table, and past the statement budget the store discards the rows and reopens.
+ */
+const LIST_PAGE_ROWS = 256;
 
 /** Same owned connection, transactions, latency bounds and exact commit recovery as inventory. */
 export class FinalizedPrivateRepairPersistenceV1 {
@@ -34,38 +44,70 @@ export class FinalizedPrivateRepairPersistenceV1 {
    */
   #decoded = new Map<string, DecodedRowV1>();
   constructor(private readonly host: Host) {}
+  /** Every marker in digest order, as one snapshot: all its pages are read in one transaction. */
   listFinalizedPrivatePlacementRepairs(): readonly Readonly<Rfc64FinalizedPrivatePlacementRepairV1>[] {
     this.host.assertOpen();
+    const repairs: Rfc64FinalizedPrivatePlacementRepairV1[] = [];
     const decoded = new Map<string, DecodedRowV1>();
-    const repairs = this.host.read(() => {
-      const query = this.host.prepare(INVENTORY_V1_STATEMENT_SQL.listFinalizedPrivatePlacementRepairs);
-      const rows = this.host.statement(() => query.all() as SqlRowV1[]);
-      return Object.freeze(rows.map((row) => this.decodeFinalizedPrivatePlacementRepair(row, decoded)));
+    this.host.read(() => {
+      let after: Uint8Array | null = null;
+      do {
+        const page = this.readPage(after);
+        for (const row of page.rows) repairs.push(this.decodeFinalizedPrivatePlacementRepair(row, decoded));
+        after = page.next;
+      } while (after !== null);
     });
     this.#decoded = decoded;
-    return repairs;
+    return Object.freeze(repairs);
   }
 
+  /**
+   * The same listing with a turn of the event loop between two pages. It is not one snapshot:
+   * - a marker that stays in the table is listed exactly once, since its digest never changes and
+   *   the cursor only moves forward;
+   * - a marker written meanwhile is listed if its digest is still ahead of the cursor. Otherwise it
+   *   is missing here, and the request its writer makes after the durable write gets it a pass;
+   * - a marker deleted meanwhile is left out if the cursor has not reached it. Otherwise it is
+   *   listed once more, as a snapshot would list it.
+   * An abort, a close or a reopen between two pages rejects: part of a listing is never returned.
+   */
   async listFinalizedPrivatePlacementRepairsAsync(signal: AbortSignal): Promise<readonly Readonly<Rfc64FinalizedPrivatePlacementRepairV1>[]> {
     this.host.assertOpen();
     signal.throwIfAborted();
-    // Copy rows in one synchronous read transaction. Never hold SQLite across a yield.
-    const rows = this.host.read(() => this.host.statement(() =>
-      this.host.prepare(INVENTORY_V1_STATEMENT_SQL.listFinalizedPrivatePlacementRepairs).all() as SqlRowV1[]));
+    const connection = this.host.db();
     const repairs: Rfc64FinalizedPrivatePlacementRepairV1[] = [];
     const decoded = new Map<string, DecodedRowV1>();
-    const checkpoint = createMainThreadTimeSlice({ sliceMs: 8, maxIterations: 32 });
-    for (const row of rows) {
+    let after: Uint8Array | null = null;
+    do {
+      // The time the page's read took counts towards the slice of its first rows.
+      const checkpoint = createMainThreadTimeSlice({ sliceMs: 8, maxIterations: 32 });
+      // One short read transaction a page. Never hold SQLite across a yield.
+      const page = this.host.read(() => this.readPage(after));
+      for (const row of page.rows) {
+        signal.throwIfAborted();
+        this.host.assertOpen();
+        repairs.push(this.decodeFinalizedPrivatePlacementRepair(row, decoded));
+        const pause = checkpoint();
+        if (pause) await pause;
+      }
+      after = page.next;
+      if (after !== null) await yieldMainThread();
       signal.throwIfAborted();
       this.host.assertOpen();
-      repairs.push(this.decodeFinalizedPrivatePlacementRepair(row, decoded));
-      const pause = checkpoint();
-      if (pause) await pause;
-    }
-    signal.throwIfAborted();
-    this.host.assertOpen();
+      if (this.host.db() !== connection) {
+        throw this.host.interrupted('finalized-private placement repair listing was interrupted by a store reopen');
+      }
+    } while (after !== null);
     this.#decoded = decoded;
     return Object.freeze(repairs);
+  }
+
+  /** One page of rows after the digest `after` (null: from the start), and the cursor of the next (null: none). */
+  private readPage(after: Uint8Array | null): Readonly<{ rows: readonly SqlRowV1[]; next: Uint8Array | null }> {
+    const query = this.host.prepare(INVENTORY_V1_STATEMENT_SQL.listFinalizedPrivatePlacementRepairs);
+    const rows = this.host.statement(() => query.all({ after, limit: LIST_PAGE_ROWS }) as SqlRowV1[]);
+    const next = rows.length < LIST_PAGE_ROWS ? null : rows[rows.length - 1]!.repair_digest as Uint8Array;
+    return { rows, next };
   }
 
   putFinalizedPrivatePlacementRepair(
