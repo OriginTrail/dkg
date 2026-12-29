@@ -18,6 +18,7 @@ import {
   createVerifiedSwmRecoveryApplyPlan,
   applyVerifiedSwmRecoveryPlan,
   applyVerifiedSwmRecoveryGraphAsset,
+  wroteGraphAssetRows,
   type SwmRecoveryStore,
   type VerifiedSwmRecoveryGraphApply,
 } from './swm-recovery-apply.js';
@@ -510,7 +511,7 @@ async function recoverContextGraphSwmUnlocked(
           const insertableMeta = verifiedAssetMeta.filter(
             (quad) => !withheld.has(canonicalQuadKey(quad)),
           );
-          if (insertableMeta.length > 0) await deps.store.insert([...insertableMeta]);
+          if (insertableMeta.length > 0 && !wroteGraphAssetRows(applied)) await deps.store.insert([...insertableMeta]);
           incrementallyInsertedMetaQuads += insertableMeta.length;
           rewrittenGraphKeys.add(graphKey);
         }
@@ -549,11 +550,7 @@ async function recoverContextGraphSwmUnlocked(
         });
         if (leftForPublish || publishedHere) leftGraphKeys.set(graphKey, publishedHere ? 'published-here' : 'left-for-publish');
         // The store has a newer share. Its head must not name this one as well.
-        if (withholdRows.length > 0) return false;
-        if (verifiedAssetMeta.length > 0) {
-          await deps.store.insert([...verifiedAssetMeta]);
-        }
-        return true;
+        return withholdRows.length === 0;
       });
       incrementallyReadyGraphs.add(graphKey);
       if (!written) continue;

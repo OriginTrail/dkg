@@ -214,12 +214,26 @@ function timerStarts(core: number): number[] {
   });
 }
 
+/** Whether the Core has asked its connected peers for the graph's catalog, and isn't asking them now. */
+async function hasAskedPeers(core: DevnetNode, graph: string): Promise<{ done: boolean; state: string }> {
+  const { status, json } = await getJson(core, '/api/status');
+  const row = (json?.rfc64Catalog?.contextGraphs as any[] | undefined)?.find(({ contextGraphId }) => contextGraphId === graph);
+  if (status !== 200 || row === undefined) return { done: false, state: `node${core.num} doesn't name the graph (HTTP ${status})` };
+  // The number of peers without an answer is empty until the Core has asked for the first time.
+  const unanswered = row.providerHealth?.unresolvedReplayPeers;
+  return {
+    done: row.authorityState === 'accepted' && row.phase === 'complete' && typeof unanswered === 'number',
+    state: `node${core.num} ${row.authorityState}, ${row.phase}, ${unanswered ?? 'nobody asked yet'}`,
+  };
+}
+
 /**
- * Waits until no Core will ask for the graph's catalog during the next `quietMs`: each has asked the graph's owner
- * since the mark, none did in the last 10 s, and none is due by its timers. A Core asks when it starts to host the
- * graph, when the owner names a newer catalog, and by its timers.
+ * Waits until no Core will ask for the graph's catalog during the next `quietMs`: each has asked its peers, none was
+ * at it or asked the graph's owner in the last 10 s, and none is due by its timers. A Core asks once when it has
+ * looked at a graph that is new to it or has changed, and by its timers. The owner's log names it only if there was
+ * a catalog to send, so each Core is asked whether it is done.
  */
-export async function untilNoCoreAsks(owner: DevnetNode, cores: readonly DevnetNode[], marks: Map<number, number>, quietMs: number): Promise<void> {
+export async function untilNoCoreAsks(owner: DevnetNode, cores: readonly DevnetNode[], graph: string, marks: Map<number, number>, quietMs: number): Promise<void> {
   const tails = await Promise.all(cores.map(async (core) => (await identify(core)).peerId.slice(-8)));
   const starts = cores.flatMap(({ num }) => timerStarts(num));
   const nextTimer = (at: number): number => Math.min(...starts.map((start) => TIMER_MS - ((at - start) % TIMER_MS)));
@@ -230,14 +244,17 @@ export async function untilNoCoreAsks(owner: DevnetNode, cores: readonly DevnetN
     throw notRun(`the Cores started at such times that their timers leave no ${quietMs / 1_000} s free: ${starts.map((start) => new Date(start).toISOString()).join(', ')}`);
   }
   let last = '';
+  let quietSince = began;
   await waitFor('every Core has asked for the catalog, and none will soon', TIMER_MS + 60_000, 1_000, async () => {
+    const states = await Promise.all(cores.map((core) => hasAskedPeers(core, graph)));
+    if (!states.every(({ done }) => done)) quietSince = Date.now();
     const asked = linesSince(owner.num, marks)
       .filter((line) => line.includes('RFC-64 catalog head(s) to ') && tails.some((tail) => line.includes(tail)));
-    last = `${asked.at(-1) ?? 'nobody asked'}; next timer in ${Math.round(nextTimer(Date.now()) / 1_000)} s`;
-    return tails.every((tail) => asked.some((line) => line.includes(tail)))
-      && Date.now() - timeOf(asked.at(-1)!) > QUIET_MS && fits(Date.now()) ? true : null;
+    if (asked.length > 0) quietSince = Math.max(quietSince, timeOf(asked.at(-1)!));
+    last = `${states.map(({ state }) => state).join('; ')}; ${asked.at(-1) ?? 'the owner has told nobody'}; next timer in ${Math.round(nextTimer(Date.now()) / 1_000)} s`;
+    return Date.now() - quietSince > QUIET_MS && fits(Date.now()) ? true : null;
   }).catch((err: Error) => { throw notRun(`${err.message}; last seen: ${last}`); });
-  say(`waited ${((Date.now() - began) / 1_000).toFixed(0)} s; the next timer of a Core is due in ${Math.round(nextTimer(Date.now()) / 1_000)} s`);
+  say(`waited ${((Date.now() - began) / 1_000).toFixed(0)} s (${last})`);
 }
 
 // ───────────────────────────── logs ─────────────────────────────

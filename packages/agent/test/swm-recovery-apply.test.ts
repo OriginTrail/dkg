@@ -475,6 +475,7 @@ describe('applySwmRecovery (per-root replace, not union)', () => {
                   needsRepair: false,
                 },
             readExactMaterializedGraph: async () => [...graphData],
+            holdsHeadRows: async () => false,
             replaceGraphWithAtomicCompanion,
             preserveStoredIdentityForSkippedAsset,
           } as never,

@@ -10,7 +10,7 @@ import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, type buildAuthorAttestationTypedData,
 } from '@origintrail-official/dkg-core';
 import { TripleStoreAsyncLiftPublisher, swmKaWriteLockKey, withKeyedLocks, type AssertionFinalizeResult, type LiftJobFinalized, type PublishResult } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '../src/dkg-agent.js';
@@ -18,6 +18,7 @@ import { runQueuedPublish, runningPublishes, settleUnconfirmedPublishes } from '
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
 
 const contextGraphId = 'clear-beside-open-publish';
@@ -49,7 +50,8 @@ class Chain extends MockChainAdapter {
 }
 
 describe('a clear of the shares of a graph', () => {
-  let store: OxigraphStore;
+  let store: TripleStore;
+  let closeStore: () => Promise<unknown>;
   let chain: Chain;
   let agent: DKGAgent;
   let a: AssertionFinalizeResult;
@@ -66,7 +68,7 @@ describe('a clear of the shares of a graph', () => {
   };
 
   beforeEach(async () => {
-    store = new OxigraphStore();
+    ({ store, close: closeStore } = await openLaneStore());
     chain = new Chain();
     mayBeSent = Promise.resolve();
     ({ agent } = await createPromotionAgentForTest(store, { agentAddress: wallet.address, peerId: 'peer', chain }) as unknown as { agent: DKGAgent });
@@ -86,7 +88,7 @@ describe('a clear of the shares of a graph', () => {
     a = await share('A');
     b = await share('B');
   });
-  afterEach(() => { vi.restoreAllMocks(); return store.close(); });
+  afterEach(async () => { vi.restoreAllMocks(); await closeStore(); });
 
   async function share(name: Name): Promise<AssertionFinalizeResult> {
     await agent.assertion.create(contextGraphId, name);

@@ -3,9 +3,10 @@ import { assertSafeIri } from '@origintrail-official/dkg-core';
 import {
   PUBLISHED_VERSION_VARIABLES, publishedVersionFromRows, publishedVersionPattern, type PublishedVersionHere,
 } from '@origintrail-official/dkg-publisher';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import { literalValue } from './finalized-swm-twin-literals.js';
+import { canonicalQuadKey } from './quad-key.js';
 
 const DKG = 'http://dkg.io/ontology/';
 
@@ -72,4 +73,26 @@ export async function readStoredWorkspaceHead(
     shareOperationId: operations.length === 1 ? operations[0]! : null,
     ...(published === undefined ? {} : { published }),
   };
+}
+
+/**
+ * Whether the store holds exactly these rows of the asset's head and operation, apart from predicates that they don't
+ * have. An operation keeps its earliest `publishedAt`, so an earlier one than theirs is right.
+ */
+export async function holdsWorkspaceHeadRows(
+  store: TripleStore, { metaGraph }: GraphScopedSwmRecoveryDescriptor, rows: readonly Quad[],
+): Promise<boolean> {
+  const subjects = [...new Set(rows.map(row => `<${assertSafeIri(row.subject)}>`))];
+  const result = await store.query(
+    // sparql-scan-allow: R4 -- one metadata graph; ?s is VALUES-bound to the head and operations of one asset
+    `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(metaGraph)}> { VALUES ?s { ${subjects.join(' ')} } ?s ?p ?o } }`,
+    { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.holdsHeadRows' },
+  );
+  const predicates = new Set(rows.map(row => row.predicate));
+  const stored = (result.type === 'bindings' ? result.bindings : [])
+    .map(row => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: metaGraph })).filter(row => predicates.has(row.predicate));
+  const timesOf = (quads: readonly Quad[]) => quads.filter(row => row.predicate === `${DKG}publishedAt`).map(row => Date.parse(literalValue(row.object) ?? ''));
+  const keysOf = (quads: readonly Quad[]) => quads.filter(row => row.predicate !== `${DKG}publishedAt`).map(canonicalQuadKey).sort().join();
+  const [times, theirs] = [timesOf(stored), timesOf(rows)];
+  return times.length === Math.min(theirs.length, 1) && times.every(time => time <= Math.min(...theirs)) && keysOf(stored) === keysOf(rows);
 }
