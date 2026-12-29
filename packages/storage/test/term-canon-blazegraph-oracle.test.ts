@@ -189,6 +189,7 @@ describe.skipIf(!BLAZEGRAPH_URL)('term-canon cross-backend oracle: oxigraph ⇄ 
       lit('2026', 'gYear'), lit('2026+00:00', 'gYear'), lit('2026+02:00', 'gYear'), lit('02026', 'gYear'),
       lit('2026-06', 'gYearMonth'), lit('2026-06+00:00', 'gYearMonth'),
       lit('--06-29', 'gMonthDay'), lit('--06-29+00:00', 'gMonthDay'),
+      lit('--02-29', 'gMonthDay'), lit('--02-29Z', 'gMonthDay'), lit('--02-29+00:00', 'gMonthDay'), lit('--02-29-00:00', 'gMonthDay'),
       lit('--06', 'gMonth'), lit('--06+00:00', 'gMonth'), lit('---29', 'gDay'),
     ]);
   });

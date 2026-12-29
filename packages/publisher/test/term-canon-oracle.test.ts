@@ -250,10 +250,12 @@ describe('term-canon oracle: fuzz-hardened edge classes (#1386)', () => {
     ]);
   });
 
-  it('gMonthDay --02-29 is rejected by oxigraph (no leap-year context) → verbatim', async () => {
-    await expectMatchesOxigraph([
-      lit('--02-29+00:00', 'gMonthDay'), lit('--02-28+00:00', 'gMonthDay'), lit('--02-29', 'gMonthDay'),
-    ]);
+  it('gMonthDay --02-29 with a UTC-equivalent zone is written as Z; without a zone, with Z and with another zone it stays as it is', async () => {
+    const stays = ['--02-29', '--02-29Z', '--02-29+14:00', '--02-29-05:00'].map((v) => lit(v, 'gMonthDay'));
+    const zero = ['--02-29+00:00', '--02-29-00:00'].map((v) => lit(v, 'gMonthDay'));
+    await expectMatchesOxigraph([...stays, ...zero, lit('--02-28+00:00', 'gMonthDay')]);
+    expect(stays.map(canonicalizeObjectTermForHash)).toEqual(stays);
+    expect(zero.map(canonicalizeObjectTermForHash)).toEqual([stays[1], stays[1]]);
   });
 
   it('duration seconds accept trailing/leading dot (PT1.S → PT1S, PT.5S → PT0.5S)', async () => {
