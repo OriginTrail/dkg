@@ -2,6 +2,7 @@
 import { contextGraphWorkspaceGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
 import type { OxigraphStore, Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { recoverContextGraphSwm } from '../../src/sync/requester/swm-recovery.js';
+import { createSwmRecoveryMutationRuntimeV1 } from '../../src/sync/requester/swm-recovery-apply.js';
 import { MemoryWorkspaceSnapshotStore } from './memory-workspace-snapshot-store.js';
 import { completeRecoveryApplyDeps, recoveryPage } from './swm-recovery-fixture.js';
 import { makeSwmSyncHarness } from './swm-sync-harness.js';
@@ -32,6 +33,8 @@ export const CATCH_UP_LANES: Readonly<Record<string, Lane>> = {
   'recovery of a private graph': async (store, contextGraphId, { meta, files, entity }, warn) => {
     const publicSnapshotStore = new MemoryWorkspaceSnapshotStore();
     for (const [digest, quads] of files) await publicSnapshotStore.putSnapshot({ digest, quads });
+    // The store as a node's own recovery uses it.
+    const recovery = createSwmRecoveryMutationRuntimeV1({ store, recordDrops: () => {}, invalidateListContextGraphsCache: () => {} });
     await recoverContextGraphSwm({
       ctx, remotePeerId: 'peer-curator', contextGraphId, deadline: Number.MAX_SAFE_INTEGER,
       fetchSyncPages: async (...[, , , , phase]: unknown[]) => recoveryPage(phase === 'meta' ? [...meta] : entity ? [entity] : []),
@@ -40,7 +43,7 @@ export const CATCH_UP_LANES: Readonly<Record<string, Lane>> = {
         entityCreators: entity ? [{ dataGraph: contextGraphWorkspaceGraphUri(contextGraphId), entity: entity.subject, creator: 'peer-source' }] : [],
       }),
       ...completeRecoveryApplyDeps(store as OxigraphStore),
-      store, publicSnapshotStore, ensureContextGraph: async () => {}, setCheckpoint: () => {}, deleteCheckpoint: () => {},
+      store: recovery.store, publicSnapshotStore, ensureContextGraph: async () => {}, setCheckpoint: () => {}, deleteCheckpoint: () => {},
       logWarn: (_ctx: OperationContext, message: string) => warn?.(message),
     });
     return { incomplete: 0, files: publicSnapshotStore.snapshots };

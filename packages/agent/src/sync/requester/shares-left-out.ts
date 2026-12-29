@@ -5,7 +5,6 @@ import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-head-
 import type { RecoverContextGraphSwmResult } from '../shared-memory-completion.js';
 import { canonicalQuadKey } from './quad-key.js';
 import type { RecoveryExecutionAdmission } from './recovery-execution-guard.js';
-import { tryToWrite } from './store-trial-write.js';
 import type { SwmRecoveryStore } from './swm-recovery-apply.js';
 import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializer.js';
 
@@ -88,7 +87,8 @@ export class SharesLeftOut {
   /** One small write. That it takes too long says little about a busy store, but twice with nothing stored in between is enough. */
   async #tryAnotherWrite(): Promise<void> {
     try {
-      await tryToWrite(this.store);
+      if (!this.store.tryToWrite) throw new Error('This store has no way to try a write');
+      await this.store.tryToWrite();
       this.#slow = false;
     } catch (error) {
       if (this.#slow || !(isStoreOperationTimeoutError(error) || isStoreSchedulerBusyError(error))) throw error;
