@@ -51,6 +51,18 @@ describe('published sync transport compatibility', () => {
     });
   });
 
+  it('sends a failed request again when the caller does not say that it would fail again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const send = vi.fn<SingleUseSyncSender>(async () => response).mockRejectedValueOnce(new Error('stream reset'));
+      const answer = sendSyncRequest({ ...legacyParams(send), retryAttempts: 2 });
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2), { timeout: 5_000, interval: 100 });
+      await expect(answer).resolves.toEqual(response);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('preserves a supplied work allowance and caps the physical timeout', async () => {
     const send = vi.fn<SingleUseSyncSender>(async () => response);
     await expect(sendSyncRequest({
