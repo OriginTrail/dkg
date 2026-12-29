@@ -200,6 +200,7 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
     const curator = await startNode('Curator', chain);
     const saved = savedRows();
     let member = await startNode('Member', chain, saved);
+    await connect(member.agent, curator.agent);
     const { contextGraphId } = await privateGraph(curator.agent, curator.address, {});
     const capitals = `0x${member.agent.contextGraphWireId(contextGraphId).slice(2).toUpperCase()}`;
     const curatorPeer = curator.agent.peerId;
@@ -214,7 +215,8 @@ describe('an unsubscribe of a graph that a user asked to join', () => {
       await storeAsEarlierVersion(member.agent, capitals, member.address, 'pending', generation, curatorPeer);
     }
     const { agentAddress: caller } = await member.agent.registerAgent('stranger', { framework: 'test' });
-    await member.agent.forwardJoinRequest(contextGraphId, await member.agent.signJoinRequest(contextGraphId, caller), 'stranger', NOBODY).catch(() => undefined);
+    vi.spyOn(messengerOf(member.agent), 'sendReliable').mockResolvedValue({ delivered: true, response: encoded({ ok: true, status: 'pending' }) });
+    await member.agent.forwardJoinRequest(contextGraphId, await member.agent.signJoinRequest(contextGraphId, caller), 'stranger', curatorPeer);
     expect(await joinState(member.agent, contextGraphId, caller)).toMatchObject({ status: 'pending' });
 
     member = await restartNode(member, chain, saved); // Now it goes by the store alone.
