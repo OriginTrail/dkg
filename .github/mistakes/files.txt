@@ -1,0 +1,15 @@
+packages/adapter-openclaw test/dkg-channel.test.ts
+packages/agent test/durable-recovery-owned-round.test.ts
+packages/agent test/rfc64-catalog-rollout-config-v1.test.ts
+packages/agent test/rfc64-private-catalog-activation-config-v1.test.ts
+packages/agent test/messenger-substrate.test.ts
+packages/cli test/status-route-rpc.test.ts
+packages/cli test/maintenance-update-gate.test.ts
+packages/network-sim test/sim-engine-execution.test.ts
+packages/node-ui test/bounded-json-http.test.ts
+packages/node-ui test/local-llm-ui.test.ts
+packages/publisher test/async-lift-primary-persistence.test.ts
+packages/publisher test/lift-job-types.test.ts
+packages/storage test/bounded-query-response-capability.test.ts
+packages/core test/swm-author-inventory-v1.test.ts
+packages/query test/query-engine.test.ts
