@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   assertionLifecycleUri, assertSafeIri, contextGraphAssertionUri, contextGraphMetaUri,
   parseAssertionSealQuads,
@@ -75,10 +76,28 @@ function claimColumn(result: QueryResult, column: 'id' | 'intent', expected: str
   return 'malformed';
 }
 
-/** Compare both independent reads. Missing data alone is no evidence of another writer. */
-export function promoteClaimRefusal(
-  ids: QueryResult, intents: QueryResult, operationId: string, serializedIntent: string,
+/** How long to wait before each further look at a claim that came back without one of its values. */
+const CLAIM_LOOK_PAUSES_MS = [10, 100, 500];
+
+/**
+ * Compare both independent reads. Missing data alone is no evidence of another writer: a store
+ * can answer one read without a value that it has, and gives it at the next one. So both are
+ * read again then, and only a claim that stays incomplete is refused.
+ */
+export async function promoteClaimRefusal(
+  readClaim: () => Promise<readonly [ids: QueryResult, intents: QueryResult]>,
+  operationId: string, serializedIntent: string,
 ) {
+  let refusal = compareClaim(...await readClaim(), operationId, serializedIntent);
+  for (const pauseMs of CLAIM_LOOK_PAUSES_MS) {
+    if (refusal?.error.readback.outcome !== 'inconclusive') break;
+    await sleep(pauseMs);
+    refusal = compareClaim(...await readClaim(), operationId, serializedIntent);
+  }
+  return refusal;
+}
+
+function compareClaim(ids: QueryResult, intents: QueryResult, operationId: string, serializedIntent: string) {
   const id = claimColumn(ids, 'id', operationId);
   const intent = claimColumn(intents, 'intent', serializedIntent);
   if (id === 'match' && intent === 'match') return;

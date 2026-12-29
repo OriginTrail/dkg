@@ -8487,7 +8487,7 @@ export class DKGPublisher implements Publisher {
       // cannot both pass an empty-state check and confirm different IDs. This
       // is a conservative compare-after-insert: a collision may make both
       // callers withdraw, but it can never let both escape externally.
-      const [claimedIdsResult, claimedIntentsResult] = await Promise.all([
+      const refusal = await promoteClaimRefusal(() => Promise.all([
         this.store.query(
           `SELECT ?id WHERE { GRAPH <${assertSafeIri(promoteMetaGraph)}> {
             <${assertSafeIri(lifecycleSubject)}> <${SHARE_OPERATION_ID_PRED}> ?id
@@ -8498,8 +8498,7 @@ export class DKGPublisher implements Publisher {
             <${assertSafeIri(lifecycleSubject)}> <${PROMOTE_OPERATION_INTENT_PRED}> ?intent
           } } LIMIT 2`,
         ),
-      ]);
-      const refusal = promoteClaimRefusal(claimedIdsResult, claimedIntentsResult, operationId, serializedOperationIntent);
+      ]), operationId, serializedOperationIntent);
       if (refusal) {
         // Record the bounded comparison even if withdrawing the local claim fails.
         this.log.warn(createOperationContext('share'), refusal.error.message);

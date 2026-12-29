@@ -1849,7 +1849,9 @@ describe('Working Memory Assertion Lifecycle', () => {
     } finally {
       store.query = query;
     }
-    expect(reads.sort()).toEqual(['id', 'intent']);
+    // Nothing speaks for another writer when a value is only missing, so both are read again, three times at most.
+    const looks = outcome === 'inconclusive' ? 4 : 1;
+    expect(reads.sort()).toEqual([...Array(looks).fill('id'), ...Array(looks).fill('intent')]);
     expect(confirm).not.toHaveBeenCalled();
     expect(Boolean(await readShareOperationId())).toBe(outcome === 'corrupt');
     expect(await hasPromoteOperationIntent()).toBe(outcome === 'corrupt');
