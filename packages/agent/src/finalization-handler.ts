@@ -2497,9 +2497,10 @@ export class FinalizationHandler {
     const exact = await this.reconcileExactChainRegisteredKC(rawInput, ctx);
     if (!exact.legacyMarkerEligible) return exact.outcome;
     const { ual } = exact.input;
-    const { status: legacy, publishedGraphs, subGraphName } = await legacyPublishedPresence(this.store, exact.input);
-    if (legacy === 'unknown') return 'unverified';
-    const input = subGraphName === undefined ? exact.input : { ...exact.input, subGraphName };
+    const presence = await legacyPublishedPresence(this.store, exact.input);
+    if (presence.status === 'unknown') return 'unverified';
+    const { status: legacy, publishedGraphs, subGraphName } = presence;
+    const input = { ...exact.input, subGraphName };
     const share = await findPublishedContentInOldShare(this.store, this.chain, { ...input, publishedGraphs }, this.unmatchedOldShares);
     if (share.status === 'unknown') {
       this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);

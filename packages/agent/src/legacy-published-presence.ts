@@ -14,10 +14,25 @@ export function publishedContentFilter(predicate: `?${string}`): string {
   return `FILTER(${predicate} NOT IN (<${TRUST_LEVEL_PREDICATE}>,
     <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>))`;
 }
-interface Presence {
-  status: 'unmarked' | 'present' | 'missing' | 'unknown';
+type Presence = { status: 'unknown' } | {
+  status: 'unmarked' | 'present' | 'missing';
   publishedGraphs: readonly string[];
-  subGraphName?: string;
+  subGraphName: string | undefined;
+};
+
+/** UALs without an author and number have no per-asset layer graph. */
+export function legacyLayerGraphs({ contextGraphId, ual, subGraphName }: {
+  contextGraphId: string; ual: string; subGraphName?: string;
+}, layer: MemoryLayer.SharedWorkingMemory | MemoryLayer.VerifiableMemory): string[] {
+  let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
+  try {
+    scope = createGraphKnowledgeAssetScope(ual, 1);
+  } catch {
+    return [];
+  }
+  return contextGraphLayerUriCandidates(
+    contextGraphId, layer, ethers.getAddress(scope.agentAddress), scope.kaNumber, subGraphName,
+  );
 }
 
 function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, ual }: {
@@ -25,16 +40,7 @@ function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, 
 }): string[] {
   const replicas = subGraphName ? [contextGraphSubGraphUri(id, subGraphName)]
     : [contextGraphDataUri(id), ...(onChainCgId ? [contextGraphDataUri(id, onChainCgId)] : [])];
-  // The publishing node can still hold only the author's own VM graph.
-  // Older UALs without an author and number have no such location.
-  try {
-    const scope = createGraphKnowledgeAssetScope(ual, 1);
-    return [...replicas, ...contextGraphLayerUriCandidates(
-      id, MemoryLayer.VerifiableMemory, ethers.getAddress(scope.agentAddress), scope.kaNumber, subGraphName,
-    )];
-  } catch {
-    return replicas;
-  }
+  return [...replicas, ...legacyLayerGraphs({ contextGraphId: id, ual, subGraphName }, MemoryLayer.VerifiableMemory)];
 }
 
 /**
@@ -54,8 +60,8 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
   try {
     const marked = await store.query(`ASK { ${union(meta, `<${ual}> <${DKG}status> "confirmed"`)} }`,
       { source: 'agent.finalization.alreadyConfirmed' });
-    if (marked.type !== 'boolean') return { status: 'unknown', publishedGraphs: [] };
-    if (!marked.value) return { status: 'unmarked', publishedGraphs: [] };
+    if (marked.type !== 'boolean') return { status: 'unknown' };
+    if (!marked.value) return { status: 'unmarked', publishedGraphs: [], subGraphName: asset.subGraphName };
     // This fallback is only for an already marked legacy asset. A UAL
     // label cannot establish an authenticated graph-scoped namespace.
     let subGraphName = asset.subGraphName;
@@ -63,10 +69,10 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
       const names = await store.query(`SELECT DISTINCT ?name WHERE {
         ${union(meta, `<${ual}> <${DKG}subGraphName> ?name`)}
       } LIMIT 2`, { source: 'agent.finalization.legacyNamespace' });
-      if (names.type !== 'bindings' || names.bindings.length > 1) return { status: 'unknown', publishedGraphs: [] };
+      if (names.type !== 'bindings' || names.bindings.length > 1) return { status: 'unknown' };
       if (names.bindings.length) {
         subGraphName = stripLiteral(names.bindings[0]!.name ?? '');
-        if (!validateSubGraphName(subGraphName).valid) return { status: 'unknown', publishedGraphs: [] };
+        if (!validateSubGraphName(subGraphName).valid) return { status: 'unknown' };
       }
     }
     const data = legacyPublishedGraphs({ ...asset, subGraphName });
@@ -82,9 +88,14 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
       FILTER EXISTS { ${links} }
       FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
     }`, { source: 'agent.finalization.legacyPresence' });
-    if (complete.type !== 'boolean') return { status: 'unknown', publishedGraphs: [] };
-    return { status: complete.value ? 'present' : 'missing', publishedGraphs: data, subGraphName };
+    if (complete.type !== 'boolean') return { status: 'unknown' };
+    // A surviving payload alone cannot prove membership after the last
+    // entity link disappears. Leave the matching local share eligible
+    // for full verification against the chain before requesting peers.
+    return complete.value
+      ? { status: 'present', publishedGraphs: data, subGraphName }
+      : { status: 'missing', publishedGraphs: [], subGraphName };
   } catch {
-    return { status: 'unknown', publishedGraphs: [] };
+    return { status: 'unknown' };
   }
 }

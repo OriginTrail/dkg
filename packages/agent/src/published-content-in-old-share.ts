@@ -11,12 +11,11 @@
  * many thousands and are never searched.
  */
 
-import { publishedContentFilter } from './legacy-published-presence.js';
+import { legacyLayerGraphs, publishedContentFilter } from './legacy-published-presence.js';
 import {
   BoundedLruCache,
   MemoryLayer,
   assertSafeIri,
-  contextGraphLayerUriCandidates,
   contextGraphMetaUri,
   createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri,
@@ -39,17 +38,8 @@ interface AssetInNamespace {
   readonly subGraphName?: string;
 }
 
-/** The asset's own share graph, in lower case and in the checksum spelling older nodes wrote. None for a UAL without author and number. */
-function shareGraphs({ contextGraphId, ual, subGraphName }: AssetInNamespace): string[] {
-  let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
-  try {
-    scope = createGraphKnowledgeAssetScope(ual, 1);
-  } catch {
-    return [];
-  }
-  return contextGraphLayerUriCandidates(
-    contextGraphId, MemoryLayer.SharedWorkingMemory, ethers.getAddress(scope.agentAddress), scope.kaNumber, subGraphName,
-  );
+function shareGraphs(asset: AssetInNamespace): string[] {
+  return legacyLayerGraphs(asset, MemoryLayer.SharedWorkingMemory);
 }
 
 /** Whether the graph's metadata describes the asset as graph-scoped or, with `orShare`, the asset has rows in shared memory. */

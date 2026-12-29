@@ -454,6 +454,30 @@ describe('a published asset held only as an old share', () => {
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
   });
 
+  it('verifies a matching old share when the VM still has the rows but the last entity link is gone', async () => {
+    await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG) }]);
+    await insert(PUBLISHED, ROWS);
+    await seedOldShare(ROWS);
+    const leafCount = vi.spyOn(chain, 'leafCount');
+    const target = handler();
+    await expect(reconcile(target)).resolves.toBe('promoted');
+    expect(leafCount).toHaveBeenCalled();
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
+    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+  });
+
+  it('skips a redundant old share when an unhinted named replica holds all of it', async () => {
+    const name = 'requested';
+    await listInOlderLayout();
+    await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"', graph: contextGraphMetaUri(CG) }]);
+    await insert(contextGraphSubGraphUri(CG, name), ROWS);
+    await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
+    const leafCount = vi.spyOn(chain, 'leafCount');
+    await expect(reconcile(handler())).resolves.toBe('already-confirmed');
+    expect(leafCount).not.toHaveBeenCalled();
+    await expect(store.countQuads(contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name))).resolves.toBe(0);
+  });
+
   it('is left alone when the older layout holds all of it', async () => {
     await listInOlderLayout();
     await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
