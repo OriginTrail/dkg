@@ -854,6 +854,7 @@ describe('an own asset that another node publishes', () => {
       const { writeLocks, publishedNamedKaVmLifecycleWriter: write } = node.agent;
       const order: string[] = [];
       node.agent.publishedNamedKaVmLifecycleWriter = async (input: Parameters<typeof write>[0]) => {
+        await new Promise(resolve => { setImmediate(resolve); }); // Whoever could have the lock by now has it.
         await write(input);
         order.push(`written: ${input.merkleRoot}`);
       };
