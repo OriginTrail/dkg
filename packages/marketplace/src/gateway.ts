@@ -29,8 +29,11 @@
  *   7. the key's own budget: the call reserves its most value of it, beside
  *      the key's other calls in flight;
  *   8. for a large call, a place at its seller, asked for before it is signed;
- *      then the request, signed by the subscription's session key: a nonce from a
- *      counter per subscription and seller, written before it is signed;
+ *      then the request, signed by the subscription's session key: the nonce of
+ *      a call this seller refused, when the call may take it over
+ *      (nonce-costs.ts), and steps 6 and 7 then count only what its most value
+ *      is more; otherwise a new one from a counter per subscription and seller,
+ *      written before it is signed;
  *      `issuedAt` half a minute before the chain's time, for a seller whose
  *      head is a block or two behind, and never before `startsAt`; an expiry
  *      ten minutes on, or at the stop time if that is sooner; `maxUnits` the
@@ -55,7 +58,9 @@
  * key signed: one refused, unanswered, or answered with a receipt that fails a
  * check counts at its request's most value, against the budget until the chain
  * shows its nonce used, and against its key until the epoch is made final,
- * when the key is charged that value if the request landed. A seller that
+ * when the key is charged that value if the request landed. Calls under one
+ * nonce count at the most value of them all, once, and at the receipt of the
+ * one that was served once the chain shows the nonce used. A seller that
  * refuses or leaves unanswered `MAX_UNSETTLED_PER_SELLER` calls in an epoch is
  * out of routing for the rest of it, so its calls hold no more. The activity
  * lists these calls too, at their most value, with why.
@@ -86,7 +91,7 @@ import {
 import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { budgetOf, callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
+import { budgetOf, callOutcome, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
@@ -102,6 +107,7 @@ export { unitsBound, type GatewayChatAnswer } from './gateway-chat.js';
 export type {
   CallOptions, CallShape, GatewayAnswer, GatewayCaller, PaidAnswer, PreparedCall, ServedForCaller, ShapedResponse,
 } from './gateway-types.js';
+import { addedBy, byNonce, isKept, nonceCost, nonceToTake, usedOf } from './nonce-costs.js';
 import { reconcileSubscription, type ReconciledRow } from './reconcile.js';
 import { CALL_RETRY_MS, type Route, type Router } from './router.js';
 import { receiptSignerOf, DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
@@ -185,12 +191,12 @@ export interface CallView {
   units: number;
   value: string;
   valueTrac: string;
-  state: 'held' | 'landed' | 'missed';
+  state: 'held' | 'landed' | 'missed' | 'refused';
   outcome: CallOutcome;
   /**
    * Set on a call with no receipt the node relies on: its seller's refusal code, `unanswered`, `sent` (the node
    * stopped while it waited), or the check its receipt failed. Its `units` and `value` are then the most its request
-   * allows, which it holds until it lands or its epoch ends.
+   * allows, which its nonce holds until it lands or its epoch ends (nonce-costs.ts).
    */
   problem?: string;
 }
@@ -280,18 +286,20 @@ export class Gateway {
   /**
    * An epoch's calls (`Call`), newest first, at most `ACTIVITY_LIMIT`, or one
    * access key's: held while the chain shows its nonce unused, landed once it
-   * shows it used, and missed once the epoch ended without it. A call with
-   * no receipt the node relies on is listed at its most value, from when it
-   * was issued, with its `problem`. An epoch made final keeps its
-   * reconciliation, not its calls.
+   * shows it used, and missed once the epoch ended without it. A call its seller
+   * refused stays refused once another call under its nonce landed. A call with no receipt the node relies on is
+   * listed at its most value, from when it was issued, with its `problem`. An
+   * epoch made final keeps its reconciliation, not its calls.
    */
   async activity(epoch?: number, keyId?: string): Promise<{ calls: CallView[] }> {
     const times = await this.deps.chain.getEpochTimes();
     const asked = epoch ?? times.epoch;
     const kept = this.ledger.callsOf(asked).filter((r) => keyId === undefined || r.keyId === keyId);
-    const used = await this.usedOf(kept);
+    const used = await usedOf(this.deps.chain, kept);
+    // Of the calls under one nonce, one landed at most: the one not refused, which is the last, if there is one.
+    const counted = new Set(byNonce(kept).map((same) => (same.find((r) => callOutcome(r) !== 'seller_refused') ?? nonceCost(same).call).callId));
     const calls: CallView[] = kept.map((r) => {
-      const state = used.has(r.callId) ? 'landed' : asked < times.epoch ? 'missed' : 'held';
+      const state = used.has(r.callId) ? (counted.has(r.callId) ? 'landed' : 'refused') : asked < times.epoch ? 'missed' : 'held';
       const of = { callId: r.callId, serviceId: r.request.serviceId, seller: Number(r.seller), keyId: r.keyId, state } as const;
       if (isKept(r)) return { ...of, outcome: 'answered', at: r.receipt.completedAt, units: Number(r.receipt.units), ...amount('value', BigInt(r.receipt.valueWei)) };
       return {
@@ -348,8 +356,11 @@ export class Gateway {
     await this.landedIn(epoch);
     // An ended epoch takes no more receipts: what did not land by then never will.
     const ended = this.ledger.keyHeldBefore(epoch);
-    const landed = await this.usedOf(ended);
-    for (const r of ended) if (!landed.has(r.callId)) this.ledger.releaseCall(r);
+    const landed = await usedOf(this.deps.chain, ended);
+    for (const r of ended) {
+      if (landed.has(r.callId)) this.ledger.landed(r);
+      else this.ledger.releaseCall(r);
+    }
     for (const e of this.ledger.epochsBefore(epoch - 1)) await this.finalize(e);
   }
 
@@ -364,7 +375,7 @@ export class Gateway {
   /** Which of an epoch's calls landed: all of them, or those on one budget, by its key. */
   private async landedIn(epoch: number, budget?: string): Promise<void> {
     const open = this.ledger.unlandedOf(epoch).filter((r) => !budget || budgetOf(r) === budget);
-    const used = await this.usedOf(open);
+    const used = await usedOf(this.deps.chain, open);
     for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
     if (!budget) this.seenLanded();
   }
@@ -511,31 +522,39 @@ export class Gateway {
     const maxUnits = large ? c.shape.unitsUnder!(large) : c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
     const needsSeconds = large ? MIN_LARGE_REQUEST_SECONDS : MIN_REQUEST_SECONDS;
+    const keyId = c.caller.key.keyId;
+    // The nonce of a refused call it takes over, chosen for the domain it is then signed under: only `adds()` is new.
+    const domain = await this.domainOf();
+    const from = { subscriptionId: c.subscriptionId, budgetIndex: c.budgetIndex, seller: route.seller.toString(), keyId, serviceClass: c.shape.serviceClass, domain };
+    const toTake = () => nonceToTake(this.ledger.unlandedOf(c.times.epoch), from);
+    let taken = toTake();
+    const adds = () => addedBy(maxValueWei, taken);
     let { used, held, landed } = await this.countsOf(c);
     const left = (): bigint => (c.budget.value * SOFT_CEILING_PERCENT) / 100n - used - held;
-    if (maxValueWei > left()) {
+    if (adds() > left()) {
       try {
         // A call that landed since the gateway last looked is in both `used` and `held`. There can be one only when the
         // chain counts more than the calls seen landed: a budget that is really used up costs no look per refused call.
         if (held > 0n && used > landed) {
           await this.landedIn(c.times.epoch, c.budgetKey);
+          taken = toTake();
           ({ used, held, landed } = await this.countsOf(c, used));
         }
         // The budget may have been topped up since the call read it.
-        if (maxValueWei > left()) c.budget = (await this.deps.chain.getBudgets(c.subscriptionId))[c.budgetIndex] ?? c.budget;
+        if (adds() > left()) c.budget = (await this.deps.chain.getBudgets(c.subscriptionId))[c.budgetIndex] ?? c.budget;
       } catch (err) {
         this.deps.log?.(`[marketplace] could not read what a budget has left: ${err instanceof Error ? err.message : String(err)}`);
         return fail(503, 'gateway_busy', 'the chain did not answer what the budget has left; try again shortly', { serviceId: c.serviceId },
           { 'Retry-After': String(BUSY_RETRY_AFTER_SECONDS) });
       }
     }
-    if (maxValueWei > left()) {
+    if (adds() > left()) {
       return fail(402, 'soft_ceiling', 'the budget is at its soft ceiling', {
         serviceId: c.serviceId, ...amount('left', left() > 0n ? left() : 0n), fork: { topUp: true, nextEpochAt: c.times.endsAt },
       });
     }
-    const keyId = c.caller.key.keyId;
-    if (!(await this.deps.keys.reserve(keyId, maxValueWei, c.times.epoch))) {
+    const reserved = adds();
+    if (!(await this.deps.keys.reserve(keyId, reserved, c.times.epoch))) {
       return fail(402, 'key_budget', "the call could cost more than the access key's budget has left");
     }
     // The reservation goes unless the call is sent: a sent call settles it, or keeps it while its cost is not known.
@@ -543,7 +562,6 @@ export class Gateway {
     try {
       const sessionKey = await this.sessionKeyOf(c.subscriptionId, c.subscription.sessionKey);
       if (!sessionKey) return fail(500, 'session_key_missing', "this node does not hold the subscription's session key");
-      const domain = await this.domainOf();
       if (c.signal?.aborted) return gone();
       // The chain's time now, by how long the call has waited since it was read: a turn that came too near the stop
       // time is not sent. `issuedAt` is before the time read, which the chain and the seller have passed.
@@ -558,12 +576,14 @@ export class Gateway {
       if (c.signal?.aborted) return gone();
       const request: ServiceRequest = {
         subscriptionId: c.subscriptionId, serviceId: c.serviceId, seller: route.seller,
-        nonce: await this.ledger.takeNonce(c.times.epoch, c.subscriptionId, route.seller),
+        nonce: taken?.nonce ?? await this.ledger.takeNonce(c.times.epoch, c.subscriptionId, route.seller),
         pricePerUnit: route.pricePerUnit, maxUnits, maxValueWei,
         issuedAt: Math.max(c.times.now - ISSUED_BEFORE_SECONDS, c.subscription.startsAt),
         expiry: Math.min(now + (large ? LARGE_CALLS.serveTimeoutMs / 1_000 : REQUEST_LIFETIME_SECONDS), c.stopAt),
       };
-      const callId = hashServiceRequest(domain, request);
+      let callId = hashServiceRequest(domain, request);
+      // The same request again would be answered with the refusal its seller kept, and take its record's place here.
+      for (; taken?.callIds.has(callId); callId = hashServiceRequest(domain, request)) request.expiry--;
       const signature = signServiceRequest(sessionKey.privateKey, domain, request);
       const message = serveMessage(request, signature, c.shape.json);
       // A message over the seller's cap would be refused before it is read: that is the caller's, not the seller's.
@@ -575,7 +595,7 @@ export class Gateway {
         request: requestToWire(request), signature, state: 'open',
       };
       // On disk before it goes, with the key's reservation: a node that stops while it waits still counts it.
-      await this.ledger.recordSent({ ...kept, problem: 'sent' });
+      await this.ledger.recordSent({ ...kept, problem: 'sent' }, reserved);
       sent = true;
       const over = this.deps.large;
       const sendLarge = large && over && (() => sendLargeCall(
@@ -583,7 +603,7 @@ export class Gateway {
       ));
       return await this.sendAndKeep(c, route, domain, request, message, kept, used, sendLarge);
     } finally {
-      if (!sent) this.deps.keys.release(keyId, maxValueWei);
+      if (!sent) this.deps.keys.release(keyId, reserved);
     }
   }
 
@@ -709,27 +729,13 @@ export class Gateway {
   private unsettled(r: HeldReceipt): void {
     if (this.ledger.unsettledBy(r) >= MAX_UNSETTLED_PER_SELLER) this.deps.router.failed(BigInt(r.seller), r.epoch);
   }
-
-  /** The call ids of `receipts` whose nonces the chain shows used. */
-  private async usedOf(receipts: readonly HeldReceipt[]): Promise<Set<string>> {
-    const words = new Map<string, bigint>();
-    const used = new Set<string>();
-    for (const r of receipts) {
-      const nonce = BigInt(r.request.nonce);
-      const key = `${r.subscriptionId}:${r.seller}:${nonce >> 8n}`;
-      if (!words.has(key)) words.set(key, await this.deps.chain.nonceWord(r.subscriptionId, BigInt(r.seller), nonce >> 8n));
-      if ((words.get(key)! >> (nonce & 0xffn)) & 1n) used.add(r.callId);
-    }
-    return used;
-  }
-
   private async rowsOf(epoch: number): Promise<ReconciledRow[]> {
     const chain = this.deps.chain;
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, epoch);
     const receipts = this.ledger.callsOf(epoch).filter(isKept);
     if (!(await chain.subscriptionExists(subscriptionId))) return [];
     const budgets = await chain.getBudgets(subscriptionId);
-    const used = await this.usedOf(receipts);
+    const used = await usedOf(this.deps.chain, receipts);
     const domain = await this.domainOf();
     const landed = await this.landedFor(subscriptionId);
     const recovered = await migrateReceipts(this.ledger, this.deps.chain, receipts, domain, landed, used);
@@ -753,15 +759,16 @@ export class Gateway {
   }
 
   /**
-   * Keep an ended epoch's reconciliation, and drop its calls and nonce counters: the ledger's compaction. A refused or
-   * open call whose request landed charges its key the most the request allowed, which is all this node can tell of
-   * what landed for it, in the same rewrite; one that did not land charges nothing.
+   * Keep an ended epoch's reconciliation, and drop its calls and nonce counters: the ledger's compaction. A nonce that
+   * landed with no call served charges its key the most one of its calls allowed, which is all this node can tell of
+   * what landed for it, in the same rewrite; one that did not land charges nothing, and one with a call served, whose
+   * receipt was charged when it came, nothing more.
    */
   private async finalize(epoch: number): Promise<void> {
     const rows = await this.rowsOf(epoch);
-    const unknown = this.ledger.callsOf(epoch).filter((r) => !isKept(r));
-    const landed = await this.usedOf(unknown);
-    const charges = unknown.filter((r) => landed.has(r.callId)).map((r) => ({ keyId: r.keyId, value: exposureOf(r), at: r.request.issuedAt }));
+    const unknown = byNonce(this.ledger.callsOf(epoch)).map(nonceCost).filter((n) => n.charged === undefined);
+    const landed = await usedOf(this.deps.chain, unknown.map((n) => n.call));
+    const charges = unknown.filter(({ call }) => landed.has(call.callId)).map(({ call, most }) => ({ keyId: call.keyId, value: most, at: call.request.issuedAt }));
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, epoch);
     await this.ledger.finalize(epoch, subscriptionId, rows, charges);
     this.scans.delete(subscriptionId);

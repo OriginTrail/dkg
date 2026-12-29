@@ -12,8 +12,9 @@
  * - **When.** A budget is due when what is left of it would last less than
  *   the lead time at its rate, or would not let its largest call through.
  *   What is left is its soft ceiling, as the gateway's, less what its calls
- *   cost: what the chain shows landed, and each call the gateway has not
- *   seen land, at the most it may cost. The decision reads what landed, then
+ *   cost: what the chain shows landed, and each nonce the gateway has not
+ *   seen land, at the most its calls may cost (nonce-costs.ts), however many
+ *   calls the seller refused under it. The decision reads what landed, then
  *   has the gateway look which calls landed: one that landed by the read
  *   counts once, as the chain shows it, not the most it could have cost, and
  *   one that lands between the two counts from the next decision on.
@@ -36,7 +37,8 @@
  *   stop time, when little could use it.
  */
 import type { EpochTimes, MarketplaceChainAdapter, ServiceBudget } from '@origintrail-official/dkg-chain';
-import { exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt } from './gateway-book.js';
+import { SOFT_CEILING_PERCENT, type HeldReceipt } from './gateway-book.js';
+import { byNonce, costOf, nonceCost, nonceOf } from './nonce-costs.js';
 
 /** By default, a budget's automatic top-ups add at most its own amount once more in an epoch. */
 export const DEFAULT_TOP_UP_LIMIT = 1;
@@ -241,24 +243,30 @@ export async function budgetUses(
   const spent = await Promise.all(budgets.map(async (b, index) => b.value - await chain.budgetLeft(id, index)));
   if (look) await look();
   const own = calls.callsOf(subscription.epoch).filter((c) => c.subscriptionId.toLowerCase() === id);
-  const unseen = new Set(calls.unlandedOf(subscription.epoch).map((c) => c.callId));
-  const costOf = (list: readonly HeldReceipt[]) => list.reduce((v, c) => v + exposureOf(c), 0n);
+  // By nonce, as the gateway holds them: the calls under one cost no more than the most one of them can.
+  const unseen = new Set(calls.unlandedOf(subscription.epoch).map(nonceOf));
+  const noncesOf = (list: readonly HeldReceipt[]) => byNonce(list).map((same) => {
+    const landed = !unseen.has(nonceOf(same[0]!));
+    const cost = nonceCost(same);
+    return { landed, blind: landed && cost.charged === undefined, value: costOf(cost, landed) };
+  });
+  const sumOf = (list: ReturnType<typeof noncesOf>) => list.reduce((v, n) => v + n.value, 0n);
   return budgets.map((b, index): BudgetUse => {
     const mine = own.filter((c) => c.budgetIndex === index);
     const serviceId = b.serviceId.toLowerCase();
     const used = spent[index]!;
-    const made = costOf(mine);
-    const waiting = costOf(mine.filter((c) => unseen.has(c.callId)));
+    const nonces = noncesOf(mine);
+    const made = sumOf(nonces);
+    const waiting = sumOf(nonces.filter((n) => !n.landed));
     // Looked at once what landed was read, a call not seen land had not landed by the read. Otherwise all of them less
     // what landed, and never more than those the gateway has not seen land.
     const held = look ? waiting : made <= used ? 0n : made - used < waiting ? made - used : waiting;
     // A call seen landed without a checked receipt cost what the chain does not say: the last lead time's count
     // together no more than what landed beyond the receipts of the calls seen landed.
-    const blind = (c: HeldReceipt) => !unseen.has(c.callId) && !isKept(c);
-    const beyond = used - costOf(mine.filter((c) => !unseen.has(c.callId) && isKept(c)));
-    const window = mine.filter((c) => c.request.issuedAt >= since);
-    const windowBlind = costOf(window.filter(blind));
-    const recent = costOf(window.filter((c) => !blind(c))) + (beyond <= 0n ? 0n : windowBlind < beyond ? windowBlind : beyond);
+    const beyond = used - sumOf(nonces.filter((n) => n.landed && !n.blind));
+    const window = noncesOf(mine.filter((c) => c.request.issuedAt >= since));
+    const windowBlind = sumOf(window.filter((n) => n.blind));
+    const recent = sumOf(window.filter((n) => !n.blind)) + (beyond <= 0n ? 0n : windowBlind < beyond ? windowBlind : beyond);
     return {
       serviceId,
       value: b.value,

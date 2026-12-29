@@ -2,7 +2,7 @@
 // seller, the receipts this node holds against those landed and counted,
 // with the batch transactions; final once the epoch has ended), and the
 // gateway's recent calls, by key.
-import { Badge } from '../../components/ds/Badge.js';
+import { Badge, type BadgeTone } from '../../components/ds/Badge.js';
 import React, { useState } from 'react';
 import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
@@ -11,6 +11,9 @@ import type { Call, CatalogAnswer, ReconciliationAnswer } from '../api/types.js'
 import { fmtCount, fmtHex, fmtTime, fmtTrac } from '../amounts.js';
 import { ErrorCard, sellerName, useLoad } from '../shared.js';
 import { nameIn } from '../parts/names.js';
+
+/** A refused call whose place a later one took cost nothing: no warning. */
+export const CALL_TONES: Record<Call['state'], BadgeTone> = { held: 'warning', landed: 'success', missed: 'danger', refused: 'neutral' };
 
 export function Reconciliation({ catalog, epoch }: { catalog: CatalogAnswer; epoch: number }): React.ReactElement {
   const [asked, setAsked] = useState(epoch);
@@ -98,7 +101,7 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
               <td data-copy="_data">{label(c.serviceId)}</td>
               <td className="mkt-muted" data-copy="_data">{sellerName(c.seller)}</td>
               <td data-copy="activity.units">{copy(isCall(c.serviceId) ? (c.units === 1 ? 'activity.units.call' : 'activity.units.calls') : 'activity.units', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}</td>
-              <td data-copy={`activity.state.${c.state}`}><Badge tone={c.state === 'missed' ? 'danger' : c.state === 'held' ? 'warning' : 'success'}>{copy(`activity.state.${c.state}`)}</Badge></td>
+              <td data-copy={`activity.state.${c.state}`}><Badge tone={CALL_TONES[c.state]}>{copy(`activity.state.${c.state}`)}</Badge></td>
               <td className="mkt-muted mkt-mono" data-copy="_data">{c.keyId}</td>
             </tr>
           ))}

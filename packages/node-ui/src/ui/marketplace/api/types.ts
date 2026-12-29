@@ -326,7 +326,8 @@ export interface Call {
   units: number;
   value: string;
   valueTrac: string;
-  state: 'held' | 'landed' | 'missed';
+  /** `refused`: its seller refused it, and another call took its place and landed. */
+  state: 'held' | 'landed' | 'missed' | 'refused';
 }
 
 export interface ActivityAnswer { calls: Call[] }
