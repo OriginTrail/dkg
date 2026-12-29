@@ -1,0 +1,3 @@
+packages/publisher test/term-canon-oracle.test.ts
+packages/publisher test/term-canon-exhaustive.test.ts
+packages/core test/term-canon.test.ts
