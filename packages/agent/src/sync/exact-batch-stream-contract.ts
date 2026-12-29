@@ -85,8 +85,9 @@ export class ExactBatchReceiveWindow {
     slot.ended = true; this.receiving = undefined;
   }
 
+  /** The next asset that arrived in full. A refusal ends what arrives, not what has arrived. */
   takeReady(): ReceivedExactBatchAsset | undefined {
-    if (this.closed || this.refusalCode) return undefined;
+    if (this.closed) return undefined;
     const slot = this.slots.get(this.committed);
     if (!slot?.ended || slot.delivered || this.activeCommit) return undefined;
     const dataBytes = new Uint8Array(slot.bytes); let offset = 0;
@@ -100,13 +101,13 @@ export class ExactBatchReceiveWindow {
   commitAsset(asset: ReceivedExactBatchAsset, verifyAndAtomicCommit: (asset: ReceivedExactBatchAsset, signal?: AbortSignal) => Promise<void>, options: { readonly signal?: AbortSignal } = {}): Promise<ExactBatchFrame> {
     options.signal?.throwIfAborted();
     const slot = this.slots.get(this.committed);
-    if (this.closed || this.refusalCode || this.activeCommit || !slot || slot.delivered !== asset || asset.assetIndex !== this.committed) throw new Error('Unowned or unordered exact batch commit');
+    if (this.closed || this.activeCommit || !slot || slot.delivered !== asset || asset.assetIndex !== this.committed) throw new Error('Unowned or unordered exact batch commit');
     const operation = (async (): Promise<ExactBatchFrame> => {
       await verifyAndAtomicCommit(asset, options.signal);
       // Record physical success even if cancellation arrived during the write.
       this.committed++; this.slots.delete(asset.assetIndex);
       options.signal?.throwIfAborted();
-      if (this.closed || this.refusalCode) throw new Error('Exact batch closed during physical commit');
+      if (this.closed) throw new Error('Exact batch closed during physical commit');
       return Object.freeze({ kind: EXACT_BATCH_FRAME_KIND.ACK, assetIndex: asset.assetIndex, sequence: asset.chunkCount, payload: EMPTY });
     })();
     this.activeCommit = operation;
