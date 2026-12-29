@@ -6,7 +6,7 @@
  * # Why fetch-on-install instead of bundling
  *
  * Oxigraph ships a single, self-contained executable per platform on its
- * GitHub releases (RocksDB is statically linked) — each is ~12–21 MB and
+ * GitHub releases (RocksDB is statically linked) — each is ~13–22 MB and
  * the six platform variants together are ~100 MB. Bundling all six into
  * the npm package would bloat every install for five binaries the host
  * will never run. Instead we resolve the one matching
@@ -17,7 +17,7 @@
  *
  * The SHA-256 of every pinned asset is baked in below
  * (`OXIGRAPH_ASSETS`), taken from the GitHub release API `digest` field
- * for v0.5.8. The downloaded bytes are hashed and compared before the
+ * for v0.5.14. The downloaded bytes are hashed and compared before the
  * binary is ever marked executable or moved into place — a corrupted or
  * tampered download never becomes runnable. This is the same trust model
  * as a lockfile integrity hash: we trust the value we pinned at authoring
@@ -55,7 +55,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 /** Pinned Oxigraph release. Bump deliberately (re-pin checksums below). */
-export const OXIGRAPH_VERSION = '0.5.8';
+export const OXIGRAPH_VERSION = '0.5.14';
 export const OXIGRAPH_VERSION_PROBE_TIMEOUT_MS = 5_000;
 const OXIGRAPH_VERSION_PROBE_KILL_GRACE_MS = 250;
 const OXIGRAPH_VERSION_OUTPUT_MAX_BYTES = 4_096;
@@ -69,33 +69,33 @@ interface OxigraphAsset {
 
 /**
  * Host (`${platform}-${arch}`) → release asset + integrity hash, pinned to
- * v0.5.8. Checksums are the GitHub release API `digest` values; re-fetch
+ * v0.5.14. Checksums are the GitHub release API `digest` values; re-fetch
  * and re-pin when bumping `OXIGRAPH_VERSION`.
  */
 export const OXIGRAPH_ASSETS: Readonly<Record<string, OxigraphAsset>> = {
   'darwin-arm64': {
     asset: `oxigraph_v${OXIGRAPH_VERSION}_aarch64_apple`,
-    sha256: '8ea2c129395b6ff5e98b754f868eefef2eb6bf0d93c64d3f281c0aa1e7fe7dbf',
+    sha256: 'd4cca380ea1ad39dbd57ab9de5b6a394efc17440b522f7c4030ec12ec907bde6',
   },
   'darwin-x64': {
     asset: `oxigraph_v${OXIGRAPH_VERSION}_x86_64_apple`,
-    sha256: '7d23bc08eeb3f30b2d9f880a173ff2686999091c52ca9ea15e00bf92433e4f59',
+    sha256: '1d15f746a749c6d8fe9a968f2c17083adbea6259992e60ced8a078492e668c67',
   },
   'linux-arm64': {
     asset: `oxigraph_v${OXIGRAPH_VERSION}_aarch64_linux_gnu`,
-    sha256: 'f4970b1b145ef280410f2334690017004983dd57a1fa449b188415730b3a6147',
+    sha256: '6c5c5b2472a74b658d91360624503f7f0b4cee477c37f74af0d173d1f0745c55',
   },
   'linux-x64': {
     asset: `oxigraph_v${OXIGRAPH_VERSION}_x86_64_linux_gnu`,
-    sha256: 'c0cb0a3e747cfbc4a5b72ffc20b3eb9ebebf7f21f7b3deb447af3fd7abdcb112',
+    sha256: '0798be325c7dde0faa58392435653736b67bf4c7b897d39267feb20e4d740ae2',
   },
   'win32-arm64': {
     asset: `oxigraph_v${OXIGRAPH_VERSION}_aarch64_windows_msvc.exe`,
-    sha256: 'e549d8705200c0cd6466cf822f7bbae4da07ede8fedad2351390141a58fdb1e3',
+    sha256: 'c07693853c9bd456bcc7c3b683aabe676721fb0f287a4170d587eb1c4b53d41f',
   },
   'win32-x64': {
     asset: `oxigraph_v${OXIGRAPH_VERSION}_x86_64_windows_msvc.exe`,
-    sha256: '9c847300f440e4571a41957d9f9d54272a52baa703b27267a1ab0ede2ca513f6',
+    sha256: 'c77e500efeda2382aae657f5893f6ab095afe5d6087a299ee31512ca0094d488',
   },
 };
 

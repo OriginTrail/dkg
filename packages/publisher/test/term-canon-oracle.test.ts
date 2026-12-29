@@ -250,9 +250,21 @@ describe('term-canon oracle: fuzz-hardened edge classes (#1386)', () => {
     ]);
   });
 
-  it('gMonthDay --02-29 is rejected by oxigraph (no leap-year context) → verbatim', async () => {
+  it('gMonthDay --02-29 agrees, except for the known spellings that oxigraph changes', async () => {
+    // Oxigraph up to 0.5.13 rejects --02-29 and gives every spelling back as it was
+    // written. From 0.5.14 on it is a valid day and a zero offset comes back as Z. The
+    // canon keeps the written form, so these two differ, and nothing else may.
+    const knownDifferences = [
+      { written: lit('--02-29+00:00', 'gMonthDay'), from0514: lit('--02-29Z', 'gMonthDay') },
+      { written: lit('--02-29-00:00', 'gMonthDay'), from0514: lit('--02-29Z', 'gMonthDay') },
+    ];
+    const written = knownDifferences.map((known) => known.written);
+    expect(await oxigraphForms(written)).toEqual(knownDifferences.map((known) => known.from0514));
+    expect(written.map(canonicalizeObjectTermForHash)).toEqual(written);
+
     await expectMatchesOxigraph([
-      lit('--02-29+00:00', 'gMonthDay'), lit('--02-28+00:00', 'gMonthDay'), lit('--02-29', 'gMonthDay'),
+      lit('--02-29', 'gMonthDay'), lit('--02-29Z', 'gMonthDay'), lit('--02-29+14:00', 'gMonthDay'),
+      lit('--02-29-05:00', 'gMonthDay'), lit('--02-28+00:00', 'gMonthDay'),
     ]);
   });
 
