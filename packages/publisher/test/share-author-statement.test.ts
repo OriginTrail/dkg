@@ -122,11 +122,13 @@ describe('the content in a statement', () => {
     expect(readStatedDigest(row!.object)).toBe(workspacePublicQuadsDigest(rowsOf('"plain"', common)));
   });
 
-  it('has the record\'s digest where every store gives the same text', async () => {
-    const [row] = shareStatementRows(CG, 'op-1', await sign(TERMS), 'urn:meta', rowsOf('"plain [text] ~"', 'urn:a:é'));
-    expect(row!.object).toMatch(/^"[\w-]{86}"$/u);
-    expect(readStatedDigest(row!.object)).toBeUndefined();
-    expect(readShareStatement(row!.object.replace(/"$/u, ' sha256:ab"'))).toBeUndefined();
+  it('is named for plain text as well, and a row without it is read', async () => {
+    const statement = await sign(TERMS);
+    const [row] = shareStatementRows(CG, 'op-1', statement, 'urn:meta', rowsOf('"plain"'));
+    expect(readStatedDigest(row!.object)).toBe(workspacePublicQuadsDigest(rowsOf('"plain"')));
+    const without = row!.object.replace(/ .*$/u, '"');
+    expect([readShareStatement(without), readStatedDigest(without)]).toEqual([statement, undefined]);
+    expect(readShareStatement(without.replace(/"$/u, ' sha256:ab"'))).toBeUndefined();
   });
 });
 

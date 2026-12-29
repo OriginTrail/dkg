@@ -180,7 +180,7 @@ describe('the shares that a member keeps', () => {
   it.each<[string, (row: Quad) => Quad | undefined]>([
     ['the time', (row) => (row.predicate.endsWith('publishedAt') ? { ...row, object: row.object.replace('2026-12-19', '2026-12-18') } : row)],
     ['the version', (row) => (row.predicate.endsWith('assertionVersion') ? { ...row, object: row.object.replace('"1"', '"2"') } : row)],
-    ['the content', (row) => (row.predicate.endsWith('publicQuadsDigest') ? { ...row, object: `"sha256:${'ab'.repeat(32)}"` } : row)],
+    ['the content', (row) => ({ ...row, object: row.object.replace(/sha256:[0-9a-f]{64}/u, `sha256:${'ab'.repeat(32)}`) })],
     ['the access settings', (row) => (row.predicate.endsWith('accessPolicy') ? { ...row, object: '"ownerOnly"' } : row)],
     ['the publisher', (row) => (row.predicate.endsWith('publisherPeerId') ? { ...row, object: '"member-peer"' } : row)],
     ['the private root', (row) => (row.predicate.endsWith('privateMerkleRoot') ? { ...row, object: `"0x${'34'.repeat(32)}"` } : row)],
@@ -190,6 +190,14 @@ describe('the shares that a member keeps', () => {
     await member.take({ text: 'one', terms: { privateMerkleRoot: `0x${ROOT}`, privateTripleCount: 1 } });
     const records = (rows: Quad[]) => rows.flatMap((row) => change(row) ?? []);
     expect(await askMember(here, member, {}, { records })).toMatchObject({ takenShares: 0, withoutProof: 1, contents: 0 });
+    expect(await here.records()).toEqual([]);
+  });
+
+  it('are left out when the record gives another digest than the statement\'s row, and has no such content', async () => {
+    const [member, here] = [await startNode(), await startNode()];
+    await member.take({ text: 'one' });
+    const records = (rows: Quad[]) => rows.map((row) => (row.predicate.endsWith('publicQuadsDigest') ? { ...row, object: `"sha256:${'ab'.repeat(32)}"` } : row));
+    expect(await askMember(here, member, {}, { records })).toMatchObject({ takenShares: 0, completed: false, contents: 1, error: expect.stringMatching(/did not give the content/) });
     expect(await here.records()).toEqual([]);
   });
 
@@ -244,7 +252,7 @@ describe('a peer that gives something else', () => {
     const digest = (text: string) => workspacePublicQuadsDigest(quadsOf({ text }));
     const stated = { publicDigest: workspacePublicQuadsDigest(quadsOf({ text: 'half' }).map(half)) };
     await member.take({ text: 'one', number: 1 }, { text: 'half', number: 2, stated }, { text: 'three', number: 3 });
-    const records = (rows: Quad[]) => rows.map((row) => (row.object === `"${digest('half')}"` ? { ...row, object: `"${stated.publicDigest}"` } : row));
+    const records = (rows: Quad[]) => rows.map((row) => ({ ...row, object: row.object.replace(digest('half'), stated.publicDigest) }));
     await member.snapshots.putSnapshot({ digest: stated.publicDigest, quads: quadsOf({ text: 'half' }).map(half) });
     // As the embedded store does by itself; Blazegraph would take it.
     const write = here.store.replaceGraph!.bind(here.store);
