@@ -15,9 +15,9 @@ export interface ExecutionFailureEvidence {
    */
   readonly neverDispatched?: boolean;
   /**
-   * The write-ahead failed, and its record, or the write that takes it back, may still land later. Over the
-   * record of a next attempt it would replace or remove the hash of a transaction that was sent, so a failed
-   * write-ahead with this fact is not repeated by itself.
+   * The write-ahead failed, and its record, the write that takes it back, or the record of this failure may
+   * still land later. Over the record of a next attempt it would replace or remove the hash of a transaction
+   * that was sent, so a failed write-ahead with this fact is not repeated by itself.
    */
   readonly mayStillLand?: boolean;
 }

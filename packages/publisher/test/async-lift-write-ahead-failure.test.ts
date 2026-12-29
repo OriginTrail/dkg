@@ -11,7 +11,8 @@
  *   A. the record could be taken back: the same job is tried again, and one publication is sent;
  *   B. taking it back failed too: a record with a hash stays held for chain proof;
  *   C. a write lands late: in a store that runs updates one at a time it finds another record than the one it
- *      replaces and changes nothing. In a store that runs them side by side the job is not repeated by itself;
+ *      replaces and changes nothing. In a store that runs them side by side the job is not repeated by itself,
+ *      also not when only the read before the first record failed: the failure record can land late as well;
  *   D. a lost claim and a refused cancel are not a failed attempt of this worker.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -28,9 +29,9 @@ import { RETRY_LANE, adapterRewrap, createStoreRejectionFixtures, rawLiftRequest
 type Kind = 'create' | 'update' | 'raw lift';
 type Verdict = Extract<AsyncLiftChainProofResolution, { status: 'not-found' | 'inconclusive' }>['status'];
 
-/** The store gave up waiting for a write it had already started, so the outcome is unknown. */
-const storeDeadline = () => new StoreOperationTimeoutError({
-  backend: 'test-store', operation: 'replaceSubjectAndInsert', timeoutMs: 1_000, outcome: 'indeterminate',
+/** The store gave up waiting for a write (or a read) it had already started, so the outcome is unknown. */
+const storeDeadline = (operation = 'replaceSubjectAndInsert') => new StoreOperationTimeoutError({
+  backend: 'test-store', operation, timeoutMs: 1_000, outcome: 'indeterminate',
 });
 /** Each attempt signs its own transaction. */
 const attemptHash = (attempt: number) => `0x${attempt.toString(16).padStart(64, '0')}` as LiftJobHex;
@@ -86,6 +87,17 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
     return async () => {
       if (!land) throw new Error('no write is waiting');
       await land();
+    };
+  }
+
+  /** Before the first attempt's record the write-ahead reads the job. That read meets the deadline. */
+  function failFirstRead(attempt: number) {
+    if (attempt !== 1) return;
+    const { store } = h;
+    const { query } = store;
+    store.query = async () => {
+      store.query = query;
+      throw storeDeadline('query');
     };
   }
 
@@ -167,6 +179,17 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
         expect(await publisher.claimNext('wallet-1')).toBeNull();
       },
     );
+
+    it.each(['create', 'update', 'raw lift'] as const)('tries the same %s again when the job could not be read before its first record', async (kind) => {
+      const { publisher, seen } = publisherOf(kind, { beforeRecord: failFirstRead });
+      const jobId = await enqueue(publisher, kind);
+
+      expectRecordedAsPreDispatchStoreRejection(expectFailed(await publisher.processNext('wallet-1')), storeDeadline('query'));
+
+      h.advance(100);
+      expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+      expect(seen).toEqual({ attempts: 2, sent: [attemptHash(2)] });
+    });
 
     it('ends visibly after the default ten retries when the write-ahead can never succeed', async () => {
       (h.store as unknown as FlushableStore).flush = async () => {
@@ -506,6 +529,45 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
         await publisher.processNext('wallet-3');
         expect((await publisher.getStatus(jobId))?.status).toBe(end);
         expect(seen.sent).toHaveLength(sends);
+      });
+
+      it.each(['create', 'update', 'raw lift'] as const)('the read before the first record (%s): no second attempt starts by itself', async (kind) => {
+        const { publisher, seen } = publisherOf(kind, { beforeRecord: failFirstRead });
+        const jobId = await enqueue(publisher, kind);
+
+        const failed = expectFailed(await publisher.processNext('wallet-1'));
+
+        expect(failed.failure).toMatchObject({ failedFromState: 'broadcast', code: 'rpc_unavailable' });
+        expect(failed.failure.message).toContain(storeDeadline('query').message);
+        expect(publisher.describeConfiguredRetryState(failed)).toMatchObject({ autoRetryEligible: false, waitingReason: 'operator' });
+        h.advance(600_000);
+        await publisher.recover();
+        expect(await publisher.processNext('wallet-1')).toBeNull();
+        expect(seen).toEqual({ attempts: 1, sent: [] });
+
+        expect(await publisher.retry()).toBe(1);
+        expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+        expect(seen.sent).toEqual([attemptHash(2)]);
+      });
+
+      // Why it waits: the late failure record hides the hash that was sent, so an attempt by itself would send again.
+      it.each(['create', 'update'] as const)('the failure record of that read (%s), after the next attempt has sent: nothing is sent again', async (kind) => {
+        const land = failFirstFailureRecord();
+        const { publisher, seen } = publisherOf(kind, { verdict: 'not-found', beforeRecord: failFirstRead });
+        await enqueue(publisher, kind);
+        await expect(publisher.processNext('wallet-1')).rejects.toThrow(storeDeadline().message);
+        h.advance(301_000); // nobody recorded a failure, so the claim has to run out
+        await publisher.recover();
+        await publisher.processNext('wallet-1');
+
+        await land();
+        for (let round = 0; round < 3; round += 1) {
+          h.advance(600_000);
+          await publisher.recover();
+          await publisher.processNext('wallet-1');
+        }
+
+        expect(seen).toEqual({ attempts: 2, sent: [attemptHash(2)] });
       });
 
       it('holds the job as well when the store does not say how it runs updates', async () => {

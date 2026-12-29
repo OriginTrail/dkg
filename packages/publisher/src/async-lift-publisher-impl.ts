@@ -3146,6 +3146,11 @@ export class TripleStoreAsyncLiftPublisher
         merkleRoot: params.merkleRoot,
         publicByteSize: params.publicByteSize,
       });
+    }).catch((error: unknown) => {
+      // Only a read can fail before the first record. The record of that failure may land late: where the store cannot
+      // check what a write replaces, it could cover the hash that a next attempt has sent, so none starts by itself there.
+      if (error instanceof StaleLiftJobClaimError) throw error;
+      return writeAheadFailureOf(this.store, [error]);
     });
   }
 
