@@ -39,6 +39,11 @@ export function unfinishedPublishPattern(among?: readonly string[]): string {
       ?request <${CONTROL_SHARE_OPERATION_ID}> ?shareInUse . ?job <${CONTROL_HAS_REQUEST}> ?request . ${rows} }${condition ? ` FILTER(${condition})` : ''} }`).join(' UNION ');
 }
 
+/** SPARQL that binds `?queued` to each job, finished or not, whose publish is of one of these shares. */
+export const queuedPublishPattern = (shareOperationIds: readonly string[]): string =>
+  `{ VALUES ?queuedShare { ${shareOperationIds.map(sparqlString).join(' ')} } GRAPH <${DEFAULT_CONTROL_GRAPH_URI}> {
+      ?request <${CONTROL_SHARE_OPERATION_ID}> ?queuedShare . ?queued <${CONTROL_HAS_REQUEST}> ?request } }`;
+
 /** The share operation ids of all queued publishes that are not finished, or those of `among`. */
 export async function readUnfinishedPublishShares(store: TripleStore, source: string, among?: readonly string[]): Promise<string[]> {
   if (among?.length === 0) return [];

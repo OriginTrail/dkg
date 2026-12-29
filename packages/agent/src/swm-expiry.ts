@@ -19,8 +19,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type QueryResult, type TripleStore } from '@origintrail-official/dkg-storage';
 import {
-  STORAGE_ACK_LEDGER_GRAPH, STORAGE_ACK_LEDGER_PREDICATES, deletePublishedRootData, readUnfinishedPublishShares, swmKaWriteLockKey,
-  unfinishedPublishPattern, withKeyedLocks, xsdDateTimeLiteral,
+  STORAGE_ACK_LEDGER_GRAPH, STORAGE_ACK_LEDGER_PREDICATES, deletePublishedRootData, queuedPublishPattern, readUnfinishedPublishShares,
+  swmKaWriteLockKey, unfinishedPublishPattern, withKeyedLocks, xsdDateTimeLiteral,
 } from '@origintrail-official/dkg-publisher';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { unsettledTransactionPattern } from './open-publish-retention.js';
@@ -287,7 +287,10 @@ async function removeSharesOfAsset(scope: SwmExpiryScope, kaUal: string, operati
     for (const operation of operations) {
       const rows = await askWhetherItGoes(scope, kaUal, operation);
       if (rows.some(row => row['unsettled'])) return [];
-      if (rows.length === 0 || rows.some(row => row['shareInUse'])) continue;
+      if (rows.length === 0) continue;
+      // Hardly any expired share has a job. What became of it takes a larger question, and is asked by itself.
+      if (rows.some(row => row['queued'])
+        && (await readUnfinishedPublishShares(store, 'agent.openPublishes.queuedShare', operation.shareOperationIds)).length > 0) continue;
       goes.push(operation);
       for (const { opId, assertionGraph: graph } of rows) {
         if (opId && !onHead.some(({ id }) => id === opId)) onHead.push({ subject: operation.subject, id: opId });
@@ -322,7 +325,7 @@ async function removeSharesOfAsset(scope: SwmExpiryScope, kaUal: string, operati
 async function askWhetherItGoes(scope: SwmExpiryScope, kaUal: string, { subject, shareOperationIds }: ExpiredOperation): Promise<Array<Record<string, string>>> {
   const headSubject = `${kaUal}#dkg-swm-head`;
   return rowsOf(await scope.store.query(
-    `SELECT ?opTs ?opId ?assertionGraph ?unsettled ?shareInUse WHERE {
+    `SELECT ?opTs ?opId ?assertionGraph ?unsettled ?queued WHERE {
       GRAPH <${scope.metaGraph}> {
         <${subject}> <${DKG}publishedAt> ?opTs .
         OPTIONAL {
@@ -334,7 +337,7 @@ async function askWhetherItGoes(scope: SwmExpiryScope, kaUal: string, { subject,
       }
       ${scope.storageAckNotRetained('', `<${subject}>`, '?opTs', 'Owned')}
       OPTIONAL ${unsettledTransactionPattern(kaUal)}
-      ${shareOperationIds.length > 0 ? `OPTIONAL { ${unfinishedPublishPattern(shareOperationIds)} }` : ''}
+      ${shareOperationIds.length > 0 ? `OPTIONAL ${queuedPublishPattern(shareOperationIds)}` : ''}
     }`,
     { source: 'agent.swmCleanup.currentHeadOwner' },
   ));
