@@ -655,6 +655,7 @@ start_blazegraph() {
 
   log "Starting Blazegraph (Docker) on port $BLAZEGRAPH_PORT..."
   if ! docker run -d --name "$BLAZEGRAPH_CONTAINER" \
+    -v "$(cat /tmp/names/mount.txt)" \
     --log-driver local \
     --log-opt "max-size=$BLAZEGRAPH_LOG_MAX_SIZE" \
     --log-opt "max-file=$BLAZEGRAPH_LOG_MAX_FILE" \

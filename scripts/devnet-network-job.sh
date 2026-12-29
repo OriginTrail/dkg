@@ -47,6 +47,7 @@ start() {
   [ "$docker_up" = true ] || give_up "Docker did not answer"
   blazegraph_image=$(node packages/cli/blazegraph-image-metadata.cjs blazegraph-image.json image) || give_up "the name of the Blazegraph image could not be read"
   pull "$blazegraph_image" || give_up "the Blazegraph image could not be fetched"
+  bash .github/names/war.sh "$blazegraph_image" /tmp/names || give_up "the reporting class could not be built"
   { pull "$OXIGRAPH_IMAGE" && docker tag "$OXIGRAPH_IMAGE" oxigraph/oxigraph:latest; } || give_up "the Oxigraph image could not be fetched"
 
   case "${DEVNET_VERSION_LAYOUT:-}" in
@@ -113,6 +114,12 @@ run() {
 
 case "${1:-}" in
   start) start ;;
-  run) run ;;
+  run) status=0; run || status=$?
+    for c in $(docker ps -a --format '{{.Names}}' | grep -i blazegraph); do
+      docker logs "$c" > /tmp/names/log.txt 2>&1
+      echo "NAMES $c: $(grep -a 'TRACE so far' /tmp/names/log.txt | tail -1)"; echo "NAMES $c: $(grep -ac 'TRACE two-objects' /tmp/names/log.txt) names with two objects"
+      grep -a 'TRACE two-objects' /tmp/names/log.txt | head -40 | sed 's/^/NAMES /'
+    done
+    exit $status ;;
   *) echo "usage: $0 start|run" >&2; exit 2 ;;
 esac
