@@ -137,7 +137,11 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
       const children = union(data, `?child ?p ?o
         ${publishedContentFilter('?p')}
         FILTER(CONTAINS(STR(?child), "/.well-known/genid/"))`);
-      const snapshot = await store.query(`SELECT DISTINCT ?root ?child ?p ?o ?paired ?priv ?stored WHERE {
+      // Older collections collapsed all commitments onto the UAL. Detect
+      // token metadata independently so that losing a token's commitment
+      // cannot silently switch the collection to the collapsed policy.
+      const tokens = union(meta, `?entry <${DKG}partOf> <${ual}> . BIND(1 AS ?tokenLayout)`);
+      const snapshot = await store.query(`SELECT DISTINCT ?root ?child ?p ?o ?paired ?priv ?stored ?tokenLayout WHERE {
         FILTER EXISTS { ${marker} }
         ${namespaceGuard}
         { { ${links} } OPTIONAL { ${payload} } }
@@ -148,6 +152,7 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
         }
         UNION ${commitments}
         UNION ${anchor}
+        UNION ${tokens}
       } LIMIT ${MEMBER_SNAPSHOT_MAX_ROWS + 1}`, {
         source: 'agent.finalization.legacyPrivateMembers', maxResponseBytes: EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES,
       }).catch(error => {
@@ -170,18 +175,21 @@ export async function legacyPublishedPresence(store: TripleStore, asset: {
   }
 }
 
-/** A UAL-level private root is unambiguous only for a single member. */
+/** Verify the whole collection without assigning ownership of a private commitment. */
 function verifyPrivateMembers(rows: readonly Record<string, string>[], expected?: Uint8Array): boolean | undefined {
   if (!rows.length) return;
   if (rows.length > MEMBER_SNAPSHOT_MAX_ROWS) return false;
   const members = new Set<string>(), published = new Set<string>(), paired = new Set<string>();
   const privateRoots = new Set<string>(), anchors = new Set<string>();
   const quads: Quad[] = [];
+  let tokenLayout = false;
   let bytes = 0;
   for (const row of rows) {
     for (const term of Object.values(row)) bytes += Buffer.byteLength(term);
     if (bytes > EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES) return false;
-    if (row.root) {
+    if (row.tokenLayout) {
+      tokenLayout = true;
+    } else if (row.root) {
       members.add(row.root);
       if (row.p && row.o) {
         published.add(row.root);
@@ -201,8 +209,14 @@ function verifyPrivateMembers(rows: readonly Record<string, string>[], expected?
   }
   if (!members.size || !privateRoots.size) return false;
   if (!expected && anchors.size !== 1) return;
-  for (const subject of members) {
-    if (!published.has(subject) && members.size > 1 && !paired.has(subject)) return false;
+  // A collapsed copy has no per-token association. Require enough
+  // commitments to explain every missing member and verify all public
+  // statements below. Never infer which commitment belongs to which root.
+  if (members.size - published.size > privateRoots.size) return false;
+  if (members.size > 1 && (tokenLayout || paired.size)) {
+    for (const subject of members) {
+      if (!published.has(subject) && !paired.has(subject)) return false;
+    }
   }
   // Local classification has only the recorded anchor. Reconciliation
   // supplies the actual chain root and cannot settle on an older version.

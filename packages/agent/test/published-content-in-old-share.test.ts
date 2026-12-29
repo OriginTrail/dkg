@@ -365,7 +365,7 @@ describe('a published asset held only as an old share', () => {
     expect(await store.countQuads(PUBLISHED)).toBe(0);
   });
 
-  it.each(['token', 'both'])('verifies a fully private member alongside a public member (%s)', async layout => {
+  it.each(['token', 'both', 'collapsed'])('verifies a fully private member alongside a public member (%s)', async layout => {
     const graph = contextGraphMetaUri(CG, ON_CHAIN_CG.toString());
     const privateRoot = new Uint8Array(32).fill(17);
     const data = contextGraphDataUri(CG, ON_CHAIN_CG.toString());
@@ -376,19 +376,28 @@ describe('a published asset held only as an old share', () => {
     await store.insert([
       { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG) },
       { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
-      { subject: UAL + '/1', predicate: DKG + 'partOf', object: UAL, graph },
-      { subject: UAL + '/1', predicate: DKG + 'rootEntity', object: pub.subject, graph },
-      { subject: UAL + '/2', predicate: DKG + 'partOf', object: UAL, graph },
-      { subject: UAL + '/2', predicate: DKG + 'rootEntity', object: ROWS[1]!.subject, graph },
-      priv, pub, child,
-      { ...child, subject: ROWS[0]!.subject + '0/.well-known/genid/0' },
-      ...(layout === 'both' ? [
+      pub, child, { ...child, subject: ROWS[0]!.subject + '0/.well-known/genid/0' },
+      ...(layout === 'collapsed' ? [] : [
+        { subject: UAL + '/1', predicate: DKG + 'partOf', object: UAL, graph },
+        { subject: UAL + '/1', predicate: DKG + 'rootEntity', object: pub.subject, graph },
+        { subject: UAL + '/2', predicate: DKG + 'partOf', object: UAL, graph },
+        { subject: UAL + '/2', predicate: DKG + 'rootEntity', object: ROWS[1]!.subject, graph },
+        priv,
+      ]),
+      ...(layout === 'token' ? [] : [
         { ...priv, subject: UAL },
         ...ROWS.slice(0, 2).map(row => ({ subject: UAL, predicate: DKG + 'entity', object: row.subject, graph })),
-      ] : []),
+      ]),
     ]);
     const target = handler();
     await expectLegacyCopy(target);
+    if (layout === 'both') {
+      // A UAL-level copy must not hide damage to the token layout.
+      await store.delete([priv]);
+      await expectMissing(target);
+      await store.insert([priv]);
+      await expectLegacyCopy(target);
+    }
     await store.delete([child]);
     await expectMissing(target);
     const stale = { ...child, object: '"stale"' };
@@ -399,6 +408,12 @@ describe('a published asset held only as an old share', () => {
     await expectLegacyCopy(target);
     await store.delete([pub]);
     await expectMissing(target);
+    if (layout === 'collapsed') {
+      await store.insert([pub]);
+      // A single unpaired commitment cannot explain two absent subjects.
+      await store.insert([{ subject: UAL, predicate: DKG + 'entity', object: ROWS[2]!.subject, graph }]);
+      await expectMissing(target);
+    }
   });
 
   it('retains a full page of public data beside private metadata and detects a lost row', async () => {
