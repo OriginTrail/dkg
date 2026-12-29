@@ -3183,7 +3183,7 @@ export class TripleStoreAsyncLiftPublisher
     try {
       const next = this.buildTransitionJob(current, 'broadcast', { broadcast });
       this.assertJobMatchesStatus(next);
-      await scope.commit(next, 'broadcast');
+      await scope.commit(next, 'broadcast', undefined, 'validated');
       await this.store.flush?.();
       return undefined;
     } catch (error) {

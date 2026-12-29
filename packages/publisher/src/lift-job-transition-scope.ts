@@ -16,7 +16,7 @@ export interface LiftJobRecoveryTransitionScope {
 }
 
 export interface LiftJobTransitionScope extends LiftJobRecoveryTransitionScope {
-  commit(next: LiftJob, kind: JournalKind, failureDetail?: string): Promise<LiftJob>;
+  commit(next: LiftJob, kind: JournalKind, failureDetail?: string, over?: 'validated'): Promise<LiftJob>;
   commitProofInclusion(included: LiftJob): Promise<LiftJob>;
 }
 

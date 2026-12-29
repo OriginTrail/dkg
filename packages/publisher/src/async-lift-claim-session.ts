@@ -328,7 +328,7 @@ export class AsyncLiftClaimCoordinator {
     candidate: LiftJob,
     kind: JournalKind,
     failureDetail?: string,
-    preSend = false,
+    over?: ReplacedLiftJobRecord,
   ): Promise<LiftJob> {
     this.assertSameJob(current, candidate);
     if (current.status !== candidate.status) {
@@ -336,10 +336,9 @@ export class AsyncLiftClaimCoordinator {
     }
     const next = this.renewActiveOwnership(candidate);
     this.dependencies.assertJobMatchesStatus(next);
-    // Before the send both of these can lead to a next attempt, so they must not land over its record. The failure
-    // names any record of its claim: the one with the hash may have landed since the job was read, and it was not sent.
-    const over = current.status !== 'validated' ? undefined
-      : preSend ? 'validated' : next.status === 'failed' ? 'any' : undefined;
+    // A failure before the send can lead to a next attempt, so it must not land over its record. It names any record of
+    // its claim: one with a hash may have landed since the job was read, and the queue's own worker has not sent it.
+    if (current.status === 'validated' && next.status === 'failed') over = 'any';
     const committed = await this.dependencies.writeJob(section, next, kind, over);
     logCommittedLiftJobFailure(committed, failureDetail);
     // A finish is the entry into a terminal state; repeating an update of a finalized or failed job is not one.
@@ -560,8 +559,8 @@ export class AsyncLiftClaimCoordinator {
     claim: ActiveLiftJobClaim,
     transition: (current: LiftJob, scope: LiftJobTransitionScope, restoreValidated: () => Promise<void>) => Promise<T>,
   ): Promise<T> {
-    return owner.runCanonical((section) => this.withOwnedTransition(section, claim, (current) =>
-      transition(current, this.createTransitionScope(section, current, true), async () => {
+    return owner.runCanonical((section) => this.withOwnedTransition(section, claim, (current, scope) =>
+      transition(current, scope, async () => {
         section.assertOpen();
         if (current.status !== 'validated') throw new Error('Pre-send rollback requires captured validated state');
         await this.dependencies.writeJob(section, current, 'rollback-noop', 'broadcast');
@@ -687,7 +686,7 @@ export class AsyncLiftClaimCoordinator {
   }
 
   /** Canonical authority extends the recovery base with normal and proof-inclusion transitions. */
-  private createTransitionScope(section: JournalSection, initial: LiftJob, preSend = false): LiftJobTransitionScope {
+  private createTransitionScope(section: JournalSection, initial: LiftJob): LiftJobTransitionScope {
     const state = this.createScopeState<LiftJob>(section, initial);
     const recoveryScope = this.createRecoveryTransitionScope(section, initial, state);
     const advance = async (
@@ -698,8 +697,8 @@ export class AsyncLiftClaimCoordinator {
         : next);
     return {
       ...recoveryScope,
-      commit: async (next, kind, failureDetail) => await advance(
-        async (before) => await this.commitTransition(section, before, next, kind, failureDetail, preSend),
+      commit: async (next, kind, failureDetail, over) => await advance(
+        async (before) => await this.commitTransition(section, before, next, kind, failureDetail, over),
       ),
       commitProofInclusion: async (included) => await state.close(async (before) => {
         this.assertLifecycleTransition(before, included, 'included');
