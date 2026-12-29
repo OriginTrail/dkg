@@ -705,7 +705,7 @@ export function receivedDuring({ received, life, held }) {
 export function busyReceiptOutcome(result, { received, life, held, left = null, delivery = false, deliveredDuring = false }) {
   if (result.outcome !== 'pass' || received === null || received === undefined) return result;
   const when = !life || received > life.to ? 'after' : received < life.from ? 'before' : 'during';
-  if (when !== 'after' && held?.held) {
+  if (receivedDuring({ received, life, held })) {
     const how = delivery && held.how !== 'through' ? 'after contending with the transfer for the general slot' : 'while an admission of the transfer held the general slot';
     return { outcome: 'pass', text: `${result.text}, ${how}` };
   }

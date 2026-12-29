@@ -17,7 +17,7 @@ export const MULTICALL3 = '0xcA11bde05977b3631167028862bE2a173976CA11';
 
 /** The contract's code, from the fixture that the unit tests of packages/chain use. */
 export async function multicall3Code() {
-  const code = (await readFile(join(ROOT, 'packages/chain/test/fixtures/multicall3-runtime-code.txt'), 'utf8')).replaceAll('\n', '');
+  const code = (await readFile(join(ROOT, 'packages/chain/test/fixtures/multicall3-runtime-code.txt'), 'utf8')).replace(/\s/g, '');
   if (!/^0x(?:[0-9a-f]{2})+$/.test(code)) throw new Error('the fixture multicall3-runtime-code.txt holds more than hex digits');
   return code;
 }
