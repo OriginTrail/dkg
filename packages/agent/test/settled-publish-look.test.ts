@@ -128,16 +128,32 @@ describe('two questions about a transaction at the same time', () => {
     await store.close();
   });
 
+  it('asks again when one that has been pending for long comes after another one has found it confirmed', async () => {
+    const { store, runtime, question } = setUp();
+    const [older, newer] = [question(), question()];
+    newer.answer(confirmed);
+    await newer.result;
+    older.answer(pending);
+    await vi.waitFor(() => expect(older.ask).toHaveBeenCalledTimes(2));
+    expect(runtime.released.size).toBe(0);
+    older.answer(confirmed);
+    expect(await older.result).toEqual({ answer: confirmed, state: undefined });
+    await store.close();
+  });
+
   it('notes an open one also after "gone", and stores it anew', async () => {
-    const { store, question } = setUp();
+    const { store, runtime, question } = setUp();
     const [oldest, older, newer] = [question(), question(), question()];
     newer.answer(gone);
     await newer.result;
-    for (const late of [older, oldest]) {
-      late.answer(pending);
-      expect(await late.result).toEqual({ answer: pending, state: 'retry' });
-      expect(late.ask).toHaveBeenCalledOnce();
-    }
+    older.answer(pending);
+    expect(await older.result).toEqual({ answer: pending, state: 'retry' });
+    // One that keeps new content waiting counts at once, whoever has found it open since.
+    const awaited: Settlement = { state: 'pending', retryAtMs: Infinity };
+    oldest.answer(awaited);
+    expect(await oldest.result).toEqual({ answer: awaited, state: undefined });
+    for (const { ask } of [oldest, older]) expect(ask).toHaveBeenCalledOnce();
+    expect(runtime.released.size).toBe(0);
     expect(await readRecords(store)).toEqual([record]);
     await store.close();
   });

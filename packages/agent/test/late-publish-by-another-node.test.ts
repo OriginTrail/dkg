@@ -133,7 +133,7 @@ describe('a version that another node publishes while this node waits for its ow
     await expectRecorded(node, sealed);
   });
 
-  it('is recorded when the publish is tried again, finds that its transaction has failed, and then has nothing to send', async () => {
+  it.each([true, false])('is recorded when the publish is tried again, finds that its transaction has failed, and then has nothing to send (the look after that works: %s)', async (works) => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     chain.confirm(sealed);
     chain.answers.set(txHash, { status: 'pending-mempool' });
@@ -141,12 +141,19 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toMatchObject({ state: 'promoted' });
     chain.answers.set(txHash, { status: 'reverted' });
 
-    // The shared copy was cleared away with the published version. The transaction is dropped, so no timer comes back.
+    const read = chain.readKnowledgeAssetVersionSnapshot;
+    if (!works) Object.assign(chain, { readKnowledgeAssetVersionSnapshot: async () => { throw new Error('the chain is not reachable'); } });
+    // The shared copy was cleared away with the published version.
     await expect(node.publish()).rejects.toThrow('No quads in shared memory');
-    expect(await records()).toEqual([]);
     await node.agent['workLifetime'].drain();
-
     expect(node.send).toHaveBeenCalledOnce();
+    expect(await node.history()).toMatchObject({ state: works ? 'published' : 'promoted' });
+
+    // The failed transaction is what the timer comes back for, also after a restart.
+    expect(await records()).toHaveLength(1);
+    Object.assign(chain, { readKnowledgeAssetVersionSnapshot: read });
+    if (!works) Object.assign(node, await startNode());
+    await timerTurn(node.agent);
     await expectRecorded(node, sealed);
   });
 

@@ -773,6 +773,19 @@ describe('an own asset that another node publishes', () => {
     expect(node.warnings).toEqual([]);
   });
 
+  it.each(running)('tells whoever waits for the result that it is not done only while a version is left to %s of this node that runs', async (_kind, run) => {
+    const { node, first } = await shared();
+    const isDone = () => node.agent.recordVersionConfirmed({ contextGraphId: CG, ual: first.kaUal });
+    await run(node, first, async () => {
+      expect(await isDone(), 'no version is confirmed here').toBe(true);
+      await node.look(first);
+      expect(await isDone(), 'it is left to the publish').toBe(false);
+    });
+    await node.agent.workLifetime.drain();
+    expect(await node.history()).toMatchObject({ state: 'published' });
+    await run(node, first, async () => { expect(await isDone(), 'it is recorded').toBe(true); });
+  });
+
   it('is recorded only after the last of two publishes of this node that run together', async () => {
     const { node, first } = await shared();
     const before = await node.record();
