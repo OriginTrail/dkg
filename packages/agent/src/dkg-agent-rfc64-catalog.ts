@@ -52,7 +52,7 @@ import type { Rfc64AuthorCatalogEip191SignerV1 } from './rfc64/author-catalog-pr
 import type { Rfc64CatalogShadowExecutionStatusV1 } from './rfc64/catalog-shadow-observability-v1.js';
 import { RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1, snapshotRfc64CatalogDeploymentProfileV1 } from './rfc64/catalog-authority-config-v1.js';
 import type { AcceptedOpenCatalogPolicyV1 } from './rfc64/open-catalog-policy-v1.js';
-import { rfc64CatalogLookupFailedAsV1 } from './rfc64/catalog-policy-decision-probe-v1.js';
+import { noteRfc64CatalogPolicyUndecidedV1, rfc64CatalogLookupFailedAsV1 } from './rfc64/catalog-policy-decision-probe-v1.js';
 import { resolveRfc64CatalogAuthorizationRosterV1, type AcceptRfc64CatalogAccessSnapshotInputV1, type AcceptedRfc64CatalogAccessSnapshotV1, type Rfc64CatalogAccessPolicyRegistryOptionsV1, type Rfc64CatalogLocalAuthorizationScopeV1 } from './rfc64/catalog-access-policy-v1.js';
 import { scopeRfc64CatalogAccessAuthorityV1 } from './rfc64/manual-catalog-authority-scope-v1.js';
 import type { Rfc64PublicCatalogCurrentReceiverReconcilerV1 } from './rfc64/public-catalog-receiver-v1.js';
@@ -1548,8 +1548,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     options: Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ): Promise<EvmAddressV1 | null> {
     // Transport authorization already owns an accepted-current, immutable
-    // policy/roster generation. Reuse its exact member set inside this one
-    // authorization attempt instead of performing another live chain roster
+    // policy/roster generation. Reuse its exact member set within a transfer
+    // or exchange that has asked the chain, instead of another live roster
     // read. Non-transport callers omit the scope and retain the live path.
     const roster = await resolveRfc64CatalogAuthorizationRosterV1(
       contextGraphId as ContextGraphIdV1,
@@ -1714,7 +1714,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     remotePeerId: string,
     contextGraphId: ContextGraphIdV1,
   ): Promise<EvmAddressV1 | null> {
-    if (await this.hasConfirmedMetaState(contextGraphId).catch(rfc64CatalogLookupFailedAsV1(false))) {
+    const confirmed = await this.hasConfirmedMetaState(contextGraphId).catch(rfc64CatalogLookupFailedAsV1(false));
+    if (confirmed) {
       const delegatedAgents = new Set<EvmAddressV1>();
       const delegateePeers = await this.getContextGraphAllowedDelegateePeers(contextGraphId)
         .catch(rfc64CatalogLookupFailedAsV1(new Map<string, string[]>()));
@@ -1753,7 +1754,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       }
     }
 
-    return (signedPeerWalletsOf(this).walletOf(contextGraphId, remotePeerId) ?? null) as EvmAddressV1 | null;
+    const signedWallet = signedPeerWalletsOf(this).walletOf(contextGraphId, remotePeerId);
+    // Without confirmed metadata a member that hasn't signed looks like a stranger: no answer yet.
+    if (signedWallet === undefined && !confirmed) noteRfc64CatalogPolicyUndecidedV1();
+    return (signedWallet ?? null) as EvmAddressV1 | null;
   }
 
   /** Read the newest curator-authored roster generation held in authenticated metadata. */

@@ -35,6 +35,7 @@ import {
   type NetworkIdV1,
 } from '@origintrail-official/dkg-core';
 
+import { isOwnMembershipKnownInExchange, noteOwnMembershipInExchange } from '../internal/catalog-exchange.js';
 import { classifyRfc64PolicyCellV1 } from './policy-cell-v1.js';
 
 export type Rfc64CatalogAccessOperationV1 =
@@ -105,7 +106,8 @@ export interface AcceptedRfc64CatalogAccessSnapshotV1 {
 
 /**
  * Process-local, accepted-current roster capability handed only to the local
- * principal resolver for one authorization attempt.
+ * principal resolver for one authorization attempt, once the chain has named
+ * this node's member for the same generation in this transfer or exchange.
  *
  * This is not a cache. The registry constructs it from the exact frozen
  * policy/roster generation it is authorizing, then generation-fences the
@@ -435,24 +437,33 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
     const scopedGeneration = scopedGenerations?.get(scopeKey);
     if (scopedGeneration !== undefined && scopedGeneration !== held) return null;
 
-    const [localAgentAddress, remoteAgentAddress] = await Promise.all([
-      this.#resolveLocalMemberAddress(
-        boundary.contextGraphId,
-        scopedGeneration === held ? localAuthorizationScope(held) : undefined,
-      ),
-      this.#resolveRemoteMemberAddress(
-        boundary.remotePeerId,
-        boundary.contextGraphId,
-      ),
-    ]);
-    if (localAgentAddress === null || remoteAgentAddress === null) return null;
+    // The peer first: for one that is no member, the chain isn't asked which
+    // of this node's own agents is one. For the others it is asked once for
+    // each request of a peer (every operation that a peer starts ends in
+    // "-inbound"), and once per exchange for what this node does itself.
+    const remoteAgentAddress = await this.#resolveRemoteMemberAddress(
+      boundary.remotePeerId,
+      boundary.contextGraphId,
+    );
+    const remoteMember = remoteAgentAddress === null
+      ? undefined
+      : held.members.get(remoteAgentAddress);
+    if (remoteMember === undefined) return null;
+    const ownMembershipKnown = scopedGeneration === held
+      || (!boundary.operation.endsWith('-inbound') && isOwnMembershipKnownInExchange(held));
+    const askedAt = performance.now();
+    const localAgentAddress = await this.#resolveLocalMemberAddress(
+      boundary.contextGraphId,
+      ownMembershipKnown ? localAuthorizationScope(held) : undefined,
+    );
+    if (localAgentAddress === null) return null;
     // A future verified transition path may replace the held snapshot while
     // either authenticated identity binding is being resolved. Never authorize
     // against a snapshot that stopped being current during those awaits.
     if (this.#byKey.get(key) !== held) return null;
     const localMember = held.members.get(localAgentAddress);
-    const remoteMember = held.members.get(remoteAgentAddress);
-    if (localMember === undefined || remoteMember === undefined) return null;
+    if (localMember === undefined) return null;
+    if (!ownMembershipKnown) noteOwnMembershipInExchange(held, askedAt);
 
     const servingMember = servingSide(boundary.operation) === 'local'
       ? localMember
