@@ -46,6 +46,36 @@ describe('stale address recovery', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('bounds a stalled fresh lookup even if the transport ignores cancellation', async () => {
+    const { net, resolver } = fixture();
+    const started = vi.fn();
+    net.__findPeerImpl = async (_, opts) => {
+      if (opts?.useCache !== false) return [old];
+      started();
+      return new Promise<string[]>(() => {});
+    };
+    const error = new Error('unreachable');
+    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValue(error);
+    await expect(resolver.connect(peer, { perStepTimeoutMs: 50 })).rejects.toBe(error);
+    expect(started).toHaveBeenCalledOnce();
+    expect(dial).toHaveBeenCalledOnce();
+  }, 2_000);
+
+  it('filters the implicit configured relay and carries dial history into the fresh attempt', async () => {
+    const { net, resolver } = fixture();
+    const circuit = '/ip4/178.104.54.179/tcp/9091/p2p-circuit/p2p/' + peer;
+    net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [old, circuit, moved] : [old];
+    net.connectPeer = async (_, routes, opts) => {
+      if (!opts?.skipIdentityFallback) {
+        opts!.attemptedRoutes!.add(circuit);
+        throw new Error('relay offline');
+      }
+      expect(opts.attemptedRoutes?.has(circuit)).toBe(true);
+      expect(routes).toEqual([moved]);
+    };
+    await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [moved] });
+  });
+
   it('aborts the pending walk and never dials again on caller cancellation', async () => {
     const { net, resolver } = fixture();
     const ctrl = new AbortController();

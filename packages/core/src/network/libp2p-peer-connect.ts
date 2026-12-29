@@ -366,15 +366,16 @@ export async function connectLibp2pPeer(
   );
 
   const candidateTimeoutMs = options.candidateTimeoutMs ?? DEFAULT_CANDIDATE_TIMEOUT_MS;
-  let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs;
+  let relayFallbackBudgetMs = RELAY_FALLBACK_BUDGET_IN_CANDIDATE_TIMEOUTS * candidateTimeoutMs
+    - (options.attemptedRoutes?.relaySpentMs ?? 0);
   let lastCandidateError: unknown;
   for (const [index, candidate] of candidates.entries()) {
     throwIfAborted(options.signal);
     // A fresh peer lookup must not restart the configured-relay walk.
     if (options.attemptedRoutes?.has(candidate.address)) continue;
-    options.attemptedRoutes?.add(candidate.address);
     const relayFallback = index >= relayFallbackFrom;
     if (relayFallback && relayFallbackBudgetMs <= 0) break;
+    options.attemptedRoutes?.add(candidate.address);
     const startedAt = Date.now();
     try {
       await connectLibp2pCandidate(host, candidate, {
@@ -391,7 +392,11 @@ export async function connectLibp2pPeer(
       lastCandidateError = error;
       // The caller sees the last candidate's error only; say what each one hit.
       options.log?.(`Connection candidate ${candidate.address} failed: ${error instanceof Error ? error.message : String(error)}`);
-      if (relayFallback) relayFallbackBudgetMs -= Date.now() - startedAt;
+      if (relayFallback) {
+        const elapsed = Math.max(0, Date.now() - startedAt);
+        relayFallbackBudgetMs -= elapsed;
+        if (options.attemptedRoutes) options.attemptedRoutes.relaySpentMs += elapsed;
+      }
     }
   }
 

@@ -51,9 +51,34 @@ export interface FindPeerOptions {
   useCache?: boolean;
 }
 
+// A connection includes both the initial dial and a possible route refresh.
+// The final peer-id suffix is optional on direct multiaddrs.
+export class PeerDialHistory {
+  private readonly tried = new Set<Address>();
+  private readonly suffix: string;
+  relaySpentMs = 0;
+  constructor(peerId: NodeIdentity) { this.suffix = `/p2p/${peerId}`; }
+
+  private key(address: Address): string {
+    return address.endsWith(this.suffix) ? address.slice(0, -this.suffix.length) : address;
+  }
+
+  has(address: Address): boolean { return this.tried.has(this.key(address)); }
+  add(address: Address): void { this.tried.add(this.key(address)); }
+  fresh(routes: readonly Address[]): Address[] {
+    const seen = new Set(this.tried);
+    return routes.filter(address => {
+      const key = this.key(address);
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+}
+
 export interface PeerConnectOpts {
   /** Candidate addresses attempted in this logical connection, including relay fallbacks. */
-  attemptedRoutes?: Set<Address>;
+  attemptedRoutes?: PeerDialHistory;
   /** One caller-owned deadline shared by resolution and every dial attempt. */
   signal?: AbortSignal;
   /** Per-candidate cap so one stale route cannot starve later candidates. */

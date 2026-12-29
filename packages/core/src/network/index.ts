@@ -9,7 +9,7 @@ export type {
   PeerRecoveryStageOpts,
   ProtocolHandler,
 } from './network.js';
-export { PeerConnectionUnresolvedError } from './network.js';
+export { PeerConnectionUnresolvedError, PeerDialHistory } from './network.js';
 
 export { LibP2PNetwork } from './libp2p-network.js';
 export {

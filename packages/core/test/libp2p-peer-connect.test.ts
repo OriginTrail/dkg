@@ -1,3 +1,4 @@
+import { PeerDialHistory } from '../src/network/network.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   connectLibp2pPeer,
@@ -633,13 +634,33 @@ describe('connectLibp2pPeer', () => {
     expect(host.dial).not.toHaveBeenCalled();
   });
 
+  it('shares a single relay budget with a filtered refresh', async () => {
+    vi.useFakeTimers();
+    try {
+      const relays = SEVEN_CONFIGURED_RELAYS.slice(0, 6);
+      const host = {
+        getConnections: () => relays.map(({ peerId }) => ({ remotePeer: { toString: () => peerId } })),
+        dial: vi.fn(async () => { vi.advanceTimersByTime(50); throw new Error('offline'); }),
+        peerStore: { merge: vi.fn(async () => undefined) },
+      };
+      const history = new PeerDialHistory(TARGET);
+      const options = { attemptedRoutes: history, configuredRelayTargets: relays, candidateTimeoutMs: 50, skipIdentityFallback: true };
+      await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow();
+      expect(host.dial).toHaveBeenCalledTimes(4);
+      await expect(connectLibp2pPeer(host, TARGET, ['/ip4/192.168.1.20/tcp/9091'], options))
+        .rejects.toMatchObject({ code: 'PEER_CONNECTION_UNRESOLVED' });
+      expect(host.dial).toHaveBeenCalledTimes(4);
+      expect(history.has(circuitThrough(relays[4]!))).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('does not redial a configured relay on a filtered refresh', async () => {
     const host = {
       getConnections: () => [],
       dial: vi.fn(async () => { throw new Error('relay offline'); }),
       peerStore: { merge: vi.fn(async () => undefined) },
     };
-    const options = { attemptedRoutes: new Set<string>(), configuredRelayTargets: [CONFIGURED_RELAYS[0]!], skipIdentityFallback: true };
+    const options = { attemptedRoutes: new PeerDialHistory(TARGET), configuredRelayTargets: [CONFIGURED_RELAYS[0]!], skipIdentityFallback: true };
     await expect(connectLibp2pPeer(host, TARGET, [], options)).rejects.toThrow('relay offline');
     const calls = host.dial.mock.calls.length;
     expect(calls).toBeGreaterThan(0);
