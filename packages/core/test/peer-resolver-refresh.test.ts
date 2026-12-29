@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { PeerResolver, StubNetworkStateRegistry, PeerConnectionUnresolvedError } from '../src/network/index.js';
 import { Libp2pDialHistory } from '../src/network/libp2p-peer-connect.js';
 import { LibP2PNetwork } from '../src/network/libp2p-network.js';
-import { makeAgentDir, makeNetwork, TARGET_PEER_ID as peer } from './peer-resolver-fixtures.js';
+import { makeAgentDir, makeNetwork, RELAY_ADDR, TARGET_PEER_ID as peer } from './peer-resolver-fixtures.js';
 
 const old = '/ip4/178.104.54.178/tcp/9090';
 const moved = '/ip4/178.104.54.178/tcp/9091';
@@ -45,12 +45,26 @@ describe('stale address recovery', () => {
 
   it('retries a complete circuit after an unusable targetless circuit', async () => {
     const { net, resolver } = fixture();
-    const partial = old + '/p2p/relay/p2p-circuit';
+    const partial = RELAY_ADDR + '/p2p-circuit';
     const complete = partial + '/p2p/' + peer;
     net.__findPeerImpl = async (_, opts) => opts?.useCache === false ? [complete] : [partial];
-    const dial = vi.spyOn(net, 'connectPeer').mockRejectedValueOnce(new Error('missing circuit target'))
-      .mockResolvedValueOnce(undefined);
+    const calls: string[] = [];
+    const host = {
+      getConnections: () => calls.includes(complete) ? [{ remotePeer: { toString: () => peer } }] : [],
+      peerStore: { merge: vi.fn(async () => undefined) },
+      dial: async (target: { toString(): string }) => {
+        const address = target.toString();
+        calls.push(address);
+        if (address === peer) throw Object.assign(new Error('no usable cached route'), { name: 'NoValidAddressesError' });
+        if (address === complete) net.__conns.set(peer, [{ remoteAddr: { toString: () => complete } }]);
+      },
+    };
+    const adapter = new LibP2PNetwork({ libp2p: host, getConfiguredRelayTargets: () => [] } as never);
+    net.createDialHistory = adapter.createDialHistory.bind(adapter);
+    net.connectPeer = adapter.connectPeer.bind(adapter);
+    const dial = vi.spyOn(net, 'connectPeer');
     await expect(resolver.connect(peer)).resolves.toEqual({ status: 'connected', resolvedAddresses: [complete] });
+    expect(calls).toEqual([peer, RELAY_ADDR, complete]);
     expect(dial.mock.calls.map(([, routes]) => routes)).toEqual([[partial], [complete]]);
     expect(dial.mock.calls[1]![2]!.dialContext).toBe(dial.mock.calls[0]![2]!.dialContext);
   });
