@@ -50,8 +50,10 @@ export interface SwmExpiryScope {
   readonly metaGraph: string;
   /** Operations published before this instant (ISO 8601) have expired. */
   readonly cutoff: string;
-  /** The filters that keep StorageACK copies this core still owes. */
-  readonly storageAckNotRetained: (binding: string, opVar: string, tsVar: string, suffix: string) => string;
+  /** The filters that keep StorageACK copies this core still owes and shares that an open publish needs. */
+  readonly notRetained: (binding: string, opVar: string, tsVar: string, suffix: string) => string;
+  /** The assets that this node publishes at this moment. */
+  readonly publishingNow: () => readonly string[];
 }
 
 interface ExpiredOperation {
@@ -70,15 +72,17 @@ const iris = (values: readonly string[]): string => values.map(sparqlIri).join('
 
 /**
  * Remove `operations` with their data, a few at a time; `onRemoved` hears of
- * every step that is complete. Those that stay are marked and not counted.
+ * every step that is complete. Those that stay are not counted. The ones that
+ * came into use since they were listed are returned, the others are marked.
  */
 export async function removeExpiredSwmOperations(
   scope: SwmExpiryScope,
   operations: readonly string[],
   onRemoved: (count: number) => void,
-): Promise<void> {
+): Promise<string[]> {
   const { store, metaGraph } = scope;
   const dataGraph = dataGraphOf(scope);
+  const inUse: string[] = [];
   let kept = 0;
   for (const subjects of slices(operations, OPERATIONS_PER_STEP)) {
     const expired = await readOperations(scope, subjects.filter(isSafeIri));
@@ -86,7 +90,14 @@ export async function removeExpiredSwmOperations(
     const rootsOf = (part: readonly ExpiredOperation[]) => [...new Set(part.flatMap(operation => operation.roots))].filter(isSafeIri);
     const { inSharedGraph, inAssetGraph } = await findRoots(scope, rootsOf(expired));
     const stays = expired.filter(operation => operation.roots.some(root => inAssetGraph.has(root)));
-    const goes = expired.filter(operation => !stays.includes(operation));
+    // First: only here, under the lock of its asset, is it certain that a share can go.
+    const goes: ExpiredOperation[] = [];
+    const used: string[] = [];
+    for (const operation of expired) {
+      if (stays.includes(operation)) continue;
+      if (operation.scopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION || await deleteGraphScopedCopy(scope, operation)) goes.push(operation);
+      else used.push(operation.subject);
+    }
     // An entity goes with the last operation that names it: one that stays, now
     // or since an earlier run, and one that has not expired keep all they name.
     const named = await namedByOthers(scope, rootsOf(goes), goes.map(operation => operation.subject));
@@ -95,16 +106,14 @@ export async function removeExpiredSwmOperations(
     // through its root: one whose root is no longer in the graph stays.
     await deletePublishedRootData(store, [dataGraph], gone.filter(root => inSharedGraph.has(root)), 'agent.swmCleanup.rootData');
     for (const part of slices(gone, ROOTS_PER_REQUEST)) await deleteSubjects(store, metaGraph, part, WORKSPACE_OWNER_PREDICATE);
-    for (const operation of goes) {
-      if (operation.scopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION) await deleteGraphScopedCopy(scope, operation);
-    }
     await markKept(scope, stays.map(operation => operation.subject));
     // Last: until its metadata is gone, a run that was cut short finds the operation again.
     await deleteOperationMetadata(scope, goes.map(operation => operation.subject));
     const owned = scope.ownedEntities.get(sharedMemoryOwnershipKeyFromGraph(scope.contextGraphId, dataGraph) ?? '');
     for (const root of gone) owned?.delete(root);
     kept += stays.length;
-    onRemoved(subjects.length - stays.length);
+    inUse.push(...used);
+    onRemoved(subjects.length - stays.length - used.length);
   }
   if (kept > 0) {
     log.info(
@@ -112,6 +121,7 @@ export async function removeExpiredSwmOperations(
       `SWM cleanup for "${scope.contextGraphId}": kept ${kept} expired operation(s) from before 10.0.7, as nothing here tells whether their assets were published`,
     );
   }
+  return inUse;
 }
 
 /** `…/_shared_memory_meta` describes `…/_shared_memory` and the per-asset graphs below it. */
@@ -220,38 +230,52 @@ async function markKept({ store, metaGraph }: SwmExpiryScope, subjects: readonly
  * operation needs them. When a newer operation owns the head they carry live
  * data, and a head whose operation is gone reads as CORRUPT in
  * resolveKnowledgeAssetWorkspaceHead.
+ *
+ * Returns false, and leaves all of it, when the operation stays: it was stored
+ * anew, or something needs it by now.
  */
-async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOperation): Promise<void> {
+async function deleteGraphScopedCopy(scope: SwmExpiryScope, operation: ExpiredOperation): Promise<boolean> {
   const { store, metaGraph, cutoff } = scope;
   const { subject, kaUal, snapshotGraph } = operation;
   const headSubject = kaUal ? `${kaUal}#dkg-swm-head` : '';
   if (kaUal && isSafeIri(headSubject)) {
     // Checked and torn down under the per-KA write lock, so an ACK or share
     // that repoints the head in between is never deleted with the operation.
-    await withKeyedLocks(scope.writeLocks, [swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal)], async () => {
+    const goes = await withKeyedLocks(scope.writeLocks, [swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal)], async () => {
       // Both dkg:shareOperationId literals are written by the same serializer.
       // The timestamp is checked again: the same operation can be stored anew
-      // while this run is on its way.
-      const owned = await store.query(
+      // while this run is on its way. So is what keeps an expired operation.
+      const found = await store.query(
         `SELECT ?opId ?assertionGraph WHERE {
           GRAPH <${metaGraph}> {
-            <${subject}> <${DKG}shareOperationId> ?opId ; <${DKG}publishedAt> ?opTs .
-            <${headSubject}> <${DKG}shareOperationId> ?opId .
-            OPTIONAL { <${headSubject}> <${DKG}assertionGraph> ?assertionGraph }
+            <${subject}> <${DKG}publishedAt> ?opTs .
+            OPTIONAL {
+              <${subject}> <${DKG}shareOperationId> ?opId .
+              <${headSubject}> <${DKG}shareOperationId> ?opId .
+              OPTIONAL { <${headSubject}> <${DKG}assertionGraph> ?assertionGraph }
+            }
             FILTER(?opTs < "${cutoff}"^^<${XSD_DATE_TIME}>)
           }
+          ${scope.notRetained('', `<${subject}>`, '?opTs', 'Owned')}
         } LIMIT 1`,
         { source: 'agent.swmCleanup.currentHeadOwner' },
       );
-      if (owned.type !== 'bindings' || owned.bindings.length === 0) return;
-      const { opId, assertionGraph } = owned.bindings[0]!;
-      const heir = await operationThatNeedsTheCopy(scope, { subject, kaUal, headSubject });
-      if (heir !== undefined) return passHeadOn(scope, headSubject, opId!, heir);
-      if (assertionGraph && isSafeIri(assertionGraph)) await store.dropGraph(assertionGraph);
-      await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: headSubject });
+      if (found.type !== 'bindings' || found.bindings.length === 0) return false;
+      const { opId, assertionGraph } = found.bindings[0]!;
+      const heir = opId ? await operationThatNeedsTheCopy(scope, { subject, kaUal, headSubject }) : undefined;
+      // Last, with no wait in between: a publish that starts from here on finds no share.
+      if (scope.publishingNow().includes(kaUal)) return false;
+      if (heir !== undefined) await passHeadOn(scope, headSubject, opId!, heir);
+      else if (opId) {
+        if (assertionGraph && isSafeIri(assertionGraph)) await store.dropGraph(assertionGraph);
+        await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: headSubject });
+      }
+      return true;
     });
+    if (!goes) return false;
   }
   if (snapshotGraph && isSafeIri(snapshotGraph)) await store.dropGraph(snapshotGraph);
+  return true;
 }
 
 /** An operation that a copy stays for, by its share operation id; `onHead` when the copy's head names it already. */
@@ -302,7 +326,7 @@ async function operationThatNeedsTheCopy(
   const isOver = ({ time }: { time: number }) => time < Date.parse(scope.cutoff);
   // An operation can have two times. This run removes it when one of them is over and nothing keeps it.
   const free = all.some(isOver)
-    ? (await others('agent.swmCleanup.freeHeadOperations', scope.storageAckNotRetained('', '?aliasOp', '?aliasTs', 'Alias'))).filter(isOver)
+    ? (await others('agent.swmCleanup.freeHeadOperations', scope.notRetained('', '?aliasOp', '?aliasTs', 'Alias'))).filter(isOver)
     : [];
   return all
     .filter(({ operation }) => !free.some((gone) => gone.operation === operation))

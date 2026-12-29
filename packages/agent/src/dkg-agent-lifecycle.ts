@@ -95,6 +95,7 @@ import {
 import {
   storageAckNotRetainedFilters,
 } from './storage-ack-retention.js';
+import { assetsPublishingNow } from './late-publish-record.js';
 import { SWM_CLEANUP_RUN_LIMIT, removeExpiredSwmOperations, type SwmExpiryScope } from './swm-expiry.js';
 import {
   withOwnedRpcRequestContext,
@@ -9548,12 +9549,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             const wsSubGraphName = metaRest === '_shared_memory_meta'
               ? undefined
               : metaRest.slice(0, -'/_shared_memory_meta'.length);
-            const storageAckNotRetained = (
-              binding: string,
-              opVar: string,
-              tsVar: string,
-              suffix: string,
-            ): string => storageAckNotRetainedFilters({
+            const publishingNow = () => assetsPublishingNow(this);
+            const notRetained = (binding: string, opVar: string, tsVar: string, suffix: string): string => storageAckNotRetainedFilters({
               rootMetaGraph,
               metaGraph: wsMetaGraph,
               binding,
@@ -9562,11 +9559,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               retentionCutoffIso: storageAckRetentionCutoff,
               suffix,
               ledgerReady,
+              publishing: publishingNow(),
             });
 
             const scope: SwmExpiryScope = {
               store: this.store, writeLocks: this.writeLocks, ownedEntities: this.workspaceOwnedEntities,
-              contextGraphId: pid, subGraphName: wsSubGraphName, metaGraph: wsMetaGraph, cutoff, storageAckNotRetained,
+              contextGraphId: pid, subGraphName: wsSubGraphName, metaGraph: wsMetaGraph, cutoff, notRetained, publishingNow,
             };
             // Operations this run has tried to remove here, and those the store listed again.
             const tried = new Set<string>();
@@ -9582,7 +9580,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                   ?op <http://dkg.io/ontology/publishedAt> ?ts .
                   FILTER(?ts < "${cutoff}"^^<http://www.w3.org/2001/XMLSchema#dateTime>)
                 }
-                ${storageAckNotRetained('', '?op', '?ts', 'Expired')}
+                ${notRetained('', '?op', '?ts', 'Expired')}
               } LIMIT ${DKGAgentBase.SWM_CLEANUP_BATCH_SIZE}`,
                 { source: 'agent.swmCleanup.expiredOperations' },
               );
@@ -9608,10 +9606,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               const batch = untried.slice(0, runBudget);
               runBudget -= batch.length;
               for (const op of batch) tried.add(op);
-              await removeExpiredSwmOperations(scope, batch, (removed) => {
+              // One that stays was not counted, so it does not count again when it is listed again.
+              for (const op of await removeExpiredSwmOperations(scope, batch, (removed) => {
                 graphRemoved += removed;
                 totalRemoved += removed;
-              });
+              })) stuck.add(op);
             }
           }
 

@@ -38,6 +38,7 @@ import { succeedsWithin } from './internal/succeeds-within.js';
 /** Node-local: `urn:dkg:local:*` graphs are never served or synced. */
 const GRAPH = 'urn:dkg:local:unconfirmed-publishes';
 const UAL = `${GRAPH}:ual`;
+export { GRAPH as UNCONFIRMED_PUBLISHES_GRAPH, UAL as UNCONFIRMED_PUBLISH_UAL };
 const RECORD = `${GRAPH}:record`;
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
 const ANSWER_REPEAT_MS = 24 * 60 * 60 * 1000;
@@ -110,6 +111,7 @@ function runtimeOf(agent: DKGAgent): Runtime {
   return runtime;
 }
 
+export const assetsPublishingNow = (agent: DKGAgent): string[] => [...runtimeOf(agent).running.keys()];
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 export const bareRoot = (root?: string | null): string | undefined => root?.toLowerCase().replace(/^0x/, '') || undefined;
 const subjectOf = (txHash: string): string => `${GRAPH}:${txHash.toLowerCase()}`;
