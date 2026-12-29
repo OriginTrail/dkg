@@ -458,7 +458,7 @@ export const PATH_TRIGGERS = Object.freeze([
   // Files other packages load by relative path, outside their declared
   // dependencies.
   {
-    patterns: [/^packages\/chain\/test\/fixtures\/multicall3-runtime-code\.ts$/],
+    patterns: [/^packages\/chain\/test\/fixtures\/multicall3-runtime-code\.txt$/],
     lanes: ['kosava_node_ui_e2e'],
     evmScopes: [],
     reason: 'the devnet of the browser suite puts this contract on its chain',
