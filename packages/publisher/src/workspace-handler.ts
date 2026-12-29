@@ -42,6 +42,8 @@ import type { AdmissionMetadata, AgentEnvelopeVerdict, SwmAgentGateRefreshOracle
 import { computeFlatKCRootV10 } from './merkle.js';
 import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
 import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
+import { statedShareMessage } from './promoted-share-message.js';
+import type { ShareStatementTerms } from './share-author-statement.js';
 import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
 import { dropShareAuthorProof, shareGivesWay } from './share-author-record.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
@@ -69,6 +71,8 @@ interface WorkspaceRequestApplyContext {
   readonly allowedPeers: string[] | null;
   readonly trustedReplay: boolean;
   readonly rostered: boolean;
+  /** The share comes from a member's record of it, not in an envelope. */
+  readonly byStatementOnly?: boolean;
 }
 
 type SharedMemoryLifecycleValue = string | number | bigint | (() => string | number | bigint | undefined);
@@ -1197,6 +1201,17 @@ export class SharedMemoryHandler {
     }
   }
 
+  /**
+   * Take a share that `fromPeerId` keeps a record of, as if its author had sent it here: when the author states exactly
+   * this share, with this content. It is not sent on, and its sender gets no receipt.
+   */
+  applyStatedShare(terms: ShareStatementTerms, statement: Uint8Array, quads: readonly Quad[], fromPeerId: string): Promise<SharedMemoryApplyOutcome> {
+    return this.applyWorkspaceRequest(statedShareMessage(terms, statement, quads), {
+      contextGraphId: terms.contextGraphId, encodedSubGraphName: terms.subGraphName ?? null, fromPeerId, ctx: createOperationContext('share'),
+      signedPayload: new Uint8Array(), allowedPeers: null, trustedReplay: true, rostered: true, byStatementOnly: true,
+    });
+  }
+
   private declineNonAuthoritativeLegacyApply(contextGraphId: string, subGraphName: string | null,
     ctx: OperationContext, pending = false,
   ): SharedMemoryApplyOutcome {
@@ -1426,7 +1441,8 @@ export class SharedMemoryHandler {
       onPhase?.('decode', 'end');
 
       const author = await proveShareAuthor({ share: request, scope: contentScope, quads, delivery: { envelope, signedPayload },
-        rostered, envelopeVerified: rostered || trustedReplay, sender: publisherPeerId, contractAuthorSeal: this.contractAuthorSeal, deploymentId: this.deploymentId?.() });
+        rostered, envelopeVerified: rostered || trustedReplay, sender: publisherPeerId, contractAuthorSeal: this.contractAuthorSeal,
+        deploymentId: this.deploymentId?.(), byStatementOnly: context.byStatementOnly });
       if (!author.accepted) {
         this.log.warn(ctx, `SWM write rejected: neither the envelope nor the seal of ${contentScope.ual} proves its author`);
         return rejectOutcome('agent envelope verification failed', author.retryable);

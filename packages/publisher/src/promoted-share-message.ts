@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+  contextGraphDataUri,
+  createGraphKnowledgeAssetScope,
   encodeWorkspacePublishRequest,
   GRAPH_KA_CONTENT_SCOPE_VERSION,
   type AssertionSeal,
   type GraphKnowledgeAssetScope,
+  type WorkspacePublishRequestMsg,
 } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
+import { ethers } from 'ethers';
 import type { PromoteOperationIntent } from './promote-operation-intent.js';
-import type { ShareStatementSigner } from './share-author-statement.js';
+import type { ShareStatementSigner, ShareStatementTerms } from './share-author-statement.js';
 import { sharedMemoryAuthorSealFields } from './shared-memory-author-seal.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 
@@ -25,6 +29,31 @@ export interface PromotedShare {
   readonly privateTripleCount: number;
   readonly assertionName: string;
   readonly seal: AssertionSeal;
+}
+
+/** The public triples of a share as its message carries them. */
+function shareNQuads(quads: readonly Quad[], dataGraph: string): Uint8Array {
+  return new TextEncoder().encode(quads
+    .map((q) => `<${q.subject}> <${q.predicate}> ${q.object.startsWith('"') ? q.object : `<${q.object}>`} <${dataGraph}> .`)
+    .join('\n'));
+}
+
+/** The share that an author's statement is about, as the message that brought it would have it, with the public triples `quads`. */
+export function statedShareMessage(terms: ShareStatementTerms, authorStatement: Uint8Array, quads: readonly Quad[]): WorkspacePublishRequestMsg {
+  const scope = createGraphKnowledgeAssetScope(terms.kaUal, terms.assertionVersion);
+  return {
+    ...terms,
+    nquads: shareNQuads(quads, contextGraphDataUri(terms.contextGraphId)),
+    manifest: [],
+    operationId: terms.shareOperationId,
+    agentAddress: scope.agentAddress,
+    kaNumber: scope.kaNumber,
+    contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
+    assertionVersion: scope.assertionVersion,
+    privateMerkleRoot: terms.privateMerkleRoot?.length ? ethers.getBytes(terms.privateMerkleRoot) : undefined,
+    allowedPeers: [...terms.allowedPeers],
+    authorStatement,
+  };
 }
 
 /** The share message of a promoted draft, and the author's statement in it, if the node could sign one. */
@@ -50,12 +79,9 @@ export async function encodePromotedShare(share: PromotedShare, sign: ShareState
     accessPolicy,
     allowedPeers,
   });
-  const nquads = publicQuads
-    .map((q) => `<${q.subject}> <${q.predicate}> ${q.object.startsWith('"') ? q.object : `<${q.object}>`} <${dataGraph}> .`)
-    .join('\n');
   const message = encodeWorkspacePublishRequest({
     contextGraphId,
-    nquads: new TextEncoder().encode(nquads),
+    nquads: shareNQuads(publicQuads, dataGraph),
     manifest: [],
     publisherPeerId,
     shareOperationId: operationId,

@@ -21,7 +21,8 @@
  *
  * An author who states the share (`share-author-statement.ts`) has signed it as
  * well, whichever agent of the node signed the envelope around it. That is asked
- * only where another agent did.
+ * only where another agent did. A share that a member's record brings has no
+ * envelope: there the statement alone proves the author, or the share is refused.
  *
  * The recorded author is the agent that signed the envelope, or without one the
  * author the seal proves. Where neither signature holds, the name is kept as a
@@ -76,6 +77,8 @@ export interface ShareAuthorInput {
   readonly contractAuthorSeal?: ContractAuthorSealOracle;
   /** The deployment this node's chain adapter names; without it no statement holds. */
   readonly deploymentId?: string;
+  /** The share comes from a record of it: only the author's statement proves it. */
+  readonly byStatementOnly?: boolean;
 }
 
 export type ShareAuthorVerdict =
@@ -128,6 +131,11 @@ function judgeSeal({ share, scope, quads }: ShareAuthorInput): SharedMemoryAutho
  */
 export async function proveShareAuthor(input: ShareAuthorInput): Promise<ShareAuthorVerdict> {
   const { share, scope, delivery, rostered, envelopeVerified, sender } = input;
+  if (input.byStatementOnly) {
+    if (!statesReceivedShare(input.deploymentId, share, scope, input.quads)) return { accepted: false, retryable: false };
+    const author = ethers.getAddress(scope.agentAddress);
+    return { accepted: true, signer: author, signedByAuthor: true, agentAddress: author };
+  }
   const signer = checksummed(envelopeVerified
     ? delivery.envelope?.agentAddress
     : sharedMemoryShareSigner(delivery, share.contextGraphId));
