@@ -184,6 +184,8 @@ export interface FetchRfc64UnregisteredAuthorityFromPeersInputV1
   extends Rfc64UnregisteredAuthorityScopeV1 {
   /** Candidate providers; self is removed and the list is capped at the fan-out bound. */
   readonly peerIds: readonly string[];
+  /** Send to each peer once, without the router's retries. */
+  readonly singleAttempt?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -875,6 +877,7 @@ export class Rfc64PublicCatalogServiceV1 {
           const seed = await transport.fetchUnregisteredAuthority(remotePeerId, scope, {
             timeoutMs: perPeerTimeoutMs,
             signal: siblingSignal,
+            ...(input.singleAttempt === true ? { payloadReuse: 'single-use' as const } : {}),
           });
           if (seed === null) return true;
           if (winner === null) winner = Object.freeze({ remotePeerId, seed });
