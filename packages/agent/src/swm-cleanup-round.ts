@@ -15,7 +15,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
-import { runningPublishes } from './late-publish-record.js';
+import { hasOnlyEndedPublishes, runningPublishes } from './late-publish-record.js';
 import { expiredOperationsInUse, readOpenPublishes, type OpenPublishes } from './open-publish-retention.js';
 import { expireListedCopiesV1, rememberRemovedSharesV1 } from './internal/listed-copy-expiry.js';
 import { storageAckNotRetainedFilters } from './storage-ack-retention.js';
@@ -134,7 +134,7 @@ export async function runSwmCleanupRound(input: SwmCleanupInput): Promise<number
 async function cleanContextGraph(round: Round, contextGraphId: string): Promise<void> {
   const { agent, log, ctx } = round;
   const before = round.removed;
-  round.open ??= await readOpenPublishes(agent.store);
+  round.open ??= await readOpenPublishes(agent.store, kaUal => hasOnlyEndedPublishes(agent, kaUal));
   // Graph-scoped V2 operations and heads for sub-graph shares live in
   // per-subgraph `…/{subGraph}/_shared_memory_meta` graphs (see
   // GraphManager.sharedMemoryMetaUri), not only in the root
@@ -164,7 +164,7 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
   });
   const scope: SwmExpiryScope = {
     store: agent.store, writeLocks: round.writeLocks, ownedEntities: round.ownedEntities,
-    contextGraphId, subGraphName, metaGraph, cutoff, storageAckNotRetained, running,
+    contextGraphId, subGraphName, metaGraph, cutoff, storageAckNotRetained, running, hasOnlyEndedPublishes: kaUal => hasOnlyEndedPublishes(agent, kaUal),
     onCopyRemoved: subGraphName === undefined ? (kaUal) => {
       const gone = round.gone.get(contextGraphId);
       if (gone) gone.add(kaUal); else round.gone.set(contextGraphId, new Set([kaUal]));

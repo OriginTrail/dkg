@@ -3,8 +3,9 @@
 /**
  * Shares that a publish still needs. The clean-up of shared memory leaves an
  * expired share in place while this node publishes the asset, while a queued
- * publish of the share is unfinished, and while a transaction of the asset is
- * not settled. Its content is what the node records as published in the end.
+ * publish of the share is unfinished, and while a transaction of the asset can
+ * still become something. One that is over and only waits to be forgotten holds
+ * nothing back. Its content is what the node records as published in the end.
  *
  * A round reads the open publishes once, before it lists any share. Nearly
  * always there are none. Otherwise it asks, in each graph that has expired
@@ -25,19 +26,24 @@ const NAMES_PER_REQUEST = 200;
 export interface OpenPublishes {
   /** The share operation ids of the queued publishes that are not finished. */
   readonly shareOperationIds: readonly string[];
-  /** The assets that have a transaction which is not settled. */
+  /** The assets that have a transaction which is not over. */
   readonly assets: readonly string[];
 }
 
-/** All of this node. Rejects when one of the two cannot be read. */
-export async function readOpenPublishes(store: TripleStore): Promise<OpenPublishes> {
+/** All of this node, without the assets of which `hasOnlyEndedPublishes` tells that their transactions are over. Rejects when one of the two cannot be read. */
+export async function readOpenPublishes(store: TripleStore, hasOnlyEndedPublishes: (kaUal: string) => Promise<boolean>): Promise<OpenPublishes> {
   const shareOperationIds = await readUnfinishedPublishShares(store);
   const unsettled = await store.query(
     `SELECT DISTINCT ?ual WHERE { GRAPH <${UNCONFIRMED_PUBLISHES_GRAPH}> { ?tx <${UNCONFIRMED_PUBLISH_UAL}> ?ual } }`,
     { source: 'agent.openPublishes.transactions' },
   );
   if (unsettled.type !== 'bindings') throw new Error('The transactions that are not settled cannot be read');
-  return { shareOperationIds, assets: unsettled.bindings.map(row => stripLiteral(row['ual']!)) };
+  const assets: string[] = [];
+  for (const row of unsettled.bindings) {
+    const kaUal = stripLiteral(row['ual']!);
+    if (!await hasOnlyEndedPublishes(kaUal)) assets.push(kaUal);
+  }
+  return { shareOperationIds, assets };
 }
 
 /**
@@ -70,6 +76,6 @@ export async function expiredOperationsInUse(
   return [...found];
 }
 
-/** SPARQL that binds `?unsettled` when the asset has a transaction that is not settled. */
+/** SPARQL that binds `?unsettled` when a transaction of the asset is kept, also one that is over. */
 export const unsettledTransactionPattern = (kaUal: string): string =>
   `{ GRAPH <${UNCONFIRMED_PUBLISHES_GRAPH}> { ?unsettled <${UNCONFIRMED_PUBLISH_UAL}> ${sparqlString(kaUal)} } }`;

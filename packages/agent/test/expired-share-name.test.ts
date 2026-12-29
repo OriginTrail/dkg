@@ -19,6 +19,7 @@ import { ethers } from 'ethers';
 import { KA_VM_BROADCAST_TX, KA_VM_INCLUSION, KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { expiredInventoryRowsV1 } from '../src/internal/expired-inventory-row.js';
+import { hasOpenPublish } from '../src/late-publish-record.js';
 import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
 import { selectVerifiedDurableSyncQuads } from '../src/sync/durable-integrity.js';
 import { readDurableMetaPage } from '../src/sync/responder/graph-plan.js';
@@ -797,8 +798,10 @@ describe('the name of an expired share', () => {
       assertionCoordinate: NAME, assertionVersion: seal.assertionVersion, kaUal: seal.kaUal, sharedAt: `${sharedAt}`,
     }) as SwmAuthorInventoryRowV1;
     /** Whether the row can leave the list now. */
-    const canGo = async ({ store, publisher }: Node, row: SwmAuthorInventoryRowV1, sharedMemoryTtlMs?: number) => {
-      const rows = expiredInventoryRowsV1({ store, publisher, writeLocks: new Map(), sharedMemoryTtlMs }, CG as ContextGraphIdV1, author);
+    const canGo = async ({ store, publisher, agent }: Node, row: SwmAuthorInventoryRowV1, sharedMemoryTtlMs?: number) => {
+      const rows = expiredInventoryRowsV1({
+        store, publisher, writeLocks: new Map(), sharedMemoryTtlMs, hasOpenPublish: kaUal => hasOpenPublish(agent, kaUal),
+      }, CG as ContextGraphIdV1, author);
       return rows !== undefined && rows.isDue(row) && await rows.isGone(row);
     };
     const expired = async () => {

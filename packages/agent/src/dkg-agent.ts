@@ -188,6 +188,7 @@ import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import { constructConfiguredChainAdapter } from './configured-chain-adapter.js';
 import { signsThroughExternalSigner } from './external-author-signing.js';
 import { releaseExpiredShare, withExpiredShareReleased, type NamedShare } from './expired-share-release.js';
+import { hasOpenPublish } from './late-publish-record.js';
 import { translateLegacySwmRetirementFence } from './internal/promote/assertion-promote-precommit.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 
@@ -3726,7 +3727,7 @@ export class DKGAgent extends DKGAgentBase {
       return { author, allocateKaNumber };
     };
     const namedShare = (contextGraphId: string, name: string, author: string, subGraphName?: string): NamedShare => ({
-      publisher: agent.publisher, store: agent.store, config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
+      publisher: agent.publisher, hasOpenPublish: kaUal => hasOpenPublish(agent, kaUal), config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
       finishConfirmedPublish: () => agent.finishConfirmedPublish(contextGraphId, name, { agentAddress: author, subGraphName }),
     });
     function finalize(contextGraphId: string, name: string, opts: PublicFinalizeOptions & WithFinalizeGuard):

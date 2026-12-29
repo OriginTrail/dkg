@@ -60,6 +60,8 @@ export interface SwmExpiryScope {
   readonly storageAckNotRetained: (binding: string, opVar: string, tsVar: string, suffix: string) => string;
   /** The assets that this node publishes at this moment. */
   readonly running: RunningPublishes<unknown>;
+  /** Whether the kept transactions of the asset are known to be over. */
+  readonly hasOnlyEndedPublishes: (kaUal: string) => Promise<boolean>;
   /** Hears of each asset whose current copy was removed. */
   readonly onCopyRemoved?: (kaUal: string) => void;
 }
@@ -286,14 +288,14 @@ async function removeSharesOfAsset(scope: SwmExpiryScope, kaUal: string, operati
   const lock = swmKaWriteLockKey(scope.contextGraphId, scope.subGraphName, kaUal);
   return withKeyedLocks(scope.writeLocks, [lock], () => scope.running.watch(kaUal, async (hasRun) => {
     // A sent transaction that the store has not taken. First: it can go into the store meanwhile, and a new one comes from a publish that runs.
-    if (recordsInMemory(store, kaUal).length > 0) return [];
+    if (recordsInMemory(store, kaUal).length > 0 && !await scope.hasOnlyEndedPublishes(kaUal)) return [];
     const goes: ExpiredOperation[] = [];
     const onHead: Array<{ readonly subject: string; readonly id: string }> = [];
     let assertionGraph: string | undefined;
     let isSealedLater = false;
     for (const operation of operations) {
       const rows = await askWhetherItGoes(scope, kaUal, operation);
-      if (rows.some(row => row['unsettled'])) return [];
+      if (rows.some(row => row['unsettled']) && !await scope.hasOnlyEndedPublishes(kaUal)) return [];
       if (rows.length === 0) continue;
       // Hardly any expired share has a job. What became of it takes a larger question, and is asked by itself.
       if (rows.some(row => row['queued'])

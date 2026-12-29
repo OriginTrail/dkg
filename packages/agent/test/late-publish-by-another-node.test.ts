@@ -6,14 +6,18 @@
 import { createRpcTimeoutError } from '@origintrail-official/dkg-chain';
 import {
   ASSERTION_PUBLISH_RECEIPT_PREDICATES, contextGraphAssertionUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer,
+  type ContextGraphIdV1, type EvmAddressV1, type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 import { assertionLifecycleWriteLockKey } from '@origintrail-official/dkg-publisher';
 import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AssertionFinalizeResult } from '../src/assertion-finalize-types.js';
+import type { DKGAgent } from '../src/dkg-agent.js';
+import { expiredInventoryRowsV1 } from '../src/internal/expired-inventory-row.js';
 import { isAnyPublishOpen } from '../src/internal/open-publish-wait.js';
 import { readRecords } from '../src/late-publish-store.js';
-import { settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { hasOpenPublish, isPublishOpen, settleBeforeReplacing, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { storeKnowledgeAssetThroughSync } from './_helpers/synced-knowledge-asset.js';
 import { timerTurn } from './_helpers/timer-turn.js';
 import { MINUTE, RECORDS, contextGraphId, latePublishFixture, name, replacedBy, txHash, wallet } from './_helpers/late-publish.js';
@@ -37,6 +41,12 @@ describe('a version that another node publishes while this node waits for its ow
     });
     await expect(node.publish()).rejects.toMatchObject({ txHash: replacedBy });
   };
+
+  /** The first version as another node has published it, with other content. A sync has brought it. */
+  const publishElsewhere = async (sealed: AssertionFinalizeResult) => ({ ...sealed, merkleRoot: await storeKnowledgeAssetThroughSync({
+    store, contextGraphId, scope: createGraphKnowledgeAssetScope(sealed.kaUal, 1),
+    triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"elsewhere"', graph: '' }],
+  }) });
 
   it.each(['is still shared', 'is a draft with other content'])(
     'is recorded as the publish of another node when its own transaction fails later, while it %s', async (own) => {
@@ -65,9 +75,7 @@ describe('a version that another node publishes while this node waits for its ow
   it('is recorded as it is, and not as the version of its own transaction that fails later, when it has other content', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
     const scope = createGraphKnowledgeAssetScope(sealed.kaUal, 1);
-    const elsewhere = { ...sealed, merkleRoot: await storeKnowledgeAssetThroughSync({
-      store, contextGraphId, scope, triples: [{ subject: 'urn:asset', predicate: 'urn:label', object: '"elsewhere"', graph: '' }],
-    }) };
+    const elsewhere = await publishElsewhere(sealed);
     chain.confirm(elsewhere);
     chain.answers.set(txHash, { status: 'pending-mempool' });
     await node.agent.recordVersionConfirmed({ contextGraphId, ual: sealed.kaUal });
@@ -394,6 +402,56 @@ describe('a version that another node publishes while this node waits for its ow
       await expectRecorded(node, sealed);
     });
 
+    it.each([
+      ['a sync', 'confirmed'], ['a sync', 'pending-mempool'], ['new content', 'confirmed'], ['new content', 'pending-mempool'],
+    ] as const)(
+      'keeps the transaction that no node has known for a week, when %s hears of it only after a turn of the timer has found it deleted: %s', async (who, status) => {
+        const { sealed, confirmed, ...node } = await letGo('it stays open');
+        later(8 * 24 * 60 * MINUTE);
+        chain.answers.set(txHash, { status: 'not-found' });
+        const { promise: isLookedAt, resolve: cleanUp } = Promise.withResolvers<boolean>();
+        vi.spyOn(node.agent, 'recordVersionConfirmed').mockReturnValueOnce(isLookedAt);
+        const tenTurns = async () => { for (let turn = 0; turn < 10; turn++) await settleUnconfirmedPublishes(node.agent); };
+        await tenTurns();
+
+        const { promise: mayAnswer, resolve: answer } = Promise.withResolvers<void>();
+        const resolve = chain.resolvePublishTransaction!.bind(chain);
+        const asked = vi.spyOn(chain, 'resolvePublishTransaction').mockImplementationOnce(async (...args) => {
+          await mayAnswer;
+          return resolve(...args);
+        });
+        const found = who === 'a sync' ? reconcile(node, sealed) : settleBeforeReplacing(node.agent, sealed.kaUal).catch(() => undefined);
+        await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+        cleanUp(true);
+        await vi.waitFor(async () => expect(await records()).toEqual([]));
+        await tenTurns();
+        chain.answers.set(txHash, status === 'confirmed' ? confirmed : { status });
+        answer();
+        await found;
+        await node.agent['workLifetime'].drain();
+        expect(await records()).toHaveLength(1);
+
+        chain.answers.set(txHash, confirmed);
+        await setPrivatePart('hidden');
+        await tenTurns();
+        await node.agent['workLifetime'].drain();
+        await expectRecorded(node, sealed);
+      });
+
+    it('takes no answer about a transaction that is over from a chain adapter that goes on after the question has ended', async () => {
+      const { sealed, confirmed, ...node } = await letGo('it stays open');
+      later(8 * 24 * 60 * MINUTE);
+      chain.answers.set(txHash, { status: 'not-found' });
+      vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue(false);
+      for (let turn = 0; turn < 10; turn++) await timerTurn(node.agent);
+      chain.answers.set(txHash, confirmed);
+      const ask = (signal: AbortSignal) => isPublishOpen(node.agent, sealed.kaUal, vi.fn(), (_, question) => question(signal));
+      await ask(AbortSignal.abort());
+      expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(false);
+      await ask(new AbortController().signal);
+      expect(await hasOpenPublish(node.agent, sealed.kaUal)).toBe(true);
+    });
+
     it('is recorded, and nothing kept, when the transaction that no node has known for a week is mined before its clean-up succeeds', async () => {
       const { sealed, confirmed, ...node } = await letGo('it stays open');
       later(8 * 24 * 60 * MINUTE);
@@ -678,6 +736,39 @@ describe('a version that another node publishes while this node waits for its ow
     expect(await node.history()).toEqual(history);
     expect(written).toHaveBeenCalledOnce();
   });
+
+  it.each(['reverted', 'pending-mempool'] as const)(
+    'keeps neither the expired share nor its name nor its place in the list while it cannot be recorded, unless its own transaction can still be mined: %s', async (status) => {
+      const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });
+      chain.confirm(await publishElsewhere(sealed));
+      vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockRejectedValue(new Error('not in this adapter'));
+      chain.answers.set(txHash, { status });
+      later(31 * 24 * 60 * MINUTE);
+      const isFree = ({ agent }: { agent: DKGAgent }) => agent.assertion.releaseExpiredShare(contextGraphId, name, { onlyTell: true });
+      const row = { assertionCoordinate: name, assertionVersion: '1', kaUal: sealed.kaUal } as unknown as SwmAuthorInventoryRowV1;
+      const canLeaveTheList = ({ agent }: { agent: DKGAgent }) => expiredInventoryRowsV1({
+        store, publisher: agent['publisher'], writeLocks: new Map(), sharedMemoryTtlMs: undefined, hasOpenPublish: kaUal => hasOpenPublish(agent, kaUal),
+      }, contextGraphId as ContextGraphIdV1, wallet.address.toLowerCase() as EvmAddressV1)!.isGone(row);
+      const isOver = status === 'reverted';
+      // Nobody has asked the chain yet.
+      expect(await node.agent.cleanupExpiredSharedMemory()).toBe(0);
+      expect(await isFree(node)).toBe(false);
+      await timerTurn(node.agent);
+      expect(await records()).toHaveLength(1);
+      expect(await node.agent.cleanupExpiredSharedMemory()).toBe(isOver ? 1 : 0);
+      expect([await isFree(node), await canLeaveTheList(node)]).toEqual([isOver, isOver]);
+
+      // The first turn after a restart learns it from the chain again.
+      const restarted = await startNode();
+      expect([await isFree(restarted), await canLeaveTheList(restarted)]).toEqual([false, false]);
+      await timerTurn(restarted.agent);
+      expect(await records()).toHaveLength(1);
+      expect([await isFree(restarted), await canLeaveTheList(restarted)]).toEqual([isOver, isOver]);
+
+      const shared = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(sealed.kaUal, 1));
+      expect(await store.hasGraph(shared)).toBe(!isOver);
+      if (isOver) await restarted.agent.assertion.create(contextGraphId, name);
+    });
 
   it('is recorded, and its own transaction forgotten, when no node has known that for a week', async () => {
     const { sealed, ...node } = await timedOutPublish({ withPrivatePart: false });

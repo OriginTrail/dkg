@@ -13,26 +13,23 @@ import {
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 import { DEFAULT_SWM_TTL_MS } from '../dkg-agent-constants.js';
-import { hasUnconfirmedPublish, recordsInMemory } from '../late-publish-store.js';
 import { removeReturnedListedContentV1 } from './returned-listed-content.js';
 
 type Row = Readonly<SwmAuthorInventoryRowV1>;
 
 /** Whether an operation or a head describes the asset, or a publish of it is not finished. A failed read rejects. */
 export async function listedShareIsInUseV1(
-  { store, publisher }: Readonly<{ store: TripleStore; publisher: DKGPublisher }>,
+  { store, publisher, hasOpenPublish }: Readonly<{ store: TripleStore; publisher: DKGPublisher; hasOpenPublish: (kaUal: string) => Promise<boolean> }>,
   contextGraphId: ContextGraphIdV1, authorAddress: EvmAddressV1, row: Pick<Row, 'assertionCoordinate' | 'kaUal' | 'assertionVersion'>,
 ): Promise<boolean> {
   const name = row.assertionCoordinate;
-  // Memory before the store: the record of a transaction can go from here into the store between the two.
-  return recordsInMemory(store, row.kaUal).length > 0
-    || isVmPublishRunning(publisher, assertionLifecycleWriteLockKey(contextGraphId, name, authorAddress))
+  return isVmPublishRunning(publisher, assertionLifecycleWriteLockKey(contextGraphId, name, authorAddress))
     || await remainsOfShare(store, {
       contextGraphId, name, agentAddress: authorAddress, kaUal: row.kaUal,
       sharedMemoryGraph: knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory,
         createGraphKnowledgeAssetScope(row.kaUal, row.assertionVersion)),
     }) === 'in-use'
-    || await hasUnconfirmedPublish(store, row.kaUal);
+    || await hasOpenPublish(row.kaUal);
 }
 
 /** Which rows of an author's inventory name a share that left shared memory because its time was up. */
@@ -56,6 +53,7 @@ export interface ExpiredInventoryRowsV1 {
 export function expiredInventoryRowsV1(
   node: Readonly<{
     store: TripleStore; publisher: DKGPublisher; writeLocks: Map<string, Promise<void>>; sharedMemoryTtlMs: number | undefined;
+    hasOpenPublish: (kaUal: string) => Promise<boolean>;
   }>,
   contextGraphId: ContextGraphIdV1,
   authorAddress: EvmAddressV1,

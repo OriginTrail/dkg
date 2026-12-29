@@ -24,6 +24,7 @@ import {
   graphOf, ualOf, SHARED_META, DKG, UNSETTLED, DAY, persistenceOf, quad, contentOf, sealPlaceOf, hold, author, member, type PolicyHolder, type Member,
   stop, startAgain, both, REMOVED,
 } from './support/listed-copy-nodes.js';
+import { timerTurn } from './_helpers/timer-turn.js';
 
 describe('a share that came through its author\'s list alone', () => {
   it('goes when its time is over, and the next lists do not bring it back', async () => {
@@ -219,6 +220,22 @@ describe('a listed copy stays', () => {
     expect(await node.store.countQuads(graphOf(1))).toBe(before);
     expect((await node.has()).content).toEqual([1]);
     expect(node.states()).toEqual({ 1: 'here', 2: 'expired' });
+  }, 60_000);
+
+  it('not for a transaction that is over and only waits to be forgotten', async () => {
+    const from = await author();
+    const node = await member(from.agent);
+    await node.receive(await from.share(1, 'old'));
+    await node.store.insert(unsettled);
+    vi.spyOn(node.agent, 'recordVersionConfirmed').mockResolvedValue(false);
+    await node.cleanUp();
+    expect(await node.has()).toEqual(both(1));
+
+    Object.assign(node.agent['chain'], { resolvePublishTransaction: async () => ({ status: 'reverted' }) });
+    await timerTurn(node.agent);
+    expect(await node.store.countQuads(UNSETTLED)).toBe(2);
+    await node.cleanUp();
+    expect([await node.has(), node.states()]).toEqual([both(), { 1: 'expired' }]);
   }, 60_000);
 
   it('while this node publishes the asset, and goes after that', async () => {

@@ -106,7 +106,7 @@ export async function readRecords(store: Store, kaUal?: string): Promise<Unconfi
   return [...stored, ...others].sort((a, b) => b.signedAtMs - a.signedAtMs);
 }
 
-/** Whether a transaction of the asset is kept because its fate is not settled yet. Reads only, also under the asset's lock. */
+/** Whether any transaction of the asset is kept, also one that is over and only waits to be forgotten. */
 export async function hasUnconfirmedPublish(store: Store, kaUal: string): Promise<boolean> {
   return (await readRecords(store, kaUal)).length > 0;
 }

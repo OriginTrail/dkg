@@ -27,7 +27,7 @@ import {
   readGraphStateReset,
   readGraphStateRowsQuery,
 } from '@origintrail-official/dkg-storage';
-import { hasUnconfirmedPublish } from '../../agent/src/late-publish-record.js';
+import { hasUnconfirmedPublish } from '../../agent/src/late-publish-store.js';
 import { LocalContextGraphRegistrationStatusStore } from '../../agent/src/local-context-graph-registration-status.js';
 import { chainResetWipe } from '../src/daemon/chain-reset-wipe.js';
 import { checkExternalStoreReachable, checkOrSetStoreIdentity } from '../src/daemon/store-health-check.js';

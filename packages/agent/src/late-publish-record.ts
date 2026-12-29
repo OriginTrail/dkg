@@ -32,7 +32,7 @@ import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resol
 import type { DKGAgent } from './dkg-agent.js';
 import { isSameCall, materializeDirectUpdate, signerOf, type DirectUpdateRequest } from './late-direct-update.js';
 import { isChainRecorded, recordFromChain, type ChainRecordedRequest } from './late-chain-recorded-publish.js';
-import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, openKeyOf, readRecords, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
+import { dropFromMemory, forgetRecord, forgetTransaction, hasUnconfirmedPublish, keepTransaction, keepTransactionInMemory, openKeyOf, readRecords, recordsInMemory, type ShareGraph, type UnconfirmedPublish } from './late-publish-store.js';
 import { clearSharedCopy, keepAccessSettings } from './internal/after-late-record.js';
 import { bareRoot } from './internal/bare-root.js';
 import type { FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
@@ -46,7 +46,7 @@ import { lookBesideOtherWork } from './internal/published-elsewhere-queue.js';
 import { isOver, noteState, recordElsewhereThenForget, type ReleasedState } from './internal/settled-publish-look.js';
 import { RunningPublishes } from './running-publishes.js';
 
-export { bareRoot, hasUnconfirmedPublish, type UnconfirmedPublish };
+export { bareRoot, type UnconfirmedPublish };
 
 /** The same direct update again is a repeat for this long after a late record: its caller may not know of that. */
 const ANSWER_REPEAT_MS = 24 * 60 * 60 * 1000;
@@ -94,7 +94,7 @@ interface Runtime {
   }>;
   /** By asset: its last confirmed direct update. `late`: it was recorded after its call had ended without a result. */
   readonly lastDirect: Map<string, { readonly request: DirectUpdateRequest; readonly publish: OnChainPublishResult; readonly atMs: number; readonly late: boolean }>;
-  /** The kept transactions that new content no longer waits for, by {@link openKeyOf}, by the last answer of the chain. */
+  /** The kept transactions that new content no longer waits for, by {@link openKeyOf}, by the last answer of the chain. One that is over stays, see {@link noteState}. */
   readonly released: Map<string, ReleasedState>;
   storeIsEmpty: boolean;
   settling: boolean;
@@ -212,8 +212,8 @@ export async function readOtherPublishes(
  * content still waits for. One that the chain wasn't asked about yet, or that is confirmed and not recorded, counts for
  * as long as a pending one can, and then only while the private part of what it published is missing here: once the
  * asset is recorded, {@link assertPrivatePartIsHere} no longer finds that out. So then `chainSays` is also asked again
- * about one that new content no longer waits for, unless a newer version has replaced it. Reads only, also under the
- * asset's lock. `whenRunning` is called while the publish that runs cannot end yet.
+ * about one that new content no longer waits for, unless a newer version has replaced it. Only its answer writes, and
+ * that comes without the asset's lock. `whenRunning` is called while the publish that runs cannot end yet.
  */
 export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning: () => void, chainSays: ChainSays): Promise<boolean> {
   const { released, running } = runtimeOf(agent);
@@ -229,9 +229,11 @@ export async function isPublishOpen(agent: DKGAgent, kaUal: string, whenRunning:
     // One that a newer version has replaced, or that the chain's version records, needs no private part.
     if (release === 'replaced' || isChainRecorded(record.request) || await isPrivatePartHere(agent, record.request)) continue;
     if (!release) return true;
-    if (!await chainSays(record.txHash, signal => canBeMinedByNow(agent['chain'], record.txHash, signal))) continue;
-    await noteState(agent.store, runtimeOf(agent), record, 'retry'); // An endpoint knows it after all.
-    return true;
+    if (await chainSays(record.txHash, async signal => {
+      const isMined = await canBeMinedByNow(agent['chain'], record.txHash, signal);
+      if (isMined && !signal.aborted) await noteState(agent.store, runtimeOf(agent), record, 'retry'); // Its clean-up may have deleted it.
+      return isMined;
+    })) return true;
   }
   return false;
 }
@@ -472,9 +474,7 @@ export async function settleBeforeDirectUpdate(
     const isRepeat = last && BigInt(last.request.assertionVersion) + 1n === BigInt(request.assertionVersion)
       && bareRoot(last.request.sealMerkleRoot) === bareRoot(request.sealMerkleRoot) && isSameCall(request, last.request)
       && (last.late ? Date.now() - last.atMs < ANSWER_REPEAT_MS : arrivedAtMs < last.atMs);
-    const canBeReplaced = async () => (await readRecords(agent.store, request.kaUal))
-      .some((record) => !isOver(runtimeOf(agent).released.get(openKeyOf(record))));
-    return { done: done ?? (isRepeat && !(last.late && await canBeReplaced()) ? last.publish : undefined) };
+    return { done: done ?? (isRepeat && !(last.late && await hasOpenPublish(agent, request.kaUal)) ? last.publish : undefined) };
   } catch (error) {
     if (!(error as Partial<ConfirmedOnlyError>).confirmedOnly) throw error;
     return {
@@ -546,7 +546,7 @@ export async function settleUnconfirmedPublishes(agent: DKGAgent, signal?: Abort
     const records = await readRecords(agent.store);
     if (records.length > 0) runtime.storeIsEmpty = false;
     const kept = new Set(records.map(openKeyOf));
-    for (const key of runtime.released.keys()) if (!kept.has(key)) runtime.released.delete(key);
+    for (const [key, state] of runtime.released) if (!kept.has(key) && !isOver(state)) runtime.released.delete(key);
     // One that is over and still here had its clean-up fail or wait: it takes no turn from one that is open.
     const waits = (record: UnconfirmedPublish) => Number(isOver(runtime.released.get(openKeyOf(record))));
     const due = records.reverse()
@@ -577,6 +577,27 @@ export async function forgetUnconfirmedPublishes(agent: DKGAgent, kaUal: string,
   for (const { txHash, request } of await readRecords(agent.store, kaUal)) {
     if (bareRoot(request.sealMerkleRoot) === bareRoot(merkleRoot)) await forgetTransaction(agent.store, txHash);
   }
+}
+
+/** Whether a kept transaction of the asset is not over, as far as the chain has been asked since the start. Reads only, also under the asset's lock. */
+export async function hasOpenPublish(agent: DKGAgent, kaUal: string): Promise<boolean> {
+  return (await keptAndOver(agent, kaUal)).includes(false);
+}
+
+/**
+ * Whether transactions of the asset are kept, and all are over: then its expired share is not needed for them. One that
+ * this version cannot read, or that has just been forgotten, is no proof of that.
+ */
+export async function hasOnlyEndedPublishes(agent: DKGAgent, kaUal: string): Promise<boolean> {
+  const areOver = await keptAndOver(agent, kaUal);
+  return areOver.length > 0 && !areOver.includes(false);
+}
+
+/** Of each kept transaction of the asset, whether it is over. */
+async function keptAndOver(agent: DKGAgent, kaUal: string): Promise<boolean[]> {
+  // Memory before the store: a record can go from here into the store between the two.
+  const inMemory = recordsInMemory(agent.store, kaUal);
+  return [...inMemory, ...await readRecords(agent.store, kaUal)].map((record) => isOver(runtimeOf(agent).released.get(openKeyOf(record))));
 }
 
 /** Once new content no longer waits for it, another one may have published the asset. The timer doesn't wait until that is recorded. */

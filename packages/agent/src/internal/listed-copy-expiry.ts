@@ -27,7 +27,7 @@ import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 import type { DKGAgent } from '../dkg-agent.js';
 import { stripLiteral } from '../dkg-agent-utils.js';
-import { runningPublishes } from '../late-publish-record.js';
+import { hasOpenPublish, runningPublishes } from '../late-publish-record.js';
 import { createMainThreadTimeSlice } from '../main-thread-time-slice.js';
 import { readRfc64AppliedCatalogV1 } from '../rfc64/applied-catalog-authority-transition-v1.js';
 import { deriveRfc64PublicSwmGraphV1 } from '../rfc64/catalog-semantic-authority-transition-v1.js';
@@ -467,11 +467,12 @@ class ListedCopyExpiry {
 
   /** Decided and carried out under the lock that every share, every list and the rest of the clean-up take. */
   private remove(copy: ListedCopy, authorAddress: EvmAddressV1): Promise<'removed' | 'nothing' | 'in-use' | 'not-listed'> {
-    const { store } = this.node;
+    const { store, publisher } = this.node;
     const { scope, scope: { contextGraphId }, row, kaUal } = copy;
+    const node = { store, publisher, hasOpenPublish: (ual: string) => hasOpenPublish(this.input.agent, ual) };
     // A publish that has begun or ended in between counts as well: it may have sent a transaction that needs the content.
     return withKeyedLocks(this.input.writeLocks, [swmKaWriteLockKey(contextGraphId, undefined, kaUal)], () => runningPublishes(this.input.agent).watch(kaUal, async (hasRun) => {
-      if (await listedShareIsInUseV1(this.node, contextGraphId, authorAddress, { ...row, kaUal })) return 'in-use';
+      if (await listedShareIsInUseV1(node, contextGraphId, authorAddress, { ...row, kaUal })) return 'in-use';
       const hadContent = await store.hasGraph(sharedGraphOf(copy));
       if (!await removeListedContentV1(store, scope, row, () => !hasRun())) return hasRun() ? 'in-use' : 'not-listed';
       return hadContent ? 'removed' : 'nothing';

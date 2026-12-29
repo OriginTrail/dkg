@@ -71,6 +71,7 @@ import { rfc64AuthorDigestSignerV1 } from './rfc64/control-envelope-signer-v1.js
 import { INERT_CATALOG_PLACEMENT_ATTEMPT_V1, type CatalogPlacementAttemptV1 } from './internal/catalog-placement-timing.js';
 import { readOwedPlacementSealV1 } from './internal/owed-placement-seals.js';
 import { expiredInventoryRowsV1 } from './internal/expired-inventory-row.js';
+import { hasOpenPublish } from './late-publish-record.js';
 import { finalizedRowSweepRestsV1, healFinalizedSwmInventoryRowsV1 } from './internal/finalized-row-heal.js';
 import { inventoryRowIdentityV1, inventoryRowRemovalOutcomeV1, sweepExpiredInventoryRowsV1 } from './internal/full-inventory-sweep.js';
 import { claimListRowsV1, listRowClaimsV1, settleListRowClaimsV1 } from './internal/list-row-claims.js';
@@ -555,7 +556,10 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       const head = damaged === undefined ? inventory.head : { objectDigest: [objectDigest, ...damaged.map(({ kaUal }) => kaUal).sort()].join(' ') };
       const rows = listableSwmInventoryRowsV1(inventory.rows).length;
       const expired = expiredInventoryRowsV1(
-        { store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs },
+        {
+          store: this.store, publisher: this.publisher, writeLocks: this.writeLocks, sharedMemoryTtlMs: this.config.sharedMemoryTtlMs,
+          hasOpenPublish: kaUal => hasOpenPublish(this, kaUal),
+        },
         params.contextGraphId, params.authorAddress,
       );
       const sweep = (swept: typeof inventory.rows, removePart?: (part: typeof inventory.rows) => Promise<number>) => healFinalizedSwmInventoryRowsV1(this, {
