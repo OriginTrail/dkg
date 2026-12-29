@@ -102,9 +102,9 @@ export async function isAnyPublishOpen(agent: DKGAgent, contextGraphId: string, 
 export async function afterSharesBeingWritten(
   agent: DKGAgent, { contextGraphId, subGraphName, kaUal }: Pick<NewContent, 'contextGraphId' | 'subGraphName' | 'kaUal'>,
 ): Promise<void> {
-  await withKeyedLocks(agent['writeLocks'], [
-    swmKaWriteLockKey(contextGraphId, subGraphName, kaUal), clearSharesLockKey({ contextGraphId, subGraphName }),
-  ], async () => {});
+  // One after the other: a share can take long, and must not hold up the other publishes of the graph.
+  await withKeyedLocks(agent['writeLocks'], [swmKaWriteLockKey(contextGraphId, subGraphName, kaUal)], async () => {});
+  await afterClearOfShares(agent, { contextGraphId, subGraphName });
 }
 
 /** A clear of the graph's shares that has begun ends first. One that begins from now on sees the running publish. */

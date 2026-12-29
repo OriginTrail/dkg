@@ -9,12 +9,12 @@ import { MockChainAdapter, createRpcTimeoutError, type CanonicalFinalizationRece
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, type buildAuthorAttestationTypedData,
 } from '@origintrail-official/dkg-core';
-import { TripleStoreAsyncLiftPublisher, type AssertionFinalizeResult, type LiftJobFinalized, type PublishResult } from '@origintrail-official/dkg-publisher';
+import { TripleStoreAsyncLiftPublisher, swmKaWriteLockKey, withKeyedLocks, type AssertionFinalizeResult, type LiftJobFinalized, type PublishResult } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '../src/dkg-agent.js';
-import { runQueuedPublish, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
+import { runQueuedPublish, runningPublishes, settleUnconfirmedPublishes } from '../src/late-publish-record.js';
 import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -171,6 +171,21 @@ describe('a clear of the shares of a graph', () => {
       await refused;
       expect(await publishingB).not.toHaveProperty('sharedMemoryClearError');
       expect(agent.publishFromSharedMemory).toHaveBeenCalledOnce();
+    });
+
+    it('and any other publish of the graph go on while a publish waits for a share of its own asset', async () => {
+      let written = () => {};
+      const writing = withKeyedLocks(agent['writeLocks'], [swmKaWriteLockKey(contextGraphId, undefined, a.kaUal)],
+        () => new Promise<void>((resolve) => { written = resolve; }));
+      const publishing = timesOut(publish('A'));
+      await vi.waitFor(() => expect(runningPublishes(agent).has(a.kaUal)).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const other = publish('B', true);
+      const first = await Promise.race([other, new Promise((resolve) => setTimeout(resolve, 5_000, 'held up'))]);
+      written();
+      await Promise.all([writing, publishing, other]);
+      expect(first).toMatchObject({ status: 'confirmed', sharedMemoryClearError: OPEN });
     });
 
     it.each(UNREADABLE_ANSWERS)('takes none when the read of what is open %s', async (_what, answer) => {
