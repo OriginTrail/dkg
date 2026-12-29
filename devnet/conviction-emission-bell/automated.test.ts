@@ -63,6 +63,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
 import { devnetRpc } from '../_bootstrap/devnet-rpc.js';
+import { devnetProvider } from '../_bootstrap/gas-margin-provider.js';
 
 const REPO_ROOT = resolve(__dirname, '../..');
 const RPC = devnetRpc();
@@ -100,10 +101,9 @@ async function loadContracts(): Promise<Contracts> {
   const contracts = JSON.parse(readFileSync(contractsPath, 'utf8'));
   const c = (n: string): string => contracts.contracts[n]?.evmAddress;
 
-  const provider = new ethers.JsonRpcProvider(RPC, { chainId: 31337, name: 'localhost' });
-  // Mining is on a 1s interval (devnet.sh) — disable client-side caching to
-  // avoid 0-block-old readbacks racing the interval miner.
-  provider.pollingInterval = 250;
+  // Remembers nothing: the steps move the clock and read the time right after that.
+  const provider = devnetProvider(RPC);
+  provider.pollingInterval = 250; // Mining is on a 1s interval (devnet.sh).
 
   // NFT wrapper = call entry point; state-mapping forwarders + createAccount.
   const nft = new ethers.Contract(
