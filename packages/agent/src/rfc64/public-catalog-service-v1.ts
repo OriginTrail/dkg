@@ -151,6 +151,7 @@ import {
   type AnnouncedHeadFailureV1,
 } from './announced-current-head-retry-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
+import { withCatalogExchange } from '../internal/catalog-exchange.js';
 import { everyWithConcurrency, mapWithConcurrency } from '../map-with-concurrency.js';
 
 export {
@@ -1187,7 +1188,13 @@ export class Rfc64PublicCatalogServiceV1 {
    * exact highest current head, then let the ordinary receiver own scoring,
    * backoff, failover, and the durable applied transition.
    */
-  async synchronizeCurrentCatalogHeadFromProviders(
+  synchronizeCurrentCatalogHeadFromProviders(
+    input: DiscoverRfc64PublicCatalogCurrentHeadProvidersInputV1,
+  ): Promise<SynchronizedRfc64CatalogCurrentHeadProvidersV1 | null> {
+    return withCatalogExchange(() => this.#synchronizeCurrentCatalogHeadFromProviders(input));
+  }
+
+  async #synchronizeCurrentCatalogHeadFromProviders(
     input: DiscoverRfc64PublicCatalogCurrentHeadProvidersInputV1,
   ): Promise<SynchronizedRfc64CatalogCurrentHeadProvidersV1 | null> {
     const remotePeerIds = snapshotRfc64PublicCatalogAnnouncementPeersV1(
