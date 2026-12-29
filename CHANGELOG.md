@@ -4,6 +4,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- A node that keeps publishing into a graph hands over all the assets that
+  another node asks it for in one request. Before, any other write could end
+  such a transfer after two or three assets, and the rest came with the next
+  round. (#4562)
+
 ## [10.2.8] - 2026-12-30
 
 Fixes and improvements after 10.2.7. Nothing changes on chain, so a node
@@ -9281,6 +9288,7 @@ Storage layout: no changes — KAV10's added `ReentrancyGuard` storage slot land
 - **T6: skip post-publish `dkg:trustLevel` stamps in KA leaf extraction** (`packages/random-sampling/src/kc-extractor.ts`, `packages/random-sampling/test/kc-extractor.test.ts`): the daemon stamps `dkg:trustLevel` (and the legacy `legacy:trustLevel`) onto KCs after publish to mark verification status. The off-chain prover's leaf extractor was hashing these post-publish triples into the proof leaves while the on-chain anchor was set at publish time and never saw them — causing leaf-count mismatch and `V10ProofLeafCountMismatchError` on every public-CG proof attempt. The extractor now filters both predicates via a `POST_PUBLISH_PREDICATES_TO_SKIP` set. Regression test pinned.
 - **T8: devnet publish + cli-invite scripts hardened** (`scripts/devnet-test-publish.sh`, `scripts/devnet-test-cli-invite.sh`, `scripts/_devnet-full-sweep.sh`): `devnet-test-publish.sh` rewritten to use the daemon's `dkg context-graph create` + `dkg context-graph register` CLI (was: hand-rolled HTTP calls with stale request shape). `devnet-test-cli-invite.sh` swapped hardcoded addresses for dynamic discovery, case-insensitive grep on member-status replies, timestamp-suffixed CG slugs for idempotency, corrected the API flow to `sign-join` then `request-join`, and raised polling timeouts. New `_devnet-full-sweep.sh` harness composes the whole suite and is the single command operators should run pre-release to verify a devnet cluster.
 - **prover: expanded `rs.tick.data-corrupted` diagnostics** (`packages/random-sampling/src/prover.ts`): on leaf-count mismatch the log now carries `expectedLeafCount`, `actualLeafCount`, `merkleRoot`, `ciphertextRoot`, and the offending KA id — enough signal to triage the next regression without re-running the sweep with `DEBUG=*`.
+
 ## [10.0.0-rc.9] - 2026-05-17
 
 **Universal Messenger substrate**: every short peer-to-peer DKG protocol (chat, skill request, query-remote, swm-sender-key, private-access, join-request, storage-ack, verify-proposal) now routes through a single reliability layer with at-least-once delivery, receiver-side dedup keyed by `messageId`, sender-side response cache (256 KiB inline; mark-only beyond), SQLite-persisted retry outbox surviving daemon restart, opportunistic flush on `connection:open`, DHT-walk-on-stall recovery, and per-protocol latency observability via `/api/slo`. Architecture in [`docs/messenger.md`](./docs/messenger.md); operator surfaces in [`docs/messenger-operator.md`](./docs/messenger-operator.md); migration recipe in [`docs/messenger-add-protocol.md`](./docs/messenger-add-protocol.md).

@@ -39,6 +39,14 @@ async function storeWith(...quads: Quad[]): Promise<OxigraphStore> {
 }
 afterEach(async () => { await Promise.all(stores.splice(0).map(store => store.close())); });
 
+/** The bounded export runs on stores that count response bytes before parsing. */
+function exportCache(store: OxigraphStore, keepsContextGraphId: (id: string) => boolean) {
+  Object.defineProperty(store, 'queryResponseLimitMode', { value: 'pre-materialization' });
+  const budget = createSyncResponderSnapshotBudget({ maxRows: 1_000_000, maxBytesEstimate: 1024 ** 3,
+    maxSnapshotRows: 1_000_000, maxSnapshotBytesEstimate: 512 * 1024 ** 2 });
+  return createBoundedExactAssetExportCache({ store, budget, keepsContextGraphId });
+}
+
 function asset(contextGraphId: string, number: number, value: string, subGraphName?: string) {
   const ual = `did:dkg:hardhat:31337/${OWNER}/${number}`;
   const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.VerifiableMemory,
@@ -113,17 +121,24 @@ describe('a context graph\'s pages end where another kept context graph\'s name 
     const child = asset(CHILD, 2, 'child-asset');
     const named = asset(PARENT, 2, 'child-asset', 'notes');
     const store = await storeWith(...own.quads, ...child.quads, ...named.quads);
-    // The bounded export runs on stores that count response bytes before parsing.
-    Object.defineProperty(store, 'queryResponseLimitMode', { value: 'pre-materialization' });
-    const budget = createSyncResponderSnapshotBudget({ maxRows: 1_000_000, maxBytesEstimate: 1024 ** 3,
-      maxSnapshotRows: 1_000_000, maxSnapshotBytesEstimate: 512 * 1024 ** 2 });
-    const cache = createBoundedExactAssetExportCache({ store, budget, keepsContextGraphId: keeps });
+    const cache = exportCache(store, keeps);
     const missing = { code: 'SYNC_EXACT_ASSET_MISSING' };
     await expect(cache.acquireEncoded({ contextGraphId: PARENT, assetUal: named.ual })).rejects.toMatchObject(missing);
     for (const [contextGraphId, { ual }] of [[PARENT, own], [CHILD, child]] as const) {
       const outcome = await cache.acquireEncoded({ contextGraphId, assetUal: ual }).then(lease => { lease!.release(); return lease!.plainBytes; });
       expect(outcome).toBeGreaterThan(0);
     }
+  });
+
+  it('ends an export when its graph belongs to a context graph that the node keeps by now', async () => {
+    const named = asset(PARENT, 2, 'child-asset', 'notes');
+    let keepsChild = false;
+    const cache = exportCache(await storeWith(...named.quads), id => id === PARENT || (keepsChild && id === CHILD));
+    const lease = (await cache.acquireEncoded({ contextGraphId: PARENT, assetUal: named.ual }))!;
+    await lease.assertCurrent();
+    keepsChild = true;
+    await expect(lease.assertCurrent()).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
+    lease.release();
   });
 
   it('lists changes, removals included, for its own names only', async () => {

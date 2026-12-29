@@ -99,11 +99,11 @@ describe('anonymized legacy public metadata without payload DATA', () => {
   });
 
   it.each(['absent', 'false'] as const)('refuses the anonymized legacy policy when trusted authority is %s', async grant => {
-    const f = anonymizedLegacyMetadata(), authorizeMissingAccessPolicy = vi.fn(async () => false), onFallback = vi.fn();
+    const f = anonymizedLegacyMetadata(), checkGraphPublic = vi.fn(async () => false), onFallback = vi.fn();
     expect(await f.cache.acquireEncoded({ ...f.request, onFallback,
-      ...(grant === 'false' ? { authorizeMissingAccessPolicy } : {}) })).toBeNull();
+      ...(grant === 'false' ? { checkGraphPublic } : {}) })).toBeNull();
     expect(onFallback.mock.calls).toEqual([['non-public', undefined]]);
-    expect(authorizeMissingAccessPolicy).toHaveBeenCalledTimes(grant === 'false' ? 1 : 0);
+    expect(checkGraphPublic).toHaveBeenCalledTimes(grant === 'false' ? 1 : 0);
     expect(f.query.mock.calls.some(([, options]) => options?.source?.endsWith('.payload'))).toBe(false);
     expect(f.budget.stats()).toEqual({ snapshots: 0, rows: 0, bytesEstimate: 0 });
   });
@@ -111,8 +111,8 @@ describe('anonymized legacy public metadata without payload DATA', () => {
   it('requires fresh public authority before a metadata-fixture attempt can reach the local DATA sentinel', async () => {
     const f = anonymizedLegacyMetadata();
     let isPublic = true;
-    const authorizeMissingAccessPolicy = vi.fn(async () => isPublic);
-    const request = { ...f.request, authorizeMissingAccessPolicy };
+    const checkGraphPublic = vi.fn(async () => isPublic);
+    const request = { ...f.request, checkGraphPublic };
     // A grant passes the policy gate only. No body exists to verify or retain.
     await expect(f.cache.acquireEncoded(request)).rejects.toBe(f.noCapturedData);
     expect(f.query.mock.calls.filter(([, options]) => options?.source?.endsWith('.payload'))).toHaveLength(1);
@@ -121,16 +121,28 @@ describe('anonymized legacy public metadata without payload DATA', () => {
     expect(f.budget.stats()).toEqual({ snapshots: 0, rows: 0, bytesEstimate: 0 });
     isPublic = false;
     expect(await f.cache.acquireEncoded(request)).toBeNull();
-    expect(authorizeMissingAccessPolicy).toHaveBeenCalledTimes(2);
+    expect(checkGraphPublic).toHaveBeenCalledTimes(2);
     expect(f.query.mock.calls.filter(([, options]) => options?.source?.endsWith('.payload'))).toHaveLength(1);
   });
 
+  it.each(['rows', 'encoded'] as const)('ends %s without settings of their own when the graph stops being public during the last metadata read, on a store without write counters', async kind => {
+    const f = fixture(3); useLegacyMetadata(f);
+    let isPublic = true, stops = false;
+    const query = f.query.getMockImplementation()!, request = { ...f, checkGraphPublic: async () => isPublic };
+    f.query.mockImplementation(async (...input) => { const result = await query(...input); if (stops) isPublic = false; return result; });
+    const lease = (await (kind === 'rows' ? f.cache.acquire(request) : f.cache.acquireEncoded(request)))!;
+    await lease.assertCurrent();
+    stops = true;
+    await expect(lease.assertCurrent()).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
+    lease.release();
+  });
+
   it('keeps ordinary metadata fixture identity fences before consulting the trusted public grant', async () => {
-    const f = anonymizedLegacyMetadata(), authorizeMissingAccessPolicy = vi.fn(async () => true);
+    const f = anonymizedLegacyMetadata(), checkGraphPublic = vi.fn(async () => true);
     f.query.mockResolvedValue({ type: 'bindings', bindings: f.result.bindings.map(row =>
       row.predicate === 'http://dkg.io/ontology/publishedAt' ? { ...row, object: '"changed"' } : row) });
-    await expect(f.cache.acquire({ ...f.request, authorizeMissingAccessPolicy })).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
-    expect(authorizeMissingAccessPolicy).not.toHaveBeenCalled();
+    await expect(f.cache.acquire({ ...f.request, checkGraphPublic })).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
+    expect(checkGraphPublic).not.toHaveBeenCalled();
     expect(f.query.mock.calls.some(([, options]) => options?.source?.endsWith('.payload'))).toBe(false);
   });
 });
@@ -231,18 +243,18 @@ describe('legacy missing KA policy authority', () => {
 
   it('serves a verified legacy assertion cold and warm only with fresh authority at every metadata fence', async () => {
     const f = fixture(20); useLegacyMetadata(f);
-    const authorizeMissingAccessPolicy = vi.fn(async () => true), onFallback = vi.fn();
-    const request = { ...f, authorizeMissingAccessPolicy, onFallback };
+    const checkGraphPublic = vi.fn(async () => true), onFallback = vi.fn();
+    const request = { ...f, checkGraphPublic, onFallback };
     const cold = await f.cache.acquireEncoded(request);
     expect(cold!.wholePayloadExports).toBe(1);
-    expect(authorizeMissingAccessPolicy).toHaveBeenCalledTimes(2);
+    expect(checkGraphPublic).toHaveBeenCalledTimes(2);
     await cold!.assertCurrent(); cold!.release();
-    expect(authorizeMissingAccessPolicy).toHaveBeenCalledTimes(3);
+    expect(checkGraphPublic).toHaveBeenCalledTimes(3);
     const warm = await f.cache.acquireEncoded(request);
     expect(warm!.wholePayloadExports).toBe(0);
     expect(warm!.body).toEqual(cold!.body);
     await warm!.assertCurrent(); warm!.release();
-    expect(authorizeMissingAccessPolicy).toHaveBeenCalledTimes(5);
+    expect(checkGraphPublic).toHaveBeenCalledTimes(5);
     expect(f.reads.filter(read => read.options?.source?.endsWith('.payload'))).toHaveLength(1);
     expect(f.cache.stats().encodedCacheEntries).toBe(1);
     expect(onFallback).not.toHaveBeenCalled();
@@ -254,15 +266,15 @@ describe('legacy missing KA policy authority', () => {
   it.each(['false', 'throw', 'cancel'] as const)('does not grant legacy access when authority returns %s', async failure => {
     const f = fixture(1); useLegacyMetadata(f);
     const controller = new AbortController(), denied = new Error('Authority read failed');
-    const authorizeMissingAccessPolicy = vi.fn(async () => {
+    const checkGraphPublic = vi.fn(async () => {
       if (failure === 'throw') throw denied;
       if (failure === 'cancel') { controller.abort(denied); return true; }
       return false;
     });
-    const result = f.cache.acquireEncoded({ ...f, signal: controller.signal, authorizeMissingAccessPolicy });
+    const result = f.cache.acquireEncoded({ ...f, signal: controller.signal, checkGraphPublic });
     if (failure === 'false') expect(await result).toBeNull();
     else await expect(result).rejects.toBe(denied);
-    expect(authorizeMissingAccessPolicy).toHaveBeenCalledOnce();
+    expect(checkGraphPublic).toHaveBeenCalledOnce();
     expect(f.reads.some(read => read.options?.source?.endsWith('.payload'))).toBe(false);
     expect(f.budget.stats().snapshots).toBe(0);
   });
@@ -273,9 +285,9 @@ describe('legacy missing KA policy authority', () => {
     if (policy === 'duplicate-public') f.meta.push({ ...publicQuad });
     else if (policy === 'public-and-private') f.meta.push({ ...publicQuad, object: '"private"' });
     else publicQuad.object = JSON.stringify(policy);
-    const authorizeMissingAccessPolicy = vi.fn(async () => true);
-    expect(await f.cache.acquireEncoded({ ...f, authorizeMissingAccessPolicy })).toBeNull();
-    expect(authorizeMissingAccessPolicy).not.toHaveBeenCalled();
+    const checkGraphPublic = vi.fn(async () => true);
+    expect(await f.cache.acquireEncoded({ ...f, checkGraphPublic })).toBeNull();
+    expect(checkGraphPublic).not.toHaveBeenCalled();
     expect(f.reads.some(read => read.options?.source?.endsWith('.payload'))).toBe(false);
   });
 
@@ -283,21 +295,21 @@ describe('legacy missing KA policy authority', () => {
     const f = fixture(1); useLegacyMetadata(f);
     f.meta.find(quad => quad.predicate === 'http://dkg.io/ontology/privateTripleCount')!.object = '"1"';
     f.meta.push({ ...f.meta[0]!, predicate: 'http://dkg.io/ontology/privateMerkleRoot', object: `"0x${'11'.repeat(32)}"` });
-    const authorizeMissingAccessPolicy = vi.fn(async () => true);
-    expect(await f.cache.acquireEncoded({ ...f, authorizeMissingAccessPolicy })).toBeNull();
-    expect(authorizeMissingAccessPolicy).not.toHaveBeenCalled();
+    const checkGraphPublic = vi.fn(async () => true);
+    expect(await f.cache.acquireEncoded({ ...f, checkGraphPublic })).toBeNull();
+    expect(checkGraphPublic).not.toHaveBeenCalled();
     expect(f.reads.some(read => read.options?.source?.endsWith('.payload'))).toBe(false);
   });
 
   it.each(['cold', 'warm'] as const)('rejects %s completion when fresh CG authority becomes private', async mode => {
     const f = fixture(20); useLegacyMetadata(f);
-    const authorizeMissingAccessPolicy = vi.fn(async () => true);
-    const request = { ...f, authorizeMissingAccessPolicy };
+    const checkGraphPublic = vi.fn(async () => true);
+    const request = { ...f, checkGraphPublic };
     if (mode === 'warm') {
       const cold = await f.cache.acquireEncoded(request); await cold!.assertCurrent(); cold!.release();
     }
     const lease = await f.cache.acquireEncoded(request);
-    authorizeMissingAccessPolicy.mockResolvedValue(false);
+    checkGraphPublic.mockResolvedValue(false);
     try { await expect(lease!.assertCurrent()).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' }); }
     finally { lease!.release(); }
     expect(f.cache.stats().encodedCacheEntries).toBe(mode === 'warm' ? 1 : 0);
@@ -306,18 +318,18 @@ describe('legacy missing KA policy authority', () => {
 
   it('checks the complete metadata identity before considering a legacy authority grant', async () => {
     const f = fixture(20); useLegacyMetadata(f);
-    const authorizeMissingAccessPolicy = vi.fn(async () => true), request = { ...f, authorizeMissingAccessPolicy };
+    const checkGraphPublic = vi.fn(async () => true), request = { ...f, checkGraphPublic };
     const cold = await f.cache.acquireEncoded(request); await cold!.assertCurrent(); cold!.release();
-    const calls = authorizeMissingAccessPolicy.mock.calls.length;
+    const calls = checkGraphPublic.mock.calls.length;
     f.meta.push({ ...f.meta[0]!, predicate: 'urn:changed-immutable-metadata', object: '"changed"' });
     await expect(f.cache.acquire({ ...request, expectedIdentity: cold!.identity })).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_CHANGED' });
-    expect(authorizeMissingAccessPolicy).toHaveBeenCalledTimes(calls);
+    expect(checkGraphPublic).toHaveBeenCalledTimes(calls);
     expect(f.cache.stats().encodedCacheHits).toBe(0);
   });
 
   it('still rejects a corrupt body despite a successful legacy authority grant', async () => {
     const f = fixture(20); useLegacyMetadata(f); f.payload[0]!.object = '"corrupted"';
-    await expect(f.cache.acquireEncoded({ ...f, authorizeMissingAccessPolicy: async () => true })).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_INVALID' });
+    await expect(f.cache.acquireEncoded({ ...f, checkGraphPublic: async () => true })).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_INVALID' });
     expect(f.cache.stats().encodedCacheEntries).toBe(0);
     expect(f.budget.stats().snapshots).toBe(0);
   });
@@ -508,10 +520,10 @@ describe('bounded exact asset export ownership', () => {
   });
 
   it('keeps malformed cold metadata an integrity error before any authority grant or payload read', async () => {
-    const f = fixture(20), authorizeMissingAccessPolicy = vi.fn(async () => true);
+    const f = fixture(20), checkGraphPublic = vi.fn(async () => true);
     f.query.mockResolvedValue({ type: 'bindings', bindings: [{ predicate: 'urn:missing-object' }] });
-    await expect(f.cache.acquire({ ...f, authorizeMissingAccessPolicy })).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_INVALID' });
-    expect(authorizeMissingAccessPolicy).not.toHaveBeenCalled();
+    await expect(f.cache.acquire({ ...f, checkGraphPublic })).rejects.toMatchObject({ code: 'SYNC_EXACT_EXPORT_INVALID' });
+    expect(checkGraphPublic).not.toHaveBeenCalled();
     expect(f.query).toHaveBeenCalledOnce();
     expect(f.budget.stats().snapshots).toBe(0);
   });
