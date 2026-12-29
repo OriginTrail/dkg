@@ -187,6 +187,10 @@ export class OnDemandAgentsPhonebookFetcher {
   #nextEligibleAt = 0;
   /** Lower-cased wallets whose key the last fetch looked for. */
   #keysLookedFor: ReadonlySet<string> = new Set();
+  /** Lower-cased wallets whose key a complete phonebook lacked, until a fetch brings it. */
+  readonly #missingKeys = new Map<string, true>();
+  /** Peers that had their turn in a fetch, whatever came of it, the latest last. */
+  readonly #turns = new Map<string, true>();
   /** From when one fetch may start within the cooldown for another key; Infinity once it was used. */
   #newKeyEligibleAt = Infinity;
   /** Partial fetches in a row; any other outcome resets it. */
@@ -429,13 +433,26 @@ export class OnDemandAgentsPhonebookFetcher {
     return [...wallets].filter(([, needs]) => needs.has('key')).map(([wallet]) => wallet);
   }
 
+  /**
+   * The peers to ask, Cores first, in connection order. For a key that stays
+   * missing, the Core whose turn was longest ago, or never came, is first.
+   */
+  #candidates(): AgentsPhonebookCandidatePeer[] {
+    const peers = [...orderCoresFirst(this.#deps.listConnectedPeers(), (peer) => peer.core)];
+    if (this.#keysOf(this.#wantedWallets).some((wallet) => this.#missingKeys.has(wallet))) {
+      const turns = [...this.#turns.keys()];
+      const rank = (peer: AgentsPhonebookCandidatePeer) => (peer.core ? turns.indexOf(peer.peerId) : turns.length);
+      peers.sort((a, b) => rank(a) - rank(b));
+    }
+    return peers.slice(0, this.#maxCandidates);
+  }
+
   async #fetch(forNewKey: boolean): Promise<void> {
     const lifetime = this.#lifetime.signal;
     const startedAt = this.#now();
     const trigger = this.#wants.values().next().value
       ?? (this.#wantedWallets.size > 0 ? 'share-recipient' : 'vm-reconcile');
-    const candidates = orderCoresFirst(this.#deps.listConnectedPeers(), (peer) => peer.core)
-      .slice(0, this.#maxCandidates);
+    const candidates = this.#candidates();
 
     const budget = new AbortController();
     const abortBudget = () => budget.abort(lifetime.reason);
@@ -464,6 +481,7 @@ export class OnDemandAgentsPhonebookFetcher {
           ready = false;
         }
         if (budget.signal.aborted) break;
+        setBounded(this.#turns, peerId, true, this.#maxStateEntries);
         if (!ready) continue;
         const remainingMs = startedAt + this.#budgetMs - this.#now();
         if (remainingMs <= 0) break;
@@ -498,10 +516,12 @@ export class OnDemandAgentsPhonebookFetcher {
         // would send the same rows. An empty or near-empty "complete" answer
         // is not. Only a profile that is new, or that a Core is missing, can
         // differ: a share waits for a wanted key, so the next Core is asked for
-        // it. Also stop once every wanted curator is in.
+        // it, but only in the first look. A key that stays missing may exist
+        // nowhere: each later look asks one Core. Also stop once every wanted
+        // curator is in.
         if (budget.signal.aborted) break;
         const missingWallets = await this.#unresolvedWallets(budget.signal);
-        if (networkPhonebook && this.#keysOf(missingWallets).length === 0) break;
+        if (networkPhonebook && this.#keysOf(missingWallets).every((wallet) => this.#missingKeys.has(wallet))) break;
         if (
           (await this.#unresolvedWants(budget.signal)).length === 0
           && missingWallets.size === 0
@@ -542,6 +562,10 @@ export class OnDemandAgentsPhonebookFetcher {
     const resolved = wanted.filter((contextGraphId) => !unresolved.has(contextGraphId));
     const now = this.#now();
     this.#keysLookedFor = new Set(this.#keysOf(wantedWallets));
+    for (const wallet of this.#keysLookedFor) {
+      if (unresolvedWallets.get(wallet)?.has('key') !== true) this.#missingKeys.delete(wallet);
+      else if (networkPhonebook) setBounded(this.#missingKeys, wallet, true, this.#maxStateEntries);
+    }
     this.#newKeyEligibleAt = forNewKey ? Infinity : now + AGENTS_PHONEBOOK_NEW_KEY_SPACING_MS;
     // `empty`: peers answered but served no rows (a just-started or lean Core);
     // like `failed`, it keeps the short cooldown so another peer is asked soon.

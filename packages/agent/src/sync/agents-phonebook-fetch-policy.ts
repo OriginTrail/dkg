@@ -58,6 +58,8 @@ export function resolveOnDemandAgentsPhonebookFetch(
  * meaningfully stale; this caps the worst case at two fetches per hour per
  * node, after the first partial one, and at four when each of them is followed
  * by one for another member's key ({@link AGENTS_PHONEBOOK_NEW_KEY_SPACING_MS}).
+ * A fetch is one full phonebook, or up to {@link AGENTS_PHONEBOOK_FETCH_MAX_PEERS}
+ * in the first look for a key that the Cores do not have.
  */
 export const AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS = 30 * 60_000;
 /**

@@ -1343,6 +1343,69 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets (#2849)', () => {
       expect(h.fetcher.keySearchUnfinished([MEMBER_2])).toBe(false);
     });
 
+    it('asks one Core in each later look for a key that stays missing, the one asked longest ago', async () => {
+      const h = withCores({});
+      const D = CORES[3]!.peerId;
+      const look = async (wallet: string) => {
+        const before = h.syncCalls.length;
+        await h.fetcher.ensureWallets([wallet]);
+        return asked(h).slice(before);
+      };
+      expect(await look(MEMBER)).toEqual([CORE_A, CORE_B, CORE_C]);
+      for (const next of [D, CORE_A, CORE_B, CORE_C, D]) {
+        h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+        expect(await look(MEMBER)).toEqual([next]);
+      }
+    });
+
+    it.each([['one such member', [MEMBER], 2], ['two such members in turn', [MEMBER, MEMBER_2], 4]])(
+      'keeps the hourly number of downloads low for keys that exist nowhere: %s', async (_name, members, most) => {
+        const h = withCores({});
+        const perHour: number[] = [];
+        for (let hour = 0; hour < 4; hour += 1) {
+          const before = h.syncCalls.length;
+          // A share every minute.
+          for (let minute = 0; minute < 60; minute += 1, h.advance(60_000)) {
+            await h.fetcher.ensureWallets([members[minute % members.length]!]);
+          }
+          perHour.push(h.syncCalls.length - before);
+        }
+        // The first hour has the first look for each of them, at three Cores.
+        expect(perHour[0]).toBeLessThanOrEqual(most + 2 * members.length);
+        for (const downloads of perHour.slice(1)) expect(downloads).toBeLessThanOrEqual(most);
+      });
+
+    it('goes on to other Cores in the next look when those whose turn it was gave no complete phonebook', async () => {
+      const [good, slow] = [['Core1', 'Core2', 'Core3'], ['Core4', 'Core5', 'Core6']];
+      const h = createHarness({
+        peers: [...good, ...slow].map((peerId) => ({ peerId, core: true })),
+        sync: async (peerId) => ({ ...complete(75_141), complete: good.includes(peerId) }),
+      });
+      await h.fetcher.ensureWallets([MEMBER]);
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+      await h.fetcher.ensureWallets([MEMBER]);
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+      await h.fetcher.ensureWallets([MEMBER]);
+      expect(h.syncCalls.map((call) => call.peerId)).toEqual([...good, ...slow, 'Core1']);
+    });
+
+    it('gives a new key its three Cores next to one that stays missing, and starts anew once a key was found', async () => {
+      const h = withCores({});
+      await h.fetcher.ensureWallets([MEMBER]);
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+      await h.fetcher.ensureWallets([MEMBER, MEMBER_2]);
+      expect(h.syncCalls).toHaveLength(6);
+
+      // The next look brings the first member's key. When that is gone again, it counts as new.
+      vi.mocked(h.deps.syncAgentsFromPeer).mockImplementationOnce(async () => { h.recipientKeys.add(member); return complete(75_141); });
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+      expect([...(await h.fetcher.ensureWallets([MEMBER]))]).toEqual([member]);
+      h.recipientKeys.clear();
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+      await h.fetcher.ensureWallets([MEMBER]);
+      expect(h.syncCalls).toHaveLength(9);
+    });
+
     it('allows one such fetch per cooldown', async () => {
       const h = withCores({ [CORE_A]: [MEMBER, MEMBER_2, MEMBER_3, MEMBER_4] });
       await h.fetcher.ensureWallets([MEMBER]);
