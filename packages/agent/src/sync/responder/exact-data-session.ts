@@ -21,6 +21,7 @@ import {
   type ExactGraphSnapshotLimits,
 } from './exact-graph-reader.js';
 import { createSessionPlanGetter, readResponderRowsPage, type RowListCache } from './responder-row-page.js';
+import { readBySessionPlan } from './changed-plan.js';
 import { exactAssetFilterKey } from '../exact-assets.js';
 import { ownsStoredGraph } from '../owned-graphs.js';
 import {
@@ -140,17 +141,18 @@ export async function readExactDataSessionPage(params: ExactDataPageParams): Pro
     signal => loadExactDataSession(params, cache, limits, Boolean(memo && key), signal),
     'Sync session exact-graph plan expired before page completion', params.refreshGeneration, isCurrentSession);
   if (!cache) {
-    return (await getSession(params.offset, params.signal)).read(
+    return readBySessionPlan(params.store, getSession, params.offset, params.signal, session => session.read(
       params.offset, params.limit, params.maxPageBytes, params.signal,
-    );
+    ));
   }
   // Snapshot fallback calls the same retained owner and cannot rebuild against
   // a moved manifest or reinterpret an already-returned byte-page offset.
   return { rows: await readResponderRowsPage(
     { ...cache, expiredMessage: cache.expiredMessage ?? 'Durable data sync session snapshot expired before page completion' },
-    async (offset, limit, signal) => (await (await getSession(offset, signal)).read(offset, limit, params.maxPageBytes, signal)).rows,
+    async (offset, limit, signal) => (await readBySessionPlan(params.store, getSession, offset, signal,
+      session => session.read(offset, limit, params.maxPageBytes, signal))).rows,
     params.offset, params.limit, params.signal,
-    { loadSnapshot: async () => (await getSession(0, undefined)).snapshot(cache) },
+    { loadSnapshot: () => readBySessionPlan(params.store, getSession, 0, undefined, session => session.snapshot(cache)) },
   ) };
 }
 

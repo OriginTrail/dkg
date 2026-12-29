@@ -35,6 +35,7 @@ import {
   serializeResponderRows,
   SyncRowSnapshotLimitError,
 } from './graph-plan.js';
+import { observeChangedPlans } from './changed-plan.js';
 import { exactAssetFilterKey } from '../exact-assets.js';
 import { observeExactBatch } from '../exact-batch-observation.js';
 import {
@@ -441,13 +442,12 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     parseSyncRequest,
     authorizeSyncRequest,
     keepsContextGraphId, keptIdsInside,
-    shouldWithholdDurableMeta,
-    servingWithheld,
-    logWarn,
-    logDebug,
+    shouldWithholdDurableMeta, servingWithheld,
+    logWarn, logDebug,
     snapshotBudget,
     contextGraphPriorities,
   } = params;
+  observeChangedPlans(store, (message) => (params.logInfo ?? logDebug)(createOperationContext('sync'), message));
   const graphListMemo = createResponderGraphListMemo(store);
   const responderSnapshotBudget = createSyncResponderSnapshotBudget(snapshotBudget ?? {
     maxRows: SYNC_RESPONDER_GLOBAL_SNAPSHOT_ROW_LIMIT,

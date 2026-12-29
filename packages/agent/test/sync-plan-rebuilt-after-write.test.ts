@@ -1,0 +1,305 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
+} from '@origintrail-official/dkg-core';
+import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
+import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
+import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
+import { didSyncPeerRespond, isSyncBackoffWorthyError } from '../src/sync/error-tags.js';
+import { fetchSyncPages } from '../src/sync/requester/page-fetch.js';
+import { recordSharedMemorySyncError } from '../src/sync/requester/shared-memory-error-accounting.js';
+import { emptySharedMemorySyncResult } from '../src/sync/shared-memory-diagnostics.js';
+import { PLAN_REBUILDS_PER_READ } from '../src/sync/responder/changed-plan.js';
+import { DKG_NS, linesFromNquads, registerTestSyncHandler, workspaceOpQuads } from './_helpers/sync-responder.js';
+
+const row = (graph: string, name: string): Quad => ({
+  graph, subject: `urn:row:${name}`, predicate: 'urn:value', object: `"${name}"`,
+});
+
+/** Runs `write` right after each of the serving node's reads named `source`, `times` times at most. */
+function writeAfter(store: OxigraphStore, source: string, write: (n: number) => Promise<void>, times = 1) {
+  const asked: string[] = [];
+  let writes = 0;
+  const observe = async <T>(result: Promise<T>, name: string | undefined): Promise<T> => {
+    const value = await result;
+    if (name?.startsWith('sync.responder.')) asked.push(name.slice('sync.responder.'.length));
+    if (writes < times && name === `sync.responder.${source}`) { writes += 1; await write(writes); }
+    return value;
+  };
+  const query = store.query.bind(store), count = store.countQuads.bind(store);
+  vi.spyOn(store, 'query').mockImplementation((sparql, options) => observe(query(sparql, options), options?.source));
+  vi.spyOn(store, 'countQuads').mockImplementation((graph, options?: { source?: string }) =>
+    observe(count(graph), options?.source));
+  return { asked, stop: () => { times = 0; } };
+}
+
+const CG = 'plan-after-write';
+const durable = { contextGraphId: CG, includeSharedMemory: false, phase: 'data', limit: 500, syncSessionId: 'one' } as const;
+
+function asset(index: number, rows: number): { count: Quad; graph: string; meta: Quad[]; payload: Quad[] } {
+  const ual = `did:dkg:hardhat:31337/0x00000000000000000000000000000000000000ab/${index}`;
+  const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1));
+  const payload = Array.from({ length: rows }, (_, i) => row(graph, `${index}-${i}`));
+  const meta = generateGraphKnowledgeAssetMetadata({
+    ual, contextGraphId: CG, assertionGraph: graph, assertionVersion: '1',
+    merkleRoot: computeFlatKCRootV10(payload, []), publisherPeerId: 'publisher', accessPolicy: 'public',
+    timestamp: new Date(0), publicTripleCount: rows, privateTripleCount: 0,
+  }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
+    txHash: `0x${'11'.repeat(32)}`, batchId: BigInt(index), blockNumber: 1, blockTimestamp: 0,
+    publisherAddress: '0x00000000000000000000000000000000000000ab', chainId: '31337',
+  } } });
+  return { count: meta.find(quad => quad.predicate === `${DKG_NS}publicTripleCount`)!, graph, meta, payload };
+}
+
+const SWM_META = `did:dkg:context-graph:${CG}/_shared_memory_meta`;
+const PLAIN = `did:dkg:context-graph:${CG}`;
+const HOUR = 60 * 60_000;
+const share = (id: string) => workspaceOpQuads(CG, id, `urn:root:${id}`, SWM_META, new Date().toISOString());
+
+/** The ways a graph's rows are planned: counted, taken from the asset's description, counted per subject. */
+const lanes = [{
+  name: 'a graph of its own such as `agents`', planned: 'countExactGraphRows',
+  request: { ...durable, offset: 0 },
+  items: () => ['1', '2', '3'].map(name => [row(PLAIN, name)]),
+  grown: (n: number) => ({ add: [row(PLAIN, `more-${n}`)], remove: [] as Quad[] }),
+  another: (n: number) => [row(PLAIN, `another-${n}`)],
+}, {
+  name: 'the published assets of a context graph', planned: 'readGraphScopedVmManifest',
+  request: { ...durable, offset: 0 },
+  items: () => [1, 2, 3].map(index => { const { meta, payload } = asset(index, 3); return [...payload, ...meta]; }),
+  grown: (n: number) => {
+    const { count, graph } = asset(1, 3);
+    const counted = (rows: number) => ({ ...count, object: count.object.replace(/\d+/, String(rows)) });
+    return { add: [row(graph, `more-${n}`), counted(3 + n)], remove: [counted(2 + n)] };
+  },
+  another: (n: number) => { const { meta, payload } = asset(10 + n, 3); return [...payload, ...meta]; },
+}, {
+  name: 'the shared-memory metadata of a context graph', planned: 'countFreshSwmMetaSubjectRows',
+  request: { ...durable, includeSharedMemory: true, phase: 'meta', offset: 0 },
+  items: () => ['1', '2', '3'].map(share),
+  grown: (n: number) => ({
+    add: [{ graph: SWM_META, subject: share('1')[0]!.subject, predicate: `${DKG_NS}note${n}`, object: '"later"' }],
+    remove: [] as Quad[],
+  }),
+  another: (n: number) => share(`another-${n}`),
+}] as const;
+
+const isServed = (quad: Quad) => !quad.graph.endsWith(`${CG}/_meta`);
+
+async function openLane(lane: typeof lanes[number]) {
+  const store = new OxigraphStore();
+  const items = lane.items();
+  await store.insert(items.flat());
+  const log: string[] = [];
+  const peer = registerTestSyncHandler(store, {
+    sharedMemoryTtlMs: HOUR, logDebug: (_ctx, message) => { log.push(message); },
+  });
+  return {
+    store, items, log,
+    rows: async () => linesFromNquads(await peer.invoke({ ...lane.request })).length,
+    held: async () => {
+      const graphs = new Set((await store.listGraphs()).filter(graph => !graph.endsWith(`${CG}/_meta`)));
+      let rows = 0;
+      for (const graph of graphs) rows += await OxigraphStore.prototype.countQuads.call(store, graph);
+      return rows;
+    },
+  };
+}
+
+describe.each(lanes)('$name, written to between the count and the read of its rows', (lane) => {
+  it.each([['once', 1], ['twice in a row', 2]])('is served whole when rows are added %s', async (_, times) => {
+    const { store, rows, held } = await openLane(lane);
+    writeAfter(store, lane.planned, async n => {
+      const { add, remove } = lane.grown(n);
+      await store.insert(add); if (remove.length) await store.delete(remove);
+    }, times);
+    try {
+      const served = await rows();
+      expect(served).toBe(await held());
+      expect(await rows()).toBe(served);
+    } finally { await store.close(); }
+  });
+
+  it.each([['once', 1], ['twice in a row', 2]])('is served without the rows that were removed %s', async (_, times) => {
+    const { store, items, rows, held } = await openLane(lane);
+    const all = items.flat().filter(isServed).length;
+    writeAfter(store, lane.planned, n => store.delete(items[n - 1]!), times);
+    try {
+      const served = await rows();
+      expect(served).toBe(await held());
+      expect(served).toBeLessThan(all);
+    } finally { await store.close(); }
+  });
+
+  it('is served while something new is added to it all the time', async () => {
+    const { store, items, rows } = await openLane(lane);
+    writeAfter(store, lane.planned, n => store.insert(lane.another(n)), Infinity);
+    try {
+      expect(await rows()).toBeGreaterThanOrEqual(items.flat().filter(isServed).length);
+    } finally { await store.close(); }
+  });
+
+  it('names the graph, both numbers and the outcome in one line of the log', async () => {
+    const { store, items, log, rows } = await openLane(lane);
+    writeAfter(store, lane.planned, () => store.delete(items[0]!));
+    try {
+      await rows();
+      const lines = log.filter(line => line.includes('plan changed'));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/^Sync responder plan changed graph=did:dkg:\S+ expected=\d+ found=\d+ outcome=served-with-new-plan$/);
+    } finally { await store.close(); }
+  });
+});
+
+describe.each(lanes.slice(1))('$name, of which one part changes at every count', (lane) => {
+  it('is never served in part, costs a bounded number of plans per request, and is whole on the next pull after', async () => {
+    const { store, log, rows, held } = await openLane(lane);
+    const { asked, stop } = writeAfter(store, lane.planned, async n => {
+      const { add, remove } = lane.grown(n);
+      await store.insert(add); if (remove.length) await store.delete(remove);
+    }, Infinity);
+    try {
+      for (let pull = 1; pull <= 2; pull += 1) {
+        await expect(rows()).rejects.toThrow('plan changed while reading');
+        expect(asked.filter(name => name === lane.planned)).toHaveLength(pull * (1 + PLAN_REBUILDS_PER_READ));
+      }
+      expect(log.filter(line => line.includes('outcome=refused-still-changing'))).toHaveLength(2);
+      stop();
+      expect(await rows()).toBe(await held());
+    } finally { await store.close(); }
+  });
+});
+
+describe('a graph that is written to between the count and the read of its rows', () => {
+  it('does not hold back the shared memory of a context graph', async () => {
+    const store = new OxigraphStore();
+    const graph = `did:dkg:context-graph:${CG}/_shared_memory`;
+    await store.insert([row(graph, 'a')]);
+    writeAfter(store, 'countExactGraphRows', () => store.insert([row(graph, 'b')]));
+    const peer = registerTestSyncHandler(store, { sharedMemoryTtlMs: 0 });
+    try {
+      expect(linesFromNquads(await peer.invoke({ ...durable, includeSharedMemory: true, offset: 0 }))).toHaveLength(2);
+    } finally { await store.close(); }
+  });
+
+  it('ends the session of a peer that has pages of the older plan, which then starts over', async () => {
+    const store = new OxigraphStore();
+    const graph = `did:dkg:context-graph:${CG}`;
+    await store.insert(['a', 'b', 'c', 'd'].map(name => row(graph, name)));
+    const peer = registerTestSyncHandler(store, {
+      snapshotBudget: { maxRows: 100, maxBytesEstimate: 1_000_000, maxSnapshotRows: 1, maxSnapshotBytesEstimate: 1_000_000 },
+    });
+    const page = async (offset: number) =>
+      linesFromNquads(await peer.invoke({ ...durable, limit: 2, offset } satisfies SyncRequestEnvelope));
+    try {
+      expect(await page(0)).toHaveLength(2);
+      await store.insert([row(graph, 'e')]);
+      await expect(page(2)).rejects.toThrow('plan changed while paging');
+      await expect(page(2)).rejects.toThrow(/sync session.*expired/i);
+      expect([...await page(0), ...await page(2), ...await page(4)]).toHaveLength(5);
+      expect(await page(5)).toEqual([]);
+    } finally { await store.close(); }
+  });
+});
+
+describe('what a plan costs', () => {
+  it('counts and reads a graph once when nothing is written meanwhile', async () => {
+    const store = new OxigraphStore();
+    await store.insert([row(`did:dkg:context-graph:${CG}`, 'a')]);
+    const { asked } = writeAfter(store, 'none', async () => {});
+    const peer = registerTestSyncHandler(store);
+    try {
+      expect(linesFromNquads(await peer.invoke({ ...durable, offset: 0 }))).toHaveLength(1);
+      expect(await peer.invoke({ ...durable, offset: 1 })).toBe('');
+      expect(asked.filter(name => /count|readExactGraph/.test(name))).toEqual(['countExactGraphRows', 'readExactGraphSnapshot']);
+      expect(asked.filter(name => name === 'readGraphScopedVmManifest')).toHaveLength(1);
+    } finally { await store.close(); }
+  });
+
+  it('is not paid again for every retry of an asset whose rows are incomplete', async () => {
+    const store = new OxigraphStore();
+    const short = asset(1, 3);
+    await store.insert([...short.meta, ...short.payload.slice(1)]);
+    const { asked } = writeAfter(store, 'none', async () => {});
+    const peer = registerTestSyncHandler(store);
+    const manifests = () => asked.filter(name => name === 'readGraphScopedVmManifest').length;
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await expect(peer.invoke({ ...durable, offset: 0 })).rejects.toThrow('expected 3 rows, found 2');
+      }
+      expect(manifests()).toBe(2);
+      // Once its rows are complete, the same session gets the asset.
+      await store.insert([short.payload[0]!]);
+      expect(linesFromNquads(await peer.invoke({ ...durable, offset: 0 }))).toHaveLength(3);
+    } finally { clock.mockRestore(); await store.close(); }
+  });
+});
+
+describe('a node that asks a peer which keeps the plan of a session', () => {
+  const answers = [
+    'Sync exact-graph plan changed while reading did:dkg:context-graph:closed-beta: expected 26 rows, found 27',
+    'Shared-memory meta sync plan changed while reading urn:g: expected 5 rows for subject urn:s, found 0',
+  ];
+
+  function askingNode(answer: (session: string, sessions: readonly string[]) => string | undefined, attempts: number) {
+    const requests: Array<{ session: string; limit: number }> = [];
+    const checkpointStore = new MemorySyncCheckpointStore();
+    const pull = () => fetchSyncPages({
+      ctx: { kind: 'system', id: 'plan', startedAt: Date.now() } as never,
+      remotePeerId: 'older-peer', contextGraphId: CG, includeSharedMemory: false, phase: 'data',
+      graphUri: 'urn:g', deadline: Date.now() + 20_000, syncPageTimeoutMs: 5_000, syncRouterAttempts: 1,
+      syncPageRetryAttempts: attempts, syncPageSize: 8192, syncDeniedResponse: '#DENIED', debugSyncProgress: false,
+      protocolSync: '/test/sync', checkpointStore, forceFreshSession: false,
+      buildSyncRequest: async (_cg, offset, limit, _swm, _peer, _phase, _ref, _batch, session) => {
+        requests.push({ session: session!, limit });
+        return new TextEncoder().encode(JSON.stringify({ offset, session }));
+      },
+      send: async (_peer, _protocol, bytes) => {
+        const { offset, session } = JSON.parse(new TextDecoder().decode(bytes));
+        const refusal = answer(session, [...new Set(requests.map(request => request.session))]);
+        if (refusal) throw new Error(refusal);
+        return new TextEncoder().encode(offset === 0 ? 'urn:a' : '');
+      },
+      parseAndFilter: async text => ({ quads: text ? [row('urn:g', 'a')] : [], totalQuads: text ? 1 : 0 }),
+      logWarn: () => {}, logInfo: () => {}, logDebug: () => {},
+    });
+    return { pull, requests };
+  }
+
+  it.each(answers)('gets the rows with a new session in the same pull (%s)', async (answer) => {
+    const { pull, requests } = askingNode((session, sessions) => session === sessions[0] ? answer : undefined, 3);
+    expect(await pull()).toMatchObject({ completed: true, nextOffset: 1 });
+    expect(requests[1]!.session).not.toBe(requests[0]!.session);
+    // The answer says nothing about how large a page may be.
+    expect(requests[1]!.limit).toBe(requests[0]!.limit);
+  });
+
+  it('asks a second time under one new session only while the difference stays the same', async () => {
+    const { pull, requests } = askingNode(() => answers[0], 3);
+    await expect(pull()).rejects.toThrow('plan changed');
+    expect(requests).toHaveLength(3);
+    expect(new Set(requests.map(request => request.session)).size).toBe(2);
+  }, 20_000);
+
+  it.each(answers)('starts its next pull with a session of its own (%s)', async (answer) => {
+    const { pull, requests } = askingNode((session, sessions) => session === sessions[0] ? answer : undefined, 1);
+    await expect(pull()).rejects.toThrow(answer);
+    expect(await pull()).toMatchObject({ completed: true, nextOffset: 1 });
+    expect(requests[1]!.session).not.toBe(requests[0]!.session);
+  });
+
+  it.each(answers)('counts the graph as not received and does not pause the peer (%s)', async (answer) => {
+    const { pull } = askingNode(() => answer, 1);
+    const error = await pull().then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(Error);
+    expect(didSyncPeerRespond(error)).toBe(true);
+    expect(isSyncBackoffWorthyError(error)).toBe(false);
+    const round = emptySharedMemorySyncResult();
+    expect(recordSharedMemorySyncError(round, error)).toBe(false);
+    expect(round).toMatchObject({ failedPhases: 1, failedPeers: 0 });
+    expect(round.backoffWorthyFailures ?? 0).toBe(0);
+  });
+});

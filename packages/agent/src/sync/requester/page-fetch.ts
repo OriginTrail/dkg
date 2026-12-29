@@ -12,13 +12,11 @@ import {
 } from '../work-admission.js';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
-import {
-  sendSyncRequest,
-  type SingleUseSyncSender,
-} from '../../p2p/sync-transport.js';
+import { sendSyncRequest, type SingleUseSyncSender } from '../../p2p/sync-transport.js';
 import {
   isKnownRetryableSyncTransportInterruption,
   isSyncBackoffWorthyError,
+  isSyncResponderPlanChangedError,
   isSyncTransportFailure,
   isSyncValidationRejection,
   toSyncFailedAfterAnswerError,
@@ -37,7 +35,7 @@ import {
   type SyncCheckpointStore,
 } from '../checkpoint/state.js';
 import {
-  resolveManifestResumePlan, resolveFailedPageSession,
+  resolveManifestResumePlan, resolveFailedPageSession, newSessionOnRetry,
   resolveResponderSessionLossCleanup,
 } from './manifest-resume-policy.js';
 import {
@@ -567,7 +565,7 @@ function shouldReducePageSize(error: unknown): boolean {
   // Request construction can fail before a byte leaves this node (wallet,
   // chain RPC, signing). Only a send failure or an explicit responder-capacity
   // rejection is evidence that a smaller page could help.
-  return isSyncTransportFailure(error) || (
+  return (isSyncTransportFailure(error) && !isSyncResponderPlanChangedError(error)) || (
     isSyncValidationRejection(error) && isSyncBackoffWorthyError(error)
   );
 }
@@ -856,6 +854,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
     : send;
 
+  const needsNewSession = newSessionOnRetry(isSyncResponderSessionInvalidError);
   // The checkpoint stores send-based expiry. Leave one second for dispatch.
   const probeUntil = () => responderSession && responderSession.expiresAt - 1_000;
   const requestPage = async (
@@ -1024,7 +1023,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         () => adaptivePageSizer.current(),
         (attempt, delay, err) => {
           if (isKnownRetryableSyncTransportInterruption(err)) transportInterruptions += 1;
-          if (responderSession && curOffset === 0 && isSyncResponderSessionInvalidError(err)) {
+          if (responderSession && curOffset === 0 && needsNewSession(err)) {
             responderSession.syncSessionId = createResponderSessionId(includeSharedMemory, phase);
           }
           const adjustment = adaptivePageSizer.onRetryFailure(err, signal);
@@ -1148,10 +1147,11 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
     const denied = (err as Error & { syncDenied?: boolean }).syncDenied === true;
     const held = err instanceof SyncPeerGraphHeldError || readSyncNotServableReply(err) !== null;
+    const planChanged = isSyncResponderPlanChangedError(err);
     const action = !admitted ? 'none' : resolveFailedPageSession({
       session: usesPageSession, resume: responderResumeDecision, observedPage: responsePages > 0,
       failure: err instanceof SyncPageAccumulationLimitError ? 'limit'
-        : isSyncResponderSessionInvalidError(err) ? 'invalid-token'
+        : isSyncResponderSessionInvalidError(err) || planChanged ? 'invalid-token'
         : denied ? 'denied' : held ? 'held' : 'other',
       retainable: Boolean(responderSession && !recovery),
       loss: responderSessionLossCleanup(),
@@ -1186,14 +1186,14 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       && responsePages > 0
       && allQuads.length > 0
       && signal?.aborted !== true
-      && (held || isSyncBackoffWorthyError(err))
+      && (held || planChanged || isSyncBackoffWorthyError(err))
     ) {
       logWarn(
         ctx,
         `Durable data transport interrupted after ${allQuads.length} accepted triples for "${contextGraphId}"; returning a verifiable prefix at raw offset ${offset}`,
       );
-      phaseTelemetry.finish(held ? 'local_yield' : 'timed_out', allQuads.length);
-      return prefix(held ? 'held' : 'timed-out', 0);
+      phaseTelemetry.finish(held || planChanged ? 'local_yield' : 'timed_out', allQuads.length);
+      return prefix(held || planChanged ? 'held' : 'timed-out', 0);
     }
 
     // Selected RFC-64 SWM metadata has a stricter all-or-nothing activation
@@ -1237,7 +1237,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // reached (`shared-memory-sync.ts`), and only the second may stand aside
     // from a catch-up's empty verdict. Durable phases keep the plain transport
     // tag, by which a sub-graph lookup asks a peer again.
-    if (includeSharedMemory && (responsePages > 0 || rawResumedFromOffset > 0) && isSyncTransportFailure(err)) {
+    if (planChanged || (includeSharedMemory && (responsePages > 0 || rawResumedFromOffset > 0) && isSyncTransportFailure(err))) {
       throw toSyncPeerRespondedError(err);
     }
     // A durable phase keeps that plain tag and only notes that the responder had
