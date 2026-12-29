@@ -298,10 +298,15 @@ describe('the requests of a join the node does by itself, and the decisions on t
     aMinuteLater();
     forwarded.mockClear();
     if (earlier) notice.mockImplementationOnce(async () => {}); // Sent below, once the answer has been read.
+    /** The repeated request and its answer, and what the node had on record before it got that answer. */
+    const heldUntilNotice = vi.fn();
     if (noticeFirst) {
-      vi.spyOn(messenger, 'sendReliable').mockImplementationOnce(async (...args) => {
+      vi.spyOn(messenger, 'sendReliable').mockImplementation(async (...args) => {
         const answer = await send(...args);
-        expect(await eventually(state, (current) => current?.status !== 'pending')).toMatchObject({ status: 'rejected' });
+        if (args[1] === PROTOCOL_JOIN_REQUEST) {
+          const recorded = await eventually(state, (current) => current?.status !== 'pending');
+          heldUntilNotice(decoded(args[2]), answer.delivered && decoded(answer.response), recorded);
+        }
         return answer;
       });
     }
@@ -315,6 +320,13 @@ describe('the requests of a join the node does by itself, and the decisions on t
       await notify(...notice.mock.calls[1]!);
     } else {
       expect(await answerOf(forwarded)).toEqual({ kind: 'decided', status: 'rejected' }); // The node is through with the answer.
+    }
+    if (noticeFirst) {
+      expect(heldUntilNotice.mock.calls).toEqual([[
+        expect.objectContaining({ contextGraphId, requestGeneration: first.requestGeneration }),
+        expect.objectContaining({ ok: false, rejectedGeneration: first.requestGeneration }),
+        expect.objectContaining({ status: 'rejected', requestGeneration: first.requestGeneration }),
+      ]]);
     }
     // It is told, instead of an approval of a request that the curator rejected.
     expect(await eventually(state, (current) => current?.status !== 'pending'))
