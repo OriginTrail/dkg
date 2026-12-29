@@ -1335,6 +1335,10 @@ describe('POST /api/shared-memory/catchup durable leg', () => {
         const cut = await catchup(graph('member-cut'), withMember([], { ...taken, completed: false, error: 'no answer' }), { peerId: 'private-member' });
         expect(cut.hint).toMatch(/: not all of its proven shares could be read, so ask again later\.$/);
         expect(cut.results).toMatchObject([{ peerId: 'private-member', insertedTriples: 4, swmError: 'no answer' }]);
+        const part = await catchup(graph('member-part'), withMember([], { ...taken, completed: false, notLookedAt: 7 }), { peerId: 'private-member' });
+        expect(part.hint).toMatch(/: at least 7 of its shares were not looked at, so ask again, best within ten minutes\.$/);
+        const none = await catchup(graph('member-none'), withMember([], { ...taken, notLookedAt: 2 }), { peerId: 'private-member' });
+        expect(none.hint).toMatch(/: 2 of its shares were not looked at\.$/);
       });
 
       it('gives the reason when the member could not be asked', async () => {

@@ -15,30 +15,24 @@
  * the one that is stored. What the member says beside the statements counts for nothing.
  */
 
-import { contextGraphMetaUri, contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope, type OperationContext } from '@origintrail-official/dkg-core';
-import {
-  isShareStatementOf, isWorkspaceKnowledgeAssetHeadSubject, MAX_STATEMENTS_PER_SHARE, readShareStatement, SHARE_STATEMENT_PREDICATE,
-  workspaceKnowledgeAssetHeadSubject, workspaceOperationSubject, workspacePublicQuadsDigest, type ShareStatementTerms, type SharedMemoryApplyOutcome,
-} from '@origintrail-official/dkg-publisher';
+import { contextGraphMetaUri, contextGraphSharedMemoryMetaUri, type OperationContext } from '@origintrail-official/dkg-core';
+import { isShareStatementOf, workspacePublicQuadsDigest, type ShareStatementTerms, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { createMainThreadTimeSlice } from '../../main-thread-time-slice.js';
-import { discoverSwmRecoverySubGraphNames } from '../graph-scoped-swm-recovery.js';
 import { stripMetadataLiteral } from '../metadata-literal.js';
-import { operationPublishedAtMs } from '../swm-operation-timestamp-reader.js';
 import type { SyncWorkAdmission } from '../work-admission.js';
 import type { SyncPhase } from '../auth/request-build.js';
-import type { SyncPageFetchOptions, SyncPageResult } from './page-fetch.js';
+import { MemberSharePlace } from './member-share-places.js';
+import type { MemberShareCandidate, MemberShareScope } from './member-share-walk.js';
+import { isSyncResponderSessionInvalidError, type SyncPageFetchOptions, type SyncPageResult } from './page-fetch.js';
 
 const DKG = 'http://dkg.io/ontology/';
-/** Rows of the member's records that are held at a time, and what they may take: enough for tens of thousands of shares. */
+/** Rows of the member's records that one call reads: enough for tens of thousands of shares. */
 export const MEMBER_RECORD_MAX_ROWS = 1_000_000;
-export const MEMBER_RECORD_MAX_HEAP_BYTES = 512 * 1024 * 1024;
+/** What the rows that are held at a time may take, but for the last page: some 4,000 shares. */
+export const MEMBER_RECORD_PART_HEAP_BYTES = 32 * 1024 * 1024;
 /** Shares looked up in the store with one question. */
 const LOOK_UP_BATCH = 200;
-/** Rows of one record that are read: an honest one has some twenty, and one for each peer on its list. */
-const MAX_ROWS_PER_RECORD = 2_000;
-/** Records that a head can name: the author's share, and copies of it that a node signed for. */
-const MAX_OPERATIONS_PER_HEAD = 4;
 /** Statements that don't hold cost a signature check each. After so many the other records count as unproven. */
 export const MAX_FAILED_STATEMENTS = 1_000;
 /** Contents that the member didn't give, or not as stated, before it is asked for no more. */
@@ -66,6 +60,10 @@ export interface MemberProvenSharesInput {
   readonly store: Pick<TripleStore, 'query'>;
   readonly apply: (terms: ShareStatementTerms, statement: Uint8Array, quads: readonly Quad[]) => Promise<SharedMemoryApplyOutcome>;
   readonly now?: () => number;
+  /** Where an earlier call for this peer and graph stopped. */
+  readonly place?: MemberSharePlace;
+  /** Overrides {@link MEMBER_RECORD_PART_HEAP_BYTES}. */
+  readonly partHeapBytes?: number;
 }
 
 export interface MemberProvenSharesResult {
@@ -74,80 +72,145 @@ export interface MemberProvenSharesResult {
   readonly fetchedMetaTriples: number;
   readonly fetchedDataTriples: number;
   readonly takenShares: number;
-  /** Shares of members that are not here and that no statement of their author proves. */
+  /** Shares of members that are not here and that no statement of their author proves, with those that the calls before this one met. */
   readonly withoutProof: number;
+  /** Shares of the member that were not looked at, as far as its list has been read. */
+  readonly notLookedAt: number;
   /** Whether every proven share of the member was looked at to its end. */
   readonly completed: boolean;
-  /** Why the member's content of a proven share could not be read, for the last one where it could not. */
+  /** Why the member's content of a proven share, or more of its records, could not be read, for the last time that was so. */
   readonly error?: string;
+  /** Where the next call goes on, when this one stopped before the last record. */
+  readonly place?: MemberSharePlace;
 }
 
-interface Candidate {
-  readonly metaGraph: string;
-  readonly headSubject: string;
-  readonly kaUal: string;
-  readonly version: bigint;
-  readonly records: readonly { readonly terms: ShareStatementTerms; readonly statements: readonly Uint8Array[]; readonly snapshotRef: string }[];
+/** What one call does, over all parts that it reads. */
+interface Tally {
+  insertedTriples: number;
+  fetchedDataTriples: number;
+  takenShares: number;
+  failedStatements: number;
+  failedContents: number;
+  error?: string;
 }
 
+const messageOf = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
+
+/**
+ * Reads the records from where the last call stopped, or from the first, one part after the other. The shares of a part are
+ * taken before the next part is asked for, so that they stay when that doesn't come. Rejects when nothing could be read.
+ */
 export async function takeMemberProvenShares(input: MemberProvenSharesInput): Promise<MemberProvenSharesResult> {
   const { contextGraphId } = input;
   const slice = createMainThreadTimeSlice({ sliceMs: 25, maxIterations: 64 });
-  const meta = await fetchOnce(input, 'meta', contextGraphSharedMemoryMetaUri(contextGraphId), {
-    forceFreshSession: true, maxAcceptedQuads: MEMBER_RECORD_MAX_ROWS, maxAcceptedHeapBytesEstimate: MEMBER_RECORD_MAX_HEAP_BYTES,
-  });
-  // What came before the time ran out is as good as the rest: each share is proven by itself.
-  let completed = meta.completed;
-  const offered = await notHeldYet(input, await readCandidates(input, meta.quads, slice));
-
-  let [failedStatements, withoutProof, failedContents] = [0, 0, 0];
-  let [insertedTriples, fetchedDataTriples, takenShares] = [0, 0, 0];
-  let error: string | undefined;
-  for (const candidate of offered) {
-    let proven: { terms: ShareStatementTerms; statement: Uint8Array; snapshotRef: string } | undefined;
-    for (const { terms, statements, snapshotRef } of candidate.records) {
-      for (const statement of statements) {
-        if (proven !== undefined || failedStatements >= MAX_FAILED_STATEMENTS) break;
-        if (isShareStatementOf(input.deploymentId, terms, statement)) proven = { terms, statement, snapshotRef };
-        else failedStatements += 1;
-        await slice();
+  const scope: MemberShareScope = {
+    contextGraphId, members: input.members, includeRootScope: input.includeRootScope,
+    oldest: input.ttlMs > 0 ? (input.now ?? Date.now)() - input.ttlMs : -Infinity,
+  };
+  const partBytes = input.partHeapBytes ?? MEMBER_RECORD_PART_HEAP_BYTES;
+  const tally: Tally = { insertedTriples: 0, fetchedDataTriples: 0, takenShares: 0, failedStatements: 0, failedContents: 0 };
+  let place = input.place ?? new MemberSharePlace();
+  /** The time for records alone, as for those of an ordinary sync; that for contents doesn't count. */
+  let timeLeft = Math.max(0, input.createDeadline() - Date.now());
+  let [fetchedMetaTriples, parts, lost] = [0, 0, false];
+  let goesOn = true;
+  while (await takeWaiting(input, place, tally, slice) && !place.ended && goesOn && fetchedMetaTriples < MEMBER_RECORD_MAX_ROWS) {
+    let cut = false;
+    const startedAt = Date.now();
+    let part: SyncPageResult;
+    try {
+      part = await fetchOnce(input, 'meta', contextGraphSharedMemoryMetaUri(contextGraphId), startedAt + timeLeft, {
+        forceFreshSession: place.offset === 0, requesterScope: 'member-shares', checkpointStore: place.checkpoints,
+        maxAcceptedQuads: MEMBER_RECORD_MAX_ROWS, maxAcceptedHeapBytesEstimate: 2 * MEMBER_RECORD_PART_HEAP_BYTES,
+        shouldStopAfterPage: ({ acceptedHeapBytesEstimate }) => (cut = acceptedHeapBytesEstimate >= partBytes),
+      });
+    } catch (cause) {
+      // A second failure at one place is as good as a lost session: the peer may no longer have the rows as it listed them.
+      lost = place.failed || isSyncResponderSessionInvalidError(cause);
+      if (lost && parts === 0 && place.offset > 0) {
+        place = new MemberSharePlace();
+        lost = false;
+        continue;
       }
-    }
-    if (proven === undefined) {
-      withoutProof += 1;
-      continue;
-    }
-    if (failedContents >= MAX_FAILED_CONTENTS) break;
-    if (!input.admit(input.createDeadline()).canAdmitWork()) {
-      completed = false;
+      if (place.offset === 0 && tally.takenShares === 0) throw cause;
+      place.failed = true;
+      tally.error = messageOf(cause);
       break;
     }
-    let content: readonly Quad[];
-    try {
-      content = await fetchContent(input, proven.terms, proven.snapshotRef);
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : String(cause);
-      completed = false;
-      failedContents += 1;
-      continue;
-    }
-    fetchedDataTriples += content.length;
-    const outcome = await input.apply(proven.terms, proven.statement, content);
-    if (outcome.applied) {
-      takenShares += 1;
-      insertedTriples += content.length;
-    } else if (outcome.retryable) {
-      completed = false;
-    }
+    timeLeft -= Date.now() - startedAt;
+    // The fetch starts at the first row when the session is over by this node's clock.
+    if ((part.rawResumedFromOffset ?? 0) !== place.offset) place = new MemberSharePlace(place.checkpoints);
+    parts += 1;
+    fetchedMetaTriples += part.quads.length;
+    [place.offset, place.ended, place.failed] = [part.nextOffset, part.completed, false];
+    // What came before the time ran out is as good as the rest: each share is proven by itself.
+    place.waiting = await place.walk.read(part.quads, part.completed, scope, slice);
+    goesOn = cut && timeLeft > 0;
   }
-  return { insertedTriples, fetchedMetaTriples: meta.quads.length, fetchedDataTriples, takenShares, withoutProof, completed, ...(error === undefined ? {} : { error }) };
+  const over = place.ended && place.waiting.length === 0;
+  const { insertedTriples, fetchedDataTriples, takenShares, error } = tally;
+  return {
+    insertedTriples, fetchedMetaTriples, fetchedDataTriples, takenShares, withoutProof: place.withoutProof, notLookedAt: place.left,
+    completed: over && !place.missed, ...(error === undefined ? {} : { error }), ...(over || lost || place.offset === 0 ? {} : { place }),
+  };
 }
 
-/** One fetch from the start, whose cursor is not kept: a later call starts again, and skips what is here by then. */
+/** Take what is proven of the shares that wait. False when it stops before the last one, which then waits for the next call. */
+async function takeWaiting(input: MemberProvenSharesInput, place: MemberSharePlace, tally: Tally, slice: () => Promise<void> | undefined): Promise<boolean> {
+  while (place.waiting.length > 0) {
+    const open = await notHeldYet(input, place.waiting.slice(0, LOOK_UP_BATCH));
+    const later = place.waiting.slice(LOOK_UP_BATCH);
+    for (const [index, candidate] of open.entries()) {
+      const proven = await provenRecord(input, candidate, tally, slice);
+      if (proven === undefined) {
+        place.withoutProof += 1;
+        continue;
+      }
+      if (tally.failedContents >= MAX_FAILED_CONTENTS || !input.admit(input.createDeadline()).canAdmitWork()) {
+        place.waiting = [...open.slice(index), ...later];
+        return false;
+      }
+      let content: readonly Quad[];
+      try {
+        content = await fetchContent(input, proven.terms, proven.snapshotRef);
+      } catch (cause) {
+        tally.error = messageOf(cause);
+        tally.failedContents += 1;
+        place.missed = true;
+        continue;
+      }
+      tally.fetchedDataTriples += content.length;
+      const outcome = await input.apply(proven.terms, proven.statement, content);
+      if (outcome.applied) {
+        tally.takenShares += 1;
+        tally.insertedTriples += content.length;
+      } else if (outcome.retryable) {
+        place.missed = true;
+      }
+    }
+    place.waiting = later;
+  }
+  return true;
+}
+
+/** The first of the share's records that its author states. */
+async function provenRecord(input: MemberProvenSharesInput, candidate: MemberShareCandidate, tally: Tally, slice: () => Promise<void> | undefined) {
+  for (const { terms, statements, snapshotRef } of candidate.records) {
+    for (const statement of statements) {
+      if (tally.failedStatements >= MAX_FAILED_STATEMENTS) return undefined;
+      const holds = isShareStatementOf(input.deploymentId, terms, statement);
+      await slice();
+      if (holds) return { terms, statement, snapshotRef };
+      tally.failedStatements += 1;
+    }
+  }
+  return undefined;
+}
+
+/** One fetch, whose cursor stays with the caller. */
 async function fetchOnce(
-  input: MemberProvenSharesInput, phase: 'meta' | 'snapshot', graphUri: string, options: SyncPageFetchOptions,
+  input: MemberProvenSharesInput, phase: 'meta' | 'snapshot', graphUri: string, deadline: number, options: SyncPageFetchOptions,
 ): Promise<SyncPageResult> {
-  const deadline = input.createDeadline();
   const result = await input.fetchSyncPages(input.ctx, input.remotePeerId, input.contextGraphId, true, phase, graphUri, deadline, {
     ...options, recovery: true, workAdmission: input.admit(deadline),
   });
@@ -158,78 +221,12 @@ async function fetchOnce(
 /** The public triples that the author states. Throws when the member gives others, or not all of them. */
 async function fetchContent(input: MemberProvenSharesInput, terms: ShareStatementTerms, snapshotRef: string): Promise<readonly Quad[]> {
   if (terms.publicTripleCount === 0) return [];
-  const result = await fetchOnce(input, 'snapshot', '', { snapshotRef, maxAcceptedQuads: terms.publicTripleCount });
+  const result = await fetchOnce(input, 'snapshot', '', input.createDeadline(), { snapshotRef, maxAcceptedQuads: terms.publicTripleCount });
   const quads = result.quads.map((quad) => ({ ...quad, graph: '' }));
   if (!result.completed || quads.length !== terms.publicTripleCount || workspacePublicQuadsDigest(quads) !== terms.publicDigest) {
     throw new Error(`the peer did not give the content of ${terms.kaUal} version ${terms.assertionVersion}`);
   }
   return quads;
-}
-
-/** The current shares in the member's records that this node could take, each with the records its head names. */
-async function readCandidates(input: MemberProvenSharesInput, rows: readonly Quad[], slice: () => Promise<void> | undefined): Promise<Candidate[]> {
-  const { contextGraphId } = input;
-  const rootGraph = contextGraphSharedMemoryMetaUri(contextGraphId);
-  /** The records of each scope that this node takes shares for; the rows of other graphs are passed over. */
-  const scopes = new Map<string, { subGraphName?: string; taken: boolean; subjects: Map<string, Quad[]> }>();
-  for (const row of rows) {
-    await slice();
-    let scope = scopes.get(row.graph);
-    if (scope === undefined) {
-      const [subGraphName] = discoverSwmRecoverySubGraphNames({ contextGraphId, metaQuads: [row] });
-      scope = { subGraphName, taken: row.graph === rootGraph ? input.includeRootScope : subGraphName !== undefined, subjects: new Map() };
-      scopes.set(row.graph, scope);
-    }
-    if (!scope.taken) continue;
-    const known = scope.subjects.get(row.subject);
-    if (known === undefined) scope.subjects.set(row.subject, [row]);
-    else if (known.length < MAX_ROWS_PER_RECORD) known.push(row);
-  }
-  const members = new Set(input.members.map((member) => member.toLowerCase()));
-  const oldest = input.ttlMs > 0 ? (input.now ?? Date.now)() - input.ttlMs : -Infinity;
-  const candidates: Candidate[] = [];
-  for (const [metaGraph, { subGraphName, subjects }] of scopes) {
-    for (const [headSubject, headRows] of subjects) {
-      await slice();
-      if (!isWorkspaceKnowledgeAssetHeadSubject(headSubject)) continue;
-      const operationIds = [...new Set(valuesOf(headRows, 'shareOperationId'))].slice(0, MAX_OPERATIONS_PER_HEAD);
-      const records = operationIds.flatMap((id) => {
-        const record = readRecord(contextGraphId, subGraphName, id, subjects);
-        return record && workspaceKnowledgeAssetHeadSubject(record.terms.kaUal) === headSubject ? [record] : [];
-      }).filter(({ author, terms }) => members.has(author) && terms.timestampMs > oldest);
-      const version = records.map(({ terms }) => BigInt(terms.assertionVersion)).reduce((most, one) => (one > most ? one : most), 0n);
-      const current = records.filter(({ terms }) => BigInt(terms.assertionVersion) === version);
-      if (current.length > 0) candidates.push({ metaGraph, headSubject, kaUal: current[0]!.terms.kaUal, version, records: current });
-    }
-  }
-  return candidates;
-}
-
-function valuesOf(rows: readonly Quad[], name: string): string[] {
-  return rows.filter((row) => row.predicate === `${DKG}${name}`).map((row) => stripMetadataLiteral(row.object).trim());
-}
-
-/** The terms of a share as its record has them, or nothing for a record that is none of a share in this graph. */
-function readRecord(contextGraphId: string, subGraphName: string | undefined, shareOperationId: string, subjects: ReadonlyMap<string, readonly Quad[]>) {
-  try {
-    const subject = workspaceOperationSubject(contextGraphId, shareOperationId);
-    const rows = subjects.get(subject) ?? [];
-    const one = (name: string): string | undefined => valuesOf(rows, name)[0];
-    const accessPolicy = one('accessPolicy') as ShareStatementTerms['accessPolicy'] | undefined;
-    const [publicDigest, publisherPeerId, count] = [one('publicQuadsDigest'), one('publisherPeerId'), Number(one('publicQuadsCount'))];
-    const { ual, assertionVersion, agentAddress } = createGraphKnowledgeAssetScope(one('kaUal') ?? '', one('assertionVersion') ?? '');
-    if (!publicDigest || !publisherPeerId || !accessPolicy || !Number.isSafeInteger(count) || count < 0 || one('contextGraphId') !== contextGraphId) return undefined;
-    const terms: ShareStatementTerms = {
-      contextGraphId, subGraphName, kaUal: ual, assertionVersion, publicDigest, publicTripleCount: count,
-      privateMerkleRoot: one('privateMerkleRoot'), privateTripleCount: Number(one('privateTripleCount') ?? 0),
-      timestampMs: operationPublishedAtMs(rows, subject), publisherPeerId, shareOperationId, accessPolicy, allowedPeers: valuesOf(rows, 'allowedPeer'),
-    };
-    const statements = rows.filter((row) => row.predicate === SHARE_STATEMENT_PREDICATE).slice(0, MAX_STATEMENTS_PER_SHARE)
-      .flatMap((row) => readShareStatement(row.object) ?? []);
-    return { terms, statements, author: agentAddress.toLowerCase(), snapshotRef: one('publicSnapshotRef') ?? publicDigest };
-  } catch {
-    return undefined;
-  }
 }
 
 /** A stored version; 0 for a row that has none. */
@@ -239,13 +236,13 @@ function versionOf(object: string | undefined): bigint {
 }
 
 /** Leaves out each share that is here, itself or in a later version, and each version that is published here. */
-async function notHeldYet(input: MemberProvenSharesInput, candidates: readonly Candidate[]): Promise<Candidate[]> {
+async function notHeldYet(input: MemberProvenSharesInput, candidates: readonly MemberShareCandidate[]): Promise<MemberShareCandidate[]> {
   const rowsOf = async (query: string): Promise<Record<string, string>[]> => {
     const result = await input.store.query(query, { source: 'agent.memberProvenShares.held' });
     return result.type === 'bindings' ? result.bindings : [];
   };
-  const open: Candidate[] = [];
-  const byGraph = new Map<string, Candidate[]>();
+  const open: MemberShareCandidate[] = [];
+  const byGraph = new Map<string, MemberShareCandidate[]>();
   for (const candidate of candidates) {
     const others = byGraph.get(candidate.metaGraph);
     if (others) others.push(candidate);

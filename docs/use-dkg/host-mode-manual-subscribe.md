@@ -68,6 +68,7 @@ Only the curator's node can vouch for everything in a curated graph. A member's 
 
 * **What a member brings.** The same as the share itself when it was sent: its public part, the hash of its private part, and the access settings that the author signed. The private part stays with the publisher; ask there for it, as always.
 * **What it doesn't bring.** Shares that are here already, expired or replaced by a later version or a published one, and shares of agents that are not on the allowlist.
+* **Many shares.** One call reads the member's records for two minutes at most, and takes shares for ten. What it has taken stays. When it stops before the last share, `hint` says how many were not looked at; a call within ten minutes goes on from there, and a later one starts again and passes over what is here.
 * **Shares without a signature.** When some of the member's shares carry no proof of their author, `hint` in the response says how many. The curator can bring them once it is back. That is so for shares made with version 10.2.8 or an earlier one, and for shares that a member received while its node ran such a version. It is also so for shares of contract wallets, and of agents whose external signer doesn't answer within a second: such a share goes out without waiting any longer, and the node asks that signer for no proof for the next ten minutes.
 
 ## Calling the manual endpoint

@@ -727,6 +727,8 @@ export default defineConfig({
       "test/registrations-between-nodes.test.ts",
       "test/share-authors-between-nodes.test.ts",
       "test/member-proven-shares.test.ts",
+      "test/member-shares-in-parts.test.ts",
+      "test/member-share-walk.test.ts",
       "test/shares-from-member-nodes.test.ts",
       "test/swm-materialization-budget.test.ts",
       "test/replace-subject-agent-wrapper.test.ts",

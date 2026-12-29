@@ -12,7 +12,10 @@ import { EXTERNAL_STATEMENT_PAUSE_MS, signShareStatement } from './share-stateme
 import { runSyncSingleFlight } from './sync-single-flight.js';
 import { createContextGraphSyncDeadline } from './sync/requester/durable-sync-budget.js';
 import { takeMemberProvenShares, type MemberProvenSharesResult } from './sync/requester/member-proven-shares.js';
+import { MemberSharePlaces } from './sync/requester/member-share-places.js';
 import { createPrivateSwmRecoveryWindow, resolvePrivateSwmRecoveryBudgetMs } from './sync/requester/private-swm-recovery-budget.js';
+
+const placesOf = new WeakMap<DKGAgent, MemberSharePlaces>();
 
 export class ProvenShareMethods extends DKGAgentBase {
   /** The statement of a share that this node makes, signed as the asset's author, or nothing. Never throws. */
@@ -50,9 +53,10 @@ export class ProvenShareMethods extends DKGAgentBase {
 
   /**
    * Take the shares that a member's node keeps of the private graph and that their authors state
-   * (`sync/requester/member-proven-shares.ts`). Calls for one peer and graph share one run.
+   * (`sync/requester/member-proven-shares.ts`). Calls for one peer and graph share one run, and a later one goes on where
+   * the last one stopped, while the member keeps its session.
    */
-  takeProvenSharesOf(this: DKGAgent, contextGraphId: string, peerId: string): Promise<MemberProvenSharesResult> {
+  takeProvenSharesOf(this: DKGAgent, contextGraphId: string, peerId: string): Promise<Omit<MemberProvenSharesResult, 'place'>> {
     const source = 'catchup-foreground';
     const key = `member-shares:${contextGraphId}:${peerId}`;
     return runSyncSingleFlight(this, key, () => {
@@ -60,8 +64,11 @@ export class ProvenShareMethods extends DKGAgentBase {
       return this.runContextGraphSyncWithBackpressure(ctx, contextGraphId, 'swm_recovery', key, async () => {
         const window = createPrivateSwmRecoveryWindow(resolvePrivateSwmRecoveryBudgetMs());
         const handler = this.getOrCreateSharedMemoryHandler();
-        const result = await takeMemberProvenShares({
+        const places = placesOf.get(this) ?? new MemberSharePlaces();
+        placesOf.set(this, places);
+        const { place, ...result } = await takeMemberProvenShares({
           ctx,
+          place: places.take(key),
           remotePeerId: peerId,
           contextGraphId,
           deploymentId: this.chain?.deploymentId,
@@ -76,8 +83,9 @@ export class ProvenShareMethods extends DKGAgentBase {
           store: this.store,
           apply: (terms, statement, quads) => handler.applyStatedShare(terms, statement, quads, peerId),
         });
+        if (place) places.keep(key, place);
         this.log.info(ctx, `Shares of "${contextGraphId}" from member ${peerId.slice(-8)}: ${result.takenShares} taken, `
-          + `${result.withoutProof} without their author's statement${result.completed ? '' : ', and not all of them could be read'}`);
+          + `${result.withoutProof} without their author's statement, ${result.notLookedAt} not looked at${result.completed ? '' : ', and not all of them could be read'}`);
         return result;
       }, { source });
     }, { scope: 'shared-memory', source });
