@@ -1761,7 +1761,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     }
 
     const signedWallet = signedPeerWalletsOf(this).walletOf(contextGraphId, remotePeerId);
-    // Without confirmed metadata a member that hasn't signed looks like a stranger: no answer yet.
+    // Without confirmed metadata a member that hasn't signed looks like someone who isn't a member: no answer yet.
     if (signedWallet === undefined && !confirmed) noteRfc64CatalogPolicyUndecidedV1();
     return (signedWallet ?? null) as EvmAddressV1 | null;
   }
@@ -3069,7 +3069,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             (await this.getCgMeta(contextGraphId)).revokedAgents
               .map((address) => address.toLowerCase()),
           );
-          const indexed = new Set<string>(snapshot.participantAgents.filter((address) => !revokedAgents.has(address)));
+          const indexed = new Set<string>(chainRoster.participantAgents.filter((address) => !revokedAgents.has(address)));
           const current = localRoster.filter((address) => !revokedAgents.has(address));
           memberListsDiffer = current.length !== indexed.size || current.some((address) => !indexed.has(address));
           const localRosterVersion = await this.readRfc64PrivateRosterVersionV1(contextGraphId);

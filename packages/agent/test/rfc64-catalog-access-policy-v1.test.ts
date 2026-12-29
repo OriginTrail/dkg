@@ -625,7 +625,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
       const state = {
         ownAgents: [LOCAL],
         chain: LOCAL as EvmAddressV1 | null,
-        peers: new Map<string, EvmAddressV1>([['member', REMOTE], ['stranger', OUTSIDER], ['newcomer', NEW_MEMBER]]),
+        peers: new Map<string, EvmAddressV1>([['member', REMOTE], ['outsider', OUTSIDER], ['newcomer', NEW_MEMBER]]),
         nowMs: 1_000,
         chainAnswers: Promise.resolve(),
         peerAnswers: Promise.resolve(),
@@ -677,13 +677,13 @@ describe('RFC-64 D26 catalog access authorization', () => {
       state.lookups.length = 0;
       await withCatalogExchange(async () => {
         for (const operation of operations) expect(await allowed(operation)).toBe(true);
-        expect(await allowed('announce-outbound', 'stranger')).toBe(false);
+        expect(await allowed('announce-outbound', 'outsider')).toBe(false);
         // An exchange inside of it is part of it.
         expect(await withCatalogExchange(() => allowed('announce-outbound', 'second-member'))).toBe(true);
         expect(await allowed('head-replay-outbound')).toBe(true);
       });
       expect(state.reads).toBe(1);
-      expect(state.lookups).toEqual([...operations.map(() => 'member'), 'stranger', 'second-member', 'member']);
+      expect(state.lookups).toEqual([...operations.map(() => 'member'), 'outsider', 'second-member', 'member']);
     });
 
     it('goes by who the peer is at each transfer, and by the agents that the node has', async () => {
@@ -843,8 +843,8 @@ describe('RFC-64 D26 catalog access authorization', () => {
     });
     subject.accept({ policy: acceptedPolicy, policyDigest, roster: roster(policyDigest) });
 
-    for (const stranger of [null, OUTSIDER]) {
-      peer = stranger;
+    for (const noMember of [null, OUTSIDER]) {
+      peer = noMember;
       for (const operation of ['announce-outbound', 'announce-inbound', 'head-replay-outbound', 'fetch-inbound'] as const) {
         await expect(subject.authorize(authInput(operation, policyDigest))).resolves.toBeNull();
       }

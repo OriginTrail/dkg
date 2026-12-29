@@ -137,25 +137,28 @@ describe('a changed member list of a private graph that is not registered', () =
 async function registeredMember(others: string[] = [], named = true) {
   const chain = {
     members: [] as string[], final: [] as string[], revision: 'one' as string | null, reads: 0, read: () => undefined as void,
+    /** A later registration of the same name. */
+    second: undefined as { id: string; members: string[] } | undefined,
   };
-  const snapshot = () => ({
-    chainId: '20430', governanceContract: `0x${'33'.repeat(20)}`, contextGraphId: '9', owner: OWNER, active: true,
+  const membersOf = (id: string, first: string[]) => (id === chain.second?.id ? chain.second.members : first);
+  const snapshot = (id = '9') => ({
+    chainId: '20430', governanceContract: `0x${'33'.repeat(20)}`, contextGraphId: id, owner: OWNER, active: true,
     accessPolicy: 1, publishPolicy: 0, publishAuthority: OWNER, publishAuthorityAccountId: '0',
-    participantAgents: chain.final, nameHash: ethers.keccak256(ethers.toUtf8Bytes(GRAPH)),
+    participantAgents: membersOf(id, chain.final), nameHash: ethers.keccak256(ethers.toUtf8Bytes(GRAPH)),
     ownershipEra: '0', policyVersion: '0', rosterVersion: '0', sourceBlockNumber: '42', sourceBlockHash: `0x${'44'.repeat(32)}`,
   });
-  const forAll = <T>(answer: () => T) => async (ids: readonly string[]) => new Map(ids.map((id) => [id, answer()]));
+  const forAll = <T>(answer: (id: string) => T) => async (ids: readonly string[]) => new Map(ids.map((id) => [id, answer(id)]));
   const node = await startPrivateMember(h, {
-    getContextGraphLiveAuthority: async () => {
+    getContextGraphLiveAuthority: async (id: bigint) => {
       chain.reads += 1;
       chain.read();
-      return { owner: OWNER, active: true, accessPolicy: 1, participantAgents: chain.members };
+      return { owner: OWNER, active: true, accessPolicy: 1, participantAgents: membersOf(String(id), chain.members) };
     },
     contextGraphAuthorityIndexRevisionReader: {
       readContextGraphAuthorityIndexRevisions: async (ids: readonly string[]) => (
         chain.revision === null ? new Map() : forAll(() => chain.revision)(ids)),
       readContextGraphAuthorityIndexSnapshots: forAll(snapshot),
-      resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: forAll(snapshot),
+      resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: forAll(() => snapshot(chain.second?.id)),
       whenIdle: async () => undefined,
     },
   });
@@ -234,6 +237,19 @@ describe('a changed member list of a private graph that is registered', () => {
 
     await node.receive(node.registration);
     await vi.waitFor(() => expect(node.members()).toContain(LATER), soon);
+  });
+
+  it('takes effect at once when the owner\'s metadata names another registration', async () => {
+    const node = await settledRegisteredMember();
+    node.chain.members = node.chain.final = [OWNER, node.member, LATE];
+    node.chain.revision = 'two';
+    node.nextPass();
+    await vi.waitFor(() => expect(node.members()).toContain(LATE), soon);
+
+    node.chain.second = { id: '10', members: [OWNER, node.member, LATER] };
+    await node.receive([[CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, '"10"'], [D.DKG_REGISTRATION_STATUS, '"registered"']]);
+    await vi.waitFor(() => expect(node.members()).toContain(LATER), soon);
+    expect(node.members()).not.toContain(LATE);
   });
 
   it('takes effect with the next look at the index, also when it is this node\'s own agent that left', async () => {
@@ -391,6 +407,18 @@ describe('a changed member list of a private graph that is registered', () => {
     await node.reads();
     expect(looks).toBe(4);
     expect(pauses).toEqual([15_000, 30_000]);
+  });
+
+  it('is not read again while the owner\'s metadata leaves out a member that the index and the contract both name', async () => {
+    const node = await settledRegisteredMember([], false);
+    const pauses = shortPauses();
+    node.chain.members = node.chain.final = [OWNER, node.member, LATER];
+    node.chain.revision = 'two';
+    node.nextPass();
+    await vi.waitFor(() => expect(node.chain.reads).toBeGreaterThan(0), soon);
+    await vi.waitFor(async () => expect(await node.reads()).toBe(0), 20_000);
+    expect(pauses).toEqual([]);
+    expect(node.members()).not.toContain(LATER);
   });
 
   it('is read again at once when they still differ and the node follows the graph again', async () => {
