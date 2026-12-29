@@ -195,10 +195,12 @@ import {
 import { startContextGraphCatchupJob, createSyntheticCatchupJob } from '../context-graph-catchup-job.js';
 import { followContextGraphCatchupJob } from '../context-graph-readiness-repeat.js';
 import { createStoreQueryRequestLifecycle } from '../store-query-lifecycle.js';
-import { mayFollowOnChainIdToRow } from '../context-graph-on-chain-id-gate.js';
+import { mayFollowOnChainIdToRow, onChainFollowTarget } from '../context-graph-on-chain-id-gate.js';
 import {
   admitContextGraphFollow,
+  agentOfCaller,
   readContextGraphSubscriptionAdmission,
+  unsubscribeContextGraphFor,
 } from '../context-graph-subscription-admission.js';
 import {
   type MarkItDownTarget,
@@ -365,6 +367,7 @@ import {
 } from '../local-agents.js';
 
 import type { RequestContext } from './context.js';
+import { joinWishNotStoredWarning } from '../../context-graph-join-result.js';
 import { actorFromRequestContext } from './context.js';
 
 const ALREADY_ON_CHAIN_HINT = 'The same owner had registered this context graph before. The node uses that '
@@ -551,11 +554,14 @@ function applySubscriptionMutationAfterAdmission(input: Readonly<{
   plan: SubscribeLifetimePlan;
   acceptingJobs: boolean;
   subscribe: () => ContextGraphSyncMode;
+  /** The caller gets the subscription that is there, and the agent still has to know that the user wants it. */
+  confirm: () => void;
 }>): Readonly<
   | { accepted: false }
   | { accepted: true; syncMode: ContextGraphSyncMode }
 > {
   if (!input.plan.changesLifetime) {
+    input.confirm();
     return { accepted: true, syncMode: input.plan.effectiveSyncMode };
   }
   if (!input.acceptingJobs) return { accepted: false };
@@ -1307,6 +1313,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         });
       }
       const result = await agent.forwardJoinRequest(contextGraphId, delegation, agentName, curatorPeerId, { reRequest });
+      const notStored = result.wishNotStored === undefined ? {} : { warning: joinWishNotStoredWarning(result.wishNotStored) };
       if (result.approvedMetadataPending === true) {
         // The curator approved this agent already and its member list is on its
         // way: nothing was sent, and the curator is not asked to approve again.
@@ -1316,9 +1323,11 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           joinState: 'approved-metadata-pending',
           delivered: 0,
           alreadyMember: true,
+          ...notStored,
         });
       }
-      if (result.delivered === 0 && result.queued !== true) {
+      // An approval can arrive before a refusal of the same request, and the member list with it: that is no failure.
+      if (result.delivered === 0 && result.queued !== true && result.alreadyMember !== true) {
         // Surface per-peer errors so the joiner can see WHY (curator
         // rejected with a specific reason, transport timed out, etc.)
         // instead of a generic "no curator". Silent error swallowing here
@@ -1350,6 +1359,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         ...(result.queued === true ? { queued: true } : {}),
         ...(result.alreadyMember || result.autoApproved ? { alreadyMember: true } : {}),
         ...(result.autoApproved ? { autoApproved: true } : {}),
+        ...notStored,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2090,6 +2100,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
             syncMode: requestedSyncMode,
             ...(admittedOnChainId === undefined ? {} : { onChainId: admittedOnChainId }),
           }).syncMode,
+          confirm: () => agent.confirmContextGraphSubscription(contextGraphId),
         });
         if (!lifetimeMutation.accepted) {
           return catchupShuttingDownResponse(res, shouldSyncSharedMemory);
@@ -2143,6 +2154,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
             syncMode: requestedSyncMode,
             ...(admittedOnChainId === undefined ? {} : { onChainId: admittedOnChainId }),
           }).syncMode,
+          confirm: () => agent.confirmContextGraphSubscription(contextGraphId),
         });
         if (!lifetimeMutation.accepted) {
           return catchupShuttingDownResponse(res, shouldSyncSharedMemory);
@@ -2272,6 +2284,16 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     const onChainLookup = agent.lookupContextGraphOnChainIdReference?.(requestedContextGraphId)
       ?? { kind: 'as-given' as const };
     let contextGraphId: string = requestedContextGraphId;
+    const caller = { isNodeAdmin: isNodeAdminCaller(), agentAddress: requestAgentAddress };
+    // The agent also keeps that the user has left the graph, which withdraws a pending join, also without a
+    // subscription. A caller that may not do that only stops the subscription.
+    // Who may follow a public reference to the graph has been admitted to it; anyone else is asked for below.
+    let isAdmitted = false;
+    /**
+     * The graph that a refused caller's hash leads to. The caller can withdraw its own request for that and no more, and
+     * the answer must not name it.
+     */
+    let unnamedTarget: string | undefined;
     if (onChainLookup.kind === 'as-given') {
       // A name hash this node resolved no longer keys any row: its subscription
       // moved to the verified cleartext id, which is what must be stopped. The
@@ -2279,26 +2301,26 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // subscription, so only a caller who could already read that graph
       // follows it: the node operator (who can list every subscription) or an
       // agent the subscribe route would admit to the resolved id. A caller that
-      // is refused is answered exactly as for an id that keys no row. An
-      // admission read that could not be completed gets the subscribe route's
+      // is refused is answered exactly as for an id that keys no row, also when
+      // it withdraws its own join request, which it can do by the name too: the
+      // request gives it no say over a subscription it can't see. An admission read that could not be completed gets the subscribe route's
       // retryable 503: reporting an unsubscribe that did not happen would leave
       // the graph syncing behind a success.
       const alias = agent.resolveContextGraphIdAlias?.(requestedContextGraphId) ?? null;
       if (alias !== null && alias !== requestedContextGraphId) {
-        const follow = await admitContextGraphFollow(agent, alias, {
-          isNodeAdmin: isNodeAdminCaller(),
-          agentAddress: requestAgentAddress,
-        });
+        const follow = await admitContextGraphFollow(agent, alias, caller);
         if (follow === 'unavailable') return authorityUnavailableResponse(res);
-        if (follow === 'allowed') contextGraphId = alias;
+        if (follow === 'allowed') {
+          contextGraphId = alias;
+          isAdmitted = true;
+        } else {
+          unnamedTarget = alias;
+        }
       }
     } else {
       const stoppable = onChainLookup.kind === 'held'
         && agent.getSubscribedContextGraphs()?.get(onChainLookup.contextGraphId)?.subscribed === true
-        && await mayFollowOnChainIdToRow(agent, onChainLookup, {
-          isNodeAdmin: isNodeAdminCaller(),
-          agentAddress: requestAgentAddress,
-        });
+        && await mayFollowOnChainIdToRow(agent, onChainLookup, caller);
       if (!stoppable) {
         return jsonResponse(res, 404, {
           error: `On-chain Context Graph #${onChainLookup.onChainId} is not subscribed on this node.`,
@@ -2306,8 +2328,28 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         });
       }
       contextGraphId = onChainLookup.contextGraphId;
+      isAdmitted = onChainFollowTarget(onChainLookup) !== null;
     }
-    agent.unsubscribeFromContextGraph(contextGraphId);
+    try {
+      if (unnamedTarget !== undefined) {
+        await agent.leaveAsOnlyJoinRequester(unnamedTarget, agentOfCaller(agent, caller), { keepSubscription: true });
+      } else if (isAdmitted) {
+        await agent.leaveContextGraph(contextGraphId);
+      } else {
+        await unsubscribeContextGraphFor(agent, contextGraphId, caller);
+      }
+    } catch {
+      // The agent has logged why. The caller has to repeat it, or a restart forgets that the user left. By now an
+      // on-chain id finds no subscription here any more, so the answer says which id to repeat it with.
+      return jsonResponse(res, 503, {
+        error: `${unnamedTarget === undefined ? `The subscription of "${contextGraphId}" has stopped, but the` : 'The'} node could not store that you left the graph. `
+          + 'After a restart, a late approval of a join request could subscribe it again. '
+          + `Unsubscribe "${contextGraphId}" again once the store works.`,
+        code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED',
+        retryable: true,
+        contextGraphId,
+      });
+    }
     const sub = agent.getSubscribedContextGraphs()?.get(contextGraphId);
     return jsonResponse(res, 200, {
       unsubscribed: contextGraphId,

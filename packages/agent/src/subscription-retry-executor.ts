@@ -62,6 +62,15 @@ export class SubscriptionRetryExecutor<T> {
     }
     this.#pump();
   }
+  /** The same for the one row of this id: `update` says when it is due from now on, or undefined to leave it as it is. */
+  rescheduleRow(id: string, update: (row: Readonly<SubscriptionRetryRow<T>>) => number | undefined): void {
+    const row = this.#rows.get(id);
+    if (row === undefined) return;
+    const dueAt = update(row);
+    if (dueAt === undefined || dueAt === row.dueAt) return;
+    row.dueAt = dueAt;
+    this.#pump();
+  }
   current(): boolean { return !this.policy.signal.aborted && this.policy.isCurrent?.() !== false; }
   whenIdle(): Promise<void> {
     return this.#rows.size === 0 && this.#checking === 0 ? Promise.resolve()

@@ -114,3 +114,34 @@ export async function admitContextGraphFollow(
     return 'unavailable';
   }
 }
+
+/** The agent that a request without one stands for is the node's default agent. */
+export const agentOfCaller = (agent: DKGAgent, caller: ContextGraphFollowCaller): string | undefined => (
+  caller.agentAddress ?? agent.getDefaultAgentAddress()
+);
+
+/**
+ * Unsubscribe a graph that `caller` named itself. That also counts as the user
+ * leaving the graph, if the caller may say so: it is kept for the whole node and
+ * withdraws the join requests that it sends again, of any of its agents. So it
+ * takes the node operator, the only agent with a request for the graph, or one
+ * that the subscribe route would admit. For anybody else, and when that can't be
+ * read, only the subscription stops. A graph without such requests is left by
+ * anyone. Rejects when it could not be stored that the user left.
+ */
+export async function unsubscribeContextGraphFor(
+  agent: DKGAgent,
+  contextGraphId: string,
+  caller: ContextGraphFollowCaller,
+): Promise<void> {
+  const wireId = agent.wireIdOfGraph(contextGraphId);
+  const mayAnyoneLeave = wireId === undefined || !agent.canHaveRepeatedJoinRequest(contextGraphId, wireId);
+  if (!caller.isNodeAdmin && !mayAnyoneLeave) {
+    if (await agent.leaveAsOnlyJoinRequester(contextGraphId, agentOfCaller(agent, caller))) return;
+    if (await admitContextGraphFollow(agent, contextGraphId, caller) !== 'allowed') {
+      agent.endContextGraphSubscription(contextGraphId);
+      return;
+    }
+  }
+  await agent.leaveContextGraph(contextGraphId);
+}

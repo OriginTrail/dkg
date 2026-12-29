@@ -27,9 +27,9 @@ import {
 } from './curator-node-proof.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { ListedMemberJoiner, type ListedMemberJoinResult, type ListedMemberResolution } from './listed-member-join.js';
+import { ListedMemberJoiner, type ListedMemberResolution } from './listed-member-join.js';
 import { listedOwnerPeersOf, ownerOf } from './private-graph-owner-peer.js';
-import type { AutomaticJoinRequest } from './requester-join-policy.js';
+import type { AutomaticJoinRequest, AutomaticJoinRequestResult } from './requester-join-policy.js';
 
 /**
  * Peers of the curator's wallet read from the `agents` directory. Anyone can
@@ -237,10 +237,15 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     for (const contextGraphId of early) joiner.request(contextGraphId);
   }
 
+  /** Whether the id names a curator, and it is none of this node's agents. Only such a graph is joined here. */
+  isOfAnotherCurator(this: DKGAgent, contextGraphId: string): boolean {
+    const wallet = walletOfContextGraphId(contextGraphId);
+    return wallet !== undefined && localAgentKeyOf(this.localAgents, wallet) === undefined;
+  }
+
   /** The graph has just been subscribed. Nothing is read here; the checks run detached. */
   requestListedMemberJoin(this: DKGAgent, contextGraphId: string): void {
-    const wallet = walletOfContextGraphId(contextGraphId);
-    if (wallet === undefined || localAgentKeyOf(this.localAgents, wallet) !== undefined) return;
+    if (!this.isOfAnotherCurator(contextGraphId)) return;
     const state = stateOf(this);
     if (state.joiner === undefined) state.early.add(contextGraphId);
     else state.joiner.request(contextGraphId);
@@ -310,16 +315,12 @@ export class ListedMemberJoinMethods extends DKGAgentBase {
     agentAddress: string,
     curatorPeerId: string,
     automatic: AutomaticJoinRequest,
-  ): Promise<ListedMemberJoinResult> {
+  ): Promise<AutomaticJoinRequestResult> {
     try {
       // As the request-join route does: no request before this node's profile is out.
       await this.ensureProfilePublished();
       if (!automatic.isWanted()) return { kind: 'failed', reason: 'the graph no longer waits for it' };
-      const result = await this.forwardAutomaticJoinRequest(contextGraphId, agentAddress, curatorPeerId, automatic);
-      if (result.kind !== 'delivery') return result;
-      const { delivered, queued, alreadyMember, refusal, errors } = result.delivery;
-      if (delivered > 0 || queued === true || alreadyMember === true) return { kind: 'sent' };
-      return { kind: 'failed', reason: refusal ?? errors[0] ?? 'no reason given' };
+      return await this.forwardAutomaticJoinRequest(contextGraphId, agentAddress, curatorPeerId, automatic);
     } catch (error: unknown) {
       return { kind: 'failed', reason: reasonOf(error) };
     }

@@ -1058,6 +1058,9 @@ export async function resolveConfiguredOnChainContextGraphIds(
  * accepted by the CG API and therefore neither spelling proves ownership.
  * Confirmed local subscriptions keep their existing state; every other target
  * remains fail-closed until sync supplies its authoritative definition.
+ *
+ * None of this is the user's own command: a graph that they left stays left for
+ * the join requests they made before (`startContextGraphSubscription`).
  */
 export async function bootstrapConfiguredContextGraphs(input: {
   agent: DKGAgent;
@@ -1118,12 +1121,12 @@ export async function bootstrapConfiguredContextGraphs(input: {
         input.log(
           `Context graph "${contextGraphId}" setup failed: ${err instanceof Error ? err.message : String(err)} — will discover via sync/gossip`,
         );
-        input.agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on' });
+        input.agent.startContextGraphSubscription(contextGraphId, { syncMode: 'always-on' });
       }
       continue;
     }
 
-    input.agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on' });
+    input.agent.startContextGraphSubscription(contextGraphId, { syncMode: 'always-on' });
 
     const reconciliation = await reconcileConfiguredContextGraphMetadata({
       agent: input.agent,

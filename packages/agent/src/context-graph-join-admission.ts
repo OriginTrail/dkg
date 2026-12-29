@@ -191,8 +191,13 @@ function retryableJoinAdmissionError(error: unknown): Error {
   return wrapped;
 }
 
-function alreadyDecidedError(status: string): Error {
-  return new Error(`Join request generation is already ${status}; submit a newly signed request to retry.`);
+/** This very request was decided before. An answer that names a rejected one gives its sender the decision with it. */
+export class JoinRequestDecidedError extends Error {
+  readonly rejectedGeneration?: string;
+  constructor(status: string, requestGeneration: string) {
+    super(`Join request generation is already ${status}; submit a newly signed request to retry.`);
+    if (status === 'rejected') this.rejectedGeneration = requestGeneration;
+  }
 }
 
 function evaluateDelegationSnapshot(input: {
@@ -400,8 +405,9 @@ export class ContextGraphJoinAdmission {
     // the answer. Only a newly signed one asks again.
     const { contextGraphId, delegation: { agentAddress }, requestGeneration } = request;
     if (await this.host.hasRejectedJoinRequest(contextGraphId, agentAddress, requestGeneration)) {
+      // The answer names the request as rejected. An earlier version of the requester's node takes that from a notice only.
       this.host.notifyJoinRejection(contextGraphId, agentAddress, requestGeneration);
-      throw alreadyDecidedError('rejected');
+      throw new JoinRequestDecidedError('rejected', requestGeneration);
     }
     let unread: JoinAdmissionMembersUnreadError | undefined;
     try {
@@ -560,7 +566,7 @@ export class ContextGraphJoinAdmission {
       () => this.host.cacheVerifiedEncryptionKeys(delegation, request.carrierPeerId),
     );
     if (!persisted && existingRequestStatus && existingRequestStatus !== 'pending') {
-      throw unanswered ?? alreadyDecidedError(existingRequestStatus);
+      throw unanswered ?? new JoinRequestDecidedError(existingRequestStatus, request.requestGeneration);
     }
     return persisted;
   }

@@ -2411,7 +2411,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       // one curator triple per node and `getContextGraphOwner`'s
       // `LIMIT 1` made ownership nondeterministic — any subscriber could
       // win the unordered query and look like the curator.
-      this.subscribeToContextGraph(opts.id, { syncMode: 'always-on' });
+      this.startContextGraphSubscription(opts.id, { syncMode: 'always-on' });
       const existing = this.subscribedContextGraphs.get(opts.id);
       this.setContextGraphSubscription(opts.id, {
         ...existing,
@@ -2471,7 +2471,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     await this.store.insert(quads);
     await gm.ensureNewContextGraph(opts.id);
 
-    this.subscribeToContextGraph(opts.id, { syncMode: 'always-on' });
+    this.startContextGraphSubscription(opts.id, { syncMode: 'always-on' });
     this.setContextGraphSubscription(opts.id, {
       name: opts.name,
       subscribed: true,

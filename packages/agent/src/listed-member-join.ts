@@ -35,7 +35,7 @@
 
 import {
   LISTED_MEMBER_JOIN_DECISION_WAIT_MS, nextJoinStep,
-  type AutomaticJoinRequest, type AutomaticJoinRequestDropped, type IsNextJoinRequest, type JoinObstacle,
+  type AutomaticJoinRequest, type AutomaticJoinRequestResult, type IsNextJoinRequest, type JoinObstacle,
 } from './requester-join-policy.js';
 import type { RequesterJoinRequestSummary } from './requester-join-state-record.js';
 import { SubscriptionRetryExecutor } from './subscription-retry-executor.js';
@@ -69,13 +69,6 @@ export type ListedMemberResolution =
   /** This never applies to the graph; `notice` is set when its user has to act. */
   | { readonly kind: 'not-applicable'; readonly notice?: string };
 
-/** What came of one join request. */
-export type ListedMemberJoinResult =
-  /** The curator's node has it, or gets it as soon as it can be reached. */
-  | { readonly kind: 'sent' }
-  | AutomaticJoinRequestDropped
-  | { readonly kind: 'failed'; readonly reason: string };
-
 export interface ListedMemberJoinDeps {
   /** Whether the graph is still subscribed and has no metadata yet. In memory: most subscriptions end here. */
   isWaiting(contextGraphId: string): boolean;
@@ -99,7 +92,7 @@ export interface ListedMemberJoinDeps {
   /** Send the signed join request, unless one of the two questions of `automatic` gets a no on the way. */
   join(
     contextGraphId: string, agentAddress: string, curatorPeerId: string, automatic: AutomaticJoinRequest,
-  ): Promise<ListedMemberJoinResult>;
+  ): Promise<AutomaticJoinRequestResult>;
   readonly log: { info(message: string): void; debug(message: string): void };
 }
 
@@ -110,6 +103,10 @@ interface WaitingGraph {
   told: boolean;
   /** The agent that the user asked for and was told is not on the list. */
   toldUnlisted?: string;
+  /** Whether it was subscribed again since the last attempt began. */
+  subscribedAgain?: boolean;
+  /** Whether it ended because its user had left the graph. */
+  userLeft?: boolean;
 }
 
 /** What an attempt leaves to do. Each kind has its own time until the next one, see {@link nextAttempt}. */
@@ -193,6 +190,9 @@ export class ListedMemberJoiner {
       maxConcurrent: LISTED_MEMBER_JOIN_MAX_CONCURRENT,
       attempt: ({ id, value }) => this.#attemptAndPlan(id, value),
       failed: ({ id }, error) => deps.log.info(`Context graph "${id}": gave up joining its listed member: ${reasonOf(error)}`),
+      // The user may have come back to it while the attempt that found it left still ran. Only then: going on with an
+      // approval subscribes the graph too, and must not start itself again.
+      retired: ({ id, value }) => { if (value.userLeft && value.subscribedAgain) this.request(id); },
       // No other limit: each attempt sees for itself whether its graph still waits, and the node's own subscriptions
       // are the bound.
     });
@@ -202,15 +202,17 @@ export class ListedMemberJoiner {
   request(contextGraphId: string): void {
     const dueAt = now() + LISTED_MEMBER_JOIN_START_DELAY_MS;
     if (this.#graphs.take(contextGraphId, { attempt: 0, told: false }, Infinity, dueAt)) return;
-    this.#graphs.reschedule(({ id, value, checking }) => {
-      if (id !== contextGraphId || checking || value.attempt === 0) return undefined;
+    this.#graphs.rescheduleRow(contextGraphId, ({ value, checking }) => {
+      value.subscribedAgain = true;
+      if (checking || value.attempt === 0) return undefined;
       value.attempt = 0;
-      return { dueAt };
+      return dueAt;
     });
   }
 
   /** One attempt, and when the next one is due; undefined when there is none. An error only delays the graph. */
   async #attemptAndPlan(contextGraphId: string, graph: WaitingGraph): Promise<number | undefined> {
+    graph.subscribedAgain = false;
     const outcome = await this.#attempt(contextGraphId, graph)
       .catch((error: unknown): Outcome => ({ kind: 'retry', tell: false, reason: reasonOf(error) }));
     if (outcome.kind === 'done' || this.#signal.aborted) return undefined;
@@ -290,15 +292,24 @@ export class ListedMemberJoiner {
       if (joined.kind !== 'sent') {
         // Unsubscribed just before it was sent.
         if (!deps.isWaiting(contextGraphId)) return DONE;
-        if (joined.kind === 'failed') {
-          return { kind: 'retry', tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
+        switch (joined.kind) {
+          case 'failed':
+            return { kind: 'retry', tell: true, reason: `the curator's node did not take its request (${joined.reason})` };
+          case 'unrepeatable':
+            deps.log.info(noticeOf(contextGraphId, listed[0], { reason: joined.kind, agentAddress, status: 'pending' }));
+            return DONE;
+          case 'decided':
+            return { kind: 'retry', tell: false, reason: `the curator ${joined.status} the request before this one` };
+          case 'rejection-not-stored':
+            return { kind: 'retry', tell: false, reason: 'the curator rejected its request, which this node could not store' };
+          case 'superseded':
+            return changed;
+          case 'left':
+            // Until the user subscribes the graph again, which starts anew, also when they just did.
+            graph.userLeft = true;
+            deps.log.debug(`Context graph "${contextGraphId}": its user has left it since they asked to join with agent ${agentAddress}`);
+            return DONE;
         }
-        if (joined.kind === 'unrepeatable') {
-          deps.log.info(noticeOf(contextGraphId, listed[0], { reason: joined.kind, agentAddress, status: 'pending' }));
-          return DONE;
-        }
-        return joined.kind === 'decided'
-          ? { kind: 'retry', tell: false, reason: `the curator ${joined.status} the request before this one` } : changed;
       }
       if (!again) {
         deps.log.info(

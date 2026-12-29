@@ -428,7 +428,7 @@ it('preserves a replacement subscription and gossip when preparation resumes wit
   a.subscribeToContextGraph(id, { persist: false, deferSharedMemoryGossipSubscribe: true });
   const replacement = a.subscribedContextGraphs.get(id), replacementTopics = new Set(topics);
   expect(replacement.subscribed).toBe(true); expect(topics.size).toBeGreaterThan(0);
-  const subscribe = vi.spyOn(a, 'installContextGraphSubscription'), unsubscribe = vi.spyOn(a, 'unsubscribeFromContextGraph');
+  const subscribe = vi.spyOn(a, 'installContextGraphSubscription'), unsubscribe = vi.spyOn(a, 'endContextGraphSubscription');
   release(); await rejection;
   expect(a.subscribedContextGraphs.get(id)).toBe(replacement);
   expect(topics).toEqual(replacementTopics);

@@ -527,6 +527,9 @@ import {
   createLocalContextGraphOriginMembershipRecord,
 } from
   './local-context-graph-provenance.js';
+import { JoinRequestDecidedError } from './context-graph-join-admission.js';
+import { withJoinApprovalLock } from './requester-join-locks.js';
+import { requesterJoinStateKey } from './requester-join-state-record.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
   contextGraphReadAuthorityDependencyOf,
@@ -2672,6 +2675,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
             }
             trustedDecisionInProgress = true;
+            return await withJoinApprovalLock(this, requesterJoinStateKey(contextGraphId, approvedAddr), async () => {
             const decision = await this.decideRequesterJoinRequest(
               contextGraphId,
               approvedAddr,
@@ -2792,9 +2796,18 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             // the right agent on multi-agent nodes.
             await this.rememberApprovedAgent(contextGraphId, approvedAddr, () => chosen.current() === 'withdrawn');
             // The approval is stored as a whole. Who leaves from here on leaves an approved graph:
-            // their own write follows, and a new subscription goes on from the approval.
+            // its stored subscription ends, and a new one goes on from the approval.
             const liveSyncMode = chosen.current();
-            if (liveSyncMode === 'withdrawn') return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
+            if (liveSyncMode === 'withdrawn') {
+              // An unsubscribe writes nothing for a graph that was on demand or, after a restart, not subscribed.
+              // Nobody waits for its metadata now, so the list of graphs doesn't show it for that.
+              // One that the node has started by itself meanwhile goes on, and is stored as it is.
+              const live = this.subscribedContextGraphs.get(contextGraphId);
+              this.setContextGraphSubscription(contextGraphId, live?.subscribed ? live : {
+                ...(live ?? { ...approvedSubscription, pendingMeta: false }), subscribed: false, syncMode: chosen.syncMode,
+              }, { persist: true });
+              return new TextEncoder().encode(JSON.stringify({ ok: true, skipped: true }));
+            }
             this.preferredSyncPeers.set(contextGraphId, peerId.toString());
             this.log.info(createOperationContext('system'), `Join request approved for "${contextGraphId}" — auto-subscribing`);
             // Defer the SWM gossip subscribe specifically: the curator's
@@ -2807,7 +2820,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             // no spurious denial. Other gossip topics (publish/app/
             // update/finalization) wire up immediately as before.
             const wirePredecessor = this.resolveWireOnlyContextGraphSubscription(contextGraphId);
-            const { syncMode } = this.subscribeToContextGraph(contextGraphId, {
+            const { syncMode } = this.startContextGraphSubscription(contextGraphId, {
               deferSharedMemoryGossipSubscribe: true,
               syncMode: liveSyncMode,
               // The exact approval snapshot was committed above. Scheduling
@@ -2856,6 +2869,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             this.eventBus.emit(DKGEvent.JOIN_APPROVED, {
               contextGraphId,
               agentAddress: approvedAddr,
+            });
+            return new TextEncoder().encode(JSON.stringify({ ok: true }));
             });
           }
           return new TextEncoder().encode(JSON.stringify({ ok: true }));
@@ -2915,6 +2930,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             agentAddress: rejectedAddr,
             requestGeneration,
             expectedCuratorPeerId: peerId.toString(),
+            verdict: 'rejected',
             source: 'join-rejected',
           });
           if (!decisionApplied) {
@@ -3093,7 +3109,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         // retry it; returning `{ok:false}` bytes would be cached as a terminal
         // handled response and silently lose the decision.
         if (trustedDecisionInProgress) throw err;
-        return new TextEncoder().encode(JSON.stringify({ ok: false, error: msg }));
+        return new TextEncoder().encode(JSON.stringify({
+          ok: false, error: msg, ...(err instanceof JoinRequestDecidedError ? { rejectedGeneration: err.rejectedGeneration } : {}),
+        }));
       }
     }, {
       // ReliableEnvelope overhead sits outside the 64 KiB application body.
@@ -3103,7 +3121,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
     // Subscribe to both system context graph GossipSub topics
     for (const systemContextGraph of [SYSTEM_CONTEXT_GRAPHS.AGENTS, SYSTEM_CONTEXT_GRAPHS.ONTOLOGY]) {
-      this.subscribeToContextGraph(systemContextGraph, { syncMode: 'always-on' });
+      this.startContextGraphSubscription(systemContextGraph, { syncMode: 'always-on' });
     }
     this.applyStartupContextGraphGossipPlan();
 
@@ -7447,7 +7465,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     await this.refreshMetaSyncedFlags([contextGraphId]);
     const current = this.subscribedContextGraphs.get(contextGraphId);
     if (!current?.subscribed || stopping()) return 'stop';
-    this.subscribeToContextGraph(contextGraphId, {
+    this.startContextGraphSubscription(contextGraphId, {
       activity: false, persist: false,
       syncMode: current.syncMode,
     });
@@ -9197,7 +9215,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
 
     // Tear down active in-memory USER subscriptions (gossip topics + sync scope),
-    // then REMOVE the registry entry. `unsubscribeFromContextGraph` only flips
+    // then REMOVE the registry entry. `endContextGraphSubscription` only flips
     // `subscribed` to false — it keeps the entry for the host-mode/reconcile path
     // — but this recovery endpoint must leave NO trace of the cleared CGs, or
     // read fallbacks would still see the IDs in `subscribedContextGraphs` even
@@ -9205,7 +9223,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // + coreHosted CGs, so this only drops the cleared non-hosted user entries.)
     for (const id of activeUserIds) {
       try {
-        this.unsubscribeFromContextGraph(id, { persist: false, updateRehydrationStatus: false });
+        this.endContextGraphSubscription(id, { persist: false, updateRehydrationStatus: false });
         this.deleteContextGraphMember(id, 'node', this.peerId);
       } catch {
         /* best-effort teardown */
@@ -9222,6 +9240,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const clearedIds: string[] = [];
     const deactivatedIds: string[] = [];
     const activeUserIdSet = new Set(activeUserIds);
+    // The user leaves every graph, the dormant ones too: a later approval must not subscribe them again.
+    const leaving = this.noteUserLeftAllGraphs();
+    void leaving.catch(() => undefined); // Awaited below, once the rest is done.
     let failed = 0;
     if (store) {
       cleared = 0;
@@ -9261,6 +9282,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         (failed > 0 ? ` (${failed} failed to delete — see warnings)` : '') +
         `; tore down ${activeUserIds.length} active in-memory subscription(s); system context graphs preserved`,
     );
+    await leaving;
     return cleared;
   }
 

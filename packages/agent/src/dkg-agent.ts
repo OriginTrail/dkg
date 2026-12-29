@@ -1988,7 +1988,7 @@ export class DKGAgent extends DKGAgentBase {
 
     if (followsByItself && (!existing || needsCheck)) {
       followDiscoveredContextGraph(this, contextGraphId, metadata, needsCheck, ({ persist }) => {
-        this.subscribeToContextGraph(contextGraphId, {
+        this.startContextGraphSubscription(contextGraphId, {
           activity: false,
           trackSyncScope: options.trackSyncScope,
           persist,

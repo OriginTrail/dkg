@@ -144,8 +144,10 @@ describe('join approval persistence transaction', () => {
   describe('with what the user chose for a graph the node asked to join', () => {
     type Chosen = Pick<ContextGraphSub, 'subscribed' | 'syncMode'>;
     const alwaysOn: Chosen = { subscribed: true, syncMode: 'always-on' };
-    const approval = (read: () => Chosen | undefined, origin: JoinRequestOrigin = 'automatic') => {
-      const subscribed = approvedJoinSubscription('cg', origin, read);
+    const approval = async (
+      read: () => Chosen | undefined, origin: JoinRequestOrigin = 'automatic', hasLeft: () => boolean | undefined = () => false,
+    ) => {
+      const subscribed = await approvedJoinSubscription('cg', origin, read, async () => hasLeft);
       if (subscribed === 'withdrawn') throw new Error('nothing to approve');
       return subscribed;
     };
@@ -158,7 +160,7 @@ describe('join approval persistence transaction', () => {
       for (const moment of ['before', 'during', 'after'] as const) {
         const f = fixture();
         let live: Chosen | undefined = alwaysOn;
-        const chosen = approval(() => live);
+        const chosen = await approval(() => live);
         expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
         if (moment === 'before') live = change;
         if (moment === 'during') vi.mocked(f.subscriptionStore.save).mockImplementationOnce(async () => { live = change; });
@@ -176,27 +178,62 @@ describe('join approval persistence transaction', () => {
       }
     });
 
-    it('subscribes for good, whatever is subscribed, when the user sent the request', () => {
+    it('subscribes for good, whatever is subscribed, when the user sent the request', async () => {
       let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
-      const chosen = approval(() => live, 'manual');
+      const chosen = await approval(() => live, 'manual');
       live = undefined;
       expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
       expect(chosen.assertKept).not.toThrow();
     });
 
-    it('subscribes for good, but only until they leave, when the node sent the user\'s request again', () => {
+    it('subscribes for good, but only until they leave, when the node sent the user\'s request again', async () => {
       let live: Chosen | undefined = { subscribed: true, syncMode: 'on-demand' };
-      const chosen = approval(() => live, 'manual-retry');
-      expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
-      expect(chosen.assertKept).not.toThrow();
-      live = { ...live, subscribed: false };
-      expect(chosen.current()).toBe('withdrawn');
-      expect(chosen.assertKept).toThrow(JoinApprovalWithdrawnError);
+      let left: boolean | undefined = false;
+      const chosen = await approval(() => live, 'manual-retry', () => left);
+      const expectKept = () => {
+        expect([chosen.syncMode, chosen.current()]).toEqual(['always-on', 'always-on']);
+        expect(chosen.assertKept).not.toThrow();
+      };
+      expectKept();
+      // A restart ends an on-demand subscription, and a graph that the node only knows of has none either.
+      for (const row of [undefined, { ...live, subscribed: false }]) {
+        live = row;
+        expectKept();
+      }
+      const expectWithdrawn = () => {
+        expect(chosen.current()).toBe('withdrawn');
+        expect(chosen.assertKept).toThrow(JoinApprovalWithdrawnError);
+      };
+      // The node can subscribe it by itself after that, which doesn't bring the user back.
+      for (const row of [live, { subscribed: true, syncMode: 'always-on' } as const]) {
+        left = true;
+        live = row;
+        expectWithdrawn();
+      }
+      left = false;
+      expectKept();
+      // Where nobody knows, the subscription has to do.
+      left = undefined;
+      expectKept();
+      live = undefined;
+      expectWithdrawn();
     });
 
-    it.each(['automatic', 'manual-retry'] as const)('has nothing to approve without a subscription: %s', (origin) => {
-      expect(approvedJoinSubscription('cg', origin, () => undefined)).toBe('withdrawn');
+    it.each<[JoinRequestOrigin, Chosen | undefined, boolean | undefined]>([
+      ['automatic', undefined, false], ['automatic', { ...alwaysOn, subscribed: false }, false],
+      ['manual-retry', undefined, true], ['manual-retry', { ...alwaysOn, subscribed: false }, true], ['manual-retry', alwaysOn, true],
+      ['manual-retry', undefined, undefined],
+    ])('has nothing to approve for a request of origin %s with %o, left: %s', async (origin, live, left) => {
+      expect(await approvedJoinSubscription('cg', origin, () => live, async () => () => left)).toBe('withdrawn');
     });
+
+    it.each<[JoinRequestOrigin, number]>([['manual', 0], ['automatic', 0], ['manual-retry', 1]])(
+      'asks whether they left the graph for a request of origin %s: %i times', async (origin, times) => {
+        const readHasLeft = vi.fn(async () => () => false);
+        expect(await approvedJoinSubscription('cg', origin, () => alwaysOn, readHasLeft)).toMatchObject({ syncMode: 'always-on' });
+        expect(readHasLeft).toHaveBeenCalledTimes(times);
+      },
+    );
   });
 
   it('does not write after a snapshot read fails', async () => {

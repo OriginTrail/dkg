@@ -22,6 +22,7 @@ import { DKGAgent } from '../src/dkg-agent.js';
 import type { ContextGraphSubscriptionRecord } from '../src/dkg-agent-types.js';
 import { PublicSnapshotMethods } from '../src/dkg-agent-public-snapshot.js';
 import { SwmHostModeMethods } from '../src/dkg-agent-swm-host.js';
+import { REQUESTER_JOIN_STATE_GRAPH } from '../src/requester-join-state-record.js';
 
 const graph = 'snapshot-ownership';
 const request = { contextGraphId: graph, onChainId: '1', trustedCorePeerIds: ['core'] };
@@ -45,7 +46,7 @@ function fixture() {
     router: { send: vi.fn(async () => Buffer.from(JSON.stringify(snapshot()))) },
     recoverSnapshotExactAssets: vi.spyOn(exactRecovery, 'runExactRecovery'),
     persistContextGraphSubscriptionState: vi.fn(async () => {}),
-    subscribeToContextGraph: vi.fn((_id: string, binding: object) => { generation++; a.subscribedContextGraphs.set(graph, { subscribed: true, ...binding }); }),
+    startContextGraphSubscription: vi.fn((_id: string, binding: object) => { generation++; a.subscribedContextGraphs.set(graph, { subscribed: true, ...binding }); }),
     bindSubscriptionOnChainId: (_id: string, row: any, id: string) => { row.onChainId = id; },
     setContextGraphSubscription: vi.fn((id: string, row: object) => { a.subscribedContextGraphs.set(id, row); return row; }),
   };
@@ -142,7 +143,8 @@ describe('public snapshot job ownership', () => {
       const callsAfterOperator = admit.mock.calls.length;
       await rejection;
       expect(admit).toHaveBeenCalledTimes(callsAfterOperator);
-      expect(insert).not.toHaveBeenCalled();
+      // The clear itself is stored, and nothing of the snapshot.
+      expect(insert.mock.calls.flatMap(([rows]) => rows).filter(({ graph }) => graph !== REQUESTER_JOIN_STATE_GRAPH)).toEqual([]);
       if (action === 'clear') expect(agent.getSubscribedContextGraphs().has(graph)).toBe(false);
     } finally { await agent.stop(); }
   });
@@ -166,7 +168,7 @@ describe('public snapshot job ownership', () => {
       agent.setContextGraphSubscription(graph, { subscribed:intent !== 'inactive-core-hosted', synced:false,
         syncMode:intent === 'always-on' ? 'always-on' : 'on-demand', coreHosted:intent.endsWith('core-hosted') }, {persist:false});
       const transition = vi.spyOn(agent, 'setContextGraphSubscription');
-      const subscribe = vi.spyOn(agent, 'subscribeToContextGraph');
+      const subscribe = vi.spyOn(agent, 'startContextGraphSubscription');
       await expect(run(agent,'rpc-only')).resolves.toMatchObject({assets:0,current:true});
       expect(transition.mock.calls.filter(([id]) => id === graph)).toHaveLength(1);
       if (intent !== 'inactive-core-hosted') expect(subscribe).not.toHaveBeenCalled();
@@ -223,7 +225,7 @@ describe('public snapshot job ownership', () => {
       expect(a.chain.readPublicGraphSnapshot).not.toHaveBeenCalled();
       expect(recover).not.toHaveBeenCalled();
       expect(a.recoverSnapshotExactAssets).not.toHaveBeenCalled();
-      expect(a.subscribeToContextGraph).not.toHaveBeenCalled();
+      expect(a.startContextGraphSubscription).not.toHaveBeenCalled();
       expect(a.store.insert).not.toHaveBeenCalled();
       expect(a.subscribedContextGraphs.size).toBe(0);
       expect(a.workLifetime.physicalRuns.size).toBe(0);
@@ -275,7 +277,7 @@ describe('public snapshot job ownership', () => {
     if(change === 'subscription') invalidate();
     else { a.workLifetime.close(); a.workLifetime.open(); }
     release(snapshot()); await rejected;
-    expect(a.subscribeToContextGraph).not.toHaveBeenCalled(); expect(a.store.insert).not.toHaveBeenCalled();
+    expect(a.startContextGraphSubscription).not.toHaveBeenCalled(); expect(a.store.insert).not.toHaveBeenCalled();
     expect(a.recoverSnapshotExactAssets).not.toHaveBeenCalled(); expect(a.workLifetime.physicalRuns.size).toBe(0);
   });
   it.each(['core-cache', 'rpc-only'] as const)('catches up changed coverage with fresh evidence in %s mode', async mode => {

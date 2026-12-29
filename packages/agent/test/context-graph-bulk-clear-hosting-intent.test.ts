@@ -5,6 +5,7 @@ import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { CoalescingRecurringTask } from '../src/coalescing-recurring-task.js';
 import { DKGAgent } from '../src/index.js';
 import type { ContextGraphSub, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore } from '../src/dkg-agent-types.js';
+import { REQUESTER_JOIN_STATE_GRAPH } from '../src/requester-join-state-record.js';
 
 const LOCAL = 'bulk-clear-saved-core';
 const HASH = ethers.keccak256(ethers.toUtf8Bytes(LOCAL));
@@ -293,7 +294,8 @@ describe('bulk clear preserves independent saved Core hosting', () => {
       await vi.advanceTimersByTimeAsync(2500);
       expect(await outcome).toMatchObject({ message: 'Snapshot job ownership changed' });
       expect(send).not.toHaveBeenCalled();
-      expect(insert).not.toHaveBeenCalled();
+      // The clear itself is stored, and nothing of the snapshot.
+      expect(insert.mock.calls.flatMap(([rows]) => rows).filter(({ graph }) => graph !== REQUESTER_JOIN_STATE_GRAPH)).toEqual([]);
       expect(f.rows.has(LOCAL)).toBe(false);
       expect(state.subscribedContextGraphs.has(LOCAL)).toBe(recreate);
       expect(state.workLifetime.physicalRuns.size).toBe(0);

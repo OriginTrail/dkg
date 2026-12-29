@@ -412,6 +412,7 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
           agentAddress: localAgentAddress(node),
           requestGeneration: GENERATION,
           expectedCuratorPeerId: CURATOR_PEER_ID,
+          verdict: 'refused',
           source: 'join-request-outbox-response',
         })).resolves.toBe(true);
       },
@@ -507,7 +508,7 @@ describe('RFC-64 metadata bootstrap of a plain-named graph this node asked to jo
       const { requestGeneration } = await node.readRequesterJoinRequestState(NAME, member);
       await expect(node.finalizeRequesterJoinRejection({
         contextGraphId: NAME, agentAddress: member, requestGeneration,
-        expectedCuratorPeerId: CURATOR_PEER_ID, source: 'join-rejected',
+        expectedCuratorPeerId: CURATOR_PEER_ID, verdict: 'rejected', source: 'join-rejected',
       })).resolves.toBe(true);
       return refused();
     });

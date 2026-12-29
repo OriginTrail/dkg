@@ -4,6 +4,7 @@
 
 import { createHash } from 'node:crypto';
 import { escapeSparqlLiteral } from '@origintrail-official/dkg-core';
+import type { QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLiteral } from './dkg-agent-utils.js';
 
 export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
@@ -14,9 +15,9 @@ export type RequesterJoinRequestStatus = 'pending' | 'approved' | 'rejected';
  * - `automatic`: the node did both, for a subscription (#2862). Its approval
  *   must not go beyond that subscription.
  * - `manual-retry`: the node sent a pending request of the user's again, for a
- *   subscription. The agent stays the user's choice, and the approval
+ *   subscription, or tried to. The agent stays the user's choice, and the approval
  *   subscribes the graph as the approval of theirs would, unless they have left
- *   it by then.
+ *   it by then (`noteUserGraphChange`).
  */
 export type JoinRequestOrigin = 'manual' | 'automatic' | 'manual-retry';
 
@@ -29,7 +30,7 @@ export interface RequesterJoinRequestState {
   /**
    * All peers that the node sent this generation to, once there are several:
    * each may decide it (`mayDecideJoinRequest`), also after a restart. Absent
-   * on a `manual` request, which goes to one peer.
+   * on one that went to one peer, as a `manual` request does as a rule.
    */
   sentToPeerIds?: readonly string[];
   /** Curator address authenticated by the approval sender for this generation. */
@@ -54,6 +55,14 @@ export interface RequesterJoinRequestState {
    * `automatic` request, and like `sentAt`.
    */
   choice?: number;
+  /**
+   * On a request of the user's: their last clear of all subscriptions before they
+   * asked for the graph ({@link REQUESTER_JOIN_STATE_LAST_CLEAR}). A later clear
+   * left this graph too. The node keeps it when it sends the request again.
+   * Absent on a request of an earlier version, until the node sends it again:
+   * for such a one nobody knows whether the user has left since.
+   */
+  wantedSince?: string;
 }
 
 /** What tells one of this node's own requests for a graph from another. */
@@ -101,16 +110,52 @@ export const REQUESTER_JOIN_STATE_ORIGIN = 'urn:dkg:local:requester-join-state:o
 export const REQUESTER_JOIN_STATE_SENT_AT = 'urn:dkg:local:requester-join-state:sent-at-ms';
 export const REQUESTER_JOIN_STATE_ISSUED_AT = 'urn:dkg:local:requester-join-state:issued-at-ms';
 export const REQUESTER_JOIN_STATE_CHOICE = 'urn:dkg:local:requester-join-state:choice';
+/**
+ * On a request {@link RequesterJoinRequestState.wantedSince}. On the subject of a
+ * graph ({@link requesterJoinGraphSubject}) the same for the user's own
+ * subscription of it, or {@link GRAPH_LEFT} once they have left it.
+ */
+export const REQUESTER_JOIN_STATE_WANTED_SINCE = 'urn:dkg:local:requester-join-state:wanted-since';
+export const GRAPH_LEFT = 'left';
+/** On {@link REQUESTER_JOIN_ALL_GRAPHS}: an id for the user's last clear of all subscriptions, a new one each time. */
+export const REQUESTER_JOIN_STATE_LAST_CLEAR = 'urn:dkg:local:requester-join-state:last-clear';
+export const REQUESTER_JOIN_ALL_GRAPHS = 'urn:dkg:local:requester-join-state:all-graphs';
+/** In place of that id when the user has never cleared them. */
+export const NEVER_CLEARED = 'never';
 
+const NAME_HASH_RE = /^0x[0-9a-f]{64}$/i;
+const joinStateKeyAsGiven = (contextGraphId: string, agentAddress: string) => `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
+const joinStateSubject = (key: string) => `urn:dkg:local:requester-join-state:${createHash('sha256').update(key).digest('hex')}`;
+
+/** Of one agent for one graph. The hash of a graph's name is the same id with capitals, as it is for `contextGraphWireId`. */
 export function requesterJoinStateKey(contextGraphId: string, agentAddress: string): string {
-  return `${contextGraphId}\u0000${agentAddress.toLowerCase()}`;
+  return joinStateKeyAsGiven(NAME_HASH_RE.test(contextGraphId) ? contextGraphId.toLowerCase() : contextGraphId, agentAddress);
 }
 
 export function requesterJoinStateSubject(contextGraphId: string, agentAddress: string): string {
-  const digest = createHash('sha256')
-    .update(requesterJoinStateKey(contextGraphId, agentAddress))
-    .digest('hex');
-  return `urn:dkg:local:requester-join-state:${digest}`;
+  return joinStateSubject(requesterJoinStateKey(contextGraphId, agentAddress));
+}
+
+/**
+ * That one first, and then where an earlier version can have it for a hash: under the hash with capitals, and under
+ * `contextGraphId` as it is given. One that was typed with only some capitals is found by the same spelling alone.
+ */
+export function requesterJoinStateSubjects(contextGraphId: string, agentAddress: string): [string, ...string[]] {
+  const subject = requesterJoinStateSubject(contextGraphId, agentAddress);
+  if (!NAME_HASH_RE.test(contextGraphId)) return [subject];
+  const ofEarlierVersions = [`0x${contextGraphId.slice(2).toUpperCase()}`, contextGraphId]
+    .map((spelling) => joinStateSubject(joinStateKeyAsGiven(spelling, agentAddress)));
+  return [subject, ...new Set(ofEarlierVersions.filter((other) => other !== subject))];
+}
+
+/**
+ * Not a row of a request, because it outlives what happens to one: a request
+ * that did not go out gets back the state from before it. `wireId` is the hash
+ * of the graph's name (`contextGraphWireId`), so that it is one row whether the
+ * user knows the graph by its name or only by the hash.
+ */
+export function requesterJoinGraphSubject(wireId: string): string {
+  return `urn:dkg:local:requester-join-state:graph:${wireId}`;
 }
 
 /** The curator that signed an approval, as a state keeps it, or null when it names none. */
@@ -123,9 +168,32 @@ export function curatorBindingOfRequest(
     ? { curatorAgentAddress, curatorAuthorityEra } : null;
 }
 
-/** The stored states of `subjects`, each with its subject as `?request`. */
-export function requesterJoinStateQuery(subjects: readonly string[]): string {
-  return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?choice ?request WHERE {
+/**
+ * The stored states by subject, without those that this version cannot use. An answer of the store that can't be read is
+ * no "nobody has asked".
+ */
+export async function readRequesterJoinStates(
+  store: Pick<TripleStore, 'query'>, subjects: readonly string[], options?: QueryOptions,
+): Promise<ReadonlyMap<string, RequesterJoinRequestState>> {
+  const result = await store.query(requesterJoinStateQuery(subjects), options);
+  if (result.type !== 'bindings') throw new Error('the join requests of this node could not be read');
+  const states = new Map<string, RequesterJoinRequestState>();
+  for (const row of result.bindings) {
+    const state = requesterJoinStateFromRow(row);
+    if (state) states.set(row['request'] ?? '', state);
+  }
+  return states;
+}
+
+/** The agent's request for the graph among `states`: that of an earlier version only when there is no newer one to use. */
+export function requesterJoinStateAmong(
+  states: ReadonlyMap<string, RequesterJoinRequestState>, contextGraphId: string, agentAddress: string,
+): RequesterJoinRequestState | null {
+  return requesterJoinStateSubjects(contextGraphId, agentAddress).map((subject) => states.get(subject)).find(Boolean) ?? null;
+}
+
+function requesterJoinStateQuery(subjects: readonly string[]): string {
+  return `SELECT ?status ?generation ?curatorPeerId ?sentTo ?curatorAgentAddress ?curatorAuthorityEra ?origin ?sentAt ?issuedAt ?choice ?wantedSince ?request WHERE {
     VALUES ?request { ${subjects.map((subject) => `<${subject}>`).join(' ')} }
     GRAPH <${REQUESTER_JOIN_STATE_GRAPH}> {
       ?request <${REQUESTER_JOIN_STATE_STATUS}> ?status ;
@@ -138,12 +206,13 @@ export function requesterJoinStateQuery(subjects: readonly string[]): string {
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_SENT_AT}> ?sentAt . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_ISSUED_AT}> ?issuedAt . }
       OPTIONAL { ?request <${REQUESTER_JOIN_STATE_CHOICE}> ?choice . }
+      OPTIONAL { ?request <${REQUESTER_JOIN_STATE_WANTED_SINCE}> ?wantedSince . }
     }
   }`;
 }
 
 /** The state in one row of {@link requesterJoinStateQuery}, or null for one this version cannot use. */
-export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>): RequesterJoinRequestState | null {
+function requesterJoinStateFromRow(row: Readonly<Record<string, string>>): RequesterJoinRequestState | null {
   const value = (name: string) => stripLiteral(row[name] ?? '').trim();
   const status = value('status');
   const requestGeneration = value('generation');
@@ -171,6 +240,7 @@ export function requesterJoinStateFromRow(row: Readonly<Record<string, string>>)
     ...(sentAt === undefined ? {} : { sentAt }),
     ...(issuedAtMs === undefined ? {} : { issuedAtMs }),
     ...(choice === undefined ? {} : { choice }),
+    ...(value('wantedSince') ? { wantedSince: value('wantedSince') } : {}),
   };
 }
 
@@ -192,5 +262,6 @@ export function requesterJoinStateRows(state: RequesterJoinRequestState): Array<
     ...(sentAt === undefined ? [] : [[REQUESTER_JOIN_STATE_SENT_AT, `"${sentAt}"`] as const]),
     ...(issuedAtMs === undefined ? [] : [[REQUESTER_JOIN_STATE_ISSUED_AT, `"${issuedAtMs}"`] as const]),
     ...(choice === undefined ? [] : [[REQUESTER_JOIN_STATE_CHOICE, `"${choice}"`] as const]),
+    ...(state.wantedSince === undefined ? [] : [[REQUESTER_JOIN_STATE_WANTED_SINCE, `"${escapeSparqlLiteral(state.wantedSince)}"`] as const]),
   ];
 }

@@ -157,7 +157,7 @@ describe('runDaemonInner publisher admission-config wiring (#1836, #2270)', () =
       publishRelayRegistry: vi.fn(async () => undefined),
       ensureContextGraphLocal: vi.fn(async () => undefined),
       getSubscribedContextGraphs: vi.fn(() => new Map()),
-      subscribeToContextGraph: vi.fn(),
+      startContextGraphSubscription: vi.fn(),
       pingPeers: vi.fn(async () => undefined),
       listLocalAgents: vi.fn(() => []),
       registerImportedArtifactByteStore: vi.fn(),

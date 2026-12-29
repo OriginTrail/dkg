@@ -304,7 +304,7 @@ describe('persistJoinApprovalStateStrict nesting', () => {
 
   type Chosen = Parameters<typeof approvedJoinSubscription>[2];
   /** The approval of a request the node sent by itself, for the subscription that `read` returns at the time. */
-  const approvalFor = (read: Chosen) => approvedJoinSubscription('join-cg', 'automatic', read) as ApprovedJoinSubscription;
+  const approvalFor = (read: Chosen) => approvedJoinSubscription('join-cg', 'automatic', read, async () => () => false) as Promise<ApprovedJoinSubscription>;
 
   it.each<[string, ReturnType<Chosen>, typeof JoinApprovalWithdrawnError | RegExp]>([
     ['left the graph', undefined, JoinApprovalWithdrawnError],
@@ -312,7 +312,7 @@ describe('persistJoinApprovalStateStrict nesting', () => {
   ])('stores nothing of an approval once the user %s while it waited for its turn', async (_name, choice, refusal) => {
     const { agent, membership, membershipSaves, subscriptionSaves } = joinAgent();
     let live: ReturnType<Chosen> = { subscribed: true, syncMode: 'always-on' };
-    const chosen = approvalFor(() => live);
+    const chosen = await approvalFor(() => live);
     const held = gate();
     const earlier = agent.enqueueContextGraphSubscriptionPersistWrite('join-cg', () => held.promise);
     const join = agent.persistJoinApprovalStateStrict(
@@ -349,7 +349,7 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     };
     const approved = sub({ onChainId: '5', onChainHash: HASH, syncMode, ...(coreHosted ? { coreHosted } : {}) });
     const written: unknown[] = [];
-    const chosen = approvalFor(() => {
+    const chosen = await approvalFor(() => {
       if (!left || !calls.includes('save')) return { subscribed: true, syncMode };
       written.push(rows.get('join-cg'));
       return undefined;

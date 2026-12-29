@@ -550,8 +550,8 @@ export const signJoinRequest = (contextGraphId: string) =>
  * signed delegation was routed:
  *  - `'local'`  — local node IS the curator; stored locally, no P2P
  *  - `number`   — count of explicit curator peers that returned `ok`
- * The 502 path (no curator reachable) throws here via `post()`, so a
- * resolved response always implies at least one delivery destination.
+ * The 502 path (no curator reachable) throws via `post()`, so a resolved response has a destination.
+ * `warning`: the request counts, but something that a later restart needs could not be stored.
  */
 export const submitJoinRequest = (
   contextGraphId: string,
@@ -561,8 +561,8 @@ export const submitJoinRequest = (
     ok: boolean;
     status: string;
     delivered: number | 'local';
-    alreadyMember?: boolean;
-    autoApproved?: boolean;
+    alreadyMember?: boolean; autoApproved?: boolean;
+    warning?: string;
   }>(
     `/api/context-graph/${encodeURIComponent(contextGraphId)}/request-join`,
     req,

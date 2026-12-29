@@ -207,4 +207,78 @@ describe('JoinProjectModal public subscription interaction', () => {
       syncMode: 'always-on',
     });
   });
+
+  describe('with a warning of the node about what it could not store', () => {
+    const privateGraph = `0x${'4'.repeat(40)}/private-project`;
+    const warning = 'The node could not store that you want this context graph again.';
+    const alerts = (container: HTMLElement) => [...container.querySelectorAll('[role="alert"]')].map((alert) => alert.textContent);
+
+    /** As the node tells it, to the listeners of the page. */
+    const nodeEvents = new Map<string, (event: { data: string }) => void>();
+    beforeEach(() => {
+      nodeEvents.clear();
+      (globalThis as any).EventSource = class {
+        addEventListener(type: string, listener: (event: { data: string }) => void) { nodeEvents.set(type, listener); }
+        close() {}
+        onerror = null;
+      };
+    });
+    const list = (...ids: string[]) => fetchContextGraphsMock.mockResolvedValue({ contextGraphs: ids.map((id) => ({ id, name: 'Private Project' })) });
+
+    async function requestAccess(result: object, listed: boolean) {
+      const { useProjectsStore } = await import('../src/ui/stores/projects.js');
+      useProjectsStore.setState({ contextGraphs: [] });
+      list(...(listed ? [privateGraph] : []));
+      connectToPeerIdWithTimeoutMock.mockResolvedValue(undefined);
+      signJoinRequestMock.mockResolvedValue({ delegation: {} });
+      submitJoinRequestMock.mockResolvedValue({ ok: true, delivered: 1, ...result });
+      const { container } = await renderModal(`${privateGraph}\n12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6`);
+      const primary = () => container.querySelector('.v10-modal-btn.primary') as HTMLButtonElement;
+      await act(async () => { primary().click(); });
+      await flush();
+      await flush();
+      expect(submitJoinRequestMock).toHaveBeenCalledOnce();
+      return { container, primary };
+    }
+
+    it('shows it beside a request that waits for the curator, and does not offer to send that again', async () => {
+      const { container, primary } = await requestAccess({ status: 'pending', warning }, false);
+      expect(alerts(container)).toEqual([warning]);
+      expect(container.querySelector('.v10-join-info')?.textContent).toContain('Waiting for the curator to approve');
+      expect(primary().disabled).toBe(true);
+    });
+
+    it.each([
+      ['an approval that the node holds already', { status: 'approved', delivered: 0, alreadyMember: true, joinState: 'approved-metadata-pending' }],
+      ['an approval at once', { status: 'approved', autoApproved: true }],
+    ])('keeps it through %s, also once the workspace can be wired', async (_which, result) => {
+      const { container } = await requestAccess({ ...result, warning }, false);
+      expect(container.querySelector('.v10-join-success')?.textContent).toContain('Approved!');
+      expect(alerts(container)).toEqual([warning]);
+
+      // The same dialog goes on once the node tells of the approval and lists the graph.
+      list(privateGraph);
+      await act(async () => { nodeEvents.get('join_approved')!({ data: JSON.stringify({ contextGraphId: privateGraph }) }); });
+      await flush();
+      expect(container.querySelector('[data-testid="wire-workspace"]')?.textContent).toBe(privateGraph);
+      expect(alerts(container)).toEqual([warning]);
+      expect(submitJoinRequestMock).toHaveBeenCalledOnce();
+    });
+
+    it('keeps it from a request that waits for the curator until the workspace can be wired', async () => {
+      const { container } = await requestAccess({ status: 'pending', warning }, false);
+      list(privateGraph);
+      await act(async () => { nodeEvents.get('join_approved')!({ data: JSON.stringify({ contextGraphId: privateGraph }) }); });
+      await flush();
+      expect(container.querySelector('[data-testid="wire-workspace"]')?.textContent).toBe(privateGraph);
+      expect(alerts(container)).toEqual([warning]);
+      expect(submitJoinRequestMock).toHaveBeenCalledOnce();
+    });
+
+    it('shows none when there is none', async () => {
+      const { container } = await requestAccess({ status: 'approved', autoApproved: true }, true);
+      expect(container.querySelector('[data-testid="wire-workspace"]')).not.toBeNull();
+      expect(alerts(container)).toEqual([]);
+    });
+  });
 });

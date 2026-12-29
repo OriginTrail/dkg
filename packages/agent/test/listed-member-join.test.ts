@@ -7,11 +7,10 @@ import {
   LISTED_MEMBER_JOIN_SLOW_DELAY_MS,
   LISTED_MEMBER_JOIN_START_DELAY_MS,
   type ListedMemberJoinDeps,
-  type ListedMemberJoinResult,
   type ListedMemberResolution,
 } from '../src/listed-member-join.js';
 import { curatorPeerCandidates, type CuratorPeerDiscovery } from '../src/curator-peer-candidates.js';
-import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS } from '../src/requester-join-policy.js';
+import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS, type AutomaticJoinRequestResult } from '../src/requester-join-policy.js';
 import type { RequesterJoinRequestSummary } from '../src/requester-join-state-record.js';
 
 const GRAPH = '0x1111111111111111111111111111111111111111/notes';
@@ -38,7 +37,7 @@ function setup(overrides: Partial<ListedMemberJoinDeps> = {}) {
     ),
     provesCuratorNode: vi.fn<ListedMemberJoinDeps['provesCuratorNode']>(async (peerId) => peerId === CURATOR_NODE),
     join: vi.fn<ListedMemberJoinDeps['join']>(
-      async (graph, agentAddress, _peerId, { isNext }): Promise<ListedMemberJoinResult> => {
+      async (graph, agentAddress, _peerId, { isNext }): Promise<AutomaticJoinRequestResult> => {
         if (!isNext(await deps.joinRequests(graph))) return { kind: 'superseded' };
         requests = [{ agentAddress, status: 'pending', agentChosenByUser: false, sentAt: Date.now() }];
         return { kind: 'sent' };
@@ -500,6 +499,58 @@ describe('ListedMemberJoiner', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('stops, and tells the user nothing, when they have left the graph and only the node has subscribed it', async () => {
+    const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'pending', 1)] });
+    deps.join.mockResolvedValue({ kind: 'left' });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.join).toHaveBeenCalledTimes(1);
+    expect(deps.log.info).not.toHaveBeenCalled();
+    expect(deps.log.debug.mock.calls.map(String)).toEqual([expect.stringMatching(/its user has left it since they asked to join/u)]);
+    expect(vi.getTimerCount()).toBe(0);
+    // Until it is subscribed again.
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.join).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([['the request is still held up', false], ['the attempt is just over', true]])(
+    'looks again when the user subscribes the graph again while the attempt that found it left still runs: %s', async (_when, late) => {
+      const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'pending', 1)] });
+      let answer!: (result: AutomaticJoinRequestResult) => void;
+      deps.join.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+      deps.join.mockResolvedValue({ kind: 'sent' });
+      if (late) deps.log.debug.mockImplementationOnce(() => { queueMicrotask(() => joiner.request(GRAPH)); });
+      joiner.request(GRAPH);
+      await firstAttempt();
+      if (!late) joiner.request(GRAPH);
+      answer({ kind: 'left' });
+      await advance(LISTED_MEMBER_JOIN_START_DELAY_MS - 1);
+      expect(deps.join).toHaveBeenCalledTimes(1);
+      await advance(1);
+      expect(deps.join, 'without another subscription').toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('does not look again for a subscription from before the attempt that found the graph left', async () => {
+    const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'pending', 1)] });
+    deps.join.mockResolvedValue({ kind: 'left' });
+    joiner.request(GRAPH);
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.join).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('goes on with an approval once, although that subscribes the graph again', async () => {
+    const { deps, joiner } = setup({ joinRequests: async () => [byHand(AGENT, 'approved', 1)] });
+    deps.resumeApproval.mockImplementation(async () => { joiner.request(GRAPH); return true; });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.resumeApproval).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('says nothing of a request that was not sent because the curator decided meanwhile, and goes by the decision', async () => {
     let requests: RequesterJoinRequestSummary[] = [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: false }];
     const { deps, joiner } = setup({
@@ -516,6 +567,30 @@ describe('ListedMemberJoiner', () => {
     await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[0]!);
     expect(deps.log.info.mock.calls.map(String)).toEqual([expect.stringContaining('rejected the join request')]);
     expect(deps.join).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('sends a request again whose rejection it could not store, and tells the user only once that is on record', async () => {
+    let requests: RequesterJoinRequestSummary[] = [{ agentAddress: AGENT, status: 'pending', agentChosenByUser: false }];
+    const { deps, joiner } = setup({
+      joinRequests: async () => requests,
+      join: vi.fn<ListedMemberJoinDeps['join']>()
+        .mockResolvedValueOnce({ kind: 'rejection-not-stored' })
+        .mockImplementationOnce(async () => {
+          requests = [{ agentAddress: AGENT, status: 'rejected', agentChosenByUser: false }];
+          return { kind: 'decided', status: 'rejected' };
+        }),
+    });
+    joiner.request(GRAPH);
+    await firstAttempt();
+    expect(deps.log.info).not.toHaveBeenCalled();
+    expect(String(deps.log.debug.mock.calls[0])).toContain('rejected its request, which this node could not store');
+    await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[0]!);
+    expect(deps.join).toHaveBeenCalledTimes(2);
+    expect(deps.log.info).not.toHaveBeenCalled();
+    await advance(LISTED_MEMBER_JOIN_RETRY_DELAYS_MS[1]!);
+    expect(deps.log.info.mock.calls.map(String)).toEqual([expect.stringContaining('rejected the join request')]);
+    expect(deps.join).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
   });
 

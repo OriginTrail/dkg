@@ -862,6 +862,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
     let markedDefaultAddr: string | undefined;
     const needsMigration: AgentKeyRecord[] = [];
     const keysMissingFromRdf: AgentKeyRecord[] = [];
+    this.mayMissLocalAgents = true;
     try {
       const result = await this.store.query(sparql, { source: 'agent.agentKeyMigration' });
       if (result.type !== 'bindings') return;
@@ -1011,6 +1012,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
         if (needsToken || needsKeys) needsMigration.push(record);
         else if (rdfMissesKeys) keysMissingFromRdf.push(record);
       }
+      this.mayMissLocalAgents = false;
       if (markedDefaultAddr) {
         this.defaultAgentAddress = markedDefaultAddr;
       }

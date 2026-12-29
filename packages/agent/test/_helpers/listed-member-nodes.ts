@@ -5,16 +5,19 @@
  * calls `stopNodesAfterEach`.
  */
 import { afterEach, expect, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
+import { DKGEvent, PROTOCOL_JOIN_REQUEST } from '@origintrail-official/dkg-core';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent, type ContextGraphSubscriptionRecord } from '../../src/index.js';
 import type { ContextGraphMembershipRecord } from '../../src/dkg-agent-types.js';
 import { PROTOCOL_CURATOR_NODE_PROOF } from '../../src/curator-node-proof.js';
-import { LISTED_MEMBER_JOIN_DECISION_WAIT_MS, type AutomaticJoinRequest } from '../../src/requester-join-policy.js';
+import { automaticJoinRequest, LISTED_MEMBER_JOIN_DECISION_WAIT_MS, type AutomaticJoinRequest } from '../../src/requester-join-policy.js';
+import { REQUESTER_JOIN_STATE_GRAPH } from '../../src/requester-join-state-record.js';
 import { makeTestKaNumberAllocator } from './ka-allocator.js';
 
 const NAME = 'http://schema.org/name';
@@ -123,6 +126,14 @@ export async function startNode(name: string, chain: ReturnType<typeof sharedCha
   return { agent, wallet, dataDir, address: agent.getDefaultAgentAddress()! };
 }
 
+/** The member's node after an orderly stop, with what it kept in `saved`. */
+export async function restartNode(
+  node: Pick<Awaited<ReturnType<typeof startNode>>, 'agent' | 'wallet' | 'dataDir'>, chain: ReturnType<typeof sharedChain>, saved: ReturnType<typeof savedRows>,
+) {
+  await node.agent.stop();
+  return startNode('Member', chain, { wallet: node.wallet, dataDir: node.dataDir, ...saved });
+}
+
 export async function connect(from: DKGAgent, to: DKGAgent): Promise<void> {
   await from.connectTo(to.multiaddrs.find((address) => address.includes('/tcp/') && !address.includes('/p2p-circuit'))!);
   const known = await eventually(
@@ -209,6 +220,25 @@ type Messenger = {
 };
 export const messengerOf = (agent: DKGAgent) => Reflect.get(agent, 'messenger') as Messenger;
 export const decoded = (bytes: unknown) => JSON.parse(new TextDecoder().decode(bytes as Uint8Array));
+export const encoded = (body: object) => new TextEncoder().encode(JSON.stringify(body));
+
+/** From now on the node reads the answers to its join requests as an earlier version does, which knows nothing of `rejectedGeneration`. */
+export function withoutRejectedGeneration(agent: DKGAgent): void {
+  const messenger = messengerOf(agent);
+  const send = messenger.sendReliable.bind(messenger);
+  messenger.sendReliable = async (...args) => {
+    const sent = await send(...args) as { response?: Uint8Array };
+    if (args[1] !== PROTOCOL_JOIN_REQUEST || sent.response === undefined) return sent;
+    const { rejectedGeneration: _unknown, ...answer } = decoded(sent.response);
+    return { ...sent, response: encoded(answer) };
+  };
+}
+
+/** The rejections that the node tells its user from now on. */
+export function rejectionsTold(agent: DKGAgent): () => { contextGraphId: string }[] {
+  const { mock } = vi.spyOn(agent.eventBus, 'emit');
+  return () => mock.calls.flatMap(([event, data]) => (event === DKGEvent.JOIN_REJECTED ? [data as { contextGraphId: string }] : []));
+}
 
 /** What the node sends over the join protocol from now on, and to which peer; `answer` once it is known, with its response decoded. */
 export function joinMessagesOf(agent: DKGAgent) {
@@ -240,7 +270,33 @@ export const unconditionally: AutomaticJoinRequest = { isNext: always, isWanted:
 /** Puts a request on record as one that the node sends by itself, without sending it. */
 export const startAutomatic = (
   agent: DKGAgent, contextGraphId: string, address: string, generation: string, curatorPeerId: string,
-) => agent.setAutomaticJoinRequestPending(contextGraphId, address, generation, curatorPeerId, unconditionally);
+) => agent.setRequesterJoinRequestPending(
+  contextGraphId, address, generation, curatorPeerId, undefined, automaticJoinRequest(always),
+);
+
+/**
+ * Once its next request is on record, the node loses the connection to the curator's and has to dial it before the
+ * request can go out. `isDialling` settles when it gets there, and it waits there for `goOn`.
+ */
+export function dialsBeforeSending(agent: DKGAgent, curator: DKGAgent) {
+  const { promise: isDialling, resolve: dials } = Promise.withResolvers<void>();
+  const { promise: mayGoOn, resolve: goOn } = Promise.withResolvers<void>();
+  const remember = agent.rememberJoinIntent.bind(agent);
+  const dial = agent.peerResolver.connect.bind(agent.peerResolver);
+  vi.spyOn(agent, 'rememberJoinIntent').mockImplementationOnce(async (...args) => {
+    const forgetIntent = await remember(...args);
+    vi.spyOn(agent.peerResolver, 'connect').mockImplementation(async (peerId, ...options) => {
+      if (peerId === curator.peerId) {
+        dials();
+        await mayGoOn;
+      }
+      return dial(peerId, ...options);
+    });
+    await agent.node.libp2p.hangUp(curator.node.libp2p.peerId);
+    return forgetIntent;
+  });
+  return { isDialling, goOn };
+}
 
 /**
  * The curator's node cannot tell who is on the list until this is restored, so it leaves each decision to its user.
@@ -249,7 +305,45 @@ export const startAutomatic = (
 export const withoutChain = (curator: DKGAgent) => vi.spyOn(curator, 'resolveSwmRegisteredAuthority')
   .mockResolvedValue({ kind: 'unavailable', reason: 'chain-participant-authority-unsupported', detail: 'no list' } as never);
 
+/** Until the writes are done that wait in the lane of what the user did with a graph. */
+export const queuedWrites = (agent: DKGAgent) => (
+  agent.enqueueContextGraphSubscriptionPersistWrite(REQUESTER_JOIN_STATE_GRAPH, async () => {})
+);
+
 export const joinState = (member: DKGAgent, contextGraphId: string, address: string) => (
   member.readRequesterJoinRequestState(contextGraphId, address)
 );
+/** The same from the store, not as the node remembers it. */
+export const storedJoinState = (member: DKGAgent, contextGraphId: string, address: string) => {
+  member.requesterJoinStateCache().clear();
+  return joinState(member, contextGraphId, address);
+};
+/**
+ * The names and values that 10.2.5 stores for a request, spelled out: these rows outlive an update of the node. 10.2.7
+ * and 10.2.8 also say so when the node has sent the user's request again (`origin`).
+ */
+export async function storeAsEarlierVersion(
+  agent: DKGAgent, contextGraphId: string, address: string, status: string, generation: string, curatorPeerId = 'curator', origin?: 'manual-retry',
+): Promise<void> {
+  const name = 'urn:dkg:local:requester-join-state';
+  const digest = createHash('sha256').update(`${contextGraphId}\u0000${address.toLowerCase()}`).digest('hex');
+  await (Reflect.get(agent, 'store') as TripleStore).insert(
+    [['status', status], ['generation', generation], ['curator-peer-id', curatorPeerId], ...(origin === undefined ? [] : [['origin', origin]])].map(
+      ([predicate, value]) => ({ graph: name, subject: `${name}:${digest}`, predicate: `${name}:${predicate}`, object: `"${value}"` })),
+  );
+}
+
 export const isApproved = (state: { status: string } | null) => state?.status === 'approved';
+
+/** The next rejection that the node is told of can't be stored. */
+export function failsToStoreRejectionOnce(agent: DKGAgent) {
+  const store = Reflect.get(agent, 'store') as Required<Pick<TripleStore, 'update'>>;
+  const update = store.update.bind(store);
+  const failed = vi.fn();
+  vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+    if (failed.mock.calls.length > 0 || !args[0].includes('"rejected"')) return update(...args);
+    failed();
+    throw new Error('store busy');
+  });
+  return failed;
+}

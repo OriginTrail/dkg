@@ -18,10 +18,17 @@ export function keyedLock<Owner extends object>() {
   };
 }
 
-/** Keyed by context graph and agent; held while a request is sent. Taken before the two below, in this order. */
+/** Keyed by context graph and agent; held while a request is sent. Taken before the three below, in this order. */
 export const withRequesterJoinForwardLock = keyedLock<object>();
 /**
- * Keyed by context graph; held while a request of any agent is recorded, and
+ * Keyed by context graph and agent; held from before an approval is recorded until all that goes with it is stored,
+ * or the approval is taken back. What answers a request with an approval, replaces one by a new request, or takes back
+ * one that did not go out, reads it under this lock, so it is never one that may still go. The list of graphs and the node's own next step read without
+ * it, and look again.
+ */
+export const withJoinApprovalLock = keyedLock<object>();
+/**
+ * Keyed by context graph (`joinLockKeyOfGraph`); held while a request of any agent is recorded, and
  * while an agent is remembered for the graph, for its request or its approval.
  * So what the node does by itself sees every request the user made before it,
  * and never takes the graph from their agent.

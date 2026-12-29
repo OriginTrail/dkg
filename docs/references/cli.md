@@ -171,7 +171,9 @@ reason. `--save` stores the name hash or the verified id, not the number. A
 subscription literally named "32" if there is one. `POST
 /api/context-graph/unsubscribe` and `dkg context-graph catchup-status` accept
 the same on-chain ids; unsubscribing one that is not subscribed on the node
-answers 404 `CONTEXT_GRAPH_NOT_SUBSCRIBED`.
+answers 404 `CONTEXT_GRAPH_NOT_SUBSCRIBED`. An unsubscribe that answers 503
+`CONTEXT_GRAPH_LEAVE_NOT_STORED` has stopped the subscription, but the node could
+not store that you left the graph: repeat it with the id in the answer.
 
 A public graph that isn't registered on chain needs the settings its owner
 signed. The node asks the nodes it is connected to. From 10.2.7, if none of them

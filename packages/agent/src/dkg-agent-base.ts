@@ -2035,6 +2035,7 @@ export class DKGAgentBase {
 
   /** Registered agents on this node: agentAddress → AgentKeyRecord */
   protected readonly localAgents = new Map<string, AgentKeyRecord>();
+  /** The start could not read all of them. */ protected mayMissLocalAgents = false;
   /** Agent token → agentAddress lookup for Bearer-based agent resolution */
   protected readonly agentTokenIndex = new Map<string, string>();
   /** The default "owner" agent address (first operational wallet, auto-registered on boot) */

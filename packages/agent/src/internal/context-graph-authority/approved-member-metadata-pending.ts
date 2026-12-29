@@ -36,6 +36,7 @@ import { hasAuthoritativePublicMetaDefinition } from '../../context-graph-public
 import { stripLiteral } from '../../dkg-agent-utils.js';
 import { nudgeJoinApprovalMetadataRecovery } from '../../join-approval-metadata-refetch.js';
 import { mapWithConcurrency } from '../../map-with-concurrency.js';
+import { heldJoinApprovalAnswer, type HeldJoinApprovalAnswer } from '../../requester-join-policy.js';
 import type { ApprovedMemberAcceptance } from './approved-member-acceptance.js';
 import { createContextGraphAuthorityError } from './context-graph-authority.js';
 
@@ -176,14 +177,6 @@ export async function refuseUnlistedWorkspaceSigner(
   );
 }
 
-/** A join request answered from the approval the node holds, shaped as a forward result. */
-export interface HeldJoinApprovalAnswer {
-  readonly delivered: 0;
-  readonly errors: string[];
-  readonly alreadyMember: true;
-  readonly approvedMetadataPending: true;
-}
-
 /**
  * Answer a new join request of `agentAddress` to `curatorPeerId` from the
  * approval the node already holds from that curator while its member list is
@@ -210,7 +203,7 @@ export async function answerJoinFromHeldApproval(
     `Join request for "${contextGraphId}" from ${agentAddress} not sent: curator ${curatorPeerId.slice(-8)} `
       + 'approved it already; fetching the graph\'s member list from the curator again',
   );
-  return { delivered: 0, errors: [], alreadyMember: true, approvedMetadataPending: true };
+  return heldJoinApprovalAnswer();
 }
 
 /** A listing row that can carry the caller's join state. */

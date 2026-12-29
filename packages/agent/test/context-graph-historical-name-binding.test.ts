@@ -739,7 +739,7 @@ describe('cold current-state Context Graph name binding', () => {
       NAME_HASH,
     ).current;
     fixture.agent.contextGraphExists = vi.fn(async () => true);
-    fixture.agent.subscribeToContextGraph = vi.fn();
+    fixture.agent.startContextGraphSubscription = vi.fn();
     fixture.agent.setContextGraphSubscription = vi.fn();
 
     await fixture.agent.ensureContextGraphLocal(

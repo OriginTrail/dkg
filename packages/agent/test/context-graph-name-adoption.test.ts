@@ -143,10 +143,12 @@ describe('adopting a verified cleartext id', () => {
     subscribeByNameHash(internals);
     await waitFor(() => store.saved.some((row) => row.id === NAME_HASH));
     expect(internals.config.syncContextGraphs).toContain(NAME_HASH);
+    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
 
     const target = { nameHash: NAME_HASH, onChainId: ON_CHAIN_ID };
     await expect(internals.adoptVerifiedContextGraphCleartext(target, CLEARTEXT, 'peer-protocol'))
       .resolves.toBe(true);
+    expect(byUser).not.toHaveBeenCalled(); // It was the user's own, and is one record under both ids.
     await waitFor(() => store.deleted.includes(NAME_HASH)
       && store.saved.some((row) => row.id === CLEARTEXT && row.onChainHash === NAME_HASH));
 
@@ -268,7 +270,7 @@ describe('adopting a verified cleartext id', () => {
   it('lets a later answer adopt after an earlier adoption failed', async () => {
     const internals = await boot();
     subscribeByNameHash(internals);
-    vi.spyOn(internals, 'unsubscribeFromContextGraph')
+    vi.spyOn(internals, 'endContextGraphSubscription')
       .mockImplementationOnce(() => { throw new Error('gossip layer restarting'); });
     const target = { nameHash: NAME_HASH, onChainId: ON_CHAIN_ID };
     const first = internals.adoptVerifiedContextGraphCleartext(target, CLEARTEXT, 'peer-protocol');
@@ -295,7 +297,10 @@ describe('adopting a verified cleartext id', () => {
     await internals.enqueueContextGraphMembershipPersistWrite(sourceKey, async () => undefined, { strict: true });
     expect(members.get(sourceKey)).toMatchObject({ contextGraphId: NAME_HASH, metadata: { onChainId: ON_CHAIN_ID } });
     // A writer that names the cleartext id directly (a join, a hosting record).
+    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
     internals.setContextGraphSubscription(CLEARTEXT, { subscribed: true, synced: false, syncMode: 'always-on' });
+    expect(byUser).not.toHaveBeenCalled();
+    expect(internals.knownGraphLeft(CLEARTEXT)).toBe(false);
     expect(internals.subscribedContextGraphs.has(NAME_HASH)).toBe(false);
     expect(internals.subscribedContextGraphs.get(CLEARTEXT)).toMatchObject({ onChainId: ON_CHAIN_ID, onChainHash: NAME_HASH });
     await waitFor(() => store.deleted.includes(NAME_HASH));
@@ -307,13 +312,19 @@ describe('adopting a verified cleartext id', () => {
   it('never mints a second identity when the adopted hash is subscribed again', async () => {
     const internals = await boot();
     subscribeByNameHash(internals);
+    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
     await internals.adoptVerifiedContextGraphCleartext(
       { nameHash: NAME_HASH, onChainId: ON_CHAIN_ID },
       CLEARTEXT,
       'peer-protocol',
     );
+    expect(byUser, 'the user neither left the graph nor subscribed it').not.toHaveBeenCalled();
+    expect(internals.knownGraphLeft(CLEARTEXT), 'they subscribed it by its hash').toBe(false);
     // e.g. `dkg subscribe <hash>` again, or a route racing the resolver.
+    internals.startContextGraphSubscription(NAME_HASH, { syncMode: 'always-on' });
+    expect(byUser).not.toHaveBeenCalled();
     const subscription = internals.subscribeToContextGraph(NAME_HASH, { syncMode: 'always-on' });
+    expect(byUser.mock.calls).toEqual([[NAME_HASH, 'subscribed']]);
     expect(subscription).toMatchObject({ subscribed: true, onChainHash: NAME_HASH });
     expect(internals.subscribedContextGraphs.has(NAME_HASH)).toBe(false);
     expect(internals.subscribedContextGraphs.get(CLEARTEXT)).toMatchObject({ subscribed: true });
@@ -325,7 +336,9 @@ describe('adopting a verified cleartext id', () => {
     const internals = await boot({ store });
     subscribeByNameHash(internals);
     await waitFor(() => store.saved.some((row) => row.id === NAME_HASH));
+    const byUser = vi.spyOn(internals, 'noteUserGraphChange');
     internals.subscribeToContextGraph(CLEARTEXT, { syncMode: 'always-on' });
+    expect(byUser.mock.calls).toEqual([[CLEARTEXT, 'subscribed']]);
     await waitFor(() => store.deleted.includes(NAME_HASH));
     expect(internals.subscribedContextGraphs.has(NAME_HASH)).toBe(false);
     expect(internals.subscribedContextGraphs.get(CLEARTEXT)).toMatchObject({

@@ -549,6 +549,7 @@ describe('a subscription keyed by the number, left by the pre-fix subscribe path
     subscribeTheNumber(agent);
     await vi.waitFor(() => expect(records.get('32')).toMatchObject({ subscribed: true, onChainId: '32' }));
     expect(internals(agent).wireIdToLocalCgId.get(NUMBER_HASH)).toBe('32');
+    const byUser = vi.spyOn(agent, 'noteUserGraphChange');
 
     await expect(agent.resolveContextGraphOnChainIdReference('32')).resolves.toEqual({
       kind: 'resolved',
@@ -558,6 +559,7 @@ describe('a subscription keyed by the number, left by the pre-fix subscribe path
       private: false,
       retiredNumericSubscription: { contextGraphId: '32', subscribed: true, syncMode: 'always-on' },
     });
+    expect(byUser).not.toHaveBeenCalled(); // The user has not left the graph.
     expect(rowIds(agent)).not.toContain('32');
     expect(internals(agent).wireIdToLocalCgId.has(NUMBER_HASH)).toBe(false);
     expect(internals(agent).config.syncContextGraphs ?? []).not.toContain('32');

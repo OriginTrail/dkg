@@ -4,7 +4,7 @@
  * job settled as "Retry once the network is healthier", which no amount of
  * retrying could satisfy.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
 import { handleQueryRoutes } from '../src/daemon/routes/query.js';
@@ -15,6 +15,8 @@ import { requestAuthentication } from './_helpers/request-authentication.js';
 
 const NAME_HASH = '0x6de1d646b47ee4e0a97e330df174332739f6c1419885ebc559e9852be0e143f7';
 const CLEARTEXT = 'acme-fun-facts';
+/** A name with its curator's wallet, as every graph has whose join requests the node may send again. */
+const CURATED = '0x00000000000000000000000000000000000000c1/acme';
 const HASH_ONLY_MESSAGE = 'Context Graph 0x6de1d646…43f7 is known only by its on-chain name hash; '
   + 'waiting for a peer to reveal the cleartext id, or subscribe with the cleartext id.';
 const RESOLVED_MESSAGE = `Context Graph 0x6de1d646…43f7 resolves to "${CLEARTEXT}" (verified against the on-chain name hash); it syncs under that id.`;
@@ -74,6 +76,10 @@ interface NameHashAgentOptions {
   subscriptions?: Map<string, { subscribed: boolean; synced: boolean; coreHosted?: boolean }>;
   /** The subscribe-path read authority for a graph (allowed unless a case says otherwise). */
   authority?: (contextGraphId: string) => Promise<AuthorityDecision>;
+  /** How the agent stores that the user left (it does unless a case says otherwise). */
+  storeLeave?: () => Promise<void>;
+  /** The only agent of this node that asks to join (none unless a case has one). */
+  onlyRequester?: string;
 }
 
 function nameHashAgent(options: NameHashAgentOptions = {}) {
@@ -84,9 +90,16 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
     authorityOptions: [] as unknown[],
     subscribe: [] as string[],
     unsubscribe: [] as string[],
+    withdraw: [] as string[],
+    asOnly: [] as unknown[],
+    stop: [] as string[],
     graphSync: [] as string[],
     metadataBootstrap: [] as Array<{ id: string; proof: unknown }>,
     markState: 0,
+  };
+  const stopRow = (contextGraphId: string) => {
+    const row = subscriptions.get(contextGraphId);
+    if (row) subscriptions.set(contextGraphId, { ...row, subscribed: false });
   };
   const agent = {
     calls,
@@ -113,11 +126,28 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
       return { subscribed: true, synced: false, syncMode: 'always-on' as const };
     },
     // Like the agent: a literal row lookup, a no-op for an id no row is keyed by.
-    unsubscribeFromContextGraph: (contextGraphId: string) => {
+    leaveContextGraph: async (contextGraphId: string) => {
       calls.unsubscribe.push(contextGraphId);
-      const row = subscriptions.get(contextGraphId);
-      if (row) subscriptions.set(contextGraphId, { ...row, subscribed: false });
+      stopRow(contextGraphId);
+      await options.storeLeave?.();
     },
+    // Like the agent: it does nothing for anybody else, nor for a hash alone, which doesn't tell who has asked by the name.
+    // The user can leave the graph while its subscription goes on.
+    leaveAsOnlyJoinRequester: async (contextGraphId: string, agentAddress: string, { keepSubscription = false } = {}) => {
+      calls.asOnly.push([contextGraphId, agentAddress, keepSubscription]);
+      if (options.onlyRequester !== agentAddress || contextGraphId === NAME_HASH) return false;
+      (keepSubscription ? calls.withdraw : calls.unsubscribe).push(contextGraphId);
+      if (!keepSubscription) stopRow(contextGraphId);
+      await options.storeLeave?.();
+      return true;
+    },
+    // The same without the user leaving the graph.
+    endContextGraphSubscription: (contextGraphId: string) => {
+      calls.stop.push(contextGraphId);
+      stopRow(contextGraphId);
+    },
+    wireIdOfGraph: (id: string) => (id === NAME_HASH ? id : `hash of ${id}`),
+    canHaveRepeatedJoinRequest: (id: string) => id === NAME_HASH || id === CURATED,
     getRfc64SelectedSwmGraphSyncStatus: (contextGraphId: string) => {
       calls.graphSync.push(contextGraphId);
       return undefined;
@@ -407,8 +437,98 @@ describe('managing a subscription made by name hash', () => {
     // Neither named nor stopped: the private graph's cleartext id stays unrevealed.
     expect(JSON.stringify(response.body)).not.toContain(CLEARTEXT);
     expect(agent.calls.authority).toEqual([CLEARTEXT]);
-    expect(agent.calls.unsubscribe).toEqual([NAME_HASH]);
+    // Not even under the hash, which the agent knows the graph by.
+    expect(agent.calls).toMatchObject({ unsubscribe: [], withdraw: [], stop: [] });
     expect(subscriptions.get(CLEARTEXT)).toMatchObject({ subscribed: true });
+  });
+
+  it.each([
+    ['the only agent that asks to join withdraws that and stops nothing', OTHER_AGENT_ADDRESS, [CLEARTEXT]],
+    ['an agent that is not the only one that asks changes nothing', undefined, []],
+  ])('by a hash the node has resolved, %s, and is told no name', async (_who, onlyRequester, withdrawn) => {
+    const subscriptions = new Map([[CLEARTEXT, { subscribed: true, synced: true }]]);
+    const agent = nameHashAgent({
+      isResolved: () => true,
+      subscriptions,
+      authority: async () => ({ ...ALLOWED, outcome: 'denied', reason: 'not-a-member', onChainId: undefined }),
+      ...(onlyRequester === undefined ? {} : { onlyRequester }),
+      storeLeave: vi.fn<() => Promise<void>>().mockResolvedValueOnce().mockRejectedValue(new Error('the disk is full')),
+    });
+    const route = await startRoute(agent, requestAuthentication({ kind: 'agent', agentAddress: OTHER_AGENT_ADDRESS }));
+
+    expect(await route.unsubscribe(NAME_HASH)).toEqual({
+      status: 200,
+      body: { unsubscribed: NAME_HASH, subscribed: false, coreHosted: false },
+    });
+    expect(agent.calls).toMatchObject({ unsubscribe: [], withdraw: withdrawn, stop: [], asOnly: [[CLEARTEXT, OTHER_AGENT_ADDRESS, true]] });
+    const again = await route.unsubscribe(NAME_HASH);
+    expect(again.status).toBe(withdrawn.length === 0 ? 200 : 503);
+    expect(JSON.stringify(again.body)).not.toContain(CLEARTEXT);
+    expect(subscriptions.get(CLEARTEXT)).toMatchObject({ subscribed: true });
+  });
+
+  describe.each([
+    ['its name', CURATED, CURATED],
+    ['an unresolved hash of its name', NAME_HASH, NAME_HASH],
+    ['its on-chain id, which leads to a row under the hash', '#33', NAME_HASH],
+  ])('an unsubscribe of a graph by %s', (_by, id, key) => {
+    const denied = async () => ({ ...ALLOWED, outcome: 'denied', reason: 'not-a-member', onChainId: undefined }) as AuthorityDecision;
+    // Which agent is the only one that asks is for the node's agent to say: `listed-member-join-only-requester`.
+    it.each<[string, NameHashAgentOptions, { leaves: boolean; asks: boolean; operator?: true }]>([
+      ['the node operator', { authority: denied }, { leaves: true, asks: false, operator: true }],
+      ['an agent that subscribe would admit', {}, { leaves: true, asks: true }],
+      ['the only agent that asks to join', { authority: denied, onlyRequester: OTHER_AGENT_ADDRESS },
+        key === NAME_HASH ? { leaves: false, asks: true } : { leaves: true, asks: false }],
+      ['an agent that is not the only one that asks', { authority: denied }, { leaves: false, asks: true }],
+      ['an agent whose admission cannot be read', { authority: async () => { throw new Error('chain'); } }, { leaves: false, asks: true }],
+    ])('by %s stops the subscription, and is the user leaving the graph only when they may', async (_who, options, { leaves, asks, operator }) => {
+      const subscriptions = new Map([[key, { subscribed: true, synced: false }]]);
+      const agent = {
+        ...nameHashAgent({ ...options, subscriptions }),
+        lookupContextGraphOnChainIdReference: (asked: string) => (asked === '#33'
+          ? { kind: 'held' as const, onChainId: '33', contextGraphId: NAME_HASH, nameHash: NAME_HASH }
+          : { kind: 'as-given' as const }),
+      };
+      const route = await startRoute(agent, requestAuthentication(
+        operator ? { kind: 'nodeOperator' } : { kind: 'agent', agentAddress: OTHER_AGENT_ADDRESS },
+      ));
+
+      expect(await route.unsubscribe(id)).toEqual({
+        status: 200,
+        body: { unsubscribed: key, ...(id === key ? {} : { requestedContextGraphId: id }), subscribed: false, coreHosted: false },
+      });
+      expect(subscriptions.get(key)).toMatchObject({ subscribed: false });
+      expect({ left: agent.calls.unsubscribe, stopped: agent.calls.stop }).toEqual(leaves ? { left: [key], stopped: [] } : { left: [], stopped: [key] });
+      expect(agent.calls.authority).toEqual(asks ? [key] : []);
+      expect(agent.calls.asOnly).toEqual(operator ? [] : [[key, OTHER_AGENT_ADDRESS, false]]);
+    });
+  });
+
+  it('says which id to repeat it with when it could not be stored that the user left', async () => {
+    const storeLeave = vi.fn<() => Promise<void>>().mockRejectedValueOnce(new Error('the disk is full')).mockResolvedValue();
+    const subscriptions = new Map([[NAME_HASH, { subscribed: true, synced: false }]]);
+    const agent = {
+      ...nameHashAgent({ subscriptions, storeLeave }),
+      lookupContextGraphOnChainIdReference: (asked: string) => (asked === '#33'
+        ? { kind: 'held' as const, onChainId: '33', contextGraphId: NAME_HASH, nameHash: NAME_HASH }
+        : { kind: 'as-given' as const }),
+    };
+    const route = await startRoute(agent);
+    const failed = await route.unsubscribe('#33');
+    expect(failed).toMatchObject({ status: 503, body: { code: 'CONTEXT_GRAPH_LEAVE_NOT_STORED', retryable: true, contextGraphId: NAME_HASH } });
+    expect(JSON.stringify(failed.body)).not.toContain('the disk is full');
+    expect(subscriptions.get(NAME_HASH)).toMatchObject({ subscribed: false });
+    // The subscription has stopped, so the on-chain id leads nowhere now, and that id does.
+    expect((await route.unsubscribe('#33')).status).toBe(404);
+    expect(await route.unsubscribe(failed.body.contextGraphId)).toMatchObject({ status: 200, body: { unsubscribed: NAME_HASH } });
+    expect(storeLeave).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets anyone leave a graph for which the node sends no join request again', async () => {
+    const agent = nameHashAgent({ authority: async () => { throw new Error('not asked'); } });
+    const route = await startRoute(agent, requestAuthentication({ kind: 'agent', agentAddress: OTHER_AGENT_ADDRESS }));
+    expect((await route.unsubscribe('acme-other')).status).toBe(200);
+    expect(agent.calls).toMatchObject({ unsubscribe: ['acme-other'], stop: [], authority: [] });
   });
 
   it('answers a retryable 503, not a success it did not perform, when the admission read cannot complete', async () => {

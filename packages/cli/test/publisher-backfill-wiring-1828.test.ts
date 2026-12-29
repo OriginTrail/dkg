@@ -154,7 +154,7 @@ describe('runDaemonInner VM-publish intent backfill wiring (#1828)', () => {
       publishRelayRegistry: vi.fn(async () => undefined),
       ensureContextGraphLocal: vi.fn(async () => undefined),
       getSubscribedContextGraphs: vi.fn(() => new Map()),
-      subscribeToContextGraph: vi.fn(),
+      startContextGraphSubscription: vi.fn(),
       pingPeers: vi.fn(async () => undefined),
       listLocalAgents: vi.fn(() => []),
       registerImportedArtifactByteStore: vi.fn(),

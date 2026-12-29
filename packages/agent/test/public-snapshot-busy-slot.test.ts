@@ -43,7 +43,7 @@ function makeAgent(assets: Asset[], maxInflight = 1) {
     contextGraphBindingState: { capture: () => generation, isGenerationCurrent: (_: string, g: number) => g === generation },
     chain: { chainId: 'evm:31337', deploymentId: 'test', readPublicGraphSnapshot: vi.fn(async () => snapshot()) },
     router: { send: vi.fn(async () => { throw new Error('rpc-only jobs never ask a core'); }) },
-    subscribeToContextGraph: (_: string, binding: object) => {
+    startContextGraphSubscription: (_: string, binding: object) => {
       generation++;
       agent.subscribedContextGraphs.set(graph, { subscribed: true, ...binding });
     },

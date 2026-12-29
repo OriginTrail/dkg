@@ -241,6 +241,30 @@ describe('POST /api/context-graph/{id}/request-join', () => {
     });
   });
 
+  it.each([
+    ['was sent', { delivered: 1 }, { status: 'pending', delivered: 1 }],
+    ['is queued', { delivered: 0, queued: true }, { status: 'pending', delivered: 0, queued: true }],
+    ['has its approval already', { delivered: 0, alreadyMember: true, approvedMetadataPending: true },
+      { status: 'approved', joinState: 'approved-metadata-pending', delivered: 0, alreadyMember: true }],
+  ])('says that a request counts, and that the wish for the graph was not stored, when it %s', async (_what, result, told) => {
+    const contextGraphId = 'private-wish-not-stored';
+    const peerId = '12D3KooWWishNotStoredJoiner';
+    const forwardJoinRequest = vi.fn().mockResolvedValue({ errors: [], ...result, wishNotStored: 'the disk is full' });
+    server = await startRouteServer({
+      peerId, isCuratorOf: vi.fn().mockResolvedValue(false), ensureProfilePublished: vi.fn().mockResolvedValue(undefined),
+      forwardJoinRequest, resolveAgentByToken: () => undefined,
+    });
+    const client = new ApiClient(new URL(routeUrl(server, contextGraphId)).origin);
+    const ask = () => client.requestJoin(contextGraphId, {
+      agentAddress: '0x5555555555555555555555555555555555555555', scope: `join:test:${contextGraphId}`,
+      issuedAtMs: Date.now(), delegateePeerId: peerId, signature: `0x${'44'.repeat(65)}`,
+    }, '12D3KooWWishNotStoredCurator');
+
+    expect(await ask()).toEqual({ ok: true, ...told, warning: expect.stringMatching(/could not store .*\(the disk is full\).*ask to join again/) });
+    forwardJoinRequest.mockResolvedValue({ errors: [], ...result });
+    expect(await ask()).toEqual({ ok: true, ...told });
+  });
+
   describe('a join request that was not accepted (#1685)', () => {
     const NOT_REACHED = 'Could not deliver join request to curator. No reachable curator found.';
     const contextGraphId = 'private-refused-join';
@@ -310,7 +334,10 @@ describe('POST /api/context-graph/{id}/request-join', () => {
     });
   });
 
-  it('answers a held approval whose member list is pending instead of a transport failure (#3421)', async () => {
+  it.each([
+    ['a held approval whose member list is pending', { approvedMetadataPending: true }, { status: 'approved', joinState: 'approved-metadata-pending' }],
+    ['an approval that came before a refusal, with the member list', {}, { status: 'already-member' }],
+  ])('answers %s instead of a transport failure (#3421)', async (_what, pending, told) => {
     const contextGraphId = 'public-approved-pending-metadata';
     const curatorPeerId = '12D3KooWPendingMetadataCurator';
     const delegation = {
@@ -324,7 +351,7 @@ describe('POST /api/context-graph/{id}/request-join', () => {
       delivered: 0,
       errors: [],
       alreadyMember: true,
-      approvedMetadataPending: true,
+      ...pending,
     });
     const agent = {
       peerId: delegation.delegateePeerId,
@@ -344,10 +371,9 @@ describe('POST /api/context-graph/{id}/request-join', () => {
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
       ok: true,
-      status: 'approved',
-      joinState: 'approved-metadata-pending',
       delivered: 0,
       alreadyMember: true,
+      ...told,
     });
     expect(forwardJoinRequest).toHaveBeenCalledWith(
       contextGraphId,

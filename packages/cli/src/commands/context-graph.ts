@@ -349,13 +349,14 @@ contextGraphCmd
         undefined,
         { reRequest: opts.reRequest === true },
       );
+      if (result.warning !== undefined) console.error(`Warning: ${result.warning}`);
       if (result.joinState === 'approved-metadata-pending') {
         console.log(`Join approved for "${contextGraphId}"; the graph's member list is still on its way from the curator.`);
         console.log('  Shares are retried until it arrives. Check status with:');
         console.log(`  dkg context-graph info ${contextGraphId}`);
         return;
       }
-      if (result.delivered === 0 && result.queued !== true) {
+      if (result.delivered === 0 && result.queued !== true && result.alreadyMember !== true) {
         console.error(`Could not deliver join request to curator for "${contextGraphId}". No reachable curator found.`);
         process.exit(1);
       }

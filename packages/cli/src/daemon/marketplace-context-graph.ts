@@ -110,7 +110,7 @@ export function subscribeWhenAdmitted(
       if (admission !== 'unavailable') {
         const onChainId = admission.authority.onChainId?.toString(10);
         newlySubscribed ||= agent.getSubscribedContextGraphs().get(contextGraphId)?.subscribed !== true;
-        agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on', ...(onChainId === undefined ? {} : { onChainId }) });
+        agent.startContextGraphSubscription(contextGraphId, { syncMode: 'always-on', ...(onChainId === undefined ? {} : { onChainId }) });
         await agent.reconcileRfc64CatalogResponsibilityV1(contextGraphId);
         if (stopped) return;
         if (newlySubscribed) agent.requestVmReconcilePassAfterSubscribe(contextGraphId);

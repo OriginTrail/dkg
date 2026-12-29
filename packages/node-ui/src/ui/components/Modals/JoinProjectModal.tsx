@@ -484,6 +484,8 @@ export function JoinProjectModal({ open, onClose, initialContextGraphId }: JoinP
       });
 
       setPendingCgId(cgId);
+      // Stays through an approval, on both screens.
+      if (result.warning) setError(result.warning);
 
       if (joinRequestWasApproved(result)) {
         // The HTTP response is authoritative for both an existing member and
@@ -547,6 +549,7 @@ export function JoinProjectModal({ open, onClose, initialContextGraphId }: JoinP
             </button>
           </div>
           <div className="v10-modal-body">
+            {error && <div role="alert" className="v10-modal-error ds-card-nested">{error}</div>}
             <WireWorkspacePanel
               contextGraphId={wiredCgId}
               projectName={wiredProjectName}

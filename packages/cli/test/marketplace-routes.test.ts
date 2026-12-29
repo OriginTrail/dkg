@@ -213,7 +213,7 @@ describe('the catalog routes', () => {
   });
 
   it('take the reference rate from the settings when the gateway starts, and none when it is not a rate', async () => {
-    const agentStub = { sendMarketplaceMessage: vi.fn(), subscribeToContextGraph: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
+    const agentStub = { sendMarketplaceMessage: vi.fn(), startContextGraphSubscription: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
     const log = vi.fn();
     const started = await startMarketplaceGateway({ config: { marketplace: { fx: { tracUsd: 0.5 } } }, agent: agentStub, buyer: buyer!, dataDir: dir, log });
     expect(started.fx).toEqual({ tracUsd: 0.5, source: 'config', asOf: null });
@@ -234,7 +234,7 @@ describe('the catalog routes', () => {
     expect((await api('PUT', '/api/marketplace/plan', plan)).status).toBe(200);
     // Without the node's calls, the buyer cannot tell when a budget runs low: the plan shows no top-ups.
     expect((await api('GET', '/api/marketplace/plan')).body).not.toHaveProperty('topUps');
-    const agentStub = { sendMarketplaceMessage: vi.fn(), subscribeToContextGraph: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
+    const agentStub = { sendMarketplaceMessage: vi.fn(), startContextGraphSubscription: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
     // The gateway's first tick waits: until it has looked which calls landed, the buyer has none of them.
     let release!: () => void;
     const first = vi.spyOn(Gateway.prototype, 'tick').mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
@@ -559,7 +559,7 @@ describe('the Marketplace Context Graph at boot', () => {
     getDefaultAgentAddress: () => OTHER,
     resolveContextGraphSubscriptionBootstrapAuthority: vi.fn(async () => answers.shift() ?? { outcome: 'unavailable' }),
     getSubscribedContextGraphs: vi.fn(() => new Map<string, SavedRow>()),
-    subscribeToContextGraph: vi.fn((_graph: string, _options: { onChainId?: string }): void => undefined),
+    startContextGraphSubscription: vi.fn((_graph: string, _options: { onChainId?: string }): void => undefined),
     reconcileRfc64CatalogResponsibilityV1: vi.fn(async () => undefined),
     requestVmReconcilePassAfterSubscribe: vi.fn((_graph: string) => true),
   });
@@ -568,17 +568,17 @@ describe('the Marketplace Context Graph at boot', () => {
   it('asks again while the admission cannot be read, then subscribes as the graph admits it', async () => {
     vi.useFakeTimers();
     const node = nodeAnswering({ outcome: 'unavailable' }, { outcome: 'allowed', onChainId: 7n }, { outcome: 'allowed', onChainId: 7n });
-    node.subscribeToContextGraph.mockImplementationOnce(() => { throw new Error('the node is stopping'); });
+    node.startContextGraphSubscription.mockImplementationOnce(() => { throw new Error('the node is stopping'); });
     const onAdmitted = vi.fn();
     subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph', { onAdmitted });
     await vi.advanceTimersByTimeAsync(0);
-    expect(node.subscribeToContextGraph).not.toHaveBeenCalled();
+    expect(node.startContextGraphSubscription).not.toHaveBeenCalled();
     // The readiness repeat's delays: 15 s, then 30 s.
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(node.subscribeToContextGraph).toHaveBeenCalledTimes(1);
+    expect(node.startContextGraphSubscription).toHaveBeenCalledTimes(1);
     expect(onAdmitted).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(node.subscribeToContextGraph).toHaveBeenLastCalledWith('graph', { syncMode: 'always-on', onChainId: '7' });
+    expect(node.startContextGraphSubscription).toHaveBeenLastCalledWith('graph', { syncMode: 'always-on', onChainId: '7' });
     expect(node.reconcileRfc64CatalogResponsibilityV1).toHaveBeenCalledWith('graph');
     expect(onAdmitted).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(3_600_000);
@@ -594,7 +594,7 @@ describe('the Marketplace Context Graph at boot', () => {
     const held = new Map<string, SavedRow>(saved);
     const node = nodeAnswering(admitted, admitted, admitted);
     node.getSubscribedContextGraphs.mockReturnValue(held);
-    node.subscribeToContextGraph.mockImplementation((graph, { onChainId }) => { held.set(graph, { subscribed: true, onChainId }); });
+    node.startContextGraphSubscription.mockImplementation((graph, { onChainId }) => { held.set(graph, { subscribed: true, onChainId }); });
     const asked: Array<[string, SavedRow | undefined]> = [];
     node.requestVmReconcilePassAfterSubscribe.mockImplementation((graph) => { asked.push([graph, held.get(graph)]); return true; });
     // The first attempt ends after it subscribed; the next one completes it, once its catalog refresh ends.
@@ -604,7 +604,7 @@ describe('the Marketplace Context Graph at boot', () => {
       .mockImplementationOnce(() => new Promise<undefined>((resolve) => { endRefresh = () => resolve(undefined); }));
     subscribeWhenAdmitted(node as unknown as DKGAgent, 'graph');
     await vi.advanceTimersByTimeAsync(0);
-    expect(node.subscribeToContextGraph).toHaveBeenCalledTimes(1);
+    expect(node.startContextGraphSubscription).toHaveBeenCalledTimes(1);
     expect(node.requestVmReconcilePassAfterSubscribe).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(15_000);
     expect(node.reconcileRfc64CatalogResponsibilityV1).toHaveBeenCalledTimes(2);
@@ -637,7 +637,7 @@ describe('the Marketplace Context Graph at boot', () => {
     subscribeWhenAdmitted(refusing as unknown as DKGAgent, 'graph', { log });
     await vi.advanceTimersByTimeAsync(3_600_000);
     expect(refusing.resolveContextGraphSubscriptionBootstrapAuthority).toHaveBeenCalledTimes(1);
-    expect(refusing.subscribeToContextGraph).not.toHaveBeenCalled();
+    expect(refusing.startContextGraphSubscription).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith(expect.stringContaining('does not admit this node'));
     const waiting = nodeAnswering({ outcome: 'unavailable' }, { outcome: 'allowed' });
     const stop = subscribeWhenAdmitted(waiting as unknown as DKGAgent, 'graph');
@@ -645,7 +645,7 @@ describe('the Marketplace Context Graph at boot', () => {
     stop();
     await vi.advanceTimersByTimeAsync(3_600_000);
     expect(waiting.resolveContextGraphSubscriptionBootstrapAuthority).toHaveBeenCalledTimes(1);
-    expect(waiting.subscribeToContextGraph).not.toHaveBeenCalled();
+    expect(waiting.startContextGraphSubscription).not.toHaveBeenCalled();
   });
 
   it("publishes an offer's asset once the graph admits the node, reopening and rewriting a sealed one whole, and finishes a catalog record", async () => {

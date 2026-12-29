@@ -781,6 +781,7 @@ describe('Context Graph discovery/subscription boundary', () => {
         },
       ]);
 
+      const byUser = vi.spyOn(agent, 'noteUserGraphChange');
       expect(await agent.discoverContextGraphsFromStore()).toBe(2);
       await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -790,6 +791,7 @@ describe('Context Graph discovery/subscription boundary', () => {
         expect((agent as any).config.syncContextGraphs ?? []).toContain(id);
         expect(persisted.get(id)).toMatchObject({ subscribed: true, syncScoped: true });
       }
+      expect(byUser).not.toHaveBeenCalled();
 
       let capturedProfile: Record<string, unknown> | undefined;
       (agent as any).profileManager.publishProfile = async (profile: Record<string, unknown>) => {

@@ -221,31 +221,40 @@ export class JoinApprovalWithdrawnError extends Error {
 export interface ApprovedJoinSubscription {
   /** The mode the approval was decided with, and which it stores. */
   readonly syncMode: ContextGraphSyncMode;
-  /** The mode as of now; `withdrawn` once the user has left a graph that the node asked for. */
+  /** The mode as of now; `withdrawn` once nobody waits for the graph any more. */
   current(): ContextGraphSyncMode | 'withdrawn';
   /** Throws once the user has chosen otherwise than `syncMode`, which the approval must not outlast. */
   assertKept(): void;
 }
 
 /**
- * The user asked for the join of a `manual` request, which therefore
- * subscribes the graph for good. What the node sent by itself is for a
- * subscription, as `readSubscription` has it at the time: the user may leave the
- * graph, or subscribe it another way, while the approval is applied. Without a
- * subscription there is nothing to approve any more (`withdrawn`). With one, a
- * `manual-retry` still subscribes it for good, and an `automatic` request keeps
- * the mode.
+ * How the approval of a request subscribes its graph, by who sent it:
+ * - `manual`: for good, because the user asked for the join.
+ * - `automatic`: as `readSubscription` has it at the time, because the request
+ *   is for that subscription. Without one there is nothing to approve any more
+ *   (`withdrawn`).
+ * - `manual-retry`: for good as well, unless the user has left the graph since.
+ *   A subscription does not tell: an on-demand one ends with a restart too, and
+ *   the node can have started one by itself after they left. So only this one
+ *   needs `readHasLeft`, which may ask the store; what it returns is asked again
+ *   at any later moment. Where it does not know, which is so for a request of an
+ *   earlier version, the subscription has to do.
+ * The user may leave the graph, or subscribe it another way, while the approval
+ * is applied.
  */
-export function approvedJoinSubscription(
+export async function approvedJoinSubscription(
   contextGraphId: string,
   origin: JoinRequestOrigin,
   readSubscription: () => Pick<ContextGraphSub, 'subscribed' | 'syncMode'> | undefined,
-): ApprovedJoinSubscription | 'withdrawn' {
+  readHasLeft: () => Promise<() => boolean | undefined>,
+): Promise<ApprovedJoinSubscription | 'withdrawn'> {
+  const hasLeft = origin === 'manual-retry' ? await readHasLeft() : undefined;
   const current = (): ContextGraphSyncMode | 'withdrawn' => {
     if (origin === 'manual') return 'always-on';
     const subscription = readSubscription();
-    if (subscription?.subscribed !== true) return 'withdrawn';
-    return origin === 'manual-retry' ? 'always-on' : subscription.syncMode ?? 'always-on';
+    const isSubscribed = subscription?.subscribed === true;
+    if (hasLeft !== undefined) return hasLeft() ?? !isSubscribed ? 'withdrawn' : 'always-on';
+    return isSubscribed ? subscription.syncMode ?? 'always-on' : 'withdrawn';
   };
   const syncMode = current();
   if (syncMode === 'withdrawn') return 'withdrawn';
