@@ -3,13 +3,15 @@
 /**
  * A share with letters and an emoji on its way from member to member. Blazegraph answers a CONSTRUCT in ASCII, the other
  * stores with the letters, so the record of one share can have the digest of either text. Its author's statement holds with both.
+ * Stores also write numbers, times and a few other values in a spelling of their own: the author signs what its store gives,
+ * and a member passes on the rows that it received, not those that its own store gives back.
  */
 import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, contextGraphSharedMemoryMetaUri, createOperationContext, generateEd25519Keypair } from '@origintrail-official/dkg-core';
-import { DKGPublisher, SHARE_STATEMENT_PREDICATE, SharedMemoryHandler, compactShareStatement, shareStatementText } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, SHARE_STATEMENT_PREDICATE, SharedMemoryHandler, compactShareStatement, readStatedDigest, shareStatementText, statedPublicDigest } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad, type QueryOptions, type QueryResult, type TripleStore } from '@origintrail-official/dkg-storage';
 import { finalizeRootlessAssertionForTest } from '../../publisher/test/_helpers/rootless-lifecycle.js';
 import { signedWorkspaceShare } from '../../publisher/test/_helpers/rootless-workspace.js';
@@ -28,6 +30,21 @@ const PEER = '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6';
 const CONTENT = ['"café"', '"Žuti čaj"@hr', '"party \u{1F389}"', String.raw`"caf\\u00E9 \"\n"`, '"plain"']
   .map((object, index) => ({ subject: 'urn:report:1', predicate: `urn:says:${index}`, object, graph: '' }));
 
+const XSD = 'http://www.w3.org/2001/XMLSchema#';
+/** Values that a store may give back in another spelling than the one they were written in. */
+const SPELLINGS: [string, string][] = [
+  ['a plain text with its datatype', `"Eins"^^<${XSD}string>`], ['a language tag in capitals', '"colour"@en-GB'], ['letters with a tag in capitals', '"Žuti"@HR'],
+  ['an integer with a leading zero', `"01"^^<${XSD}integer>`], ['a signed int', `"+7"^^<${XSD}int>`], ['a decimal with a last zero', `"1.50"^^<${XSD}decimal>`],
+  ['a double with an exponent', `"1.0E3"^^<${XSD}double>`], ['a float with a last zero', `"2.50"^^<${XSD}float>`], ['a boolean as a digit', `"1"^^<${XSD}boolean>`],
+  ['a time without fractions', `"2026-01-01T00:00:00Z"^^<${XSD}dateTime>`], ['a time whose fraction ends in zeros', `"2026-01-01T00:00:35.800Z"^^<${XSD}dateTime>`],
+  ['a time with an offset', `"2026-01-01T02:00:00+02:00"^^<${XSD}dateTime>`], ['a date', `"2026-01-01"^^<${XSD}date>`],
+];
+/** How Blazegraph spells some of the values that Oxigraph holds. */
+const IN_BLAZEGRAPH = new Map([
+  ['"Eins"', `"Eins"^^<${XSD}string>`], [`"1000"^^<${XSD}double>`, `"1000.0"^^<${XSD}double>`],
+  [`"2026-01-01T00:00:00Z"^^<${XSD}dateTime>`, `"2026-01-01T00:00:00.000Z"^^<${XSD}dateTime>`],
+]);
+
 /** Gives the rows of a CONSTRUCT in the text that Blazegraph gives, and like it takes an emoji as two escapes. */
 class AsciiStore extends OxigraphStore {
   private readonly paired = (quads: Quad[]) => quads.map((quad) => ({
@@ -39,7 +56,7 @@ class AsciiStore extends OxigraphStore {
     const result = await super.query(sparql, options);
     if (result.type !== 'quads') return result;
     const inAscii = (text: string) => text.replace(/[^\x20-\x7e]/g, (part) => `\\u${part.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`);
-    return { ...result, quads: result.quads.map((quad) => (quad.object.startsWith('"') ? { ...quad, object: inAscii(quad.object) } : quad)) };
+    return { ...result, quads: result.quads.map((quad) => (quad.object.startsWith('"') ? { ...quad, object: inAscii(IN_BLAZEGRAPH.get(quad.object) ?? quad.object) } : quad)) };
   }
 }
 
@@ -70,6 +87,11 @@ async function startNode(kind: Kind) {
     async records(): Promise<Quad[]> {
       const rows = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${META}> { ?s ?p ?o } }`);
       return rows.type === 'bindings' ? rows.bindings.map(({ s, p, o }) => ({ subject: s!, predicate: p!, object: o!, graph: META })) : [];
+    },
+    /** The shared rows as the store gives them to a node that signs or serves them. */
+    async given(): Promise<Quad[]> {
+      const rows = await store.query('CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?g), "/_shared_memory/")) }');
+      return rows.type === 'quads' ? rows.quads.map((quad) => ({ ...quad, graph: '' })) : [];
     },
     async shown(): Promise<string[]> {
       const rows = await store.query('SELECT ?o WHERE { GRAPH ?g { <urn:report:1> ?p ?o } FILTER(CONTAINS(STR(?g), "/_shared_memory/")) }');
@@ -152,13 +174,31 @@ describe.each<[Kind, Kind]>([['ASCII', 'letters'], ['letters', 'ASCII'], ['ASCII
   it('goes on from a node whose record has the digest of the author\'s text', async () => {
     const author = await startAuthor(kind);
     const authorsDigest = digestOf(await author.node.records());
+    // Which text the author's store has, asked of the store itself: a test run may put another one in the place of either kind.
+    const text = (await author.node.given()).some(({ object }) => object === '"café"') ? 'letters' : 'ASCII';
     // As a sync leaves it: the author's record as it is, and the record of the live share with the author's digest.
     expect(await takeFrom(await startNode(other), author.node)).toMatchObject(ONE);
     const member = await startNode(other);
     expect(await member.handler.handle(author.share, PEER)).toMatchObject({ applied: true });
     const records = async () => (await member.records()).map((row) => (row.predicate === `${DKG}publicQuadsDigest` ? { ...row, object: authorsDigest } : row));
-    expect(digestOf(await member.records()) === authorsDigest).toBe(kind === 'letters');
+    expect(digestOf(await member.records()) === authorsDigest).toBe(text === 'letters');
     expect(await takeFrom(await startNode(other), { records, snapshots: author.node.snapshots })).toMatchObject(ONE);
+  });
+
+  it.each(SPELLINGS)('goes on with %s', async (_what, object) => {
+    const content = [object, '"beside"'].map((value, index) => ({ subject: 'urn:report:1', predicate: `urn:says:${index}`, object: value, graph: '' }));
+    const author = await startAuthor(kind, content);
+    // The author signs the spelling of its own store, and that one goes from node to node.
+    const stated = statedPublicDigest(await author.node.given());
+    const [member, here, next] = [await startNode(other), await startNode(kind), await startNode(other)];
+    expect(await member.handler.handle(author.share, PEER)).toMatchObject({ applied: true });
+    const taken = { ...ONE, insertedTriples: content.length };
+    for (const [to, from] of [[here, member], [next, here], [await startNode(other), author.node]] as const) {
+      expect(await takeFrom(to, from)).toMatchObject(taken);
+      expect(readStatedDigest((await to.records()).find(({ predicate }) => predicate === SHARE_STATEMENT_PREDICATE)!.object)).toBe(stated);
+    }
+    expect(await next.shown()).toEqual(await member.shown());
+    expect(await next.shown()).toHaveLength(content.length);
   });
 });
 

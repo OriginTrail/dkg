@@ -132,8 +132,18 @@ describe('the content in a statement', () => {
   });
 });
 
-async function finalizedDraft(options: { subGraphName?: string; privatePart?: boolean } = {}) {
-  const store = new OxigraphStore();
+/** A store that gives a plain text back with its datatype. */
+class TypedTextStore extends OxigraphStore {
+  override async query(...args: Parameters<OxigraphStore['query']>) {
+    const result = await super.query(...args);
+    return result.type !== 'quads' ? result : {
+      ...result, quads: result.quads.map((quad) => (quad.object === '"Eins"' ? { ...quad, object: `${quad.object}^^<http://www.w3.org/2001/XMLSchema#string>` } : quad)),
+    };
+  }
+}
+
+async function finalizedDraft(options: { subGraphName?: string; privatePart?: boolean; typedText?: boolean } = {}) {
+  const store = options.typedText ? new TypedTextStore() : new OxigraphStore();
   const publisher = new DKGPublisher({
     store, chain: new MockChainAdapter(), eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(),
   });
@@ -163,9 +173,12 @@ async function recordedTerms(store: OxigraphStore, kaUal: string, subGraphName?:
   const shareOperationId = head.shareOperationIds[0]!;
   const rows = await store.query(`SELECT ?statement WHERE { GRAPH <${contextGraphSharedMemoryMetaUri(CG, subGraphName)}> {
     <urn:dkg:share:${CG}:${shareOperationId}> <${SHARE_STATEMENT_PREDICATE}> ?statement } }`);
-  const statements = rows.type === 'bindings' ? rows.bindings.map((row) => readShareStatement(String(row['statement']))) : [];
+  const stated = rows.type === 'bindings' ? rows.bindings.map((row) => String(row['statement'])) : [];
+  const statements = stated.map(readShareStatement);
   const terms: ShareStatementTerms = {
-    contextGraphId: CG, subGraphName, kaUal, assertionVersion: head.assertionVersion, publicDigest: head.publicQuadsDigest,
+    contextGraphId: CG, subGraphName, kaUal, assertionVersion: head.assertionVersion,
+    // The record's own digest is that of the text in this store. The author signed the one that the row names.
+    publicDigest: readStatedDigest(stated[0] ?? '') ?? head.publicQuadsDigest,
     publicTripleCount: head.publicTripleCount, privateMerkleRoot: head.privateMerkleRoot, privateTripleCount: head.privateTripleCount,
     timestampMs: Number(head.operationAliases[0]!.publishedAt), publisherPeerId: head.publisherPeerId!, shareOperationId,
     accessPolicy: head.access.accessPolicy!, allowedPeers: head.access.allowedPeers,
@@ -178,7 +191,8 @@ describe('a share that this node makes', () => {
     ['the root of the graph', {}],
     ['a sub-graph', { subGraphName: 'reports' }],
     ['the graph with a private part', { privatePart: true }],
-  ])('into %s carries the statement in its message and in its record', async (_where, options: { subGraphName?: string; privatePart?: boolean }) => {
+    ['the root of the graph, from a store that names the datatype of a text,', { typedText: true }],
+  ])('into %s carries the statement in its message and in its record', async (_where, options: { subGraphName?: string; privatePart?: boolean; typedText?: boolean }) => {
     const { store, publisher, agentAddress } = await finalizedDraft(options);
     const asked: ShareStatementTerms[] = [];
     const { gossipMessage } = await publisher.assertionPromote(CG, NAME, agentAddress, {
@@ -191,6 +205,7 @@ describe('a share that this node makes', () => {
     expect(isShareStatementOf(DEPLOYMENT, asked[0]!, message.authorStatement)).toBe(true);
     const own = await recordedTerms(store, message.kaUal!, options.subGraphName);
     expect(own.statements).toEqual([new Uint8Array(message.authorStatement!)]);
+    expect(shareStatementText(DEPLOYMENT, own.terms)).toBe(shareStatementText(DEPLOYMENT, asked[0]!));
     expect(isShareStatementOf(DEPLOYMENT, own.terms, own.statements[0])).toBe(true);
 
     // A receiver records the same, and nothing else about it.
@@ -199,6 +214,7 @@ describe('a share that this node makes', () => {
     expect(await handler.handle(await signedWorkspaceShare(gossipMessage!, AUTHOR), PEER)).toMatchObject({ applied: true });
     const there = await recordedTerms(received, message.kaUal!, options.subGraphName);
     expect(there.statements).toEqual(own.statements);
+    expect(shareStatementText(DEPLOYMENT, there.terms)).toBe(shareStatementText(DEPLOYMENT, asked[0]!));
     expect(isShareStatementOf(DEPLOYMENT, there.terms, there.statements[0])).toBe(true);
   });
 
