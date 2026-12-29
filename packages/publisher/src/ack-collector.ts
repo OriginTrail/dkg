@@ -28,6 +28,7 @@ import { QuorumUnmetError, assertACKCandidateQuorum, type PeerOutcome } from './
 import type { V10ACKMode } from './publisher.js';
 import { hasValidGraphScopedContent } from './graph-publish-envelope.js';
 import { PeerStatusLedger } from './ack-peer-status-ledger.js';
+import { loadTrace } from './load-trace.js';
 import { ACKRoundDiagnostics, type ACKBackoffReason, type ACKDiagnosticSummary } from './ack-diagnostics.js';
 import { createACKRoundLifetime } from './ack-round-lifetime.js';
 
@@ -739,6 +740,7 @@ export class ACKCollector {
     } = args;
     const REQUIRED_ACKS = args.requiredACKs;
     const diagnostics = new ACKRoundDiagnostics(args.onDiagnostic);
+    const traceFrom = performance.now();
 
     const collected: CollectedACK[] = [];
     const seenPeers = new Set<string>();
@@ -801,7 +803,11 @@ export class ACKCollector {
             const ack: StorageACKMsg | null = await withSpan(
               'publisher.ack_peer_request',
               async (span) => {
-                const response = await diagnostics.measureAttempt(() => this.deps.sendP2P(peerId, ackProtocolId, intentBytes, { signal: lifetime.signal }));
+                const traceSent = performance.now();
+                const traceAnswer = (outcome: string) => loadTrace({ kind: 'answer', peer: peerId.slice(-8), outcome, ms: Math.round(performance.now() - traceSent), sinceBegin: Math.round(performance.now() - traceFrom) });
+                const response = await diagnostics.measureAttempt(() => this.deps.sendP2P(peerId, ackProtocolId, intentBytes, { signal: lifetime.signal }))
+                  .catch((error: unknown) => { traceAnswer(roundIsOver() ? 'not needed any more' : 'failed'); throw error; });
+                traceAnswer(response.length === 0 ? 'empty' : isStorageACKDecline(decodeStorageACK(response)) ? 'declined' : 'confirmed');
                 lifetime.signal.throwIfAborted();
                 if (roundIsOver()) return null;
                 // A ZERO-LENGTH reply is not a StorageACK — it is what the
@@ -1152,6 +1158,7 @@ export class ACKCollector {
       // wake rather than keep dialing after the caller has its answer.
       roundSettled = true;
       diagnostics.finish(peerStatuses.counts(corePeers));
+      loadTrace({ kind: 'round', ok: collected.length >= REQUIRED_ACKS, collected: collected.length, required: REQUIRED_ACKS, asked: corePeers.length, ms: Math.round(performance.now() - traceFrom) });
       lifetime.dispose();
     }
 

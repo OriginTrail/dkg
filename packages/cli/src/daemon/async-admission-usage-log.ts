@@ -65,7 +65,7 @@ import type { RetentionQueueName, RetentionUsageView } from './retention-timer.j
  * the phase is the step that answered (`request`, `write_preflight`, `intent_resolution`,
  * `snapshot_preflight`, `enqueue`) and status 0 is a client that left before any answer.
  */
-export const ASYNC_ADMISSION_USAGE_LOG_INTERVAL_MS = 5 * 60_000;
+export const ASYNC_ADMISSION_USAGE_LOG_INTERVAL_MS = 15_000;
 /** A depth read still running after this is abandoned and the depths print `-`. */
 export const ASYNC_ADMISSION_DEPTH_READ_TIMEOUT_MS = 15_000;
 

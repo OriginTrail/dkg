@@ -89,7 +89,7 @@ HARDHAT_CONFIG="hardhat.devnet.config.ts"
 # The PID of the Hardhat node this run of the script has started. It stays empty
 # when the chain was already running: other processes may be using that one.
 HARDHAT_STARTED_PID=""
-NUM_OP_WALLETS=3
+NUM_OP_WALLETS="${NUM_OP_WALLETS:-3}"
 # Hardhat block interval (ms). Without interval mining, Hardhat only mines
 # when a tx arrives → block.number / block.timestamp freeze the moment the
 # cluster goes idle, which means time-based on-chain mechanics (RS proof
@@ -995,6 +995,7 @@ create_node_config() {
   ${publisher_block}
   ${epcis_block}
 ${semantic_runtime_block}
+  ${DEVNET_EXTRA_CONFIG:-}
   ${chain_block}
 }
 EOCONF

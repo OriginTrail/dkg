@@ -1,52 +1,232 @@
-name: Knip (dead-code baseline)
+name: Publish load
+run-name: "Confirmations beside a Core's own publishes: ${{ inputs.networks || '8' }} networks of each version, slow store ${{ inputs.slow || '40' }} ms, slots ${{ inputs.slots || 'as shipped' }}"
 
-# Warn-only dead-code baseline. It is intentionally scheduled rather than run
-# on every PR: --no-exit-code means it cannot protect a merge, and its output
-# otherwise adds an always-green check to every change. Once the baseline is
-# clean, replace the schedule with a required regression gate.
-#
-# Config lives in .github/knip.json and is passed with --config: knip only
-# discovers a config by itself in the repo root, and with none it reports
-# against its defaults instead of failing. The globs in the config stay
-# relative to the repo root (the working directory), not to .github/. Known
-# false-positives (e.g. Solidity-only deps that knip can't parse) belong in
-# that file's `ignoreDependencies`, not here.
-
+# Trial branch only, never merged. The same load on fresh six-node networks, with and without one change of the store's queue. Nothing is written back.
 on:
-  schedule:
-    - cron: '45 4 * * 1'
   workflow_dispatch:
+    inputs:
+      networks:
+        description: "Networks of each version, 1 to 10 (empty: 8)"
+        type: string
+        default: ''
+      slow:
+        description: "Slow store: milliseconds more each way for a request of a Core to its store (empty: 40; 0: leave that part out)"
+        type: string
+        default: ''
+      slots:
+        description: "Store requests of a node at once (empty: as shipped, 4 on these machines)"
+        type: string
+        default: ''
+      parallel:
+        description: "Assets that each Edge publishes at once (empty: 8)"
+        type: string
+        default: ''
 
 concurrency:
-  group: knip-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: publish-load-${{ github.run_id }}
+  cancel-in-progress: false
 
-# Minimum-needed token scope (see ci.yml header for rationale).
 permissions:
   contents: read
 
 jobs:
-  knip:
-    name: Knip dead-code report
+  plan:
+    name: Plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+      - name: Plan the machines
+        id: plan
+        env:
+          NETWORKS: ${{ inputs.networks }}
+          SLOW: ${{ inputs.slow }}
+          SLOTS: ${{ inputs.slots }}
+          PARALLEL: ${{ inputs.parallel }}
+        run: |
+          set -euo pipefail
+          jobs=$(node devnet/publish-load/plan.mjs "$NETWORKS" "$SLOW" "$SLOTS" "$PARALLEL")
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+          jq -r '.[].name' <<< "$jobs"
 
+  build:
+    name: Build both versions
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          # This commit, the one with the change, and the one before the change.
+          fetch-depth: 3
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version-file: .nvmrc
           cache: pnpm
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Set up semantic runtime build tools
+        uses: ./.github/actions/setup-semantic-runtime
+      - name: Build all Node packages
+        run: pnpm run build:packages
+        env:
+          DKG_SKIP_EVM_BUILD: "1"
+      - name: Build the dashboard that a node serves
+        run: pnpm --filter @origintrail-official/dkg-node-ui run build:ui
+      - name: Compile the contracts for the devnet
+        run: pnpm --filter @origintrail-official/dkg-evm-module exec hardhat compile --config hardhat.devnet.config.ts
+      - name: Package the build
+        run: |
+          set -euo pipefail
+          test -d packages/semantic-runtime/generated
+          mapfile -t built < <(find packages -maxdepth 3 -type d \( -name dist -o -name dist-ui -o -name network \) | sort -u)
+          tar -czf /tmp/network-build.tgz "${built[@]}" packages/semantic-runtime/generated \
+            packages/evm-module/artifacts-devnet packages/evm-module/cache-devnet
+          ls -l /tmp/network-build.tgz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: network-build
+          path: /tmp/network-build.tgz
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+      - name: Build the storage package without the change
+        run: |
+          set -euo pipefail
+          cd packages/storage
+          cp -r dist /tmp/storage-new
+          rm -r src && git checkout HEAD~2 -- src
+          test ! -e src/store-dispatch-policy.ts
+          pnpm run clean && pnpm run build
+          # Only the queue may differ.
+          diff -rq dist /tmp/storage-new | tee /tmp/storage-differences.txt || true
+          grep -q store-priority-scheduler.js /tmp/storage-differences.txt
+          if grep -vE 'store-(priority-scheduler|dispatch-policy)\.' /tmp/storage-differences.txt; then echo '::error::more than the queue differs'; exit 1; fi
+          tar -czf /tmp/storage-old.tgz dist
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: storage-old
+          path: /tmp/storage-old.tgz
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
 
-      - name: Run knip (warn-only)
-        # --config       : the config is not in the repo root, so name it
-        # --no-exit-code : never fail the job (warn-only while we burn
-        #                  down the baseline)
-        # --reporter     : compact, deterministic output, easy to diff
-        run: pnpm exec knip --config .github/knip.json --no-exit-code --reporter compact
+  network:
+    name: ${{ matrix.job.name }}
+    needs: [plan, build]
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Nodes 1-2: managed Oxigraph, 3-4: Blazegraph, 5-6: external Oxigraph.
+      DEVNET_ENABLE_PUBLISHER: '1'
+      DEVNET_RPC_BUDGET: shipped
+      DEVNET_BLAZEGRAPH_PORT: '19999'
+      DEVNET_NODE_READY_TIMEOUT: '600'
+      DEVNET_REQUIRE_ALL_BACKENDS: '1'
+      NO_COLOR: '1'
+      JOB: ${{ toJSON(matrix.job) }}
+      NETWORK_WORK: /tmp/network-work
+      NETWORK_OUT: /tmp/network-out
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        timeout-minutes: 5
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install dependencies
+        timeout-minutes: 10
+        run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        timeout-minutes: 5
+        with:
+          name: network-build
+          path: /tmp
+      - name: Restore the build
+        timeout-minutes: 5
+        run: tar -xzf /tmp/network-build.tgz && rm /tmp/network-build.tgz
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: matrix.job.version == 'old'
+        timeout-minutes: 5
+        with:
+          name: storage-old
+          path: /tmp
+      - name: Take the storage package without the change
+        if: matrix.job.version == 'old'
+        run: rm -r packages/storage/dist && tar -xzf /tmp/storage-old.tgz -C packages/storage
+      - name: Run the load
+        timeout-minutes: 95
+        run: bash devnet/publish-load/run-job.sh
+      - name: What the machine had left
+        if: always()
+        run: nproc; free -m; df -h / | tail -1; sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill' | tail -5 || true
+      - name: Upload the result
+        timeout-minutes: 5
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: result-${{ matrix.job.name }}
+          path: /tmp/network-out/result
+          retention-days: 5
+          overwrite: true
+      - name: Upload the logs
+        timeout-minutes: 10
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: logs-${{ matrix.job.name }}
+          path: /tmp/network-out/logs
+          retention-days: 5
+          overwrite: true
+
+  summary:
+    name: Table
+    needs: [plan, build, network]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: result-*
+          path: /tmp/results
+          merge-multiple: true
+      - name: Write the table
+        env:
+          COMMIT: ${{ github.sha }}
+          JOBS: ${{ needs.plan.outputs.jobs }}
+        run: node devnet/publish-load/table.mjs /tmp/results
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: publish-load-table
+          path: |
+            publish-load.md
+            publish-load.json
+          retention-days: 14
+          overwrite: true

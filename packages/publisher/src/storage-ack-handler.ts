@@ -9,6 +9,7 @@ import {
   type StorePressureSnapshot,
 } from '@origintrail-official/dkg-storage';
 import type { DurableRootAtomicCompanionResolver } from './durable-root-atomic-companion.js';
+import { loadTrace } from './load-trace.js';
 import type {
   EventBus,
   PublishIntentMsg,
@@ -1278,6 +1279,8 @@ export class StorageACKHandler {
     } catch {
       // Malformed request — handlePublishIntent will throw + reset below.
     }
+    const traceFrom = performance.now();
+    const trace = (outcome: string, code?: string) => loadTrace({ kind: 'confirm', whose: context.kind, peer: peerId.toString().slice(-8), outcome, code, ms: Math.round(performance.now() - traceFrom) });
     const execution = this.runHandlerWithDeadline(
       (signal) => this.handlePublishIntent(data, peerId, signal, context),
       cgIdAttr,
@@ -1289,6 +1292,8 @@ export class StorageACKHandler {
         const result = await execution.response;
         const decision = this.buildStorageAckDecision(intentPreview, result, peerId);
         await this.observeStorageAckDecision(decision);
+        if (isStorageACKDecline(decision.ack)) trace('declined', `${decision.ack.declineCode}: ${String(decision.ack.declineMessage).slice(0, 80)}`);
+        else trace('confirmed');
         if (isStorageACKDecline(decision.ack)) {
           const declineCode = decision.ack.declineCode || 'UNKNOWN';
           span.setAttribute('dkg.ack_outcome', 'decline');
@@ -1311,6 +1316,7 @@ export class StorageACKHandler {
       } catch (err) {
         // Throw resets the libp2p stream — withSpan records ERROR. Tag the
         // terminal outcome + metric, then re-throw to preserve control flow.
+        trace('failed', String(err instanceof Error ? err.message : err).slice(0, 120));
         span.setAttribute('dkg.ack_outcome', 'reset');
         getMetrics().ackHandlerTotal.add(1, {
           outcome: 'reset',
