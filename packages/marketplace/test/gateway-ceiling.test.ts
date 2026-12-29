@@ -14,7 +14,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import { requestToWire } from '../src/index.js';
 import { CHAT, MODEL, NODE, SERVICE, body, createGatewayFixture } from './gateway-fixture.js';
-import { WAYS, blocksOf, readOnly } from './block.js';
+import { WAYS, blocksOf, readOnly, type Way } from './block.js';
 
 const OTHER_CHAT = { ...CHAT, model: 'urn:test:model:gateway-two' };
 /** A call that may cost so much. One of `CHAT` may cost 620. Each costs 120. */
@@ -586,9 +586,9 @@ describe('a budget of which a look read what was used before it failed', () => {
 
 describe('reads by number that do not add up', () => {
   /** The next call reads a balance that has so much left and so much used, three times where that is less than was known, and those after it what it is. */
-  function reading(left: bigint, used: bigint): void {
+  function reading(left: bigint, used: bigint, way: Way = 'by number'): void {
     next = Array(3).fill(async () => ({ ...(await blockNow()), budgetLeft: async () => left, budgetUsed: async () => used }));
-    readOnly(fixture.gatewayChain, 'by number', () => (next.shift() ?? blockNow)());
+    readOnly(fixture.gatewayChain, way, () => (next.shift() ?? blockNow)());
   }
 
   it("count the most that may be used, as another node's calls may have", async () => {
@@ -609,6 +609,43 @@ describe('reads by number that do not add up', () => {
     expect(await call(upTo(720))).toMatchObject(busy);
     // 240 used and 120 for this one.
     expect(body(await call()).marketplace?.budgetLeft).toBe('2640');
+  });
+
+  it.each([
+    ['1,000', 0n, 500n, 450],
+    ['1,500, 500 of them a top-up', 500n, 1_000n, 920],
+  ] as const)("keep the ceiling's margin whole, where the 500 that another node used are gone from what is left, but not in what was used, of %s", async (_funded, more, left, fits) => {
+    if (more > 0n) await topUp(more);
+    await fixture.gateway.tick();
+    const lines = await fixture.ledgerLines('call');
+    reading(left, 0n);
+    expect(await call(upTo(fits + 10))).toMatchObject(busy);
+    expect(await fixture.ledgerLines('call')).toEqual(lines);
+    reading(left, 0n);
+    await served(upTo(fits));
+  });
+
+  it("keep that margin whole also where what was used lacks this node's own calls", async () => {
+    await servedElsewhere(2);
+    await land();
+    const { budgetUsed } = await blockNow();
+    await served(upTo(530), upTo(430));
+    await land();
+    await fixture.gateway.tick();
+    // Another node used 240, and then this one 240. What was used is from between the two, what is left from after both.
+    readOnly(fixture.gatewayChain, 'by number', async () => ({ ...(await blockNow()), budgetUsed }));
+    expect(await call(upTo(480))).toMatchObject(busy);
+    await served(upTo(470));
+  });
+
+  it('are the only ones for which the margin is of more than the block read has', async () => {
+    await topUp(500n);
+    await fixture.gateway.tick();
+    // By hash, of a block from before the top-up: 95% of the 1,000 that it has.
+    reading(1_000n, 0n, 'by hash');
+    expect(await call(upTo(960))).toMatchObject(busy);
+    reading(1_000n, 0n, 'by hash');
+    await served(upTo(950));
   });
 
   it('count as no more than the budget was funded with', async () => {

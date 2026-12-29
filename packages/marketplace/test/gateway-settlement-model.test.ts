@@ -177,7 +177,7 @@ it.each(WAYS)('is never more than there is, and found exactly where the chain st
         expect(available, `seed ${seed}, call ${i}, look ${looks}`).toBeLessThanOrEqual(left(index));
         expect(underCeiling(funded, available), `seed ${seed}, call ${i}, look ${looks}, under the ceiling`).toBeLessThanOrEqual(leftUnderCeiling(index));
         expect(availableNow(), `seed ${seed}, call ${i}, look ${looks}, by now`).toBeLessThanOrEqual(left(index));
-        if (problem === undefined) expect(funded, `seed ${seed}, call ${i}, look ${looks}, funded`).toBeGreaterThanOrEqual(value);
+        if (problem === undefined || way === 'by number') expect(funded, `seed ${seed}, call ${i}, look ${looks}, funded`).toBeGreaterThanOrEqual(value);
         step();
         expect(availableNow(), `seed ${seed}, call ${i}, look ${looks}, by now, once more happened`).toBeLessThanOrEqual(left(index));
       }

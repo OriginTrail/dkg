@@ -47,7 +47,7 @@ type Reading = Observation & { used: bigint; funded: bigint; problem?: unknown }
  * `paid` those of them whose answer it has not, which it will count at less once that comes. `twice`: another call may
  * be in both.
  */
-type Balance = Reading & { credit: bigint; paid: readonly HeldReceipt[]; twice: boolean };
+type Balance = Reading & { byHash: boolean; credit: bigint; paid: readonly HeldReceipt[]; twice: boolean };
 
 const sum = (charges: readonly Charge[]): bigint => charges.reduce((total, { value }) => total + value, 0n);
 const largest = (...values: bigint[]): bigint => values.reduce((a, b) => (a > b ? a : b));
@@ -62,7 +62,7 @@ export class Known {
   used = 0n;
 
   /** @param funded the budget's value as it was listed */
-  constructor(private funded: bigint) {}
+  constructor(public funded: bigint) {}
 
   /** Add what a look was told was used by its block. */
   addUsed(used: bigint): bigint {
@@ -89,7 +89,7 @@ function balanceOf({ used, ...item }: Reading, isIn: (charge: Charge) => boolean
   const cost = sum(landed.filter(({ call }) => isKept(call)));
   return {
     // That much is used at least: read by number, the balance may be of a block without them.
-    ...item, used: largest(used, cost), credit: sum(landed), paid: landed.map(({ call }) => call).filter(call => !isKept(call)),
+    ...item, byHash, used: largest(used, cost), credit: sum(landed), paid: landed.map(({ call }) => call).filter(call => !isKept(call)),
     // Not where those that landed used it all.
     twice: !byHash && used > cost && item.view.charges.some(c => !c.released && !isIn(c)),
   };
@@ -141,6 +141,10 @@ async function readBalances(
 /** What a budget has left beside this node's calls on it, as of one read. */
 export interface BudgetAtSettlement {
   index: number;
+  /**
+   * What its ceiling is taken from: what it was funded with by the block that was read. By number, the most that is known,
+   * as what is left and what was used may be of two blocks then, and add up to less.
+   */
   funded: bigint;
   available: bigint;
   /** What the catalog shows: as `availableNow` is once the read has come, within the budget's value as it was given. */
@@ -183,13 +187,13 @@ export async function availableAtSettlement(
     // Kept only now: the read's block was confirmed after its last one.
     if (landed) snapshot.keepLanded(landed);
     const dated = balances.map(balance => ({ ...balance, older: balance.known.add(balance) }));
-    const read = dated.map(({ index, value: bound, known, view, credit, paid, funded, twice, older, problem }) => {
+    const read = dated.map(({ index, value: bound, known, view, credit, paid, funded, twice, older, problem, byHash }) => {
       const left = funded - known.used;
       const pending = view.total - credit;
       const covered = smallest(left, bound) - pending - view.since(paid);
       const available = left - pending;
       return {
-        index, covered, funded, available, twice, problem: problem ?? (older ? 'the balance is older than one read before' : undefined),
+        index, covered, funded: byHash ? funded : known.funded, available, twice, problem: problem ?? (older ? 'the balance is older than one read before' : undefined),
         current: snapshot.current, availableNow: () => available - view.since(paid),
       };
     });
