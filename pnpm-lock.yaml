@@ -1225,7 +1225,7 @@ importers:
         version: 1.26.0
       oxigraph:
         specifier: ^0.5.4
-        version: 0.5.5
+        version: 0.5.14
       react:
         specifier: '>=18.0.0'
         version: 19.2.4
@@ -1744,7 +1744,7 @@ importers:
         version: link:../rdf-utils
       oxigraph:
         specifier: ^0.5
-        version: 0.5.5
+        version: 0.5.14
     devDependencies:
       '@opentelemetry/api':
         specifier: ^1.9.1
@@ -7337,8 +7337,8 @@ packages:
   oxc-resolver@11.21.3:
     resolution: {integrity: sha512-2Mx3fKQz7+xgrBONjsxOgCGtMHOn38/HxMzW1I5efwXB5a4lRN0Vp40gYUJFBWJslcrvwoofTrqoTnLbwTd3pA==}
 
-  oxigraph@0.5.5:
-    resolution: {integrity: sha512-MRnSBaOGzy8k8xhloTZSoTf4KbPKSbtB++K4BiS+mAqyevVOOgE2fJIbI9e2kYbP3G045Lb3HhbJM8NjbQDfKA==}
+  oxigraph@0.5.14:
+    resolution: {integrity: sha512-otQI5vZ1yyK3NkDOGFjiQFdetclL13NIWkdXe0iWHoQBjk/BfyYmdfLJlZc1DbVEBwi5D6k310hUhJVFS1pzMg==}
 
   oxlint@1.80.0:
     resolution: {integrity: sha512-5nTiSps4qdbCWLbxzuO00alHkEO2exR9YMN/ig6QXWrLsYSG0KaObOAM+l6oU2LcKPWoSAGYbkZIGEu1ViiWKA==}
@@ -15141,7 +15141,7 @@ snapshots:
       '@oxc-resolver/binding-win32-arm64-msvc': 11.21.3
       '@oxc-resolver/binding-win32-x64-msvc': 11.21.3
 
-  oxigraph@0.5.5: {}
+  oxigraph@0.5.14: {}
 
   oxlint@1.80.0:
     optionalDependencies:

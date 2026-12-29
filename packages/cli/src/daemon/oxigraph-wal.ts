@@ -3,8 +3,8 @@
  *
  * WHY THIS EXISTS — and why it is NOT about shutdown.
  *
- * `oxigraph serve` 0.5.8 installs no SIGTERM handler. Measured against the
- * pinned binary: the process dies 0.09s after SIGTERM by the default
+ * `oxigraph serve` installs no SIGTERM handler. Measured on 0.5.8 (0.5.14 has
+ * the same code): the process dies 0.09s after SIGTERM by the default
  * disposition, the retained write-ahead log is byte-identical across the
  * signal (62,598,813 bytes before and after), and RocksDB's `LOG` ends at its
  * `DB pointer` line with no shutdown records. So every managed-Oxigraph stop

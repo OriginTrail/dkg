@@ -9,7 +9,7 @@ import { join } from 'node:path';
 // real script and call its helpers and start_node against temp folders, with a fake CLI and
 // API in place of the daemon; no real node is started.
 const devnetSh = join(import.meta.dirname, '../../scripts/devnet.sh');
-const BINARY = 'oxigraph-v0.5.8';
+const BINARY = 'oxigraph-v0.5.14';
 
 describe('devnet.sh keeps the managed Oxigraph binary for every node home', () => {
   let root: string;
